@@ -21,7 +21,7 @@ use support::{
 use waterui::View;
 use waterui::ViewExt as _;
 use waterui::graphics::color::Srgb;
-use waterui::id::SelfId;
+use waterui::id::{Identifiable, SelfId};
 use waterui::navigation::{NavigationStack, NavigationView};
 use waterui::prelude::*;
 use waterui_core::Environment;
@@ -105,7 +105,7 @@ fn chips() -> impl View {
     .spacing(8.0)
 }
 
-fn chip_row(rail: ScrollView) -> impl View {
+fn chip_row<C: View>(rail: ScrollView<C>) -> impl View {
     vstack((hstack((
         rail.a11y_label("chip-rail"),
         button("F").action(|| {}).a11y_label("More filters"),
@@ -172,17 +172,17 @@ fn horizontal_scroll_rail_keeps_zero_minimum_on_scrolling_axis() {
 }
 
 // Defect reproduction: water-rs/hydrolysis#182 — watergram's folder rail is a
-// `scroll_horizontal` wrapping `Lazy::hstack(ForEach)` caption chips beside a
+// nested `scroll_horizontal` wrapping horizontal caption chips beside a
 // trailing icon button, as `water-rs/watergram` `sidebar_view` built it
 // (src/views.rs at 937ea83). The last chip rendered "Archiv" in a 340 pt
 // sidebar even though the rail had room to scroll to it.
 //
 // Root cause is the same `RenderNode::Scroll::measure` arm one layer deeper:
-// `Lazy::hstack` wraps its stack in a vertical `scroll()`, so the horizontal
-// rail's content measure proposes `(None, Some(height))` to a *scroll* — and
-// the arm answered `proposal.unwrap_or(0)`, i.e. `0`, where §2 asks for the
-// ideal (intrinsic) extent. The outer scroll's `content_size` collapsed to
-// the viewport, so the rail could never scroll and the viewport clip cut the
+// when a horizontal rail wraps an inner scroll, the rail's content measure
+// proposes `(None, Some(height))` to that inner *scroll* — and the arm
+// answered `proposal.unwrap_or(0)`, i.e. `0`, where §2 asks for the ideal
+// (intrinsic) extent. The outer scroll's `content_size` collapsed to the
+// viewport, so the rail could never scroll and the viewport clip cut the
 // last chip mid-glyph. The arm now measures the content's intrinsic extent on
 // a `None` axis — the same extent the layout pass then measures the content
 // at — while the `0` probe keeps the contract above.
@@ -194,19 +194,23 @@ fn horizontal_scroll_rail_keeps_zero_minimum_on_scrolling_axis() {
 /// One watergram folder chip: caption text over a rounded `SurfaceVariant`
 /// when active.
 fn folder_chip(name: &'static str, active: bool) -> impl View {
-    use waterui::shape::{RoundedRectangle, ShapeExt as _};
+    use waterui::shape::CornerRadius;
     use waterui::theme::color::{Accent, SurfaceVariant};
 
-    let label_view: waterui::AnyView = if active {
-        text(name).caption().bold().foreground(Accent).anyview()
+    let label_view = if active {
+        waterui::OneOf2::A(text(name).caption().bold(true).foreground(Accent))
     } else {
-        text(name).caption().muted().anyview()
+        waterui::OneOf2::B(text(name).caption().muted())
     };
-    label_view.padding_with((3.0, 10.0)).background(if active {
-        RoundedRectangle::new(0.5).fill(SurfaceVariant).anyview()
-    } else {
-        waterui::AnyView::default()
-    })
+    label_view
+        .padding_with(EdgeInsets::vertical(3.0).with_horizontal(10.0))
+        .background(if active {
+            waterui::OneOf2::A(
+                RoundedRectangle::new(CornerRadius::fraction(0.5)).fill(SurfaceVariant),
+            )
+        } else {
+            waterui::OneOf2::B(())
+        })
 }
 
 /// The app's trailing icon button (`folder_plus()` in watergram): a plain
@@ -223,24 +227,23 @@ fn folder_icon_button() -> impl View {
 fn folder_rail_row(
     chips: &[(&'static str, i32)],
     controller: &waterui_layout::scroll::ScrollController<waterui::layout::Point>,
-) -> impl View {
-    use waterui::component::lazy::Lazy;
+) -> impl View + use<> {
     use waterui::id::SelfId;
-    use waterui::views::ForEach;
+    use waterui::layout::stack::HStack;
 
     hstack((
-        scroll_horizontal(Lazy::hstack(ForEach::new(
+        scroll_horizontal(scroll_horizontal(HStack::for_each(
             chips.iter().copied().map(SelfId::new).collect::<Vec<_>>(),
             |tab| {
                 let (name, id) = tab.into_inner();
-                folder_chip(name, id == 0).anyview()
+                folder_chip(name, id == 0)
             },
         )))
         .scroll_controller(controller)
         .a11y_label("chip-rail"),
         folder_icon_button().a11y_label("New folder"),
     ))
-    .padding_with((4.0, 8.0))
+    .padding_with(EdgeInsets::vertical(4.0).with_horizontal(8.0))
 }
 
 /// A scroll whose content is reached through another scroll must keep a real
@@ -269,9 +272,9 @@ fn a_nested_scroll_reports_its_content_extent_and_scrolls_the_last_chip_in() {
         340,
         640,
     );
-    // `Lazy::hstack` keeps a small perpetual measure queue under this
-    // runtime, so the test pumps a bounded window instead of settling; the
-    // geometry the assertions read is stable well inside it.
+    // A virtualized `HStack::for_each` keeps a small perpetual measure queue
+    // under this runtime, so the test pumps a bounded window instead of
+    // settling; the geometry the assertions read is stable well inside it.
     app.pump_for(std::time::Duration::from_secs(1));
 
     let rail_ids: Vec<_> = nodes(app.tree())
@@ -333,9 +336,9 @@ fn chip_rail_fills_offer_when_row_fits() {
             Environment::new(),
             move || {
                 chip_row(if horizontal {
-                    scroll_horizontal(chips())
+                    scroll_horizontal(AnyView::new(chips()))
                 } else {
-                    scroll(chips())
+                    scroll(AnyView::new(chips()))
                 })
             },
             900,
@@ -483,7 +486,7 @@ fn report_offset_writes_the_offset_on_controller_scroll_to() {
 fn nav_rail(
     offset: &Binding<waterui::layout::Point>,
     controller: &waterui_layout::scroll::ScrollController<waterui::layout::Point>,
-) -> impl View {
+) -> impl View + use<> {
     scroll(
         vstack((
             labeled_card("Item 1", 120.0, 60.0, Srgb::new(1.0, 0.1, 0.1)),
@@ -1015,5 +1018,238 @@ fn scroll_position_reports_actual_geometry_not_pending_requests() {
     assert!(
         applied.offset().y > scrolled.offset().y && applied.at_end(),
         "the applied request reports the landed offset, clamped at the extent: {applied:?}"
+    );
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+struct ChatMessageId(u64);
+
+#[derive(Clone, PartialEq, Eq)]
+struct ChatMessage {
+    id: ChatMessageId,
+    label: String,
+}
+
+impl Identifiable for ChatMessage {
+    type Id = ChatMessageId;
+
+    fn id(&self) -> Self::Id {
+        self.id
+    }
+}
+
+#[test]
+fn scroll_view_scrolls_to_virtualized_vstack_item_by_identity() {
+    use core::time::Duration;
+    use waterui::animation::Animation;
+    use waterui_layout::scroll::ScrollController;
+    use waterui_layout::stack::VStack;
+
+    let mut messages = BindingList::<ChatMessage>::new();
+    let _ = messages.replace(
+        (0..40_u64)
+            .map(|i| ChatMessage {
+                id: ChatMessageId(1_000 + i * 7),
+                label: format!("Message {i}"),
+            })
+            .collect(),
+    );
+    let controller = ScrollController::new(ChatMessageId(0));
+
+    let mut app = mount_rendered(
+        Environment::new(),
+        {
+            let messages = messages.clone();
+            let controller = controller.clone();
+            move || {
+                scroll(
+                    VStack::for_each(messages.clone(), |msg: ChatMessage| {
+                        text(msg.label).size(240.0, 40.0)
+                    })
+                    .spacing(4.0),
+                )
+                .scroll_controller(&controller)
+                .size(240.0, 160.0)
+                .a11y_label("chat-feed")
+            }
+        },
+        240,
+        160,
+    );
+    app.settle();
+
+    // Jump to an unrealized deep item (index 25 -> offset 25 * 44 = 1100).
+    let deep_target = ChatMessageId(1_000 + 25 * 7);
+    assert!(!node_label_exists(app.tree(), "Message 25"));
+    controller.scroll_to(deep_target);
+    app.settle();
+    assert!(
+        node_label_exists(app.tree(), "Message 25"),
+        "target item must materialize into the viewport after scroll_to"
+    );
+    let deep_position = controller
+        .position()
+        .snapshot()
+        .expect("position reported after jump");
+    assert!(
+        (deep_position.offset().y - 1_100.0).abs() < 2.0,
+        "expected offset near 1100.0, got {:?}",
+        deep_position.offset()
+    );
+
+    // Animated scroll back up to index 5 (offset 5 * 44 = 220).
+    let early_target = ChatMessageId(1_000 + 5 * 7);
+    controller.animate_to(early_target, Animation::linear(Duration::from_millis(64)));
+    app.pump_for(Duration::from_millis(160));
+    assert!(
+        node_label_exists(app.tree(), "Message 5"),
+        "target item must materialize after animate_to"
+    );
+    let early_position = controller.position().snapshot().unwrap();
+    assert!(
+        (early_position.offset().y - 220.0).abs() < 2.0,
+        "expected offset near 220.0, got {:?}",
+        early_position.offset()
+    );
+
+    // Append a new message and immediately animate to its identity.
+    let pushed_id = ChatMessageId(9_999);
+    messages.push(ChatMessage {
+        id: pushed_id,
+        label: String::from("Brand new message"),
+    });
+    controller.animate_to(pushed_id, Animation::linear(Duration::from_millis(64)));
+    app.pump_for(Duration::from_millis(160));
+    assert!(
+        node_label_exists(app.tree(), "Brand new message"),
+        "newly pushed item must materialize after animate_to"
+    );
+    assert!(
+        controller.position().snapshot().unwrap().at_end(),
+        "scrolling to the appended tail must land at_end"
+    );
+
+    // Issue a scroll request before the target item joins the collection, then
+    // append it on a subsequent frame and verify the pending request resolves.
+    let future_id = ChatMessageId(10_000);
+    controller.scroll_to(future_id);
+    app.settle();
+    messages.push(ChatMessage {
+        id: future_id,
+        label: String::from("Future message"),
+    });
+    app.settle();
+    assert!(
+        node_label_exists(app.tree(), "Future message"),
+        "pending identity scroll must resolve once the target item is pushed"
+    );
+    assert!(controller.position().snapshot().unwrap().at_end());
+}
+
+#[test]
+fn scroll_view_scrolls_to_wrapped_for_each_item_by_identity() {
+    use waterui_layout::scroll::ScrollController;
+    use waterui_layout::stack::VStack;
+
+    let messages: Vec<ChatMessage> = (0..30_u64)
+        .map(|i| ChatMessage {
+            id: ChatMessageId(200 + i),
+            label: format!("Wrapped {i}"),
+        })
+        .collect();
+    let controller = ScrollController::new(ChatMessageId(0));
+
+    let mut app = mount_rendered(
+        Environment::new(),
+        {
+            let controller = controller.clone();
+            move || {
+                scroll(
+                    vstack((
+                        text("Header").size(240.0, 80.0),
+                        VStack::for_each(messages.clone(), |msg: ChatMessage| {
+                            text(msg.label).size(240.0, 40.0)
+                        })
+                        .spacing(0.0)
+                        .padding_with(EdgeInsets::new(16.0, 0.0, 0.0, 0.0)),
+                    ))
+                    .spacing(0.0),
+                )
+                .scroll_controller(&controller)
+                .size(240.0, 160.0)
+            }
+        },
+        240,
+        160,
+    );
+    app.settle();
+
+    // Index 15 lies at header (80) + top padding (16) + 15 * 40 = 696.
+    controller.scroll_to(ChatMessageId(215));
+    app.settle();
+    assert!(node_label_exists(app.tree(), "Wrapped 15"));
+    let offset = controller.position().snapshot().unwrap().offset().y;
+    assert!(
+        (offset - 696.0).abs() < 2.0,
+        "wrapped VStack::for_each must include header + padding offset (696), got {offset}"
+    );
+}
+
+#[test]
+fn scroll_horizontal_scrolls_to_hstack_for_each_item_by_identity() {
+    use core::time::Duration;
+    use waterui::animation::Animation;
+    use waterui_layout::scroll::ScrollController;
+    use waterui_layout::stack::HStack;
+
+    let cards: Vec<ChatMessage> = (0..30_u64)
+        .map(|i| ChatMessage {
+            id: ChatMessageId(500 + i * 3),
+            label: format!("Card {i}"),
+        })
+        .collect();
+    let controller = ScrollController::new(ChatMessageId(0));
+
+    let mut app = mount_rendered(
+        Environment::new(),
+        {
+            let controller = controller.clone();
+            move || {
+                scroll_horizontal(
+                    HStack::for_each(cards.clone(), |card: ChatMessage| {
+                        text(card.label).size(80.0, 60.0)
+                    })
+                    .spacing(10.0),
+                )
+                .scroll_controller(&controller)
+                .size(200.0, 80.0)
+            }
+        },
+        200,
+        80,
+    );
+    app.settle();
+
+    // Card 12 starts at 12 * (80 + 10) = 1080.
+    controller.scroll_to(ChatMessageId(500 + 12 * 3));
+    app.settle();
+    assert!(node_label_exists(app.tree(), "Card 12"));
+    let jumped = controller.position().snapshot().unwrap().offset().x;
+    assert!(
+        (jumped - 1_080.0).abs() < 2.0,
+        "expected horizontal offset near 1080.0, got {jumped}"
+    );
+
+    // Animate back to Card 4 at 4 * 90 = 360.
+    controller.animate_to(
+        ChatMessageId(500 + 4 * 3),
+        Animation::linear(Duration::from_millis(64)),
+    );
+    app.pump_for(Duration::from_millis(160));
+    assert!(node_label_exists(app.tree(), "Card 4"));
+    let animated = controller.position().snapshot().unwrap().offset().x;
+    assert!(
+        (animated - 360.0).abs() < 2.0,
+        "expected horizontal offset near 360.0, got {animated}"
     );
 }

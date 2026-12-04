@@ -167,6 +167,17 @@ pub struct Counters {
     pub dispatches: Option<u32>,
     /// Render/dispatch pass count, where the backend exposes it.
     pub passes: Option<u32>,
+    /// Planned raster passes skipped for lack of pixel demand, where exposed.
+    pub passes_culled: Option<u32>,
+    /// Picture tiles requiring preparation; pixel damage may cull their work.
+    pub picture_tiles_invalidated: Option<u32>,
+    /// Cached or newly prepared picture tiles composed this frame.
+    pub picture_tiles_composed: Option<u32>,
+    /// Pixel area of the surfaces prepared in the last frame, where exposed.
+    pub surface_pixels: Option<u64>,
+    /// Root-output raster coverage in the last frame, without overlap or
+    /// intermediate-target double counting, where exposed.
+    pub damaged_surface_pixels: Option<u64>,
     /// `Engine::memory()` GPU bytes at the end of the run, where the adapter
     /// exposes it; `None` for other engines.
     pub memory_gpu_bytes: Option<u64>,
@@ -186,6 +197,21 @@ pub struct Counters {
     /// `Engine::memory()` filter-chain uploaded image bytes at the end of
     /// the run; `None` for other engines.
     pub memory_filter_image_bytes: Option<u64>,
+}
+
+/// Raster damage for one submitted frame, excluding intermediate images.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct DamageSample {
+    /// Total area of the surfaces prepared for drawing.
+    pub surface_pixels: u64,
+    /// Union of root-output pixels rasterized on those surfaces.
+    pub damaged_surface_pixels: u64,
+    /// Planned raster passes skipped for lack of demand; unavailable on CPU.
+    pub passes_culled: Option<u32>,
+    /// Picture tiles requiring preparation; pixel damage may cull their work.
+    pub picture_tiles_invalidated: Option<u32>,
+    /// Cached or newly prepared picture tiles composed this frame.
+    pub picture_tiles_composed: Option<u32>,
 }
 
 /// Device and thermal metadata captured at measure time.
@@ -497,8 +523,57 @@ pub struct EncodeInput<'a> {
     /// Its resource blobs (fonts, images).
     pub blobs: &'a Blobs,
     /// Additional root-content scroll in scene coordinates for this frame.
-    /// `None` retains the static workload's recording behavior.
+    /// `None` leaves the scene unscrolled.
     pub scroll_offset: Option<kurbo::Vec2>,
+    /// The frame's content drift in scene coordinates: a transform of
+    /// everything the scene draws that differs on every frame, so a static
+    /// scene's measured frame is real work. `None` draws the scene as
+    /// authored. See [`content_drift`].
+    pub drift: Option<kurbo::Affine>,
+}
+
+/// Content drift added per frame to the scale of a static scene.
+///
+/// Large enough that the `f32` linear part of every frame's transform
+/// differs from every other frame's (the engines key rasters on it), small
+/// enough that a run of thousands of frames moves no edge by a pixel.
+const DRIFT_STEP: f64 = 1.0 / 1_048_576.0;
+
+/// The drift of frame `frame` (counted from the first warmup frame) of a
+/// static `scene`: a uniform scale about the scene's centre of
+/// `1 + (frame + 1) * 2^-20`, so no two frames of a run draw the same
+/// geometry.
+///
+/// A translation would not do: engines serve a moved picture from rasters
+/// kept across translation. A scale changes the linear part of every
+/// element's transform, which keys path and glyph rasters, and the recorded
+/// picture itself, which keys the retained preparation and the frame.
+#[must_use]
+pub fn content_drift(scene: &Scene, frame: u32) -> kurbo::Affine {
+    let centre = kurbo::Vec2::new(f64::from(scene.width) / 2.0, f64::from(scene.height) / 2.0);
+    let scale = (f64::from(frame) + 1.0).mul_add(DRIFT_STEP, 1.0);
+    kurbo::Affine::translate(centre)
+        * kurbo::Affine::scale(scale)
+        * kurbo::Affine::translate(-centre)
+}
+
+/// Whether `scene` changes on its own on every frame: a scroll sweep or a
+/// live slot.
+///
+/// Such a scene keeps its own behaviour and never gets a
+/// [`content_drift`]. A motion is not such a change: it runs once and comes
+/// to rest, after which its frames are static; the frame loop asks the
+/// engine whether one is still running ([`Engine::animating`]).
+#[must_use]
+pub fn changes_every_frame(scene: &Scene) -> bool {
+    fn layer_is_live(layer: &cherenkov_scene::Layer) -> bool {
+        !layer.live.is_empty()
+            || layer.items.iter().any(|item| match item {
+                cherenkov_scene::Item::Layer(child) => layer_is_live(child),
+                _ => false,
+            })
+    }
+    scene.scroll_extent.is_some() || layer_is_live(&scene.root)
 }
 
 #[cfg(any(
@@ -509,12 +584,19 @@ pub struct EncodeInput<'a> {
     feature = "vello-hybrid"
 ))]
 impl EncodeInput<'_> {
-    /// Map a root-content scroll into the device-space recording transform.
-    pub(crate) fn scroll_transform(&self) -> Option<kurbo::Affine> {
-        self.scroll_offset.map(|offset| {
-            let root = self.scene.root.transform;
-            root * kurbo::Affine::translate(-offset) * root.inverse()
-        })
+    /// Map the frame's scroll and drift, both in scene coordinates, into
+    /// the device-space recording transform.
+    pub(crate) fn frame_transform(&self) -> Option<kurbo::Affine> {
+        let scroll = self
+            .scroll_offset
+            .map(|offset| kurbo::Affine::translate(-offset));
+        let scene = match (scroll, self.drift) {
+            (Some(scroll), Some(drift)) => drift * scroll,
+            (Some(only), None) | (None, Some(only)) => only,
+            (None, None) => return None,
+        };
+        let root = self.scene.root.transform;
+        Some(root * scene * root.inverse())
     }
 }
 
@@ -569,6 +651,9 @@ impl PresentKind {
     }
 }
 
+/// [`Engine::gpu_timing_unavailable`] of every CPU rasterizer.
+pub const CPU_RASTERIZER: &str = "a CPU rasterizer submits no GPU work to time";
+
 /// A rendering-engine adapter.
 ///
 /// Lifecycle: [`Engine::prepare`] runs once per scene outside the timed
@@ -584,9 +669,23 @@ impl PresentKind {
 pub trait Engine {
     /// Provenance pinned into every result JSON.
     fn info(&self) -> &EngineInfo;
-    /// Why this adapter cannot report GPU execution time using engine APIs.
-    fn gpu_timing_unavailable(&self) -> Option<&'static str> {
-        None
+    /// Why this adapter cannot report GPU execution time using engine APIs,
+    /// or `None` when it times every frame from real GPU timestamps. Under
+    /// `None` the frame loop fails a run whose measured frame carries no GPU
+    /// time: that frame submitted no GPU work, so it measured nothing.
+    fn gpu_timing_unavailable(&self) -> Option<&'static str>;
+    /// Whether what the last [`Engine::submit`] drew is still animating on
+    /// the engine's own clock — a scene motion that has not come to rest —
+    /// so the next frame draws new content with no change from the bench.
+    /// An adapter without [`Feature::Animation`] runs no motion.
+    fn animating(&self) -> bool {
+        false
+    }
+    /// Whether the last [`Engine::submit`] drew nothing because no surface
+    /// content changed since the frame before. Only an adapter that skips
+    /// unchanged frames reports it; every other adapter draws each frame.
+    fn drew_nothing(&self) -> bool {
+        false
     }
     /// The backend signal [`Engine::completion`] comes from, or why the
     /// adapter has none.
@@ -674,6 +773,10 @@ pub trait Engine {
     }
     /// Counters describing what [`Engine::encode`] issued.
     fn counters(&self) -> Counters;
+    /// Last frame's raster damage, without querying memory or GPU completion.
+    fn damage(&self) -> Option<DamageSample> {
+        None
+    }
     /// Memory sources the adapter can report at this point in the run.
     fn memory(&self) -> AdapterMemory;
     /// Device/thermal metadata.
@@ -698,6 +801,8 @@ pub fn engine_names() -> Vec<&'static str> {
         skia_ad::SkiaMtl::NAME,
         #[cfg(feature = "cherenkov")]
         cherenkov_ad::Cherenkov::NAME,
+        #[cfg(feature = "cherenkov")]
+        cherenkov_ad::PictureCache::NAME,
         #[cfg(feature = "cherenkov-cpu")]
         cherenkov_cpu_ad::Cherenkov::NAME,
     ]
@@ -729,6 +834,10 @@ pub fn create_engine(name: &str) -> Result<Box<dyn Engine>, BenchError> {
         #[cfg(feature = "cherenkov")]
         cherenkov_ad::Cherenkov::NAME => {
             cherenkov_ad::Cherenkov::new().map(|e| Box::new(e) as Box<dyn Engine>)
+        }
+        #[cfg(feature = "cherenkov")]
+        cherenkov_ad::PictureCache::NAME => {
+            cherenkov_ad::PictureCache::new().map(|e| Box::new(e) as Box<dyn Engine>)
         }
         #[cfg(feature = "cherenkov-cpu")]
         cherenkov_cpu_ad::Cherenkov::NAME => {

@@ -3,9 +3,10 @@
 use alloc::{collections::BTreeSet, vec, vec::Vec};
 use nami::{Computed, Signal, SignalExt};
 use waterui_core::{
-    AnyView, IntoSignalF32, View,
+    View,
     layout::{LayoutInvalidationCallback, StretchAxis},
 };
+use waterui_signal::IntoSignalF32;
 
 use crate::{
     Layout, LayoutError, PlacedSubview, PlacementInput, Point, ProposalSize, Rect, Size, SubView,
@@ -390,22 +391,22 @@ fn frame_resolved_axis(
 /// The Frame view allows you to specify minimum, ideal, and maximum dimensions
 /// for width and height, and controls how the child is aligned within the frame.
 #[derive(Debug)]
-pub struct Frame {
+pub struct Frame<C> {
     layout: FrameLayout,
-    content: AnyView,
+    content: C,
 }
 
-impl Frame {
+impl<C: View> Frame<C> {
     /// Creates a new Frame with the specified content and alignment.
     ///
     /// # Arguments
     /// * `content` - The child view to be contained within the frame
     /// * `alignment` - How the child should be aligned within the frame
     #[must_use]
-    pub fn new(content: impl View) -> Self {
+    pub fn new(content: C) -> Self {
         Self {
             layout: FrameLayout::default(),
-            content: AnyView::new(content),
+            content,
         }
     }
 
@@ -429,7 +430,7 @@ impl Frame {
     /// `Computed<f32>`, `Binding<f32>`, …). Signal changes invalidate only this
     /// frame's native layout.
     #[must_use]
-    pub fn width(mut self, width: impl IntoSignalF32 + 'static) -> Self {
+    pub fn width(mut self, width: impl IntoSignalF32) -> Self {
         let width = width.into_signal_f32().computed();
         self.layout.min_width = Some(width.clone());
         self.layout.ideal_width = Some(width.clone());
@@ -439,7 +440,7 @@ impl Frame {
 
     /// Sets the ideal height of the frame.
     #[must_use]
-    pub fn height(mut self, height: impl IntoSignalF32 + 'static) -> Self {
+    pub fn height(mut self, height: impl IntoSignalF32) -> Self {
         let height = height.into_signal_f32().computed();
         self.layout.min_height = Some(height.clone());
         self.layout.ideal_height = Some(height.clone());
@@ -453,7 +454,7 @@ impl Frame {
     /// which pins all three constraints, it leaves the frame free to be smaller
     /// or larger when the parent does have a size in mind.
     #[must_use]
-    pub fn ideal_width(mut self, width: impl IntoSignalF32 + 'static) -> Self {
+    pub fn ideal_width(mut self, width: impl IntoSignalF32) -> Self {
         self.layout.ideal_width = Some(width.into_signal_f32().computed());
         self
     }
@@ -462,50 +463,44 @@ impl Frame {
     ///
     /// This is `SwiftUI`'s `.frame(idealHeight:)`; see [`ideal_width`](Self::ideal_width).
     #[must_use]
-    pub fn ideal_height(mut self, height: impl IntoSignalF32 + 'static) -> Self {
+    pub fn ideal_height(mut self, height: impl IntoSignalF32) -> Self {
         self.layout.ideal_height = Some(height.into_signal_f32().computed());
         self
     }
 
     /// Sets the minimum width of the frame.
     #[must_use]
-    pub fn min_width(mut self, width: impl IntoSignalF32 + 'static) -> Self {
+    pub fn min_width(mut self, width: impl IntoSignalF32) -> Self {
         self.layout.min_width = Some(width.into_signal_f32().computed());
         self
     }
 
     /// Sets the maximum width of the frame.
     #[must_use]
-    pub fn max_width(mut self, width: impl IntoSignalF32 + 'static) -> Self {
+    pub fn max_width(mut self, width: impl IntoSignalF32) -> Self {
         self.layout.max_width = Some(width.into_signal_f32().computed());
         self
     }
 
     /// Sets the minimum height of the frame.
     #[must_use]
-    pub fn min_height(mut self, height: impl IntoSignalF32 + 'static) -> Self {
+    pub fn min_height(mut self, height: impl IntoSignalF32) -> Self {
         self.layout.min_height = Some(height.into_signal_f32().computed());
         self
     }
 
     /// Sets the maximum height of the frame.
     #[must_use]
-    pub fn max_height(mut self, height: impl IntoSignalF32 + 'static) -> Self {
+    pub fn max_height(mut self, height: impl IntoSignalF32) -> Self {
         self.layout.max_height = Some(height.into_signal_f32().computed());
         self
     }
 }
 
-impl View for Frame {
+impl<C: View> View for Frame<C> {
     fn body(self, _env: &waterui_core::Environment) -> impl View {
         // The Frame view's body is just a Container with our custom layout and the child content.
-        FixedContainer::new(self.layout, vec![self.content])
-    }
-
-    /// Resolves to `FixedContainer` over the same layout and single child;
-    /// reports what that container would.
-    fn stretch_axis(&self) -> StretchAxis {
-        self.layout.stretch_axis(&[self.content.stretch_axis()])
+        FixedContainer::new(self.layout, (self.content,))
     }
 }
 

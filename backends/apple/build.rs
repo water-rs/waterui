@@ -6,7 +6,9 @@ use cfg_aliases::cfg_aliases;
 use waterkit_build::SwiftModule;
 
 fn main() {
-    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo::rerun-if-changed=build.rs");
+
+    facade_features();
 
     // The `SwiftUI` embedding bridge compiles header-free under the
     // `swiftui` feature only; every other configuration leaves `swiftc`
@@ -14,39 +16,50 @@ fn main() {
     #[cfg(feature = "swiftui")]
     compile_waterui_bridge();
 
+    // The narrow ObjC shim for headless `aarch64-apple-ios-sim` previews is
+    // compiled ONLY when `preview` is enabled on the iOS Simulator target;
+    // default/production builds of `waterui-apple` never compile or link it.
+    #[cfg(feature = "preview")]
+    compile_ios_sim_preview_shim();
+
     cfg_aliases! {
-        // Rotation and scale animate through `with_platform_animation` on
-        // iOS; on macOS they reach `timing` via the layer-transform
-        // machinery the two components share.
-        ios_transform_animation: {
-            all(target_os = "ios", any(feature = "rotation", feature = "scale"))
-        },
-        // The `WuiLayerTransform` helpers `rotation` and `scale` call —
-        // `AppKit` only, since iOS transforms animate through
-        // `with_platform_animation` instead.
-        macos_layer_transform: {
-            all(target_os = "macos", any(feature = "rotation", feature = "scale"))
-        },
-        // Components that honor watcher animation metadata through
-        // `with_platform_animation` (split so each expression stays within
-        // the macro's recursion budget).
-        container_animation: {
-            any(feature = "container", feature = "list", feature = "menu", feature = "table")
-        },
-        property_animation: { any(feature = "offset", feature = "opacity") },
-        watcher_animation: {
-            any(container_animation, property_animation, ios_transform_animation)
-        },
-        // Everything that maps an `Animation` to a kit `Timing`.
-        platform_timing: { any(watcher_animation, macos_layer_transform) },
-        // The frame-driven scroll flights evaluating the curve per tick.
-        frame_progress: { any(feature = "scroll", feature = "list") },
         // Mac Catalyst: the UIKit realization compiled for macOS.
         catalyst: { all(target_os = "ios", target_abi = "macabi") },
+        // Headless iOS Simulator preview entry (`water preview --platform ios`).
+        ios_sim_preview: { all(feature = "preview", target_os = "ios", target_abi = "sim") },
         // The in-process preview entry: the AppKit realization on macOS,
-        // the UIKit realization through Mac Catalyst.
-        preview_entry: { all(feature = "preview", any(target_os = "macos", catalyst)) },
+        // the headless UIKit realization on iOS Simulator.
+        preview_entry: { all(feature = "preview", any(target_os = "macos", ios_sim_preview)) },
+        // Opt-in in-process Core Animation render-server capture for windowless
+        // previews and native tests on macOS and Mac Catalyst — never active in
+        // production builds.
+        render_server_capture: { all(any(feature = "preview", feature = "native-test"), any(target_os = "macos", catalyst)) },
     }
+}
+
+/// Compiles `src/preview/ios_sim_shim.m` strictly for `aarch64-apple-ios-sim`
+/// under `feature = "preview"`. Links only public iOS Simulator SDK frameworks;
+/// all runtime hooks resolve via `dlsym` at preview launch.
+#[cfg(feature = "preview")]
+fn compile_ios_sim_preview_shim() {
+    use std::env;
+
+    use cc::Build;
+
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_abi = env::var("CARGO_CFG_TARGET_ABI").unwrap_or_default();
+    if target_os != "ios" || target_abi != "sim" {
+        return;
+    }
+    println!("cargo::rerun-if-changed=src/preview/ios_sim_shim.m");
+    Build::new()
+        .file("src/preview/ios_sim_shim.m")
+        .flag("-fobjc-arc")
+        .compile("waterui_ios_sim_preview_shim");
+    println!("cargo::rustc-link-lib=framework=Foundation");
+    println!("cargo::rustc-link-lib=framework=UIKit");
+    println!("cargo::rustc-link-lib=framework=QuartzCore");
+    println!("cargo::rustc-link-lib=framework=CoreGraphics");
 }
 
 /// Compiles `Sources/WaterUI/Embedding.swift` into `WaterUIBridge` —
@@ -132,4 +145,68 @@ fn compile_waterui_bridge() {
 #[cfg(all(feature = "swiftui", not(any(target_os = "ios", target_os = "macos"))))]
 fn compile_waterui_bridge() {
     panic!("waterui-apple's swiftui feature requires a macOS host with Xcode");
+}
+
+/// Turns the facade's enabled features into `waterui_feature` cfgs, and
+/// fails the build when a facade component is on without the feature that
+/// realizes it here: `NativeBackend` then requires a method this crate
+/// would not compile.
+fn facade_features() {
+    // Each facade feature, and the features of this crate that realize its
+    // components.
+    const REALIZED_BY: &[(&str, &[&str])] = &[
+        ("calendar", &["calendar"]),
+        ("color-picker", &["color_picker"]),
+        ("date-picker", &["date_picker"]),
+        ("multi-date-picker", &["multi_date_picker"]),
+        ("picker", &["picker"]),
+        ("secure-field", &["secure_field"]),
+        ("slider", &["slider"]),
+        ("stepper", &["stepper"]),
+        ("text-field", &["text_field"]),
+        ("toggle", &["toggle"]),
+        ("menu", &["menu", "context_menu"]),
+        ("link", &["link"]),
+        ("list", &["list"]),
+        ("table", &["table"]),
+        ("navigation", &["navigation"]),
+        ("dialog", &["dialog"]),
+        ("map", &["map"]),
+        ("video", &["video", "video_player"]),
+        ("camera", &["camera"]),
+        ("canvas", &["canvas"]),
+        ("gpu", &["gpu_surface"]),
+    ];
+    // Each facade feature satisfied when any of the listed crate features is enabled.
+    const REALIZED_BY_ANY: &[(&str, &[&str])] = &[
+        ("effects", &["applied_filter", "view_effect"]),
+        ("webview", &["webview", "webview-cef"]),
+    ];
+
+    println!("cargo::rustc-check-cfg=cfg(waterui_feature, values(any()))");
+    let features = std::env::var("DEP_WATERUI_FEATURES")
+        .expect("`waterui-core`'s build script exports DEP_WATERUI_FEATURES");
+    let enabled = |feature: &str| {
+        std::env::var_os(format!(
+            "CARGO_FEATURE_{}",
+            feature.to_ascii_uppercase().replace('-', "_")
+        ))
+        .is_some()
+    };
+    for feature in features.split(',').filter(|feature| !feature.is_empty()) {
+        println!("cargo::rustc-cfg=waterui_feature=\"{feature}\"");
+        if let Some((_, realized_by)) = REALIZED_BY.iter().find(|(name, _)| *name == feature) {
+            let missing: Vec<_> = realized_by.iter().filter(|own| !enabled(own)).collect();
+            assert!(
+                missing.is_empty(),
+                "the application enables the `waterui` feature `{feature}`; enable waterui-apple's {missing:?} to realize it"
+            );
+        }
+        if let Some((_, alternatives)) = REALIZED_BY_ANY.iter().find(|(name, _)| *name == feature) {
+            assert!(
+                alternatives.iter().any(|own| enabled(own)),
+                "the application enables the `waterui` feature `{feature}`; enable one of waterui-apple's {alternatives:?} to realize it"
+            );
+        }
+    }
 }

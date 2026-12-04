@@ -45,6 +45,7 @@ mod context_menu;
 pub mod control;
 mod cursor;
 mod date_picker;
+pub mod disclosure;
 pub mod drag_drop;
 mod effect_view;
 pub mod event;
@@ -54,10 +55,13 @@ pub mod image;
 pub mod input_view;
 mod list_table;
 mod menu;
+mod pager;
 mod panel;
 mod popup_button;
+mod resizable_split;
 mod search_field;
 mod segmented;
+pub mod sheet;
 mod source_list;
 mod split;
 pub mod surface_view;
@@ -93,6 +97,7 @@ pub use effect_view::{header_material_view, set_material_background};
 pub use gesture::GestureAttachment;
 pub use host_view::{HitTest, HostView};
 pub use image::{ImageView, first_symbol_view, symbol_image};
+pub use sheet::SheetWindow;
 pub mod label;
 mod picker;
 pub use picker::Picker;
@@ -101,6 +106,7 @@ pub use label::Label;
 mod slider;
 pub use crate::menu::{Command, KeyModifiers, MenuTreeNode};
 pub use menu::{Menu, MenuAction, MenuButton, MenuItem, append_edit_menu};
+pub use pager::PagerView;
 pub use panel::{
     Panel, content_bounds, convert_to_screen, did_resize_notification,
     view_frame_did_change_notification, window_of,
@@ -112,13 +118,14 @@ mod scroll;
 pub use scroll::ScrollView;
 mod stepper;
 pub use list_table::{
-    DeleteButton, RowContainer, SectionHeader, SectionKind, TableRowView, TableSource,
-    TableView as ListTableView,
+    DeleteButton, RowCardPosition, RowContainer, SectionHeader, SectionKind, TableRowView,
+    TableSource, TableStyle, TableView as ListTableView,
 };
 pub use stepper::Stepper;
-pub use table::TableView;
+pub use table::{TableSortIndicator, TableView};
 pub mod text_field;
 pub use popup_button::PopUpButton;
+pub use resizable_split::ResizableSplitView;
 pub use search_field::SearchField;
 pub use segmented::{Segment, SegmentedControl};
 pub use source_list::SourceList;

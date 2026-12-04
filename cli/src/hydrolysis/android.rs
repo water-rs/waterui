@@ -40,13 +40,13 @@ use crate::{
     device::Artifact,
     framework::ResolvedFramework,
     hydrolysis::backend::HydrolysisBackend,
-    platform::{PackageOptions, TargetBackend, TargetPlatform},
+    platform::{PackageOptions, TargetPlatform},
     project::Project,
     templates::{
         self, HydrolysisAndroidPreviewTemplateEntry, HydrolysisAndroidTemplateEntry,
         TemplateContext,
     },
-    toolchain::{Host, ToolchainError, git, windows_arm64_llvm::WindowsArm64LlvmToolchain},
+    toolchain::git,
 };
 
 /// The painter the Hydrolysis Android host draws with.
@@ -683,11 +683,11 @@ pub async fn scaffold_android_project(
     host_project_dir: &Path,
 ) -> eyre::Result<()> {
     // Validate the engine plan for this pair before anything is scaffolded:
-    // an app linking an engine (Android, Hydrolysis) cannot host fails here.
+    // an app missing a map engine or linking a web engine (Android, Hydrolysis)
+    // cannot host fails here.
     project
-        .browser_runtime_plan(
+        .validate_hydrolysis_capabilities(
             TargetPlatform::Android,
-            TargetBackend::Hydrolysis,
             &TargetPlatform::Android.triple(),
         )
         .await?;
@@ -730,13 +730,15 @@ pub async fn rendered_android_outputs(
 /// the staging call cheap.
 pub(crate) async fn resolve_declared_fonts(
     project: &Project,
+    features: &[String],
 ) -> eyre::Result<Vec<assets::ResolvedFont>> {
-    let declarations = assets::scan_fonts(
+    let declarations = assets::scan_fonts_with_features(
         project,
         &project
             .backend_path::<HydrolysisBackend>()
             .join("Cargo.toml"),
         &[waterui_assets_planner::FontPlatform::Android],
+        features,
     )
     .await?;
     assets::resolve_fonts(project.host(), declarations).await
@@ -777,7 +779,7 @@ pub async fn build(
     options: BuildOptions,
     kotlin: &KotlinToolchain,
 ) -> eyre::Result<BuiltTarget> {
-    prepare_for_build(project).await?;
+    prepare_for_build(project, &options.app_features(project).collect::<Vec<_>>()).await?;
     Ok(
         build_prepared_into_jni_libs(project, abi, painter, options, kotlin)
             .await?
@@ -824,7 +826,7 @@ pub async fn build_with_features(
     features: &[&str],
     kotlin: &KotlinToolchain,
 ) -> eyre::Result<HydrolysisAndroidBuild> {
-    prepare_for_build(project).await?;
+    prepare_for_build(project, &options.app_features(project).collect::<Vec<_>>()).await?;
     build_prepared(project, abi, painter, options, features, kotlin).await
 }
 
@@ -837,13 +839,12 @@ pub async fn build_with_features(
 ///
 /// Returns an error when the app links an engine this pair cannot host, the
 /// launcher crate has not been generated or the font resolution fails.
-pub(crate) async fn prepare_for_build(project: &Project) -> eyre::Result<()> {
+pub(crate) async fn prepare_for_build(project: &Project, features: &[String]) -> eyre::Result<()> {
     // Validate the engine plan for this pair before any work runs: the same
     // bound the desktop `hydrolysis::backend` enforces on its own path.
     project
-        .browser_runtime_plan(
+        .validate_hydrolysis_capabilities(
             TargetPlatform::Android,
-            TargetBackend::Hydrolysis,
             &TargetPlatform::Android.triple(),
         )
         .await?;
@@ -857,7 +858,7 @@ pub(crate) async fn prepare_for_build(project: &Project) -> eyre::Result<()> {
             backend_path.display()
         );
     }
-    resolve_declared_fonts(project).await.map(drop)
+    resolve_declared_fonts(project, features).await.map(drop)
 }
 
 /// [`build_with_features`] for a caller that already ran
@@ -887,24 +888,55 @@ pub(crate) async fn build_prepared(
 
     let platform = AndroidPlatform::new(abi);
     let triple = platform.triple();
-    let min_api_level = project
-        .resolved_framework()
-        .await?
-        .android_min_api_level()?;
+    let framework = project.resolved_framework().await?;
+    let min_api_level = framework.android_min_api_level()?;
     let context = resolve_android_build_context(host, abi, &triple, min_api_level, kotlin).await?;
 
     // The painter's feature is the launcher's own `gpu`/`hwui` selection —
     // the manifest routes it onto `hydrolysis` and `waterui`, so a `hwui`
-    // painter links no GPU stack at all.
+    // painter links no GPU stack at all. The manifest declares it only where
+    // the framework's `hydrolysis` does; a revision that predates the
+    // painter is an error here, never a Cargo feature error.
+    if !templates::generated_manifest_declares(&backend_path.join("Cargo.toml"), painter.name())? {
+        bail!(
+            "the `{painter}` Android painter is unavailable: the `hydrolysis` that {} resolves \
+             declares no `{painter}` feature. Select a painter that framework revision supports \
+             or move to a framework revision that ships it",
+            framework.origin(),
+        );
+    }
+    let launcher_manifest = backend_path.join("Cargo.toml");
+    let strategy_feature =
+        super::erased_dispatch(&launcher_manifest, options.uses_erased_dispatch())?;
+    let inspector_feature = super::development_inspector(&launcher_manifest, options.is_release())?;
     let rust_build = RustBuild::for_project(project, &backend_path, triple.clone())
         .with_crate_type_override("cdylib")
         .with_rustc_flag(ANDROID_MAX_PAGE_SIZE_LINK_ARG)
+        // Standard RELR tags require API 30; the framework minimum is API 33.
+        // Pack other dynamic relocations with Android's API 23 encoding.
+        .with_final_rustc_arg("-Clink-arg=-Wl,--pack-dyn-relocs=android+relr")
         .with_target_dir(project.water_target_dir(options.linkage()).await?)
-        .with_features(std::iter::once(painter.name()).chain(features.iter().copied()))
+        .with_features(
+            std::iter::once(painter.name())
+                .chain(features.iter().copied())
+                .chain(strategy_feature),
+        )
+        .with_features(options.app_features(project))
         .with_envs(options.cargo_envs().iter().cloned())
-        .with_envs(resolve_windows_arm64_llvm_envs(host).await?);
-    let launcher_manifest = backend_path.join("Cargo.toml");
+        .with_envs(super::windows_arm64_llvm_envs(host).await?);
+    let backend_features = assets::backend_features(
+        project,
+        &launcher_manifest,
+        &triple,
+        rust_build.features(),
+        super::FEATURE_DESTINATIONS,
+    )
+    .await?;
+    let rust_build = rust_build.with_features(backend_features);
     assets::seed_managed_crate_lock(project, &launcher_manifest).await?;
+    // `app/src/debug/AndroidManifest.xml` already grants `INTERNET` for debug
+    // builds, so audit the application's own feature graph before adding
+    // `development_inspector`; explicit `inspector` selection still warns.
     let required_permissions =
         assets::scan_required_permissions(project, &launcher_manifest, rust_build.features())
             .await?;
@@ -912,6 +944,7 @@ pub(crate) async fn build_prepared(
         key.android_permission_name().is_some()
     });
     let rust_build = rust_build
+        .with_features(inspector_feature)
         .with_envs(android_cargo_envs(&context, &triple))
         .with_env("PATH", android_path_env(host, &context).await?);
 
@@ -931,22 +964,6 @@ pub(crate) fn launcher_library_name(project: &Project) -> String {
             &project.hydrolysis_backend_crate_name()
         )
     )
-}
-
-async fn resolve_windows_arm64_llvm_envs(
-    host: &Host,
-) -> eyre::Result<Vec<(String, std::ffi::OsString)>> {
-    WindowsArm64LlvmToolchain
-        .cargo_envs(host)
-        .await
-        .map_err(|error| match error {
-            ToolchainError::Fixable(_) => eyre::eyre!(
-                "Windows ARM64 LLVM toolchain is missing. Run `water doctor --fix` to install it automatically."
-            ),
-            ToolchainError::Unfixable(unfixable) => {
-                eyre::eyre!("Windows ARM64 LLVM toolchain check failed: {unfixable}")
-            }
-        })
 }
 
 /// Stage the built cdylib where the generated Gradle project packages it:
@@ -1020,9 +1037,10 @@ async fn copy_assets(
     project: &Project,
     symbols: &crate::artifact_symbols::ArtifactSymbols,
     dev_server: bool,
+    features: &[String],
 ) -> eyre::Result<()> {
     let android_dir = android_dir(&project.backend_path::<HydrolysisBackend>());
-    let fonts = resolve_declared_fonts(project).await?;
+    let fonts = resolve_declared_fonts(project, features).await?;
     assets::stage_project_assets_for_android(project, &android_dir, symbols, dev_server, &fonts)
         .await?;
     Ok(())
@@ -1068,6 +1086,7 @@ pub async fn package_with_abis(
         project,
         &built.app_symbols().await?,
         options.uses_dev_server(),
+        &built.features,
     )
     .await?;
 
@@ -1114,6 +1133,20 @@ pub async fn package_with_abis(
         ("WATERUI_SKIP_RUST_BUILD", "1".to_owned()),
         ("WATERUI_ANDROID_ABIS", abis_str),
     ];
+    if painter == HydrolysisAndroidPainter::Hwui {
+        let directories = built
+            .build_scripts
+            .iter()
+            .flat_map(|script| &script.env)
+            .filter_map(|(key, value)| (key == "WATERUI_HWUI_KOTLIN_DIR").then_some(value))
+            .collect::<std::collections::BTreeSet<_>>();
+        let [directory] = directories.into_iter().collect::<Vec<_>>()[..] else {
+            bail!(
+                "HWUI packaging requires exactly one WATERUI_HWUI_KOTLIN_DIR from Cargo build-script outputs"
+            );
+        };
+        envs.push(("WATERUI_HWUI_KOTLIN_DIR", directory.clone()));
+    }
     if release_signing == Some(crate::android::signing::ReleaseSigning::Suppressed) {
         envs.push((crate::android::signing::UNSIGNED_ENV, "1".to_owned()));
     }
@@ -1475,7 +1508,7 @@ mod tests {
         write_vendor_stub(
             &waterui_root.join("backends/apple"),
             "waterui-apple",
-            &["map", "media", "webview"],
+            &["map", "video", "webview"],
         );
         write_vendor_stub(&waterui_root.join("backends/hydrolysis"), "hydrolysis", &[]);
         let revision = git_commit_all(&waterui_root, "stage member crates")?;
@@ -1543,7 +1576,7 @@ mod tests {
         crate::framework::test_fixtures::write_vendor_stub(
             &vendor_dir.join("waterui"),
             "waterui",
-            &["dynamic_linking", "media", "webview"],
+            &["image", "video", "webview"],
         );
         let manifest_path = root.join("Cargo.toml");
         let mut document: toml_edit::DocumentMut = std::fs::read_to_string(&manifest_path)
@@ -2041,9 +2074,11 @@ mod tests {
                     .expect("the launcher context carries Android's answers"),
                 Some("webview-system")
             );
-            let outputs =
-                crate::templates::hydrolysis::rendered_outputs(&ctx, "waterui-test-hydrolysis")
-                    .expect("hydrolysis outputs render");
+            let outputs = crate::templates::hydrolysis::rendered_outputs_with_painters(
+                &ctx,
+                "waterui-test-hydrolysis",
+            )
+            .expect("hydrolysis outputs render");
             let cargo_toml = outputs
                 .iter()
                 .find(|(path, _)| path == Path::new("Cargo.toml"))

@@ -7,7 +7,7 @@ RUN_SECONDS="${HYDROLYSIS_WAYLAND_SECONDS:-15}"
 OUTPUT_WIDTH="${HYDROLYSIS_WAYLAND_OUTPUT_WIDTH:-1920}"
 OUTPUT_HEIGHT="${HYDROLYSIS_WAYLAND_OUTPUT_HEIGHT:-1080}"
 OUTPUT_SCALE="${HYDROLYSIS_WAYLAND_OUTPUT_SCALE:-1}"
-WGPU_BACKEND_VALUE="${HYDROLYSIS_WAYLAND_WGPU_BACKEND:-gles}"
+WGPU_BACKEND_VALUE="${HYDROLYSIS_WAYLAND_WGPU_BACKEND:-vulkan}"
 
 SCREENSHOT="/work/backends/hydrolysis/scripts/${ARTIFACT}.png"
 SCREENSHOT_DIR="/work/backends/hydrolysis/scripts"
@@ -80,11 +80,10 @@ if [ ! -S "${XDG_RUNTIME_DIR}/wayland-1" ]; then
 fi
 
 export WAYLAND_DISPLAY=wayland-1
-export WINIT_UNIX_BACKEND=wayland
 export WGPU_BACKEND="${WGPU_BACKEND_VALUE}"
 export HYDROLYSIS_WAYLAND_SECONDS="${RUN_SECONDS}"
 
-/usr/local/cargo/bin/cargo build -p hydrolysis --features winit --example "${EXAMPLE}"
+/usr/local/cargo/bin/cargo build --locked -p hydrolysis --example "${EXAMPLE}" --features gpu,testing
 
 capture_screenshot() {
     local output_path="$1"

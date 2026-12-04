@@ -8,18 +8,19 @@
 //! The backdrop is deliberately loud — glass is a lens, and a lens needs
 //! something to bend.
 
-use waterui::app::App;
+use waterui::app::{App, Windows};
 use waterui::background::Glass;
-use waterui::icon::SystemIcon;
+use waterui::component::label::IconLabel;
+use waterui::handler::ViewBuilder;
 use waterui::id::SelfId;
-use waterui::navigation::{TabBarMinimizeBehavior, TabRole};
-use waterui::prelude::theme_color::Accent;
+use waterui::navigation::{TabBarMinimizeBehavior, TabRole, TabStyle};
 use waterui::prelude::*;
 use waterui::preview;
 use waterui::reactive::binding;
-use waterui::reactive::collection::List;
-use waterui::shape::{Circle, RoundedRectangle, ShapeExt};
+use waterui::shape::{Circle, CornerRadius, RoundedRectangle, ShapeExt};
+use waterui::theme::color::Accent;
 use waterui::views::ForEach;
+use waterui_backend_core::SfSymbol;
 
 /// Tab identity. `Tabs` is generic over it, so no `Id` reaches app code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -30,53 +31,18 @@ enum Pane {
     Search,
 }
 
+/// The Liquid Glass demo: surfaces, controls, an about page and a search tab.
 #[preview]
 pub fn main() -> impl View {
     let pane = binding(Pane::Surfaces);
-
-    let tabs = std::collections::BTreeMap::from([
-        (
-            Pane::Surfaces,
-            Tab::container(
-                label("Surfaces").icon(SystemIcon::new("square.on.square")),
-                surfaces_page,
-            ),
-        ),
-        (
-            Pane::Controls,
-            Tab::container(
-                label("Controls").icon(SystemIcon::new("button.horizontal")),
-                controls_page,
-            ),
-        ),
-        (
-            Pane::About,
-            Tab::container(
-                label("About").icon(SystemIcon::new("info.circle")),
-                about_page,
-            ),
-        ),
-        // The role, not a different kind of tab: iOS places it trailing as
-        // the system search tab with its own glass and presentation.
-        (
-            Pane::Search,
-            Tab::container(
-                label("Search").icon(SystemIcon::new("magnifyingglass")),
-                search_page,
-            )
-            .role(TabRole::Search),
-        ),
-    ]);
     let panes = [Pane::Surfaces, Pane::Controls, Pane::About, Pane::Search].map(SelfId::new);
     Tabs::new(
         &pane,
-        ForEach::new(List::from(panes.to_vec()), move |pane: SelfId<Pane>| {
-            tabs.get(&pane.into_inner())
-                .expect("a keyed tab collection reports a tab for every id")
-                .clone()
+        ForEach::new(BindingList::from(panes.to_vec()), |pane: SelfId<Pane>| {
+            pane_tab(pane.into_inner())
         }),
     )
-    .style(tab_style::automatic())
+    .style(TabStyle::Automatic)
     // iOS collapses the bar into a glass pill as the surfaces scroll, and
     // brings it back on the way up.
     .minimize_behavior(TabBarMinimizeBehavior::OnScrollDown)
@@ -85,16 +51,40 @@ pub fn main() -> impl View {
     .bottom_accessory(now_playing())
 }
 
+/// The tab for `pane`. Every tab shares one root builder, whose page is the
+/// variant of one `OneOf4` its pane picks.
+fn pane_tab(pane: Pane) -> Tab<impl ViewBuilder, IconLabel<SfSymbol>> {
+    let (title, symbol) = match pane {
+        Pane::Surfaces => ("Surfaces", SfSymbol::SQUARE_ON_SQUARE),
+        Pane::Controls => ("Controls", SfSymbol::BUTTON_HORIZONTAL),
+        Pane::About => ("About", SfSymbol::INFO_CIRCLE),
+        Pane::Search => ("Search", SfSymbol::MAGNIFYINGGLASS),
+    };
+    let tab = Tab::new(label(title).icon(symbol), move || match pane {
+        Pane::Surfaces => OneOf4::A(surfaces_page()),
+        Pane::Controls => OneOf4::B(controls_page()),
+        Pane::About => OneOf4::C(about_page()),
+        Pane::Search => OneOf4::D(search_page()),
+    });
+    // The role, not a different kind of tab: iOS places it trailing as the
+    // system search tab with its own glass and presentation.
+    if pane == Pane::Search {
+        tab.role(TabRole::Search)
+    } else {
+        tab
+    }
+}
+
 /// A now-playing bar for the tab bar's bottom accessory slot.
 ///
 /// The slot is one bar tall, so the content is a single row: the title and
 /// its subtitle stacked at the sizes a now-playing bar uses.
 fn now_playing() -> impl View {
     hstack((
-        label("Play").icon(SystemIcon::new("play.fill")),
+        label("Play").icon(SfSymbol::PLAY_FILL),
         vstack((
-            text("Now Playing").bold().size(15.0),
-            text("Liquid Glass — Surfaces").size(12.0),
+            text("Now Playing").bold(true).font_size(15.0),
+            text("Liquid Glass — Surfaces").font_size(12.0),
         ))
         .spacing(1.0),
     ))
@@ -111,7 +101,7 @@ fn surfaces_page() -> impl View {
     NavigationStack::new(surfaces_root())
 }
 
-fn surfaces_root() -> NavigationView {
+fn surfaces_root() -> NavigationView<impl View> {
     zstack((
         backdrop(),
         scroll(
@@ -133,14 +123,14 @@ fn surfaces_root() -> NavigationView {
                 card(),
                 caption("The capsule follows the size of what it wraps."),
                 text("Small")
-                    .bold()
-                    .size(13.0)
+                    .bold(true)
+                    .font_size(13.0)
                     .padding_with(EdgeInsets::all(8.0))
                     .background(Glass::regular()),
                 pill("Medium", Glass::regular()),
                 text("Large")
-                    .bold()
-                    .size(24.0)
+                    .bold(true)
+                    .font_size(24.0)
                     .padding_with(EdgeInsets::all(20.0))
                     .background(Glass::regular()),
             ))
@@ -148,7 +138,7 @@ fn surfaces_root() -> NavigationView {
             .padding(),
         ),
     ))
-    .title("Surfaces")
+    .navigation_title("Surfaces")
     .large_title()
 }
 
@@ -158,29 +148,37 @@ fn controls_page() -> impl View {
     NavigationStack::new(controls_root())
 }
 
-fn controls_root() -> NavigationView {
+fn controls_root() -> NavigationView<impl View> {
     zstack((
         backdrop(),
         scroll(
             vstack((
                 caption("Glass: the capsule is the emphasis, the label keeps the primary color."),
                 hstack((
-                    button("Glass").style(ButtonStyle::Glass),
-                    button("Bordered").style(ButtonStyle::Bordered),
+                    button("Glass").style(ButtonStyle::Glass).action(|| {}),
+                    button("Bordered")
+                        .style(ButtonStyle::Bordered)
+                        .action(|| {}),
                 ))
                 .spacing(12.0),
                 caption("Prominent glass: the accent fills the capsule, for the primary action."),
                 hstack((
-                    button("Glass Prominent").style(ButtonStyle::GlassProminent),
-                    button("Bordered Prominent").style(ButtonStyle::BorderedProminent),
+                    button("Glass Prominent")
+                        .style(ButtonStyle::GlassProminent)
+                        .action(|| {}),
+                    button("Bordered Prominent")
+                        .style(ButtonStyle::BorderedProminent)
+                        .action(|| {}),
                 ))
                 .spacing(12.0),
                 caption("Labels with symbols get the same capsule."),
                 hstack((
-                    button(label("Share").icon(SystemIcon::new("square.and.arrow.up")))
-                        .style(ButtonStyle::Glass),
-                    button(label("Play").icon(SystemIcon::new("play.fill")))
-                        .style(ButtonStyle::GlassProminent),
+                    button(label("Share").icon(SfSymbol::SQUARE_AND_ARROW_UP))
+                        .style(ButtonStyle::Glass)
+                        .action(|| {}),
+                    button(label("Play").icon(SfSymbol::PLAY_FILL))
+                        .style(ButtonStyle::GlassProminent)
+                        .action(|| {}),
                 ))
                 .spacing(12.0),
             ))
@@ -188,19 +186,19 @@ fn controls_root() -> NavigationView {
             .padding(),
         ),
     ))
-    .title("Controls")
+    .navigation_title("Controls")
     .large_title()
 }
 
 fn about_page() -> impl View {
     NavigationStack::new(
         vstack((
-            text("Liquid Glass").size(24.0),
+            text("Liquid Glass").font_size(24.0),
             "Glass is the chrome-layer surface of iOS 26 and macOS 26. This app declares it; the Apple backend projects it.",
         ))
         .spacing(12.0)
         .padding()
-        .title("About"),
+        .navigation_title("About"),
     )
 }
 
@@ -215,27 +213,28 @@ fn search_page() -> impl View {
         ))
         .spacing(12.0)
         .padding()
-        .title("Search")
-        .searchable(&query, "Search glass"),
+        .navigation_title("Search")
+        .searchable(&query)
+        .search_prompt("Search glass"),
     )
 }
 
 fn caption(body: &'static str) -> impl View {
-    text(body).size(15.0)
+    text(body).font_size(15.0)
 }
 
 fn pill(title: &'static str, glass: Glass) -> impl View {
-    text(title).bold().padding().background(glass)
+    text(title).bold(true).padding().background(glass)
 }
 
 fn card() -> impl View {
     vstack((
-        text("Rounded card").bold(),
+        text("Rounded card").bold(true),
         "Text inside glass keeps its full contrast; the glass adapts to what is behind it.",
     ))
     .spacing(6.0)
     .padding()
-    .background(Glass::regular().shape(RoundedRectangle::new(0.2)))
+    .background(Glass::regular().shape(RoundedRectangle::new(CornerRadius::fraction(0.2))))
 }
 
 /// Large colored discs, so the lensing at each glass edge has edges to bend.
@@ -260,6 +259,7 @@ fn backdrop() -> impl View {
     ))
 }
 
-pub fn app(env: Environment) -> App {
-    App::new(main, env)
+/// Builds the Liquid Glass example app around [`main`].
+pub fn app(env: Environment) -> App<impl Windows> {
+    App::new(env).window(Window::new("", main))
 }

@@ -1,4 +1,4 @@
-//! Animation Example - Demonstrates WaterUI's animation system
+//! Animation Example - Demonstrates `WaterUI`'s animation system
 //!
 //! This example showcases visual animations:
 //! - Scale/rotation/translation animations
@@ -8,18 +8,18 @@
 //! - Different animation curves (linear, ease-in, ease-out, spring)
 //! - Framework-driven GPU morph animation (not expressible as a simple native property transform)
 //!
-//! Animations in WaterUI are reactive - they automatically apply
+//! Animations in `WaterUI` are reactive - they automatically apply
 //! when reactive values change, using the `.animated()` or
 //! `.with(Animation::...)` modifiers.
 
 use core::time::Duration;
-use waterui::animation::Animation;
-use waterui::app::App;
+use waterui::animation::Repeat;
+use waterui::app::{App, Windows};
 use waterui::prelude::slider::slider;
 use waterui::prelude::*;
 use waterui::preview;
 use waterui::reactive::Binding;
-use waterui::shape::{Capsule, Circle, Rectangle, RoundedRectangle, ShapeExt};
+use waterui::shape::CornerRadius;
 
 const SCALE_BOX_SIDE: f32 = 80.0;
 const SCALE_STAGE_SIDE: f32 = SCALE_BOX_SIDE * 2.25;
@@ -34,13 +34,13 @@ fn transform_stage(content: impl View, side: f32) -> impl View {
     content.size(side, side)
 }
 
-fn set_f32_button(label: &'static str, value: f32, binding: &Binding<f32>) -> impl View {
+fn set_f32_button(label: &'static str, value: f32, binding: &Binding<f32>) -> impl View + use<> {
     button(label)
         .action(move |State(current): State<Binding<f32>>| current.set(value))
         .state(binding)
 }
 
-fn set_f64_button(label: &'static str, value: f64, binding: &Binding<f64>) -> impl View {
+fn set_f64_button(label: &'static str, value: f64, binding: &Binding<f64>) -> impl View + use<> {
     button(label)
         .action(move |State(current): State<Binding<f64>>| current.set(value))
         .state(binding)
@@ -60,19 +60,19 @@ struct TranslationAxes {
 #[derive(Clone)]
 struct ScaleRotation {
     scale: Binding<f32>,
-    rotation: Binding<f32>,
+    rotation: Binding<Angle>,
 }
 
 /// Demo: Scale animation - visual transform on colored boxes
-fn scale_animation_section(scale: &Binding<f32>) -> impl View {
-    let animated_scale = scale.with(Animation::spring(300.0, 15.0));
+fn scale_animation_section(scale: &Binding<f32>) -> impl View + use<> {
+    let animated_scale = scale.with(Animation::snappy());
 
     vstack((
         text("Scale Animation").headline(),
         text("Click buttons to scale the box with spring physics").body(),
         transform_stage(
             Blue.size(SCALE_BOX_SIDE, SCALE_BOX_SIDE)
-                .scale(animated_scale.clone(), animated_scale.clone()),
+                .scale(animated_scale),
             SCALE_STAGE_SIDE,
         ),
         hstack((
@@ -86,7 +86,7 @@ fn scale_animation_section(scale: &Binding<f32>) -> impl View {
 }
 
 /// Demo: Rotation animation - spinning box
-fn rotation_animation_section(rotation: &Binding<f32>) -> impl View {
+fn rotation_animation_section(rotation: &Binding<Angle>) -> impl View + use<> {
     let animated_rotation = rotation.with(Animation::ease_in_out(Duration::from_millis(500)));
 
     vstack((
@@ -101,19 +101,21 @@ fn rotation_animation_section(rotation: &Binding<f32>) -> impl View {
         vstack((
             hstack((
                 button("-90°")
-                    .action(|State(r): State<Binding<f32>>| *r.get_mut() -= 90.0)
+                    .action(|State(r): State<Binding<Angle>>| *r.get_mut() -= Angle::QUARTER)
                     .state(rotation),
                 button("-45°")
-                    .action(|State(r): State<Binding<f32>>| *r.get_mut() -= 45.0)
+                    .action(|State(r): State<Binding<Angle>>| *r.get_mut() -= Angle::degrees(45.0))
                     .state(rotation),
-                set_f32_button("Reset", 0.0, rotation),
+                button("Reset")
+                    .action(|State(current): State<Binding<Angle>>| current.set(Angle::ZERO))
+                    .state(rotation),
             )),
             hstack((
                 button("+45°")
-                    .action(|State(r): State<Binding<f32>>| *r.get_mut() += 45.0)
+                    .action(|State(r): State<Binding<Angle>>| *r.get_mut() += Angle::degrees(45.0))
                     .state(rotation),
                 button("+90°")
-                    .action(|State(r): State<Binding<f32>>| *r.get_mut() += 90.0)
+                    .action(|State(r): State<Binding<Angle>>| *r.get_mut() += Angle::QUARTER)
                     .state(rotation),
             )),
         )),
@@ -122,9 +124,12 @@ fn rotation_animation_section(rotation: &Binding<f32>) -> impl View {
 }
 
 /// Demo: Translation animation - moving box
-fn translation_animation_section(offset_x: &Binding<f32>, offset_y: &Binding<f32>) -> impl View {
-    let animated_x = offset_x.with(Animation::spring(200.0, 20.0));
-    let animated_y = offset_y.with(Animation::spring(200.0, 20.0));
+fn translation_animation_section(
+    offset_x: &Binding<f32>,
+    offset_y: &Binding<f32>,
+) -> impl View + use<> {
+    let animated_x = offset_x.with(Animation::smooth());
+    let animated_y = offset_y.with(Animation::smooth());
     let axes = TranslationAxes {
         x: offset_x.clone(),
         y: offset_y.clone(),
@@ -162,9 +167,9 @@ fn translation_animation_section(offset_x: &Binding<f32>, offset_y: &Binding<f32
 /// Demo: Combined transform animation
 fn combined_transform_section(
     combined_scale: &Binding<f32>,
-    combined_rotation: &Binding<f32>,
-) -> impl View {
-    let animated_scale = combined_scale.with(Animation::spring(250.0, 18.0));
+    combined_rotation: &Binding<Angle>,
+) -> impl View + use<> {
+    let animated_scale = combined_scale.with(Animation::snappy());
     let animated_rotation =
         combined_rotation.with(Animation::ease_in_out(Duration::from_millis(400)));
     let transform = ScaleRotation {
@@ -178,7 +183,7 @@ fn combined_transform_section(
         transform_stage(
             Orange
                 .size(COMBINED_BOX_SIDE, COMBINED_BOX_SIDE)
-                .scale(animated_scale.clone(), animated_scale.clone())
+                .scale(animated_scale)
                 .rotation(animated_rotation),
             COMBINED_STAGE_SIDE,
         ),
@@ -186,13 +191,13 @@ fn combined_transform_section(
             button("Reset")
                 .action(|t: ScaleRotation| {
                     t.scale.set(1.0);
-                    t.rotation.set(0.0);
+                    t.rotation.set(Angle::ZERO);
                 })
                 .state(&transform),
             button("Grow + Spin")
                 .action(|t: ScaleRotation| {
                     t.scale.set(1.8);
-                    *t.rotation.get_mut() += 180.0;
+                    *t.rotation.get_mut() += Angle::HALF;
                 })
                 .state(&transform),
             button("Pulse")
@@ -210,7 +215,7 @@ fn combined_transform_section(
 }
 
 /// Demo: Animated progress bar - the most visually impressive animation
-fn progress_animation_section(progress_value: &Binding<f64>) -> impl View {
+fn progress_animation_section(progress_value: &Binding<f64>) -> impl View + use<> {
     let animated_progress = progress_value.with(Animation::ease_in_out(Duration::from_millis(800)));
 
     vstack((
@@ -233,8 +238,8 @@ fn progress_animation_section(progress_value: &Binding<f64>) -> impl View {
 }
 
 /// Demo: Progress with spring physics - bouncy feel
-fn spring_progress_section(spring_value: &Binding<f64>) -> impl View {
-    let animated_progress = spring_value.with(Animation::spring(200.0, 12.0));
+fn spring_progress_section(spring_value: &Binding<f64>) -> impl View + use<> {
+    let animated_progress = spring_value.with(Animation::bouncy());
     let status = spring_value.gt(0.5).select("High", "Low").animated();
 
     vstack((
@@ -261,12 +266,12 @@ fn spring_progress_section(spring_value: &Binding<f64>) -> impl View {
 }
 
 /// Demo: Animation curves comparison using visual bars
-fn animation_curves_section(bar_scale: &Binding<f32>) -> impl View {
+fn animation_curves_section(bar_scale: &Binding<f32>) -> impl View + use<> {
     // Same value animated with different curves - visually compare timing
     let linear_scale = bar_scale.with(Animation::linear(Duration::from_millis(1000)));
     let ease_in_scale = bar_scale.with(Animation::ease_in(Duration::from_millis(1000)));
     let ease_out_scale = bar_scale.with(Animation::ease_out(Duration::from_millis(1000)));
-    let spring_scale = bar_scale.with(Animation::spring(150.0, 12.0));
+    let spring_scale = bar_scale.with(Animation::bouncy());
 
     vstack((
         text("Animation Curves Comparison").headline(),
@@ -276,7 +281,7 @@ fn animation_curves_section(bar_scale: &Binding<f32>) -> impl View {
             hstack((
                 text("Linear").min_width(80.0),
                 Cyan.size(200.0, 24.0)
-                    .scale(linear_scale.clone(), 1.0)
+                    .scale_xy(linear_scale, 1.0)
                     .min_width(220.0),
             )),
             // Ease-in - starts slow, ends fast
@@ -284,7 +289,7 @@ fn animation_curves_section(bar_scale: &Binding<f32>) -> impl View {
                 text("Ease-In").min_width(80.0),
                 Green
                     .size(200.0, 24.0)
-                    .scale(ease_in_scale.clone(), 1.0)
+                    .scale_xy(ease_in_scale, 1.0)
                     .min_width(220.0),
             )),
             // Ease-out - starts fast, ends slow
@@ -292,14 +297,14 @@ fn animation_curves_section(bar_scale: &Binding<f32>) -> impl View {
                 text("Ease-Out").min_width(80.0),
                 Orange
                     .size(200.0, 24.0)
-                    .scale(ease_out_scale.clone(), 1.0)
+                    .scale_xy(ease_out_scale, 1.0)
                     .min_width(220.0),
             )),
             // Spring - bouncy overshoot
             hstack((
                 text("Spring").min_width(80.0),
                 Red.size(200.0, 24.0)
-                    .scale(spring_scale.clone(), 1.0)
+                    .scale_xy(spring_scale, 1.0)
                     .min_width(220.0),
             )),
         )),
@@ -313,15 +318,13 @@ fn animation_curves_section(bar_scale: &Binding<f32>) -> impl View {
 }
 
 /// Demo: Toggle with animated indicator
-fn toggle_animation_section(toggle_state: &Binding<bool>) -> impl View {
+fn toggle_animation_section(toggle_state: &Binding<bool>) -> impl View + use<> {
     // Animated scale for the indicator
-    let indicator_scale = toggle_state
-        .select(1.0, 0.3)
-        .with(Animation::spring(300.0, 15.0));
+    let indicator_scale = toggle_state.select(1.0, 0.3).with(Animation::snappy());
 
     // Animated rotation
     let indicator_rotation = toggle_state
-        .select(0.0, 180.0)
+        .select(Angle::ZERO, Angle::HALF)
         .with(Animation::ease_in_out(Duration::from_millis(400)));
 
     vstack((
@@ -333,7 +336,7 @@ fn toggle_animation_section(toggle_state: &Binding<bool>) -> impl View {
             // Visual indicator that animates
             Green
                 .size(60.0, 60.0)
-                .scale(indicator_scale.clone(), indicator_scale.clone())
+                .scale(indicator_scale)
                 .rotation(indicator_rotation)
                 .min_width(80.0)
                 .min_height(80.0),
@@ -343,42 +346,41 @@ fn toggle_animation_section(toggle_state: &Binding<bool>) -> impl View {
 }
 
 /// Demo: Staggered animations with bars
-fn staggered_section(expanded: &Binding<bool>) -> impl View {
-    // Each bar has different spring stiffness, creating a cascading effect
-    let bar1_scale = expanded
-        .select(1.0, 0.2)
-        .with(Animation::spring(200.0, 15.0));
+fn staggered_section(expanded: &Binding<bool>) -> impl View + use<> {
+    // Each bar uses the same spring staged with a progressive delay.
+    let base = Animation::spring_response(Duration::from_millis(350), 0.8);
+    let bar1_scale = expanded.select(1.0, 0.2).with(base.clone());
     let bar2_scale = expanded
         .select(1.0, 0.2)
-        .with(Animation::spring(150.0, 15.0));
+        .with(base.clone().delay(Duration::from_millis(60)));
     let bar3_scale = expanded
         .select(1.0, 0.2)
-        .with(Animation::spring(100.0, 15.0));
+        .with(base.clone().delay(Duration::from_millis(120)));
     let bar4_scale = expanded
         .select(1.0, 0.2)
-        .with(Animation::spring(80.0, 12.0));
+        .with(base.delay(Duration::from_millis(180)));
 
     vstack((
         text("Staggered Animations").headline(),
-        text("Different spring stiffness creates cascading effect").body(),
+        text("Animation delays create a cascading wave").body(),
         hstack((
             Green
                 .size(50.0, 80.0)
-                .scale(1.0, bar1_scale.clone())
+                .scale_xy(1.0, bar1_scale)
                 .min_height(100.0)
                 .min_width(60.0),
             Blue.size(50.0, 80.0)
-                .scale(1.0, bar2_scale.clone())
+                .scale_xy(1.0, bar2_scale)
                 .min_height(100.0)
                 .min_width(60.0),
             Purple
                 .size(50.0, 80.0)
-                .scale(1.0, bar3_scale.clone())
+                .scale_xy(1.0, bar3_scale)
                 .min_height(100.0)
                 .min_width(60.0),
             Orange
                 .size(50.0, 80.0)
-                .scale(1.0, bar4_scale.clone())
+                .scale_xy(1.0, bar4_scale)
                 .min_height(100.0)
                 .min_width(60.0),
         )),
@@ -390,22 +392,26 @@ fn staggered_section(expanded: &Binding<bool>) -> impl View {
 }
 
 /// Demo: Animated size indicator - visual elements respond to value
-fn size_indicator_section(size_value: &Binding<f64>) -> impl View {
+fn size_indicator_section(size_value: &Binding<f64>) -> impl View + use<> {
     // Animated scale based on value (0-100 maps to 0.1-1.0 scale)
     let animated_scale = size_value
         .clone()
         .map(|s| s / 100.0 + 0.1)
-        .with(Animation::spring(200.0, 15.0));
+        .with(Animation::snappy());
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "slider 0..=100 maps to 0..=360 degrees within f32 precision"
+    )]
     let animated_rotation = size_value
         .clone()
-        .map(|s| s * 3.6) // 0-100 maps to 0-360 degrees
+        .map(|s| Angle::degrees((s * 3.6) as f32)) // 0-100 maps to 0-360 degrees
         .with(Animation::ease_in_out(Duration::from_millis(600)));
 
     let animated_y_scale = size_value
         .clone()
         .map(|s| s / 100.0)
-        .with(Animation::spring(180.0, 14.0));
+        .with(Animation::smooth());
 
     vstack((
         text("Size Indicator").headline(),
@@ -413,7 +419,7 @@ fn size_indicator_section(size_value: &Binding<f64>) -> impl View {
         hstack((
             // Vertical bar that scales vertically
             Blue.size(30.0, 100.0)
-                .scale(1.0, animated_y_scale.clone())
+                .scale_xy(1.0, animated_y_scale)
                 .min_height(120.0)
                 .min_width(50.0),
             spacer(),
@@ -426,7 +432,7 @@ fn size_indicator_section(size_value: &Binding<f64>) -> impl View {
             // Scaling square
             Green
                 .size(60.0, 60.0)
-                .scale(animated_scale.clone(), animated_scale.clone())
+                .scale(animated_scale)
                 .min_height(100.0)
                 .min_width(100.0),
         )),
@@ -448,23 +454,31 @@ fn size_indicator_section(size_value: &Binding<f64>) -> impl View {
     .padding()
 }
 
-/// Demo: Framework-side custom animation rendered by WaterUI GPU pipeline.
+/// Demo: Framework-side custom animation rendered by `WaterUI` GPU pipeline.
 ///
 /// This is intentionally not a simple native transform animation (scale/rotation/offset).
-/// Geometry morphing is produced by WaterUI's renderer-side interpolation pipeline.
+/// Geometry morphing is produced by `WaterUI`'s renderer-side interpolation pipeline.
 fn custom_gpu_animation_section() -> impl View {
     vstack((
         text("Framework GPU Animation").headline(),
         text("Shape geometry morphing (renderer-side, not plain Core Animation transform)").body(),
         hstack((
             Circle
-                .morph_to(RoundedRectangle::new(0.22), Color::srgb_hex("#3B82F6"))
-                .duration(Duration::from_millis(1100))
+                .morph_to(
+                    RoundedRectangle::new(CornerRadius::fraction(0.22)),
+                    Color::srgb_hex("#3B82F6"),
+                )
+                .animation(
+                    Animation::ease_in_out(Duration::from_millis(1100))
+                        .repeat(Repeat::Forever { autoreverse: true }),
+                )
                 .size(90.0, 90.0),
             Rectangle
                 .morph_to(Capsule, Color::srgb_hex("#10B981"))
-                .duration(Duration::from_millis(900))
-                .autoreverse(true)
+                .animation(
+                    Animation::ease_in_out(Duration::from_millis(900))
+                        .repeat(Repeat::Forever { autoreverse: true }),
+                )
                 .size(128.0, 72.0),
         ))
         .spacing(16.0),
@@ -472,15 +486,16 @@ fn custom_gpu_animation_section() -> impl View {
     .padding()
 }
 
+/// The animation examples page, with one section per animation topic.
 #[preview]
 pub fn demo() -> impl View {
     // State for transform sections
     let scale = Binding::f32(1.0);
-    let rotation = Binding::f32(0.0);
+    let rotation = Binding::container(Angle::ZERO);
     let offset_x = Binding::f32(0.0);
     let offset_y = Binding::f32(0.0);
     let combined_scale = Binding::f32(1.0);
-    let combined_rotation = Binding::f32(0.0);
+    let combined_rotation = Binding::container(Angle::ZERO);
 
     // State for other demo sections
     let progress_value = Binding::f64(0.3);
@@ -531,6 +546,7 @@ pub fn demo() -> impl View {
     )
 }
 
-pub fn app(env: Environment) -> App {
-    App::new(demo, env)
+/// Builds the animation example app.
+pub fn app(env: Environment) -> App<impl Windows> {
+    App::new(env).window(Window::new("", demo))
 }

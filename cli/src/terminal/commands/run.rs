@@ -1,6 +1,6 @@
 //! `water run` command implementation.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Args as ClapArgs, ValueEnum};
 use eyre::{Context as _, Result, bail};
@@ -155,6 +155,9 @@ impl TargetPlatform {
     reason = "every boolean is a documented --flag, not structural state — the shape follows the CLI surface"
 )]
 pub struct Args {
+    #[command(flatten)]
+    features: super::FeatureArgs,
+
     /// Target platform to run on.
     /// Defaults to the host platform when omitted.
     #[arg(short, long, value_enum)]
@@ -164,6 +167,12 @@ pub struct Args {
     /// Example: `--platform linux --backend hydrolysis`.
     #[arg(short, long, value_enum)]
     backend: Option<TargetBackend>,
+
+    /// Widget theme the Hydrolysis app runs with (material3, glass).
+    /// Only valid with `--backend hydrolysis`; `[hydrolysis] theme` in
+    /// `Water.toml` is the project default when omitted.
+    #[arg(long, value_enum)]
+    theme: Option<waterui_cli::backend::HydrolysisTheme>,
 
     /// Android painter the Hydrolysis host draws with (gpu, hwui).
     /// Only valid with `--platform android --backend hydrolysis`; the
@@ -206,7 +215,7 @@ pub struct Args {
     ///
     /// The terminal becomes the application surface: `water` hands the TTY to
     /// the built launcher binary, so device and log streaming flags do not
-    /// apply. The backend is pinned to a fixed `water-rs/tui` revision; set
+    /// apply. The backend is pinned to a fixed `water-rs/tui-backend` revision; set
     /// `WATERUI_TUI_PATH` to a local checkout when developing the backend.
     #[arg(
         long,
@@ -254,8 +263,10 @@ pub struct Args {
 impl std::fmt::Debug for Args {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Args")
+            .field("features", &self.features)
             .field("platform", &self.platform)
             .field("backend", &self.backend)
+            .field("theme", &self.theme)
             .field("painter", &self.painter)
             .field("device", &self.device)
             .field("path", &self.path)
@@ -314,13 +325,10 @@ impl From<CliLogLevel> for LogLevel {
 /// `--platform ios` covers both the physical device and the simulator; the
 /// device that decides between them is selected only after the project is
 /// open, and both build with the same Apple project. Hydrolysis on Android
-/// opens nothing: its runtime is the managed launcher crate
+/// and iOS opens nothing: its runtime is the managed launcher crate
 /// `ensure_generated_backend` produces.
 const fn managed_backends(platform: TargetPlatform, backend: TargetBackend) -> ManagedBackends {
-    if matches!(platform, TargetPlatform::Android) && matches!(backend, TargetBackend::Hydrolysis) {
-        return ManagedBackends::NONE;
-    }
-    ManagedBackends::for_platform(lib_platform(platform))
+    ManagedBackends::for_target(lib_platform(platform), backend.lib_backend())
 }
 
 const fn lib_platform(platform: TargetPlatform) -> LibTargetPlatform {
@@ -384,13 +392,14 @@ pub async fn run(shell: &Shell, args: Args, interrupts: smol::channel::Receiver<
         let kotlin_toolchain = check_run_toolchain(
             shell,
             context.project.host(),
+            context.project.root(),
             context.platform,
             context.backend,
         )
         .await?;
 
         if context.platform == TargetPlatform::Web {
-            run_web_app(shell, &context.project).await?;
+            run_web_app(shell, &context.project, &args.features).await?;
             return Ok(None);
         }
         let selection = Box::pin(select_run_device(
@@ -553,6 +562,9 @@ async fn prepare_run_context(shell: &Shell, args: &Args) -> Result<Option<RunCon
     {
         bail!("--painter only applies to `--platform android --backend hydrolysis`");
     }
+    if args.theme.is_some() && backend != TargetBackend::Hydrolysis {
+        bail!("--theme only applies to `--backend hydrolysis`");
+    }
 
     if backend.is_experimental()
         && !super::confirm_experimental_backend(shell, backend_name(backend), args.yes)?
@@ -560,6 +572,11 @@ async fn prepare_run_context(shell: &Shell, args: &Args) -> Result<Option<RunCon
         return Ok(None);
     }
 
+    let project = if let Some(theme) = args.theme {
+        project.with_hydrolysis_theme(theme)
+    } else {
+        project
+    };
     let project = Box::pin(super::ensure_generated_backend(shell, project, backend)).await?;
 
     Ok(Some(RunContext {
@@ -582,11 +599,13 @@ fn print_run_header(shell: &Shell, context: &RunContext) {
 async fn check_run_toolchain(
     shell: &Shell,
     host: &waterui_cli::toolchain::Host,
+    project_root: &Path,
     platform: TargetPlatform,
     backend: TargetBackend,
 ) -> Result<Option<waterui_cli::android::KotlinToolchain>> {
     let spinner = shell.spinner("Checking toolchain...");
-    let kotlin_toolchain = check_toolchain_for_backend(host, platform, backend).await?;
+    let kotlin_toolchain =
+        check_toolchain_for_backend(host, project_root, platform, backend).await?;
     if let Some(pb) = spinner {
         pb.finish_and_clear();
     }
@@ -594,9 +613,17 @@ async fn check_run_toolchain(
     Ok(kotlin_toolchain)
 }
 
-async fn run_web_app(shell: &Shell, project: &Project) -> Result<()> {
+async fn run_web_app(
+    shell: &Shell,
+    project: &Project,
+    features: &super::FeatureArgs,
+) -> Result<()> {
     let spinner = shell.spinner("Building Hydrolysis web app...");
-    let site_root = prepare_hydrolysis_web_dev_site(project).await?;
+    let features = BuildOptions::development(BuildProfile::Debug)
+        .with_features(features.values())
+        .app_features(project)
+        .collect::<Vec<_>>();
+    let site_root = prepare_hydrolysis_web_dev_site(project, &features).await?;
     if let Some(pb) = spinner {
         pb.finish_and_clear();
     }
@@ -653,6 +680,7 @@ async fn build_run_config(
 
     let profile = run_profile(args, backend);
     Ok(BuildRunConfig {
+        features: args.features.values().map(str::to_owned).collect(),
         run_options,
         sccache_path,
         profile,
@@ -1008,6 +1036,7 @@ fn build_options(config: &BuildRunConfig) -> BuildOptions {
             |sccache| BuildOptions::development(config.profile).with_sccache(sccache.clone()),
         )
         .with_dev_server(config.dev_server)
+        .with_features(config.features.iter().cloned())
 }
 
 async fn build_for_backend(
@@ -1108,6 +1137,7 @@ async fn package_for_backend(
 }
 
 struct BuildRunConfig {
+    features: Vec<String>,
     run_options: RunOptions,
     sccache_path: Option<PathBuf>,
     /// The Cargo profile the run builds under — see `run_profile`.
@@ -1444,6 +1474,7 @@ async fn select_physical_ios(
 
 async fn check_toolchain_for_backend(
     host: &waterui_cli::toolchain::Host,
+    project_root: &Path,
     platform: TargetPlatform,
     backend: TargetBackend,
 ) -> Result<Option<waterui_cli::android::KotlinToolchain>> {
@@ -1465,10 +1496,11 @@ async fn check_toolchain_for_backend(
             if platform != TargetPlatform::Linux {
                 bail!("Internal error: GTK4 backend is not supported on {platform:?}");
             }
-            toolchain_checks::check_gtk4(host).await?;
+            toolchain_checks::check_gtk4(host, project_root).await?;
         }
         TargetBackend::Hydrolysis => {
             if platform != TargetPlatform::Macos
+                && platform != TargetPlatform::Ios
                 && platform != TargetPlatform::Linux
                 && platform != TargetPlatform::Windows
                 && platform != TargetPlatform::Web
@@ -1479,10 +1511,17 @@ async fn check_toolchain_for_backend(
             if platform == TargetPlatform::Android {
                 return toolchain_checks::check_android_run(host).await.map(Some);
             }
+            if platform == TargetPlatform::Ios {
+                // The device decides the SDK only after this check, so the
+                // simulator's toolchain stands for both, as it does for the
+                // Apple backend.
+                toolchain_checks::check_apple(host, AppleSdk::IosSimulator).await?;
+                return Ok(None);
+            }
             if platform == TargetPlatform::Web {
                 toolchain_checks::check_web(host).await?;
             } else {
-                toolchain_checks::check_hydrolysis(host).await?;
+                toolchain_checks::check_hydrolysis(host, project_root).await?;
             }
         }
         TargetBackend::WinUi => {
@@ -1503,12 +1542,9 @@ async fn find_device(
     device_id: Option<&str>,
 ) -> Result<SelectedDevice> {
     // For native desktop Rust backends, always use Local device regardless of platform.
-    // Hydrolysis on Android is the exception: it goes through the same
-    // device pipeline the Android backend uses.
-    if backend == TargetBackend::Gtk4
-        || (backend == TargetBackend::Hydrolysis && platform != TargetPlatform::Android)
-        || backend == TargetBackend::WinUi
-    {
+    // Hydrolysis on Android and iOS is the exception: it goes through the
+    // same device pipeline the platform's own backend uses.
+    if runs_on_local_machine(platform, backend) {
         return Ok(SelectedDevice::Local(Local));
     }
 
@@ -1594,6 +1630,19 @@ pub(super) const fn backend_name(backend: TargetBackend) -> &'static str {
     }
 }
 
+/// Whether a run for `platform` with `backend` always executes on this
+/// machine: the desktop backends, and Hydrolysis everywhere but on a phone
+/// or tablet, which the platform's device pipeline selects.
+const fn runs_on_local_machine(platform: TargetPlatform, backend: TargetBackend) -> bool {
+    match backend {
+        TargetBackend::Gtk4 | TargetBackend::WinUi => true,
+        TargetBackend::Hydrolysis => {
+            !matches!(platform, TargetPlatform::Android | TargetPlatform::Ios)
+        }
+        TargetBackend::Apple => false,
+    }
+}
+
 fn validate_device_arg(
     platform: TargetPlatform,
     backend: TargetBackend,
@@ -1611,7 +1660,7 @@ fn validate_device_arg(
     // `--device` there can only be a mistake, so reject it instead of
     // silently ignoring it.
     let local_only = (matches!(backend, TargetBackend::Gtk4 | TargetBackend::Hydrolysis)
-        && !(platform == TargetPlatform::Android && backend == TargetBackend::Hydrolysis))
+        && runs_on_local_machine(platform, backend))
         || (platform, backend) == (TargetPlatform::Macos, TargetBackend::Apple);
     if local_only {
         bail!("--device is not supported: this target always runs on the local machine");
@@ -1732,8 +1781,10 @@ mod tests {
     #[test]
     fn args_debug_reports_the_env_count_not_the_declarations() {
         let args = Args {
+            features: super::super::FeatureArgs::default(),
             platform: None,
             backend: None,
+            theme: None,
             painter: None,
             device: None,
             path: PathBuf::from("."),
@@ -1756,6 +1807,16 @@ mod tests {
         for secret in ["SECRET_NAME", "secret-value", "OTHER_DECL"] {
             assert!(!debug.contains(secret), "{debug}");
         }
+    }
+
+    #[test]
+    fn args_parse_the_hydrolysis_theme_override() {
+        let args = run_args(&["--theme", "glass"]);
+        assert_eq!(
+            args.theme,
+            Some(waterui_cli::backend::HydrolysisTheme::Glass)
+        );
+        assert_eq!(run_args(&[]).theme, None);
     }
 
     #[test]

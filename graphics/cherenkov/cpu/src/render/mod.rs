@@ -9,7 +9,7 @@ mod blend;
 mod colr;
 pub mod coverage;
 mod damage;
-mod filter;
+pub mod filter;
 mod font;
 mod geometry;
 mod glyph;
@@ -28,6 +28,8 @@ mod prepared;
 pub mod present;
 mod projective;
 mod raster;
+#[cfg(feature = "shaders")]
+pub mod shader;
 mod shadow;
 mod span;
 mod tiles;
@@ -85,13 +87,16 @@ struct SurfaceState {
     /// Where finished pixels land; only `Offscreen` targets retain a
     /// full-frame buffer, in the format the host asked for.
     output: Output,
-    refresh: cherenkov::RefreshRange,
+    refresh: cherenkov::FrameRate,
     /// Per-layer content caches; the sampled layer state lives in the
     /// front end's [`cherenkov::SurfaceTree`].
     layers: FxHashMap<LayerId, ContentData>,
     filters: Vec<u64>,
     /// Backdrop groups referenced by the last frame, by group id.
     groups: Vec<u64>,
+    /// Whether the last frame drew an animated shader paint: the surface
+    /// then renders, in full, every frame.
+    animated_shaders: bool,
     anchor_scratch: lower::AnchorScratch,
     /// The largest live pixel-buffer bytes in any band that ran a
     /// backdrop capture last frame (window, isolation stack and capture
@@ -112,14 +117,30 @@ struct SurfaceState {
 }
 
 impl SurfaceState {
-    fn rendered_bands(&self) -> u32 {
-        let count = match &self.output {
-            Output::Stream { .. } => (self.size.1 as usize).div_ceil(raster::BAND_H),
-            Output::F32(_) | Output::F16(_) => {
-                usize::try_from(self.damage.bands().pixel_area()).expect("band count fits usize")
-            }
+    /// Records what the frame's rasters used: the filters and backdrop
+    /// groups whose animation wakes this surface, and whether an animated
+    /// shader paint drew.
+    fn record_uses(&mut self, used: projective::Used) {
+        self.filters = used.filters.into_iter().collect();
+        self.groups = used.groups.into_iter().collect();
+        self.animated_shaders = used.animated;
+    }
+
+    fn record_raster_stats(&self, stats: &mut FrameStats) {
+        let surface_pixels = u64::from(self.size.0) * u64::from(self.size.1);
+        let (count, pixels) = match &self.output {
+            Output::Stream { .. } => (
+                (self.size.1 as usize).div_ceil(raster::BAND_H),
+                surface_pixels,
+            ),
+            Output::F32(_) | Output::F16(_) => (
+                usize::try_from(self.damage.bands().pixel_area()).expect("band count fits usize"),
+                self.damage.pixels(self.size),
+            ),
         };
-        u32::try_from(count).expect("surface band count fits u32")
+        stats.passes += u32::try_from(count).expect("surface band count fits u32");
+        stats.surface_pixels += surface_pixels;
+        stats.damaged_surface_pixels += pixels;
     }
 
     /// Heap bytes of the output storage (`Stream` keeps none).
@@ -152,7 +173,11 @@ pub struct RasterRenderer {
     level: fearless_simd::Level,
     surfaces: FxHashMap<SurfaceId, SurfaceState>,
     pub(super) filters: filter::Registry,
+    /// The registered shader paints and their rendered uses.
+    #[cfg(feature = "shaders")]
+    pub(super) shader_paints: shader::ShaderPaints,
     fonts: FxHashMap<u64, font::Font>,
+    text_layouts: cherenkov::TextLayouts,
     bitmap_fonts: FxHashMap<u64, Arc<bitmap::BitmapFont>>,
     images: FxHashMap<u64, Arc<CpuImage>>,
     image_budget: u64,
@@ -197,9 +222,17 @@ impl std::fmt::Debug for RasterRenderer {
 /// # Errors
 /// [`EngineError::Backend`] when the pool cannot be built.
 pub fn init(config: &RasterConfig) -> Result<(RasterRenderer, RasterInfo), EngineError> {
-    let builder = rayon::ThreadPoolBuilder::new()
+    let mut builder = rayon::ThreadPoolBuilder::new()
         .num_threads(cherenkov::workers::count(config.threads)?.get())
         .thread_name(|i| format!("cherenkov-raster-{i}"));
+    #[cfg(debug_assertions)]
+    {
+        // Unoptimized SIMD kernels leave disjoint locals uncoalesced (~100-300 KiB per
+        // kernel), so Windows' 1 MiB default worker stack is tight even without deep filter
+        // recursion.
+        const DEBUG_WORKER_STACK_BYTES: usize = 4 * 1024 * 1024;
+        builder = builder.stack_size(DEBUG_WORKER_STACK_BYTES);
+    }
     builder
         .build()
         .map(|pool| {
@@ -215,7 +248,10 @@ pub fn init(config: &RasterConfig) -> Result<(RasterRenderer, RasterInfo), Engin
                     level,
                     surfaces: FxHashMap::default(),
                     filters: filter::Registry::default(),
+                    #[cfg(feature = "shaders")]
+                    shader_paints: shader::ShaderPaints::new(MAX_SURFACE, config.budget.cpu.0),
                     fonts: FxHashMap::default(),
+                    text_layouts: cherenkov::TextLayouts::default(),
                     bitmap_fonts: FxHashMap::default(),
                     images: FxHashMap::default(),
                     image_budget: config.budget.cpu.0,
@@ -383,7 +419,7 @@ impl Renderer for RasterRenderer {
                         cherenkov::OffscreenFormat::LinearF32 => Vec::new(),
                     },
                 };
-                (size, output, false, cherenkov::DEFAULT_REFRESH)
+                (size, output, false, cherenkov::FrameRate::FAST)
             }
         };
         if size.0 > MAX_SURFACE || size.1 > MAX_SURFACE {
@@ -403,6 +439,7 @@ impl Renderer for RasterRenderer {
                 layers: FxHashMap::default(),
                 filters: Vec::new(),
                 groups: Vec::new(),
+                animated_shaders: false,
                 anchor_scratch: lower::AnchorScratch::default(),
                 backdrop_capture_peak: 0,
                 clip_scratch_peak: 0,
@@ -487,6 +524,14 @@ impl Renderer for RasterRenderer {
         );
     }
 
+    fn add_text_layout(&mut self, id: cherenkov::TextLayoutId, layout: cherenkov::TextLayoutData) {
+        self.text_layouts.add(id, layout);
+    }
+
+    fn remove_text_layout(&mut self, id: cherenkov::TextLayoutId) {
+        self.text_layouts.remove(id);
+    }
+
     fn remove_font(&mut self, id: FontId) {
         self.fonts.remove(&id.raw());
         self.bitmap_fonts.remove(&id.raw());
@@ -544,7 +589,7 @@ impl Renderer for RasterRenderer {
             state
                 .layers
                 .values()
-                .any(|content| content.references(resource))
+                .any(|content| content.references(resource, &self.text_layouts))
         })
     }
 
@@ -579,6 +624,17 @@ impl Renderer for RasterRenderer {
                     .get_mut(&layer)
                     .expect("slot update targets a layer without content")
                     .update(updates);
+                None
+            }
+            Some(ContentOp::Edit(edit)) => {
+                let content = state
+                    .layers
+                    .get_mut(&layer)
+                    .expect("a structural edit targets a layer without content");
+                // The edit lowers the content again: its geometry is
+                // offered for reuse first, as a replacement's is.
+                lower::harvest(&mut self.geometry, content);
+                content.edit(*edit);
                 None
             }
             Some(ContentOp::Picture(picture)) => state
@@ -695,6 +751,11 @@ impl Renderer for RasterRenderer {
             + self.edge_scratch.heap_bytes();
         categories.glyphs = self.glyph_cache.bytes();
         categories.images = self.images.values().map(|image| image.bytes()).sum();
+        // A rendered shader paint is an image the frame's draws sample.
+        #[cfg(feature = "shaders")]
+        {
+            categories.images += self.shader_paints.bytes();
+        }
         categories.colr = self.fonts.values().map(font::Font::colr_bytes).sum();
         categories.bitmaps = self.bitmap_cache.bytes();
         categories.geometry = self.geometry.bytes();
@@ -769,13 +830,18 @@ impl RasterRenderer {
         stats: &mut FrameStats,
     ) -> Result<FrameRedraw, RenderError> {
         self.filters.begin_frame(frame.id, frame.time);
+        #[cfg(feature = "shaders")]
+        self.shader_paints.begin_frame(frame.time);
         self.frame_count += 1;
         for sf in frame.surfaces {
+            // An animated shader paint changes with the frame's time, like
+            // an animating filter.
             let filter_changed = self.surfaces.get(&sf.id).is_some_and(|surface| {
-                surface
-                    .filters
-                    .iter()
-                    .any(|id| self.filters.wants_redraw(*id))
+                surface.animated_shaders
+                    || surface
+                        .filters
+                        .iter()
+                        .any(|id| self.filters.wants_redraw(*id))
                     || surface
                         .groups
                         .iter()
@@ -797,6 +863,8 @@ impl RasterRenderer {
         self.geometry.finish_frame();
         self.edge_scratch.clear();
         self.filters.finish_frame(&used, &used_groups);
+        #[cfg(feature = "shaders")]
+        self.shader_paints.finish_frame();
         self.update_filter_wakes();
         // Every visible surface whose filter or backdrop group still
         // runs asks for the next frame on its own entry — the animated
@@ -806,16 +874,17 @@ impl RasterRenderer {
             if surface.visibility != Visibility::Visible {
                 continue;
             }
-            if surface
-                .filters
-                .iter()
-                .any(|fid| self.filters.wants_redraw(*fid))
+            if surface.animated_shaders
+                || surface
+                    .filters
+                    .iter()
+                    .any(|fid| self.filters.wants_redraw(*fid))
                 || surface
                     .groups
                     .iter()
                     .any(|gid| self.filters.wants_redraw_group(*id, BackdropId::new(*gid)))
             {
-                redraw.request(*id, surface.refresh.clone());
+                redraw.request(*id, surface.refresh);
             }
         }
         Ok(redraw)
@@ -892,6 +961,9 @@ impl RasterRenderer {
         let Some(size) = self.surfaces.get(&id).map(|surf| surf.size) else {
             return Ok(());
         };
+        // Filter lengths are points: this surface's filters run at its
+        // display's scale, as the GPU executor's `length_scale`.
+        self.filters.set_display_scale(sf.display.scale);
         // The frame's transient band-index metrics, shared by the
         // projective realizations and the surface render: each records
         // the frame-local peak.
@@ -911,11 +983,10 @@ impl RasterRenderer {
         let Some(surf) = self.surfaces.get_mut(&id) else {
             return Ok(());
         };
-        surf.filters = used.filters.into_iter().collect();
-        surf.groups = used.groups.into_iter().collect();
+        surf.record_uses(used);
         let (w, h) = (surf.size.0 as usize, surf.size.1 as usize);
         let [r, g, b, a] = sf.clear.components;
-        let clear = [r * a, g * a, b * a, a];
+        let clear = ([r * a, g * a, b * a, a], sf.storage_space);
         surf.damage
             .prepare(&items, h, clear, self.image_replacements, filter_changed);
         let pool = &self.pool;
@@ -988,7 +1059,7 @@ impl RasterRenderer {
             "raster phases");
         stats.draws += draws;
         stats.instances += edges;
-        stats.passes += surf.rendered_bands();
+        surf.record_raster_stats(stats);
         Ok(())
     }
 
@@ -1041,14 +1112,19 @@ impl RasterRenderer {
                 self.level,
                 &self.pool,
             );
+            #[cfg(feature = "shaders")]
+            {
+                lowering.shader_paints = Some(&mut self.shader_paints);
+            }
             lowering.project(local, projected);
             if local.is_none() {
+                lowering.storage_space(sf.storage_space);
                 lowering.damage_layers = std::mem::take(&mut surf.damage.layers);
                 lowering.damage_layers.clear();
                 lowering.damage_rows = std::mem::take(&mut surf.damage.command_rows);
                 lowering.damage_rows.clear();
             }
-            let result = lowering.run(id, sf.tree, &mut caches, &self.images);
+            let result = lowering.run(id, sf.tree, &mut caches, &self.images, &self.text_layouts);
             if local.is_none() {
                 surf.damage.layers = std::mem::take(&mut lowering.damage_layers);
                 surf.damage.command_rows = std::mem::take(&mut lowering.damage_rows);
@@ -1063,7 +1139,14 @@ impl RasterRenderer {
             stats.commands_lowered += lowering.commands_lowered;
             stats.layers_composed += lowering.layers_composed;
             glyph_reqs = std::mem::take(&mut lowering.glyphs);
-            used.absorb(lowering.take_used_filters(), lowering.take_used_groups());
+            #[cfg(feature = "shaders")]
+            {
+                used.animated |= lowering.animated_shaders;
+            }
+            let filters = lowering.take_used_filters();
+            stats.filters_applied +=
+                u32::try_from(filters.len()).expect("a surface runs fewer than 2^32 filters");
+            used.absorb(filters, lowering.take_used_groups());
             surf.layers = caches;
             result
         };
@@ -1120,6 +1203,7 @@ impl RasterRenderer {
                 surf.projective.get_mut(&plan.layer).and_then(|entries| {
                     entries.iter_mut().find(|entry| {
                         entry.key == key
+                            && !entry.animated
                             && !entry.filters.iter().any(|f| filters.wants_redraw(*f))
                             && !entry
                                 .groups
@@ -1154,7 +1238,8 @@ impl RasterRenderer {
                         self.level,
                         &items,
                         index,
-                        [0.0; 4],
+                        // A local image stores the linear working space.
+                        ([0.0; 4], cherenkov::BlendSpace::Linear),
                         &mut base,
                         w,
                         h,
@@ -1175,8 +1260,10 @@ impl RasterRenderer {
                     image: Arc::clone(&image),
                     filters: local_used.filters.iter().copied().collect(),
                     groups: local_used.groups.iter().copied().collect(),
+                    animated: local_used.animated,
                     last_used: self.frame_count,
                 };
+                used.animated |= local_used.animated;
                 used.absorb(local_used.filters, local_used.groups);
                 if let Some(surf) = self.surfaces.get_mut(&sf.id) {
                     let entries = surf.projective.entry(plan.layer).or_default();
@@ -1285,10 +1372,12 @@ impl RasterRenderer {
     }
 
     /// Fills every glyph request's slot: cache hits resolve directly;
-    /// misses are rasterized in parallel on the worker pool, then
-    /// inserted into the cache under its byte budget.
+    /// misses are deduplicated by key, rasterized in parallel on the worker
+    /// pool with one reusable scratch per worker, and inserted into the cache
+    /// under its byte budget.
     fn resolve_glyphs(&mut self, reqs: &[lower::GlyphReq]) -> Result<(), RenderError> {
         use rayon::prelude::*;
+        use skrifa::raw::TableProvider as _;
         let mut missing = Vec::new();
         for req in reqs {
             if let Some(mask) = self.glyph_cache.get(&req.key) {
@@ -1300,22 +1389,59 @@ impl RasterRenderer {
         if missing.is_empty() {
             return Ok(());
         }
-        let fonts = &self.fonts;
+        let mut unique: Vec<&lower::GlyphReq> = Vec::with_capacity(missing.len());
+        let mut extras: Vec<(usize, &glyph::GlyphSlot)> = Vec::new();
+        let mut seen: FxHashMap<glyph::GlyphKey, usize> =
+            FxHashMap::with_capacity_and_hasher(missing.len(), rustc_hash::FxBuildHasher);
+        for req in missing {
+            match seen.entry(req.key) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let index = unique.len();
+                    entry.insert(index);
+                    unique.push(req);
+                }
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    extras.push((*entry.get(), &req.slot));
+                }
+            }
+        }
+        let mut parsed: FxHashMap<u64, (skrifa::FontRef<'_>, u16)> = FxHashMap::default();
+        for req in &unique {
+            if parsed.contains_key(&req.font) {
+                continue;
+            }
+            let font = self
+                .fonts
+                .get(&req.font)
+                .ok_or_else(|| RenderError::Font(format!("unregistered font {}", req.font)))?;
+            let font_ref = skrifa::FontRef::from_index(&font.data.data, font.data.index)
+                .map_err(|e| RenderError::Font(format!("{e}")))?;
+            let upem = font_ref
+                .head()
+                .map_err(|e| RenderError::Font(format!("head: {e}")))?
+                .units_per_em();
+            if upem == 0 {
+                return Err(RenderError::Font("zero units_per_em".into()));
+            }
+            parsed.insert(req.font, (font_ref, upem));
+        }
         let pool = &self.pool;
-        let masks: Vec<(glyph::GlyphKey, std::sync::Arc<glyph::GlyphMask>)> =
-            pool.install(|| {
-                missing
-                    .par_iter()
-                    .map(|req| {
-                        let font = fonts.get(&req.font).ok_or_else(|| {
-                            RenderError::Font(format!("unregistered font {}", req.font))
-                        })?;
-                        let mask = std::sync::Arc::new(glyph::rasterize_mask(&font.data, req)?);
-                        let _ = req.slot.set(mask.clone());
-                        Ok((req.key, mask))
-                    })
-                    .collect::<Result<Vec<_>, RenderError>>()
-            })?;
+        let masks: Vec<(glyph::GlyphKey, std::sync::Arc<glyph::GlyphMask>)> = pool.install(|| {
+            unique
+                .par_iter()
+                .map_init(glyph::GlyphScratch::default, |scratch, req| {
+                    let (font_ref, upem) = &parsed[&req.font];
+                    let mask = std::sync::Arc::new(glyph::rasterize_mask_with_scratch(
+                        font_ref, *upem, req, scratch,
+                    ));
+                    let _ = req.slot.set(mask.clone());
+                    (req.key, mask)
+                })
+                .collect()
+        });
+        for (index, slot) in extras {
+            let _ = slot.set(masks[index].1.clone());
+        }
         self.glyph_cache.insert_batch(masks);
         Ok(())
     }

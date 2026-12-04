@@ -1,4 +1,4 @@
-//! WebView example.
+//! `WebView` example.
 //!
 //! The whole web view is described before it exists: `WebView::open` returns a
 //! builder that records the URL it follows, its redirect policy, the user agent,
@@ -14,20 +14,20 @@
 //! injected script, the page API and JavaScript evaluation are not compiled
 //! there, so this example gates them the same way.
 
-use waterui::app::App;
+use waterui::app::{App, Windows};
 #[cfg(not(target_arch = "wasm32"))]
 use waterui::js_api;
 use waterui::prelude::*;
 use waterui::preview;
 use waterui::reactive::binding;
+use waterui::theme::color::{Foreground, MutedForeground};
 #[cfg(not(target_arch = "wasm32"))]
-use waterui::webview::{Json, ScriptInjectionTime, serde_json};
-use waterui::webview::{Url, WebView, WebViewController, WebViewEvent, WebViewProxy};
-use waterui::widget::condition::when;
+use waterui::webview::{Json, ScriptInjectionTime, TsType};
+use waterui::webview::{Url, WebView, WebViewEvent, WebViewProxy};
 
 #[cfg(not(target_arch = "wasm32"))]
 /// What the `greet` handler answers with.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, TsType)]
 struct Greeting {
     text: String,
 }
@@ -66,6 +66,12 @@ impl PageApi {
     /// `{ text: "Hi Lexo" }` — the object, not a string of it.
     ///
     /// `async` is how `#[js_api]` tells a handler from mirrored state.
+    #[expect(
+        clippy::future_not_send,
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "#[js_api] classifies a method as a handler by its async signature and dispatches on the UI thread"
+    )]
     async fn greet(&self, name: String) -> Json<Greeting> {
         self.greetings.with_mut(|v| *v += 1);
         Json(Greeting {
@@ -78,7 +84,6 @@ impl PageApi {
 fn handle_webview_event(
     event: WebViewEvent,
     status: &Binding<Str>,
-    progress_value: &Binding<f64>,
     address: &Binding<Str>,
     allow_redirects: &Binding<bool>,
 ) {
@@ -86,22 +91,18 @@ fn handle_webview_event(
         WebViewEvent::WillNavigate { url } => {
             address.set(Str::from(url.to_string()));
             status.set(Str::from(format!("Navigating to {url}")));
-            progress_value.set(0.0);
         }
         WebViewEvent::Loading { progress } => {
-            progress_value.set(f64::from(progress));
             status.set(Str::from(format!("Loading {:.0}%", progress * 100.0)));
         }
         WebViewEvent::Loaded => {
             status.set(Str::from_static("Loaded"));
-            progress_value.set(1.0);
         }
         WebViewEvent::Redirect { from, to } => {
             if allow_redirects.snapshot() {
                 address.set(Str::from(to.to_string()));
                 status.set(Str::from(format!("Redirect: {from} -> {to}")));
             } else {
-                progress_value.set(0.0);
                 status.set(Str::from(format!("Redirect blocked: {from} -> {to}")));
             }
         }
@@ -121,20 +122,19 @@ struct NavigateState {
 }
 
 /// The controls beside the page. Every action takes a [`WebViewProxy`], which the
-/// surrounding `with_proxy` scope supplies. `bridge` holds the controls that
-/// need more of the page than navigation.
-fn toolbar(
-    status: Binding<Str>,
-    progress_value: Binding<f64>,
-    address: Binding<Str>,
-    bridge: impl View,
-) -> impl View {
+/// surrounding `proxy_scope` supplies alongside live page state. `bridge` holds
+/// the controls that need more of the page than navigation.
+fn toolbar<B: View>(
+    status: &Binding<Str>,
+    address: &Binding<Str>,
+    web: &WebViewProxy,
+    bridge: B,
+) -> impl View + use<B> {
     vstack((
-        text("WebView Playground")
-            .title()
-            .foreground(theme_color::Foreground),
+        text("WebView Playground").title().foreground(Foreground),
+        text(web.title()).caption().foreground(MutedForeground),
         hstack((
-            TextField::new("Address", &address).hide_label(),
+            TextField::new("Address", address).hide_label(),
             button("Go")
                 .style(ButtonStyle::Bordered)
                 .action(|proxy: WebViewProxy, nav: NavigateState| {
@@ -153,13 +153,11 @@ fn toolbar(
         .spacing(8.0),
         bridge,
         vstack((
-            text("Status:")
-                .caption()
-                .foreground(theme_color::MutedForeground),
-            text!("{status}").body().foreground(theme_color::Foreground),
+            text("Status:").caption().foreground(MutedForeground),
+            text!("{status}").body().foreground(Foreground),
         ))
         .spacing(8.0),
-        progress(progress_value.clone()).label(text("Load progress").caption()),
+        progress(web.progress()).label(text("Load progress").caption()),
     ))
     .spacing(5.0)
     .max_width(420.0)
@@ -168,17 +166,21 @@ fn toolbar(
 /// History, the redirect policy and JavaScript evaluation: what a native web
 /// view offers beyond navigation.
 #[cfg(not(target_arch = "wasm32"))]
-fn bridge_controls(allow_redirects: Binding<bool>) -> impl View {
+fn bridge_controls(allow_redirects: &Binding<bool>, web: &WebViewProxy) -> impl View + use<> {
     let js_result: Binding<Str> = binding("");
     vstack((
         hstack((
-            button("Back").action(|proxy: WebViewProxy| proxy.go_back()),
-            button("Forward").action(|proxy: WebViewProxy| proxy.go_forward()),
+            button("Back")
+                .action(|proxy: WebViewProxy| proxy.go_back())
+                .disabled(web.can_go_back().map(|can| !can)),
+            button("Forward")
+                .action(|proxy: WebViewProxy| proxy.go_forward())
+                .disabled(web.can_go_forward().map(|can| !can)),
             button("Reload").action(|proxy: WebViewProxy| proxy.refresh()),
             button("Stop").action(|proxy: WebViewProxy| proxy.stop()),
         ))
         .spacing(8.0),
-        Toggle::new(text("Allow redirects"), &allow_redirects),
+        Toggle::new(text("Allow redirects"), allow_redirects),
         button("Get Title (JS)")
             .style(ButtonStyle::Bordered)
             .action_async(
@@ -196,31 +198,16 @@ fn bridge_controls(allow_redirects: Binding<bool>) -> impl View {
             )
             .state(&js_result),
         hstack((
-            text("JS Result:")
-                .caption()
-                .foreground(theme_color::MutedForeground),
-            text!("{js_result}")
-                .body()
-                .foreground(theme_color::Foreground),
+            text("JS Result:").caption().foreground(MutedForeground),
+            text!("{js_result}").body().foreground(Foreground),
         ))
         .spacing(8.0),
     ))
     .spacing(5.0)
 }
 
-fn missing_controller_view() -> impl View {
-    vstack((
-        text("WebView not available on this backend.").title(),
-        "The native runtime did not install a WebViewController.",
-        "Run this example on a backend with WebView support.",
-    ))
-    .spacing(8.0)
-    .padding()
-}
-
 fn webview_playground() -> impl View {
     let status: Binding<Str> = binding("Idle");
-    let progress_value = Binding::f64(0.0);
     let address: Binding<Str> = binding("https://waterui.dev");
     let allow_redirects = Binding::bool(false);
 
@@ -245,52 +232,38 @@ fn webview_playground() -> impl View {
         });
     let open = open.on_event({
         let status = status.clone();
-        let progress_value = progress_value.clone();
         let address = address.clone();
         let allow_redirects = allow_redirects.clone();
         move |event| {
-            handle_webview_event(event, &status, &progress_value, &address, &allow_redirects)
+            handle_webview_event(event, &status, &address, &allow_redirects);
         }
     });
 
-    #[cfg(not(target_arch = "wasm32"))]
-    let bridge = bridge_controls(allow_redirects);
-    #[cfg(target_arch = "wasm32")]
-    let bridge = ();
-    open.with_proxy(move || toolbar(status, progress_value, address, bridge))
+    open.proxy_scope(move |page, web| {
+        #[cfg(not(target_arch = "wasm32"))]
+        let bridge = bridge_controls(&allow_redirects, &web);
+        #[cfg(target_arch = "wasm32")]
+        let bridge = ();
+        vstack((toolbar(&status, &address, &web, bridge), page))
+    })
 }
 
-#[derive(Debug)]
-struct WebViewDemo;
-
-impl View for WebViewDemo {
-    fn body(self, env: &Environment) -> impl View {
-        when(env.get::<WebViewController>().is_some(), webview_playground)
-            .otherwise(missing_controller_view)
-    }
-}
-
+/// The web view demo: a playground page with navigation, history and JavaScript controls.
 #[preview]
 pub fn demo() -> impl View {
-    WebViewDemo
+    webview_playground()
 }
+
+#[cfg(all(target_os = "linux", feature = "wpe"))]
+use waterui_browser_wpe as _;
 
 /// Builds the example with whichever engine this platform's `WebView` needs.
 ///
-/// Selecting the browser engine is the application's job, not the renderer's.
-/// Apple platforms, Android and GTK all bridge a system web engine, so nothing
-/// has to be linked there. Linux without `WebKitGTK` has none to bridge, so the
-/// app links `WaterUI`'s bundled WPE `WebKit` and installs it here — the same
-/// `WebView` code above then draws through it, unchanged.
-#[cfg_attr(
-    not(all(target_os = "linux", feature = "wpe")),
-    expect(
-        unused_mut,
-        reason = "only the platforms with no bridged web engine install one"
-    )
-)]
-pub fn app(mut env: Environment) -> App {
-    #[cfg(all(target_os = "linux", feature = "wpe"))]
-    waterui_browser_wpe::install(&mut env);
-    App::new(demo, env)
+/// Selecting the browser engine is the application's dependency choice, not
+/// view code's: Apple, Android, and GTK bridge their platform web engine, and
+/// Linux without `WebKitGTK` enables the `wpe` feature linking
+/// `waterui-browser-wpe` so the backend selects WPE at compile time.
+#[must_use]
+pub fn app(env: Environment) -> App<impl Windows> {
+    App::new(env).window(Window::new("", demo))
 }

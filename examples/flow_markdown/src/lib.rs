@@ -1,12 +1,11 @@
 //! Flow Markdown example.
 use std::time::Duration;
 
-use waterui::animation::Animation;
-use waterui::app::App;
+use waterui::app::{App, Windows};
 use waterui::prelude::flow_markdown::FlowMarkdownConfig;
 use waterui::prelude::*;
 use waterui::preview;
-use waterui::task::{sleep, spawn_local};
+use waterui::task::sleep;
 
 struct MarkdownDocument {
     title: &'static str,
@@ -35,9 +34,15 @@ const SECONDARY_CONTROL_WIDTH: f32 = 92.0;
 const WIDE_CONTROL_WIDTH: f32 = 152.0;
 const TOKEN_CONTROL_WIDTH: f32 = 172.0;
 
+/// Clamps a stream speed to `STREAM_CPS_MIN..=STREAM_CPS_MAX` as an unsigned rate.
+fn clamped_stream_cps(stream_cps: i32) -> u64 {
+    // The clamp's lower bound is positive, so the clamped rate is never negative.
+    u64::try_from(stream_cps.clamp(STREAM_CPS_MIN, STREAM_CPS_MAX))
+        .expect("clamped stream rate is non-negative")
+}
+
 fn stream_interval_ms(stream_cps: i32) -> u64 {
-    let cps = stream_cps.clamp(STREAM_CPS_MIN, STREAM_CPS_MAX) as u64;
-    let nanos = 1_000_000_000u64 / cps;
+    let nanos = 1_000_000_000u64 / clamped_stream_cps(stream_cps);
     (nanos / 1_000_000).max(8)
 }
 
@@ -57,7 +62,9 @@ fn normalized_document_index(index: i32) -> usize {
         "flow-markdown example requires at least one markdown document"
     );
 
-    index.rem_euclid(count as i32) as usize
+    let count = i32::try_from(count).expect("the markdown document table is tiny");
+    usize::try_from(index.rem_euclid(count))
+        .expect("rem_euclid by a positive count is non-negative")
 }
 
 fn current_document(index: i32) -> &'static MarkdownDocument {
@@ -73,12 +80,8 @@ fn current_document_title(index: i32) -> &'static str {
 }
 
 fn current_document_char_count(index: i32) -> i32 {
-    current_document_body(index).chars().count() as i32
-}
-
-fn cancel_stream(streaming: &Binding<bool>, stream_revision: &Binding<i32>) {
-    stream_revision.with_mut(|v| *v = (*v).wrapping_add(1));
-    streaming.set(false);
+    i32::try_from(current_document_body(index).chars().count())
+        .expect("a markdown document has fewer than i32::MAX characters")
 }
 
 fn reset_stream(markdown: &Binding<Str>, char_progress: &Binding<i32>) {
@@ -89,32 +92,29 @@ fn reset_stream(markdown: &Binding<Str>, char_progress: &Binding<i32>) {
 fn load_full_document(
     markdown: &Binding<Str>,
     char_progress: &Binding<i32>,
-    stream_revision: &Binding<i32>,
     streaming: &Binding<bool>,
     document_index: i32,
 ) {
-    cancel_stream(streaming, stream_revision);
+    streaming.set(false);
     let doc = current_document_body(document_index);
     markdown.set(Str::from_static(doc));
     char_progress.set(current_document_char_count(document_index));
 }
 
-fn start_character_stream(
+#[expect(
+    clippy::future_not_send,
+    reason = "task_for runs on the UI local executor and holds !Send Binding handles"
+)]
+async fn stream_document(
     markdown: Binding<Str>,
     char_progress: Binding<i32>,
-    stream_revision: Binding<i32>,
     streaming: Binding<bool>,
-    document_index: Binding<i32>,
+    document_index: i32,
     stream_cps: Binding<i32>,
 ) {
-    let revision = stream_revision.with_mut(|revision| {
-        *revision = (*revision).wrapping_add(1);
-        *revision
-    });
-    streaming.set(true);
     reset_stream(&markdown, &char_progress);
 
-    let document = current_document_body(document_index.snapshot());
+    let document = current_document_body(document_index);
     let char_end_offsets: Vec<usize> = document
         .char_indices()
         .map(|(start, ch)| start + ch.len_utf8())
@@ -124,25 +124,19 @@ fn start_character_stream(
         "flow-markdown example markdown document must not be empty"
     );
 
-    spawn_local(async move {
-        for (index, end_offset) in char_end_offsets.into_iter().enumerate() {
-            if stream_revision.snapshot() != revision {
-                return;
-            }
+    for (index, end_offset) in char_end_offsets.into_iter().enumerate() {
+        markdown.set(Str::from_static(&document[..end_offset]));
+        char_progress.set(
+            i32::try_from(index + 1)
+                .expect("a markdown document has fewer than i32::MAX characters"),
+        );
 
-            markdown.set(Str::from_static(&document[..end_offset]));
-            char_progress.set((index + 1) as i32);
+        let cps = clamped_stream_cps(stream_cps.snapshot());
+        let interval = Duration::from_nanos(1_000_000_000u64 / cps);
+        sleep(interval).await;
+    }
 
-            let cps = stream_cps.snapshot().clamp(STREAM_CPS_MIN, STREAM_CPS_MAX) as u64;
-            let interval = Duration::from_nanos(1_000_000_000u64 / cps);
-            sleep(interval).await;
-        }
-
-        if stream_revision.snapshot() == revision {
-            streaming.set(false);
-        }
-    })
-    .detach();
+    streaming.set(false);
 }
 
 /// The presets the picker cycles through, with the label it shows for each.
@@ -172,7 +166,7 @@ fn configured_flow_config(
     stream_cps: i32,
     token_fade_enabled: bool,
 ) -> FlowMarkdownConfig {
-    let cps = cps.clamp(8, 256) as u32;
+    let cps = u32::try_from(cps.clamp(8, 256)).expect("clamped token rate is non-negative");
     let batch_ms = stream_interval_ms(stream_cps).clamp(8, 40);
     let token_fade = token_fade_animation(stream_cps, token_fade_enabled);
     let text_policy = FlowAnimationPolicy::Typewriter {
@@ -211,41 +205,48 @@ struct StreamControl {
     document_index: Binding<i32>,
     char_progress: Binding<i32>,
     streaming: Binding<bool>,
-    stream_revision: Binding<i32>,
     stream_cps: Binding<i32>,
 }
 
+/// The flow-markdown example page: streaming controls over a Markdown document.
+///
+/// # Panics
+///
+/// Panics if the built-in markdown document table does not fit in an `i32`.
+// The page is one declarative view tree; splitting it would scatter the bindings
+// its controls share, which is what the example shows.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the example page is a single declarative view tree sharing its bindings"
+)]
 #[preview]
 pub fn demo() -> impl View {
     let markdown: Binding<Str> = Binding::container(Str::from_static(""));
     let document_index = Binding::i32(0);
     let char_progress = Binding::i32(0);
     let streaming = Binding::bool(false);
-    let stream_revision = Binding::i32(0);
     let stream_cps = Binding::i32(30);
     let animation_preset = Binding::i32(0);
     let animation_cps = Binding::i32(64);
     let token_fade_enabled = Binding::bool(true);
 
+    let stream_key = streaming.zip(&document_index);
     let control = StreamControl {
         markdown: markdown.clone(),
         document_index: document_index.clone(),
         char_progress: char_progress.clone(),
         streaming: streaming.clone(),
-        stream_revision: stream_revision.clone(),
         stream_cps: stream_cps.clone(),
     };
-    let document_title = document_index.clone().map(current_document_title);
+    let document_title = document_index.map(current_document_title);
     let document_number = document_index
-        .clone()
         .map(normalized_document_index)
         .map(|index| index + 1);
-    let document_char_count = document_index.clone().map(current_document_char_count);
-    let document_total = MARKDOWN_DOCUMENTS.len() as i32;
-    let stream_speed = stream_cps
-        .clone()
-        .map(|cps| cps.clamp(STREAM_CPS_MIN, STREAM_CPS_MAX));
-    let stream_status = streaming.clone().select("running", "idle");
+    let document_char_count = document_index.map(current_document_char_count);
+    let document_total =
+        i32::try_from(MARKDOWN_DOCUMENTS.len()).expect("the markdown document table is tiny");
+    let stream_speed = stream_cps.map(|cps| cps.clamp(STREAM_CPS_MIN, STREAM_CPS_MAX));
+    let stream_status = streaming.select("running", "idle");
     let flow_summary = animation_preset
         .zip(&animation_cps)
         .zip(&stream_cps)
@@ -269,14 +270,12 @@ pub fn demo() -> impl View {
             configured_flow_config(preset, cps, stream_cps, token_fade_enabled)
         })
         .computed();
-    let token_fade_label = token_fade_enabled
-        .clone()
-        .select("Token fade on", "Token fade off");
+    let token_fade_label = token_fade_enabled.select("Token fade on", "Token fade off");
     let document_title_text = document_title.clone();
-    let document_number_text = document_number.clone();
-    let char_progress_text = char_progress.clone();
-    let document_char_count_text = document_char_count.clone();
-    let stream_speed_text = stream_speed.clone();
+    let document_number_text = document_number;
+    let char_progress_text = char_progress;
+    let document_char_count_text = document_char_count;
+    let stream_speed_text = stream_speed;
     let stream_status_text = stream_status.clone();
     let flow_preset_text = flow_preset.clone();
     let flow_cps_text = flow_cps.clone();
@@ -290,7 +289,7 @@ pub fn demo() -> impl View {
             document_number = document_number_text,
             document_total = document_total
         )
-        .sub_headline(),
+        .subheadline(),
         text!(
             "LLM output progress: {char_progress}/{document_char_count} chars",
             char_progress = char_progress_text,
@@ -306,7 +305,6 @@ pub fn demo() -> impl View {
         hstack((
             button("Prev doc")
                 .action(|c: StreamControl| {
-                    cancel_stream(&c.streaming, &c.stream_revision);
                     *c.document_index.get_mut() -= 1;
                     reset_stream(&c.markdown, &c.char_progress);
                 })
@@ -314,7 +312,6 @@ pub fn demo() -> impl View {
                 .width(PRIMARY_CONTROL_WIDTH),
             button("Next doc")
                 .action(|c: StreamControl| {
-                    cancel_stream(&c.streaming, &c.stream_revision);
                     *c.document_index.get_mut() += 1;
                     reset_stream(&c.markdown, &c.char_progress);
                 })
@@ -326,23 +323,17 @@ pub fn demo() -> impl View {
             button("Start stream")
                 .bordered_prominent()
                 .action(|c: StreamControl| {
-                    start_character_stream(
-                        c.markdown.clone(),
-                        c.char_progress.clone(),
-                        c.stream_revision.clone(),
-                        c.streaming.clone(),
-                        c.document_index.clone(),
-                        c.stream_cps.clone(),
-                    );
+                    reset_stream(&c.markdown, &c.char_progress);
+                    c.streaming.set(true);
                 })
                 .state(&control)
-                .width(PRIMARY_CONTROL_WIDTH),
+                .width(PRIMARY_CONTROL_WIDTH)
+                .disabled(streaming.clone()),
             button("Load full")
                 .action(|c: StreamControl| {
                     load_full_document(
                         &c.markdown,
                         &c.char_progress,
-                        &c.stream_revision,
                         &c.streaming,
                         c.document_index.snapshot(),
                     );
@@ -353,7 +344,7 @@ pub fn demo() -> impl View {
         .spacing(8.0),
         button("Reset")
             .action(|c: StreamControl| {
-                cancel_stream(&c.streaming, &c.stream_revision);
+                c.streaming.set(false);
                 reset_stream(&c.markdown, &c.char_progress);
             })
             .state(&control)
@@ -415,9 +406,27 @@ pub fn demo() -> impl View {
         Divider,
         scroll(flow_markdown(markdown).configuration(flow_config).padding()).border(Grey, 1.0),
     ))
+    .task_for(
+        &stream_key,
+        |(active, doc_index): (bool, i32), c: StreamControl| async move {
+            if active {
+                stream_document(
+                    c.markdown,
+                    c.char_progress,
+                    c.streaming,
+                    doc_index,
+                    c.stream_cps,
+                )
+                .await;
+            }
+        },
+    )
+    .state(&control)
     .padding()
+    .snackbar_host()
 }
 
-pub fn app(env: Environment) -> App {
-    App::new(demo, env)
+/// Builds the flow-markdown example app.
+pub fn app(env: Environment) -> App<impl Windows> {
+    App::new(env).window(Window::new("", demo))
 }

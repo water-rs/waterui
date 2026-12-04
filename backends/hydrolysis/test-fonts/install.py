@@ -77,17 +77,35 @@ RELEASE_DOWNLOAD = re.compile(
 )
 
 
+USER_AGENT = "waterui-test-fonts/1.0"
+
+
 def github_request(url: str, token: str, accept: str) -> urllib.request.Request:
     """A request to `url` carrying `token`. The token is unredirected, so the
     signed storage URL an asset download redirects to never receives it."""
     request = urllib.request.Request(
-        url, headers={"Accept": accept, "X-GitHub-Api-Version": "2022-11-28"}
+        url,
+        headers={
+            "Accept": accept,
+            "User-Agent": USER_AGENT,
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
     )
     request.add_unredirected_header("Authorization", f"Bearer {token}")
     return request
 
 
-def download_request(url: str) -> str | urllib.request.Request:
+class RefuseRedirect(urllib.request.HTTPRedirectHandler):
+    """Fails an API lookup that redirects. GitHub redirects the API path of a
+    renamed or moved repository, and the unredirected token is not resent, so
+    following the redirect would fetch the pin anonymously and run into the
+    unauthenticated rate limit. The pin names the repository's current path."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise SystemExit(f"{req.full_url} redirects to {newurl}; pin the repository's current path")
+
+
+def download_request(url: str) -> urllib.request.Request:
     """What downloads `url`. With `GITHUB_TOKEN` set — every CI job exports
     its job token — GitHub-hosted files are fetched as authenticated traffic:
     a release download through the REST asset endpoint, a raw file with the
@@ -95,7 +113,7 @@ def download_request(url: str) -> str | urllib.request.Request:
     machine."""
     token = os.environ.get("GITHUB_TOKEN")
     if not token:
-        return url
+        return urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     if release := RELEASE_DOWNLOAD.fullmatch(url):
         owner, repo, tag, name = (urllib.parse.unquote(part) for part in release.groups())
         api = f"https://api.github.com/repos/{owner}/{repo}"
@@ -104,7 +122,8 @@ def download_request(url: str) -> str | urllib.request.Request:
             token,
             "application/vnd.github+json",
         )
-        assets = json.load(urllib.request.urlopen(lookup, timeout=120))["assets"]
+        opener = urllib.request.build_opener(RefuseRedirect)
+        assets = json.load(opener.open(lookup, timeout=120))["assets"]
         matching = [asset for asset in assets if asset["name"] == name]
         if len(matching) != 1:
             raise SystemExit(f"release {owner}/{repo}@{tag} has no single asset named {name}")
@@ -113,7 +132,7 @@ def download_request(url: str) -> str | urllib.request.Request:
         )
     if url.startswith("https://raw.githubusercontent.com/"):
         return github_request(url, token, "*/*")
-    return url
+    return urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
 
 
 def fetch(url: str, expected_sha256: str) -> bytes:
@@ -205,6 +224,10 @@ NOTO_CJK_UNICODES = {
 # Expected SHA-256 of every file this script writes — the byte-exact contract
 # the test fonts live under.
 EXPECTED = {
+    "Inter-Regular.ttf": "64f8be6e55c37e32ef03da99714bf3aa58b8f2099bfe4f759a7578e3b8291123",
+    "Inter-Medium.ttf": "1bda81124d6ae26ed16a7201e2bd93766af5a3b14faf79eea14d191ebbd41146",
+    "Inter-SemiBold.ttf": "0dc98e8aa59585394880f25ab89e6d915ad5134522e961b046ca51fad3a18255",
+    "Inter-Bold.ttf": "0cb1bc1335372d9e3a0cf6f5311c7cce87af90d2a777fdeec18be605a2a70bc1",
     "NotoSans-Regular.ttf": "f5f552c8c5edb61fe6efb824baf4d4de47b1a8689ab4925ff43f7bd6a4ebece5",
     "Roboto-Regular.ttf": "797e35f7f5d6020a5c6ea13b42ecd668bcfb3bbc4baa0e74773527e5b6cb3174",
     "Roboto-Medium.ttf": "7984aafeaf437899ce89b251d2875fc5048cb7d290152eac070239cca7ff726c",
@@ -557,7 +580,7 @@ def generate() -> None:
 
         # Roboto — the faces the `water` CLI ships to applications.
         roboto_zip = fetch(
-            "https://github.com/googlefonts/roboto/releases/download/v2.138/roboto-android.zip",
+            "https://github.com/googlefonts/roboto-2/releases/download/v2.138/roboto-android.zip",
             "c825453253f590cfe62557733e7173f9a421fff103b00f57d33c4ad28ae53baf",
         )
         for name in (
@@ -570,6 +593,16 @@ def generate() -> None:
 
         registry_path = OUT_DIR.parents[2] / "cli/src/project_model/assets/fonts.toml"
         registry = tomllib.loads(registry_path.read_text())
+        inter_origin = next(font for font in registry["font"] if font["name"] == "Inter")
+        inter_zip = fetch(inter_origin["url"], inter_origin["sha256"])
+        for name in (
+            "Inter-Regular.ttf",
+            "Inter-Medium.ttf",
+            "Inter-SemiBold.ttf",
+            "Inter-Bold.ttf",
+        ):
+            write_verified(name, zip_member(inter_zip, f"extras/ttf/{name}"))
+
         noto_origin = next(font for font in registry["font"] if font["name"] == "Noto Sans")
         noto_sans_zip = fetch(noto_origin["url"], noto_origin["sha256"])
         write_verified(
@@ -656,9 +689,9 @@ def generate() -> None:
         write_verified("NotoColorEmojiSubset.ttf", out.read_bytes())
 
         # DejaVuSansEmojiCoverage — the monochrome-emoji coverage face (the
-        # Ubuntu `fonts-dejavu-core` binary package, launchpad librarian).
+        # `fonts-dejavu-core` 2.37-2build1 package, immutable Launchpad Librarian URL).
         dejavu_deb = fetch(
-            "https://archive.ubuntu.com/ubuntu/pool/main/f/fonts-dejavu/fonts-dejavu-core_2.37-2build1_all.deb",
+            "https://launchpadlibrarian.net/524409029/fonts-dejavu-core_2.37-2build1_all.deb",
             "c33fe8bf33b50d99d6448804a090123b1bbba37d7a8703c630695676d110a47d",
         )
         dejavu = work / "DejaVuSans.ttf"

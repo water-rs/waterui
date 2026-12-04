@@ -13,12 +13,14 @@ use accesskit::{
 };
 use nami::Binding;
 use nami::Signal as _;
+use nami::collection::BindingList;
 use waterui::ViewExt as _;
-use waterui::accessibility::AccessibilityState;
-use waterui::component::list::{List, ListItem};
+use waterui::accessibility::{AccessibilityRole, AccessibilityState};
+use waterui::component::list::List;
 use waterui::component::progress::progress;
 use waterui::component::table::{col, table};
 use waterui::theme::color::Error;
+use waterui::widget::Divider;
 use waterui_controls::button::button;
 use waterui_controls::menu::{CommandExt as _, Menu};
 use waterui_controls::slider::slider;
@@ -32,12 +34,12 @@ use waterui_form::picker::date::DatePicker;
 use waterui_form::picker::{PickerStyle, picker};
 use waterui_form::secure::secure;
 use waterui_graphics::Color;
-use waterui_graphics::draw::Recorder;
 use waterui_graphics::gpu::{Context as GpuContext, Frame as GpuFrame};
-use waterui_graphics::{GpuContent, GpuContentView, RecordingResources, SceneContent, SceneView};
+#[cfg(hydrolysis_gpu)]
+use waterui_graphics::{GpuContent, GpuView};
 use waterui_layout::spacer::spacer;
 use waterui_layout::stack::{VStackLayout, hstack, vstack};
-use waterui_layout::{Divider, LazyContainer, scroll};
+use waterui_layout::{LazyContainer, scroll};
 use waterui_navigation::NavigationView;
 use waterui_navigation::tab::{Tab, Tabs};
 use waterui_navigation::{NavigationLink, NavigationSplitView, NavigationStack};
@@ -229,6 +231,67 @@ fn toggle_emits_and_click_flips() {
     let (_, switch_node) = find_by_label(&update, Role::Switch, "Airplane mode")
         .expect("the toggle vanished after its state changed");
     assert_eq!(switch_node.toggled(), Some(Toggled::True));
+}
+
+#[test]
+fn mixed_checkbox_publishes_mixed_and_click_resolves_to_on() {
+    use nami::SignalExt as _;
+
+    let items = Binding::container([true, false, false]);
+    let all = Binding::mapping(
+        &items,
+        |list| list.iter().all(|&done| done),
+        |source, on| source.set([on, on, on]),
+    );
+    let some_but_not_all = items
+        .map(|list| list.iter().any(|&done| done) && !list.iter().all(|&done| done))
+        .computed();
+    let all_for_view = all.clone();
+    let mixed_for_view = some_but_not_all.clone();
+
+    let mut runtime = mount(AnyViewBuilder::<AnyView>::new(move || {
+        AnyView::new(vstack((toggle("Select all", &all_for_view)
+            .checkbox()
+            .mixed(mixed_for_view.clone()),)))
+    }));
+
+    // Starts partially selected: mixed accessibility state.
+    let update = pumped(&mut runtime);
+    let (checkbox_id, checkbox_node) =
+        find_by_label(&update, Role::CheckBox, "Select all").expect("the checkbox is missing");
+    assert_eq!(checkbox_node.toggled(), Some(Toggled::Mixed));
+    assert!(checkbox_node.supports_action(Action::Click));
+
+    // Activating while mixed resolves the binding to `true`, selecting all items.
+    assert!(
+        act(&mut runtime, Action::Click, checkbox_id),
+        "Click on mixed checkbox changed nothing"
+    );
+    assert!(all.snapshot(), "activating a mixed checkbox must set true");
+    assert!(!some_but_not_all.snapshot());
+    assert_eq!(items.snapshot(), [true, true, true]);
+
+    let update = pumped(&mut runtime);
+    let (checkbox_id, checkbox_node) =
+        find_by_label(&update, Role::CheckBox, "Select all").expect("the checkbox vanished");
+    assert_eq!(checkbox_node.toggled(), Some(Toggled::True));
+
+    // Clicking again while checked clears all items to false (not mixed).
+    assert!(act(&mut runtime, Action::Click, checkbox_id));
+    assert!(!all.snapshot());
+    assert_eq!(items.snapshot(), [false, false, false]);
+
+    let update = pumped(&mut runtime);
+    let (_, checkbox_node) =
+        find_by_label(&update, Role::CheckBox, "Select all").expect("the checkbox vanished");
+    assert_eq!(checkbox_node.toggled(), Some(Toggled::False));
+
+    // Mutating one item back to true restores the mixed state reactively.
+    items.set([false, true, false]);
+    let update = pumped(&mut runtime);
+    let (_, checkbox_node) =
+        find_by_label(&update, Role::CheckBox, "Select all").expect("the checkbox vanished");
+    assert_eq!(checkbox_node.toggled(), Some(Toggled::Mixed));
 }
 
 #[test]
@@ -601,6 +664,55 @@ fn radio_picker_hidden_label_still_names_the_group() {
 }
 
 #[test]
+fn wheel_picker_emits_value_options_and_steps_selection() {
+    let selection = Binding::i32(0);
+    let selection_for_view = selection.clone();
+    let mut runtime = mount(AnyViewBuilder::<AnyView>::new(move || {
+        AnyView::new(vstack((picker(
+            "Unit",
+            vec![
+                text("Celsius").tag(0i32),
+                text("Fahrenheit").tag(1i32),
+                text("Kelvin").tag(2i32),
+            ],
+            &selection_for_view,
+        )
+        .wheel(),)))
+    }));
+
+    let update = pumped(&mut runtime);
+    let (wheel_id, wheel_node) =
+        find_by_label(&update, Role::ListBox, "Unit").expect("the wheel picker is missing");
+    assert_eq!(wheel_node.value(), Some("Celsius"));
+    let children = wheel_node.children();
+    assert_eq!(children.len(), 3);
+    assert_eq!(lookup(&update, children[0]).is_selected(), Some(true));
+    assert_eq!(lookup(&update, children[1]).is_selected(), Some(false));
+
+    assert!(
+        act(&mut runtime, Action::Increment, wheel_id),
+        "wheel Increment must advance selection"
+    );
+    assert_eq!(selection.snapshot(), 1);
+    let update = pumped(&mut runtime);
+    let (_, wheel_node) =
+        find_by_label(&update, Role::ListBox, "Unit").expect("the wheel picker is missing");
+    assert_eq!(wheel_node.value(), Some("Fahrenheit"));
+
+    assert!(
+        act(&mut runtime, Action::Click, children[2]),
+        "clicking a wheel option must select it"
+    );
+    assert_eq!(selection.snapshot(), 2);
+
+    assert!(
+        act(&mut runtime, Action::Decrement, wheel_id),
+        "wheel Decrement must step back"
+    );
+    assert_eq!(selection.snapshot(), 1);
+}
+
+#[test]
 fn date_picker_emits_and_set_value_edits() {
     let day = Binding::container(jiff::civil::date(2025, 1, 15));
     let day_for_view = day.clone();
@@ -782,10 +894,10 @@ fn a_clean_pump_publishes_no_tree_update() {
 fn list_emits_all_rows_and_scrolls() {
     let mut runtime = mount(AnyViewBuilder::<AnyView>::new(move || {
         AnyView::new(List::content((
-            || ListItem::new(text("Row 1")),
-            || ListItem::new(text("Row 2")),
-            || ListItem::new(text("Row 3")),
-            || ListItem::new(text("Row 4")),
+            || text("Row 1"),
+            || text("Row 2"),
+            || text("Row 3"),
+            || text("Row 4"),
         )))
     }));
 
@@ -847,8 +959,8 @@ fn list_emits_all_rows_and_scrolls() {
 fn list_rows_emit_content_subtree_and_derived_label() {
     let mut runtime = mount(AnyViewBuilder::<AnyView>::new(move || {
         AnyView::new(List::content((
-            || ListItem::new(hstack((text("Name"), spacer(), text("Value")))),
-            || ListItem::new(text("Plain")),
+            || hstack((text("Name"), spacer(), text("Value"))),
+            || text("Plain"),
         )))
     }));
 
@@ -904,7 +1016,7 @@ fn list_toggle_row_emits_actionable_switch() {
     let mut runtime = mount(AnyViewBuilder::<AnyView>::new(move || {
         let on_for_row = on_for_view.clone();
         AnyView::new(List::content((move || {
-            ListItem::new(toggle("Wi-Fi", &on_for_row).switch())
+            toggle("Wi-Fi", &on_for_row).switch()
         },)))
     }));
 
@@ -943,7 +1055,7 @@ fn list_toggle_row_emits_actionable_switch() {
 fn list_row_explicit_label_names_the_row() {
     let mut runtime = mount(AnyViewBuilder::<AnyView>::new(move || {
         AnyView::new(List::content((|| {
-            ListItem::new(text("content text").a11y_label("Row name"))
+            text("content text").a11y_label("Row name")
         },)))
     }));
 
@@ -972,7 +1084,7 @@ fn list_row_state_signal_hidden_removes_row_next_frame() {
     let mut runtime = mount(AnyViewBuilder::<AnyView>::new(move || {
         let state_for_row = state_for_view.clone();
         AnyView::new(List::content((move || {
-            ListItem::new(text("Hide me").a11y_state_signal(state_for_row.clone()))
+            text("Hide me").a11y_state(state_for_row.clone())
         },)))
     }));
 
@@ -991,12 +1103,111 @@ fn list_row_state_signal_hidden_removes_row_next_frame() {
 }
 
 #[test]
-fn table_emits_headers_cells_and_scrolls() {
+fn reactive_a11y_hidden_toggles_control_and_container_on_semantic_walk() {
+    let hidden = Binding::bool(true);
+    let hidden_for_view = hidden.clone();
     let mut runtime = mount(AnyViewBuilder::<AnyView>::new(move || {
-        AnyView::new(table([
-            col("Name", vec![text("Ada"), text("Grace")]),
-            col("Lang", vec![text("Rust"), text("COBOL")]),
-        ]))
+        let hidden_flag = hidden_for_view.clone();
+        AnyView::new(vstack((
+            button("Save")
+                .action(|| {})
+                .a11y_hidden(hidden_flag.clone()),
+            vstack((text("Details A"), text("Details B")))
+                .a11y_label("Section")
+                .a11y_role(AccessibilityRole::Group)
+                .a11y_hidden(hidden_flag),
+        )))
+    }));
+
+    let update = pumped(&mut runtime);
+    assert_rooted(&update);
+    assert!(
+        update
+            .nodes
+            .iter()
+            .all(|(_, node)| node.label() != Some("Save")
+                && node.label() != Some("Section")
+                && node.label() != Some("Details A")
+                && node.label() != Some("Details B")),
+        "hidden button and group must stay absent while hidden starts true"
+    );
+
+    hidden.set(false);
+    let update = pumped(&mut runtime);
+    assert!(
+        update
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Save")),
+        "button must appear on semantic walk when a11y_hidden flips false"
+    );
+    assert!(
+        update
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Section")),
+        "group must appear on semantic walk when a11y_hidden flips false"
+    );
+    assert!(
+        update
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Details A"))
+            && update
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Details B")),
+        "group children must appear on semantic walk when a11y_hidden flips false"
+    );
+
+    hidden.set(true);
+    let update = pumped(&mut runtime);
+    assert!(
+        update
+            .nodes
+            .iter()
+            .all(|(_, node)| node.label() != Some("Save")
+                && node.label() != Some("Section")
+                && node.label() != Some("Details A")
+                && node.label() != Some("Details B")),
+        "button and group must disappear on semantic walk when a11y_hidden flips back to true"
+    );
+}
+
+fn table_children_by_role<'a>(
+    update: &'a TreeUpdate,
+    table_node: &Node,
+    role: Role,
+) -> Vec<(accesskit::NodeId, &'a Node)> {
+    table_node
+        .children()
+        .iter()
+        .copied()
+        .map(|id| (id, lookup(update, id)))
+        .filter(|(_, node)| node.role() == role)
+        .collect()
+}
+
+#[test]
+fn table_emits_headers_cells_and_scrolls() {
+    use waterui_core::id::SelfId;
+
+    let mut runtime = mount(AnyViewBuilder::<AnyView>::new(move || {
+        let rows = vec![
+            SelfId::new(("Ada", "Rust")),
+            SelfId::new(("Grace", "COBOL")),
+        ];
+        AnyView::new(table(
+            rows,
+            (
+                col("Name", |row: &SelfId<(&str, &str)>| {
+                    text((*row).into_inner().0)
+                }),
+                col("Lang", |row: &SelfId<(&str, &str)>| {
+                    text((*row).into_inner().1)
+                }),
+            ),
+        ))
     }));
 
     let update = pumped(&mut runtime);
@@ -1006,77 +1217,144 @@ fn table_emits_headers_cells_and_scrolls() {
     assert!(table_node.supports_action(Action::ScrollLeft));
     assert!(table_node.supports_action(Action::ScrollRight));
     assert_eq!(table_node.scroll_x(), Some(0.0));
-    let children = table_node.children();
+    assert_eq!(table_node.row_count(), Some(2));
+    assert_eq!(table_node.column_count(), Some(2));
     assert_eq!(
-        children.len(),
-        6,
-        "two column headers plus four cells must be the table's semantic children"
+        table_node.children().len(),
+        4,
+        "two column headers plus two rows must be the table's semantic children"
     );
-    let headers: Vec<&Node> = children
-        .iter()
-        .map(|id| lookup(&update, *id))
-        .filter(|node| node.role() == Role::ColumnHeader)
-        .collect();
+
+    let headers = table_children_by_role(&update, table_node, Role::ColumnHeader);
     assert_eq!(headers.len(), 2);
-    assert_eq!(headers[0].label(), Some("Name"));
-    assert_eq!(headers[1].label(), Some("Lang"));
-    let cells: Vec<&Node> = children
+    assert_eq!(headers[0].1.label(), Some("Name"));
+    assert_eq!(headers[1].1.label(), Some("Lang"));
+
+    let rows = table_children_by_role(&update, table_node, Role::Row);
+    assert_eq!(rows.len(), 2, "two data rows must be emitted");
+    let cells: Vec<&Node> = rows
         .iter()
-        .map(|id| lookup(&update, *id))
+        .flat_map(|(_, row)| row.children().iter().map(|id| lookup(&update, *id)))
         .filter(|node| node.role() == Role::Cell)
         .collect();
-    assert_eq!(
-        cells.len(),
-        4,
-        "every cell exists in the semantic tree — there is no viewport to virtualize"
-    );
+    assert_eq!(cells.len(), 4, "every cell exists under its row");
     let labels: Vec<Option<&str>> = cells.iter().map(|cell| cell.label()).collect();
     for expected in ["Ada", "Grace", "Rust", "COBOL"] {
         assert!(
             labels.contains(&Some(expected)),
-            "cell {expected:?} is missing from the semantic tree"
+            "cell {expected:?} missing"
         );
     }
 
-    assert!(
-        act(&mut runtime, Action::ScrollDown, table_id),
-        "ScrollDown changed nothing"
-    );
+    assert!(act(&mut runtime, Action::ScrollDown, table_id));
     let update = pumped(&mut runtime);
     let (_, table_node) = find_only(&update, Role::Table).expect("the table vanished");
-    assert!(
-        table_node
-            .scroll_y()
-            .expect("the table must keep reporting its scroll offset")
-            > 0.0,
-        "ScrollDown did not move the scroll offset"
-    );
+    assert!(table_node.scroll_y().expect("scroll_y missing") > 0.0);
 
-    // The semantic scroll domain is measured in cells on both axes;
-    // ScrollRight moves the bound horizontal offset directly.
-    assert!(
-        act(&mut runtime, Action::ScrollRight, table_id),
-        "ScrollRight changed nothing"
-    );
+    assert!(act(&mut runtime, Action::ScrollRight, table_id));
     let update = pumped(&mut runtime);
     let (_, table_node) = find_only(&update, Role::Table).expect("the table vanished");
-    assert!(
-        table_node
-            .scroll_x()
-            .expect("the table must keep reporting its horizontal offset")
-            > 0.0,
-        "ScrollRight did not move the horizontal offset"
-    );
-    assert!(
-        act(&mut runtime, Action::ScrollLeft, table_id),
-        "ScrollLeft changed nothing"
-    );
+    assert!(table_node.scroll_x().expect("scroll_x missing") > 0.0);
+
+    assert!(act(&mut runtime, Action::ScrollLeft, table_id));
     let update = pumped(&mut runtime);
     let (_, table_node) = find_only(&update, Role::Table).expect("the table vanished");
+    assert_eq!(table_node.scroll_x(), Some(0.0));
+}
+
+#[test]
+fn selectable_sortable_table_with_non_text_cell_works() {
+    use accesskit::SortDirection as AccessKitSortDirection;
+    use waterui::Color;
+    use waterui::component::table::{SortDirection, Table, TableColumn, TableSort};
+    use waterui_core::id::Identifiable;
+
+    #[derive(Clone)]
+    struct Person {
+        id: u64,
+        name: &'static str,
+    }
+    impl Identifiable for Person {
+        type Id = u64;
+        fn id(&self) -> Self::Id {
+            self.id
+        }
+    }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PersonSort {
+        Name,
+    }
+
+    let people = BindingList::from(vec![
+        Person { id: 1, name: "Ada" },
+        Person {
+            id: 2,
+            name: "Grace",
+        },
+    ]);
+    let selection = Binding::container(Some(1_u64));
+    let sort_order = Binding::container(Some(TableSort::ascending(PersonSort::Name)));
+    let (sel_view, sort_view) = (selection.clone(), sort_order.clone());
+
+    let mut runtime = mount(AnyViewBuilder::<AnyView>::new(move || {
+        AnyView::new(
+            Table::new(
+                people.clone(),
+                (
+                    TableColumn::new("Name", |p: &Person| text(p.name)).sortable(PersonSort::Name),
+                    TableColumn::new("Swatch", |p: &Person| {
+                        let swatch = if p.id == 1 {
+                            Color::srgb(0, 128, 255)
+                        } else {
+                            Color::srgb(255, 128, 0)
+                        };
+                        swatch.size(24.0, 24.0)
+                    }),
+                ),
+            )
+            .selection(&sel_view)
+            .sort_order(&sort_view),
+        )
+    }));
+
+    let update = pumped(&mut runtime);
+    let (_, table_node) = find_only(&update, Role::Table).expect("the table is missing");
+    let headers = table_children_by_role(&update, table_node, Role::ColumnHeader);
+    assert_eq!(headers.len(), 2);
+    assert!(headers[0].1.supports_action(Action::Click));
     assert_eq!(
-        table_node.scroll_x(),
-        Some(0.0),
-        "ScrollLeft did not return the horizontal offset to the start"
+        headers[0].1.sort_direction(),
+        Some(AccessKitSortDirection::Ascending)
+    );
+    assert!(!headers[1].1.supports_action(Action::Click));
+    assert_eq!(headers[1].1.sort_direction(), None);
+
+    let rows = table_children_by_role(&update, table_node, Role::Row);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].1.is_selected(), Some(true));
+    assert_eq!(rows[1].1.is_selected(), Some(false));
+    assert!(rows[1].1.supports_action(Action::Click));
+
+    let (second_row_id, name_header_id) = (rows[1].0, headers[0].0);
+    assert!(act(&mut runtime, Action::Click, second_row_id));
+    assert_eq!(selection.snapshot(), Some(2));
+    let update = pumped(&mut runtime);
+    let (_, table_node) = find_only(&update, Role::Table).expect("the table vanished");
+    let updated_rows = table_children_by_role(&update, table_node, Role::Row);
+    assert_eq!(updated_rows[0].1.is_selected(), Some(false));
+    assert_eq!(updated_rows[1].1.is_selected(), Some(true));
+
+    assert!(act(&mut runtime, Action::Click, name_header_id));
+    assert_eq!(
+        sort_order.snapshot(),
+        Some(TableSort::new(PersonSort::Name, SortDirection::Descending))
+    );
+    let update = pumped(&mut runtime);
+    let (_, table_node) = find_only(&update, Role::Table).expect("the table vanished");
+    let updated_headers = table_children_by_role(&update, table_node, Role::ColumnHeader);
+    assert_eq!(
+        updated_headers[0].1.sort_direction(),
+        Some(AccessKitSortDirection::Descending)
     );
 }
 
@@ -1087,10 +1365,10 @@ fn tabs_emit_tab_list_and_click_selects() {
     let mut runtime = mount(AnyViewBuilder::<AnyView>::new(move || {
         AnyView::new(Tabs::new(
             &selection_for_view,
-            vec![
+            (
                 Tab::new("First", || NavigationView::new("One", text("one"))),
                 Tab::new("Second", || NavigationView::new("Two", text("two"))),
-            ],
+            ),
         ))
     }));
 
@@ -1206,7 +1484,7 @@ fn scroll_view_emits_and_scroll_actions_move_offset() {
 #[test]
 fn badge_emits_count_beside_content() {
     let mut runtime = mount(AnyViewBuilder::<AnyView>::new(move || {
-        AnyView::new(waterui::component::badge::Badge::new(3, text("Inbox")))
+        AnyView::new(waterui::component::badge::Badge::new(3_u32, text("Inbox")))
     }));
 
     let update = pumped(&mut runtime);
@@ -1268,7 +1546,7 @@ fn tab_traverses_the_semantic_tree_and_activation_dispatches_click() {
             button("First").action(move || tapped.set(true)),
             toggle("Mode", &on_for_view).switch(),
             field("Name", &value_for_view),
-            button("Last"),
+            button("Last").action(|| {}),
         )))
     }));
 
@@ -1685,66 +1963,163 @@ fn segmented_picker_hidden_label_still_names_the_group() {
     );
 }
 
-/// A scene that names itself — the label the semantic tree has to offer its
-/// `Image` node, since a scene reaches the tree as anonymous fills.
-struct Chart;
-
-impl SceneContent for Chart {
-    fn build_scene(
-        &mut self,
-        _recorder: &mut Recorder,
-        _resources: &mut RecordingResources<'_>,
-        _width: f32,
-        _height: f32,
-    ) -> bool {
-        false
-    }
-
-    fn accessibility_label(&self) -> Option<String> {
-        Some("weekly chart".to_string())
-    }
-
-    fn rebuild_for_engine(&mut self) {}
-}
-
 #[test]
-fn scene_view_emits_an_image_leaf_with_its_content_label() {
+fn canvas_emits_an_image_leaf_with_its_offered_label() {
     let mut runtime = mount(AnyViewBuilder::<AnyView>::new(move || {
-        AnyView::new(SceneView::new(Chart))
+        AnyView::new(
+            waterui_graphics::canvas::Canvas::new(|_cx| {})
+                .offered_label(waterui_core::Str::from("weekly chart")),
+        )
     }));
 
     let update = pumped(&mut runtime);
     let (_, image_node) =
-        find_only(&update, Role::Image).expect("the scene view must emit an Image leaf");
+        find_only(&update, Role::Image).expect("the canvas must emit an Image leaf");
     assert_eq!(image_node.label(), Some("weekly chart"));
+}
+
+#[test]
+fn canvas_accessibility_children_emit_under_container_and_keep_stable_ids() {
+    use nami::{SignalExt as _, binding};
+    use waterui_accessibility::{AccessibilityChildren, AccessibilityRole, AccessibilityState};
+    use waterui_core::layout::{Point, Rect, Size};
+    use waterui_graphics::canvas::{AccessibilityElement, Canvas};
+
+    let order = binding(vec![(10_u64, "Alpha", "10"), (20_u64, "Beta", "20")]);
+    let mut runtime = mount(AnyViewBuilder::<AnyView>::new({
+        let order = order.clone();
+        move || {
+            let order = order.clone();
+            AnyView::new(
+                Canvas::new(move |cx| {
+                    cx.each(
+                        order,
+                        |item: &(u64, &'static str, &'static str)| item.0,
+                        |cx, item| {
+                            let id = item.snapshot().0;
+                            cx.accessibility(
+                                AccessibilityElement::new(
+                                    id,
+                                    Rect::new(Point::new(0.0, 0.0), Size::new(20.0, 20.0)),
+                                    AccessibilityRole::Button,
+                                )
+                                .label(item.map(|entry| Str::from_static(entry.1)))
+                                .value(item.map(|entry| Str::from_static(entry.2)))
+                                .state(AccessibilityState::new().selected(id == 20)),
+                            );
+                        },
+                    );
+                })
+                .offered_label(Str::from("Sales"))
+                .offered_value(Str::from("2 items")),
+            )
+        }
+    }));
+
+    let update = pumped(&mut runtime);
+    let (_, container) =
+        find_only(&update, Role::Group).expect("canvas with children defaults to Group container");
+    assert_eq!(container.label(), Some("Sales"));
+    assert_eq!(container.value(), Some("2 items"));
+    assert_eq!(container.children().len(), 2);
+
+    let alpha_id = container.children()[0];
+    let beta_id = container.children()[1];
+    let alpha = update
+        .nodes
+        .iter()
+        .find_map(|(id, node)| (*id == alpha_id).then_some(node))
+        .expect("Alpha child node present");
+    let beta = update
+        .nodes
+        .iter()
+        .find_map(|(id, node)| (*id == beta_id).then_some(node))
+        .expect("Beta child node present");
+    assert_eq!(alpha.label(), Some("Alpha"));
+    assert_eq!(alpha.value(), Some("10"));
+    assert_eq!(beta.label(), Some("Beta"));
+    assert_eq!(beta.value(), Some("20"));
+    assert_eq!(beta.is_selected(), Some(true));
+
+    // Reordering keeps each child's stable AccessKit NodeId intact.
+    order.set(vec![(20, "Beta", "25"), (10, "Alpha", "10")]);
+    let reordered = pumped(&mut runtime);
+    let (_, container) =
+        find_only(&reordered, Role::Group).expect("container remains present after reorder");
+    assert_eq!(container.children(), &[beta_id, alpha_id]);
+    let beta_updated = reordered
+        .nodes
+        .iter()
+        .find_map(|(id, node)| (*id == beta_id).then_some(node))
+        .expect("Beta retains its stable NodeId");
+    assert_eq!(beta_updated.value(), Some("25"));
+
+    // `.a11y_children(ExcludeDescendants)` suppresses child elements and keeps a single leaf.
+    let mut excluded_runtime = mount(AnyViewBuilder::<AnyView>::new(move || {
+        AnyView::new(
+            Canvas::new(|cx| {
+                cx.accessibility(
+                    AccessibilityElement::new(
+                        1,
+                        Rect::from_size(Size::new(10.0, 10.0)),
+                        AccessibilityRole::Button,
+                    )
+                    .label("Hidden child"),
+                );
+            })
+            .offered_label(Str::from("Collapsed"))
+            .a11y_children(AccessibilityChildren::ExcludeDescendants),
+        )
+    }));
+    let excluded = pumped(&mut excluded_runtime);
+    let (_, leaf) = find_only(&excluded, Role::Image).expect("excluded canvas stays an Image leaf");
+    assert_eq!(leaf.label(), Some("Collapsed"));
+    assert_eq!(leaf.children(), []);
 }
 
 /// A GPU surface whose view names itself and reports its own semantic content —
 /// the pair of answers its `Image` node has to publish, since a surface reaches
-/// the tree as bare pixels.
+/// the tree as bare pixels. Only a build with the `gpu` feature realizes the
+/// leaf; without it the leaf is refused by name (`cpu_refusals`).
+#[cfg(hydrolysis_gpu)]
 struct GpuChart;
 
+#[cfg(hydrolysis_gpu)]
 impl GpuContent for GpuChart {
+    type Params = ();
+
     fn setup(&mut self, _gpu: &GpuContext<'_>) {}
 
     fn render(&mut self, _frame: &mut GpuFrame<'_>) {}
 }
 
+#[cfg(hydrolysis_gpu)]
 #[test]
 fn gpu_surface_emits_an_image_leaf_with_its_label_and_value() {
+    use nami::{SignalExt as _, binding};
+
+    let reading = binding(42);
+    let value = reading.map(|percent| Str::from(format!("{percent}%")));
     let mut runtime = mount(AnyViewBuilder::<AnyView>::new(move || {
         AnyView::new(
-            GpuContentView::new(GpuChart)
-                .labeled("weekly chart")
-                .described("up 12% week over week"),
+            GpuView::new(GpuChart)
+                .offered_label(Str::from("Battery"))
+                .offered_value(value.clone()),
         )
     }));
 
     let update = pumped(&mut runtime);
     let (_, image_node) =
         find_only(&update, Role::Image).expect("the gpu surface must emit an Image leaf");
-    assert_eq!(image_node.label(), Some("weekly chart"));
-    assert_eq!(image_node.value(), Some("up 12% week over week"));
+    assert_eq!(image_node.label(), Some("Battery"));
+    assert_eq!(image_node.value(), Some("42%"));
+
+    reading.set(85);
+    let updated = pumped(&mut runtime);
+    let (_, updated_image) =
+        find_only(&updated, Role::Image).expect("the gpu surface must update its Image leaf");
+    assert_eq!(updated_image.label(), Some("Battery"));
+    assert_eq!(updated_image.value(), Some("85%"));
 }
 
 #[test]
@@ -1797,7 +2172,7 @@ fn focused_binding_moves_ui_focus_and_tree_focus() {
         AnyView::new(vstack((
             field("Name", &name_for_view).focused(&focus, Field::Name),
             field("Email", &email_for_view).focused(&focus, Field::Email),
-            button("Done"),
+            button("Done").action(|| {}),
         )))
     }));
 
@@ -1852,4 +2227,200 @@ fn focused_binding_moves_ui_focus_and_tree_focus() {
     assert_eq!(update.focus, name_node);
     assert_eq!(runtime.focused_ui_node(), Some(name_node));
     assert_eq!(focus.snapshot(), Some(Field::Name));
+}
+
+#[test]
+fn a_tap_region_over_a_composite_derives_its_label_from_the_content() {
+    let mut runtime = mount(AnyViewBuilder::<AnyView>::new(move || {
+        AnyView::new(vstack((
+            hstack((text("Alpha"), text("Beta"))).on_tap(|| {}),
+        )))
+    }));
+    let update = pumped(&mut runtime);
+    assert_rooted(&update);
+    find_by_label(&update, Role::Button, "Alpha Beta")
+        .expect("the tap region's button takes its composite content's label");
+}
+
+#[test]
+fn a_tap_region_names_itself_from_its_content_as_it_is_now() {
+    let name = Binding::container(Str::from("Alpha"));
+    let shown = name.clone();
+    let mut runtime = mount(AnyViewBuilder::<AnyView>::new(move || {
+        AnyView::new(vstack((
+            hstack((text(shown.clone()), text("Beta"))).on_tap(|| {}),
+        )))
+    }));
+    let update = pumped(&mut runtime);
+    find_by_label(&update, Role::Button, "Alpha Beta")
+        .expect("the tap region's button takes its composite content's label");
+
+    name.set(Str::from("Gamma"));
+    let update = pumped(&mut runtime);
+    find_by_label(&update, Role::Button, "Gamma Beta")
+        .expect("the label follows the content's current text");
+}
+
+#[test]
+fn provided_semantics_node_supports_and_dispatches_on_activate() {
+    use core::any::Any;
+    use core::cell::Cell;
+    use std::rc::Rc;
+    use waterui::accessibility::AccessibilityRole;
+    use waterui_backend_core::ProvidedSemantics;
+    use waterui_core::{Computed, Native, NativeView, View};
+
+    struct DummyProvided {
+        activated: Rc<Cell<u32>>,
+    }
+
+    impl NativeView for DummyProvided {
+        fn realize_provided(self, context: &mut dyn Any, _env: &Environment) -> Result<(), Self> {
+            let Some(semantics) = context.downcast_mut::<ProvidedSemantics>() else {
+                return Err(self);
+            };
+            let activated = Rc::clone(&self.activated);
+            *semantics = ProvidedSemantics::new()
+                .with_role(AccessibilityRole::Button)
+                .with_label(Computed::constant(Str::from_static("Embedded Control")))
+                .with_on_activate(move || {
+                    activated.set(activated.get() + 1);
+                });
+            Ok(())
+        }
+    }
+
+    impl View for DummyProvided {
+        fn body(self, _env: &Environment) -> impl View {
+            Native::new(self)
+        }
+    }
+
+    let activated = Rc::new(Cell::new(0));
+    let activated_for_view = Rc::clone(&activated);
+    let mut runtime = mount(AnyViewBuilder::<AnyView>::new(move || {
+        AnyView::new(DummyProvided {
+            activated: Rc::clone(&activated_for_view),
+        })
+    }));
+
+    let update = pumped(&mut runtime);
+    let (node_id, node) = find_by_label(&update, Role::Button, "Embedded Control")
+        .expect("ProvidedSemantics must emit its role and label on SemanticRuntime");
+    assert!(
+        node.supports_action(Action::Click),
+        "ProvidedSemantics with on_activate must advertise Click"
+    );
+    assert!(act(&mut runtime, Action::Click, node_id));
+    assert_eq!(activated.get(), 1);
+}
+
+#[test]
+fn async_button_is_single_flight_and_reports_busy_and_disabled_in_a11y_tree() {
+    use core::cell::{Cell, RefCell};
+    use core::future::Future;
+    use core::pin::Pin;
+    use core::task::{Context, Poll, Waker};
+    use std::rc::Rc;
+
+    struct Gate {
+        ready: Cell<bool>,
+        waker: RefCell<Option<Waker>>,
+    }
+    impl Gate {
+        fn new() -> Rc<Self> {
+            Rc::new(Self {
+                ready: Cell::new(false),
+                waker: RefCell::new(None),
+            })
+        }
+        fn complete(&self) {
+            self.ready.set(true);
+            if let Some(waker) = self.waker.borrow_mut().take() {
+                waker.wake();
+            }
+        }
+    }
+    struct Wait(Rc<Gate>);
+    impl Future for Wait {
+        type Output = ();
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            if self.0.ready.get() {
+                Poll::Ready(())
+            } else {
+                *self.0.waker.borrow_mut() = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+
+    for pending_first in [false, true] {
+        let saving = Binding::bool(false);
+        let calls = Rc::new(Cell::new(0u32));
+        let gate = Rc::new(RefCell::new(Gate::new()));
+
+        let saving_view = saving.clone();
+        let calls_view = Rc::clone(&calls);
+        let gate_view = Rc::clone(&gate);
+        let mut runtime = mount(AnyViewBuilder::<AnyView>::new(move || {
+            let calls_inner = Rc::clone(&calls_view);
+            let gate_inner = Rc::clone(&gate_view);
+            let handler = move || {
+                calls_inner.set(calls_inner.get() + 1);
+                let g = Rc::clone(&gate_inner.borrow());
+                async move {
+                    Wait(g).await;
+                }
+            };
+            if pending_first {
+                AnyView::new(button("Save").pending(&saving_view).action_async(handler))
+            } else {
+                AnyView::new(button("Save").action_async(handler).pending(&saving_view))
+            }
+        }));
+
+        let update = pumped(&mut runtime);
+        let (node_id, node) =
+            find_by_label(&update, Role::Button, "Save").expect("Save button must exist");
+        assert!(!node.is_busy());
+        assert!(!node.is_disabled());
+        assert!(node.supports_action(Action::Click));
+
+        // Activate via accessibility Click -> enters pending/busy/disabled immediately.
+        assert!(act(&mut runtime, Action::Click, node_id));
+        assert_eq!(calls.get(), 1);
+        assert!(saving.snapshot());
+
+        let update = pumped(&mut runtime);
+        let (busy_id, busy_node) =
+            find_by_label(&update, Role::Button, "Save").expect("Save button stays in tree");
+        assert!(
+            busy_node.is_busy(),
+            "async button must report busy in accessibility tree while in flight"
+        );
+        assert!(
+            busy_node.is_disabled(),
+            "async button must report disabled in accessibility tree while in flight"
+        );
+        assert!(
+            !busy_node.supports_action(Action::Click),
+            "busy async button must not advertise Click action"
+        );
+        assert!(
+            !act(&mut runtime, Action::Click, busy_id),
+            "clicking busy async button must be ignored"
+        );
+        assert_eq!(calls.get(), 1);
+
+        // Complete the gate and pump so the runtime's local executor finishes
+        // the future and updates the accessibility tree.
+        gate.borrow().complete();
+        let update = pumped(&mut runtime);
+        assert!(!saving.snapshot());
+        let (_, ready_node) =
+            find_by_label(&update, Role::Button, "Save").expect("Save button still exists");
+        assert!(!ready_node.is_busy());
+        assert!(!ready_node.is_disabled());
+        assert!(ready_node.supports_action(Action::Click));
+    }
 }

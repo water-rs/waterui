@@ -9,8 +9,11 @@
 //! The app's own `cdylib` registers its app factory from `JNI_OnLoad`:
 //!
 //! ```ignore
-//! hydrolysis::android::register_app(|| {
-//!     (build_app(), Rc::new(Material3::defaults()) as Rc<dyn Style>)
+//! hydrolysis::android::register_app(|env| {
+//!     let mut env = waterui::configure_environment!(env);
+//!     let style = Rc::new(Material3::defaults()) as Rc<dyn Style>;
+//!     style.install_tokens(&mut env);
+//!     (build_app(env), style)
 //! });
 //! ```
 //!
@@ -29,20 +32,34 @@
 mod accessibility;
 #[cfg(hydrolysis_gpu_painter)]
 mod gpu;
-mod host;
+pub(crate) mod host;
+#[cfg(hydrolysis_hwui_gpu)]
+pub(crate) mod hosted_gpu;
 #[cfg(hydrolysis_hwui)]
 mod hwui;
 mod ime;
 pub(crate) mod jni;
+#[cfg(hydrolysis_gpu)]
+mod native_window;
 mod platform_views;
 mod preview;
+#[cfg(hydrolysis_gpu_painter)]
+mod startup;
+#[cfg(hydrolysis_video_plane)]
+pub(crate) mod video_plane;
 
 use std::rc::Rc;
 use std::sync::OnceLock;
 
+use super::window::RootWindows;
 use tracing::level_filters::LevelFilter;
 use tracing_log::AsLog;
-use waterui::app::App;
+#[cfg(feature = "menu")]
+use waterui_backend_core::app::DeclaredMenuBar;
+#[cfg(not(feature = "menu"))]
+use waterui_backend_core::app::NoMenuBar;
+use waterui_backend_core::app::{App, AppMenuBar, AppParts, Windows};
+use waterui_core::{Environment, contract_violation};
 
 pub use preview::register_preview;
 
@@ -57,10 +74,22 @@ pub(super) type AndroidTextEngine = crate::text::ParleyEngine;
 
 /// The app factory the Kotlin host instantiates per session create.
 ///
-/// A factory is a plain `Fn()` — the app cdylib registers it once at
-/// `JNI_OnLoad`, and every `nativeCreateSession` calls it again so a
-/// recreated activity gets a fresh `App`, not a reused tree.
-type AppFactory = Box<dyn Fn() -> (App, Rc<dyn crate::Style>) + Send + Sync>;
+/// The app cdylib registers it once at `JNI_OnLoad`, and every
+/// `nativeCreateSession` invokes it with the assembled Android host
+/// environment so a recreated activity gets a fresh `App`, not a reused tree.
+type AppFactory = Box<dyn Fn(Environment) -> InstantiatedApp + Send + Sync>;
+
+#[cfg(feature = "menu")]
+pub(super) type AndroidMenuBar = Option<DeclaredMenuBar>;
+#[cfg(not(feature = "menu"))]
+pub(super) type AndroidMenuBar = NoMenuBar;
+
+/// One application the factory instantiated: its parts, with the windows
+/// already collected into the roots this host holds, and its style.
+pub(crate) type InstantiatedApp = (
+    AppParts<RootWindows<AndroidTextEngine>, AndroidMenuBar>,
+    Rc<dyn crate::Style>,
+);
 
 static APP_FACTORY: OnceLock<AppFactory> = OnceLock::new();
 
@@ -68,16 +97,31 @@ static APP_FACTORY: OnceLock<AppFactory> = OnceLock::new();
 /// cdylib's `JNI_OnLoad` — before that, `nativeCreateSession` fails with an
 /// explicit error rather than mounting an empty window.
 ///
-/// # Panics
-/// Panics when called a second time: the factory is a singleton.
-pub fn register_app(factory: impl Fn() -> (App, Rc<dyn crate::Style>) + Send + Sync + 'static) {
-    let factory: AppFactory = Box::new(factory);
+/// Calling it a second time breaks the contract: the factory is a singleton,
+/// so a debug build panics and a release build logs the violation and keeps
+/// the first factory.
+pub fn register_app<W: Windows, M: AppMenuBar>(
+    factory: impl Fn(Environment) -> (App<W, M>, Rc<dyn crate::Style>) + Send + Sync + 'static,
+) {
+    let factory: AppFactory = Box::new(move |env| {
+        let (app, style) = factory(env);
+        let parts = app.into_parts();
+        let env = parts.env().clone();
+        let parts = parts.map_windows(|windows| RootWindows::collect(windows, &env));
+        #[cfg(feature = "menu")]
+        let parts =
+            parts.map_menu_bar(|menu_bar| menu_bar.into_declared().map(DeclaredMenuBar::new));
+        #[cfg(not(feature = "menu"))]
+        let parts = parts.map_menu_bar(|_| NoMenuBar);
+        (parts, style)
+    });
     // `register_app` may run on a non-UI JNI thread; the factory moves to
     // the UI thread on the first create.
-    assert!(
-        APP_FACTORY.set(factory).is_ok(),
-        "hydrolysis android: register_app was called twice"
-    );
+    if APP_FACTORY.set(factory).is_err() {
+        contract_violation!(
+            "hydrolysis android: register_app was called twice; the first factory is kept"
+        );
+    }
 }
 
 /// Installs Android logging once: `log` records (wgpu, ndk) and `tracing`
@@ -164,14 +208,20 @@ fn android_log(message: &[u8]) {
     }
 }
 
-/// The registered factory's next `(App, Style)` pair — the entry point the
+/// The registered factory's next application, taken apart with its windows
+/// in the form this host holds them, and its style — the entry point the
 /// session-create path calls on the UI thread.
-pub(crate) fn instantiate_app() -> (App, Rc<dyn crate::Style>) {
-    let factory = APP_FACTORY.get().unwrap_or_else(|| {
-        panic!(
+///
+/// `None` after a [`contract_violation!`] when no app was registered: the
+/// app cdylib must call `hydrolysis::android::register_app` from
+/// `JNI_OnLoad`.
+pub(crate) fn instantiate_app(env: Environment) -> Option<InstantiatedApp> {
+    let Some(factory) = APP_FACTORY.get() else {
+        contract_violation!(
             "hydrolysis android: no app registered — the app cdylib must call \
-             hydrolysis::android::register_app from JNI_OnLoad"
-        )
-    });
-    factory()
+             hydrolysis::android::register_app from JNI_OnLoad; no session is created"
+        );
+        return None;
+    };
+    Some(factory(env))
 }

@@ -1,12 +1,19 @@
 mod collection_update;
+// Suites that drive the GPU painter itself — its device, GPU-content views,
+// filters or backdrop shaders — run on builds that have it.
+mod frame_rate_vote;
+#[cfg(hydrolysis_gpu_painter)]
 mod frame_work;
-mod slider_size_indicator;
+mod slider_look;
+mod slider_repaint;
 use super::*;
 use crate::text::{Affinity, TextEngine as _, TextLayout as _, TextPosition};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::future::Future;
 use std::rc::Rc;
+#[cfg(hydrolysis_gpu_painter)]
+use std::rc::Weak;
 use std::sync::mpsc;
 
 use executor_core::LocalExecutor;
@@ -14,31 +21,62 @@ use executor_core::async_task::{self, AsyncTask, Runnable};
 
 #[cfg(all(feature = "accessibility", not(target_arch = "wasm32")))]
 mod anchored_overlay;
+#[cfg(hydrolysis_gpu_painter)]
 mod animation_slots;
 mod change_animation;
 mod chrome_primitives;
+#[cfg(hydrolysis_gpu_painter)]
 mod chrome_safe_area;
 #[cfg(all(feature = "accessibility", not(target_arch = "wasm32")))]
 mod context_menu_occlusion;
 #[cfg(all(feature = "accessibility", not(target_arch = "wasm32")))]
 mod context_menu_presentation;
+#[cfg(all(
+    feature = "toggle",
+    feature = "menu",
+    feature = "slider",
+    feature = "picker",
+    feature = "stepper",
+    feature = "text-field",
+    feature = "date-picker"
+))]
+mod control_size;
+#[cfg(hydrolysis_cpu_painter)]
+mod cpu_refusals;
+#[cfg(hydrolysis_software_surface)]
+mod cpu_window_present;
 mod drag_drop;
 #[cfg(all(feature = "accessibility", not(target_arch = "wasm32")))]
 mod dynamic_remeasure;
-#[cfg(not(target_arch = "wasm32"))]
+// The patch-free capture this pins is an applied filter's, which both
+// Cherenkov painters realize.
+#[cfg(all(hydrolysis_cherenkov, not(target_arch = "wasm32")))]
 mod emoji_atlas;
+// Drives the GPU mirror's `SurfaceTree`, the sampler the GPU painter runs.
+#[cfg(hydrolysis_gpu_painter)]
+mod content_effect;
+#[cfg(hydrolysis_gpu_painter)]
+mod engine_motion;
 mod gesture_buttons;
 mod gesture_capture;
 mod gesture_env;
 mod gesture_retention;
 mod gesture_surface;
+#[cfg(hydrolysis_gpu_painter)]
+mod glass_background;
+#[cfg(hydrolysis_gpu_painter)]
 mod gpu_surface_direct;
+#[cfg(hydrolysis_gpu_painter)]
 mod gpu_surface_idle;
+#[cfg(hydrolysis_gpu_painter)]
 mod gpu_surface_input;
 mod group_opacity;
 mod image_ingest;
+#[cfg(hydrolysis_gpu_painter)]
 mod ime;
 mod interaction_state;
+#[cfg(all(feature = "accessibility", not(target_arch = "wasm32")))]
+mod interactive_dynamics;
 #[cfg(all(feature = "accessibility", not(target_arch = "wasm32")))]
 mod layer_occlusion;
 mod layout_contract;
@@ -50,29 +88,42 @@ mod list_row_focus;
 mod list_row_hit;
 #[cfg(all(feature = "accessibility", not(target_arch = "wasm32")))]
 mod list_row_metrics;
+mod list_swipe_frames;
 #[cfg(feature = "accessibility")]
 mod list_table_scroll_frames;
 #[cfg(all(feature = "accessibility", not(target_arch = "wasm32")))]
 mod list_visibility;
+#[cfg(hydrolysis_gpu_painter)]
 mod material;
+#[cfg(hydrolysis_gpu_painter)]
 mod material_chrome;
+#[cfg(hydrolysis_gpu_painter)]
 mod material_group;
 #[cfg(all(feature = "accessibility", not(target_arch = "wasm32")))]
 mod menu_shortcuts;
 mod mid_flush_subview;
+#[cfg(hydrolysis_gpu_painter)]
 pub mod mirror;
+#[cfg(all(feature = "accessibility", not(target_arch = "wasm32")))]
+mod nav_tabs_look;
 mod navigation_back;
+#[cfg(hydrolysis_gpu_painter)]
 mod navigation_layers;
 mod navigation_text_input;
 #[cfg(all(feature = "accessibility", not(target_arch = "wasm32")))]
 mod nested_menu_dispatch;
 mod opacity_binding;
+#[cfg(hydrolysis_cherenkov)]
+mod paint_mask;
+mod painted;
+#[cfg(hydrolysis_gpu_painter)]
 mod perf_full_rebuild;
 mod perf_scroll;
 #[cfg(not(target_arch = "wasm32"))]
 mod popup_frame;
 #[cfg(all(feature = "accessibility", not(target_arch = "wasm32")))]
 mod popup_windows;
+mod progress_looks;
 #[cfg(all(feature = "accessibility", not(target_arch = "wasm32")))]
 mod registrations;
 mod render_identity;
@@ -83,16 +134,28 @@ mod scene_offer;
 #[cfg(feature = "accessibility")]
 mod scroll_frames;
 mod scroll_hit_clip;
+mod segmented_look;
 #[cfg(all(feature = "accessibility", not(target_arch = "wasm32")))]
 mod semantic_runtime;
+#[cfg(hydrolysis_cherenkov)]
+mod shader_paint;
 mod shadow;
+mod shadow_border_signals;
+mod stepper_look;
 #[cfg(all(feature = "accessibility", not(target_arch = "wasm32")))]
 mod structural_transitions;
 #[cfg(all(feature = "accessibility", not(target_arch = "wasm32")))]
 mod tab_item_layout;
 mod teardown_order;
+mod text_field_look;
 mod text_ink;
 mod text_measure_direction;
+#[cfg(all(feature = "accessibility", not(target_arch = "wasm32")))]
+mod text_selectable;
+mod text_wrap_width;
+mod toggle_glass;
+mod toggle_looks;
+#[cfg(hydrolysis_gpu_painter)]
 mod top_edge;
 mod touch_scroll;
 mod tree;
@@ -104,45 +167,110 @@ mod when_payload;
 mod window_background;
 #[cfg(not(target_arch = "wasm32"))]
 mod window_mount;
-use kurbo::{Affine, BezPath, Point, Rect, RoundedRectRadii};
-use waterui::gesture::{DragGesture, GestureObserver, MagnificationGesture};
+use crate::theme::{FloatingOverride, FloatingStyle};
+use kurbo::{Affine, Point, Rect, Size};
+use waterui::gesture::{
+    DragEvent, DragGesture, GestureObserver, MagnificationEvent, MagnificationGesture,
+};
 use waterui::interaction::InteractionState;
 use waterui::prelude::text;
-use waterui::style::FloatingStyle;
+use waterui::widget::Divider;
 use waterui::{Binding, Color, Computed, Signal, SignalExt as _, ViewExt as _};
-use waterui_canvas::Canvas;
-use waterui_controls::ControlSize;
-use waterui_controls::button::{ButtonStyle, button};
+use waterui_controls::button::button;
 use waterui_controls::label::{LabelDisplayMode, label};
 use waterui_controls::slider::slider;
 #[cfg(feature = "accessibility")]
 use waterui_controls::text_field::field;
-use waterui_controls::toggle::{ToggleStyle, toggle};
+use waterui_controls::toggle::toggle;
 use waterui_form::picker::PickerStyle;
 #[cfg(feature = "accessibility")]
 use waterui_form::picker::{Picker, color::ColorPicker, date::DatePicker};
+use waterui_graphics::canvas::Canvas;
+use waterui_layout::scroll;
 use waterui_layout::stack::{VStackLayout, hstack, vstack, zstack};
-use waterui_layout::{Divider, scroll};
 #[cfg(feature = "accessibility")]
 use waterui_navigation::NavigationView;
 #[cfg(feature = "accessibility")]
-use waterui_navigation::tab::{NativeTabStyle, Tab, TabsLayout};
+use waterui_navigation::tab::{Tab, TabStyle, Tabs};
 
+#[cfg(feature = "list")]
+use crate::testing::plain_list_look;
 use crate::theme::WidgetTheme;
 use crate::theme::{
-    BadgeMetrics, ButtonMetrics, DividerMetrics, InputFieldMetrics, InteractionFocusBinding,
-    InteractionMotion, ListMetrics, ModalInteraction, NavigationMetrics, NavigationMotion,
-    PickerMetrics, ProgressIndicatorStyle, ProgressMetrics, ProgressMotion, RadioIndicatorState,
-    RadioSelectionMotion, SliderMetrics, SliderValueIndicatorMetrics, StepperEnd, StepperMetrics,
-    TabItemGeometry, TabItemLayout, TableMetrics, TabsMetrics, TextCaretMotion,
-    TextContextMenuMetrics, ToggleMetrics, WidgetInteractionState,
+    BadgeLook, ButtonLook, ButtonSpec, Chrome, CornerShape, Custom, DragMapping, Driven, Elevation,
+    FocusIndicator, HitRegion, IndicatorLook, InputFieldMetrics, InteractionFocusBinding,
+    InteractionMotion, Knob, Label, LinearProgressLook, ListLook, ListSpec, MenuLayout, MenuLook,
+    MenuPickerLook, MenuSpec, ModalInteraction, Motion, NavigationBarLook, NavigationSpec,
+    PickerSpec, PressFeedback, ProgressControl, ProgressSpec, RadioGroupLook, ScrollIndicatorLook,
+    SliderLayout, SliderLook, SliderSpec, StateLayer, StepperLook, StepperSpec, Surface,
+    TabItemGeometry, TabItemLayout, TableLook, TabsLook, TabsSpec, TextCaretMotion, TextFieldLook,
+    TextFieldSpec, ToggleSpec, ValueIndicator,
 };
-use waterui_core::EasingCurve;
+use crate::theme::{CheckboxLook, SwitchDrag, SwitchLook};
+use cherenkov_record::{
+    BackdropShaderSource, CaptureClass, ContainerRecipe, ContentShader, ContentShaderSource, Draw,
+    GroupMember, MaterialCapture, MaterialEffect, MaterialRegistry, MaterialShader, Paint, Shadow,
+    SharedLive, WorkingColor,
+};
 use waterui_core::handler::SharedAction;
-use waterui_graphics::draw::{
-    BackdropShaderSource, CaptureClass, Draw, MaterialCapture, MaterialEffect, MaterialRegistry,
-    MaterialShader, Paint, Recorder, Shadow, SharedLive, WorkingColor,
-};
+use waterui_text::font::Font;
+
+/// A view realized into a retained node and measured through it — the path
+/// layout measures every child on.
+pub(super) struct Realized {
+    renderer: HydrolysisRenderer<ParleyEngine>,
+    node: RenderNode<ParleyEngine>,
+    env: Environment,
+}
+
+impl Realized {
+    pub(super) fn new(view: impl View, env: &Environment) -> Self {
+        Self::with_renderer(view, env, test_renderer())
+    }
+
+    pub(super) fn with_theme(
+        view: impl View,
+        env: &Environment,
+        theme: &Rc<dyn WidgetTheme>,
+    ) -> Self {
+        Self::with_renderer(
+            view,
+            env,
+            HydrolysisRenderer::with_engine(
+                Rc::clone(theme),
+                ParleyEngine::system(FontFamilyResolution::Strict),
+            ),
+        )
+    }
+
+    pub(super) fn with_renderer(
+        view: impl View,
+        env: &Environment,
+        mut renderer: HydrolysisRenderer<ParleyEngine>,
+    ) -> Self {
+        let node = RenderNode::build(AnyView::new(view), env, &mut renderer);
+        Self {
+            renderer,
+            node,
+            env: env.clone(),
+        }
+    }
+
+    pub(super) fn measure(&mut self, proposal: ProposalSize) -> ViewDimensions {
+        self.node.prepare_for_measure(&mut self.renderer);
+        let theme = self.renderer.theme();
+        self.node
+            .measure(&mut self.renderer.state, &self.env, &theme, proposal)
+    }
+
+    pub(super) fn intrinsic(&mut self) -> LayoutSize {
+        self.measure(ProposalSize::UNSPECIFIED).size
+    }
+
+    pub(super) fn stretch_axis(&self) -> StretchAxis {
+        self.node.stretch()
+    }
+}
 
 fn test_renderer() -> HydrolysisRenderer<crate::text::ParleyEngine> {
     test_renderer_with_theme(MinimalTestTheme::default())
@@ -214,12 +342,16 @@ struct TestLocalExecutor {
 /// its teardown race — the runnable cannot be dropped on the waker's thread
 /// (async-task's `spawn_local` thread check) and must not wait for
 /// thread-local teardown.
-struct ParkedRunnables {
-    #[expect(
-        dead_code,
-        reason = "held for its Drop — empties the parked queue while thread-locals are alive"
-    )]
+pub(super) struct ParkedRunnables {
     rx: mpsc::Receiver<Runnable>,
+}
+
+impl ParkedRunnables {
+    pub(super) fn drain(&self) {
+        while let Ok(runnable) = self.rx.try_recv() {
+            runnable.run();
+        }
+    }
 }
 
 impl LocalExecutor for TestLocalExecutor {
@@ -276,9 +408,9 @@ fn themed_test_environment() -> Environment {
 /// point is that a scheme flip re-resolves them, the way a platform
 /// appearance flip does on a live runner.
 pub fn test_environment_with_scheme(
-    scheme: impl nami::signal::IntoComputed<waterui::theme::ColorScheme>,
+    scheme: impl nami::signal::IntoSignal<waterui::theme::ColorScheme>,
 ) -> Environment {
-    let _ = executor_core::try_init_global_executor(native_executor::NativeExecutor::new());
+    waterui_backend_core::task::init_global_executor();
     let mut env = Environment::new();
     crate::theme::install_theme_tokens(&mut env, None, scheme);
     crate::localization::install(&mut env);
@@ -301,6 +433,7 @@ pub fn test_environment_with_scheme(
 /// The member layer ids of every backdrop membership the frame's nodes
 /// hold, flush order — including the members inside filtered groups, which
 /// the walk descends into.
+#[cfg(hydrolysis_gpu_painter)]
 pub fn material_layers(runtime: &crate::HeadlessRuntime) -> Vec<cherenkov::LayerId> {
     struct Members(Vec<cherenkov::LayerId>);
     impl<E: crate::text::TextEngine> mount::layers::LayerVisitor<E> for Members {
@@ -320,6 +453,7 @@ pub fn material_layers(runtime: &crate::HeadlessRuntime) -> Vec<cherenkov::Layer
     members.0
 }
 
+#[cfg(hydrolysis_gpu_painter)]
 pub fn mounted_anchor_parent_children(
     runtime: &crate::HeadlessRuntime,
     scope: std::num::NonZeroU64,
@@ -361,6 +495,7 @@ pub fn mounted_anchor_parent_children(
     visitor.children
 }
 
+#[cfg(hydrolysis_gpu_painter)]
 pub fn inner_layers(runtime: &crate::HeadlessRuntime) -> Vec<cherenkov::LayerId> {
     struct Inner(Vec<cherenkov::LayerId>);
     impl<E: crate::text::TextEngine> mount::layers::LayerVisitor<E> for Inner {
@@ -381,6 +516,7 @@ pub fn inner_layers(runtime: &crate::HeadlessRuntime) -> Vec<cherenkov::LayerId>
 }
 
 /// The window's mount — the test renders one window.
+#[cfg(hydrolysis_gpu_painter)]
 pub fn window_mount(
     runtime: &crate::HeadlessRuntime,
 ) -> &mount::Mount<cherenkov_gpu::Gpu, crate::text::ParleyEngine> {
@@ -392,7 +528,29 @@ pub fn window_mount(
         .mount
 }
 
+/// Swaps the window host's engine-surface link for `surface` and returns
+/// the link it held: swapping in `Weak::new()` stands in for a surface
+/// dropped during the window's commit, swapping the returned link back
+/// restores it.
+#[cfg(hydrolysis_gpu_painter)]
+pub fn swap_host_surface(
+    runtime: &mut crate::HeadlessRuntime,
+    surface: Weak<cherenkov::Surface<cherenkov_gpu::Gpu>>,
+) -> Weak<cherenkov::Surface<cherenkov_gpu::Gpu>> {
+    std::mem::replace(
+        &mut runtime
+            .renderer_mut()
+            .cherenkov_window
+            .as_mut()
+            .expect("the frame installed into a window")
+            .host
+            .surface,
+        surface,
+    )
+}
+
 /// The window's backdrop-group table — the test renders one window.
+#[cfg(hydrolysis_gpu_painter)]
 pub fn mounts(
     runtime: &crate::HeadlessRuntime,
 ) -> &mount::backdrop::MaterialBackdropGroups<cherenkov::BackdropGroup, crate::text::ParleyEngine> {
@@ -400,6 +558,7 @@ pub fn mounts(
 }
 
 /// The engine's current backdrop-capture bytes.
+#[cfg(hydrolysis_gpu_painter)]
 pub fn capture_bytes(runtime: &crate::HeadlessRuntime) -> u64 {
     runtime
         .renderer()
@@ -418,15 +577,6 @@ pub fn capture_bytes(runtime: &crate::HeadlessRuntime) -> u64 {
 /// coordinates. Tests read it back via `env.get::<BadgeDrawLog>()`.
 #[derive(Clone, Default)]
 pub struct BadgeDrawLog(pub Rc<RefCell<Vec<Rect>>>);
-
-#[derive(Clone, Copy)]
-struct RecursivelyErasedView;
-
-impl View for RecursivelyErasedView {
-    fn body(self, _env: &Environment) -> impl View {
-        AnyView::new(self)
-    }
-}
 
 #[derive(Clone)]
 struct EmitsDuringSignalSubscription<T> {
@@ -501,33 +651,20 @@ fn subscribed_snapshot_preserves_registration_animation_metadata() {
     clippy::float_cmp,
     reason = "the snapshot is the signal's stored literal read back untouched; any drift means the read went through arithmetic it must not"
 )]
-fn animated_scalar_subscribes_before_reading_its_snapshot() {
+fn wrapper_motion_subscribes_before_reading_its_snapshot() {
     let signal = registration_signal(0.25, nami::watcher::Context::from(0.25));
-    let mut renderer = test_renderer();
-    let owner = Rc::new(());
+    let renderer = test_renderer();
 
-    let resolved = renderer.resolve_owned_scalar(
+    let motion = super::mount::motion::Motion::new(
         &signal,
-        &owner,
-        usize::MAX,
-        cherenkov_record::tree::RATE_FAST,
+        f64::from,
+        renderer.frame_signals(),
+        Rc::clone(renderer.placement_clock()),
+        Box::new(|| {}),
+        false,
     );
 
-    assert_eq!(resolved, 0.25);
-    assert!(signal.subscribed.get());
-}
-
-#[test]
-fn toggle_progress_subscribes_before_reading_its_snapshot() {
-    let signal = registration_signal(false, nami::watcher::Context::from(false));
-    let mut renderer = test_renderer();
-    let owner = Rc::new(());
-
-    let (progress, selected) =
-        renderer.resolve_toggle_progress(&signal, &owner, Animation::linear(Duration::ZERO));
-
-    approx::assert_relative_eq!(progress, 0.0);
-    assert!(!selected);
+    assert_eq!(motion.target(), 0.25);
     assert!(signal.subscribed.get());
 }
 
@@ -619,7 +756,7 @@ fn labeled_toggle_keeps_label_activation_out_of_switch_visual_interaction() {
     assert_eq!(
         switch_interaction
             .sample_waves(renderer.frame_instant())
-            .latest()
+            .last()
             .and_then(|wave| wave.origin),
         Some(switch_point),
         "switch ripple must originate inside the switch control"
@@ -644,91 +781,6 @@ fn bit(source: &Binding<u8>, bit: u8) -> Binding<bool> {
     )
 }
 
-/// Regression for #2232: toggles whose bindings share a `SignalIdentity` must
-/// still own their thumb-progress animation slots. Two switches bound to
-/// mappings minted at one call site — the shape of the inspector's channel
-/// toggles — used to collapse onto one slot, so the off switch drew at the
-/// on switch's progress.
-#[test]
-fn toggles_sharing_a_mapping_call_site_draw_their_own_thumb_progress() {
-    let toggle_draws = Rc::new(RefCell::new(Vec::new()));
-    let theme = MinimalTestTheme {
-        toggle_switch_draws: Rc::clone(&toggle_draws),
-        ..Default::default()
-    };
-    let mut renderer = test_renderer_with_theme(theme);
-    let env = test_environment();
-    let bounds = Rect::new(0.0, 0.0, 160.0, 160.0);
-    let s = Binding::container(0b01_u8);
-
-    // The collision the test exists for: both bindings carry one identity.
-    assert_eq!(
-        bit(&s, 1).identity(),
-        bit(&s, 2).identity(),
-        "same-site mappings must share a SignalIdentity for this test to cover the bug"
-    );
-
-    let draw_progress = |toggle_draws: &Rc<RefCell<Vec<ToggleSwitchDraw>>>| {
-        let mut frame = toggle_draws.borrow_mut().drain(..).collect::<Vec<_>>();
-        frame.sort_by(|a, b| a.0.y0.total_cmp(&b.0.y0));
-        frame
-            .iter()
-            .map(|(_, progress, selected)| (*progress, *selected))
-            .collect::<Vec<_>>()
-    };
-
-    capture_root_window(
-        &mut renderer,
-        vstack((
-            toggle("A", &bit(&s, 1)).switch(),
-            toggle("B", &bit(&s, 2)).switch(),
-        )),
-        &env,
-        bounds,
-    );
-    let first = draw_progress(&toggle_draws);
-    approx::assert_relative_eq!(first[0].0, 1.0);
-    assert!(first[0].1, "A is bound to an on bit");
-    approx::assert_relative_eq!(first[1].0, 0.0);
-    assert!(!first[1].1, "B is bound to an off bit");
-
-    // Toggling B animates only B's slot: mid-animation A still draws 1.0
-    // while B is in flight toward 1.0 (100ms linear in MinimalTestTheme).
-    let started = renderer.frame_instant();
-    bit(&s, 2).set(true);
-    renderer.set_frame_instant(started + Duration::from_millis(50));
-    capture_root_window(
-        &mut renderer,
-        vstack((
-            toggle("A", &bit(&s, 1)).switch(),
-            toggle("B", &bit(&s, 2)).switch(),
-        )),
-        &env,
-        bounds,
-    );
-    let mid = draw_progress(&toggle_draws);
-    approx::assert_relative_eq!(mid[0].0, 1.0);
-    assert!(
-        mid[1].0 > 0.0 && mid[1].0 < 1.0,
-        "B's thumb must be mid-animation, got {}",
-        mid[1].0
-    );
-
-    renderer.set_frame_instant(started + Duration::from_millis(200));
-    capture_root_window(
-        &mut renderer,
-        vstack((
-            toggle("A", &bit(&s, 1)).switch(),
-            toggle("B", &bit(&s, 2)).switch(),
-        )),
-        &env,
-        bounds,
-    );
-    let finished = draw_progress(&toggle_draws);
-    approx::assert_relative_eq!(finished[0].0, 1.0);
-    approx::assert_relative_eq!(finished[1].0, 1.0);
-}
-
 fn empty_selection_menu() -> nami::Computed<Vec<ResolvedMenuItem>> {
     nami::Computed::new(Vec::new())
 }
@@ -739,6 +791,7 @@ fn text_field_model(value: &str, line_limit: Option<usize>) -> TextInputModel {
         line_limit,
         selection_menu: empty_selection_menu(),
         on_submit: None,
+        input: crate::renderer::text_editing::TextInputOptions::default(),
     }
 }
 
@@ -747,6 +800,8 @@ fn secure_field_model(value: &str) -> TextInputModel {
     secure.set(value.to_owned());
     TextInputModel::SecureField {
         value: Binding::container(secure),
+        on_submit: None,
+        input: crate::renderer::text_editing::TextInputOptions::password_default(),
     }
 }
 
@@ -765,6 +820,7 @@ fn text_input_target(
         text_bounds: Rect::ZERO,
         text_clip_bounds: Rect::ZERO,
         content_alpha: 1.0,
+        paints: None,
         layout: ParleyEngine::system(FontFamilyResolution::Strict).empty_layout(),
         display_text: waterui_core::Str::default(),
         display_layout: ParleyEngine::system(FontFamilyResolution::Strict).empty_layout(),
@@ -774,6 +830,7 @@ fn text_input_target(
         model,
         selection,
         env: test_environment(),
+        show_context_menu: HydrolysisRenderer::<ParleyEngine>::show_text_context_menu,
         key_handlers: None,
         focus_binding: None,
         #[cfg(feature = "accessibility")]
@@ -782,29 +839,19 @@ fn text_input_target(
 }
 
 #[test]
-fn measure_layout_dimensions_collects_alignment_keys_from_wrapper_layouts() {
+fn a_stack_collects_alignment_keys_from_wrapper_layouts() {
+    use waterui_layout::container::FixedContainer;
     let env = test_environment();
-    let theme: Rc<dyn WidgetTheme> = Rc::new(MinimalTestTheme::default());
-    let child = normalize_layout_view(
-        AnyView::new(().size(20.0, 10.0).horizontal_alignment_guide(
-            HorizontalAlignment::Leading,
-            |dimensions: &ViewDimensions| dimensions.size.width * 0.5,
-        )),
-        &env,
-    );
+    let child = AnyView::new(().size(20.0, 10.0).horizontal_alignment_guide(
+        HorizontalAlignment::Leading,
+        |dimensions: &ViewDimensions| dimensions.size.width * 0.5,
+    ));
     let layout = VStackLayout {
         alignment: HorizontalAlignment::Leading,
         spacing: Computed::constant(0.0),
     };
-    let mut state = HydroState::new(ParleyEngine::system(FontFamilyResolution::Strict));
-    let dimensions = measure_layout_dimensions(
-        &layout,
-        [&child],
-        ProposalSize::UNSPECIFIED,
-        &mut state,
-        &env,
-        &theme,
-    );
+    let dimensions = Realized::new(FixedContainer::new(layout, vec![child]), &env)
+        .measure(ProposalSize::UNSPECIFIED);
 
     assert_eq!(
         dimensions.explicit_horizontal(HorizontalAlignment::Leading),
@@ -812,8 +859,8 @@ fn measure_layout_dimensions_collects_alignment_keys_from_wrapper_layouts() {
     );
 }
 
-/// A plain `FixedContainer` — normalization's form, before `body` wraps its
-/// layout in `DirectionalLayout` — must still resolve explicit horizontal
+/// A plain `FixedContainer` — before `body` wraps its layout in
+/// `DirectionalLayout` — must still resolve explicit horizontal
 /// guides against the placements `DirectionalLayout` produces: under RTL the
 /// leading-aligned child sits on the trailing edge, so a guide anchored in
 /// its frame mirrors to `width - offset`.
@@ -824,24 +871,20 @@ fn plain_fixed_container_measurement_mirrors_guides_under_rtl() {
     let mut env = test_environment();
     env.insert(LayoutDirection::RightToLeft);
     let theme: Rc<dyn WidgetTheme> = Rc::new(MinimalTestTheme::default());
-    let view = normalize_layout_view(
-        AnyView::new(FixedContainer::new(
-            VStackLayout {
-                alignment: HorizontalAlignment::Leading,
-                spacing: Computed::constant(0.0),
-            },
-            vec![
-                AnyView::new(().size(20.0, 10.0).horizontal_alignment_guide(
-                    HorizontalAlignment::Leading,
-                    |dimensions: &ViewDimensions| dimensions.size.width * 0.5,
-                )),
-                AnyView::new(().size(100.0, 10.0)),
-            ],
-        )),
-        &env,
-    );
-    let mut state = HydroState::new(ParleyEngine::system(FontFamilyResolution::Strict));
-    let dimensions = measure_view_dimensions(&view, &mut state, &env, &theme);
+    let view = AnyView::new(FixedContainer::new(
+        VStackLayout {
+            alignment: HorizontalAlignment::Leading,
+            spacing: Computed::constant(0.0),
+        },
+        vec![
+            AnyView::new(().size(20.0, 10.0).horizontal_alignment_guide(
+                HorizontalAlignment::Leading,
+                |dimensions: &ViewDimensions| dimensions.size.width * 0.5,
+            )),
+            AnyView::new(().size(100.0, 10.0)),
+        ],
+    ));
+    let dimensions = Realized::with_theme(view, &env, &theme).measure(ProposalSize::UNSPECIFIED);
 
     // Under RTL the 20-wide leading child mirrors to the trailing edge —
     // placed at `width - 20`, so its mid-child guide resolves at
@@ -854,63 +897,29 @@ fn plain_fixed_container_measurement_mirrors_guides_under_rtl() {
 }
 
 #[test]
-fn layout_normalization_does_not_charge_metadata_depth_to_component_recursion() {
-    let env = test_environment();
-    let mut view = AnyView::new(text("Leaf"));
-    for _ in 0..80 {
-        view = AnyView::new(view.opacity(1.0));
-    }
-
-    let normalized = normalize_layout_view(view, &env);
-
-    assert!(normalized.is::<Metadata<Opacity>>());
-}
-
-#[test]
-#[should_panic(expected = "hydrolysis layout normalization exceeded recursion budget")]
-fn layout_normalization_still_rejects_recursive_component_bodies() {
-    let env = test_environment();
-
-    let _ = normalize_layout_view(AnyView::new(RecursivelyErasedView), &env);
-}
-
-#[test]
 fn scale_metadata_is_layout_transparent() {
     let env = test_environment();
-    let theme: Rc<dyn WidgetTheme> = Rc::new(MinimalTestTheme::default());
     let scale = Binding::f32(1.0);
-    let view = normalize_layout_view(
-        AnyView::new(
-            ().size(80.0, 80.0)
-                .scale(scale.clone(), scale.clone())
-                .min_height(120.0),
-        ),
+    let mut realized = Realized::new(
+        ().size(80.0, 80.0).scale(scale.clone()).min_height(120.0),
         &env,
     );
 
-    let mut state = HydroState::new(ParleyEngine::system(FontFamilyResolution::Strict));
-    let initial = measure_view_dimensions(&view, &mut state, &env, &theme).size;
-
+    let initial = realized.intrinsic();
     scale.set(2.0);
-    let mut state = HydroState::new(ParleyEngine::system(FontFamilyResolution::Strict));
-    let scaled = measure_view_dimensions(&view, &mut state, &env, &theme).size;
+    let scaled = realized.intrinsic();
 
     assert_eq!(initial, LayoutSize::new(80.0, 120.0));
     assert_eq!(scaled, initial);
 }
 
 #[test]
-fn hydro_subview_preserves_stretch_control_minimum_under_zero_width_proposal() {
+fn a_stretch_control_keeps_its_minimum_under_a_zero_width_proposal() {
     let env = test_environment();
     let theme: Rc<dyn WidgetTheme> = Rc::new(MinimalTestTheme::default());
     let value = Binding::f64(0.5);
-    let view = normalize_layout_view(
-        AnyView::new(slider("Playback position", &value).hide_label()),
-        &env,
-    );
-    let mut state = HydroState::new(ParleyEngine::system(FontFamilyResolution::Strict));
-    let state = RefCell::new(&mut state);
-    let subview = HydroSubview::from_view(&view, &state, &env, &theme);
+    let view = AnyView::new(slider("Playback position", &value).hide_label());
+    let mut subview = Realized::with_theme(view, &env, &theme);
 
     let measured = subview.measure(ProposalSize::new(Some(0.0), None));
 
@@ -920,24 +929,31 @@ fn hydro_subview_preserves_stretch_control_minimum_under_zero_width_proposal() {
     );
 }
 
+/// A tighter proposal caps a button's minimum-size floor but never its
+/// padded label: every proposal below that footprint answers it.
 #[test]
-fn hydro_subview_preserves_non_stretch_button_intrinsic_under_zero_width_proposal() {
+fn a_compressed_button_keeps_its_padded_label() {
     let env = test_environment();
-    let theme: Rc<dyn WidgetTheme> = Rc::new(MinimalTestTheme::default());
-    let view = normalize_layout_view(AnyView::new(button("Medium (0.7)").action(|| {})), &env);
-    let mut state = HydroState::new(ParleyEngine::system(FontFamilyResolution::Strict));
-    let state = RefCell::new(&mut state);
-    let subview = HydroSubview::from_view(&view, &state, &env, &theme);
+    let mut subview = Realized::new(button("Medium (0.7)").action(|| {}), &env);
 
     let intrinsic = subview.measure(ProposalSize::UNSPECIFIED);
-    let constrained = subview.measure(ProposalSize::new(Some(0.0), None));
+    let zero = subview.measure(ProposalSize::new(Some(0.0), None));
+    let narrow = subview.measure(ProposalSize::new(Some(10.0), None));
 
     assert!(
-        approx::relative_eq!(constrained.size.width, intrinsic.size.width),
-        "Hydrolysis non-stretch controls must not be compressed below their intrinsic text width: left {:?}, right {:?}",
-        constrained.size.width,
-        intrinsic.size.width
+        zero.size.width > 0.0 && zero.size.width <= intrinsic.size.width,
+        "the zero-width answer is the padded label, within the floored intrinsic: {zero:?} vs {intrinsic:?}"
     );
+    assert!(
+        approx::relative_eq!(narrow.size.width, zero.size.width),
+        "Hydrolysis non-stretch controls must not be compressed below their padded label: left {:?}, right {:?}",
+        narrow.size.width,
+        zero.size.width
+    );
+    assert!(approx::relative_eq!(
+        zero.size.height,
+        intrinsic.size.height
+    ));
 }
 
 #[test]
@@ -945,19 +961,14 @@ fn state_wrapped_button_remains_non_stretch_for_layout() {
     let env = test_environment();
     let theme: Rc<dyn WidgetTheme> = Rc::new(MinimalTestTheme::default());
     let expanded = Binding::bool(false);
-    let view = normalize_layout_view(
-        AnyView::new(
-            button("Toggle Bars")
-                .action(|waterui::State(value): waterui::State<Binding<bool>>| {
-                    value.toggle();
-                })
-                .state(&expanded),
-        ),
-        &env,
+    let view = AnyView::new(
+        button("Toggle Bars")
+            .action(|waterui::State(value): waterui::State<Binding<bool>>| {
+                value.toggle();
+            })
+            .state(&expanded),
     );
-    let mut state = HydroState::new(ParleyEngine::system(FontFamilyResolution::Strict));
-    let state = RefCell::new(&mut state);
-    let subview = HydroSubview::from_view(&view, &state, &env, &theme);
+    let mut subview = Realized::with_theme(view, &env, &theme);
 
     let intrinsic = subview.measure(ProposalSize::UNSPECIFIED);
     let proposed = subview.measure(ProposalSize::new(Some(720.0), None));
@@ -1020,7 +1031,9 @@ fn floating_button_measurement_uses_style_tokens() {
         vstack((button(label("Token Sized").icon(()))
             .label_style(LabelDisplayMode::IconOnly)
             .plain()
-            .floating_with(floating_style),)),
+            .action(|| {})
+            .floating()
+            .install(FloatingOverride::style(floating_style)),)),
         &env,
         Rect::new(0.0, 0.0, 160.0, 160.0),
     );
@@ -1058,8 +1071,9 @@ fn button_outside_a_floating_surface_ignores_ambient_floating_tokens() {
         &mut renderer,
         vstack((button(label("Plain").icon(()))
             .label_style(LabelDisplayMode::IconOnly)
-            .plain(),))
-        .install(ambient_tokens),
+            .plain()
+            .action(|| {}),))
+        .install(FloatingOverride::style(ambient_tokens)),
         &env,
         Rect::new(0.0, 0.0, 400.0, 400.0),
     );
@@ -1102,9 +1116,9 @@ fn stacked_icon_buttons_above_gesture_surface_receive_clicks() {
     let gesture_surface = Metadata::new(
         Metadata::new(
             ().size(160.0, 160.0),
-            GestureObserver::new(DragGesture::new(0.0), || {}),
+            GestureObserver::new(DragGesture::new(0.0), |_: DragEvent| {}),
         ),
-        GestureObserver::new(MagnificationGesture::new(1.0), || {}),
+        GestureObserver::new(MagnificationGesture::new(1.0), |_: MagnificationEvent| {}),
     );
     let controls = vstack((zoom_in, Divider, zoom_out)).size(48.0, 97.0);
     let mut renderer = test_renderer();
@@ -1143,12 +1157,15 @@ fn stacked_icon_buttons_above_gesture_surface_receive_clicks() {
         ),
         "pressed controls must survive a retained redraw before pointer release"
     );
-    assert!(renderer.handle_pointer_up(
+    // The release moves only the button's live chrome operands, so it
+    // reports no visual change of its own; the action's write is what
+    // schedules the refresh asserted below.
+    let _ = renderer.handle_pointer_up(
         crate::num_cast::f64_as_f32(point.x),
         crate::num_cast::f64_as_f32(point.y),
         PointerButton::Primary,
         &env,
-    ));
+    );
 
     approx::assert_relative_eq!(zoom.snapshot(), 0.5);
     assert!(
@@ -1186,25 +1203,29 @@ fn draggable_metadata_delivers_typed_payload_to_drop_destination() {
 }
 
 #[test]
-fn gesture_group_identity_collapses_nested_gesture_observers_on_same_view() {
-    let view = AnyView::new(Metadata::new(
+fn nested_gesture_observers_on_one_view_share_a_group() {
+    let env = test_environment();
+    let mut renderer = test_renderer();
+    let view = Metadata::new(
         Metadata::new(
-            ().size(20.0, 10.0),
-            GestureObserver::new(DragGesture::new(8.0), || {}),
+            ().size(20.0, 10.0).opacity(0.5),
+            GestureObserver::new(DragGesture::new(8.0), |_: DragEvent| {}),
         ),
-        GestureObserver::new(MagnificationGesture::new(1.0), || {}),
-    ));
-    let outer = view
-        .downcast_ref::<Metadata<GestureObserver>>()
-        .expect("expected outer gesture observer metadata");
-    let inner = outer
-        .content
-        .downcast_ref::<Metadata<GestureObserver>>()
-        .expect("expected inner gesture observer metadata");
+        GestureObserver::new(MagnificationGesture::new(1.0), |_: MagnificationEvent| {}),
+    );
+    let node = RenderNode::build(AnyView::new(view), &env, &mut renderer);
 
-    assert_eq!(
-        gesture_group_identity(&outer.content),
-        gesture_group_identity(&inner.content)
+    let (outer, inner) = node
+        .observed_gesture_group()
+        .expect("the outer gesture observer wraps the tree");
+    let (inner, observed) = inner
+        .observed_gesture_group()
+        .expect("the inner gesture observer wraps the view");
+    assert_eq!(outer, inner);
+    assert_ne!(
+        inner,
+        Rc::as_ptr(&observed.core().cell) as usize,
+        "the opacity wrapper is transparent to the group"
     );
 }
 
@@ -1218,13 +1239,14 @@ fn renderer_magnification_targets_outer_observer_in_stacked_gesture_chain() {
     let drag_hits = Rc::new(Cell::new(0u32));
     let magnify_hits = Rc::new(Cell::new(0u32));
     let view = {
-        let canvas = Canvas::with_signal(offset.zip(&scale), |_ctx, (_offset, _scale)| {})
-            .size(120.0, 120.0);
+        let transform = offset.zip(&scale);
+        let canvas =
+            Canvas::new(move |cx| cx.scope(transform, |_cx, _transform| {})).size(120.0, 120.0);
         let canvas = {
             let drag_hits = Rc::clone(&drag_hits);
             Metadata::new(
                 canvas,
-                GestureObserver::new(DragGesture::new(0.0), move || {
+                GestureObserver::new(DragGesture::new(0.0), move |_: DragEvent| {
                     drag_hits.set(drag_hits.get() + 1);
                 }),
             )
@@ -1233,9 +1255,12 @@ fn renderer_magnification_targets_outer_observer_in_stacked_gesture_chain() {
             let magnify_hits = Rc::clone(&magnify_hits);
             Metadata::new(
                 canvas,
-                GestureObserver::new(MagnificationGesture::new(1.0), move || {
-                    magnify_hits.set(magnify_hits.get() + 1);
-                }),
+                GestureObserver::new(
+                    MagnificationGesture::new(1.0),
+                    move |_: MagnificationEvent| {
+                        magnify_hits.set(magnify_hits.get() + 1);
+                    },
+                ),
             )
         }
     };
@@ -1266,37 +1291,15 @@ fn renderer_magnification_targets_outer_observer_in_stacked_gesture_chain() {
 fn string_views_measure_through_body_recursion() {
     let env = test_environment();
     let theme: Rc<dyn WidgetTheme> = Rc::new(MinimalTestTheme::default());
-    let mut state = HydroState::new(ParleyEngine::system(FontFamilyResolution::Strict));
     let proposal = ProposalSize::UNSPECIFIED;
 
-    let raw = measure_view_dimensions_with_proposal(
-        &AnyView::new(Str::from("Hydrolysis")),
-        proposal,
-        &mut state,
-        &env,
-        &theme,
-    );
-    let borrowed = measure_view_dimensions_with_proposal(
-        &AnyView::new("Hydrolysis"),
-        proposal,
-        &mut state,
-        &env,
-        &theme,
-    );
-    let owned = measure_view_dimensions_with_proposal(
-        &AnyView::new(String::from("Hydrolysis")),
-        proposal,
-        &mut state,
-        &env,
-        &theme,
-    );
-    let cow = measure_view_dimensions_with_proposal(
-        &AnyView::new(Cow::Borrowed("Hydrolysis")),
-        proposal,
-        &mut state,
-        &env,
-        &theme,
-    );
+    let raw =
+        Realized::with_theme(AnyView::new(Str::from("Hydrolysis")), &env, &theme).measure(proposal);
+    let borrowed = Realized::with_theme(AnyView::new("Hydrolysis"), &env, &theme).measure(proposal);
+    let owned = Realized::with_theme(AnyView::new(String::from("Hydrolysis")), &env, &theme)
+        .measure(proposal);
+    let cow = Realized::with_theme(AnyView::new(Cow::Borrowed("Hydrolysis")), &env, &theme)
+        .measure(proposal);
 
     assert_eq!(borrowed.size, raw.size);
     assert_eq!(owned.size, raw.size);
@@ -1383,7 +1386,10 @@ fn a_segmented_picker_takes_the_width_it_is_offered() {
     let mut hydro = HydroState::new(ParleyEngine::system(FontFamilyResolution::Strict));
     let mut measure = |style, width: Option<f32>| {
         let mut node = crate::widgets::controls::picker::PickerRenderState::from_config(
-            waterui_core::view::ConfigurableView::config(picker(style)),
+            waterui_core::backend::MapSlots::map_slots(
+                picker(style).config(),
+                waterui_core::backend::ChildSlot::from_view,
+            ),
         );
         node.prebuild(&mut renderer, &env);
         crate::widgets::controls::picker::measure_picker_node(
@@ -1501,14 +1507,11 @@ fn container_label_without_role_names_the_container_only() {
 #[cfg(feature = "accessibility")]
 #[test]
 fn a_naming_scope_keeps_the_elements_own_bounds_when_the_parent_stretched_it() {
-    let env = test_environment().extending(waterui_graphics::SceneViewMergeToParent);
+    let env = test_environment();
     let mut renderer = test_renderer();
-    let recording = waterui_graphics::Picture::record(|_scene| {});
-    let picture = waterui_graphics::Picture::new(
-        waterui_core::layout::Size::new(24.0, 24.0),
-        nami::constant(recording),
-    );
-    let view = waterui_layout::frame::Frame::new(picture)
+    let canvas = waterui_graphics::canvas::Canvas::new(|_cx| {})
+        .intrinsic_size(waterui_core::layout::Size::new(24.0, 24.0));
+    let view = waterui_layout::frame::Frame::new(canvas)
         .width(8.0)
         .height(8.0)
         .a11y_role(AccessibilityRole::Image)
@@ -1781,29 +1784,37 @@ fn a_container_with_an_explicit_label_still_consumes_its_text() {
 }
 
 /// A view hook wraps whatever it returns in a snapshot of the environment it was
-/// called with, and layout normalization resolves that body before the naming
-/// scope exists — so the snapshot carries no label, and flattening it replaces
-/// the scoped environment the build installed. Every `Map` in a `map-gpu` build
+/// called with; when that body resolves before the naming scope exists, the
+/// snapshot carries no label, and flattening it replaces the scoped
+/// environment the build installed. Every `Map` in a `map-gpu` build
 /// and every `Video` in a `video-gpu` one sits under such a hook, and
 /// `.a11y_label()` on them named nothing at all: the engine, finding no ambient
 /// label, announced its own generated description instead.
 #[cfg(feature = "accessibility")]
 #[test]
-fn a_label_survives_the_environment_snapshot_a_view_hook_takes() {
-    use waterui_core::AnyView;
-    use waterui_map::{Coordinate, Map, MapConfig, Region};
+fn a_label_reaches_the_view_a_hook_realizes() {
+    use waterui::map::{Coordinate, Map, MapConfig, Region};
+    use waterui_core::view::hook::Hook;
 
-    let mut env = test_environment();
-    // The hooked body stands in for a real map realization — `Native<MapConfig>`
-    // is unreachable because the backend has no map engine and panics on it.
-    env.insert_hook::<MapConfig, AnyView>(|_env, _config| {
-        AnyView::new(text("map").a11y_role(AccessibilityRole::Image))
-    });
+    /// Stands in for a map realization: this build has no map engine.
+    #[derive(Clone)]
+    struct TextMap;
+
+    impl Hook for TextMap {
+        type Target = MapConfig;
+
+        fn apply(&self, _config: MapConfig, _env: &Environment) -> Result<impl View, MapConfig> {
+            Ok(text("map").a11y_role(AccessibilityRole::Image))
+        }
+    }
+
+    let env = test_environment();
     let mut renderer = test_renderer();
-    // The frame matters: a layout container normalizes its children, and it is
-    // normalization that resolves the hooked body — one level above the naming
-    // scope the build installs.
-    let view = Map::new(Region::new(Coordinate::default(), 1.0, 1.0))
+    // The frame puts the hooked map inside a layout container, one level below
+    // the naming scope the build installs.
+    let camera = Binding::container(Region::new(Coordinate::default(), 1.0, 1.0));
+    let view = Map::new(&camera)
+        .hooks(TextMap)
         .a11y_label("City map")
         .size(120.0, 120.0);
 
@@ -1825,90 +1836,16 @@ fn a_label_survives_the_environment_snapshot_a_view_hook_takes() {
     assert_eq!(labelled[0].1.role(), AccessibilityNodeRole::Image);
 }
 
-/// A `WebView` created under an application-provided controller exists — the
-/// controller permits it — but on a build bridging no engine there is nothing
-/// to draw it with, and the backend fails rather than occupying a layout slot
-/// with no page behind it.
-#[cfg(not(hydrolysis_system_webview))]
+/// A `WebView` reaching a build bridging no engine fails cleanly through
+/// `UnavailableWebViewController` rather than occupying a layout slot with no
+/// page behind it.
+#[cfg(not(any(hydrolysis_webview_engine, hydrolysis_android_system_webview)))]
 #[test]
-#[should_panic(expected = "no web engine is bridged")]
-fn a_webview_with_no_engine_to_draw_it_panics() {
-    use std::future::{Future, ready};
+#[cfg_attr(debug_assertions, should_panic(expected = "no web engine is bridged"))]
+fn a_webview_with_no_engine_to_draw_it_is_reported_and_not_drawn() {
+    use waterui::webview::WebView;
 
-    use waterui_core::{Signal, Str};
-    use waterui_webview::{
-        BackendEvent, Cookie, CustomWebViewController, ScriptInjectionTime, ScriptMessageHandler,
-        WatcherGuard, WatcherSet, WebView, WebViewConfig, WebViewController, WebViewHandle,
-    };
-
-    /// The smallest controller that can still create a `WebView`: the handle
-    /// answers what construction asks and discards the rest, because the
-    /// assertion only needs the view to exist long enough for the backend to
-    /// refuse it.
-    struct TestWebViewController;
-
-    impl CustomWebViewController for TestWebViewController {
-        fn open(&self, _config: WebViewConfig) -> impl WebViewHandle {
-            TestWebViewHandle {
-                watchers: WatcherSet::new(),
-            }
-        }
-
-        // No interception facility: the double has no engine to route an asset
-        // origin through, and the assertion it serves never opens assets.
-        fn asset_origin(&self) -> Option<waterui_webview::Url> {
-            None
-        }
-    }
-
-    struct TestWebViewHandle {
-        watchers: WatcherSet<BackendEvent>,
-    }
-
-    impl WebViewHandle for TestWebViewHandle {
-        fn go_back(&self) {}
-        fn go_forward(&self) {}
-        fn go_to(&self, _url: &waterui_webview::Url) {}
-        fn stop(&self) {}
-        fn refresh(&self) {}
-        fn set_user_agent(&self, _user_agent: &str) {}
-        fn can_go_back(&self) -> bool {
-            false
-        }
-        fn can_go_forward(&self) -> bool {
-            false
-        }
-        fn inject_script(&self, _key: &str, _script: &str, _time: ScriptInjectionTime) {}
-        fn add_handler(&self, _name: &str, _handler: Box<ScriptMessageHandler>) {}
-        fn remove_handler(&self, _name: &str) {}
-        fn set_cookie(&self, _cookie: Cookie<'static>) {}
-        fn set_redirects_enabled(&self, _enabled: impl Signal<Output = bool>) {}
-        fn watch(&self, f: impl Fn(BackendEvent) + 'static) -> WatcherGuard {
-            self.watchers.insert(f)
-        }
-        fn get_cookies(
-            &self,
-        ) -> impl Future<Output = Result<Vec<Cookie<'static>>, waterui_core::Error>> {
-            ready(Ok(Vec::new()))
-        }
-        #[expect(
-            clippy::future_not_send,
-            reason = "the returned future runs on the engine's single-threaded executor; the mock captures !Send test state that never crosses a thread"
-        )]
-        fn run_javascript(&self, _script: &str) -> impl Future<Output = Result<Str, Str>> {
-            ready(Err(Str::from_static("no page")))
-        }
-        #[expect(
-            clippy::future_not_send,
-            reason = "the returned future runs on the engine's single-threaded executor; the mock captures !Send test state that never crosses a thread"
-        )]
-        fn call_async_javascript(&self, _body: &str) -> impl Future<Output = Result<Str, Str>> {
-            ready(Err(Str::from_static("no page")))
-        }
-    }
-
-    let mut env = test_environment();
-    env.insert(WebViewController::new(TestWebViewController));
+    let env = test_environment();
     let mut renderer = test_renderer();
     let view = WebView::open("https://github.com/water-rs/waterui");
 
@@ -1921,13 +1858,13 @@ fn a_webview_with_no_engine_to_draw_it_panics() {
 #[cfg(feature = "accessibility")]
 #[test]
 fn lazy_stack_role_emits_the_container_node_over_its_rows() {
-    use nami::collection::List;
+    use nami::collection::BindingList;
     use waterui_core::id::SelfId;
     use waterui_layout::stack::VStack;
 
     let env = test_environment();
     let mut renderer = test_renderer();
-    let rows: List<SelfId<u64>> = List::from(vec![SelfId::new(0), SelfId::new(1)]);
+    let rows: BindingList<SelfId<u64>> = BindingList::from(vec![SelfId::new(0), SelfId::new(1)]);
     let view = VStack::for_each(rows, |_: SelfId<u64>| text("Row"))
         .a11y_label("Rows")
         .a11y_role(AccessibilityRole::List);
@@ -1959,13 +1896,13 @@ fn lazy_stack_role_emits_the_container_node_over_its_rows() {
 #[cfg(feature = "accessibility")]
 #[test]
 fn overlay_collection_role_emits_the_container_node() {
-    use nami::collection::List;
+    use nami::collection::BindingList;
     use waterui_core::id::SelfId;
     use waterui_layout::stack::ZStack;
 
     let env = test_environment();
     let mut renderer = test_renderer();
-    let items: List<SelfId<u64>> = List::from(vec![SelfId::new(0), SelfId::new(1)]);
+    let items: BindingList<SelfId<u64>> = BindingList::from(vec![SelfId::new(0), SelfId::new(1)]);
     let view = ZStack::for_each(items, |_: SelfId<u64>| text("Card"))
         .a11y_label("Cards")
         .a11y_role(AccessibilityRole::Group);
@@ -2013,6 +1950,183 @@ fn control_consumes_its_role_before_the_containers_inside_it() {
         "the control owns the role; its chrome containers must not repeat it"
     );
     assert_eq!(links[0].1.label(), Some("Play episode"));
+}
+
+#[cfg(all(feature = "link", feature = "accessibility"))]
+#[test]
+fn link_emits_link_role_pointing_cursor_and_non_stretching_bounds() {
+    use accesskit::Action;
+    use waterui::component::link::link;
+    use waterui::component::{hstack, spacer};
+    use waterui::cursor::CursorStyle;
+
+    let env = test_environment();
+    let mut renderer = test_renderer();
+    let view = hstack((link("Visit Docs", "https://waterui.dev"), spacer()));
+
+    capture_root_window(&mut renderer, view, &env, Rect::new(0.0, 0.0, 320.0, 160.0));
+
+    let update = renderer
+        .take_accessibility_tree_update()
+        .expect("link render must publish an accessibility tree");
+    let (_, link_node) = update
+        .nodes
+        .iter()
+        .find(|(_, node)| node.role() == AccessibilityNodeRole::Link)
+        .expect("link must emit AccessibilityNodeRole::Link");
+    assert_eq!(link_node.label(), Some("Visit Docs"));
+    assert!(link_node.supports_action(Action::Click));
+    assert!(link_node.supports_action(Action::Focus));
+    let bounds = link_node.bounds().expect("rendered link must have bounds");
+    assert!(bounds.x1 - bounds.x0 < 320.0);
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "rendered test bounds fit cleanly in f32"
+    )]
+    let (cx, cy) = (
+        f64::midpoint(bounds.x0, bounds.x1) as f32,
+        f64::midpoint(bounds.y0, bounds.y1) as f32,
+    );
+    assert_eq!(renderer.cursor_style_at(cx, cy), CursorStyle::PointingHand);
+    assert_eq!(renderer.cursor_style_at(319.0, 159.0), CursorStyle::Arrow);
+
+    let mut disabled_renderer = test_renderer();
+    let disabled_view = hstack((
+        link("Disabled Docs", "https://waterui.dev").disabled(true),
+        spacer(),
+    ));
+    capture_root_window(
+        &mut disabled_renderer,
+        disabled_view,
+        &env,
+        Rect::new(0.0, 0.0, 320.0, 160.0),
+    );
+    let disabled_update = disabled_renderer
+        .take_accessibility_tree_update()
+        .expect("disabled link must publish an accessibility tree");
+    let (_, disabled_node) = disabled_update
+        .nodes
+        .iter()
+        .find(|(_, node)| node.role() == AccessibilityNodeRole::Link)
+        .expect("disabled link must still emit AccessibilityNodeRole::Link");
+    assert!(disabled_node.is_disabled());
+    assert!(!disabled_node.supports_action(Action::Click));
+    assert_eq!(
+        disabled_renderer.cursor_style_at(cx, cy),
+        CursorStyle::Arrow
+    );
+}
+
+#[test]
+fn tooltip_modifier_presents_on_hover_and_dismisses_on_exit() {
+    use crate::HeadlessRuntime;
+    use crate::platform::{InputEvent, PointerKind};
+    use waterui_core::handler::AnyViewBuilder;
+
+    let env = test_environment();
+    let view = std::cell::RefCell::new(Some(AnyView::new(vstack((
+        Color::srgb_hex("#224466")
+            .size(120.0, 48.0)
+            .tooltip("New Tab (Ctrl+Shift+T)"),
+        waterui::prelude::spacer(),
+    )))));
+    let builder = AnyViewBuilder::<AnyView>::new(move || {
+        view.borrow_mut().take().expect("test view builds once")
+    });
+    let mut runtime =
+        HeadlessRuntime::new_for_tests(env, builder, 320, 160, MinimalTestTheme::default());
+    for _ in 0..3 {
+        let _ = runtime.pump(false);
+    }
+
+    runtime.push_input_event(InputEvent::PointerMove {
+        id: 1,
+        kind: PointerKind::Mouse,
+        x: 160.0,
+        y: 24.0,
+    });
+    for _ in 0..3 {
+        let _ = runtime.pump(false);
+    }
+    assert_eq!(
+        runtime.anchored_overlay_frames().len(),
+        1,
+        "hovering a .tooltip(...) target presents one anchored tooltip frame"
+    );
+    let hovered_tree = runtime.accessibility_tree();
+    let hovered_tree = hovered_tree
+        .as_ref()
+        .expect("hover frame records accessibility tree");
+    assert!(
+        hovered_tree
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("New Tab (Ctrl+Shift+T)")),
+        "hovering a .tooltip(...) target presents the tooltip overlay"
+    );
+
+    runtime.push_input_event(InputEvent::PointerMove {
+        id: 1,
+        kind: PointerKind::Mouse,
+        x: 160.0,
+        y: 140.0,
+    });
+    let _ = runtime.pump(false);
+    let settled = std::time::Instant::now() + Duration::from_millis(250);
+    for _ in 0..3 {
+        let _ = runtime.pump_at(false, settled);
+    }
+    assert!(
+        runtime.anchored_overlay_frames().is_empty(),
+        "leaving the target dismisses the anchored tooltip frame, got {:?}",
+        runtime.anchored_overlay_frames()
+    );
+    let exited_tree = runtime.accessibility_tree();
+    let exited_tree = exited_tree
+        .as_ref()
+        .expect("exit frame records accessibility tree");
+    assert!(
+        !exited_tree
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("New Tab (Ctrl+Shift+T)")),
+        "leaving the target dismisses the tooltip from the semantic tree: {exited_tree:?}"
+    );
+}
+
+#[test]
+fn cursor_style_hidden_hit_tests_inside_bounds_and_restores_outside() {
+    use waterui::cursor::CursorStyle;
+    use waterui::prelude::spacer;
+    use waterui::reactive::{SignalExt as _, binding};
+
+    let env = test_environment();
+    let mut renderer = test_renderer();
+    let hidden = binding(true);
+    let view = vstack((
+        Color::srgb_hex("#112233")
+            .size(120.0, 80.0)
+            .cursor(hidden.select(CursorStyle::Hidden, CursorStyle::IBeam)),
+        spacer(),
+    ));
+    capture_root_window(&mut renderer, view, &env, Rect::new(0.0, 0.0, 320.0, 160.0));
+    assert_eq!(renderer.cursor_style_at(160.0, 40.0), CursorStyle::Hidden);
+    assert_eq!(renderer.cursor_style_at(160.0, 120.0), CursorStyle::Arrow);
+
+    hidden.set(false);
+    capture_root_window(
+        &mut renderer,
+        vstack((
+            Color::srgb_hex("#112233")
+                .size(120.0, 80.0)
+                .cursor(hidden.select(CursorStyle::Hidden, CursorStyle::IBeam)),
+            spacer(),
+        )),
+        &env,
+        Rect::new(0.0, 0.0, 320.0, 160.0),
+    );
+    assert_eq!(renderer.cursor_style_at(160.0, 40.0), CursorStyle::IBeam);
 }
 
 #[cfg(feature = "accessibility")]
@@ -2067,7 +2181,7 @@ fn reactive_hidden_accessibility_group_suppresses_descendants() {
     let view = vstack((text("Hidden child"),))
         .a11y_label("Hidden group")
         .a11y_role(AccessibilityRole::Group)
-        .a11y_state_signal(state);
+        .a11y_state(state);
 
     capture_root_window(&mut renderer, view, &env, Rect::new(0.0, 0.0, 160.0, 160.0));
 
@@ -2098,7 +2212,7 @@ fn mixed_busy_state_is_preserved_and_node_identity_survives_refresh() {
     let state = busy.map(|busy| AccessibilityState::new().mixed().busy(busy));
     let view = text("Tri-state")
         .a11y_role(AccessibilityRole::Checkbox)
-        .a11y_state_signal(state);
+        .a11y_state(state);
     let bounds = Rect::new(0.0, 0.0, 160.0, 160.0);
 
     capture_root_window(&mut renderer, view, &env, bounds);
@@ -2129,6 +2243,252 @@ fn mixed_busy_state_is_preserved_and_node_identity_survives_refresh() {
     );
     assert_eq!(second_node.toggled(), Some(AccessibilityToggled::Mixed));
     assert!(second_node.is_busy());
+}
+
+#[cfg(feature = "accessibility")]
+#[test]
+fn a11y_hint_publishes_reactive_description() {
+    let env = test_environment();
+    let mut renderer = test_renderer();
+    let hint = Binding::container(Str::from_static("Opens the thread"));
+    let view = text("Inbox item")
+        .a11y_role(AccessibilityRole::Button)
+        .a11y_hint(hint.clone());
+    let bounds = Rect::new(0.0, 0.0, 200.0, 48.0);
+
+    capture_root_window(&mut renderer, view, &env, bounds);
+    let first = renderer
+        .take_accessibility_tree_update()
+        .expect("initial accessibility update must exist");
+    let (_, node) = first
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Inbox item"))
+        .expect("node must exist");
+    assert_eq!(node.description(), Some("Opens the thread"));
+
+    hint.set(Str::from_static("Opens the archived thread"));
+    assert!(renderer.flush_window_tree(&env, bounds, Affine::IDENTITY, Affine::IDENTITY));
+    let second = renderer
+        .take_accessibility_tree_update()
+        .expect("refreshed accessibility update must exist");
+    let (_, node) = second
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Inbox item"))
+        .expect("refreshed node must exist");
+    assert_eq!(node.description(), Some("Opens the archived thread"));
+}
+
+#[cfg(feature = "accessibility")]
+#[test]
+fn a11y_action_chains_in_declaration_order_and_dispatches_custom_actions() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let env = test_environment();
+    let mut renderer = test_renderer();
+    let log = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let archive_log = Rc::clone(&log);
+    let pin_log = Rc::clone(&log);
+    let pin_label = Binding::container(Str::from_static("Pin"));
+
+    let card = vstack((text("Thread title"), text("Preview snippet")))
+        .a11y_label("Thread card")
+        .a11y_action("Archive", move || archive_log.borrow_mut().push("archive"))
+        .a11y_action(pin_label.clone(), move || pin_log.borrow_mut().push("pin"));
+    let bounds = Rect::new(0.0, 0.0, 240.0, 80.0);
+
+    capture_root_window(&mut renderer, card, &env, bounds);
+    let update = renderer
+        .take_accessibility_tree_update()
+        .expect("card render must publish an accessibility tree");
+    let (card_id, card_node) = update
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Thread card"))
+        .expect("card container node must exist");
+    assert!(card_node.supports_action(AccessibilityAction::CustomAction));
+    let descriptions: Vec<&str> = card_node
+        .custom_actions()
+        .iter()
+        .map(|action| action.description.as_str())
+        .collect();
+    assert_eq!(descriptions, ["Archive", "Pin"]);
+    assert_eq!(card_node.custom_actions()[0].id, 0);
+    assert_eq!(card_node.custom_actions()[1].id, 1);
+
+    // Child text nodes must not inherit the card's custom actions.
+    for (_, node) in &update.nodes {
+        if node.label() == Some("Thread title") || node.label() == Some("Preview snippet") {
+            assert_eq!(node.custom_actions(), []);
+        }
+    }
+
+    assert!(renderer.handle_accessibility_action(
+        AccessibilityActionRequest {
+            action: AccessibilityAction::CustomAction,
+            target_tree: AccessibilityTreeId::ROOT,
+            target_node: *card_id,
+            data: Some(accesskit::ActionData::CustomAction(1)),
+        },
+        &env,
+    ));
+    assert!(renderer.handle_accessibility_action(
+        AccessibilityActionRequest {
+            action: AccessibilityAction::CustomAction,
+            target_tree: AccessibilityTreeId::ROOT,
+            target_node: *card_id,
+            data: Some(accesskit::ActionData::CustomAction(0)),
+        },
+        &env,
+    ));
+    assert_eq!(*log.borrow(), ["pin", "archive"]);
+
+    // Reactive custom-action name updates on refresh.
+    pin_label.set(Str::from_static("Unpin"));
+    assert!(renderer.flush_window_tree(&env, bounds, Affine::IDENTITY, Affine::IDENTITY));
+    let refreshed = renderer
+        .take_accessibility_tree_update()
+        .expect("refreshed update must exist");
+    let (_, refreshed_node) = refreshed
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Thread card"))
+        .expect("refreshed card node must exist");
+    let refreshed_names: Vec<&str> = refreshed_node
+        .custom_actions()
+        .iter()
+        .map(|action| action.description.as_str())
+        .collect();
+    assert_eq!(refreshed_names, ["Archive", "Unpin"]);
+}
+
+#[cfg(feature = "accessibility")]
+#[test]
+fn a11y_adjustable_advertises_and_dispatches_increment_and_decrement() {
+    let env = test_environment();
+    let mut renderer = test_renderer();
+    let rating = Binding::i32(3);
+    let inc = rating.clone();
+    let dec = rating.clone();
+    let view = text("Rating").a11y_label("Star rating").a11y_adjustable(
+        move || inc.set((inc.snapshot() + 1).min(5)),
+        move || dec.set((dec.snapshot() - 1).max(1)),
+    );
+    let bounds = Rect::new(0.0, 0.0, 160.0, 40.0);
+
+    capture_root_window(&mut renderer, view, &env, bounds);
+    let update = renderer
+        .take_accessibility_tree_update()
+        .expect("adjustable view must publish an accessibility tree");
+    let (node_id, node) = update
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Star rating"))
+        .expect("adjustable node must exist");
+    assert!(node.supports_action(AccessibilityAction::Increment));
+    assert!(node.supports_action(AccessibilityAction::Decrement));
+
+    assert!(renderer.handle_accessibility_action(
+        AccessibilityActionRequest {
+            action: AccessibilityAction::Increment,
+            target_tree: AccessibilityTreeId::ROOT,
+            target_node: *node_id,
+            data: None,
+        },
+        &env,
+    ));
+    assert_eq!(rating.snapshot(), 4);
+
+    assert!(renderer.handle_accessibility_action(
+        AccessibilityActionRequest {
+            action: AccessibilityAction::Decrement,
+            target_tree: AccessibilityTreeId::ROOT,
+            target_node: *node_id,
+            data: None,
+        },
+        &env,
+    ));
+    assert_eq!(rating.snapshot(), 3);
+}
+
+#[cfg(feature = "accessibility")]
+#[test]
+fn reactive_a11y_hidden_toggles_leaf_and_container_without_rebuild() {
+    let env = test_environment();
+    let mut renderer = test_renderer();
+    let hidden = Binding::bool(true);
+    let view = vstack((
+        text("Leaf").a11y_hidden(hidden.clone()),
+        vstack((text("Inside A"), text("Inside B")))
+            .a11y_label("Panel")
+            .a11y_role(AccessibilityRole::Group)
+            .a11y_hidden(hidden.clone()),
+    ));
+    let bounds = Rect::new(0.0, 0.0, 160.0, 160.0);
+
+    capture_root_window(&mut renderer, view, &env, bounds);
+    let first = renderer
+        .take_accessibility_tree_update()
+        .expect("initial accessibility update must exist");
+    assert!(
+        first
+            .nodes
+            .iter()
+            .all(|(_, node)| node.label() != Some("Leaf")
+                && node.label() != Some("Panel")
+                && node.label() != Some("Inside A")
+                && node.label() != Some("Inside B")),
+        "nodes starting a11y_hidden(true) must not emit initially"
+    );
+
+    hidden.set(false);
+    assert!(renderer.flush_window_tree(&env, bounds, Affine::IDENTITY, Affine::IDENTITY));
+    let second = renderer
+        .take_accessibility_tree_update()
+        .expect("unhidden accessibility update must exist");
+    assert!(
+        second
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Leaf")),
+        "leaf hidden signal flipping false must emit its node"
+    );
+    assert!(
+        second
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Panel")),
+        "container hidden signal flipping false must emit its node"
+    );
+    assert!(
+        second
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Inside A"))
+            && second
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Inside B")),
+        "container children must emit once container hidden signal flips false"
+    );
+
+    hidden.set(true);
+    assert!(renderer.flush_window_tree(&env, bounds, Affine::IDENTITY, Affine::IDENTITY));
+    let third = renderer
+        .take_accessibility_tree_update()
+        .expect("re-hidden accessibility update must exist");
+    assert!(
+        third
+            .nodes
+            .iter()
+            .all(|(_, node)| node.label() != Some("Leaf")
+                && node.label() != Some("Panel")
+                && node.label() != Some("Inside A")
+                && node.label() != Some("Inside B")),
+        "re-hiding via reactive signal must suppress leaf and container again"
+    );
 }
 
 #[cfg(feature = "accessibility")]
@@ -2209,6 +2569,166 @@ fn container_value_describes_the_container_only() {
     assert_eq!(container.children().len(), 2);
 }
 
+/// `AccessibilityChildren::Combine` merges descendant labels in reading order,
+/// hides the merged descendants, preserves an outer tap as primary `Click`, and
+/// exposes every named descendant button as an invokable `CustomAction`.
+#[cfg(feature = "accessibility")]
+#[test]
+fn a11y_children_combine_merges_labels_and_dispatches_descendant_custom_actions() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let env = test_environment();
+    let mut renderer = test_renderer();
+    let opened = Rc::new(Cell::new(0u32));
+    let replied = Rc::new(Cell::new(0u32));
+    let archived = Rc::new(Cell::new(0u32));
+
+    let opened_cb = Rc::clone(&opened);
+    let replied_cb = Rc::clone(&replied);
+    let archived_cb = Rc::clone(&archived);
+    let view = hstack((
+        text("Alice"),
+        text("See you at 5"),
+        text("Ignored").a11y_hidden(true),
+        button("Reply").action(move || replied_cb.set(replied_cb.get() + 1)),
+        button("Archive").action(move || archived_cb.set(archived_cb.get() + 1)),
+    ))
+    .on_tap(move || opened_cb.set(opened_cb.get() + 1))
+    .a11y_role(AccessibilityRole::ListItem)
+    .a11y_children(waterui_accessibility::AccessibilityChildren::Combine);
+
+    capture_root_window(&mut renderer, view, &env, Rect::new(0.0, 0.0, 480.0, 60.0));
+
+    let update = renderer
+        .take_accessibility_tree_update()
+        .expect("combined row must publish an accessibility tree");
+    let (row_id, row) = update
+        .nodes
+        .iter()
+        .find(|(_, node)| node.role() == AccessibilityNodeRole::ListItem)
+        .expect("combined ListItem node must exist");
+    let row_id = *row_id;
+
+    assert_eq!(row.label(), Some("Alice, See you at 5, Reply, Archive"));
+    assert!(
+        row.children().is_empty(),
+        "merged descendants must not remain as standalone children"
+    );
+    assert!(
+        !update.nodes.iter().any(|(_, node)| matches!(
+            node.role(),
+            AccessibilityNodeRole::Label | AccessibilityNodeRole::Button
+        )),
+        "merged text and button descendants must not emit standalone nodes"
+    );
+
+    let custom_names: Vec<&str> = row
+        .custom_actions()
+        .iter()
+        .map(|action| action.description.as_ref())
+        .collect();
+    assert_eq!(custom_names, vec!["Reply", "Archive"]);
+    let reply_id = row.custom_actions()[0].id;
+    let archive_id = row.custom_actions()[1].id;
+
+    assert!(renderer.handle_accessibility_action(
+        AccessibilityActionRequest {
+            action: AccessibilityAction::Click,
+            target_tree: AccessibilityTreeId::ROOT,
+            target_node: row_id,
+            data: None,
+        },
+        &env,
+    ));
+    assert_eq!(opened.get(), 1);
+    assert_eq!(replied.get(), 0);
+    assert_eq!(archived.get(), 0);
+
+    assert!(renderer.handle_accessibility_action(
+        AccessibilityActionRequest {
+            action: AccessibilityAction::CustomAction,
+            target_tree: AccessibilityTreeId::ROOT,
+            target_node: row_id,
+            data: Some(AccessibilityActionData::CustomAction(reply_id)),
+        },
+        &env,
+    ));
+    assert_eq!(replied.get(), 1);
+
+    assert!(renderer.handle_accessibility_action(
+        AccessibilityActionRequest {
+            action: AccessibilityAction::CustomAction,
+            target_tree: AccessibilityTreeId::ROOT,
+            target_node: row_id,
+            data: Some(AccessibilityActionData::CustomAction(archive_id)),
+        },
+        &env,
+    ));
+    assert_eq!(archived.get(), 1);
+}
+
+/// `AccessibilityState::invalid(Some(error))` sets AccessKit `Invalid::True`
+/// and links `error_message` to a node carrying the error text; clearing it
+/// removes both.
+#[cfg(feature = "accessibility")]
+#[test]
+fn a11y_state_invalid_exposes_accesskit_invalid_and_error_message() {
+    use waterui_accessibility::AccessibilityState;
+
+    let env = test_environment();
+    let mut renderer = test_renderer();
+    let error = Binding::container(Some(waterui_core::Str::from("Must be a valid email.")));
+    let view = text("Email").a11y_state(error.map(|err| AccessibilityState::new().invalid(err)));
+
+    capture_root_window(&mut renderer, view, &env, Rect::new(0.0, 0.0, 240.0, 60.0));
+
+    let invalid_update = renderer
+        .take_accessibility_tree_update()
+        .expect("invalid node must publish an accessibility tree");
+    let (_, target) = invalid_update
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Email"))
+        .expect("Email node must exist");
+    assert_eq!(target.invalid(), Some(accesskit::Invalid::True));
+    let err_id = target
+        .error_message()
+        .expect("invalid node with error text must link error_message");
+    let err_node = invalid_update
+        .nodes
+        .iter()
+        .find_map(|(id, node)| (*id == err_id).then_some(node))
+        .expect("error_message node must exist in the published tree");
+    assert_eq!(err_node.label(), Some("Must be a valid email."));
+
+    let mut valid_renderer = test_renderer();
+    let valid_view = text("Email").a11y_state(AccessibilityState::new().invalid(None::<&str>));
+    capture_root_window(
+        &mut valid_renderer,
+        valid_view,
+        &env,
+        Rect::new(0.0, 0.0, 240.0, 60.0),
+    );
+    let valid_update = valid_renderer
+        .take_accessibility_tree_update()
+        .expect("valid node must publish an accessibility tree");
+    let (_, valid_target) = valid_update
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Email"))
+        .expect("Email node must exist");
+    assert_eq!(valid_target.invalid(), None);
+    assert_eq!(valid_target.error_message(), None);
+
+    let events =
+        crate::runner::android_accessibility::diff_events(Some(&valid_update), &invalid_update);
+    assert!(
+        !events.is_empty(),
+        "transitioning to invalid must emit Android accessibility change events"
+    );
+}
+
 /// A control that publishes its own value keeps it; an explicit `.a11y_value`
 /// is the override, exactly as `.a11y_label` is for the name.
 #[cfg(feature = "accessibility")]
@@ -2251,14 +2771,13 @@ fn disabled_picker_family_and_tabs_expose_no_mutating_actions() {
     let picker_selection = Binding::container("Alpha");
     let date = Binding::container(Date::new(2025, 1, 10).expect("valid test date"));
     let color = Binding::container(Color::srgb(0, 0, 0));
-    let tab_items = waterui_core::views::SharedAnyViews::new(vec![
-        Tab::new("First tab", || NavigationView::new("First", text("One"))),
-        Tab::new("Second tab", || NavigationView::new("Second", text("Two"))),
-    ]);
-    let snapshot = waterui_core::views::Views::snapshot(&tab_items);
-    let first = waterui_core::views::ViewSnapshot::get_id(&snapshot, 0)
-        .expect("a non-empty tab set reports an id");
-    let tabs = TabsLayout::new(Binding::container(first), tab_items);
+    let tabs = Tabs::new(
+        &Binding::container(0usize),
+        (
+            Tab::new("First tab", || NavigationView::new("First", text("One"))),
+            Tab::new("Second tab", || NavigationView::new("Second", text("Two"))),
+        ),
+    );
     let view = vstack((
         Picker::new(
             "Letter",
@@ -2301,34 +2820,6 @@ fn disabled_picker_family_and_tabs_expose_no_mutating_actions() {
 }
 
 #[test]
-#[allow(
-    clippy::float_cmp,
-    reason = "the local-space mapping must carry the wave's progress and opacity through untouched, so the values stay bit-identical"
-)]
-fn interaction_press_origin_is_converted_to_widget_local_space() {
-    let mut press_waves = crate::theme::PressWaves::EMPTY;
-    press_waves.push(crate::theme::PressWave {
-        origin: Some(Point::new(125.0, 84.0)),
-        progress: 0.5,
-        opacity: 0.12,
-    });
-    let state = WidgetInteractionState {
-        press_waves,
-        ..WidgetInteractionState::NONE
-    };
-
-    let local = crate::renderer::local_interaction_state(state, Affine::translate((100.0, 80.0)));
-
-    let wave = local
-        .press_waves
-        .latest()
-        .expect("wave must survive the local-space mapping");
-    assert_eq!(wave.origin, Some(Point::new(25.0, 4.0)));
-    assert_eq!(wave.progress, 0.5);
-    assert_eq!(wave.opacity, 0.12);
-}
-
-#[test]
 fn interaction_state_does_not_migrate_between_semantic_identities() {
     let mut renderer = test_renderer();
     let env = test_environment();
@@ -2348,17 +2839,40 @@ fn interaction_state_does_not_migrate_between_semantic_identities() {
     renderer.finish_rebuild_frame();
 
     renderer.begin_rebuild_frame();
-    let (state, _, _) =
+    let (state, _, handles) =
         renderer.bind_interaction_target(second_key, Rect::new(100.0, 100.0, 180.0, 180.0), &env);
 
-    assert!(!state.state.contains(InteractionState::PRESSED));
-    assert!(state.press_waves.is_empty());
+    assert!(!state.contains(InteractionState::PRESSED));
+    assert_eq!(handles.sample_waves(renderer.frame_instant()), []);
+}
+
+fn test_interaction_motion() -> InteractionMotion {
+    InteractionMotion::new()
+        .with_hover_opacity(0.08)
+        .with_focus_opacity(0.12)
+        .with_pressed_opacity(0.12)
+        .with_dragged_opacity(0.16)
+        .with_hover_enter(Animation::linear(Duration::from_millis(15)))
+        .with_hover_exit(Animation::linear(Duration::from_millis(15)))
+        .with_focus_enter(Animation::linear(Duration::from_millis(15)))
+        .with_focus_exit(Animation::linear(Duration::from_millis(15)))
+        .with_press_fade_in(Animation::linear(Duration::from_millis(105)))
+        .with_press_fade_out(Animation::linear(Duration::from_millis(375)))
+        .with_press_grow(Animation::bezier(
+            Duration::from_millis(450),
+            0.2,
+            0.0,
+            0.0,
+            1.0,
+        ))
+        .with_press_shape(Animation::linear(Duration::from_millis(15)))
+        .with_minimum_press_duration(Duration::from_millis(225))
+        .with_touch_delay(Duration::from_millis(150))
 }
 
 /// Regression guard for the retained-path state-layer loss: a began press must
-/// surface through the re-bound `WidgetInteractionState` as a visible press
-/// layer once the fade-in has run, because widgets draw their themed state
-/// layers from exactly this sampled state on every flush.
+/// surface through the re-bound interaction handles as a visible press
+/// layer once the fade-in has run.
 #[test]
 fn began_press_samples_a_visible_press_layer_after_fade_in() {
     let mut renderer = test_renderer();
@@ -2366,9 +2880,11 @@ fn began_press_samples_a_visible_press_layer_after_fade_in() {
     let bounds = Rect::new(0.0, 0.0, 80.0, 80.0);
     let owner = Rc::new(());
     let key = InteractionKey::for_rc(&owner, 0);
+    let motion = test_interaction_motion();
 
     renderer.begin_rebuild_frame();
-    let (_, slot, _) = renderer.bind_interaction_target(key.clone(), bounds, &env);
+    let (_, slot, _) =
+        renderer.bind_interaction_target_with_motion(key.clone(), bounds, &env, motion.clone());
     let at = renderer.frame_instant();
     renderer
         .hit_test
@@ -2376,8 +2892,8 @@ fn began_press_samples_a_visible_press_layer_after_fade_in() {
         .begin_press(&slot, Point::new(20.0, 20.0), None, at);
     renderer.finish_rebuild_frame();
 
-    // Advance past the press fade-in (105ms in MinimalTestTheme) and re-bind:
-    // the sampled state must carry a visible press layer, its origin, and
+    // Advance past the press fade-in (105ms) and re-bind:
+    // the sampled handles must carry a visible press layer, its origin, and
     // non-zero grow progress.
     let later = renderer
         .frame_instant()
@@ -2385,15 +2901,14 @@ fn began_press_samples_a_visible_press_layer_after_fade_in() {
         .expect("test press deadline overflow");
     renderer.set_frame_instant(later);
     renderer.begin_rebuild_frame();
-    let (state, _, _) = renderer.bind_interaction_target(key, bounds, &env);
+    let (state, _, handles) =
+        renderer.bind_interaction_target_with_motion(key, bounds, &env, motion);
     assert!(
-        state.state.contains(InteractionState::PRESSED),
+        state.contains(InteractionState::PRESSED),
         "held press must stay visually pressed"
     );
-    let wave = state
-        .press_waves
-        .latest()
-        .expect("held press must sample a visible wave");
+    let waves = handles.sample_waves(later);
+    let wave = waves.last().expect("held press must sample a visible wave");
     assert!(
         wave.opacity > 0.0,
         "press layer must be visible after fade-in"
@@ -2416,10 +2931,10 @@ fn interaction_engine_resolves_focus_state() {
         &env,
         true,
         false,
+        test_interaction_motion(),
     );
 
-    assert!(state.state.contains(InteractionState::FOCUSED));
-    approx::assert_relative_eq!(state.focus_progress, 1.0);
+    assert!(state.contains(InteractionState::FOCUSED));
 }
 
 /// `press_progress` is the physical-press morph value: it animates towards
@@ -2433,14 +2948,16 @@ fn press_progress_animates_while_pressed_and_back_on_release() {
     let bounds = Rect::new(0.0, 0.0, 80.0, 80.0);
     let owner = Rc::new(());
     let key = InteractionKey::for_rc(&owner, 0);
+    let motion = test_interaction_motion();
 
     renderer.begin_rebuild_frame();
-    let (resting, slot, _) = renderer.bind_interaction_target(key.clone(), bounds, &env);
+    let (_, slot, handles) =
+        renderer.bind_interaction_target_with_motion(key.clone(), bounds, &env, motion.clone());
     renderer.finish_rebuild_frame();
-    approx::assert_relative_eq!(resting.press_progress, 0.0);
+    approx::assert_relative_eq!(handles.press_progress_at(renderer.frame_instant()), 0.0);
 
     // The press lands between flushes; the next bind resolves it as PRESSED
-    // and the morph (15ms linear in MinimalTestTheme) is in flight.
+    // and the morph (15ms linear) is in flight.
     let pressed_at = renderer.frame_instant();
     renderer
         .hit_test
@@ -2448,51 +2965,59 @@ fn press_progress_animates_while_pressed_and_back_on_release() {
         .begin_press(&slot, Point::new(20.0, 20.0), None, pressed_at);
 
     renderer.begin_rebuild_frame();
-    let (state, _, _) = renderer.bind_interaction_target(key.clone(), bounds, &env);
+    let (state, _, _) =
+        renderer.bind_interaction_target_with_motion(key.clone(), bounds, &env, motion.clone());
     renderer.finish_rebuild_frame();
-    assert!(state.state.contains(InteractionState::PRESSED));
+    assert!(state.contains(InteractionState::PRESSED));
 
-    renderer.set_frame_instant(pressed_at + Duration::from_millis(8));
+    let mid_press = pressed_at + Duration::from_millis(8);
+    renderer.set_frame_instant(mid_press);
     renderer.begin_rebuild_frame();
-    let (state, _, _) = renderer.bind_interaction_target(key.clone(), bounds, &env);
+    let (_, _, handles) =
+        renderer.bind_interaction_target_with_motion(key.clone(), bounds, &env, motion.clone());
     renderer.finish_rebuild_frame();
+    let progress = handles.press_progress_at(mid_press);
     assert!(
-        state.press_progress > 0.0 && state.press_progress < 1.0,
-        "the press morph must be in flight while the press is held: {}",
-        state.press_progress
+        progress > 0.0 && progress < 1.0,
+        "the press morph must be in flight while the press is held: {progress}",
     );
 
     // Once the animation has settled the held press reports 1.
     let held_at = pressed_at + Duration::from_millis(60);
     renderer.set_frame_instant(held_at);
     renderer.begin_rebuild_frame();
-    let (state, _, _) = renderer.bind_interaction_target(key.clone(), bounds, &env);
+    let (_, _, handles) =
+        renderer.bind_interaction_target_with_motion(key.clone(), bounds, &env, motion.clone());
     renderer.finish_rebuild_frame();
-    approx::assert_relative_eq!(state.press_progress, 1.0);
+    approx::assert_relative_eq!(handles.press_progress_at(held_at), 1.0);
 
     // Release: the morph plays `press_shape` backwards from the release
     // instant — it must not snap back to 0 in one frame.
     renderer.hit_test.interaction.clear_all_presses(held_at);
     renderer.begin_rebuild_frame();
-    let (state, _, _) = renderer.bind_interaction_target(key.clone(), bounds, &env);
+    let (state, _, _) =
+        renderer.bind_interaction_target_with_motion(key.clone(), bounds, &env, motion.clone());
     renderer.finish_rebuild_frame();
-    assert!(!state.state.contains(InteractionState::PRESSED));
+    assert!(!state.contains(InteractionState::PRESSED));
 
-    renderer.set_frame_instant(held_at + Duration::from_millis(8));
+    let mid_release = held_at + Duration::from_millis(8);
+    renderer.set_frame_instant(mid_release);
     renderer.begin_rebuild_frame();
-    let (state, _, _) = renderer.bind_interaction_target(key.clone(), bounds, &env);
+    let (_, _, handles) =
+        renderer.bind_interaction_target_with_motion(key.clone(), bounds, &env, motion.clone());
     renderer.finish_rebuild_frame();
+    let progress = handles.press_progress_at(mid_release);
     assert!(
-        state.press_progress > 0.0 && state.press_progress < 1.0,
-        "the morph must animate back on release instead of snapping: {}",
-        state.press_progress
+        progress > 0.0 && progress < 1.0,
+        "the morph must animate back on release instead of snapping: {progress}",
     );
 
-    renderer.set_frame_instant(held_at + Duration::from_millis(60));
+    let settled_at = held_at + Duration::from_millis(60);
+    renderer.set_frame_instant(settled_at);
     renderer.begin_rebuild_frame();
-    let (state, _, _) = renderer.bind_interaction_target(key, bounds, &env);
+    let (_, _, handles) = renderer.bind_interaction_target_with_motion(key, bounds, &env, motion);
     renderer.finish_rebuild_frame();
-    approx::assert_relative_eq!(state.press_progress, 0.0);
+    approx::assert_relative_eq!(handles.press_progress_at(settled_at), 0.0);
 }
 
 #[test]
@@ -2529,7 +3054,8 @@ fn touch_press_delays_ripple_and_move_cancels_click() {
     let action_activations = Rc::clone(&activations);
 
     renderer.begin_rebuild_frame();
-    let (_, press_slot, handles) = renderer.bind_interaction_target(key, bounds, &env);
+    let (_, press_slot, handles) =
+        renderer.bind_interaction_target_with_motion(key, bounds, &env, test_interaction_motion());
     renderer.register_interactive_pointer_target(bounds, press_slot, move |_, _, _| {
         action_activations.set(action_activations.get() + 1);
         true
@@ -2786,12 +3312,51 @@ fn inactive_modal_scope_does_not_trap_keyboard_focus() {
     assert!(renderer.hit_test.modal_interaction.is_none());
 }
 
-/// A recorded `draw_toggle_switch` call: `(bounds, progress, selected)`.
-type ToggleSwitchDraw = (Rect, f32, bool);
-/// A recorded `draw_progress_linear_track` call: `(bounds, active_end)`.
-type ProgressTrackDraw = (Rect, Option<f64>);
-/// A recorded `draw_radio_indicator` call: `(center, state)`.
-type RadioIndicatorDraw = (Point, RadioIndicatorState);
+/// The switch look a test theme hands out for a toggle spec.
+type SwitchLookFor = Rc<dyn Fn(&ToggleSpec, &Environment) -> SwitchLook>;
+
+/// The slider look a test theme hands out for a slider spec.
+type SliderLookFor = Rc<dyn Fn(&SliderSpec, &Environment) -> SliderLook>;
+
+/// The stepper look a test theme hands out for a stepper spec.
+type StepperLookFor = Rc<dyn Fn(&StepperSpec, &Environment) -> StepperLook>;
+/// The text field look a test theme hands out for a field spec.
+type TextFieldLookFor = Rc<dyn Fn(&TextFieldSpec, &Environment) -> TextFieldLook>;
+
+/// The segmented look a test theme hands out for a segmented picker spec.
+type SegmentedLookFor =
+    Rc<dyn Fn(&crate::theme::SegmentedSpec, &Environment) -> crate::theme::SegmentedLook>;
+
+/// The glass look a test theme hands out for a glass background.
+type GlassLookFor =
+    Rc<dyn Fn(&waterui::background::Glass, &Environment) -> Option<crate::theme::GlassLook>>;
+
+/// A linear progress bar the theme realized: `(frame, value)`.
+type ProgressBarRealization = (Rect, f64);
+/// A radio indicator the theme realized: `(frame, selected)`.
+type RadioIndicatorRealization = (Rect, bool);
+
+/// How a test theme's indeterminate progress looks move.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum IndeterminateProgress {
+    /// Plain controls with no moving parts.
+    #[default]
+    Still,
+    /// A bar that travels, a tick that turns, a square that swells.
+    Moving,
+    /// As [`Self::Moving`], the tick turning with two nested rotation layers.
+    Nested,
+    /// The linear look is a bar whose colour keyframes are built from the
+    /// colour scheme.
+    Scheme,
+}
+
+impl IndeterminateProgress {
+    /// Whether the looks travel, turn and swell.
+    const fn moves(self) -> bool {
+        matches!(self, Self::Moving | Self::Nested)
+    }
+}
 
 #[derive(Default)]
 pub struct MinimalTestTheme {
@@ -2805,70 +3370,285 @@ pub struct MinimalTestTheme {
     tabs_bar_draws: Rc<RefCell<Vec<Rect>>>,
     /// Every tabs-bar divider bounds the theme was asked to draw.
     tabs_bar_divider_draws: Rc<RefCell<Vec<Rect>>>,
-    /// Forces the tab item layout the theme reports; `None` defaults to
-    /// `Vertical` like [`WidgetTheme::tabs_item_layout`]'s default.
+    /// Forces the tab item layout the theme's look reports; `None` is
+    /// `Vertical`, the look's layout when it names no horizontal width.
     forced_tab_item_layout: Option<TabItemLayout>,
-    /// `(bar_width, item_count)` arguments the theme was asked for its layout.
-    tabs_layout_queries: Rc<RefCell<Vec<(f64, usize)>>>,
-    /// `(bounds, layout)` for every `draw_tabs_highlight` call.
+    /// `(bounds, layout)` for every highlight the selected tab item records.
     tabs_highlight_draws: Rc<RefCell<Vec<(Rect, TabItemLayout)>>>,
-    /// When set, `tabs_item_layout` answers `Horizontal` from this bar extent
-    /// up — a width-class theme like M3's medium-width boundary.
+    /// When set, the tabs look lays its items out horizontally from this bar
+    /// extent up — a width-class theme like M3's medium-width boundary.
     horizontal_from_width: Option<f64>,
-    /// Every value-indicator chrome rect the theme was asked to draw — the
-    /// renderer reaches the hook only while the slider is pressed.
-    slider_value_indicator_draws: Rc<RefCell<Vec<Rect>>>,
-    /// The `ControlSize` each `slider_metrics` call was asked for.
-    slider_metric_sizes: Rc<RefCell<Vec<ControlSize>>>,
-    /// Every slider track rect the theme was asked to draw.
+    /// Optional explicit [`TabsLook`] override for tests.
+    tabs_look: Option<TabsLook>,
+    /// Optional explicit inline title font override for [`NavigationBarLook`].
+    navigation_title_font: Option<Font>,
+    /// Every frame the slider's value-indicator bubble records on.
+    slider_indicator_draws: Rc<RefCell<Vec<Rect>>>,
+    /// Every spec the theme was asked for a slider look.
+    slider_specs: Rc<RefCell<Vec<SliderSpec>>>,
+    /// Every frame the slider's track part records on.
     slider_track_draws: Rc<RefCell<Vec<Rect>>>,
-    /// Every `draw_interaction_state_layer` call, as `(state, resolved radii)`.
-    state_layer_draws: Rc<RefCell<Vec<(WidgetInteractionState, RoundedRectRadii)>>>,
-    /// The backdrop-material plan a chrome test installs
-    /// (water-rs/waterui#1788): the registry entries and the materials the
-    /// state-layer draw replays.
+    /// The drag mapping the slider look answers; `Absolute` when unset.
+    slider_drag: Option<DragMapping>,
+    /// Whether the slider look draws no label, so reserves no band for one.
+    slider_without_label: bool,
+    /// The slider look the theme hands out for a spec and environment;
+    /// `None` answers the fixture look the slider tests above read back.
+    slider_look: Option<SliderLookFor>,
+    /// The backdrop-material plan a chrome test registers
+    /// (water-rs/waterui#1788): the registry entries, and the materials the
+    /// plan's [`ChromePlan::chrome`] replays.
     chrome: ChromePlan,
-    /// Every `draw_toggle_switch` call.
-    toggle_switch_draws: Rc<RefCell<Vec<ToggleSwitchDraw>>>,
-    /// Every `draw_progress_linear_track` call.
-    progress_linear_track_draws: Rc<RefCell<Vec<ProgressTrackDraw>>>,
-    /// Every `draw_radio_indicator` call.
-    radio_indicator_draws: Rc<RefCell<Vec<RadioIndicatorDraw>>>,
-    /// The `InputFieldMetrics` this theme reports; `None` answers the fixture
-    /// defaults `input_field_metrics` carries below.
+    /// The switch look the theme hands out for a spec and environment;
+    /// `None` answers a plain control with no parts.
+    switch_look: Option<SwitchLookFor>,
+    /// The stepper look the theme hands out for a spec and environment;
+    /// `None` answers [`crate::testing::plain_stepper_look`].
+    stepper_look: Option<StepperLookFor>,
+    /// The segmented look the theme hands out for a spec and environment;
+    /// `None` answers [`crate::testing::plain_segmented_look`].
+    segmented_look: Option<SegmentedLookFor>,
+    /// Optional explicit [`crate::theme::WheelPickerLook`] override for tests.
+    wheel_picker_look: Option<crate::theme::WheelPickerLook>,
+    /// The glass look the theme hands out for a glass background; `None`
+    /// answers the trait's default, no glass.
+    glass_look: Option<GlassLookFor>,
+    /// Every spec the theme was asked for a button look.
+    button_specs: Rc<RefCell<Vec<ButtonSpec>>>,
+    /// Every spec the theme was asked for a toggle look.
+    toggle_specs: Rc<RefCell<Vec<ToggleSpec>>>,
+    /// Every spec the theme was asked for a picker look.
+    picker_specs: Rc<RefCell<Vec<PickerSpec>>>,
+    /// Every spec the theme was asked for a segmented picker look.
+    segmented_specs: Rc<RefCell<Vec<crate::theme::SegmentedSpec>>>,
+    /// Every spec the theme was asked for a stepper look.
+    stepper_specs: Rc<RefCell<Vec<StepperSpec>>>,
+    /// Every linear progress bar the theme's look realized, with the value
+    /// its part read.
+    progress_bar_realizations: Rc<RefCell<Vec<ProgressBarRealization>>>,
+    /// How many times a linear progress bar's part was recorded.
+    progress_bar_recordings: Rc<std::cell::Cell<u32>>,
+    /// Every spec the theme was asked for a progress look.
+    progress_specs: Rc<RefCell<Vec<ProgressSpec>>>,
+    /// How the indeterminate progress looks move.
+    indeterminate_progress: IndeterminateProgress,
+    /// When set, `circular_progress` suppresses visible label bands.
+    circular_without_labels: bool,
+    /// Every radio indicator the theme realized.
+    radio_indicator_realizations: Rc<RefCell<Vec<RadioIndicatorRealization>>>,
+    /// The text field look the theme hands out for a spec and environment;
+    /// `None` answers [`crate::testing::plain_text_field_look`] over
+    /// `input_metrics`.
+    text_field_look: Option<TextFieldLookFor>,
+    /// Every spec the theme was asked for a text field look.
+    text_field_specs: Rc<RefCell<Vec<TextFieldSpec>>>,
+    /// The `InputFieldMetrics` the plain text field look lays out by; `None`
+    /// answers [`crate::testing::plain_input_metrics`].
     input_metrics: Option<InputFieldMetrics>,
-    /// The engine-provided chrome `button_chrome` hands out.
-    button_chrome: Option<crate::theme::Chrome>,
-    /// How many `draw_button_chrome` and `draw_button_state_layer` calls
-    /// the theme received.
-    button_chrome_draws: Rc<std::cell::Cell<usize>>,
+    /// The chrome the button look carries; `None` answers
+    /// [`invisible_chrome`].
+    button_chrome: Option<Chrome>,
+    /// The label styling the button look carries; `None` keeps the
+    /// label's own.
+    button_label: Option<Label>,
+    /// The button look's group opacity; `None` draws it opaque.
+    button_group_opacity: Option<crate::theme::Driven<f32>>,
+    /// The space the button look's group composites in.
+    button_group_blend_space: cherenkov_record::BlendSpace,
+    /// Content shaders registered by `register_backdrop_shaders`.
+    content_shaders: Vec<(ContentShader, ContentShaderSource)>,
+    /// Optional override for the menu look returned by `WidgetTheme::menu`.
+    #[cfg(feature = "menu")]
+    menu_look: Option<MenuLook>,
+    /// Optional override for the list look returned by `WidgetTheme::list`.
+    #[cfg(feature = "list")]
+    list_look: Option<ListLook>,
+}
+
+/// The caret blink the test themes' text field looks carry.
+pub fn test_caret_motion() -> TextCaretMotion {
+    crate::testing::plain_text_field_look(invisible_chrome(), crate::testing::plain_input_metrics())
+        .caret()
+        .blink()
+}
+
+/// A chrome that draws nothing at rest and tints nothing on interaction —
+/// the button look a test theme with no chrome of its own hands out. A
+/// touch press waits the theme's `touch_delay` before it shows.
+pub fn invisible_chrome() -> Chrome {
+    Chrome::new(
+        Surface::clear(CornerShape::radius(0.0)),
+        StateLayer::new(waterui::graphics::Color::new(
+            waterui::theme::color::Foreground,
+        )),
+        PressFeedback::new(),
+        FocusIndicator::Tint,
+        Motion::uniform(Animation::linear(Duration::from_millis(15))),
+    )
+    .hit(HitRegion::NONE.press_delay(Duration::from_millis(150)))
 }
 
 impl MinimalTestTheme {
-    /// Reports `metrics` from `input_field_metrics` instead of the fixture
-    /// defaults.
+    /// Hands out the look `look` makes for each text field's spec.
+    #[must_use]
+    pub fn with_text_field(
+        mut self,
+        look: impl Fn(&TextFieldSpec, &Environment) -> TextFieldLook + 'static,
+    ) -> Self {
+        self.text_field_look = Some(Rc::new(look));
+        self
+    }
+
+    /// Lays the plain text field look out by `metrics` instead of the
+    /// fixture defaults.
     #[must_use]
     pub fn with_input_metrics(mut self, metrics: InputFieldMetrics) -> Self {
         self.input_metrics = Some(metrics);
         self
     }
 
-    /// Hands out `chrome` from `button_chrome`, so buttons realize it with
-    /// live operands.
+    /// Puts `chrome` on the button look, so buttons realize it with live
+    /// operands.
     #[must_use]
-    pub fn with_button_chrome(mut self, chrome: crate::theme::Chrome) -> Self {
+    pub fn with_button_chrome(mut self, chrome: Chrome) -> Self {
         self.button_chrome = Some(chrome);
         self
     }
 
-    /// The count of `draw_button_chrome` and `draw_button_state_layer` calls.
-    pub fn button_chrome_draws(&self) -> Rc<std::cell::Cell<usize>> {
-        Rc::clone(&self.button_chrome_draws)
+    /// Hands out `look` for every tab container.
+    #[must_use]
+    pub fn with_tabs_look(mut self, look: TabsLook) -> Self {
+        self.tabs_look = Some(look);
+        self
+    }
+
+    /// Hands out `look` for every switch.
+    #[must_use]
+    pub fn with_switch_look(self, look: SwitchLook) -> Self {
+        self.with_switch(move |_, _| look.clone())
+    }
+
+    /// Hands out the look `look` makes for each slider's spec.
+    #[must_use]
+    pub fn with_slider(
+        mut self,
+        look: impl Fn(&SliderSpec, &Environment) -> SliderLook + 'static,
+    ) -> Self {
+        self.slider_look = Some(Rc::new(look));
+        self
+    }
+
+    /// Hands out the look `look` makes for each switch's spec.
+    #[must_use]
+    pub fn with_switch(
+        mut self,
+        look: impl Fn(&ToggleSpec, &Environment) -> SwitchLook + 'static,
+    ) -> Self {
+        self.switch_look = Some(Rc::new(look));
+        self
+    }
+
+    /// Hands out the look `look` makes for each segmented picker's spec.
+    #[must_use]
+    pub fn with_segmented(
+        mut self,
+        look: impl Fn(&crate::theme::SegmentedSpec, &Environment) -> crate::theme::SegmentedLook
+        + 'static,
+    ) -> Self {
+        self.segmented_look = Some(Rc::new(look));
+        self
+    }
+
+    /// Hands out `look` for every stepper.
+    #[must_use]
+    pub fn with_stepper_look(mut self, look: StepperLook) -> Self {
+        self.stepper_look = Some(Rc::new(move |_, _| look.clone()));
+        self
+    }
+
+    /// Hands out the glass look `look` makes for each glass background.
+    #[must_use]
+    #[cfg_attr(
+        not(hydrolysis_gpu_painter),
+        expect(
+            dead_code,
+            reason = "its tests mirror the GPU painter's backdrop layers and build only with it"
+        )
+    )]
+    pub fn with_glass_background(
+        mut self,
+        look: impl Fn(&waterui::background::Glass, &Environment) -> Option<crate::theme::GlassLook>
+        + 'static,
+    ) -> Self {
+        self.glass_look = Some(Rc::new(look));
+        self
+    }
+
+    /// Registers a content-effect shader on the theme's [`MaterialRegistry`].
+    #[cfg_attr(
+        not(hydrolysis_gpu_painter),
+        expect(
+            dead_code,
+            reason = "content-effect tests mirror GPU/CPU shader layers and build with the GPU painter"
+        )
+    )]
+    #[must_use]
+    pub fn with_content_shader(mut self, key: ContentShader, source: ContentShaderSource) -> Self {
+        self.content_shaders.push((key, source));
+        self
+    }
+
+    /// Styles the button look's label with `label`.
+    #[must_use]
+    pub fn with_button_label(mut self, label: Label) -> Self {
+        self.button_label = Some(label);
+        self
+    }
+
+    /// Draws the button look as one group at `opacity`.
+    #[must_use]
+    pub fn with_button_group_opacity(mut self, opacity: crate::theme::Driven<f32>) -> Self {
+        self.button_group_opacity = Some(opacity);
+        self
+    }
+
+    /// Composites the button look's group in `space`.
+    #[must_use]
+    pub const fn with_button_group_blend_space(
+        mut self,
+        space: cherenkov_record::BlendSpace,
+    ) -> Self {
+        self.button_group_blend_space = space;
+        self
+    }
+
+    /// Hands out `look` for every menu.
+    #[cfg(feature = "menu")]
+    #[must_use]
+    pub fn with_menu_look(mut self, look: MenuLook) -> Self {
+        self.menu_look = Some(look);
+        self
+    }
+
+    /// Hands out `look` for every list.
+    #[cfg(feature = "list")]
+    #[must_use]
+    pub fn with_list_look(mut self, look: ListLook) -> Self {
+        self.list_look = Some(look);
+        self
+    }
+
+    /// Hands out `look` for every wheel picker.
+    #[cfg(feature = "picker")]
+    #[must_use]
+    pub fn with_wheel_picker_look(mut self, look: crate::theme::WheelPickerLook) -> Self {
+        self.wheel_picker_look = Some(look);
+        self
     }
 }
 
-/// One `backdrop_material` a chrome test's theme replays per
-/// `draw_interaction_state_layer` call (water-rs/waterui#1788).
+/// One `backdrop_material` a chrome test's plan replays each time its
+/// chrome records (water-rs/waterui#1788).
 #[derive(Clone)]
 pub struct ChromeDraw {
     /// The member's live clip shape — a signal for the signal-rebind test.
@@ -2881,26 +3661,64 @@ pub struct ChromeDraw {
     pub effect: SharedLive<MaterialEffect>,
 }
 
-/// The backdrop-material terms a chrome test's theme declares: the
-/// registry `register_backdrop_shaders` fills and the materials the
-/// state-layer draw replays per call.
+/// A [`ContainerRecipe`] a [`ChromePlan`] shares with the registry it
+/// fills: the plan is `Clone`, the registry takes its recipe by value.
+#[derive(Debug)]
+struct SharedRecipe(Rc<dyn ContainerRecipe>);
+
+impl ContainerRecipe for SharedRecipe {
+    fn capture(&self, members: &[GroupMember<'_>]) -> CaptureClass {
+        self.0.capture(members)
+    }
+
+    fn effects(&self, members: &[GroupMember<'_>]) -> Vec<MaterialEffect> {
+        self.0.effects(members)
+    }
+}
+
+/// The backdrop-material terms a chrome test declares: the registry
+/// `register_backdrop_shaders` fills, and the materials its
+/// [`chrome`](Self::chrome) replays.
 #[derive(Clone, Default)]
 pub struct ChromePlan {
     /// `(key, source)` pairs the registry registers.
     pub shaders: Vec<(MaterialShader, BackdropShaderSource)>,
     /// `(key, capture)` pairs the registry registers.
     pub captures: Vec<(CaptureClass, MaterialCapture)>,
-    /// The materials `draw_interaction_state_layer` records per call.
+    /// `(shader, recipe)` pairs the registry registers as container
+    /// recipes (water-rs/waterui#2834).
+    pub containers: Vec<(MaterialShader, Rc<dyn ContainerRecipe>)>,
+    /// The materials the chrome's custom part records.
     pub draws: Vec<ChromeDraw>,
-    /// Scene fills `draw_interaction_state_layer` records after the
-    /// materials — each lands in the segment above the last member, so a
-    /// test can mount a keyed mount and a scene segment over it in one
-    /// program (water-rs/waterui#2002).
+    /// Scene fills the custom part records after the materials — each
+    /// lands in the segment above the last member, so a test can mount a
+    /// keyed mount and a scene segment over it in one program
+    /// (water-rs/waterui#2002).
     pub fills: Vec<(kurbo::RoundedRect, Paint)>,
-    /// When set, `draw_interaction_state_layer` records the materials
-    /// this resolves from the live `WidgetInteractionState` instead —
-    /// how a theme whose uniforms depend on the press is written.
-    pub stateful_draws: Option<Rc<dyn Fn(WidgetInteractionState) -> Vec<ChromeDraw>>>,
+}
+
+impl ChromePlan {
+    /// [`invisible_chrome`] with a custom part replaying the plan's
+    /// materials, then its fills — installed as a plugin, every tappable
+    /// view under it records them.
+    #[must_use]
+    pub fn chrome(&self) -> Chrome {
+        let draws = self.draws.clone();
+        let fills = self.fills.clone();
+        invisible_chrome().custom(Custom::new((), move |recorder, _frame, ()| {
+            for chrome in &draws {
+                recorder.backdrop_material(
+                    chrome.shape.clone(),
+                    chrome.shader,
+                    chrome.capture,
+                    chrome.effect.clone(),
+                );
+            }
+            for (shape, paint) in &fills {
+                recorder.fill(*shape, paint.clone());
+            }
+        }))
+    }
 }
 
 impl crate::Style for MinimalTestTheme {
@@ -2909,92 +3727,97 @@ impl crate::Style for MinimalTestTheme {
     fn install_tokens(&self, _env: &mut Environment) {}
 }
 
+impl MinimalTestTheme {
+    /// The measures of the theme's menus.
+    pub(crate) const fn menu_layout() -> MenuLayout {
+        MenuLayout {
+            row_height: 56.0,
+            horizontal_padding: 16.0,
+            vertical_padding: 12.0,
+            min_width: 112.0,
+            max_width: 320.0,
+            width_per_char: 8.5,
+            separator_horizontal_inset: 16.0,
+            separator_thickness: 1.0,
+        }
+    }
+
+    /// The theme's menu look: a 4-point panel under a level-2-like shadow
+    /// that reaches past 14 points, deep enough for tests to distinguish it
+    /// from the scrim's uniform dim and from a fixed popup margin. The
+    /// `WorkingColor` components are linear Display P3; the intended panel
+    /// colour is sRGB (0.96, 0.94, 0.97), so it converts rather than passing
+    /// raw.
+    #[cfg(feature = "menu")]
+    pub(crate) fn menu_look() -> MenuLook {
+        MenuLook::new(
+            Self::menu_layout(),
+            Surface::new(
+                CornerShape::radius(4.0),
+                crate::renderer::working_color(peniko::Color::new([0.96, 0.94, 0.97, 1.0])),
+            )
+            .elevation(Elevation::new(
+                Shadow::new(6.0, WorkingColor::new([0.0, 0.0, 0.0, 0.35]))
+                    .offset(kurbo::Vec2::new(0.0, 3.0)),
+                Elevation::NONE.ambient,
+            )),
+            Custom::new((), |_, _, ()| {}),
+        )
+    }
+
+    /// The transparent margin a popup menu window leaves around this
+    /// theme's menu panel: its elevation's reach.
+    #[cfg(feature = "menu")]
+    pub(crate) fn panel_margin() -> f64 {
+        f64::from(Self::menu_look().panel_extent(Rect::ZERO))
+    }
+}
+
+/// This theme's tab indicator is a strip: 40 thick and the item's whole
+/// extent, centered, for horizontal items; otherwise 3 thick along the bar
+/// item's top (the sidebar item's trailing edge), as wide (tall) as the
+/// title.
+fn tab_highlight_strip(item: TabItemGeometry) -> Rect {
+    let thickness: f64 = match item.layout {
+        TabItemLayout::Vertical => 3.0,
+        TabItemLayout::Horizontal => 40.0,
+    };
+    let bounds = item.bounds;
+    if matches!(item.layout, TabItemLayout::Horizontal) {
+        let height = thickness.min(bounds.height());
+        let y0 = (bounds.height() - height).mul_add(0.5, bounds.y0);
+        Rect::new(bounds.x0, y0, bounds.x1, y0 + height)
+    } else if matches!(item.placement, TabStyle::Sidebar) {
+        Rect::new(
+            (bounds.x1 - thickness).max(bounds.x0),
+            item.title.y0,
+            bounds.x1,
+            item.title.y1,
+        )
+    } else {
+        Rect::new(
+            item.title.x0,
+            bounds.y0,
+            item.title.x1,
+            (bounds.y0 + thickness).min(bounds.y1),
+        )
+    }
+}
+
 impl WidgetTheme for MinimalTestTheme {
-    fn interaction_motion(&self) -> InteractionMotion {
-        InteractionMotion {
-            hover_opacity: 0.08,
-            focus_opacity: 0.12,
-            pressed_opacity: 0.12,
-            dragged_opacity: 0.16,
-            hover_enter: Animation::linear(Duration::from_millis(15)),
-            hover_exit: Animation::linear(Duration::from_millis(15)),
-            focus_enter: Animation::linear(Duration::from_millis(15)),
-            focus_exit: Animation::linear(Duration::from_millis(15)),
-            press_fade_in: Animation::linear(Duration::from_millis(105)),
-            press_fade_out: Animation::linear(Duration::from_millis(375)),
-            press_grow: Animation::bezier(Duration::from_millis(450), 0.2, 0.0, 0.0, 1.0),
-            press_shape: Animation::linear(Duration::from_millis(15)),
-            minimum_press_duration: Duration::from_millis(225),
-            touch_delay: Duration::from_millis(150),
+    fn button(&self, spec: &ButtonSpec, _env: &Environment) -> ButtonLook {
+        self.button_specs.borrow_mut().push(spec.clone());
+        let chrome = self.button_chrome.clone().unwrap_or_else(invisible_chrome);
+        let mut look = ButtonLook::new(chrome, self.button_label.clone().unwrap_or_default())
+            .group_blend_space(self.button_group_blend_space);
+        if let Some(opacity) = &self.button_group_opacity {
+            look = look.group_opacity(opacity.clone());
         }
-    }
-
-    fn progress_motion(&self) -> ProgressMotion {
-        ProgressMotion {
-            linear_determinate: Animation::bezier(Duration::from_millis(250), 0.4, 0.0, 0.6, 1.0),
-            circular_determinate: Animation::bezier(Duration::from_millis(500), 0.0, 0.0, 0.2, 1.0),
-            linear_indeterminate_cycle: Duration::from_millis(2_000),
-            loading_cycle: Duration::from_millis(4_666),
-            circular_indeterminate_cycle: Duration::from_millis(5_332),
+        if spec.icon_only() {
+            look.minimum_size(Size::new(41.0, 43.0))
+        } else {
+            look.padding(1.0, 2.0).minimum_size(Size::new(123.0, 45.0))
         }
-    }
-
-    fn text_caret_motion(&self) -> TextCaretMotion {
-        TextCaretMotion {
-            fade_cycle_duration: Duration::from_millis(1_060),
-            frame_interval: Duration::from_millis(530),
-            min_opacity: 0.2,
-        }
-    }
-
-    fn navigation_motion(&self) -> NavigationMotion {
-        NavigationMotion {
-            transition_duration: Duration::from_millis(450),
-            transition_easing: EasingCurve::bezier(0.2, 0.0, 0.0, 1.0),
-            shared_axis_slide_distance: 30.0,
-            fade_through_threshold: 0.35,
-        }
-    }
-
-    fn button_metrics(&self, _style: ButtonStyle, _size: ControlSize) -> ButtonMetrics {
-        ButtonMetrics {
-            padding_x: 1.0,
-            padding_y: 2.0,
-            min_width: 123.0,
-            min_height: 45.0,
-        }
-    }
-
-    fn icon_button_metrics(&self, _style: ButtonStyle, _size: ControlSize) -> ButtonMetrics {
-        ButtonMetrics::new(0.0, 0.0, 41.0, 43.0)
-    }
-
-    fn button_chrome(&self, _spec: crate::theme::ButtonSpec) -> Option<crate::theme::Chrome> {
-        self.button_chrome.clone()
-    }
-
-    fn draw_button_chrome(
-        &self,
-        _draw: &mut Recorder,
-        _bounds: Rect,
-        _style: ButtonStyle,
-        _icon_only: bool,
-        _state: WidgetInteractionState,
-    ) {
-        self.button_chrome_draws
-            .set(self.button_chrome_draws.get() + 1);
-    }
-
-    fn draw_button_state_layer(
-        &self,
-        _draw: &mut Recorder,
-        _bounds: Rect,
-        _style: ButtonStyle,
-        _icon_only: bool,
-        _state: WidgetInteractionState,
-    ) {
-        self.button_chrome_draws
-            .set(self.button_chrome_draws.get() + 1);
     }
 
     /// Fills `registry` with the test's shader sources and capture
@@ -3006,515 +3829,355 @@ impl WidgetTheme for MinimalTestTheme {
         for (key, capture) in &self.chrome.captures {
             registry.register_capture_class(*key, *capture);
         }
+        for (shader, recipe) in &self.chrome.containers {
+            registry.register_container_recipe(*shader, SharedRecipe(Rc::clone(recipe)));
+        }
+        for (key, source) in &self.content_shaders {
+            registry.register_content_shader(*key, source.clone());
+        }
     }
 
-    fn draw_interaction_state_layer(
-        &self,
-        draw: &mut Recorder,
-        _bounds: Rect,
-        radii: RoundedRectRadii,
-        _color: WorkingColor,
-        state: WidgetInteractionState,
-    ) {
-        self.state_layer_draws.borrow_mut().push((state, radii));
-        let draws = self
-            .chrome
-            .stateful_draws
+    #[cfg(feature = "toggle")]
+    fn switch(&self, spec: &ToggleSpec, env: &Environment) -> SwitchLook {
+        self.toggle_specs.borrow_mut().push(spec.clone());
+        self.switch_look.as_ref().map_or_else(
+            || {
+                SwitchLook::new(
+                    crate::testing::plain_toggle_control(),
+                    SwitchDrag::new(6.0, spec.direction()),
+                )
+            },
+            |look| look(spec, env),
+        )
+    }
+
+    #[cfg(feature = "toggle")]
+    fn checkbox(&self, spec: &ToggleSpec, _env: &Environment) -> CheckboxLook {
+        self.toggle_specs.borrow_mut().push(spec.clone());
+        CheckboxLook::new(crate::testing::plain_toggle_control())
+            .with_mixed(crate::testing::plain_toggle_control())
+    }
+
+    #[cfg(feature = "stepper")]
+    fn stepper(&self, spec: &StepperSpec, env: &Environment) -> StepperLook {
+        self.stepper_specs.borrow_mut().push(spec.clone());
+        self.stepper_look
             .as_ref()
-            .map_or_else(|| self.chrome.draws.clone(), |resolve| resolve(state));
-        for chrome in &draws {
-            draw.backdrop_material(
-                chrome.shape.clone(),
-                chrome.shader,
-                chrome.capture,
-                chrome.effect.clone(),
-            );
-        }
-        for (shape, paint) in &self.chrome.fills {
-            draw.fill(*shape, paint.clone());
-        }
+            .map_or_else(crate::testing::plain_stepper_look, |look| look(spec, env))
     }
 
-    fn toggle_metrics(&self, _style: ToggleStyle) -> ToggleMetrics {
-        ToggleMetrics {
-            width: 10.0,
-            height: 20.0,
-            label_spacing: 3.0,
-        }
-    }
-
-    fn toggle_value_animation(&self) -> Animation {
-        Animation::linear(Duration::from_millis(100))
-    }
-
-    fn draw_toggle_switch(
+    #[cfg(feature = "picker")]
+    fn segmented_picker(
         &self,
-        _draw: &mut Recorder,
-        bounds: Rect,
-        progress: f32,
-        selected: bool,
-        _state: WidgetInteractionState,
-    ) {
-        self.toggle_switch_draws
-            .borrow_mut()
-            .push((bounds, progress, selected));
+        spec: &crate::theme::SegmentedSpec,
+        env: &Environment,
+    ) -> crate::theme::SegmentedLook {
+        self.segmented_specs.borrow_mut().push(spec.clone());
+        self.segmented_look
+            .as_ref()
+            .map_or_else(crate::testing::plain_segmented_look, |look| look(spec, env))
     }
 
-    fn draw_toggle_checkbox(
+    fn glass_background(
         &self,
-        _draw: &mut Recorder,
-        _bounds: Rect,
-        _progress: f32,
-        _state: WidgetInteractionState,
-    ) {
+        glass: &waterui::background::Glass,
+        env: &Environment,
+    ) -> Option<crate::theme::GlassLook> {
+        self.glass_look.as_ref().and_then(|look| look(glass, env))
     }
 
-    fn stepper_metrics(&self) -> StepperMetrics {
-        StepperMetrics {
-            button_min_size: 12.0,
-            button_max_size: 18.0,
-            button_intrinsic_size: 14.0,
-            button_spacing: 4.0,
-            label_spacing: 8.0,
+    #[cfg(any(
+        feature = "text-field",
+        feature = "secure-field",
+        feature = "date-picker",
+        feature = "color-picker"
+    ))]
+    fn text_field(&self, spec: &TextFieldSpec, env: &Environment) -> TextFieldLook {
+        self.text_field_specs.borrow_mut().push(spec.clone());
+        self.text_field_look.as_ref().map_or_else(
+            || {
+                crate::testing::plain_text_field_look(
+                    invisible_chrome(),
+                    self.input_metrics
+                        .unwrap_or_else(crate::testing::plain_input_metrics),
+                )
+            },
+            |look| look(spec, env),
+        )
+    }
+
+    #[cfg(feature = "menu")]
+    fn menu(&self, _spec: &MenuSpec, _env: &Environment) -> MenuLook {
+        self.menu_look.clone().unwrap_or_else(Self::menu_look)
+    }
+
+    #[cfg(any(feature = "picker", feature = "date-picker"))]
+    fn menu_picker(&self, spec: &PickerSpec, _env: &Environment) -> MenuPickerLook {
+        self.picker_specs.borrow_mut().push(spec.clone());
+        crate::testing::plain_menu_picker_look()
+    }
+
+    #[cfg(feature = "picker")]
+    fn radio_group(&self, spec: &PickerSpec, _env: &Environment) -> RadioGroupLook {
+        self.picker_specs.borrow_mut().push(spec.clone());
+        let realizations = Rc::clone(&self.radio_indicator_realizations);
+        let plain = crate::testing::plain_radio_group_look();
+        RadioGroupLook::new(
+            plain.indicator().clone().part(Custom::new(
+                (Driven::<bool, bool>::new(move |inputs| {
+                    realizations
+                        .borrow_mut()
+                        .push((inputs.frame, *inputs.value));
+                    *inputs.value
+                }),),
+                |_recorder, _frame, (_selected,)| {},
+            )),
+            plain.layout(),
+        )
+    }
+
+    #[cfg(feature = "picker")]
+    fn wheel_picker(&self, spec: &PickerSpec, _env: &Environment) -> crate::theme::WheelPickerLook {
+        self.picker_specs.borrow_mut().push(spec.clone());
+        self.wheel_picker_look
+            .clone()
+            .unwrap_or_else(|| crate::testing::plain_wheel_picker_look(spec))
+    }
+
+    #[cfg(feature = "slider")]
+    fn slider(&self, spec: &SliderSpec, env: &Environment) -> SliderLook {
+        self.slider_specs.borrow_mut().push(spec.clone());
+        if let Some(look) = &self.slider_look {
+            return look(spec, env);
+        }
+        let tracks = Rc::clone(&self.slider_track_draws);
+        let indicators = Rc::clone(&self.slider_indicator_draws);
+        let layout = SliderLayout {
+            // 44pt for the ExtraSmall default, four points deeper per size:
+            // the per-size tests read this back off the measured row.
+            row_height: 4.0f32.mul_add(f32::from(spec.size() as u8), 44.0),
+            track_inset: 12.0,
+            label_inset: 12.0,
+            label_gap: 8.0,
+            minimum_track: 72.0,
+            label_spacing: (!self.slider_without_label).then_some(6.0),
+        };
+        let knob = Knob {
+            size: Size::new(4.0, 44.0),
+            hit: HitRegion::NONE,
+        };
+        SliderLook::new(
+            layout,
+            knob,
+            self.slider_drag.unwrap_or(DragMapping::Absolute),
+            Motion::uniform(Animation::linear(Duration::from_millis(15))),
+        )
+        .part(Custom::<f64, _>::new((), move |_draw, frame, ()| {
+            tracks.borrow_mut().push(frame);
+        }))
+        .value_indicator(
+            ValueIndicator::new(
+                waterui_text::font::Font::default(),
+                Color::srgb(255, 255, 255),
+                Custom::<f64, _>::new((), move |_draw, frame, ()| {
+                    indicators.borrow_mut().push(frame);
+                }),
+            )
+            .padding(8.0, 4.0)
+            .gap(4.0),
+        )
+    }
+
+    fn linear_progress(&self, spec: &ProgressSpec, env: &Environment) -> LinearProgressLook {
+        self.progress_specs.borrow_mut().push(spec.clone());
+        let control = if self.indeterminate_progress.moves() && !spec.determinate() {
+            progress_looks::moving_bar()
+        } else if self.indeterminate_progress == IndeterminateProgress::Scheme
+            && !spec.determinate()
+        {
+            progress_looks::scheme_bar(env)
+        } else {
+            let realizations = Rc::clone(&self.progress_bar_realizations);
+            let recordings = Rc::clone(&self.progress_bar_recordings);
+            ProgressControl::new(
+                Size::new(72.0, 8.0),
+                Motion::uniform(Animation::linear(Duration::from_millis(15))),
+            )
+            .part(Custom::new(
+                (Driven::<f64, f64>::new(move |inputs| {
+                    realizations
+                        .borrow_mut()
+                        .push((inputs.frame, *inputs.value));
+                    *inputs.value
+                }),),
+                move |_recorder, _frame, (_fill,)| recordings.set(recordings.get() + 1),
+            ))
+        };
+        LinearProgressLook::new(control, 8.0)
+            .label_band(18.0, 10.0)
+            .value_label_band(6.0)
+    }
+
+    fn circular_progress(&self, spec: &ProgressSpec, _env: &Environment) -> IndicatorLook {
+        self.progress_specs.borrow_mut().push(spec.clone());
+        let control = if self.indeterminate_progress.moves() && !spec.determinate() {
+            progress_looks::spinner(self.indeterminate_progress == IndeterminateProgress::Nested)
+        } else {
+            let realizations = Rc::clone(&self.progress_bar_realizations);
+            let recordings = Rc::clone(&self.progress_bar_recordings);
+            ProgressControl::new(
+                Size::new(32.0, 32.0),
+                Motion::uniform(Animation::linear(Duration::from_millis(15))),
+            )
+            .part(Custom::new(
+                (Driven::<f64, f64>::new(move |inputs| {
+                    realizations
+                        .borrow_mut()
+                        .push((inputs.frame, *inputs.value));
+                    *inputs.value
+                }),),
+                move |_recorder, _frame, (_fill,)| recordings.set(recordings.get() + 1),
+            ))
+        };
+        let look = IndicatorLook::new(control);
+        if self.circular_without_labels {
+            look.without_labels()
+        } else {
+            look
         }
     }
 
-    fn draw_stepper_button(
-        &self,
-        _draw: &mut Recorder,
-        _bounds: Rect,
-        _end: StepperEnd,
-        _state: WidgetInteractionState,
-    ) {
+    fn loading_indicator(&self, spec: &ProgressSpec, _env: &Environment) -> IndicatorLook {
+        self.progress_specs.borrow_mut().push(spec.clone());
+        let control = if self.indeterminate_progress.moves() {
+            progress_looks::morphing()
+        } else {
+            let realizations = Rc::clone(&self.progress_bar_realizations);
+            let recordings = Rc::clone(&self.progress_bar_recordings);
+            ProgressControl::new(
+                Size::new(48.0, 48.0),
+                Motion::uniform(Animation::linear(Duration::from_millis(15))),
+            )
+            .part(Custom::new(
+                (Driven::<f64, f64>::new(move |inputs| {
+                    realizations
+                        .borrow_mut()
+                        .push((inputs.frame, *inputs.value));
+                    *inputs.value
+                }),),
+                move |_recorder, _frame, (_fill,)| recordings.set(recordings.get() + 1),
+            ))
+        };
+        IndicatorLook::new(control)
     }
-    fn draw_stepper_decrement_icon(&self, _draw: &mut Recorder, _bounds: Rect) {}
-    fn draw_stepper_increment_icon(&self, _draw: &mut Recorder, _bounds: Rect) {}
 
-    fn input_field_metrics(&self) -> InputFieldMetrics {
-        self.input_metrics.unwrap_or(InputFieldMetrics {
-            label_height: 14.0,
-            min_width: 100.0,
-            min_height: 32.0,
-            horizontal_inset: 8.0,
-            vertical_inset: 6.0,
+    #[cfg(feature = "navigation")]
+    fn navigation_bar(&self, _spec: &NavigationSpec, _env: &Environment) -> NavigationBarLook {
+        let bar_draws = Rc::clone(&self.navigation_bar_draws);
+        let separator_draws = Rc::clone(&self.navigation_bar_separator_draws);
+        let mut look = NavigationBarLook::new(
+            crate::testing::plain_navigation_metrics(),
+            crate::testing::plain_navigation_motion(),
+            invisible_chrome(),
+            Custom::new((), move |_recorder, frame, ()| {
+                bar_draws.borrow_mut().push(frame);
+            }),
+        )
+        .separator(Custom::new((), move |_recorder, frame, ()| {
+            separator_draws.borrow_mut().push(frame);
+        }));
+        if let Some(font) = &self.navigation_title_font {
+            look = look.title_font(font.clone());
+        }
+        look
+    }
+
+    #[cfg(feature = "navigation")]
+    fn tabs(&self, _spec: &TabsSpec, _env: &Environment) -> TabsLook {
+        if let Some(look) = &self.tabs_look {
+            return look.clone();
+        }
+        let bar_draws = Rc::clone(&self.tabs_bar_draws);
+        let divider_draws = Rc::clone(&self.tabs_bar_divider_draws);
+        let highlight_draws = Rc::clone(&self.tabs_highlight_draws);
+        let metrics = crate::testing::plain_tabs_metrics();
+        let mut look = TabsLook::new(
+            metrics,
+            Custom::new((), move |_recorder, frame, ()| {
+                bar_draws.borrow_mut().push(frame);
+            }),
+            Custom::new((), move |_recorder, frame, ()| {
+                divider_draws.borrow_mut().push(frame);
+            }),
+            crate::testing::plain_tabs_motion(),
+            |_item, _selected| invisible_chrome(),
+        )
+        .highlight(move |item| {
+            let item = *item;
+            let highlight_draws = Rc::clone(&highlight_draws);
+            Custom::new((), move |_recorder, _frame, ()| {
+                // The selected item's indicator alone is observed: the other
+                // items' highlights are parts at rest.
+                if item.selected {
+                    highlight_draws
+                        .borrow_mut()
+                        .push((tab_highlight_strip(item.geometry), item.geometry.layout));
+                }
+            })
+        });
+        // The layout the theme reports: forced, or by width class.
+        if let Some(threshold) = self.horizontal_from_width {
+            look = look.horizontal(crate::num_cast::f64_as_f32(threshold), metrics);
+        } else if self.forced_tab_item_layout == Some(TabItemLayout::Horizontal) {
+            look = look.horizontal(0.0, metrics);
+        }
+        look
+    }
+    fn scroll_indicator(&self, _env: &Environment) -> ScrollIndicatorLook {
+        crate::testing::plain_scroll_indicator_look()
+    }
+
+    /// The plain badge look, its dot and its pill listing the frame each
+    /// drew on.
+    fn badge(&self, _env: &Environment) -> BadgeLook {
+        let plain = crate::testing::plain_badge_look();
+        let drawing = || {
+            let draws = Rc::clone(&self.badge_draws);
+            Custom::new((), move |_recorder, frame, ()| {
+                draws.borrow_mut().push(frame);
+            })
+        };
+        BadgeLook::new(
+            plain.metrics(),
+            plain.label_font().clone(),
+            plain.label_color().clone(),
+            drawing(),
+            drawing(),
+        )
+    }
+
+    #[cfg(feature = "list")]
+    fn list(&self, spec: &ListSpec, _env: &Environment) -> ListLook {
+        self.list_look.clone().unwrap_or_else(|| {
+            plain_list_look()
+                .style_metrics(crate::theme::ListStyleMetrics::default_for(spec.style()))
         })
     }
 
-    fn input_placeholder_color(&self) -> waterui_graphics::color::Color {
-        waterui_graphics::color::Color::srgb(0, 0, 0)
+    #[cfg(feature = "table")]
+    fn table(&self, _env: &Environment) -> TableLook {
+        crate::testing::plain_table_look()
     }
 
-    fn input_selection_paint(&self) -> Paint {
-        Paint::Solid(
-            waterui::color::Srgb::new(0.20, 0.45, 0.90)
-                .resolve()
-                .with_alpha(0.28),
-        )
+    fn code(&self, env: &Environment) -> crate::theme::CodeLook {
+        crate::theme::default_code_look(env)
     }
-
-    fn input_caret_paint(&self, opacity: f32) -> Paint {
-        Paint::Solid(
-            waterui::color::Srgb::new(0.12, 0.14, 0.18)
-                .resolve()
-                .with_alpha(opacity),
-        )
-    }
-
-    fn draw_input_field(
-        &self,
-        _draw: &mut Recorder,
-        _bounds: Rect,
-        _state: WidgetInteractionState,
-    ) {
-    }
-
-    fn text_context_menu_metrics(&self) -> TextContextMenuMetrics {
-        TextContextMenuMetrics {
-            row_height: 56.0,
-            horizontal_padding: 16.0,
-            vertical_padding: 12.0,
-            min_width: 112.0,
-            max_width: 320.0,
-            width_per_char: 8.5,
-            corner_radius: 4.0,
-            separator_horizontal_inset: 16.0,
-            separator_thickness: 1.0,
-        }
-    }
-
-    fn draw_text_context_menu_panel(&self, draw: &mut Recorder, bounds: Rect) {
-        let radii = kurbo::RoundedRectRadii::from_single_radius(
-            self.text_context_menu_metrics().corner_radius,
-        );
-        // A level-2-like shadow under the panel, deep enough for tests to
-        // distinguish it from the scrim's uniform dim.
-        draw.shadow(
-            kurbo::RoundedRect::from_rect(bounds, radii),
-            Shadow::new(6.0, WorkingColor::new([0.0, 0.0, 0.0, 0.35]))
-                .offset(kurbo::Vec2::new(0.0, 3.0)),
-        );
-        draw.fill(
-            kurbo::RoundedRect::from_rect(bounds, radii),
-            // `WorkingColor` components are linear Display P3; the intended
-            // panel colour is sRGB (0.96, 0.94, 0.97), so it converts rather
-            // than passing raw.
-            Paint::Solid(crate::renderer::working_color(peniko::Color::new([
-                0.96, 0.94, 0.97, 1.0,
-            ]))),
-        );
-    }
-
-    fn draw_text_context_menu_separator(&self, _draw: &mut Recorder, _bounds: Rect) {}
-
-    fn picker_metrics(&self, _style: PickerStyle) -> PickerMetrics {
-        PickerMetrics {
-            min_width: 72.0,
-            min_height: 28.0,
-            horizontal_inset: 8.0,
-            vertical_inset: 6.0,
-            label_spacing: 8.0,
-            indicator_space: 18.0,
-            radio_indicator_size: 16.0,
-            radio_label_spacing: 8.0,
-            radio_row_spacing: 8.0,
-            popup_top_spacing: 4.0,
-            popup_row_height: 48.0,
-            popup_corner_radius: 6.0,
-            segment_min_width: 58.0,
-        }
-    }
-
-    fn radio_selection_motion(&self) -> RadioSelectionMotion {
-        RadioSelectionMotion {
-            inner_grow: Animation::linear(Duration::from_millis(1)),
-            inner_opacity: Animation::linear(Duration::from_millis(1)),
-            outer_color: Animation::linear(Duration::from_millis(1)),
-        }
-    }
-
-    fn draw_picker_indicator(&self, _draw: &mut Recorder, _bounds: Rect) {}
-
-    fn draw_picker_popup(&self, _draw: &mut Recorder, _popup_rect: Rect) {}
-
-    fn draw_picker_popup_row_background(
-        &self,
-        _draw: &mut Recorder,
-        _row_rect: Rect,
-        _selected: bool,
-    ) {
-    }
-
-    fn draw_picker_separator(&self, _draw: &mut Recorder, _separator: Rect) {}
-
-    fn draw_radio_indicator(
-        &self,
-        _draw: &mut Recorder,
-        center: Point,
-        _radius: f64,
-        state: RadioIndicatorState,
-    ) {
-        self.radio_indicator_draws
-            .borrow_mut()
-            .push((center, state));
-    }
-
-    fn slider_metrics(&self, size: ControlSize) -> SliderMetrics {
-        self.slider_metric_sizes.borrow_mut().push(size);
-        SliderMetrics {
-            horizontal_inset: 12.0,
-            horizontal_spacing: 8.0,
-            vertical_spacing: 6.0,
-            min_track_width: 72.0,
-            // A 6pt track for the ExtraSmall default, four points deeper per
-            // size — the per-size tests read this back off the drawn track.
-            track_height: 4.0f64.mul_add(f64::from(size as u8), 6.0),
-            handle_width: 4.0,
-            handle_height: 44.0,
-        }
-    }
-
-    fn draw_slider_track(
-        &self,
-        _draw: &mut Recorder,
-        track_rect: Rect,
-        _fill_rect: Rect,
-        _size: ControlSize,
-        _state: WidgetInteractionState,
-    ) {
-        self.slider_track_draws.borrow_mut().push(track_rect);
-    }
-
-    fn draw_slider_thumb(
-        &self,
-        _draw: &mut Recorder,
-        _center: Point,
-        _radius: f64,
-        _size: ControlSize,
-        _state: WidgetInteractionState,
-    ) {
-    }
-
-    fn slider_value_indicator_metrics(&self) -> SliderValueIndicatorMetrics {
-        SliderValueIndicatorMetrics::new(8.0, 4.0, 4.0, 0.0, 0.0)
-    }
-
-    fn slider_value_indicator_color(&self) -> Color {
-        Color::srgb(255, 255, 255)
-    }
-
-    fn slider_value_indicator_font(&self) -> waterui_text::font::Font {
-        waterui_text::font::Font::default()
-    }
-
-    fn draw_slider_value_indicator(&self, _draw: &mut Recorder, bounds: Rect) {
-        self.slider_value_indicator_draws.borrow_mut().push(bounds);
-    }
-
-    fn progress_metrics(&self, style: ProgressIndicatorStyle) -> ProgressMetrics {
-        match style {
-            ProgressIndicatorStyle::Loading => ProgressMetrics::loading(48.0, 38.0),
-            ProgressIndicatorStyle::Linear => ProgressMetrics {
-                label_height: 18.0,
-                bar_top_offset: 10.0,
-                bar_height: 8.0,
-                bar_horizontal_inset: 8.0,
-                value_label_top_spacing: 6.0,
-                min_track_width: 72.0,
-                circular_diameter: 0.0,
-                circular_stroke_width: 0.0,
-                loading_indicator_size: 0.0,
-            },
-            ProgressIndicatorStyle::Circular => ProgressMetrics {
-                label_height: 0.0,
-                bar_top_offset: 0.0,
-                bar_height: 0.0,
-                bar_horizontal_inset: 0.0,
-                value_label_top_spacing: 0.0,
-                min_track_width: 0.0,
-                circular_diameter: 32.0,
-                circular_stroke_width: 5.0,
-                loading_indicator_size: 0.0,
-            },
-        }
-    }
-
-    fn draw_progress_linear_track(
-        &self,
-        _draw: &mut Recorder,
-        bounds: Rect,
-        active_end: Option<f64>,
-    ) {
-        self.progress_linear_track_draws
-            .borrow_mut()
-            .push((bounds, active_end));
-    }
-    fn draw_progress_linear_fill(&self, _draw: &mut Recorder, _bounds: Rect) {}
-    fn draw_progress_linear_indeterminate(
-        &self,
-        _draw: &mut Recorder,
-        _bounds: Rect,
-        _elapsed: Duration,
-        _four_color: bool,
-    ) {
-    }
-    fn draw_progress_circular_track(
-        &self,
-        _draw: &mut Recorder,
-        _center: Point,
-        _radius: f64,
-        _width: f64,
-        _active_turns: Option<f64>,
-    ) {
-    }
-    fn draw_progress_circular_fill(&self, _draw: &mut Recorder, _path: &BezPath, _width: f64) {}
-    fn draw_progress_loading(
-        &self,
-        _draw: &mut Recorder,
-        _bounds: Rect,
-        _elapsed: Duration,
-        _four_color: bool,
-    ) {
-    }
-
-    fn draw_progress_circular_indeterminate(
-        &self,
-        _draw: &mut Recorder,
-        _center: Point,
-        _radius: f64,
-        _width: f64,
-        _elapsed: Duration,
-        _four_color: bool,
-    ) {
-    }
-
-    fn navigation_metrics(&self) -> NavigationMetrics {
-        NavigationMetrics {
-            automatic_bar_height: 64.0,
-            inline_bar_height: 64.0,
-            medium_bar_height: 112.0,
-            large_bar_height: 152.0,
-            inline_title_height: 28.0,
-            medium_title_height: 36.0,
-            large_title_height: 36.0,
-            title_leading_inset: 16.0,
-            title_trailing_inset: 16.0,
-            large_title_bottom_inset: 28.0,
-            horizontal_inset: 4.0,
-            item_spacing: 0.0,
-            search_height: 56.0,
-            search_vertical_inset: 4.0,
-            back_button_size: 40.0,
-            back_button_leading_inset: 4.0,
-            back_button_top_inset: 12.0,
-        }
-    }
-
-    fn draw_navigation_bar(&self, _draw: &mut Recorder, bounds: Rect, _background: &Paint) {
-        self.navigation_bar_draws.borrow_mut().push(bounds);
-    }
-
-    fn draw_navigation_bar_separator(&self, _draw: &mut Recorder, bounds: Rect) {
-        self.navigation_bar_separator_draws
-            .borrow_mut()
-            .push(bounds);
-    }
-    fn draw_navigation_back_button(&self, _draw: &mut Recorder, _bounds: Rect) {}
-    fn tabs_item_layout(&self, bar_width: f64, item_count: usize) -> TabItemLayout {
-        self.tabs_layout_queries
-            .borrow_mut()
-            .push((bar_width, item_count));
-        if let Some(threshold) = self.horizontal_from_width
-            && bar_width >= threshold
-        {
-            return TabItemLayout::Horizontal;
-        }
-        self.forced_tab_item_layout
-            .unwrap_or(TabItemLayout::Vertical)
-    }
-    fn tabs_metrics(&self, _layout: TabItemLayout) -> TabsMetrics {
-        TabsMetrics {
-            bar_height: 48.0,
-            button_min_width: 48.0,
-            button_horizontal_inset: 16.0,
-            icon_label_spacing: 4.0,
-        }
-    }
-    fn draw_tabs_bar(&self, _draw: &mut Recorder, surface: Rect) {
-        self.tabs_bar_draws.borrow_mut().push(surface);
-    }
-    fn draw_tabs_bar_divider(&self, _draw: &mut Recorder, divider: Rect) {
-        self.tabs_bar_divider_draws.borrow_mut().push(divider);
-    }
-    fn draw_tabs_highlight(&self, _draw: &mut Recorder, item: TabItemGeometry) {
-        // This theme's indicator is a strip: 40 thick and the item's whole
-        // extent, centered, for horizontal items; otherwise 3 thick along the
-        // bar item's top (the sidebar item's trailing edge), as wide (tall) as
-        // the title.
-        let thickness: f64 = match item.layout {
-            TabItemLayout::Vertical => 3.0,
-            TabItemLayout::Horizontal => 40.0,
-        };
-        let bounds = item.bounds;
-        let strip = if matches!(item.layout, TabItemLayout::Horizontal) {
-            let height = thickness.min(bounds.height());
-            let y0 = (bounds.height() - height).mul_add(0.5, bounds.y0);
-            Rect::new(bounds.x0, y0, bounds.x1, y0 + height)
-        } else if matches!(item.placement, NativeTabStyle::Sidebar) {
-            Rect::new(
-                (bounds.x1 - thickness).max(bounds.x0),
-                item.title.y0,
-                bounds.x1,
-                item.title.y1,
-            )
-        } else {
-            Rect::new(
-                item.title.x0,
-                bounds.y0,
-                item.title.x1,
-                (bounds.y0 + thickness).min(bounds.y1),
-            )
-        };
-        self.tabs_highlight_draws
-            .borrow_mut()
-            .push((strip, item.layout));
-    }
-    fn draw_scroll_indicator(&self, _draw: &mut Recorder, _bounds: Rect) {}
-
-    fn divider_metrics(&self) -> DividerMetrics {
-        DividerMetrics { thickness: 1.0 }
-    }
-
-    fn draw_divider(&self, _draw: &mut Recorder, _bounds: Rect) {}
-
-    fn badge_metrics(&self) -> BadgeMetrics {
-        BadgeMetrics {
-            small_size: 6.0,
-            large_size: 16.0,
-            large_horizontal_padding: 4.0,
-            small_offset_x: 6.0,
-            small_offset_y: 6.0,
-            large_offset_x: 12.0,
-            large_offset_y: 14.0,
-        }
-    }
-
-    fn badge_label_color(&self) -> Color {
-        Color::srgb(255, 255, 255)
-    }
-
-    fn badge_label_font(&self) -> waterui_text::font::Font {
-        waterui_text::font::Font::default()
-    }
-
-    fn draw_badge_small(&self, _draw: &mut Recorder, bounds: Rect) {
-        self.badge_draws.borrow_mut().push(bounds);
-    }
-    fn draw_badge_large(&self, _draw: &mut Recorder, bounds: Rect) {
-        self.badge_draws.borrow_mut().push(bounds);
-    }
-
-    fn list_metrics(&self) -> ListMetrics {
-        ListMetrics {
-            one_line_row_height: 56.0,
-            horizontal_inset: 16.0,
-            vertical_inset: 10.0,
-            divider_leading_inset: 16.0,
-            divider_trailing_inset: 16.0,
-            move_control_width: 20.0,
-            delete_control_width: 26.0,
-            trailing_control_spacing: 6.0,
-            trailing_control_vertical_inset: 6.0,
-            section_header_height: 48.0,
-            section_footer_height: 40.0,
-        }
-    }
-
-    fn draw_list_row_background(&self, _draw: &mut Recorder, _bounds: Rect, _alternate: bool) {}
-    fn draw_list_move_control(&self, _draw: &mut Recorder, _bounds: Rect) {}
-    fn draw_list_delete_control(&self, _draw: &mut Recorder, _bounds: Rect) {}
-    fn draw_list_separator(&self, _draw: &mut Recorder, _bounds: Rect) {}
-
-    fn table_metrics(&self) -> TableMetrics {
-        TableMetrics {
-            min_column_width: 72.0,
-            cell_horizontal_padding: 32.0,
-            cell_vertical_inset: 16.0,
-            header_height: 56.0,
-            row_height: 52.0,
-            outline_width: 1.0,
-        }
-    }
-
-    fn draw_table_background(&self, _draw: &mut Recorder, _bounds: Rect) {}
-    fn draw_table_header_background(&self, _draw: &mut Recorder, _bounds: Rect) {}
-    fn draw_table_cell_border(&self, _draw: &mut Recorder, _bounds: Rect) {}
-    fn draw_table_column_separator(&self, _draw: &mut Recorder, _from: Point, _to: Point) {}
 }
 
 #[test]
 fn ime_preedit_commit_and_disable_update_focused_text_target() {
     let mut renderer = test_renderer();
-    renderer.set_text_caret_motion(MinimalTestTheme::default().text_caret_motion());
+    renderer.set_text_caret_motion(test_caret_motion());
     let selection = Rc::new(RefCell::new(TextSelectionSlot {
         anchor: 0,
         focus: 0,
@@ -3572,7 +4235,7 @@ fn ime_preedit_commit_and_disable_update_focused_text_target() {
 #[test]
 fn text_input_focus_stays_on_its_field_when_a_row_is_inserted_above_it() {
     let mut renderer = test_renderer();
-    renderer.set_text_caret_motion(MinimalTestTheme::default().text_caret_motion());
+    renderer.set_text_caret_motion(test_caret_motion());
     let first = Rc::new(RefCell::new(TextSelectionSlot::default()));
     let focused = Rc::new(RefCell::new(TextSelectionSlot::default()));
     let emit = |renderer: &mut HydrolysisRenderer<crate::text::ParleyEngine>,
@@ -3633,7 +4296,7 @@ fn text_input_focus_stays_on_its_field_when_a_row_is_inserted_above_it() {
 #[test]
 fn text_input_focus_is_dropped_when_its_field_stops_being_emitted() {
     let mut renderer = test_renderer();
-    renderer.set_text_caret_motion(MinimalTestTheme::default().text_caret_motion());
+    renderer.set_text_caret_motion(test_caret_motion());
     let survivor = Rc::new(RefCell::new(TextSelectionSlot::default()));
     let removed = Rc::new(RefCell::new(TextSelectionSlot::default()));
     seed_text_input_targets(
@@ -3770,7 +4433,7 @@ fn caret_point_in_target<E: crate::text::TextEngine>(
 #[test]
 fn double_click_word_selection_survives_pointer_release() {
     let mut renderer = test_renderer();
-    renderer.set_text_caret_motion(MinimalTestTheme::default().text_caret_motion());
+    renderer.set_text_caret_motion(test_caret_motion());
     let env = test_environment();
     let selection = Rc::new(RefCell::new(TextSelectionSlot::default()));
     let target = shaped_text_input_target("hello world", &selection, &env);
@@ -3820,7 +4483,7 @@ fn double_click_word_selection_survives_pointer_release() {
 #[test]
 fn double_click_drag_extends_selection_by_words() {
     let mut renderer = test_renderer();
-    renderer.set_text_caret_motion(MinimalTestTheme::default().text_caret_motion());
+    renderer.set_text_caret_motion(test_caret_motion());
     let env = test_environment();
     let selection = Rc::new(RefCell::new(TextSelectionSlot::default()));
     let target = shaped_text_input_target("hello world", &selection, &env);
@@ -3887,7 +4550,8 @@ fn secure_text_context_menu_excludes_copy_and_cut() {
 
     let mut env = test_environment();
     crate::localization::install(&mut env);
-    let nodes = SemanticCore::build_text_context_menu_nodes(&target, &env, true);
+    let nodes =
+        SemanticCore::build_text_context_menu_nodes(&target, &env, true, &system_clipboard_write());
     let labels = nodes
         .iter()
         .filter_map(|node| match node {
@@ -3900,6 +4564,7 @@ fn secure_text_context_menu_excludes_copy_and_cut() {
 }
 
 #[test]
+#[cfg(hydrolysis_gpu_painter)]
 fn bare_text_at_window_root_renders_into_page() {
     let mut renderer = test_renderer();
     let env = test_environment();
@@ -3920,6 +4585,7 @@ fn bare_text_at_window_root_renders_into_page() {
 }
 
 #[test]
+#[cfg(hydrolysis_gpu_painter)]
 fn bare_str_at_window_root_renders_into_page() {
     let mut renderer = test_renderer();
     let env = test_environment();
@@ -3955,44 +4621,7 @@ fn text_shaping_produces_nonzero_intrinsic_in_tests() {
 }
 
 #[test]
-fn resolved_text_fast_path_matches_the_recursive_measure() {
-    use core::cell::RefCell;
-
-    let env = test_environment();
-    let proposal = ProposalSize::UNSPECIFIED;
-
-    // A text leaf resolves once into a layout input and is then shaped through the
-    // text service directly, skipping the general recursion through `HydroState`.
-    // That shortcut is only sound while it reports what the path it bypasses would.
-    // Covers a bare `Str` and a string-like (`String`) bodied into text and recursed.
-    let str_view = AnyView::new(Str::from("probe"));
-    let string_view = AnyView::new(String::from("hello world"));
-
-    for view in [&str_view, &string_view] {
-        let mut state = HydroState::new(ParleyEngine::system(FontFamilyResolution::Strict));
-        let state_cell = RefCell::new(&mut state);
-        let theme: Rc<dyn WidgetTheme> = Rc::new(MinimalTestTheme::default());
-        let fast_path = HydroSubview::from_view(view, &state_cell, &env, &theme).measure(proposal);
-        let recursive = {
-            let mut state = state_cell.borrow_mut();
-            measure_view_dimensions_with_proposal(view, proposal, &mut state, &env, &theme)
-        };
-
-        assert_eq!(
-            fast_path.size,
-            recursive.size,
-            "the resolved-text fast path for {} must equal the recursive measure",
-            view.name()
-        );
-        assert!(
-            fast_path.size.width > 0.0 && fast_path.size.height > 0.0,
-            "text shaping must produce a non-zero size for {}",
-            view.name()
-        );
-    }
-}
-
-#[test]
+#[cfg(hydrolysis_gpu_painter)]
 fn bare_str_renders_into_page() {
     let mut renderer = test_renderer();
     let env = test_environment();
@@ -4043,8 +4672,6 @@ fn render_path_text_layout_has_lines() {
 /// same invariant; verifying that needs a test in each of those languages.
 #[test]
 fn every_view_answers_the_three_point_probe_consistently() {
-    use core::cell::RefCell;
-
     let env = test_environment();
 
     let cases: Vec<(&str, AnyView)> = vec![
@@ -4065,7 +4692,7 @@ fn every_view_answers_the_three_point_probe_consistently() {
             "greedy frame",
             AnyView::new(().size(40.0, 20.0).max_width(f32::INFINITY)),
         ),
-        ("button", AnyView::new(button("Tap"))),
+        ("button", AnyView::new(button("Tap").action(|| {}))),
         (
             "hstack",
             AnyView::new(hstack((text("a"), text("bb"), text("ccc")))),
@@ -4078,13 +4705,7 @@ fn every_view_answers_the_three_point_probe_consistently() {
     ];
 
     for (name, view) in cases {
-        // The layout path measures normalized views, so the contract is about
-        // those, not about raw bodies.
-        let view = normalize_layout_view(view, &env);
-        let mut state = HydroState::new(ParleyEngine::system(FontFamilyResolution::Strict));
-        let cell = RefCell::new(&mut state);
-        let theme: Rc<dyn WidgetTheme> = Rc::new(MinimalTestTheme::default());
-        let subview = HydroSubview::from_view(&view, &cell, &env, &theme);
+        let mut subview = Realized::new(view, &env);
 
         let ideal = subview.measure(ProposalSize::UNSPECIFIED).size;
 
@@ -4146,7 +4767,7 @@ fn every_view_answers_the_three_point_probe_consistently() {
 /// matching `BadgedBox` in Compose. They are not center offsets.
 #[test]
 fn badge_indicator_anchors_to_the_content_trailing_edge() {
-    use waterui::component::badge::Badge;
+    use waterui::component::badge::{Badge, BadgeValue};
     use waterui_core::layout::LayoutDirection;
 
     /// `Badge` requires `Clone` content and `Frame` is not `Clone`, so the
@@ -4170,7 +4791,7 @@ fn badge_indicator_anchors_to_the_content_trailing_edge() {
 
     // The renderer retains badge state by node, so each variant captures on a
     // fresh renderer.
-    let capture = |view: Badge, env: &Environment| {
+    let capture = |view: Badge<FillAnchor>, env: &Environment| {
         log.0.borrow_mut().clear();
         let mut renderer = test_renderer_with_theme(MinimalTestTheme {
             badge_draws: Rc::clone(&log.0),
@@ -4180,38 +4801,59 @@ fn badge_indicator_anchors_to_the_content_trailing_edge() {
         log.0.borrow().clone()
     };
 
-    // Dot (value 0): leading edge 6 inside the trailing edge, top edge flush —
+    // Zero count (0_u32 / Hidden / Count(0)) draws nothing on either Badge or Tab::badge.
+    assert_eq!(capture(Badge::new(0_u32, anchor.clone()), &env), []);
+    assert_eq!(
+        capture(Badge::new(BadgeValue::Hidden, anchor.clone()), &env),
+        []
+    );
+    assert_eq!(
+        capture(Badge::new(BadgeValue::Count(0), anchor.clone()), &env),
+        []
+    );
+
+    // Dot: leading edge 6 inside the trailing edge, top edge flush —
     // the dot fills the content's top-trailing 6×6 corner.
     assert_eq!(
-        capture(Badge::new(0, anchor.clone()), &env).as_slice(),
+        capture(Badge::new(BadgeValue::Dot, anchor.clone()), &env).as_slice(),
         &[Rect::new(154.0, 0.0, 160.0, 6.0)]
     );
 
-    // Count badge: leading edge 12 inside the trailing edge regardless of its
-    // width, bottom edge 14 below the content's top (its 16-high pill tops out
-    // 2 above the anchor).
-    let draws = capture(Badge::new(5, anchor.clone()), &env);
+    // Count and text badges: leading edge 12 inside the trailing edge regardless
+    // of their width, bottom edge 14 below the content's top (their 16-high pill
+    // tops out 2 above the anchor).
+    let draws = capture(Badge::new(5_u32, anchor.clone()), &env);
     assert_eq!(draws.len(), 1, "one badge indicator draw, got {draws:?}");
     approx::assert_relative_eq!(draws[0].x0, 148.0);
     approx::assert_relative_eq!(draws[0].y0, -2.0);
 
+    let text_draws = capture(Badge::new(BadgeValue::text("New"), anchor.clone()), &env);
+    assert_eq!(
+        text_draws.len(),
+        1,
+        "one text badge draw, got {text_draws:?}"
+    );
+    approx::assert_relative_eq!(text_draws[0].x0, 148.0);
+    approx::assert_relative_eq!(text_draws[0].y0, -2.0);
+
     // RTL mirrors the anchor to the leading edge.
     env.insert(LayoutDirection::RightToLeft);
     assert_eq!(
-        capture(Badge::new(0, anchor.clone()), &env).as_slice(),
+        capture(Badge::new(BadgeValue::Dot, anchor.clone()), &env).as_slice(),
         &[Rect::new(0.0, 0.0, 6.0, 6.0)]
     );
 
-    let draws = capture(Badge::new(5, anchor), &env);
+    let draws = capture(Badge::new(5_u32, anchor), &env);
     assert_eq!(draws.len(), 1, "one badge indicator draw, got {draws:?}");
     approx::assert_relative_eq!(draws[0].x1, 12.0);
     approx::assert_relative_eq!(draws[0].y0, -2.0);
 }
 
-/// A tab's `badge` count draws the theme's count badge on the item; a tab
-/// without one, or with a zero count, draws none (water-rs/waterui#3709).
+/// A tab's `badge` draws dot, count, and text badges on the item; no badge,
+/// `BadgeValue::Hidden`, `Count(0)`, and `0_u32` draw none.
 #[test]
 fn tab_badge_draws_only_for_a_nonzero_count() {
+    use waterui::component::badge::BadgeValue;
     let env = test_environment();
     let log = env
         .get::<BadgeDrawLog>()
@@ -4220,18 +4862,14 @@ fn tab_badge_draws_only_for_a_nonzero_count() {
     let bounds = Rect::new(0.0, 0.0, 480.0, 480.0);
     // The renderer retains tab state by node, so each variant captures on a
     // fresh renderer.
-    let capture = |badge: Option<i32>| {
+    let capture = |badge: Option<BadgeValue>| {
         log.0.borrow_mut().clear();
         let inbox = Tab::new("Inbox", || NavigationView::new("Inbox", text("One")));
         let inbox = match badge {
-            Some(count) => inbox.badge(count),
+            Some(value) => inbox.badge(value),
             None => inbox,
         };
-        let tab_items = waterui_core::views::SharedAnyViews::new(vec![inbox]);
-        let snapshot = waterui_core::views::Views::snapshot(&tab_items);
-        let first = waterui_core::views::ViewSnapshot::get_id(&snapshot, 0)
-            .expect("a non-empty tab set reports an id");
-        let tabs = TabsLayout::new(Binding::container(first), tab_items);
+        let tabs = Tabs::new(&Binding::container(0usize), vec![inbox]);
         let mut renderer = test_renderer_with_theme(MinimalTestTheme {
             badge_draws: Rc::clone(&log.0),
             ..Default::default()
@@ -4241,8 +4879,32 @@ fn tab_badge_draws_only_for_a_nonzero_count() {
     };
 
     assert_eq!(capture(None), 0, "an unbadged tab draws no badge");
-    assert_eq!(capture(Some(0)), 0, "a zero count draws no badge");
-    assert_eq!(capture(Some(3)), 1, "a counted tab draws one count badge");
+    assert_eq!(
+        capture(Some(BadgeValue::from(0_u32))),
+        0,
+        "a zero count draws no badge"
+    );
+    assert_eq!(
+        capture(Some(BadgeValue::Hidden)),
+        0,
+        "an explicitly hidden badge draws nothing"
+    );
+    assert_eq!(
+        capture(Some(BadgeValue::Count(0))),
+        0,
+        "Count(0) draws nothing"
+    );
+    assert_eq!(capture(Some(BadgeValue::Dot)), 1, "Dot draws one dot badge");
+    assert_eq!(
+        capture(Some(BadgeValue::Count(3))),
+        1,
+        "a counted tab draws one count badge"
+    );
+    assert_eq!(
+        capture(Some(BadgeValue::text("New"))),
+        1,
+        "a text tab badge draws one pill badge"
+    );
 }
 
 /// water-rs/hydrolysis#51: after the single-child collapse the surviving
@@ -4257,17 +4919,18 @@ fn tab_badge_draws_only_for_a_nonzero_count() {
 fn a_collapsed_naming_scope_reports_the_containers_resolved_extent() {
     let env = test_environment();
     let theme: Rc<dyn WidgetTheme> = Rc::new(MinimalTestTheme::default());
-    let mut state = HydroState::new(ParleyEngine::system(FontFamilyResolution::Strict));
-    let measured = measure_view_dimensions_with_proposal(
-        &normalize_layout_view(AnyView::new(button("OK").padding_with(8.0)), &env),
-        ProposalSize::new(Some(160.0), Some(160.0)),
-        &mut state,
+    let measured = Realized::with_theme(
+        AnyView::new(button("OK").action(|| {}).padding_with(8.0)),
         &env,
         &theme,
     )
+    .measure(ProposalSize::new(Some(160.0), Some(160.0)))
     .size;
     let mut renderer = test_renderer();
-    let view = button("OK").padding_with(8.0).a11y_label("Named");
+    let view = button("OK")
+        .action(|| {})
+        .padding_with(8.0)
+        .a11y_label("Named");
     capture_root_window(&mut renderer, view, &env, Rect::new(0.0, 0.0, 160.0, 160.0));
 
     let update = renderer
@@ -4307,20 +4970,20 @@ fn a_collapsed_naming_scope_reports_the_containers_resolved_extent() {
 fn a_collapsed_naming_scope_centres_the_resolved_extent_on_the_assigned_frame() {
     let env = test_environment();
     let theme: Rc<dyn WidgetTheme> = Rc::new(MinimalTestTheme::default());
-    let mut state = HydroState::new(ParleyEngine::system(FontFamilyResolution::Strict));
-    let measured = measure_view_dimensions_with_proposal(
-        &normalize_layout_view(
-            AnyView::new(button("OK").padding_with([0.0, 20.0, 0.0, 0.0])),
-            &env,
+    let measured = Realized::with_theme(
+        AnyView::new(
+            button("OK")
+                .action(|| {})
+                .padding_with([0.0, 20.0, 0.0, 0.0]),
         ),
-        ProposalSize::new(Some(160.0), Some(160.0)),
-        &mut state,
         &env,
         &theme,
     )
+    .measure(ProposalSize::new(Some(160.0), Some(160.0)))
     .size;
     let mut renderer = test_renderer();
     let view = button("OK")
+        .action(|| {})
         .padding_with([0.0, 20.0, 0.0, 0.0])
         .a11y_label("Named");
     capture_root_window(&mut renderer, view, &env, Rect::new(0.0, 0.0, 160.0, 160.0));
@@ -4394,26 +5057,399 @@ fn a_labelled_container_that_stands_reports_its_response_rectangle() {
     );
 }
 
+/// A GPU context whose generations' engines report their composition
+/// decisions into the returned sink.
+#[cfg(hydrolysis_gpu_painter)]
 fn diagnostic_gpu() -> (
     crate::platform::OffscreenGpuContext,
     cherenkov_gpu::composition::Sink,
-    Rc<crate::engine::SharedEngineState>,
 ) {
-    let gpu = crate::platform::OffscreenGpuContext::new_for_tests_blocking();
-    let probe = crate::platform::OffscreenSurface::on_context(
-        gpu.clone(),
-        1,
-        1,
-        wgpu::TextureFormat::Rgba8UnormSrgb,
-    );
-    let context = probe.device_loss().gpu_context();
     let diagnostics = cherenkov_gpu::composition::Sink::new();
-    let engine = crate::engine::GpuEngine::new(cherenkov_gpu::GpuConfig {
-        device: Some(context.shared_device.clone()),
-        composition_diag: Some(diagnostics.clone()),
-        ..cherenkov_gpu::GpuConfig::default()
-    })
-    .expect("diagnostic engine");
-    let state = crate::engine::SharedEngineState::register(context.context_id, Rc::new(engine));
-    (gpu, diagnostics, state)
+    let gpu = crate::platform::OffscreenGpuContext::for_tests_with_engine_config(
+        cherenkov_gpu::GpuConfig {
+            composition_diag: Some(diagnostics.clone()),
+            ..cherenkov_gpu::GpuConfig::default()
+        },
+    );
+    (gpu, diagnostics)
+}
+
+/// A bar item's icon-only default reaches through an environment snapshot
+/// wrapping its content, which replaces the environment wholesale — as the
+/// navigation stack's retained environment wraps every bar slot.
+#[cfg(feature = "navigation")]
+#[test]
+fn a_toolbar_item_keeps_icon_only_labels_inside_an_environment_snapshot() {
+    use crate::widgets::nav::navigation::scoped_toolbar_item_env;
+
+    let env = test_environment();
+    let mut renderer = test_renderer();
+    let item = AnyView::new(Metadata::new(text("Share"), Environment::new()));
+    let node = RenderNode::build(
+        Metadata::new(item, scoped_toolbar_item_env(&env)),
+        &env,
+        &mut renderer,
+    );
+
+    let scope = node
+        .leading_scope_env()
+        .expect("the item opens with its environment scope");
+    assert!(matches!(
+        scope.get::<LabelDisplayMode>(),
+        Some(LabelDisplayMode::IconOnly)
+    ));
+}
+
+#[cfg(all(feature = "accessibility", feature = "testing", hydrolysis_cherenkov))]
+#[test]
+fn a11y_live_region_and_status_alert_roles_update_accesskit_nodes() {
+    use waterui_accessibility::{AccessibilityRole, LiveRegion};
+
+    let live = Binding::container(LiveRegion::Polite);
+    let live_view = live.clone();
+    let mut host = crate::runner::HeadlessRuntime::new_for_tests(
+        test_environment(),
+        move || {
+            vstack((
+                text("Saved")
+                    .a11y_role(AccessibilityRole::Status)
+                    .a11y_live(live_view.clone()),
+                text("Disk full")
+                    .a11y_role(AccessibilityRole::Alert)
+                    .a11y_live(LiveRegion::Assertive),
+            ))
+        },
+        320,
+        200,
+        MinimalTestTheme::default(),
+    );
+    host.pump(false);
+
+    let tree = host.accessibility_tree().expect("initial tree");
+    let status = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Saved"))
+        .map(|(_, node)| node)
+        .expect("status node must exist");
+    assert_eq!(status.role(), AccessibilityNodeRole::Status);
+    assert_eq!(status.live(), Some(accesskit::Live::Polite));
+
+    let alert = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Disk full"))
+        .map(|(_, node)| node)
+        .expect("alert node must exist");
+    assert_eq!(alert.role(), AccessibilityNodeRole::Alert);
+    assert_eq!(alert.live(), Some(accesskit::Live::Assertive));
+
+    live.set(LiveRegion::Off);
+    host.pump(false);
+    let tree = host.accessibility_tree().expect("updated tree");
+    let status = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Saved"))
+        .map(|(_, node)| node)
+        .expect("status node must exist after switching Off");
+    assert_eq!(status.live(), None);
+}
+
+#[cfg(all(feature = "accessibility", feature = "testing", hydrolysis_cherenkov))]
+#[test]
+fn announcer_extracts_in_headless_runtime_and_publishes_live_announcement_nodes() {
+    use waterui_accessibility::{AccessibilityAnnouncer, LiveRegion};
+    use waterui_controls::button::button;
+
+    let mut host = crate::runner::HeadlessRuntime::new_for_tests(
+        test_environment(),
+        || {
+            vstack((
+                button("Polite").action(|a: AccessibilityAnnouncer| {
+                    a.announce("Upload complete");
+                }),
+                button("Assertive").action(|a: AccessibilityAnnouncer| {
+                    a.announce_assertive("Connection lost");
+                }),
+            ))
+        },
+        320,
+        200,
+        MinimalTestTheme::default(),
+    );
+    host.pump(false);
+
+    let tree = host.accessibility_tree().expect("initial tree");
+    let polite_id = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Polite"))
+        .map(|(id, _)| *id)
+        .expect("polite button node");
+    let assertive_id = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Assertive"))
+        .map(|(id, _)| *id)
+        .expect("assertive button node");
+
+    let click = |host: &mut crate::runner::HeadlessRuntime, target_node| {
+        assert!(
+            host.perform_accessibility_action(AccessibilityActionRequest {
+                action: AccessibilityAction::Click,
+                target_tree: AccessibilityTreeId::ROOT,
+                target_node,
+                data: None,
+            })
+        );
+        host.pump(false);
+    };
+
+    click(&mut host, polite_id);
+
+    let tree_after_first = host
+        .accessibility_tree()
+        .expect("tree after polite announce");
+    let (first_id, first_node) = tree_after_first
+        .nodes
+        .iter()
+        .find(|(_, node)| {
+            node.role() == AccessibilityNodeRole::Status && node.label() == Some("Upload complete")
+        })
+        .expect("polite announcement node must appear in tree");
+    assert_eq!(first_node.live(), Some(accesskit::Live::Polite));
+
+    // Repeating the exact same announcement alternates node id so assistive tech
+    // speaks it again instead of treating the node as unchanged.
+    click(&mut host, polite_id);
+    let tree_after_repeat = host
+        .accessibility_tree()
+        .expect("tree after repeat announce");
+    let (repeat_id, _) = tree_after_repeat
+        .nodes
+        .iter()
+        .find(|(_, node)| {
+            node.role() == AccessibilityNodeRole::Status && node.label() == Some("Upload complete")
+        })
+        .expect("repeated polite announcement node must appear");
+    assert_ne!(
+        first_id, repeat_id,
+        "repeated announcements must alternate node ids"
+    );
+
+    click(&mut host, assertive_id);
+    let tree_after_assertive = host.accessibility_tree().expect("tree after assertive");
+    let alert_node = tree_after_assertive
+        .nodes
+        .iter()
+        .find(|(_, node)| {
+            node.role() == AccessibilityNodeRole::Alert && node.label() == Some("Connection lost")
+        })
+        .map(|(_, node)| node)
+        .expect("assertive announcement node must appear with Alert role");
+    assert_eq!(alert_node.live(), Some(accesskit::Live::Assertive));
+
+    let history = host.take_accessibility_announcements();
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[0].message.as_str(), "Upload complete");
+    assert_eq!(history[0].priority, LiveRegion::Polite);
+    assert_eq!(history[1].message.as_str(), "Upload complete");
+    assert_eq!(history[1].priority, LiveRegion::Polite);
+    assert_eq!(history[2].message.as_str(), "Connection lost");
+    assert_eq!(history[2].priority, LiveRegion::Assertive);
+    assert_eq!(host.accessibility_announcements(), []);
+}
+
+#[cfg(all(feature = "accessibility", feature = "testing", hydrolysis_cherenkov))]
+#[test]
+fn snackbar_exposes_status_polite_live_region_and_localized_close_label() {
+    use core::time::Duration;
+    use waterui_controls::button::button;
+    use waterui_controls::snackbar::{Snackbar, SnackbarManager};
+    use waterui_locale::{TranslationCatalog, locales};
+
+    let mut env = test_environment();
+    env.insert(Binding::container(locales::FR));
+    env.insert(
+        TranslationCatalog::new()
+            .add_toml(locales::FR, "\"waterui.snackbar.close\" = \"Fermer\"")
+            .expect("test catalog must parse"),
+    );
+
+    let mut host = crate::runner::HeadlessRuntime::new_for_tests(
+        env,
+        || {
+            button("Notify")
+                .action(|manager: SnackbarManager| {
+                    manager.show(
+                        Snackbar::new("Draft saved")
+                            .closeable()
+                            .duration(Duration::ZERO),
+                    );
+                })
+                .snackbar_host()
+        },
+        400,
+        300,
+        MinimalTestTheme::default(),
+    );
+    host.pump(false);
+
+    let tree = host.accessibility_tree().expect("initial tree");
+    let trigger = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Notify"))
+        .map(|(id, _)| *id)
+        .expect("notify button");
+    assert!(
+        host.perform_accessibility_action(AccessibilityActionRequest {
+            action: AccessibilityAction::Click,
+            target_tree: AccessibilityTreeId::ROOT,
+            target_node: trigger,
+            data: None,
+        })
+    );
+    host.pump(false);
+
+    let tree = host.accessibility_tree().expect("tree with snackbar");
+    let status = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.role() == AccessibilityNodeRole::Status)
+        .map(|(_, node)| node)
+        .expect("snackbar must publish a Status node");
+    assert_eq!(status.live(), Some(accesskit::Live::Polite));
+    assert!(
+        tree.nodes.iter().any(|(_, node)| {
+            node.role() == AccessibilityNodeRole::Button && node.label() == Some("Fermer")
+        }),
+        "snackbar close button must resolve the localized close label"
+    );
+}
+
+#[cfg(all(feature = "accessibility", feature = "testing", hydrolysis_cherenkov))]
+#[test]
+fn plain_snackbar_exposes_status_polite_live_region_with_tight_message_bounds() {
+    use core::time::Duration;
+    use waterui_controls::button::button;
+    use waterui_controls::snackbar::{Snackbar, SnackbarManager};
+
+    let mut host = crate::runner::HeadlessRuntime::new_for_tests(
+        test_environment(),
+        || {
+            button("Notify")
+                .action(|manager: SnackbarManager| {
+                    manager.show(Snackbar::new("Copied to clipboard").duration(Duration::ZERO));
+                })
+                .snackbar_host()
+        },
+        900,
+        600,
+        MinimalTestTheme::default(),
+    );
+    host.pump(false);
+
+    let trigger = host
+        .accessibility_tree()
+        .expect("initial tree")
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Notify"))
+        .map(|(id, _)| *id)
+        .expect("notify button");
+    assert!(
+        host.perform_accessibility_action(AccessibilityActionRequest {
+            action: AccessibilityAction::Click,
+            target_tree: AccessibilityTreeId::ROOT,
+            target_node: trigger,
+            data: None,
+        })
+    );
+    host.pump(false);
+
+    let tree = host.accessibility_tree().expect("tree with plain snackbar");
+    let status = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| {
+            node.role() == AccessibilityNodeRole::Status
+                && node.label() == Some("Copied to clipboard")
+        })
+        .map(|(_, node)| node)
+        .expect("plain snackbar must publish a Status node with its message");
+    assert_eq!(status.live(), Some(accesskit::Live::Polite));
+    let bounds = status.bounds().expect("plain snackbar must have bounds");
+    assert!(
+        bounds.width() < 288.0,
+        "plain snackbar status bounds ({bounds:?}) must hug the short message instead of inflating to the outer padded bar"
+    );
+}
+
+#[cfg(all(feature = "accessibility", feature = "testing", hydrolysis_cherenkov))]
+#[test]
+fn snackbar_position_anchors_bottom_and_top_in_viewport() {
+    use core::time::Duration;
+    use waterui_controls::button::button;
+    use waterui_controls::snackbar::{Snackbar, SnackbarManager, SnackbarPosition};
+
+    let measure_bounds = |position: SnackbarPosition, message: &'static str| {
+        let mut host = crate::runner::HeadlessRuntime::new_for_tests(
+            test_environment(),
+            move || {
+                button("Notify")
+                    .action(move |manager: SnackbarManager| {
+                        manager.show(
+                            Snackbar::new(message)
+                                .position(position)
+                                .duration(Duration::ZERO),
+                        );
+                    })
+                    .snackbar_host()
+            },
+            900,
+            600,
+            MinimalTestTheme::default(),
+        );
+        host.pump(false);
+        let trigger = host
+            .accessibility_tree()
+            .expect("initial tree")
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Notify"))
+            .map(|(id, _)| *id)
+            .expect("notify button");
+        assert!(
+            host.perform_accessibility_action(AccessibilityActionRequest {
+                action: AccessibilityAction::Click,
+                target_tree: AccessibilityTreeId::ROOT,
+                target_node: trigger,
+                data: None,
+            })
+        );
+        host.pump(false);
+        host.accessibility_tree()
+            .expect("tree with snackbar")
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.role() == AccessibilityNodeRole::Status && node.label() == Some(message)
+            })
+            .and_then(|(_, node)| node.bounds())
+            .expect("snackbar status node must carry viewport bounds")
+    };
+
+    let bottom = measure_bounds(SnackbarPosition::BottomCenter, "Bottom banner");
+    let top = measure_bounds(SnackbarPosition::TopCenter, "Top banner");
+
+    assert!(
+        bottom.y0 > 450.0 && bottom.y1 <= 600.0,
+        "BottomCenter snackbar must anchor near the bottom of the 600px viewport, got {bottom:?}"
+    );
+    assert!(
+        top.y0 >= 0.0 && top.y1 < 150.0,
+        "TopCenter snackbar must anchor near the top of the 600px viewport, got {top:?}"
+    );
 }

@@ -16,8 +16,8 @@ use serde::Deserialize;
 use tracing::info;
 
 use crate::preview::request::{
-    self, CliHydrolysisPreviewTheme, CliPreviewBackend, CliPreviewPlatform, DEFAULT_FRAME,
-    PreviewRequest, ResolvedPreviewBackend,
+    self, CliHydrolysisPreviewTheme, CliPreviewBackend, CliPreviewColorScheme, CliPreviewPlatform,
+    DEFAULT_FRAME, PreviewRequest, ResolvedPreviewBackend,
 };
 use crate::preview::{
     ApplePreviewRequest, HydrolysisPreviewRequest, render_preview_with_apple,
@@ -55,10 +55,18 @@ pub struct PreviewArgs {
     #[serde(default)]
     pub backend: Option<CliPreviewBackend>,
 
-    /// Theme package for the `hydrolysis` backend (`material3`, the default);
-    /// rejected for other backends.
+    /// Theme package for the `hydrolysis` backend (`material3` or `glass`;
+    /// defaults to `material3`); rejected for other backends.
     #[serde(default)]
     pub theme: Option<CliHydrolysisPreviewTheme>,
+
+    /// Color scheme override (`light` or `dark`); defaults to host appearance.
+    #[serde(default)]
+    pub color_scheme: Option<CliPreviewColorScheme>,
+
+    /// Display scale factor applied to the captured image (default `2.0`).
+    #[serde(default)]
+    pub scale: Option<f32>,
 
     /// Target platform: `ios`, `macos`, `android`, `linux`, or `windows`.
     /// Defaults to this host's native preview platform.
@@ -76,6 +84,11 @@ pub struct PreviewArgs {
     /// naming them (default `10`).
     #[serde(default)]
     pub content_timeout: Option<f64>,
+
+    /// Capture extended-dynamic-range HDR output (16-bit Display P3 PQ PNGs
+    /// and 10-bit PQ HEVC video when recording).
+    #[serde(default)]
+    pub hdr: bool,
 }
 
 impl PreviewArgs {
@@ -86,9 +99,11 @@ impl PreviewArgs {
     /// Returns an error for a malformed frame or content timeout, or an
     /// unsupported platform/backend/theme combination.
     pub fn resolve(&self, project: &Manifest, crate_name: &str) -> Result<PreviewRequest> {
+        let explicit_frame = self.frame.is_some();
         let frame = self.frame.as_deref().unwrap_or(DEFAULT_FRAME);
         let (width, height) = request::parse_frame(frame)?;
         let content_deadline = request::parse_content_timeout(self.content_timeout)?;
+        let scale = request::parse_scale(self.scale)?;
         let platform = request::resolve_preview_platform(self.platform)?;
         let backend = request::resolve_preview_backend(project, platform, self.backend)?;
         let hydrolysis_theme = request::resolve_hydrolysis_preview_theme(backend, self.theme)?;
@@ -101,7 +116,11 @@ impl PreviewArgs {
             width,
             height,
             content_deadline,
-        ))
+            self.color_scheme.map(Into::into),
+            scale,
+        )
+        .with_explicit_frame(explicit_frame)
+        .with_hdr(self.hdr))
     }
 }
 
@@ -177,7 +196,8 @@ impl PreviewTool {
         let crate_name = read_project_crate_name(&self.project_path).await?;
         let request = args.resolve(&manifest, &crate_name)?;
         let kotlin_toolchain =
-            request::check_toolchain_for_backend(&self.host, request.backend()).await?;
+            request::check_toolchain_for_backend(&self.host, &self.project_path, request.backend())
+                .await?;
         let output_path = self.output_path(&request).await?;
 
         let android = if request.backend()
@@ -214,7 +234,11 @@ impl PreviewTool {
                         platform,
                         width: request.width(),
                         height: request.height(),
+                        explicit_frame: request.explicit_frame(),
                         content_deadline: request.content_deadline(),
+                        color_scheme: request.color_scheme(),
+                        scale: request.scale(),
+                        hdr: request.hdr(),
                         sccache_path: self.sccache_path.clone(),
                         // MCP serves JSON-RPC over stdio — there is no
                         // terminal sink to render compile progress into.
@@ -236,13 +260,18 @@ impl PreviewTool {
                         source: request.target().source(),
                         width: request.width(),
                         height: request.height(),
+                        explicit_frame: request.explicit_frame(),
                         content_deadline: request.content_deadline(),
+                        color_scheme: request.color_scheme(),
+                        scale: request.scale(),
+                        hdr: request.hdr(),
                         sccache_path: self.sccache_path.clone(),
                         // MCP serves JSON-RPC over stdio — there is no
                         // terminal sink to render compile progress into.
                         progress: None,
                     },
                     &output_path,
+                    None,
                 )
                 .await?;
             }
@@ -324,24 +353,29 @@ mod tests {
     }
 
     /// The MCP tool follows `water preview`'s resolution: `platform: "ios"`
-    /// renders through the in-process Mac Catalyst preview binary.
+    /// renders through the headless `aarch64-apple-ios-sim` preview binary.
     #[test]
-    fn ios_resolves_to_the_catalyst_preview_binary() {
+    fn ios_resolves_to_the_ios_simulator_preview_binary() {
+        use serde_json::{from_value, json};
+
+        use crate::platform::TargetPlatform;
+
         let args: PreviewArgs =
-            serde_json::from_value(serde_json::json!({"target": "home", "platform": "ios"}))
-                .expect("args parse");
+            from_value(json!({"target": "home", "platform": "ios"})).expect("args parse");
         let request = args
             .resolve(&project_manifest(), "demo_app")
             .expect("resolve");
         assert_eq!(
             request.backend(),
-            ResolvedPreviewBackend::Apple(crate::platform::TargetPlatform::MacCatalyst)
+            ResolvedPreviewBackend::Apple(TargetPlatform::IOSSimulator)
         );
         assert_eq!(request.hydrolysis_theme(), None);
     }
 
     #[test]
     fn resolves_to_the_same_request_as_water_preview() {
+        use crate::preview::request::DEFAULT_PREVIEW_SCALE;
+
         // `water preview --expr --frame 800x600 --backend hydrolysis --theme
         // material3 --platform <host> 'text("hi")'` — the platform must name
         // the host OS, so derive it.
@@ -388,7 +422,10 @@ mod tests {
                 800.0,
                 600.0,
                 std::time::Duration::from_millis(2500),
+                None,
+                DEFAULT_PREVIEW_SCALE,
             )
+            .with_explicit_frame(true)
         );
     }
 }

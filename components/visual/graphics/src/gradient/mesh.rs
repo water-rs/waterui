@@ -2,20 +2,19 @@
 
 extern crate alloc;
 
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::draw::kurbo::Rect;
-use crate::draw::{Draw as _, Paint, Recorder, WorkingColor};
 use nami::map::map;
 use nami::{Computed, Signal, SignalExt};
-use waterui_core::layout::StretchAxis;
-use waterui_core::reactive::signal::IntoComputed;
-use waterui_core::{Environment, View};
+use waterui_color::{Color, WorkingColor};
+use waterui_core::layout::{Point, Rect, UnitPoint};
+use waterui_core::reactive::signal::IntoSignal;
+use waterui_core::{Environment, View, contract_violation};
 
-use super::paint::{Gradient, mesh_paint};
-use crate::scene::resources::RecordingResources;
-use crate::scene_view::{SceneContent, SceneView};
+use super::paint::resolve_colors;
+use crate::canvas::{Canvas, MeshGradient as CanvasMeshGradient};
 
 /// A mesh gradient over a `columns` × `rows` grid of vertices whose colours,
 /// control points and interpolation follow signals.
@@ -24,24 +23,19 @@ use crate::scene_view::{SceneContent, SceneView};
 /// [`points`](Self::points) says otherwise they sit on an even grid, the
 /// first at the top-left corner and the last at the bottom-right.
 ///
-/// A change to any input replaces the gradient's paint in the recorded scene;
-/// the view is not rebuilt, so the gradient can animate at frame rate from a
-/// signal.
+/// Vertex colours resolve in the view's [`Environment`], and any change to
+/// the colour scheme or to a signal replaces the gradient's paint in the
+/// recorded canvas in place without rebuilding the view.
 ///
 /// # Layout Behavior
 ///
 /// A mesh gradient is a greedy view: it expands to fill all available space
 /// on both axes. Constrain it with `.frame()` or use it as a background.
-///
-/// # Panics
-///
-/// When the signals deliver a number of colours or control points other than
-/// `columns * rows`, or a control point that is not finite.
 pub struct MeshGradient {
     columns: u32,
     rows: u32,
-    colors: Computed<Vec<WorkingColor>>,
-    points: Computed<Vec<[f32; 2]>>,
+    colors: Computed<Vec<Color>>,
+    points: Computed<Vec<UnitPoint>>,
     smooths_colors: Computed<bool>,
 }
 
@@ -61,19 +55,22 @@ impl MeshGradient {
     /// Colours are eased across each patch; see
     /// [`smooths_colors`](Self::smooths_colors).
     ///
-    /// # Panics
-    ///
-    /// When the grid has fewer than two vertices on a side.
+    /// A grid with fewer than two vertices on a side is a contract
+    /// violation: the grid has two vertices on that side.
     #[must_use]
     pub fn new<C>(columns: u32, rows: u32, colors: C) -> Self
     where
         C: Signal + 'static,
-        C::Output: IntoIterator<Item = WorkingColor>,
+        C::Output: IntoIterator<Item = Color>,
     {
-        assert!(
-            columns >= 2 && rows >= 2,
-            "mesh gradients need at least a 2x2 grid of vertices"
-        );
+        let (columns, rows) = if columns >= 2 && rows >= 2 {
+            (columns, rows)
+        } else {
+            contract_violation!(
+                "mesh gradients need at least a 2x2 grid of vertices, got {columns}x{rows}; a side with fewer than two vertices has two"
+            );
+            (columns.max(2), rows.max(2))
+        };
         Self {
             columns,
             rows,
@@ -91,7 +88,7 @@ impl MeshGradient {
     pub fn points<P>(mut self, points: P) -> Self
     where
         P: Signal + 'static,
-        P::Output: IntoIterator<Item = [f32; 2]>,
+        P::Output: IntoIterator<Item = UnitPoint>,
     {
         self.points = Computed::new(map(points, |points: P::Output| {
             points.into_iter().collect::<Vec<_>>()
@@ -103,28 +100,104 @@ impl MeshGradient {
     /// both patch coordinates) rather than blended bilinearly. On by default:
     /// easing hides the grid's seams.
     #[must_use]
-    pub fn smooths_colors(mut self, smooths: impl IntoComputed<bool>) -> Self {
+    pub fn smooths_colors(mut self, smooths: impl IntoSignal<bool>) -> Self {
         self.smooths_colors = smooths.into_computed();
         self
     }
 
-    /// The mesh paint, in unit space, following every input.
-    fn into_paint(self) -> Computed<Paint> {
-        let Self {
-            columns,
-            rows,
-            colors,
-            points,
-            smooths_colors,
-        } = self;
+    /// Resolves this mesh's vertex colours and control points in `env` into a
+    /// live unit-space [`CanvasMeshGradient`].
+    #[must_use]
+    pub fn resolve(&self, env: &Environment) -> Computed<CanvasMeshGradient> {
+        let columns = self.columns;
+        let rows = self.rows;
+        let colors = resolve_colors(&self.colors, env);
         colors
-            .zip(&points)
-            .zip(&smooths_colors)
+            .zip(&self.points)
+            .zip(&self.smooths_colors)
             .map(move |((colors, points), smooths_colors)| {
-                Paint::Mesh(mesh_paint(columns, rows, points, colors, smooths_colors))
+                build_unit_mesh(columns, rows, points, colors, smooths_colors)
             })
             .computed()
     }
+}
+
+/// One transparent patch over the unit square, used when a runtime vertex or
+/// colour list violates the grid contract.
+fn empty_unit_mesh(smooths_colors: bool) -> CanvasMeshGradient {
+    CanvasMeshGradient::new(
+        1,
+        1,
+        vec![
+            Point::new(0.0, 0.0),
+            Point::new(1.0, 0.0),
+            Point::new(0.0, 1.0),
+            Point::new(1.0, 1.0),
+        ],
+        vec![WorkingColor::TRANSPARENT; 4],
+    )
+    .smooths_colors(smooths_colors)
+}
+
+fn sanitize_unit_point(unit: UnitPoint) -> Point {
+    let finite = |value: f32, axis: &str| {
+        if value.is_finite() {
+            value
+        } else {
+            contract_violation!("mesh gradient vertex.{axis} must be finite; 0 is used");
+            0.0
+        }
+    };
+    Point::new(finite(unit.x, "x"), finite(unit.y, "y"))
+}
+
+fn build_unit_mesh(
+    columns: u32,
+    rows: u32,
+    points: Vec<UnitPoint>,
+    colors: Vec<WorkingColor>,
+    smooths_colors: bool,
+) -> CanvasMeshGradient {
+    if columns < 2 || rows < 2 {
+        contract_violation!(
+            "mesh gradients need at least a 2x2 grid of vertices, got {columns}x{rows}; the mesh is one transparent patch"
+        );
+        return empty_unit_mesh(smooths_colors);
+    }
+    let vertices = columns as usize * rows as usize;
+    if points.len() != vertices {
+        contract_violation!(
+            "mesh gradients require exactly columns*rows control points, got {} for {vertices}; the mesh is one transparent patch",
+            points.len()
+        );
+        return empty_unit_mesh(smooths_colors);
+    }
+    if colors.len() != vertices {
+        contract_violation!(
+            "mesh gradients require exactly columns*rows colours, got {} for {vertices}; the mesh is one transparent patch",
+            colors.len()
+        );
+        return empty_unit_mesh(smooths_colors);
+    }
+    let points = points.into_iter().map(sanitize_unit_point).collect();
+    let colors = colors
+        .into_iter()
+        .map(|color| {
+            if color
+                .components
+                .iter()
+                .all(|component| component.is_finite())
+            {
+                color
+            } else {
+                contract_violation!(
+                    "mesh gradient vertex colour must be finite, got {color:?}; transparent is used"
+                );
+                WorkingColor::TRANSPARENT
+            }
+        })
+        .collect();
+    CanvasMeshGradient::new(columns - 1, rows - 1, points, colors).smooths_colors(smooths_colors)
 }
 
 /// Where vertex `index` of `count` sits along an even grid axis, in `[0, 1]`.
@@ -137,72 +210,51 @@ fn grid_fraction(index: u32, count: u32) -> f32 {
 }
 
 /// Row-major unit-space points of an even `columns` × `rows` grid.
-fn even_grid(columns: u32, rows: u32) -> Vec<[f32; 2]> {
+fn even_grid(columns: u32, rows: u32) -> Vec<UnitPoint> {
     (0..rows)
         .flat_map(|row| {
-            (0..columns)
-                .map(move |column| [grid_fraction(column, columns), grid_fraction(row, rows)])
+            (0..columns).map(move |column| {
+                UnitPoint::new(grid_fraction(column, columns), grid_fraction(row, rows))
+            })
         })
         .collect()
 }
 
 impl View for MeshGradient {
-    fn body(self, _env: &Environment) -> impl View {
-        SceneView::new(MeshContent {
-            paint: self.into_paint(),
+    fn body(self, env: &Environment) -> impl View {
+        let unit = self.resolve(env);
+        Canvas::new(move |cx| {
+            let size = cx.size();
+            let mesh = size
+                .zip(&unit)
+                .map(|(size, unit)| {
+                    let points = unit
+                        .points()
+                        .iter()
+                        .map(|point| Point::new(point.x * size.width, point.y * size.height))
+                        .collect();
+                    CanvasMeshGradient::new(
+                        unit.columns(),
+                        unit.rows(),
+                        points,
+                        unit.colors().to_vec(),
+                    )
+                    .smooths_colors(unit.get_smooths_colors())
+                })
+                .computed();
+            cx.fill(size.map(Rect::from_size), mesh);
         })
     }
-
-    fn stretch_axis(&self) -> StretchAxis {
-        StretchAxis::Both
-    }
-}
-
-/// Fills the view with the live mesh paint, authored in unit space.
-struct MeshContent {
-    paint: Computed<Paint>,
-}
-
-/// The self-drawn realization of a mesh gradient whose paint never changes.
-///
-/// There is no native mesh primitive to bridge on every platform — Android
-/// has none — so a [`Gradient`] carrying a mesh resolves to engine content
-/// here rather than to a `Native<Gradient>` payload a backend would draw.
-pub fn static_mesh_view(paint: Paint) -> SceneView {
-    SceneView::new(MeshContent {
-        paint: nami::constant(paint).computed(),
-    })
-}
-
-impl SceneContent for MeshContent {
-    fn build_scene(
-        &mut self,
-        recorder: &mut Recorder,
-        _resources: &mut RecordingResources<'_>,
-        width: f32,
-        height: f32,
-    ) -> bool {
-        let paint = self.paint.clone();
-        recorder.transform(Gradient::transform_to(width, height), |recorder| {
-            recorder.fill(Rect::new(0.0, 0.0, 1.0, 1.0), paint);
-        });
-        false
-    }
-
-    fn rebuild_for_engine(&mut self) {}
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::draw::MeshColorInterpolation;
     use nami::Binding;
+    use waterui_color::{ColorScheme, Working};
 
-    fn mesh(paint: &Computed<Paint>) -> crate::draw::MeshGradient {
-        let Paint::Mesh(mesh) = paint.snapshot() else {
-            panic!("a mesh gradient records a mesh paint");
-        };
-        mesh
+    fn working(color: WorkingColor) -> Color {
+        Color::new(Working(color))
     }
 
     #[test]
@@ -210,47 +262,151 @@ mod tests {
         assert_eq!(
             even_grid(3, 2),
             vec![
-                [0.0, 0.0],
-                [0.5, 0.0],
-                [1.0, 0.0],
-                [0.0, 1.0],
-                [0.5, 1.0],
-                [1.0, 1.0]
+                UnitPoint::new(0.0, 0.0),
+                UnitPoint::new(0.5, 0.0),
+                UnitPoint::new(1.0, 0.0),
+                UnitPoint::new(0.0, 1.0),
+                UnitPoint::new(0.5, 1.0),
+                UnitPoint::new(1.0, 1.0),
             ]
         );
     }
 
     #[test]
     fn the_paint_follows_its_signals() {
-        let colors = Binding::container(vec![WorkingColor::BLACK; 4]);
+        let colors = Binding::container(vec![working(WorkingColor::BLACK); 4]);
         let points = Binding::container(even_grid(2, 2));
-        let smooths = Binding::container(true);
-        let paint = MeshGradient::new(2, 2, colors.clone())
+        let smooths = Binding::bool(true);
+        let resolved = MeshGradient::new(2, 2, colors.clone())
             .points(points.clone())
             .smooths_colors(smooths.clone())
-            .into_paint();
-        assert_eq!(
-            mesh(&paint).interpolation_mode(),
-            MeshColorInterpolation::Smoothstep
-        );
+            .resolve(&Environment::new());
+        assert!(resolved.snapshot().get_smooths_colors());
 
-        colors.set(vec![WorkingColor::WHITE; 4]);
-        points.set(vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.5, 0.5]]);
+        colors.set(vec![working(WorkingColor::WHITE); 4]);
+        points.set(vec![
+            UnitPoint::TOP_LEADING,
+            UnitPoint::TOP_TRAILING,
+            UnitPoint::BOTTOM_LEADING,
+            UnitPoint::CENTER,
+        ]);
         smooths.set(false);
-        let mesh = mesh(&paint);
+        let mesh = resolved.snapshot();
         assert!(
             mesh.colors()
                 .iter()
                 .all(|color| *color == WorkingColor::WHITE)
         );
-        assert_eq!(mesh.points()[3], crate::draw::kurbo::Point::new(0.5, 0.5));
-        assert_eq!(mesh.interpolation_mode(), MeshColorInterpolation::Linear);
+        assert_eq!(mesh.points()[3], Point::new(0.5, 0.5));
+        assert!(!mesh.get_smooths_colors());
     }
 
     #[test]
-    #[should_panic(expected = "exactly columns*rows colours")]
-    fn a_short_colour_list_is_rejected() {
-        let paint = MeshGradient::new(2, 2, vec![WorkingColor::BLACK; 3]).into_paint();
-        let _ = paint.snapshot();
+    fn theme_token_mesh_recolours_on_scheme_change() {
+        use waterui::theme::color::{Accent, Surface};
+
+        let scheme = Binding::container(ColorScheme::Light);
+        let mut env = Environment::new();
+        waterui::theme::install_color_scheme(&mut env, scheme.computed());
+        waterui::theme::install_color_signal::<Accent>(
+            &mut env,
+            scheme
+                .map(|mode| match mode {
+                    ColorScheme::Light => WorkingColor::WHITE,
+                    ColorScheme::Dark => WorkingColor::BLACK,
+                })
+                .computed(),
+        );
+        waterui::theme::install_color_signal::<Surface>(
+            &mut env,
+            scheme
+                .map(|mode| match mode {
+                    ColorScheme::Light => WorkingColor::BLACK,
+                    ColorScheme::Dark => WorkingColor::WHITE,
+                })
+                .computed(),
+        );
+
+        let resolved = MeshGradient::new(
+            2,
+            2,
+            [Accent.into(), Surface.into(), Surface.into(), Accent.into()],
+        )
+        .resolve(&env);
+        assert_eq!(resolved.snapshot().colors()[0], WorkingColor::WHITE);
+        assert_eq!(resolved.snapshot().colors()[1], WorkingColor::BLACK);
+
+        scheme.set(ColorScheme::Dark);
+
+        assert_eq!(resolved.snapshot().colors()[0], WorkingColor::BLACK);
+        assert_eq!(resolved.snapshot().colors()[1], WorkingColor::WHITE);
+    }
+
+    #[test]
+    fn body_lowers_to_a_canvas_leaf_scaling_vertices_to_the_box() {
+        use crate::backend::{CanvasSession, CanvasView, SceneFrame};
+        use crate::draw::{Command, Instant, MeshColorInterpolation, Paint as DrawPaint};
+        use crate::scene::resources::tests::null_resources;
+
+        let env = Environment::new();
+        let body = MeshGradient::new(2, 2, vec![working(WorkingColor::WHITE); 4])
+            .body(&env)
+            .body(&env);
+        let native = Box::new(body) as Box<dyn core::any::Any>;
+        let mut leaf = *native
+            .downcast::<CanvasView>()
+            .expect("MeshGradient::body lowers through Canvas to CanvasView");
+
+        let (table, _events) = null_resources();
+        let mut session = CanvasSession::new();
+        let frame = SceneFrame::new(300.0, 200.0, 1.0, Instant::now());
+        let mut content =
+            crate::draw::Content::record(&crate::draw::LayoutSize::new(), |recorder| {
+                leaf.record(&mut session, recorder, &table, frame);
+            });
+        let snapshot = content.snapshot();
+        let [Command::Fill { paint, .. }] = snapshot.commands() else {
+            panic!(
+                "expected one fill command, got {:?}",
+                snapshot.commands().len()
+            );
+        };
+        let DrawPaint::Mesh(mesh) = paint else {
+            panic!("expected a mesh paint, got {paint:?}");
+        };
+        assert_eq!((mesh.columns(), mesh.rows()), (1, 1));
+        assert_eq!(
+            mesh.interpolation_mode(),
+            MeshColorInterpolation::Smoothstep
+        );
+        assert_eq!(
+            mesh.points()[3],
+            crate::draw::kurbo::Point::new(300.0, 200.0)
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "exactly columns*rows colours")
+    )]
+    fn a_short_colour_list_is_a_transparent_patch() {
+        let resolved = MeshGradient::new(2, 2, vec![working(WorkingColor::BLACK); 3])
+            .resolve(&Environment::new());
+        let mesh = resolved.snapshot();
+        assert_eq!((mesh.columns(), mesh.rows()), (1, 1));
+        assert!(
+            mesh.colors()
+                .iter()
+                .all(|color| *color == WorkingColor::TRANSPARENT)
+        );
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "at least a 2x2 grid"))]
+    fn a_one_column_grid_has_two_columns() {
+        let resolved = MeshGradient::new(1, 2, vec![working(WorkingColor::BLACK); 4])
+            .resolve(&Environment::new());
+        assert_eq!(resolved.snapshot().points().len(), 4);
     }
 }

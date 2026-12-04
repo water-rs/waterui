@@ -90,6 +90,7 @@ internal class HydrolysisAccessibilityProvider(
             val id = entry.optLong("id", INVALID_ID)
             if (id == INVALID_ID || id > Int.MAX_VALUE) {
                 val event = AccessibilityEvent(type)
+                event.setSource(host)
                 event.packageName = host.context.packageName
                 event.contentChangeTypes = mask
                 val parent = host.parent
@@ -338,6 +339,31 @@ internal class HydrolysisAccessibilityProvider(
                 if (properties.optBoolean("expanded")) "Expanded" else "Collapsed"
         }
         if (properties != null && properties.has("level")) info.isHeading = true
+        val errorNodeId =
+            if (properties != null && properties.has("errorMessage")) {
+                properties.optLong("errorMessage", INVALID_ID)
+            } else {
+                INVALID_ID
+            }
+        val invalid = properties?.optString("invalid").orEmpty()
+        if (invalid.isNotEmpty()) {
+            info.isContentInvalid = true
+            val errorText =
+                if (errorNodeId != INVALID_ID) {
+                    nodes[errorNodeId]?.let(::props)?.optString("label").orEmpty()
+                } else {
+                    ""
+                }
+            if (errorText.isNotEmpty()) {
+                info.error = errorText
+            }
+        }
+        info.liveRegion =
+            when (properties?.optString("live")) {
+                "polite" -> View.ACCESSIBILITY_LIVE_REGION_POLITE
+                "assertive" -> View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE
+                else -> View.ACCESSIBILITY_LIVE_REGION_NONE
+            }
 
         // `bounds` is host-view-local; boundsInWindow is the surviving field
         // in the same coordinate space (boundsInParent is dead state services
@@ -354,6 +380,7 @@ internal class HydrolysisAccessibilityProvider(
         info.setBoundsInScreen(screenBounds)
 
         if (isRange(node)) {
+            if (value.isNotEmpty()) info.stateDescription = value
             val min = properties?.optDouble("minNumericValue", 0.0) ?: 0.0
             val max = properties?.optDouble("maxNumericValue", 1.0) ?: 1.0
             val current = properties?.optDouble("numericValue", 0.0) ?: 0.0
@@ -395,7 +422,9 @@ internal class HydrolysisAccessibilityProvider(
         advertiseActions(info, node)
 
         for (childId in childrenOf[id].orEmpty()) {
-            if (nodes.containsKey(childId)) info.addChild(host, childId.toInt())
+            if (childId != errorNodeId && nodes.containsKey(childId)) {
+                info.addChild(host, childId.toInt())
+            }
         }
         return info
     }
@@ -700,7 +729,8 @@ internal class HydrolysisAccessibilityProvider(
                     val index = action - CUSTOM_ACTION_BASE
                     val custom = props(node)?.optJSONArray("customActions")
                     if (custom != null && index < custom.length()) {
-                        return MappedAction(AK_CUSTOM_ACTION, null, index.toDouble())
+                        val actionId = custom.optJSONObject(index)?.optInt("id", index) ?: index
+                        return MappedAction(AK_CUSTOM_ACTION, null, actionId.toDouble())
                     }
                 }
             }

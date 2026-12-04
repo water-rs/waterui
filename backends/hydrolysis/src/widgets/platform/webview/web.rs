@@ -16,33 +16,25 @@ use std::rc::Rc;
 
 use nami::{Binding, Computed};
 use wasm_bindgen::{JsCast, closure::Closure};
-use waterui_core::Environment;
-use waterui_webview::{
-    BackendEvent, CustomWebViewController, Url, WatcherGuard, WatcherSet, WebViewConfig,
-    WebViewController, WebViewEvent, WebViewHandle,
+use waterui_backend_core::webview::{
+    BackendEvent, Url, WatcherGuard, WatcherSet, WebViewConfig, WebViewController, WebViewEvent,
+    WebViewHandle, WebViewOpenError,
 };
+use waterui_core::Str;
 use web_sys::{HtmlElement, HtmlIFrameElement};
 
 use crate::{HostedContent, HostedObject, HostedOcclusion};
 
-/// The controller behind this backend's web views on the web. The backend
-/// installs it as the default controller.
-#[derive(Debug, Clone, Copy)]
+/// The controller behind this backend's web views on the web.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct WebSystemWebViewController;
 
-impl CustomWebViewController for WebSystemWebViewController {
-    fn open(&self, _config: WebViewConfig) -> impl WebViewHandle {
+impl WebViewController for WebSystemWebViewController {
+    type Handle = WebIframeHandle;
+
+    fn open(&self, _config: WebViewConfig) -> Result<Self::Handle, WebViewOpenError> {
         WebIframeHandle::new()
     }
-}
-
-/// Installs the `<iframe>` controller, unless the application installed one of
-/// its own.
-pub fn install(env: &mut Environment) {
-    if env.get::<WebViewController>().is_some() {
-        return;
-    }
-    env.insert(WebViewController::new(WebSystemWebViewController));
 }
 
 /// A DOM event listener, registered while it is held.
@@ -76,17 +68,19 @@ impl std::fmt::Debug for WebIframeHandle {
 }
 
 impl WebIframeHandle {
-    fn new() -> Self {
-        let iframe: HtmlIFrameElement = web_sys::window()
+    fn new() -> Result<Self, WebViewOpenError> {
+        let document = web_sys::window()
             .and_then(|window| window.document())
-            .expect("hydrolysis web view: the page has no document")
+            .ok_or_else(|| WebViewOpenError::Engine("the page has no document".to_owned()))?;
+        let iframe: HtmlIFrameElement = document
             .create_element("iframe")
-            .expect("hydrolysis web view: failed to create an <iframe> element")
+            .map_err(|error| {
+                WebViewOpenError::Engine(format!("creating an <iframe> element failed: {error:?}"))
+            })?
             .unchecked_into();
-        iframe
-            .style()
-            .set_property("border", "none")
-            .expect("hydrolysis web view: failed to style the <iframe>");
+        if let Err(error) = iframe.style().set_property("border", "none") {
+            tracing::error!(?error, "hydrolysis web view: styling the <iframe> failed");
+        }
         let handle = Self {
             inner: Rc::new(Inner {
                 iframe,
@@ -97,7 +91,7 @@ impl WebIframeHandle {
             }),
         };
         handle.listen();
-        handle
+        Ok(handle)
     }
 
     /// The frame's load event, and focus moving into and out of the frame.
@@ -105,6 +99,16 @@ impl WebIframeHandle {
         let weak = Rc::downgrade(&self.inner);
         let handlers: [(&str, Handler); 3] = [
             ("load", |inner| {
+                if let Some(document) = inner.iframe.content_document() {
+                    inner
+                        .watchers
+                        .emit(&BackendEvent::TitleChanged(Str::from(document.title())));
+                    if let Ok(raw) = document.url()
+                        && let Ok(url) = raw.parse()
+                    {
+                        inner.watchers.emit(&BackendEvent::UrlChanged(url));
+                    }
+                }
                 inner
                     .watchers
                     .emit(&BackendEvent::Event(WebViewEvent::Loaded));
@@ -120,10 +124,17 @@ impl WebIframeHandle {
                     handler(&inner);
                 }
             });
-            self.inner
+            if let Err(error) = self
+                .inner
                 .iframe
                 .add_event_listener_with_callback(name, closure.as_ref().unchecked_ref())
-                .unwrap_or_else(|_| panic!("hydrolysis web view: failed to listen for {name}"));
+            {
+                tracing::error!(
+                    ?error,
+                    "hydrolysis web view: listening for {name} failed; the event is not reported"
+                );
+                continue;
+            }
             listeners.push(closure);
         }
     }

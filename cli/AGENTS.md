@@ -2,7 +2,7 @@
 
 The `water` CLI (crate `waterui-cli`) orchestrates creating, building, previewing, running and packaging WaterUI apps across platforms. The rules in the root [`AGENTS.md`](../AGENTS.md) apply to every file here too.
 
-It is a workspace member with its own release line: `cli/v*` tags and the `cli-dist`/`cli-release-assets` legs of `release.yml`. It resolves its framework crates as workspace path dependencies in the one lockfile and learns everything else about the framework at run time, so a change to a CLI↔framework contract lands in one commit. This repository owns both sides of that contract: `[package.metadata.waterui]` in the root manifest (`minimum-cli-version`, backend coordinates, the Android API floor, `scaffold-packages`), the `framework.json` the release attaches, the `waterui_meta_*` records the macros emit, and `cli/` itself. A fact the CLI cannot obtain from the framework is a framework issue; a CLI defect is a CLI issue; both live here.
+It is a workspace member with its own release line: `cli/v*` tags and the `cli-dist`/`cli-release-assets` legs of `release.yml`. It resolves its framework crates as workspace path dependencies in the one lockfile and learns everything else about the framework at run time, so a change to a CLI↔framework contract lands in one commit. This repository owns both sides of that contract: `[package.metadata.waterui]` in the root manifest (`minimum-cli-version`, `backend-contract`, backend coordinates, the Android API floor, `scaffold-packages`), the `framework.json` the release attaches, the `waterui_meta_*` records the macros emit, and `cli/` itself. A fact the CLI cannot obtain from the framework is a framework issue; a CLI defect is a CLI issue; both live here.
 
 ## Commands
 
@@ -29,7 +29,7 @@ It is a workspace member with its own release line: `cli/v*` tags and the `cli-d
 - **Fail fast, no fallbacks.** An unresolvable channel, a missing manifest key, a toolchain reporting the wrong shape — each is an error naming what was found and what was required, never a silent substitute. `doctor` classifies a problem as fixable or not; it does not paper over it.
 - Diagnostics go through `tracing` (`RUST_LOG=debug water …` prints to stderr; `--logs` on `water run` is the *device* log level). Structured text is serialized (`serde`) or rendered from a typed `askama` template under `src/templates/`, never concatenated.
 - `tests/doctor_json.rs` runs the built binary with `doctor --json` and checks identity and schema of every item, never status, so it stays deterministic on any machine.
-- Tests that build framework source or hit the network are `#[ignore]`d with the reason and run only in the nightly `cli-ignored` job (`--run-ignored ignored-only`); the per-PR gate passes offline on a clean runner. The nightly `cli-e2e` legs run `doctor --fix`, `create`, `build`, `package` and `run` as a fresh OS user on macOS, Windows and Linux, plus an Android leg that stops at packaging, against this checkout — a failure there is a bug, not flakiness to retry.
+- Tests that build framework source or hit the network are `#[ignore]`d with the reason and run only in the nightly's test jobs, on their workspace build (`--run-ignored ignored-only`); the per-PR gate passes offline on a clean runner. The nightly `cli-e2e` legs run `doctor --fix`, `create`, `build`, `package` and `run` as a fresh OS user on macOS, Windows and Linux, plus an Android leg that stops at packaging, against this checkout — a failure there is a bug, not flakiness to retry.
 
 ## Framework channels and version selection
 
@@ -37,7 +37,7 @@ Framework channels are not Rust toolchain channels. The CLI supports:
 
 | Channel | Source and guarantee |
 | --- | --- |
-| `dev` | The integration `dev` branch, resolved to an exact commit; compilation-checked, not test-certified. |
+| `dev` | The `main` branch (`refs/heads/main`), resolved to an exact commit that passed `ci.yml`; compilation-checked, not test-certified. |
 | `nightly` | An immutable tagged revision whose complete required integration suite passed, with the tested dependency/backend combination. It is not a moving development branch or merely the latest commit of the day. |
 | `stable` | Formal crates.io releases with compatible native-backend versions; publishing remains owned by release-plz. Scaffold packages whose workspace requirement is a git pin are experimental: the stable `framework.json` omits them from `scaffold` and records them under `experimental-packages`. |
 
@@ -46,8 +46,8 @@ Framework channels are not Rust toolchain channels. The CLI supports:
 
 ## Preview
 
-`#[preview]` marks a view function for rendering without running the app; its exported symbol is `waterui_preview_{crate_name}_{fn_name}`, the crate name avoiding conflicts. `water preview` builds and runs a generated preview binary in-process and the platform's backend renders the view to PNG:
+`#[preview]` marks a view function for rendering without running the app; its exported symbol is `waterui_preview_{module_path}::{fn_name}` and its `.wmeta` directory record is `waterui_meta_preview_{module_path}::{fn_name}`, disambiguating sibling modules and carrying optional `(width, height)` frame metadata. `water preview` builds and runs a generated preview binary in-process and the platform's backend renders the view to PNG:
 
-- `--platform macos` / `--platform ios`: a generated Apple preview binary (`waterui-apple/preview`) — AppKit on macOS, UIKit through Mac Catalyst for iOS, no simulator.
+- `--platform macos` / `--platform ios`: a generated Apple preview binary (`waterui-apple/preview`) — AppKit on macOS, headless `UIKit` on `aarch64-apple-ios-sim` against the installed Xcode iOS Simulator runtime for iOS (without booting CoreSimulator or opening any macOS window).
 - `--platform android`: the Hydrolysis preview host's instrumentation on a connected device, over `adb`.
 - `--platform linux` / `--platform windows`: a generated Hydrolysis preview binary.

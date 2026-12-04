@@ -20,32 +20,36 @@ use cocoa_ui::scroll::{
     ScrollObservation, enclosing_scroll_view, observe_scroll_viewport, scroll_viewport,
 };
 use cocoa_ui::{PlatformView, Rect, Retained, view};
-use waterui::id::Id as RawId;
-use waterui::layout::container::LazyContainer;
-use waterui::layout::stack::{Axis, LazyStackAxis, lazy_stack_axis};
-use waterui::reactive::Signal;
-use waterui::reactive::watcher::{BoxWatcherGuard, Metadata};
-use waterui::views::{AnyViewsSnapshot, ViewSnapshot, Views};
-use waterui_backend_core::AnyView;
+use nami::Signal;
+use nami::watcher::{BoxWatcherGuard, Metadata};
+use waterui_backend_core::scroll::animated_row_scroll_approach;
+use waterui_backend_core::{Child, ChildView};
 use waterui_core::Computed;
+use waterui_core::id::Id as RawId;
 use waterui_core::layout::{
     HorizontalAlignment, Layout, LayoutDirection, LayoutError, PlacedGeometry, PlacementInput,
     Point, ProposalSize, Rect as LayoutRect, ResolvedExtent, Size, StretchAxis, SubView,
     VerticalAlignment, ViewDimensions, measure_layout, place_layout, resolve_layout_extent,
 };
 use waterui_core::views::AnyViews;
+use waterui_core::views::AnyViewsSnapshot;
+use waterui_layout::container::LazyContainer;
+use waterui_layout::scroll::{Axis as ScrollAxis, ScrollCollectionId, ScrollItemTarget};
+use waterui_layout::stack::{Axis, LazyStackAxis, lazy_stack_axis_for, lazy_stack_cross_stretch};
 
+use crate::backend::AppleBackend;
+use crate::components::scroll::{ResolvedScrollItem, ScrollItemRegistry, content_coordinate_view};
 use crate::contract::{NativeLeaf, Renderer};
-use crate::dispatch::Dispatcher;
 use crate::proposal::{self, CommittedGeometry, Placement, to_proposal};
 use crate::transition::ghost::Ghost;
 use crate::transition::live::{LiveChild, Removal};
 use crate::transition::slots::{FrozenPlacement, GhostKey, Slot, SlotSequence};
 
+use crate::contract::RenderContext;
 #[cfg(target_os = "macos")]
-use cocoa_ui::appkit::{HitTest, HostView};
+use cocoa_ui::appkit::{HitTest, HostView, ScrollView as ScrollSurface};
 #[cfg(target_os = "ios")]
-use cocoa_ui::uikit::{HitTest, HostView};
+use cocoa_ui::uikit::{HitTest, HostView, ScrollView as ScrollSurface};
 
 /// A child's identity: the collection id `AnyViews` answers for an index.
 type ItemId = RawId;
@@ -112,9 +116,10 @@ struct LazyConfig {
 }
 
 impl LazyConfig {
-    /// `LazyStackConfig.init` — `None` for every layout that is not a stack.
-    fn new(layout: &dyn Layout) -> Option<Self> {
-        lazy_stack_axis(layout).map(|axis| {
+    /// `LazyStackConfig.init` — `None` when virtualization is disabled or the
+    /// layout is not a stack matching `virtualize_axes`.
+    fn new(layout: &dyn Layout, virtualize_axes: Option<ScrollAxis>) -> Option<Self> {
+        lazy_stack_axis_for(layout, virtualize_axes).map(|axis| {
             let spacing = match &axis {
                 LazyStackAxis::Vertical { spacing, .. }
                 | LazyStackAxis::Horizontal { spacing, .. } => f64::from(spacing.snapshot()),
@@ -164,11 +169,11 @@ struct ContainerState {
     /// The lazily materialized collection — watches register here and
     /// `snapshot()` captures state; membership and row answers never
     /// read it live.
-    contents: AnyViews<AnyView>,
+    contents: AnyViews<Child<AppleBackend>>,
     /// The retained child-data snapshot aligned with `item_ids` — every
     /// `get_id`/`get_view` answer comes from it, never the live
     /// collection.
-    snapshot: AnyViewsSnapshot<AnyView>,
+    snapshot: AnyViewsSnapshot<Child<AppleBackend>>,
     /// The render capability `get_view` results are realized through.
     renderer: Renderer,
     /// The host view — the leaf's platform object.
@@ -205,6 +210,8 @@ struct ContainerState {
     measured_main: HashMap<ItemId, f64>,
     /// Measured cross-axis extents by id.
     measured_cross: HashMap<ItemId, f64>,
+    /// Cached stretch axis sampled from the first item in lazy mode.
+    sampled_stretch: Option<(ItemId, StretchAxis)>,
     /// The cross-axis constraint the lazy measurements were taken under.
     last_cross: f64,
     /// How the parent layout placed this container: the proposal it
@@ -218,6 +225,10 @@ struct ContainerState {
     /// path from its `place_layout` answer, the lazy path from its
     /// virtualized answer. `None` only until the leaf hands it over.
     geometry: Option<CommittedGeometry>,
+    /// The last committed response rect of the lazy layout pass in `host` coordinates.
+    last_response: Rect,
+    /// Enclosing `ScrollView`'s item registry, notified when membership changes.
+    scroll_registry: Option<ScrollItemRegistry>,
 }
 
 impl core::fmt::Debug for ContainerState {
@@ -282,7 +293,7 @@ fn render_at(state: &ContainerState, index: usize) -> NativeLeaf {
         .snapshot
         .get_view(index)
         .expect("lazy container index is in bounds");
-    state.renderer.render(item)
+    state.renderer.realize(item)
 }
 
 /// Renders and mounts the item at `index`, recorded under its id.
@@ -312,7 +323,7 @@ fn retire_member(
     state_rc: &Rc<RefCell<ContainerState>>,
     key: GhostKey,
     child: LiveChild,
-    slot: waterui_core::transition::GhostSlot,
+    slot: waterui_structural_transition::GhostSlot,
 ) {
     let weak = Rc::downgrade(state_rc);
     let Some(ghost) = child.remove(Removal {
@@ -368,7 +379,10 @@ fn depart_members(
 }
 
 /// A ghost slot's frozen size read on the lazy stack's axes.
-fn ghost_main_cross(slot: &waterui_core::transition::GhostSlot, lazy: &LazyConfig) -> (f64, f64) {
+fn ghost_main_cross(
+    slot: &waterui_structural_transition::GhostSlot,
+    lazy: &LazyConfig,
+) -> (f64, f64) {
     let size = slot.size();
     main_cross(
         cocoa_ui::Size::new(f64::from(size.width), f64::from(size.height)),
@@ -495,14 +509,23 @@ fn ensure_sample(state: &mut ContainerState, cross: f64, lazy: &LazyConfig) {
     let Some(&first_id) = state.item_ids.first() else {
         return;
     };
-    let size = state.rendered.get(&first_id).map_or_else(
+    let (stretch, size) = state.rendered.get(&first_id).map_or_else(
         || {
             // A measured throwaway — the baseline's `getView(at: 0)` sample.
             let leaf = render_at(state, 0);
-            measure_lazy_child(leaf.layout(), cross, lazy)
+            (
+                leaf.layout().stretch_axis(),
+                measure_lazy_child(leaf.layout(), cross, lazy),
+            )
         },
-        |mounted| measure_lazy_child(mounted.layout(), cross, lazy),
+        |mounted| {
+            (
+                mounted.layout().stretch_axis(),
+                measure_lazy_child(mounted.layout(), cross, lazy),
+            )
+        },
     );
+    state.sampled_stretch = Some((first_id, stretch));
     let (main, cross_axis) = main_cross(size.0, lazy);
     state.measured_main.insert(first_id, main);
     state.measured_cross.insert(first_id, cross_axis);
@@ -648,6 +671,23 @@ fn subview_order(state: &ContainerState) -> Vec<Retained<PlatformView>> {
         .collect()
 }
 
+/// Whether `ids` are pairwise distinct. A duplicate id is a contract
+/// violation of the collection above the container; the update carrying it
+/// is not applied and the container keeps its previous children.
+fn has_unique_ids(ids: &[ItemId]) -> bool {
+    let mut seen = HashSet::with_capacity(ids.len());
+    for &id in ids {
+        if !seen.insert(id) {
+            waterui_core::contract_violation!(
+                "duplicate child view id in container: {id:?}; the update is ignored and \
+                 the container keeps its previous children"
+            );
+            return false;
+        }
+    }
+    true
+}
+
 /// `syncChildren`: the id-keyed reconcile — the slot sequence first
 /// rebases every live id and ghost against the new order, departing
 /// members retire through [`depart_members`] (a declared, placed
@@ -659,13 +699,6 @@ fn sync_children(
     state_rc: &Rc<RefCell<ContainerState>>,
     ids: Vec<ItemId>,
 ) {
-    let mut seen = HashSet::with_capacity(ids.len());
-    for &id in &ids {
-        assert!(
-            seen.insert(id),
-            "duplicate child view id in container: {id:?}"
-        );
-    }
     let reconciled = state.slots.reconcile(&ids, |id| {
         state
             .rendered
@@ -704,14 +737,14 @@ struct PendingChildren {
     /// delivers.
     depth: usize,
     /// The newest unapplied (snapshot, ids, metadata) triple.
-    emission: Option<(AnyViewsSnapshot<AnyView>, Vec<ItemId>, Metadata)>,
+    emission: Option<(AnyViewsSnapshot<Child<AppleBackend>>, Vec<ItemId>, Metadata)>,
 }
 
 impl PendingChildren {
     /// The newest emission is authoritative.
     fn record(
         &mut self,
-        snapshot: AnyViewsSnapshot<AnyView>,
+        snapshot: AnyViewsSnapshot<Child<AppleBackend>>,
         ids: Vec<ItemId>,
         metadata: Metadata,
     ) {
@@ -719,7 +752,9 @@ impl PendingChildren {
     }
 
     /// Drains the pending emission; the apply owns delivery from here.
-    const fn take(&mut self) -> Option<(AnyViewsSnapshot<AnyView>, Vec<ItemId>, Metadata)> {
+    const fn take(
+        &mut self,
+    ) -> Option<(AnyViewsSnapshot<Child<AppleBackend>>, Vec<ItemId>, Metadata)> {
         self.emission.take()
     }
 }
@@ -733,6 +768,7 @@ impl PendingChildren {
 /// the borrow is always free here; the `borrow_mut` asserts it.
 fn deliver_children(state: &Rc<RefCell<ContainerState>>, pending: &Rc<RefCell<PendingChildren>>) {
     pending.borrow_mut().depth += 1;
+    let mut delivered = false;
     loop {
         // `take` inside the loop body, not a `while let` scrutinee — the
         // scrutinee would hold the `RefMut` across the apply, and a
@@ -740,9 +776,13 @@ fn deliver_children(state: &Rc<RefCell<ContainerState>>, pending: &Rc<RefCell<Pe
         let Some((snapshot, ids, metadata)) = pending.borrow_mut().take() else {
             break;
         };
+        delivered = true;
         crate::animation::with_platform_animation(&metadata, {
             let state = Rc::clone(state);
             move || {
+                if !has_unique_ids(&ids) {
+                    return;
+                }
                 let mut borrowed = state.borrow_mut();
                 borrowed.snapshot = snapshot;
                 if borrowed.lazy.is_some() {
@@ -754,6 +794,12 @@ fn deliver_children(state: &Rc<RefCell<ContainerState>>, pending: &Rc<RefCell<Pe
         });
     }
     pending.borrow_mut().depth -= 1;
+    if delivered {
+        let registry = state.borrow().scroll_registry.clone();
+        if let Some(registry) = registry {
+            registry.notify_items_changed();
+        }
+    }
 }
 
 /// Runs `body` as a children transaction: contents emissions raised
@@ -789,13 +835,7 @@ fn update_virtual_ids(
     state_rc: &Rc<RefCell<ContainerState>>,
     ids: Vec<ItemId>,
 ) {
-    let mut seen = HashSet::with_capacity(ids.len());
-    for &id in &ids {
-        assert!(
-            seen.insert(id),
-            "duplicate child view id in container: {id:?}"
-        );
-    }
+    let seen: HashSet<ItemId> = ids.iter().copied().collect();
     let reconciled = state.slots.reconcile(&ids, |id| {
         state
             .rendered
@@ -814,6 +854,12 @@ fn update_virtual_ids(
     state.built = true;
     state.measured_main.retain(|id, _| seen.contains(id));
     state.measured_cross.retain(|id, _| seen.contains(id));
+    if state
+        .sampled_stretch
+        .is_some_and(|(id, _)| state.item_ids.first().copied() != Some(id))
+    {
+        state.sampled_stretch = None;
+    }
     crate::measure_memo::invalidate();
     invalidate_virtual_layout(state);
 }
@@ -1048,6 +1094,7 @@ fn main_span(viewport: Rect, lazy: &LazyConfig, response: Rect) -> (f64, f64) {
 fn perform_lazy_layout(state: &mut ContainerState) {
     let lazy = state.lazy.clone().expect("lazy path under a stack layout");
     let response = commit_lazy_geometry(state);
+    state.last_response = response;
     if state.item_ids.is_empty() {
         // No live members — only the ghosts a removal left behind, in
         // slot order beneath them.
@@ -1232,10 +1279,13 @@ fn perform_fixed_layout(state: &mut ContainerState) {
             f64::from(placed_frame.width()),
             f64::from(placed_frame.height()),
         );
-        assert!(
-            frame.is_valid_for_layout(),
-            "container received an invalid layout rect for member {index}: {frame:?}"
-        );
+        if !frame.is_valid_for_layout() {
+            waterui_core::contract_violation!(
+                "container received an invalid layout rect for member {index}: {frame:?}; \
+                 the member is not placed"
+            );
+            continue;
+        }
         match member {
             Member::Id { id, .. } => {
                 let child = &state.rendered[id];
@@ -1331,10 +1381,42 @@ impl SubView for ContainerSubView {
         measure(&self.state, &self.pending, proposal)
     }
 
-    /// `LazyContainer::stretch_axis` answers `layout.stretch_axis(&[])` — it
-    /// cannot enumerate children without materializing the collection.
+    /// Propagates the sampled first item's cross-axis stretch claim on lazy
+    /// stacks so enclosing scroll views preserve cross-axis filling, and
+    /// computes the full layout union on eager containers.
     fn stretch_axis(&self) -> StretchAxis {
-        self.state.borrow().layout.stretch_axis(&[])
+        let lazy_axis = {
+            let state = self.state.borrow();
+            let Some(lazy) = state.lazy.as_ref() else {
+                let child_axes: Vec<StretchAxis> = state
+                    .order
+                    .iter()
+                    .map(|id| state.rendered[id].layout().stretch_axis())
+                    .collect();
+                return state.layout.stretch_axis(&child_axes);
+            };
+            let Some(&first_id) = state.item_ids.first() else {
+                return StretchAxis::None;
+            };
+            if let Some(mounted) = state.rendered.get(&first_id) {
+                return lazy_stack_cross_stretch(lazy.main_axis(), mounted.layout().stretch_axis());
+            }
+            if let Some((cached_id, stretch)) = state.sampled_stretch
+                && cached_id == first_id
+            {
+                return lazy_stack_cross_stretch(lazy.main_axis(), stretch);
+            }
+            (lazy.main_axis(), first_id)
+        };
+        let (main_axis, first_id) = lazy_axis;
+        let stretch = with_children_tx(&self.state, &self.pending, || {
+            let mut state = self.state.borrow_mut();
+            let leaf = render_at(&state, 0);
+            let stretch = leaf.layout().stretch_axis();
+            state.sampled_stretch = Some((first_id, stretch));
+            stretch
+        });
+        lazy_stack_cross_stretch(main_axis, stretch)
     }
 
     fn priority(&self) -> i32 {
@@ -1358,177 +1440,368 @@ impl SubView for ContainerSubView {
     }
 }
 
-/// Installs the `container` handler on the dispatcher.
+/// Main-axis extent of one slot in a virtualized stack.
+fn lazy_slot_extent(
+    state: &ContainerState,
+    lazy: &LazyConfig,
+    slot: Slot<ItemId>,
+    estimate: f64,
+) -> f64 {
+    match slot {
+        Slot::Live(id) => state.measured_main.get(&id).copied().unwrap_or(estimate),
+        Slot::Ghost(key) => {
+            ghost_main_cross(
+                state.ghosts[&key]
+                    .slot()
+                    .expect("a container ghost holds a slot"),
+                lazy,
+            )
+            .0
+        }
+    }
+}
+
+/// Cursor and extent of the `target_live_index`-th live slot in a virtualized stack.
+fn lazy_live_slot_cursor(
+    state: &ContainerState,
+    lazy: &LazyConfig,
+    estimate: f64,
+    target_live_index: usize,
+) -> Option<(f64, f64)> {
+    let mut cursor = 0.0_f64;
+    let mut idx = 0_usize;
+    let mut iter = state.slots.iter().peekable();
+    while let Some(slot) = iter.next() {
+        let extent = lazy_slot_extent(state, lazy, slot, estimate);
+        if matches!(slot, Slot::Live(_)) {
+            if idx == target_live_index {
+                return Some((cursor, extent));
+            }
+            idx += 1;
+        }
+        let spacing = if iter.peek().is_some() {
+            lazy.spacing
+        } else {
+            0.0
+        };
+        cursor += extent + spacing;
+    }
+    None
+}
+
+/// Computes the scroll content coordinates of an item owned by this container
+/// without materializing unrendered lazy rows.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "kit geometry is f64 and scroll offsets are f32; item counts never approach 2^53"
+)]
+fn locate_scroll_item(
+    state: &ContainerState,
+    collection: ScrollCollectionId,
+    target: &ScrollItemTarget,
+    scroll: &ScrollSurface,
+    animate: bool,
+) -> Option<ResolvedScrollItem> {
+    let raw_id = target.id_in(collection)?;
+    let content_view = content_coordinate_view(scroll);
+    let Some(lazy) = state.lazy.as_ref() else {
+        let child = state.rendered.get(&raw_id)?;
+        let local_origin = view::frame(child.view()).origin;
+        let mapped = view::convert_point(&state.host, local_origin, &content_view);
+        return Some(ResolvedScrollItem {
+            offset: Point::new(mapped.x as f32, mapped.y as f32),
+            virtualized: false,
+            approach_offset: None,
+        });
+    };
+
+    if state.item_ids.is_empty() {
+        return None;
+    }
+
+    let estimate = if state.measured_main.is_empty() {
+        0.0
+    } else {
+        state.measured_main.values().sum::<f64>() / state.measured_main.len() as f64
+    };
+    let response = if state.last_response.size.width > 0.0 || state.last_response.size.height > 0.0
+    {
+        state.last_response
+    } else {
+        view::bounds(&state.host)
+    };
+    let rtl = matches!(lazy.main_axis(), Axis::Horizontal)
+        && state.direction.snapshot().is_right_to_left();
+    let viewport_start = animate.then(|| {
+        let (start, end) = main_span(current_viewport(state), lazy, response);
+        if rtl {
+            (response.size.width - end).max(0.0)
+        } else {
+            start
+        }
+    });
+
+    let mut cursor = 0.0_f64;
+    let mut live_index = 0_usize;
+    let mut current_live_index: Option<usize> = None;
+    let mut target_info: Option<(usize, f64, f64)> = None;
+    let mut iter = state.slots.iter().peekable();
+    while let Some(slot) = iter.next() {
+        let extent = lazy_slot_extent(state, lazy, slot, estimate);
+        if let Slot::Live(id) = slot {
+            if let Some(vp_start) = viewport_start
+                && current_live_index.is_none()
+                && cursor + extent > vp_start
+            {
+                current_live_index = Some(live_index);
+            }
+            if id == raw_id {
+                target_info = Some((live_index, cursor, extent));
+                if viewport_start.is_none() || current_live_index.is_some() {
+                    break;
+                }
+            }
+            live_index += 1;
+        }
+        cursor += extent
+            + if iter.peek().is_some() {
+                lazy.spacing
+            } else {
+                0.0
+            };
+    }
+
+    let (target_live_index, target_cursor, target_extent) = target_info?;
+    let map_offset = |item_cursor: f64, item_extent: f64| {
+        let local = match lazy.main_axis() {
+            Axis::Vertical => {
+                cocoa_ui::Point::new(response.origin.x, response.origin.y + item_cursor)
+            }
+            Axis::Horizontal => {
+                let x = if rtl {
+                    response.origin.x + response.size.width - item_cursor - item_extent
+                } else {
+                    response.origin.x + item_cursor
+                };
+                cocoa_ui::Point::new(x, response.origin.y)
+            }
+            _ => unreachable!("lazy stack axis is vertical or horizontal"),
+        };
+        let mapped = view::convert_point(&state.host, local, &content_view);
+        Point::new(mapped.x as f32, mapped.y as f32)
+    };
+
+    let approach_offset = animate
+        .then(|| {
+            animated_row_scroll_approach(
+                current_live_index.unwrap_or(live_index),
+                target_live_index,
+            )
+        })
+        .flatten()
+        .and_then(|approach_index| lazy_live_slot_cursor(state, lazy, estimate, approach_index))
+        .map(|(c, extent)| map_offset(c, extent));
+
+    Some(ResolvedScrollItem {
+        offset: map_offset(target_cursor, target_extent),
+        virtualized: true,
+        approach_offset,
+    })
+}
+
+/// The `container` realization.
 #[expect(
     clippy::too_many_lines,
-    reason = "the handler mirrors the baseline's single render entry"
+    reason = "one component's whole realization, as the handler it replaces"
 )]
-pub fn install(dispatcher: &mut Dispatcher) {
-    dispatcher.register_native::<LazyContainer>(|container, ctx| {
-        let mtm = ctx.mtm();
-        let direction = container.direction();
-        let (layout, contents) = container.into_inner();
-        let host = HostView::new(mtm, Rect::ZERO);
+pub fn realize_lazy_container<C: ChildView<AppleBackend>>(
+    container: LazyContainer<C>,
+    ctx: &RenderContext<'_>,
+) -> NativeLeaf {
+    let mtm = ctx.mtm();
+    let direction = container.direction();
+    let virtualize_axes = container.virtualize_axes();
+    let scroll_collection = container.scroll_collection();
+    let scroll_registry = ctx.env().get::<ScrollItemRegistry>().cloned();
+    let (layout, contents) = container.into_inner();
+    let contents = contents.map_views(C::into_child);
+    let host = HostView::new(mtm, Rect::ZERO);
 
-        let lazy = LazyConfig::new(&*layout);
-        let state = Rc::new(RefCell::new(ContainerState {
-            layout,
-            snapshot: contents.snapshot(),
-            contents,
-            renderer: ctx.renderer(),
-            host: host.clone(),
-            lazy,
-            direction,
-            item_ids: Vec::new(),
-            rendered: HashMap::new(),
-            slots: SlotSequence::new(Vec::new()),
-            ghosts: HashMap::new(),
-            placed: HashMap::new(),
-            order: Vec::new(),
-            pending_inserts: HashSet::new(),
-            built: false,
-            measured_main: HashMap::new(),
-            measured_cross: HashMap::new(),
-            last_cross: -1.0,
-            placement: Cell::new(Placement::UNPLACED),
-            scroll: None,
-            layout_guards: Vec::new(),
-            geometry: None,
-        }));
+    let lazy = LazyConfig::new(&*layout, virtualize_axes);
+    let child_env = crate::components::accessibility_metadata::child_env(ctx.env());
+    let state = Rc::new(RefCell::new(ContainerState {
+        layout,
+        snapshot: contents.snapshot(),
+        contents,
+        renderer: ctx.with_env(&child_env).renderer(),
+        host: host.clone(),
+        lazy,
+        direction,
+        item_ids: Vec::new(),
+        rendered: HashMap::new(),
+        slots: SlotSequence::new(Vec::new()),
+        ghosts: HashMap::new(),
+        placed: HashMap::new(),
+        order: Vec::new(),
+        pending_inserts: HashSet::new(),
+        built: false,
+        measured_main: HashMap::new(),
+        measured_cross: HashMap::new(),
+        sampled_stretch: None,
+        last_cross: -1.0,
+        placement: Cell::new(Placement::UNPLACED),
+        scroll: None,
+        layout_guards: Vec::new(),
+        geometry: None,
+        last_response: Rect::ZERO,
+        scroll_registry: scroll_registry.clone(),
+    }));
 
-        host.set_hit_test_handler(|_host, _point| HitTest::PassIfSelf);
-        host.set_intrinsic_auto_layout(true);
-        // The scroll-surface search descends through this container's
-        // children, in stacking order.
-        host.set_scroll_surface_handler({
-            let state = Rc::clone(&state);
-            move |_host| {
-                let state = state.borrow();
-                state
-                    .order
-                    .iter()
-                    .map(|id| view::retain_base(state.rendered[id].view()))
-                    .collect()
-            }
+    if let (Some(collection), Some(registry)) = (scroll_collection, scroll_registry) {
+        let weak_state = Rc::downgrade(&state);
+        registry.register(move |target, scroll, animate| {
+            let state = weak_state.upgrade()?;
+            let borrowed = state.borrow();
+            locate_scroll_item(&borrowed, collection, target, scroll, animate)
         });
-        let pending = Rc::new(RefCell::new(PendingChildren::default()));
-        host.set_measure_handler({
-            let state = Rc::clone(&state);
-            let pending = Rc::clone(&pending);
-            move |_host, proposal| {
-                let measured = measure(&state, &pending, to_proposal(proposal));
-                cocoa_ui::Size::new(
-                    f64::from(measured.size.width),
-                    f64::from(measured.size.height),
-                )
-            }
-        });
-        host.set_layout_handler({
-            let state = Rc::clone(&state);
-            let pending = Rc::clone(&pending);
-            move |_host| {
-                perform_layout(&state, &pending);
-            }
-        });
-        // Moving superviews can change the enclosing scroll view.
-        host.set_superview_handler({
-            let state = Rc::clone(&state);
-            move |_host| {
-                let mut borrowed = state.borrow_mut();
-                teardown_scroll_observation(&mut borrowed);
-                install_scroll_observation(&mut borrowed);
-            }
-        });
+    }
 
-        let sink_guard = proposal::register_sink(&host, {
-            let state = Rc::clone(&state);
-            let host = host.clone();
-            move |placement| {
-                let state = state.borrow();
-                if state.placement.get() != placement {
-                    state.placement.set(placement);
-                    host.set_needs_layout();
-                }
-            }
-        });
-
-        // `watchAnyViewsIds` — the collection's membership watch. An
-        // event only records into `pending` while a transaction is
-        // active; otherwise it delivers immediately, so an emission
-        // inside a child's own materialization can never collide with
-        // the borrow that materialization holds. Subscribing delivers
-        // nothing: the initial population below reads the snapshot.
-        let watcher = state.borrow().contents.watch(.., {
-            let state = Rc::clone(&state);
-            let pending = Rc::clone(&pending);
-            move |ctx, _change| {
-                let snapshot = ctx.value().clone();
-                let metadata = ctx.metadata().clone();
-                let ids: Vec<ItemId> = snapshot
-                    .range()
-                    .filter_map(|index| snapshot.get_id(index))
-                    .collect();
-                let in_transaction = {
-                    let mut pending = pending.borrow_mut();
-                    pending.record(snapshot, ids, metadata);
-                    pending.depth > 0
-                };
-                if !in_transaction {
-                    deliver_children(&state, &pending);
-                }
-            }
-        });
-
-        // The layout's own invalidation signal — `wuiLayout.setOwner` +
-        // `WuiLayoutInvalidationTarget.invalidate`: rebuild by re-laying
-        // out, since stretch axes and priorities bake into the child set.
-        let layout_guards = state.borrow().layout.watch_invalidation(Rc::new({
-            // The guards are stored inside the very state a strong capture
-            // would keep alive — a self-cycle with no outside participant
-            // (WaterUI #1575). Both captures stay weak; a dead owner no-ops.
-            let state = Rc::downgrade(&state);
-            let host = objc2::rc::Weak::new(&*host);
-            move || {
-                let (Some(_state), Some(host)) = (state.upgrade(), host.load()) else {
-                    return;
-                };
-                crate::invalidation::invalidate_layout_hierarchy(&host);
-            }
-        }));
-        state.borrow_mut().layout_guards = layout_guards;
-
-        // `reloadChildrenFromRust` — the initial population, a
-        // transaction since materializing children may emit back.
-        with_children_tx(&state, &pending, || {
-            let ids: Vec<ItemId> = {
-                let state_ref = state.borrow();
-                state_ref
-                    .snapshot
-                    .range()
-                    .filter_map(|index| state_ref.snapshot.get_id(index))
-                    .collect()
-            };
-            let mut state_ref = state.borrow_mut();
-            if state_ref.lazy.is_some() {
-                update_virtual_ids(&mut state_ref, &state, ids);
-            } else {
-                sync_children(&mut state_ref, &state, ids);
-            }
-        });
-
-        let mut leaf = NativeLeaf::new(
-            &*host,
-            ContainerSubView {
-                state: Rc::clone(&state),
-                pending: Rc::clone(&pending),
-            },
-        );
-        state.borrow_mut().geometry = Some(leaf.drive_geometry());
-        leaf.keep(sink_guard);
-        leaf.keep(watcher);
-        leaf.keep(state);
-        leaf
+    host.set_hit_test_handler(|_host, _point| HitTest::PassIfSelf);
+    host.set_intrinsic_auto_layout(true);
+    // The scroll-surface search descends through this container's
+    // children, in stacking order.
+    host.set_scroll_surface_handler({
+        let state = Rc::clone(&state);
+        move |_host| {
+            let state = state.borrow();
+            state
+                .order
+                .iter()
+                .map(|id| view::retain_base(state.rendered[id].view()))
+                .collect()
+        }
     });
+    let pending = Rc::new(RefCell::new(PendingChildren::default()));
+    host.set_measure_handler({
+        let state = Rc::clone(&state);
+        let pending = Rc::clone(&pending);
+        move |_host, proposal| {
+            let measured = measure(&state, &pending, to_proposal(proposal));
+            cocoa_ui::Size::new(
+                f64::from(measured.size.width),
+                f64::from(measured.size.height),
+            )
+        }
+    });
+    host.set_layout_handler({
+        let state = Rc::clone(&state);
+        let pending = Rc::clone(&pending);
+        move |_host| {
+            perform_layout(&state, &pending);
+        }
+    });
+    // Moving superviews can change the enclosing scroll view.
+    host.set_superview_handler({
+        let state = Rc::clone(&state);
+        move |_host| {
+            let mut borrowed = state.borrow_mut();
+            teardown_scroll_observation(&mut borrowed);
+            install_scroll_observation(&mut borrowed);
+        }
+    });
+
+    let sink_guard = proposal::register_sink(&host, {
+        let state = Rc::clone(&state);
+        let host = host.clone();
+        move |placement| {
+            let state = state.borrow();
+            if state.placement.get() != placement {
+                state.placement.set(placement);
+                host.set_needs_layout();
+            }
+        }
+    });
+
+    // `watchAnyViewsIds` — the collection's membership watch. An
+    // event only records into `pending` while a transaction is
+    // active; otherwise it delivers immediately, so an emission
+    // inside a child's own materialization can never collide with
+    // the borrow that materialization holds. Subscribing delivers
+    // nothing: the initial population below reads the snapshot.
+    let watcher = state.borrow().contents.watch(.., {
+        let state = Rc::clone(&state);
+        let pending = Rc::clone(&pending);
+        move |ctx, _change| {
+            let snapshot = ctx.value().clone();
+            let metadata = ctx.metadata().clone();
+            let ids: Vec<ItemId> = snapshot
+                .range()
+                .filter_map(|index| snapshot.get_id(index))
+                .collect();
+            let in_transaction = {
+                let mut pending = pending.borrow_mut();
+                pending.record(snapshot, ids, metadata);
+                pending.depth > 0
+            };
+            if !in_transaction {
+                deliver_children(&state, &pending);
+            }
+        }
+    });
+
+    // The layout's own invalidation signal — `wuiLayout.setOwner` +
+    // `WuiLayoutInvalidationTarget.invalidate`: rebuild by re-laying
+    // out, since stretch axes and priorities bake into the child set.
+    let layout_guards = state.borrow().layout.watch_invalidation(Rc::new({
+        // The guards are stored inside the very state a strong capture
+        // would keep alive — a self-cycle with no outside participant
+        // (WaterUI #1575). Both captures stay weak; a dead owner no-ops.
+        let state = Rc::downgrade(&state);
+        let host = objc2::rc::Weak::new(&*host);
+        move || {
+            let (Some(_state), Some(host)) = (state.upgrade(), host.load()) else {
+                return;
+            };
+            crate::invalidation::invalidate_layout_hierarchy(&host);
+        }
+    }));
+    state.borrow_mut().layout_guards = layout_guards;
+
+    // `reloadChildrenFromRust` — the initial population, a
+    // transaction since materializing children may emit back.
+    with_children_tx(&state, &pending, || {
+        let ids: Vec<ItemId> = {
+            let state_ref = state.borrow();
+            state_ref
+                .snapshot
+                .range()
+                .filter_map(|index| state_ref.snapshot.get_id(index))
+                .collect()
+        };
+        if !has_unique_ids(&ids) {
+            return;
+        }
+        let mut state_ref = state.borrow_mut();
+        if state_ref.lazy.is_some() {
+            update_virtual_ids(&mut state_ref, &state, ids);
+        } else {
+            sync_children(&mut state_ref, &state, ids);
+        }
+    });
+
+    let mut leaf = NativeLeaf::new(
+        &*host,
+        ContainerSubView {
+            state: Rc::clone(&state),
+            pending: Rc::clone(&pending),
+        },
+    );
+    state.borrow_mut().geometry = Some(leaf.drive_geometry());
+    leaf.keep(sink_guard);
+    leaf.keep(watcher);
+    leaf.keep(state);
+    leaf
 }
 
 #[cfg(test)]

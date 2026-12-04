@@ -36,12 +36,14 @@ mod render;
 /// The composition-attribution diagnostic: what each epoch keeps on chip
 /// and why the rest is materialized (issue #2547).
 pub use render::composition;
+/// Per-surface damage reports and drawable diagnostic overlays.
+pub use render::damage_debug;
 /// The allocation-event diagnostic sink (issue #169).
 pub use render::diag;
 /// The registered-effect module text the renderer compiles; exposed for
 /// `tests/shader.rs`, which translates it through every naga backend.
 #[doc(hidden)]
-pub use render::shaders::backdrop_effect_text;
+pub use render::shaders::{backdrop_effect_text, content_effect_text};
 
 use std::path::PathBuf;
 
@@ -272,6 +274,14 @@ pub struct GpuConfig {
     /// Per-engine route override for the internal differential harness.
     #[cfg(test)]
     pub(crate) coverage_route: Option<render::CoverageRoute>,
+    /// Per-engine Vulkan tile-ordering override for validation-layer tests.
+    #[cfg(all(test, unix, not(target_vendor = "apple")))]
+    pub(crate) vulkan_tile_override: Option<render::VulkanTileOverride>,
+    /// Forces `ShaderDelivery::WgslNoStorage` (`FrameTable::Texture` + uniform
+    /// `image_decode` + texture-backed shadow kernel) on native GPUs so tests
+    /// can verify pixel parity against the storage-buffer path.
+    #[cfg(test)]
+    pub(crate) force_no_storage: bool,
     /// Uses an existing host device. Handles must share one creation chain.
     /// Device limits and enabled features govern engine capabilities.
     pub device: Option<interop::SharedDevice>,
@@ -293,6 +303,12 @@ pub struct GpuConfig {
     /// not on duration. On wasm32, where a wait resolves on the page's event
     /// loop, it is a hard timeout.
     pub wait_timeout: std::time::Duration,
+    /// How long the GPU coverage route keeps its generation scratch after
+    /// the last frame that generated coverage. Consecutive generating frames
+    /// within it reuse the same buffers; once it passes with no such frame,
+    /// the render thread releases them, so an idle application holds none.
+    /// Zero releases right after the next wake. Defaults to one second.
+    pub scratch_idle: std::time::Duration,
     /// Memory budgets.
     pub budget: cherenkov::Budget,
     /// When set and the adapter supports pipeline caches, the closed
@@ -305,6 +321,11 @@ pub struct GpuConfig {
     /// this sink. Diagnostics only; the per-event allocator snapshot is
     /// deliberately expensive, so keep it out of timed runs.
     pub alloc_diag: Option<diag::Sink>,
+    /// Sends a report for each prepared surface. The receiver owns draining
+    /// reports; use their overlays on a separate diagnostic surface. No
+    /// report is allocated when disabled. A disconnected receiver disables
+    /// collection and emits a warning.
+    pub damage_diag: Option<std::sync::mpsc::Sender<damage_debug::Report>>,
     /// When set, each encoded surface records one
     /// [`composition::FrameReport`]: the frame's tile epochs, every
     /// materialized logical image with the reason the planner decided,
@@ -326,16 +347,22 @@ impl Default for GpuConfig {
         Self {
             #[cfg(test)]
             coverage_route: None,
+            #[cfg(all(test, unix, not(target_vendor = "apple")))]
+            vulkan_tile_override: None,
+            #[cfg(test)]
+            force_no_storage: false,
             device: None,
             backends: REQUIRED_BACKEND
                 .map_or_else(wgpu::Backends::all, |required| required.backends),
             power_preference: wgpu::PowerPreference::HighPerformance,
             timestamps: false,
             wait_timeout: std::time::Duration::from_secs(30),
+            scratch_idle: std::time::Duration::from_secs(1),
             budget: cherenkov::Budget::default(),
             pipeline_cache: None,
             scratch_format: ScratchFormat::default(),
             alloc_diag: None,
+            damage_diag: None,
             composition_diag: None,
             creation_probe: None,
         }
@@ -383,9 +410,9 @@ pub struct WindowTarget {
     handle: Box<dyn wgpu::WindowHandle>,
     /// The view's backing layer, captured on the caller's thread.
     #[cfg(target_vendor = "apple")]
-    parent: render::planes::apple::Parent,
+    parent: Result<render::planes::apple::Parent, cherenkov::SurfaceError>,
     size: (u32, u32),
-    refresh: cherenkov::RefreshRange,
+    refresh: cherenkov::FrameRate,
     output: render::present::OutputRequest,
     probe: Option<std::sync::mpsc::Sender<interop::DisplayProbe>>,
 }
@@ -394,18 +421,24 @@ impl WindowTarget {
     /// Wraps `handle` (any `raw-window-handle` window, e.g. an
     /// `Arc<winit::window::Window>`) at `size` device pixels.
     ///
-    /// # Panics
-    /// On Apple platforms, off the main thread: the view's layer is captured
-    /// here and a view is main-thread state. Also when the handle is
-    /// unavailable or is not an `AppKit` or `UIKit` view there.
+    /// # Contract
+    /// On Apple platforms the view's layer is captured here and a view is
+    /// main-thread state: a call off the main thread, or with a handle that
+    /// is unavailable or is not an `AppKit` or `UIKit` view, is a contract
+    /// violation, and creating the surface fails with
+    /// [`SurfaceError::UnsupportedTarget`](cherenkov::SurfaceError::UnsupportedTarget).
     pub fn new(handle: impl wgpu::WindowHandle + 'static, size: (u32, u32)) -> Self {
         Self {
             #[cfg(not(target_vendor = "apple"))]
             handle: Box::new(handle),
             #[cfg(target_vendor = "apple")]
-            parent: render::planes::apple::Parent::capture(Box::new(handle)),
+            parent: render::planes::apple::Parent::capture(Box::new(handle)).inspect_err(|error| {
+                waterui_contract::contract_violation!(
+                    "{error}; creating this window target's surface fails"
+                );
+            }),
             size,
-            refresh: cherenkov::DEFAULT_REFRESH,
+            refresh: cherenkov::FrameRate::FAST,
             output: render::present::OutputRequest {
                 transparent: false,
                 color_space: render::present::ColorSpaceRequest::Content,
@@ -472,16 +505,9 @@ impl WindowTarget {
         receiver
     }
 
-    /// Sets the refresh range for backend animation and presentation retries.
-    ///
-    /// # Panics
-    /// When the range is empty or includes zero.
+    /// Sets the refresh vote for backend animation and presentation retries.
     #[must_use]
-    pub fn rate(mut self, rate: cherenkov::RefreshRange) -> Self {
-        assert!(
-            *rate.start() > 0 && !rate.is_empty(),
-            "refresh range must be positive and ordered"
-        );
+    pub const fn rate(mut self, rate: cherenkov::FrameRate) -> Self {
         self.refresh = rate;
         self
     }
@@ -650,6 +676,14 @@ impl cherenkov::GpuContent for Gpu {
         r.submit_frame(id, frame)
     }
 
+    fn set_source_rate(
+        r: &mut Self::Renderer,
+        id: cherenkov::ProducerId,
+        rate: Option<cherenkov::FrameRate>,
+    ) {
+        r.set_producer_source_rate(id, rate);
+    }
+
     fn retire_gpu_producer(r: &mut Self::Renderer, id: cherenkov::ProducerId) {
         r.retire_gpu_producer(id);
     }
@@ -777,5 +811,191 @@ impl cherenkov::BackdropShaders for Gpu {
     }
     fn remove_backdrop_shader(r: &mut Self::Renderer, id: cherenkov::BackdropShaderId) {
         r.remove_backdrop_shader(id);
+    }
+}
+
+impl cherenkov::ContentShaders for Gpu {
+    fn validate_content_shader(
+        source: &cherenkov::ContentShaderSource,
+    ) -> Result<(), cherenkov::ResourceError> {
+        render::GpuRenderer::validate_content_shader(source)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn add_content_shader(
+        r: &mut Self::Renderer,
+        id: cherenkov::ContentShaderId,
+        source: cherenkov::ContentShaderSource,
+    ) -> Result<(), cherenkov::ResourceError> {
+        r.add_content_shader(id, &source)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[expect(
+        clippy::future_not_send,
+        reason = "the browser engine is single-threaded and its futures run on the page's event loop"
+    )]
+    async fn add_content_shader(
+        r: &mut Self::Renderer,
+        id: cherenkov::ContentShaderId,
+        source: cherenkov::ContentShaderSource,
+    ) -> Result<(), cherenkov::ResourceError> {
+        r.add_content_shader(id, &source).await
+    }
+
+    fn remove_content_shader(r: &mut Self::Renderer, id: cherenkov::ContentShaderId) {
+        r.remove_content_shader(id);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod no_storage_parity_tests {
+    use cherenkov::{
+        BackdropShaderSource, CaptureScale, ContentShaderSource, Draw, Engine, FrameTime,
+        ImageColorSpace, ImageData, LinearGradient, Offscreen, OffscreenFormat, RadialGradient,
+        Rgba8, Sampling, Shadow, WorkingColor,
+    };
+    use cherenkov_oracle::image::F32Image;
+    use cherenkov_oracle::metrics::assert_images_match;
+    use kurbo::{BezPath, Rect, RoundedRect, Stroke};
+
+    use super::{Gpu, GpuConfig};
+
+    fn srgb_test_image() -> ImageData<Rgba8> {
+        let mut img_bytes = Vec::with_capacity(16 * 16 * 4);
+        for y in 0u8..16 {
+            for x in 0u8..16 {
+                img_bytes.extend_from_slice(&[x * 16, y * 16, 180, 255]);
+            }
+        }
+        ImageData::<Rgba8>::new(16, 16, img_bytes)
+            .expect("image data")
+            .color_space(ImageColorSpace::Srgb)
+    }
+
+    fn render_rich_scene(config: GpuConfig) -> F32Image {
+        let engine = Engine::<Gpu>::new(config).expect("GPU engine initializes");
+        let backdrop_shader = engine
+            .backdrop_shader(BackdropShaderSource::wgsl(
+                "fn backdrop_effect(px: BackdropPixel, _params: array<vec4<f32>, 16>) -> vec4<f32> {
+                    let s = backdrop_sample(px.p);
+                    return vec4<f32>(s.rgb * vec3<f32>(0.9, 1.0, 1.05), s.a);
+                }",
+            ))
+            .expect("backdrop shader compiles");
+        let content_shader = engine
+            .content_shader(ContentShaderSource::wgsl(
+                "fn content_effect(px: ContentPixel, _params: array<vec4<f32>, 16>) -> vec4<f32> {
+                    let s = content_sample(px.p);
+                    return vec4<f32>(s.bgr, s.a);
+                }",
+            ))
+            .expect("content shader compiles");
+
+        let image = engine.image(srgb_test_image()).expect("image registers");
+
+        let surface = engine
+            .surface(
+                Offscreen::new((160, 160), OffscreenFormat::LinearF16),
+                || {},
+            )
+            .expect("offscreen surface");
+
+        let base_layer = surface.layer();
+        let backdrop_group = surface.backdrop_group_unfiltered(CaptureScale::FULL);
+        let backdrop_layer = surface.layer();
+        let content_layer = surface.layer();
+
+        surface.update(|tx| {
+            tx[surface.root()].push(&base_layer);
+            tx[surface.root()].push(&backdrop_layer);
+            tx[surface.root()].push(&content_layer);
+
+            tx[&base_layer].content(surface.record(|r| {
+                // Solid background.
+                r.fill(
+                    Rect::new(0.0, 0.0, 160.0, 160.0),
+                    WorkingColor::new([0.12, 0.14, 0.18, 1.0]),
+                );
+                // Multi-stop linear gradient (exercises `stops` table).
+                let mut linear = LinearGradient::new((8.0, 8.0), (152.0, 56.0));
+                for i in 0u8..10 {
+                    let t = f32::from(i) / 9.0;
+                    linear = linear.stop(
+                        t,
+                        WorkingColor::new([
+                            t,
+                            t.mul_add(-0.5, 1.0),
+                            0.7f32.mul_add(1.0 - t, 0.3),
+                            1.0,
+                        ]),
+                    );
+                }
+                r.fill(RoundedRect::new(8.0, 8.0, 152.0, 56.0, 10.0), linear);
+                // Radial gradient + stroke.
+                r.fill(
+                    kurbo::Circle::new((44.0, 104.0), 28.0),
+                    RadialGradient::new((44.0, 104.0), 28.0)
+                        .stop(0.0, WorkingColor::new([1.0, 0.9, 0.3, 1.0]))
+                        .stop(1.0, WorkingColor::new([0.8, 0.1, 0.2, 1.0])),
+                );
+                r.stroke(
+                    RoundedRect::new(10.0, 66.0, 78.0, 144.0, 12.0),
+                    Stroke::new(3.0),
+                    WorkingColor::new([0.95, 0.95, 1.0, 0.9]),
+                );
+                // 8-bit sRGB image (exercises `image_decode` uniform table).
+                r.image(
+                    image.id(),
+                    Rect::new(88.0, 68.0, 144.0, 124.0),
+                    Sampling::Linear,
+                );
+                // Silhouette shadow with blur + spread (exercises `SHADOW_GROUP0_NO_STORAGE`).
+                let mut star = BezPath::new();
+                star.move_to((116.0, 96.0));
+                star.line_to((144.0, 108.0));
+                star.line_to((132.0, 146.0));
+                star.line_to((96.0, 134.0));
+                star.close_path();
+                r.shadow(
+                    star.clone(),
+                    Shadow::new(4.0, WorkingColor::new([0.05, 0.05, 0.1, 0.85])).spread(2.0),
+                );
+                r.fill(star, WorkingColor::new([0.3, 0.75, 0.95, 1.0]));
+            }));
+
+            // Backdrop shader over the upper-left corner.
+            tx[&backdrop_layer].clip(RoundedRect::new(20.0, 20.0, 90.0, 80.0, 12.0));
+            tx[&backdrop_layer]
+                .backdrop(backdrop_group.sample_with(backdrop_shader.effect(vec![])));
+
+            // Content shader over a clipped rounded card.
+            tx[&content_layer].clip(RoundedRect::new(82.0, 100.0, 150.0, 150.0, 8.0));
+            tx[&content_layer].content(surface.record(|r| {
+                r.fill(
+                    Rect::new(82.0, 100.0, 150.0, 150.0),
+                    WorkingColor::new([0.2, 0.6, 0.9, 0.85]),
+                );
+            }));
+            tx[&content_layer].content_effect(content_shader.effect(vec![]));
+        });
+
+        engine.render(FrameTime::now()).expect("render succeeds");
+        let pixels = surface.readback().expect("readback succeeds").pixels;
+        F32Image {
+            width: 160,
+            height: 160,
+            pixels,
+        }
+    }
+
+    #[test]
+    fn no_storage_matches_storage_gpu_rendering() {
+        let storage = render_rich_scene(GpuConfig::default());
+        let no_storage = render_rich_scene(GpuConfig {
+            force_no_storage: true,
+            ..GpuConfig::default()
+        });
+        assert_images_match(&storage, &no_storage);
     }
 }

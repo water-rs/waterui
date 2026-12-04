@@ -482,7 +482,7 @@ mod main_menu {
 /// the platform's wall clock: the offset is still at its start when the
 /// request returns, and it lands on the target no sooner than a native
 /// animation takes; a process outside the application never moves it.
-/// This is where the `UIKit` `Animation::Default` arm of the `native`
+/// This is where the `UIKit` `Animation::DEFAULT` arm of the `native`
 /// scroll suites lives.
 #[cfg(target_os = "ios")]
 mod scroll_animation {
@@ -491,7 +491,7 @@ mod scroll_animation {
 
     use super::{mtm, scene_window};
     use waterui::animation::Animation;
-    use waterui::component::list::ListItem;
+    use waterui::component::text::Text;
     use waterui::layout::scroll::ScrollController;
     use waterui::reactive::binding;
     use waterui_apple::native_test_support::{
@@ -555,7 +555,7 @@ mod scroll_animation {
         window.setHidden(true);
     }
 
-    /// `Animation::Default` on a scroll surface is `UIKit`'s own
+    /// `Animation::DEFAULT` on a scroll surface is `UIKit`'s own
     /// `setContentOffset(_:animated: true)`: driven through the
     /// controller, it does not jump, and it lands where the jump to the
     /// same target lands no sooner than a native animation takes.
@@ -575,14 +575,14 @@ mod scroll_animation {
         controller.scroll_to(origin);
         assert_native_scroll(
             "a Default surface request",
-            || controller.animate_to(target, Animation::Default),
+            || controller.animate_to(target, Animation::default()),
             || surface.content_offset(),
             || landing,
         );
         window.setHidden(true);
     }
 
-    /// `Animation::Default` on a list is `UIKit`'s own
+    /// `Animation::default()` on a list is `UIKit`'s own
     /// `scrollToRow(_:at:animated: true)`: driven through the controller
     /// on a cold table, it does not jump, and it lands with the row's top
     /// at the viewport's top no sooner than a native animation takes.
@@ -592,21 +592,21 @@ mod scroll_animation {
     fn a_default_list_request_lands_after_a_native_animation() {
         let mtm = mtm();
         let controller = ScrollController::new(0usize);
-        let (leaf, table) = row_list(vec![row_item as fn() -> ListItem; ROWS], &controller);
+        let (leaf, table) = row_list(vec![row_item as fn() -> Text; ROWS], &controller);
         let window = scene_window(mtm, leaf.view());
         table.layout_if_needed();
         let offset = || Point::from(table.contentOffset());
 
         assert_native_scroll(
             "a Default list request",
-            || controller.animate_to(TARGET_ROW, Animation::Default),
+            || controller.animate_to(TARGET_ROW, Animation::default()),
             offset,
             || list_row_top(&table, TARGET_ROW),
         );
         window.setHidden(true);
     }
 
-    /// A far `Animation::Default` list request animates only the final
+    /// A far `Animation::default()` list request animates only the final
     /// stretch: `UIKit`'s native row scroll toward a target further than
     /// the approach bound first jumps unanimated to the approach row's
     /// top — the offset right after the request — and lands from there
@@ -616,7 +616,7 @@ mod scroll_animation {
         let mtm = mtm();
         let controller = ScrollController::new(0usize);
         let (leaf, table) = row_list(
-            vec![row_item as fn() -> ListItem; APPROACH_LIST_ROWS],
+            vec![row_item as fn() -> Text; APPROACH_LIST_ROWS],
             &controller,
         );
         let window = scene_window(mtm, leaf.view());
@@ -624,7 +624,7 @@ mod scroll_animation {
 
         assert_native_scroll_from(
             "a far Default list request",
-            || controller.animate_to(APPROACH_TARGET_ROW, Animation::Default),
+            || controller.animate_to(APPROACH_TARGET_ROW, Animation::default()),
             || list_row_top(&table, APPROACH_ROW),
             || Point::from(table.contentOffset()),
             || list_row_top(&table, APPROACH_TARGET_ROW),
@@ -891,7 +891,7 @@ mod key_commands {
                     fired.set(label);
                 });
             (
-                Menu::new(mtm, "", None, false, &[MenuElement::Action(action)]),
+                Menu::new(mtm, "", None, None, false, &[MenuElement::Action(action)]),
                 key_commands,
             )
         };
@@ -1225,8 +1225,8 @@ mod key_commands {
 /// The shared gesture contract end to end inside the real `UIApplication`
 /// scene: a completed gesture inserts the observed `Gesture` and its
 /// typed event — `TapEvent`, `DragEvent`, `RotationEvent`,
-/// `MagnificationEvent` — into the action's environment, so a `Use<T>`
-/// handler extracts the same value Hydrolysis reports for the same input.
+/// `MagnificationEvent` — into the action's environment, so a handler
+/// extracts the same value Hydrolysis reports for the same input.
 /// These cases cover the observer's state/getter mapping, not the OS's
 /// gesture recognition: they drive the installed recognizer's documented
 /// `setState:`/getter-seeding transitions, which dispatch the target
@@ -1243,7 +1243,6 @@ mod gesture_events {
         UIRotationGestureRecognizer, UITapGestureRecognizer,
     };
     use waterui::ViewExt as _;
-    use waterui::extract::Use;
     use waterui::gesture::{DragEvent, DragGesture, GesturePhase};
     use waterui::gesture::{MagnificationEvent, MagnificationGesture};
     use waterui::gesture::{PointerButton, RotationEvent, RotationGesture, TapEvent, TapGesture};
@@ -1304,11 +1303,12 @@ mod gesture_events {
         let leaf = dispatch::render(
             waterui::AnyView::new({
                 let taps = Rc::clone(&taps);
-                text("tap").gesture(TapGesture::new(), move |Use(event): Use<TapEvent>| {
+                text("tap").gesture(TapGesture::new(), move |event: TapEvent| {
                     taps.borrow_mut().push(event);
                 })
             }),
             &render_environment(),
+            mtm(),
         );
         let host = leaf.view();
         let _window = scene_window(mtm(), host);
@@ -1331,11 +1331,12 @@ mod gesture_events {
         let leaf = dispatch::render(
             waterui::AnyView::new({
                 let drags = Rc::clone(&drags);
-                text("drag").gesture(DragGesture::new(0.0), move |Use(e): Use<DragEvent>| {
+                text("drag").gesture(DragGesture::new(0.0), move |e: DragEvent| {
                     drags.borrow_mut().push(e);
                 })
             }),
             &render_environment(),
+            mtm(),
         );
         let host = leaf.view();
         let _window = scene_window(mtm(), host);
@@ -1377,18 +1378,21 @@ mod gesture_events {
     /// event's angle is the raw getter value, phases map the state
     /// transitions, and `Ended` carries zero velocity (#2757).
     fn a_rotation_gesture_reports_native_radians() {
+        use waterui::Angle;
+
         let rotations = Rc::new(RefCell::new(Vec::new()));
         let leaf = dispatch::render(
             waterui::AnyView::new({
                 let rotations = Rc::clone(&rotations);
                 text("rotate").gesture(
-                    RotationGesture::new(0.0),
-                    move |Use(e): Use<RotationEvent>| {
+                    RotationGesture::new(Angle::ZERO),
+                    move |e: RotationEvent| {
                         rotations.borrow_mut().push(e);
                     },
                 )
             }),
             &render_environment(),
+            mtm(),
         );
         let host = leaf.view();
         let _window = scene_window(mtm(), host);
@@ -1410,20 +1414,20 @@ mod gesture_events {
         let e = fire(UIGestureRecognizerState::Began, 0.0);
         assert_eq!(
             (e.phase(), e.angle(), e.velocity()),
-            (GesturePhase::Started, 0.0, 0.0)
+            (GesturePhase::Started, Angle::ZERO, 0.0)
         );
         let e = fire(UIGestureRecognizerState::Changed, 0.75);
         assert_eq!(e.phase(), GesturePhase::Updated);
         assert!(
-            (e.angle() - 0.75).abs() < 1e-6,
+            (e.angle().to_radians() - 0.75).abs() < 1e-6,
             "raw radians getter, saw {}",
             e.angle()
         );
         let e = fire(UIGestureRecognizerState::Changed, 1.25);
-        assert!((e.angle() - 1.25).abs() < 1e-6);
+        assert!((e.angle().to_radians() - 1.25).abs() < 1e-6);
         let e = fire(UIGestureRecognizerState::Ended, 1.25);
         assert_eq!((e.phase(), e.velocity()), (GesturePhase::Ended, 0.0));
-        assert!((e.angle() - 1.25).abs() < 1e-6);
+        assert!((e.angle().to_radians() - 1.25).abs() < 1e-6);
     }
 
     /// The shared scale composition clamps at the contract's `.01`
@@ -1436,12 +1440,13 @@ mod gesture_events {
                 let events = Rc::clone(&events);
                 text("pinch").gesture(
                     MagnificationGesture::new(0.001),
-                    move |Use(e): Use<MagnificationEvent>| {
+                    move |e: MagnificationEvent| {
                         events.borrow_mut().push(e);
                     },
                 )
             }),
             &render_environment(),
+            mtm(),
         );
         let host = leaf.view();
         let _window = scene_window(mtm(), host);
@@ -1494,14 +1499,14 @@ mod navigation {
     use cocoa_ui::{PlatformView, Rect, Retained, view};
     use waterui::background::Material;
     use waterui::component::{ButtonStyle, button, label};
-    use waterui::icon::SystemIcon;
     use waterui::navigation::{
         NavigationSplitView, NavigationToolbar, NavigationToolbarItem, NavigationToolbarPlacement,
-        NavigationView, ToolbarItemIcon,
+        NavigationView,
     };
     use waterui::prelude::text;
     use waterui::reactive::binding;
     use waterui::{Str, ViewExt as _};
+    use waterui_apple::SfSymbol;
     use waterui_apple::native_test_support::{
         MAIN_QUEUE_DEADLINE, content_frame, pump_main_until, realize_into_shown_scene, render,
         render_environment,
@@ -1523,6 +1528,13 @@ mod navigation {
                 "navigation::a_split_realized_into_a_shown_scene_collapses_at_window_size",
                 || {
                     a_split_realized_into_a_shown_scene_collapses_at_window_size();
+                    Ok(())
+                },
+            ),
+            libtest_mimic::Trial::test(
+                "navigation::a_searchable_page_wires_search_controller_and_results",
+                || {
+                    a_searchable_page_wires_search_controller_and_results();
                     Ok(())
                 },
             ),
@@ -1557,25 +1569,28 @@ mod navigation {
             &selection,
             || text("sidebar"),
             move |_id: i32| {
-                let mut item = NavigationToolbarItem::new(
+                let item = NavigationToolbarItem::new(
                     NavigationToolbarPlacement::PrimaryAction,
-                    button("").style(ButtonStyle::Plain),
-                );
-                item.set_icon(Some(ToolbarItemIcon::System(SystemIcon::new("plus"))));
+                    button("").style(ButtonStyle::Plain).action(|| {}),
+                )
+                .icon(SfSymbol::PLUS);
                 NavigationView::new("Today", text("detail").background(Material::Regular))
-                    .searchable(&query, "Search reminders")
-                    .navigation_toolbar(NavigationToolbar::new(vec![
-                        item,
-                        NavigationToolbarItem::new(
-                            NavigationToolbarPlacement::PrimaryAction,
-                            button(label("").icon(waterui::svg::Svg::from_path(
-                                "M19,13H13V19H11V13H5V11H11V5H13V11H19V13Z",
-                                24.0,
-                                24.0,
-                            )))
-                            .style(ButtonStyle::Borderless),
-                        ),
-                    ]))
+                    .searchable(&query)
+                    .search_prompt("Search reminders")
+                    .navigation_toolbar(
+                        NavigationToolbar::default()
+                            .item(item)
+                            .item(NavigationToolbarItem::new(
+                                NavigationToolbarPlacement::PrimaryAction,
+                                button(label("").icon(waterui::svg::Svg::from_path(
+                                    "M19,13H13V19H11V13H5V11H11V5H13V11H19V13Z",
+                                    24.0,
+                                    24.0,
+                                )))
+                                .style(ButtonStyle::Borderless)
+                                .action(|| {}),
+                            )),
+                    )
             },
         )
     }
@@ -1586,21 +1601,28 @@ mod navigation {
         item: &cocoa_ui::objc2_ui_kit::UINavigationItem,
         page: &UIViewController,
     ) {
+        // The SVG icon is a canvas: a host view whose layer carries the
+        // drawn layer tree.
+        fn drawn_canvas(view: &PlatformView) -> Option<Retained<PlatformView>> {
+            view::subviews(view).into_iter().find_map(|sub| {
+                let drawn = sub.downcast_ref::<cocoa_ui::uikit::HostView>().is_some()
+                    && view::layer(&sub)
+                        // SAFETY: `layer` is a live layer read on the main thread.
+                        .and_then(|layer| unsafe { layer.sublayers() })
+                        .is_some_and(|sublayers| !sublayers.is_empty());
+                if drawn { Some(sub) } else { drawn_canvas(&sub) }
+            })
+        }
         let hosted = item
             .rightBarButtonItems()
             .expect("the page retains its actions")
             .iter()
             .find_map(|item| item.customView())
             .expect("arbitrary button content remains hosted");
-        let icon = super::find::<cocoa_ui::uikit::ImageView>(&hosted)
-            .expect("the hosted button retains its label icon");
-        assert!(
-            icon.downcast_ref::<cocoa_ui::uikit::ImageView>()
-                .expect("picture image view")
-                .image()
-                .is_some(),
-            "the hosted SVG produces a UIKit image"
-        );
+        let icon = pump_main_until(MAIN_QUEUE_DEADLINE, || drawn_canvas(&hosted).is_some())
+            .then(|| drawn_canvas(&hosted))
+            .flatten()
+            .expect("the hosted button retains its drawn SVG icon");
         let icon_shown = pump_main_until(MAIN_QUEUE_DEADLINE, || {
             window.layoutIfNeeded();
             let bounds = view::bounds(&icon);
@@ -1799,20 +1821,17 @@ mod navigation {
     /// the page must end with the safe area the same fixture gets when it
     /// is mounted before the window shows.
     fn a_split_realized_into_a_shown_scene_collapses_at_window_size() {
+        use waterui::color::Color;
+        use waterui::window::{Window, WindowBackground};
+
         let reference = reference_page_insets();
 
         let mtm = mtm();
         let window = native_test::window(mtm, Rect::new(0.0, 0.0, 390.0, 844.0));
-        let declaration = waterui::window::Window::new(
-            "Shown scene",
-            binding(waterui::window::WindowState::Normal),
-            navigation_fixture_view,
-        )
-        .background(waterui::window::WindowBackground::Color(
-            waterui::color::Color::srgb(255, 255, 255),
-        ));
+        let declaration = Window::new("Shown scene", navigation_fixture_view)
+            .background(WindowBackground::Color(Color::srgb(255, 255, 255)));
         let scene =
-            realize_into_shown_scene(mtm, &declaration, &render_environment(), window.clone());
+            realize_into_shown_scene(mtm, declaration, &render_environment(), window.clone());
 
         // The invariant itself: before any run-loop turn, the leaf already
         // holds the frame the root host resolves for it.
@@ -1868,6 +1887,157 @@ mod navigation {
             .topViewController()
             .expect("the column stack has a root page");
         assert_content_shown(&window, &top.navigationItem(), &page);
+    }
+
+    fn a_searchable_page_wires_search_controller_and_results() {
+        use cocoa_ui::objc2::msg_send;
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use waterui::navigation::NavigationStack;
+
+        let mtm = mtm();
+        let query = binding(Str::from("mail"));
+        let active = binding(false);
+        let submits = Rc::new(Cell::new(0usize));
+        let suggestion_builds = Rc::new(Cell::new(0usize));
+        let page = NavigationView::new("Mail", text("inbox"))
+            .searchable(&query)
+            .search_prompt("Filter mail")
+            .search_active(&active)
+            .on_search_submit({
+                let submits = Rc::clone(&submits);
+                move || submits.set(submits.get() + 1)
+            })
+            .search_suggestions({
+                let suggestion_builds = Rc::clone(&suggestion_builds);
+                move || {
+                    suggestion_builds.set(suggestion_builds.get() + 1);
+                    text("Suggestion")
+                }
+            });
+        let leaf = render(NavigationStack::new(page));
+        let window = native_test::window(mtm, Rect::new(0.0, 0.0, 390.0, 844.0));
+        let root_controller = UIViewController::new(mtm);
+        window.setRootViewController(Some(&root_controller));
+        let root_view = root_controller
+            .view()
+            .expect("the controller's view is loaded");
+        let mounted = leaf.mount(&root_view);
+        view::set_frame(mounted.view(), view::bounds(&root_view));
+        window.makeKeyAndVisible();
+        window.layoutIfNeeded();
+        let nav = view::subviews(&root_view)
+            .into_iter()
+            .find_map(|sub| {
+                enclosing_controller(&sub).and_then(|c| c.downcast::<UINavigationController>().ok())
+            })
+            .expect("stack mounts a UINavigationController");
+        let top = nav.topViewController().expect("stack has root controller");
+        let controller = top
+            .navigationItem()
+            .searchController()
+            .expect("page installs UISearchController");
+        assert!(
+            controller.searchResultsController().is_some(),
+            "search_suggestions attaches a search results controller"
+        );
+        assert_eq!(
+            suggestion_builds.get(),
+            0,
+            "search suggestions must build lazily only when active"
+        );
+        assert_eq!(
+            controller
+                .searchBar()
+                .placeholder()
+                .map(|p| p.to_string())
+                .as_deref(),
+            Some("Filter mail")
+        );
+
+        let bar = controller.searchBar();
+        if let Some(delegate) = bar.delegate() {
+            // SAFETY: delegate is CocoaUiSearchUpdater conforming to UISearchBarDelegate.
+            let _: () = unsafe { msg_send![&delegate, searchBarSearchButtonClicked: &*bar] };
+        }
+        assert_eq!(
+            submits.get(),
+            1,
+            "search button click fires on_search_submit"
+        );
+
+        active.set(true);
+        assert!(
+            pump_main_until(MAIN_QUEUE_DEADLINE, || controller.isActive()),
+            "setting search_active(true) activates UISearchController"
+        );
+        assert_eq!(
+            suggestion_builds.get(),
+            1,
+            "activating search lazily builds search_suggestions"
+        );
+        active.set(false);
+        assert!(
+            pump_main_until(MAIN_QUEUE_DEADLINE, || !controller.isActive()),
+            "setting search_active(false) dismisses UISearchController"
+        );
+        window.setHidden(true);
+        window.setRootViewController(None);
+        assert_standalone_searchable_nav_view();
+    }
+
+    fn assert_standalone_searchable_nav_view() {
+        use cocoa_ui::objc2::msg_send;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let mtm = mtm();
+
+        // Standalone `NavigationView` (outside a `NavigationStack`) also wires
+        // `on_search_submit`, two-way `search_active`, and lazy `search_suggestions`.
+        let standalone_submits = Rc::new(Cell::new(0usize));
+        let standalone_builds = Rc::new(Cell::new(0usize));
+        let standalone_active = binding(false);
+        let standalone_query = binding(Str::from("inbox"));
+        let standalone_leaf = render(
+            NavigationView::new("Standalone", text("body"))
+                .searchable(&standalone_query)
+                .search_active(&standalone_active)
+                .on_search_submit({
+                    let standalone_submits = Rc::clone(&standalone_submits);
+                    move || standalone_submits.set(standalone_submits.get() + 1)
+                })
+                .search_suggestions({
+                    let standalone_builds = Rc::clone(&standalone_builds);
+                    move || {
+                        standalone_builds.set(standalone_builds.get() + 1);
+                        text("Standalone Suggestion")
+                    }
+                }),
+        );
+        let host_window = native_test::window(mtm, Rect::new(0.0, 0.0, 390.0, 844.0));
+        let vc = UIViewController::new(mtm);
+        host_window.setRootViewController(Some(&vc));
+        let vc_view = vc.view().expect("standalone vc view loaded");
+        let mounted_standalone = standalone_leaf.mount(&vc_view);
+        view::set_frame(mounted_standalone.view(), view::bounds(&vc_view));
+        host_window.makeKeyAndVisible();
+        host_window.layoutIfNeeded();
+        assert_eq!(standalone_builds.get(), 0);
+        let search_bar = view::subviews(mounted_standalone.view())
+            .into_iter()
+            .find_map(|sub| sub.downcast::<cocoa_ui::uikit::SearchBar>().ok())
+            .expect("standalone iOS NavigationView mounts cocoa_ui SearchBar");
+        if let Some(delegate) = search_bar.delegate() {
+            // SAFETY: SearchBar conforms to UISearchBarDelegate.
+            let _: () = unsafe { msg_send![&delegate, searchBarSearchButtonClicked: &*search_bar] };
+        }
+        assert_eq!(standalone_submits.get(), 1);
+        standalone_active.set(true);
+        assert_eq!(standalone_builds.get(), 1);
+        standalone_active.set(false);
+        host_window.setHidden(true);
+        host_window.setRootViewController(None);
     }
 }
 
@@ -1967,7 +2137,7 @@ mod text_selection_ios {
     /// binding both move.
     pub fn a_selection_menu_command_edits_the_live_selection() {
         let mtm = mtm();
-        let value = binding(Str::from("hé😀b"));
+        let value = binding::<Str>(Str::from("hé😀b"));
         let observed = Rc::new(RefCell::new((String::new(), 0usize, 0usize)));
         let optional_seen = Rc::new(RefCell::new(false));
 
@@ -2241,7 +2411,7 @@ mod text_selection_ios {
             let mount = mount_uikit_window(
                 mtm,
                 waterui::AnyView::new(
-                    TextField::new(placeholder, &binding(Str::from("t")))
+                    TextField::new(placeholder, &binding::<Str>(Str::from("t")))
                         .selection_menu(items.computed()),
                 ),
                 &render_environment(),
@@ -2363,7 +2533,7 @@ mod list_spacing {
     use super::mtm;
     use cocoa_ui::Retained;
     use cocoa_ui::objc2_ui_kit::{NSIndexPathUIKitAdditions, UITableView};
-    use waterui::component::list::{List, ListItem};
+    use waterui::component::list::List;
     use waterui::id::SelfId;
     use waterui::prelude::*;
     use waterui::reactive::binding;
@@ -2402,14 +2572,14 @@ mod list_spacing {
     }
 
     fn check_spacing(searchable: bool) {
-        let list = || List::for_each(vec![SelfId::new(0_u32)], |_| ListItem::new(text("Row")));
+        let list = || List::for_each(vec![SelfId::new(0_u32)], |_| text("Row"));
         let query = binding(Str::default());
         let page = NavigationView::new(
             "Lists",
             vstack((list(), list())).background(waterui::background::Material::Regular),
         );
         let page = if searchable {
-            page.searchable(&query, "Search")
+            page.searchable(&query).search_prompt("Search")
         } else {
             page
         };
@@ -2457,18 +2627,15 @@ mod list_spacing {
 #[cfg(target_os = "ios")]
 mod capture_regions {
     use cocoa_ui::objc2_ui_kit::UIEdgeInsets;
-    use cocoa_ui::uikit::ImageView;
+    use cocoa_ui::uikit::HostView;
     use cocoa_ui::{Rect, view};
-    use kurbo::Shape;
+    use waterui::graphics::canvas::Canvas;
     use waterui::graphics::color::WorkingColor;
-    use waterui::graphics::draw::Draw;
-    use waterui::graphics::picture::Picture;
     use waterui::layout::frame::Frame;
-    use waterui::reactive::constant;
     use waterui_apple::native_test_support::{render, with_capture_rehost};
-    use waterui_core::layout::Size;
+    use waterui_core::layout::{Rect as LRect, Size};
 
-    use super::{find, mtm};
+    use super::mtm;
 
     pub fn trials() -> Vec<libtest_mimic::Trial> {
         vec![libtest_mimic::Trial::test(
@@ -2482,17 +2649,12 @@ mod capture_regions {
 
     fn a_rehosted_fixed_container_places_its_child_at_full_size() {
         let mtm = mtm();
-        let picture = Picture::new(
-            Size::new(24.0, 24.0),
-            constant(Picture::record(|scene| {
-                scene.fill(
-                    kurbo::Rect::new(0.0, 0.0, 24.0, 24.0).to_path(0.1),
-                    WorkingColor::BLACK,
-                );
-            })),
-        );
+        let canvas = Canvas::new(|cx| {
+            cx.fill(LRect::from_size(Size::new(24.0, 24.0)), WorkingColor::BLACK);
+        })
+        .intrinsic_size(Size::new(24.0, 24.0));
         let leaf = render(
-            Frame::new(picture)
+            Frame::new(canvas)
                 .ideal_width(24.0)
                 .ideal_height(24.0)
                 .max_width(24.0)
@@ -2516,12 +2678,15 @@ mod capture_regions {
                 (host.safeAreaInsets().top - device_band.top).abs() < 0.01,
                 "precondition: the device band reaches the rehosted host"
             );
-            let image =
-                find::<ImageView>(&host).expect("the picture leaf mounts the kit image view");
-            let frame = view::frame(&image);
+            let subviews = host.subviews();
+            let child = subviews
+                .firstObject()
+                .and_then(|v| v.downcast::<HostView>().ok())
+                .expect("the canvas leaf mounts its child HostView");
+            let frame = view::frame(&child);
             assert!(
                 (frame.size.width - 24.0).abs() < 0.01 && (frame.size.height - 24.0).abs() < 0.01,
-                "the rehosted picture's image view is {:?}, not the 24x24 its container proposed",
+                "the rehosted canvas view is {:?}, not the 24x24 its container proposed",
                 frame.size
             );
             assert_eq!(

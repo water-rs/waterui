@@ -13,7 +13,7 @@ use core::any::type_name;
 use core::fmt;
 use core::marker::PhantomData;
 use core::ops::{Bound, Range, RangeBounds};
-use nami::collection::{Collection, CollectionChange, clamp_range, resolve_range};
+use nami::collection::{Collection, CollectionChange, CollectionExt, clamp_range, resolve_range};
 use nami::watcher::{BoxWatcherGuard, Context, WatcherGuard};
 use nami::{Computed, Signal};
 
@@ -65,7 +65,7 @@ pub trait ViewSnapshot {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a WaterUI view collection",
     label = "expected a collection of views",
-    note = "`Views` is implemented by `ForEach`, `Constant`, `Vec` and arrays of views, and `AnyViews`. To turn a data collection into views use `ForEach::new(data, f)` — exposed as `Lazy::for_each` / `List::for_each` — over any `nami` collection: a `List` of `Identifiable` items, or an array or static slice, whose rows are identified by index."
+    note = "`Views` is implemented by `ForEach`, `Constant`, `Vec` and arrays of views, and `AnyViews`. To turn a data collection into views use `ForEach::new(data, f)` — exposed as `VStack::for_each` / `List::for_each` — over any `nami` collection: a `BindingList` of `Identifiable` items, or an array or static slice, whose rows are identified by index."
 )]
 pub trait Views {
     /// The type of unique identifier for items in the collection; `Ord` is
@@ -169,6 +169,45 @@ impl<V> SharedAnyViews<V> {
     }
 }
 
+impl<V: 'static> SharedAnyViews<V> {
+    /// The number of items, as a signal.
+    #[must_use]
+    pub fn len(&self) -> Computed<usize> {
+        self.0.len()
+    }
+
+    /// An immutable snapshot of the current items.
+    #[must_use]
+    pub fn snapshot(&self) -> AnyViewsSnapshot<V> {
+        self.0.snapshot()
+    }
+
+    /// Watches the items in `range`: `watcher` receives a snapshot and the
+    /// change report on every change.
+    pub fn watch(
+        &self,
+        range: impl RangeBounds<usize>,
+        watcher: impl Fn(Context<AnyViewsSnapshot<V>>, &CollectionChange) + 'static,
+    ) -> BoxWatcherGuard {
+        self.0.watch(
+            (range.start_bound().cloned(), range.end_bound().cloned()),
+            Box::new(watcher),
+        )
+    }
+
+    /// Maps each item the collection produces through `f`, keeping its ids,
+    /// as [`AnyViews::map_views`] does; the mapped collection shares this
+    /// one's source.
+    #[must_use]
+    pub fn map_views<S, F>(self, f: F) -> SharedAnyViews<S>
+    where
+        S: 'static,
+        F: Fn(V) -> S + Clone + 'static,
+    {
+        SharedAnyViews(Rc::new(MapAnyViews { inner: self.0, f }))
+    }
+}
+
 impl<V> From<AnyViews<V>> for SharedAnyViews<V> {
     fn from(value: AnyViews<V>) -> Self {
         Self(Rc::from(value.0))
@@ -188,11 +227,11 @@ impl<V: View> Views for SharedAnyViews<V> {
     type Snapshot = AnyViewsSnapshot<V>;
 
     fn len(&self) -> Computed<usize> {
-        self.0.len()
+        Self::len(self)
     }
 
     fn snapshot(&self) -> Self::Snapshot {
-        self.0.snapshot()
+        Self::snapshot(self)
     }
 
     fn watch(
@@ -200,10 +239,7 @@ impl<V: View> Views for SharedAnyViews<V> {
         range: impl RangeBounds<usize>,
         watcher: impl Fn(Context<Self::Snapshot>, &CollectionChange) + 'static,
     ) -> Self::Guard {
-        self.0.watch(
-            (range.start_bound().cloned(), range.end_bound().cloned()),
-            Box::new(watcher),
-        )
+        Self::watch(self, range, watcher)
     }
 }
 
@@ -224,6 +260,38 @@ impl<V> Clone for AnyViewsSnapshot<V> {
 impl<V> Debug for AnyViewsSnapshot<V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(type_name::<Self>())
+    }
+}
+
+impl<V> AnyViewsSnapshot<V> {
+    /// The index range the snapshot covers.
+    #[must_use]
+    pub fn range(&self) -> Range<usize> {
+        self.0.range()
+    }
+
+    /// The number of items in the snapshot.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.range().len()
+    }
+
+    /// Whether the snapshot holds no items.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The id of the item at `index`.
+    #[must_use]
+    pub fn get_id(&self, index: usize) -> Option<RawId> {
+        self.0.get_id(index)
+    }
+
+    /// The item at `index`.
+    #[must_use]
+    pub fn get_view(&self, index: usize) -> Option<V> {
+        self.0.get_view(index)
     }
 }
 
@@ -249,7 +317,7 @@ impl<V: View> ViewSnapshot for AnyViewsSnapshot<V> {
 type BoxAnyViewsWatcher<V> = Box<dyn Fn(Context<AnyViewsSnapshot<V>>, &CollectionChange) + 'static>;
 
 trait AnyViewsImpl {
-    type View: View;
+    type View;
 
     fn len(&self) -> Computed<usize>;
     fn snapshot(&self) -> AnyViewsSnapshot<Self::View>;
@@ -261,7 +329,7 @@ trait AnyViewsImpl {
 }
 
 trait AnyViewSnapshotImpl {
-    type View: View;
+    type View;
 
     fn range(&self) -> Range<usize>;
     fn get_id(&self, index: usize) -> Option<RawId>;
@@ -403,6 +471,189 @@ where
     }
 }
 
+impl<V: 'static> AnyViews<V> {
+    /// The number of items, as a signal.
+    #[must_use]
+    pub fn len(&self) -> Computed<usize> {
+        self.0.len()
+    }
+
+    /// An immutable snapshot of the current items.
+    #[must_use]
+    pub fn snapshot(&self) -> AnyViewsSnapshot<V> {
+        self.0.snapshot()
+    }
+
+    /// Watches the items in `range`: `watcher` receives a snapshot and the
+    /// change report on every change.
+    pub fn watch(
+        &self,
+        range: impl RangeBounds<usize>,
+        watcher: impl Fn(Context<AnyViewsSnapshot<V>>, &CollectionChange) + 'static,
+    ) -> BoxWatcherGuard {
+        self.0.watch(
+            (range.start_bound().cloned(), range.end_bound().cloned()),
+            Box::new(watcher),
+        )
+    }
+
+    /// Maps each item the collection produces through `f`, keeping its ids:
+    /// a backend turns an erased collection's views into its child slot
+    /// without erasing them a second time.
+    #[must_use]
+    pub fn map_views<S, F>(self, f: F) -> AnyViews<S>
+    where
+        S: 'static,
+        F: Fn(V) -> S + Clone + 'static,
+    {
+        AnyViews(Box::new(MapAnyViews {
+            inner: Rc::from(self.0),
+            f,
+        }))
+    }
+}
+
+impl<V: Clone + 'static> AnyViews<V> {
+    /// A fixed collection of `items`, identified by index, together with the
+    /// mapping of those indices into the ids `get_id` returns: the erased form
+    /// of a `Vec` whose items need not be views, such as a payload's children
+    /// already in a backend's child slot.
+    #[must_use]
+    pub fn from_items(items: Vec<V>) -> (Self, Mapping<usize>) {
+        let ids = Mapping::new();
+        (
+            Self(Box::new(FixedItems {
+                items: Rc::from(items),
+                ids: ids.clone(),
+            })),
+            ids,
+        )
+    }
+}
+
+/// [`AnyViews::from_items`]: a fixed list keyed by index.
+struct FixedItems<V> {
+    items: Rc<[V]>,
+    ids: Mapping<usize>,
+}
+
+impl<V: Clone + 'static> AnyViewsImpl for FixedItems<V> {
+    type View = V;
+
+    fn len(&self) -> Computed<usize> {
+        Computed::constant(self.items.len())
+    }
+
+    fn snapshot(&self) -> AnyViewsSnapshot<V> {
+        AnyViewsSnapshot(Rc::new(Self {
+            items: Rc::clone(&self.items),
+            ids: self.ids.clone(),
+        }))
+    }
+
+    fn watch(
+        &self,
+        _range: (Bound<usize>, Bound<usize>),
+        _watcher: BoxAnyViewsWatcher<V>,
+    ) -> BoxWatcherGuard {
+        // A fixed list never changes.
+        Box::new(())
+    }
+}
+
+impl<V: Clone> AnyViewSnapshotImpl for FixedItems<V> {
+    type View = V;
+
+    fn range(&self) -> Range<usize> {
+        0..self.items.len()
+    }
+
+    fn get_id(&self, index: usize) -> Option<RawId> {
+        (index < self.items.len()).then(|| self.ids.to_id(index))
+    }
+
+    fn get_view(&self, index: usize) -> Option<V> {
+        self.items.get(index).cloned()
+    }
+}
+
+/// [`AnyViews::map_views`] and [`SharedAnyViews::map_views`]: the erased
+/// collection with its items mapped.
+struct MapAnyViews<V, F> {
+    inner: Rc<dyn AnyViewsImpl<View = V>>,
+    f: F,
+}
+
+impl<V, S, F> AnyViewsImpl for MapAnyViews<V, F>
+where
+    V: 'static,
+    S: 'static,
+    F: Fn(V) -> S + Clone + 'static,
+{
+    type View = S;
+
+    fn len(&self) -> Computed<usize> {
+        self.inner.len()
+    }
+
+    fn snapshot(&self) -> AnyViewsSnapshot<S> {
+        MapAnyViewsSnapshot::erase(self.inner.snapshot(), self.f.clone())
+    }
+
+    fn watch(
+        &self,
+        range: (Bound<usize>, Bound<usize>),
+        watcher: BoxAnyViewsWatcher<S>,
+    ) -> BoxWatcherGuard {
+        let f = self.f.clone();
+        self.inner.watch(
+            range,
+            Box::new(move |context, change| {
+                watcher(
+                    context.map(|source| MapAnyViewsSnapshot::erase(source, f.clone())),
+                    change,
+                );
+            }),
+        )
+    }
+}
+
+/// The snapshot counterpart of [`MapAnyViews`].
+struct MapAnyViewsSnapshot<V, F> {
+    source: AnyViewsSnapshot<V>,
+    f: F,
+}
+
+impl<V, S, F> MapAnyViewsSnapshot<V, F>
+where
+    V: 'static,
+    S: 'static,
+    F: Fn(V) -> S + 'static,
+{
+    fn erase(source: AnyViewsSnapshot<V>, f: F) -> AnyViewsSnapshot<S> {
+        AnyViewsSnapshot(Rc::new(Self { source, f }))
+    }
+}
+
+impl<V, S, F> AnyViewSnapshotImpl for MapAnyViewsSnapshot<V, F>
+where
+    F: Fn(V) -> S,
+{
+    type View = S;
+
+    fn range(&self) -> Range<usize> {
+        self.source.0.range()
+    }
+
+    fn get_id(&self, index: usize) -> Option<RawId> {
+        self.source.0.get_id(index)
+    }
+
+    fn get_view(&self, index: usize) -> Option<S> {
+        self.source.0.get_view(index).map(&self.f)
+    }
+}
+
 impl<V> Views for AnyViews<V>
 where
     V: View,
@@ -439,7 +690,7 @@ where
 /// transforming data models into view representations.
 ///
 /// Rows take their identity from the source collection's [`Collection::Id`]:
-/// a `List` of [`Identifiable`](crate::id::Identifiable) items identifies a
+/// a `BindingList` of [`Identifiable`](crate::id::Identifiable) items identifies a
 /// row by its item's id, and an array or static slice such as `[&str; N]`
 /// identifies a row by its index.
 #[derive(Debug)]
@@ -495,32 +746,6 @@ where
     /// A tuple containing the original data collection and the shared generator
     pub fn into_inner(self) -> (C, Rc<F>) {
         (self.data, self.generator)
-    }
-}
-
-/// The length of a collection as a signal: notifies only when a change
-/// inserts or removes items.
-#[derive(Clone)]
-struct CollectionLenSignal<C>(C);
-
-impl<C> Signal for CollectionLenSignal<C>
-where
-    C: Collection + Clone,
-{
-    type Output = usize;
-    type Guard = C::Guard;
-
-    fn snapshot(&self) -> Self::Output {
-        self.0.count()
-    }
-
-    fn watch(&self, watcher: impl Fn(Context<Self::Output>) + 'static) -> Self::Guard {
-        self.0.watch(.., move |ctx, change| {
-            if change.insertions().next().is_none() && change.removals().next().is_none() {
-                return;
-            }
-            watcher(ctx.map(<[C::Item]>::len));
-        })
     }
 }
 
@@ -590,15 +815,20 @@ where
     /// Captures `bounds`, resolved against the current length, from the
     /// live collection.
     fn capture(data: &C, bounds: (Bound<usize>, Bound<usize>), generator: Rc<F>) -> Self {
-        let range = resolve_range(bounds.0, bounds.1, data.count());
-        let items: Rc<[C::Item]> = data.with_range(range.clone(), |items| Rc::from(items));
+        let mut range = resolve_range(bounds.0, bounds.1, data.count());
         let ids: Rc<[C::Id]> = range
             .clone()
-            .map(|index| {
-                data.get_id(index)
-                    .expect("a collection must report an id inside its reported length")
-            })
+            .map_while(|index| data.get_id(index))
             .collect();
+        if ids.len() < range.len() {
+            crate::contract_violation!(
+                "a collection reported {} rows but an id for only {} of them: the snapshot keeps the rows that have an id",
+                range.len(),
+                ids.len()
+            );
+            range.end = range.start + ids.len();
+        }
+        let items: Rc<[C::Item]> = data.with_range(range.clone(), |items| Rc::from(items));
         Self {
             items,
             ids,
@@ -673,7 +903,7 @@ where
     type Snapshot = ForEachSnapshot<C, F, V>;
 
     fn len(&self) -> Computed<usize> {
-        Computed::new(CollectionLenSignal(self.data.clone()))
+        Computed::new(self.data.len_signal())
     }
 
     fn snapshot(&self) -> Self::Snapshot {
@@ -1130,7 +1360,7 @@ mod tests {
     use crate::id::Identifiable;
     use alloc::{rc::Rc, vec, vec::Vec};
     use core::cell::{Cell, RefCell};
-    use nami::{Binding, Signal, SignalExt, binding, collection::List};
+    use nami::{Binding, Signal, SignalExt, binding, collection::BindingList};
 
     #[derive(Clone, Debug)]
     struct TestItem {
@@ -1145,8 +1375,8 @@ mod tests {
         }
     }
 
-    fn items(ids: &[i32]) -> List<TestItem> {
-        List::from(
+    fn items(ids: &[i32]) -> BindingList<TestItem> {
+        BindingList::from(
             ids.iter()
                 .map(|id| TestItem { id: *id })
                 .collect::<Vec<_>>(),
@@ -1191,6 +1421,53 @@ mod tests {
             _watcher: impl Fn(Context<Self::Snapshot>, &CollectionChange) + 'static,
         ) -> Self::Guard {
         }
+    }
+
+    /// A collection that reports three rows but an id for only the first two.
+    #[derive(Clone)]
+    struct MissingId(BindingList<TestItem>);
+
+    impl Collection for MissingId {
+        type Item = TestItem;
+        type Id = i32;
+        type Guard = <BindingList<TestItem> as Collection>::Guard;
+
+        fn get_item(&self, index: usize) -> Option<Self::Item> {
+            self.0.get_item(index)
+        }
+
+        fn count(&self) -> usize {
+            self.0.count()
+        }
+
+        fn with_range<R>(
+            &self,
+            range: impl RangeBounds<usize>,
+            f: impl FnOnce(&[Self::Item]) -> R,
+        ) -> R {
+            self.0.with_range(range, f)
+        }
+
+        fn get_id(&self, index: usize) -> Option<Self::Id> {
+            (index < 2).then(|| self.0.get_id(index)).flatten()
+        }
+
+        fn watch(
+            &self,
+            range: impl RangeBounds<usize>,
+            watcher: impl Fn(Context<&[Self::Item]>, &CollectionChange) + 'static,
+        ) -> Self::Guard {
+            self.0.watch(range, watcher)
+        }
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "an id for only 2 of them"))]
+    fn a_collection_missing_an_id_snapshots_the_rows_that_have_one() {
+        let views = ForEach::new(MissingId(items(&[1, 2, 3])), |_item| ());
+        let snapshot = views.snapshot();
+        assert_eq!(snapshot.range(), 0..2);
+        assert_eq!(ids_in(&snapshot, 0..3), vec![1, 2]);
     }
 
     #[test]
@@ -1337,7 +1614,7 @@ mod tests {
     #[test]
     fn snapshot_row_data_stays_live_through_its_signals() {
         let value = binding(10i32);
-        let list = List::from(vec![SignalItem {
+        let list = BindingList::from(vec![SignalItem {
             id: 1,
             value: value.clone(),
         }]);
@@ -1481,5 +1758,68 @@ mod tests {
         let snapshot = borrowed.as_ref().expect("the push delivered a snapshot");
         let range = snapshot.range();
         assert_eq!(ids_in(&**snapshot, range), vec![1, 2]);
+    }
+
+    #[test]
+    fn for_each_over_element_bindings_mutates_in_place_without_structural_notify() {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct TodoItem {
+            id: i32,
+            done: bool,
+        }
+
+        impl Identifiable for TodoItem {
+            type Id = i32;
+            fn id(&self) -> Self::Id {
+                self.id
+            }
+        }
+
+        let mut todos = BindingList::from(vec![
+            TodoItem { id: 1, done: false },
+            TodoItem { id: 2, done: false },
+            TodoItem { id: 3, done: false },
+        ]);
+        let captured: Rc<RefCell<Vec<nami::Binding<TodoItem>>>> = Rc::new(RefCell::new(Vec::new()));
+        let views = ForEach::new(todos.bindings(), {
+            let captured = captured.clone();
+            move |todo: nami::Binding<TodoItem>| {
+                captured.borrow_mut().push(todo);
+            }
+        });
+
+        let structural_events = Rc::new(core::cell::Cell::new(0usize));
+        let _guard = Views::watch(&views, .., {
+            let structural_events = structural_events.clone();
+            move |_ctx, _change| {
+                structural_events.set(structural_events.get() + 1);
+            }
+        });
+
+        let len_sig = Views::len(&views);
+        assert_eq!(len_sig.snapshot(), 3);
+
+        let snapshot = views.snapshot();
+        assert_eq!(ids_in(&snapshot, 0..3), vec![1, 2, 3]);
+        for index in 0..3 {
+            snapshot.get_view(index).expect("row exists");
+        }
+        assert_eq!(captured.borrow().len(), 3);
+
+        // Mutating an element through its per-row Binding writes back to the
+        // BindingList without emitting a structural notification on ForEach.
+        captured.borrow()[1].set(TodoItem { id: 2, done: true });
+        assert_eq!(structural_events.get(), 0);
+        assert!(todos.get(1).expect("row 1 exists").done);
+
+        // Structural moves and removals still flow through ForEach::watch and len().
+        todos.move_item(0, 2);
+        assert_eq!(structural_events.get(), 1);
+        assert_eq!(len_sig.snapshot(), 3);
+
+        let removed_index = todos.position(&2).expect("id 2 still present");
+        let _ = todos.remove(removed_index);
+        assert_eq!(structural_events.get(), 2);
+        assert_eq!(len_sig.snapshot(), 2);
     }
 }

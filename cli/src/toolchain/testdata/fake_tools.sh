@@ -706,7 +706,7 @@ git)
     done
     case "$*" in
         *"rev-parse --is-shallow-repository"*) respond GIT_SHALLOW ;;
-        *"rev-parse --verify refs/remotes/origin/dev"*) respond GIT_HEAD ;;
+        *"rev-parse --verify refs/remotes/origin/main"*) respond GIT_HEAD ;;
         *"rev-parse --verify"*) respond GIT_REVISION ;;
         *"--unshallow"*) : > .fake-git-unshallowed ;;
         *"merge-base --is-ancestor"*)
@@ -950,6 +950,16 @@ pkg-config)
             ;;
         --variable=*)
             respond "PKG_CONFIG_VAR_${1#--variable=}"
+            ;;
+        *)
+            exit 0
+            ;;
+    esac
+    ;;
+llvm-config)
+    case "$1" in
+        --libdir)
+            respond LLVM_CONFIG_LIBDIR
             ;;
         *)
             exit 0

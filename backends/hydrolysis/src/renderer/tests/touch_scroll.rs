@@ -20,12 +20,12 @@ use waterui::widget::condition::when;
 use waterui::{AnyView, View, component::text};
 use waterui_controls::button::button;
 use waterui_core::handler::AnyViewBuilder;
-use waterui_core::id::{Id, SelfId};
+use waterui_core::id::SelfId;
 use waterui_layout::frame::Frame;
 use waterui_layout::scroll::{ScrollController, scroll};
 use waterui_layout::stack::{VStack, hstack, vstack};
 use waterui_navigation::NavigationView;
-use waterui_navigation::tab::{Tab, TabsLayout};
+use waterui_navigation::tab::{Tab, Tabs};
 
 use super::{MinimalTestTheme, test_environment};
 use crate::HeadlessRuntime;
@@ -413,15 +413,12 @@ fn a_fling_whose_scroll_view_is_replaced_mid_fling_ends_with_it() {
 /// retired owner.
 #[test]
 fn a_fling_whose_scroll_view_is_hidden_by_a_tab_switch_mid_fling_ends_with_it() {
-    let tabs = waterui_core::views::SharedAnyViews::new(vec![
+    let tabs = (
         Tab::new("Rows", || NavigationView::new("Rows", tall_stack())),
         Tab::new("Other", || NavigationView::new("Other", text("Other"))),
-    ]);
-    let selection = Binding::container(
-        waterui_core::views::ViewSnapshot::get_id(&waterui_core::views::Views::snapshot(&tabs), 0)
-            .expect("a non-empty tab set reports an id"),
     );
-    let mut runtime = runtime(TabsLayout::new(selection.clone(), tabs));
+    let selection = Binding::container(0usize);
+    let mut runtime = runtime(Tabs::new(&selection, tabs));
     let start = Instant::now();
     let _ = runtime.pump_at(false, start);
     assert!(
@@ -443,7 +440,7 @@ fn a_fling_whose_scroll_view_is_hidden_by_a_tab_switch_mid_fling_ends_with_it() 
         "a fast release over the scroll view must fling"
     );
 
-    selection.set(Id::try_from(2).expect("non-zero tab id"));
+    selection.set(1);
     for frame in 1..=20u64 {
         let _ = runtime.pump_at(false, start + Duration::from_millis(96 + frame * 16));
     }
@@ -461,10 +458,13 @@ fn a_fling_whose_scroll_view_is_hidden_by_a_tab_switch_mid_fling_ends_with_it() 
 /// parameters cannot receive a touch press: the renderer panics and
 /// names the requirement instead of silently dropping the gesture.
 #[test]
-#[should_panic(
-    expected = "hydrolysis: a touch press arrived but the platform window reported no touch_scroll_config"
+#[cfg_attr(
+    debug_assertions,
+    should_panic(
+        expected = "hydrolysis: a touch press arrived but the platform window reported no touch_scroll_config"
+    )
 )]
-fn a_touch_press_without_a_touch_scroll_config_panics() {
+fn a_touch_press_without_a_touch_scroll_config_is_reported_and_does_not_scroll() {
     let mut runtime = HeadlessRuntime::new_for_tests(
         test_environment(),
         AnyViewBuilder::<AnyView>::new(|| AnyView::new(tall_stack())),
@@ -476,6 +476,19 @@ fn a_touch_press_without_a_touch_scroll_config_panics() {
     let _ = runtime.pump_at(false, start);
     runtime.push_input_event(touch_down(200.0, 300.0));
     let _ = runtime.pump_at(false, start + Duration::from_millis(16));
+    runtime.push_input_event(touch_move(200.0, 100.0));
+    let _ = runtime.pump_at(false, start + Duration::from_millis(32));
+    runtime.push_input_event(touch_up(200.0, 100.0));
+    let _ = runtime.pump_at(false, start + Duration::from_millis(48));
+    assert!(
+        !runtime.renderer().has_active_touch_fling(),
+        "the press arms no scroll, so nothing flings"
+    );
+    assert_eq!(
+        offset_y_at(&runtime, 200.0, 300.0),
+        Some(0.0),
+        "the press arms no scroll, so the content stays put"
+    );
 }
 
 /// A touch press waits out the touch delay before it begins; a target
@@ -734,11 +747,11 @@ fn inner_stretch(
 }
 
 /// While the content stretches, the inner layer draws through HWUI's
-/// stretch shader in the viewport's frame: the window's display transform
-/// over the committed layers' composition, from the viewport's origin,
-/// across its extent, in `stretch`'s direction.
+/// stretch shader in its own layer-local frame (`FilterSpace::Local`): the
+/// viewport's origin, extent and stretch direction, leaving display scale and
+/// ancestor transforms to the engine.
 fn assert_draws_the_stretch(runtime: &HeadlessRuntime, stretch: kurbo::Vec2) {
-    let (probe, world) = inner_stretch(runtime);
+    let (probe, _world) = inner_stretch(runtime);
     let (filter, params) = probe
         .stretch
         .expect("a stretch registers the inner layer's filter");
@@ -747,10 +760,13 @@ fn assert_draws_the_stretch(runtime: &HeadlessRuntime, stretch: kurbo::Vec2) {
         Some(filter),
         "the inner layer draws through it"
     );
+    assert_eq!(
+        probe.filter_space,
+        cherenkov_record::FilterSpace::Local,
+        "the inner layer's stretch filter runs in the layer's local frame"
+    );
     let viewport = probe.clip.expect("the inner layer clips to its viewport");
-    let frame = runtime.renderer().window_display_transform
-        * world
-        * kurbo::Affine::translate(viewport.origin().to_vec2());
+    let frame = kurbo::Affine::translate(viewport.origin().to_vec2());
     let expected = frame.as_coeffs().into_iter().chain([
         viewport.width(),
         viewport.height(),
@@ -1333,11 +1349,10 @@ fn a_platform_view_in_a_stretching_scroll_view_carries_the_stretch() {
             placement.stretches()
         );
     };
-    // The engine's frame is the display transform of the host's.
-    let display = runtime.renderer().window_display_transform;
-    let host_frame = (display.inverse()
-        * kurbo::Affine::new(std::array::from_fn(|i| f64::from(engine[i]))))
-    .as_coeffs();
+    // The host's frame carries the inner layer's local stretch frame through
+    // the scroll node's window transform.
+    let host_frame =
+        (world * kurbo::Affine::new(std::array::from_fn(|i| f64::from(engine[i])))).as_coeffs();
     let near = |what: &str, actual: f32, expected: f64| {
         assert!(
             (f64::from(actual) - expected).abs() <= 1e-4 * expected.abs().max(1.0),
@@ -1356,7 +1371,7 @@ fn a_platform_view_in_a_stretching_scroll_view_carries_the_stretch() {
     }
     assert_eq!(
         carried.strength,
-        waterui_graphics::filtrate::filters::STRETCH_INTERPOLATION_STRENGTH
+        waterui_graphics::backend::filtrate::filters::STRETCH_INTERPOLATION_STRENGTH
     );
     // The view's frame and the stretching viewport, in window points.
     let window_viewport = world.transform_rect_bbox(viewport);

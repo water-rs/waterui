@@ -5,29 +5,33 @@
 //!
 //! The starfield effect uses a GPU shader to render layered stars and nebulae.
 
-use waterui::app::App;
+use waterui::app::{App, Windows};
 use waterui::graphics::shader;
 use waterui::prelude::*;
 use waterui::preview;
 
+/// The starfield demo: an animated shader surface under a title and a caption.
 #[preview]
 pub fn demo() -> impl View {
     vstack((
         text("Starfield Animation")
-            .size(24)
+            .font_size(24)
             .foreground(Color::srgb(245, 247, 250)),
         text("GPU-rendered procedural starfield")
-            .size(14)
+            .font_size(14)
             .foreground(Color::srgb(210, 216, 224)),
-        shader!("starfield.wgsl").animated(true).size(400.0, 500.0),
+        shader!("starfield.wgsl")
+            .continuous(true)
+            .size(400.0, 500.0),
         text("Rendered at 120fps")
-            .size(12)
+            .font_size(12)
             .foreground(Color::srgb(210, 216, 224)),
     ))
     .background(Color::srgb(31, 35, 38))
     .padding()
 }
 
-pub fn app(env: Environment) -> App {
-    App::new(demo, env)
+/// Builds the starfield example app around [`demo`].
+pub fn app(env: Environment) -> App<impl Windows> {
+    App::new(env).window(Window::new("", demo))
 }

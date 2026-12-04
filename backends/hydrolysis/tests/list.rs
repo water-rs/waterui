@@ -19,15 +19,25 @@ mod support;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use accesskit::Role;
 use nami::Signal as _;
-use nami::collection::List as ReactiveList;
+use nami::collection::BindingList;
+use std::time::Duration;
 use support::{
-    count_role_label, mount_rendered, mount_semantic, node_id_contains, node_label_exists, nodes,
+    count_role_label, mount_rendered, mount_rendered_with, mount_semantic, node_bounds_with_role,
+    node_exists, node_id_contains, node_label_exists, nodes,
 };
-use waterui::component::list::{List, ListDelete, ListItem, ListMove};
+use waterui::animation::Animation;
+use waterui::component::list::{
+    ForEachExt, List, ListDelete, ListMove, ListStyle, Section, detail_row, row,
+};
 use waterui::component::{hstack, spacer, text, vstack};
-use waterui::id::SelfId;
+use waterui::id::{Identifiable, SelfId};
 use waterui::layout::scroll::ScrollController;
+use waterui::navigation::{NavigationSplitView, NavigationView};
+use waterui::theme::color::Accent;
+use waterui::views::ForEach;
+use waterui::widget::Card;
 use waterui::{Binding, View, ViewExt};
 use waterui_core::Environment;
 use waterui_core::dynamic::watch;
@@ -53,10 +63,10 @@ const fn usize_as_f64(v: usize) -> f64 {
 /// attached and an accessibility label to query it by.
 #[allow(clippy::needless_pass_by_value)]
 fn pending_scroll_list(
-    items: ReactiveList<SelfId<usize>>,
+    items: BindingList<SelfId<usize>>,
     controller: ScrollController<usize>,
 ) -> impl View {
-    List::for_each(items, |item| ListItem::new(text(format!("row {}", *item))))
+    List::for_each(items, |item| text(format!("row {}", *item)))
         .scroll_controller(&controller)
         .a11y_label("messages")
 }
@@ -71,7 +81,7 @@ fn mount_list<V: View>(view: impl Fn() -> V + Clone + 'static) -> support::Rende
 
 /// Mounts [`pending_scroll_list`] over `items`, driven by `controller`.
 fn mount_messages(
-    items: &ReactiveList<SelfId<usize>>,
+    items: &BindingList<SelfId<usize>>,
     controller: &ScrollController<usize>,
 ) -> support::RenderedApp {
     let items = items.clone();
@@ -98,7 +108,7 @@ fn scroll_y(tree: &accesskit::TreeUpdate) -> f64 {
 /// index as `scroll_y`.
 #[test]
 fn pending_scroll_target_above_row_count_waits_for_contents_semantic() {
-    let mut items = ReactiveList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let controller = ScrollController::new(0);
     // The request lands while the contents are still empty: the dogfood's
     // cleared message list carried a pending target in exactly this shape.
@@ -128,7 +138,7 @@ fn pending_scroll_target_above_row_count_waits_for_contents_semantic() {
 /// shows which rows are realized.
 #[test]
 fn pending_scroll_target_above_row_count_waits_for_contents_offscreen() {
-    let mut items = ReactiveList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let controller = ScrollController::new(0);
     controller.scroll_to(SCROLL_TARGET);
     let mut app = mount_messages(&items, &controller);
@@ -158,7 +168,7 @@ fn pending_scroll_target_above_row_count_waits_for_contents_offscreen() {
 /// between the two requests' rest and landing points.
 #[test]
 fn animate_to_a_row_glides_and_lands_where_the_jump_would_offscreen() {
-    let mut items = ReactiveList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..GROWN_ROW_COUNT).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     let mut app = mount_messages(&items, &controller);
@@ -202,7 +212,7 @@ fn querying_between_frames_of_animate_to_observes_every_frame_offscreen() {
     /// A linear run moves the same distance every frame, so a sample that
     /// moved further than that saw the clock advance behind its back.
     const DURATION: std::time::Duration = std::time::Duration::from_millis(320);
-    let mut items = ReactiveList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..GROWN_ROW_COUNT).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     let mut app = mount_messages(&items, &controller);
@@ -253,7 +263,7 @@ fn querying_between_frames_of_animate_to_observes_every_frame_offscreen() {
 /// its row (water-rs/waterui#1901).
 #[test]
 fn animate_to_survives_rows_inserted_during_the_flight_offscreen() {
-    let mut items = ReactiveList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..30).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     let mut app = mount_messages(&items, &controller);
@@ -288,7 +298,7 @@ fn animate_to_survives_rows_inserted_during_the_flight_offscreen() {
 /// does not jump under the user's finger (water-rs/waterui#1901).
 #[test]
 fn animate_to_interrupted_then_rows_change_still_anchors_offscreen() {
-    let mut items = ReactiveList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..40).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     let mut app = mount_messages(&items, &controller);
@@ -334,7 +344,7 @@ fn animate_to_interrupted_then_rows_change_still_anchors_offscreen() {
 /// (water-rs/waterui#1901).
 #[test]
 fn out_of_range_pending_scroll_still_anchors_membership_changes_offscreen() {
-    let mut items = ReactiveList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..30).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     let mut app = mount_messages(&items, &controller);
@@ -363,7 +373,7 @@ fn out_of_range_pending_scroll_still_anchors_membership_changes_offscreen() {
 /// lands on the clamp, the row is already in view, and the request consumes.
 #[test]
 fn animate_to_a_row_in_the_last_screenful_lands_on_the_clamp_offscreen() {
-    let mut items = ReactiveList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..10).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     let mut app = mount_messages(&items, &controller);
@@ -389,14 +399,14 @@ fn animate_to_a_row_in_the_last_screenful_lands_on_the_clamp_offscreen() {
 /// (the motion is over; settling the final position is a correction).
 #[test]
 fn animate_to_lands_then_corrects_as_rows_remeasure_offscreen() {
-    let mut items = ReactiveList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..20).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     let mut app = mount_list({
         let controller = controller.clone();
         move || {
             List::for_each(items.clone(), |item| {
-                ListItem::new(vstack((text(format!("row {}", *item)),)).size(300.0, 112.0))
+                vstack((text(format!("row {}", *item)),)).size(300.0, 112.0)
             })
             .scroll_controller(&controller)
             .a11y_label("messages")
@@ -426,7 +436,7 @@ fn animate_to_lands_then_corrects_as_rows_remeasure_offscreen() {
 /// request lands in place there, in row units like any other request.
 #[test]
 fn animate_to_a_row_lands_in_place_semantic() {
-    let mut items = ReactiveList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..GROWN_ROW_COUNT).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     controller.animate_to(SCROLL_TARGET, waterui::animation::Animation::default());
@@ -465,14 +475,14 @@ fn row_content_tap_survives_retained_swipe_order_offscreen() {
                 let taps = Rc::clone(&taps);
                 List::for_each([1, 2, 3], move |row: i32| {
                     let taps = Rc::clone(&taps);
-                    ListItem::new(watch(highlight.clone(), move |on| {
+                    watch(highlight.clone(), move |on| {
                         let label = if on { "high" } else { "low" };
                         let taps = Rc::clone(&taps);
                         hstack((text(format!("row {row} {label}")), spacer()))
                             .on_tap(move || taps.set(row))
-                    }))
+                    })
                 })
-                .on_delete(|_: ListDelete| {})
+                .on_delete(|_: ListDelete<usize>| {})
             }
         },
         360,
@@ -518,12 +528,12 @@ fn edit_controls_emit_accessibility_nodes_offscreen() {
             move || {
                 let deletes = Rc::clone(&deletes);
                 let moves = Rc::clone(&moves);
-                List::for_each([1, 2, 3], move |row: i32| {
-                    ListItem::new(text(format!("row {row}")))
-                })
-                .editing(true)
-                .on_delete(move |ListDelete(index)| deletes.set(index))
-                .on_move(move |ListMove(reorder)| moves.set((reorder.from(), reorder.to())))
+                List::for_each([1, 2, 3], move |row: i32| text(format!("row {row}")))
+                    .editing(true)
+                    .on_delete(move |ListDelete(id): ListDelete<usize>| deletes.set(id))
+                    .on_move(move |ListMove(reorder): ListMove<usize>| {
+                        moves.set((reorder.from(), reorder.to()));
+                    })
             }
         },
         360,
@@ -576,6 +586,142 @@ fn edit_controls_emit_accessibility_nodes_offscreen() {
     );
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FilteredEntry {
+    id: u64,
+    label: &'static str,
+    visible: bool,
+}
+
+impl Identifiable for FilteredEntry {
+    type Id = u64;
+
+    fn id(&self) -> Self::Id {
+        self.id
+    }
+}
+
+fn filtered_sectioned_list(
+    backing: &Binding<Vec<FilteredEntry>>,
+    archive: &BindingList<FilteredEntry>,
+) -> impl View + use<> {
+    use nami::SignalExt as _;
+    use nami::collection::SignalCollection;
+
+    let filtered = SignalCollection::new(
+        backing
+            .map(|items| {
+                items
+                    .into_iter()
+                    .filter(|item| item.visible)
+                    .collect::<Vec<_>>()
+            })
+            .computed(),
+    );
+    let delete_backing = backing.clone();
+    let move_backing = backing.clone();
+    List::content((
+        Section::new("Account").content(row("Plan", "Pro")),
+        Section::new("Items").content(
+            ForEach::new(filtered, |item: FilteredEntry| text(item.label))
+                .on_delete(move |ListDelete(id): ListDelete<u64>| {
+                    delete_backing
+                        .get_mut()
+                        .retain(|candidate| candidate.id != id);
+                })
+                .on_move(move |ListMove(movement): ListMove<u64>| {
+                    let mut items = move_backing.get_mut();
+                    if let (Some(from), Some(to)) = (
+                        items.iter().position(|item| item.id == *movement.id()),
+                        items.iter().position(|item| item.id == *movement.target()),
+                    ) {
+                        let moved = items.remove(from);
+                        items.insert(to, moved);
+                    }
+                }),
+        ),
+        Section::new("Archive").content(
+            ForEach::new(archive.clone(), |item: FilteredEntry| text(item.label))
+                .on_move(|_: ListMove<u64>| {}),
+        ),
+    ))
+    .editing(true)
+}
+
+/// `water-rs/waterui#4295`: a sectioned, mixed and filtered list reports item
+/// identity to `on_delete` and `on_move`, keeps static rows non-deletable by
+/// default, and bounds move controls strictly to each `ForEach` part.
+#[test]
+fn sectioned_mixed_and_filtered_list_edits_by_identity_within_part_offscreen() {
+    use accesskit::Role;
+
+    let entry = |id, label, visible| FilteredEntry { id, label, visible };
+    let backing = Binding::container(vec![
+        entry(10, "Alpha", true),
+        entry(15, "Hidden-1", false),
+        entry(20, "Beta", true),
+        entry(25, "Hidden-2", false),
+        entry(30, "Gamma", true),
+    ]);
+    let archive = BindingList::from(vec![entry(100, "Old-1", true), entry(200, "Old-2", true)]);
+
+    let mut app = mount_rendered(
+        Environment::new(),
+        {
+            let backing = backing.clone();
+            move || filtered_sectioned_list(&backing, &archive)
+        },
+        360,
+        640,
+    );
+    app.settle();
+
+    // Only the 3 visible rows in Section "Items" emit Delete controls — never
+    // the static "Plan" row or the non-deletable "Archive" rows.
+    assert_eq!(
+        count_role_label(app.tree(), Role::Button, "Delete"),
+        3,
+        "only the editable ForEach's visible rows expose Delete"
+    );
+    // Moves stay inside each part: "Items" has 3 rows (2 up, 2 down) and
+    // "Archive" has 2 rows (1 up, 1 down), total 3 up and 3 down — NOT 4,
+    // proving part boundaries block cross-part moves.
+    assert_eq!(
+        count_role_label(app.tree(), Role::Button, "Move up"),
+        3,
+        "first row of each part has no Move up button"
+    );
+    assert_eq!(
+        count_role_label(app.tree(), Role::Button, "Move down"),
+        3,
+        "last row of each part has no Move down button"
+    );
+
+    // Delete the 2nd visible row ("Beta", id 20) — must remove id 20 from the
+    // unfiltered backing Vec without touching "Plan" or hidden items.
+    let second_delete = nodes(app.tree())
+        .filter(|(_, node)| node.role() == Role::Button && node.label() == Some("Delete"))
+        .map(|(id, _)| id)
+        .nth(1)
+        .expect("Beta's delete button");
+    app.click(second_delete);
+    app.settle();
+    let ids_after_delete: Vec<u64> = backing.snapshot().iter().map(|item| item.id).collect();
+    assert_eq!(ids_after_delete, vec![10, 15, 25, 30]);
+
+    // Move "Alpha" (id 10) down onto "Gamma" (id 30) without re-running the
+    // filter — Alpha lands after Gamma in the backing Vec.
+    let first_move_down = nodes(app.tree())
+        .filter(|(_, node)| node.role() == Role::Button && node.label() == Some("Move down"))
+        .map(|(id, _)| id)
+        .next()
+        .expect("Alpha's move-down button");
+    app.click(first_move_down);
+    app.settle();
+    let ids_after_move: Vec<u64> = backing.snapshot().iter().map(|item| item.id).collect();
+    assert_eq!(ids_after_move, vec![15, 25, 30, 10]);
+}
+
 /// An item whose id stays stable while a baked field changes — the shape from
 /// <https://github.com/water-rs/hydrolysis/issues/227>: `get_id` still resolves
 /// the same identity, so membership reconciliation alone never sees that the
@@ -596,10 +742,7 @@ impl waterui::id::Identifiable for FieldRow {
 
 fn badge_list(items: nami::collection::SignalCollection<Binding<Vec<FieldRow>>>) -> impl View {
     List::for_each(items, |item| {
-        ListItem::new(waterui::component::vstack((
-            text(format!("row {}", item.id)),
-            text(item.badge),
-        )))
+        waterui::component::vstack((text(format!("row {}", item.id)), text(item.badge)))
     })
 }
 
@@ -702,7 +845,7 @@ fn for_each_same_id_item_update_rematerializes_row_offscreen() {
 /// through the insertion (water-rs/waterui#1901).
 #[test]
 fn a_fling_survives_rows_inserted_above_the_viewport_offscreen() {
-    let mut items = ReactiveList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..40).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     let mut app = mount_messages(&items, &controller);
@@ -755,7 +898,7 @@ fn a_fling_survives_rows_inserted_above_the_viewport_offscreen() {
 /// (water-rs/waterui#1901).
 #[test]
 fn animate_to_running_reanchors_rows_inserted_above_offscreen() {
-    let mut items = ReactiveList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..40).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     let mut app = mount_messages(&items, &controller);
@@ -802,7 +945,7 @@ fn animate_to_running_reanchors_rows_inserted_above_offscreen() {
 /// would remove the deleted height twice (water-rs/waterui#1901).
 #[test]
 fn rows_deleted_above_the_bottom_land_on_the_new_end_offscreen() {
-    let mut items = ReactiveList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..40).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     let mut app = mount_messages(&items, &controller);
@@ -830,7 +973,7 @@ fn rows_deleted_above_the_bottom_land_on_the_new_end_offscreen() {
 /// deleted height plus one frame of the run (water-rs/waterui#1901).
 #[test]
 fn rows_deleted_above_a_run_past_the_new_end_translate_once_offscreen() {
-    let mut items = ReactiveList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..40).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     let mut app = mount_messages(&items, &controller);
@@ -882,7 +1025,7 @@ fn rows_deleted_above_a_run_past_the_new_end_translate_once_offscreen() {
 /// of passing vacuously.
 #[test]
 fn an_update_between_the_frames_passes_translates_once_offscreen() {
-    let mut items = ReactiveList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..40).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     let prepended = Rc::new(Cell::new(false));
@@ -905,7 +1048,7 @@ fn an_update_between_the_frames_passes_translates_once_offscreen() {
                             .collect(),
                     );
                 }
-                ListItem::new(text(format!("row {}", *item)))
+                text(format!("row {}", *item))
             })
             .scroll_controller(&controller)
             .a11y_label("messages")
@@ -951,7 +1094,7 @@ fn an_update_between_the_frames_passes_translates_once_offscreen() {
 // first layout, applied requests — and never a pending request's target row.
 #[test]
 fn scroll_position_reports_actual_offset_not_pending_requests() {
-    let mut items = ReactiveList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..GROWN_ROW_COUNT).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     let mut app = mount_messages(&items, &controller);
@@ -983,7 +1126,7 @@ fn scroll_position_reports_actual_offset_not_pending_requests() {
 // geometry and edge flags — the tail the controller was on moves away.
 #[test]
 fn scroll_position_updates_edge_flags_when_content_grows() {
-    let mut items = ReactiveList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..GROWN_ROW_COUNT).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     let mut app = mount_messages(&items, &controller);
@@ -1011,7 +1154,7 @@ fn scroll_position_updates_edge_flags_when_content_grows() {
 // the report write — the flush must not hold a borrow it would deadlock.
 #[test]
 fn scroll_position_watcher_may_mutate_the_list_collection() {
-    let mut items = ReactiveList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..GROWN_ROW_COUNT).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     let mut app = mount_messages(&items, &controller);
@@ -1044,4 +1187,717 @@ fn scroll_position_watcher_may_mutate_the_list_collection() {
         fired.get(),
         "the position watcher ran without a borrow panic"
     );
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+struct ThreadMessageId(u64);
+
+#[derive(Clone, PartialEq, Eq)]
+struct ThreadMessage {
+    id: ThreadMessageId,
+    label: String,
+}
+
+impl Identifiable for ThreadMessage {
+    type Id = ThreadMessageId;
+
+    fn id(&self) -> Self::Id {
+        self.id
+    }
+}
+
+#[test]
+fn list_scroll_controller_addresses_custom_identity_across_mutations() {
+    let mut items = BindingList::<ThreadMessage>::new();
+    let _ = items.replace(
+        (0..30_u64)
+            .map(|i| ThreadMessage {
+                id: ThreadMessageId(5_000 + i * 10),
+                label: format!("Msg {i}"),
+            })
+            .collect(),
+    );
+    let controller = ScrollController::new(ThreadMessageId(0));
+
+    let mut app = mount_list({
+        let items = items.clone();
+        let controller = controller.clone();
+        move || {
+            List::for_each(items.clone(), |msg: ThreadMessage| text(msg.label))
+                .scroll_controller(&controller)
+                .a11y_label("messages")
+        }
+    });
+
+    // Jump to message 18 by its custom non-index identity.
+    let target = ThreadMessageId(5_000 + 18 * 10);
+    controller.scroll_to(target);
+    app.settle();
+    assert!(node_label_exists(app.tree(), "Msg 18"));
+    let offset_before = scroll_y(app.tree());
+    let expected_before = 18.0 * ROW_HEIGHT;
+    assert!(
+        (offset_before - expected_before).abs() < 2.0,
+        "expected row 18 at {expected_before}, got {offset_before}",
+    );
+
+    // Remove the first 5 items so Msg 18 shifts from index 18 to index 13.
+    let _ = items.replace(
+        (5..30_u64)
+            .map(|i| ThreadMessage {
+                id: ThreadMessageId(5_000 + i * 10),
+                label: format!("Msg {i}"),
+            })
+            .collect(),
+    );
+    app.settle();
+    controller.scroll_to(target);
+    app.settle();
+    assert!(node_label_exists(app.tree(), "Msg 18"));
+    let offset_after = scroll_y(app.tree());
+    let expected_after = 13.0 * ROW_HEIGHT;
+    assert!(
+        (offset_after - expected_after).abs() < 2.0,
+        "after deleting 5 earlier rows, scrolling by the same identity must land at row 13 ({expected_after}), got {offset_after}",
+    );
+
+    // Push a brand new item and immediately animate to its identity.
+    let pushed = ThreadMessageId(99_999);
+    items.push(ThreadMessage {
+        id: pushed,
+        label: String::from("Latest reply"),
+    });
+    controller.animate_to(pushed, Animation::linear(Duration::from_millis(64)));
+    app.pump_for(Duration::from_millis(160));
+    assert!(node_label_exists(app.tree(), "Latest reply"));
+    assert!(controller.position().snapshot().unwrap().at_end());
+}
+
+#[test]
+fn list_content_with_sections_and_tags_scrolls_by_identity() {
+    let items: Vec<ThreadMessage> = (0..25_u64)
+        .map(|i| ThreadMessage {
+            id: ThreadMessageId(100 + i),
+            label: format!("Sectioned {i}"),
+        })
+        .collect();
+    let controller = ScrollController::new(ThreadMessageId(0));
+
+    let mut app = mount_list({
+        let controller = controller.clone();
+        move || {
+            List::content((
+                Section::new("Pinned").content(row("Pinned row", "Top").tag(ThreadMessageId(1))),
+                Section::new("Feed").content(ForEach::new(items.clone(), |msg: ThreadMessage| {
+                    text(msg.label)
+                })),
+            ))
+            .scroll_controller(&controller)
+            .a11y_label("messages")
+        }
+    });
+
+    // Scroll to a ForEach item inside the second section.
+    controller.scroll_to(ThreadMessageId(120));
+    app.settle();
+    assert!(node_label_exists(app.tree(), "Sectioned 20"));
+    assert!(scroll_y(app.tree()) > 500.0);
+
+    // Scroll back to the tagged static row in the first section.
+    controller.scroll_to(ThreadMessageId(1));
+    app.settle();
+    assert!(node_label_exists(app.tree(), "Pinned row"));
+    assert!(
+        scroll_y(app.tree()) < 100.0,
+        "scrolling to tagged row in first section must return near top, got {}",
+        scroll_y(app.tree())
+    );
+}
+
+#[test]
+fn row_label_matches_plain_item_inset() {
+    let mut app = mount_rendered(
+        Environment::new(),
+        || {
+            List::content((
+                || text("Plain"),
+                row("Name", "Alice"),
+                detail_row("Bio", "Details").value_color(Accent),
+            ))
+        },
+        400,
+        600,
+    );
+    app.settle();
+
+    let tree = app.tree();
+    let plain = node_bounds_with_role(tree, Role::Label, "Plain");
+    let name = node_bounds_with_role(tree, Role::Label, "Name");
+    let alice = node_bounds_with_role(tree, Role::Label, "Alice");
+    let bio = node_bounds_with_role(tree, Role::Label, "Bio");
+    let details = node_bounds_with_role(tree, Role::Label, "Details");
+
+    assert!(
+        (name.x0 - plain.x0).abs() < 0.5,
+        "row label inset must match plain item inset: name={name:?}, plain={plain:?}"
+    );
+    assert!(
+        (bio.x0 - plain.x0).abs() < 0.5,
+        "detail_row label inset must match plain item inset: bio={bio:?}, plain={plain:?}"
+    );
+    assert!(
+        alice.x0 > name.x1 && (alice.y0 - name.y0).abs() < 4.0,
+        "inline row value should sit on the trailing edge of the same line: name={name:?}, alice={alice:?}"
+    );
+    assert!(
+        details.y0 > bio.y1 && (details.x0 - bio.x0).abs() < 0.5,
+        "detail_row value should stack directly under the label: bio={bio:?}, details={details:?}"
+    );
+}
+
+#[test]
+fn row_semantic_tree_exposes_label_and_value() {
+    let mut app = mount_semantic(
+        Environment::new(),
+        || {
+            List::content((
+                || text("Plain"),
+                row("Name", "Alice"),
+                detail_row("Bio", "Details"),
+            ))
+        },
+        400,
+        600,
+    );
+    app.settle();
+    let tree = app.tree();
+    assert!(node_label_exists(tree, "Plain"));
+    assert!(node_label_exists(tree, "Name"));
+    assert!(node_label_exists(tree, "Alice"));
+    assert!(node_label_exists(tree, "Bio"));
+    assert!(node_label_exists(tree, "Details"));
+}
+
+#[test]
+fn list_item_derives_labels_from_keyed_row_and_card() {
+    let mut rendered = mount_rendered(
+        Environment::new(),
+        || {
+            List::content((row("Archive", "12"), detail_row("Bio", "Details"), || {
+                Card::new(text("Card Body"))
+                    .title("Title")
+                    .subtitle("Subtitle")
+            }))
+        },
+        400,
+        600,
+    );
+    rendered.settle();
+    let tree = rendered.tree();
+    assert!(node_exists(tree, Role::ListItem, "Archive 12"));
+    assert!(node_exists(tree, Role::ListItem, "Bio Details"));
+    assert!(node_exists(
+        tree,
+        Role::ListItem,
+        "Title Subtitle Card Body"
+    ));
+
+    let mut semantic = mount_semantic(
+        Environment::new(),
+        || {
+            List::content((row("Archive", "12"), detail_row("Bio", "Details"), || {
+                Card::new(text("Card Body"))
+                    .title("Title")
+                    .subtitle("Subtitle")
+            }))
+        },
+        400,
+        600,
+    );
+    semantic.settle();
+    let tree = semantic.tree();
+    assert!(node_exists(tree, Role::ListItem, "Archive 12"));
+    assert!(node_exists(tree, Role::ListItem, "Bio Details"));
+    assert!(node_exists(
+        tree,
+        Role::ListItem,
+        "Title Subtitle Card Body"
+    ));
+}
+
+fn verify_list_style(style: ListStyle) {
+    let items = BindingList::from(vec![
+        SelfId::new(1_usize),
+        SelfId::new(2_usize),
+        SelfId::new(3_usize),
+    ]);
+    let selected = Binding::container(Option::<usize>::None);
+    let deleted = Rc::new(RefCell::new(Vec::<usize>::new()));
+    let moved = Rc::new(RefCell::new(Vec::<(usize, usize)>::new()));
+
+    let mut rt = mount_rendered(
+        Environment::new(),
+        {
+            let selected = selected.clone();
+            let deleted = Rc::clone(&deleted);
+            let moved = Rc::clone(&moved);
+            move || {
+                let mut items_for_delete = items.clone();
+                let mut items_for_move = items.clone();
+                let deleted = Rc::clone(&deleted);
+                let moved = Rc::clone(&moved);
+                List::content((
+                    Section::new("First").content(
+                        ForEach::new(items.clone(), |item: SelfId<usize>| {
+                            text(format!("Item {}", *item))
+                        })
+                        .on_delete(move |ListDelete(id): ListDelete<usize>| {
+                            deleted.borrow_mut().push(id);
+                            if let Some(pos) =
+                                items_for_delete.snapshot().iter().position(|r| **r == id)
+                            {
+                                let _ = items_for_delete.remove(pos);
+                            }
+                        })
+                        .on_move(move |ListMove(m): ListMove<usize>| {
+                            moved.borrow_mut().push((m.from(), m.to()));
+                            let row = items_for_move.remove(m.from());
+                            items_for_move.insert(m.to(), row);
+                        }),
+                    ),
+                    Section::new("Second").content((|| text("Static Tail"),)),
+                ))
+                .editing(true)
+                .selection(&selected)
+                .style(style)
+            }
+        },
+        400,
+        600,
+    );
+    rt.settle();
+
+    let item1 = node_bounds_with_role(rt.tree(), Role::ListItem, "Item 1");
+    let item2_id = node_id_contains(rt.tree(), "Item 2");
+
+    match style {
+        ListStyle::Automatic | ListStyle::Plain | ListStyle::Grouped => {
+            assert!(
+                item1.x0.abs() < 0.5 && (item1.x1 - 400.0).abs() < 0.5,
+                "{style:?} should span full width, got {item1:?}"
+            );
+        }
+        ListStyle::Inset | ListStyle::InsetGrouped => {
+            assert!(
+                (item1.x0 - 16.0).abs() < 0.5 && (item1.x1 - 384.0).abs() < 0.5,
+                "{style:?} should be inset horizontally by 16pt, got {item1:?}"
+            );
+        }
+        ListStyle::Sidebar => {
+            assert!(
+                (item1.x0 - 8.0).abs() < 0.5 && (item1.x1 - 392.0).abs() < 0.5,
+                "Sidebar should be inset horizontally by 8pt, got {item1:?}"
+            );
+            assert!(
+                (item1.y1 - item1.y0) < ROW_HEIGHT,
+                "Sidebar should use compact row height (< {ROW_HEIGHT}), got {}",
+                item1.y1 - item1.y0
+            );
+        }
+        _ => unreachable!(),
+    }
+
+    // Clicking row 2 selects it across every ListStyle variant.
+    rt.click(item2_id);
+    rt.settle();
+    assert_eq!(
+        selected.snapshot(),
+        Some(2),
+        "selection click must work for {style:?}"
+    );
+
+    // Triggering accessibility Move down & Delete controls works for every style.
+    let move_down_id = node_id_contains(rt.tree(), "Move");
+    rt.perform_action(move_down_id, accesskit::Action::Click, None);
+    rt.settle();
+    assert!(
+        !moved.borrow().is_empty(),
+        "reorder must work for {style:?}"
+    );
+
+    let delete_id = node_id_contains(rt.tree(), "Delete");
+    rt.perform_action(delete_id, accesskit::Action::Click, None);
+    rt.settle();
+    assert!(
+        !deleted.borrow().is_empty(),
+        "delete must work for {style:?}"
+    );
+}
+
+#[test]
+fn list_styles_render_with_distinct_geometry_and_keep_selection_and_edits() {
+    for style in [
+        ListStyle::Automatic,
+        ListStyle::Plain,
+        ListStyle::Inset,
+        ListStyle::InsetGrouped,
+        ListStyle::Grouped,
+        ListStyle::Sidebar,
+    ] {
+        verify_list_style(style);
+    }
+}
+
+#[test]
+fn ambient_list_style_and_navigation_split_sidebar_automatic_resolution() {
+    // Subtree `.list_style(InsetGrouped)` insets rows; explicit `.style(Plain)` overrides it.
+    let mut rt = mount_rendered(
+        Environment::new(),
+        || {
+            vstack((
+                List::content((|| text("Ambient Row"),)),
+                List::content((|| text("Override Row"),)).style(ListStyle::Plain),
+            ))
+            .list_style(ListStyle::InsetGrouped)
+        },
+        400,
+        400,
+    );
+    rt.settle();
+    let ambient = node_bounds_with_role(rt.tree(), Role::ListItem, "Ambient Row");
+    let overridden = node_bounds_with_role(rt.tree(), Role::ListItem, "Override Row");
+    assert!(
+        (ambient.x0 - 16.0).abs() < 0.5,
+        "ambient InsetGrouped row must be inset 16pt, got {ambient:?}"
+    );
+    assert!(
+        overridden.x0.abs() < 0.5,
+        "explicit Plain override must be edge-to-edge, got {overridden:?}"
+    );
+
+    // Inside `NavigationSplitView`'s sidebar, `ListStyle::Automatic` resolves to `ListStyle::Sidebar`.
+    let nav_sel = Binding::container(Some(1_i32));
+    let mut split_rt = mount_rendered(
+        Environment::new(),
+        move || {
+            let sidebar_sel = nav_sel.clone();
+            NavigationSplitView::new(
+                &nav_sel,
+                move || {
+                    List::content(((|| text("Sidebar Row")).tag(1_i32),)).selection(&sidebar_sel)
+                },
+                |_id: i32| NavigationView::new("Detail", text("Detail Body")),
+            )
+        },
+        800,
+        500,
+    );
+    split_rt.settle();
+    let sidebar_row = node_bounds_with_role(split_rt.tree(), Role::ListItem, "Sidebar Row");
+    assert!(
+        (sidebar_row.x0 - 8.0).abs() < 0.5,
+        "NavigationSplitView sidebar list must resolve Automatic -> Sidebar (8pt inset), got {sidebar_row:?}"
+    );
+    assert!(
+        (sidebar_row.y1 - sidebar_row.y0) < ROW_HEIGHT,
+        "NavigationSplitView sidebar list must resolve Automatic -> Sidebar compact height, got {}",
+        sidebar_row.y1 - sidebar_row.y0
+    );
+}
+
+fn find_collapsible_header(
+    tree: &accesskit::TreeUpdate,
+    label: &str,
+) -> (accesskit::NodeId, accesskit::Node) {
+    tree.nodes
+        .iter()
+        .find(|(_, node)| node.role() == Role::Button && node.label() == Some(label))
+        .map_or_else(
+            || panic!("expected collapsible header button '{label}'"),
+            |(id, node)| (*id, node.clone()),
+        )
+}
+
+#[test]
+fn collapsible_section_toggles_rows_a11y_and_preserves_selection() {
+    let first_open = Binding::bool(true);
+    let second_open = Binding::bool(false);
+    let selected = Binding::container(Some(1_i32));
+
+    let mut rt = mount_rendered(
+        Environment::new(),
+        {
+            let first_open = first_open.clone();
+            let second_open = second_open.clone();
+            let selected = selected.clone();
+            move || {
+                List::content((
+                    Section::new("Pinned")
+                        .footer("Pinned footer")
+                        .expanded(&first_open)
+                        .content(((|| text("Alpha")).tag(1_i32), (|| text("Beta")).tag(2_i32))),
+                    Section::new("Archive")
+                        .expanded(&second_open)
+                        .content(((|| text("Gamma")).tag(3_i32),)),
+                ))
+                .selection(&selected)
+            }
+        },
+        400,
+        600,
+    );
+    rt.settle();
+
+    // Initially: Pinned is expanded (Alpha, Beta, Pinned footer visible), Archive is collapsed (Gamma hidden).
+    assert!(node_label_exists(rt.tree(), "Alpha"));
+    assert!(node_label_exists(rt.tree(), "Beta"));
+    assert!(node_label_exists(rt.tree(), "Pinned footer"));
+    assert!(
+        !node_label_exists(rt.tree(), "Gamma"),
+        "initially collapsed section must hide its rows"
+    );
+
+    let (pinned_id, pinned_node) = find_collapsible_header(rt.tree(), "Pinned");
+    assert_eq!(pinned_node.is_expanded(), Some(true));
+    assert!(pinned_node.supports_action(accesskit::Action::Click));
+    assert!(pinned_node.supports_action(accesskit::Action::Expand));
+    assert!(pinned_node.supports_action(accesskit::Action::Collapse));
+
+    let (archive_id, archive_node) = find_collapsible_header(rt.tree(), "Archive");
+    assert_eq!(archive_node.is_expanded(), Some(false));
+
+    // Clicking the Pinned header collapses it, hides Alpha/Beta/footer, and preserves selection of Alpha (1).
+    rt.click(pinned_id);
+    rt.settle();
+    assert!(
+        !first_open.snapshot(),
+        "clicking header must toggle binding"
+    );
+    assert!(!node_label_exists(rt.tree(), "Alpha"));
+    assert!(!node_label_exists(rt.tree(), "Beta"));
+    assert!(!node_label_exists(rt.tree(), "Pinned footer"));
+    assert_eq!(
+        selected.snapshot(),
+        Some(1_i32),
+        "collapsing a section must preserve selection on hidden rows"
+    );
+    let (_, collapsed_pinned) = find_collapsible_header(rt.tree(), "Pinned");
+    assert_eq!(collapsed_pinned.is_expanded(), Some(false));
+
+    // Accessibility Expand action expands Archive and reveals Gamma.
+    rt.perform_action(archive_id, accesskit::Action::Expand, None);
+    rt.settle();
+    assert!(
+        second_open.snapshot(),
+        "Expand action must set binding true"
+    );
+    assert!(node_label_exists(rt.tree(), "Gamma"));
+    let (_, expanded_archive) = find_collapsible_header(rt.tree(), "Archive");
+    assert_eq!(expanded_archive.is_expanded(), Some(true));
+
+    // External Binding::set(true) re-expands Pinned and restores Alpha still selected.
+    first_open.set(true);
+    rt.settle();
+    assert!(node_label_exists(rt.tree(), "Alpha"));
+    assert!(node_label_exists(rt.tree(), "Pinned footer"));
+    let alpha_selected = rt
+        .tree()
+        .nodes
+        .iter()
+        .find(|(_, node)| node.role() == Role::ListItem && node.label() == Some("Alpha"))
+        .and_then(|(_, node)| node.is_selected());
+    assert_eq!(
+        alpha_selected,
+        Some(true),
+        "re-expanded row must retain its selected accessibility state"
+    );
+
+    // Accessibility Collapse action collapses Pinned again.
+    let (pinned_id, _) = find_collapsible_header(rt.tree(), "Pinned");
+    rt.perform_action(pinned_id, accesskit::Action::Collapse, None);
+    rt.settle();
+    assert!(!first_open.snapshot());
+    assert!(!node_label_exists(rt.tree(), "Alpha"));
+}
+
+#[test]
+fn collapsible_section_semantic_runtime_hides_collapsed_rows() {
+    let sem_open = Binding::bool(false);
+    let mut sem = mount_semantic(
+        Environment::new(),
+        {
+            let sem_open = sem_open.clone();
+            move || {
+                List::content((
+                    Section::new("Details")
+                        .expanded(&sem_open)
+                        .content((|| text("Hidden Row"),)),
+                    Section::new("Visible").content((|| text("Shown Row"),)),
+                ))
+            }
+        },
+        400,
+        600,
+    );
+    sem.settle();
+    assert!(!node_label_exists(sem.tree(), "Hidden Row"));
+    assert!(node_label_exists(sem.tree(), "Shown Row"));
+    let (details_id, details_node) = find_collapsible_header(sem.tree(), "Details");
+    assert_eq!(details_node.is_expanded(), Some(false));
+    sem.perform_action(details_id, accesskit::Action::Expand, None);
+    sem.settle();
+    assert!(sem_open.snapshot());
+    assert!(node_label_exists(sem.tree(), "Hidden Row"));
+}
+
+#[derive(Default)]
+struct RecordedListParts {
+    seen_styles: Vec<ListStyle>,
+    backdrops: Vec<kurbo::Rect>,
+    section_cards: Vec<kurbo::Rect>,
+    selected_rows: Vec<kurbo::Rect>,
+    separators: Vec<kurbo::Rect>,
+}
+
+fn recording_list_style(
+    separators_mode: hydrolysis::theme::ListSeparatorMode,
+    recorded: &std::sync::Arc<std::sync::Mutex<RecordedListParts>>,
+) -> hydrolysis::testing::TestStyle {
+    use std::sync::Arc;
+
+    use hydrolysis::testing::{TestStyle, plain_chrome, plain_list_look};
+    use hydrolysis::theme::{Custom, ListControls, ListLook, ListStyleMetrics};
+
+    let recorded = Arc::clone(recorded);
+    TestStyle::new().with_list_look(move |spec, _env| {
+        let base = plain_list_look();
+        recorded.lock().unwrap().seen_styles.push(spec.style());
+        let rec_backdrop = Arc::clone(&recorded);
+        let rec_card = Arc::clone(&recorded);
+        let rec_selected = Arc::clone(&recorded);
+        let rec_separator = Arc::clone(&recorded);
+        ListLook::new(
+            base.metrics(),
+            base.gestures().clone(),
+            Custom::new((), |_recorder, _frame, ()| {}),
+            Custom::new((), move |_recorder, frame, ()| {
+                rec_separator.lock().unwrap().separators.push(frame);
+            }),
+            ListControls {
+                move_up: plain_chrome(),
+                move_down: plain_chrome(),
+                delete: plain_chrome(),
+            },
+        )
+        .style_metrics(ListStyleMetrics {
+            outer_horizontal_inset: 24.0,
+            corner_radius: 16.0,
+            inter_section_gap: 20.0,
+            row_gap: 6.0,
+            default_min_row_height: Some(44.0),
+            separators: separators_mode,
+        })
+        .backdrop(Custom::new((), move |_recorder, frame, ()| {
+            rec_backdrop.lock().unwrap().backdrops.push(frame);
+        }))
+        .section_card(Custom::new((), move |_recorder, frame, ()| {
+            rec_card.lock().unwrap().section_cards.push(frame);
+        }))
+        .selected_row(Custom::new((), move |_recorder, frame, ()| {
+            rec_selected.lock().unwrap().selected_rows.push(frame);
+        }))
+    })
+}
+
+#[test]
+fn list_look_owns_style_metrics_and_container_parts() {
+    use std::sync::{Arc, Mutex};
+
+    use hydrolysis::testing::plain_list_look;
+    use hydrolysis::theme::ListSeparatorMode;
+
+    let recorded = Arc::new(Mutex::new(RecordedListParts::default()));
+    let selected = Binding::container(Some(1_i32));
+    let mut app = mount_rendered_with(
+        Environment::new(),
+        {
+            let selected = selected.clone();
+            move || {
+                List::content((
+                    Section::new("First")
+                        .content(((|| text("Row A")).tag(1_i32), (|| text("Row B")).tag(2_i32))),
+                    Section::new("Second").content(((|| text("Row C")).tag(3_i32),)),
+                ))
+                .style(ListStyle::InsetGrouped)
+                .selection(&selected)
+            }
+        },
+        400,
+        600,
+        recording_list_style(ListSeparatorMode::WithinSection, &recorded),
+    );
+    app.settle();
+
+    {
+        let mut guard = recorded.lock().unwrap();
+        guard.backdrops.clear();
+        guard.section_cards.clear();
+        guard.selected_rows.clear();
+        guard.separators.clear();
+    }
+    selected.set(Some(2_i32));
+    app.settle();
+
+    let row_a = node_bounds_with_role(app.tree(), Role::ListItem, "Row A");
+    let row_b = node_bounds_with_role(app.tree(), Role::ListItem, "Row B");
+    let row_c = node_bounds_with_role(app.tree(), Role::ListItem, "Row C");
+
+    assert!((row_a.x0 - 24.0).abs() < 1.0 && (row_a.x1 - 376.0).abs() < 1.0);
+    assert!(((row_a.y1 - row_a.y0) - 44.0).abs() < 1.0);
+    assert!(((row_b.y0 - row_a.y1) - 6.0).abs() < 1.0);
+    let expected_section_gap =
+        6.0 + 20.0 + f64::from(plain_list_look().metrics().section_header_height());
+    assert!(((row_c.y0 - row_b.y1) - expected_section_gap).abs() < 1.0);
+
+    let guard = recorded.lock().unwrap();
+    assert!(guard.seen_styles.contains(&ListStyle::InsetGrouped));
+    assert_ne!(guard.backdrops, Vec::new());
+    assert!(guard.section_cards.len() >= 2 && guard.section_cards.len().is_multiple_of(2));
+    let last_two = &guard.section_cards[guard.section_cards.len() - 2..];
+    assert!((last_two[0].x0 - 24.0).abs() < 1.0 && (last_two[0].x1 - 376.0).abs() < 1.0);
+    assert!((last_two[0].y0 - row_a.y0).abs() < 1.0 && (last_two[0].y1 - row_b.y1).abs() < 1.0);
+    assert!((last_two[1].y0 - row_c.y0).abs() < 1.0 && (last_two[1].y1 - row_c.y1).abs() < 1.0);
+    let last_selected = guard
+        .selected_rows
+        .last()
+        .expect("selected_row part must be recorded");
+    assert!((last_selected.y0 - row_b.y0).abs() < 1.0 && (last_selected.y1 - row_b.y1).abs() < 1.0);
+    assert_ne!(guard.separators, Vec::new());
+    for sep in &guard.separators {
+        assert!((sep.y1 - row_a.y1).abs() < 1.0);
+    }
+}
+
+#[test]
+fn list_look_separator_mode_none_suppresses_separators() {
+    use std::sync::{Arc, Mutex};
+
+    use hydrolysis::theme::ListSeparatorMode;
+
+    let recorded = Arc::new(Mutex::new(RecordedListParts::default()));
+    let mut app = mount_rendered_with(
+        Environment::new(),
+        || {
+            List::content((
+                Section::new("First").content((|| text("Row A"), || text("Row B"))),
+                Section::new("Second").content((|| text("Row C"),)),
+            ))
+            .style(ListStyle::Sidebar)
+        },
+        400,
+        600,
+        recording_list_style(ListSeparatorMode::None, &recorded),
+    );
+    app.settle();
+    assert_eq!(recorded.lock().unwrap().separators, Vec::new());
 }

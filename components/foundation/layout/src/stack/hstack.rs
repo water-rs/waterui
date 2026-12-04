@@ -3,14 +3,16 @@
 use alloc::{vec, vec::Vec};
 use nami::{Computed, Signal, SignalExt, collection::Collection};
 use waterui_core::{
-    AnyView, IntoSignalF32, View, env::with, id::Identifiable, layout::LayoutInvalidationCallback,
-    view::TupleViews, views::ForEach,
+    Environment, View, env::with, layout::LayoutInvalidationCallback, view::ViewSequence,
+    views::ForEach,
 };
+use waterui_signal::IntoSignalF32;
 
 use crate::{
     Layout, LayoutError, LazyContainer, PlacedSubview, PlacementInput, Point, ProposalSize, Rect,
     Size, StretchAxis, SubView, SubviewPlacement, UnitPoint,
     container::FixedContainer,
+    scroll::Axis as ScrollAxis,
     stack::{
         Axis, VerticalAlignment,
         distribute::{
@@ -65,6 +67,7 @@ use crate::{
 pub struct HStack<C> {
     layout: HStackLayout,
     contents: C,
+    virtualize_axes: Option<ScrollAxis>,
 }
 
 /// Layout engine shared by the public [`HStack`] view.
@@ -80,6 +83,7 @@ impl Default for HStackLayout {
     fn default() -> Self {
         Self {
             alignment: VerticalAlignment::Center,
+            // Frozen default stack spacing from docs/layout-spec.md (§4.1).
             spacing: Computed::constant(10.0),
         }
     }
@@ -268,16 +272,27 @@ impl Layout for HStackLayout {
     }
 }
 
-impl<C: TupleViews> HStack<(C,)> {
+impl<C: ViewSequence> HStack<(C,)> {
     /// Creates a horizontal stack with the provided alignment, spacing, and
     /// children.
-    pub fn new(alignment: VerticalAlignment, spacing: f32, contents: C) -> Self {
+    ///
+    /// Accepts the same alignment tokens ([`Top`](crate::Top),
+    /// [`Center`](crate::Center), [`Bottom`](crate::Bottom),
+    /// [`FirstBaseline`](crate::FirstBaseline),
+    /// [`LastBaseline`](crate::LastBaseline)) as [`HStack::alignment`], and any
+    /// numeric literal or `f32` signal accepted by [`HStack::spacing`].
+    pub fn new(
+        alignment: impl Into<VerticalAlignment>,
+        spacing: impl IntoSignalF32,
+        contents: C,
+    ) -> Self {
         Self {
             layout: HStackLayout {
-                alignment,
-                spacing: Computed::constant(spacing),
+                alignment: alignment.into(),
+                spacing: spacing.into_signal_f32().computed(),
             },
             contents: (contents,),
+            virtualize_axes: None,
         }
     }
 }
@@ -305,66 +320,64 @@ impl<C> HStack<C> {
     /// Accepts any numeric literal or signal of f32. Signal changes invalidate
     /// only this stack's native layout.
     #[must_use]
-    pub fn spacing(mut self, spacing: impl IntoSignalF32 + 'static) -> Self {
+    pub fn spacing(mut self, spacing: impl IntoSignalF32) -> Self {
         self.layout.spacing = spacing.into_signal_f32().computed();
         self
     }
 }
 
-crate::stack::impl_stack_for_each!(HStack, HStackLayout);
+crate::stack::impl_stack_for_each!(HStack, HStackLayout, Some(ScrollAxis::Horizontal));
 
-impl<V> FromIterator<V> for HStack<(Vec<AnyView>,)>
+impl<V> FromIterator<V> for HStack<(Vec<V>,)>
 where
     V: View,
 {
     fn from_iter<T: IntoIterator<Item = V>>(iter: T) -> Self {
-        let contents = iter.into_iter().map(AnyView::new).collect();
-        Self::new(VerticalAlignment::default(), 10.0, contents)
+        let contents = iter.into_iter().collect::<Vec<_>>();
+        Self {
+            layout: HStackLayout::default(),
+            contents: (contents,),
+            virtualize_axes: None,
+        }
     }
 }
 
 /// Convenience constructor that centres children and uses the default spacing.
-pub fn hstack<C: TupleViews>(contents: C) -> HStack<(C,)> {
-    HStack::new(VerticalAlignment::Center, 10.0, contents)
+pub fn hstack<C: ViewSequence>(contents: C) -> HStack<(C,)> {
+    HStack {
+        layout: HStackLayout::default(),
+        contents: (contents,),
+        virtualize_axes: None,
+    }
 }
 
 impl<C, F, V> View for HStack<ForEach<C, F, V>>
 where
     C: Collection + Clone,
-    C::Item: Identifiable + Clone,
+    C::Item: Clone,
     F: 'static + Fn(C::Item) -> V,
     V: View,
 {
-    fn body(self, _env: &waterui_core::Environment) -> impl View {
+    fn body(self, env: &Environment) -> impl View {
+        let virtualize_axes = self.virtualize_axes.and_then(|axes| {
+            env.get::<ScrollAxis>()
+                .and_then(|scroll_axis| scroll_axis.intersect(axes))
+        });
         // Inject the horizontal axis into the container
         with(
-            LazyContainer::new(self.layout, self.contents),
+            LazyContainer::new(self.layout, self.contents).virtualize(virtualize_axes),
             Axis::Horizontal,
         )
     }
-
-    /// Resolves to `LazyContainer`, which cannot enumerate children without
-    /// materializing them and answers its layout's axis over an empty child
-    /// set — matching `LazyContainer::stretch_axis`.
-    fn stretch_axis(&self) -> StretchAxis {
-        self.layout.stretch_axis(&[])
-    }
 }
 
-impl<C: TupleViews + 'static> View for HStack<(C,)> {
+impl<C: ViewSequence + 'static> View for HStack<(C,)> {
     fn body(self, _env: &waterui_core::Environment) -> impl View {
         // Inject the horizontal axis into the container
         with(
             FixedContainer::new(self.layout, self.contents.0),
             Axis::Horizontal,
         )
-    }
-
-    /// Resolves to `FixedContainer` over the same layout and children;
-    /// reports what that container would — matching `FixedContainer`'s
-    /// `View::stretch_axis`.
-    fn stretch_axis(&self) -> StretchAxis {
-        self.layout.stretch_axis(&self.contents.0.stretch_axes())
     }
 }
 
@@ -434,10 +447,7 @@ mod tests {
 
     #[test]
     fn test_hstack_size_two_children() {
-        let layout = HStackLayout {
-            alignment: VerticalAlignment::Center,
-            spacing: Computed::constant(10.0),
-        };
+        let layout = HStackLayout::default();
 
         let mut child1 = MockSubView {
             size: Size::new(50.0, 30.0),
@@ -516,10 +526,7 @@ mod tests {
     fn a_cross_filling_child_still_sets_the_row_height() {
         // Vertical stretch component in HStack: stretches HEIGHT but has fixed WIDTH
         // This is like a Slider/TextField rotated for use in HStack context
-        let layout = HStackLayout {
-            alignment: VerticalAlignment::Center,
-            spacing: Computed::constant(10.0),
-        };
+        let layout = HStackLayout::default();
 
         let mut label = MockSubView {
             size: Size::new(50.0, 20.0),
@@ -597,10 +604,7 @@ mod tests {
         // A 50pt label next to a 200pt text in 140pt of space: the text alone
         // absorbs the deficit (clamped to 90) while the label keeps its
         // intrinsic width.
-        let layout = HStackLayout {
-            alignment: VerticalAlignment::Center,
-            spacing: Computed::constant(10.0),
-        };
+        let layout = HStackLayout::default();
 
         let mut label = MockSubView {
             size: Size::new(50.0, 20.0),
@@ -714,10 +718,7 @@ mod tests {
         // When ProposalSize::ZERO is used (min size query), ALL children's widths
         // should be summed to ensure window minimum width calculation is correct.
         // Previous bug: if spacer (stretch) existed, it would return 0 width for min size query.
-        let layout = HStackLayout {
-            alignment: VerticalAlignment::Center,
-            spacing: Computed::constant(10.0),
-        };
+        let layout = HStackLayout::default();
 
         let mut label = MockSubView {
             size: Size::new(50.0, 20.0),
@@ -748,5 +749,18 @@ mod tests {
         let intrinsic_size = layout.size_that_fits(ProposalSize::UNSPECIFIED, &children);
         // Should also be 150 because spacer has 0 intrinsic width
         assert!((intrinsic_size.width - 150.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn constructor_accepts_alignment_token_and_signal_spacing() {
+        use crate::FirstBaseline;
+        use nami::Binding;
+
+        let spacing = Binding::f32(4.0);
+        let stack = HStack::new(FirstBaseline, spacing.clone(), ((), ()));
+        assert_eq!(stack.layout.alignment, VerticalAlignment::FirstBaseline);
+        assert_eq!(stack.layout.spacing.snapshot(), 4.0);
+        spacing.set(18.0);
+        assert_eq!(stack.layout.spacing.snapshot(), 18.0);
     }
 }

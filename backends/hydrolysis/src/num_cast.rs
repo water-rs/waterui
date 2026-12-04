@@ -130,21 +130,6 @@ pub const fn f64_as_usize(v: f64) -> usize {
     v as usize
 }
 
-/// Converts a `f32` extent to `i32` with `as` saturating truncation; extents
-/// are within `i32` range.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the values are pixel extents within i32 range; saturating truncation is the intended conversion"
-)]
-#[cfg(any(test, not(target_arch = "wasm32")))]
-#[cfg_attr(
-    hydrolysis_hwui,
-    expect(dead_code, reason = "a GPU-painter-only cast under pure HWUI")
-)]
-pub const fn f32_as_i32(v: f32) -> i32 {
-    v as i32
-}
-
 /// Converts a `f64` extent to `i32` with `as` saturating truncation; extents
 /// are within `i32` range.
 #[expect(
@@ -153,22 +138,13 @@ pub const fn f32_as_i32(v: f32) -> i32 {
 )]
 #[cfg(any(
     test,
-    feature = "accessibility",
-    all(target_os = "android", not(hydrolysis_hwui))
+    all(not(target_arch = "wasm32"), hydrolysis_cherenkov),
+    all(feature = "accessibility", target_os = "android"),
+    all(target_os = "android", not(hydrolysis_hwui)),
+    hydrolysis_win32
 ))]
 pub const fn f64_as_i32(v: f64) -> i32 {
     v as i32
-}
-
-/// Converts a `f32` extent to `u64` with `as` saturating truncation — see
-/// [`f64_as_u32`].
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the values are non-negative extents within u64 range; saturating truncation is the intended conversion"
-)]
-pub const fn f32_as_u64(v: f32) -> u64 {
-    v as u64
 }
 
 /// Truncates a `u64` to `usize`; only narrows on 32-bit targets, and the
@@ -178,8 +154,11 @@ pub const fn f32_as_u64(v: f32) -> u64 {
     reason = "the values are byte counts and sizes that fit the target's usize; truncation can only fire on 32-bit targets"
 )]
 #[cfg_attr(
-    hydrolysis_hwui,
-    expect(dead_code, reason = "a GPU-painter-only cast under pure HWUI")
+    not(hydrolysis_gpu_painter),
+    allow(
+        dead_code,
+        reason = "read by the GPU readback and the accessibility popup lookups; a build with neither has no caller"
+    )
 )]
 pub const fn u64_as_usize(v: u64) -> usize {
     v as usize
@@ -190,7 +169,7 @@ pub const fn u64_as_usize(v: u64) -> usize {
     clippy::cast_possible_truncation,
     reason = "the values are sizes that fit u32"
 )]
-#[cfg(any(test, hydrolysis_wayland_platform))]
+#[cfg(test)]
 pub const fn u64_as_u32(v: u64) -> u32 {
     v as u32
 }
@@ -198,8 +177,8 @@ pub const fn u64_as_u32(v: u64) -> u32 {
 /// Truncates a `u128` to `u64`; the values fit `u64` (hash/identifier widths).
 #[expect(clippy::cast_possible_truncation, reason = "the values fit u64")]
 #[cfg_attr(
-    hydrolysis_hwui,
-    expect(dead_code, reason = "a GPU-painter-only cast under pure HWUI")
+    not(hydrolysis_gpu_painter),
+    expect(dead_code, reason = "a GPU-painter-only cast")
 )]
 pub const fn u128_as_u64(v: u128) -> u64 {
     v as u64
@@ -210,7 +189,7 @@ pub const fn u128_as_u64(v: u128) -> u64 {
     clippy::cast_possible_truncation,
     reason = "the values are extents and counts within u32 range"
 )]
-#[cfg(test)]
+#[cfg(any(test, hydrolysis_win32))]
 pub const fn usize_as_u32(v: usize) -> u32 {
     v as u32
 }
@@ -221,7 +200,7 @@ pub const fn usize_as_u32(v: usize) -> u32 {
     clippy::cast_precision_loss,
     reason = "i32 inputs here are small coordinate offsets well below 2^24"
 )]
-#[cfg(any(test, target_os = "android"))]
+#[cfg(any(test, target_os = "android", hydrolysis_win32))]
 pub const fn i32_as_f32(v: i32) -> f32 {
     v as f32
 }
@@ -232,6 +211,13 @@ pub const fn i32_as_f32(v: i32) -> f32 {
     clippy::cast_sign_loss,
     reason = "the values are non-negative coordinates; the sign-loss branch is unreachable in practice"
 )]
+#[cfg(any(
+    target_os = "android",
+    feature = "list",
+    feature = "picker",
+    feature = "navigation",
+    hydrolysis_win32
+))]
 pub const fn i32_as_u32(v: i32) -> u32 {
     v as u32
 }
@@ -275,15 +261,27 @@ pub const fn u64_as_i64(v: u64) -> i64 {
     clippy::cast_possible_wrap,
     reason = "the offsets wrapped for JNI are far below i64::MAX"
 )]
-#[cfg_attr(
-    not(any(target_os = "android", all(test, not(target_arch = "wasm32")))),
-    allow(
-        dead_code,
-        reason = "read by the Android editing session and its tests"
-    )
-)]
+#[cfg(all(
+    any(target_os = "android", all(test, not(target_arch = "wasm32"))),
+    any(feature = "text-field", feature = "secure-field")
+))]
 pub const fn usize_as_i64(v: usize) -> i64 {
     v as i64
+}
+
+/// Narrows a `usize` UTF-16 offset to `i32`, wrapping; text-field documents
+/// are far below the TSF/IMM protocol's `i32` range.
+#[cfg(all(
+    hydrolysis_win32,
+    any(feature = "text-field", feature = "secure-field")
+))]
+#[expect(
+    clippy::cast_possible_wrap,
+    clippy::cast_possible_truncation,
+    reason = "text-field UTF-16 offsets are far below i32::MAX"
+)]
+pub const fn usize_as_i32(v: usize) -> i32 {
+    v as i32
 }
 
 /// Widens an `i32` to `usize` with `as` semantics; callers clamp the JNI
@@ -292,13 +290,13 @@ pub const fn usize_as_i64(v: usize) -> i64 {
     clippy::cast_sign_loss,
     reason = "callers clamp the JNI value with max(0) before converting"
 )]
-#[cfg_attr(
-    not(any(target_os = "android", all(test, not(target_arch = "wasm32")))),
-    allow(
-        dead_code,
-        reason = "read by the Android editing session and its tests"
+#[cfg(any(
+    hydrolysis_range_editing,
+    all(
+        all(test, not(target_arch = "wasm32")),
+        any(feature = "text-field", feature = "secure-field")
     )
-)]
+))]
 pub const fn i32_as_usize(v: i32) -> usize {
     v as usize
 }
@@ -313,4 +311,51 @@ pub const fn i32_as_usize(v: i32) -> usize {
 )]
 pub const fn i64_as_u64(v: i64) -> u64 {
     v as u64
+}
+
+/// Widens an `i64` value to `f64` for accessibility numeric reporting and
+/// wheel-picker scroll step accounting.
+#[cfg(any(
+    all(feature = "accessibility", feature = "stepper"),
+    feature = "picker"
+))]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "accessibility numeric properties and wheel scroll step accounting speak f64"
+)]
+pub const fn i64_as_f64(v: i64) -> f64 {
+    v as f64
+}
+
+/// Converts a rounded `f64` accessibility value to `i64` with `as` saturating truncation.
+#[cfg(all(feature = "accessibility", feature = "stepper"))]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "accessibility SetValue passes f64; callers round and clamp to the stepper range"
+)]
+pub const fn f64_as_i64(v: f64) -> i64 {
+    v as i64
+}
+
+/// Narrows an `isize` window-long bit pattern to `u32`, keeping the low 32
+/// Win32 style bits exactly as the window manager exposes them.
+#[cfg(hydrolysis_win32)]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Win32 window-long values carry 32-bit style bit patterns in a pointer-sized signed slot"
+)]
+pub const fn isize_as_u32(v: isize) -> u32 {
+    v as u32
+}
+
+/// Widens a `u32` window style bit pattern to the pointer-sized signed slot
+/// accepted by `SetWindowLongPtrW`.
+#[cfg(hydrolysis_win32)]
+#[expect(
+    clippy::cast_possible_wrap,
+    reason = "Win32 window styles are 32-bit bit patterns carried in a pointer-sized signed slot"
+)]
+pub const fn u32_as_isize(v: u32) -> isize {
+    v as isize
 }

@@ -75,8 +75,10 @@ Every child a container measures is a `SubView`:
   has no cache and never gains one.
 - `stretch_axis()` declares which axes the view fills when offered more than it
   measures: `None`, `Horizontal`, `Vertical`, `Both`, or the stack-relative
-  `MainAxis` / `CrossAxis`. It is read before `body` runs and without an
-  environment, so a view with a filling leaf inside declares it here.
+  `MainAxis` / `CrossAxis`. A `SubView` is a realized node, so the axis is
+  read after realization, with the environment available: a leaf answers
+  from its resolved payload, a container with its `Layout`'s answer over its
+  children's axes, and a layout-transparent wrapper with its content's.
 - `priority()` orders the compression bands (§4.3); ties share.
 - `resolve_extent(bounds, proposal)` answers where the view's answer to
   `proposal` sits when it is assigned `bounds`: a `ResolvedExtent` holding
@@ -198,10 +200,13 @@ Every placed view has a response rectangle. It obeys:
   `INFINITY`; `.width(v)` (`min = max = v`) and `.max_width(100)` do not
   stretch.
 - `Absolute` is `Both` regardless of its children.
-- A lazy container (`List`, lazy stacks) cannot enumerate its children before
-  they are realised, so it reports its layout's axis over an empty child set:
-  `None` for a lazy stack. A lazy stack that must fill is placed by a parent
-  that stretches it (`ScrollView`, `Absolute`, a `Frame` with `max = INFINITY`).
+- A lazy stack cannot enumerate its children before they are realised, so it
+  reports its layout's axis over an empty child set: `None`. A lazy stack that
+  must fill is placed by a parent that stretches it (`ScrollView`, `Absolute`,
+  a `Frame` with `max = INFINITY`).
+- A `List` is `Both`: like a `ScrollView`, it fills the space it is offered,
+  and `List`s stacked in one container share the space left after their
+  siblings by the stack's main-axis negotiation (§4.2).
 - A `ScrollView` stretches on its scrolling axis, and on the non-scrolling
   axis only when its content stretches there (`Axis::All` is `Both`);
   `Spacer` is `MainAxis`; `Divider` is `CrossAxis`;
@@ -446,9 +451,8 @@ place of the stack's own transition for that page.
   the origin, `leading` and `top` win when both edges are pinned.
   `leading`/`trailing` are logical edges — the resolved layout direction
   mirrors them. A `position_in(p)` / `position(x, y)` places the child's
-  anchor point on the target; the anchor is explicit
-  (`position_in_anchor`, `position_anchor`) and defaults to the child's
-  centre when omitted. Leading and trailing in the anchor and the target
+  anchor point on the target; the anchor is set with `.anchor(...)` (and any
+  offset with `.offset(x, y)`) and defaults to the child's centre when omitted. Leading and trailing in the anchor and the target
   resolve to physical coordinates before placement. A window-level overlay
   layer (snackbar, dialog host) is an `Absolute` with `StretchAxis::Both`,
   never a content-sized `ZStack`.

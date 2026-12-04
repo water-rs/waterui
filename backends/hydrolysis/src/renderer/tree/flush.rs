@@ -3,10 +3,66 @@
 
 #[cfg(feature = "accessibility")]
 use super::layout::accessibility_rect;
+#[cfg(all(feature = "accessibility", hydrolysis_cherenkov))]
+use super::layout::apply_scroll_node_controller;
 use super::layout::kurbo_rect;
+use crate::renderer::metadata::resolve_shadow_shape;
+use crate::text::TextEngine;
+#[cfg(all(
+    feature = "accessibility",
+    hydrolysis_cherenkov,
+    waterui_feature = "dialog"
+))]
+use crate::theme::DialogLook;
+use crate::theme::ModalInteraction;
+#[cfg(all(feature = "accessibility", hydrolysis_cherenkov))]
+use crate::theme::SheetLook;
+use kurbo::Affine;
+#[cfg(hydrolysis_cherenkov)]
+use waterui_core::resolve::Resolvable as _;
 // glob import of the module vocabulary — the renderer internals are designed to be used wholesale
 #[allow(clippy::wildcard_imports)]
 use super::*;
+
+fn with_caster_clip<E: TextEngine, R>(
+    node: &RenderNode<E>,
+    f: impl FnOnce(Option<&ClipShape>) -> R,
+) -> R {
+    match node {
+        RenderNode::Wrapper(wrapper) => match &wrapper.effect {
+            WrapperEffect::Clip(shape) => f(Some(shape)),
+            WrapperEffect::Border(_)
+            | WrapperEffect::Shadow(_)
+            | WrapperEffect::Cursor(_)
+            | WrapperEffect::Draggable(_)
+            | WrapperEffect::DropDestination(_)
+            | WrapperEffect::Hittable(_)
+            | WrapperEffect::OnEvent(_)
+            | WrapperEffect::OnKeyPress(_)
+            | WrapperEffect::GestureObserver(_)
+            | WrapperEffect::Focused(_)
+            | WrapperEffect::FrameRate(_)
+            | WrapperEffect::LifeCycle(_)
+            | WrapperEffect::ReportSize(_)
+            | WrapperEffect::MaterialGroup
+            | WrapperEffect::Transition(_)
+            | WrapperEffect::Tooltip(_)
+            | WrapperEffect::AnchoredOverlay(_) => with_caster_clip(&wrapper.child, f),
+            #[cfg(feature = "menu")]
+            WrapperEffect::ContextMenu(_) => with_caster_clip(&wrapper.child, f),
+            #[cfg(waterui_feature = "dialog")]
+            WrapperEffect::Dialog(_) => with_caster_clip(&wrapper.child, f),
+            #[cfg(waterui_feature = "snackbar")]
+            WrapperEffect::SnackbarHost(_) => with_caster_clip(&wrapper.child, f),
+            _ => f(None),
+        },
+        RenderNode::Opacity(opacity) => with_caster_clip(&opacity.child, f),
+        RenderNode::Retain(retain) => with_caster_clip(&retain.child, f),
+        RenderNode::Env(env_node) => with_caster_clip(&env_node.child, f),
+        RenderNode::Dynamic(dynamic) => with_caster_clip(&dynamic.child.borrow(), f),
+        _ => f(None),
+    }
+}
 
 impl<E: crate::text::TextEngine> RenderNode<E> {
     /// Records this subtree into the nodes' programs using the cached
@@ -40,6 +96,7 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
         ctx: RenderContext,
         env: &Environment,
     ) {
+        #[cfg(feature = "navigation")]
         if let Self::Wrapper(node) = self
             && let WrapperEffect::NavigationTransitionSource(id)
             | WrapperEffect::NavigationTransitionDestination(id) = &node.effect
@@ -83,24 +140,32 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
             | Self::Scale(_)
             | Self::Rotation(_)
             | Self::Offset(_)
-            | Self::SceneView(_)
-            | Self::Filtered(_)
             | Self::Scroll(_)
             | Self::LazyStack(_)
             | Self::Collection(_)
             | Self::Widget(_) => true,
+            #[cfg(hydrolysis_canvas)]
+            Self::Canvas(_) => true,
+            #[cfg(hydrolysis_shader_paint)]
+            Self::ShaderPaint(_) => true,
+            #[cfg(waterui_feature = "effects")]
+            Self::Filtered(_) => true,
             #[cfg(hydrolysis_gpu)]
             Self::GpuContent(_) | Self::ExternalFrame(_) => true,
-            Self::Wrapper(node) => matches!(
-                node.effect,
+            Self::Wrapper(node) => match node.effect {
                 WrapperEffect::Clip(_)
-                    | WrapperEffect::Border(_)
-                    | WrapperEffect::Shadow(_)
-                    | WrapperEffect::PopupMenuSurface
-                    | WrapperEffect::Material(_)
-                    | WrapperEffect::NavigationTransitionSource(_)
-                    | WrapperEffect::NavigationTransitionDestination(_)
-            ),
+                | WrapperEffect::Mask(_)
+                | WrapperEffect::Border(_)
+                | WrapperEffect::Shadow(_)
+                | WrapperEffect::Material(_)
+                | WrapperEffect::Floating(_) => true,
+                #[cfg(feature = "menu")]
+                WrapperEffect::PopupMenuSurface(_) => true,
+                #[cfg(feature = "navigation")]
+                WrapperEffect::NavigationTransitionSource(_)
+                | WrapperEffect::NavigationTransitionDestination(_) => true,
+                _ => false,
+            },
             _ => false,
         }
     }
@@ -125,13 +190,6 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
         self.record_linked(renderer, ctx, env);
     }
 
-    #[cfg_attr(
-        feature = "accessibility",
-        expect(
-            clippy::used_underscore_binding,
-            reason = "feature-gated bindings are underscored for the builds that compile them out"
-        )
-    )]
     #[expect(
         clippy::too_many_lines,
         reason = "the function drives one continuous scenario through the renderer; splitting it would obscure the sequence"
@@ -171,6 +229,9 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                     .geometry
                     .expect("hydrolysis text flushed before its layout");
                 let ctx = RenderContext::new(ctx.local(), kurbo_rect(geometry.response_rect));
+                // The answer's own f32 width breaks lines; the rectangle only
+                // positions the text.
+                let max_width = geometry.response_rect.width();
                 renderer.state.counters.recorded_view_contents += 1;
                 renderer.push_render_owner(&text.accessibility_identity);
                 // Read the content/alignment signals through `read_signal` so a change
@@ -179,6 +240,14 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                 // has no surrounding widget to watch it, so the node must do so itself.)
                 let styled = renderer.read_signal(&text.content);
                 let alignment = renderer.read_signal(&text.alignment);
+                let line_limit = renderer.read_signal(&text.line_limit);
+                let selectable = renderer.read_signal(&text.selectable);
+                if !selectable {
+                    let mut slot = text.selection_slot.borrow_mut();
+                    slot.anchor = 0;
+                    slot.focus = 0;
+                    slot.initialized = false;
+                }
                 #[cfg(feature = "accessibility")]
                 let text_node_id = TextNode::emit_accessibility(
                     renderer,
@@ -187,33 +256,125 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                         accessibility_rect(env, &geometry),
                     )),
                     &styled,
+                    selectable,
+                    &text.selection_slot,
                     env,
                 );
-                #[cfg(not(feature = "accessibility"))]
-                TextNode::emit_accessibility(renderer, Some(ctx), &styled, env);
                 renderer.pop_render_owner();
-                let tail = text.line_limit.map_or(TailMark::None, TailMark::Ellipsis);
-                if styled.tap_spans().is_empty() {
+                let tail =
+                    line_limit.map_or(TailMark::None, |limit| TailMark::Ellipsis(limit.get()));
+                // A widget label placed under a live label paint draws its
+                // default-coloured runs in it.
+                let paint = env
+                    .get::<crate::renderer::chrome::LabelPaint>()
+                    .map(|paint| paint.0.clone());
+                let needs_layout = selectable || !styled.tap_spans().is_empty();
+                if needs_layout {
+                    let layout = renderer.render_styled_text_with_layout(
+                        ctx,
+                        max_width,
+                        &styled,
+                        alignment,
+                        env,
+                        tail,
+                        paint.as_ref(),
+                    );
+                    if styled.tap_spans().is_empty() {
+                        text.tap_span_targets.borrow_mut().clear();
+                    } else {
+                        // Span targets and `Link` children belong to this leaf:
+                        // register them under its render owner so their ancestry
+                        // matches the node that emitted them.
+                        renderer.push_render_owner(&text.accessibility_identity);
+                        text.flush_tap_spans(
+                            renderer,
+                            ctx,
+                            &layout,
+                            &styled,
+                            env,
+                            #[cfg(feature = "accessibility")]
+                            text_node_id,
+                        );
+                        renderer.pop_render_owner();
+                    }
+                    if selectable {
+                        let plain = styled.to_plain();
+                        let text_rect = ctx.bounds();
+                        #[cfg(hydrolysis_cherenkov)]
+                        let paints = {
+                            let selection_color = renderer.read_signal(
+                                &waterui_controls::theme::color::SelectionContainer.resolve(env),
+                            );
+                            let highlight_alpha = selection_color.components[3].min(0.35);
+                            let selection_paint = cherenkov_record::Paint::Solid(
+                                selection_color.with_alpha(highlight_alpha),
+                            );
+                            Some(crate::renderer::text_editing::CaretPaints::selection_only(
+                                selection_paint,
+                            ))
+                        };
+                        #[cfg(not(hydrolysis_cherenkov))]
+                        let paints = None;
+                        let interaction_key = crate::renderer::InteractionKey::for_rc(
+                            &text.accessibility_identity,
+                            0,
+                        );
+                        {
+                            let mut slot = text.selection_slot.borrow_mut();
+                            let anchor = crate::renderer::clamp_to_char_boundary(
+                                plain.as_str(),
+                                slot.anchor,
+                            );
+                            let focus =
+                                crate::renderer::clamp_to_char_boundary(plain.as_str(), slot.focus);
+                            slot.anchor = anchor;
+                            slot.focus = focus;
+                            slot.initialized = true;
+                        }
+                        let content_alpha = renderer.record_alpha();
+                        renderer.register_cursor_target(
+                            text_rect,
+                            waterui_interaction::cursor::CursorStyle::IBeam,
+                        );
+                        renderer.register_text_input_target(
+                            crate::renderer::TextInputTargetRegistration {
+                                interaction_key,
+                                modal: env
+                                    .get::<ModalInteraction>()
+                                    .is_some_and(ModalInteraction::is_active),
+                                bounds: text_rect,
+                                cursor_area: text_rect,
+                                text_bounds: text_rect,
+                                text_clip_bounds: text_rect,
+                                content_alpha,
+                                paints,
+                                layout: layout.clone(),
+                                display_text: plain.clone(),
+                                display_layout: layout,
+                                purpose: crate::platform::TextInputPurpose::Normal,
+                                model: crate::renderer::TextInputModel::SelectableText {
+                                    value: plain,
+                                },
+                                selection: Rc::clone(&text.selection_slot),
+                                env: env.clone(),
+                                #[cfg(feature = "menu")]
+                                show_context_menu:
+                                    HydrolysisRenderer::<E>::show_selectable_text_context_menu,
+                            },
+                        );
+                    }
+                } else {
                     // Content that lost its spans drops their retained targets.
                     text.tap_span_targets.borrow_mut().clear();
-                    renderer.render_styled_text_limited(ctx, styled, alignment, env, tail);
-                } else {
-                    let layout =
-                        renderer.render_styled_text_with_layout(ctx, &styled, alignment, env, tail);
-                    // Span targets and `Link` children belong to this leaf:
-                    // register them under its render owner so their ancestry
-                    // matches the node that emitted them.
-                    renderer.push_render_owner(&text.accessibility_identity);
-                    text.flush_tap_spans(
-                        renderer,
+                    renderer.render_styled_text_limited(
                         ctx,
-                        &layout,
-                        &styled,
+                        max_width,
+                        styled,
+                        alignment,
                         env,
-                        #[cfg(feature = "accessibility")]
-                        text_node_id,
+                        tail,
+                        paint.as_ref(),
                     );
-                    renderer.pop_render_owner();
                 }
             }
             Self::Container(container) => {
@@ -263,103 +424,113 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                     renderer.pop_accessibility_owner();
                 }
             }
+            // The four wrappers hand their layer engine-run motion: the
+            // engine samples it on the render thread, the children record
+            // at rest, and placement evaluates the same tracks at event
+            // time (water-rs/waterui#2203).
             Self::Opacity(node) => {
-                let alpha = renderer.resolve_owned_scalar(
-                    node.value.value(),
-                    &node.core.cell,
-                    OPACITY_ANIMATION_KEY,
-                    cherenkov_record::tree::RATE_SLOW,
-                );
+                renderer.bind_motion(&node.motion, &node.core.cell, OPACITY_ANIMATION_KEY);
+                let reach = node.motion.reach(renderer.frame_instant());
                 let program = renderer.program().program_mut();
+                // What the record can show over the whole track; the layer
+                // itself follows the motion.
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "an opacity's f64 lane holds an f32 value"
+                )]
+                let alpha = reach as f32;
                 program.opacity = alpha;
-                program.clip = Some(waterui_graphics::draw::ShapeData::of(&ctx.bounds()));
+                program.opacity_motion = Some(node.motion.clone());
+                program.clip = Some(cherenkov_record::ShapeData::of(&ctx.bounds()));
                 renderer.push_placement_scope(
                     crate::renderer::ScopeDelta::RECORD_SPACE,
                     Some(ctx.bounds()),
                 );
+                let invisible = reach <= 0.0;
+                if invisible {
+                    renderer.zero_opacity_depth += 1;
+                }
                 node.child
                     .flush(renderer, ctx, env, kurbo::Affine::IDENTITY);
+                if invisible {
+                    renderer.zero_opacity_depth -= 1;
+                }
                 renderer.pop_placement_scope();
             }
             Self::Scale(node) => {
-                let center = anchor_point(ctx.bounds(), node.value.anchor());
-                let scale_x = renderer.resolve_owned_scalar(
-                    node.value.x(),
-                    &node.core.cell,
-                    SCALE_X_ANIMATION_KEY,
-                    cherenkov_record::tree::RATE_FAST,
+                flush_transform_wrapper(
+                    renderer,
+                    ctx,
+                    env,
+                    &node.core,
+                    &node.motion,
+                    Some(node.anchor),
+                    &node.child,
+                    [SCALE_X_ANIMATION_KEY, SCALE_Y_ANIMATION_KEY],
                 );
-                let scale_y = renderer.resolve_owned_scalar(
-                    node.value.y(),
-                    &node.core.cell,
-                    SCALE_Y_ANIMATION_KEY,
-                    cherenkov_record::tree::RATE_FAST,
-                );
-                let transform = kurbo::Affine::translate((center.x, center.y))
-                    * kurbo::Affine::scale_non_uniform(f64::from(scale_x), f64::from(scale_y))
-                    * kurbo::Affine::translate((-center.x, -center.y));
-                node.child
-                    .flush(renderer, ctx.child(transform, ctx.bounds()), env, transform);
             }
             Self::Rotation(node) => {
-                let center = anchor_point(ctx.bounds(), node.value.anchor());
-                let radians = f64::from(renderer.resolve_owned_scalar(
-                    node.value.angle(),
-                    &node.core.cell,
-                    ROTATION_ANIMATION_KEY,
-                    cherenkov_record::tree::RATE_FAST,
-                ))
-                .to_radians();
-                let transform = kurbo::Affine::translate((center.x, center.y))
-                    * kurbo::Affine::rotate(radians)
-                    * kurbo::Affine::translate((-center.x, -center.y));
-                node.child
-                    .flush(renderer, ctx.child(transform, ctx.bounds()), env, transform);
+                flush_transform_wrapper(
+                    renderer,
+                    ctx,
+                    env,
+                    &node.core,
+                    &node.motion,
+                    Some(node.anchor),
+                    &node.child,
+                    [ROTATION_ANIMATION_KEY],
+                );
             }
             Self::Offset(node) => {
-                let offset_x = renderer.resolve_owned_scalar(
-                    &node.value.x,
-                    &node.core.cell,
-                    OFFSET_X_ANIMATION_KEY,
-                    cherenkov_record::tree::RATE_FAST,
+                flush_transform_wrapper(
+                    renderer,
+                    ctx,
+                    env,
+                    &node.core,
+                    &node.motion,
+                    None,
+                    &node.child,
+                    [OFFSET_X_ANIMATION_KEY, OFFSET_Y_ANIMATION_KEY],
                 );
-                let offset_y = renderer.resolve_owned_scalar(
-                    &node.value.y,
-                    &node.core.cell,
-                    OFFSET_Y_ANIMATION_KEY,
-                    cherenkov_record::tree::RATE_FAST,
-                );
-                let transform =
-                    kurbo::Affine::translate((f64::from(offset_x), f64::from(offset_y)));
-                node.child
-                    .flush(renderer, ctx.child(transform, ctx.bounds()), env, transform);
             }
             Self::Dynamic(node) => {
                 if node.apply_pending_mid_pass(renderer) {
                     // The parent placed this host before the pending existed,
-                    // so the new child has no placements yet: lay it out inside
-                    // the host's assigned rect so it encodes a self-consistent
-                    // subtree this frame. `apply_pending_mid_pass` already
-                    // marked the host layout-dirty, so the enclosing retained
-                    // sub-view re-lays out (re-placing this host) before its
-                    // next flush.
+                    // so the new child has no placements yet: prepare and lay
+                    // it out inside the host's assigned rect so it encodes a
+                    // self-consistent subtree this frame.
+                    // `apply_pending_mid_pass` already marked the host
+                    // layout-dirty, so the enclosing retained sub-view re-lays
+                    // out (re-placing this host) before its next flush.
                     #[allow(clippy::cast_possible_truncation)]
                     let size = Size::new(ctx.bounds().width() as f32, ctx.bounds().height() as f32);
                     let proposal = ProposalSize::new(Some(size.width), Some(size.height));
                     let safe_area = node.safe_area.as_deref().cloned();
-                    node.child
-                        .borrow_mut()
-                        .layout(renderer, &node.env, safe_area, proposal, size);
+                    let mut child = node.child.borrow_mut();
+                    child.prepare_for_measure(renderer);
+                    child.layout(renderer, &node.env, safe_area, proposal, size);
                 }
                 node.flush_content(renderer, ctx, env);
             }
-            Self::Retain(node) => node
-                .child
-                .flush(renderer, ctx, env, kurbo::Affine::IDENTITY),
+            Self::Retain(node) => {
+                #[cfg(hydrolysis_video_plane)]
+                if let Some(plane) = &node.plane {
+                    let (table, placement) = plane.placement();
+                    renderer.register_platform_view_placement(ctx.bounds(), table, placement);
+                }
+                node.child
+                    .flush(renderer, ctx, env, kurbo::Affine::IDENTITY);
+            }
             Self::Env(node) => {
                 renderer.register_modal_scope(&node.env);
+                #[cfg(feature = "accessibility")]
+                let walk_env = renderer.accessibility_scope_walk_env(&node.env);
+                #[cfg(feature = "accessibility")]
+                let env: &Environment = &walk_env;
+                #[cfg(not(feature = "accessibility"))]
+                let env = &node.env;
                 node.child
-                    .flush(renderer, ctx, &node.env, kurbo::Affine::IDENTITY);
+                    .flush(renderer, ctx, env, kurbo::Affine::IDENTITY);
             }
             Self::Wrapper(node) => {
                 renderer.push_render_owner(&node.accessibility_identity);
@@ -369,6 +540,7 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                 // keep updating, instead of being frozen by a one-shot capture.
                 let child_env = &node.env;
                 match &node.effect {
+                    #[cfg(feature = "navigation")]
                     WrapperEffect::NavigationTransitionSource(id) => {
                         flush_navigation_transition_element(
                             renderer,
@@ -379,6 +551,7 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                             *id,
                         );
                     }
+                    #[cfg(feature = "navigation")]
                     WrapperEffect::NavigationTransitionDestination(id) => {
                         flush_navigation_transition_element(
                             renderer,
@@ -394,15 +567,50 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                             node.child.flush(r, ctx, child_env, kurbo::Affine::IDENTITY);
                         });
                     }
+                    WrapperEffect::Mask(mask) => {
+                        node.child
+                            .flush(renderer, ctx, child_env, kurbo::Affine::IDENTITY);
+                        let mask_frame = mask.mask_frame.get();
+                        renderer.open_mask_scope(mount::ScopeKey {
+                            role: "mask",
+                            item: 0,
+                        });
+                        if mask_frame.width() > 0.0 && mask_frame.height() > 0.0 {
+                            let offset = kurbo::Affine::translate(mask_frame.origin().to_vec2());
+                            let mask_ctx = RenderContext::new(
+                                ctx.local() * offset,
+                                kurbo::Rect::from_origin_size(
+                                    kurbo::Point::ZERO,
+                                    mask_frame.size(),
+                                ),
+                            );
+                            mask.mask.flush(renderer, mask_ctx, child_env, offset);
+                        }
+                        renderer.close_scope();
+                    }
                     WrapperEffect::Border(value) => {
                         HydrolysisRenderer::apply_border(renderer, ctx, child_env, value, |r| {
                             node.child.flush(r, ctx, child_env, kurbo::Affine::IDENTITY);
                         });
                     }
                     WrapperEffect::Shadow(value) => {
-                        HydrolysisRenderer::apply_shadow(renderer, ctx, child_env, value, |r| {
-                            node.child.flush(r, ctx, child_env, kurbo::Affine::IDENTITY);
-                        });
+                        let shape = if value.get_silhouette().is_some() {
+                            resolve_shadow_shape(ctx.bounds(), value, None)
+                        } else {
+                            with_caster_clip(&node.child, |clip| {
+                                resolve_shadow_shape(ctx.bounds(), value, clip)
+                            })
+                        };
+                        HydrolysisRenderer::apply_shadow(
+                            renderer,
+                            ctx,
+                            child_env,
+                            value,
+                            shape,
+                            |r| {
+                                node.child.flush(r, ctx, child_env, kurbo::Affine::IDENTITY);
+                            },
+                        );
                     }
                     WrapperEffect::Material(level) => {
                         // Everything painted so far is the material's
@@ -413,8 +621,8 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                         // capture. `read_signal` subscribes the flush, so an
                         // appearance flip requests a refresh and re-keys the
                         // member.
-                        let scheme =
-                            renderer.read_signal(&waterui::theme::current_color_scheme(child_env));
+                        let scheme = renderer
+                            .read_signal(&waterui_controls::theme::current_color_scheme(child_env));
                         let visible = renderer.record_alpha() != 0.0;
                         let scope = renderer
                             .material_group_scopes
@@ -431,7 +639,7 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                             "hydrolysis renderer: a material member under a `.material_group()` scope re-recorded with an empty scope stack — the partial descent did not establish the enclosing scopes"
                         );
                         let program = renderer.program().program_mut();
-                        program.clip = Some(waterui_graphics::draw::ShapeData::of(&ctx.bounds()));
+                        program.clip = Some(cherenkov_record::ShapeData::of(&ctx.bounds()));
                         program.material = Some(mount::MaterialRequest {
                             scope,
                             level: *level,
@@ -441,6 +649,16 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                         });
                         node.child
                             .flush(renderer, ctx, child_env, kurbo::Affine::IDENTITY);
+                    }
+                    WrapperEffect::Glass(effect) => {
+                        HydrolysisRenderer::apply_glass(renderer, ctx, child_env, effect, |r| {
+                            node.child.flush(r, ctx, child_env, kurbo::Affine::IDENTITY);
+                        });
+                    }
+                    WrapperEffect::Floating(effect) => {
+                        HydrolysisRenderer::apply_floating(renderer, ctx, child_env, effect, |r| {
+                            node.child.flush(r, ctx, child_env, kurbo::Affine::IDENTITY);
+                        });
                     }
                     WrapperEffect::MaterialGroup => {
                         // The scope's anchor is an item at its position:
@@ -457,10 +675,22 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                             .flush(renderer, ctx, child_env, kurbo::Affine::IDENTITY);
                         renderer.material_group_scopes.pop();
                     }
-                    WrapperEffect::PopupMenuSurface => {
-                        HydrolysisRenderer::apply_popup_menu_surface(renderer, ctx, |r| {
-                            node.child.flush(r, ctx, child_env, kurbo::Affine::IDENTITY);
-                        });
+                    #[cfg(feature = "menu")]
+                    WrapperEffect::PopupMenuSurface(selected_row) => {
+                        HydrolysisRenderer::apply_popup_menu_surface(
+                            renderer,
+                            ctx,
+                            child_env,
+                            *selected_row,
+                            |r, content_ctx| {
+                                node.child.flush(
+                                    r,
+                                    content_ctx,
+                                    child_env,
+                                    kurbo::Affine::IDENTITY,
+                                );
+                            },
+                        );
                     }
                     WrapperEffect::AnchoredOverlay(value) => {
                         HydrolysisRenderer::apply_anchored_overlay(
@@ -473,12 +703,29 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                             },
                         );
                     }
+                    WrapperEffect::Sheet(value) => {
+                        HydrolysisRenderer::apply_sheet(renderer, child_env, value, |r| {
+                            node.child.flush(r, ctx, child_env, Affine::IDENTITY);
+                        });
+                    }
+                    #[cfg(waterui_feature = "dialog")]
                     WrapperEffect::Dialog(value) => {
                         HydrolysisRenderer::apply_dialog(renderer, child_env, value, |r| {
                             node.child.flush(r, ctx, child_env, kurbo::Affine::IDENTITY);
                         });
                     }
-                    WrapperEffect::LayoutPriority(_) => {
+                    #[cfg(waterui_feature = "snackbar")]
+                    WrapperEffect::SnackbarHost(value) => {
+                        node.child
+                            .flush(renderer, ctx, child_env, kurbo::Affine::IDENTITY);
+                        value.flush(renderer, ctx, child_env);
+                    }
+                    WrapperEffect::Tooltip(value) => {
+                        value.flush(renderer, ctx, child_env);
+                        node.child
+                            .flush(renderer, ctx, child_env, kurbo::Affine::IDENTITY);
+                    }
+                    WrapperEffect::LayoutPriority(_) | WrapperEffect::ReportSize(_) => {
                         // Layout-only: nothing to apply while drawing.
                         node.child
                             .flush(renderer, ctx, child_env, kurbo::Affine::IDENTITY);
@@ -486,7 +733,7 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                     WrapperEffect::Transition(declaration) => {
                         // The owning site paints the transition around its
                         // whole instance; the declaration itself draws through.
-                        declaration.assert_owned();
+                        declaration.report_unowned();
                         node.child
                             .flush(renderer, ctx, child_env, kurbo::Affine::IDENTITY);
                     }
@@ -525,6 +772,7 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                             },
                         );
                     }
+                    #[cfg(feature = "menu")]
                     WrapperEffect::ContextMenu(value) => {
                         HydrolysisRenderer::apply_context_menu(
                             renderer,
@@ -564,6 +812,7 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                             ctx,
                             child_env,
                             effect,
+                            &node.child,
                             |r, walk_env| {
                                 node.child.flush(r, ctx, walk_env, kurbo::Affine::IDENTITY);
                             },
@@ -573,6 +822,17 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                         HydrolysisRenderer::apply_focused(renderer, value, |r| {
                             node.child.flush(r, ctx, child_env, kurbo::Affine::IDENTITY);
                         });
+                    }
+                    WrapperEffect::FrameRate(value) => {
+                        let vote = renderer.read_signal(value.signal());
+                        if let Some(rate) = vote
+                            && !ctx.bounds().is_zero_area()
+                            && renderer.is_frame_rate_vote_visible(child_env)
+                        {
+                            renderer.record_app_frame_rate_vote(rate);
+                        }
+                        node.child
+                            .flush(renderer, ctx, child_env, kurbo::Affine::IDENTITY);
                     }
                     WrapperEffect::LifeCycle(effect) => {
                         // Flush the child first so reactive animation handles bind
@@ -585,56 +845,105 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                             hook.call();
                         }
                     }
+                    WrapperEffect::Task(effect) => {
+                        node.child
+                            .flush(renderer, ctx, child_env, kurbo::Affine::IDENTITY);
+                        effect.start_if_pending();
+                    }
                 }
                 renderer.pop_render_owner();
             }
-            Self::SceneView(node) => {
+            #[cfg(hydrolysis_canvas)]
+            Self::Canvas(node) => {
                 renderer.state.counters.recorded_view_contents += 1;
-                // The drawing's own name and content, read every flush: content
-                // that follows a signal answers with what it currently draws.
                 let (content_label, content_value, wants_input) = {
-                    let content = node.content.borrow();
+                    let rt = node.runtime.borrow();
                     (
-                        content.accessibility_label(),
-                        content.accessibility_value(),
-                        content.wants_input_events(),
+                        rt.view.label().snapshot().map(|s| s.to_string()),
+                        rt.view.value().snapshot().map(|s| s.to_string()),
+                        rt.view.wants_input_events(),
                     )
                 };
                 renderer.push_render_owner(&node.accessibility_identity);
-                #[allow(
-                    clippy::let_unit_value,
-                    reason = "without the accessibility feature the stub returns (); with it the binding carries the focus id into the input-target registration below"
-                )]
-                let _focus_node = emit_graphics_image_accessibility(
+                #[cfg(feature = "accessibility")]
+                let focus_node = {
+                    let rt = node.runtime.borrow();
+                    emit_canvas_accessibility(
+                        renderer,
+                        Some(ctx),
+                        env,
+                        &rt.view,
+                        content_label,
+                        content_value,
+                        wants_input,
+                    )
+                };
+                #[cfg(not(feature = "accessibility"))]
+                {
+                    let rt = node.runtime.borrow();
+                    emit_canvas_accessibility(
+                        renderer,
+                        Some(ctx),
+                        env,
+                        &rt.view,
+                        content_label,
+                        content_value,
+                        wants_input,
+                    );
+                }
+                renderer.pop_render_owner();
+                renderer.program().program_mut().producer =
+                    Some(mount::ProducerContent::Canvas(mount::CanvasSource {
+                        runtime: Rc::clone(&node.runtime),
+                        bounds: ctx.bounds(),
+                        time: renderer.frame_instant(),
+                    }));
+                if wants_input {
+                    renderer.register_surface_input_target(
+                        ctx.bounds(),
+                        Rc::clone(&node.runtime),
+                        #[cfg(feature = "accessibility")]
+                        focus_node,
+                    );
+                }
+            }
+            #[cfg(hydrolysis_shader_paint)]
+            Self::ShaderPaint(node) => {
+                renderer.state.counters.recorded_view_contents += 1;
+                let (content_label, content_value) = {
+                    let rt = node.runtime.borrow();
+                    (
+                        rt.scene.label().snapshot().map(|s| s.to_string()),
+                        rt.scene.value().snapshot().map(|s| s.to_string()),
+                    )
+                };
+                renderer.push_render_owner(&node.accessibility_identity);
+                #[cfg(feature = "accessibility")]
+                let _ = emit_graphics_image_accessibility(
                     renderer,
                     Some(ctx),
                     env,
                     content_label,
                     content_value,
-                    wants_input,
+                    false,
+                );
+                #[cfg(not(feature = "accessibility"))]
+                emit_graphics_image_accessibility(
+                    renderer,
+                    Some(ctx),
+                    env,
+                    content_label,
+                    content_value,
+                    false,
                 );
                 renderer.pop_render_owner();
-                // The content re-records itself onto its keyed layer at
-                // `surface.update` every frame (#1324): the flush only
-                // presents the layer.
-                renderer.program().program_mut().producer =
-                    Some(mount::ProducerContent::Scene(mount::SceneContentSource {
-                        content: Rc::clone(&node.content),
-                        invalidator: Rc::clone(&node.invalidator),
-                        association: Rc::clone(&node.association),
+                renderer.program().program_mut().producer = Some(
+                    mount::ProducerContent::ShaderPaint(mount::ShaderPaintSource {
+                        runtime: Rc::clone(&node.runtime),
                         bounds: ctx.bounds(),
-                    }));
-                // Content that handles its own input receives the pointer,
-                // keyboard, IME and scroll events landing on its bounds, through
-                // the same routing an interactive `GpuContentView` uses.
-                if wants_input {
-                    renderer.register_surface_input_target(
-                        ctx.bounds(),
-                        Rc::clone(&node.content),
-                        #[cfg(feature = "accessibility")]
-                        _focus_node,
-                    );
-                }
+                        time: renderer.frame_instant(),
+                    }),
+                );
             }
             #[cfg(hydrolysis_gpu)]
             Self::GpuContent(node) => {
@@ -669,6 +978,7 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                         visible,
                     });
             }
+            #[cfg(waterui_feature = "effects")]
             Self::Filtered(node) => {
                 // Ancestor clips and opacity belong on the filtered mount
                 // itself — the engine's `Filter` covers the mount's whole
@@ -704,6 +1014,7 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                 // frame by frame, so this flush paints the field already
                 // clear — `begin_flush` first, metrics after (the order
                 // `List`/`Table` use).
+                #[cfg(any(feature = "text-field", feature = "secure-field"))]
                 node.surface.begin_flush(renderer, &handle);
                 let metrics = handle.metrics();
                 {
@@ -798,6 +1109,7 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                 }
                 // The focused-field clearance runs after recording, over
                 // the retained input targets.
+                #[cfg(any(feature = "text-field", feature = "secure-field"))]
                 node.surface.register_clearance(renderer, &handle);
                 // The indicators ride the surface's own frame, not the
                 // extended clip: they stay visible at the avoided edge.
@@ -848,6 +1160,7 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
     /// produce, and every registration goes through the no-bounds semantic
     /// path.
     #[cfg(feature = "accessibility")]
+    #[cfg(hydrolysis_cherenkov)]
     pub(crate) fn emit_accessibility(&self, renderer: &mut SemanticCore<E>, env: &Environment) {
         renderer.with_reader(self.core(), ReaderPhase::Record, |renderer| {
             self.emit_accessibility_inner(renderer, env);
@@ -863,6 +1176,7 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
         clippy::option_if_let_else,
         reason = "the if-let/else mirrors the control flow more clearly than the combinator chain here"
     )]
+    #[cfg(hydrolysis_cherenkov)]
     fn emit_accessibility_inner(&self, renderer: &mut SemanticCore<E>, env: &Environment) {
         match self {
             // A color fill carries no semantics.
@@ -870,7 +1184,21 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
             Self::Text(text) => {
                 renderer.push_accessibility_owner(&text.accessibility_identity);
                 let styled = renderer.read_signal(&text.content);
-                let text_node_id = TextNode::emit_accessibility(renderer, None, &styled, env);
+                let selectable = renderer.read_signal(&text.selectable);
+                if !selectable {
+                    let mut slot = text.selection_slot.borrow_mut();
+                    slot.anchor = 0;
+                    slot.focus = 0;
+                    slot.initialized = false;
+                }
+                let text_node_id = TextNode::emit_accessibility(
+                    renderer,
+                    None,
+                    &styled,
+                    selectable,
+                    &text.selection_slot,
+                    env,
+                );
                 let tap_spans = styled.tap_spans();
                 if !tap_spans.is_empty() {
                     let plain = styled.to_plain();
@@ -915,7 +1243,8 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
             Self::Retain(node) => node.child.emit_accessibility(renderer, env),
             Self::Env(node) => {
                 renderer.register_modal_scope(&node.env);
-                node.child.emit_accessibility(renderer, &node.env);
+                let env = renderer.accessibility_scope_walk_env(&node.env);
+                node.child.emit_accessibility(renderer, &env);
             }
             Self::Wrapper(node) => {
                 renderer.push_accessibility_owner(&node.accessibility_identity);
@@ -923,7 +1252,10 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                 match &node.effect {
                     WrapperEffect::GestureObserver(effect) => {
                         let claim = HydrolysisRenderer::emit_gesture_observer_accessibility(
-                            renderer, child_env, effect,
+                            renderer,
+                            child_env,
+                            effect,
+                            &node.child,
                         );
                         // The gesture's node claimed the naming scope: the
                         // content walks under the same shielded environment a
@@ -979,7 +1311,13 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                         }
                         if let Some(claim) = claim {
                             renderer.drain_claim_scope(claim.node_id, &claim.env);
-                            if claim.synthesized {
+                            if claim
+                                .env
+                                .get::<AccessibilityChildren>()
+                                .is_some_and(AccessibilityChildren::combines_descendants)
+                            {
+                                renderer.combine_accessibility_descendants(claim.node_id);
+                            } else if claim.synthesized {
                                 renderer.collapse_synthesized_claim(claim.node_id);
                             }
                         }
@@ -988,6 +1326,15 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                         HydrolysisRenderer::apply_focused_semantic(renderer, value, |r| {
                             node.child.emit_accessibility(r, child_env);
                         });
+                    }
+                    WrapperEffect::FrameRate(value) => {
+                        let vote = renderer.read_signal(value.signal());
+                        if let Some(rate) = vote
+                            && renderer.is_frame_rate_vote_visible(child_env)
+                        {
+                            renderer.record_app_frame_rate_vote(rate);
+                        }
+                        node.child.emit_accessibility(renderer, child_env);
                     }
                     WrapperEffect::OnKeyPress(handler) => {
                         renderer.push_key_handler_scope(child_env.clone(), Rc::clone(handler));
@@ -1002,6 +1349,30 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                             hook.call();
                         }
                     }
+                    WrapperEffect::Task(effect) => {
+                        node.child.emit_accessibility(renderer, child_env);
+                        effect.start_if_pending();
+                    }
+                    WrapperEffect::Sheet(effect) => {
+                        let presented = renderer.read_signal(effect.sheet.is_presented());
+                        let focus = renderer.hit_test.keyboard_focus.clone();
+                        if renderer.popup_menu.sheet_stack.report(
+                            &effect.marker,
+                            &effect.sheet,
+                            presented,
+                            focus,
+                        ) {
+                            let env = sheet_modal_environment(child_env, &effect.sheet);
+                            let mut slot = effect.content.borrow_mut();
+                            let layer = slot
+                                .get_or_insert_with(|| (effect.build_layer)(SheetLook::default()));
+                            layer.emit_accessibility(renderer, &env);
+                        } else {
+                            *effect.content.borrow_mut() = None;
+                            node.child.emit_accessibility(renderer, child_env);
+                        }
+                    }
+                    #[cfg(waterui_feature = "dialog")]
                     WrapperEffect::Dialog(effect) => {
                         // The walk reports to the same dialog stack the
                         // rendered flush does. The dialog on screen emits its
@@ -1017,52 +1388,78 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                             focus,
                         ) {
                             let env = dialog_modal_environment(child_env, &effect.dialog);
-                            effect
-                                .content
-                                .borrow_mut()
-                                .emit_accessibility(renderer, &env);
+                            let mut slot = effect.content.borrow_mut();
+                            let layer = slot
+                                .get_or_insert_with(|| (effect.build_layer)(DialogLook::default()));
+                            layer.emit_accessibility(renderer, &env);
                         } else {
                             node.child.emit_accessibility(renderer, child_env);
                         }
                     }
+                    #[cfg(waterui_feature = "snackbar")]
+                    WrapperEffect::SnackbarHost(effect) => {
+                        node.child.emit_accessibility(renderer, child_env);
+                        effect.emit_accessibility(renderer, child_env);
+                    }
                     WrapperEffect::Transition(declaration) => {
-                        declaration.assert_owned();
+                        declaration.report_unowned();
                         node.child.emit_accessibility(renderer, child_env);
                     }
                     _ => node.child.emit_accessibility(renderer, child_env),
                 }
                 renderer.pop_accessibility_owner();
             }
-            Self::SceneView(node) => {
+            #[cfg(hydrolysis_canvas)]
+            Self::Canvas(node) => {
                 let (content_label, content_value, wants_input) = {
-                    let content = node.content.borrow();
+                    let rt = node.runtime.borrow();
                     (
-                        content.accessibility_label(),
-                        content.accessibility_value(),
-                        content.wants_input_events(),
+                        rt.view.label().snapshot().map(|s| s.to_string()),
+                        rt.view.value().snapshot().map(|s| s.to_string()),
+                        rt.view.wants_input_events(),
                     )
                 };
                 renderer.push_accessibility_owner(&node.accessibility_identity);
-                let focus_node = emit_graphics_image_accessibility(
+                let focus_node = {
+                    let rt = node.runtime.borrow();
+                    emit_canvas_accessibility(
+                        renderer,
+                        None,
+                        env,
+                        &rt.view,
+                        content_label,
+                        content_value,
+                        wants_input,
+                    )
+                };
+                renderer.pop_accessibility_owner();
+                if wants_input {
+                    renderer.register_surface_input_target(
+                        kurbo::Rect::ZERO,
+                        Rc::clone(&node.runtime),
+                        focus_node,
+                    );
+                }
+            }
+            #[cfg(hydrolysis_shader_paint)]
+            Self::ShaderPaint(node) => {
+                let (content_label, content_value) = {
+                    let rt = node.runtime.borrow();
+                    (
+                        rt.scene.label().snapshot().map(|s| s.to_string()),
+                        rt.scene.value().snapshot().map(|s| s.to_string()),
+                    )
+                };
+                renderer.push_accessibility_owner(&node.accessibility_identity);
+                let _ = emit_graphics_image_accessibility(
                     renderer,
                     None,
                     env,
                     content_label,
                     content_value,
-                    wants_input,
+                    false,
                 );
                 renderer.pop_accessibility_owner();
-                if wants_input {
-                    // The semantic walk registers the same input target the
-                    // rendered flush would — there is no layout to bound it,
-                    // so it is a focus-bookkeeping slot (keyboard traversal,
-                    // `.focused`), not a hit rect.
-                    renderer.register_surface_input_target(
-                        kurbo::Rect::ZERO,
-                        Rc::clone(&node.content),
-                        focus_node,
-                    );
-                }
             }
             #[cfg(hydrolysis_gpu)]
             Self::GpuContent(node) => {
@@ -1084,6 +1481,7 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
             }
             // The filter is a paint concern: the semantic tree keeps the
             // child exactly as it emits on its own.
+            #[cfg(waterui_feature = "effects")]
             Self::Filtered(node) => {
                 node.child.emit_accessibility(renderer, &node.env);
             }
@@ -1122,20 +1520,7 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                     handle
                 };
                 let metrics = handle.metrics();
-                if let Some(controller) = &node.controller {
-                    let generation = renderer.read_signal(&controller.generation());
-                    if generation != node.applied_scroll_generation.get() {
-                        let request = renderer.read_signal(&controller.request());
-                        // The semantic domain has no frame pump to advance an
-                        // animation, so a request lands in place whether or
-                        // not it carries one.
-                        let _ = handle.scroll_to(
-                            f64::from(request.target().x),
-                            f64::from(request.target().y),
-                        );
-                        node.applied_scroll_generation.set(generation);
-                    }
-                }
+                apply_scroll_node_controller(node, renderer, &handle, false);
                 renderer.push_accessibility_owner(&node.accessibility_identity);
                 let scroll_accessibility_node =
                     crate::widgets::scroll::register_scroll_accessibility_node(
@@ -1168,6 +1553,37 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
     }
 }
 
+/// Records a transform wrapper: its frame layer follows `motion` — about
+/// `anchor`'s point in the wrapper's bounds, when the motion turns or
+/// scales — and the child records at rest in the frame. `slots` names each
+/// of the motion's axes for the animation controller, in
+/// [`LayerMotion::motions`] order.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a wrapper's context, environment, core, motion, anchor, child and slots are independent inputs"
+)]
+fn flush_transform_wrapper<E: crate::text::TextEngine, const SLOTS: usize>(
+    renderer: &mut HydrolysisRenderer<E>,
+    ctx: RenderContext,
+    env: &Environment,
+    core: &NodeCore<E>,
+    motion: &Rc<mount::motion::LayerMotion>,
+    anchor: Option<waterui_shape::style::Anchor>,
+    child: &RenderNode<E>,
+    slots: [usize; SLOTS],
+) {
+    if let Some(anchor) = anchor {
+        let pivot = anchor_point(ctx.bounds(), anchor);
+        motion.set_pivot(kurbo::Vec2::new(pivot.x, pivot.y));
+    }
+    for (axis, slot) in motion.motions().zip(slots) {
+        renderer.bind_motion(axis, &core.cell, slot);
+    }
+    renderer.program().program_mut().motion = Some(Rc::clone(motion));
+    child.flush(renderer, ctx, env, kurbo::Affine::IDENTITY);
+}
+
+#[cfg(feature = "navigation")]
 fn flush_navigation_transition_element<E: crate::text::TextEngine>(
     renderer: &mut HydrolysisRenderer<E>,
     ctx: RenderContext,
@@ -1180,7 +1596,7 @@ fn flush_navigation_transition_element<E: crate::text::TextEngine>(
     child.flush(renderer, ctx, env, kurbo::Affine::IDENTITY);
 }
 
-/// Records a GPU-backed leaf's per-flush semantics — a `GpuContentView`'s
+/// Records a GPU-backed leaf's per-flush semantics — a `GpuView`'s
 /// or an `ExternalFrameView`'s: the accessibility node, read off the view
 /// every flush, and, when the view takes input, the input target that
 /// routes pointer, keyboard and IME events landing on its bounds to it.
@@ -1204,6 +1620,13 @@ fn record_hosted_gpu<E, R>(
     #[cfg(not(feature = "accessibility"))]
     emit_graphics_image_accessibility(renderer, Some(ctx), env, label, value, wants_input);
     renderer.pop_render_owner();
+    // The HWUI painter hosts the view in a platform surface of its own,
+    // placed like any other platform view.
+    #[cfg(hydrolysis_hwui_gpu)]
+    {
+        let (table, placement) = runtime.borrow().placement();
+        renderer.register_platform_view_placement(ctx.bounds(), table, placement);
+    }
     if wants_input {
         renderer.register_surface_input_target(
             ctx.bounds(),
@@ -1217,7 +1640,7 @@ fn record_hosted_gpu<E, R>(
 /// The semantic walk's counterpart of [`record_hosted_gpu`]: the same
 /// accessibility node, and the same input target as a focus-bookkeeping
 /// slot — there is no layout to bound it, so it is not a hit rect.
-#[cfg(all(hydrolysis_gpu, feature = "accessibility"))]
+#[cfg(all(hydrolysis_cherenkov, hydrolysis_gpu, feature = "accessibility"))]
 fn emit_hosted_gpu_accessibility<E, R>(
     renderer: &mut SemanticCore<E>,
     env: &Environment,

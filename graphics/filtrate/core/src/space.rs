@@ -56,6 +56,7 @@ pub const FROM_SRGB_WGSL: &str = concat!(
 /// and convert around it. Extended values (negative components, values above
 /// one) stay extended through every conversion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 pub enum OperatingSpace {
     /// The linear working space, linear Display P3.
     #[default]

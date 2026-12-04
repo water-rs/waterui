@@ -23,7 +23,8 @@ use waterui_icons_codegen::icons::{
     FontFamily, IconEntry, IconModule, SvgConst, write_icon_module,
 };
 use waterui_icons_codegen::{
-    is_http_url, load_cached_text, resolve_source, rust_const_name, rust_fn_name,
+    is_directional_icon, is_http_url, load_cached_text, resolve_source, rust_const_name,
+    rust_fn_name,
 };
 
 /// Lucide icons version
@@ -186,15 +187,18 @@ fn generate_icons_rs(out_dir: &str, icons: &IconNodes) {
 
         let const_name = rust_const_name(icon_name);
         let path_const = format!("{const_name}_PATH");
-        let ctor = format!("crate::Svg::from_stroke_path({path_const}, 24.0, 24.0)");
+        let ctor = format!("crate::Icon::from_path({path_const}, 24.0, 24.0).stroked()");
+        // Lucide's `share` is a symmetric upward tray arrow; `share-2` is the directional graph.
+        let auto_mirror = icon_name != "share" && is_directional_icon(icon_name);
         entries.push(IconEntry {
             source_name: icon_name.clone(),
+            fn_name: rust_fn_name(icon_name),
+            auto_mirror,
             glyph: None,
             svg: Some(SvgConst {
                 path_const,
                 path_literal: format!("{path:?}"),
                 viewbox: None,
-                fn_name: rust_fn_name(icon_name),
                 ctor,
             }),
         });

@@ -3,7 +3,8 @@
 //! This module provides infrastructure for the `water preview` command:
 //!
 //! - `apple`: the in-process Apple preview binary (`AppKit` on macOS,
-//!   `UIKit` through Mac Catalyst for `--platform ios`)
+//!   headless `UIKit` on `aarch64-apple-ios-sim` for `--platform ios`)
+//! - `ios_sim`: headless iOS Simulator preview host and helper cache
 //! - `hydrolysis`: the desktop Hydrolysis preview binary, and
 //!   `hydrolysis_android`: the Android preview host's instrumentation
 //! - [`protocol`]: the `waterui_preview_*` export symbol naming
@@ -15,25 +16,137 @@
 pub(crate) mod apple;
 pub(crate) mod hydrolysis;
 pub(crate) mod hydrolysis_android;
+pub(crate) mod ios_sim;
 pub mod protocol;
 pub mod request;
 pub(crate) mod run;
+pub mod video;
+
+use std::path::{Path, PathBuf};
 
 use askama::Template;
+use eyre::{Result, bail};
 
 pub use apple::{
-    ApplePreviewBinary, ApplePreviewRequest, build_preview_with_apple, render_preview_with_apple,
+    ApplePreviewBinary, ApplePreviewRenderOptions, ApplePreviewRequest, build_preview_with_apple,
+    render_preview_with_apple,
 };
 pub use hydrolysis::{
-    HydrolysisPreviewEventKind, HydrolysisPreviewPointerButton, HydrolysisPreviewRequest,
-    HydrolysisPreviewScenario, HydrolysisPreviewScenarioEvent, HydrolysisPreviewTheme,
-    discover_hydrolysis_preview_exports, render_preview_with_hydrolysis,
-    test_preview_with_hydrolysis,
+    HydrolysisPreviewRequest, HydrolysisPreviewTheme, discover_hydrolysis_previews,
+    render_preview_with_hydrolysis, test_preview_with_hydrolysis,
 };
 
 pub use request::{
-    CliHydrolysisPreviewTheme, CliPreviewBackend, CliPreviewPlatform, PreviewRequest, PreviewTarget,
+    CliHydrolysisPreviewTheme, CliPreviewBackend, CliPreviewColorScheme, CliPreviewPlatform,
+    PreviewColorScheme, PreviewRequest, PreviewTarget,
 };
+pub use video::{DEFAULT_VIDEO_FPS, HardwareVideoEncoder, encode_raw_frame_stream_to_mp4};
+pub use waterui_preview_protocol::run::{
+    ScenarioEvent as PreviewScenarioEvent, ScenarioEventKind as PreviewEventKind,
+    ScenarioPointerButton as PreviewPointerButton,
+};
+
+/// Video recording output options (`--video` and `--fps`) shared by
+/// `water preview --scenario` and `water preview test`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewVideoOptions {
+    /// Destination `.mp4` path.
+    output_path: PathBuf,
+    /// Fixed sampling frame rate in frames per second (strictly positive).
+    fps: u32,
+}
+
+impl PreviewVideoOptions {
+    /// Validates and constructs video output options (`fps` defaults to [`DEFAULT_VIDEO_FPS`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `fps` is zero.
+    pub fn new(output_path: PathBuf, fps: u32) -> Result<Self> {
+        if fps == 0 {
+            bail!("`--fps` must be greater than zero.");
+        }
+        Ok(Self { output_path, fps })
+    }
+
+    /// Destination `.mp4` path.
+    #[must_use]
+    pub fn output_path(&self) -> &Path {
+        &self.output_path
+    }
+
+    /// Fixed sampling frame rate in frames per second.
+    #[must_use]
+    pub const fn fps(&self) -> u32 {
+        self.fps
+    }
+}
+
+/// Interactive capture scenario shared by Hydrolysis and Apple previews.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreviewScenario {
+    /// Capture timestamps in milliseconds from scenario start for PNG frames.
+    captures_ms: Vec<u64>,
+    /// Input events sorted by timestamp.
+    events: Vec<PreviewScenarioEvent>,
+    /// Directory receiving `frame-XXXXms.png` captures, when PNG output is requested.
+    output_dir: Option<PathBuf>,
+    /// Optional explicit timeline duration in milliseconds for video recording.
+    duration_ms: Option<u64>,
+    /// Optional hardware-encoded MP4 output configuration.
+    video: Option<PreviewVideoOptions>,
+}
+
+impl PreviewScenario {
+    /// Constructs a scenario replaying `events` and producing PNG frames in
+    /// `output_dir` and/or a hardware-encoded MP4 video via `video`.
+    #[must_use]
+    pub const fn new(
+        captures_ms: Vec<u64>,
+        events: Vec<PreviewScenarioEvent>,
+        output_dir: Option<PathBuf>,
+        duration_ms: Option<u64>,
+        video: Option<PreviewVideoOptions>,
+    ) -> Self {
+        Self {
+            captures_ms,
+            events,
+            output_dir,
+            duration_ms,
+            video,
+        }
+    }
+
+    /// Capture timestamps in milliseconds from scenario start.
+    #[must_use]
+    pub fn captures_ms(&self) -> &[u64] {
+        &self.captures_ms
+    }
+
+    /// Input events sorted by timestamp.
+    #[must_use]
+    pub fn events(&self) -> &[PreviewScenarioEvent] {
+        &self.events
+    }
+
+    /// Directory where PNG frames are written, if requested.
+    #[must_use]
+    pub fn output_dir(&self) -> Option<&Path> {
+        self.output_dir.as_deref()
+    }
+
+    /// Explicit scenario duration in milliseconds for video recording, if set.
+    #[must_use]
+    pub const fn duration_ms(&self) -> Option<u64> {
+        self.duration_ms
+    }
+
+    /// Hardware-encoded MP4 output options, if video recording is requested.
+    #[must_use]
+    pub const fn video(&self) -> Option<&PreviewVideoOptions> {
+        self.video.as_ref()
+    }
+}
 
 /// Source used to produce a preview view — an existing `#[preview]` export
 /// or an inline `WaterUI` expression. Shared by every preview backend.
@@ -44,6 +157,36 @@ pub enum PreviewSource<'a> {
     Symbol(&'a str),
     /// Inline Rust expression returning `impl View`.
     Expression(&'a str),
+}
+
+/// Resolves the logical `(width, height)` frame to render at.
+///
+/// When the caller did not pass an explicit `--frame` override and `source`
+/// names a `#[preview]` symbol whose `.wmeta` record declares a
+/// `#[preview(width = ..., height = ...)]` frame size, that declared frame
+/// size wins over the default fallback `(width, height)`.
+pub(crate) fn effective_preview_frame(
+    symbols: &crate::artifact_symbols::ArtifactSymbols,
+    source: PreviewSource<'_>,
+    explicit_frame: bool,
+    width: f32,
+    height: f32,
+) -> Result<(f32, f32)> {
+    if explicit_frame {
+        return Ok((width, height));
+    }
+    let PreviewSource::Symbol(symbol) = source else {
+        return Ok((width, height));
+    };
+    let records = symbols.preview_records()?;
+    if let Some(frame) = records
+        .iter()
+        .find(|record| record.symbol() == symbol)
+        .and_then(waterui_meta::PreviewMeta::frame_size)
+    {
+        return Ok(frame);
+    }
+    Ok((width, height))
 }
 
 /// The `preview_target.rs` template every generated preview binary's
@@ -63,6 +206,7 @@ pub(crate) struct PreviewTargetTemplate<'a> {
     crate_name_ident: &'a str,
     preview_theme_style: Option<&'a str>,
     semantic_automation_body: Option<&'a str>,
+    offscreen_semantic_test: bool,
 }
 
 impl<'a> PreviewTargetTemplate<'a> {
@@ -75,6 +219,7 @@ impl<'a> PreviewTargetTemplate<'a> {
             crate_name_ident,
             None,
             None,
+            false,
         )
     }
 
@@ -85,6 +230,7 @@ impl<'a> PreviewTargetTemplate<'a> {
         crate_name_ident: &'a str,
         theme_style: &'a str,
         automation_body: Option<&'a str>,
+        offscreen_semantic_test: bool,
     ) -> Self {
         Self::new(
             "Hydrolysis",
@@ -93,6 +239,7 @@ impl<'a> PreviewTargetTemplate<'a> {
             crate_name_ident,
             Some(theme_style),
             automation_body,
+            offscreen_semantic_test,
         )
     }
 
@@ -103,6 +250,7 @@ impl<'a> PreviewTargetTemplate<'a> {
         crate_name_ident: &'a str,
         preview_theme_style: Option<&'a str>,
         semantic_automation_body: Option<&'a str>,
+        offscreen_semantic_test: bool,
     ) -> Self {
         let (expression_mode, preview_symbol, preview_expression) = match source {
             PreviewSource::Symbol(symbol) => (false, symbol, ""),
@@ -117,6 +265,47 @@ impl<'a> PreviewTargetTemplate<'a> {
             crate_name_ident,
             preview_theme_style,
             semantic_automation_body,
+            offscreen_semantic_test,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use askama::Template as _;
+
+    use super::{PreviewSource, PreviewTargetTemplate};
+
+    #[test]
+    fn offscreen_preview_target_template_wires_hdr_recording() {
+        let rendered = PreviewTargetTemplate::hydrolysis(
+            PreviewSource::Symbol("waterui_preview_demo"),
+            "demo_app",
+            "hydrolysis_m3::Material3::defaults()",
+            Some("let _ = app.snapshot();"),
+            true,
+        )
+        .render()
+        .expect("render offscreen preview target template");
+        assert!(rendered.contains("hdr: bool"));
+        assert!(rendered.contains(".hdr(hdr)"));
+        assert!(rendered.contains("RawFrameStreamWriter::create_hdr"));
+        assert!(rendered.contains("start_hdr_frame_recording"));
+        assert!(rendered.contains("write_hdr_frame_f32"));
+    }
+
+    #[test]
+    fn hydrolysis_preview_target_template_extracts_env_via_into_parts() {
+        let rendered = PreviewTargetTemplate::hydrolysis(
+            PreviewSource::Symbol("waterui_preview_demo"),
+            "demo_app",
+            "hydrolysis_m3::Material3::defaults()",
+            None,
+            false,
+        )
+        .render()
+        .expect("render hydrolysis preview target template");
+        assert!(rendered.contains("demo_app::app(env).into_parts().into_env()"));
+        assert!(!rendered.contains("demo_app::app(env).env"));
     }
 }

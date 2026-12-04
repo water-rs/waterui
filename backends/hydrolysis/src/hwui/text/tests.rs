@@ -6,8 +6,8 @@ use super::{
     HwuiTextLayout, PackedRequest, PlatformText, ShapeRequest, TextAlignment, TextLayoutIds,
     TextRun, Utf16Index, decode_reply, unpack_position, unpack_range,
 };
-use waterui_graphics::draw::TextLayoutId;
-use waterui_graphics::draw::kurbo::Rect;
+use cherenkov_record::TextLayoutId;
+use cherenkov_record::kurbo::Rect;
 
 use crate::hwui::HwuiError;
 use crate::hwui::buffer::CommandBuffer;
@@ -763,4 +763,162 @@ fn the_shared_renderer_shapes_through_the_platform_engine() {
     );
     // é: bytes 0..2, unit 0; 🌊: bytes 2..6, units 1..3; a: byte 6, unit 3.
     assert_eq!(layout.hit_test(31.0, 5.0), position(6));
+}
+
+/// Canvas text on the HWUI target: the platform lays the text out, the
+/// registration leases that platform layout under its own id, and the box
+/// it reports is the platform's.
+#[test]
+fn canvas_text_registers_the_platform_layout_it_leases() {
+    use std::rc::Rc;
+
+    use waterui_core::layout::Point;
+    use waterui_graphics::canvas::TextPlacement;
+    use waterui_text::styled::StyledStr;
+
+    use cherenkov_record::SurfaceId;
+
+    use crate::hwui::{HwuiResources, HwuiSurface};
+    use crate::renderer::mount::hwui::HwuiHost;
+
+    let provider = Arc::new(Mono::default());
+    let ids = TextLayoutIds::new();
+    let service = Arc::new(crate::text::TextService::new(
+        crate::text::HwuiTextEngine::new(
+            Arc::clone(&provider),
+            ids,
+            crate::text::FontFamilyResolution::Strict,
+        ),
+    ));
+    let surface = HwuiSurface::new(SurfaceId::new(9), || {}).expect("an empty root encodes");
+    let backend = Rc::new(HwuiResources::new(
+        Box::new(crate::hwui::platform::tests::Fake::default()),
+        surface.encoder().registry().clone(),
+        surface.encoder().effects().clone(),
+    ));
+    let host = HwuiHost::new(
+        backend,
+        Rc::new(cherenkov_record::MaterialRegistry::default()),
+        Arc::new(|| {}),
+    );
+    <crate::hwui::HwuiTarget as crate::renderer::mount::target::LayerTarget<_>>::install_text(
+        &host, &service,
+    );
+    let resources = <crate::hwui::HwuiTarget as crate::renderer::mount::target::LayerTarget<
+        crate::text::HwuiTextEngine<Mono>,
+    >>::resources(&host)
+    .waterui();
+    let env = crate::renderer::tests::test_environment();
+
+    let text = |text: &str| StyledStr::plain(text.to_owned());
+    let registered = resources
+        .text(
+            text("hello 你好"),
+            TextPlacement::at(Point::zero()),
+            env.clone(),
+        )
+        .expect("the platform lays the text out")
+        .expect("a text with lines draws");
+    // Mono is 10 px per UTF-16 unit: "hello 你好" is eight units.
+    assert!((registered.size().width - 80.0).abs() < f32::EPSILON);
+    assert!(registered.size().height > 0.0);
+    assert_eq!(
+        provider.texts.lock().unwrap().len(),
+        1,
+        "the platform laid out the one text, and the registration leases that layout"
+    );
+
+    assert!(
+        resources
+            .text(text(""), TextPlacement::at(Point::zero()), env)
+            .expect("empty text registers")
+            .is_none(),
+        "no lines, nothing to draw"
+    );
+}
+
+#[test]
+fn wrap_width_packs_unbounded_or_refuses_non_finite_and_negative() {
+    use super::wire::UNBOUNDED;
+
+    let runs = [run(0..3)];
+    let unbounded = packed(&ShapeRequest::new("abc", &runs, run(0..0))).unwrap();
+    assert!(
+        (unbounded.max_width() - UNBOUNDED).abs() < f32::EPSILON,
+        "None max_width must pack as UNBOUNDED"
+    );
+
+    let finite = packed(&{
+        let mut literal = ShapeRequest::new("abc", &runs, run(0..0));
+        literal.set_max_width(Some(0.0));
+        literal
+    })
+    .unwrap();
+    assert!(finite.max_width().abs() < f32::EPSILON);
+
+    for invalid in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -1.0] {
+        let mut literal = ShapeRequest::new("abc", &runs, run(0..0));
+        literal.set_max_width(Some(invalid));
+        let error = packed(&literal).unwrap_err();
+        assert!(
+            error.to_string().contains("wrap width"),
+            "{invalid}: {error}"
+        );
+    }
+}
+
+#[test]
+fn hwui_text_engine_treats_non_finite_max_width_as_unbounded() {
+    use core::num::NonZeroUsize;
+
+    use waterui_core::layout::HorizontalAlignment;
+    use waterui_text::styled::StyledStr;
+
+    use super::wire::UNBOUNDED;
+    use crate::renderer::tests::test_environment;
+    use crate::text::{
+        FontFamilyResolution, HwuiTextEngine, TextEngine as _, TextService,
+        resolve_text_layout_input,
+    };
+
+    let provider = Arc::new(Mono::default());
+    let ids = TextLayoutIds::new();
+    let engine = HwuiTextEngine::new(
+        Arc::clone(&provider),
+        ids.clone(),
+        FontFamilyResolution::Strict,
+    );
+    let service = TextService::new(HwuiTextEngine::new(
+        Arc::clone(&provider),
+        ids,
+        FontFamilyResolution::Strict,
+    ));
+    let env = test_environment();
+    let styled = StyledStr::plain("Thin".to_owned());
+    let input = resolve_text_layout_input(&styled, HorizontalAlignment::Leading, &env);
+
+    for width in [Some(f32::INFINITY), Some(f32::NAN)] {
+        let layout = engine.shape(&input, width);
+        assert_eq!(layout.line_count(), 1);
+        assert!((layout.bounds().width() - 40.0).abs() < f64::EPSILON);
+
+        let limited = engine.shape_limited(&input, width, NonZeroUsize::new(1).unwrap(), |_, _| {
+            unreachable!("HwuiTextEngine handles max_lines directly")
+        });
+        assert_eq!(limited.line_count(), 1);
+        assert!((limited.bounds().width() - 40.0).abs() < f64::EPSILON);
+    }
+
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    for request in requests.iter() {
+        assert!((request.max_width() - UNBOUNDED).abs() < f32::EPSILON);
+    }
+    drop(requests);
+
+    // `TextService` treats `Some(f32::INFINITY)` and `None` as the same unbounded cache key.
+    let unconstrained = service.shape(&input, None);
+    let infinity = service.shape(&input, Some(f32::INFINITY));
+    assert_eq!(unconstrained.layout_id(), infinity.layout_id());
+    assert_eq!(provider.requests.lock().unwrap().len(), 5);
 }

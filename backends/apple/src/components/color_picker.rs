@@ -14,18 +14,17 @@ use alloc::string::String;
 use core::cell::{Cell, RefCell};
 
 use cocoa_ui::{PlatformView, Rect, Retained, view};
-use waterui::component::form::picker::color::ColorPickerConfig;
-use waterui::graphics::color::{Color, Working, WorkingColor, srgb_to_linear, working};
-use waterui::reactive::{Computed, Signal};
-use waterui::text::StyledStr;
-use waterui_core::interaction::Disabled;
+use nami::{Computed, Signal};
+use waterui_backend_core::form::picker::color::ColorPickerConfig;
 use waterui_core::layout::{
     LayoutError, ProposalSize, Rect as LayoutRect, ResolvedExtent, Size, StretchAxis, SubView,
     ViewDimensions,
 };
+use waterui_graphics::color::{Color, Working, WorkingColor, srgb_to_linear, working};
+use waterui_interaction::interaction::Disabled;
+use waterui_text::StyledStr;
 
-use crate::contract::{Mounted, NativeLeaf};
-use crate::dispatch::Dispatcher;
+use crate::contract::{Held, Mounted, NativeLeaf};
 use crate::proposal;
 
 #[cfg(target_os = "macos")]
@@ -41,6 +40,7 @@ mod platform {
     pub(super) use cocoa_ui::uikit::{color_well as well_colors, colors};
 }
 
+use crate::contract::RenderContext;
 use platform::{ColorWell, HostView};
 
 /// The gap between the leading label and the well.
@@ -138,16 +138,18 @@ fn to_working(rgba: cocoa_ui::Rgba, headroom: f64) -> WorkingColor {
 
 /// The well's current color on `AppKit`.
 #[cfg(target_os = "macos")]
-fn read_well_color(well: &ColorWell, support_hdr: bool) -> WorkingColor {
+fn read_well_color(well: &ColorWell, support_hdr: bool) -> Option<WorkingColor> {
     let color = well.color();
     let (base, headroom) = if support_hdr {
         platform::colors::sdr_base_and_headroom(&color)
     } else {
         (color, 0.0)
     };
-    let rgba = platform::colors::srgb_components(&base)
-        .expect("NSColorWell returned a color with no sRGB form");
-    to_working(rgba, headroom)
+    let rgba = platform::colors::srgb_components(&base);
+    if rgba.is_none() {
+        tracing::error!("NSColorWell returned a color with no sRGB form; the pick is ignored");
+    }
+    rgba.map(|rgba| to_working(rgba, headroom))
 }
 
 /// The `UIKit` variant; `UIColorWell.selectedColor` may be `nil`, which
@@ -160,9 +162,13 @@ fn read_well_color(well: &ColorWell, support_hdr: bool) -> Option<WorkingColor> 
     } else {
         (color, 0.0)
     };
-    let rgba = platform::well_colors::srgb_components(&base)
-        .expect("UIColorWell returned a color that cannot convert to sRGB");
-    Some(to_working(rgba, headroom))
+    let rgba = platform::well_colors::srgb_components(&base);
+    if rgba.is_none() {
+        tracing::error!(
+            "UIColorWell returned a color that cannot convert to sRGB; the pick is ignored"
+        );
+    }
+    rgba.map(|rgba| to_working(rgba, headroom))
 }
 
 /// The leaf's live state, shared between the watchers, the layout face and
@@ -300,7 +306,7 @@ impl SubView for ColorPickerSubView {
 /// on every `Color` the binding emits, as `WuiColorPicker` does.
 fn bind_value_well(
     leaf: &mut NativeLeaf,
-    value: &waterui::reactive::Binding<Color>,
+    value: &nami::Binding<Color>,
     state: &Rc<RefCell<ColorPickerState>>,
     env: &waterui_backend_core::Environment,
     support_hdr: bool,
@@ -336,103 +342,103 @@ fn bind_value_well(
     });
 }
 
-/// Installs the `color_picker` handler on the dispatcher:
+/// The `color_picker` realization:
 /// `Native<ColorPickerConfig>` maps to a container view with the label
 /// child and the platform color well.
-pub fn install(dispatcher: &mut Dispatcher) {
-    dispatcher.register_native::<ColorPickerConfig>(|config, ctx| {
-        let mtm = ctx.mtm();
-        let host = HostView::new(mtm, Rect::ZERO);
-        let well = Rc::new(ColorWell::new(mtm));
-        let host_view: &PlatformView = &host;
-        cocoa_ui::view::add_subview(host_view, well.view());
-        #[cfg(target_os = "macos")]
-        well.set_supports_alpha(config.support_alpha(), mtm);
-        #[cfg(target_os = "ios")]
-        well.set_supports_alpha(config.support_alpha());
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "NativeBackend hands each payload by value"
+)]
+pub fn realize_color_picker_config(
+    config: ColorPickerConfig<Held>,
+    ctx: &RenderContext<'_>,
+) -> NativeLeaf {
+    let mtm = ctx.mtm();
+    let host = HostView::new(mtm, Rect::ZERO);
+    let well = Rc::new(ColorWell::new(mtm));
+    let host_view: &PlatformView = &host;
+    cocoa_ui::view::add_subview(host_view, well.view());
+    #[cfg(target_os = "macos")]
+    well.set_supports_alpha(config.support_alpha(), mtm);
+    #[cfg(target_os = "ios")]
+    well.set_supports_alpha(config.support_alpha());
 
-        // The sync flag is shared with the state installed below.
-        let syncing = Rc::new(Cell::new(false));
-        let support_hdr = config.support_hdr();
+    // The sync flag is shared with the state installed below.
+    let syncing = Rc::new(Cell::new(false));
+    let support_hdr = config.support_hdr();
 
-        // Well → binding: a picked color reads back as a WorkingColor with
-        // linear Display-P3 channels and HDR headroom already encoded.
-        let action = well.install_action({
-            let well = Rc::clone(&well);
-            let syncing = Rc::clone(&syncing);
-            let value = config.value().clone();
-            move || {
-                if syncing.get() {
-                    return;
-                }
-                #[cfg(target_os = "macos")]
-                let resolved = read_well_color(&well, support_hdr);
-                #[cfg(target_os = "ios")]
-                let Some(resolved) = read_well_color(&well, support_hdr) else {
-                    return;
-                };
-                value.set(Color::new(Working(resolved)));
+    // Well → binding: a picked color reads back as a WorkingColor with
+    // linear Display-P3 channels and HDR headroom already encoded.
+    let action = well.install_action({
+        let well = Rc::clone(&well);
+        let syncing = Rc::clone(&syncing);
+        let value = config.value().clone();
+        move || {
+            if syncing.get() {
+                return;
             }
-        });
-
-        // The label is always mounted — a hidden one collapses to zero
-        // size, matching `WuiColorPicker`'s always-present `labelView`.
-        let label = ctx
-            .render(waterui_backend_core::AnyView::new(config.label().clone()))
-            .mount(host_view);
-        // The semantic text is announced on the well itself.
-        cocoa_ui::view::hide_from_accessibility(label.view());
-
-        let state = Rc::new(RefCell::new(ColorPickerState {
-            well,
-            label: Some(label),
-            syncing,
-            color_guard: None,
-            _action: action,
-        }));
-
-        host.set_layout_handler({
-            let state = Rc::clone(&state);
-            move |view| {
-                layout_children(view, proposal::response(view), &state.borrow());
-            }
-        });
-
-        let mut leaf = NativeLeaf::new(
-            host_view,
-            ColorPickerSubView {
-                state: Rc::clone(&state),
-            },
-        );
-
-        // Binding → well: each `Color` the binding produces is resolved in
-        // this environment and observed — `observeColor` re-arming on every
-        // `Color` the binding emits, as `WuiColorPicker` does.
-        bind_value_well(&mut leaf, config.value(), &state, ctx.env(), support_hdr);
-
-        // The label's semantic text is announced on the well.
-        let accessibility_label = config.label().accessibility_label();
-        leaf.bind(&accessibility_label, {
-            let state = Rc::clone(&state);
-            move |styled| {
-                cocoa_ui::view::set_accessibility_label(
-                    state.borrow().well.view(),
-                    &accessibility_text(&styled),
-                );
-            }
-        });
-
-        // A disabled subtree must not respond to input.
-        if let Some(disabled) = ctx.env().get::<Disabled>() {
-            leaf.bind(disabled.signal(), {
-                let state = Rc::clone(&state);
-                move |is_disabled: bool| state.borrow().well.set_enabled(!is_disabled)
-            });
+            let Some(resolved) = read_well_color(&well, support_hdr) else {
+                return;
+            };
+            value.set(Color::new(Working(resolved)));
         }
-
-        leaf.keep(state);
-        leaf
     });
+
+    // The label is always mounted — a hidden one collapses to zero
+    // size, matching `WuiColorPicker`'s always-present `labelView`.
+    let label = ctx.realize(config.label().build()).mount(host_view);
+    // The semantic text is announced on the well itself.
+    cocoa_ui::view::hide_from_accessibility(label.view());
+
+    let state = Rc::new(RefCell::new(ColorPickerState {
+        well,
+        label: Some(label),
+        syncing,
+        color_guard: None,
+        _action: action,
+    }));
+
+    host.set_layout_handler({
+        let state = Rc::clone(&state);
+        move |view| {
+            layout_children(view, proposal::response(view), &state.borrow());
+        }
+    });
+
+    let mut leaf = NativeLeaf::new(
+        host_view,
+        ColorPickerSubView {
+            state: Rc::clone(&state),
+        },
+    );
+
+    // Binding → well: each `Color` the binding produces is resolved in
+    // this environment and observed — `observeColor` re-arming on every
+    // `Color` the binding emits, as `WuiColorPicker` does.
+    bind_value_well(&mut leaf, config.value(), &state, ctx.env(), support_hdr);
+
+    // The label's semantic text is announced on the well.
+    let accessibility_label = config.label().accessibility_label();
+    leaf.bind(&accessibility_label, {
+        let state = Rc::clone(&state);
+        move |styled| {
+            cocoa_ui::view::set_accessibility_label(
+                state.borrow().well.view(),
+                &accessibility_text(&styled),
+            );
+        }
+    });
+
+    // A disabled subtree must not respond to input.
+    if let Some(disabled) = ctx.env().get::<Disabled>() {
+        leaf.bind(disabled.signal(), {
+            let state = Rc::clone(&state);
+            move |is_disabled: bool| state.borrow().well.set_enabled(!is_disabled)
+        });
+    }
+
+    leaf.keep(state);
+    leaf
 }
 
 #[cfg(test)]

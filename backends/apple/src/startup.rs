@@ -7,17 +7,28 @@
 //! mailbox pump needs the executor that was just installed).
 
 use alloc::boxed::Box;
+#[cfg(feature = "inspector")]
+use alloc::sync::Arc;
 
-use waterui::inspector::InspectorRuntime;
+#[cfg(feature = "inspector")]
+use waterui_backend_core::inspector::InspectorRuntime;
+#[cfg(feature = "inspector")]
+use waterui_backend_core::task::RuntimeProbe;
 
-/// The environment variable a launcher sets to name the level the application
-/// logs at — `water run --logs <level>` writes it.
-const LOG_LEVEL_ENV: &str = "WATERUI_LOG";
+#[cfg(feature = "inspector")]
+use waterui_backend_core::log::{LOG_LEVEL_ENV, env_filter};
 
 /// One-time process startup. Returns the inspector runtime when the
 /// environment asked for one, for [`crate::entry`] to install.
+#[cfg(feature = "inspector")]
 pub fn initialize() -> Option<InspectorRuntime> {
     initialize_inner(false)
+}
+
+/// One-time process startup without inspector instrumentation.
+#[cfg(not(feature = "inspector"))]
+pub fn initialize() {
+    initialize_inner();
 }
 
 /// [`initialize`] for the preview entry: identical bring-up, plus the
@@ -30,42 +41,81 @@ pub fn initialize() -> Option<InspectorRuntime> {
 /// process is a bug, and the panic hook, subscriber and executor
 /// installs inside make it fail the same loud way a repeated
 /// [`initialize`] does.
-#[cfg(preview_entry)]
+#[cfg(all(preview_entry, feature = "inspector"))]
 pub fn initialize_for_preview() -> Option<InspectorRuntime> {
     initialize_inner(true)
 }
 
-/// One-time process startup. Returns the inspector runtime when the
-/// environment asked for one, for [`crate::entry`] to install.
-fn initialize_inner(stderr: bool) -> Option<InspectorRuntime> {
-    ignore_sigpipe();
-    let inspector = waterui::inspector::maybe_init_from_env("apple");
+/// [`initialize`] for the preview entry without inspector instrumentation.
+#[cfg(all(preview_entry, not(feature = "inspector")))]
+pub fn initialize_for_preview() {
+    initialize_inner();
+}
 
+fn install_process_base() {
+    ignore_sigpipe();
     std::panic::set_hook(Box::new(|info| {
         tracing_panic::panic_hook(info);
     }));
-    init_tracing(
-        inspector
-            .as_ref()
-            .map(waterui::inspector::InspectorRuntime::tracing_layer),
-        stderr,
-    );
+}
 
-    executor_core::init_global_executor(native_executor::NativeExecutor::new());
-    let main_executor = native_executor::NativeMainExecutor::new()
-        .expect("waterui_apple_main runs on the platform main thread");
-    executor_core::init_local_executor(waterui::task::monitored_local_executor_with_probes(
+thread_local! {
+    // Keeps the main-thread runtime context (such as Tokio's `EnterGuard`)
+    // entered after `initialize` returns control to AppKit / UIKit.
+    static MAIN_THREAD_CONTEXT: core::cell::RefCell<
+        Option<waterui_backend_core::task::MainThreadContextGuard>,
+    > = const { core::cell::RefCell::new(None) };
+}
+
+fn install_executors(#[cfg(feature = "inspector")] inspector: Option<&InspectorRuntime>) {
+    let context_guard = waterui_backend_core::task::init_main_thread_runtime();
+    MAIN_THREAD_CONTEXT.with(|slot| {
+        *slot.borrow_mut() = Some(context_guard);
+    });
+    // Without the main executor nothing the app declares can run, so the
+    // app cannot launch: the failure is logged and ends the process.
+    let Some(main_executor) = native_executor::NativeMainExecutor::new() else {
+        tracing::error!(
+            "the main-thread executor is unavailable off the platform main thread; \
+             the app cannot launch"
+        );
+        std::process::exit(1);
+    };
+    #[cfg(feature = "inspector")]
+    let local_executor = waterui_backend_core::task::monitored_local_executor_with_probes(
         main_executor,
         display_refresh_rate(),
         inspector
             .as_ref()
-            .map(waterui::inspector::InspectorRuntime::runtime_probe),
-    ));
+            .map(|inspector| inspector.task_probe() as Arc<dyn RuntimeProbe>),
+    );
+    #[cfg(not(feature = "inspector"))]
+    let local_executor =
+        waterui_backend_core::task::monitored_local_executor(main_executor, display_refresh_rate());
+    executor_core::init_local_executor(local_executor);
 
     // The listener's mailbox pump needs the executor installed above.
     waterui_locale::start_system_locale_listener();
+}
 
+/// One-time process startup. Returns the inspector runtime when the
+/// environment asked for one, for [`crate::entry`] to install.
+#[cfg(feature = "inspector")]
+fn initialize_inner(stderr: bool) -> Option<InspectorRuntime> {
+    install_process_base();
+    let inspector = waterui_backend_core::inspector::maybe_init_from_env("apple");
+    init_tracing(
+        inspector.as_ref().map(InspectorRuntime::tracing_layer),
+        stderr,
+    );
+    install_executors(inspector.as_ref());
     inspector
+}
+
+#[cfg(not(feature = "inspector"))]
+fn initialize_inner() {
+    install_process_base();
+    install_executors();
 }
 
 /// Rust's own `lang_start` ignores `SIGPIPE`; a cdylib loaded by a foreign
@@ -79,15 +129,15 @@ fn ignore_sigpipe() {
         assert_ne!(
             previous,
             libc::SIG_ERR,
-            "libc::signal(SIGPIPE, SIG_IGN) failed"
+            "`signal(SIGPIPE, SIG_IGN)` cannot fail: SIGPIPE is a valid, catchable signal"
         );
     }
 }
 
 /// The refresh rate of the displays this host drives, for the executor's
 /// frame budget.
-fn display_refresh_rate() -> waterui::task::RefreshRate {
-    use waterui::task::RefreshRate;
+fn display_refresh_rate() -> waterui_backend_core::task::RefreshRate {
+    use waterui_backend_core::task::RefreshRate;
 
     // Metadata the platform does not expose is not a fault of the app: the
     // budget only scales stall diagnostics, so it takes the nominal rate.
@@ -114,7 +164,9 @@ fn max_frames_per_second() -> Option<core::num::NonZeroU32> {
     use cocoa_ui::MainThreadMarker;
     use cocoa_ui::objc2_app_kit::NSScreen;
 
-    let mtm = MainThreadMarker::new().expect("startup runs on the main thread");
+    let mtm = MainThreadMarker::new().expect(
+        "`initialize` runs after the main-thread executor was installed, on the main thread",
+    );
     NSScreen::screens(mtm)
         .iter()
         .map(|screen| screen.maximumFramesPerSecond())
@@ -136,7 +188,9 @@ fn max_frames_per_second() -> Option<core::num::NonZeroU32> {
     use cocoa_ui::MainThreadMarker;
     use cocoa_ui::objc2_ui_kit::UIScreen;
 
-    let mtm = MainThreadMarker::new().expect("startup runs on the main thread");
+    let mtm = MainThreadMarker::new().expect(
+        "`initialize` runs after the main-thread executor was installed, on the main thread",
+    );
     // `screens` is deprecated in favour of scene-session discovery, but at
     // startup no scene session exists yet — this is the only API that can
     // answer inside this window.
@@ -154,27 +208,12 @@ fn max_frames_per_second() -> Option<core::num::NonZeroU32> {
         })
 }
 
-/// The `tracing` filter this process runs with: `RUST_LOG` wins outright,
-/// otherwise `WATERUI_LOG` names the level and the graphics stack stays at
-/// `error`.
-fn env_filter() -> tracing_subscriber::EnvFilter {
-    use tracing_subscriber::EnvFilter;
-
-    if let Ok(filter) = EnvFilter::try_from_default_env() {
-        return filter;
-    }
-    let level = std::env::var(LOG_LEVEL_ENV).unwrap_or_else(|_| String::from("error"));
-    EnvFilter::try_new(format!(
-        "{level},wgpu_core=error,wgpu_hal=error,naga=error,metal=error"
-    ))
-    .unwrap_or_else(|error| panic!("{LOG_LEVEL_ENV}={level:?} is not a tracing level: {error}"))
-}
-
 /// Sends `tracing` records to `os_log`, plus stderr when `WATERUI_LOG` asked
 /// for a level — a physical iOS device's unified log is unreachable from the
 /// host, and `devicectl --console` only carries stderr. `stderr` forces the
 /// console layer on regardless — the preview entry's contract.
-fn init_tracing(inspector: Option<waterui::inspector::InspectorLayer>, stderr: bool) {
+#[cfg(feature = "inspector")]
+fn init_tracing(inspector: Option<waterui_backend_core::inspector::InspectorLayer>, stderr: bool) {
     use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
     let console_layer = (stderr || std::env::var_os(LOG_LEVEL_ENV).is_some()).then(|| {
@@ -183,7 +222,7 @@ fn init_tracing(inspector: Option<waterui::inspector::InspectorLayer>, stderr: b
             .without_time()
     });
     let native_layer = tracing_subscriber::fmt::layer()
-        .with_writer(crate::native_log::NativeLog)
+        .with_writer(cocoa_ui::log::NativeLog)
         .without_time()
         .with_ansi(false);
     tracing_subscriber::registry()

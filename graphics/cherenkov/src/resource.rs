@@ -9,13 +9,18 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use waterui_contract::contract_violation;
+
+use crate::FrameRate;
 use crate::ImageLimits;
 use crate::ShaderId;
 use crate::error::ResourceError;
 use crate::glyph::FontId;
 use crate::image::{Format, ImageData, ImageUpload};
+use crate::message::{Message, ResOp};
 use cherenkov_record::{
-    BackdropEffect, BackdropId, BackdropSample, BackdropShaderId, LayerContent,
+    BackdropEffect, BackdropId, BackdropSample, BackdropShaderId, ContentShaderEffect,
+    ContentShaderId, LayerContent, TextLayoutId,
 };
 
 use crate::paint::ImageId;
@@ -198,6 +203,47 @@ impl Font {
     /// The identifier glyph runs reference.
     #[must_use]
     pub fn id(&self) -> FontId {
+        self.inner.id
+    }
+}
+
+/// A text layout registered with an engine.
+///
+/// Its laid-out glyph runs are what [`Command::Text`](crate::Command::Text)
+/// expands to. It holds the fonts its runs draw with, so they stay
+/// registered as long as the layout is. Dropping the last clone unregisters
+/// the layout once no installed content draws it, and its fonts with it.
+#[derive(Debug)]
+pub struct TextLayoutHandle {
+    inner: Rc<Inner<TextLayoutId>>,
+    /// Dropped after `inner`, whose release must be queued first.
+    fonts: Rc<[Font]>,
+}
+
+impl Clone for TextLayoutHandle {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Rc::clone(&self.inner),
+            fonts: Rc::clone(&self.fonts),
+        }
+    }
+}
+
+impl TextLayoutHandle {
+    pub(crate) fn new(
+        id: TextLayoutId,
+        fonts: Vec<Font>,
+        on_drop: impl FnOnce() + 'static,
+    ) -> Self {
+        Self {
+            inner: handle(id, on_drop),
+            fonts: fonts.into(),
+        }
+    }
+
+    /// The identifier [`Command::Text`](crate::Command::Text) names.
+    #[must_use]
+    pub fn id(&self) -> TextLayoutId {
         self.inner.id
     }
 }
@@ -439,6 +485,48 @@ impl BackdropShader {
     }
 }
 
+/// A content effect shader registered with an engine.
+///
+/// Made by [`Engine::content_shader`](crate::Engine::content_shader).
+/// Dropping the last clone unregisters it once no layer references it.
+#[derive(Debug)]
+pub struct ContentShader {
+    inner: Rc<Inner<ContentShaderId>>,
+    reach: f32,
+}
+
+impl Clone for ContentShader {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Rc::clone(&self.inner),
+            reach: self.reach,
+        }
+    }
+}
+
+impl ContentShader {
+    pub(crate) fn new(id: ContentShaderId, reach: f32, on_drop: impl FnOnce() + 'static) -> Self {
+        Self {
+            inner: handle(id, on_drop),
+            reach,
+        }
+    }
+
+    /// The identifier [`ContentShaderEffect`] references.
+    #[must_use]
+    pub fn id(&self) -> ContentShaderId {
+        self.inner.id
+    }
+
+    /// A [`ContentShaderEffect`] for [`LayerEdit::content_effect`](crate::LayerEdit::content_effect),
+    /// with `uniforms` in the shader's declared order (at most 64 finite
+    /// values, packed four per `vec4`).
+    #[must_use]
+    pub fn effect(&self, uniforms: Vec<f32>) -> ContentShaderEffect {
+        ContentShaderEffect::new(self.id(), uniforms, self.reach)
+    }
+}
+
 /// The channel a [`FrameSink`] submits through — the engine's bounded
 /// transaction stream, so a decoder thread's submits keep backpressure.
 #[cfg(not(target_arch = "wasm32"))]
@@ -598,14 +686,19 @@ impl<B: crate::HostedLayers> Hosted<B> {
     /// layer moves it there. Its pixels are the host's, so the layer is
     /// never known to be opaque.
     ///
-    /// # Panics
-    /// When `size` is not finite or has a negative side.
+    /// # Contract
+    /// A `size` that is not finite or has a negative side is a contract
+    /// violation; the extent is then the empty size.
     #[must_use]
     pub fn at(&self, size: kurbo::Size) -> LayerContent<B> {
-        assert!(
-            size.is_finite() && size.width >= 0.0 && size.height >= 0.0,
-            "a hosted extent is a finite, non-negative size, not {size:?}"
-        );
+        let size = if size.is_finite() && size.width >= 0.0 && size.height >= 0.0 {
+            size
+        } else {
+            contract_violation!(
+                "a hosted extent is a finite, non-negative size, not {size:?}; the extent is empty"
+            );
+            kurbo::Size::ZERO
+        };
         let object = self.object.clone();
         let install: crate::message::InstallOp<B> = Box::new(move |r, surface, layer| {
             B::bind_hosted(r, surface, layer, object, size);
@@ -663,5 +756,13 @@ impl<B: crate::GpuContent> FrameSink<B> {
             opaque,
             apply: Box::new(move |r| B::submit_frame(r, id, frame)),
         });
+    }
+
+    /// Declares or clears a non-redrawing source cadence vote (e.g. a video
+    /// decoder's frame rate) on this producer without submitting a frame.
+    pub fn set_source_rate(&self, rate: Option<FrameRate>) {
+        let id = self.id;
+        let op: ResOp<B> = Box::new(move |r| B::set_source_rate(r, id, rate));
+        let _ = self.tx.send(Message::Resource(op));
     }
 }

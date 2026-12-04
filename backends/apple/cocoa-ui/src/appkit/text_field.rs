@@ -26,9 +26,9 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::sel;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
 use objc2_app_kit::{
-    NSControlTextEditingDelegate, NSEvent, NSMenu, NSSecureTextField, NSTextAlignment,
-    NSTextContent, NSTextDelegate, NSTextField, NSTextFieldBezelStyle, NSTextFieldDelegate,
-    NSTextInputClient, NSTextView, NSTextViewDelegate,
+    NSControlSize, NSControlTextEditingDelegate, NSEvent, NSMenu, NSSecureTextField,
+    NSTextAlignment, NSTextContent, NSTextDelegate, NSTextField, NSTextFieldBezelStyle,
+    NSTextFieldDelegate, NSTextInputClient, NSTextView, NSTextViewDelegate, NSView,
 };
 use objc2_core_foundation::CGRect;
 use objc2_foundation::{
@@ -38,6 +38,8 @@ use objc2_foundation::{
 };
 
 use crate::callback::guarded;
+use waterui_contract::contract_violation;
+
 use crate::geometry::Size;
 use crate::notification::{self, NotificationName, NotificationObserver};
 
@@ -47,6 +49,49 @@ type SecureHandler = Rc<dyn Fn(&SecureField)>;
 /// Runs when the field's editor asks for its context menu — the field, the
 /// editing `NSTextView` and the standard edit menu to append to.
 type EditMenuHandler = Rc<dyn Fn(&TextField, &NSTextView, &NSMenu)>;
+
+/// Field-editor text-checking flags saved before editing begins so the shared
+/// `NSWindow` field editor returns to its previous state when editing ends.
+#[derive(Clone, Copy)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors the five independent NSTextView text-checking flags"
+)]
+struct SavedEditorTextChecking {
+    spelling_correction: bool,
+    continuous_spell_checking: bool,
+    text_replacement: bool,
+    quote_substitution: bool,
+    dash_substitution: bool,
+}
+
+impl SavedEditorTextChecking {
+    fn capture(editor: &NSTextView) -> Self {
+        Self {
+            spelling_correction: editor.isAutomaticSpellingCorrectionEnabled(),
+            continuous_spell_checking: editor.isContinuousSpellCheckingEnabled(),
+            text_replacement: editor.isAutomaticTextReplacementEnabled(),
+            quote_substitution: editor.isAutomaticQuoteSubstitutionEnabled(),
+            dash_substitution: editor.isAutomaticDashSubstitutionEnabled(),
+        }
+    }
+
+    fn apply_autocorrect(editor: &NSTextView, enabled: bool) {
+        editor.setAutomaticSpellingCorrectionEnabled(enabled);
+        editor.setContinuousSpellCheckingEnabled(enabled);
+        editor.setAutomaticTextReplacementEnabled(enabled);
+        editor.setAutomaticQuoteSubstitutionEnabled(enabled);
+        editor.setAutomaticDashSubstitutionEnabled(enabled);
+    }
+
+    fn restore(self, editor: &NSTextView) {
+        editor.setAutomaticSpellingCorrectionEnabled(self.spelling_correction);
+        editor.setContinuousSpellCheckingEnabled(self.continuous_spell_checking);
+        editor.setAutomaticTextReplacementEnabled(self.text_replacement);
+        editor.setAutomaticQuoteSubstitutionEnabled(self.quote_substitution);
+        editor.setAutomaticDashSubstitutionEnabled(self.dash_substitution);
+    }
+}
 
 /// The editing handlers a [`TextField`] fires — slots so a handler may be
 /// installed after construction and replaced while the field is live.
@@ -60,6 +105,12 @@ pub struct TextFieldIvars {
     /// An undo or redo is running between its `will` and `did` posts —
     /// the `controlTextDidChange` it may emit must not double-report.
     history_transaction: Cell<bool>,
+    /// Whether autocorrection and automatic text substitutions stay enabled
+    /// on the field editor while this field is edited.
+    autocorrect: Cell<bool>,
+    /// Saved text-checking flags of the shared field editor while this field
+    /// is actively edited.
+    saved_text_checking: Cell<Option<SavedEditorTextChecking>>,
 }
 
 impl fmt::Debug for TextFieldIvars {
@@ -110,9 +161,16 @@ define_class!(
         #[unsafe(method(controlTextDidBeginEditing:))]
         fn control_text_did_begin_editing(&self, _notification: &NSNotification) {
             guarded("TextField controlTextDidBeginEditing:", || {
-                let editor = self
-                    .field_editor()
-                    .expect("controlTextDidBeginEditing posts with a live field editor");
+                let Some(editor) = self.field_editor() else {
+                    contract_violation!(
+                        "controlTextDidBeginEditing posted without a live field editor; undo is not wired"
+                    );
+                    return;
+                };
+                self.ivars()
+                    .saved_text_checking
+                    .set(Some(SavedEditorTextChecking::capture(&editor)));
+                SavedEditorTextChecking::apply_autocorrect(&editor, self.ivars().autocorrect.get());
                 // The editor's own undo manager — `None` when the session
                 // runs with native undo disabled.
                 let Some(undo_manager) = editor.undoManager() else {
@@ -182,6 +240,11 @@ define_class!(
         #[unsafe(method(controlTextDidEndEditing:))]
         fn control_text_did_end_editing(&self, _notification: &NSNotification) {
             guarded("TextField controlTextDidEndEditing:", || {
+                if let (Some(saved), Some(editor)) =
+                    (self.ivars().saved_text_checking.take(), self.field_editor())
+                {
+                    saved.restore(&editor);
+                }
                 self.ivars().undo_observers.borrow_mut().clear();
                 self.ivars().history_transaction.set(false);
             });
@@ -260,6 +323,8 @@ impl TextField {
             edit_menu: RefCell::new(None),
             undo_observers: RefCell::new(Vec::new()),
             history_transaction: Cell::new(false),
+            autocorrect: Cell::new(true),
+            saved_text_checking: Cell::new(None),
         };
         let this = Self::alloc(mtm).set_ivars(ivars);
         // SAFETY: `initWithFrame:` is the inherited designated initializer.
@@ -288,6 +353,9 @@ impl TextField {
             cell.setWraps(!single);
             cell.setScrollable(single);
         }
+        self.invalidateIntrinsicContentSize();
+        self.setNeedsLayout(true);
+        NSView::setNeedsDisplay(self, true);
     }
 
     /// The text the field currently holds — during editing, the field
@@ -324,6 +392,15 @@ impl TextField {
         self.setContentType(Some(content_type.native()));
     }
 
+    /// Controls whether automatic spelling correction and text substitutions
+    /// run on the field editor while this field is edited.
+    pub fn set_autocorrect(&self, enabled: bool) {
+        self.ivars().autocorrect.set(enabled);
+        if let Some(editor) = self.field_editor() {
+            SavedEditorTextChecking::apply_autocorrect(&editor, enabled);
+        }
+    }
+
     /// How the field aligns its text.
     pub fn set_text_alignment(&self, alignment: NSTextAlignment) {
         self.setAlignment(alignment);
@@ -332,6 +409,17 @@ impl TextField {
     /// Whether the field responds to input.
     pub fn set_enabled(&self, enabled: bool) {
         self.setEnabled(enabled);
+    }
+
+    /// How large the field is drawn (`NSControl.controlSize`).
+    pub fn set_control_size(&self, size: crate::slider::ControlSize) {
+        let size = match size {
+            crate::slider::ControlSize::Mini => NSControlSize::Mini,
+            crate::slider::ControlSize::Small => NSControlSize::Small,
+            crate::slider::ControlSize::Regular => NSControlSize::Regular,
+            crate::slider::ControlSize::Large => NSControlSize::Large,
+        };
+        self.setControlSize(size);
     }
 
     /// The control's intrinsic height — the text share of a measure, as
@@ -384,14 +472,16 @@ impl TextField {
 
     /// Selects `range` (UTF-16 units) in the live edit.
     ///
-    /// # Panics
-    ///
-    /// If the field is not being edited — call [`Self::begin_editing`]
-    /// first when the selection must be written without a live session.
+    /// A field that is not being edited breaks the contract: it is reported
+    /// and the call is ignored — call [`Self::begin_editing`] first when the
+    /// selection must be written without a live session.
     pub fn set_selected_range(&self, range: NSRange) {
-        let editor = self
-            .field_editor()
-            .expect("set_selected_range on a field that is not being edited");
+        let Some(editor) = self.field_editor() else {
+            contract_violation!(
+                "set_selected_range on a field that is not being edited; the call is ignored"
+            );
+            return;
+        };
         editor.setSelectedRange(range);
     }
 
@@ -407,14 +497,15 @@ impl TextField {
     /// top registers a second change the undo replay corrupts, so there is
     /// exactly one call.
     ///
-    /// # Panics
-    ///
-    /// If the field is not being edited — call [`Self::begin_editing`]
-    /// first.
+    /// A field that is not being edited breaks the contract: it is reported
+    /// and the call is ignored — call [`Self::begin_editing`] first.
     pub fn replace_range(&self, range: NSRange, text: &NSString) {
-        let editor = self
-            .field_editor()
-            .expect("replace_range on a field that is not being edited");
+        let Some(editor) = self.field_editor() else {
+            contract_violation!(
+                "replace_range on a field that is not being edited; the call is ignored"
+            );
+            return;
+        };
         // SAFETY: the input-system entry; `text` is a live `NSString`, the
         // `AnyObject` the client accepts.
         unsafe {
@@ -559,6 +650,12 @@ impl SecureField {
         self.setPlaceholderAttributedString(Some(placeholder));
     }
 
+    /// The declared content type (`NSTextContentType`, e.g. password or new-password).
+    /// `NSSecureTextField` inherits `NSTextContent` conformance from `NSTextField`.
+    pub fn set_content_type(&self, content_type: crate::ContentType) {
+        self.setContentType(Some(content_type.native()));
+    }
+
     /// How the field aligns its text.
     pub fn set_text_alignment(&self, alignment: NSTextAlignment) {
         self.setAlignment(alignment);
@@ -572,6 +669,17 @@ impl SecureField {
     /// Whether the field responds to input.
     pub fn set_enabled(&self, enabled: bool) {
         self.setEnabled(enabled);
+    }
+
+    /// How large the field is drawn (`NSControl.controlSize`).
+    pub fn set_control_size(&self, size: crate::slider::ControlSize) {
+        let size = match size {
+            crate::slider::ControlSize::Mini => NSControlSize::Mini,
+            crate::slider::ControlSize::Small => NSControlSize::Small,
+            crate::slider::ControlSize::Regular => NSControlSize::Regular,
+            crate::slider::ControlSize::Large => NSControlSize::Large,
+        };
+        self.setControlSize(size);
     }
 
     /// The control's intrinsic height — the text share of a measure.

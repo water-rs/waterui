@@ -125,7 +125,7 @@ pub enum JsReply {
 /// What a handler may return.
 ///
 /// Users depend on this but never implement it, the same way they depend on
-/// `IntoView`. A `Result` rejects the page's promise on `Err`, so a handler can
+/// `View`. A `Result` rejects the page's promise on `Err`, so a handler can
 /// use `?` and the failure reaches JavaScript as a rejection instead of being
 /// encoded into a successful reply.
 pub trait IntoJsReply {
@@ -223,8 +223,18 @@ where
             name: name.clone(),
             payload: Rc::from(payload),
         });
-        let future = handler.borrow_mut().call(&scoped);
-        Box::pin(async move { future.await.into_js_reply() })
+        // The payload is untrusted page input, not a contract violation: a
+        // payload the handler cannot extract rejects the page's promise.
+        let future = handler.borrow_mut().call(&scoped).map_err(|error| {
+            tracing::debug!(%error, "rejecting a page call whose payload cannot be extracted");
+            error.to_string()
+        });
+        Box::pin(async move {
+            match future {
+                Ok(future) => future.await.into_js_reply(),
+                Err(message) => Err(message),
+            }
+        })
     })
 }
 
@@ -277,6 +287,25 @@ mod tests {
         let env = env_with("greet", b"[]");
         let error = Json::<Greet>::extract(&env).expect_err("rejects");
         let message = error.to_string();
+        assert!(message.contains("greet"), "{message}");
+    }
+
+    #[test]
+    fn a_page_payload_of_the_wrong_shape_rejects_instead_of_panicking() {
+        use futures::FutureExt as _;
+
+        let handler = super::boxed_handler(
+            Environment::new(),
+            Str::from("greet"),
+            |Json(greet): Json<Greet>| async move { greet.name },
+        );
+
+        // A page calls `waterui.invoke("greet", [])`.
+        let message = handler(b"[]")
+            .now_or_never()
+            .expect("a rejection is ready without polling the handler")
+            .expect_err("a payload that is not a `Greet` rejects the promise");
+        assert!(message.contains("failed to extract"), "{message}");
         assert!(message.contains("greet"), "{message}");
     }
 

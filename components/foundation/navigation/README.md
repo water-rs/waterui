@@ -86,7 +86,7 @@ let stack = NavigationStack::with_path(
 });
 ```
 
-No route key or codec is required. Runtime dispatch uses `TypeId`; serde restoration uses the route's Rust type name plus its serde payload. URL routing remains a separate application-facing concern.
+Runtime dispatch uses `TypeId`; serde restoration uses an explicit stable route key registered with `.restorable_destination(key, ...)` (or `path.register_restoration::<T>(key)`) plus the route's serde payload. URL routing remains a separate application-facing concern.
 
 ## Restoration
 
@@ -103,7 +103,7 @@ let encoded = serde_json::to_string(&path)?;
 let restored: NavigationPath<Route> = serde_json::from_str(&encoded)?;
 ```
 
-For a heterogeneous path, construct the stack and register all destinations before deserializing. Destination registration automatically registers that concrete route type with the path; the value returned by `restoration()` is a serde `DeserializeSeed` that atomically replaces the existing shared path.
+For a heterogeneous path, construct the stack and register every restorable destination with a stable key before deserializing. `.restorable_destination(key, ...)` registers both the route key and the destination view builder on the shared path; the value returned by `restoration()` is a serde `DeserializeSeed` that atomically replaces the existing shared path.
 
 ```rust
 use serde::de::DeserializeSeed as _;
@@ -119,10 +119,12 @@ let stack = NavigationStack::with_path(
     path.clone(),
     NavigationView::new("Root", ()),
 )
-.destination::<RestoredProject, _>(|project| {
+.restorable_destination("project", |project: RestoredProject| {
     NavigationView::new("Project", text!("Project {id}", id = project.0))
 })
-.destination::<RestoredPreferences, _>(|_| NavigationView::new("Preferences", ()));
+.restorable_destination("preferences", |_: RestoredPreferences| {
+    NavigationView::new("Preferences", ())
+});
 
 let mut deserializer = serde_json::Deserializer::from_str(saved_path);
 path.restoration().deserialize(&mut deserializer)?;
@@ -164,7 +166,8 @@ NavigationView::new("Editor", editor)
             save,
         ),
     ]))
-    .searchable(&query, "Search")
+    .searchable(&query)
+    .search_prompt("Search")
     .navigation_bar_visibility(show_bar)
 ```
 
@@ -190,24 +193,26 @@ Built-in transitions are platform automatic, fade, matched zoom, and none.
 ```rust
 NavigationStack::with_path(path, root)
     .destination(destination)
-    .transition(navigation_transition::fade())
+    .page_transition(navigation_transition::fade())
 ```
 
-Matched zoom uses one stable `Id` on the source and destination:
+Matched zoom uses one shared key type on the source, destination, and transition:
 
 ```rust
-let transition_id = Id::try_from(7).expect("transition id must be non-zero");
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct PhotoKey(u64);
 
-let source = thumbnail.navigation_transition_source(transition_id);
+let key = PhotoKey(7);
+let source = thumbnail.navigation_transition_source(key);
 
 NavigationStack::with_path(path, root)
     .destination(move |_| {
         NavigationView::new(
             "Photo",
-            hero().navigation_transition_destination(transition_id),
+            hero().navigation_transition_destination(key),
         )
     })
-    .transition(navigation_transition::zoom(transition_id))
+    .page_transition(navigation_transition::zoom(key))
 ```
 
 Apple executes supported transitions through native transition systems. Hydrolysis executes the same built-ins, interactive edge-pop motion, matched geometry, and custom `NavigationTransition` implementations on the retained GPU scene. A custom transition without a native projection is intentionally applied without animation on native backends and logged as unsupported there.
@@ -238,10 +243,10 @@ let tabs = Tabs::new(
         .enabled(settings_enabled),
     ],
 )
-.style(tab_style::automatic());
+.style(TabStyle::Automatic);
 ```
 
-`automatic` selects native tab-bar, sidebar, or navigation-rail presentation from platform and window size. `tab_bar` and `sidebar` request explicit native styles.
+`Automatic` selects native tab-bar, sidebar, or navigation-rail presentation from platform and window size. `TabBar` and `Sidebar` request explicit native styles.
 
 `Tabs` erases its identifiers into `TabsLayout`, the `Id`-keyed container the C ABI carries; backends consume `TabsLayout`, application code never names an `Id`.
 
@@ -258,7 +263,7 @@ let split = NavigationSplitView::new(
 .placeholder(empty_detail)
 .column_visibility(visibility)
 .sidebar_width(ColumnWidth::new(240.0, 320.0, 480.0))
-.style(split_style::prominent_detail());
+.style(NavigationSplitStyle::ProminentDetail);
 ```
 
 Use `NavigationSplitView::three_column` for independent sidebar and content selections. Apple maps this to `UISplitViewController`; compact layouts collapse to native stack-like navigation.

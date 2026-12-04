@@ -1,18 +1,21 @@
 //! End-to-end semantic tests for navigation components.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
 use waterui::ViewExt as _;
+use waterui::component::button;
 use waterui::layout::stack::vstack;
-use waterui::text::Text;
-use waterui::{Binding, View};
+use waterui::reactive::{Signal as _, SignalExt as _};
+use waterui::sheet::Sheet;
+use waterui::text::{Text, text};
+use waterui::{Binding, Dismiss, OneOf2, View};
 use waterui_navigation::tab::{Tab, Tabs};
 use waterui_navigation::{
     NavigationLink, NavigationPath, NavigationSplitView, NavigationStack, NavigationView,
 };
-use waterui_testing::{Role, Selector, SemanticApp, UiBuilder};
+use waterui_testing::{Role, SemanticApp, UiBuilder};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum TestRoute {
@@ -25,14 +28,14 @@ fn tabs_view() -> impl View {
 
     Tabs::new(
         &selection,
-        vec![
+        (
             Tab::new("Home Tab", || {
                 NavigationView::new("Home", Text::new("home content"))
             }),
             Tab::new("Settings Tab", || {
                 NavigationView::new("Settings", Text::new("settings content"))
             }),
-        ],
+        ),
     )
 }
 
@@ -60,9 +63,12 @@ fn path_stack_nested_value_link_view_with_path(path: NavigationPath<TestRoute>) 
     .destination(|route| match route {
         TestRoute::First => NavigationView::new(
             "First",
-            vstack((NavigationLink::value("Open Second", TestRoute::Second),)),
+            OneOf2::A(vstack((NavigationLink::value(
+                "Open Second",
+                TestRoute::Second,
+            ),))),
         ),
-        TestRoute::Second => NavigationView::new("Second", Text::new("second content")),
+        TestRoute::Second => NavigationView::new("Second", OneOf2::B(Text::new("second content"))),
     })
 }
 
@@ -84,16 +90,16 @@ fn mixed_link_view_with_path(path: NavigationPath<TestRoute>) -> impl View {
     .destination(|route| match route {
         TestRoute::First => NavigationView::new(
             "First",
-            vstack((
+            OneOf2::A(vstack((
                 Text::new("first content"),
                 NavigationLink::new("Open Nested Builder", || {
                     NavigationView::new("Nested Builder", Text::new("nested builder content"))
                 }),
-            )),
+            ))),
         ),
-        TestRoute::Second => NavigationView::new("Second", Text::new("second content")),
+        TestRoute::Second => NavigationView::new("Second", OneOf2::B(Text::new("second content"))),
     })
-    .transition(waterui_navigation::navigation_transition::none())
+    .page_transition(waterui_navigation::navigation_transition::none())
 }
 
 fn path_root_lifecycle_view(appeared: Rc<Cell<u32>>, disappeared: Rc<Cell<u32>>) -> impl View {
@@ -110,7 +116,7 @@ fn path_root_lifecycle_view(appeared: Rc<Cell<u32>>, disappeared: Rc<Cell<u32>>)
         TestRoute::First => NavigationView::new("Path Detail", Text::new("path detail content")),
         TestRoute::Second => unreachable!("this test never pushes the second route"),
     })
-    .transition(waterui_navigation::navigation_transition::none())
+    .page_transition(waterui_navigation::navigation_transition::none())
 }
 
 fn restored_path_lifecycle_view(
@@ -138,7 +144,7 @@ fn restored_path_lifecycle_view(
             .on_navigation_disappear(move || disappeared.set(disappeared.get() + 1))
             .on_navigation_pop(move || popped.set(popped.get() + 1))
     })
-    .transition(waterui_navigation::navigation_transition::none())
+    .page_transition(waterui_navigation::navigation_transition::none())
 }
 
 fn denied_pop_view(attempts: Rc<Cell<u32>>) -> impl View {
@@ -151,7 +157,7 @@ fn denied_pop_view(attempts: Rc<Cell<u32>>) -> impl View {
                 .on_navigation_pop_attempted(move || attempts.set(attempts.get() + 1))
         }),
     ))
-    .transition(waterui_navigation::navigation_transition::none())
+    .page_transition(waterui_navigation::navigation_transition::none())
 }
 
 fn lifecycle_view(
@@ -171,7 +177,7 @@ fn lifecycle_view(
                 .on_navigation_pop(move || popped.set(popped.get() + 1))
         }),
     ))
-    .transition(waterui_navigation::navigation_transition::none())
+    .page_transition(waterui_navigation::navigation_transition::none())
 }
 
 fn split_view() -> impl View {
@@ -204,30 +210,22 @@ fn tabs_with_stacks_view() -> impl View {
 
     Tabs::new(
         &selection,
-        vec![
+        (
             Tab::new("Home Tab", || {
-                NavigationView::new(
-                    "Home",
-                    NavigationStack::new(NavigationView::new(
-                        "Home Root",
-                        NavigationLink::new("Open Home Detail", || {
-                            NavigationView::new("Home Detail", Text::new("home detail content"))
-                        }),
-                    )),
-                )
-                .navigation_bar_visibility(false)
+                NavigationStack::new(NavigationView::new(
+                    "Home Root",
+                    NavigationLink::new("Open Home Detail", || {
+                        NavigationView::new("Home Detail", Text::new("home detail content"))
+                    }),
+                ))
             }),
             Tab::new("Settings Tab", || {
-                NavigationView::new(
-                    "Settings",
-                    NavigationStack::new(NavigationView::new(
-                        "Settings Root",
-                        Text::new("settings root content"),
-                    )),
-                )
-                .navigation_bar_visibility(false)
+                NavigationStack::new(NavigationView::new(
+                    "Settings Root",
+                    Text::new("settings root content"),
+                ))
             }),
-        ],
+        ),
     )
 }
 
@@ -275,18 +273,11 @@ fn tabs_tap_switches_selection_and_content(app: &mut SemanticApp) {
         .label("home content")
         .assert_exists();
     app.query().role(Role::TAB).label("Settings Tab").tap();
-    assert!(
-        app.wait_for(
-            &[app.expect_exists(
-                Selector::default()
-                    .role(Role::TAB)
-                    .label("Settings Tab")
-                    .selected(true),
-            )],
-            waterui_testing::WaitOptions::new(Duration::from_millis(200)),
-        ) == waterui_testing::WaitResult::Completed,
-        "settings tab should become selected"
-    );
+    app.query()
+        .role(Role::TAB)
+        .label("Settings Tab")
+        .selected(true)
+        .assert_exists_within(Duration::from_millis(200));
     app.query()
         .role(Role::LABEL)
         .label("settings content")
@@ -306,13 +297,10 @@ fn navigation_link_push_and_back_pop_update_content(app: &mut SemanticApp) {
         .label("detail content")
         .assert_exists();
     app.query().role(Role::BUTTON).label("Back").tap();
-    assert!(
-        app.wait_for(
-            &[app.expect_exists(Selector::default().role(Role::BUTTON).label("Open Detail"),)],
-            waterui_testing::WaitOptions::new(Duration::from_millis(200)),
-        ) == waterui_testing::WaitResult::Completed,
-        "root navigation content should return after back"
-    );
+    app.query()
+        .role(Role::BUTTON)
+        .label("Open Detail")
+        .assert_exists_within(Duration::from_millis(200));
 }
 
 #[waterui::test(path_stack_nested_value_link_view)]
@@ -323,17 +311,10 @@ fn path_stack_keeps_value_links_active_inside_destination(app: &mut SemanticApp)
         .label("Open Second")
         .assert_exists();
     app.query().role(Role::BUTTON).label("Open Second").tap();
-    assert!(
-        app.wait_for(
-            &[app.expect_exists(
-                Selector::default()
-                    .role(Role::LABEL)
-                    .label("second content")
-            )],
-            waterui_testing::WaitOptions::new(Duration::from_millis(200)),
-        ) == waterui_testing::WaitResult::Completed,
-        "second destination content should appear after nested value link tap"
-    );
+    app.query()
+        .role(Role::LABEL)
+        .label("second content")
+        .assert_exists_within(Duration::from_millis(200));
 }
 
 #[waterui::test()]
@@ -374,13 +355,10 @@ fn a_builder_link_in_a_path_stack_pops_without_touching_the_path(ui: UiBuilder) 
     );
 
     app.query().role(Role::BUTTON).label("Back").tap();
-    assert!(
-        app.wait_for(
-            &[app.expect_exists(Selector::default().role(Role::BUTTON).label("Open Builder"))],
-            waterui_testing::WaitOptions::new(Duration::from_millis(200)),
-        ) == waterui_testing::WaitResult::Completed,
-        "the root must return after popping the builder entry"
-    );
+    app.query()
+        .role(Role::BUTTON)
+        .label("Open Builder")
+        .assert_exists_within(Duration::from_millis(200));
     assert_eq!(path.snapshot(), []);
 }
 
@@ -409,17 +387,10 @@ fn a_builder_link_above_a_route_unwinds_in_order(ui: UiBuilder) {
     );
 
     app.query().role(Role::BUTTON).label("Back").tap();
-    assert!(
-        app.wait_for(
-            &[app.expect_exists(
-                Selector::default()
-                    .role(Role::BUTTON)
-                    .label("Open Nested Builder")
-            )],
-            waterui_testing::WaitOptions::new(Duration::from_millis(200)),
-        ) == waterui_testing::WaitResult::Completed,
-        "the first pop must land back on the route destination"
-    );
+    app.query()
+        .role(Role::BUTTON)
+        .label("Open Nested Builder")
+        .assert_exists_within(Duration::from_millis(200));
     assert_eq!(
         path.snapshot(),
         vec![TestRoute::First],
@@ -427,13 +398,10 @@ fn a_builder_link_above_a_route_unwinds_in_order(ui: UiBuilder) {
     );
 
     app.query().role(Role::BUTTON).label("Back").tap();
-    assert!(
-        app.wait_for(
-            &[app.expect_exists(Selector::default().role(Role::BUTTON).label("Open Value"))],
-            waterui_testing::WaitOptions::new(Duration::from_millis(200)),
-        ) == waterui_testing::WaitResult::Completed,
-        "the second pop must reach the explicit path"
-    );
+    app.query()
+        .role(Role::BUTTON)
+        .label("Open Value")
+        .assert_exists_within(Duration::from_millis(200));
     assert_eq!(path.snapshot(), []);
 }
 
@@ -503,18 +471,10 @@ fn restored_path_and_atomic_multi_pop_have_exact_lifecycle(ui: UiBuilder) {
     assert_eq!(destination_popped.get(), 0);
 
     path.clear();
-    assert_eq!(
-        app.wait_for(
-            &[app.expect_exists(
-                Selector::default()
-                    .role(Role::LABEL)
-                    .label("restored root content"),
-            )],
-            waterui_testing::WaitOptions::new(Duration::from_millis(200)),
-        ),
-        waterui_testing::WaitResult::Completed,
-        "atomic path removal should return to the root"
-    );
+    app.query()
+        .role(Role::LABEL)
+        .label("restored root content")
+        .assert_exists_within(Duration::from_millis(200));
     assert_eq!(root_appeared.get(), 1);
     assert_eq!(destination_appeared.get(), 1);
     assert_eq!(destination_disappeared.get(), 1);
@@ -574,11 +534,276 @@ fn split_view_selection_switches_placeholder_to_detail(app: &mut SemanticApp) {
         .label("placeholder content")
         .assert_exists();
     app.query().role(Role::BUTTON).label("Select Detail").tap();
-    assert!(
-        app.wait_for(
-            &[app.expect_exists(Selector::default().role(Role::LABEL).label("detail:7"))],
-            waterui_testing::WaitOptions::new(Duration::from_millis(200)),
-        ) == waterui_testing::WaitResult::Completed,
-        "split detail content should appear after selection"
-    );
+    app.query()
+        .role(Role::LABEL)
+        .label("detail:7")
+        .assert_exists_within(Duration::from_millis(200));
+}
+
+#[waterui::test()]
+fn path_signal_drives_on_change_and_derived_visibility(ui: UiBuilder) {
+    let path = NavigationPath::<TestRoute>::new();
+    let observed = Rc::new(RefCell::new(Vec::<Vec<TestRoute>>::new()));
+    let mounted_path = path.clone();
+    let mounted_observed = Rc::clone(&observed);
+
+    let mut app = ui.mount(move || {
+        let clear_path = mounted_path.clone();
+        let observed_sink = Rc::clone(&mounted_observed);
+        let root_view = vstack((
+            NavigationLink::value("Open First", TestRoute::First),
+            button("Back to root")
+                .action(move || clear_path.clear())
+                .visible(mounted_path.is_empty_signal().map(|empty| !empty)),
+        ))
+        .on_change(&mounted_path, move |routes: Vec<TestRoute>| {
+            observed_sink.borrow_mut().push(routes);
+        });
+
+        NavigationStack::with_path(mounted_path.clone(), NavigationView::new("Root", root_view))
+            .destination(|route| match route {
+                TestRoute::First => NavigationView::new("First", text("first content")),
+                TestRoute::Second => NavigationView::new("Second", text("second content")),
+            })
+    });
+
+    app.query()
+        .role(Role::BUTTON)
+        .label("Back to root")
+        .assert_not_exists();
+
+    path.push(TestRoute::First);
+    app.query()
+        .role(Role::LABEL)
+        .label("first content")
+        .assert_exists_within(Duration::from_millis(200));
+
+    assert_eq!(*observed.borrow(), vec![vec![TestRoute::First]]);
+
+    path.pop();
+    app.query()
+        .role(Role::BUTTON)
+        .label("Open First")
+        .assert_exists_within(Duration::from_millis(200));
+
+    assert_eq!(*observed.borrow(), vec![vec![TestRoute::First], vec![]]);
+}
+
+#[waterui::test()]
+fn dismiss_is_absent_on_root_and_pops_pushed_closure_link_page(ui: UiBuilder) {
+    let root_had_dismiss = Rc::new(Cell::new(None::<bool>));
+    let root_probe = Rc::clone(&root_had_dismiss);
+    let mut app = ui.mount(move || {
+        let root_probe = Rc::clone(&root_probe);
+        NavigationStack::new(NavigationView::new(
+            "Root",
+            vstack((
+                button("Probe Root").action(move |dismiss: Option<Dismiss>| {
+                    root_probe.set(Some(dismiss.is_some()));
+                }),
+                NavigationLink::new("Open Detail", || {
+                    NavigationView::new(
+                        "Detail",
+                        vstack((button("Dismiss Detail").action(|dismiss: Dismiss| {
+                            dismiss.dismiss();
+                        }),)),
+                    )
+                }),
+            )),
+        ))
+    });
+
+    app.query().role(Role::BUTTON).label("Probe Root").tap();
+    assert_eq!(root_had_dismiss.get(), Some(false));
+
+    app.query().role(Role::BUTTON).label("Open Detail").tap();
+    app.query()
+        .role(Role::BUTTON)
+        .label("Dismiss Detail")
+        .assert_exists_within(Duration::from_millis(200));
+
+    app.query().role(Role::BUTTON).label("Dismiss Detail").tap();
+    app.query()
+        .role(Role::BUTTON)
+        .label("Open Detail")
+        .assert_exists_within(Duration::from_millis(200));
+}
+
+#[waterui::test()]
+fn dismiss_pops_path_driven_pushed_page_and_updates_path(ui: UiBuilder) {
+    let path = NavigationPath::<TestRoute>::new();
+    let observed_path = path.clone();
+    let mut app = ui.mount(move || {
+        NavigationStack::with_path(
+            path.clone(),
+            NavigationView::new(
+                "Root",
+                vstack((NavigationLink::value("Open First", TestRoute::First),)),
+            ),
+        )
+        .destination(|route| match route {
+            TestRoute::First => NavigationView::new(
+                "First",
+                OneOf2::A(vstack((
+                    NavigationLink::value("Open Second", TestRoute::Second),
+                    button("Dismiss First").action(|dismiss: Dismiss| dismiss.dismiss()),
+                ))),
+            ),
+            TestRoute::Second => NavigationView::new(
+                "Second",
+                OneOf2::B(button("Dismiss Second").action(|dismiss: Dismiss| dismiss.dismiss())),
+            ),
+        })
+    });
+
+    app.query().role(Role::BUTTON).label("Open First").tap();
+    app.query()
+        .role(Role::BUTTON)
+        .label("Open Second")
+        .assert_exists_within(Duration::from_millis(200));
+
+    app.query().role(Role::BUTTON).label("Open Second").tap();
+    app.query()
+        .role(Role::BUTTON)
+        .label("Dismiss Second")
+        .assert_exists_within(Duration::from_millis(200));
+    assert_eq!(observed_path.len(), 2);
+
+    app.query().role(Role::BUTTON).label("Dismiss Second").tap();
+    app.query()
+        .role(Role::BUTTON)
+        .label("Dismiss First")
+        .assert_exists_within(Duration::from_millis(200));
+    assert_eq!(observed_path.len(), 1);
+
+    app.query().role(Role::BUTTON).label("Dismiss First").tap();
+    app.query()
+        .role(Role::BUTTON)
+        .label("Open First")
+        .assert_exists_within(Duration::from_millis(200));
+    assert!(observed_path.is_empty());
+}
+
+#[waterui::test()]
+fn dismiss_closes_sheet_inside_pushed_navigation_page_before_popping(ui: UiBuilder) {
+    let sheet_open = Binding::bool(false);
+    let sheet_for_ui = sheet_open.clone();
+
+    let mut app = ui.mount(move || {
+        let sheet_for_page = sheet_for_ui.clone();
+        NavigationStack::new(NavigationView::new(
+            "Stack Root",
+            NavigationLink::new("Push Detail", move || {
+                let sheet_for_sheet = sheet_for_page.clone();
+                let sheet_trigger = sheet_for_page.clone();
+                NavigationView::new(
+                    "Detail",
+                    vstack((
+                        button("Open Sheet").action(move || sheet_trigger.set(true)),
+                        button("Pop Detail").action(|dismiss: Dismiss| dismiss.dismiss()),
+                    ))
+                    .sheet(Sheet::new(&sheet_for_sheet, || {
+                        button("Close Sheet").action(|dismiss: Dismiss| dismiss.dismiss())
+                    })),
+                )
+            }),
+        ))
+    });
+
+    app.query().role(Role::BUTTON).label("Push Detail").tap();
+    app.query()
+        .role(Role::BUTTON)
+        .label("Open Sheet")
+        .assert_exists_within(Duration::from_millis(200));
+
+    app.query().role(Role::BUTTON).label("Open Sheet").tap();
+    app.query()
+        .role(Role::BUTTON)
+        .label("Close Sheet")
+        .assert_exists_within(Duration::from_millis(200));
+    assert!(sheet_open.snapshot());
+
+    // Dismiss inside the sheet closes only the sheet, leaving the pushed page on top.
+    app.query().role(Role::BUTTON).label("Close Sheet").tap();
+    app.query()
+        .role(Role::BUTTON)
+        .label("Pop Detail")
+        .assert_exists_within(Duration::from_millis(200));
+    assert!(!sheet_open.snapshot());
+
+    // Dismiss on the pushed page pops back to the stack root.
+    app.query().role(Role::BUTTON).label("Pop Detail").tap();
+    app.query()
+        .role(Role::BUTTON)
+        .label("Push Detail")
+        .assert_exists_within(Duration::from_millis(200));
+}
+
+#[waterui::test()]
+fn dismiss_inside_navigation_stack_nested_in_sheet_pops_before_closing_sheet(ui: UiBuilder) {
+    let outer_sheet = Binding::bool(false);
+    let outer_for_ui = outer_sheet.clone();
+
+    let mut app = ui.mount(move || {
+        let outer = outer_for_ui.clone();
+        let outer_button = outer_for_ui.clone();
+        vstack((button("Present Outer Sheet").action(move || outer_button.set(true)),)).sheet(
+            Sheet::new(&outer, move || {
+                NavigationStack::new(NavigationView::new(
+                    "Sheet Root",
+                    vstack((
+                        button("Dismiss From Root").action(|dismiss: Dismiss| dismiss.dismiss()),
+                        NavigationLink::new("Push Inside Sheet", || {
+                            NavigationView::new(
+                                "Pushed Inside Sheet",
+                                button("Pop Pushed Page")
+                                    .action(|dismiss: Dismiss| dismiss.dismiss()),
+                            )
+                        }),
+                    )),
+                ))
+            }),
+        )
+    });
+
+    app.query()
+        .role(Role::BUTTON)
+        .label("Present Outer Sheet")
+        .tap();
+    app.query()
+        .role(Role::BUTTON)
+        .label("Push Inside Sheet")
+        .assert_exists_within(Duration::from_millis(200));
+
+    app.query()
+        .role(Role::BUTTON)
+        .label("Push Inside Sheet")
+        .tap();
+    app.query()
+        .role(Role::BUTTON)
+        .label("Pop Pushed Page")
+        .assert_exists_within(Duration::from_millis(200));
+    assert!(outer_sheet.snapshot());
+
+    // Dismiss on the pushed page pops the stack back to root without closing the sheet.
+    app.query()
+        .role(Role::BUTTON)
+        .label("Pop Pushed Page")
+        .tap();
+    app.query()
+        .role(Role::BUTTON)
+        .label("Dismiss From Root")
+        .assert_exists_within(Duration::from_millis(200));
+    assert!(outer_sheet.snapshot());
+
+    // Dismiss on the stack's root page inherits the enclosing sheet's Dismiss and closes it.
+    app.query()
+        .role(Role::BUTTON)
+        .label("Dismiss From Root")
+        .tap();
+    app.query()
+        .role(Role::BUTTON)
+        .label("Present Outer Sheet")
+        .assert_exists_within(Duration::from_millis(200));
+    assert!(!outer_sheet.snapshot());
 }

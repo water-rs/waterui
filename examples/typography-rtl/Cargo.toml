@@ -11,11 +11,12 @@ publish = false
 [lib]
 crate-type = ["lib"]
 
-[features]
-dev = ["waterui/dynamic_linking"]
+
+[lints]
+workspace = true
 
 [dependencies]
-waterui = { workspace = true, features = ["gpu", "assets", "snackbar", "highlight", "locale-datetime", "locale-list"] }
+waterui = { workspace = true, features = ["gpu", "assets", "snackbar", "highlight", "locale-datetime", "locale-list", "text-field"] }
 
 [dev-dependencies]
 hydrolysis-m3.workspace = true

@@ -13,27 +13,26 @@ use std::time::{Duration, Instant};
 
 use accesskit::Role;
 use nami::Binding;
-use nami::collection::List as Membership;
+use nami::collection::BindingList;
 use nami::collection::SignalCollection;
 use waterui::animation::Animation;
-use waterui::component::list::{List, ListItem};
+use waterui::component::list::List;
 use waterui::component::text;
 use waterui::graphics::Color;
 use waterui::prelude::ContextMenu;
 use waterui::{AnyView, ViewExt as _};
-use waterui_backend_core::View;
 use waterui_controls::button::button;
 use waterui_controls::menu::CommandExt as _;
 use waterui_core::Native;
 use waterui_core::handler::AnyViewBuilder;
 use waterui_core::id::SelfId;
-use waterui_core::transition::PropertyTransition;
 use waterui_layout::frame::Frame;
 use waterui_layout::padding::EdgeInsets;
 use waterui_layout::scroll::scroll;
 use waterui_layout::stack::{VStack, vstack, zstack};
-use waterui_navigation::tab::{Tab, TabsLayout};
+use waterui_navigation::tab::{Tab, Tabs};
 use waterui_navigation::{NavigationLink, NavigationStack, NavigationView};
+use waterui_structural_transition::PropertyTransition;
 
 use super::popup_windows::find_by_label;
 use super::{MinimalTestTheme, test_environment};
@@ -150,35 +149,28 @@ fn hits_at(runtime: &HeadlessRuntime, x: f32, y: f32) -> (usize, usize) {
 fn a_hidden_tabs_button_is_not_hittable_after_the_switch() {
     let fired1 = Rc::new(Cell::new(false));
     let fired2 = Rc::new(Cell::new(false));
-    let tab_items = waterui_core::views::SharedAnyViews::new(
-        (1_i32..=2)
-            .map(|i| {
-                let fired = if i == 1 {
-                    fired1.clone()
-                } else {
-                    fired2.clone()
-                };
-                Tab::new(format!("Tab {i}"), move || {
-                    let fired = fired.clone();
-                    NavigationView::new(
-                        format!("Pane {i}"),
-                        button(format!("Fire {i}")).action(move || fired.set(true)),
-                    )
-                })
+    let tab_items = (1_i32..=2)
+        .map(|i| {
+            let fired = if i == 1 {
+                fired1.clone()
+            } else {
+                fired2.clone()
+            };
+            Tab::new(format!("Tab {i}"), move || {
+                let fired = fired.clone();
+                NavigationView::new(
+                    format!("Pane {i}"),
+                    button(format!("Fire {i}")).action(move || fired.set(true)),
+                )
             })
-            .collect::<Vec<_>>(),
-    );
-    let tab_ids = waterui_core::views::Views::snapshot(&tab_items);
-    let selection = Binding::container(
-        waterui_core::views::ViewSnapshot::get_id(&tab_ids, 0)
-            .expect("a non-empty tab set reports an id"),
-    );
-    let second = waterui_core::views::ViewSnapshot::get_id(&tab_ids, 1)
-        .expect("a non-empty tab set reports an id");
+        })
+        .collect::<Vec<_>>();
+    let selection = Binding::container(0usize);
+    let second = 1;
     let builder = {
         let selection = selection.clone();
         AnyViewBuilder::<AnyView>::new(move || {
-            AnyView::new(TabsLayout::new(selection.clone(), tab_items.clone()))
+            AnyView::new(Tabs::new(&selection, tab_items.clone()))
         })
     };
     let mut runtime = runtime(builder);
@@ -236,7 +228,7 @@ fn a_closed_menus_occluder_leaves_the_row_beneath_hittable() {
                 SignalCollection::new(rows),
                 move |row| {
                     let index = row.into_inner();
-                    let content = if index == MENU_ROW {
+                    if index == MENU_ROW {
                         AnyView::new(
                             Frame::new(button("Menu row").action(|| {}).context_menu(menu()))
                                 .height(ROW_H)
@@ -253,8 +245,7 @@ fn a_closed_menus_occluder_leaves_the_row_beneath_hittable() {
                         AnyView::new(
                             vstack((text(format!("Row {index}")),)).size(f32::INFINITY, ROW_H),
                         )
-                    };
-                    ListItem::new(content)
+                    }
                 },
             )))
         })
@@ -477,7 +468,7 @@ fn only_an_interactive_target_above_a_platform_view_takes_its_press() {
         AnyView::new(zstack((
             AnyView::new(Native::new(PlatformView::new("probe"))).size(300.0, 300.0),
             Color::srgb(20, 20, 20).size(300.0, 300.0),
-            button("Above"),
+            button("Above").action(|| {}),
         )))
     });
     let mut runtime = HeadlessRuntime::new_for_tests(
@@ -524,7 +515,7 @@ fn a_host_pixel_touch_reaches_the_platform_view_drawn_under_it() {
     let builder = AnyViewBuilder::<AnyView>::new(|| {
         AnyView::new(zstack((
             AnyView::new(Native::new(PlatformView::new("first"))).size(300.0, 200.0),
-            zstack((Color::srgb(200, 40, 40), button("Card")))
+            zstack((Color::srgb(200, 40, 40), button("Card").action(|| {})))
                 .size(120.0, 120.0)
                 .offset(0.0, 60.0),
             AnyView::new(Native::new(PlatformView::new("second")))
@@ -583,11 +574,10 @@ fn materialized_paint_order_keeps_devs_ranking() {
         AnyView::new(scroll(
             List::for_each(SignalCollection::new(rows), |row| {
                 let index = row.into_inner();
-                ListItem::new(
-                    vstack((text(format!("Row {index}")),))
-                        .size(360.0, 44.0)
-                        .on_tap(|| {}),
-                )
+
+                vstack((text(format!("Row {index}")),))
+                    .size(360.0, 44.0)
+                    .on_tap(|| {})
             })
             .selection(&selection),
         ))
@@ -700,7 +690,7 @@ fn click(runtime: &mut HeadlessRuntime, x: f64, y: f64) {
 fn reference_over_scrolled_target(fired: &Rc<Cell<bool>>) -> AnyView {
     let fired = fired.clone();
     AnyView::new(vstack((
-        button("Reference"),
+        button("Reference").action(|| {}),
         scroll(vstack((
             vstack((text("Spacer"),)).size(f32::INFINITY, 100.0),
             vstack((text("Target"),))
@@ -763,17 +753,16 @@ const OVERFLOWING_ROWS: usize = 30;
 fn reference_over_rows(tapped: &Rc<Cell<Option<usize>>>) -> AnyView {
     let tapped = tapped.clone();
     AnyView::new(vstack((
-        button("Reference"),
+        button("Reference").action(|| {}),
         List::for_each(
             SignalCollection::new((0..OVERFLOWING_ROWS).map(SelfId::new).collect::<Vec<_>>()),
             move |row| {
                 let index = row.into_inner();
                 let tapped = tapped.clone();
-                ListItem::new(
-                    vstack((text(format!("Row {index}")),))
-                        .size(360.0, 44.0)
-                        .on_tap(move || tapped.set(Some(index))),
-                )
+
+                vstack((text(format!("Row {index}")),))
+                    .size(360.0, 44.0)
+                    .on_tap(move || tapped.set(Some(index)))
             },
         ),
     )))
@@ -882,7 +871,8 @@ fn a_list_row_inside_a_pushed_navigation_page_is_hit_below_the_stack_offset() {
 #[test]
 fn a_collection_entry_mid_transition_is_hit_at_its_single_offset_position() {
     let tapped = Rc::new(Cell::new(None));
-    let mut list: Membership<SelfId<u64>> = Membership::from(vec![SelfId::new(0), SelfId::new(1)]);
+    let mut list: BindingList<SelfId<u64>> =
+        BindingList::from(vec![SelfId::new(0), SelfId::new(1)]);
     let builder = {
         let list = list.clone();
         let tapped = tapped.clone();
@@ -950,7 +940,9 @@ fn a_hovered_target_that_turns_unhittable_clears_its_hover() {
     let builder = {
         let enabled = enabled.clone();
         AnyViewBuilder::<AnyView>::new(move || {
-            AnyView::new(vstack((button("Hover me").hittable(enabled.clone()),)))
+            AnyView::new(vstack((button("Hover me")
+                .action(|| {})
+                .hittable(enabled.clone()),)))
         })
     };
     let mut runtime = runtime(builder);

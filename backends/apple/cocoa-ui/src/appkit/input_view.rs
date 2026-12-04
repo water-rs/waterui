@@ -1,11 +1,12 @@
 //! The first responder for a view that takes its own input.
 //!
 //! An [`InputView`] sits on top of the view whose pixels host interactive
-//! content — a GPU surface — claims the pointer and the keyboard, and speaks
-//! `NSTextInputClient` so an input method composes against the content's
-//! caret. The view draws nothing; every event is translated into the
+//! content — a GPU surface, a text editor — claims the pointer and the
+//! keyboard, and speaks `NSTextInputClient` against the content's document, a
+//! [`TextInputClient`]. Pointer, key and scroll input is translated into the
 //! platform-neutral [`SurfaceEvent`] vocabulary and handed to the installed
-//! handler.
+//! handler; text input never is — the view applies it to the client's
+//! document.
 //!
 //! # Safety
 //!
@@ -17,18 +18,19 @@
 
 use std::cell::RefCell;
 use std::fmt;
+use std::ops::Range;
 use std::rc::Rc;
 
-use objc2::rc::Retained;
+use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, NSObjectProtocol};
 use objc2::sel;
 use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
 };
 use objc2_app_kit::{
-    NSEvent, NSEventPhase, NSMarkedClauseSegmentAttributeName, NSResponder, NSTextInputClient,
-    NSTextInputContext, NSTrackingArea, NSTrackingAreaOptions, NSUnderlineColorAttributeName,
-    NSUnderlineStyleAttributeName, NSView,
+    NSEvent, NSEventPhase, NSEventType, NSMarkedClauseSegmentAttributeName, NSPasteboard,
+    NSPasteboardTypeString, NSResponder, NSTextInputClient, NSTextInputContext, NSTrackingArea,
+    NSTrackingAreaOptions, NSUnderlineColorAttributeName, NSUnderlineStyleAttributeName, NSView,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSNotFound, NSPoint, NSRange,
@@ -36,40 +38,50 @@ use objc2_foundation::{
 };
 
 use crate::callback::guarded;
-use crate::geometry::Rect;
-use crate::input::{PointerButton, ScrollUnit, SurfaceEvent};
+use waterui_contract::contract_violation;
+
+use crate::input::{
+    GesturePhase, PointerButton, ScrollPhase, ScrollUnit, SurfaceEvent, TouchKind, click_count,
+    is_paste_shortcut,
+};
 use crate::keys;
+use crate::text_input::{TextInputClient, TextInputNotifier};
 
 /// Delivers one surface event to the content.
 type EventHandler = Rc<dyn Fn(SurfaceEvent)>;
 
-/// The content's text caret, in logical surface-local points, if it has one.
-type CaretProvider = Rc<dyn Fn() -> Option<Rect>>;
+/// `NSNotFound` in `NSRange`'s unsigned indexing domain.
+const NOT_FOUND: usize = NSNotFound.cast_unsigned();
 
 /// The ivars of an [`InputView`].
 #[derive(Default)]
 pub struct InputViewIvars {
     event_handler: RefCell<Option<EventHandler>>,
-    caret_provider: RefCell<Option<CaretProvider>>,
+    /// The document `NSTextInputClient` edits; `None` is an empty, non-editing
+    /// document.
+    client: RefCell<Option<Rc<dyn TextInputClient>>>,
     tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
     input_context: RefCell<Option<Retained<NSTextInputContext>>>,
-    /// The pre-edit text the input method is currently composing, if any.
-    marked_text: RefCell<String>,
-    /// The selection the input method last reported, in UTF-16 units.
-    marked_selection: RefCell<NSRange>,
     /// `AppKit` reports composition through `NSTextInputClient` callbacks that
     /// run inside `keyDown:`; the key event itself is only sent when the
     /// input method did not consume it.
     handling_key_down: std::cell::Cell<bool>,
     key_down_was_consumed: std::cell::Cell<bool>,
+    /// The physical key whose Command-V press `performKeyEquivalent:` turned
+    /// into a paste, until its release goes by: the shortcut is the command,
+    /// so neither half of it is also a key event.
+    paste_shortcut_key: std::cell::Cell<Option<u16>>,
+    /// The last wheel event was `MayBegin`: fingers rest on the trackpad
+    /// and no gesture has begun, so a `Cancelled` that follows ends nothing
+    /// the content was told of.
+    scroll_may_begin: std::cell::Cell<bool>,
 }
 
 impl fmt::Debug for InputViewIvars {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("InputViewIvars")
             .field("event_handler", &self.event_handler.borrow().is_some())
-            .field("caret_provider", &self.caret_provider.borrow().is_some())
-            .field("marked_text", &self.marked_text)
+            .field("client", &self.client.borrow().is_some())
             .finish_non_exhaustive()
     }
 }
@@ -94,34 +106,67 @@ define_class!(
     unsafe impl NSObjectProtocol for InputView {}
 
     // SAFETY: `NSTextInputClient`'s required methods are implemented with
-    // their declared signatures; the protocol's document model is the
-    // pre-edit buffer alone, which the ivars own.
+    // their declared signatures; the document is the installed client's.
     unsafe impl NSTextInputClient for InputView {
         // SAFETY: `string` is whatever text representation AppKit delivers —
         // a string or an attributed string.
         #[unsafe(method(insertText:replacementRange:))]
         unsafe fn insert_text_replacement_range(&self, string: &AnyObject, replacement_range: NSRange) {
-            let _ = replacement_range;
             guarded("InputView insertText:", || {
+                let Some(client) = self.editing_client() else {
+                    return;
+                };
                 let text = plain_text(string);
-                let was_composing = self.has_marked_text();
-                self.clear_marked_text();
+                let explicit = clamp_ns_range(replacement_range, client.len());
+                let marked = client.marked_range();
                 if text.is_empty() {
-                    if was_composing {
-                        self.emit(SurfaceEvent::CompositionCommit(String::new()));
+                    if let Some(range) = explicit.or(marked) {
+                        if self.ivars().handling_key_down.get() {
+                            self.ivars().key_down_was_consumed.set(true);
+                        }
+                        client.replace(range, "");
                     }
                     return;
                 }
                 if self.ivars().handling_key_down.get() {
                     self.ivars().key_down_was_consumed.set(true);
                 }
-                // Text that ends a composition is that session's commit;
-                // text typed outside one is a plain insertion.
-                self.emit(if was_composing {
-                    SurfaceEvent::CompositionCommit(text)
+                let range = explicit.or(marked).unwrap_or_else(|| client.selection());
+                client.replace(range, &text);
+            });
+        }
+
+        // SAFETY: `doCommandBySelector:` is `NSTextInputClient`'s editing-command
+        // hook; `selector` is whatever selector `NSTextInputContext` dispatches.
+        #[unsafe(method(doCommandBySelector:))]
+        unsafe fn do_command_by_selector(&self, selector: objc2::runtime::Sel) {
+            guarded("InputView doCommandBySelector:", || {
+                let Some(client) = self.editing_client() else {
+                    return;
+                };
+                let handled = if selector == sel!(deleteBackward:) {
+                    client.delete_backward();
+                    true
+                } else if selector == sel!(deleteForward:) {
+                    client.delete_forward();
+                    true
+                } else if selector == sel!(insertNewline:)
+                    || selector == sel!(insertNewlineIgnoringFieldEditor:)
+                    || selector == sel!(insertLineBreak:)
+                {
+                    client.perform_return();
+                    true
+                } else if selector == sel!(cancelOperation:) {
+                    client.marked_range().is_some_and(|marked| {
+                        client.replace(marked, "");
+                        true
+                    })
                 } else {
-                    SurfaceEvent::TextInput(text)
-                });
+                    false
+                };
+                if handled && self.ivars().handling_key_down.get() {
+                    self.ivars().key_down_was_consumed.set(true);
+                }
             });
         }
 
@@ -133,83 +178,120 @@ define_class!(
             selected_range: NSRange,
             replacement_range: NSRange,
         ) {
-            let _ = replacement_range;
             guarded("InputView setMarkedText:", || {
-                let text = plain_text(string);
-                let was_composing = self.has_marked_text();
+                let Some(client) = self.editing_client() else {
+                    return;
+                };
                 if self.ivars().handling_key_down.get() {
                     self.ivars().key_down_was_consumed.set(true);
                 }
+                let text = plain_text(string);
+                let explicit = clamp_ns_range(replacement_range, client.len());
+                let marked = client.marked_range();
                 if text.is_empty() {
                     // AppKit clears the pre-edit with empty marked text; that
                     // abandons the session rather than committing it.
-                    self.clear_marked_text();
-                    if was_composing {
-                        self.emit(SurfaceEvent::CompositionCancel);
+                    if let Some(replacement) = explicit {
+                        if marked.as_ref().is_some_and(|marked| *marked != replacement) {
+                            client.unmark_text();
+                        }
+                        client.replace(replacement, "");
+                    } else if let Some(marked) = marked {
+                        client.replace(marked, "");
                     }
                     return;
                 }
-                if !was_composing {
-                    self.emit(SurfaceEvent::CompositionStart);
+                let utf16_len = text.encode_utf16().count();
+                let selected = if selected_range.location == NOT_FOUND {
+                    utf16_len..utf16_len
+                } else {
+                    let start = selected_range.location.min(utf16_len);
+                    let end = selected_range
+                        .location
+                        .saturating_add(selected_range.length)
+                        .min(utf16_len);
+                    start..end
+                };
+                if let Some(replacement) = explicit
+                    && marked.as_ref() != Some(&replacement)
+                {
+                    if marked.is_some() {
+                        client.unmark_text();
+                    }
+                    client.set_selection(replacement);
                 }
-                self.ivars().marked_text.replace(text.clone());
-                self.ivars().marked_selection.replace(selected_range);
-                self.emit(SurfaceEvent::CompositionUpdate {
-                    caret: composition_caret(&text, selected_range),
-                    text,
-                });
+                client.set_marked_text(&text, selected);
             });
         }
 
-        // SAFETY: plain state read.
+        // SAFETY: plain call.
         #[unsafe(method(unmarkText))]
         fn unmark_text(&self) {
-            guarded("InputView unmark_text", || {
-                if !self.has_marked_text() {
-                    return;
-                }
-                let text = self.ivars().marked_text.borrow().clone();
-                self.clear_marked_text();
-                // AppKit's `unmark_text` confirms the pre-edit as typed.
-                self.emit(SurfaceEvent::CompositionCommit(text));
-            });
+            guarded("InputView unmarkText", || self.unmark_document());
         }
 
         // SAFETY: plain state read.
         #[unsafe(method(selectedRange))]
         fn selected_range(&self) -> NSRange {
-            *self.ivars().marked_selection.borrow()
+            guarded("InputView selectedRange", || {
+                self.editing_client()
+                    .map_or(NSRange::new(NOT_FOUND, 0), |client| {
+                        to_ns_range(client.selection())
+                    })
+            })
         }
 
         // SAFETY: plain state read; the marked range is measured in UTF-16
         // code units as the protocol requires.
         #[unsafe(method(markedRange))]
         fn marked_range(&self) -> NSRange {
-            let text = self.ivars().marked_text.borrow();
-            if text.is_empty() {
-                NSRange::new(NSNotFound.cast_unsigned(), 0)
-            } else {
-                NSRange::new(0, text.chars().map(char::len_utf16).sum::<usize>())
-            }
+            guarded("InputView markedRange", || {
+                self.editing_client()
+                    .and_then(|client| client.marked_range())
+                    .map_or(NSRange::new(NOT_FOUND, 0), to_ns_range)
+            })
         }
 
         // SAFETY: plain state read.
         #[unsafe(method(hasMarkedText))]
         fn has_marked_text_impl(&self) -> bool {
-            self.has_marked_text()
+            guarded("InputView hasMarkedText", || self.has_marked_text())
         }
 
         // SAFETY: `actual_range` is AppKit's out-pointer, valid or null for
-        // this call; the surface owns its document and the vocabulary is
-        // one-way, so the host has no text to hand back.
+        // this call.
         #[unsafe(method_id(attributedSubstringForProposedRange:actualRange:))]
         unsafe fn attributed_substring_for_proposed_range_actual_range(
             &self,
             range: NSRange,
             actual_range: NSRangePointer,
         ) -> Option<Retained<NSAttributedString>> {
-            let _ = (range, actual_range);
-            None
+            guarded("InputView attributedSubstringForProposedRange:", || {
+                let Some(client) = self.editing_client() else {
+                    if !actual_range.is_null() {
+                        // SAFETY: caller guarantees `actual_range` is null or valid for writes.
+                        unsafe { *actual_range = NSRange::new(NOT_FOUND, 0) };
+                    }
+                    return None;
+                };
+                let Some(clamped) = clamp_ns_range(range, client.len()).filter(|r| !r.is_empty())
+                else {
+                    if !actual_range.is_null() {
+                        // SAFETY: caller guarantees `actual_range` is null or valid for writes.
+                        unsafe { *actual_range = NSRange::new(NOT_FOUND, 0) };
+                    }
+                    return None;
+                };
+                if !actual_range.is_null() {
+                    // SAFETY: caller guarantees `actual_range` is null or valid for writes.
+                    unsafe { *actual_range = to_ns_range(clamped.clone()) };
+                }
+                let text = client.text(clamped);
+                Some(NSAttributedString::initWithString(
+                    NSAttributedString::alloc(),
+                    &NSString::from_str(&text),
+                ))
+            })
         }
 
         // SAFETY: returns an array of attributed-string key constants.
@@ -227,8 +309,9 @@ define_class!(
         }
 
         // SAFETY: `actual_range` is AppKit's out-pointer, valid or null for
-        // this call; the caret rect provider answers in surface-local points
-        // with y growing down, which this flips into AppKit's coordinates.
+        // this call; the client answers in this flipped view's own coordinates
+        // (top-left origin, y down), and `convertRect:toView:nil` converts to
+        // window coordinates before `convertRectToScreen:`.
         #[unsafe(method(firstRectForCharacterRange:actualRange:))]
         unsafe fn first_rect_for_character_range_actual_range(
             &self,
@@ -236,33 +319,55 @@ define_class!(
             actual_range: NSRangePointer,
         ) -> NSRect {
             guarded("InputView firstRectForCharacterRange:", || {
+                let Some(client) = self.editing_client() else {
+                    if !actual_range.is_null() {
+                        // SAFETY: caller guarantees `actual_range` is null or valid for writes.
+                        unsafe { *actual_range = NSRange::new(NOT_FOUND, 0) };
+                    }
+                    return NSRect::ZERO;
+                };
+                let len = client.len();
+                let clamped = clamp_ns_range(range, len).unwrap_or_else(|| {
+                    let selection = client.selection();
+                    selection.start.min(len)..selection.end.min(len)
+                });
                 if !actual_range.is_null() {
-                    // SAFETY: see above.
-                    unsafe { *actual_range = range };
+                    // SAFETY: caller guarantees `actual_range` is null or valid for writes.
+                    unsafe { *actual_range = to_ns_range(clamped.clone()) };
                 }
                 let Some(window) = self.window() else {
                     return NSRect::ZERO;
                 };
-                let caret = self.caret().unwrap_or_else(|| {
-                    Rect::new(0.0, 0.0, self.bounds().size.width, self.bounds().size.height)
-                });
-                let flipped = NSRect::new(
-                    NSPoint::new(
-                        caret.origin.x,
-                        self.bounds().size.height - caret.origin.y - caret.size.height,
-                    ),
-                    NSSize::new(caret.size.width, caret.size.height),
+                let rect = if clamped.is_empty() {
+                    client.caret_rect(clamped.start)
+                } else {
+                    client.first_rect(clamped)
+                };
+                let local = NSRect::new(
+                    NSPoint::new(rect.origin.x, rect.origin.y),
+                    NSSize::new(rect.size.width, rect.size.height),
                 );
-                window.convertRectToScreen(self.convertRect_toView(flipped, None))
+                window.convertRectToScreen(self.convertRect_toView(local, None))
             })
         }
 
-        // SAFETY: plain query; the surface owns its document, so no index
-        // exists.
+        // SAFETY: `point` is in screen coordinates; converting through the
+        // window into this flipped view yields the client's logical space.
         #[unsafe(method(characterIndexForPoint:))]
         fn character_index_for_point(&self, point: NSPoint) -> NSUInteger {
-            let _ = point;
-            NSNotFound.cast_unsigned()
+            guarded("InputView characterIndexForPoint:", || {
+                let Some(client) = self.editing_client() else {
+                    return NOT_FOUND;
+                };
+                let Some(window) = self.window() else {
+                    return NOT_FOUND;
+                };
+                let window_point = window.convertPointFromScreen(point);
+                let local = self.convertPoint_fromView(window_point, None);
+                client
+                    .closest_offset(kurbo::Point::new(local.x, local.y))
+                    .min(client.len())
+            })
         }
     }
 
@@ -320,7 +425,7 @@ define_class!(
                     NSTrackingArea::initWithRect_options_owner_userInfo(
                         NSTrackingArea::alloc(),
                         NSRect::ZERO,
-                        NSTrackingAreaOptions::ActiveInKeyWindow
+                        NSTrackingAreaOptions::ActiveAlways
                             | NSTrackingAreaOptions::InVisibleRect
                             | NSTrackingAreaOptions::MouseEnteredAndExited
                             | NSTrackingAreaOptions::MouseMoved,
@@ -340,6 +445,53 @@ define_class!(
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
             self.send_pointer_move(event);
+        }
+
+        // SAFETY: see the module safety note.
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            guarded("InputView mouseExited:", || {
+                self.emit(SurfaceEvent::Hover {
+                    position: None,
+                    kind: TouchKind::IndirectPointer,
+                });
+            });
+        }
+
+        // SAFETY: see the module safety note.
+        #[unsafe(method(magnifyWithEvent:))]
+        fn magnify_with_event(&self, event: &NSEvent) {
+            guarded("InputView magnifyWithEvent:", || {
+                let Some(phase) = gesture_phase(event.phase()) else {
+                    return;
+                };
+                let position = self.local_point(event);
+                self.send_modifiers(event);
+                self.emit(SurfaceEvent::Magnification {
+                    position,
+                    delta: event.magnification(),
+                    phase,
+                });
+            });
+        }
+
+        // SAFETY: see the module safety note.
+        #[unsafe(method(rotateWithEvent:))]
+        fn rotate_with_event(&self, event: &NSEvent) {
+            guarded("InputView rotateWithEvent:", || {
+                let Some(phase) = gesture_phase(event.phase()) else {
+                    return;
+                };
+                let position = self.local_point(event);
+                self.send_modifiers(event);
+                // `NSEvent.rotation` is in degrees, counter-clockwise positive;
+                // `SurfaceEvent::Rotation` is in radians, clockwise positive.
+                self.emit(SurfaceEvent::Rotation {
+                    position,
+                    delta: -f64::from(event.rotation()).to_radians(),
+                    phase,
+                });
+            });
         }
 
         // SAFETY: see the module safety note.
@@ -409,18 +561,26 @@ define_class!(
         #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, event: &NSEvent) {
             guarded("InputView scrollWheel:", || {
+                let contact = event.phase();
+                let resting = self
+                    .ivars()
+                    .scroll_may_begin
+                    .replace(contact == NSEventPhase::MayBegin);
+                if resting && contact == NSEventPhase::Cancelled {
+                    // Fingers rested and lifted without scrolling: the
+                    // gesture never began, so it has nothing to cancel.
+                    return;
+                }
+                let Some(phase) = scroll_phase(contact, event.momentumPhase()) else {
+                    // `MayBegin`: fingers rest on the trackpad and nothing
+                    // has scrolled; the gesture starts with its `Began`.
+                    return;
+                };
                 let position = self.local_point(event);
                 self.send_modifiers(event);
                 // A trackpad glide reports precise deltas already in points;
-                // a wheel notch reports lines, and each notch is complete on
-                // its own.
+                // a wheel notch reports lines.
                 let precise = event.hasPreciseScrollingDeltas();
-                let finished = if precise {
-                    event.phase() == NSEventPhase::Ended
-                        || event.momentumPhase() == NSEventPhase::Ended
-                } else {
-                    true
-                };
                 self.emit(SurfaceEvent::Scroll {
                     position,
                     // NSEvent deltas are positive for content moving right/down;
@@ -428,7 +588,7 @@ define_class!(
                     delta_x: -event.scrollingDeltaX(),
                     delta_y: -event.scrollingDeltaY(),
                     unit: if precise { ScrollUnit::Pixel } else { ScrollUnit::Line },
-                    finished,
+                    phase,
                 });
             });
         }
@@ -453,13 +613,23 @@ define_class!(
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
             guarded("InputView keyDown:", || {
+                // A release that never arrived for the last paste shortcut
+                // (AppKit withholds a key's release while Command is down
+                // in some flows) must not swallow a later, unrelated one.
+                self.ivars().paste_shortcut_key.set(None);
+                // While no editor is focused, every hardware key reaches the
+                // content directly as a `Key` event instead of the text system.
+                if self.editing_client().is_none() {
+                    self.send_key(event, true, keys::surface_code(event));
+                    return;
+                }
                 // The input method sees the key first: a composing keystroke
                 // belongs to the composition session, not to the view as a
                 // key event.
                 self.ivars().handling_key_down.set(true);
                 self.ivars().key_down_was_consumed.set(false);
                 let had_marked_text = self.has_marked_text();
-                if let Some(context) = self.ivars().input_context.borrow().as_ref() {
+                if let Some(context) = self.input_context() {
                     context.handleEvent(event);
                 }
                 self.ivars().handling_key_down.set(false);
@@ -475,21 +645,56 @@ define_class!(
         // SAFETY: see the module safety note.
         #[unsafe(method(keyUp:))]
         fn key_up(&self, event: &NSEvent) {
+            if self.ivars().paste_shortcut_key.get() == Some(event.keyCode()) {
+                self.ivars().paste_shortcut_key.set(None);
+                return;
+            }
             self.send_key(event, false, keys::surface_code(event));
         }
 
-        // SAFETY: `doCommandBySelector:` is an `NSResponder` method the
-        // input context calls; only `cancelOperation:` is handled.
-        #[unsafe(method(doCommandBySelector:))]
-        fn do_command_by_selector(&self, selector: objc2::runtime::Sel) {
-            guarded("InputView doCommandBySelector:", || {
-                if selector != sel!(cancelOperation:) || !self.has_marked_text() {
-                    return;
+        // SAFETY: `performKeyEquivalent:` is an `NSView` method `AppKit`
+        // sends down the key window's view hierarchy before the main menu
+        // sees the event; the unhandled case forwards to `NSView`.
+        #[unsafe(method(performKeyEquivalent:))]
+        fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            guarded("InputView performKeyEquivalent:", || {
+                if self.is_paste_shortcut(event) {
+                    // The shortcut is the paste command whether or not the
+                    // application has a Paste menu item to receive it, and
+                    // whether or not the pasteboard has text to hand over.
+                    self.ivars().paste_shortcut_key.set(Some(event.keyCode()));
+                    self.send_paste();
+                    return true;
                 }
-                self.clear_marked_text();
-                self.ivars().key_down_was_consumed.set(true);
-                self.emit(SurfaceEvent::CompositionCancel);
-            });
+                // SAFETY: forwards the unhandled event to `NSView`.
+                unsafe { msg_send![super(self), performKeyEquivalent: event] }
+            })
+        }
+
+        // SAFETY: `paste:` is the `NSResponder` action the Edit menu's Paste
+        // sends down the responder chain; `sender` is unused.
+        #[unsafe(method(paste:))]
+        fn paste(&self, sender: Option<&AnyObject>) {
+            let _ = sender;
+            guarded("InputView paste:", || self.send_paste());
+        }
+
+        // SAFETY: `validateMenuItem:` is the `NSMenuItemValidation` hook the
+        // menu asks the action's target; `item` is the menu item.
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_menu_item(&self, item: &objc2_app_kit::NSMenuItem) -> bool {
+            self.validates(item.action())
+        }
+
+        // SAFETY: `validateUserInterfaceItem:` is the generic validation hook
+        // toolbar items and other validated controls ask; `item` adopts
+        // `NSValidatedUserInterfaceItem`, whose `action` it reads.
+        #[unsafe(method(validateUserInterfaceItem:))]
+        fn validate_user_interface_item(&self, item: &AnyObject) -> bool {
+            // SAFETY: `action` is `NSValidatedUserInterfaceItem`'s required
+            // getter.
+            let action: Option<objc2::runtime::Sel> = unsafe { msg_send![item, action] };
+            self.validates(action)
         }
     }
 );
@@ -501,29 +706,79 @@ fn plain_text(value: &AnyObject) -> String {
         return attributed.string().to_string();
     }
     value.downcast_ref::<NSString>().map_or_else(
-        || panic!("AppKit supplied unsupported text input {value:?}"),
+        || {
+            contract_violation!(
+                "AppKit supplied unsupported text input {value:?}; it is read as empty"
+            );
+            String::new()
+        },
         std::string::ToString::to_string,
     )
 }
 
-/// The caret's byte offset into the pre-edit text.
-///
-/// `AppKit` counts UTF-16 code units and the neutral vocabulary counts bytes,
-/// so the prefix is re-measured rather than scaled.
-fn composition_caret(text: &str, selected_range: NSRange) -> Option<usize> {
-    if selected_range.location == NSNotFound.cast_unsigned() {
+/// Converts a UTF-16 document range into an `NSRange`.
+fn to_ns_range(range: Range<usize>) -> NSRange {
+    let start = range.start.min(range.end);
+    let end = range.start.max(range.end);
+    NSRange::new(start, end - start)
+}
+
+/// Clamps an `NSRange` into `0..=len`, returning `None` when `location` is
+/// `NSNotFound`.
+fn clamp_ns_range(range: NSRange, len: usize) -> Option<Range<usize>> {
+    if range.location == NOT_FOUND {
         return None;
     }
-    let mut utf16 = 0usize;
-    let mut byte = 0usize;
-    for ch in text.chars() {
-        if utf16 >= selected_range.location {
-            return Some(byte);
+    let start = range.location.min(len);
+    let end = range.location.saturating_add(range.length).min(len);
+    Some(start..end)
+}
+
+/// The text on the general pasteboard, if it holds any.
+fn pasteboard_text() -> Option<String> {
+    // SAFETY: `NSPasteboardTypeString` is a system constant.
+    let kind = unsafe { NSPasteboardTypeString };
+    NSPasteboard::generalPasteboard()
+        .stringForType(kind)
+        .map(|text| text.to_string())
+}
+
+/// The scroll phase a wheel event reports, or `None` for the event that
+/// carries no scroll.
+///
+/// `AppKit` reports the fingers' part of a gesture in `phase` and the
+/// inertia after lift-off in `momentumPhase`; an event with neither — a
+/// wheel notch, or a precise device with no gesture — is complete on its own.
+/// `Stationary` is a gesture continuing with no movement, so it is `Moved`
+/// with a zero delta. `MayBegin` is the fingers touching down before any
+/// scroll: the gesture has not begun, so it is no event.
+///
+/// A phase value that is none of `AppKit`'s documented ones breaks the
+/// contract: it is reported and read as no phase.
+fn gesture_phase(phase: NSEventPhase) -> Option<GesturePhase> {
+    match phase {
+        NSEventPhase::Began => Some(GesturePhase::Began),
+        NSEventPhase::Changed | NSEventPhase::Stationary => Some(GesturePhase::Changed),
+        NSEventPhase::Ended => Some(GesturePhase::Ended),
+        NSEventPhase::Cancelled => Some(GesturePhase::Cancelled),
+        NSEventPhase::MayBegin | NSEventPhase::None => None,
+        other => {
+            contract_violation!(
+                "AppKit reported an unknown gesture event phase {other:?}; it is ignored"
+            );
+            None
         }
-        utf16 += ch.len_utf16();
-        byte += ch.len_utf8();
     }
-    (utf16 >= selected_range.location).then_some(byte)
+}
+
+fn scroll_phase(phase: NSEventPhase, momentum: NSEventPhase) -> Option<ScrollPhase> {
+    if momentum != NSEventPhase::None {
+        gesture_phase(momentum).map(ScrollPhase::Momentum)
+    } else if phase != NSEventPhase::None {
+        gesture_phase(phase).map(ScrollPhase::Contact)
+    } else {
+        Some(ScrollPhase::Discrete)
+    }
 }
 
 /// `AppKit`'s button numbers past the primary/secondary pair.
@@ -564,10 +819,60 @@ impl InputView {
         self.ivars().event_handler.replace(Some(Rc::new(handler)));
     }
 
-    /// Installs `provider` as the source of the content's text caret, in
-    /// logical surface-local points.
-    pub fn set_caret_provider(&self, provider: impl Fn() -> Option<Rect> + 'static) {
-        self.ivars().caret_provider.replace(Some(Rc::new(provider)));
+    /// Installs `client` as the document `NSTextInputClient` edits, replacing
+    /// any previous one.
+    pub fn set_text_input_client(&self, client: Rc<dyn TextInputClient>) {
+        self.ivars().client.replace(Some(client));
+    }
+
+    /// Removes the installed document; the view then reports an empty,
+    /// non-editing one.
+    pub fn clear_text_input_client(&self) {
+        self.ivars().client.replace(None);
+    }
+
+    /// The handle the content announces its own document changes through.
+    #[must_use]
+    pub fn text_input_notifier(&self) -> TextInputNotifier {
+        TextInputNotifier::new(Weak::new(self))
+    }
+
+    /// Tells `AppKit`'s input context that character positions moved.
+    pub(crate) fn invalidate_character_coordinates(&self) {
+        if let Some(context) = self.input_context() {
+            context.invalidateCharacterCoordinates();
+        }
+    }
+
+    /// Discards the input context's marked-text session, unmarks any remaining
+    /// composition on the client, and invalidates character coordinates.
+    pub(crate) fn discard_marked_text(&self) {
+        if let Some(context) = self.input_context() {
+            context.discardMarkedText();
+        }
+        self.unmark_document();
+        self.invalidate_character_coordinates();
+    }
+
+    /// Commits the client's marked text, if any.
+    pub(crate) fn unmark_document(&self) {
+        if let Some(client) = self.client()
+            && client.marked_range().is_some()
+        {
+            client.unmark_text();
+        }
+    }
+
+    fn client(&self) -> Option<Rc<dyn TextInputClient>> {
+        self.ivars().client.borrow().clone()
+    }
+
+    fn editing_client(&self) -> Option<Rc<dyn TextInputClient>> {
+        self.client().filter(|client| client.is_editing())
+    }
+
+    fn input_context(&self) -> Option<Retained<NSTextInputContext>> {
+        self.ivars().input_context.borrow().clone()
     }
 
     fn emit(&self, event: SurfaceEvent) {
@@ -577,30 +882,18 @@ impl InputView {
         }
     }
 
-    fn caret(&self) -> Option<Rect> {
-        self.ivars()
-            .caret_provider
-            .borrow()
-            .as_ref()
-            .and_then(|provider| provider())
-    }
-
     fn has_marked_text(&self) -> bool {
-        !self.ivars().marked_text.borrow().is_empty()
-    }
-
-    fn clear_marked_text(&self) {
-        self.ivars().marked_text.borrow_mut().clear();
-        self.ivars()
-            .marked_selection
-            .replace(NSRange::new(NSNotFound.cast_unsigned(), 0));
+        self.editing_client()
+            .and_then(|client| client.marked_range())
+            .is_some()
     }
 
     /// The event position in logical, surface-local points with y growing
-    /// down.
+    /// down. `InputView` overrides `isFlipped` to `true`, so
+    /// `convertPoint:fromView:nil` already delivers top-left-origin points.
     fn local_point(&self, event: &NSEvent) -> kurbo::Point {
         let point = self.convertPoint_fromView(event.locationInWindow(), None);
-        kurbo::Point::new(point.x, self.bounds().size.height - point.y)
+        kurbo::Point::new(point.x, point.y)
     }
 
     fn send_pointer_move(&self, event: &NSEvent) {
@@ -609,6 +902,8 @@ impl InputView {
         self.emit(SurfaceEvent::PointerMove { position });
     }
 
+    /// `NSEvent.clickCount` is the press's count on a mouse-down and the
+    /// count of the press it ends on a mouse-up.
     fn send_pointer_button(&self, event: &NSEvent, pressed: bool, button: PointerButton) {
         let position = self.local_point(event);
         self.send_modifiers(event);
@@ -616,7 +911,43 @@ impl InputView {
             pressed,
             button,
             position,
+            click_count: click_count(event.clickCount().max(0).unsigned_abs()),
         });
+    }
+
+    /// Whether `event` is the platform paste shortcut aimed at this focused
+    /// view: Command-V with no other chord modifier.
+    fn is_paste_shortcut(&self, event: &NSEvent) -> bool {
+        let focused = self
+            .window()
+            .and_then(|window| window.firstResponder())
+            .is_some_and(|responder| std::ptr::addr_eq(&raw const *responder, &raw const *self));
+        focused
+            && event.r#type() == NSEventType::KeyDown
+            && is_paste_shortcut(
+                keys::surface_modifiers(event.modifierFlags()),
+                &keys::surface_key(event, keys::surface_code(event)),
+            )
+    }
+
+    /// Delivers the pasteboard's text as a paste, when it has any.
+    fn send_paste(&self) {
+        if let Some(text) = pasteboard_text() {
+            self.emit(SurfaceEvent::Paste(text));
+        }
+    }
+
+    /// Whether the menu or toolbar item bound to `action` is enabled for
+    /// this view: Paste only while the pasteboard has text, any other
+    /// action the view responds to as `AppKit`'s default does.
+    fn validates(&self, action: Option<objc2::runtime::Sel>) -> bool {
+        action.is_some_and(|action| {
+            if action == sel!(paste:) {
+                pasteboard_text().is_some()
+            } else {
+                self.respondsToSelector(action)
+            }
+        })
     }
 
     /// Publishes the chord an event carries before the event itself.
@@ -645,5 +976,71 @@ impl InputView {
             let this: &NSResponder = self;
             window.makeFirstResponder(Some(this));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use objc2_app_kit::NSEventPhase;
+
+    use super::scroll_phase;
+    use crate::input::{GesturePhase, ScrollPhase};
+
+    #[test]
+    fn a_wheel_notch_is_discrete() {
+        assert_eq!(
+            scroll_phase(NSEventPhase::None, NSEventPhase::None),
+            Some(ScrollPhase::Discrete)
+        );
+    }
+
+    #[test]
+    fn fingers_on_the_trackpad_are_contact() {
+        let contact = |phase| scroll_phase(phase, NSEventPhase::None);
+        assert_eq!(
+            contact(NSEventPhase::Began),
+            Some(ScrollPhase::Contact(GesturePhase::Began))
+        );
+        assert_eq!(
+            contact(NSEventPhase::Changed),
+            Some(ScrollPhase::Contact(GesturePhase::Changed))
+        );
+        assert_eq!(
+            contact(NSEventPhase::Stationary),
+            Some(ScrollPhase::Contact(GesturePhase::Changed))
+        );
+        assert_eq!(
+            contact(NSEventPhase::Ended),
+            Some(ScrollPhase::Contact(GesturePhase::Ended))
+        );
+        assert_eq!(
+            contact(NSEventPhase::Cancelled),
+            Some(ScrollPhase::Contact(GesturePhase::Cancelled))
+        );
+    }
+
+    #[test]
+    fn inertia_after_lift_off_is_momentum() {
+        let momentum = |phase| scroll_phase(NSEventPhase::None, phase);
+        assert_eq!(
+            momentum(NSEventPhase::Began),
+            Some(ScrollPhase::Momentum(GesturePhase::Began))
+        );
+        assert_eq!(
+            momentum(NSEventPhase::Changed),
+            Some(ScrollPhase::Momentum(GesturePhase::Changed))
+        );
+        assert_eq!(
+            momentum(NSEventPhase::Ended),
+            Some(ScrollPhase::Momentum(GesturePhase::Ended))
+        );
+    }
+
+    #[test]
+    fn resting_fingers_have_not_begun_a_scroll() {
+        assert_eq!(
+            scroll_phase(NSEventPhase::MayBegin, NSEventPhase::None),
+            None
+        );
     }
 }

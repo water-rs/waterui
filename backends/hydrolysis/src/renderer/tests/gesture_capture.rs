@@ -13,11 +13,8 @@ use std::rc::Rc;
 
 use waterui::gesture::{DragEvent, DragGesture, GesturePhase};
 use waterui::{AnyView, Color, ViewExt as _};
-use waterui_core::extract::Use;
 use waterui_core::handler::AnyViewBuilder;
-use waterui_graphics::draw::Recorder;
-use waterui_graphics::input::SurfaceInputEvent;
-use waterui_graphics::{RecordingResources, SceneContent, SceneInvalidator, SceneView};
+use waterui_graphics::canvas::Canvas;
 use waterui_layout::stack::hstack;
 
 use super::{MinimalTestTheme, test_environment};
@@ -29,35 +26,10 @@ const WINDOW_WIDTH: u32 = 800;
 const WINDOW_HEIGHT: u32 = 600;
 const HANDLE_WIDTH: f32 = 20.0;
 
-/// An input-receiving scene pane that records every event the embedded
-/// input routing hands it — the `wants_input_events()` `SceneView` from the
-/// issue's `[SceneView | 20pt drag handle | SceneView]` row.
-struct RecorderPane {
-    events: Rc<RefCell<Vec<String>>>,
-}
-
-impl SceneContent for RecorderPane {
-    fn build_scene(
-        &mut self,
-        _recorder: &mut Recorder,
-        _resources: &mut RecordingResources<'_>,
-        _width: f32,
-        _height: f32,
-    ) -> bool {
-        false
-    }
-
-    fn set_invalidator(&mut self, _invalidator: Option<SceneInvalidator>) {}
-
-    fn rebuild_for_engine(&mut self) {}
-
-    fn wants_input_events(&self) -> bool {
-        true
-    }
-
-    fn input(&mut self, event: &SurfaceInputEvent) {
-        self.events.borrow_mut().push(format!("{event:?}"));
-    }
+fn recorder_pane(events: Rc<RefCell<Vec<String>>>) -> Canvas {
+    Canvas::new(|_cx| {}).on_input(move |event| {
+        events.borrow_mut().push(format!("{event:?}"));
+    })
 }
 
 fn runtime_with(view: AnyView) -> HeadlessRuntime {
@@ -111,7 +83,7 @@ fn pointer_up(runtime: &mut HeadlessRuntime, x: f32, y: f32) {
 fn drag_handle(phases: Rc<RefCell<Vec<GesturePhase>>>) -> AnyView {
     AnyView::new(Color::srgb_hex("#3F3F46").width(HANDLE_WIDTH).gesture(
         DragGesture::new(0.0),
-        move |drag: Use<DragEvent>| {
+        move |drag: DragEvent| {
             phases.borrow_mut().push(drag.phase());
         },
     ))
@@ -128,13 +100,9 @@ fn a_started_drag_gesture_captures_the_pointer_sequence_over_adjacent_panes() {
     let leading_events = Rc::new(RefCell::new(Vec::new()));
     let trailing_events = Rc::new(RefCell::new(Vec::new()));
     let view = hstack((
-        AnyView::new(SceneView::new(RecorderPane {
-            events: Rc::clone(&leading_events),
-        })),
+        AnyView::new(recorder_pane(Rc::clone(&leading_events))),
         drag_handle(Rc::clone(&phases)),
-        AnyView::new(SceneView::new(RecorderPane {
-            events: Rc::clone(&trailing_events),
-        })),
+        AnyView::new(recorder_pane(Rc::clone(&trailing_events))),
     ))
     .spacing(0.0);
     let mut runtime = runtime_with(AnyView::new(view));
@@ -191,9 +159,7 @@ fn a_plain_press_leaves_pane_moves_alone() {
     let view = hstack((
         AnyView::new(Color::srgb_hex("#222226")),
         AnyView::new(Color::srgb_hex("#3F3F46").width(HANDLE_WIDTH)),
-        AnyView::new(SceneView::new(RecorderPane {
-            events: Rc::clone(&trailing_events),
-        })),
+        AnyView::new(recorder_pane(Rc::clone(&trailing_events))),
     ))
     .spacing(0.0);
     let mut runtime = runtime_with(AnyView::new(view));

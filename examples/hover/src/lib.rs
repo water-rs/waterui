@@ -1,13 +1,12 @@
-//! Hover Example - Demonstrates WaterUI's hover and cursor capabilities
+//! Hover Example - Demonstrates `WaterUI`'s hover and cursor capabilities
 //!
 //! This example showcases:
-//! - Hover enter/exit events with `on_hover_enter` and `on_hover_exit`
+//! - Hover state changes (`on_hover`) and enter/exit events (`on_hover_enter`, `on_hover_exit`)
 //! - Static cursor styles with `.cursor()`
 //! - Reactive cursor styles that change based on state
 //! - Lifecycle events with `on_appear` and `on_disappear`
 
-use waterui::animation::Animation;
-use waterui::app::App;
+use waterui::app::{App, Windows};
 use waterui::cursor::CursorStyle;
 use waterui::graphics::color::Srgb;
 use waterui::prelude::*;
@@ -42,7 +41,10 @@ const DRAG_ACTIVE_COLOR: Srgb = Srgb::from_hex("#FF5722");
 const DRAG_INACTIVE_COLOR: Srgb = Srgb::from_hex("#FF9800");
 
 /// Section demonstrating hover enter/exit events
-fn hover_events_section(hover_count: &Binding<i32>, is_hovered: &Binding<bool>) -> impl View {
+fn hover_events_section(
+    hover_count: &Binding<i32>,
+    is_hovered: &Binding<bool>,
+) -> impl View + use<> {
     // Clone for display in text macros
     let hover_count_display = hover_count.clone();
     let is_hovered_display = is_hovered.clone();
@@ -112,7 +114,7 @@ fn cursor_styles_section() -> impl View {
 }
 
 /// Helper to create a cursor demo box
-fn cursor_box(label: &'static str, style: CursorStyle, color: Srgb) -> impl View {
+fn cursor_box(label: &'static str, style: CursorStyle, color: Srgb) -> impl View + use<> {
     text(label)
         .caption()
         .padding()
@@ -123,7 +125,7 @@ fn cursor_box(label: &'static str, style: CursorStyle, color: Srgb) -> impl View
 }
 
 /// Section demonstrating reactive cursor based on state
-fn reactive_cursor_section(is_dragging: &Binding<bool>) -> impl View {
+fn reactive_cursor_section(is_dragging: &Binding<bool>) -> impl View + use<> {
     // Clone for display and reactive properties
     let is_dragging_display = is_dragging.clone();
     let active_bg_opacity = is_dragging.clone().select(1.0, 0.0);
@@ -157,8 +159,7 @@ fn reactive_cursor_section(is_dragging: &Binding<bool>) -> impl View {
                 .select(0.8, 1.0)
                 .with(Animation::default()),
         )
-        .on_hover_enter(|State(dragging): State<Binding<bool>>| dragging.set(true))
-        .on_hover_exit(|State(dragging): State<Binding<bool>>| dragging.set(false))
+        .on_hover(|hovered: bool, State(dragging): State<Binding<bool>>| dragging.set(hovered))
         .state(is_dragging),
     ))
     .padding()
@@ -170,15 +171,18 @@ fn interactive_buttons_section() -> impl View {
         text("Interactive Buttons").headline(),
         "Buttons naturally have cursor changes",
         hstack((
-            button("Bordered").style(ButtonStyle::Bordered),
-            button("Plain").style(ButtonStyle::Plain),
-            button("Link Style").style(ButtonStyle::Link),
+            button("Bordered")
+                .style(ButtonStyle::Bordered)
+                .action(|| {}),
+            button("Plain").style(ButtonStyle::Plain).action(|| {}),
+            button("Link Style").style(ButtonStyle::Link).action(|| {}),
         )),
         "Link buttons show pointer cursor by default",
     ))
     .padding()
 }
 
+/// The hover demo: hover events and static and reactive cursor styles.
 #[preview]
 pub fn demo() -> impl View {
     let hover_count = binding(0);
@@ -206,6 +210,7 @@ pub fn demo() -> impl View {
     )
 }
 
-pub fn app(env: Environment) -> App {
-    App::new(demo, env)
+/// Builds the example app, showing the hover demo.
+pub fn app(env: Environment) -> App<impl Windows> {
+    App::new(env).window(Window::new("", demo))
 }

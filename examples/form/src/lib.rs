@@ -1,4 +1,4 @@
-//! Form Example - Demonstrates WaterUI's form building capabilities
+//! Form Example - Demonstrates `WaterUI`'s form building capabilities
 //!
 //! This example showcases:
 //! - The `#[form]` derive macro for automatic form generation
@@ -6,7 +6,7 @@
 //! - Reactive data binding with live preview
 //! - Manual form control composition
 use core::num::NonZeroUsize;
-use waterui::app::App;
+use waterui::app::{App, Windows};
 use waterui::prelude::*;
 use waterui::prelude::{slider::slider, stepper::stepper};
 use waterui::preview;
@@ -19,8 +19,10 @@ use waterui::text::font::ResolvedFont;
 #[form]
 struct RegistrationForm {
     /// Full name of the user
+    #[form(prompt = "Full name of the user")]
     full_name: String,
     /// Email address for account
+    #[form(prompt = "Email address for account")]
     email: String,
     /// Age in years
     age: i32,
@@ -46,14 +48,14 @@ struct AppSettings {
 }
 
 fn scene(
-    settings: Binding<AppSettings>,
-    registration: Binding<RegistrationForm>,
-    custom_name: Binding<Str>,
-    custom_bio: Binding<Str>,
-    custom_enabled: Binding<bool>,
-    custom_count: Binding<i32>,
-    custom_slider: Binding<f64>,
-) -> impl View {
+    settings: &Binding<AppSettings>,
+    registration: &Binding<RegistrationForm>,
+    custom_name: &Binding<Str>,
+    custom_bio: &Binding<Str>,
+    custom_enabled: &Binding<bool>,
+    custom_count: &Binding<i32>,
+    custom_slider: &Binding<f64>,
+) -> impl View + use<> {
     scroll(
         vstack((
             // Header
@@ -63,12 +65,12 @@ fn scene(
             spacer(),
             // Section 1: Auto-generated Registration Form
             vstack((
-                text("Registration Form").sub_headline(),
+                text("Registration Form").subheadline(),
                 "Using #[form] derive macro",
-                form(&registration),
+                form(registration),
                 Divider,
                 // Live preview of form data
-                text("Live Preview:").bold(),
+                text("Live Preview:").bold(true),
                 text!(
                     "Name: {registration}",
                     registration = registration.project().full_name
@@ -84,11 +86,11 @@ fn scene(
             spacer(),
             // Section 2: Settings Form
             vstack((
-                text("App Settings").sub_headline(),
+                text("App Settings").subheadline(),
                 "Another form with different field types",
-                form(&settings),
+                form(settings),
                 Divider,
-                text("Current Settings:").bold(),
+                text("Current Settings:").bold(true),
                 hstack((
                     "Dark Mode: ",
                     text!("{dark_mode}", dark_mode = settings.project().dark_mode),
@@ -104,24 +106,24 @@ fn scene(
             spacer(),
             // Section 3: Manual Form Controls
             vstack((
-                text("Manual Form Controls").sub_headline(),
+                text("Manual Form Controls").subheadline(),
                 "Building forms manually with individual controls",
                 // TextField with label and placeholder
-                TextField::new("Username", &custom_name).prompt("Enter your username"),
+                TextField::new("Username", custom_name).prompt("Enter your username"),
                 // Multi-line text field
-                TextField::new("Bio", &custom_bio)
+                TextField::new("Bio", custom_bio)
                     .prompt("Tell us about yourself")
-                    .line_limit(NonZeroUsize::new(3).unwrap()),
+                    .line_limit(NonZeroUsize::new(3)),
                 // Toggle with label
-                Toggle::new("Enable Feature", &custom_enabled),
+                Toggle::new("Enable Feature", custom_enabled),
                 // Stepper with custom range
-                stepper("Item Count", &custom_count).range(0..=100).step(5),
+                stepper("Item Count", custom_count).range(0..=100).step(5),
                 // Slider with label
-                slider("Progress", &custom_slider),
+                slider("Progress", custom_slider),
                 // Progress bar showing slider value
                 progress(custom_slider.clone()),
                 Divider,
-                text("Manual Controls Preview:").bold(),
+                text("Manual Controls Preview:").bold(true),
                 text!("Username: {custom_name}"),
                 text!("Bio: {custom_bio}"),
                 text!("Feature Enabled: {custom_enabled}"),
@@ -136,7 +138,9 @@ fn scene(
     )
 }
 
-pub fn app(mut env: Environment) -> App {
+/// Builds the form example app: a theme driven by the settings form, and the three forms.
+#[must_use]
+pub fn app(mut env: Environment) -> App<impl Windows> {
     let settings = AppSettings::binding();
     let registration = RegistrationForm::binding();
     let custom_name = binding("");
@@ -146,36 +150,32 @@ pub fn app(mut env: Environment) -> App {
     let custom_slider = binding(0.5);
 
     // Install theme before creating App
-    let theme =
-        Theme::new()
-            .color_scheme(
-                settings
-                    .project()
-                    .dark_mode
-                    .select(ColorScheme::Dark, ColorScheme::Light),
-            )
-            .fonts(FontSettings::new().body(
-                settings.project().font_scale.map(|scale| {
-                    ResolvedFont::new(16.0 + (1.0 + scale * 10.0), FontWeight::Normal)
-                }),
-            ));
+    let theme = Theme::new()
+        .color_scheme(
+            settings
+                .project()
+                .dark_mode
+                .select(ColorScheme::Dark, ColorScheme::Light),
+        )
+        .fonts(
+            FontSettings::new().body(settings.project().font_scale.map(|scale| {
+                ResolvedFont::new(16.0 + f32::mul_add(scale, 10.0, 1.0), FontWeight::Normal)
+            })),
+        );
 
     env.install(theme);
 
-    App::new(
-        move || {
-            scene(
-                settings.clone(),
-                registration.clone(),
-                custom_name.clone(),
-                custom_bio.clone(),
-                custom_enabled.clone(),
-                custom_count.clone(),
-                custom_slider.clone(),
-            )
-        },
-        env,
-    )
+    App::new(env).window(Window::new("", move || {
+        scene(
+            &settings,
+            &registration,
+            &custom_name,
+            &custom_bio,
+            &custom_enabled,
+            &custom_count,
+            &custom_slider,
+        )
+    }))
 }
 
 // Preview function for testing the preview system
@@ -185,7 +185,7 @@ fn sample_card() -> impl View {
         text("Sample Card").title(),
         "This is a preview test",
         Divider,
-        hstack((text("Status:").bold(), text("Active"))),
+        hstack((text("Status:").bold(true), text("Active"))),
     ))
     .padding_with(16.0)
 }
@@ -195,12 +195,12 @@ fn sample_card() -> impl View {
 #[preview]
 pub fn demo() -> impl View {
     scene(
-        AppSettings::binding(),
-        RegistrationForm::binding(),
-        binding(""),
-        binding(""),
-        binding(false),
-        binding(5),
-        binding(0.5),
+        &AppSettings::binding(),
+        &RegistrationForm::binding(),
+        &binding(""),
+        &binding(""),
+        &binding(false),
+        &binding(5),
+        &binding(0.5),
     )
 }

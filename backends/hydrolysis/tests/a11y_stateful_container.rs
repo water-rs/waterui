@@ -8,10 +8,11 @@
 mod support;
 
 use accesskit::{Role as AccessibilityRole_, Toggled, TreeUpdate as AccessibilityTreeUpdate};
-use support::{mount_rendered, node, node_id_with_role};
+use support::{mount_rendered, mount_semantic, node, node_id_with_role};
 use waterui::ViewExt as _;
 use waterui::accessibility::{AccessibilityRole, AccessibilityState};
-use waterui::component::vstack;
+use waterui::component::{text, vstack, zstack};
+use waterui::graphics::canvas::Canvas;
 use waterui::shape::{Circle, ShapeExt as _};
 use waterui_controls::button;
 use waterui_core::Computed;
@@ -73,7 +74,7 @@ fn signal_panel(state: AccessibilityState) -> impl waterui::View {
     vstack((button("Inbox").action(|| {}),))
         .a11y_label("Panel")
         .a11y_role(AccessibilityRole::Group)
-        .a11y_state_signal(Computed::constant(state))
+        .a11y_state(Computed::constant(state))
 }
 
 fn hidden_panel_survives(tree: &AccessibilityTreeUpdate) {
@@ -117,7 +118,7 @@ fn leaf_panel_survives(tree: &AccessibilityTreeUpdate) {
 fn expanded_panel_survives_on_offscreen_mount() {
     let mut app = mount_rendered(
         Environment::new(),
-        move || stateful_panel(AccessibilityState::new().expanded(Some(true))),
+        move || stateful_panel(AccessibilityState::new().expanded(true)),
         300,
         300,
     );
@@ -141,7 +142,7 @@ fn selected_panel_survives_on_offscreen_mount() {
 fn toggled_panel_survives_on_offscreen_mount() {
     let mut app = mount_rendered(
         Environment::new(),
-        move || stateful_panel(AccessibilityState::new().checked(Some(true))),
+        move || stateful_panel(AccessibilityState::new().checked(true)),
         300,
         300,
     );
@@ -165,10 +166,122 @@ fn hidden_panel_survives_on_offscreen_mount() {
 fn leaf_reduced_panel_survives_on_offscreen_mount() {
     let mut app = mount_rendered(
         Environment::new(),
-        move || panel_with_decorative_leaf(AccessibilityState::new().expanded(Some(true))),
+        move || panel_with_decorative_leaf(AccessibilityState::new().expanded(true)),
         300,
         300,
     );
     app.settle();
     leaf_panel_survives(app.tree());
+}
+
+fn image_with_canvas_and_overlay(hidden: bool) -> impl waterui::View {
+    let overlay = text("Overlay marker")
+        .a11y_state(Computed::constant(AccessibilityState::new().hidden(hidden)));
+    zstack((Canvas::new(|_| {}), overlay))
+        .size(200.0, 120.0)
+        .a11y_label("Chart surface")
+        .a11y_role(AccessibilityRole::Image)
+}
+
+fn assert_image_with_visible_overlay(tree: &AccessibilityTreeUpdate) {
+    let image_id = node_id_with_role(tree, AccessibilityRole_::Image, "Chart surface");
+    let image = node(tree, image_id);
+    assert!(!image.is_hidden(), "the chart Image node must stay visible");
+    assert_eq!(
+        image.children().len(),
+        1,
+        "the chart Image node must retain its overlay child instead of collapsing into it"
+    );
+    let child = node(tree, image.children()[0]);
+    assert_eq!(child.role(), AccessibilityRole_::Label);
+    assert_eq!(child.label(), Some("Overlay marker"));
+    assert!(!child.is_hidden());
+}
+
+fn assert_image_with_hidden_overlay(tree: &AccessibilityTreeUpdate) {
+    let image_id = node_id_with_role(tree, AccessibilityRole_::Image, "Chart surface");
+    let image = node(tree, image_id);
+    assert!(
+        !image.is_hidden(),
+        "a visible Image container must not inherit hidden from a hidden overlay child"
+    );
+    assert_eq!(image.children().len(), 1);
+    let child = node(tree, image.children()[0]);
+    assert_eq!(child.role(), AccessibilityRole_::Label);
+    assert_eq!(child.label(), Some("Overlay marker"));
+    assert!(child.is_hidden());
+}
+
+#[test]
+fn image_container_with_suppressed_canvas_preserves_single_overlay_child() {
+    let mut semantic = mount_semantic(
+        Environment::new(),
+        || image_with_canvas_and_overlay(false),
+        300,
+        300,
+    );
+    semantic.settle();
+    assert_image_with_visible_overlay(semantic.tree());
+
+    let mut rendered = mount_rendered(
+        Environment::new(),
+        || image_with_canvas_and_overlay(false),
+        300,
+        300,
+    );
+    rendered.settle();
+    assert_image_with_visible_overlay(rendered.tree());
+}
+
+#[test]
+fn image_container_with_suppressed_canvas_stays_visible_over_hidden_overlay() {
+    let mut semantic = mount_semantic(
+        Environment::new(),
+        || image_with_canvas_and_overlay(true),
+        300,
+        300,
+    );
+    semantic.settle();
+    assert_image_with_hidden_overlay(semantic.tree());
+
+    let mut rendered = mount_rendered(
+        Environment::new(),
+        || image_with_canvas_and_overlay(true),
+        300,
+        300,
+    );
+    rendered.settle();
+    assert_image_with_hidden_overlay(rendered.tree());
+}
+
+#[test]
+fn visible_container_does_not_collapse_into_hidden_child() {
+    let build = || {
+        vstack((text("Hidden note")
+            .a11y_state(Computed::constant(AccessibilityState::new().hidden(true))),))
+        .a11y_label("Visible container")
+    };
+    let mut semantic = mount_semantic(Environment::new(), build, 300, 300);
+    semantic.settle();
+    let id = node_id_with_role(
+        semantic.tree(),
+        AccessibilityRole_::Group,
+        "Visible container",
+    );
+    assert!(
+        !node(semantic.tree(), id).is_hidden(),
+        "semantic: visible container must not collapse into a hidden child"
+    );
+
+    let mut rendered = mount_rendered(Environment::new(), build, 300, 300);
+    rendered.settle();
+    let id = node_id_with_role(
+        rendered.tree(),
+        AccessibilityRole_::Group,
+        "Visible container",
+    );
+    assert!(
+        !node(rendered.tree(), id).is_hidden(),
+        "rendered: visible container must not collapse into a hidden child"
+    );
 }

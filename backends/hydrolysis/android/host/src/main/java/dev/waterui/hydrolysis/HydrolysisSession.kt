@@ -1,10 +1,14 @@
 package dev.waterui.hydrolysis
 
 import android.content.Context
+import android.content.MutableContextWrapper
 import android.content.res.Configuration
+import android.database.ContentObserver
 import android.graphics.ColorSpace
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
+import android.view.Surface
 import android.view.View
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -25,22 +29,40 @@ class HydrolysisSession internal constructor(
     private val onCloseRequested: () -> Unit,
     private val painter: SessionPainter? = null,
 ) {
+    private val appContext: Context = context.applicationContext
+
     /**
      * The opaque native pointer, owned on the UI thread only. It is never
      * read directly: every Kotlin→native call takes it through
      * [withNativePtr], which refuses it once [destroy] has handed it to the
      * native side.
      */
+    /**
+     * Wire code for [Window.color_space] pushed through [onNativeColorMode];
+     * declared ahead of [livePtr] so a callback fired during session creation
+     * finds initialized fields.
+     *
+     * `0` = automatic best (HDR -> wide gamut -> default), `1` = sRGB
+     * (`COLOR_MODE_DEFAULT`), `2` = preferred wide gamut, `3` = required wide
+     * gamut, `4` = required HDR.
+     */
+    var colorMode: Int = 0
+        private set
+
+    private val colorModeListeners = java.util.concurrent.CopyOnWriteArrayList<(Int) -> Unit>()
+    private var colorModePending = false
+
     // A `ViewModel` retains the session, never an `Activity`: the native
     // side resolves the `Application` out of the context, so only the
     // application context crosses JNI.
     private val livePtr: Long =
         NativeBridge.nativeCreateSession(
             this,
-            context.applicationContext,
+            appContext,
             painter,
             NativeBridge.uiThreadServices,
             context.resources.configuration.isNightMode,
+            appContext.isReduceMotionEnabled,
         )
 
     /** [destroy] ran; a second call is a named error. */
@@ -78,6 +100,20 @@ class HydrolysisSession internal constructor(
 
     /** Delivers the native requests that must not run inside a native call. */
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    /** Tracks live changes to Android's global animator duration scale. */
+    private val reduceMotionObserver =
+        object : ContentObserver(mainHandler) {
+            override fun onChange(selfChange: Boolean) {
+                setReduceMotion(appContext.isReduceMotionEnabled)
+            }
+        }
+
+    init {
+        Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE)?.let { uri ->
+            appContext.contentResolver.registerContentObserver(uri, false, reduceMotionObserver)
+        }
+    }
 
     /**
      * The session's frame pump. It belongs to the session, not to a host
@@ -136,6 +172,7 @@ class HydrolysisSession internal constructor(
             placementPullPending = false
             softInputPending = null
             translucencyPending = false
+            colorModePending = false
             tearDown()
         } else {
             if (placementPullPending) {
@@ -150,6 +187,10 @@ class HydrolysisSession internal constructor(
                 translucencyPending = false
                 translucencyListeners.forEach { it(translucency) }
             }
+            if (colorModePending) {
+                colorModePending = false
+                colorModeListeners.forEach { it(colorMode) }
+            }
         }
     }
 
@@ -161,6 +202,50 @@ class HydrolysisSession internal constructor(
     internal fun requestPlacementPull() {
         if (nativeDepth == 0) hostView?.platformViewRegistry?.publishIfPending()
         else placementPullPending = true
+    }
+
+    /**
+     * The `TextureView` mounted for GPU content placement [id] has a
+     * [surface] the session presents frames into.
+     */
+    fun hostedSurfaceAttached(id: Long, surface: Surface, width: Int, height: Int) {
+        withNativePtr(NativeBridge::nativeHostedSurfaceAttached.name) { ptr ->
+            NativeBridge.nativeHostedSurfaceAttached(ptr, id, surface, width, height)
+        }
+    }
+
+    /** The hosted placement [id]'s surface changed size. */
+    fun hostedSurfaceResized(id: Long, width: Int, height: Int) {
+        withNativePtr(NativeBridge::nativeHostedSurfaceResized.name) { ptr ->
+            NativeBridge.nativeHostedSurfaceResized(ptr, id, width, height)
+        }
+    }
+
+    /**
+     * The hosted placement [id]'s surface is being released. A destroyed
+     * session has already dropped its swapchains with its native peer, so
+     * the late report has nothing to release.
+     */
+    fun hostedSurfaceDestroyed(id: Long) {
+        if (destroyed) return
+        withNativePtr(NativeBridge::nativeHostedSurfaceDestroyed.name) { ptr ->
+            NativeBridge.nativeHostedSurfaceDestroyed(ptr, id)
+        }
+    }
+
+    /** The Java host of the GPU video player's decoder plane [id] exists. */
+    fun videoPlaneAttached(id: Long, host: Any) {
+        withNativePtr(NativeBridge::nativeVideoPlaneAttached.name) { ptr ->
+            NativeBridge.nativeVideoPlaneAttached(ptr, id, host)
+        }
+    }
+
+    /** The decoder plane [id]'s `Surface` was destroyed by the platform. */
+    fun videoPlaneSurfaceDestroyed(id: Long) {
+        if (destroyed) return
+        withNativePtr(NativeBridge::nativeVideoPlaneSurfaceDestroyed.name) { ptr ->
+            NativeBridge.nativeVideoPlaneSurfaceDestroyed(ptr, id)
+        }
     }
 
     /** The view currently presenting this session, or none between bindings. */
@@ -185,6 +270,22 @@ class HydrolysisSession internal constructor(
      * [unregisterPlatformViewInstance].
      */
     private val platformViewInstances = HashMap<Long, View>()
+    private val instanceContexts = HashMap<Long, MutableContextWrapper>()
+
+    /**
+     * Acquires a [MutableContextWrapper] over [boundContext] for a Rust-owned
+     * `AndroidContent` view under placement [id]. Rebinding updates its base
+     * context cleanly so retained Views never leak a destroyed Activity across
+     * configuration changes.
+     */
+    fun acquireInstanceContext(id: Long): Context {
+        val base =
+            boundContext
+                ?: throw IllegalStateException(
+                    "hydrolysis: cannot acquire AndroidView Context for $id on an unbound session",
+                )
+        return MutableContextWrapper(base).also { instanceContexts[id] = it }
+    }
 
     /**
      * Registers `view` as the platform-view instance `id` and requests a
@@ -206,6 +307,7 @@ class HydrolysisSession internal constructor(
      */
     fun unregisterPlatformViewInstance(id: Long) {
         platformViewInstances.remove(id)
+        instanceContexts.remove(id)
         hostView?.platformViewRegistry?.onInstanceUnregistered(id)
     }
 
@@ -248,20 +350,25 @@ class HydrolysisSession internal constructor(
         // view under the new configuration — the recreate path delivers no
         // `onConfigurationChanged`, so the bind itself reports the scheme.
         setNightMode(view.resources.configuration.isNightMode)
+        setReduceMotion(appContext.isReduceMotionEnabled)
+        setLocale(view.resources.configuration.primaryLocaleTag)
         // The new binding owns the Activity the instances draw on: each
-        // `HostRebindAware` retargets its own context wrapper and re-observes
-        // what the old binding's context owned (the WebView's Lifecycle).
+        // `AndroidContent` context wrapper and `HostRebindAware` retargets its
+        // base context and re-observes what the old binding's context owned.
+        for (wrapper in instanceContexts.values) {
+            wrapper.baseContext = view.context
+        }
         for (instance in platformViewInstances.values) {
             (instance as? HostRebindAware)?.onHostRebound(view.context)
         }
-        // A session can bind after `onStart` already fired — a late mount
-        // or a config-change rebind — and no later `setVisible` would ever
-        // recover a false parked state. The mounted lifecycle's current
-        // state is the truth; `onStart`/`onStop` keep updating it.
-        setVisible(
+        // A session can bind after `onStart`/`onResume` already fired — a late
+        // mount or a config-change rebind — and no later callback would ever
+        // recover a false parked state. The mounted lifecycle's current state
+        // is the truth; `onStart`/`onResume`/`onPause`/`onStop` keep updating it.
+        val currentState =
             (view.findViewTreeLifecycleOwner() ?: view.context as? LifecycleOwner)?.lifecycle?.currentState
-                ?.isAtLeast(Lifecycle.State.STARTED) == true,
-        )
+        setVisible(currentState?.isAtLeast(Lifecycle.State.STARTED) == true)
+        setResumed(currentState?.isAtLeast(Lifecycle.State.RESUMED) == true)
     }
 
     internal fun unbind(view: HydrolysisHostView) {
@@ -278,9 +385,12 @@ class HydrolysisSession internal constructor(
             }
         }
         hostView = null
-        // A detached view is invisible, so park the pump before a pending
+        // A detached view is paused and invisible, so park before a pending
         // teardown runs below.
-        if (!destroyed) setVisible(false)
+        if (!destroyed) {
+            setResumed(false)
+            setVisible(false)
+        }
         if (destroyRequested) requestTearDown()
     }
 
@@ -314,6 +424,17 @@ class HydrolysisSession internal constructor(
     }
 
     /**
+     * The owning lifecycle's resumed state (`onResume`/`onPause`), forwarded
+     * to mounted `AndroidContent` views.
+     */
+    internal fun setResumed(resumed: Boolean) {
+        if (destroyRequested) return
+        withNativePtr(NativeBridge::nativeSetResumed.name) { ptr ->
+            NativeBridge.nativeSetResumed(ptr, resumed)
+        }
+    }
+
+    /**
      * The configuration's night-mode flag, into the session's colour-scheme
      * signal — the scheme the theme tokens resolve against. The host calls
      * this at bind and on every `onConfigurationChanged`; an unchanged value
@@ -323,6 +444,29 @@ class HydrolysisSession internal constructor(
         if (destroyRequested) return
         withNativePtr(NativeBridge::nativeSetColorScheme.name) { ptr ->
             NativeBridge.nativeSetColorScheme(ptr, nightMode)
+        }
+    }
+
+    /**
+     * Updates the session's Reduce Motion signal when Android's
+     * `Settings.Global.ANIMATOR_DURATION_SCALE` changes.
+     */
+    internal fun setReduceMotion(reduceMotion: Boolean) {
+        if (destroyRequested) return
+        withNativePtr(NativeBridge::nativeSetReduceMotion.name) { ptr ->
+            NativeBridge.nativeSetReduceMotion(ptr, reduceMotion)
+        }
+    }
+
+    /**
+     * The configuration's primary BCP 47 locale tag, pushed at bind and on
+     * every `onConfigurationChanged`; an unchanged value notifies nothing
+     * native-side.
+     */
+    internal fun setLocale(localeTag: String?) {
+        if (destroyRequested || localeTag.isNullOrEmpty()) return
+        withNativePtr(NativeBridge::nativeSetLocale.name) { ptr ->
+            NativeBridge.nativeSetLocale(ptr, localeTag)
         }
     }
 
@@ -372,13 +516,17 @@ class HydrolysisSession internal constructor(
         tearDownPending = false
         destroyed = true
         try {
-            NativeBridge.nativeDestroySession(livePtr)
+            appContext.contentResolver.unregisterContentObserver(reduceMotionObserver)
         } finally {
             try {
-                painter?.destroy()
+                NativeBridge.nativeDestroySession(livePtr)
             } finally {
-                mainHandler.removeCallbacksAndMessages(null)
-                frameScheduler.stop()
+                try {
+                    painter?.destroy()
+                } finally {
+                    mainHandler.removeCallbacksAndMessages(null)
+                    frameScheduler.stop()
+                }
             }
         }
     }
@@ -432,6 +580,17 @@ class HydrolysisSession internal constructor(
         translucencyListeners.remove(listener)
     }
 
+    /** Registers [listener] for window colour-mode requests, firing immediately with the current one. */
+    fun addColorModeListener(listener: (Int) -> Unit) {
+        colorModeListeners.add(listener)
+        listener(colorMode)
+    }
+
+    /** Drops [listener] when a host view detaches from its window. */
+    fun removeColorModeListener(listener: (Int) -> Unit) {
+        colorModeListeners.remove(listener)
+    }
+
     /** Forwards one system-back phase to the native session. */
     internal fun dispatchBack(phase: Int, edge: Int, progress: Double) {
         withNativePtr(NativeBridge::nativeBackEvent.name) { ptr ->
@@ -440,6 +599,19 @@ class HydrolysisSession internal constructor(
     }
 
     // ---- native → host callbacks (names are the JNI contract) ----
+
+    /** A completed GPU frame applies immediately outside any native borrow. */
+    @CalledFromNative
+    fun onNativeFrameCompleted() {
+        if (destroyRequested) return
+        if (nativeDepth != 0) {
+            mainHandler.post { onNativeFrameCompleted() }
+            return
+        }
+        withNativePtr(NativeBridge::nativeCompleteFrame.name) { ptr ->
+            NativeBridge.nativeCompleteFrame(ptr)
+        }
+    }
 
     /**
      * The scheduler belongs to the session, so a request made while no
@@ -545,6 +717,19 @@ class HydrolysisSession internal constructor(
     }
 
     /**
+     * Applies the window's colour-space request (`Window.setColorMode` on the
+     * host Activity). Delivered outside an active native borrow so any listener
+     * callback never re-enters a borrowed session.
+     */
+    @CalledFromNative
+    fun onNativeColorMode(next: Int) {
+        if (next == colorMode) return
+        colorMode = next
+        if (nativeDepth == 0) colorModeListeners.forEach { it(next) }
+        else colorModePending = true
+    }
+
+    /**
      * A frame that changed the band above the platform view whose placement
      * id is [view] finished on the GPU: the band shows its newest image,
      * encoded in the `ColorSpace.Named` constant [colorSpace] its swapchain
@@ -555,8 +740,8 @@ class HydrolysisSession internal constructor(
      * native.
      */
     @CalledFromNative
-    fun onNativeBandShow(view: Long, colorSpace: String) {
-        bandAbove(view).show(ColorSpace.get(ColorSpace.Named.valueOf(colorSpace)))
+    fun onNativeBandShow(view: Long, colorSpace: String, paintedRects: IntArray) {
+        bandAbove(view).show(ColorSpace.get(ColorSpace.Named.valueOf(colorSpace)), paintedRects)
     }
 
     /**
@@ -582,3 +767,22 @@ class HydrolysisSession internal constructor(
  */
 internal val Configuration.isNightMode: Boolean
     get() = uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+
+/**
+ * The configuration's primary locale formatted as a BCP 47 tag, or `null`
+ * when the configuration carries no locale entries.
+ */
+internal val Configuration.primaryLocaleTag: String?
+    get() = locales.takeIf { !it.isEmpty }?.get(0)?.toLanguageTag()?.takeIf { it.isNotEmpty() }
+
+/**
+ * Whether system animations are disabled (`ANIMATOR_DURATION_SCALE == 0`), matching Android's
+ * standard accessibility Reduce Motion convention.
+ */
+internal val Context.isReduceMotionEnabled: Boolean
+    get() =
+        android.provider.Settings.Global.getFloat(
+            contentResolver,
+            android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
+            1.0f,
+        ) == 0.0f

@@ -20,7 +20,7 @@
 //! [`Required`](TerminationKind::Required): a termination signal, the last
 //! window closing under [`LastWindowPolicy::Quit`], and a launch that
 //! declares no window under it. Once the machine finishes one of those, or a
-//! [`Quit`](waterui::app::Quit) request from the application, no question is
+//! [`Quit`](waterui_backend_core::app::Quit) request from the application, no question is
 //! open, so the host sends `terminate:` itself — and the delegate answers
 //! that one `NSTerminateNow` without filing it with the machine again.
 
@@ -30,10 +30,10 @@ use core::cell::Cell;
 use cocoa_ui::MainThreadMarker;
 use cocoa_ui::appkit::{Application, TerminateReply};
 use cocoa_ui::signal::TerminationSignals;
-use waterui::app::{
+use waterui_backend_core::Environment;
+use waterui_backend_core::app::{
     LastWindowPolicy, Termination, TerminationHandle, TerminationHost, TerminationKind,
 };
-use waterui_backend_core::Environment;
 
 /// The `AppKit` calls the gate answers through.
 trait QuitTarget: 'static {
@@ -100,8 +100,14 @@ impl<T: QuitTarget> QuitGate<T> {
             // `AppKit` is already waiting for the open question's reply.
             Phase::Pending => return TerminateReply::Later,
             Phase::Idle => {}
+            // The quit hook the question runs reached `AppKit`'s terminate
+            // again before answering: the question in flight decides.
             phase @ (Phase::Deciding | Phase::Decided(_)) => {
-                unreachable!("applicationShouldTerminate: re-entered while {phase:?}")
+                waterui_core::contract_violation!(
+                    "applicationShouldTerminate: re-entered while {phase:?}; \
+                     the re-entrant request is cancelled and the question in flight decides"
+                );
+                return TerminateReply::Cancel;
             }
         }
         self.phase.set(Phase::Deciding);
@@ -137,7 +143,7 @@ impl<T: QuitTarget> QuitGate<T> {
         }
     }
 
-    /// The machine's `refuse`. A refused [`Quit`](waterui::app::Quit)
+    /// The machine's `refuse`. A refused [`Quit`](waterui_backend_core::app::Quit)
     /// request opened no question, so nothing answers it.
     fn refuse(&self) {
         match self.phase.get() {
@@ -176,7 +182,7 @@ pub struct Session {
 
 impl Session {
     /// Starts the machine on `env` — the environment windows and menus are
-    /// realized under, which receives the [`Quit`](waterui::app::Quit)
+    /// realized under, which receives the [`Quit`](waterui_backend_core::app::Quit)
     /// service — and turns the termination signals into required requests.
     pub fn start(
         termination: Termination,
@@ -227,8 +233,8 @@ mod tests {
     use cocoa_ui::appkit::TerminateReply;
     use executor_core::LocalExecutor;
     use executor_core::async_task::{self, AsyncTask, Runnable};
-    use waterui::app::{App, QuitReply, TerminationKind};
     use waterui_backend_core::Environment;
+    use waterui_backend_core::app::{App, QuitReply, TerminationKind};
 
     use super::{AppKitTerminationHost, QuitGate, QuitTarget};
 
@@ -298,6 +304,22 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "re-entered while Deciding"))]
+    fn quit_gate_cancels_a_request_that_re_enters_while_deciding() {
+        let (gate, app) = new_gate();
+        let inner = Cell::new(None);
+        assert_eq!(
+            gate.should_terminate(|| {
+                inner.set(Some(gate.should_terminate(|| panic!("filed twice"))));
+                gate.terminate();
+            }),
+            TerminateReply::Now
+        );
+        assert_eq!(inner.get(), Some(TerminateReply::Cancel));
+        assert_eq!(app.sent(), []);
+    }
+
+    #[test]
     fn quit_gate_does_not_file_its_own_terminate() {
         let (gate, app) = new_gate();
         // A required request or a `Quit` finished with no question open.
@@ -356,9 +378,9 @@ mod tests {
         // No hooks: the machine terminates while the request is filed, so
         // the delegate answers directly and sends nothing.
         let (gate, app) = new_gate();
-        let machine = App::new_with_windows(Vec::new(), Environment::new())
+        let machine = App::new(Environment::new())
             .into_parts()
-            .termination
+            .into_termination()
             .start(
                 &mut Environment::new(),
                 AppKitTerminationHost(Rc::clone(&gate)),
@@ -374,11 +396,11 @@ mod tests {
         let (gate, app) = new_gate();
         let terminated = Rc::new(Cell::new(0_u32));
         let counter = Rc::clone(&terminated);
-        let machine = App::new_with_windows(Vec::new(), Environment::new())
+        let machine = App::new(Environment::new())
             .on_quit_request(core::future::pending::<QuitReply>)
             .on_terminate(move || async move { counter.set(counter.get() + 1) })
             .into_parts()
-            .termination
+            .into_termination()
             .start(
                 &mut Environment::new(),
                 AppKitTerminationHost(Rc::clone(&gate)),

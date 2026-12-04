@@ -13,7 +13,6 @@ publish = false
 [features]
 # project.md § "Cargo.toml: features that matter" says every generated project
 # carries exactly this stanza; the harness carries it so the claim is true of it too.
-dev = ["waterui/dynamic_linking"]
 # Exposes the `#[waterui::test]` / `#[waterui::bench]` transcriptions to the
 # compiler. Non-default on purpose: the workspace-wide `cargo nextest run` must
 # never compile or register them — they address elements that do not exist, by
@@ -21,22 +20,28 @@ dev = ["waterui/dynamic_linking"]
 # `cargo check -p skill_snippets --all-targets --features compile-gate-tests`.
 compile-gate-tests = []
 
+# Its own table, empty on purpose: the snippets are transcribed verbatim from the
+# skill and compile under Rust's and clippy's default levels, not the workspace's.
+[lints]
+
 [dependencies]
 # `ts` is what SKILL.md's "TypeScript views" snippets compile against:
 # `tsx!`, `TsProps`, and `waterui::ts::schema` exist only under it.
-waterui = { workspace = true, features = ["webview", "flow-markdown", "media", "video", "gpu", "assets", "snackbar", "highlight", "locale-datetime", "locale-list", "ts", "dialog"] }
+# `barcode`, `chart` and `particle` back media.md's facade imports
+# (`waterui::barcode`, `waterui::chart`, `waterui::particle`); `widgets` backs
+# project.md's home-screen widget section (`waterui::widgets`, `#[waterui::widget]`).
+waterui = { workspace = true, features = ["webview", "flow-markdown", "image", "video", "gpu", "assets", "snackbar", "highlight", "locale-datetime", "locale-list", "locale-relative-time", "ts", "dialog", "canvas", "barcode", "chart", "particle", "widgets", "list", "navigation", "menu", "slider", "stepper", "toggle", "text-field", "secure-field", "validation", "picker", "calendar", "date-picker", "multi-date-picker", "color-picker", "file-picker", "haptics", "hotkey"] }
 waterui-icons-material-icon.workspace = true
 waterui-icons-lucide.workspace = true
 # Direct-crate dependencies the skill's own snippets name.
 waterui-barcode.workspace = true                             # media.md, Barcode
-waterui-canvas.workspace = true                              # media.md, Canvas
 waterui-chart.workspace = true                               # media.md, charts
-# i18n.md, formatting: dates, numbers and currency.
-waterui-locale = { workspace = true, features = ["datetime", "number"] }
+# i18n.md, formatting: dates, relative time, numbers and currency.
+waterui-locale = { workspace = true, features = ["datetime", "number", "relative-time"] }
 waterui-map.workspace = true                                 # media.md, Map
 waterui-map-gpu.workspace = true                             # media.md, tile source
 waterui-particle.workspace = true                            # media.md, ParticleSystem
-waterui-url.workspace = true                                 # media.md, MapGpuOptions
+waterui-url.workspace = true                                 # media.md, MapGpu
 waterkit-permission.workspace = true                         # project.md, runtime permissions
 jiff.workspace = true                                        # components.md, date pickers
 # Glue only: media.md's `#[js_api]` snippet returns `Json<Greeting>`, which needs

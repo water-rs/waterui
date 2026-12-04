@@ -1,135 +1,381 @@
 name: Setup Linux native dependencies
 description: >
-  Installs the native libraries a Linux build of the
-  workspace needs: audio (ALSA, PipeWire), video (VA-API, nasm-assembled
-  codecs), fonts, GTK4, EGL, and udev. Every job that builds on Linux needs
-  this same list, so it lives here once instead of four independent `apt-get`
-  invocations drifting apart.
+  Provisions locked Linux native libraries, Vulkan Lavapipe drivers, fallback
+  rendering fonts, musl toolchain, and optional CI tools from the repository's
+  root flake.nix without touching Ubuntu apt archives or setting a global
+  LD_LIBRARY_PATH.
 
 inputs:
+  profile:
+    description: >
+      Dependency profile to provision: `desktop` (default full workspace set),
+      `doctor` (`water doctor` capability set), `nasm` (nasm only), or `musl`
+      (static musl toolchain + pkg-config without glibc cc-wrapper).
+    required: false
+    default: "desktop"
   gpu:
     description: >
-      Also install the Vulkan ICD loader (mesa-vulkan-drivers, libvulkan1).
-      Only jobs that actually run GPU-backed tests or benches need this; the
-      software Vulkan implementation (llvmpipe/lavapipe) is what lets those
-      run headless on a GitHub-hosted runner with no real GPU.
+      Also provision the Vulkan ICD loader, Vulkan headers, and Mesa Lavapipe
+      software Vulkan driver (`VK_DRIVER_FILES`, `VK_ICD_FILENAMES`,
+      `WGPU_BACKEND=vulkan`, `GALLIUM_OVERRIDE_CPU_CAPS=avx`).
     required: false
     default: "false"
-  gcc-version:
-    description: >
-      Install this GCC/G++ major. The caller selects it through explicit
-      CC/CXX values. Leave empty for jobs that use the runner default.
-    required: false
-    default: ""
-  extra-packages:
-    description: >
-      Further Ubuntu packages one job needs on top of the shared list, so the
-      job installs them through the same verified path.
-    required: false
-    default: ""
   runtime-fonts:
     description: >
-      Install the system fallback font faces used by rendering tests.
-      Compile-only callers do not read these assets; font libraries and
-      headers are always installed.
+      Provision fallback Noto + CJK fonts via `FONTCONFIG_FILE` for rendering
+      tests. Compile-only callers can disable this to avoid fetching font assets.
     required: false
     default: "true"
+  extra:
+    description: >
+      Space-separated optional capabilities to add on top of `profile`:
+      `valgrind`, `freetype`, `libclang`, `xvfb`.
+    required: false
+    default: ""
 
 runs:
   using: composite
   steps:
-    # Resolve packages against the live mirror rather than the runner image's
-    # baked index. The script path also works for cross-repository consumers.
-    - name: Refresh the Ubuntu package index
-      shell: bash
-      run: bash "${{ github.action_path }}/../refresh-apt-index/refresh.sh"
+    - name: Install Nix
+      uses: DeterminateSystems/nix-installer-action@v23
 
-    - name: Compute package list
-      id: pkgs
-      shell: bash
-      run: |
-        # libegl-dev carries egl.pc, which the `khronos-egl` build script needs
-        # (xcap -> waterkit-screen pulls it in under --all-features). It has so
-        # far arrived only as a transitive dependency of libgtk-4-dev; declare
-        # what the workspace actually links rather than inheriting it.
-        # spirv-tools: cherenkov-gpu's build script optimizes its precompiled
-        # SPIR-V with spirv-opt on every non-Apple native target.
-        packages="nasm libasound2-dev libva-dev libfontconfig1-dev libgbm-dev libegl-dev libxcb1-dev libglib2.0-dev libpango1.0-dev libgdk-pixbuf-2.0-dev libgtk-4-dev libpipewire-0.3-dev libudev-dev spirv-tools"
-        if [ "${{ inputs.runtime-fonts }}" = "true" ]; then
-          packages="$packages fonts-noto-core fonts-noto-cjk"
-        fi
-        if [ "${{ inputs.gpu }}" = "true" ]; then
-          packages="$packages mesa-vulkan-drivers libvulkan1"
-        fi
-        if [ -n "${{ inputs.gcc-version }}" ]; then
-          packages="$packages gcc-${{ inputs.gcc-version }} g++-${{ inputs.gcc-version }}"
-        fi
-        if [ -n "${{ inputs.extra-packages }}" ]; then
-          packages="$packages ${{ inputs.extra-packages }}"
-        fi
-        echo "packages=$packages" >> "$GITHUB_OUTPUT"
+    - name: Restore Magic Nix Cache
+      uses: DeterminateSystems/magic-nix-cache-action@v15
 
-    # The mirror's throughput varies by orders of magnitude between runs
-    # (#3439), so the downloaded archives are cached and apt fetches only
-    # what the cache lacks. Archives, not installed files: dpkg still
-    # installs every package. The key is the exact set of archives this
-    # install resolves to against the refreshed index.
-    - name: Resolve package archives
-      id: archives
+    - name: Provision Linux dependencies from flake.nix
       shell: bash
       env:
-        PACKAGES: ${{ steps.pkgs.outputs.packages }}
+        INPUT_PROFILE: ${{ inputs.profile }}
+        INPUT_GPU: ${{ inputs.gpu }}
+        INPUT_RUNTIME_FONTS: ${{ inputs.runtime-fonts }}
+        INPUT_EXTRA: ${{ inputs.extra }}
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
-        read -ra packages <<< "$PACKAGES"
-        dir="$RUNNER_TEMP/apt-archives"
-        mkdir -p "$dir/partial" "$RUNNER_TEMP/apt-empty/partial"
-        uris="$(sudo apt-get --yes --print-uris -qq -o Dir::Cache::Archives="$RUNNER_TEMP/apt-empty" install "${packages[@]}" | sort)"
-        prefix="apt-archives-${ImageOS}-$(dpkg --print-architecture)-"
-        {
-          echo "dir=$dir"
-          echo "prefix=$prefix"
-          echo "key=$prefix$(printf '%s' "$uris" | sha256sum | cut -d' ' -f1)"
-        } >> "$GITHUB_OUTPUT"
 
-    - name: Restore package archives
-      id: restore
-      uses: actions/cache/restore@v4
-      with:
-        path: ${{ steps.archives.outputs.dir }}
-        key: ${{ steps.archives.outputs.key }}
-        restore-keys: ${{ steps.archives.outputs.prefix }}
+        flake_dir="$(cd "${ACTION_PATH}/../../.." && pwd)"
+        if [ ! -f "${flake_dir}/flake.nix" ]; then
+          echo "::error::flake.nix not found at ${flake_dir}"
+          exit 1
+        fi
 
-    - name: Install native dependencies
-      shell: bash
-      env:
-        PACKAGES: ${{ steps.pkgs.outputs.packages }}
-        ARCHIVES: ${{ steps.archives.outputs.dir }}
-      run: |
-        read -ra packages <<< "$PACKAGES"
-        sudo DEBIAN_FRONTEND=noninteractive apt-get --yes -o Dir::Cache::Archives="$ARCHIVES" -o APT::Keep-Downloaded-Packages=true install "${packages[@]}"
-        # apt leaves its lock and partial/ root-only; the cache save runs as
-        # the runner user.
-        sudo chown -R "$(id -u):$(id -g)" "$ARCHIVES"
-
-    # Pull requests restore what dev and main pushes saved; they never save,
-    # so cache capacity stays with the compile caches.
-    - name: Save package archives
-      if: steps.restore.outputs.cache-hit != 'true' && github.event_name != 'pull_request'
-      uses: actions/cache/save@v4
-      with:
-        path: ${{ steps.archives.outputs.dir }}
-        key: ${{ steps.archives.outputs.key }}
-
-    - name: Verify native dependencies are installed
-      shell: bash
-      env:
-        REQUESTED: ${{ steps.pkgs.outputs.packages }}
-      run: |
-        for package in $REQUESTED; do
-          status="$(dpkg-query --show --showformat='${Status}' "$package")"
-          if [ "$status" != "install ok installed" ]; then
-            echo "::error::Package $package is not installed: $status"
+        case "${INPUT_PROFILE}" in
+          desktop|doctor|nasm|musl) ;;
+          *)
+            echo "::error::Unknown setup-linux-deps profile '${INPUT_PROFILE}' (expected: desktop, doctor, nasm, musl)"
             exit 1
-          fi
+            ;;
+        esac
+
+        shells=("${INPUT_PROFILE}")
+        if [ "${INPUT_GPU}" = "true" ]; then
+          shells+=("gpu")
+        fi
+        if [ -n "${INPUT_EXTRA}" ]; then
+          read -ra extras <<< "${INPUT_EXTRA}"
+          for cap in "${extras[@]}"; do
+            case "${cap}" in
+              valgrind|freetype|libclang|xvfb)
+                shells+=("extra-${cap}")
+                ;;
+              *)
+                echo "::error::Unknown setup-linux-deps extra capability '${cap}' (expected: valgrind, freetype, libclang, xvfb)"
+                exit 1
+                ;;
+            esac
+          done
+        fi
+
+        env_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/waterui-nix-env.XXXXXX")"
+        trap 'rm -rf "${env_dir}"' EXIT
+
+        json_files=()
+        for shell_name in "${shells[@]}"; do
+          out_json="${env_dir}/${shell_name}.json"
+          nix print-dev-env --json "path:${flake_dir}#${shell_name}" > "${out_json}"
+          json_files+=("${out_json}")
         done
+
+        fonts_conf=""
+        if [ "${INPUT_RUNTIME_FONTS}" = "true" ] && [ "${INPUT_PROFILE}" != "nasm" ] && [ "${INPUT_PROFILE}" != "musl" ]; then
+          fonts_conf="$(nix build --no-link --print-out-paths "path:${flake_dir}#runtime-fonts-conf")"
+        fi
+
+        python3 - "${INPUT_PROFILE}" "${INPUT_GPU}" "${fonts_conf}" "${GITHUB_ENV}" "${json_files[@]}" <<'PY'
+        import glob
+        import json
+        import os
+        import shlex
+        import sys
+
+        profile = sys.argv[1]
+        gpu_enabled = sys.argv[2] == "true"
+        fonts_conf = sys.argv[3]
+        github_env = sys.argv[4]
+        json_files = sys.argv[5:]
+
+        uses_cc_wrapper = profile in ("desktop", "doctor")
+
+        def dedup(items):
+            seen = set()
+            out = []
+            for item in items:
+                if item and item not in seen:
+                    seen.add(item)
+                    out.append(item)
+            return out
+
+        def is_system_bin(entry):
+            return entry in (
+                "/usr/local/sbin",
+                "/usr/local/bin",
+                "/usr/sbin",
+                "/usr/bin",
+                "/sbin",
+                "/bin",
+            )
+
+        nix_path_dirs = []
+        pkg_config_dirs = []
+        cflags_tokens = []
+        ldflags_tokens = []
+        rpath_tokens = []
+        extra_exports = {}
+        mesa_lib = None
+
+        for path in json_files:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            variables = data.get("variables", {})
+
+            def exported(name):
+                entry = variables.get(name)
+                if entry and entry.get("type") == "exported":
+                    return entry.get("value", "")
+                return ""
+
+            for p in exported("PATH").split(":"):
+                if p.startswith("/nix/store/"):
+                    nix_path_dirs.append(p)
+
+            if profile != "nasm":
+                for p in exported("PKG_CONFIG_PATH").split(":"):
+                    if p:
+                        pkg_config_dirs.append(p)
+
+            if uses_cc_wrapper:
+                cflags = exported("NIX_CFLAGS_COMPILE")
+                if cflags:
+                    cflags_tokens.extend(shlex.split(cflags))
+                ldflags = exported("NIX_LDFLAGS")
+                if ldflags:
+                    ldflags_tokens.extend(shlex.split(ldflags))
+                rpaths = exported("WATERUI_NIX_RPATH_LDFLAGS")
+                if rpaths:
+                    rpath_tokens.extend(shlex.split(rpaths))
+
+            for key in (
+                "LIBCLANG_PATH",
+                "WGPU_BACKEND",
+                "GALLIUM_OVERRIDE_CPU_CAPS",
+                "CC_x86_64_unknown_linux_musl",
+            ):
+                val = exported(key)
+                if val:
+                    extra_exports[key] = val
+
+            if uses_cc_wrapper:
+                for key, entry in variables.items():
+                    if (
+                        entry.get("type") == "exported"
+                        and entry.get("value")
+                        and key.startswith(
+                            (
+                                "NIX_CC_WRAPPER_TARGET_HOST_",
+                                "NIX_BINTOOLS_WRAPPER_TARGET_HOST_",
+                                "NIX_PKG_CONFIG_WRAPPER_TARGET_HOST_",
+                            )
+                        )
+                    ):
+                        extra_exports[key] = entry["value"]
+
+            mesa_val = exported("WATERUI_NIX_MESA_LIB")
+            if mesa_val:
+                mesa_lib = mesa_val
+
+        nix_path_dirs = dedup(nix_path_dirs)
+        pkg_config_dirs = dedup(pkg_config_dirs)
+
+        if gpu_enabled:
+            if not mesa_lib:
+                raise SystemExit("gpu=true did not export WATERUI_NIX_MESA_LIB")
+            icd_matches = sorted(
+                glob.glob(os.path.join(mesa_lib, "share", "vulkan", "icd.d", "lvp_icd.*.json"))
+            )
+            if len(icd_matches) != 1:
+                raise SystemExit(
+                    f"Expected exactly one Lavapipe ICD manifest under {mesa_lib}, found: {icd_matches}"
+                )
+            icd_path = icd_matches[0]
+            extra_exports["VK_DRIVER_FILES"] = icd_path
+            extra_exports["VK_ICD_FILENAMES"] = icd_path
+
+        if fonts_conf:
+            if not os.path.isfile(fonts_conf):
+                raise SystemExit(f"FONTCONFIG_FILE does not exist: {fonts_conf}")
+            extra_exports["FONTCONFIG_FILE"] = fonts_conf
+
+        # Insert Nix bin dirs after ~/.cargo/bin, $RUNNER_TEMP, and toolchain
+        # prefixes, and right before the first standard system bin directory.
+        current_path = [p for p in os.environ.get("PATH", "").split(":") if p]
+        filtered_current = [p for p in current_path if p not in nix_path_dirs]
+        insert_at = next(
+            (idx for idx, entry in enumerate(filtered_current) if is_system_bin(entry)),
+            len(filtered_current),
+        )
+        new_path = dedup(
+            filtered_current[:insert_at] + nix_path_dirs + filtered_current[insert_at:]
+        )
+
+        # Preserve any caller-supplied PKG_CONFIG_PATH ahead of Nix entries.
+        existing_pkg_config = [
+            p for p in os.environ.get("PKG_CONFIG_PATH", "").split(":") if p
+        ]
+        merged_pkg_config = dedup(existing_pkg_config + pkg_config_dirs)
+
+        exports = {
+            "PATH": ":".join(new_path),
+            "WATERUI_NIX_PATH": ":".join(nix_path_dirs),
+        }
+        if merged_pkg_config:
+            exports["PKG_CONFIG_PATH"] = ":".join(merged_pkg_config)
+
+        def dedup_flag_pairs(tokens):
+            seen = set()
+            out = []
+            i = 0
+            while i < len(tokens):
+                tok = tokens[i]
+                if tok in ("-isystem", "-I", "-L", "-rpath") and i + 1 < len(tokens):
+                    pair = (tok, tokens[i + 1])
+                    if pair not in seen:
+                        seen.add(pair)
+                        out.extend(pair)
+                    i += 2
+                else:
+                    if tok not in seen:
+                        seen.add(tok)
+                        out.append(tok)
+                    i += 1
+            return out
+
+        if uses_cc_wrapper:
+            existing_cflags = shlex.split(os.environ.get("NIX_CFLAGS_COMPILE", ""))
+            merged_cflags = dedup_flag_pairs(existing_cflags + cflags_tokens)
+            if merged_cflags:
+                exports["NIX_CFLAGS_COMPILE"] = " ".join(merged_cflags)
+
+            existing_ldflags = shlex.split(os.environ.get("NIX_LDFLAGS", ""))
+            merged_ldflags = dedup_flag_pairs(existing_ldflags + ldflags_tokens + rpath_tokens)
+            if merged_ldflags:
+                exports["NIX_LDFLAGS"] = " ".join(merged_ldflags)
+
+        exports.update(extra_exports)
+
+        # Never set global LD_LIBRARY_PATH, CC, CXX, or AR.
+        for forbidden in ("LD_LIBRARY_PATH", "CC", "CXX", "AR"):
+            assert forbidden not in exports, f"forbidden global env export: {forbidden}"
+
+        with open(github_env, "a", encoding="utf-8") as out:
+            for key, value in exports.items():
+                if "\n" in value:
+                    raise SystemExit(f"Unexpected newline in exported variable {key}")
+                out.write(f"{key}={value}\n")
+        PY
+
+    - name: Verify provisioned Linux environment
+      shell: bash
+      env:
+        INPUT_PROFILE: ${{ inputs.profile }}
+        INPUT_GPU: ${{ inputs.gpu }}
+        INPUT_RUNTIME_FONTS: ${{ inputs.runtime-fonts }}
+        INPUT_EXTRA: ${{ inputs.extra }}
+      run: |
+        set -euo pipefail
+        if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+          echo "::error::LD_LIBRARY_PATH must not be set globally by setup-linux-deps"
+          exit 1
+        fi
+        case "${INPUT_PROFILE}" in
+          desktop)
+            command -v cc
+            command -v ld
+            command -v pkg-config
+            command -v nasm
+            command -v spirv-opt
+            pkg-config --exists alsa libva fontconfig gbm egl xcb glib-2.0 pango gdk-pixbuf-2.0 gtk4 libpipewire-0.3 libudev wayland-client wayland-protocols xkbcommon
+            test -n "${LIBCLANG_PATH:-}"
+            ls "${LIBCLANG_PATH}"/libclang.so* >/dev/null
+            found_libstdcpp=0
+            for tok in ${NIX_LDFLAGS:-}; do
+              if [ "${prev_tok:-}" = "-rpath" ] && [ -f "$tok/libstdc++.so.6" ]; then
+                found_libstdcpp=1
+                break
+              fi
+              prev_tok="$tok"
+            done
+            test "$found_libstdcpp" = 1
+            ;;
+          doctor)
+            command -v cc
+            command -v ld
+            command -v pkg-config
+            command -v spirv-opt
+            pkg-config --exists gtk4 pango wayland-client wayland-protocols alsa gbm xcb fontconfig egl
+            test -n "${LIBCLANG_PATH:-}"
+            ls "${LIBCLANG_PATH}"/libclang.so* >/dev/null
+            ;;
+          nasm)
+            command -v nasm
+            ;;
+          musl)
+            command -v musl-gcc
+            command -v pkg-config
+            test "${CC_x86_64_unknown_linux_musl:-}" = "musl-gcc"
+            ;;
+        esac
+        if [ "${INPUT_GPU}" = "true" ]; then
+          test -f "${VK_DRIVER_FILES}"
+          test "${VK_ICD_FILENAMES}" = "${VK_DRIVER_FILES}"
+          # Expose the Lavapipe ICD through Vulkan-Loader's FALLBACK_CONFIG_DIRS
+          # (/etc/xdg/vulkan/icd.d) so child processes launched with a cleared
+          # environment (such as gungraun's callgrind runner) still discover it.
+          # Nixpkgs compiles vulkan-loader with -DSYSCONFDIR=/run/opengl-driver/share,
+          # which disables /etc/vulkan/icd.d, whereas /etc/xdg/vulkan/icd.d is
+          # searched by both Nix's and Ubuntu's vulkan-loader under env -i.
+          if sudo -n true >/dev/null 2>&1; then
+            sudo mkdir -p /etc/xdg/vulkan/icd.d
+            sudo ln -sfn "${VK_DRIVER_FILES}" "/etc/xdg/vulkan/icd.d/$(basename "${VK_DRIVER_FILES}")"
+          fi
+        fi
+        if [ "${INPUT_RUNTIME_FONTS}" = "true" ] && [ "${INPUT_PROFILE}" != "nasm" ] && [ "${INPUT_PROFILE}" != "musl" ]; then
+          test -f "${FONTCONFIG_FILE}"
+        fi
+        if [ -n "${INPUT_EXTRA}" ]; then
+          read -ra extras <<< "${INPUT_EXTRA}"
+          for cap in "${extras[@]}"; do
+            case "${cap}" in
+              valgrind) command -v valgrind ;;
+              freetype) pkg-config --exists freetype2 ;;
+              libclang)
+                test -n "${LIBCLANG_PATH:-}"
+                ls "${LIBCLANG_PATH}"/libclang.so* >/dev/null
+                ;;
+              xvfb)
+                command -v xvfb-run
+                command -v Xvfb
+                command -v xauth
+                ;;
+            esac
+          done
+        fi

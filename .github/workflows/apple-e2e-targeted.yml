@@ -109,7 +109,7 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           toolchain: stable
-          cache: "false"
+          stow: "false"
 
       - name: Build the water CLI
         env:
@@ -182,7 +182,7 @@ jobs:
           # run-ios-device-tests.sh verifies the packaged archive's exports
           # with the llvm-nm shipped by this toolchain.
           components: llvm-tools-preview
-          cache: "false"
+          stow: "false"
 
       - name: Install the Metal toolchain
         uses: ./.github/actions/metal-toolchain
@@ -206,11 +206,7 @@ jobs:
       - name: Select iOS simulator
         run: |
           set -euo pipefail
-          simulator_udid="$(xcrun simctl list devices available | awk -F '[()]' '/iPhone/ {print $2; exit}')"
-          if [[ -z "${simulator_udid}" ]]; then
-            echo "::error::No available iPhone simulator found."
-            exit 1
-          fi
+          simulator_udid="$(./.github/scripts/select-ios-simulator.sh --model-regex '^iPhone')"
           echo "SIMULATOR_UDID=${simulator_udid}" >> "${GITHUB_ENV}"
 
       # The .github/scripts e2e scripts require bash >= 4.2 (#2683).
@@ -298,7 +294,7 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           toolchain: "1.99.1"
-          cache: "false"
+          stow: "false"
 
       - name: Install the Metal toolchain
         uses: ./.github/actions/metal-toolchain

@@ -15,17 +15,22 @@ use core::cell::{Cell, RefCell};
 
 use cocoa_ui::date::{DateParts, DateTimeParts, TimeParts};
 use cocoa_ui::{PlatformView, Rect, Retained, view};
-use waterui::component::form::picker::date::{DatePickerConfig, DatePickerType, DateTime};
-use waterui::reactive::{Binding, Signal};
-use waterui::resolve::Resolvable;
-use waterui_core::interaction::Disabled;
+use nami::{Binding, Signal};
+use waterui_backend_core::form::picker::date::{
+    DatePickerConfig, DatePickerType, DateTime, clamp_value_to_range,
+};
+use waterui_controls::ControlSize;
 use waterui_core::layout::{
     LayoutError, ProposalSize, Rect as LayoutRect, ResolvedExtent, Size, StretchAxis, SubView,
     ViewDimensions,
 };
+use waterui_core::resolve::Resolvable;
+use waterui_interaction::interaction::Disabled;
 
-use crate::contract::{Mounted, NativeLeaf, RenderContext};
-use crate::dispatch::Dispatcher;
+#[cfg(target_os = "macos")]
+use crate::components::control_size::control_font;
+use crate::components::control_size::platform_control_size;
+use crate::contract::{Held, Mounted, NativeLeaf, RenderContext};
 use crate::proposal;
 
 #[cfg(target_os = "macos")]
@@ -107,30 +112,34 @@ fn parts_of(value: DateTime) -> DateTimeParts {
 /// # Panics
 ///
 /// When the parts fall outside `jiff`'s range — impossible for control
-/// output, matching the Swift `fatalError`.
+/// output: the control only reports components of a real Gregorian date.
 fn to_jiff(parts: DateTimeParts) -> DateTime {
-    let date = waterui::component::form::picker::date::Date::new(
-        i16::try_from(parts.date.year).expect("year in range"),
-        i8::try_from(parts.date.month).expect("month in range"),
-        i8::try_from(parts.date.day).expect("day in range"),
+    let date = waterui_backend_core::form::picker::date::Date::new(
+        i16::try_from(parts.date.year).expect("the control reports a year that fits i16"),
+        i8::try_from(parts.date.month).expect("the control reports a month that fits i8"),
+        i8::try_from(parts.date.day).expect("the control reports a day that fits i8"),
     )
-    .expect("picker date parts are always valid");
+    .expect("the control reports the parts of a real Gregorian date");
     date.at(
-        i8::try_from(parts.time.hour).expect("hour in range"),
-        i8::try_from(parts.time.minute).expect("minute in range"),
-        i8::try_from(parts.time.second).expect("second in range"),
+        i8::try_from(parts.time.hour).expect("the control reports an hour that fits i8"),
+        i8::try_from(parts.time.minute).expect("the control reports a minute that fits i8"),
+        i8::try_from(parts.time.second).expect("the control reports a second that fits i8"),
         0,
     )
 }
 
-/// The `NSDate` `value` names — `wuiDateTimeToDate`, `fatalError` included.
-///
-/// # Panics
-///
-/// When the Gregorian calendar cannot resolve `value`.
-fn ns_date(value: DateTime) -> Retained<objc2_foundation::NSDate> {
-    cocoa_ui::date::ns_date(&parts_of(value))
-        .expect("WaterUI DatePicker cannot represent the date-time")
+/// The `NSDate` `value` names — `wuiDateTimeToDate`. `None`, logged, when
+/// the Gregorian calendar cannot resolve `value`: the caller skips the step
+/// that needed the date.
+fn ns_date(value: DateTime) -> Option<Retained<objc2_foundation::NSDate>> {
+    let date = cocoa_ui::date::ns_date(&parts_of(value));
+    if date.is_none() {
+        tracing::error!(
+            "the Gregorian calendar cannot resolve the DatePicker date-time {value}; \
+             the date is not applied"
+        );
+    }
+    date
 }
 
 /// Whether `value` is a `jiff` full-range sentinel — `nil` on the platform
@@ -160,18 +169,23 @@ fn is_full_range_bound(value: DateTime) -> bool {
 
 /// A range bound as `NSDate`; `None` for the `jiff` full-range sentinels.
 fn range_bound(value: DateTime) -> Option<Retained<objc2_foundation::NSDate>> {
-    (!is_full_range_bound(value)).then(|| ns_date(value))
+    (!is_full_range_bound(value))
+        .then(|| ns_date(value))
+        .flatten()
 }
 
 /// The parts the control's `NSDate` carries — `NativeDateComponents`'s
-/// fatal-on-incomplete check.
-///
-/// # Panics
-///
-/// When the Gregorian calendar cannot resolve `date`.
-fn read_parts(date: &objc2_foundation::NSDate) -> DateTimeParts {
-    cocoa_ui::date::date_time_parts(date)
-        .expect("Gregorian calendar failed to resolve DatePicker components")
+/// incomplete-components check. `None`, logged, when the Gregorian calendar
+/// cannot resolve `date`: the binding keeps its value.
+fn read_parts(date: &objc2_foundation::NSDate) -> Option<DateTimeParts> {
+    let parts = cocoa_ui::date::date_time_parts(date);
+    if parts.is_none() {
+        tracing::error!(
+            "the Gregorian calendar failed to resolve the DatePicker components; \
+             the binding keeps its value"
+        );
+    }
+    parts
 }
 
 /// The binding value after the user edited the control: the fields `ty`
@@ -277,7 +291,9 @@ fn set_seconds_text(controls: &SecondsControls) {
 /// Mirrors `syncControls(with:)` — push `value` onto the control and, on
 /// `UIKit`, the seconds controls.
 fn sync_controls(state: &DatePickerState, value: DateTime) {
-    state.picker.set_date(&ns_date(value));
+    if let Some(date) = ns_date(value) {
+        state.picker.set_date(&date);
+    }
     #[cfg(target_os = "ios")]
     if let Some(seconds) = &state.seconds {
         seconds.value.set(i32::from(value.second()));
@@ -304,7 +320,9 @@ fn update_binding(state: &Rc<RefCell<DatePickerState>>, binding: &Binding<DateTi
     if borrowed.syncing.get() {
         return;
     }
-    let picker_parts = read_parts(&borrowed.picker.date());
+    let Some(picker_parts) = read_parts(&borrowed.picker.date()) else {
+        return;
+    };
     #[cfg(target_os = "ios")]
     let seconds_override = borrowed
         .seconds
@@ -449,121 +467,127 @@ impl SubView for DatePickerSubView {
     }
 }
 
-/// Installs the `date_picker` handler on the dispatcher:
+/// The `date_picker` realization:
 /// `Native<DatePickerConfig>` maps to the label/control row.
-pub fn install(dispatcher: &mut Dispatcher) {
-    dispatcher.register_native::<DatePickerConfig>(|config, ctx| {
-        let mtm = ctx.mtm();
-        let host = HostView::new(mtm, Rect::ZERO);
-        let host_view: &PlatformView = &host;
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "NativeBackend hands each payload by value"
+)]
+pub fn realize_date_picker_config(
+    config: DatePickerConfig<Held>,
+    ctx: &RenderContext<'_>,
+) -> NativeLeaf {
+    let mtm = ctx.mtm();
+    let host = HostView::new(mtm, Rect::ZERO);
+    let host_view: &PlatformView = &host;
 
-        #[cfg(target_os = "macos")]
-        let picker = DatePicker::new(mtm, platform::elements(config.ty()));
+    #[cfg(target_os = "macos")]
+    let picker = DatePicker::new(mtm, platform::elements(config.ty()));
+    #[cfg(target_os = "ios")]
+    let picker = DatePicker::new(mtm, platform::mode(config.ty()));
+    let control_size = platform_control_size(config.size(), ControlSize::Small);
+    picker.set_control_size(control_size);
+    let initial_range = config.range().snapshot();
+    picker.set_range(
+        range_bound(*initial_range.start()).as_deref(),
+        range_bound(*initial_range.end()).as_deref(),
+    );
+    cocoa_ui::view::add_subview(host_view, as_view(&picker));
+
+    let label = ctx.realize(config.label().build()).mount(host_view);
+    cocoa_ui::view::hide_from_accessibility(label.view());
+
+    let state = Rc::new(RefCell::new(DatePickerState {
+        picker,
+        syncing: Cell::new(false),
+        ty: config.ty(),
+        label,
         #[cfg(target_os = "ios")]
-        let picker = DatePicker::new(mtm, platform::mode(config.ty()));
-        picker.set_range(
-            range_bound(*config.range().start()).as_deref(),
-            range_bound(*config.range().end()).as_deref(),
-        );
-        cocoa_ui::view::add_subview(host_view, as_view(&picker));
+        seconds: None,
+    }));
 
-        let label = ctx
-            .render(waterui_backend_core::AnyView::new(config.label().clone()))
-            .mount(host_view);
-        cocoa_ui::view::hide_from_accessibility(label.view());
+    // `syncControls` runs before the action is wired, like the Swift init.
+    sync_controls(&state.borrow(), config.value().snapshot());
 
-        let state = Rc::new(RefCell::new(DatePickerState {
-            picker,
-            syncing: Cell::new(false),
-            ty: config.ty(),
-            label,
-            #[cfg(target_os = "ios")]
-            seconds: None,
-        }));
-
-        // `syncControls` runs before the action is wired, like the Swift init.
+    #[cfg(target_os = "ios")]
+    if shows_seconds(config.ty()) {
+        let seconds_label = platform::Label::new(mtm);
+        seconds_label.set_text_alignment(platform::NSTextAlignment::Right);
+        let stepper = platform::Stepper::new(mtm);
+        stepper.set_range(0.0, 59.0);
+        stepper.set_step(1.0);
+        cocoa_ui::view::add_subview(host_view, &seconds_label);
+        cocoa_ui::view::add_subview(host_view, &stepper);
+        state.borrow_mut().seconds = Some(SecondsControls {
+            label: seconds_label,
+            stepper,
+            font_size: Cell::new(0.0),
+            font_weight: Cell::new(cocoa_ui::font::weight::REGULAR),
+            foreground: RefCell::new(platform::UIColor::labelColor()),
+            value: Cell::new(0),
+        });
         sync_controls(&state.borrow(), config.value().snapshot());
+    }
 
-        #[cfg(target_os = "ios")]
-        if shows_seconds(config.ty()) {
-            let seconds_label = platform::Label::new(mtm);
-            seconds_label.set_text_alignment(platform::NSTextAlignment::Right);
-            let stepper = platform::Stepper::new(mtm);
-            stepper.set_range(0.0, 59.0);
-            stepper.set_step(1.0);
-            cocoa_ui::view::add_subview(host_view, &seconds_label);
-            cocoa_ui::view::add_subview(host_view, &stepper);
-            state.borrow_mut().seconds = Some(SecondsControls {
-                label: seconds_label,
-                stepper,
-                font_size: Cell::new(0.0),
-                font_weight: Cell::new(cocoa_ui::font::weight::REGULAR),
-                foreground: RefCell::new(platform::UIColor::labelColor()),
-                value: Cell::new(0),
-            });
-            sync_controls(&state.borrow(), config.value().snapshot());
-        }
+    // Control → binding: the action merges the edited fields back.
+    let action_target = state.borrow().picker.install_action({
+        let state = Rc::clone(&state);
+        let binding = config.value().clone();
+        move || update_binding(&state, &binding)
+    });
 
-        // Control → binding: the action merges the edited fields back.
-        let action_target = state.borrow().picker.install_action({
+    // `secondsChanged`: refresh the readout, then merge.
+    #[cfg(target_os = "ios")]
+    let seconds_target = state.borrow().seconds.as_ref().map(|seconds| {
+        seconds.stepper.install_action({
             let state = Rc::clone(&state);
             let binding = config.value().clone();
-            move || update_binding(&state, &binding)
-        });
-
-        // `secondsChanged`: refresh the readout, then merge.
-        #[cfg(target_os = "ios")]
-        let seconds_target = state.borrow().seconds.as_ref().map(|seconds| {
-            seconds.stepper.install_action({
-                let state = Rc::clone(&state);
-                let binding = config.value().clone();
-                move |value| {
-                    {
-                        let borrowed = state.borrow();
-                        if borrowed.syncing.get() {
-                            return;
-                        }
-                        if let Some(controls) = &borrowed.seconds {
-                            controls.value.set(current_seconds(value));
-                            set_seconds_text(controls);
-                        }
+            move |value| {
+                {
+                    let borrowed = state.borrow();
+                    if borrowed.syncing.get() {
+                        return;
                     }
-                    update_binding(&state, &binding);
+                    if let Some(controls) = &borrowed.seconds {
+                        controls.value.set(current_seconds(value));
+                        set_seconds_text(controls);
+                    }
                 }
-            })
-        });
-
-        host.set_layout_handler({
-            let state = Rc::clone(&state);
-            move |view| {
-                layout_children(view, proposal::response(view), &state.borrow());
+                update_binding(&state, &binding);
             }
-        });
-
-        let mut leaf = NativeLeaf::new(
-            host_view,
-            DatePickerSubView {
-                state: Rc::clone(&state),
-            },
-        );
-        wire(&mut leaf, &config, &state, ctx, mtm);
-
-        // Binding → control; the syncing flag drops the echo our own write
-        // raises back through the action.
-
-        leaf.keep(action_target);
-        #[cfg(target_os = "ios")]
-        leaf.keep(seconds_target);
-        leaf.keep(state);
-        leaf
+        })
     });
+
+    host.set_layout_handler({
+        let state = Rc::clone(&state);
+        move |view| {
+            layout_children(view, proposal::response(view), &state.borrow());
+        }
+    });
+
+    let mut leaf = NativeLeaf::new(
+        host_view,
+        DatePickerSubView {
+            state: Rc::clone(&state),
+        },
+    );
+    wire(&mut leaf, &config, &state, ctx, mtm);
+
+    // Binding → control; the syncing flag drops the echo our own write
+    // raises back through the action.
+
+    leaf.keep(action_target);
+    #[cfg(target_os = "ios")]
+    leaf.keep(seconds_target);
+    leaf.keep(state);
+    leaf
 }
 
 /// Wires the leaf's watches and binds — control ← signal subscriptions
 /// that mirror `WuiDatePicker`'s observations.
 fn wire(
     leaf: &mut NativeLeaf,
-    config: &DatePickerConfig,
+    config: &DatePickerConfig<Held>,
     state: &Rc<RefCell<DatePickerState>>,
     ctx: &RenderContext<'_>,
     mtm: cocoa_ui::MainThreadMarker,
@@ -583,17 +607,39 @@ fn wire(
         }
     });
 
+    // Range signal → control bounds and in-place value clamping.
+    leaf.bind(config.range(), {
+        let state = Rc::clone(state);
+        let value = config.value().clone();
+        move |bounds| {
+            clamp_value_to_range(&value, &bounds);
+            let borrowed = state.borrow();
+            borrowed.syncing.set(true);
+            borrowed.picker.set_range(
+                range_bound(*bounds.start()).as_deref(),
+                range_bound(*bounds.end()).as_deref(),
+            );
+            sync_controls(&borrowed, value.snapshot());
+            borrowed.syncing.set(false);
+        }
+    });
+
     // The body font themes the control's text on `AppKit`, and the
     // seconds readout's monospaced-digit face on `UIKit`.
-    let body = waterui::text::font::Body.resolve(ctx.env());
+    #[cfg(target_os = "macos")]
+    let control_size = platform_control_size(config.size(), ControlSize::Small);
+    let body = waterui_text::font::Body.resolve(ctx.env());
     leaf.bind(&body, {
         let state = Rc::clone(state);
-        move |font: waterui::text::font::ResolvedFont| {
+        move |font: waterui_text::font::ResolvedFont| {
             #[cfg(target_os = "macos")]
-            state
-                .borrow()
-                .picker
-                .set_font(&super::font::platform_font(mtm, &font, false));
+            {
+                let font = control_font(font, control_size);
+                state
+                    .borrow()
+                    .picker
+                    .set_font(&super::font::platform_font(mtm, &font, false));
+            }
             #[cfg(target_os = "ios")]
             {
                 let borrowed = state.borrow();
@@ -611,10 +657,10 @@ fn wire(
     // `Foreground` themes the seconds readout on `UIKit`.
     #[cfg(target_os = "ios")]
     {
-        let foreground = waterui::theme::color::Foreground.resolve(ctx.env());
+        let foreground = waterui_controls::theme::color::Foreground.resolve(ctx.env());
         leaf.bind(&foreground, {
             let state = Rc::clone(state);
-            move |color: waterui::graphics::color::WorkingColor| {
+            move |color: waterui_graphics::color::WorkingColor| {
                 let borrowed = state.borrow();
                 if let Some(seconds) = &borrowed.seconds {
                     *seconds.foreground.borrow_mut() = platform_color(&color);
@@ -659,7 +705,7 @@ fn wire(
 /// A `WorkingColor` as the platform's extended linear Display-P3 color object — the
 /// `toUIColor`/`toNSColor` semantics sibling ports use.
 #[cfg(target_os = "ios")]
-fn platform_color(color: &waterui::graphics::color::WorkingColor) -> Retained<platform::UIColor> {
+fn platform_color(color: &waterui_graphics::color::WorkingColor) -> Retained<platform::UIColor> {
     {
         let [red, green, blue, alpha] = color.components;
         cocoa_ui::uikit::colors::extended_linear_display_p3(
@@ -674,7 +720,7 @@ fn platform_color(color: &waterui::graphics::color::WorkingColor) -> Retained<pl
 #[cfg(test)]
 mod tests {
     use super::*;
-    use waterui::component::form::picker::date::Date;
+    use waterui_backend_core::form::picker::date::Date;
 
     fn dt(year: i32, month: i32, day: i32, hour: i32, minute: i32, second: i32) -> DateTimeParts {
         DateTimeParts {

@@ -20,8 +20,9 @@ use std::sync::{Arc, Mutex};
 
 use ash::vk;
 use cherenkov::kurbo::Affine;
-use cherenkov::{LayerId, RenderError, ShapeData, SurfaceError};
+use cherenkov::{FrameTime, LayerId, RenderError, ShapeData, SurfaceError};
 use rustc_hash::FxHashMap;
+use waterui_contract::contract_violation;
 
 use super::buffer::{self, Buffer, State};
 use super::ffi::{ExtendedRangeBrightness, SurfaceControl, Transaction};
@@ -459,35 +460,36 @@ pub struct Band {
     /// The engine part the band's latest image shows; `None` before its
     /// first image and once its region is empty.
     shown: Option<usize>,
+    /// The device-pixel rectangles shown in the latest band update.
+    shown_rects: Vec<[u32; 4]>,
 }
 
 impl Band {
     /// A band presenting through `window`'s swapchain, showing nothing
     /// yet.
     ///
-    /// # Panics
-    /// When the swapchain's negotiated format is not 8-bit RGBA: the
+    /// # Errors
+    /// The swapchain's negotiated format when it is not 8-bit RGBA: the
     /// band's `ImageReader` holds `RGBA_8888` buffers.
-    #[must_use]
-    pub fn new(window: WindowSurface) -> Self {
+    pub fn new(window: WindowSurface) -> Result<Self, wgpu::TextureFormat> {
         let format = window.selection().format;
-        assert!(
-            matches!(
-                format,
-                wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb
-            ),
-            "a band's RGBA_8888 reader cannot hold the swapchain's {format:?} images"
-        );
-        Self {
+        if !matches!(
+            format,
+            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb
+        ) {
+            return Err(format);
+        }
+        Ok(Self {
             window,
             shown: None,
-        }
+            shown_rects: Vec::new(),
+        })
     }
 }
 
 /// What a band's host does with one band when it applies a
 /// [`BandCommit`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BandUpdate {
     /// The host's id for the window whose band changed.
     pub window: u64,
@@ -496,6 +498,9 @@ pub struct BandUpdate {
     /// the swapchain negotiated. `None`: the region is empty — show
     /// nothing.
     pub image: Option<wgpu::SurfaceColorSpace>,
+    /// Disjoint `[x, y, width, height]` device-pixel rectangles painted in
+    /// this band (`Vec::new()` when `image` is `None`).
+    pub painted_rects: Vec<[u32; 4]>,
 }
 
 /// A frame that changed bands, handed to the host once the GPU finished
@@ -913,6 +918,9 @@ impl Planes {
                     );
             }
             if !pending.bands.is_empty() {
+                if let Some(vsync_id) = composition.vsync_id {
+                    pending.transaction.set_frame_timeline(vsync_id);
+                }
                 // Every band image of the frame is complete: the host
                 // latches them and applies the base transaction together.
                 let applied = Arc::new(AtomicBool::new(false));
@@ -935,6 +943,9 @@ impl Planes {
                     display: pending.display,
                 });
                 return Ok(Presentation::Pending);
+            }
+            if let Some(vsync_id) = composition.vsync_id {
+                pending.transaction.set_frame_timeline(vsync_id);
             }
             Self::apply(pending.transaction, &self.release, pending.replaced);
             if pending.generation == composition.generation
@@ -963,10 +974,12 @@ impl Planes {
             ));
         }
         let Composition {
+            vsync_id,
             device,
             queue,
             presenter,
             display,
+            storage_space,
             ..
         } = composition;
         self.collect_releases();
@@ -1098,16 +1111,26 @@ impl Planes {
             let part = regions
                 .iter()
                 .find(|&&(marked, _)| marked == window)
-                .and_then(|&(_, part)| part);
+                .and_then(|&(_, part)| part)
+                .filter(|&part| !composition.parts[part].painted.is_empty());
             match part {
                 Some(part) => {
-                    if band.shown == Some(part) && composition.parts[part].damage.is_empty() {
+                    let painted_rects: Vec<[u32; 4]> = composition.parts[part]
+                        .painted
+                        .rectangles()
+                        .iter()
+                        .map(|rect| rect.xywh().into())
+                        .collect();
+                    if band.shown == Some(part)
+                        && composition.parts[part].damage.is_empty()
+                        && band.shown_rects == painted_rects
+                    {
                         continue;
                     }
                     let Some(image) = band.window.acquire(device)? else {
                         return Ok(Presentation::Retry);
                     };
-                    band_images.push((window, part, image));
+                    band_images.push((window, part, image, painted_rects));
                 }
                 None if band.shown.is_some() => band_clears.push(window),
                 None => {}
@@ -1115,15 +1138,18 @@ impl Planes {
         }
         let mut band_updates = Vec::with_capacity(band_images.len() + band_clears.len());
         for window in band_clears {
-            self.bands.get_mut(&window).expect("listed above").shown = None;
+            let band = self.bands.get_mut(&window).expect("listed above");
+            band.shown = None;
+            band.shown_rects.clear();
             band_updates.push(BandUpdate {
                 window,
                 image: None,
+                painted_rects: Vec::new(),
             });
         }
         // Parts the plan no longer splits off leave in this frame's
         // transaction.
-        let mut transaction = Transaction::new();
+        let mut transaction = Transaction::for_frame(vsync_id);
         let mut pending: Vec<Pending> = Vec::new();
         while self.parts.len() > engine_parts {
             let part = self.parts.pop().expect("more parts than the stack uses");
@@ -1200,12 +1226,27 @@ impl Planes {
             label: Some("plane present"),
         });
         let mut headrooms = Vec::new();
+        // An engine part stores the surface's storage space; a static
+        // layer's capture stores the linear space.
         let mut sources = stack.iter().filter_map(|entry| match entry {
-            Entry::Engine { view, color, .. } => Some((*view, *color)),
+            Entry::Engine {
+                view,
+                color,
+                raster,
+                ..
+            } => Some((
+                *view,
+                *color,
+                if raster.is_some() {
+                    cherenkov::BlendSpace::Linear
+                } else {
+                    storage_space
+                },
+            )),
             Entry::Frame(_) | Entry::Hosted { .. } => None,
         });
         for (part, &at) in chosen.iter().enumerate() {
-            let (source, color) = sources.next().expect("one source per part");
+            let (source, color, space) = sources.next().expect("one source per part");
             let Some(at) = at else {
                 continue;
             };
@@ -1216,13 +1257,18 @@ impl Planes {
                 headroom: display.headroom,
             };
             let source = source.expect("a new native buffer has engine pixels");
-            let mut uniform = Presenter::uniform_bytes(&output);
+            let mut uniform = Presenter::uniform_bytes(&output, space);
             if self.parts[part].format == wgpu::TextureFormat::Rgba16Float {
                 // Scene-referred linear P3; SurfaceFlinger maps it to the display.
                 uniform[..4].copy_from_slice(&10_u32.to_ne_bytes());
                 headrooms.push((
                     part,
-                    presenter.source_headroom(device, &mut blits, source, self.parts[part].size)?,
+                    presenter.source_headroom(
+                        device,
+                        &mut blits,
+                        (source, space),
+                        self.parts[part].size,
+                    )?,
                 ));
             }
             queue.write_buffer(&self.parts[part].uniform, 0, &uniform);
@@ -1250,19 +1296,21 @@ impl Planes {
             // queued image — so the completion it reports covers them,
             // and the host never samples a band image the GPU is still
             // writing.
-            for (window, part, image) in band_images {
+            for (window, part, image, painted_rects) in band_images {
                 let band = self.bands.get_mut(&window).expect("acquired above");
-                presenter.texture(
+                presenter.texture_in(
                     device,
                     queue,
-                    composition.parts[part].view,
+                    (composition.parts[part].view, storage_space),
                     band.window.output(&image.texture, display.headroom),
                 );
                 queue.present(image);
                 band.shown = Some(part);
+                band.shown_rects.clone_from(&painted_rects);
                 band_updates.push(BandUpdate {
                     window,
                     image: Some(band.window.selection().color_space),
+                    painted_rects,
                 });
             }
             // SAFETY: `queue` is the engine's Vulkan queue, and the waits
@@ -1322,10 +1370,15 @@ impl Planes {
                     completion.as_fd(),
                     ndk::looper::FdEvent::INPUT,
                     move |_, events| {
-                        assert!(
-                            events.contains(ndk::looper::FdEvent::INPUT),
-                            "GPU completion fence reported {events:?}"
-                        );
+                        // An error or hang-up leaves the fence unsignalled for
+                        // good; the frame is still completed so the surface
+                        // does not stall on it.
+                        if !events.contains(ndk::looper::FdEvent::INPUT) {
+                            tracing::error!(
+                                ?events,
+                                "GPU completion fence did not signal; the frame is completed anyway"
+                            );
+                        }
                         for wait in std::mem::take(&mut waits) {
                             // SAFETY: the submission's sync fence has signalled,
                             // so no queue still waits on these semaphores.
@@ -1572,16 +1625,19 @@ impl Planes {
     /// mark carries (water-rs/waterui#2225). A new band shows its region
     /// from the next frame on; `None` leaves the region unshown.
     ///
-    /// # Panics
-    /// For a band on a surface whose target registered no band-commit
-    /// sink ([`SurfaceControlTarget::band_commits`]).
+    /// # Contract
+    /// A band on a surface whose target registered no band-commit sink
+    /// ([`SurfaceControlTarget::band_commits`]) is a contract violation;
+    /// the band is dropped and its region stays unshown.
     pub fn set_band(&mut self, window: u64, band: Option<Band>) {
         match band {
             Some(band) => {
-                assert!(
-                    self.band_commits.is_some(),
-                    "a surface presenting bands needs a band-commit sink"
-                );
+                if self.band_commits.is_none() {
+                    contract_violation!(
+                        "a surface presenting bands needs a band-commit sink; the band for host window {window} is dropped and its region is not shown"
+                    );
+                    return;
+                }
                 self.bands.insert(window, band);
             }
             None => {
@@ -1606,6 +1662,7 @@ impl Planes {
     fn refresh<'a>(
         &mut self,
         frames: impl Iterator<Item = crate::render::planes::Plane<'a>>,
+        time: FrameTime,
     ) -> Result<(), RenderError> {
         self.collect_releases();
         // Validate every update and build the transaction before any
@@ -1615,7 +1672,7 @@ impl Planes {
         self.updates.clear();
         self.raster_updates.clear();
         self.hosted_updates.clear();
-        let mut transaction = Transaction::new();
+        let mut transaction = Transaction::for_frame(time.vsync_id());
         for update in frames {
             let layer = update.placement.layer;
             let (frame, generation) = match &update.content {
@@ -1867,8 +1924,9 @@ impl SystemPlanes for Planes {
     fn refresh<'a>(
         &mut self,
         frames: impl Iterator<Item = crate::render::planes::Plane<'a>>,
+        time: FrameTime,
     ) -> Result<(), RenderError> {
-        Self::refresh(self, frames)
+        Self::refresh(self, frames, time)
     }
 
     fn resize(&mut self, size: (u32, u32)) {

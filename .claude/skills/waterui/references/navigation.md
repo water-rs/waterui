@@ -12,6 +12,7 @@
 - Split views
 - Windows
 - Windows that open and close
+- Resident apps and windows on demand
 
 The worked, compiling example for everything here is `examples/navigation/src/lib.rs` in
 the WaterUI repository; windows are `examples/multi_window`.
@@ -24,7 +25,7 @@ You declare *what* they are, and each backend projects that into its own platfor
 notebook on GTK, retained bar chrome in the self-drawn renderers.
 
 The same declaration therefore looks different — correctly — on each platform, and it
-adapts within a platform too: `tab_style::automatic()` is a tab bar on a phone and a
+adapts within a platform too: `TabStyle::Automatic` is a tab bar on a phone and a
 sidebar on a desktop-class window; `.large_title()` collapses on scroll on iOS and becomes
 a large app bar on Android. Do not try to control that from app code.
 
@@ -33,7 +34,13 @@ compensate for it with an `hstack` that imitates a bar.
 
 ## Tabs
 
-`Tabs` is keyed by your own tab type — you never name an `Id`.
+`Tabs::new(&selection, tabs)` takes a tab set, and each tab keeps the type of the
+builder that makes its root, so a tab reaches the backend without an `AnyView`:
+
+- untagged tabs (`(Tab::new(..), Tab::new(..))`, `Vec<Tab>`, arrays, or `ForEach`) fall
+  back to positional `Binding<usize>` (or `ForEach` item) identity;
+- chaining `.tag(value)` keys any tuple, `Vec`, array, or `ForEach` by your own `T`
+  (such as a `Pane` enum) without `SelfId` or `OneOfN`:
 
 ```rust
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -41,23 +48,34 @@ enum Pane { Inbox, Library, Settings, Search }
 
 let pane = binding(Pane::Inbox);
 
-Tabs::new(&pane, vec![
-    Tab::container(Pane::Inbox, label("Inbox").icon(mdi::inbox()), inbox_stack)
-        .badge(unread_count),
-    Tab::container(Pane::Library, label("Library").icon(mdi::image_album()), library_split),
-    Tab::container(Pane::Settings, label("Settings").icon(mdi::cog()), settings_stack),
-    Tab::container(Pane::Search, label("Search").icon(mdi::magnify()), search_stack)
-        .role(TabRole::Search),             // iOS: the trailing system search tab; elsewhere a regular tab
-])
-.style(tab_style::automatic())
+Tabs::new(
+    &pane,
+    (
+        Tab::new(label("Inbox").icon(mdi::inbox()), inbox_stack)
+            .tag(Pane::Inbox)
+            .badge(unread_count.clone()),
+        Tab::new(label("Library").icon(mdi::image_album()), library_split).tag(Pane::Library),
+        Tab::new(label("Settings").icon(mdi::cog()), settings_stack).tag(Pane::Settings),
+        Tab::new(label("Search").icon(mdi::magnify()), search_stack)
+            .tag(Pane::Search)
+            .role(TabRole::Search), // iOS: the trailing system search tab; elsewhere a regular tab
+    ),
+)
+.style(TabStyle::Automatic)
 .minimize_behavior(TabBarMinimizeBehavior::OnScrollDown)   // iOS 26 collapses the bar while scrolling; ignored elsewhere
 .bottom_accessory(now_playing_bar())        // iOS 26 glass bar above the tab bar (mini-player slot); not shown elsewhere
 ```
 
-**Use `Tab::container`, not a plain tab, whenever a tab has pushable content.** The
-container is what gives that tab its own navigation stack, and therefore what makes it
-remember where you left it: push twice in Inbox, visit Settings, come back, and both
-pushed pages are still there. Without it, switching tabs discards the stack.
+A `Tab` is `Tab::new(label, content)` (`label` is `impl IntoLabel`, `content` any
+`Fn() -> impl View`) with `.badge(value)` (`u32`, `BadgeValue::{Hidden, Dot, Count, Text}`, or signal; `0` hides) and `.enabled(bool)` signals and `.role(..)`.
+Other styles: `TabStyle::TabBar` and `TabStyle::Sidebar` force one presentation;
+`TabBarMinimizeBehavior` is `Automatic | Never | OnScrollDown | OnScrollUp`.
+
+**Give each tab its own navigation container when it pushes or splits** — a
+`NavigationStack` or a `NavigationSplitView`, like `inbox_stack` above. Each tab owning
+its own container is what makes it remember where you left it: push twice in Inbox, visit
+Settings, come back, and both pushed pages are still there. A single-page tab can return
+a `NavigationView` or any plain `impl View` directly.
 
 ## Navigation stacks and routes
 
@@ -70,16 +88,23 @@ enum MailRoute { Message(u64), Compose }
 fn inbox_stack(mail: Mail) -> impl View {
     NavigationStack::with_path(NavigationPath::<MailRoute>::new(), inbox_root(mail.clone()))
         .destination(move |route| match route {
-            MailRoute::Message(id) => message_detail(mail.clone(), id),
-            MailRoute::Compose => compose_page(mail.clone()),
+            MailRoute::Message(id) => message_detail(mail.clone(), id).map_content(OneOf2::A),
+            MailRoute::Compose => compose_page(mail.clone()).map_content(OneOf2::B),
         })
 }
 ```
 
-The destination mapping produces **`NavigationView`s** — give every destination page a
-`.title(..)` (which performs that conversion) or build it with
-`NavigationView::new(title, content)`; a helper returning plain `impl View` will not
-satisfy the closure.
+The stack's root and every destination are **`NavigationView`s** — give each page a
+`.navigation_title(..)` (which performs that conversion) or build it with
+`NavigationView::new(title, content)`; a helper returning plain `impl View` satisfies
+neither the root parameter nor the destination closure. A `NavigationView<V, T = ()>` keeps its
+content and toolbar types, so a helper returns `NavigationView<impl View>` (or
+`NavigationView<impl View, impl NavigationToolbarItems>` when it attaches `.navigation_toolbar(..)`),
+and destinations whose
+pages differ return the variants of one `OneOfN`:
+`message_detail(..).map_content(OneOf2::A).map_toolbar(OneOf2::A)` and
+`compose_page(..).map_content(OneOf2::B).map_toolbar(OneOf2::B)`.
+The stack builds each pushed page for its backend from the route, so no page is erased.
 
 Two ways to travel:
 
@@ -94,22 +119,69 @@ NavigationLink::value("Appearance", SettingsRoute::Appearance)   // a tappable r
 channel — so a handler takes it bare: `navigator: Navigator<MailRoute>`. The wrapped
 spelling `State(navigator): State<Navigator<MailRoute>>` resolves to the same value.
 
-A link's first argument is `impl IntoLabel`, so `NavigationLink::value(Label::new(text!(
+Beyond `push` and `pop`, a `Navigator<R>` has `pop_n(n)` (panics when `n` exceeds the
+path's length), `clear()` / `pop_to_root()` and `replace(routes)` (the whole path in one
+transaction). `NavigationPath` itself has `push`, `pop`, `pop_n`, `clear` and `replace`,
+plus `len`, `is_empty`, `snapshot`, `truncate`, and `NavigationPath::from(vec![..])` for a
+stack that starts deep. `NavigationPath<R>` also implements `Signal<Output = Vec<R>>` (for
+both typed and heterogeneous paths) and provides `.len_signal()` and `.is_empty_signal()`,
+which read length without cloning the route vector, so routes can be observed with
+`.on_change(&path, ...)` or mapped into reactive UI state:
+
+```rust
+let path = NavigationPath::<MailRoute>::new();
+let back_path = path.clone();
+
+vstack((
+    button("Back to root")
+        .action(move || back_path.clear())
+        .visible(path.is_empty_signal().map(|empty| !empty)),
+))
+.on_change(&path, |routes: Vec<MailRoute>| {
+    let _depth = routes.len();
+})
+```
+
+A route-free link, for a stack with no route type, is
+`NavigationLink::new(label, || destination_view)` inside `NavigationStack::new(root)`; the
+closure returns a `NavigationView`.
+
+A link's label is `impl IntoLabel`, so `NavigationLink::value(Label::new(text!(
 "{sender}, {subject}"), move || row_content(..)), route)` gives a rich row that still
 reads as one accessibility node. Whether a link row shows a disclosure chevron is the
 platform's convention, not yours — iOS draws one, macOS does not.
 
+A deep link is a `NavigationRouter` over the stack's path: each `.route(..)` resolver maps a
+`Url` to the complete route sequence it owns (or `None`), and `open` replaces the path in
+one transaction. It returns `false` when no resolver claims the URL and panics when two do.
+
+```rust
+use waterui::Url;
+
+let path = NavigationPath::<MailRoute>::new();
+let router = NavigationRouter::new(path.clone())
+    .route(|url| (url.path() == "/compose").then(|| vec![MailRoute::Compose]));
+
+let opened = router.open(&Url::new("waterui://app/compose"));
+```
+
+With the `navigation-restoration` feature a path is also serde-serializable (its routes
+must be `Serialize + DeserializeOwned`), for restoring a stack across launches.
+
 ## Going back, and destination lifecycle
 
 ```rust
-fn send_draft(mail: Mail, navigator: Navigator<MailRoute>) {
+fn send_draft(mail: Mail, dismiss: Dismiss) {
     mail.send_draft();
-    let _ = navigator.pop();      // returns Option<T> and is #[must_use] — bind it
+    dismiss.dismiss();              // pops the pushed destination (or closes an enclosing Sheet / AnchoredOverlay)
 }
 ```
 
-`Mail` is the app's own `#[state]`-marked model, so it arrives bare alongside the
-navigator rather than wrapped in `State<..>`.
+`Mail` is the app's own `#[state]`-marked model, so it arrives bare alongside
+`Dismiss` rather than wrapped in `State<..>`. Pushed `NavigationStack` pages publish
+`Dismiss` to pop themselves, while the root page inherits any enclosing `Sheet` or
+`AnchoredOverlay`'s `Dismiss`; multi-step or root pops (`pop_n`, `pop_to_root`,
+`replace`) go through `Navigator<R>`.
 
 `on_navigation_appear` / `on_navigation_disappear` are destination-level hooks that fire
 when the push/pop *transition completes* — the right place for "opening this page marks
@@ -117,8 +189,8 @@ it read", which does not belong in the link's tap handler. They take full extrac
 handlers, like `.action`:
 
 ```rust
-message_detail(mail.clone(), id)
-    .title(text!("{subject}"))
+message_body(mail.clone(), id)
+    .navigation_title(text!("{subject}"))
     .on_navigation_appear({
         let mail = mail.clone();
         move || mail.mark_read(id)
@@ -130,17 +202,20 @@ these two are specifically about the navigation transition.)
 
 ## Bar chrome on a destination
 
-Chrome is a set of modifiers on the destination view, and applying `.title(..)` is what
+Chrome is a set of modifiers on the destination view, and applying `.navigation_title(..)` is what
 converts a plain view into the concrete **`NavigationView`** — which is therefore the
 return type of a helper that builds a destination:
 
 ```rust
-fn message_list_page(mail: Mail) -> NavigationView {
+fn message_list_page(mail: Mail) -> NavigationView<impl View> {
     message_list(mail)
-        .title("Inbox")                             // or .title(text!("{subject}"))
+        .navigation_title("Inbox")                  // or .navigation_title(text!("{subject}"))
         .large_title()                              // or .inline_title()
         .navigation_subtitle(text!("{unread} unread"))
-        .searchable(&query, "Search mail")          // a field inside the bar, not above the content
+        .searchable(&query)
+        .search_prompt("Search mail")               // a field inside the bar, not above the content
+        .search_active(&searching)                  // two-way Binding<bool>
+        .on_search_submit(run_query)                // fires when the user commits the query
         .navigation_pop_enabled(can_leave)          // refuse a back gesture reactively
         .on_navigation_pop_attempted(|m: SnackbarManager| {
             m.show(Snackbar::new("Finish the draft first"));
@@ -148,14 +223,16 @@ fn message_list_page(mail: Mail) -> NavigationView {
 }
 ```
 
-`SnackbarManager` is `#[state]`-marked — the window installs it through `.state()` —
+`SnackbarManager` is `#[state]`-marked — attach `.snackbar_host()` to an ancestor view —
 so the handler takes it bare rather than wrapped in `State<..>`.
 
-`NavigationView::new(title, content)` is the direct constructor for the same thing — and
-the clean way around one sharp edge: `Text` has its own `.title()` (the semantic font
-size), which **shadows** the navigation `.title(impl IntoText)`, so a navigation title
-applied to a bare `text(..)` fails with "this method takes 0 arguments". Put the title on
-the container, where it belongs anyway.
+The rest of the destination's chrome: `.navigation_title_display_mode(NavigationTitleDisplayMode::Medium)`
+(the mode between `.inline_title()` and `.large_title()`; the default is `Automatic`),
+`.navigation_bar_visibility(visible)` (a bool signal; pages inside a wrapper hide their own bar with `false`), `.navigation_bar_color(color)` (a `Color`
+signal that overrides the bar surface, which otherwise follows the `Surface` token) and
+`.on_navigation_pop(handler)` (fires only after a completed pop removed this destination).
+
+`NavigationView::new(title, content)` — also the free function `navigation(title, content)` — is the direct constructor for the same thing. (The view-extension modifier is `navigation_title` so `Text`'s zero-argument `.title()` typography preset stays unambiguous.)
 
 `.searchable` binds the query directly, so filtering is an ordinary derived signal over
 that binding — no event plumbing.
@@ -179,9 +256,24 @@ Toolbar items carry a *semantic* placement. Each platform decides where that lan
 )
 ```
 
-`NavigationToolbar::new(vec![items…])` is the vector-constructor alternative. Chain order
-matters: `.title(..)` first (it produces the `NavigationView`), then `.searchable(..)`,
-then `.navigation_toolbar(..)`.
+`NavigationToolbar::new(vec![items…])` is the vector-constructor alternative.
+`.navigation_toolbar(..)`, like `.searchable(..)`, is a `NavigationView` method, so
+`.navigation_title(..)` comes first. `NavigationToolbarItem::action(placement, label, handler)` is
+the semantic form — its name and icon reach each platform's native item — while
+`NavigationToolbarItem::new(placement, view)` places an arbitrary view as given.
+Chain `.disabled(signal)` and `.visible(signal)` directly on `NavigationToolbarItem` (both take
+`impl IntoSignal<bool>`) to disable or hide an item reactively while keeping its semantic title
+and icon:
+
+```rust
+NavigationToolbarItem::action(
+    NavigationToolbarPlacement::Confirmation,
+    label("Send").icon(mdi::send()),
+    send_draft,
+)
+.disabled(draft_empty)
+.visible(is_editing)
+```
 
 The complete placement set: `Principal` (title-area content), `PrimaryAction`,
 `SecondaryAction`, `Confirmation`, `Cancellation`, `BottomBar`, `Status`,
@@ -191,51 +283,62 @@ on the right and Android puts it in the app bar, and that difference is the poin
 
 ## Transitions
 
-How a destination *arrives* is a modifier on the destination:
+How a destination *arrives* and leaves is `.page_transition(..)` on the destination (named separately so it never shadows `ViewExt::transition(..)`). It accepts both built-in platform hints and any core `Transition` or `TransitionSpec`:
 
 ```rust
-.transition(navigation_transition::zoom(id))
-.transition(navigation_transition::fade())
-.transition(navigation_transition::none())
+.page_transition(navigation_transition::zoom(PhotoRoute(index)))
+.page_transition(navigation_transition::fade())
+.page_transition(navigation_transition::none())
+.page_transition(PropertyTransition::opacity())
 ```
 
-Put a transition on the stack only when every push should move the same way. A **matched
+`navigation_transition::automatic()` is the platform default. Put a transition on the stack
+(`NavigationStack::page_transition`) only when every push should move the same way. A **matched
 zoom belongs on the destination**, because the pair it names differs per destination —
-tile 3 and the page it opens share an identity that tile 4 does not. Mark both halves:
+tile 3 and the page it opens share an identity that tile 4 does not. Mark both halves with
+the application's own hashable key type (`K: Hash + Eq + 'static`, such as your route value):
 
 ```rust
-tile.navigation_transition_source(photo_transition(index))
-hero.navigation_transition_destination(photo_transition(index))
+tile.navigation_transition_source(PhotoRoute(index))
+hero.navigation_transition_destination(PhotoRoute(index))
 ```
 
-The shared identity is an `Id` — one of the few places app code touches one. `Id` is
-**non-zero and fallible**: `use waterui::id::Id;` then
-`Id::try_from(index_i32 + 1).expect("non-zero")` — there is no `Id::new`, and `0` is
-rejected, which is why a 0-based index gets `+ 1`.
+Each `NavigationStack` / `NavigationSplitView` resolves matching `(TypeId::of::<K>(), key)`
+pairs into internal non-zero `Id`s for the backend, so application code never constructs raw `Id`s.
 
-A destination that declares nothing inherits the stack's transition. A pair whose halves
-are not both on screen falls back to the platform default rather than failing.
+A destination that declares nothing inherits the stack's transition. `.page_transition(..)`
+on a `NavigationView` takes precedence over a `.transition(..)` on its content root without
+conflicting. A pair whose halves are not both on screen falls back to the platform default
+rather than failing.
 
 ## Split views
 
 ```rust
-use waterui::navigation::NavigationSplitView;
+use waterui::navigation::{NavigationSplitStyle, NavigationSplitView};
 
 let selection: Binding<Option<Album>> = binding(Some(Album::default()));
 let sidebar_selection = selection.clone();
 
 NavigationSplitView::new(&selection, move || album_sidebar(sidebar_selection.clone()), album_detail)
     .sidebar_width(ColumnWidth::new(220.0, 280.0, 360.0))   // min, ideal, max
-    .style(split_style::prominent_detail())
+    .style(NavigationSplitStyle::ProminentDetail)
     .placeholder(|| text("No album selected"))
 ```
 
-The selection binding is **`Binding<Option<T>>`**, the detail closure receives the
-*unwrapped* `T`, and `.placeholder` covers the `None` case — that split is what makes the
-type-check work. Like `Tabs`, it is generic over your own selection type; the `Id`
-erasure happens below the authoring layer. It adapts to a sliding pane on a phone and
-side-by-side columns on a large window. Both closures are re-invoked on rebuild, so state
-they read must be owned outside them.
+The selection binding is **`Binding<Option<T>>`** (`T: Clone + Ord`), the detail closure
+receives the *unwrapped* `T` and returns a `NavigationView`, and `.placeholder` (any
+`View + Clone`) covers the `None` case — that split is what makes the type-check work.
+Like `Tabs`, it is generic over your own selection type; the `Id` erasure happens below
+the authoring layer. It adapts to a sliding pane on a phone and side-by-side columns on a
+large window. The sidebar and detail are re-invoked on rebuild, so state they read must
+be owned outside them.
+
+`NavigationSplitView::three_column(&sidebar_selection, &content_selection, sidebar,
+content, detail)` adds a middle column with its own `Binding<Option<C>>`; the `content`
+closure maps the sidebar selection to a `NavigationView`. `.column_visibility(..)` takes a
+`NavigationSplitColumnVisibility` (`Automatic | All | DoubleColumn | DetailOnly`) or a
+signal of one. Styles: `NavigationSplitStyle::{Automatic, Balanced, ProminentDetail}`.
+`ColumnWidth::new` panics unless `0 < min <= ideal <= max`.
 
 At compact widths a two-column split shows exactly one column, chosen by the
 selection binding: `Some` shows the detail and `None` shows the sidebar. The
@@ -245,24 +348,35 @@ app should open on the sidebar. At wider widths the columns remain side by side.
 
 ## Windows
 
-A single-window app needs nothing beyond `App::new(view, env)`. For window chrome,
-multiple windows, or a window-level toolbar, describe the windows explicitly:
+Declare an application's windows directly on `App::new(env)` with `.window(...)`:
 
 ```rust
-use waterui::window::{Window, WindowState, WindowStyle};
+use waterui::window::{Window, WindowStyle};
 
-App::new_with_windows(
-    [Window::new("WaterUI Menu Examples", binding(WindowState::Normal), move || scene())
-        .toolbar(window_toolbar(&status))],
-    env,
+App::new(env).window(
+    Window::new("WaterUI Menu Examples", move || scene())
+        .toolbar(window_toolbar(&status)),
 )
 ```
 
+The windows are a window set, and `fn app(env: Environment) -> App<impl Windows>` (with
+`waterui::app::{App, Windows}`) returns it unnamed: one `Window`, a tuple of windows whose
+contents each keep their own type, an array or `Vec` of windows with one content type, or
+`()` for none. `App::new(env)` starts empty and `.window(w)` appends each window or
+`WindowChannel`.
+Each window's content and toolbar keep their types up to the backend, so nothing in the tree is erased.
+
 The `Window` builder, precisely:
 
-- `Window::new(title, state, content)` — the title is `impl IntoComputed<Str>` (a
-  reactive window title is free), `state` is a `Binding<WindowState>` **by value**, and
-  `content` is any `Fn() -> impl View`, so a bare function item works.
+- `Window::new(title, content)` — the title is `impl IntoText` (literals, `text!(...)`,
+  and reactive strings localize through the environment's `TranslationCatalog`), and
+  `content` is any `Fn() -> impl View`, so a bare
+  function item works. The window owns an internal `WindowState::Normal` binding by
+  default; chain `.state(&window_state)` when external code reads or drives its
+  `Binding<WindowState>`. An empty title is shown as the application's own name;
+  `.title(..)` sets it later.
+  Windows mount only their own content; attach `.snackbar_host()` to a root view
+  when the window uses snackbars.
 - `.style(..)` — a `WindowStyle` or a `Binding<WindowStyle>`; exactly three variants:
   `Titled` (default), `Borderless`, `FullSizeContentView` (content extends under the
   title bar). The style is reactive: setting the binding (or
@@ -286,29 +400,66 @@ The `Window` builder, precisely:
   setting the binding (or `window.handle().set_background(..)`) re-applies it to the
   open window, e.g. to switch between opaque, a translucent colour and a material.
 - `.icon(..)` — a `WindowIcon` (`WindowIcon::new(width, height, rgba)`, straight-alpha
-  RGBA8 pixels) or a `Binding<Option<WindowIcon>>`; `None`, the default, keeps the
+  RGBA8 pixels; it returns a `Result`, an error for an empty icon or a buffer that is not
+  `width * height * 4` bytes), an `Option<WindowIcon>` or a `Binding<Option<WindowIcon>>`; `None`, the default, keeps the
   application icon. Reactive like the style: `window.handle().set_icon(..)` swaps it on
   the open window. Only platforms with a per-window icon show it (X11 and Windows);
   Wayland, macOS, iOS and Android always show the application icon.
 - `.resizable(bool)` — plain bool, default `true`. `.min_size(..)`/`.max_size(..)` each
-  take one `impl IntoComputed<Size>` (a `Size` or a signal of one, not two floats);
+  take one `impl IntoSignal<Size>` (a `Size` or a signal of one, not two floats);
   without a min, the backend derives one by measuring content at a zero proposal.
 - `.toolbar(..)` — window-level chrome; it installs `LabelDisplayMode::IconOnly` for its
   items automatically.
-- `.level(..)` — one `impl IntoComputed<WindowLevel>`; `WindowLevel::Normal` (default)
+- `.level(..)` — one `impl IntoSignal<WindowLevel>`; `WindowLevel::Normal` (default)
   or `AlwaysOnTop` to float above other applications' windows.
-- `.resize_increments(..)` — one `impl IntoComputed<Size>`; the window's content size
+- `.resize_increments(..)` — one `impl IntoSignal<Size>`; the window's content size
   then snaps to those steps while the user resizes.
+- `.placement(MonitorSelector, |monitor: &Monitor| -> Rect)` — each time the window is
+  shown the backend resolves the monitor (`Primary` default, `Pointer`, `Focused`), calls
+  the closure with its geometry (`frame()`, `visible_frame()` minus desktop chrome,
+  `scale_factor()`, `name()`) and uses the returned `Rect` as the window frame.
+  Hydrolysis desktop and GTK only; Wayland honours just the size.
+- `.activation(Activation)` — `OnShow` (default: showing takes focus), `OnClick` (showing
+  does not, a click does) or `Never`, for a window that must not steal what the user is
+  typing, such as a drop-down terminal.
+- `.app_id(..)` / `.instance_name(..)` — the identity the desktop groups the window under
+  (X11 `WM_CLASS` class and instance, Wayland `app_id`). `app_id` defaults to the
+  application's identifier and `instance_name` to the resolved `app_id`; Wayland carries
+  only `app_id`. Ignored on macOS, iOS, Android and Windows.
+- `.closable(bool)` — plain bool, default `true`: when `false`, the close button is
+  disabled on macOS and Windows and close requests are ignored on Linux.
+- `.default_size(Size)` — initial content size (defaults to `800×600`); `.frame(&binding)`
+  binds the window's `Binding<Rect>` when external code reads or drives its geometry.
+- `.attention(&binding)` — binds `Binding<Option<UserAttention>>`: setting it asks the
+  platform to draw the user to the window (taskbar flash, Dock bounce) and the backend
+  resets it to `None` when the window gains focus; `WindowHandle::request_attention(..)`
+  writes the same binding.
+- `.present_mode(PresentMode)` — creation-time presentation pacing: `PresentMode::DisplaySynchronized`
+  (default) or `PresentMode::Unsynchronized` (`Mailbox` / `Immediate` on desktop swapchains,
+  `displaySyncEnabled = NO` on Hydrolysis macOS). Requesting `Unsynchronized` on a backend or
+  surface that offers only synchronized presentation (`AppKit`, `UIKit`, Android, web, CPU) panics
+  at surface creation.
+- `.color_space(WindowColorSpace)` — creation-time surface colour-space policy over
+  `WindowColorRange::{Standard, WideGamut, HighDynamicRange}`:
+  `WindowColorSpace::Preferred(range)` selects the widest advertised space up to `range` and falls
+  back to narrower spaces; `WindowColorSpace::Required(range)` requires a space in `range` and
+  panics at surface creation when unmet. Leaving `.color_space(..)` unset negotiates the backend's
+  best available space.
 
 `WindowState` variants: `Normal`, `Closed` (**the `Default`**), `Minimized`,
 `Maximized`, `Fullscreen`. `WindowState` is held in a binding, so opening, closing,
-minimizing, maximizing, and restoring are ordinary reactive state changes:
+minimizing, maximizing, and restoring are ordinary reactive state changes.
 
-`Window::handle()` returns a `WindowHandle` that survives after the window is shown:
-`close()`, `request_close()`, `minimize()`, `maximize()`, `fullscreen()`, `restore()`,
-`request_attention(UserAttention::Informational | UserAttention::Critical)` (the
-backend clears it when the window gains focus), `cancel_attention()`, and
-`set_frame(Rect)`.
+Every backend installs a window's `WindowHandle` into the environment of its content,
+toolbar, and `on_close_request` handler, so handlers inside the window extract
+`|window: WindowHandle|` directly without calling `window.handle()` beforehand.
+`Window::handle()` still returns a `WindowHandle` for callers outside the window's tree.
+`WindowHandle` provides: `close()`, `request_close()`, `minimize()`, `maximize()`,
+`fullscreen()`, `restore()`, `focus()` (bring to front and give it the keyboard — "show
+the existing settings window"; panics before the window is realized and on headless
+runners), `request_attention(UserAttention::Informational | UserAttention::Critical)`
+(the backend clears it when the window gains focus), `cancel_attention()`, `set_frame(Rect)`,
+`set_style(WindowStyle)`, `set_background(..)`, and `set_icon(..)`.
 
 ```rust
 button("Open Window")
@@ -342,7 +493,9 @@ let unsaved = binding(true);
 let confirm_discard = binding(false);
 let window_state = binding(WindowState::Normal);
 
-Window::new("Editor", window_state.clone(), editor_content).on_close_request(move || {
+Window::new("Editor", editor_content)
+    .state(&window_state)
+    .on_close_request(move || {
     let ask = unsaved.snapshot();
     confirm_discard.set(ask);
     async move {
@@ -357,26 +510,172 @@ Window::new("Editor", window_state.clone(), editor_content).on_close_request(mov
 
 ## Windows that open and close
 
-A window created on demand needs two pieces, created **together, at the same level as the
-state** (never inside a rebuilt subtree, or the open-once guard resets):
+A single-instance secondary window (Settings, Inspector, Preferences) is declared directly on
+`App` and driven by its `Binding<WindowState>`:
 
 ```rust
-use waterui::window::{Window, WindowPresentation, WindowState, WindowStyle, conditional_window};
+use waterui::app::{App, Windows};
+use waterui::window::{Window, WindowState, WindowStyle};
 
-let state = binding::<WindowState>(WindowState::default());
-let presentation = WindowPresentation::new(&state);    // guards against duplicate opens
-
-// An INVISIBLE view — it must still be placed in the tree (e.g. a later zstack child).
-conditional_window(&presentation, |state| {
-    Window::new("Inspector", state, inspector_content)
-        .style(WindowStyle::Titled)
-        .resizable(true)
-})
+fn app(env: Environment) -> App<impl Windows> {
+    let inspector_state = binding::<WindowState>(WindowState::default()); // starts Closed
+    let main_state = inspector_state.clone();
+    App::new(env)
+        .window(Window::new("Main", move || {
+            button("Inspector")
+                .action(|State(s): State<Binding<WindowState>>| s.set(WindowState::Normal))
+                .state(&main_state)
+        }))
+        .window(
+            Window::new("Inspector", inspector_content)
+                .state(&inspector_state)
+                .style(WindowStyle::Titled)
+                .resizable(true),
+        )
+}
 ```
 
-`conditional_window(&presentation, creator)` materializes the native window when the
-state leaves `Closed` and tears it down when it returns there; `Normal → Minimized` does
-not spawn a duplicate, and it re-arms after closing. It is the one sanctioned use of
-subtree-watching in window code — do not reimplement it with `watch`. A window-filling
-overlay layer inside a window must use `absolute(..)`, not a content-sized `zstack`, or
-edge-anchored children mis-anchor as soon as the window is larger than the content.
+Writing `WindowState::Normal` while `Closed` creates the platform window; writing
+`WindowState::Normal` while it is already open restores and focuses it without creating a
+duplicate; writing `WindowState::Closed` (or closing the window via its title bar) tears down
+the platform window while keeping the declaration armed to reopen on the next `Normal` write.
+A window-filling overlay layer inside a window must use `absolute(..)`, not a content-sized
+`zstack`, or edge-anchored children mis-anchor as soon as the window is larger than the
+content.
+
+## Resident apps and windows on demand
+
+`App::new(env)` starts with no windows, and `.window(..)` adds any number of windows or
+channels. What the app does
+once it has no open window is `App::on_last_window_closed(LastWindowPolicy)` from
+`waterui::app`: `Quit` (the default, on every platform, and immediately for an app that
+declares no open window) or `StayResident` (macOS Dock convention, a tray or status-item app,
+an app that opens windows on demand). iOS and Android have no windowless foreground state:
+their runners reject an app that declares no open window whatever its policy.
+
+For unbounded multi-instance windows (new document or scratch windows where every click opens
+a fresh window), `WindowManager::new()` returns a `(WindowManager<C>, WindowChannel<C>)`
+pair: pass `channel` to `App::window(channel)` so the runner monomorphizes `C` directly
+into its root window type, and call
+`window.show(&windows)` from any handler — including `App::menu_bar` commands, or nested
+handlers when `.state(&windows)` is attached:
+
+```rust
+use waterui::app::{App, AppMenuBar, LastWindowPolicy, QuitReply, Windows};
+use waterui::window::{Window, WindowManager};
+
+fn app(env: Environment) -> App<impl Windows, impl AppMenuBar> {
+    let (windows, channel) = WindowManager::new();
+    App::new(env)
+        .window(channel)
+        .on_last_window_closed(LastWindowPolicy::StayResident)
+        .on_quit_request(|| async { QuitReply::Quit })
+        .on_terminate(|| async {})
+        .menu_bar(Menu::new(
+            "App",
+            "New Window".action(move || {
+                Window::new("Scratch", scratch_content).show(&windows);
+            }),
+        ))
+}
+```
+
+`Window::new` starts in `WindowState::Normal`, so `show` opens it immediately. Showing a
+window after its `WindowChannel` was dropped without being handed to a runner is a contract
+violation (a debug panic, a logged error in release).
+
+Quitting: `App::on_quit_request(handler)` is asked on a *cancellable* quit (menu Quit,
+the platform quit gesture, `MenuItem::Quit`, `Quit::request`) and its future must return
+`waterui::app::QuitReply` — `Quit` lets termination proceed, `Cancel` vetoes it. A
+*required* termination (`Quit::terminate`, a termination signal, last window closing under
+`LastWindowPolicy::Quit`, a Windows session ending) never asks and supersedes any open
+quit question.
+`App::on_terminate(handler)` runs exactly once — after `on_quit_request` answers `Quit`,
+or straight away for a required termination — and the runner waits for its future (which
+returns `()`) before tearing down, so it is the place to persist state and release
+resources. Both handlers take extractors; iOS, Android and web
+kill the process and call neither. Any menu or action handler extracts the
+`waterui::app::Quit` handle (extraction fails on iOS, Android, web and headless hosts):
+call `quit.request()` for a cancellable quit that still asks `on_quit_request`, or
+`quit.terminate()` to skip `on_quit_request` and run `on_terminate` — the path a
+confirmation dialog takes so confirming quit does not loop back into `on_quit_request`:
+
+```rust
+use waterui::app::{App, Quit, QuitReply, Windows};
+use waterui::dialog::{Dialog, DialogAction};
+
+fn app(env: Environment) -> App<impl Windows> {
+    let unsaved = binding(true);
+    let confirm_quit = binding(false);
+    let dialog_presented = confirm_quit.clone();
+
+    App::new(env)
+        .on_quit_request(move || {
+            let ask = unsaved.snapshot();
+            confirm_quit.set(ask);
+            async move {
+                if ask {
+                    QuitReply::Cancel
+                } else {
+                    QuitReply::Quit
+                }
+            }
+        })
+        .window(Window::new("Editor", move || {
+            editor_content().dialog(
+                Dialog::new(&dialog_presented, "Unsaved changes")
+                    .action(DialogAction::cancel("Cancel", || {}))
+                    .action(DialogAction::destructive("Quit Anyway", |q: Quit| {
+                        q.terminate();
+                    })),
+            )
+        }))
+}
+```
+
+Lifecycle phases and background persistence: `AppPhase` (`Active`, `Inactive`, `Background`,
+re-exported in `waterui::app` and `waterui::prelude`) tracks the application's foreground state
+across macOS, iOS, Linux, Windows, Android, and web. `App::on_phase_change(handler)` takes
+`(phase: AppPhase, ...extractors...) -> impl Future<Output = ()> + 'static`; multiple calls
+compose, and redundant transitions are deduplicated. On iOS, transitions to
+`AppPhase::Background` hold a `UIApplication` background task assertion around the hook future;
+on Android, `onStop` pumps local tasks within a bounded budget before returning. The live phase
+is also installed in the application `Environment` as `Computed<AppPhase>` (readable via
+`use_env(|State(phase): State<Computed<AppPhase>>| ...)` or `env.get::<Computed<AppPhase>>()`):
+
+```rust
+use waterui::app::{App, AppPhase, Windows};
+use waterui::env::use_env;
+use waterui::prelude::*;
+
+#[waterui::state]
+#[derive(Clone)]
+struct Store;
+
+impl Store {
+    async fn save(&self) {}
+}
+
+fn app(env: Environment) -> App<impl Windows> {
+    let store = Store;
+    App::new(env)
+        .state(&store)
+        .on_phase_change(|phase: AppPhase, store: Store| async move {
+            if phase == AppPhase::Background {
+                store.save().await;
+            }
+        })
+        .window(Window::new("Editor", || {
+            use_env(|State(phase): State<Computed<AppPhase>>| {
+                text(phase.map(|p| format!("{p:?}")))
+            })
+        }))
+}
+```
+
+`waterui::app::application_name()` and `application_identifier()` return a `Str`, empty
+when nothing told the app. The name is the project's `Water.toml` package name, read at
+launch from the environment the `water` CLI sets when it runs the app, so a bundle opened
+directly or a test harness reports it empty. The identifier is the reverse-DNS
+`bundle_identifier`, compiled in from `WATERUI_APP_ID` at build time, so it is empty for a
+build that did not set that variable. Treat empty as "ask the platform".

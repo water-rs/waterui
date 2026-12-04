@@ -1,3 +1,5 @@
+//! Reminders example: smart-list tiles, user lists and a searchable reminder list.
+
 use mdi::bell_alert;
 use mdi::calendar_clock;
 use mdi::calendar_today;
@@ -7,16 +9,17 @@ use mdi::flag;
 use mdi::format_list_bulleted;
 use mdi::inbox;
 use mdi::plus;
-use waterui::Identifiable;
-use waterui::app::App;
+use waterui::app::{App, Windows};
 use waterui::background::Material;
-use waterui::component::list::{List, ListItem};
-use waterui::prelude::theme_color::Foreground;
+use waterui::component::list::{List, Section};
+use waterui::navigation::NavigationToolbarItems;
 use waterui::prelude::*;
-use waterui::shape::{Circle, RoundedRectangle};
+use waterui::shape::CornerRadius;
+use waterui::theme::color::Foreground;
+use waterui::views::ForEach;
 use waterui::widget::condition::when;
 use waterui_icons_material_icon as mdi;
-use waterui_icons_material_icon::Svg;
+use waterui_icons_material_icon::Icon;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum SidebarDestination {
@@ -40,7 +43,7 @@ impl SidebarDestination {
         }
     }
 
-    fn icon(self) -> Svg {
+    fn icon(self) -> Icon {
         match self {
             Self::Today => calendar_today(),
             Self::Scheduled => calendar_clock(),
@@ -76,7 +79,7 @@ impl SidebarDestination {
     }
 }
 
-#[derive(Clone, Identifiable)]
+#[derive(Clone, PartialEq, Identifiable)]
 struct ReminderRow {
     #[id]
     id: u64,
@@ -100,7 +103,7 @@ impl SidebarDestination {
 
 /// Static user lists shown under "My Lists", mirroring the official app's
 /// colored-badge rows.
-fn user_lists() -> [(&'static str, i32, Srgb); 3] {
+const fn user_lists() -> [(&'static str, i32, Srgb); 3] {
     [
         ("Reminders", 37, Srgb::from_hex("#F28A34")),
         ("Best Shot", 2, Srgb::from_hex("#4A84F6")),
@@ -108,7 +111,9 @@ fn user_lists() -> [(&'static str, i32, Srgb); 3] {
     ]
 }
 
-fn reminders_for(dest: SidebarDestination) -> (&'static [ReminderRow], &'static [ReminderRow]) {
+const fn reminders_for(
+    dest: SidebarDestination,
+) -> (&'static [ReminderRow], &'static [ReminderRow]) {
     match dest {
         SidebarDestination::Today => (
             &[
@@ -225,6 +230,7 @@ fn matching_reminder_count(rows: &[ReminderRow], normalized_query: &str) -> usiz
         .count()
 }
 
+/// The reminders example page: a smart-list sidebar and a searchable detail column.
 #[preview]
 pub fn demo() -> impl View {
     let selection = Binding::container(Some(SidebarDestination::Today));
@@ -235,25 +241,26 @@ pub fn demo() -> impl View {
         {
             let selection = selection.clone();
             let search = search.clone();
-            move || sidebar(selection.clone(), search.clone())
+            move || sidebar(&selection, &search)
         },
         {
-            let search = search.clone();
-            move |dest| detail_view(dest, search.clone())
+            let search = search;
+            move |dest| detail_view(dest, &search)
         },
     )
     .sidebar_width(ColumnWidth::new(240.0, 300.0, 420.0))
     .placeholder(placeholder_view)
 }
 
-fn sidebar(selection: Binding<Option<SidebarDestination>>, search: Binding<Str>) -> impl View {
-    use waterui::layout::grid::{grid, row};
-
+fn sidebar(
+    selection: &Binding<Option<SidebarDestination>>,
+    search: &Binding<Str>,
+) -> impl View + use<> {
     let query = search
         .clone()
         .map(|value| normalized_search_query(&value))
         .computed();
-    let tile = |dest: SidebarDestination| destination_tile(dest, selection.clone(), query.clone());
+    let tile = |dest: SidebarDestination| destination_tile(dest, selection, &query);
 
     vstack((
         // The official app presents the smart lists as a colored tile grid,
@@ -261,15 +268,15 @@ fn sidebar(selection: Binding<Option<SidebarDestination>>, search: Binding<Str>)
         grid(
             2,
             [
-                row((
+                grid_row((
                     tile(SidebarDestination::Today),
                     tile(SidebarDestination::Scheduled),
                 )),
-                row((
+                grid_row((
                     tile(SidebarDestination::All),
                     tile(SidebarDestination::Flagged),
                 )),
-                row((
+                grid_row((
                     tile(SidebarDestination::Urgent),
                     tile(SidebarDestination::Completed),
                 )),
@@ -297,18 +304,20 @@ fn sidebar(selection: Binding<Option<SidebarDestination>>, search: Binding<Str>)
 /// exactly the geometry the official Reminders sidebar uses.
 fn destination_tile(
     dest: SidebarDestination,
-    selection: Binding<Option<SidebarDestination>>,
-    query: Computed<Option<String>>,
-) -> impl View {
-    let is_selected = selection.clone().equal_to(Some(dest));
-    let count = query.map(move |query| {
-        if let Some(query) = query.as_deref() {
-            let (today_rows, upcoming_rows) = reminders_for(dest);
-            (matching_reminder_count(today_rows, query)
-                + matching_reminder_count(upcoming_rows, query)) as i32
-        } else {
-            dest.count()
-        }
+    selection: &Binding<Option<SidebarDestination>>,
+    query: &Computed<Option<String>>,
+) -> impl View + use<> {
+    let is_selected = selection.equal_to(Some(dest));
+    let count = query.clone().map(move |query| {
+        query.as_deref().map_or_else(
+            || dest.count(),
+            |query| {
+                let (today_rows, upcoming_rows) = reminders_for(dest);
+                let matches = matching_reminder_count(today_rows, query)
+                    + matching_reminder_count(upcoming_rows, query);
+                i32::try_from(matches).expect("a reminder count fits in i32")
+            },
+        )
     });
     let bg = is_selected
         .select(dest.selected_color(), dest.color())
@@ -316,34 +325,37 @@ fn destination_tile(
 
     vstack((
         hstack((
-            dest.icon().tint(Srgb::WHITE).size(20.0, 20.0),
+            dest.icon().foreground(Srgb::WHITE).icon_size(20.0),
             spacer(),
-            text!("{count}").headline().bold().foreground(Srgb::WHITE),
+            text!("{count}")
+                .headline()
+                .bold(true)
+                .foreground(Srgb::WHITE),
         )),
         spacer(),
-        text(dest.title()).body().bold().foreground(Srgb::WHITE),
+        text(dest.title()).body().bold(true).foreground(Srgb::WHITE),
     ))
     .leading()
     .spacing(4.0)
     .padding_with(10.0)
     .min_height(56.0)
-    .background(signal_color(bg))
+    .background(bg)
     // ~10pt on the tile's shorter side, matching the official app's tiles.
-    .clip(RoundedRectangle::new(0.15))
+    .clip(RoundedRectangle::new(CornerRadius::fraction(0.15)))
     .on_tap(
         move |State(selection): State<Binding<Option<SidebarDestination>>>| {
             selection.set(Some(dest));
         },
     )
-    .state(&selection)
+    .state(selection)
 }
 
 /// A "My Lists" row: colored circular badge, name, trailing count.
 fn user_list_row(name: &'static str, count: i32, color: Srgb) -> impl View {
     hstack((
         r#format_list_bulleted()
-            .tint(Srgb::WHITE)
-            .size(14.0, 14.0)
+            .foreground(Srgb::WHITE)
+            .icon_size(14.0)
             .padding_with(6.0)
             .background(color)
             .clip(Circle),
@@ -353,21 +365,24 @@ fn user_list_row(name: &'static str, count: i32, color: Srgb) -> impl View {
     ))
     .centered()
     .spacing(10.0)
-    .padding_with((4.0, 8.0))
+    .padding_with(EdgeInsets::vertical(4.0).with_horizontal(8.0))
 }
 
-fn detail_view(dest: SidebarDestination, search: Binding<Str>) -> NavigationView {
+fn detail_view(
+    dest: SidebarDestination,
+    search: &Binding<Str>,
+) -> NavigationView<impl View + use<>, impl NavigationToolbarItems + use<>> {
     let (today_rows, upcoming_rows) = reminders_for(dest);
 
     vstack((
         content_header(dest),
         Divider,
-        reminder_section("Today", today_rows, search.clone()),
-        reminder_section("Upcoming", upcoming_rows, search.clone()),
+        reminder_list(today_rows, upcoming_rows, search),
     ))
     .background(Material::Regular)
-    .title(dest.title())
-    .searchable(&search, "Search reminders")
+    .navigation_title(dest.title())
+    .searchable(search)
+    .search_prompt("Search reminders")
     .navigation_toolbar(NavigationToolbar::new(vec![NavigationToolbarItem::action(
         NavigationToolbarPlacement::PrimaryAction,
         label("").icon(plus()),
@@ -390,81 +405,77 @@ fn content_header(dest: SidebarDestination) -> impl View {
     // The official app shows the list name as a large bold title in the
     // list's accent color, leading-aligned — no date line underneath.
     text(dest.title())
-        .size(32.0)
-        .bold()
+        .font_size(32.0)
+        .bold(true)
         .foreground(dest.color())
         .max_width(f32::INFINITY)
         .leading()
         .padding_with([14.0, 18.0, 12.0, 18.0])
 }
 
-fn reminder_visible(search: Binding<Str>, row: ReminderRow) -> Computed<bool> {
-    search
-        .map(move |query| {
-            normalized_search_query(&query)
-                .as_deref()
-                .is_none_or(|query| reminder_matches_query(&row, query))
-        })
-        .computed()
-}
-
-fn section_visible(search: Binding<Str>, rows: &'static [ReminderRow]) -> Computed<bool> {
-    search
-        .map(move |query| {
-            let normalized_query = normalized_search_query(&query);
-            match normalized_query.as_deref() {
-                Some(query) => rows
-                    .iter()
-                    .any(|reminder| reminder_matches_query(reminder, query)),
-                None => !rows.is_empty(),
-            }
-        })
-        .computed()
+/// The reminders of `rows` matching the search, as a collection that follows
+/// the search field.
+fn matching_rows(
+    rows: &'static [ReminderRow],
+    search: &Binding<Str>,
+) -> SignalCollection<Computed<Vec<ReminderRow>>> {
+    SignalCollection::new(
+        search
+            .clone()
+            .map(move |query| {
+                let query = normalized_search_query(&query);
+                rows.iter()
+                    .filter(|row| {
+                        query
+                            .as_deref()
+                            .is_none_or(|query| reminder_matches_query(row, query))
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .computed(),
+    )
 }
 
 // `row.flagged` is immutable fixture data: the `&'static [ReminderRow]` rows
 // never change, so reading the field in the row builder cannot go stale.
 #[allow(unknown_lints, collection_item_snapshot)]
-fn reminder_section(
-    title: &'static str,
-    rows: &'static [ReminderRow],
-    search: Binding<Str>,
-) -> impl View {
-    let visible = section_visible(search.clone(), rows);
-    vstack((
-        text(title)
-            .caption()
-            .bold()
-            .muted()
-            .max_width(f32::INFINITY)
-            .leading()
-            .padding_with([8.0, 18.0, 0.0, 18.0]),
-        List::for_each(rows, move |row| {
-            let visible = reminder_visible(search.clone(), row.clone());
-            ListItem::new(
-                hstack((
-                    circle_outline().size(16.0, 16.0).muted(),
-                    vstack((
-                        text(row.title).body().foreground(Foreground),
-                        row.subtitle
-                            .map(|subtitle| text(subtitle).caption().muted()),
-                    ))
-                    .spacing(2.0)
-                    .leading(),
-                    spacer(),
-                    when(row.flagged, || {
-                        flag().tint(Srgb::from_hex("#F28A34")).size(12.0, 12.0)
-                    })
-                    .otherwise(|| spacer().width(12.0)),
-                ))
-                .padding_with((10.0, 18.0))
-                .visible(visible),
-            )
-        }),
+fn reminder_item(row: &ReminderRow) -> impl View + use<> {
+    hstack((
+        circle_outline().size(16.0, 16.0).muted(),
+        vstack((
+            text(row.title).body().foreground(Foreground),
+            row.subtitle
+                .map(|subtitle| text(subtitle).caption().muted()),
+        ))
+        .spacing(2.0)
+        .leading(),
+        spacer(),
+        when(row.flagged, || {
+            flag().foreground(Srgb::from_hex("#F28A34")).icon_size(12.0)
+        })
+        .otherwise(|| spacer().width(12.0)),
     ))
-    .visible(visible)
+    .padding_with(EdgeInsets::vertical(10.0).with_horizontal(18.0))
 }
 
-pub fn app(env: Environment) -> App {
-    App::new(demo, env)
+fn reminder_list(
+    today_rows: &'static [ReminderRow],
+    upcoming_rows: &'static [ReminderRow],
+    search: &Binding<Str>,
+) -> impl View + use<> {
+    List::content((
+        Section::new("Today").content(ForEach::new(matching_rows(today_rows, search), |row| {
+            reminder_item(&row)
+        })),
+        Section::new("Upcoming")
+            .content(ForEach::new(matching_rows(upcoming_rows, search), |row| {
+                reminder_item(&row)
+            })),
+    ))
+}
+
+/// Builds the reminders example app.
+pub fn app(env: Environment) -> App<impl Windows> {
+    App::new(env).window(Window::new("", demo))
 }

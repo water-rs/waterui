@@ -1,8 +1,8 @@
-//! Per-frame stage timing behind the `frame-profile` feature.
+//! Per-frame GPU stage timing behind the `frame-profile` feature, for the GPU
+//! painter.
 //!
-//! CPU stages are measured inside
-//! [`HydrolysisRenderer::flush_window_tree`]; GPU stages use `wgpu`
-//! timestamp queries: three marker submits bracket the frame's layer-content
+//! The CPU stages live in `frame_stage_times` and apply to every painter; GPU
+//! stages use `wgpu` timestamp queries: three marker submits bracket the frame's layer-content
 //! submits (the engine's render and the effect passes around it) and the
 //! presentation pass, and one blocking resolve reports both spans. Each marker
 //! first drains the queue — on a tiled GPU a timestamp submission that shares
@@ -20,106 +20,6 @@ use crate::time::Instant;
 /// Timestamp slots one frame writes, in submission order: before the
 /// layer-content submits, before the composite submit, and after it.
 const QUERY_SLOTS: u32 = 3;
-
-/// Per-frame stage timing for `frame-profile` consumers: the CPU split of the
-/// per-frame pass plus timestamped GPU spans. GPU fields stay `None` on a
-/// device created without `TIMESTAMP_QUERY`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct FrameStageTimes {
-    /// Runtime and reactive update plus the retained-tree patch: viewport
-    /// setup, frame-boundary bookkeeping and `RenderNode::patch`.
-    update: Duration,
-    /// Measure and layout of the retained tree.
-    layout: Duration,
-    /// The retained tree's record into its nodes' programs.
-    encode: Duration,
-    /// Timestamped span covering the frame's layer-content submits — the
-    /// engine's render and the effect passes around it. `None` when the
-    /// device lacks `TIMESTAMP_QUERY`.
-    content_gpu: Option<Duration>,
-    /// Timestamped span covering the final surface pass — the presenter's
-    /// conversion submit, or the whole-window render on the direct
-    /// GPU-surface path. `None` like `content_gpu`.
-    compositor_gpu: Option<Duration>,
-    /// CPU time spent waiting for GPU work: the queue drain each marker does
-    /// plus the blocking timestamp resolve — the wait for this frame's GPU
-    /// submits to complete.
-    gpu_wait: Duration,
-    /// CPU time spent reading the presented texture back for a snapshot.
-    readback: Duration,
-}
-
-impl FrameStageTimes {
-    /// Runtime and reactive update plus the retained-tree patch: viewport
-    /// setup, frame-boundary bookkeeping and `RenderNode::patch`.
-    #[must_use]
-    pub const fn update(&self) -> Duration {
-        self.update
-    }
-
-    /// Sets the `update`.
-    pub const fn set_update(&mut self, update: Duration) {
-        self.update = update;
-    }
-
-    /// Measure and layout of the retained tree.
-    #[must_use]
-    pub const fn layout(&self) -> Duration {
-        self.layout
-    }
-
-    /// Sets the `layout`.
-    pub const fn set_layout(&mut self, layout: Duration) {
-        self.layout = layout;
-    }
-
-    /// The retained tree's record into its nodes' programs.
-    #[must_use]
-    pub const fn encode(&self) -> Duration {
-        self.encode
-    }
-
-    /// Sets the `encode`.
-    pub const fn set_encode(&mut self, encode: Duration) {
-        self.encode = encode;
-    }
-
-    /// Timestamped span covering the frame's layer-content submits — the
-    /// engine's render and the effect passes around it. `None` when the
-    /// device lacks `TIMESTAMP_QUERY`.
-    #[must_use]
-    pub const fn content_gpu(&self) -> Option<Duration> {
-        self.content_gpu
-    }
-
-    /// Timestamped span covering the final surface pass — the presenter's
-    /// conversion submit, or the whole-window render on the direct
-    /// GPU-surface path. `None` like `content_gpu`.
-    #[must_use]
-    pub const fn compositor_gpu(&self) -> Option<Duration> {
-        self.compositor_gpu
-    }
-
-    /// CPU time spent waiting for GPU work: the queue drain each marker does
-    /// plus the blocking timestamp resolve — the wait for this frame's GPU
-    /// submits to complete.
-    #[must_use]
-    pub const fn gpu_wait(&self) -> Duration {
-        self.gpu_wait
-    }
-
-    /// CPU time spent reading the presented texture back for a snapshot.
-    #[must_use]
-    pub const fn readback(&self) -> Duration {
-        self.readback
-    }
-
-    /// Sets the `readback`.
-    pub const fn set_readback(&mut self, readback: Duration) {
-        self.readback = readback;
-    }
-}
 
 /// Which GPU a runtime renders on — attribution for a frame-profile report.
 #[derive(Clone, Debug)]
@@ -241,8 +141,14 @@ impl GpuFrameProfiler {
     }
 
     /// Submits the resolve and waits for it — the frame's GPU drain. Returns
-    /// the resolved nanosecond timestamps in slot order.
-    fn resolve(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> [u64; QUERY_SLOTS as usize] {
+    /// the resolved nanosecond timestamps in slot order, or `None` when the
+    /// device fails to hand the staging buffer back (the failure is logged and
+    /// the frame reports no GPU spans).
+    fn resolve(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Option<[u64; QUERY_SLOTS as usize]> {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("hydrolysis_frame_profile_resolve_encoder"),
         });
@@ -262,21 +168,42 @@ impl GpuFrameProfiler {
             let _ = sender.send(result);
         });
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        receiver
-            .recv()
-            .expect("hydrolysis frame profile map callback dropped")
-            .expect("hydrolysis failed to map frame profile buffer");
+        match receiver.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::error!(
+                    %error,
+                    "hydrolysis failed to map the frame profile buffer; the frame reports no GPU spans"
+                );
+                return None;
+            }
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    "hydrolysis frame profile map callback was dropped; the frame reports no GPU spans"
+                );
+                return None;
+            }
+        }
 
-        let mapped = slice
-            .get_mapped_range()
-            .expect("hydrolysis failed to read frame profile buffer");
+        let mapped = match slice.get_mapped_range() {
+            Ok(mapped) => mapped,
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    "hydrolysis failed to read the frame profile buffer; the frame reports no GPU spans"
+                );
+                self.staging_buffer.unmap();
+                return None;
+            }
+        };
         let mut timestamps = [0u64; QUERY_SLOTS as usize];
         for (slot, bytes) in mapped.as_chunks::<8>().0.iter().enumerate() {
             timestamps[slot] = u64::from_le_bytes(*bytes);
         }
         drop(mapped);
         self.staging_buffer.unmap();
-        timestamps
+        Some(timestamps)
     }
 }
 
@@ -331,8 +258,11 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         };
         let wait_started_at = Instant::now();
         self.core.state_mut().counters.gpu_submissions += 1;
-        let [before_content, before_composite, end] = profiler.resolve(device, queue);
+        let resolved = profiler.resolve(device, queue);
         self.frame_stage_times.gpu_wait += wait_started_at.elapsed();
+        let Some([before_content, before_composite, end]) = resolved else {
+            return;
+        };
         // Query results are device-clock ticks; the period turns them into ns
         // (1.0 on most adapters, but not guaranteed).
         let period = f64::from(queue.get_timestamp_period());
@@ -340,18 +270,5 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         self.frame_stage_times.content_gpu =
             Some(ns(before_composite.saturating_sub(before_content)));
         self.frame_stage_times.compositor_gpu = Some(ns(end.saturating_sub(before_composite)));
-    }
-
-    /// The frame's accumulated CPU stage times plus the resolved GPU spans,
-    /// resetting for the next frame. Called once per pump by the runner.
-    pub fn take_frame_stage_times(&mut self) -> FrameStageTimes {
-        core::mem::take(&mut self.frame_stage_times)
-    }
-
-    /// Digest of the last layout pass's placed bounds — a deterministic hash
-    /// of every node's frame, for before/after correctness checks.
-    #[must_use]
-    pub const fn layout_signature(&self) -> Option<u64> {
-        self.last_layout_signature
     }
 }

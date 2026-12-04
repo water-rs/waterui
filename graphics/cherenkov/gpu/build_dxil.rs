@@ -115,7 +115,7 @@ fn options(groups: &[&[Entry]]) -> hlsl::Options {
         }
     }
     hlsl::Options {
-        shader_model: hlsl::ShaderModel::V6_0,
+        shader_model: hlsl::ShaderModel::V6_2,
         binding_map,
         fake_missing_bindings: false,
         special_constants_binding: Some(target(cbv)),
@@ -203,9 +203,9 @@ impl Emitter<'_> {
         let hlsl_path = out_dir.join(format!("{stem}.hlsl"));
         std::fs::write(&hlsl_path, &source).expect("write HLSL");
         let profile = match stage {
-            naga::ShaderStage::Vertex => "vs_6_0",
-            naga::ShaderStage::Fragment => "ps_6_0",
-            naga::ShaderStage::Compute => "cs_6_0",
+            naga::ShaderStage::Vertex => "vs_6_2",
+            naga::ShaderStage::Fragment => "ps_6_2",
+            naga::ShaderStage::Compute => "cs_6_2",
             _ => unreachable!("{stem}: the engine has no {stage:?} stages"),
         };
         let file = format!("{stem}.dxil");
@@ -242,6 +242,7 @@ fn compile_dxc_job(job: &DxcJob) -> Result<Vec<u8>, String> {
             "2018",
             "-no-warnings",
             "-Ges",
+            "-enable-16bit-types",
         ])
         .args(["-Qstrip_debug", "-Qstrip_reflect", "-Fo"])
         .arg(&job.dxil_path)
@@ -325,11 +326,7 @@ fn compile_dxc_jobs(jobs: &[DxcJob]) -> Vec<Vec<u8>> {
     compiled
 }
 
-pub fn entry_point_tokens(
-    module: &naga::Module,
-    info: &naga::valid::ModuleInfo,
-    index: usize,
-) -> TokenStream {
+pub fn entry_point_tokens(module: &naga::Module, index: usize) -> TokenStream {
     let entry = &module.entry_points[index];
     let name = &entry.name;
     let workgroup_size = if entry.stage == naga::ShaderStage::Compute {
@@ -338,58 +335,31 @@ pub fn entry_point_tokens(
         [0, 0, 0]
     };
     let [x, y, z] = workgroup_size;
-    let workgroup_memory_sizes = if entry.stage == naga::ShaderStage::Compute {
-        module
-            .global_variables
-            .iter()
-            .filter(|(handle, variable)| {
-                variable.space == naga::AddressSpace::WorkGroup
-                    && !info.get_entry_point(index)[*handle].is_empty()
-            })
-            .map(|(_, variable)| module.types[variable.ty].inner.size(module.to_ctx()))
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
-    let workgroup_memory_sizes = workgroup_memory_sizes
-        .into_iter()
-        .map(Literal::u32_unsuffixed);
     quote! {
         wgpu::PassthroughShaderEntryPoint {
             name: ::std::borrow::Cow::Borrowed(#name),
             workgroup_size: (#x, #y, #z),
-            workgroup_memory_sizes: ::std::borrow::Cow::Borrowed(&[#(#workgroup_memory_sizes),*]),
         }
     }
 }
 
-pub fn write_entries(
-    name: &str,
-    module: &naga::Module,
-    info: &naga::valid::ModuleInfo,
-    table: &mut TokenStream,
-) {
+pub fn write_entries(name: &str, module: &naga::Module, table: &mut TokenStream) {
     let constant = format_ident!("{}", name.to_uppercase());
     let entries = (0..module.entry_points.len())
-        .map(|index| entry_point_tokens(module, info, index))
+        .map(|index| entry_point_tokens(module, index))
         .collect::<Vec<_>>();
     table.extend(quote! {
         pub const #constant: &[wgpu::PassthroughShaderEntryPoint<'static>] = &[#(#entries),*];
     });
 }
 
-fn entry_point_for(
-    module: &naga::Module,
-    info: &naga::valid::ModuleInfo,
-    stage: naga::ShaderStage,
-    name: &str,
-) -> TokenStream {
+fn entry_point_for(module: &naga::Module, stage: naga::ShaderStage, name: &str) -> TokenStream {
     let index = module
         .entry_points
         .iter()
         .position(|entry| entry.name == name && entry.stage == stage)
         .unwrap_or_else(|| panic!("no {stage:?} entry point `{name}`"));
-    entry_point_tokens(module, info, index)
+    entry_point_tokens(module, index)
 }
 
 impl Modules {
@@ -419,12 +389,7 @@ impl Modules {
                         Some(fragment),
                         &format!("{name}.{vertex}.{fragment}.vs"),
                     ));
-                    entry_points.push(entry_point_for(
-                        module,
-                        info,
-                        naga::ShaderStage::Vertex,
-                        vertex,
-                    ));
+                    entry_points.push(entry_point_for(module, naga::ShaderStage::Vertex, vertex));
                     jobs.push(m.stage(
                         &render_options,
                         (naga::ShaderStage::Fragment, fragment),
@@ -433,7 +398,6 @@ impl Modules {
                     ));
                     entry_points.push(entry_point_for(
                         module,
-                        info,
                         naga::ShaderStage::Fragment,
                         fragment,
                     ));
@@ -445,12 +409,7 @@ impl Modules {
                         None,
                         &format!("{name}.{entry}.cs"),
                     ));
-                    entry_points.push(entry_point_for(
-                        module,
-                        info,
-                        naga::ShaderStage::Compute,
-                        entry,
-                    ));
+                    entry_points.push(entry_point_for(module, naga::ShaderStage::Compute, entry));
                 }
             }
         }

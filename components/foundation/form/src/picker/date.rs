@@ -1,43 +1,75 @@
 //! Date picker component.
 
 use alloc::string::{String, ToString};
-use core::ops::RangeInclusive;
+use core::{marker::PhantomData, ops::RangeInclusive};
 
 pub use jiff::civil::{Date, DateTime, Time};
-use nami::Binding;
-use waterui_controls::label::Label;
-use waterui_controls::{IntoLabel, impl_label_style_methods};
-use waterui_core::view::{ConfigurableView, Hook, ViewConfiguration};
-use waterui_core::{AnyView, Environment, Native, NativeView, View};
+use nami::signal::IntoSignal;
+use nami::watcher::BoxWatcherGuard;
+use nami::{Binding, Computed, Signal, SignalExt};
+use waterui_controls::label::{ControlLabel, Label, LabelKind};
+use waterui_controls::{ControlSize, IntoLabel, impl_label_style_methods};
+use waterui_core::backend::{Backend, ChildSlot, MapSlots};
+use waterui_core::{AnyView, Environment, Native, NativeView, View, contract_violation};
+
+/// Validates a date-picker range: `start <= end`.
+///
+/// # Contract violation
+///
+/// A reversed range panics in debug builds and logs and clamps to
+/// `start..=start` in release builds.
+#[must_use]
+pub fn sanitize_range(range: RangeInclusive<DateTime>) -> RangeInclusive<DateTime> {
+    let (start, end) = (*range.start(), *range.end());
+    if start <= end {
+        return start..=end;
+    }
+    contract_violation!(
+        "a date picker range must have start <= end, got {start}..={end}; clamping the range"
+    );
+    start..=start
+}
+
+/// Clamps `value` in place when it falls outside `range`.
+pub fn clamp_value_to_range(value: &Binding<DateTime>, range: &RangeInclusive<DateTime>) {
+    let range = sanitize_range(range.clone());
+    let current = value.snapshot();
+    let clamped = current.clamp(*range.start(), *range.end());
+    if clamped != current {
+        value.set(clamped);
+    }
+}
 
 /// Configuration for the `DatePicker` component.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
-pub struct DatePickerConfig {
+pub struct DatePickerConfig<S> {
     /// The label displayed for the date picker.
-    label: Label,
+    label: ControlLabel<S>,
     /// The binding to the selected value.
     value: Binding<DateTime>,
     /// The range of valid values.
-    range: RangeInclusive<DateTime>,
+    range: Computed<RangeInclusive<DateTime>>,
     /// The type of date picker.
     ty: DatePickerType,
+    /// How large the date picker is drawn.
+    size: ControlSize,
 }
 
-impl DatePickerConfig {
+impl<S> DatePickerConfig<S> {
     /// The label displayed for the date picker.
     #[must_use]
-    pub const fn label(&self) -> &Label {
+    pub const fn label(&self) -> &ControlLabel<S> {
         &self.label
     }
 
     /// Sets the `label`.
-    pub fn set_label(&mut self, label: Label) {
+    pub fn set_label(&mut self, label: ControlLabel<S>) {
         self.label = label;
     }
 
     /// The label displayed for the control, for editing it in place.
-    pub const fn label_mut(&mut self) -> &mut Label {
+    pub const fn label_mut(&mut self) -> &mut ControlLabel<S> {
         &mut self.label
     }
 
@@ -49,14 +81,30 @@ impl DatePickerConfig {
 
     /// The range of valid values.
     #[must_use]
-    pub const fn range(&self) -> &RangeInclusive<DateTime> {
+    pub const fn range(&self) -> &Computed<RangeInclusive<DateTime>> {
         &self.range
+    }
+
+    /// Watches `range` and re-clamps `value` in place whenever the range
+    /// updates, returning the subscription guard.
+    pub fn watch_range_clamp(&self) -> BoxWatcherGuard {
+        let value = self.value.clone();
+        clamp_value_to_range(&value, &self.range.snapshot());
+        self.range.watch(move |ctx| {
+            clamp_value_to_range(&value, ctx.value());
+        })
     }
 
     /// The type of date picker.
     #[must_use]
     pub const fn ty(&self) -> DatePickerType {
         self.ty
+    }
+
+    /// How large the date picker is drawn.
+    #[must_use]
+    pub const fn size(&self) -> ControlSize {
+        self.size
     }
 }
 
@@ -125,12 +173,52 @@ impl DatePickerType {
     }
 }
 
+/// Presentation components supported by [`DatePicker`] when bound to [`Date`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum DatePickerComponents {
+    /// Year, month, and day.
+    #[default]
+    Date,
+}
+
+/// Presentation components supported by [`DatePicker`] when bound to [`Time`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum TimePickerComponents {
+    /// Hour and minute.
+    #[default]
+    HourAndMinute,
+    /// Hour, minute, and second.
+    HourMinuteAndSecond,
+}
+
+/// Presentation components supported by [`DatePicker`] when bound to [`DateTime`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum DateTimePickerComponents {
+    /// Date only.
+    Date,
+    /// Hour and minute.
+    HourAndMinute,
+    /// Hour, minute, and second.
+    HourMinuteAndSecond,
+    /// Date, hour, and minute.
+    #[default]
+    DateHourAndMinute,
+    /// Date, hour, minute, and second.
+    DateHourMinuteAndSecond,
+}
+
 /// Types that can drive a [`DatePicker`].
 ///
 /// Implemented for `Date`, `Time`, and `DateTime`. A single
 /// [`DatePicker::new`] constructor dispatches on this trait, so callers do not
 /// have to remember separate constructor names per binding type.
 pub trait DatePickable: Clone + 'static {
+    /// Typed component selection valid for values of `Self`.
+    type Components: Copy + Eq + Default + 'static;
+
     /// Maps a `Binding<Self>` into the canonical `Binding<DateTime>` that
     /// `DatePicker` stores internally, preserving round-trip semantics.
     fn into_datetime_binding(binding: &Binding<Self>) -> Binding<DateTime>;
@@ -139,76 +227,163 @@ pub trait DatePickable: Clone + 'static {
     /// `RangeInclusive<DateTime>` used by the picker.
     fn into_picker_range(range: RangeInclusive<Self>) -> RangeInclusive<DateTime>;
 
+    /// Resolves a typed component selection for `Self` into the backend [`DatePickerType`].
+    fn resolve_picker_type(components: Self::Components) -> DatePickerType;
+
     /// Returns the default [`DatePickerType`] when the user has not specified
     /// one explicitly.
-    fn default_picker_type() -> DatePickerType;
+    #[must_use]
+    fn default_picker_type() -> DatePickerType {
+        Self::resolve_picker_type(Self::Components::default())
+    }
 
     /// Returns the canonical full range used when the user has not constrained
     /// the picker.
     fn full_range() -> RangeInclusive<DateTime>;
 }
 
+/// Bound types whose [`DatePicker`] presentation supports seconds (`Time` and `DateTime`).
+pub trait TimePickable: DatePickable {
+    /// Returns the [`DatePickerType`] corresponding to `ty` with seconds shown.
+    fn with_seconds(ty: DatePickerType) -> DatePickerType;
+}
+
 /// A control for selecting dates and times.
 ///
-/// `DatePicker` stores a full date-time internally so backends can round-trip
-/// hidden components without loss. Use [`DatePicker::new`] with any binding
-/// whose value type implements [`DatePickable`] (`Date`, `Time`, or
-/// `DateTime`).
-#[derive(Debug)]
-pub struct DatePicker(DatePickerConfig);
+/// `DatePicker` is generic over the bound value type `T` (`Date`, `Time`, or
+/// `DateTime`) so invalid ranges and unrepresentable time/date components fail
+/// to compile. Internally it maps onto a [`DateTime`] binding so backends can
+/// round-trip hidden components without loss.
+///
+/// ```compile_fail
+/// use waterui_core::binding;
+/// use waterui_form::picker::date::{Date, DatePicker, Time};
+///
+/// let date = binding(Date::constant(2026, 3, 20));
+/// let start = Time::constant(8, 0, 0, 0);
+/// let end = Time::constant(17, 0, 0, 0);
+/// let _ = DatePicker::new("Due", &date).range(start..=end);
+/// ```
+///
+/// ```compile_fail
+/// use waterui_core::binding;
+/// use waterui_form::picker::date::{Date, DatePicker};
+///
+/// let date = binding(Date::constant(2026, 3, 20));
+/// let _ = DatePicker::new("Due", &date).seconds();
+/// ```
+///
+/// ```compile_fail
+/// use waterui_core::binding;
+/// use waterui_form::picker::date::{Date, DatePicker, TimePickerComponents};
+///
+/// let date = binding(Date::constant(2026, 3, 20));
+/// let _ = DatePicker::new("Due", &date).components(TimePickerComponents::HourAndMinute);
+/// ```
+#[derive(Debug, Clone)]
+#[must_use]
+pub struct DatePicker<L, T = DateTime> {
+    label: Label<L>,
+    value: Binding<DateTime>,
+    range: Computed<RangeInclusive<DateTime>>,
+    ty: DatePickerType,
+    size: Option<ControlSize>,
+    _bound: PhantomData<fn() -> T>,
+}
 
-impl ConfigurableView for DatePicker {
-    type Config = DatePickerConfig;
-
-    fn config(self) -> Self::Config {
-        self.0
+impl<L: LabelKind, T> DatePicker<L, T> {
+    /// Returns the configuration for this date picker.
+    #[must_use]
+    pub fn config(self) -> DatePickerConfig<Label<L>> {
+        DatePickerConfig {
+            label: self.label.into_unscoped_control_label(),
+            value: self.value,
+            range: self.range,
+            ty: self.ty,
+            size: self.size.unwrap_or(ControlSize::Small),
+        }
     }
 }
 
-impl ViewConfiguration for DatePickerConfig {
-    type View = DatePicker;
-
-    fn render(self) -> Self::View {
-        DatePicker(self)
+impl<S: View> From<DatePickerConfig<S>> for DatePicker<ControlLabel<S>, DateTime> {
+    fn from(value: DatePickerConfig<S>) -> Self {
+        let mode = value.label.display_mode_preference();
+        Self {
+            label: Label::from_control_label(value.label, mode),
+            value: value.value,
+            range: value.range,
+            ty: value.ty,
+            size: Some(value.size),
+            _bound: PhantomData,
+        }
     }
 }
 
-impl From<DatePickerConfig> for DatePicker {
-    fn from(value: DatePickerConfig) -> Self {
-        Self(value)
-    }
-}
-
-impl NativeView for DatePickerConfig {
+impl<S: 'static> NativeView for DatePickerConfig<S> {
     fn stretch_axis(&self) -> waterui_core::layout::StretchAxis {
         waterui_core::layout::StretchAxis::None
     }
 }
 
-impl DatePickerConfig {
-    #[must_use]
-    fn resolve(mut self, env: &Environment) -> Self {
-        self.label = self.label.resolve(env);
+impl<S: 'static> MapSlots<S> for DatePickerConfig<S> {
+    type With<T: 'static> = DatePickerConfig<T>;
+
+    fn map_slots<T: 'static>(self, f: impl Fn(S) -> T + Clone + 'static) -> DatePickerConfig<T> {
+        DatePickerConfig {
+            label: self.label.map_slots(f),
+            value: self.value,
+            range: self.range,
+            ty: self.ty,
+            size: self.size,
+        }
+    }
+}
+
+impl<L: LabelKind, T> DatePicker<L, T> {
+    fn into_config<S: ChildSlot>(self, env: &Environment) -> DatePickerConfig<S> {
+        DatePickerConfig {
+            label: self.label.into_control_label::<S>(env),
+            value: self.value,
+            range: self.range,
+            ty: self.ty,
+            size: ControlSize::resolve(self.size, env, ControlSize::Small),
+        }
+    }
+}
+
+impl<L: LabelKind, T: 'static> View for DatePicker<L, T> {
+    fn body(self, env: &Environment) -> impl View {
+        Native::new(self.into_config::<AnyView>(env))
+    }
+
+    fn dispatch<B: Backend>(self, backend: &mut B, env: &Environment, cx: B::Ctx) -> B::Output {
+        backend.native(self.into_config::<B::Slot>(env), env, cx)
+    }
+}
+
+impl<L, T> DatePicker<L, T> {
+    pub(crate) const fn label_mut(&mut self) -> &mut Label<L> {
+        &mut self.label
+    }
+
+    /// The canonical [`DateTime`] binding this picker reads and writes.
+    ///
+    /// Exposed so [`crate::valid::ValidatableView`] can validate the picker's
+    /// value.
+    pub const fn value_binding(&mut self) -> &mut Binding<DateTime> {
+        &mut self.value
+    }
+
+    /// Sets how large the date picker is drawn. When omitted, the picker
+    /// inherits the nearest ambient [`ControlSize`] or defaults to
+    /// [`ControlSize::Small`].
+    pub const fn size(mut self, size: ControlSize) -> Self {
+        self.size = Some(size);
         self
     }
 }
 
-impl View for DatePicker {
-    fn body(self, env: &Environment) -> impl View {
-        let config = self.0;
-        if let Some(hook) = env.get::<Hook<DatePickerConfig>>() {
-            AnyView::new(hook.apply(env, config))
-        } else {
-            AnyView::new(Native::new(config.resolve(env)))
-        }
-    }
-
-    fn stretch_axis(&self) -> waterui_core::layout::StretchAxis {
-        waterui_core::layout::StretchAxis::None
-    }
-}
-
-impl DatePicker {
+impl<L, T: DatePickable> DatePicker<L, T> {
     /// Creates a picker bound to `value` with the given semantic label,
     /// dispatching on the binding's type (`Date`, `Time`, or `DateTime`) via
     /// [`DatePickable`].
@@ -216,36 +391,75 @@ impl DatePicker {
     /// The label is required so screen readers always have meaningful text to
     /// announce. Use [`hide_label`](Self::hide_label) to omit it visually
     /// while keeping it in the accessibility tree.
-    #[must_use]
-    pub fn new<T: DatePickable>(label: impl IntoLabel, value: &Binding<T>) -> Self {
-        Self(DatePickerConfig {
+    pub fn new<M, I: IntoLabel<M, Kind = L>>(label: I, value: &Binding<T>) -> Self {
+        Self {
             label: label.into_label(),
             value: T::into_datetime_binding(value),
-            range: T::full_range(),
+            range: Computed::constant(T::full_range()),
             ty: T::default_picker_type(),
-        })
+            size: None,
+            _bound: PhantomData,
+        }
     }
 
-    /// Sets the valid range for the picker.
-    #[must_use]
-    pub fn range<T: DatePickable>(mut self, range: RangeInclusive<T>) -> Self {
-        let mapped = T::into_picker_range(range);
-        self.0.value = self.0.value.clamp(mapped.clone());
-        self.0.range = mapped;
+    /// Sets the valid range for the picker, constrained to the bound value type `T`.
+    ///
+    /// # Contract violation
+    ///
+    /// A reversed range panics in debug builds and logs and clamps in release
+    /// builds.
+    pub fn range(mut self, range: impl IntoSignal<RangeInclusive<T>>) -> Self {
+        let mapped = range
+            .into_computed()
+            .map(|range| sanitize_range(T::into_picker_range(range)))
+            .computed();
+        let initial = mapped.snapshot();
+        clamp_value_to_range(&self.value, &initial);
+        self.range = mapped;
         self
     }
 
-    /// Sets the type of date picker.
-    #[must_use]
-    pub const fn ty(mut self, ty: DatePickerType) -> Self {
-        self.0.ty = ty;
+    /// Sets which components of `T` are presented by the picker.
+    pub fn components(mut self, components: T::Components) -> Self {
+        self.ty = T::resolve_picker_type(components);
         self
     }
 }
 
-impl_label_style_methods!(DatePicker);
+impl<L, T: TimePickable> DatePicker<L, T> {
+    /// Displays seconds in the time portion of the picker.
+    pub fn seconds(mut self) -> Self {
+        self.ty = T::with_seconds(self.ty);
+        self
+    }
+}
+
+impl<L> DatePicker<L, DateTime> {
+    /// Presents only the date components while preserving the time on round-trip.
+    pub const fn date_only(mut self) -> Self {
+        self.ty = DatePickerType::Date;
+        self
+    }
+
+    /// Presents only the time components while preserving the date on round-trip.
+    pub const fn time_only(mut self) -> Self {
+        self.ty = match self.ty {
+            DatePickerType::HourMinuteAndSecond | DatePickerType::DateHourMinuteAndSecond => {
+                DatePickerType::HourMinuteAndSecond
+            }
+            DatePickerType::Date
+            | DatePickerType::HourAndMinute
+            | DatePickerType::DateHourAndMinute => DatePickerType::HourAndMinute,
+        };
+        self
+    }
+}
+
+impl_label_style_methods!(DatePicker<L, T>);
 
 impl DatePickable for Date {
+    type Components = DatePickerComponents;
+
     fn into_datetime_binding(binding: &Binding<Self>) -> Binding<DateTime> {
         map_date_binding(binding)
     }
@@ -254,8 +468,10 @@ impl DatePickable for Date {
         start_of_day(*range.start())..=end_of_day(*range.end())
     }
 
-    fn default_picker_type() -> DatePickerType {
-        DatePickerType::Date
+    fn resolve_picker_type(components: Self::Components) -> DatePickerType {
+        match components {
+            DatePickerComponents::Date => DatePickerType::Date,
+        }
     }
 
     fn full_range() -> RangeInclusive<DateTime> {
@@ -264,6 +480,8 @@ impl DatePickable for Date {
 }
 
 impl DatePickable for Time {
+    type Components = TimePickerComponents;
+
     fn into_datetime_binding(binding: &Binding<Self>) -> Binding<DateTime> {
         map_time_binding(binding)
     }
@@ -272,8 +490,11 @@ impl DatePickable for Time {
         anchor_time(*range.start())..=anchor_time(*range.end())
     }
 
-    fn default_picker_type() -> DatePickerType {
-        DatePickerType::HourAndMinute
+    fn resolve_picker_type(components: Self::Components) -> DatePickerType {
+        match components {
+            TimePickerComponents::HourAndMinute => DatePickerType::HourAndMinute,
+            TimePickerComponents::HourMinuteAndSecond => DatePickerType::HourMinuteAndSecond,
+        }
     }
 
     fn full_range() -> RangeInclusive<DateTime> {
@@ -281,7 +502,15 @@ impl DatePickable for Time {
     }
 }
 
+impl TimePickable for Time {
+    fn with_seconds(_ty: DatePickerType) -> DatePickerType {
+        DatePickerType::HourMinuteAndSecond
+    }
+}
+
 impl DatePickable for DateTime {
+    type Components = DateTimePickerComponents;
+
     fn into_datetime_binding(binding: &Binding<Self>) -> Binding<DateTime> {
         binding.clone()
     }
@@ -290,12 +519,33 @@ impl DatePickable for DateTime {
         range
     }
 
-    fn default_picker_type() -> DatePickerType {
-        DatePickerType::DateHourAndMinute
+    fn resolve_picker_type(components: Self::Components) -> DatePickerType {
+        match components {
+            DateTimePickerComponents::Date => DatePickerType::Date,
+            DateTimePickerComponents::HourAndMinute => DatePickerType::HourAndMinute,
+            DateTimePickerComponents::HourMinuteAndSecond => DatePickerType::HourMinuteAndSecond,
+            DateTimePickerComponents::DateHourAndMinute => DatePickerType::DateHourAndMinute,
+            DateTimePickerComponents::DateHourMinuteAndSecond => {
+                DatePickerType::DateHourMinuteAndSecond
+            }
+        }
     }
 
     fn full_range() -> RangeInclusive<DateTime> {
         full_picker_range()
+    }
+}
+
+impl TimePickable for DateTime {
+    fn with_seconds(ty: DatePickerType) -> DatePickerType {
+        match ty {
+            DatePickerType::HourAndMinute | DatePickerType::HourMinuteAndSecond => {
+                DatePickerType::HourMinuteAndSecond
+            }
+            DatePickerType::Date
+            | DatePickerType::DateHourAndMinute
+            | DatePickerType::DateHourMinuteAndSecond => DatePickerType::DateHourMinuteAndSecond,
+        }
     }
 }
 
@@ -338,7 +588,7 @@ fn end_of_day_time() -> Time {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nami::Signal;
+    use nami::{Signal, binding};
 
     #[test]
     fn date_range_maps_full_days() {
@@ -397,5 +647,117 @@ mod tests {
             let parsed = picker_type.parse_value(&formatted).unwrap();
             assert_eq!(parsed, expected, "round trip failed for {picker_type:?}");
         }
+    }
+
+    #[test]
+    fn date_picker_config_defaults_and_builders_match_bound_type() {
+        let date = Binding::container(Date::constant(2025, 6, 15));
+        let date_cfg = DatePicker::new("Date", &date)
+            .range(Date::constant(2025, 1, 1)..=Date::constant(2025, 12, 31))
+            .config();
+        assert_eq!(date_cfg.ty(), DatePickerType::Date);
+
+        let time = Binding::container(Time::constant(8, 30, 0, 0));
+        assert_eq!(
+            DatePicker::new("Time", &time).config().ty(),
+            DatePickerType::HourAndMinute
+        );
+        assert_eq!(
+            DatePicker::new("Time", &time).seconds().config().ty(),
+            DatePickerType::HourMinuteAndSecond
+        );
+
+        let inferred_time: Binding<Time> = binding(Time::constant(8, 30, 0, 0));
+        assert_eq!(
+            DatePicker::new("Inferred", &inferred_time)
+                .seconds()
+                .config()
+                .ty(),
+            DatePickerType::HourMinuteAndSecond
+        );
+
+        let dt = Binding::container(Date::constant(2025, 6, 15).at(8, 30, 0, 0));
+        assert_eq!(
+            DatePicker::new("DT", &dt).seconds().config().ty(),
+            DatePickerType::DateHourMinuteAndSecond
+        );
+        assert_eq!(
+            DatePicker::new("DT", &dt).date_only().config().ty(),
+            DatePickerType::Date
+        );
+        assert_eq!(
+            DatePicker::new("DT", &dt)
+                .time_only()
+                .seconds()
+                .config()
+                .ty(),
+            DatePickerType::HourMinuteAndSecond
+        );
+    }
+
+    #[test]
+    fn reactive_range_reclamps_bound_date_in_place() {
+        let start = Binding::container(Date::constant(2025, 6, 10));
+        let end = Binding::container(Date::constant(2025, 6, 12));
+        let far_future = Date::constant(2025, 12, 31);
+        let cfg = DatePicker::new("End", &end)
+            .range(start.map(move |s| s..=far_future))
+            .config();
+
+        let _guard = cfg.watch_range_clamp();
+        assert_eq!(end.snapshot(), Date::constant(2025, 6, 12));
+
+        start.set(Date::constant(2025, 6, 20));
+        assert_eq!(end.snapshot(), Date::constant(2025, 6, 20));
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "a date picker range must have start <= end")
+    )]
+    fn reversed_date_picker_range_clamps_in_release() {
+        let date = Binding::container(Date::constant(2025, 6, 15));
+        let cfg = DatePicker::new("Due", &date)
+            .range(Date::constant(2025, 6, 20)..=Date::constant(2025, 6, 10))
+            .config();
+        assert_eq!(date.snapshot(), Date::constant(2025, 6, 20));
+        assert_eq!(
+            cfg.range().snapshot().start().date(),
+            Date::constant(2025, 6, 20)
+        );
+    }
+
+    #[test]
+    fn date_picker_control_size_inherits_from_environment_and_explicit_size_wins() {
+        use waterui_core::plugin::Plugin as _;
+
+        let date = Binding::container(Date::constant(2025, 6, 15));
+        let base_env = Environment::new();
+        let mut ambient_env = Environment::new();
+        ControlSize::ExtraSmall.install(&mut ambient_env);
+
+        assert_eq!(
+            DatePicker::new("Due", &date)
+                .into_config::<AnyView>(&base_env)
+                .size(),
+            ControlSize::Small
+        );
+        assert_eq!(
+            DatePicker::new("Due", &date)
+                .into_config::<AnyView>(&ambient_env)
+                .size(),
+            ControlSize::ExtraSmall
+        );
+        let explicit = DatePicker::new("Due", &date)
+            .size(ControlSize::Large)
+            .into_config::<AnyView>(&ambient_env);
+        assert_eq!(explicit.size(), ControlSize::Large);
+        assert_eq!(
+            DatePicker::from(explicit)
+                .into_config::<AnyView>(&ambient_env)
+                .size(),
+            ControlSize::Large
+        );
     }
 }

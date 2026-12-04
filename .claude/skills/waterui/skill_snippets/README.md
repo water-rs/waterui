@@ -92,8 +92,7 @@ nothing about the skill.
 
    Each alternative becomes its own expression against a fresh receiver, because that is
    what proves each method individually. Bare method fragments get a receiver supplied by
-   glue; the receiver is chosen to avoid inherent-method shadowing (`Divider`, not
-   `text(..)`, since `Text::size` is the *font* size).
+   glue (such as `Divider`).
 6. **Some blocks are not compilable by design.** A cfg-gated Apple-only import, or a call
    into a backend crate an app does not depend on. Those are recorded in a comment
    explaining why, not transcribed.
@@ -134,7 +133,7 @@ Some snippets resolve real paths, so the crate carries the files they name:
 ## Dependencies
 
 Beyond `waterui` with every feature the skill documents, the crate depends on exactly the
-crates the skill's snippets name by path (`waterui-barcode`, `waterui-canvas`,
+crates the skill's snippets name by path (`waterui-barcode`,
 `waterui-chart`, `waterui-locale`, `waterui-map`, `waterui-map-gpu`, `waterui-particle`,
 `waterui-url`, `waterkit-permission`, `jiff`, the two icon sets).
 `serde` is glue for media.md's `#[js_api]` payload type.

@@ -18,36 +18,51 @@
 //! size is `WuiWebViewComponent.sizeThatFits`: the proposal's axes where
 //! given, 320×480 otherwise; the leaf stretches both ways.
 
+#[cfg(feature = "webview")]
 use alloc::boxed::Box;
+#[cfg(feature = "webview")]
 use alloc::collections::BTreeMap;
+#[cfg(feature = "webview")]
 use alloc::format;
+#[cfg(feature = "webview")]
 use alloc::rc::Rc;
+#[cfg(feature = "webview")]
 use alloc::string::{String, ToString};
+#[cfg(feature = "webview")]
 use alloc::sync::Arc;
+#[cfg(feature = "webview")]
 use alloc::vec::Vec;
+#[cfg(feature = "webview")]
 use core::cell::{Cell, OnceCell, RefCell};
 
+#[cfg(target_os = "macos")]
+use cocoa_ui::appkit::HostView;
+#[cfg(target_os = "ios")]
+use cocoa_ui::uikit::HostView;
+#[cfg(feature = "webview")]
 use cocoa_ui::{MainThreadMarker, web_kit};
-use waterui::Str;
-use waterui::reactive::watcher::BoxWatcherGuard;
-use waterui::reactive::{Computed, Signal};
-use waterui_backend_core::Environment;
+#[cfg(feature = "webview")]
+use nami::watcher::BoxWatcherGuard;
+#[cfg(feature = "webview")]
+use nami::{Computed, Signal};
+#[cfg(feature = "webview")]
+use waterui_core::Str;
 use waterui_core::layout::{
     LayoutError, ProposalSize, Rect, ResolvedExtent, Size, StretchAxis, SubView, ViewDimensions,
 };
+#[cfg(feature = "webview")]
 use waterui_webview::{
-    ASSET_HOST, ASSET_ORIGIN, ASSET_SCHEME, AnsweredNavigations, BackendEvent, Cookie,
-    CustomWebViewController, DOCUMENT_START_SCRIPT, DocumentScripts, NavigationPolicy,
-    NavigationRequest, OriginPolicy, ScriptInjectionTime, ScriptMessageHandler, Url, UserScript,
-    WatcherGuard, WatcherSet, WebViewConfig, WebViewError, WebViewEvent, WebViewHandle, assets,
-    bridge,
+    ASSET_HOST, ASSET_ORIGIN, ASSET_SCHEME, BackendEvent, Cookie, DOCUMENT_START_SCRIPT,
+    DocumentScripts, NavigationPolicy, NavigationRequest, OriginPolicy, ScriptInjectionTime,
+    ScriptMessageHandler, Url, UserScript, WatcherGuard, WatcherSet, WebViewConfig,
+    WebViewController, WebViewError, WebViewEvent, WebViewHandle, WebViewOpenError, assets, bridge,
 };
 
-use crate::contract::NativeLeaf;
-use crate::dispatch::Dispatcher;
+use crate::contract::{NativeLeaf, RenderContext};
 
 /// The page-visible global the bridge script calls — `bridge::SEND_FUNCTION`,
 /// which is also the name the script-message transport registers under.
+#[cfg(feature = "webview")]
 const SEND_FUNCTION: &str = bridge::SEND_FUNCTION;
 
 /// What the handle and the kit's delegate closures share.
@@ -56,6 +71,7 @@ const SEND_FUNCTION: &str = bridge::SEND_FUNCTION;
 /// web view has no state left to touch, which is exactly what upgrading
 /// answers. `view` is a `OnceCell`: the controller is constructed with
 /// closures that already point at this state, so it arrives last.
+#[cfg(feature = "webview")]
 struct Shared {
     /// The kit controller; set once the `Handlers` closing over this state
     /// exist, before any callback can fire.
@@ -79,7 +95,7 @@ struct Shared {
     /// `WKNavigation` each one started, and every navigation the policy
     /// allows joins them — the policy never sees a load the application
     /// issued nor a redirect a decided navigation follows.
-    answered: AnsweredNavigations,
+    answered: web_kit::AnsweredNavigations,
     /// The redirect signal and its guard, for `set_redirects_enabled`.
     redirects: RefCell<Option<(Computed<bool>, BoxWatcherGuard)>>,
     /// Whether the `__wateruiSend` script-message handler is registered —
@@ -98,6 +114,7 @@ struct Shared {
     scripts: RefCell<DocumentScripts>,
 }
 
+#[cfg(feature = "webview")]
 impl Shared {
     /// The kit controller.
     fn view(&self) -> &web_kit::WebViewController {
@@ -133,9 +150,17 @@ impl Shared {
             }
             *last = Some(url.to_string());
         }
-        self.emit(WebViewEvent::WillNavigate {
-            url: parse_url(url),
-        });
+        if let Some(url) = parse_url(url) {
+            self.emit(WebViewEvent::WillNavigate { url });
+        }
+    }
+
+    /// Emits a `Redirect` between two engine-reported URLs; one that does
+    /// not parse drops the event.
+    fn emit_redirect(&self, from: &str, to: &str) {
+        if let (Some(from), Some(to)) = (parse_url(from), parse_url(to)) {
+            self.emit(WebViewEvent::Redirect { from, to });
+        }
     }
 
     /// Registers the single `__wateruiSend` script-message handler every
@@ -298,16 +323,19 @@ impl Shared {
 
 /// The `WebViewHandle` a `WkWebViewHandle` hands out — the `WebViewWrapper`
 /// FFI surface, implemented directly on the kit controller.
+#[cfg(feature = "webview")]
 pub struct WkWebViewHandle {
     shared: Rc<Shared>,
 }
 
+#[cfg(feature = "webview")]
 impl core::fmt::Debug for WkWebViewHandle {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("WkWebViewHandle").finish_non_exhaustive()
     }
 }
 
+#[cfg(feature = "webview")]
 impl WkWebViewHandle {
     /// Creates a handle owning a fresh kit controller.
     ///
@@ -331,7 +359,7 @@ impl WkWebViewHandle {
             // `WebViewWrapper`'s default: redirects allowed.
             redirects_enabled: Cell::new(true),
             navigation_policy,
-            answered: AnsweredNavigations::new(),
+            answered: web_kit::AnsweredNavigations::new(),
             redirects: RefCell::new(None),
             transport_registered: Cell::new(false),
             bridge_admitted: Cell::new(false),
@@ -391,6 +419,7 @@ impl WkWebViewHandle {
 }
 
 /// `decidePolicyForNavigationAction`.
+#[cfg(feature = "webview")]
 impl Shared {
     /// A load the application issued is recorded by the `WKNavigation` the
     /// call returned — the same object its action later reports as
@@ -412,14 +441,19 @@ impl Shared {
     /// The navigation policy's answer to a page-initiated navigation:
     /// whether the engine proceeds. `OpenExternally` has already been
     /// carried out by [`NavigationPolicy::allows`] when it answers `false`.
-    /// An action naming no URL is allowed — nothing would navigate anyway.
+    /// An action naming no URL is allowed — nothing would navigate anyway; one
+    /// naming a URL the policy cannot read is refused, as the policy cannot
+    /// admit it.
     fn policy_allows(&self, url: Option<&str>, is_main_frame: bool, user_initiated: bool) -> bool {
         let (Some(policy), Some(url)) = (&self.navigation_policy, url) else {
             return true;
         };
+        let Some(target) = parse_url(url) else {
+            return false;
+        };
         policy.allows(&NavigationRequest::new(
-            parse_url(url),
-            self.view().url_string().map(|url| parse_url(&url)),
+            target,
+            self.view().url_string().and_then(|url| parse_url(&url)),
             is_main_frame,
             user_initiated,
         ))
@@ -499,10 +533,7 @@ impl Shared {
             .map_or_else(String::new, |location| {
                 web_kit::resolve_redirect(&info.url, location)
             });
-        self.emit(WebViewEvent::Redirect {
-            from: parse_url(&info.url),
-            to: parse_url(&to),
-        });
+        self.emit_redirect(&info.url, &to);
         self.view().stop_loading();
         web_kit::Policy::Cancel
     }
@@ -520,10 +551,12 @@ impl Shared {
             match web_kit::evaluate_server_trust(trust) {
                 Ok(()) => return web_kit::ChallengeDecision::UseCredential,
                 Err(message) => {
-                    self.emit(WebViewEvent::Error(WebViewError::Ssl {
-                        url: parse_url(&challenge.current_url),
-                        message: Str::from(message),
-                    }));
+                    if let Some(url) = parse_url(&challenge.current_url) {
+                        self.emit(WebViewEvent::Error(WebViewError::Ssl {
+                            url,
+                            message: Str::from(message),
+                        }));
+                    }
                     return web_kit::ChallengeDecision::Cancel;
                 }
             }
@@ -544,10 +577,7 @@ impl Shared {
                 let to = self.view().url_string().unwrap_or_default();
                 let from = self.last_navigation.borrow().clone().unwrap_or_default();
                 if !self.redirects_enabled.get() {
-                    self.emit(WebViewEvent::Redirect {
-                        from: parse_url(&from),
-                        to: parse_url(&to),
-                    });
+                    self.emit_redirect(&from, &to);
                     self.view().stop_loading();
                     return;
                 }
@@ -574,6 +604,16 @@ impl Shared {
                     progress: progress as f32,
                 });
             }
+            web_kit::Event::TitleChanged(title) => {
+                self.watchers
+                    .emit(&BackendEvent::TitleChanged(Str::from(title)));
+            }
+            web_kit::Event::UrlChanged(url) => {
+                if let Some(url) = parse_url(&url) {
+                    self.watchers.emit(&BackendEvent::UrlChanged(url));
+                }
+                self.emit_state_changed();
+            }
             web_kit::Event::OpenRequest(request) => {
                 // The in-place reroute of an action `decide_action` already
                 // answered — the policy is not consulted twice.
@@ -583,6 +623,7 @@ impl Shared {
     }
 }
 
+#[cfg(feature = "webview")]
 impl WebViewHandle for WkWebViewHandle {
     fn go_back(&self) {
         self.shared.app_load(self.controller().go_back().as_deref());
@@ -639,9 +680,11 @@ impl WebViewHandle for WkWebViewHandle {
 
     fn set_cookie(&self, cookie: Cookie<'static>) {
         let header = cookie.to_string();
-        self.controller()
-            .set_cookie_header(&header)
-            .expect("WebView received an invalid Set-Cookie value");
+        if let Err(error) = self.controller().set_cookie_header(&header) {
+            tracing::error!(
+                "WebView received an invalid Set-Cookie value: {error}; the cookie is not set"
+            );
+        }
     }
 
     fn set_redirects_enabled(&self, enabled: impl Signal<Output = bool>) {
@@ -717,6 +760,7 @@ impl WebViewHandle for WkWebViewHandle {
 
 /// A `CookieRecord` as a `cookie::Cookie` — the same conversion WPE writes,
 /// with unknown `SameSite` values dropped like it does.
+#[cfg(feature = "webview")]
 mod cookie_record {
     use super::{Cookie, web_kit};
 
@@ -756,25 +800,29 @@ mod cookie_record {
     }
 }
 
-/// The platform `WebViewController` the late install puts into the
-/// environment — `installWebViewController`'s `WebViewWrapper` factory.
-struct AppleWebViewController;
+/// The Apple platform [`WebViewController`] backed by `WKWebView`.
+#[cfg(feature = "webview")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AppleWebViewController;
 
-impl core::fmt::Debug for AppleWebViewController {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("AppleWebViewController").finish()
-    }
-}
+#[cfg(feature = "webview")]
+impl WebViewController for AppleWebViewController {
+    type Handle = WkWebViewHandle;
 
-impl CustomWebViewController for AppleWebViewController {
-    fn open(&self, config: WebViewConfig) -> impl WebViewHandle {
-        let mtm = MainThreadMarker::new().expect("a WebView opens on the main thread");
+    fn open(&self, config: WebViewConfig) -> Result<Self::Handle, WebViewOpenError> {
+        let mtm = MainThreadMarker::new().ok_or(WebViewOpenError::MainThreadRequired)?;
         // Interception can only be registered while the configuration is
         // being assembled, so the asset server arrives at creation.
         let scripts = DocumentScripts::new(&config);
         let (asset_server, bridge_origins, navigation_policy, ..) = config.into_parts();
         let scheme = asset_server.as_ref().map(asset_scheme);
-        WkWebViewHandle::new(mtm, scheme, bridge_origins, scripts, navigation_policy)
+        Ok(WkWebViewHandle::new(
+            mtm,
+            scheme,
+            bridge_origins,
+            scripts,
+            navigation_policy,
+        ))
     }
 
     fn asset_origin(&self) -> Option<Url> {
@@ -782,7 +830,48 @@ impl CustomWebViewController for AppleWebViewController {
     }
 }
 
+/// The compile-time selected [`WebViewController`] for this feature set.
+#[cfg(feature = "webview")]
+pub type SelectedWebViewController = AppleWebViewController;
+
+/// The compile-time selected [`WebViewController`] for macOS `webview-cef`.
+#[cfg(all(not(feature = "webview"), target_os = "macos", feature = "webview-cef"))]
+pub type SelectedWebViewController = waterui_browser_cef::CefController;
+
+/// Fallback [`WebViewController`] when `waterui/webview` is unified without an
+/// engine feature enabled on `waterui-apple`.
+#[cfg(all(
+    waterui_feature = "webview",
+    not(any(feature = "webview", all(target_os = "macos", feature = "webview-cef")))
+))]
+pub type SelectedWebViewController = waterui_webview::UnavailableWebViewController;
+
+/// Returns the compile-time selected [`SelectedWebViewController`].
+#[cfg(feature = "webview")]
+#[must_use]
+pub const fn selected_controller() -> SelectedWebViewController {
+    AppleWebViewController
+}
+
+/// Returns the compile-time selected [`SelectedWebViewController`].
+#[cfg(all(not(feature = "webview"), target_os = "macos", feature = "webview-cef"))]
+#[must_use]
+pub fn selected_controller() -> SelectedWebViewController {
+    waterui_browser_cef::webview_controller()
+}
+
+/// Returns the compile-time selected [`SelectedWebViewController`].
+#[cfg(all(
+    waterui_feature = "webview",
+    not(any(feature = "webview", all(target_os = "macos", feature = "webview-cef")))
+))]
+#[must_use]
+pub const fn selected_controller() -> SelectedWebViewController {
+    waterui_webview::UnavailableWebViewController
+}
+
 /// The kit's spelling of an injection time.
+#[cfg(feature = "webview")]
 const fn injection_time(time: ScriptInjectionTime) -> web_kit::InjectionTime {
     match time {
         ScriptInjectionTime::DocumentStart => web_kit::InjectionTime::DocumentStart,
@@ -790,12 +879,17 @@ const fn injection_time(time: ScriptInjectionTime) -> web_kit::InjectionTime {
     }
 }
 
-/// A URL the event payloads carry: backend-emitted strings that do not
-/// parse are a bug loud enough to stop for, matching the FFI layer.
-fn parse_url(string: &str) -> Url {
-    string.parse().unwrap_or_else(|error| {
-        panic!("the web view backend emitted an unparseable URL {string:?}: {error}")
-    })
+/// A URL the event payloads carry. A string the web engine reports that does
+/// not parse is logged and answers `None`: the event it belongs to is dropped.
+#[cfg(feature = "webview")]
+fn parse_url(string: &str) -> Option<Url> {
+    match string.parse() {
+        Ok(url) => Some(url),
+        Err(error) => {
+            tracing::error!("the web view engine reported an unparseable URL {string:?}: {error}");
+            None
+        }
+    }
 }
 
 /// The leaf's layout face: `WuiWebViewComponent.sizeThatFits` — the
@@ -833,27 +927,51 @@ impl SubView for WebViewSubView {
     }
 }
 
-/// Installs the `webview` handler: `Native<WebView>` mounts the kit view the
-/// handle owns, keeping the `WebView` — and with it the event, navigation
-/// and signal subscriptions — alive for the leaf's life.
-pub fn install(dispatcher: &mut Dispatcher) {
-    dispatcher.register_native::<waterui_webview::WebView>(|webview, _ctx| {
-        let handle = webview.handle().downcast_ref::<WkWebViewHandle>().expect(
-            "a WebView leaf was handed a handle from another engine; the \
-                 WebViewController in this environment is not the Apple backend's",
-        );
-        let mut leaf = NativeLeaf::new(&**handle.controller().view(), WebViewSubView);
-        // The component owns the subscriptions that drive `can_go_back`,
-        // `can_go_forward` and the event signal; dropping it would leave a
-        // live view whose reactive state had gone dead.
-        leaf.keep(webview);
-        leaf
-    });
+fn realize_unavailable(ctx: &RenderContext<'_>) -> NativeLeaf {
+    let host = HostView::new(ctx.mtm(), cocoa_ui::Rect::ZERO);
+    NativeLeaf::new(&*host, WebViewSubView)
+}
+
+/// The `webview` realization: mounts the `WKWebView` opened from `open`, keeping
+/// the `WebView` — and with it the event, navigation and signal subscriptions —
+/// alive for the leaf's life.
+#[cfg(feature = "webview")]
+pub fn realize_web_view(open: waterui_webview::WebViewOpen, ctx: &RenderContext<'_>) -> NativeLeaf {
+    let Some(opened) = open.open_with(&selected_controller(), ctx.env()) else {
+        return realize_unavailable(ctx);
+    };
+    let mut leaf = NativeLeaf::new(&**opened.handle().controller().view(), WebViewSubView);
+    // The component owns the subscriptions that drive `can_go_back`,
+    // `can_go_forward` and the event signal; dropping it would leave a
+    // live view whose reactive state had gone dead.
+    leaf.keep(opened.into_webview());
+    leaf
+}
+
+/// The `webview-cef` realization on macOS: renders the CEF page directly as GPU
+/// content through `waterui-browser-cef`.
+#[cfg(all(not(feature = "webview"), target_os = "macos", feature = "webview-cef"))]
+pub fn realize_web_view(open: waterui_webview::WebViewOpen, ctx: &RenderContext<'_>) -> NativeLeaf {
+    let Some(opened) = open.open_with(&selected_controller(), ctx.env()) else {
+        return realize_unavailable(ctx);
+    };
+    ctx.render(waterui_browser_cef::webview(opened, ctx.env()))
+}
+
+/// Fallback realization when `waterui/webview` is active without an engine feature.
+#[cfg(all(
+    waterui_feature = "webview",
+    not(any(feature = "webview", all(target_os = "macos", feature = "webview-cef")))
+))]
+pub fn realize_web_view(open: waterui_webview::WebViewOpen, ctx: &RenderContext<'_>) -> NativeLeaf {
+    let _ = open.open_with(&selected_controller(), ctx.env());
+    realize_unavailable(ctx)
 }
 
 /// The `SchemeHandler` an `asset_origin` view registers — `AssetSchemeHandler`,
 /// routing through `assets::dispatch` so method enforcement and traversal
 /// refusal are the shared implementation's.
+#[cfg(feature = "webview")]
 fn asset_scheme(server: &assets::AssetServer) -> web_kit::SchemeHandler {
     let server = Arc::clone(server);
     web_kit::SchemeHandler {
@@ -879,22 +997,10 @@ fn asset_scheme(server: &assets::AssetServer) -> web_kit::SchemeHandler {
     }
 }
 
-/// Installs the platform `WebViewController` into `env` when the application
-/// left the slot empty — the late fill `waterui_swift_install_webview` /
-/// `installWebViewController` performed, so an application bundling its own
-/// engine keeps the controller it installed during `app(env)`.
-///
-pub fn install_service(env: &mut Environment) {
-    if env.get::<waterui_webview::WebViewController>().is_none() {
-        env.insert(waterui_webview::WebViewController::new(
-            AppleWebViewController,
-        ));
-    }
-}
-
 /// The `scheme://host[:port]` candidate `frame_may_use_bridge` matches —
 /// `WebViewWrapper.frameMayUseBridge`'s formatting: the port only when the
 /// engine reports a non-default one.
+#[cfg(feature = "webview")]
 fn origin_candidate(scheme: &str, host: &str, port: i64) -> String {
     if port == 0 {
         format!("{scheme}://{host}")
@@ -903,7 +1009,7 @@ fn origin_candidate(scheme: &str, host: &str, port: i64) -> String {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "webview"))]
 mod tests {
     use super::*;
 

@@ -1,6 +1,7 @@
 //! Phase 1 unit tests for the persistent retained render tree.
 
 use super::{MinimalTestTheme, test_environment, test_renderer};
+use crate::animation::PerpetualAnimation;
 use crate::renderer::{ContainerNode, NodeCore, RenderContext, RenderNode, TextNode};
 use core::cell::{Cell, RefCell};
 use kurbo::{Affine, Rect};
@@ -27,15 +28,22 @@ use waterui_text::styled::StyledStr;
 fn text_node<E: crate::text::TextEngine>(content: &'static str) -> RenderNode<E> {
     let content = Computed::constant(StyledStr::plain(content));
     let alignment = Computed::constant(HorizontalAlignment::Leading);
+    let line_limit = Computed::constant(None);
     RenderNode::Text(Box::new(TextNode {
         memo_gate: Cell::default(),
         memo_slots: RefCell::default(),
         accessibility_identity: Rc::new(()),
         core: NodeCore::detached(),
-        _guards: [content.watch(|_| {}), alignment.watch(|_| {})],
+        _guards: [
+            content.watch(|_| {}),
+            alignment.watch(|_| {}),
+            line_limit.watch(|_| {}),
+        ],
         content,
         alignment,
-        line_limit: None,
+        line_limit,
+        selectable: Computed::constant(false),
+        selection_slot: Rc::new(RefCell::new(crate::renderer::TextSelectionSlot::default())),
         layout_dirty: Rc::new(Cell::new(false)),
         geometry: None,
         tap_span_targets: RefCell::default(),
@@ -43,6 +51,7 @@ fn text_node<E: crate::text::TextEngine>(content: &'static str) -> RenderNode<E>
 }
 
 #[test]
+#[cfg(hydrolysis_gpu_painter)]
 fn render_node_container_lays_out_and_flushes_text() {
     let env = test_environment();
     let mut renderer = test_renderer();
@@ -60,7 +69,6 @@ fn render_node_container_lays_out_and_flushes_text() {
         #[cfg(feature = "accessibility")]
         accessibility_child_env: None,
         placed: Vec::new(),
-        #[cfg(feature = "accessibility")]
         geometry: None,
         layout_dirty: Rc::new(Cell::new(false)),
         _guards: Vec::new(),
@@ -122,7 +130,6 @@ fn geometry_static_flush_reuses_cached_placement() {
         #[cfg(feature = "accessibility")]
         accessibility_child_env: None,
         placed: Vec::new(),
-        #[cfg(feature = "accessibility")]
         geometry: None,
         layout_dirty: Rc::new(Cell::new(false)),
         _guards: Vec::new(),
@@ -165,6 +172,7 @@ fn geometry_static_flush_reuses_cached_placement() {
 }
 
 #[test]
+#[cfg(hydrolysis_gpu_painter)]
 fn opacity_wrapper_builds_and_flushes_via_dsl() {
     let env = test_environment();
     let mut renderer = test_renderer();
@@ -199,6 +207,44 @@ fn opacity_wrapper_builds_and_flushes_via_dsl() {
 }
 
 #[test]
+#[cfg(feature = "accessibility")]
+fn window_accessibility_root_tracks_logical_viewport() {
+    let env = test_environment();
+    let mut renderer = test_renderer();
+    let bounds = Rect::new(0.0, 0.0, 220.0, 200.0);
+    renderer.begin_rebuild_frame();
+    renderer.capture_window_tree(
+        AnyView::new(waterui_text::text("Visible content")),
+        &env,
+        bounds,
+        Affine::scale(2.0),
+        Affine::IDENTITY,
+    );
+    renderer.finish_rebuild_frame();
+    let update = renderer
+        .take_accessibility_tree_update()
+        .expect("initial tree");
+    let root_id = update.tree.as_ref().expect("tree metadata").root;
+    let root = update.nodes.iter().find(|(id, _)| *id == root_id).unwrap();
+    assert_eq!(
+        root.1.bounds(),
+        Some(accesskit::Rect::new(0.0, 0.0, 220.0, 200.0))
+    );
+
+    let resized = Rect::new(0.0, 0.0, 360.0, 480.0);
+    assert!(renderer.flush_window_tree(&env, resized, Affine::scale(2.0), Affine::IDENTITY));
+    let update = renderer
+        .take_accessibility_tree_update()
+        .expect("resized tree");
+    let root = update.nodes.iter().find(|(id, _)| *id == root_id).unwrap();
+    assert_eq!(
+        root.1.bounds(),
+        Some(accesskit::Rect::new(0.0, 0.0, 360.0, 480.0))
+    );
+}
+
+#[test]
+#[cfg(hydrolysis_gpu_painter)]
 fn capture_window_tree_renders_mixed_widgets() {
     let env = test_environment();
     let mut renderer = test_renderer();
@@ -221,6 +267,7 @@ fn capture_window_tree_renders_mixed_widgets() {
 }
 
 #[test]
+#[cfg(hydrolysis_gpu_painter)]
 fn flush_window_tree_reuses_retained_tree() {
     let env = test_environment();
     let mut renderer = test_renderer();
@@ -298,13 +345,13 @@ fn reactive_size_change_reflows_via_refresh_not_rebuild() {
     use core::time::Duration;
     use std::time::Instant;
     use waterui::prelude::Color;
-    use waterui::reactive::binding;
+    use waterui::reactive::Binding;
     use waterui::text;
     use waterui_core::Str;
     use waterui_core::handler::AnyViewBuilder;
     use waterui_layout::stack::hstack;
 
-    let label = binding(Str::from("x"));
+    let label = Binding::container(Str::from("x"));
     let builder = {
         let label = label.clone();
         AnyViewBuilder::<AnyView>::new(move || {
@@ -409,7 +456,7 @@ fn text_field_value_display_stays_live() {
     use waterui_core::Str;
     use waterui_core::handler::AnyViewBuilder;
 
-    let value = binding(Str::from("AAA"));
+    let value = binding::<Str>(Str::from("AAA"));
     let builder = {
         let value = value.clone();
         AnyViewBuilder::<AnyView>::new(move || {
@@ -611,7 +658,7 @@ fn render_tree_chart_switch_snapshot() {
     eprintln!("wrote /tmp/waterui_tree_switch_before.png and /tmp/waterui_tree_switch_after.png");
 }
 
-/// The exact chart case: a `watch`-driven swap between two `Canvas` (`SceneView`)
+/// The exact chart case: a `watch`-driven swap between two `Canvas`
 /// charts — the effect-slot path where a swap could render the previous scene. On the render-tree path the
 /// switch must visibly take effect (red -> blue scene), proving the `SceneView`
 /// `SceneView` fixed (the patched node is re-dispatched in isolation).
@@ -621,10 +668,10 @@ fn render_tree_scene_view_switch_snapshot() {
     use std::time::Instant;
     use waterui::ViewExt as _;
     use waterui::reactive::binding;
-    use waterui_canvas::Canvas;
     use waterui_core::dynamic::watch;
     use waterui_core::handler::AnyViewBuilder;
     use waterui_core::layout::{Point, Rect, Size as LayoutSize};
+    use waterui_graphics::canvas::Canvas;
     use waterui_graphics::color::Srgb;
 
     fn write_png(path: &std::path::Path, width: u32, height: u32, rgba: Vec<u8>) {
@@ -635,9 +682,11 @@ fn render_tree_scene_view_switch_snapshot() {
 
     fn canvas_box(r: u8, g: u8, b: u8) -> AnyView {
         AnyView::new(
-            Canvas::new(move |ctx| {
-                ctx.set_fill_style(Srgb::new_u8(r, g, b));
-                ctx.fill_rect(Rect::new(Point::zero(), LayoutSize::new(150.0, 150.0)));
+            Canvas::new(move |cx| {
+                cx.fill(
+                    Rect::new(Point::zero(), LayoutSize::new(150.0, 150.0)),
+                    Srgb::new_u8(r, g, b).resolve(),
+                );
             })
             .size(150.0, 150.0),
         )
@@ -990,17 +1039,16 @@ fn render_tree_grid_snapshot() {
     }
 
     fn screen() -> AnyView {
-        use waterui::layout::grid::{grid, row};
         use waterui::prelude::*;
         fn cell(label: &str) -> impl View {
-            button(label.to_owned()).width(92.0)
+            button(label.to_owned()).action(|| {}).width(92.0)
         }
         let controls = grid(
             3,
             [
-                row((cell("Bar"), cell("Line"), cell("Pie"))),
-                row((cell("Scatter"), cell("Candle"), cell("Depth"))),
-                row((cell("Heatmap"), cell("Contour"), cell("Radar"))),
+                grid_row((cell("Bar"), cell("Line"), cell("Pie"))),
+                grid_row((cell("Scatter"), cell("Candle"), cell("Depth"))),
+                grid_row((cell("Heatmap"), cell("Contour"), cell("Radar"))),
             ],
         )
         .spacing(10.0);
@@ -1087,6 +1135,196 @@ fn lifecycle_hooks_fire_after_first_flush_and_on_drop() {
     );
 }
 
+#[test]
+fn task_dropped_without_mounting_never_runs() {
+    use core::cell::Cell;
+    use std::rc::Rc;
+    use waterui_text::text;
+
+    let invoked = Rc::new(Cell::new(false));
+    let view = text("Unmounted").task({
+        let invoked = Rc::clone(&invoked);
+        move || {
+            invoked.set(true);
+            async {}
+        }
+    });
+    drop(view);
+    assert!(
+        !invoked.get(),
+        "constructing and dropping a view with .task(..) without mounting must never invoke it"
+    );
+}
+
+#[test]
+fn task_starts_on_appear_extracts_state_and_cancels_on_disappear() {
+    use core::cell::Cell;
+    use core::future::pending;
+    use nami::Binding;
+    use std::rc::Rc;
+    use waterui_core::extract::State;
+    use waterui_text::text;
+
+    use super::ParkedRunnables;
+
+    struct CancelFlag(Rc<Cell<bool>>);
+    impl Drop for CancelFlag {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    let started = Rc::new(Cell::new(false));
+    let cancelled = Rc::new(Cell::new(false));
+    let counter = Binding::i32(0);
+
+    let view = AnyView::new(
+        text("Tasked")
+            .task({
+                let started = Rc::clone(&started);
+                let cancelled = Rc::clone(&cancelled);
+                move |State(counter): State<Binding<i32>>| async move {
+                    let _cancel = CancelFlag(cancelled);
+                    started.set(true);
+                    counter.set(42);
+                    pending::<()>().await;
+                }
+            })
+            .state(&counter),
+    );
+
+    let env = test_environment();
+    let mut renderer = test_renderer();
+    let bounds = Rect::new(0.0, 0.0, 200.0, 120.0);
+
+    renderer.prepare_window_tree(view, &env);
+    env.get::<ParkedRunnables>()
+        .expect("test_environment installs ParkedRunnables")
+        .drain();
+    assert!(
+        !started.get() && counter.snapshot() == 0,
+        ".task(..) must not start before the view appears"
+    );
+
+    renderer.reset_scene();
+    renderer.begin_rebuild_frame();
+    renderer.capture_window_tree(
+        AnyView::new(()),
+        &env,
+        bounds,
+        Affine::IDENTITY,
+        Affine::IDENTITY,
+    );
+    renderer.finish_rebuild_frame();
+    env.get::<ParkedRunnables>()
+        .expect("test_environment installs ParkedRunnables")
+        .drain();
+
+    assert!(
+        started.get() && counter.snapshot() == 42,
+        ".task(..) must start on appear and extract State<T>"
+    );
+    assert!(
+        !cancelled.get(),
+        "a pending .task(..) must remain alive while the view is mounted"
+    );
+
+    drop(renderer);
+    env.get::<ParkedRunnables>()
+        .expect("test_environment installs ParkedRunnables")
+        .drain();
+    assert!(
+        cancelled.get(),
+        "dropping/unmounting the view must cancel its running .task(..) future"
+    );
+}
+
+#[test]
+fn task_for_restarts_on_key_change_cancelling_in_flight_before_next() {
+    use core::future::pending;
+    use nami::Binding;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use waterui_core::extract::State;
+    use waterui_text::text;
+
+    use super::ParkedRunnables;
+
+    struct CancelGuard(i32, Rc<RefCell<Vec<String>>>);
+    impl Drop for CancelGuard {
+        fn drop(&mut self) {
+            self.1.borrow_mut().push(format!("drop:{}", self.0));
+        }
+    }
+
+    let key = Binding::i32(1);
+    let recorded = Binding::i32(0);
+    let events = Rc::new(RefCell::new(Vec::new()));
+
+    let view = AnyView::new(
+        text("Keyed")
+            .task_for(&key, {
+                let events = Rc::clone(&events);
+                move |k: i32, State(recorded): State<Binding<i32>>| {
+                    let events = Rc::clone(&events);
+                    async move {
+                        let _guard = CancelGuard(k, Rc::clone(&events));
+                        events.borrow_mut().push(format!("start:{k}"));
+                        recorded.set(k * 100);
+                        pending::<()>().await;
+                    }
+                }
+            })
+            .state(&recorded),
+    );
+
+    let env = test_environment();
+    let mut renderer = test_renderer();
+    let bounds = Rect::new(0.0, 0.0, 200.0, 120.0);
+
+    renderer.prepare_window_tree(view, &env);
+    env.get::<ParkedRunnables>()
+        .expect("test_environment installs ParkedRunnables")
+        .drain();
+    assert!(
+        events.borrow().is_empty(),
+        ".task_for(..) must not start before the view appears"
+    );
+
+    renderer.reset_scene();
+    renderer.begin_rebuild_frame();
+    renderer.capture_window_tree(
+        AnyView::new(()),
+        &env,
+        bounds,
+        Affine::IDENTITY,
+        Affine::IDENTITY,
+    );
+    renderer.finish_rebuild_frame();
+    env.get::<ParkedRunnables>()
+        .expect("test_environment installs ParkedRunnables")
+        .drain();
+
+    assert_eq!(*events.borrow(), vec!["start:1"]);
+    assert_eq!(recorded.snapshot(), 100);
+
+    key.set(2);
+    env.get::<ParkedRunnables>()
+        .expect("test_environment installs ParkedRunnables")
+        .drain();
+    assert_eq!(*events.borrow(), vec!["start:1", "drop:1", "start:2"]);
+    assert_eq!(recorded.snapshot(), 200);
+
+    drop(renderer);
+    env.get::<ParkedRunnables>()
+        .expect("test_environment installs ParkedRunnables")
+        .drain();
+    assert_eq!(
+        *events.borrow(),
+        vec!["start:1", "drop:1", "start:2", "drop:2"]
+    );
+}
+
 /// A Snackbar-style entrance keeps its hidden target through the first animated
 /// signal sample, then changes that target from `on_appear`. This must create an
 /// active animation instead of binding the already-settled value on the first
@@ -1124,7 +1362,7 @@ fn lifecycle_appear_updates_animate_after_initial_signal_binding() {
         0.0
     );
     assert!(
-        !renderer.animations_active(),
+        !renderer.motions_active(PerpetualAnimation::Counts),
         "building alone must not start an entrance animation"
     );
 
@@ -1145,8 +1383,10 @@ fn lifecycle_appear_updates_animate_after_initial_signal_binding() {
         opacity.snapshot(),
         1.0
     );
+    // The opacity is an engine-run motion (water-rs/waterui#2203): its
+    // track runs on the engine's clock, not as a host animation slot.
     assert!(
-        renderer.animations_active(),
+        renderer.motions_active(PerpetualAnimation::Counts),
         "the post-bind target update must leave the entrance animation active"
     );
 }
@@ -1157,6 +1397,7 @@ fn lifecycle_appear_updates_animate_after_initial_signal_binding() {
 /// same runtime alive (it is pruned only when its node is dropped), so the filter
 /// mount survives across frames without a cursor-bound effect slot.
 #[test]
+#[cfg(hydrolysis_gpu_painter)]
 fn applied_filter_renders_through_retained_tree() {
     fn blurred_box() -> AnyView {
         use waterui::prelude::*;
@@ -1312,6 +1553,19 @@ fn menu_picker_draws_its_label_above_the_value() {
         label_band.0 >= field.y0 && value_band.1 <= field.y1,
         "both text bands must lie inside the field {field:?}"
     );
+    // The label's run starts where the value's does: flush with the content's
+    // leading edge, not centred over the field (water-rs/waterui#4126).
+    let origins: Vec<_> = labelled
+        .renderer()
+        .painted_scene()
+        .glyph_runs()
+        .map(|(transform, _)| transform * kurbo::Point::ORIGIN)
+        .collect();
+    assert_eq!(origins.len(), 2, "one run per drawn text: {origins:?}");
+    assert!(
+        (origins[0].x - origins[1].x).abs() < 0.5,
+        "the label and the value share a leading edge, got {origins:?}"
+    );
 
     let mut hidden = mount_labelled(true);
     let result = hidden.pump_at(true, Instant::now());
@@ -1460,6 +1714,178 @@ fn radio_picker_draws_its_label_above_the_option_rows() {
             .count(),
         1,
         "a hidden label still names the group's single node exactly once"
+    );
+}
+
+#[cfg(feature = "accessibility")]
+#[test]
+fn wheel_picker_renders_and_handles_scroll_and_click() {
+    use accesskit::Role;
+    use std::time::Instant;
+    use waterui::reactive::binding;
+    use waterui_core::handler::AnyViewBuilder;
+    use waterui_form::picker::picker;
+    use waterui_layout::stack::vstack;
+    use waterui_text::text;
+
+    let selection = binding(1i32);
+    let selection_for_view = selection.clone();
+    let builder = AnyViewBuilder::<AnyView>::new(move || {
+        AnyView::new(vstack((picker(
+            "Size",
+            vec![
+                text("Small").tag(0i32),
+                text("Medium").tag(1i32),
+                text("Large").tag(2i32),
+            ],
+            &selection_for_view,
+        )
+        .wheel(),)))
+    });
+    let mut runtime = crate::HeadlessRuntime::new_for_tests(
+        test_environment(),
+        builder,
+        320,
+        240,
+        MinimalTestTheme::default(),
+    );
+    let result = runtime.pump_at(true, Instant::now());
+    let update = result
+        .tree_update()
+        .expect("the wheel picker must publish a tree");
+    let (_, wheel_node) = update
+        .nodes
+        .iter()
+        .find(|(_, node)| node.role() == Role::ListBox && node.label() == Some("Size"))
+        .expect("the wheel picker's ListBox node must exist");
+    assert_eq!(wheel_node.value(), Some("Medium"));
+    let bounds = wheel_node
+        .bounds()
+        .expect("the wheel picker node must carry bounds");
+    let center_x = crate::num_cast::f64_as_f32(f64::midpoint(bounds.x0, bounds.x1));
+    let center_y = crate::num_cast::f64_as_f32(f64::midpoint(bounds.y0, bounds.y1));
+
+    // Scrolling down (negative dy) advances from Medium (1) to Large (2).
+    runtime.push_input_event(crate::platform::InputEvent::Scroll {
+        x: center_x,
+        y: center_y,
+        dx: 0.0,
+        dy: -1.0,
+        is_line_delta: true,
+    });
+    let _ = runtime.pump_at(false, Instant::now());
+    assert_eq!(selection.snapshot(), 2);
+
+    // Scrolling up (positive dy) steps back from Large (2) to Medium (1).
+    runtime.push_input_event(crate::platform::InputEvent::Scroll {
+        x: center_x,
+        y: center_y,
+        dx: 0.0,
+        dy: 1.0,
+        is_line_delta: true,
+    });
+    let _ = runtime.pump_at(false, Instant::now());
+    assert_eq!(selection.snapshot(), 1);
+}
+
+#[cfg(feature = "accessibility")]
+#[test]
+fn wheel_picker_records_drum_and_selection_band_chromes() {
+    use core::cell::RefCell;
+    use core::time::Duration;
+    use std::rc::Rc;
+    use std::time::Instant;
+    use waterui::reactive::binding;
+    use waterui_animation::animation::Animation;
+    use waterui_core::handler::AnyViewBuilder;
+    use waterui_form::picker::picker;
+    use waterui_graphics::color::Color;
+    use waterui_layout::stack::vstack;
+    use waterui_text::text;
+
+    use crate::theme::{
+        Chrome, CornerShape, Custom, FocusIndicator, Motion, PressFeedback, StateLayer, Surface,
+        WheelPickerLayout, WheelPickerLook,
+    };
+
+    let drum_frames: Rc<RefCell<Vec<kurbo::Rect>>> = Rc::new(RefCell::new(Vec::new()));
+    let band_frames: Rc<RefCell<Vec<kurbo::Rect>>> = Rc::new(RefCell::new(Vec::new()));
+    let drum_frames_hook = Rc::clone(&drum_frames);
+    let band_frames_hook = Rc::clone(&band_frames);
+
+    let motion = Motion::uniform(Animation::linear(Duration::ZERO));
+    let drum_chrome = Chrome::new(
+        Surface::clear(CornerShape::radius(12.0).continuous()),
+        StateLayer::new(Color::transparent()),
+        PressFeedback::new(),
+        FocusIndicator::Tint,
+        motion.clone(),
+    )
+    .custom(Custom::new((), move |_recorder, frame, ()| {
+        drum_frames_hook.borrow_mut().push(frame);
+    }));
+    let band_chrome = Chrome::new(
+        Surface::clear(CornerShape::radius(8.0).continuous()),
+        StateLayer::new(Color::transparent()),
+        PressFeedback::new(),
+        FocusIndicator::Tint,
+        motion,
+    )
+    .pointer_only()
+    .custom(Custom::new((), move |_recorder, frame, ()| {
+        band_frames_hook.borrow_mut().push(frame);
+    }));
+    let look = WheelPickerLook::new(
+        drum_chrome,
+        band_chrome,
+        WheelPickerLayout {
+            min_width: 160.0,
+            row_height: 32.0,
+            visible_rows: 5,
+            horizontal_inset: 16.0,
+            label_spacing: 6.0,
+            highlight_inset: 8.0,
+        },
+    );
+
+    let selection = binding(0i32);
+    let builder = AnyViewBuilder::<AnyView>::new(move || {
+        AnyView::new(vstack((picker(
+            "Theme",
+            vec![text("One").tag(0i32), text("Two").tag(1i32)],
+            &selection,
+        )
+        .wheel(),)))
+    });
+    let mut runtime = crate::HeadlessRuntime::new_for_tests(
+        test_environment(),
+        builder,
+        320,
+        240,
+        MinimalTestTheme::default().with_wheel_picker_look(look),
+    );
+    let _ = runtime.pump_at(true, Instant::now());
+
+    let recorded_drums = drum_frames.borrow();
+    let recorded_bands = band_frames.borrow();
+    assert!(
+        !recorded_drums.is_empty(),
+        "wheel picker drum Chrome custom part must be recorded"
+    );
+    assert!(
+        !recorded_bands.is_empty(),
+        "wheel picker selection_band Chrome custom part must be recorded"
+    );
+    let drum_rect = recorded_drums[0];
+    let band_rect = recorded_bands[0];
+    assert!(
+        (band_rect.x0 - (drum_rect.x0 + 8.0)).abs() < 1e-3
+            && (drum_rect.x1 - band_rect.x1 - 8.0).abs() < 1e-3,
+        "selection band must be inset by highlight_inset ({band_rect:?} inside {drum_rect:?})"
+    );
+    assert!(
+        (band_rect.height() - 32.0).abs() < 1e-3,
+        "selection band height must equal row_height ({band_rect:?})"
     );
 }
 

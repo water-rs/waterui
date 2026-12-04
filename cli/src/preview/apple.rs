@@ -3,31 +3,41 @@
 //!
 //! Builds the managed Apple preview package — the generated binary that
 //! calls `waterui_apple::preview::run` — with one cargo invocation in the
-//! shared runtime's target directory, then execs it with the run
+//! shared runtime's target directory, then runs it with the run
 //! configuration. The render happens inside the generated process: no
 //! TCP, no support app. The package is the same for both platforms; only
 //! the target differs: `aarch64-apple-darwin` renders the `AppKit`
-//! realization, `aarch64-apple-ios-macabi` the `UIKit` one through Mac
-//! Catalyst, exec'd on this Mac with no simulator.
+//! realization directly on macOS, and `aarch64-apple-ios-sim` renders the
+//! `UIKit` realization headlessly against the installed Xcode iOS Simulator
+//! runtime without booting `CoreSimulator` or creating any macOS window.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::Output;
+use std::time::{Duration, Instant};
+
+mod staging;
 
 use askama::Template;
-use eyre::{Context as _, Result, bail};
+use eyre::{Context as _, Result};
 
-use crate::apple::dynamic_runtime;
 use crate::apple::platform::apple_rust_build;
 use crate::artifact_symbols::ArtifactSymbols;
-use crate::build::{BuildOptions, BuildProgress, RustDynamicLibraries};
+use crate::build::{BuildOptions, BuildProgress};
 use crate::platform::{TargetBackend, TargetPlatform};
+use crate::preview::hydrolysis::scenario_frame_path;
+use crate::preview::ios_sim::{IosSimPreviewLaunch, run_ios_sim_preview};
 use crate::preview::run::{self, absolute_output_path, expect_nonempty_output, write_run_config};
-use crate::preview::{PreviewSource, PreviewTargetTemplate};
+use crate::preview::{
+    PreviewScenario, PreviewSource, PreviewTargetTemplate, effective_preview_frame,
+    encode_raw_frame_stream_to_mp4,
+};
 use crate::project::Project;
 use crate::project_model::assets;
-use cargo_toml::Manifest as CargoManifest;
+use crate::toolchain::Host;
 
-use waterui_preview_protocol::run::{PreviewRunConfig, PreviewRunMode};
+use waterui_preview_protocol::run::{
+    PreviewColorScheme, PreviewRunConfig, PreviewRunMode, VideoCaptureConfig,
+};
 
 /// Request for Apple in-process preview rendering.
 #[derive(Debug, Clone)]
@@ -37,7 +47,7 @@ pub struct ApplePreviewRequest<'a> {
     /// Path to the project to preview.
     pub project_path: &'a Path,
     /// The Apple target the preview binary builds for:
-    /// `TargetPlatform::MacOS` or `TargetPlatform::MacCatalyst`.
+    /// `TargetPlatform::MacOS` or `TargetPlatform::IOSSimulator`.
     pub platform: TargetPlatform,
     /// Source used to produce the preview view.
     pub source: PreviewSource<'a>,
@@ -45,9 +55,18 @@ pub struct ApplePreviewRequest<'a> {
     pub width: f32,
     /// Preview height in logical pixels.
     pub height: f32,
+    /// Whether the caller explicitly set `--frame` (overriding any frame size
+    /// declared on `#[preview(width = ..., height = ...)]`).
+    pub explicit_frame: bool,
     /// How long a capture waits for the content its views owe — a decoding
     /// image, a `Suspense` future — before the preview fails naming them.
     pub content_deadline: Duration,
+    /// Optional color scheme override (`None` follows the host default).
+    pub color_scheme: Option<PreviewColorScheme>,
+    /// Display scale factor applied to the captured image.
+    pub scale: f32,
+    /// Capture extended-dynamic-range HDR output (`--hdr`).
+    pub hdr: bool,
     /// Optional sccache binary path.
     pub sccache_path: Option<PathBuf>,
     /// Optional build progress sink.
@@ -83,8 +102,8 @@ async fn stage_apple_preview_resources(
     symbols: &ArtifactSymbols,
 ) -> Result<()> {
     let resources_dir = project.apple_preview_crate_path().join("resources");
-    let manifest =
-        assets::stage_project_assets_for_apple(project, &resources_dir, symbols, false).await?;
+    let manifest = assets::plan_library_resources(project, symbols, false).await?;
+    assets::write_library_resources(&manifest, &resources_dir).await?;
 
     let mut resolved_fonts = {
         let font_manifest = project.apple_crate_path().join("Cargo.toml");
@@ -92,41 +111,11 @@ async fn stage_apple_preview_resources(
             assets::scan_fonts(project, &font_manifest, &[platform.font_platform()]).await?;
         assets::resolve_fonts(project.host(), font_declarations).await?
     };
-    resolved_fonts.extend(assets::scan_project_font_assets(&manifest)?);
+    resolved_fonts.extend(assets::cached_project_fonts(project, &manifest).await?);
     if resolved_fonts.is_empty() {
         return Ok(());
     }
     assets::copy_fonts(&resolved_fonts, &resources_dir.join("fonts")).await
-}
-
-/// The preview binary links the project's `dev` feature — which must enable
-/// `waterui/dynamic_linking` — so the runtime symbols it resolves come from
-/// the shared dylib it is staged beside.
-///
-/// # Errors
-/// Returns an error when the project does not declare the feature the preview
-/// build requires.
-async fn ensure_project_dev_feature_for_preview(project: &Project) -> Result<()> {
-    let manifest_path = project.root().join("Cargo.toml");
-    let manifest = smol::unblock(move || CargoManifest::from_path(&manifest_path)).await?;
-    let Some(dev_features) = manifest.features.get("dev") else {
-        bail!(
-            "Preview requires `{}/dev` feature. Add `[features] dev = [\"waterui/dynamic_linking\"]` to {}",
-            project.crate_name().as_str(),
-            project.root().join("Cargo.toml").display()
-        );
-    };
-    if !dev_features
-        .iter()
-        .any(|feature| feature == "waterui/dynamic_linking")
-    {
-        bail!(
-            "Preview requires `{}/dev` to include `waterui/dynamic_linking`. Update {}",
-            project.crate_name().as_str(),
-            project.root().join("Cargo.toml").display()
-        );
-    }
-    Ok(())
 }
 
 /// The Apple preview binary [`build_preview_with_apple`] built, with its
@@ -134,7 +123,30 @@ async fn ensure_project_dev_feature_for_preview(project: &Project) -> Result<()>
 #[derive(Debug)]
 pub struct ApplePreviewBinary {
     project: Project,
+    platform: TargetPlatform,
     executable: PathBuf,
+    effective_frame: (f32, f32),
+}
+
+/// Options for executing a built [`ApplePreviewBinary`].
+#[derive(Debug, Clone)]
+pub struct ApplePreviewRenderOptions<'a> {
+    /// Preview width in logical pixels.
+    pub width: f32,
+    /// Preview height in logical pixels.
+    pub height: f32,
+    /// How long a capture waits for owed content.
+    pub content_deadline: Duration,
+    /// Optional color-scheme override.
+    pub color_scheme: Option<PreviewColorScheme>,
+    /// Capture scale factor.
+    pub scale: f32,
+    /// Capture extended-dynamic-range HDR output (`--hdr`).
+    pub hdr: bool,
+    /// Destination PNG path for single-image captures.
+    pub output_path: &'a Path,
+    /// Optional scenario timeline (PNG frames and/or hardware-encoded MP4 video).
+    pub scenario: Option<&'a PreviewScenario>,
 }
 
 impl ApplePreviewBinary {
@@ -146,39 +158,149 @@ impl ApplePreviewBinary {
 
     /// Execute the binary in the preview package's directory with the run
     /// configuration it reads from `WATERUI_PREVIEW_RUN_CONFIG`, and check
-    /// it wrote the PNG to `output_path`.
+    /// it wrote the PNG (or scenario frames / hardware-encoded MP4 video).
     ///
     /// # Errors
     ///
     /// Returns an error when the run configuration cannot be written, the
-    /// binary fails, or the image was not produced.
-    pub async fn render(
-        &self,
-        width: f32,
-        height: f32,
-        content_deadline: Duration,
-        output_path: &Path,
-    ) -> Result<()> {
-        let output_path = absolute_output_path(self.project.host(), output_path);
-        let crate_dir = self.project.apple_preview_crate_path();
-        let run_config = PreviewRunConfig::new(
+    /// binary fails, an expected output was not produced, or video encoding fails.
+    pub async fn render(&self, options: ApplePreviewRenderOptions<'_>) -> Result<()> {
+        let ApplePreviewRenderOptions {
             width,
             height,
-            PreviewRunMode::Image {
-                output: output_path.clone(),
-            },
             content_deadline,
+            color_scheme,
+            scale,
+            hdr,
+            output_path,
+            scenario,
+        } = options;
+        let host = self.project.host();
+        let crate_dir = self.project.apple_preview_crate_path();
+        let video_target = scenario
+            .and_then(PreviewScenario::video)
+            .map(|video| -> Result<_> {
+                let raw_dir = tempfile::tempdir()
+                    .wrap_err("Failed to create temp dir for preview video frames")?;
+                let raw_path = raw_dir.path().join("frames.wuirf");
+                let output = absolute_output_path(host, video.output_path());
+                Ok((raw_dir, raw_path, output, video.fps()))
+            })
+            .transpose()?;
+        let mode = scenario.map_or_else(
+            || PreviewRunMode::Image {
+                output: absolute_output_path(host, output_path),
+            },
+            |scenario| PreviewRunMode::Scenario {
+                output_dir: scenario
+                    .output_dir()
+                    .map(|dir| absolute_output_path(host, dir)),
+                captures_ms: scenario.captures_ms().to_vec(),
+                events: scenario.events().to_vec(),
+                video: video_target.as_ref().map(|(_, raw_path, _, fps)| {
+                    VideoCaptureConfig::new(raw_path.clone(), *fps)
+                        .with_duration_ms(scenario.duration_ms())
+                }),
+            },
         );
+        let run_config = PreviewRunConfig::new(width, height, mode, content_deadline)
+            .with_optional_color_scheme(color_scheme)
+            .with_scale(scale)
+            .with_hdr(hdr);
         let run_config_path = write_run_config(&crate_dir, &run_config).await?;
-        run::run_preview_binary(
-            self.project.host(),
-            &crate_dir,
-            &self.executable,
-            &run_config_path,
-            "Apple preview",
-        )
-        .await?;
-        expect_nonempty_output(&output_path, "the Apple preview binary's PNG").await
+        let process_started = Instant::now();
+        let fps = video_target.as_ref().map(|(_, _, _, fps)| *fps);
+        let output = self
+            .execute_preview_binary(
+                host,
+                &crate_dir,
+                &run_config_path,
+                width,
+                height,
+                scale,
+                fps,
+            )
+            .await?;
+        tracing::info!(
+            phase = "process",
+            elapsed_ms = process_started.elapsed().as_millis(),
+            "Apple preview phase"
+        );
+        for line in String::from_utf8_lossy(&output.stderr).lines() {
+            tracing::info!("{line}");
+        }
+        match run_config.mode() {
+            PreviewRunMode::Image { output } => {
+                expect_nonempty_output(output, "the Apple preview binary's PNG").await?;
+            }
+            PreviewRunMode::Scenario {
+                output_dir,
+                captures_ms,
+                ..
+            } => {
+                if let Some(output_dir) = output_dir {
+                    for capture_ms in captures_ms {
+                        let frame_path = scenario_frame_path(output_dir, *capture_ms);
+                        expect_nonempty_output(&frame_path, "scenario frame").await?;
+                    }
+                }
+            }
+            PreviewRunMode::Semantic { .. } => {
+                unreachable!("Apple preview only runs image or scenario modes")
+            }
+        }
+        if let Some((_raw_dir, raw_path, video_output, _)) = video_target {
+            let video_output_for_encode = video_output.clone();
+            let _ = smol::unblock(move || {
+                encode_raw_frame_stream_to_mp4(&raw_path, &video_output_for_encode)
+            })
+            .await?;
+            expect_nonempty_output(&video_output, "preview video").await?;
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards launch geometry and run config to the platform runner"
+    )]
+    async fn execute_preview_binary(
+        &self,
+        host: &Host,
+        crate_dir: &Path,
+        run_config_path: &Path,
+        width: f32,
+        height: f32,
+        scale: f32,
+        fps: Option<u32>,
+    ) -> Result<Output> {
+        match self.platform {
+            TargetPlatform::IOSSimulator => {
+                run_ios_sim_preview(
+                    host,
+                    IosSimPreviewLaunch {
+                        working_dir: crate_dir,
+                        binary_path: &self.executable,
+                        run_config_path,
+                        width,
+                        height,
+                        scale,
+                        fps,
+                    },
+                )
+                .await
+            }
+            _ => {
+                run::run_preview_binary(
+                    host,
+                    crate_dir,
+                    &self.executable,
+                    run_config_path,
+                    "Apple preview",
+                )
+                .await
+            }
+        }
     }
 }
 
@@ -199,7 +321,6 @@ pub async fn build_preview_with_apple(
     // scan reads, and its build already lives in the shared target
     // directory.
     project.scaffold_apple_companion().await?;
-    ensure_project_dev_feature_for_preview(&project).await?;
     project.scaffold_apple_preview_companion().await?;
     write_apple_preview_target(&project, &request.source).await?;
 
@@ -216,6 +337,7 @@ pub async fn build_preview_with_apple(
     if let Some(progress) = request.progress {
         options = options.with_progress(progress);
     }
+    let build_started = Instant::now();
     let built = apple_rust_build(
         &project,
         project.apple_preview_crate_path(),
@@ -224,28 +346,49 @@ pub async fn build_preview_with_apple(
         &options,
     )
     .await?
+    // Preview stages the shared runtime and its dependencies beside the executable.
+    .with_final_rustc_arg("-Clink-arg=-Wl,-rpath,@loader_path")
     .build_binary(project.apple_preview_crate_name().as_str(), false)
-    .await
-    .wrap_err("Failed to build the Apple preview binary")?;
+    .await;
+    let built = match built {
+        Ok(built) => built,
+        Err(error) => {
+            crate::toolchain_checks::check_apple_preview(request.host, request.platform).await?;
+            return Err(error).wrap_err("Failed to build the Apple preview binary");
+        }
+    };
 
-    // The binary links `libwaterui_dylib` and `libstd` dynamically: stage
-    // both beside it — the profile directory is on its rpath — then give
-    // the staged runtime copy the canonical install name and retarget the
-    // binary's hashed reference to it, the same fix-up the entry-owning
-    // binary gets, so only one runtime image loads in the process.
-    let libraries = RustDynamicLibraries::resolve(&built, &triple, &project).await?;
-    let profile_dir = built.profile_dir.clone();
-    libraries.stage(&profile_dir).await?;
-    let staged_runtime = libraries.stage_apple_canonical(&profile_dir).await?;
+    tracing::info!(
+        phase = "build",
+        elapsed_ms = build_started.elapsed().as_millis(),
+        "Apple preview phase"
+    );
+    let staging_started = Instant::now();
+
     let executable = built.executable()?.to_path_buf();
-    dynamic_runtime::retarget_module(request.host, &executable, &staged_runtime).await?;
-    dynamic_runtime::prepare_host_runtime(request.host, &staged_runtime).await?;
-
-    let symbols = built.app_symbols().await?;
-    stage_apple_preview_resources(&project, request.platform, &symbols).await?;
+    let ((), effective_frame) =
+        futures_util::try_join!(staging::prepare_runtime(&project, &built, &triple), async {
+            let symbols = built.app_symbols().await?;
+            let frame = effective_preview_frame(
+                &symbols,
+                request.source,
+                request.explicit_frame,
+                request.width,
+                request.height,
+            )?;
+            stage_apple_preview_resources(&project, request.platform, &symbols).await?;
+            eyre::Ok(frame)
+        },)?;
+    tracing::info!(
+        phase = "staging",
+        elapsed_ms = staging_started.elapsed().as_millis(),
+        "Apple preview phase"
+    );
     Ok(ApplePreviewBinary {
         project,
+        platform: request.platform,
         executable,
+        effective_frame,
     })
 }
 
@@ -259,11 +402,26 @@ pub async fn build_preview_with_apple(
 pub async fn render_preview_with_apple(
     request: ApplePreviewRequest<'_>,
     output_path: &Path,
+    scenario: Option<&PreviewScenario>,
 ) -> Result<()> {
-    let (width, height, content_deadline) =
-        (request.width, request.height, request.content_deadline);
-    build_preview_with_apple(request)
-        .await?
-        .render(width, height, content_deadline, output_path)
+    let (content_deadline, color_scheme, scale, hdr) = (
+        request.content_deadline,
+        request.color_scheme,
+        request.scale,
+        request.hdr,
+    );
+    let binary = build_preview_with_apple(request).await?;
+    let (width, height) = binary.effective_frame;
+    binary
+        .render(ApplePreviewRenderOptions {
+            width,
+            height,
+            content_deadline,
+            color_scheme,
+            scale,
+            hdr,
+            output_path,
+            scenario,
+        })
         .await
 }

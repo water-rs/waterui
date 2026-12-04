@@ -184,6 +184,13 @@ pub struct BrowserAnswers {
     /// The browser engine crate the application's normal-edge graph
     /// links, if any.
     pub engine: Option<ResolvedWebViewBackend>,
+    /// The application's graph enables a `video-gpu` feature — the GPU
+    /// video player is linked, and Android's backend realizes its decoder
+    /// plane.
+    pub video_gpu: bool,
+    /// The application's graph enables `waterui/map-gpu` or links
+    /// `waterui-map-gpu` — Hydrolysis realizes `Map` with the GPU map.
+    pub map_gpu: bool,
 }
 
 /// The Hydrolysis Android preview host scaffold's parameters: the managed
@@ -242,6 +249,10 @@ pub struct WebAnswers {
     /// Whether the application enables the standard `WebView`: an `<iframe>`
     /// realizes it (the `webview-system` Hydrolysis feature).
     pub webview: bool,
+    /// Whether the application enables `waterui/map-gpu` or links
+    /// `waterui-map-gpu`: the GPU map realizes `Map` (the `map-gpu`
+    /// Hydrolysis feature).
+    pub map_gpu: bool,
 }
 
 impl WebAnswers {
@@ -253,6 +264,9 @@ impl WebAnswers {
         }
         if self.webview {
             features.push("webview-system");
+        }
+        if self.map_gpu {
+            features.push("map-gpu");
         }
         features
     }
@@ -286,22 +300,31 @@ impl DesktopBrowserContext {
         }
     }
 
-    /// The backend feature that bridges `os`'s own web engine.
-    ///
-    /// An application that linked an engine of its own draws through that
-    /// instead, and the bridge would take the component by type before the
-    /// application's realization was ever consulted — so the backend compiles
-    /// no web engine at all.
+    /// The `hydrolysis` webview engine feature `os` selects.
     const fn webview_backend_feature(&self, os: crate::platform::NativeOs) -> Option<&'static str> {
         webview_backend_feature(self.for_os(os))
     }
 }
 
-/// The backend feature `answers`'s section selects — `webview-system`
-/// when the application enables `WebView` without an engine crate of its
-/// own.
+/// The `hydrolysis` backend feature `answers`'s section selects — `webview-cef`,
+/// `webview-wpe`, or `webview-system`.
 const fn webview_backend_feature(answers: BrowserAnswers) -> Option<&'static str> {
-    if answers.webview_enabled && answers.engine.is_none() {
+    if !answers.webview_enabled {
+        return None;
+    }
+    match answers.engine {
+        None | Some(ResolvedWebViewBackend::System) => Some("webview-system"),
+        Some(ResolvedWebViewBackend::Cef) => Some("webview-cef"),
+        Some(ResolvedWebViewBackend::Wpe) => Some("webview-wpe"),
+    }
+}
+
+/// The `waterui-gtk` backend feature `answers` selects — `webview-system` when
+/// the application enables `WebView` without an engine crate of its own.
+const fn system_webview_backend_feature(answers: BrowserAnswers) -> Option<&'static str> {
+    if answers.webview_enabled
+        && matches!(answers.engine, None | Some(ResolvedWebViewBackend::System))
+    {
         Some("webview-system")
     } else {
         None
@@ -475,9 +498,9 @@ fn kotlin_string_literal(value: &str) -> String {
 /// in place of the backend's published coordinate.
 #[derive(Debug, Clone, Default)]
 pub struct BackendDevCheckouts {
-    /// `WATERUI_WINUI_PATH`: a `water-rs/waterui-winui` checkout.
+    /// `WATERUI_WINUI_PATH`: a `water-rs/winui-backend` checkout.
     pub winui: Option<PathBuf>,
-    /// `WATERUI_TUI_PATH`: a `water-rs/tui` checkout.
+    /// `WATERUI_TUI_PATH`: a `water-rs/tui-backend` checkout.
     pub tui: Option<PathBuf>,
 }
 
@@ -576,6 +599,8 @@ pub struct TemplateContext {
     /// carries the same painter/host values the app scaffold's entry does.
     pub hydrolysis_android_embedded: Option<HydrolysisAndroidEmbeddedTemplateEntry>,
 
+    /// The widget theme generated Hydrolysis entry points construct.
+    pub hydrolysis_theme: crate::backend::HydrolysisTheme,
     /// `package.embedded` in `Water.toml` — the host links the backend's
     /// published artifact rather than the companion's sources, so the
     /// Apple companion's Cargo manifest enables `swiftui` only then.
@@ -608,6 +633,15 @@ impl TemplateContext {
     #[must_use]
     pub fn web_arg(&self) -> &str {
         self.web_frontend_arg.as_deref().unwrap_or("web")
+    }
+
+    /// Whether the generated Hydrolysis entry points construct the glass theme.
+    #[must_use]
+    pub const fn hydrolysis_theme_is_glass(&self) -> bool {
+        matches!(
+            self.hydrolysis_theme,
+            crate::backend::HydrolysisTheme::Glass
+        )
     }
 
     /// Build a template context for a new root project scaffold.
@@ -646,6 +680,7 @@ impl TemplateContext {
             hydrolysis_android: None,
             hydrolysis_android_preview: None,
             hydrolysis_android_embedded: None,
+            hydrolysis_theme: crate::backend::HydrolysisTheme::Material3,
             embedded: false,
         }
     }
@@ -694,6 +729,10 @@ impl TemplateContext {
             hydrolysis_android: None,
             hydrolysis_android_preview: None,
             hydrolysis_android_embedded: None,
+            hydrolysis_theme: manifest
+                .hydrolysis()
+                .and_then(crate::backend::HydrolysisConfig::theme)
+                .unwrap_or_default(),
         }
     }
 
@@ -747,6 +786,7 @@ impl TemplateContext {
             hydrolysis_android: None,
             hydrolysis_android_preview: None,
             hydrolysis_android_embedded: None,
+            hydrolysis_theme: crate::backend::HydrolysisTheme::Material3,
             embedded: false,
         }
     }
@@ -828,6 +868,24 @@ impl TemplateContext {
     /// its own.
     pub(crate) fn webview_backend_feature(&self) -> io::Result<Option<&'static str>> {
         Ok(webview_backend_feature(self.browser.android_answers()?))
+    }
+
+    /// The backend feature the launcher's Android section selects for the
+    /// GPU video player — `video-gpu` when the application's graph links it,
+    /// so the backend realizes the player's decoder plane and an app
+    /// without the player links none of it.
+    pub(crate) fn video_gpu_backend_feature(&self) -> io::Result<Option<&'static str>> {
+        Ok(self
+            .browser
+            .android_answers()?
+            .video_gpu
+            .then_some("video-gpu"))
+    }
+
+    /// The backend feature the launcher's Android section selects for the
+    /// GPU map — `map-gpu` when the application's graph links it.
+    pub(crate) fn map_gpu_backend_feature(&self) -> io::Result<Option<&'static str>> {
+        Ok(self.browser.android_answers()?.map_gpu.then_some("map-gpu"))
     }
 
     /// The `cfg` predicate matching the OSes whose tables link the CEF
@@ -1582,7 +1640,7 @@ mod tests {
     use include_dir::Dir;
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
-    use tempfile::tempdir;
+    use tempfile::{TempDir, tempdir};
 
     fn ctx(
         waterui_path: Option<PathBuf>,
@@ -1631,6 +1689,7 @@ mod tests {
             hydrolysis_android: None,
             hydrolysis_android_preview: None,
             hydrolysis_android_embedded: None,
+            hydrolysis_theme: crate::backend::HydrolysisTheme::Material3,
             embedded: false,
             launch: LaunchTemplateEntry::default(),
         }
@@ -1640,6 +1699,17 @@ mod tests {
         // Generated crate names tag the project root, so any template that
         // renders one needs a root even when nothing else consumes it.
         ctx(None, None, Some(PathBuf::from("/tmp/test-app")))
+    }
+
+    fn write_local_glass_crate(temp: &TempDir) -> PathBuf {
+        let glass_crate = temp.path().join("glass-crate");
+        std::fs::create_dir_all(&glass_crate).expect("create glass crate dir");
+        std::fs::write(
+            glass_crate.join("Cargo.toml"),
+            "[package]\nname = \"hydrolysis-glass\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .expect("write local glass manifest");
+        glass_crate
     }
 
     /// `ctx` with `webview_enabled`/`engine` recorded for every desktop OS
@@ -1653,6 +1723,8 @@ mod tests {
         let answers = super::BrowserAnswers {
             webview_enabled,
             engine,
+            video_gpu: false,
+            map_gpu: false,
         };
         ctx.with_browser(BrowserTemplateContext::desktop(
             answers, answers, answers, answers,
@@ -1697,7 +1769,7 @@ mod tests {
         // The root package doubles as the workspace root: the `waterui`
         // facade resolves to it as a path dependency, so its `[features]`
         // table is what the forward filter learns for `waterui/*` forwards —
-        // `gpu` and `video` here, so a facade missing `media`/`webview` keeps
+        // `gpu` and `video` here, so a facade missing `image`/`webview` keeps
         // those forwards off the generated manifest — and
         // `local_checkout_dependency` reads `waterui-browser-cef` out of
         // `[workspace.dependencies]`.
@@ -1705,13 +1777,18 @@ mod tests {
         std::fs::write(
             root.join("Cargo.toml"),
             format!(
-                "{}\n[workspace]\nmembers = [\"backends/apple\", \"backends/cef\"]\n\n[workspace.dependencies]\nwaterui-browser-cef = {{ path = \"backends/cef\" }}\n",
+                "{}\n[workspace]\nmembers = [\"backends/apple\", \"backends/cef\", \"utils/dylib\"]\n\n[workspace.dependencies]\nwaterui-browser-cef = {{ path = \"backends/cef\" }}\n",
                 manifest("waterui", &["gpu", "video"])
             ),
         )
         .expect("write waterui manifest");
         std::fs::create_dir_all(root.join("src")).expect("waterui src");
         std::fs::write(root.join("src/lib.rs"), "// fixture\n").expect("waterui lib");
+        write_fixture_crate(
+            &root.join("utils/dylib"),
+            "waterui-dylib",
+            &["gpu", "video"],
+        );
         let apple = root.join("backends/apple");
         std::fs::create_dir_all(&apple).expect("apple backend dir");
         std::fs::write(apple.join("Package.swift"), "// swift-tools-version:6.0\n")
@@ -1782,8 +1859,8 @@ mod tests {
         // Preview runtimes reach `configure_environment!` through the
         // generated bindings: `app_environment()` hands the configured
         // environment to the application's `app(env)` composition root, which
-        // is what installs application-owned realizations such as
-        // `waterui_map_gpu::install` (#93). A runtime that built a bare
+        // is what installs application-owned values such as
+        // `waterui_map_gpu::MapGpu` (#93 / #96). A runtime that built a bare
         // `Environment` would render components the app never could.
         for relative in [
             "src/preview_runtime.rs.tpl",
@@ -1796,8 +1873,8 @@ mod tests {
                 &ctx,
             );
             assert!(
-                rendered.contains("app_environment()"),
-                "hydrolysis {relative} must take its environment from the generated `app_environment()` binding"
+                rendered.contains("app_environment("),
+                "hydrolysis {relative} must take its environment from the generated `app_environment` binding"
             );
         }
         let preview_bindings = include_str!("../templates/preview_target.rs.tpl");
@@ -2520,7 +2597,7 @@ mod tests {
         assert!(!gtk_wpe_manifest.contains("webview-system"));
 
         let hydrolysis_ctx = all_os_browser(project_ctx(), true, Some(ResolvedWebViewBackend::Cef));
-        let cargo_toml = crate::templates::hydrolysis::rendered_outputs(
+        let cargo_toml = crate::templates::hydrolysis::rendered_outputs_with_painters(
             &hydrolysis_ctx,
             "waterui-test-hydrolysis",
         )
@@ -2591,7 +2668,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             shared_hydrolysis_features,
-            ["winit"],
+            ["accessibility"],
             "the shared native table carries no engine-dependent feature"
         );
         // The generated crate depends on the engine the application chose —
@@ -2624,26 +2701,34 @@ mod tests {
             super::BrowserAnswers {
                 webview_enabled: true,
                 engine: Some(ResolvedWebViewBackend::Cef),
+                video_gpu: false,
+                map_gpu: false,
             },
             super::BrowserAnswers {
                 webview_enabled: true,
                 engine: Some(ResolvedWebViewBackend::Wpe),
+                video_gpu: false,
+                map_gpu: false,
             },
             super::BrowserAnswers {
                 webview_enabled: true,
                 engine: None,
+                video_gpu: false,
+                map_gpu: false,
             },
             super::BrowserAnswers::default(),
         ));
-        let cargo_toml =
-            crate::templates::hydrolysis::rendered_outputs(&ctx, "waterui-test-hydrolysis")
-                .expect("hydrolysis outputs should render")
-                .into_iter()
-                .find_map(|(path, content)| {
-                    (path == std::path::Path::new("Cargo.toml"))
-                        .then(|| String::from_utf8(content).expect("Cargo.toml must be UTF-8"))
-                })
-                .expect("hydrolysis Cargo.toml output should exist");
+        let cargo_toml = crate::templates::hydrolysis::rendered_outputs_with_painters(
+            &ctx,
+            "waterui-test-hydrolysis",
+        )
+        .expect("hydrolysis outputs should render")
+        .into_iter()
+        .find_map(|(path, content)| {
+            (path == std::path::Path::new("Cargo.toml"))
+                .then(|| String::from_utf8(content).expect("Cargo.toml must be UTF-8"))
+        })
+        .expect("hydrolysis Cargo.toml output should exist");
         let manifest = cargo_toml
             .parse::<toml::Table>()
             .expect("hydrolysis Cargo.toml should parse");
@@ -2656,53 +2741,216 @@ mod tests {
                 .and_then(|deps| deps.get("hydrolysis"))
                 .and_then(|dep| dep.get("features"))
                 .and_then(toml::Value::as_array)
-                .map(|features| {
+                .map_or_default(|features| {
                     features
                         .iter()
                         .filter_map(|feature| feature.as_str().map(str::to_string))
                         .collect()
                 })
-                .unwrap_or_default()
         };
-        // Shared native table: `winit` only — the engine pieces moved out.
+        // Shared native table (desktop + iOS): `accessibility` only — the
+        // engine pieces live in per-OS tables and the platform host follows
+        // the target cfg.
         assert_eq!(
             features_of("cfg(all(not(target_arch = \"wasm32\"), not(target_os = \"android\")))"),
-            ["winit"],
+            ["accessibility"],
         );
-        // macOS answers CEF: the bridge is suppressed for an application
-        // that linked its own engine, and the helper's crate rides the
-        // macOS section.
-        assert!(!features_of("cfg(target_os = \"macos\")").contains(&"webview-system".to_string()),);
         assert!(
-            target["cfg(target_os = \"macos\")"]
-                .get("dependencies")
-                .and_then(|deps| deps.get("waterui-browser-cef"))
-                .is_some(),
-            "the macOS section carries the CEF engine crate",
+            target.get("cfg(target_os = \"ios\")").is_none(),
+            "iOS shares the native target table with desktop"
         );
-        // Linux answers `wpe`: no bridge, no CEF — and no other content, so
-        // its section is not written at all.
-        assert!(
-            target.get("cfg(target_os = \"linux\")").is_none(),
-            "an OS section with nothing engine-dependent is not written: {cargo_toml}"
+        // macOS answers CEF: Hydrolysis selects `webview-cef`, and the helper's
+        // crate rides the macOS section with `cef-runtime`.
+        assert_eq!(features_of("cfg(target_os = \"macos\")"), ["webview-cef"],);
+        let macos_cef = target["cfg(target_os = \"macos\")"]
+            .get("dependencies")
+            .and_then(|deps| deps.get("waterui-browser-cef"))
+            .expect("the macOS section carries the CEF engine crate");
+        assert_eq!(macos_cef["default-features"].as_bool(), Some(false));
+        assert_eq!(
+            macos_cef["features"]
+                .as_array()
+                .expect("CEF features should be an array")
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .collect::<Vec<_>>(),
+            ["cef-runtime"],
         );
-        // Windows answers no engine: the bridge renders.
+        // Linux answers `wpe`: Hydrolysis selects `webview-wpe`.
+        assert_eq!(features_of("cfg(target_os = \"linux\")"), ["webview-wpe"]);
+        // Windows answers no engine: the system bridge renders.
         assert_eq!(features_of("cfg(windows)"), ["webview-system"],);
         // The subprocess helper bin is declared once for the manifest, and
         // its source gates the Chromium dispatch on the macOS section that
         // provides the crate.
-        let helper =
-            crate::templates::hydrolysis::rendered_outputs(&ctx, "waterui-test-hydrolysis")
-                .expect("hydrolysis outputs should render")
-                .into_iter()
-                .find_map(|(path, content)| {
-                    (path == std::path::Path::new("src/bin/waterui-cef-helper.rs"))
-                        .then(|| String::from_utf8(content).expect("helper source must be UTF-8"))
-                })
-                .expect("the helper source renders");
+        let helper = crate::templates::hydrolysis::rendered_outputs_with_painters(
+            &ctx,
+            "waterui-test-hydrolysis",
+        )
+        .expect("hydrolysis outputs should render")
+        .into_iter()
+        .find_map(|(path, content)| {
+            (path == std::path::Path::new("src/bin/waterui-cef-helper.rs"))
+                .then(|| String::from_utf8(content).expect("helper source must be UTF-8"))
+        })
+        .expect("the helper source renders");
         assert!(
             helper.contains("any(target_os = \"macos\")"),
             "the helper compiles its dispatch where the CEF dep exists: {helper}"
+        );
+    }
+
+    #[test]
+    fn the_hydrolysis_manifest_gates_optional_glass_theme_feature() {
+        use std::path::Path;
+
+        use tempfile::tempdir;
+        use toml::{Table, Value};
+
+        use crate::templates::hydrolysis::rendered_outputs_with_painters;
+
+        let base_ctx = project_ctx();
+        let without_glass = rendered_outputs_with_painters(&base_ctx, "waterui-test-hydrolysis")
+            .expect("hydrolysis outputs render without glass");
+        let base_cargo = without_glass
+            .into_iter()
+            .find_map(|(path, content)| {
+                (path == Path::new("Cargo.toml"))
+                    .then(|| String::from_utf8(content).expect("Cargo.toml UTF-8"))
+            })
+            .expect("Cargo.toml exists");
+        let base_manifest = base_cargo.parse::<Table>().expect("manifest parses");
+        assert!(
+            base_manifest["features"]
+                .get("waterui-preview-glass")
+                .is_none(),
+            "older frameworks without hydrolysis-glass must omit waterui-preview-glass"
+        );
+
+        let temp = tempdir().expect("tempdir");
+        let glass_crate = write_local_glass_crate(&temp);
+        let glass_ctx = base_ctx.with_project_root_path(glass_crate);
+        let with_glass = rendered_outputs_with_painters(&glass_ctx, "waterui-test-hydrolysis")
+            .expect("hydrolysis outputs render with local glass");
+        let glass_cargo = with_glass
+            .iter()
+            .find_map(|(path, content)| {
+                (path == Path::new("Cargo.toml"))
+                    .then(|| String::from_utf8(content.clone()).expect("Cargo.toml UTF-8"))
+            })
+            .expect("Cargo.toml exists");
+        let glass_manifest = glass_cargo.parse::<Table>().expect("manifest parses");
+        let feature_list = glass_manifest["features"]["waterui-preview-glass"]
+            .as_array()
+            .expect("waterui-preview-glass feature must be declared");
+        assert_eq!(
+            feature_list
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>(),
+            ["dep:hydrolysis-glass"]
+        );
+        let native_glass = &glass_manifest["target"]["cfg(all(not(target_arch = \"wasm32\"), not(target_os = \"android\")))"]
+            ["dependencies"]["hydrolysis-glass"];
+        assert_eq!(native_glass["optional"].as_bool(), Some(true));
+        assert_eq!(native_glass["default-features"].as_bool(), Some(false));
+        assert!(native_glass["path"].as_str().is_some());
+
+        let preview_runtime = with_glass
+            .iter()
+            .find_map(|(path, content)| {
+                (path == Path::new("src/preview_runtime.rs"))
+                    .then(|| String::from_utf8(content.clone()).expect("preview_runtime UTF-8"))
+            })
+            .expect("preview_runtime.rs exists");
+        assert!(preview_runtime.contains("config.color_scheme()"));
+        assert!(preview_runtime.contains("config.scale()"));
+        assert!(preview_runtime.contains("HeadlessColorFormat::HdrLinearDisplayP3"));
+        assert!(preview_runtime.contains("write_hdr_png"));
+        assert!(preview_runtime.contains("RawFrameStreamWriter::create_hdr"));
+        assert!(!preview_runtime.contains("assert!(\n        !config.hdr()"));
+
+        let preview_test_runtime = with_glass
+            .iter()
+            .find_map(|(path, content)| {
+                (path == Path::new("src/preview_test_runtime.rs")).then(|| {
+                    String::from_utf8(content.clone()).expect("preview_test_runtime UTF-8")
+                })
+            })
+            .expect("preview_test_runtime.rs exists");
+        assert!(preview_test_runtime.contains("config.hdr()"));
+        assert!(!preview_test_runtime.contains("!config.hdr()"));
+    }
+
+    #[test]
+    fn hydrolysis_glass_theme_requires_the_scaffold_package() {
+        let mut glass_ctx = project_ctx();
+        glass_ctx.hydrolysis_theme = crate::backend::HydrolysisTheme::Glass;
+        let error = crate::templates::hydrolysis::rendered_outputs_with_painters(
+            &glass_ctx,
+            "waterui-test-hydrolysis-glass-missing",
+        )
+        .expect_err("a glass theme without the scaffold package must fail before compilation");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            error.to_string().contains("hydrolysis-glass"),
+            "the error names the missing package: {error}"
+        );
+    }
+
+    #[test]
+    fn hydrolysis_glass_theme_rewrites_entrypoints_and_links_the_theme() {
+        let temp = tempdir().expect("tempdir");
+        let glass_crate = write_local_glass_crate(&temp);
+        let mut glass_ctx = project_ctx().with_project_root_path(glass_crate);
+        glass_ctx.hydrolysis_theme = crate::backend::HydrolysisTheme::Glass;
+        let outputs = crate::templates::hydrolysis::rendered_outputs_with_painters(
+            &glass_ctx,
+            "waterui-test-hydrolysis-glass",
+        )
+        .expect("hydrolysis outputs render with the glass theme");
+
+        for relative in ["src/main.rs", "src/lib.rs"] {
+            let source = outputs
+                .iter()
+                .find_map(|(path, content)| {
+                    (path == Path::new(relative))
+                        .then(|| String::from_utf8(content.clone()).expect("UTF-8 source"))
+                })
+                .unwrap_or_else(|| panic!("hydrolysis {relative} output should exist"));
+            syn::parse_file(&source).unwrap_or_else(|error| {
+                panic!("generated {relative} must parse: {error}\n{source}")
+            });
+            assert!(
+                source.contains("hydrolysis_glass::Glass::from_environment(&env)"),
+                "generated {relative} constructs the glass theme before moving env:\n{source}"
+            );
+            assert!(
+                !source.contains("hydrolysis_m3::Material3::defaults()"),
+                "generated {relative} must not keep the Material 3 style:\n{source}"
+            );
+        }
+
+        let cargo_toml = outputs
+            .iter()
+            .find_map(|(path, content)| {
+                (path == Path::new("Cargo.toml"))
+                    .then(|| String::from_utf8(content.clone()).expect("Cargo.toml UTF-8"))
+            })
+            .expect("Cargo.toml exists");
+        let manifest = cargo_toml.parse::<toml::Table>().expect("manifest parses");
+        let native_glass = &manifest["target"]["cfg(all(not(target_arch = \"wasm32\"), not(target_os = \"android\")))"]
+            ["dependencies"]["hydrolysis-glass"];
+        assert!(
+            native_glass.get("optional").is_none(),
+            "a selected theme links unconditionally; optional preview linkage is only for Material 3 projects: {native_glass}"
+        );
+        let preview_feature = manifest["features"]["waterui-preview-glass"]
+            .as_array()
+            .expect("waterui-preview-glass feature must remain declared for preview builds");
+        assert!(
+            preview_feature.is_empty(),
+            "the preview feature needs no dep edge once the application theme links glass: {preview_feature:?}"
         );
     }
 
@@ -2713,15 +2961,17 @@ mod tests {
     fn hydrolysis_wasm_table_bridges_only_what_the_app_uses() {
         let wasm_features = |web: super::WebAnswers| -> Vec<String> {
             let ctx = all_os_browser(project_ctx(), false, None).with_web(web);
-            let cargo_toml =
-                crate::templates::hydrolysis::rendered_outputs(&ctx, "waterui-test-hydrolysis")
-                    .expect("hydrolysis outputs should render")
-                    .into_iter()
-                    .find_map(|(path, content)| {
-                        (path == std::path::Path::new("Cargo.toml"))
-                            .then(|| String::from_utf8(content).expect("Cargo.toml must be UTF-8"))
-                    })
-                    .expect("hydrolysis Cargo.toml output should exist");
+            let cargo_toml = crate::templates::hydrolysis::rendered_outputs_with_painters(
+                &ctx,
+                "waterui-test-hydrolysis",
+            )
+            .expect("hydrolysis outputs should render")
+            .into_iter()
+            .find_map(|(path, content)| {
+                (path == std::path::Path::new("Cargo.toml"))
+                    .then(|| String::from_utf8(content).expect("Cargo.toml must be UTF-8"))
+            })
+            .expect("hydrolysis Cargo.toml output should exist");
             let manifest = cargo_toml
                 .parse::<toml::Table>()
                 .expect("hydrolysis Cargo.toml should parse");
@@ -2736,24 +2986,79 @@ mod tests {
         assert_eq!(
             wasm_features(super::WebAnswers {
                 video: false,
-                webview: false
+                webview: false,
+                map_gpu: false,
             }),
             ["web"]
         );
         assert_eq!(
             wasm_features(super::WebAnswers {
                 video: true,
-                webview: false
+                webview: false,
+                map_gpu: false,
             }),
             ["web", "video"]
         );
         assert_eq!(
             wasm_features(super::WebAnswers {
                 video: true,
-                webview: true
+                webview: true,
+                map_gpu: false,
             }),
             ["web", "video", "webview-system"]
         );
+        assert_eq!(
+            wasm_features(super::WebAnswers {
+                video: false,
+                webview: false,
+                map_gpu: true,
+            }),
+            ["web", "map-gpu"]
+        );
+    }
+
+    /// The generated wasm32 dependencies keep default features disabled on
+    /// `hydrolysis` and `hydrolysis-m3` so unused controls are never pulled in
+    /// unconditionally, while the launcher `[features]` table exposes `gpu` so
+    /// web packaging can enable the browser painter alongside graph-derived
+    /// control features.
+    #[test]
+    fn hydrolysis_wasm_table_keeps_controls_pruned_and_declares_gpu_painter() {
+        let ctx = all_os_browser(project_ctx(), false, None).with_web(super::WebAnswers::default());
+        let cargo_toml = crate::templates::hydrolysis::rendered_outputs_with_painters(
+            &ctx,
+            "waterui-test-hydrolysis",
+        )
+        .expect("hydrolysis outputs should render")
+        .into_iter()
+        .find_map(|(path, content)| {
+            (path == std::path::Path::new("Cargo.toml"))
+                .then(|| String::from_utf8(content).expect("Cargo.toml must be UTF-8"))
+        })
+        .expect("hydrolysis Cargo.toml output should exist");
+        let manifest = cargo_toml
+            .parse::<toml::Table>()
+            .expect("hydrolysis Cargo.toml should parse");
+        let wasm_deps = &manifest["target"]["cfg(target_arch = \"wasm32\")"]["dependencies"];
+        assert_eq!(
+            wasm_deps["hydrolysis"]["default-features"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            wasm_deps["hydrolysis-m3"]["default-features"].as_bool(),
+            Some(false)
+        );
+        assert!(
+            wasm_deps["hydrolysis-m3"].get("features").is_none(),
+            "wasm32 hydrolysis-m3 must not hardcode control features in the manifest"
+        );
+        let gpu_forwards: Vec<&str> = manifest["features"]["gpu"]
+            .as_array()
+            .expect("launcher declares gpu feature for web builds")
+            .iter()
+            .filter_map(|feature| feature.as_str())
+            .collect();
+        assert_eq!(gpu_forwards, ["waterui/gpu", "hydrolysis/gpu"]);
     }
 
     /// The generated backend's `[lib]` and main `[[bin]]` never share a name:
@@ -2763,15 +3068,17 @@ mod tests {
     #[test]
     fn hydrolysis_manifest_gives_lib_and_bin_targets_distinct_names() {
         let package_name = "e2eapp-hydrolysis-1a2b3c4d";
-        let cargo_toml =
-            crate::templates::hydrolysis::rendered_outputs(&project_ctx(), package_name)
-                .expect("hydrolysis outputs should render")
-                .into_iter()
-                .find_map(|(path, content)| {
-                    (path == std::path::Path::new("Cargo.toml"))
-                        .then(|| String::from_utf8(content).expect("Cargo.toml must be UTF-8"))
-                })
-                .expect("hydrolysis Cargo.toml output should exist");
+        let cargo_toml = crate::templates::hydrolysis::rendered_outputs_with_painters(
+            &project_ctx(),
+            package_name,
+        )
+        .expect("hydrolysis outputs should render")
+        .into_iter()
+        .find_map(|(path, content)| {
+            (path == std::path::Path::new("Cargo.toml"))
+                .then(|| String::from_utf8(content).expect("Cargo.toml must be UTF-8"))
+        })
+        .expect("hydrolysis Cargo.toml output should exist");
         let manifest = cargo_toml
             .parse::<toml::Table>()
             .expect("hydrolysis Cargo.toml should parse");
@@ -2802,7 +3109,7 @@ mod tests {
     /// build registers the app factory for `NativeBridge`.
     #[test]
     fn hydrolysis_lib_splits_the_android_entry_on_preview_mode() {
-        let lib_rs = crate::templates::hydrolysis::rendered_outputs(
+        let lib_rs = crate::templates::hydrolysis::rendered_outputs_with_painters(
             &project_ctx(),
             "waterui-test-hydrolysis",
         )
@@ -2880,17 +3187,29 @@ mod tests {
     /// The Android launcher's `hydrolysis` carries `webview-system` exactly
     /// when the app uses the standard `WebView` with no engine of its own —
     /// the platform-view instance the system `WebView` mounts through is
-    /// compiled in, and every other build ships no bridge code at all.
+    /// compiled in, and every other build ships no bridge code at all —
+    /// and `video-gpu` exactly when the app links the GPU video player, the
+    /// decoder plane the backend realizes for it.
     #[test]
-    fn hydrolysis_android_manifest_carries_webview_system_only_for_the_bridge() {
-        for (webview_enabled, expected) in [
-            (true, vec!["accessibility", "webview-system"]),
-            (false, vec!["accessibility"]),
+    fn hydrolysis_android_manifest_carries_the_bridge_features_only_when_used() {
+        for (webview_enabled, video_gpu, expected) in [
+            (true, false, vec!["accessibility", "webview-system"]),
+            (false, false, vec!["accessibility"]),
+            (false, true, vec!["accessibility", "video-gpu"]),
         ] {
             // `webview_backend_feature` is the one decision: the Gradle
             // flag and the Cargo feature both read it.
-            let ctx = all_os_browser(project_ctx(), webview_enabled, None).with_hydrolysis_android(
-                super::HydrolysisAndroidTemplateEntry {
+            let answers = super::BrowserAnswers {
+                webview_enabled,
+                engine: None,
+                video_gpu,
+                map_gpu: false,
+            };
+            let ctx = project_ctx()
+                .with_browser(BrowserTemplateContext::desktop(
+                    answers, answers, answers, answers,
+                ))
+                .with_hydrolysis_android(super::HydrolysisAndroidTemplateEntry {
                     native_library_name: "waterui_test_hydrolysis".to_string(),
                     host_project_dir: "../android-host/rev/android".to_string(),
                     project_root: "..".to_string(),
@@ -2901,17 +3220,18 @@ mod tests {
                     painter_band_class: None,
                     painter_region_band_import: None,
                     painter_region_band_class: None,
-                },
-            );
-            let cargo_toml =
-                crate::templates::hydrolysis::rendered_outputs(&ctx, "waterui-test-hydrolysis")
-                    .expect("hydrolysis outputs should render")
-                    .into_iter()
-                    .find_map(|(path, content)| {
-                        (path == std::path::Path::new("Cargo.toml"))
-                            .then(|| String::from_utf8(content).expect("Cargo.toml must be UTF-8"))
-                    })
-                    .expect("hydrolysis Cargo.toml output should exist");
+                });
+            let cargo_toml = crate::templates::hydrolysis::rendered_outputs_with_painters(
+                &ctx,
+                "waterui-test-hydrolysis",
+            )
+            .expect("hydrolysis outputs should render")
+            .into_iter()
+            .find_map(|(path, content)| {
+                (path == std::path::Path::new("Cargo.toml"))
+                    .then(|| String::from_utf8(content).expect("Cargo.toml must be UTF-8"))
+            })
+            .expect("hydrolysis Cargo.toml output should exist");
             let manifest = cargo_toml
                 .parse::<toml::Table>()
                 .expect("hydrolysis Cargo.toml should parse");
@@ -2922,7 +3242,10 @@ mod tests {
                 .iter()
                 .map(|feature| feature.as_str().expect("feature should be a string"))
                 .collect::<Vec<_>>();
-            assert_eq!(features, expected, "webview_enabled={webview_enabled}");
+            assert_eq!(
+                features, expected,
+                "webview_enabled={webview_enabled} video_gpu={video_gpu}"
+            );
         }
     }
 
@@ -2932,7 +3255,7 @@ mod tests {
         // wasm32 default target features enabled, binaryen rejects the
         // bulk-memory ops rustc emits for memcpy/memset and every `--release`
         // web bundle fails validation (#95).
-        let cargo_toml = crate::templates::hydrolysis::rendered_outputs(
+        let cargo_toml = crate::templates::hydrolysis::rendered_outputs_with_painters(
             &project_ctx(),
             "waterui-test-hydrolysis",
         )
@@ -2993,7 +3316,7 @@ mod tests {
             Some(PathBuf::from("managed_backends/hydrolysis")),
             None,
         );
-        let cargo_toml = crate::templates::hydrolysis::rendered_outputs(
+        let cargo_toml = crate::templates::hydrolysis::rendered_outputs_with_painters(
             &hydrolysis_ctx,
             "waterui-test-hydrolysis",
         )
@@ -3089,7 +3412,7 @@ mod tests {
             Some(PathBuf::from("managed_backends/hydrolysis")),
             Some(workspace.join("app")),
         );
-        let cargo_toml = crate::templates::hydrolysis::rendered_outputs(
+        let cargo_toml = crate::templates::hydrolysis::rendered_outputs_with_painters(
             &hydrolysis_ctx,
             "patched-app-hydrolysis",
         )
@@ -3156,11 +3479,16 @@ mod tests {
         let expected_facade_path = normalize_path_for_config(&expected_facade_path);
 
         assert!(cargo_toml.contains(&format!("path = \"{expected_facade_path}\"")));
-        assert!(cargo_toml.contains("dev = [\"waterui_test/dev\"]"));
+        assert!(cargo_toml.contains("dev = [\"dep:waterui-dylib\"]"));
         assert!(cargo_toml.contains("[workspace]"));
         let manifest = cargo_toml
             .parse::<toml::Table>()
             .expect("companion Cargo.toml should parse");
+        let dylib_dep = manifest["dependencies"]
+            .get("waterui-dylib")
+            .expect("companion declares optional waterui-dylib");
+        assert_eq!(dylib_dep["optional"].as_bool(), Some(true));
+        assert_eq!(dylib_dep["default-features"].as_bool(), Some(false));
         // The map capability reaches the Rust backend: the `map` feature
         // enables `waterui-apple/map`, so the `MKMapView` leaf compiles only
         // for apps whose graph holds `waterui-map`.
@@ -3178,6 +3506,10 @@ mod tests {
                 .is_some()
         );
         let lib = std::fs::read_to_string(companion_dir.join("src/lib.rs")).unwrap();
+        assert!(
+            lib.contains("#[cfg(feature = \"dev\")]\nuse waterui_dylib as _;"),
+            "companion lib must anchor waterui_dylib under its dev feature:\n{lib}"
+        );
         assert!(
             lib.contains("#[cfg(target_vendor = \"apple\")]\nwaterui_apple::export_app!(app);")
         );
@@ -3206,76 +3538,195 @@ mod tests {
     /// is not emitted at all.
     #[test]
     fn forwarded_features_follow_each_destination_package() {
-        let mut manifest = cargo_toml::Manifest::<()>::default();
-        manifest.dependencies.insert(
-            "waterui".to_string(),
-            cargo_toml::Dependency::Simple(super::cargo_version_req("0.0.0")),
-        );
-        manifest.dependencies.insert(
-            "waterui-apple".to_string(),
-            cargo_toml::Dependency::Simple(super::cargo_version_req("0.0.0")),
-        );
         let mut tables = super::FeatureTables::new();
         tables.insert(
             "waterui".to_string(),
-            ["gpu", "media"].into_iter().map(str::to_string).collect(),
+            ["gpu", "image", "video"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
         );
         tables.insert(
             "waterui-apple".to_string(),
-            ["map", "media", "webview"]
+            ["map", "video", "webview"]
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
         );
 
-        // `media` reaches both the facade and the Apple backend.
+        // `video` reaches both the facade and the Apple backend; `image` reaches
+        // the facade alone.
         assert_eq!(
-            super::feature_forwards("media", &manifest, &tables),
+            super::feature_forwards("video", &tables),
             vec![
-                "waterui/media".to_string(),
-                "waterui-apple/media".to_string()
+                "waterui/video".to_string(),
+                "waterui-apple/video".to_string()
             ]
+        );
+        assert_eq!(
+            super::feature_forwards("image", &tables),
+            vec!["waterui/image".to_string()]
         );
         // `map` is declared only by the Apple package; the facade carries no
         // `map` feature at all, so only the backend entry is emitted.
         assert_eq!(
-            super::feature_forwards("map", &manifest, &tables),
+            super::feature_forwards("map", &tables),
             vec!["waterui-apple/map".to_string()]
         );
         // `gpu` is a facade capability with no backend destination.
         assert_eq!(
-            super::feature_forwards("gpu", &manifest, &tables),
+            super::feature_forwards("gpu", &tables),
             vec!["waterui/gpu".to_string()]
         );
         // No destination declares `inspector` or `chromium` — `chromium`
         // routes to `waterui-browser-cef`, which this manifest never
         // declares.
         assert_eq!(
-            super::feature_forwards("inspector", &manifest, &tables),
+            super::feature_forwards("inspector", &tables),
             Vec::<String>::new()
         );
         assert_eq!(
-            super::feature_forwards("chromium", &manifest, &tables),
+            super::feature_forwards("chromium", &tables),
             Vec::<String>::new()
         );
 
         // A destination the manifest declares but whose resolved package
         // lacks the feature emits nothing: the forward names the feature
         // verbatim, so an older package would fail the whole resolution.
-        let mut older = cargo_toml::Manifest::<()>::default();
-        older.dependencies.insert(
-            "waterui-apple".to_string(),
-            cargo_toml::Dependency::Simple(super::cargo_version_req("0.0.0")),
-        );
         let mut older_tables = super::FeatureTables::new();
         older_tables.insert(
             "waterui-apple".to_string(),
             std::collections::BTreeSet::new(),
         );
         assert_eq!(
-            super::feature_forwards("media", &older, &older_tables),
+            super::feature_forwards("video", &older_tables),
             Vec::<String>::new()
         );
+    }
+
+    /// The Hydrolysis launcher's painter features follow the packages the
+    /// manifest resolves to: a `hydrolysis` without `gpu`/`hwui` (any
+    /// framework revision before the painters landed) gets neither feature,
+    /// and a current one gets both with their full forward lists.
+    #[test]
+    fn hydrolysis_painter_features_follow_the_resolved_packages() {
+        let features = |tables: &super::FeatureTables| {
+            let ctx = all_os_browser(project_ctx(), true, Some(ResolvedWebViewBackend::Cef));
+            let package = "waterui-test-hydrolysis";
+            let cargo_toml = crate::templates::hydrolysis::rendered_outputs(&ctx, package, tables)
+                .expect("hydrolysis outputs should render")
+                .into_iter()
+                .find_map(|(path, content)| {
+                    (path == std::path::Path::new("Cargo.toml"))
+                        .then(|| String::from_utf8(content).expect("Cargo.toml must be UTF-8"))
+                })
+                .expect("hydrolysis Cargo.toml output should exist");
+            cargo_toml
+                .parse::<toml::Table>()
+                .expect("hydrolysis Cargo.toml should parse")["features"]
+                .as_table()
+                .expect("the manifest declares features")
+                .clone()
+        };
+        let declare = |dep: &str, declared: &[&str], tables: &mut super::FeatureTables| {
+            tables.insert(
+                dep.to_string(),
+                declared.iter().map(ToString::to_string).collect(),
+            );
+        };
+
+        let mut older = super::FeatureTables::new();
+        declare("waterui", &["video"], &mut older);
+        declare("hydrolysis", &["accessibility"], &mut older);
+        let older = features(&older);
+        assert!(older.get("gpu").is_none(), "{older:?}");
+        assert!(older.get("cpu").is_none(), "{older:?}");
+        assert!(older.get("hwui").is_none(), "{older:?}");
+        assert!(older.get("erased-dispatch").is_none(), "{older:?}");
+        assert!(older.contains_key("waterui-preview-mode"), "{older:?}");
+
+        let mut current = super::FeatureTables::new();
+        declare(
+            "waterui",
+            &["gpu", "cpu", "video", "erased-dispatch"],
+            &mut current,
+        );
+        declare(
+            "hydrolysis",
+            &["gpu", "cpu", "hwui", "inspector", "inspector-signals"],
+            &mut current,
+        );
+        let current = features(&current);
+        let forwards = |name: &str| {
+            let mut entries = current[name]
+                .as_array()
+                .expect("a painter feature is a forward list")
+                .iter()
+                .map(|entry| entry.as_str().expect("forward entries are strings"))
+                .collect::<Vec<_>>();
+            entries.sort_unstable();
+            entries
+        };
+        assert_eq!(forwards("gpu"), ["hydrolysis/gpu", "waterui/gpu"]);
+        assert_eq!(forwards("cpu"), ["hydrolysis/cpu", "waterui/cpu"]);
+        assert_eq!(forwards("hwui"), ["hydrolysis/hwui"]);
+        assert_eq!(forwards("inspector"), ["hydrolysis/inspector"]);
+        assert_eq!(
+            forwards("inspector-signals"),
+            ["hydrolysis/inspector-signals"]
+        );
+        assert_eq!(forwards("erased-dispatch"), ["waterui/erased-dispatch"]);
+
+        // A facade without `gpu` keeps only the `hydrolysis` half.
+        let mut partial = super::FeatureTables::new();
+        declare("waterui", &[], &mut partial);
+        declare("hydrolysis", &["gpu"], &mut partial);
+        assert_eq!(features(&partial)["gpu"].as_array().map(Vec::len), Some(1));
+    }
+
+    /// The real resolution path reads the feature tables of the checkout's
+    /// own `waterui` and `hydrolysis` manifests. The generated manifest it
+    /// resolves from carries `[package.metadata.wasm-pack]`, which the
+    /// resolution must accept (a unit-metadata parse rejects it).
+    #[test]
+    fn resolved_painter_tables_accept_the_generated_package_metadata() {
+        let tempdir = tempdir().expect("temporary checkout dir");
+        let checkout = tempdir.path().join("waterui");
+        std::fs::create_dir_all(checkout.join("backends/hydrolysis")).expect("checkout dirs");
+        std::fs::write(
+            checkout.join("Cargo.toml"),
+            format!(
+                "{}\n[package]\nname = \"waterui\"\nversion = \"0.0.0\"\n\n\
+                 [features]\ngpu = []\n",
+                include_str!("../../tests/fixtures/local_checkout_patches.toml"),
+            ),
+        )
+        .expect("checkout manifest");
+        std::fs::write(
+            checkout.join("backends/hydrolysis/Cargo.toml"),
+            "[package]\nname = \"hydrolysis\"\nversion = \"0.0.0\"\n\n\
+             [features]\ngpu = []\nhwui = []\n",
+        )
+        .expect("member manifest");
+        let ctx = ctx(
+            Some(checkout),
+            Some(PathBuf::from("managed_backends/hydrolysis")),
+            None,
+        );
+
+        let backend_dir = tempdir.path().join("backend");
+        let tables = smol::block_on(crate::templates::hydrolysis::resolved_painter_tables(
+            &crate::toolchain::Host::current(),
+            &backend_dir,
+            &ctx,
+            "waterui-test-hydrolysis",
+        ))
+        .expect("the generated manifest's package metadata must not fail the resolution");
+        assert_eq!(
+            tables["hydrolysis"],
+            ["gpu", "hwui"].map(ToString::to_string).into()
+        );
+        assert_eq!(tables["waterui"], ["gpu".to_string()].into());
     }
 
     /// A local checkout answers the forward filter itself: the scaffolded
@@ -3286,7 +3737,7 @@ mod tests {
     fn apple_companion_forwards_only_the_features_waterui_apple_declares() {
         let tempdir = tempdir().expect("temporary scaffold dir");
         let waterui = tempdir.path().join("waterui");
-        write_fake_framework_checkout(&waterui, &["media"]);
+        write_fake_framework_checkout(&waterui, &["video"]);
         let companion_dir = tempdir.path().join("managed_backends/apple-companion");
         let ctx = ctx(
             Some(waterui),
@@ -3308,13 +3759,13 @@ mod tests {
             .expect("companion Cargo.toml should parse");
         let features = manifest["features"].as_table().expect("features table");
         assert_eq!(
-            features["media"]
+            features["video"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .map(|forward| forward.as_str())
                 .collect::<Vec<_>>(),
-            [Some("waterui-apple/media")]
+            [Some("waterui/video"), Some("waterui-apple/video")]
         );
         assert!(
             !features.contains_key("map"),
@@ -3345,7 +3796,7 @@ mod tests {
     fn embedded_apple_companion_enables_the_swiftui_feature() {
         let tempdir = tempdir().expect("temporary scaffold dir");
         let waterui = tempdir.path().join("waterui");
-        write_fake_framework_checkout(&waterui, &["media", "swiftui"]);
+        write_fake_framework_checkout(&waterui, &["video", "swiftui"]);
         let companion_dir = tempdir.path().join("managed_backends/apple-companion");
         let mut ctx = ctx(
             Some(waterui),
@@ -3456,8 +3907,8 @@ mod tests {
         let host = crate::toolchain::Host::current()
             .with_env("CARGO_HOME", tempdir.path().join("cargo-home"));
         for (dir_name, version, features) in [
-            ("apple-0.5.2", "0.5.2", vec!["map", "media"]),
-            ("apple-0.6.0", "0.6.0", vec!["map", "media", "inspector"]),
+            ("apple-0.5.2", "0.5.2", vec!["map", "video"]),
+            ("apple-0.6.0", "0.6.0", vec!["map", "video", "inspector"]),
         ] {
             let (git_url, rev) = write_backend(dir_name, version, &features)?;
             let manifest = manifest_for(&git_url, &rev);
@@ -3769,13 +4220,8 @@ mod tests {
         write_fixture_crate(&checkout.join("core"), "waterui-core", &[]);
         let app = directory.join("app");
         std::fs::create_dir_all(&app).expect("project dir");
-        // The companion probes with `--all-features`, which enables the
-        // `dev` feature it forwards onto the project dependency — so the
-        // fixture manifest must declare it, merged into whatever the
-        // caller spelled.
-        let mut manifest: cargo_toml::Manifest<()> =
+        let manifest: cargo_toml::Manifest<()> =
             toml::from_str::<cargo_toml::Manifest<()>>(project_manifest).expect("project manifest");
-        manifest.features.entry("dev".to_string()).or_default();
         std::fs::write(
             app.join("Cargo.toml"),
             toml::to_string(&manifest).expect("serialize project manifest"),
@@ -4025,7 +4471,7 @@ mod tests {
         // started; both must happen at entry, before `app(env)` installs the
         // engine. The generated main carries the calls exactly when the
         // application linked `waterui-browser-cef`.
-        let main_rs = crate::templates::hydrolysis::rendered_outputs(
+        let main_rs = crate::templates::hydrolysis::rendered_outputs_with_painters(
             &all_os_browser(project_ctx(), false, Some(ResolvedWebViewBackend::Cef)),
             "waterui-test-hydrolysis",
         )
@@ -4056,7 +4502,7 @@ mod tests {
             );
         }
 
-        let without_cef = crate::templates::hydrolysis::rendered_outputs(
+        let without_cef = crate::templates::hydrolysis::rendered_outputs_with_painters(
             &project_ctx(),
             "waterui-test-hydrolysis-nocef",
         )
@@ -4070,6 +4516,30 @@ mod tests {
         assert!(!without_cef.contains("initialize_cef_runtime"));
         assert!(!without_cef.contains("waterui_browser_cef::initialize_sandbox_early"));
         assert!(!without_cef.contains("waterui_browser_cef::initialize_macos_application"));
+    }
+
+    #[test]
+    fn generated_hydrolysis_host_entrypoints_enforce_compile_time_capability_gate() {
+        let outputs = super::hydrolysis::rendered_outputs_with_painters(
+            &project_ctx(),
+            "waterui-test-hydrolysis-gate",
+        )
+        .expect("hydrolysis outputs should render");
+        for relative in ["src/main.rs", "src/lib.rs"] {
+            let source = outputs
+                .iter()
+                .find_map(|(path, content)| {
+                    (path == Path::new(relative))
+                        .then(|| String::from_utf8(content.clone()).expect("UTF-8 source"))
+                })
+                .unwrap_or_else(|| panic!("hydrolysis {relative} output should exist"));
+            syn::parse_file(&source)
+                .unwrap_or_else(|error| panic!("generated {relative} must parse: {error}"));
+            assert!(
+                source.contains("const _: () = hydrolysis::assert_host_capabilities();"),
+                "generated {relative} must invoke the compile-time capability gate:\n{source}"
+            );
+        }
     }
 
     /// The companion is rendered on hosts that cannot build for Apple — the
@@ -4157,12 +4627,12 @@ mod tests {
                 )
                 && matches!(
                     output.as_ref(),
-                    syn::Type::Path(path) if path.path.is_ident("App")
+                    syn::Type::Path(path) if path.path.segments.last().is_some_and(|segment| segment.ident == "App")
                 )
         });
         assert!(
             app_shim,
-            "the app(env) -> App shim the export_app!() expansion calls must exist"
+            "the app(env) -> App<impl Windows> shim the export_app!() expansion calls must exist"
         );
     }
 
@@ -4635,11 +5105,52 @@ mod tests {
         assert_eq!(release["panic"].as_str(), Some("abort"));
     }
 
-    /// The scaffolded app links text, layout and controls — none of which is
-    /// feature-gated — so the waterui dependency declares no features; video
-    /// is declared as the crate's own `media` feature and left off, because
-    /// `waterui/media` carries the system media stack (VA-API, `PipeWire`) a
-    /// hello-world never uses.
+    #[test]
+    fn root_manifest_control_features_follow_framework_metadata() {
+        for (declared, web) in [(false, false), (true, false), (true, true)] {
+            let temp = tempfile::tempdir().expect("temp dir");
+            let root = temp.path().join("project");
+            let mut ctx = ctx(None, None, Some(root.clone()));
+            let controls = ["slider", "stepper", "text-field", "toggle"];
+            if declared {
+                let mut selection: toml::Value =
+                    toml::from_str(&toml::to_string(&ctx.framework).unwrap()).unwrap();
+                selection["metadata"].as_table_mut().unwrap().insert(
+                    "scaffold-features".to_string(),
+                    toml::Value::try_from(controls).unwrap(),
+                );
+                ctx.framework = selection.try_into().unwrap();
+            }
+            if web {
+                ctx.web_frontend_arg = Some("web".to_string());
+            }
+            smol::block_on(crate::templates::root::scaffold(&root, &ctx, "assets"))
+                .expect("root scaffold should succeed");
+            let manifest: toml::Table = std::fs::read_to_string(root.join("Cargo.toml"))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let features = manifest["dependencies"]["waterui"]
+                .get("features")
+                .and_then(toml::Value::as_array)
+                .map_or_default(|features| {
+                    features
+                        .iter()
+                        .map(|feature| feature.as_str().unwrap())
+                        .collect::<Vec<_>>()
+                });
+            let expected = if declared && !web {
+                controls.to_vec()
+            } else {
+                Vec::new()
+            };
+            assert_eq!(features, expected);
+        }
+    }
+
+    /// The scaffold enables the controls used by its form and counter; video
+    /// is declared as the crate's own `video` feature and left off, because
+    /// a hello-world plays no video.
     #[test]
     fn root_manifest_keeps_video_behind_an_opt_in_feature() {
         let temp = tempfile::tempdir().expect("temp dir");
@@ -4663,30 +5174,28 @@ mod tests {
             manifest["target"]["cfg(not(target_arch = \"wasm32\"))"]["dependencies"]["waterui"]
                 .get("features")
                 .and_then(toml::Value::as_array)
-                .map(|features| {
+                .map_or_default(|features| {
                     features
                         .iter()
                         .map(|feature| feature.as_str().expect("feature name"))
                         .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-        assert_eq!(native_features, Vec::<&str>::new());
+                });
+        assert_eq!(native_features, [] as [&str; 0]);
         assert_eq!(
             manifest["dependencies"]["waterui"]["default-features"].as_bool(),
             Some(false)
         );
 
-        let media = manifest["features"][crate::templates::root::MEDIA_FEATURE]
+        let video = manifest["features"][crate::templates::root::VIDEO_FEATURE]
             .as_array()
-            .expect("media feature is declared")
+            .expect("video feature is declared")
             .iter()
             .map(|feature| feature.as_str().expect("feature name"))
             .collect::<Vec<_>>();
-        assert_eq!(media, ["waterui/media"]);
-        assert_eq!(
-            manifest["features"]["dev"].as_array().map(Vec::len),
-            Some(1),
-            "dev stays the dynamic-linking switch only"
+        assert_eq!(video, ["waterui/video"]);
+        assert!(
+            manifest["features"].get("dev").is_none(),
+            "user manifests must not carry a dev dynamic_linking feature"
         );
 
         // The manifest documents the switch where the user will look for it.
@@ -4694,9 +5203,9 @@ mod tests {
             .lines()
             .skip_while(|line| !line.starts_with("# Video playback"))
             .find(|line| !line.starts_with('#'));
-        assert_eq!(comment_then_feature, Some("media = [\"waterui/media\"]"));
+        assert_eq!(comment_then_feature, Some("video = [\"waterui/video\"]"));
         assert!(
-            rendered.contains("--features media"),
+            rendered.contains("--features video"),
             "manifest names the command that turns video on:\n{rendered}"
         );
     }
@@ -5232,6 +5741,25 @@ fn render_native_backend_bin_cargo_toml(
         );
     }
 
+    let waterui_dylib = generated_dependency_from_spec(
+        ctx,
+        NativeBackendDependencySpec::new(
+            "waterui-dylib",
+            &[],
+            NativeBackendDependencySource::WorkspaceSubdir("utils/dylib"),
+        ),
+    )?
+    .with_default_features(false)
+    .with_optional()
+    .into_cargo();
+    manifest.dependencies.insert(
+        "waterui-dylib".to_string(),
+        Dependency::Detailed(Box::new(waterui_dylib)),
+    );
+    manifest
+        .features
+        .insert("dev".to_string(), vec!["dep:waterui-dylib".to_string()]);
+
     manifest.workspace = Some(Workspace::default());
     manifest.patch = generated_crate_patches(ctx)?;
 
@@ -5572,7 +6100,7 @@ async fn configure_capability_forwards(
     ))
     .await?;
     for name in FORWARDED_FEATURES {
-        let forwards = feature_forwards(name, manifest, &tables);
+        let forwards = feature_forwards(name, &tables);
         if !forwards.is_empty() {
             manifest.features.insert((*name).to_string(), forwards);
         }
@@ -5612,7 +6140,7 @@ async fn configure_apple_target_tables(
 
     manifest
         .features
-        .insert("dev".to_string(), vec![format!("{}/dev", ctx.crate_name)]);
+        .insert("dev".to_string(), vec!["dep:waterui-dylib".to_string()]);
 
     let waterui = generated_dependency_from_spec(
         ctx,
@@ -5627,6 +6155,22 @@ async fn configure_apple_target_tables(
     manifest.dependencies.insert(
         "waterui".to_string(),
         cargo_toml::Dependency::Detailed(Box::new(waterui)),
+    );
+
+    let waterui_dylib = generated_dependency_from_spec(
+        ctx,
+        NativeBackendDependencySpec::new(
+            "waterui-dylib",
+            &[],
+            NativeBackendDependencySource::WorkspaceSubdir("utils/dylib"),
+        ),
+    )?
+    .with_default_features(false)
+    .with_optional()
+    .into_cargo();
+    manifest.dependencies.insert(
+        "waterui-dylib".to_string(),
+        cargo_toml::Dependency::Detailed(Box::new(waterui_dylib)),
     );
 
     // The Rust backend owns the app's whole startup through
@@ -5797,7 +6341,7 @@ pub mod gtk4 {
         package_name: &str,
     ) -> io::Result<Vec<(std::path::PathBuf, Vec<u8>)>> {
         let mut outputs = super::render_dir_outputs(TemplateNamespace::Gtk4, &embedded::GTK4, ctx)?;
-        let features = super::webview_backend_feature(ctx.browser.linux_answers()?)
+        let features = super::system_webview_backend_feature(ctx.browser.linux_answers()?)
             .into_iter()
             .collect::<Vec<_>>();
         let dependencies = gtk4_dependencies(&features);
@@ -5815,7 +6359,7 @@ pub mod gtk4 {
         ctx: &TemplateContext,
         package_name: &str,
     ) -> io::Result<()> {
-        let features = super::webview_backend_feature(ctx.browser.linux_answers()?)
+        let features = super::system_webview_backend_feature(ctx.browser.linux_answers()?)
             .into_iter()
             .collect::<Vec<_>>();
         let dependencies = gtk4_dependencies(&features);
@@ -5957,7 +6501,7 @@ pub mod winui {
     /// The `waterui-winui` dependency the launcher resolves, paired with the
     /// `gpu-allocator` patch entry the same source carries:
     /// `WATERUI_WINUI_PATH` when set (the escape hatch for developing the
-    /// backend itself), a `water-rs/waterui-winui` checkout beside a local
+    /// backend itself), a `water-rs/winui-backend` checkout beside a local
     /// `waterui_path`, and the framework-declared backend coordinate otherwise.
     ///
     /// `waterui-winui` keeps a vendored `gpu-allocator` workspace member that
@@ -5977,7 +6521,7 @@ pub mod winui {
             .and_then(|root| dunce::canonicalize(root).ok())
             && let Some(sibling) = root
                 .parent()
-                .map(|parent| parent.join("water-rs/waterui-winui"))
+                .map(|parent| parent.join("water-rs/winui-backend"))
             && sibling.join("Cargo.toml").is_file()
         {
             return Ok((
@@ -6051,9 +6595,9 @@ pub mod winui {
 /// Hydrolysis backend templates.
 pub mod hydrolysis {
     use super::{
-        GeneratedBinSection, GeneratedCargoManifest, GeneratedDependencyDetail,
+        FeatureTables, GeneratedBinSection, GeneratedCargoManifest, GeneratedDependencyDetail,
         GeneratedDependencyValue, GeneratedTargetSection, GeneratedWorkspaceSection, HYDROLYSIS,
-        NativeBackendDependencySource, NativeBackendDependencySpec, Path, TemplateContext,
+        NativeBackendDependencySource, NativeBackendDependencySpec, Path, PathBuf, TemplateContext,
         TemplateNamespace, embedded, io, scaffold_dir, write_generated_cargo_toml,
     };
     use std::collections::BTreeMap;
@@ -6064,11 +6608,13 @@ pub mod hydrolysis {
     ///
     /// Returns an error if file operations fail.
     pub async fn scaffold(
+        host: &crate::toolchain::Host,
         base_dir: &Path,
         ctx: &TemplateContext,
         package_name: &str,
     ) -> io::Result<()> {
-        generate_cargo_toml(base_dir, ctx, package_name).await?;
+        let tables = resolved_painter_tables(host, base_dir, ctx, package_name).await?;
+        generate_cargo_toml(base_dir, ctx, package_name, &tables).await?;
         scaffold_dir(
             TemplateNamespace::Hydrolysis,
             &embedded::HYDROLYSIS,
@@ -6079,7 +6625,8 @@ pub mod hydrolysis {
     }
 
     /// Every file `scaffold` would write, as backend-relative path and
-    /// content, without touching the filesystem.
+    /// content, without touching the filesystem. `painter_tables` is
+    /// [`resolved_painter_tables`]' answer.
     ///
     /// # Errors
     ///
@@ -6087,22 +6634,83 @@ pub mod hydrolysis {
     pub fn rendered_outputs(
         ctx: &TemplateContext,
         package_name: &str,
+        painter_tables: &FeatureTables,
     ) -> io::Result<Vec<(std::path::PathBuf, Vec<u8>)>> {
         let mut outputs =
             super::render_dir_outputs(TemplateNamespace::Hydrolysis, &embedded::HYDROLYSIS, ctx)?;
         let patch = super::generated_crate_patches(ctx)?;
         outputs.push((
             std::path::PathBuf::from("Cargo.toml"),
-            super::render_generated_cargo_toml(&generated_manifest(ctx, package_name, patch)?)?
-                .into_bytes(),
+            super::render_generated_cargo_toml(&generated_manifest(
+                ctx,
+                package_name,
+                patch,
+                painter_tables,
+            )?)?
+            .into_bytes(),
         ));
         Ok(outputs)
+    }
+
+    /// Painter and diagnostic capabilities selected on the generated launcher.
+    const LAUNCHER_FEATURES: [&str; 5] = ["gpu", "cpu", "hwui", "inspector", "inspector-signals"];
+
+    /// The `[features]` tables of the `waterui` and `hydrolysis` packages the
+    /// manifest [`scaffold`] writes into `base_dir` resolves to — what
+    /// decides which painter features the manifest can declare. Both
+    /// [`scaffold`] and the regeneration check render against the answer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a dependency's manifest cannot be read or the
+    /// probe resolution fails; there is no fallback table.
+    pub async fn resolved_painter_tables(
+        host: &crate::toolchain::Host,
+        base_dir: &Path,
+        ctx: &TemplateContext,
+        package_name: &str,
+    ) -> io::Result<FeatureTables> {
+        let patch = {
+            let ctx = TemplateContext::clone(ctx);
+            smol::unblock(move || super::generated_crate_patches(&ctx)).await?
+        };
+        let mut probe = generated_manifest(ctx, package_name, patch, &FeatureTables::new())?;
+        // The resolution reads dependencies, `[patch]` and `[features]`;
+        // `[package.metadata]` is wasm-pack tuning a unit-metadata manifest
+        // cannot hold.
+        probe.package.metadata = None;
+        let rendered = super::render_generated_cargo_toml(&probe)?;
+        let manifest = toml::from_str::<cargo_toml::Manifest<()>>(&rendered)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        Box::pin(super::resolved_forward_tables(
+            host,
+            &manifest,
+            base_dir,
+            &["waterui", "hydrolysis"],
+        ))
+        .await
+    }
+
+    /// [`rendered_outputs`] against tables declaring both painter features on
+    /// both packages — the shape of a current framework.
+    #[cfg(test)]
+    pub fn rendered_outputs_with_painters(
+        ctx: &TemplateContext,
+        package_name: &str,
+    ) -> io::Result<Vec<(std::path::PathBuf, Vec<u8>)>> {
+        let declared = |features: &[&str]| features.iter().map(ToString::to_string).collect();
+        let tables = FeatureTables::from([
+            ("waterui".to_string(), declared(&["gpu", "cpu"])),
+            ("hydrolysis".to_string(), declared(&["gpu", "cpu", "hwui"])),
+        ]);
+        rendered_outputs(ctx, package_name, &tables)
     }
 
     fn generated_manifest(
         ctx: &TemplateContext,
         package_name: &str,
         patch: cargo_toml::PatchSet,
+        painter_tables: &FeatureTables,
     ) -> io::Result<GeneratedCargoManifest<GeneratedDependencyValue>> {
         let mut package = super::generated_package(package_name, Vec::new());
         package.autobins = Some(false);
@@ -6138,46 +6746,75 @@ pub mod hydrolysis {
         // output filename stem in the shared target directory.
         let mut lib = super::generated_lib(&["cdylib", "rlib"]);
         lib.name = Some(hydrolysis_library_target_name(package_name));
+        if ctx.hydrolysis_theme_is_glass() && !has_hydrolysis_glass_support(ctx)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "`[hydrolysis] theme` selects `glass`, but the framework this project resolves                  does not distribute the `hydrolysis-glass` scaffold package",
+            ));
+        }
+        let mut features = BTreeMap::from([
+            // Shared-runtime linkage for non-Windows development and preview builds.
+            ("dev".to_string(), vec!["dep:waterui-dylib".to_string()]),
+            // The preview runtime module compiles under the feature
+            // alone — it no longer consumes the `waterui-preview`
+            // support-app crate.
+            (
+                "waterui-preview-mode".to_string(),
+                vec!["dep:waterui-preview-protocol".to_string()],
+            ),
+            (
+                "waterui-preview-test-mode".to_string(),
+                vec![
+                    "dep:waterui-testing".to_string(),
+                    "dep:waterui-preview-protocol".to_string(),
+                ],
+            ),
+            (
+                "waterui-mcp-mode".to_string(),
+                vec![
+                    "dep:waterui-mcp".to_string(),
+                    "dep:waterui-testing".to_string(),
+                    "dep:waterui-preview-protocol".to_string(),
+                ],
+            ),
+        ]);
+        if has_hydrolysis_glass_support(ctx)? {
+            features.insert(
+                "waterui-preview-glass".to_string(),
+                if ctx.hydrolysis_theme_is_glass() {
+                    Vec::new()
+                } else {
+                    vec!["dep:hydrolysis-glass".to_string()]
+                },
+            );
+        }
+        // The painters: an Android build enables the resolved painter's
+        // feature on the launcher, mirroring the test-app's wiring — `gpu`
+        // links the Cherenkov GPU attachment and the GPU-capable `waterui`,
+        // `hwui` the platform `RenderNode` target and no GPU stack. A desktop
+        // or offscreen build enables the resolved `[hydrolysis] render`
+        // backends, `gpu` and/or `cpu`, and a web build enables `gpu`. Each
+        // forward is kept only where the resolved package declares the
+        // feature, so a framework revision that predates a painter resolves
+        // without it.
+        for capability in LAUNCHER_FEATURES {
+            let forwards = super::feature_forwards(capability, painter_tables);
+            if !forwards.is_empty() {
+                features.insert((*capability).to_string(), forwards);
+            }
+        }
+        if super::declares(painter_tables, "waterui", "erased-dispatch") {
+            features.insert(
+                "erased-dispatch".to_string(),
+                vec!["waterui/erased-dispatch".to_string()],
+            );
+        }
         Ok(GeneratedCargoManifest {
             package,
             lib,
             bins,
             profile: super::generated_profiles(ctx.project_packages.as_ref())?,
-            features: BTreeMap::from([
-                // The Android painters: `water build`/`run`/`package` enable
-                // the resolved painter's feature on the launcher, mirroring
-                // the test-app's wiring — `gpu` links the Cherenkov GPU
-                // attachment and the GPU-capable `waterui`, `hwui` the
-                // platform `RenderNode` target and no GPU stack. Off Android
-                // the features select nothing the desktop build lacks.
-                (
-                    "gpu".to_string(),
-                    vec!["hydrolysis/gpu".to_string(), "waterui/gpu".to_string()],
-                ),
-                ("hwui".to_string(), vec!["hydrolysis/hwui".to_string()]),
-                // The preview runtime module compiles under the feature
-                // alone — it no longer consumes the `waterui-preview`
-                // support-app crate.
-                (
-                    "waterui-preview-mode".to_string(),
-                    vec!["dep:waterui-preview-protocol".to_string()],
-                ),
-                (
-                    "waterui-preview-test-mode".to_string(),
-                    vec![
-                        "dep:waterui-testing".to_string(),
-                        "dep:waterui-preview-protocol".to_string(),
-                    ],
-                ),
-                (
-                    "waterui-mcp-mode".to_string(),
-                    vec![
-                        "dep:waterui-mcp".to_string(),
-                        "dep:waterui-testing".to_string(),
-                        "dep:waterui-preview-protocol".to_string(),
-                    ],
-                ),
-            ]),
+            features,
             dependencies: cargo_dependencies(ctx)?,
             // The build script embeds the staged Windows icon resource; the
             // crate is a no-op on every other target.
@@ -6213,12 +6850,13 @@ pub mod hydrolysis {
         base_dir: &Path,
         ctx: &TemplateContext,
         package_name: &str,
+        painter_tables: &FeatureTables,
     ) -> io::Result<()> {
         let patch = {
             let ctx = TemplateContext::clone(ctx);
             smol::unblock(move || super::generated_crate_patches(&ctx)).await?
         };
-        let manifest = generated_manifest(ctx, package_name, patch)?;
+        let manifest = generated_manifest(ctx, package_name, patch, painter_tables)?;
         write_generated_cargo_toml(base_dir, super::render_generated_cargo_toml(&manifest)?).await
     }
 
@@ -6256,6 +6894,24 @@ pub mod hydrolysis {
                 ),
             ),
             (
+                // Optional so static, Windows, and wasm32 builds never compile
+                // it; the launcher's `dev` feature selects it on non-Windows
+                // targets alongside resolved `waterui-dylib/<feature>` forwards.
+                "waterui-dylib".to_string(),
+                GeneratedDependencyValue::detailed(
+                    super::generated_dependency_from_spec(
+                        ctx,
+                        NativeBackendDependencySpec::new(
+                            "waterui-dylib",
+                            &[],
+                            NativeBackendDependencySource::WorkspaceSubdir("utils/dylib"),
+                        ),
+                    )?
+                    .with_default_features(false)
+                    .with_optional(),
+                ),
+            ),
+            (
                 // Optional so a normal build on any target does not compile
                 // it; the preview and MCP mode features select it
                 // explicitly. Top-level rather than a target table: the
@@ -6286,7 +6942,7 @@ pub mod hydrolysis {
             (
                 "cfg(all(not(target_arch = \"wasm32\"), not(target_os = \"android\")))".to_string(),
                 GeneratedTargetSection {
-                    dependencies: native_target_dependencies(ctx)?,
+                    dependencies: native_target_dependencies(ctx, &["accessibility"])?,
                 },
             ),
             (
@@ -6307,7 +6963,7 @@ pub mod hydrolysis {
     }
 
     /// The engine-dependent pieces the shared native table cannot hold:
-    /// the `webview-system` Hydrolysis feature and the
+    /// the `webview-system` and `video-gpu` Hydrolysis features and the
     /// `waterui-browser-cef` dependency legitimately differ per OS —
     /// `waterui-browser-wpe` enters the application's graph on Linux only —
     /// so each OS's section renders from that OS's own answers while
@@ -6319,7 +6975,15 @@ pub mod hydrolysis {
         let mut tables = BTreeMap::new();
         for os in crate::platform::NativeOs::ALL {
             let mut dependencies = BTreeMap::new();
-            if let Some(feature) = browser.webview_backend_feature(os) {
+            // Hydrolysis bridges no native player, so an application linking
+            // the GPU video player has Hydrolysis realize `Video` with it.
+            let hydrolysis_features: Vec<&str> = browser
+                .webview_backend_feature(os)
+                .into_iter()
+                .chain(browser.for_os(os).video_gpu.then_some("video-gpu"))
+                .chain(browser.for_os(os).map_gpu.then_some("map-gpu"))
+                .collect();
+            if !hydrolysis_features.is_empty() {
                 dependencies.insert(
                     "hydrolysis".to_string(),
                     GeneratedDependencyValue::detailed(
@@ -6327,7 +6991,7 @@ pub mod hydrolysis {
                             ctx,
                             NativeBackendDependencySpec::new(
                                 "hydrolysis",
-                                &[feature],
+                                &hydrolysis_features,
                                 NativeBackendDependencySource::FrameworkMember(HYDROLYSIS),
                             ),
                         )?
@@ -6344,14 +7008,17 @@ pub mod hydrolysis {
             if crate::project_model::project_types::declares_cef_helper(browser.for_os(os).engine) {
                 dependencies.insert(
                     "waterui-browser-cef".to_string(),
-                    GeneratedDependencyValue::detailed(super::generated_dependency_from_spec(
-                        ctx,
-                        NativeBackendDependencySpec::new(
-                            "waterui-browser-cef",
-                            &[],
-                            NativeBackendDependencySource::WorkspaceDependency,
-                        ),
-                    )?),
+                    GeneratedDependencyValue::detailed(
+                        super::generated_dependency_from_spec(
+                            ctx,
+                            NativeBackendDependencySpec::new(
+                                "waterui-browser-cef",
+                                &["cef-runtime"],
+                                NativeBackendDependencySource::WorkspaceDependency,
+                            ),
+                        )?
+                        .with_default_features(false),
+                    ),
                 );
             }
             if !dependencies.is_empty() {
@@ -6379,7 +7046,9 @@ pub mod hydrolysis {
         // substitution reads this same `webview_backend_feature` answer
         // through `hydrolysis_android_has_system_webview`.
         hydrolysis_features.extend(ctx.webview_backend_feature()?);
-        Ok(BTreeMap::from([
+        hydrolysis_features.extend(ctx.video_gpu_backend_feature()?);
+        hydrolysis_features.extend(ctx.map_gpu_backend_feature()?);
+        let mut dependencies = BTreeMap::from([
             (
                 "hydrolysis".to_string(),
                 GeneratedDependencyValue::detailed(
@@ -6443,11 +7112,19 @@ pub mod hydrolysis {
                 "jni".to_string(),
                 GeneratedDependencyValue::simple("0.21.1"),
             ),
-        ]))
+        ]);
+        if let Some(glass) = hydrolysis_glass_dependency_value(ctx)? {
+            dependencies.insert("hydrolysis-glass".to_string(), glass);
+        }
+        Ok(dependencies)
     }
 
+    /// The dependencies of the native (non-Android, non-web) launcher.
+    /// The platform host follows the target `cfg`; `hydrolysis_features` carries
+    /// the shared host capabilities (such as `accessibility`).
     fn native_target_dependencies(
         ctx: &TemplateContext,
+        hydrolysis_features: &[&str],
     ) -> io::Result<BTreeMap<String, GeneratedDependencyValue>> {
         let dependencies: BTreeMap<String, GeneratedDependencyValue> = BTreeMap::from([
             (
@@ -6457,7 +7134,7 @@ pub mod hydrolysis {
                         ctx,
                         NativeBackendDependencySpec::new(
                             "hydrolysis",
-                            &["winit"],
+                            hydrolysis_features,
                             NativeBackendDependencySource::FrameworkMember(HYDROLYSIS),
                         ),
                     )?
@@ -6534,13 +7211,88 @@ pub mod hydrolysis {
                 ),
             ),
         ]);
+        let mut dependencies = dependencies;
+        if let Some(glass) = hydrolysis_glass_dependency_value(ctx)? {
+            dependencies.insert("hydrolysis-glass".to_string(), glass);
+        }
         Ok(dependencies)
+    }
+
+    fn hydrolysis_glass_dependency_value(
+        ctx: &TemplateContext,
+    ) -> io::Result<Option<GeneratedDependencyValue>> {
+        optional_hydrolysis_glass_dependency(ctx).map(|glass| {
+            glass.map(|glass| {
+                GeneratedDependencyValue::detailed(if ctx.hydrolysis_theme_is_glass() {
+                    glass.with_default_features(false)
+                } else {
+                    glass.with_default_features(false).with_optional()
+                })
+            })
+        })
+    }
+
+    fn has_hydrolysis_glass_support(ctx: &TemplateContext) -> io::Result<bool> {
+        Ok(optional_hydrolysis_glass_dependency(ctx)?.is_some())
+    }
+
+    fn optional_hydrolysis_glass_dependency(
+        ctx: &TemplateContext,
+    ) -> io::Result<Option<GeneratedDependencyDetail>> {
+        if let Some(project_root) = ctx.project_root_path.as_deref()
+            && let Some(local_path) = local_project_glass_path(project_root)?
+        {
+            return Ok(Some(GeneratedDependencyDetail::path(&local_path)));
+        }
+        if !ctx.framework.has_scaffold("hydrolysis-glass")
+            || ctx
+                .framework
+                .require_distributable("hydrolysis-glass")
+                .is_err()
+        {
+            return Ok(None);
+        }
+        super::generated_dependency_from_spec(
+            ctx,
+            NativeBackendDependencySpec::new(
+                "hydrolysis-glass",
+                &[],
+                NativeBackendDependencySource::WorkspaceDependency,
+            ),
+        )
+        .map(Some)
+    }
+
+    fn local_project_glass_path(project_root: &Path) -> io::Result<Option<PathBuf>> {
+        use cargo_toml::Dependency;
+
+        use super::parse_cargo_manifest;
+
+        let manifest_path = project_root.join("Cargo.toml");
+        if !manifest_path.is_file() {
+            return Ok(None);
+        }
+        let manifest = parse_cargo_manifest(&manifest_path)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        if manifest
+            .package
+            .as_ref()
+            .is_some_and(|package| package.name == "hydrolysis-glass")
+        {
+            return Ok(Some(project_root.to_path_buf()));
+        }
+        if let Some(Dependency::Detailed(detail)) = manifest.dependencies.get("hydrolysis-glass")
+            && let Some(path) = detail.path.as_deref()
+        {
+            return Ok(Some(project_root.join(path)));
+        }
+        Ok(None)
     }
 
     fn wasm_target_dependencies(
         ctx: &TemplateContext,
     ) -> io::Result<BTreeMap<String, GeneratedDependencyValue>> {
-        Ok(BTreeMap::from([
+        let mut dependencies = BTreeMap::from([
             (
                 "hydrolysis".to_string(),
                 GeneratedDependencyValue::detailed(
@@ -6573,7 +7325,11 @@ pub mod hydrolysis {
                     .with_default_features(false),
                 ),
             ),
-        ]))
+        ]);
+        if let Some(glass) = hydrolysis_glass_dependency_value(ctx)? {
+            dependencies.insert("hydrolysis-glass".to_string(), glass);
+        }
+        Ok(dependencies)
     }
 }
 
@@ -6902,7 +7658,7 @@ pub mod tui {
 
     /// The `waterui-tui` dependency the launcher resolves:
     /// `WATERUI_TUI_PATH` when set (the escape hatch for developing the backend
-    /// itself), a `water-rs/tui` checkout beside a local `waterui_path`, and
+    /// itself), a `water-rs/tui-backend` checkout beside a local `waterui_path`, and
     /// the pinned backend revision otherwise.
     fn tui_backend_dependency(ctx: &TemplateContext) -> io::Result<Dependency> {
         if let Some(path) = ctx.backend_checkouts.tui.as_deref() {
@@ -6911,7 +7667,9 @@ pub mod tui {
         if let Some(root) = ctx
             .waterui_workspace_root()
             .and_then(|root| dunce::canonicalize(root).ok())
-            && let Some(sibling) = root.parent().map(|parent| parent.join("water-rs/tui"))
+            && let Some(sibling) = root
+                .parent()
+                .map(|parent| parent.join("water-rs/tui-backend"))
             && sibling.join("Cargo.toml").is_file()
         {
             return Ok(path_dependency(&sibling));
@@ -7411,10 +8169,27 @@ fn local_checkout_dependency(
     let manifest_path = root.join("Cargo.toml");
     let manifest = parse_cargo_manifest(&manifest_path)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    let declared = manifest
-        .workspace
+    // A package no member links is declared as a `scaffold-pins` entry of the
+    // framework metadata instead of a `[workspace.dependencies]` one.
+    let pinned = manifest
+        .package
         .as_ref()
-        .and_then(|workspace| workspace.dependencies.get(crate_name));
+        .and_then(|package| package.metadata.as_ref())
+        .and_then(|metadata| metadata.get("waterui"))
+        .and_then(|metadata| metadata.get("scaffold-pins"))
+        .and_then(|pins| pins.get(crate_name))
+        .map(|pin| {
+            pin.clone()
+                .try_into::<cargo_toml::Dependency>()
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        })
+        .transpose()?;
+    let declared = pinned.as_ref().or_else(|| {
+        manifest
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.dependencies.get(crate_name))
+    });
     let patch = manifest
         .patch
         .get("crates-io")
@@ -7573,10 +8348,12 @@ fn find_workspace_manifest(
 /// keeps every one of them inside the locked graph.
 const FORWARDED_FEATURES: &[&str] = &[
     "chromium",
+    "erased-dispatch",
     "gpu",
+    "image",
     "inspector",
+    "inspector-signals",
     "map",
-    "media",
     "video",
     "webview",
     "webview-cef",
@@ -7585,24 +8362,35 @@ const FORWARDED_FEATURES: &[&str] = &[
 /// Additional `dep/feature` forwards a selectable feature emits beyond the
 /// `waterui` facade: (feature name, destination dependency, the feature it
 /// turns on there). `map` also turns on `waterui-apple/map` so the native
-/// `MKMapView` leaf compiles only when the app's graph opted in; the `media`
+/// `MKMapView` leaf compiles only when the app's graph opted in; the `video`
 /// and `webview` capabilities forward the same way, so the `AVKit` and
 /// `WebKit` leaves — and the framework links they carry through `cocoa-ui` —
 /// compile only for apps whose graph holds `waterui-video` /
 /// `waterui-webview`. The CEF runtime listens under its own feature names —
-/// `webview-cef` turns on `waterui-browser-cef/webview`.
+/// `webview-cef` turns on `waterui-browser-cef/webview`. The Hydrolysis
+/// launcher's painter features (`gpu`, `cpu`, `hwui`) forward to
+/// `hydrolysis` the same way.
 const BACKEND_FEATURE_FORWARDS: &[(&str, &str, &str)] = &[
+    ("gpu", "hydrolysis", "gpu"),
+    ("cpu", "hydrolysis", "cpu"),
+    ("hwui", "hydrolysis", "hwui"),
+    ("inspector", "hydrolysis", "inspector"),
+    ("inspector-signals", "hydrolysis", "inspector-signals"),
+    ("inspector", "waterui-apple", "inspector"),
     ("map", "waterui-apple", "map"),
-    ("media", "waterui-apple", "media"),
+    ("video", "waterui-apple", "video"),
     ("webview", "waterui-apple", "webview"),
     ("chromium", "waterui-browser-cef", "chromium"),
     ("webview-cef", "waterui-browser-cef", "webview"),
+    ("webview-cef", "waterui-apple", "webview-cef"),
 ];
 
 /// The selectable features that also reach the `waterui` facade crate — the
-/// gpu/media/video/webview capability surface the native Apple entry
-/// compiles. Emitted only while the Apple backend is selected.
-const APPLE_RUNTIME_FEATURE_FORWARDS: &[&str] = &["gpu", "media", "video", "webview"];
+/// gpu/image/video/webview capability surface the native Apple entry
+/// compiles; the Hydrolysis launcher's `gpu` and `cpu` painter features
+/// reach the facade through the same entry.
+const APPLE_RUNTIME_FEATURE_FORWARDS: &[&str] =
+    &["erased-dispatch", "gpu", "cpu", "image", "video", "webview"];
 
 /// The declaration `name` carries in `manifest`, wherever it lives:
 /// `[dependencies]` or a `[target.*.dependencies]` table. A generated
@@ -7624,7 +8412,7 @@ fn declared_dependency<'m>(
 
 /// The `[features]` tables of the packages a generated manifest forwards
 /// features into, keyed by the dependency's name in that manifest.
-type FeatureTables = std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
+pub type FeatureTables = std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
 
 /// Whether `tables` records `dep` as declaring `feature`.
 fn declares(tables: &FeatureTables, dep: &str, feature: &str) -> bool {
@@ -7632,9 +8420,13 @@ fn declares(tables: &FeatureTables, dep: &str, feature: &str) -> bool {
 }
 
 /// The `dep/feature` entries a selectable feature forwards to: the `waterui`
-/// facade and each backend destination the manifest declares, each kept only
-/// when that destination's resolved package declares the feature. Empty when
-/// no destination declares it — the feature is not emitted at all.
+/// facade and each backend destination, each kept only when that
+/// destination's resolved package declares the feature. Empty when no
+/// destination declares it — the feature is not emitted at all.
+///
+/// `tables` holds an entry for exactly the destinations the manifest
+/// declares (`resolved_forward_tables` rejects an undeclared target), so a
+/// destination absent from it is a dependency the manifest does not have.
 ///
 /// A forward names a feature of the dependency verbatim
 /// (`name = ["waterui/name"]`), so a package that lacks the feature fails the
@@ -7646,26 +8438,17 @@ fn declares(tables: &FeatureTables, dep: &str, feature: &str) -> bool {
 /// dependencies — while a backend destination keeps its own entry even when
 /// the facade side never declared the feature: `map` still reaches
 /// `waterui-apple/map` when an older facade drops out of the forward.
-fn feature_forwards(
-    name: &str,
-    manifest: &cargo_toml::Manifest<()>,
-    tables: &FeatureTables,
-) -> Vec<String> {
+fn feature_forwards(name: &str, tables: &FeatureTables) -> Vec<String> {
     let mut forwards = Vec::new();
-    // The `waterui` facade forwards ride with the native Apple runtime —
-    // the only target these generated crates name — and only for the
-    // capability surface the entry compiles.
-    if APPLE_RUNTIME_FEATURE_FORWARDS.contains(&name)
-        && declared_dependency(manifest, "waterui").is_some()
-        && declares(tables, "waterui", name)
-    {
+    // The `waterui` facade forwards ride with the native runtime the
+    // generated crate links — Apple's, or the Hydrolysis launcher's `gpu`
+    // — and only for the capability surface the entry compiles.
+    if APPLE_RUNTIME_FEATURE_FORWARDS.contains(&name) && declares(tables, "waterui", name) {
         forwards.push(format!("waterui/{name}"));
     }
     for (dep, dep_feature) in BACKEND_FEATURE_FORWARDS
         .iter()
-        .filter(|(feature, dep, _)| {
-            feature == &name && declared_dependency(manifest, dep).is_some()
-        })
+        .filter(|(feature, _, _)| feature == &name)
         .map(|(_, dep, dep_feature)| (dep, dep_feature))
     {
         if declares(tables, dep, dep_feature) {
@@ -8277,6 +9060,32 @@ pub mod apple_preview {
         write_file_if_changed(&base_dir.join("Cargo.toml"), toml_string.as_bytes()).await?;
         Ok(())
     }
+
+    #[cfg(test)]
+    mod tests {
+        use askama::Template as _;
+
+        use super::ApplePreviewMainTemplate;
+
+        #[test]
+        fn apple_preview_main_template_extracts_env_via_into_parts() {
+            let rendered = ApplePreviewMainTemplate {
+                crate_name_ident: "demo_app",
+            }
+            .render()
+            .expect("render Apple preview main template");
+            assert!(
+                rendered.contains(
+                    "demo_app::app(waterui::configure_environment!(env)).into_parts().into_env()"
+                ),
+                "{rendered}"
+            );
+            assert!(
+                !rendered.contains("demo_app::app(waterui::configure_environment!(env)).env"),
+                "{rendered}"
+            );
+        }
+    }
 }
 
 /// Root-level templates (Cargo.toml, lib.rs, .gitignore).
@@ -8290,17 +9099,19 @@ pub mod root {
 
     /// Cargo feature of the generated crate that turns on video playback.
     ///
-    /// `waterui/media` links the framework's video stack, and on Linux that
-    /// stack needs VA-API 1.19+ and `PipeWire` 0.3.65+ at build time — floors
-    /// Ubuntu 22.04 and Debian 12 do not meet. A first app plays no video, so
-    /// the scaffold declares the feature and leaves it off; the manifest
-    /// comment on the declaration tells the user where to turn it on.
-    pub const MEDIA_FEATURE: &str = "media";
+    /// `waterui/video` enables the framework's video views (`Video`,
+    /// `VideoPlayer`) and native Apple/web playback. A first app plays no
+    /// video, so the scaffold declares the feature and leaves it off; the
+    /// manifest comment on the declaration tells the user where to turn it on
+    /// and notes `waterui/video-gpu` for Hydrolysis playback (whose codec stack
+    /// on Linux needs VA-API 1.19+ and `PipeWire` 0.3.65+ at build time).
+    pub const VIDEO_FEATURE: &str = "video";
 
-    const MEDIA_FEATURE_COMMENT: &str = "\
-# Video playback. Off by default: it links the framework's video stack, which\n\
-# on Linux needs VA-API 1.19+ and PipeWire 0.3.65+ to build. Enable it when the\n\
-# app uses video: `cargo build --features media`, or add it to `default`.\n";
+    const VIDEO_FEATURE_COMMENT: &str = "\
+# Video playback (`Video`, `VideoPlayer`). Off by default; enable it when the\n\
+# app uses video: `cargo build --features video`, or add it to `default`.\n\
+# Desktop and Android (Hydrolysis) also need `waterui/video-gpu` to link the\n\
+# GPU player, which on Linux needs VA-API 1.19+ and PipeWire 0.3.65+ to build.\n";
 
     /// Root template files, paired with their destination relative to the
     /// project root. The assets README is what makes the documented `assets!`
@@ -8404,13 +9215,10 @@ pub mod root {
             // workspace members are never matched by `package."*"`, so a
             // self-override would be noise in a file the user owns.
             profile: super::generated_profiles_table(&std::collections::BTreeSet::new()),
-            features: BTreeMap::from([
-                (
-                    "dev".to_string(),
-                    vec!["waterui/dynamic_linking".to_string()],
-                ),
-                (MEDIA_FEATURE.to_string(), vec!["waterui/media".to_string()]),
-            ]),
+            features: BTreeMap::from([(
+                VIDEO_FEATURE.to_string(),
+                vec!["waterui/video".to_string()],
+            )]),
             dependencies: BTreeMap::from([("waterui".to_string(), waterui_dependency.clone())]),
             build_dependencies: BTreeMap::new(),
             target: native_target_section(waterui_dependency, ctx.web_frontend_arg.is_some()),
@@ -8429,14 +9237,14 @@ pub mod root {
             },
         };
 
-        let rendered = annotate_media_feature(&super::render_generated_cargo_toml(&manifest)?)?;
+        let rendered = annotate_video_feature(&super::render_generated_cargo_toml(&manifest)?)?;
         write_generated_cargo_toml(base_dir, rendered).await
     }
 
-    /// Places [`MEDIA_FEATURE_COMMENT`] above the `media` entry of
+    /// Places [`VIDEO_FEATURE_COMMENT`] above the `video` entry of
     /// `[features]`, so the generated manifest itself says how video is
     /// turned on. Serialization cannot carry comments, hence the second pass.
-    fn annotate_media_feature(rendered: &str) -> io::Result<String> {
+    fn annotate_video_feature(rendered: &str) -> io::Result<String> {
         let mut document: toml_edit::DocumentMut = rendered
             .parse()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -8449,13 +9257,13 @@ pub mod root {
                     "generated Cargo.toml has no [features] table",
                 )
             })?;
-        let mut media = features.key_mut(MEDIA_FEATURE).ok_or_else(|| {
+        let mut video = features.key_mut(VIDEO_FEATURE).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("generated Cargo.toml declares no `{MEDIA_FEATURE}` feature"),
+                format!("generated Cargo.toml declares no `{VIDEO_FEATURE}` feature"),
             )
         })?;
-        media.leaf_decor_mut().set_prefix(MEDIA_FEATURE_COMMENT);
+        video.leaf_decor_mut().set_prefix(VIDEO_FEATURE_COMMENT);
         Ok(document.to_string())
     }
 
@@ -8464,17 +9272,25 @@ pub mod root {
             || GeneratedDependencyDetail::framework(ctx, "waterui"),
             |waterui_path| Ok(GeneratedDependencyDetail::path(waterui_path)),
         )?;
-        Ok(detail.with_default_features(false))
+        let detail = detail.with_default_features(false);
+        Ok(if ctx.web_frontend_arg.is_some() {
+            detail
+        } else {
+            detail.with_features(
+                &ctx.framework
+                    .scaffold_features()
+                    .map_err(io::Error::other)?,
+            )
+        })
     }
 
     fn native_target_section(
         waterui_dependency: GeneratedDependencyDetail,
         web_frontend: bool,
     ) -> BTreeMap<String, GeneratedTargetSection<GeneratedDependencyDetail>> {
-        // The scaffold carries only the features the generated sources use:
-        // nothing the plain template reaches for is feature-gated, so the
-        // dependency declares none. A web frontend needs `assets` for the
-        // `include_web!` bundle API plus `webview` for the surface. The
+        // A web frontend needs `assets` for the `include_web!` bundle API
+        // plus `webview` for the surface. The plain demo's control features
+        // are already declared on the shared dependency. The
         // `assets`/`media` codec stack and `flow-markdown` are heavy —
         // they enter the manifest only when the author enables them, which
         // is what keeps the built dylib at the app's own feature set.
@@ -8577,15 +9393,10 @@ pub mod inspector {
             dependency_path(&inspector_app_path),
         );
 
-        // The companion scaffold generated alongside this app declares
-        // `dev = ["<app>/dev"]`, so an app without a `dev` feature cannot be
-        // resolved at all: cargo fails the whole metadata query before anything
-        // is built. Every generated project carries this feature; the support
-        // app is no different.
-        let features = BTreeMap::from([(
-            "dev".to_string(),
-            vec!["waterui/dynamic_linking".to_string()],
-        )]);
+        // Shared-runtime linkage lives on the generated host crates rather than
+        // a `dev` feature on the application crate, so the support app carries
+        // no feature table of its own.
+        let features = BTreeMap::new();
 
         write_support_cargo_toml(base_dir, ctx, features, dependencies).await
     }
@@ -8667,24 +9478,55 @@ pub mod inspector {
             });
         }
 
-        /// The companion scaffold generated beside this app declares
-        /// `dev = ["<app>/dev"]`. An app without that feature cannot be
-        /// resolved at all — cargo fails the metadata query and `water
-        /// inspector` dies before building anything, which is exactly what it
-        /// did until this was noticed.
+        /// Generated host crates own shared-runtime linkage directly, so the
+        /// inspector support app does not declare a `dev` feature.
         #[test]
-        fn the_generated_app_declares_the_feature_its_companion_scaffold_requires() {
-            let generated = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("src/project_model/templates.rs");
-            let source = std::fs::read_to_string(generated).expect("the module is readable");
-            let inspector = source
-                .split("pub mod inspector {")
-                .nth(1)
-                .expect("the inspector template module exists");
-            assert!(
-                inspector.contains("\"dev\".to_string()"),
-                "the inspector support app is generated without a `dev` feature"
-            );
+        fn the_generated_app_does_not_declare_a_dev_feature() {
+            use std::collections::BTreeSet;
+            use std::fs;
+
+            use crate::framework::test_fixtures::stable_framework;
+            use crate::project_types::{BundleIdentifier, CrateName};
+            use crate::templates::{LocalBackendSources, SupportAppIdentity, TemplateContext};
+            use crate::toolchain::Host;
+
+            smol::block_on(async {
+                let temporary = tempfile::tempdir().expect("tempdir");
+                let checkout = temporary.path().join("waterui");
+                fs::create_dir_all(checkout.join(super::INSPECTOR_APP_CRATE))
+                    .expect("inspector app crate dir");
+                let app = temporary.path().join("app");
+                let ctx = TemplateContext::for_support_app(
+                    &Host::current(),
+                    SupportAppIdentity {
+                        display_name: "WaterUI Inspector".to_string(),
+                        crate_name: CrateName::try_from("waterui_inspector").expect("crate name"),
+                        bundle_identifier: BundleIdentifier::try_from("dev.waterui.inspector")
+                            .expect("bundle identifier"),
+                    },
+                    Some(checkout),
+                    &stable_framework(),
+                    false,
+                    &LocalBackendSources::default(),
+                )
+                .with_project_packages(BTreeSet::from(["waterui_inspector".to_string()]));
+
+                super::scaffold(&app, &ctx)
+                    .await
+                    .expect("the inspector support crate scaffolds");
+
+                let cargo_toml = fs::read_to_string(app.join("Cargo.toml")).expect("Cargo.toml");
+                let manifest = cargo_toml
+                    .parse::<toml::Table>()
+                    .expect("Cargo.toml parses");
+                assert!(
+                    manifest
+                        .get("features")
+                        .and_then(|features| features.get("dev"))
+                        .is_none(),
+                    "inspector support app should not declare a `dev` feature:\n{cargo_toml}"
+                );
+            });
         }
     }
 }

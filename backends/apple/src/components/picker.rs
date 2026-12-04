@@ -3,8 +3,9 @@
 //!
 //! Mirrors `WuiPicker`: a menu becomes `NSPopUpButton` / a `UIButton` with a
 //! `UIMenu`, segmented becomes `NSSegmentedControl` / `UISegmentedControl`,
-//! and radio becomes a vertical stack of radio buttons on `AppKit` or the
-//! single-column `UIPickerView` wheel `UIKit` offers for `.inline`. The
+//! radio becomes a vertical stack of radio buttons on both `AppKit` and
+//! `UIKit`, and wheel becomes a native drum composition on `AppKit` or a
+//! single-column `UIPickerView` on `UIKit`. The
 //! `selection` `Binding<Id>` is two-way: watchers push the tag's index onto
 //! the control, and the control's action writes the picked index's tag back.
 //!
@@ -19,23 +20,26 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use cocoa_ui::{PlatformView, Rect, view};
+use nami::{Computed, Signal};
+use waterui_backend_core::form::picker::{PickerConfig, PickerItem, PickerStyle as WuiPickerStyle};
+use waterui_controls::ControlSize;
 #[cfg(target_os = "macos")]
-use waterui::component::LabelDisplayMode;
-use waterui::component::form::picker::{PickerConfig, PickerItem, PickerStyle as WuiPickerStyle};
-use waterui::reactive::{Computed, Signal};
-use waterui::resolve::Resolvable;
-use waterui::text::StyledStr;
-use waterui::text::font::{Body, ResolvedFont};
+use waterui_controls::LabelDisplayMode;
 use waterui_core::id::Id;
-use waterui_core::interaction::Disabled;
 use waterui_core::layout::{
     LayoutError, ProposalSize, Rect as LayoutRect, ResolvedExtent, Size, StretchAxis, SubView,
     ViewDimensions,
 };
+use waterui_core::resolve::Resolvable;
+use waterui_interaction::interaction::Disabled;
+use waterui_text::StyledStr;
+use waterui_text::font::{Body, ResolvedFont};
 
 use super::font::platform_font;
-use crate::contract::{Mounted, NativeLeaf};
-use crate::dispatch::Dispatcher;
+#[cfg(target_os = "macos")]
+use crate::components::control_size::control_font;
+use crate::components::control_size::platform_control_size;
+use crate::contract::{Held, Mounted, NativeLeaf};
 use crate::proposal;
 
 #[cfg(target_os = "macos")]
@@ -50,6 +54,7 @@ mod platform {
     pub(super) use cocoa_ui::uikit::{HostView, Picker};
 }
 
+use crate::contract::RenderContext;
 use platform::{HostView, Picker, PickerStyle};
 
 /// The gap between the leading label and the control.
@@ -70,6 +75,7 @@ const fn platform_style(style: WuiPickerStyle) -> PickerStyle {
     match style {
         WuiPickerStyle::Radio => PickerStyle::Radio,
         WuiPickerStyle::Segmented => PickerStyle::Segmented,
+        WuiPickerStyle::Wheel => PickerStyle::Wheel,
         // `Automatic`, `Menu` and future styles take the menu control.
         _ => PickerStyle::Menu,
     }
@@ -96,7 +102,7 @@ struct PickerState {
     /// The platform selection control.
     picker: Picker,
     /// The two-way selection the control writes into.
-    selection: waterui::reactive::Binding<Id>,
+    selection: nami::Binding<Id>,
     /// `index → tag`, parallel to `titles`.
     tags: Vec<Id>,
     /// The plain titles currently shown, parallel to `tags`.
@@ -265,7 +271,7 @@ impl SubView for PickerSubView {
         // intrinsic sizes. The segmented row answers a finite proposed width
         // (never below its intrinsic width), and so does the `UIKit` wheel —
         // `WuiPicker` stretches it to the proposed width.
-        let wheel = state.style == PickerStyle::Radio && cfg!(target_os = "ios");
+        let wheel = state.style == PickerStyle::Wheel && cfg!(target_os = "ios");
         let width = match (self.stretch, proposal.width) {
             (StretchAxis::Horizontal, Some(proposed)) if proposed.is_finite() => {
                 f64::from(proposed).max(intrinsic_width)
@@ -285,122 +291,188 @@ impl SubView for PickerSubView {
     }
 }
 
-/// Installs the `picker` handler on the dispatcher: `Native<PickerConfig>`
+/// Binds semantic theme tokens onto composed picker presentations (wheel drum
+/// on `AppKit`, radio group on `UIKit`).
+fn bind_theme_colors(
+    style: PickerStyle,
+    ctx: &RenderContext<'_>,
+    leaf: &mut NativeLeaf,
+    state: &Rc<RefCell<PickerState>>,
+) {
+    #[cfg(target_os = "macos")]
+    if style == PickerStyle::Wheel {
+        use nami::SignalExt as _;
+        use waterui_controls::theme::color::{
+            Border, Foreground, MutedForeground, UnemphasizedSelection,
+        };
+
+        let palette = Foreground
+            .resolve(ctx.env())
+            .zip(&MutedForeground.resolve(ctx.env()))
+            .zip(&UnemphasizedSelection.resolve(ctx.env()))
+            .zip(&Border.resolve(ctx.env()))
+            .computed();
+        leaf.bind(&palette, {
+            let state = Rc::clone(state);
+            move |(((fg, muted), highlight), border)| {
+                state.borrow().picker.set_wheel_colors(
+                    &crate::theme::platform_color(&fg),
+                    &crate::theme::platform_color(&muted),
+                    &crate::theme::platform_color(&highlight),
+                    &crate::theme::platform_color(&border),
+                );
+            }
+        });
+    }
+
+    #[cfg(target_os = "ios")]
+    if style == PickerStyle::Radio {
+        use nami::SignalExt as _;
+        use waterui_controls::theme::color::{Foreground, MutedForeground};
+
+        let palette = crate::components::button_chrome::tint_signal(ctx.env())
+            .zip(&Foreground.resolve(ctx.env()))
+            .zip(&MutedForeground.resolve(ctx.env()))
+            .computed();
+        leaf.bind(&palette, {
+            let state = Rc::clone(state);
+            move |((accent, fg), muted)| {
+                state.borrow().picker.set_radio_colors(
+                    &crate::theme::platform_color(&accent),
+                    &crate::theme::platform_color(&fg),
+                    &crate::theme::platform_color(&muted),
+                );
+            }
+        });
+    }
+}
+
+/// The `picker` realization: `Native<PickerConfig>`
 /// maps to a container view with the platform selection control and, on
 /// `AppKit`, the visible leading label child.
-pub fn install(dispatcher: &mut Dispatcher) {
-    dispatcher.register_native::<PickerConfig>(|config, ctx| {
-        let mtm = ctx.mtm();
-        let host = HostView::new(mtm, Rect::ZERO);
-        let stretch = waterui_core::NativeView::stretch_axis(&config);
-        let picker = Picker::new(mtm, platform_style(config.style()));
-        let host_view: &PlatformView = &host;
-        cocoa_ui::view::add_subview(host_view, picker.view());
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "NativeBackend hands each payload by value"
+)]
+pub fn realize_picker_config(config: PickerConfig<Held>, ctx: &RenderContext<'_>) -> NativeLeaf {
+    let mtm = ctx.mtm();
+    let host = HostView::new(mtm, Rect::ZERO);
+    let stretch = waterui_core::NativeView::stretch_axis(&config);
+    let picker = Picker::new(mtm, platform_style(config.style()));
+    // `Picker`'s documented default size is `Small`; the mapping is
+    // relative to it, so a bare picker draws at the platform's regular
+    // size like a bare `NSSegmentedControl` does. `UIKit` has no size
+    // classes for its selection controls and ignores the value.
+    let control_size = platform_control_size(config.size(), ControlSize::Small);
+    picker.set_control_size(control_size);
+    let host_view: &PlatformView = &host;
+    cocoa_ui::view::add_subview(host_view, picker.view());
 
-        let state = Rc::new(RefCell::new(PickerState {
-            picker,
-            selection: config.selection().clone(),
-            tags: Vec::new(),
-            titles: Vec::new(),
-            item_watchers: Vec::new(),
-            label: None,
-            style: platform_style(config.style()),
-        }));
+    let state = Rc::new(RefCell::new(PickerState {
+        picker,
+        selection: config.selection().clone(),
+        tags: Vec::new(),
+        titles: Vec::new(),
+        item_watchers: Vec::new(),
+        label: None,
+        style: platform_style(config.style()),
+    }));
 
-        // Control → binding: a picked index writes its tag back.
-        state.borrow().picker.install_action({
-            let state = Rc::clone(&state);
-            let selection = config.selection().clone();
-            move |index| {
-                if let Some(tag) = state.borrow().tags.get(index).copied() {
-                    selection.set(tag);
-                }
-            }
-        });
-
-        // The label is visible chrome on `AppKit` unless hidden; on `UIKit`
-        // it is spoken text on the container only.
-        #[cfg(target_os = "macos")]
-        {
-            if !matches!(
-                config.label().display_mode_preference(),
-                LabelDisplayMode::Hidden
-            ) {
-                let label = ctx
-                    .render(waterui_backend_core::AnyView::new(config.label().clone()))
-                    .mount(host_view);
-                cocoa_ui::view::hide_from_accessibility(label.view());
-                state.borrow_mut().label = Some(label);
+    // Control → binding: a picked index writes its tag back.
+    state.borrow().picker.install_action({
+        let state = Rc::clone(&state);
+        let selection = config.selection().clone();
+        move |index| {
+            if let Some(tag) = state.borrow().tags.get(index).copied() {
+                selection.set(tag);
             }
         }
-
-        host.set_layout_handler({
-            let state = Rc::clone(&state);
-            move |view| layout_children(view, proposal::response(view), &state.borrow())
-        });
-
-        let mut leaf = NativeLeaf::new(
-            host_view,
-            PickerSubView {
-                state: Rc::clone(&state),
-                stretch,
-            },
-        );
-
-        // Items → control: rebuild rows and per-item label watchers on each
-        // change (`bind` applies the current list immediately).
-        leaf.bind(config.items(), {
-            let state = Rc::clone(&state);
-            move |items| rebuild_items(&state, &items)
-        });
-
-        // Binding → control: a changed tag selects its index.
-        leaf.watch(config.selection(), {
-            let state = Rc::clone(&state);
-            move |ctx| {
-                let index = state
-                    .borrow_mut()
-                    .tags
-                    .iter()
-                    .position(|tag| *tag == *ctx.value());
-                state.borrow().picker.set_selected_index(index);
-            }
-        });
-
-        // The theme's body font drives the control's item faces.
-        let body = Body.resolve(ctx.env());
-        leaf.bind(&body, {
-            let state = Rc::clone(&state);
-            move |font: ResolvedFont| {
-                state
-                    .borrow()
-                    .picker
-                    .set_font(&platform_font(mtm, &font, false));
-            }
-        });
-
-        // The label's semantic text is announced on the container — as the
-        // accessibility label (and tooltip on `AppKit`), exactly the
-        // `WuiControlAccessibility` treatment.
-        let accessibility_label = config.label().accessibility_label();
-        leaf.bind(&accessibility_label, {
-            let host_view = cocoa_ui::view::retain_base(host_view);
-            move |styled| {
-                cocoa_ui::view::set_accessibility_label(&host_view, &item_title(&styled));
-            }
-        });
-
-        // A disabled subtree must not respond to input.
-        if let Some(disabled) = ctx.env().get::<Disabled>() {
-            leaf.bind(disabled.signal(), {
-                let state = Rc::clone(&state);
-                move |is_disabled: bool| state.borrow().picker.set_enabled(!is_disabled)
-            });
-        }
-
-        leaf.keep(state);
-        leaf
     });
+
+    // The label is visible chrome on `AppKit` unless hidden; on `UIKit`
+    // it is spoken text on the container only.
+    #[cfg(target_os = "macos")]
+    {
+        if !matches!(
+            config.label().display_mode_preference(),
+            LabelDisplayMode::Hidden
+        ) {
+            let label = ctx.realize(config.label().build()).mount(host_view);
+            cocoa_ui::view::hide_from_accessibility(label.view());
+            state.borrow_mut().label = Some(label);
+        }
+    }
+
+    host.set_layout_handler({
+        let state = Rc::clone(&state);
+        move |view| layout_children(view, proposal::response(view), &state.borrow())
+    });
+
+    let mut leaf = NativeLeaf::new(
+        host_view,
+        PickerSubView {
+            state: Rc::clone(&state),
+            stretch,
+        },
+    );
+
+    // Items → control: rebuild rows and per-item label watchers on each
+    // change (`bind` applies the current list immediately).
+    leaf.bind(config.items(), {
+        let state = Rc::clone(&state);
+        move |items| rebuild_items(&state, &items)
+    });
+
+    // Binding → control: a changed tag selects its index.
+    leaf.watch(config.selection(), {
+        let state = Rc::clone(&state);
+        move |ctx| {
+            let index = state
+                .borrow_mut()
+                .tags
+                .iter()
+                .position(|tag| *tag == *ctx.value());
+            state.borrow().picker.set_selected_index(index);
+        }
+    });
+
+    // The theme's body font drives the control's item faces.
+    let body = Body.resolve(ctx.env());
+    leaf.bind(&body, {
+        let state = Rc::clone(&state);
+        move |font: ResolvedFont| {
+            #[cfg(target_os = "macos")]
+            let font = control_font(font, control_size);
+            state
+                .borrow()
+                .picker
+                .set_font(&platform_font(mtm, &font, false));
+        }
+    });
+
+    bind_theme_colors(platform_style(config.style()), ctx, &mut leaf, &state);
+
+    // The label's semantic text is announced on the container — as the
+    // accessibility label (and tooltip on `AppKit`), exactly the
+    // `WuiControlAccessibility` treatment.
+    let accessibility_label = config.label().accessibility_label();
+    leaf.bind(&accessibility_label, {
+        let host_view = cocoa_ui::view::retain_base(host_view);
+        move |styled| {
+            cocoa_ui::view::set_accessibility_label(&host_view, &item_title(&styled));
+        }
+    });
+
+    // A disabled subtree must not respond to input.
+    if let Some(disabled) = ctx.env().get::<Disabled>() {
+        leaf.bind(disabled.signal(), {
+            let state = Rc::clone(&state);
+            move |is_disabled: bool| state.borrow().picker.set_enabled(!is_disabled)
+        });
+    }
+
+    leaf.keep(state);
+    leaf
 }
 
 #[cfg(test)]
@@ -422,6 +494,7 @@ mod tests {
             platform_style(WuiPickerStyle::Segmented),
             PickerStyle::Segmented
         );
+        assert_eq!(platform_style(WuiPickerStyle::Wheel), PickerStyle::Wheel);
     }
 
     #[test]

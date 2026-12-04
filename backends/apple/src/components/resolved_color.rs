@@ -11,13 +11,12 @@
 //! and applies once. No signal type crosses into `cocoa-ui`.
 
 use cocoa_ui::Retained;
-use waterui::graphics::color::{Color, WorkingColor};
 use waterui_core::layout::{
     LayoutError, ProposalSize, Rect, ResolvedExtent, Size, StretchAxis, SubView, ViewDimensions,
 };
+use waterui_graphics::color::{Color, WorkingColor};
 
 use crate::contract::NativeLeaf;
-use crate::dispatch::Dispatcher;
 
 #[cfg(target_os = "macos")]
 mod platform {
@@ -31,6 +30,7 @@ mod platform {
     pub(super) use cocoa_ui::uikit::colors;
 }
 
+use crate::contract::RenderContext;
 use cocoa_ui::PlatformView;
 use platform::ColorView;
 
@@ -43,7 +43,7 @@ fn as_view(view: &ColorView) -> &PlatformView {
 /// linear Display-P3 channels carried straight, values above `1.0` being
 /// the color's HDR headroom already.
 #[cfg(target_os = "ios")]
-fn platform_color(color: &WorkingColor) -> Retained<cocoa_ui::objc2_ui_kit::UIColor> {
+pub fn platform_color(color: &WorkingColor) -> Retained<cocoa_ui::objc2_ui_kit::UIColor> {
     let [red, green, blue, alpha] = color.components;
     platform::colors::extended_linear_display_p3(
         f64::from(red),
@@ -56,7 +56,7 @@ fn platform_color(color: &WorkingColor) -> Retained<cocoa_ui::objc2_ui_kit::UICo
 /// A `WorkingColor` as the platform's extended linear Display-P3 color object — the
 /// `AppKit` variant, same straight channels.
 #[cfg(target_os = "macos")]
-fn platform_color(color: &WorkingColor) -> Retained<cocoa_ui::objc2_app_kit::NSColor> {
+pub fn platform_color(color: &WorkingColor) -> Retained<cocoa_ui::objc2_app_kit::NSColor> {
     let [red, green, blue, alpha] = color.components;
     platform::colors::extended_linear_display_p3(
         f64::from(red),
@@ -104,18 +104,20 @@ fn color_leaf(mtm: cocoa_ui::MainThreadMarker) -> (Retained<ColorView>, NativeLe
     (view, leaf)
 }
 
-/// Installs the handler on the dispatcher: `Native<Color>` resolves through
+/// The `resolved_color` realization: `Native<Color>` resolves through
 /// the environment into a watched color signal; `Native<WorkingColor>`
 /// applies its already-resolved fill once.
-pub fn install(dispatcher: &mut Dispatcher) {
-    dispatcher.register_native::<Color>(|config, ctx| {
-        let (view, mut leaf) = color_leaf(ctx.mtm());
-        let resolved = config.resolve(ctx.env());
-        leaf.bind(&resolved, move |color| {
-            view.set_color(Some(&platform_color(&color)));
-        });
-        leaf
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "NativeBackend hands each payload by value"
+)]
+pub fn realize_color(config: Color, ctx: &RenderContext<'_>) -> NativeLeaf {
+    let (view, mut leaf) = color_leaf(ctx.mtm());
+    let resolved = config.resolve(ctx.env());
+    leaf.bind(&resolved, move |color| {
+        view.set_color(Some(&platform_color(&color)));
     });
+    leaf
 }
 
 #[cfg(test)]

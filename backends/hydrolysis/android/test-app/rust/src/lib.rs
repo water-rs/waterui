@@ -12,26 +12,31 @@
 
 use std::rc::Rc;
 
-use waterui::app::App;
-#[cfg(not(feature = "filter-probe"))]
-use waterui::component::text_field::{ContentType, KeyboardType};
-#[cfg(not(feature = "filter-probe"))]
+use waterui::app::{App, Windows};
+#[cfg(not(feature = "probe"))]
+use waterui::component::input::{ContentType, KeyboardType};
+#[cfg(not(feature = "probe"))]
 use waterui::form::secure::Secure;
-#[cfg(not(feature = "filter-probe"))]
+#[cfg(not(feature = "probe"))]
 use waterui::graphics::color::Srgb;
 use waterui::prelude::*;
+#[cfg(not(feature = "probe"))]
 use waterui::reactive::binding;
-use waterui::window::{Window, WindowState};
-#[cfg(not(feature = "filter-probe"))]
+use waterui::window::Window;
+#[cfg(not(feature = "probe"))]
 use waterui_core::Native;
 
 #[cfg(feature = "filter-probe")]
 mod filter_probe;
+#[cfg(any(feature = "gpu-video-probe", feature = "gpu-map-probe"))]
+mod gpu_probe;
+#[cfg(feature = "stretch-probe")]
+mod stretch_probe;
 
 /// The bindings arrive owned so the returned view holds no borrow of the
 /// window closure's locals; each is only borrowed in the body, which the
 /// pedantic lint reads as `needless_pass_by_value`.
-#[cfg(not(feature = "filter-probe"))]
+#[cfg(not(feature = "probe"))]
 #[allow(clippy::needless_pass_by_value)]
 fn app_view(
     count: Binding<i32>,
@@ -66,7 +71,7 @@ fn app_view(
             slider("Volume", &volume),
             text!("Volume: {volume}", volume = volume),
             // The autofill/IME cluster nests: the outer column would otherwise
-            // exceed `TupleViews`' arity once every control the Android landing
+            // exceed `ViewSequence`' arity once every control the Android landing
             // tests drive sits in a single tuple.
             vstack((
                 TextField::new("Email address", &name)
@@ -91,30 +96,45 @@ fn app_view(
 /// one: `configure_environment!` captures the `ResourceContext` rooted at
 /// the assets the Kotlin host synced, which is where the font collection
 /// reads the application's staged faces from.
-fn build_app() -> App {
-    App::new_with_windows(
-        [Window::new(
-            "Hydrolysis Test App",
-            binding(WindowState::Normal),
-            move || {
-                #[cfg(feature = "filter-probe")]
-                {
-                    filter_probe::view()
-                }
-                #[cfg(not(feature = "filter-probe"))]
-                {
-                    let count = binding(0);
-                    let enabled = binding(false);
-                    let name = binding("");
-                    let code = binding("");
-                    let password = binding(waterui::form::secure::Secure::new(String::new()));
-                    let volume = binding(0.5);
-                    app_view(count, enabled, name, code, password, volume)
-                }
-            },
-        )],
-        waterui::configure_environment!(Environment::new()),
-    )
+fn build_app(env: Environment) -> App<impl Windows> {
+    App::new(env).window(Window::new("Hydrolysis Test App", move || {
+        #[cfg(feature = "filter-probe")]
+        {
+            filter_probe::view()
+        }
+        #[cfg(feature = "stretch-probe")]
+        {
+            stretch_probe::view()
+        }
+        #[cfg(feature = "gpu-video-probe")]
+        {
+            gpu_probe::video()
+        }
+        #[cfg(feature = "gpu-map-probe")]
+        {
+            gpu_probe::map()
+        }
+        #[cfg(not(feature = "probe"))]
+        {
+            let count = binding(0);
+            let enabled = binding(false);
+            let name = binding("");
+            let code = binding("");
+            let password = binding(waterui::form::secure::Secure::new(String::new()));
+            let volume = binding(0.5);
+            app_view(count, enabled, name, code, password, volume)
+        }
+    }))
+}
+
+/// The environment the app mounts in: what `configure_environment!` captures,
+/// plus the probe's own installs.
+fn environment(env: Environment) -> Environment {
+    #[cfg_attr(not(feature = "gpu-map-probe"), expect(unused_mut))]
+    let mut env = waterui::configure_environment!(env);
+    #[cfg(feature = "gpu-map-probe")]
+    gpu_probe::install_map(&mut env);
+    env
 }
 
 /// Entry from the JVM: registers the app factory the Kotlin host mounts per
@@ -125,11 +145,11 @@ pub extern "system" fn JNI_OnLoad(
     _vm: *mut std::ffi::c_void,
     _reserved: *mut std::ffi::c_void,
 ) -> i32 {
-    hydrolysis::android::register_app(|| {
-        (
-            build_app(),
-            Rc::new(hydrolysis::testing::TestStyle::new()) as Rc<dyn hydrolysis::Style>,
-        )
+    hydrolysis::android::register_app(|env| {
+        let mut env = environment(env);
+        let style = Rc::new(hydrolysis::testing::TestStyle::new()) as Rc<dyn hydrolysis::Style>;
+        style.install_tokens(&mut env);
+        (build_app(env), style)
     });
     jni::sys::JNI_VERSION_1_6
 }

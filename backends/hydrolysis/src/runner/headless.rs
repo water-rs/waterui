@@ -1,23 +1,193 @@
 //! Pump-based headless runtime for tests, snapshots and offscreen rendering.
 
+use super::window::{CapturedSnapshot, RootWindow, root_window};
 use super::*;
+use crate::Style;
 use crate::animation::PerpetualAnimation;
-use crate::renderer::MenuShortcutRegistry;
+use crate::num_cast::f64_as_i32;
+#[cfg(all(not(target_arch = "wasm32"), hydrolysis_gpu_painter))]
+use crate::platform::OffscreenSurface;
+#[cfg(all(not(target_arch = "wasm32"), hydrolysis_cpu_painter))]
+use crate::platform::RasterOffscreen;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::platform::{HeadlessColorFormat, PainterUnavailable};
+#[cfg(all(not(target_arch = "wasm32"), hydrolysis_gpu_painter))]
+use cherenkov_gpu::interop::OutputColor;
+use waterui_backend_core::window::{Window, WindowContent, WindowParts, WindowToolbar};
+use waterui_core::layout::Rect;
+use waterui_structural_transition::ReduceMotion;
+#[cfg(all(not(target_arch = "wasm32"), hydrolysis_gpu_painter))]
+use wgpu::TextureFormat;
+
 #[cfg(feature = "accessibility")]
 use crate::renderer::accessibility::{
     AccessibilityActivationPointError, AccessibilityContentTypes, WINDOW_ID_STRIDE,
 };
+#[cfg(test)]
+use crate::renderer::mount::MountStats;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+#[cfg(feature = "accessibility")]
+use waterui_core::contract_violation;
+
+/// The headless window's render target: the one of the runtime's
+/// [`OffscreenPainter`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub(super) enum HeadlessSurface {
+    /// The GPU painter's offscreen texture.
+    #[cfg(hydrolysis_gpu_painter)]
+    Gpu(crate::platform::OffscreenSurface),
+    /// The CPU painter's framebuffer.
+    #[cfg(hydrolysis_cpu_painter)]
+    Cpu(crate::platform::RasterOffscreen),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl HeadlessSurface {
+    /// A `width` x `height` target on `painter` configured for `color_format`.
+    pub(super) fn on_painter_with_format(
+        painter: &OffscreenPainter,
+        width: u32,
+        height: u32,
+        color_format: HeadlessColorFormat,
+    ) -> Self {
+        match painter {
+            #[cfg(hydrolysis_gpu_painter)]
+            OffscreenPainter::Gpu(gpu) => Self::Gpu(match color_format {
+                HeadlessColorFormat::SdrSrgb => OffscreenSurface::on_context(
+                    gpu.clone(),
+                    width,
+                    height,
+                    TextureFormat::Rgba8Unorm,
+                ),
+                HeadlessColorFormat::SdrDisplayP3 => OffscreenSurface::on_context(
+                    gpu.clone(),
+                    width,
+                    height,
+                    TextureFormat::Rgba8Unorm,
+                )
+                .with_output_color(OutputColor::DisplayP3),
+                HeadlessColorFormat::HdrLinearDisplayP3 => OffscreenSurface::on_context(
+                    gpu.clone(),
+                    width,
+                    height,
+                    TextureFormat::Rgba16Float,
+                ),
+            }),
+            #[cfg(hydrolysis_cpu_painter)]
+            OffscreenPainter::Cpu(state) => Self::Cpu(RasterOffscreen::with_color_format(
+                Rc::clone(state),
+                width,
+                height,
+                color_format,
+            )),
+        }
+    }
+
+    /// Whether the driver reported the device generation this target
+    /// renders on lost — the next frame recovers it under its context's
+    /// recovery budget. The CPU painter has no device to lose.
+    #[cfg_attr(
+        not(hydrolysis_gpu_painter),
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "the same query reads driver state when the GPU painter is enabled"
+        )
+    )]
+    fn device_lost(&self) -> bool {
+        match self {
+            #[cfg(hydrolysis_gpu_painter)]
+            Self::Gpu(surface) => surface.device_loss().is_lost(),
+            #[cfg(hydrolysis_cpu_painter)]
+            Self::Cpu(_) => false,
+        }
+    }
+}
+
+#[cfg(all(test, hydrolysis_gpu_painter))]
+impl HeadlessSurface {
+    /// The GPU painter's texture, for tests that drive the device itself.
+    pub(super) const fn gpu(&mut self) -> &mut crate::platform::OffscreenSurface {
+        match self {
+            Self::Gpu(surface) => surface,
+            #[cfg(hydrolysis_cpu_painter)]
+            Self::Cpu(_) => panic!("the runtime under test renders on the CPU painter"),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl crate::platform::OffscreenTarget for HeadlessSurface {
+    fn size(&self) -> (u32, u32) {
+        match self {
+            #[cfg(hydrolysis_gpu_painter)]
+            Self::Gpu(surface) => crate::platform::OffscreenTarget::size(surface),
+            #[cfg(hydrolysis_cpu_painter)]
+            Self::Cpu(surface) => crate::platform::OffscreenTarget::size(surface),
+        }
+    }
+
+    fn resize(&mut self, width: u32, height: u32) {
+        match self {
+            #[cfg(hydrolysis_gpu_painter)]
+            Self::Gpu(surface) => crate::platform::OffscreenTarget::resize(surface, width, height),
+            #[cfg(hydrolysis_cpu_painter)]
+            Self::Cpu(surface) => crate::platform::OffscreenTarget::resize(surface, width, height),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl super::window::CapturedFrame for HeadlessSurface {
+    fn render_captured(
+        &mut self,
+        renderer: &mut HydrolysisRenderer<crate::text::ParleyEngine>,
+        clear_color: peniko::Color,
+        display_scale: f64,
+        capture: bool,
+    ) -> Result<super::window::SurfaceRenderResult, super::window::FrameFailure> {
+        match self {
+            #[cfg(hydrolysis_gpu_painter)]
+            Self::Gpu(surface) => {
+                surface.render_captured(renderer, clear_color, display_scale, capture)
+            }
+            #[cfg(hydrolysis_cpu_painter)]
+            Self::Cpu(surface) => {
+                surface.render_captured(renderer, clear_color, display_scale, capture)
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl super::window::PaintedFrame for HeadlessSurface {
+    fn render_frame(
+        &mut self,
+        renderer: &mut HydrolysisRenderer<crate::text::ParleyEngine>,
+        clear_color: peniko::Color,
+        display_scale: f64,
+    ) -> Result<super::window::SurfaceRenderResult, super::window::FrameFailure> {
+        super::window::CapturedFrame::render_captured(
+            self,
+            renderer,
+            clear_color,
+            display_scale,
+            false,
+        )
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 pub(super) struct HeadlessPlatformWindow {
-    inner: OffscreenWindow,
+    inner: OffscreenWindow<HeadlessSurface>,
     pending_events: VecDeque<InputEvent>,
     redraw_requested: Arc<AtomicBool>,
+    redraw_wake_tx: std::sync::mpsc::SyncSender<()>,
+    redraw_wake_rx: std::sync::mpsc::Receiver<()>,
     #[cfg(test)]
     pub(super) frame_wake_count: Rc<Cell<u32>>,
     #[cfg(test)]
@@ -34,6 +204,10 @@ pub(super) struct HeadlessPlatformWindow {
     /// through [`HeadlessRuntime::set_touch_scroll_config`], like a real
     /// touch platform pushing its `ViewConfiguration` values.
     touch_scroll_config: Cell<Option<crate::platform::TouchScrollConfig>>,
+    /// The input conventions a test pins through
+    /// [`HeadlessRuntime::set_input_conventions`]; without one the host
+    /// reports the offscreen window's data defaults.
+    input_conventions: Cell<Option<crate::platform::InputConventions>>,
     /// The last blur-behind request `set_blur_behind` delivered — the
     /// headless stand-in for the compositor protocol a real host dispatches
     /// to, read by the runner's background tests.
@@ -42,26 +216,31 @@ pub(super) struct HeadlessPlatformWindow {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl HeadlessPlatformWindow {
+    /// A `width` x `height` sRGB window on `painter`.
     #[cfg(test)]
-    pub(super) fn new_for_tests(width: u32, height: u32, format: wgpu::TextureFormat) -> Self {
-        Self::on_context(
-            OffscreenGpuContext::new_for_tests_blocking(),
-            width,
-            height,
-            format,
-        )
+    pub(super) fn on_painter(painter: &OffscreenPainter, width: u32, height: u32) -> Self {
+        Self::on_painter_with_format(painter, width, height, HeadlessColorFormat::SdrSrgb)
     }
 
-    pub(super) fn on_context(
-        gpu: OffscreenGpuContext,
+    /// A `width` x `height` window on `painter` configured for `color_format`.
+    pub(super) fn on_painter_with_format(
+        painter: &OffscreenPainter,
         width: u32,
         height: u32,
-        format: wgpu::TextureFormat,
+        color_format: HeadlessColorFormat,
     ) -> Self {
+        let (redraw_wake_tx, redraw_wake_rx) = std::sync::mpsc::sync_channel(1);
         Self {
-            inner: OffscreenWindow::on_context(gpu, width, height, format),
+            inner: OffscreenWindow::new(HeadlessSurface::on_painter_with_format(
+                painter,
+                width,
+                height,
+                color_format,
+            )),
             pending_events: VecDeque::new(),
             redraw_requested: Arc::new(AtomicBool::new(false)),
+            redraw_wake_tx,
+            redraw_wake_rx,
             #[cfg(test)]
             frame_wake_count: Rc::new(Cell::new(0)),
             #[cfg(test)]
@@ -69,6 +248,7 @@ impl HeadlessPlatformWindow {
             occluded: Cell::new(false),
             pointer_position: None,
             touch_scroll_config: Cell::new(None),
+            input_conventions: Cell::new(None),
             blur_behind: Cell::new(None),
         }
     }
@@ -78,6 +258,12 @@ impl HeadlessPlatformWindow {
     #[cfg(any(test, feature = "testing"))]
     pub(super) fn set_touch_scroll_config(&self, config: crate::platform::TouchScrollConfig) {
         self.touch_scroll_config.set(Some(config));
+    }
+
+    /// The conventions [`PlatformWindow::input_conventions`] reports.
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) fn set_input_conventions(&self, conventions: crate::platform::InputConventions) {
+        self.input_conventions.set(Some(conventions));
     }
 
     pub(super) fn set_scale_factor(&mut self, scale_factor: f64) {
@@ -96,7 +282,31 @@ impl HeadlessPlatformWindow {
     }
 
     pub(super) fn take_redraw_request(&self) -> bool {
+        while self.redraw_wake_rx.try_recv().is_ok() {}
         self.redraw_requested.swap(false, Ordering::AcqRel)
+    }
+
+    /// Blocks until a host redraw wake fires (for example async filter setup
+    /// completion) or `timeout` elapses.
+    #[cfg(hydrolysis_cherenkov)]
+    pub(super) fn wait_for_redraw(&self, timeout: Duration) -> bool {
+        if self.redraw_requested.swap(false, Ordering::AcqRel) {
+            while self.redraw_wake_rx.try_recv().is_ok() {}
+            return true;
+        }
+        match self.redraw_wake_rx.recv_timeout(timeout) {
+            Ok(()) => {
+                self.redraw_requested.store(false, Ordering::Release);
+                while self.redraw_wake_rx.try_recv().is_ok() {}
+                true
+            }
+            Err(_) => self.redraw_requested.swap(false, Ordering::AcqRel),
+        }
+    }
+
+    /// Whether the device this window renders on was reported lost.
+    fn device_lost(&self) -> bool {
+        self.inner.surface_ref().device_lost()
     }
 }
 
@@ -106,7 +316,7 @@ impl PlatformWindow for HeadlessPlatformWindow {
         self.inner.content_size()
     }
 
-    fn apply_properties(&mut self, window: &Window) {
+    fn apply_properties<C, T>(&mut self, window: &WindowParts<C, T>) {
         self.inner.apply_properties(window);
     }
 
@@ -132,6 +342,12 @@ impl PlatformWindow for HeadlessPlatformWindow {
 
     fn touch_scroll_config(&self) -> Option<crate::platform::TouchScrollConfig> {
         self.touch_scroll_config.get()
+    }
+
+    fn input_conventions(&self) -> crate::platform::InputConventions {
+        self.input_conventions
+            .get()
+            .unwrap_or_else(|| self.inner.input_conventions())
     }
 
     fn request_redraw(&self) {
@@ -170,22 +386,24 @@ impl PlatformWindow for HeadlessPlatformWindow {
         self.inner.sync_text_input_state(state);
     }
 
-    fn set_cursor_style(&mut self, style: waterui::cursor::CursorStyle) {
+    fn set_cursor_style(&mut self, style: waterui_interaction::cursor::CursorStyle) {
         self.inner.set_cursor_style(style);
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl crate::platform::GpuSurfaceWindow for HeadlessPlatformWindow {
-    type Presentation = crate::platform::OffscreenSurface;
-    fn surface(&mut self) -> &mut crate::platform::OffscreenSurface {
-        crate::platform::GpuSurfaceWindow::surface(&mut self.inner)
+impl crate::platform::PaintedWindow for HeadlessPlatformWindow {
+    type Presentation = HeadlessSurface;
+    fn surface(&mut self) -> &mut HeadlessSurface {
+        self.inner.surface()
     }
 
-    fn gpu_surface_redraw_handle(&self) -> Option<waterui_graphics::RedrawHandle> {
+    fn host_redraw_handle(&self) -> Option<crate::renderer::HostRedraw> {
         let pending = Arc::clone(&self.redraw_requested);
-        Some(waterui_graphics::RedrawHandle::new(move || {
+        let wake_tx = self.redraw_wake_tx.clone();
+        Some(crate::renderer::HostRedraw::new(move || {
             pending.store(true, Ordering::Release);
+            let _ = wake_tx.try_send(());
         }))
     }
 
@@ -239,8 +457,14 @@ pub struct HeadlessPumpResult {
     /// The content types the emitted tree's text fields declared — the map
     /// the update publishes beside it.
     content_types: AccessibilityContentTypes,
-    /// The captured frame snapshot, when capture was requested.
+    /// The captured SDR frame snapshot, when capture was requested on an SDR runtime.
     snapshot: Option<HeadlessSnapshot>,
+    /// The captured HDR frame snapshot, when capture was requested on an HDR runtime.
+    hdr_snapshot: Option<HeadlessHdrSnapshot>,
+    /// The terminal failure that ended a window's rendering in this pump.
+    failure: Option<crate::renderer::FrameError>,
+    /// Whether a window this pump rendered lost its device during it.
+    device_lost: bool,
     #[cfg(feature = "accessibility")]
     /// The accessibility node holding UI focus.
     ui_focus: Option<accesskit::NodeId>,
@@ -307,6 +531,46 @@ impl HeadlessPumpResult {
         self.snapshot.take()
     }
 
+    /// The captured HDR frame snapshot, when capture was requested on an HDR runtime.
+    #[must_use]
+    pub const fn hdr_snapshot(&self) -> Option<&HeadlessHdrSnapshot> {
+        self.hdr_snapshot.as_ref()
+    }
+
+    /// Consumes the result and returns the captured HDR frame snapshot.
+    #[must_use]
+    pub fn into_hdr_snapshot(self) -> Option<HeadlessHdrSnapshot> {
+        self.hdr_snapshot
+    }
+
+    /// Takes the captured HDR frame snapshot out of the result, leaving none.
+    pub const fn take_hdr_snapshot(&mut self) -> Option<HeadlessHdrSnapshot> {
+        self.hdr_snapshot.take()
+    }
+
+    /// The terminal failure that ended a window's rendering in this pump —
+    /// the reason a requested snapshot is missing. A window that failed
+    /// this way never renders again.
+    #[must_use]
+    pub const fn failure(&self) -> Option<&crate::renderer::FrameError> {
+        self.failure.as_ref()
+    }
+
+    /// Takes the terminal frame failure out of the result, leaving none.
+    pub const fn take_failure(&mut self) -> Option<crate::renderer::FrameError> {
+        self.failure.take()
+    }
+
+    /// Whether a window this pump rendered lost its GPU device during the
+    /// pump — the reason a requested snapshot is missing when no
+    /// [`Self::failure`] names one. The loss is recoverable: the next pump
+    /// recreates the device, and a device that keeps dying runs out the
+    /// recovery budget, which that pump reports as its [`Self::failure`].
+    #[must_use]
+    pub const fn device_lost(&self) -> bool {
+        self.device_lost
+    }
+
     /// The accessibility node holding UI focus.
     #[cfg(feature = "accessibility")]
     #[must_use]
@@ -332,15 +596,19 @@ impl HeadlessPumpResult {
 pub struct HeadlessRuntime {
     env: Environment,
     runtime: RuntimeWindow<HeadlessPlatformWindow, crate::text::ParleyEngine>,
-    pending_window_queue: Rc<RefCell<Vec<Window>>>,
+    pending_window_queue: Rc<RefCell<Vec<RootWindow<crate::text::ParleyEngine>>>>,
     popup_windows: Vec<RuntimeWindow<HeadlessPlatformWindow, crate::text::ParleyEngine>>,
     /// The style the runtime was launched with, kept so popup windows'
     /// renderers measure and encode with the same widget theme.
     theme: Rc<dyn crate::theme::WidgetTheme>,
-    /// Every window this runtime opens renders on this one device: the main
-    /// window, and each popup it later vends. Requesting a device per window
-    /// made a runtime that opens a popup pay for two.
-    gpu: OffscreenGpuContext,
+    /// Every window this runtime opens renders with this one painter — on
+    /// one device, or one CPU engine: the main window, and each popup it
+    /// later vends. Requesting a device per window made a runtime that opens
+    /// a popup pay for two.
+    painter: OffscreenPainter,
+    /// The colour format every window of this runtime captures in — shared by
+    /// the main window and any popup windows it vends.
+    color_format: HeadlessColorFormat,
     /// The application's font collection, the same one the environment carries.
     /// Popup windows get their own renderer, which is seeded from this so it
     /// shapes with the same faces as the main one.
@@ -349,6 +617,10 @@ pub struct HeadlessRuntime {
     /// — popup windows' renderers are created under the same mode.
     family_resolution: FontFamilyResolution,
     local_executor: HeadlessMainThreadExecutor,
+    #[cfg(feature = "accessibility")]
+    announcement_channel: crate::renderer::accessibility::AccessibilityAnnouncementChannel,
+    #[cfg(feature = "accessibility")]
+    assistive_tech_active: Rc<Cell<bool>>,
     /// Declared last so it drops after the runtime state above: consumes any
     /// still-queued spawned work while this thread's locals are intact, so no
     /// runnable is ever dropped during thread-local teardown.
@@ -360,6 +632,9 @@ pub struct HeadlessRuntime {
     /// is why a probe building hundreds of runtimes on one device still ran the
     /// machine out of memory. From here, both are already gone.
     _gpu_reclaim: ReclaimGpuOnDrop,
+    /// Declared after `_executor_teardown` so drained tasks still observe the
+    /// main-thread runtime context while shutting down.
+    _main_thread_context: waterui_backend_core::task::MainThreadContextGuard,
 }
 
 // GPU context, executor and window internals carry nothing printable; a
@@ -372,7 +647,7 @@ impl std::fmt::Debug for HeadlessRuntime {
 
 /// Lets the device release a runtime's GPU resources once the runtime is gone.
 #[cfg(not(target_arch = "wasm32"))]
-struct ReclaimGpuOnDrop(OffscreenGpuContext);
+struct ReclaimGpuOnDrop(OffscreenPainter);
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for ReclaimGpuOnDrop {
@@ -386,40 +661,116 @@ impl Drop for ReclaimGpuOnDrop {
 /// offscreen captures match what `water run` renders from the very first
 /// frame.
 #[cfg(not(target_arch = "wasm32"))]
-fn default_window(content: AnyViewBuilder<AnyView>) -> Window {
-    let content_builder = content;
-    Window::new(
-        "",
-        waterui_core::binding(waterui::window::WindowState::Normal),
-        move || content_builder.build(),
-    )
+fn default_window<B: ViewBuilder>(content: B) -> Window<WindowContent<B>> {
+    Window::new("", content)
+}
+
+/// Host runtime state prepared by [`HeadlessRuntime::prepare_app_env`] before
+/// invoking an application factory, consumed by
+/// [`HeadlessRuntime::new_with_prepared_window_on_painter_and_format`].
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub struct PreparedHeadlessState {
+    #[cfg(feature = "accessibility")]
+    announcement_channel: crate::renderer::accessibility::AccessibilityAnnouncementChannel,
+    #[cfg(feature = "accessibility")]
+    assistive_tech_active: Rc<Cell<bool>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Debug for PreparedHeadlessState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedHeadlessState")
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl HeadlessRuntime {
-    #[must_use]
     /// Creates a headless runtime with `env` and the root view builder.
     ///
     /// `family_resolution` decides whether a named font family the collection
     /// cannot resolve is skipped ([`FontFamilyResolution::Lenient`]) or fails
     /// the shape naming it ([`FontFamilyResolution::Strict`]); see
     /// [`FontFamilyResolution`].
+    ///
+    /// # Errors
+    /// [`PainterUnavailable`] when the painter
+    /// [`OffscreenPainter::select`] chose cannot render on this host.
     pub fn new(
         env: Environment,
-        content: AnyViewBuilder<AnyView>,
+        content: impl ViewBuilder,
         width: u32,
         height: u32,
         style: impl crate::Style,
         family_resolution: FontFamilyResolution,
-    ) -> Self {
-        Self::on_gpu_context(
-            pollster::block_on(OffscreenGpuContext::new()),
+    ) -> Result<Self, PainterUnavailable> {
+        Self::new_with_format(
             env,
-            default_window(content),
+            content,
             width,
             height,
             style,
             family_resolution,
+            HeadlessColorFormat::SdrSrgb,
+        )
+    }
+
+    /// Same as [`Self::new`] with an explicit [`HeadlessColorFormat`] — for
+    /// Display P3 SDR or extended linear Display P3 HDR (`Rgba16Float`) capture.
+    ///
+    /// # Errors
+    /// [`PainterUnavailable`], as [`Self::new`].
+    pub fn new_with_format(
+        env: Environment,
+        content: impl ViewBuilder,
+        width: u32,
+        height: u32,
+        style: impl Style,
+        family_resolution: FontFamilyResolution,
+        color_format: HeadlessColorFormat,
+    ) -> Result<Self, PainterUnavailable> {
+        Ok(Self::new_on_painter_with_format(
+            OffscreenPainter::select()?,
+            env,
+            content,
+            width,
+            height,
+            style,
+            family_resolution,
+            color_format,
+        ))
+    }
+
+    /// Same as [`Self::new_with_format`] on an already-selected
+    /// [`OffscreenPainter`] so multiple mounts share one GPU device or CPU
+    /// engine without creating one per runtime.
+    #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards painter, environment, view builder, geometry, style, font policy, and capture format"
+    )]
+    pub fn new_on_painter_with_format(
+        painter: impl Into<OffscreenPainter>,
+        env: Environment,
+        content: impl ViewBuilder,
+        width: u32,
+        height: u32,
+        style: impl Style,
+        family_resolution: FontFamilyResolution,
+        color_format: HeadlessColorFormat,
+    ) -> Self {
+        let window = root_window(default_window(content), &env);
+        Self::on_painter(
+            painter.into(),
+            env,
+            window,
+            width,
+            height,
+            style,
+            family_resolution,
+            color_format,
+            None,
         )
     }
 
@@ -433,23 +784,82 @@ impl HeadlessRuntime {
     /// and content reading the app's frame binding (a responsive layout, a
     /// `when()` keyed on width, a size derived from the window) agrees with the
     /// window runner for the same tree.
-    #[must_use]
-    pub fn new_with_window(
+    ///
+    /// # Errors
+    /// [`PainterUnavailable`], as [`Self::new`].
+    pub fn new_with_window<C: ViewBuilder, T: WindowToolbar>(
         env: Environment,
-        window: Window,
+        window: Window<C, T>,
         width: u32,
         height: u32,
-        style: impl crate::Style,
+        style: impl Style,
         family_resolution: FontFamilyResolution,
-    ) -> Self {
-        Self::on_gpu_context(
-            pollster::block_on(OffscreenGpuContext::new()),
+    ) -> Result<Self, PainterUnavailable> {
+        Self::new_with_window_and_format(
             env,
             window,
             width,
             height,
             style,
             family_resolution,
+            HeadlessColorFormat::SdrSrgb,
+        )
+    }
+
+    /// Same as [`Self::new_with_window`] with an explicit [`HeadlessColorFormat`].
+    ///
+    /// # Errors
+    /// [`PainterUnavailable`], as [`Self::new`].
+    pub fn new_with_window_and_format<C: ViewBuilder, T: WindowToolbar>(
+        env: Environment,
+        window: Window<C, T>,
+        width: u32,
+        height: u32,
+        style: impl Style,
+        family_resolution: FontFamilyResolution,
+        color_format: HeadlessColorFormat,
+    ) -> Result<Self, PainterUnavailable> {
+        Ok(Self::new_with_window_on_painter_and_format(
+            OffscreenPainter::select()?,
+            env,
+            window,
+            width,
+            height,
+            style,
+            family_resolution,
+            color_format,
+        ))
+    }
+
+    /// Same as [`Self::new_with_window_and_format`] on an already-selected
+    /// [`OffscreenPainter`] so multiple mounts share one GPU device or CPU
+    /// engine.
+    #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal-style constructor forwarding the painter, window, style, font, and capture format configuration"
+    )]
+    pub fn new_with_window_on_painter_and_format<C: ViewBuilder, T: WindowToolbar>(
+        painter: impl Into<OffscreenPainter>,
+        env: Environment,
+        window: Window<C, T>,
+        width: u32,
+        height: u32,
+        style: impl Style,
+        family_resolution: FontFamilyResolution,
+        color_format: HeadlessColorFormat,
+    ) -> Self {
+        let window = root_window(window, &env);
+        Self::on_painter(
+            painter.into(),
+            env,
+            window,
+            width,
+            height,
+            style,
+            family_resolution,
+            color_format,
+            None,
         )
     }
 
@@ -472,167 +882,320 @@ impl HeadlessRuntime {
     /// between monitors of different densities reports a scale change, and
     /// the runtime rebuilds its scale-dependent state — capture chains and
     /// other texel-parameterized content — for the frames after this call.
+    /// A new scale wakes the window the way a host's scale change does: the
+    /// next pump refreshes and renders at it, so the change never waits on
+    /// unrelated work to reach the scene.
     ///
-    /// # Panics
-    ///
-    /// Panics when `scale_factor` is not finite and positive.
+    /// A `scale_factor` that is not finite and positive is reported as a
+    /// contract violation and ignored: the window keeps its scale factor.
     pub fn set_scale_factor(&mut self, scale_factor: f64) {
+        let before = self.runtime.platform.scale_factor();
         self.runtime.platform.set_scale_factor(scale_factor);
+        let after = self.runtime.platform.scale_factor();
+        if after.to_bits() != before.to_bits() {
+            self.runtime.request_refresh();
+            self.runtime.request_redraw();
+            // Popup windows already mounted follow the main window's scale
+            // the same way: the surface reallocates and the next pump
+            // refreshes and renders at it.
+            for popup in &mut self.popup_windows {
+                popup.platform.set_scale_factor(after);
+                popup.request_refresh();
+                popup.request_redraw();
+            }
+        }
     }
 
     /// Creates a headless runtime for `WaterUI` test hosts.
     ///
-    /// This constructor allows software adapters for CI-only
-    /// semantic testing while keeping [`Self::new`] on production adapter
-    /// selection, and resolves font families strictly
+    /// It selects its adapter exactly as [`Self::new`] does; what differs is
+    /// that it resolves font families strictly
     /// ([`FontFamilyResolution::Strict`]): a named family the collection
     /// cannot resolve fails the shape naming it, so a style package's missing
     /// fonts fail the test instead of silently substituting a face.
+    ///
+    /// # Panics
+    /// Panics when the selected painter cannot render on this host: a test
+    /// host cannot run without one.
     #[cfg(any(test, feature = "testing"))]
     #[must_use]
     pub fn new_for_tests(
         env: Environment,
-        content: AnyViewBuilder<AnyView>,
+        content: impl ViewBuilder,
         width: u32,
         height: u32,
         style: impl crate::Style,
     ) -> Self {
-        Self::on_gpu_context(
-            OffscreenGpuContext::new_for_tests_blocking(),
+        Self::new_for_tests_with_format(
             env,
-            default_window(content),
+            content,
             width,
             height,
             style,
-            FontFamilyResolution::Strict,
+            HeadlessColorFormat::SdrSrgb,
         )
     }
 
-    /// Same as [`Self::new_for_tests`] around a caller-built [`Window`], so a
-    /// test can exercise window-level properties a plain content builder
-    /// cannot express — a translucent [`Window::background`], for one.
+    /// Same as [`Self::new_for_tests`] with an explicit [`HeadlessColorFormat`].
+    ///
+    /// # Panics
+    /// Panics when the selected painter cannot render on this host.
     #[cfg(any(test, feature = "testing"))]
     #[must_use]
-    pub fn new_for_tests_with_window(
+    pub fn new_for_tests_with_format(
         env: Environment,
-        window: Window,
+        content: impl ViewBuilder,
         width: u32,
         height: u32,
-        style: impl crate::Style,
+        style: impl Style,
+        color_format: HeadlessColorFormat,
     ) -> Self {
-        Self::on_gpu_context(
-            OffscreenGpuContext::new_for_tests_blocking(),
+        let window = root_window(default_window(content), &env);
+        Self::on_painter(
+            OffscreenPainter::for_tests(),
             env,
             window,
             width,
             height,
             style,
             FontFamilyResolution::Strict,
+            color_format,
+            None,
         )
     }
 
-    /// Creates a test runtime on an already-requested [`OffscreenGpuContext`].
+    /// Same as [`Self::new_for_tests`] around a caller-built [`Window`], so a
+    /// test can exercise window-level properties a plain content builder
+    /// cannot express — a translucent [`Window::background`], for one.
     ///
-    /// A wgpu device is expensive to request and, on a runner whose only
-    /// adapter is a software rasterizer, expensive to hold: a probe that builds
-    /// a fresh runtime per sample exhausted the machine requesting one device
-    /// per sample. Such a probe requests one context and passes it to every
-    /// runtime. The device is all that is shared — the view tree, the renderer
-    /// and the retained scene are still built from scratch per runtime, so what
-    /// a measurement observes is unchanged. Family resolution is strict, as
-    /// on [`Self::new_for_tests`].
+    /// # Panics
+    /// Panics when the selected painter cannot render on this host, as
+    /// [`Self::new_for_tests`].
     #[cfg(any(test, feature = "testing"))]
     #[must_use]
-    pub fn new_for_tests_on_context(
-        gpu: OffscreenGpuContext,
+    pub fn new_for_tests_with_window<
+        C: ViewBuilder,
+        T: waterui_backend_core::window::WindowToolbar,
+    >(
         env: Environment,
-        content: AnyViewBuilder<AnyView>,
+        window: Window<C, T>,
         width: u32,
         height: u32,
         style: impl crate::Style,
     ) -> Self {
-        Self::on_gpu_context(
-            gpu,
+        let window = root_window(window, &env);
+        Self::on_painter(
+            OffscreenPainter::for_tests(),
             env,
-            default_window(content),
+            window,
             width,
             height,
             style,
             FontFamilyResolution::Strict,
+            HeadlessColorFormat::SdrSrgb,
+            None,
+        )
+    }
+
+    /// Creates a test runtime on an already-selected [`OffscreenPainter`]
+    /// (or, with the GPU painter, an `OffscreenGpuContext`, which converts
+    /// into one).
+    ///
+    /// A wgpu device is expensive to request and, on a runner whose only
+    /// adapter is a software rasterizer, expensive to hold: a probe that builds
+    /// a fresh runtime per sample exhausted the machine requesting one device
+    /// per sample. Such a probe selects one painter and passes it to every
+    /// runtime. The device or engine is all that is shared — the view tree,
+    /// the renderer and the retained scene are still built from scratch per
+    /// runtime, so what a measurement observes is unchanged. Family
+    /// resolution is strict, as on [`Self::new_for_tests`].
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn new_for_tests_on_context(
+        painter: impl Into<OffscreenPainter>,
+        env: Environment,
+        content: impl ViewBuilder,
+        width: u32,
+        height: u32,
+        style: impl crate::Style,
+    ) -> Self {
+        Self::new_on_painter_with_format(
+            painter,
+            env,
+            content,
+            width,
+            height,
+            style,
+            FontFamilyResolution::Strict,
+            HeadlessColorFormat::SdrSrgb,
+        )
+    }
+
+    #[cfg(feature = "accessibility")]
+    fn install_accessibility(
+        env: &mut Environment,
+    ) -> (
+        crate::renderer::accessibility::AccessibilityAnnouncementChannel,
+        Rc<Cell<bool>>,
+    ) {
+        let assistive_tech_active = Rc::new(Cell::new(false));
+        let active = Rc::clone(&assistive_tech_active);
+        let channel =
+            super::install_accessibility_announcer(env, true, Some(Rc::new(move || active.get())));
+        (channel, assistive_tech_active)
+    }
+
+    /// Prepares a headless host environment before invoking an application
+    /// factory (`app(env)`): installs host services, accessibility announcer,
+    /// window registries, `ReduceMotion`, `SystemColorScheme`, framework
+    /// baseline derivations, `style.install_tokens`, caller `env` overlays,
+    /// and application resources.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn prepare_app_env(
+        caller_env: &Environment,
+        style: &impl Style,
+    ) -> (Environment, PreparedHeadlessState) {
+        let appearance = waterui_controls::theme::installed_system_color_scheme(caller_env)
+            .unwrap_or_else(|| {
+                nami::Computed::constant(waterui_controls::theme::ColorScheme::Light)
+            });
+        let mut host_env = Environment::new();
+        #[cfg(any(test, hydrolysis_platform_services))]
+        install_platform_services(&mut host_env);
+        #[cfg(feature = "accessibility")]
+        let (announcement_channel, assistive_tech_active) =
+            Self::install_accessibility(&mut host_env);
+        install_window_registries::<crate::text::ParleyEngine>(&mut host_env);
+        #[cfg(feature = "menu")]
+        host_env.insert(HydrolysisTextContextMenuMode::Overlay);
+        host_env.insert(ReduceMotion::default());
+        let mut env =
+            crate::theme::assemble_app_environment(host_env, caller_env, Some(style), appearance);
+        waterui_backend_core::install_application_resources(&mut env);
+        (
+            env,
+            PreparedHeadlessState {
+                #[cfg(feature = "accessibility")]
+                announcement_channel,
+                #[cfg(feature = "accessibility")]
+                assistive_tech_active,
+            },
+        )
+    }
+
+    fn install_view_only_env(env: &mut Environment, style: &impl Style) -> PreparedHeadlessState {
+        #[cfg(any(test, hydrolysis_platform_services))]
+        install_platform_services(env);
+        #[cfg(feature = "accessibility")]
+        let (announcement_channel, assistive_tech_active) = Self::install_accessibility(env);
+        install_window_registries::<crate::text::ParleyEngine>(env);
+        #[cfg(feature = "menu")]
+        env.insert(HydrolysisTextContextMenuMode::Overlay);
+        // A headless host has no platform appearance: the scheme is Light
+        // unless the caller or application installs its own.
+        let _ = env.get_or_insert_with::<ReduceMotion, _>(Default::default);
+        let appearance = waterui_controls::theme::installed_system_color_scheme(env)
+            .unwrap_or_else(|| {
+                nami::Computed::constant(waterui_controls::theme::ColorScheme::Light)
+            });
+        crate::theme::install_theme_tokens(env, Some(style), appearance);
+        PreparedHeadlessState {
+            #[cfg(feature = "accessibility")]
+            announcement_channel,
+            #[cfg(feature = "accessibility")]
+            assistive_tech_active,
+        }
+    }
+
+    /// Mounts an application window using the `parts.env` returned by `app(env)`
+    /// after [`Self::prepare_app_env`], without re-running `install_theme_tokens`.
+    #[doc(hidden)]
+    #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor forwarding painter, prepared env/state, window, style, font, and capture format"
+    )]
+    pub fn new_with_prepared_window_on_painter_and_format<C: ViewBuilder, T: WindowToolbar>(
+        painter: impl Into<OffscreenPainter>,
+        env: Environment,
+        prepared: PreparedHeadlessState,
+        window: Window<C, T>,
+        width: u32,
+        height: u32,
+        style: impl Style,
+        family_resolution: FontFamilyResolution,
+        color_format: HeadlessColorFormat,
+    ) -> Self {
+        let window = root_window(window, &env);
+        Self::on_painter(
+            painter.into(),
+            env,
+            window,
+            width,
+            height,
+            style,
+            family_resolution,
+            color_format,
+            Some(prepared),
         )
     }
 
     #[expect(
-        clippy::needless_pass_by_value,
-        reason = "the parameter is a small Copy value taken by value for a uniform call-site signature"
+        clippy::too_many_arguments,
+        reason = "internal constructor forwarding the runtime's window, painter, style, font, and capture format configuration"
     )]
-    fn on_gpu_context(
-        gpu: OffscreenGpuContext,
-        env: Environment,
-        window: Window,
+    fn on_painter(
+        painter: OffscreenPainter,
+        mut env: Environment,
+        window: RootWindow<crate::text::ParleyEngine>,
         width: u32,
         height: u32,
         style: impl crate::Style,
         family_resolution: FontFamilyResolution,
+        color_format: HeadlessColorFormat,
+        prepared: Option<PreparedHeadlessState>,
     ) -> Self {
-        let inspector = init_main_thread_executors();
-        let inspector_probe = inspector
-            .as_ref()
-            .map(waterui::inspector::InspectorRuntime::runtime_probe);
-        let mut env = env.extending(waterui_graphics::scene_view::SceneViewMergeToParent);
-        waterui_core::install_application_resources(&mut env);
-        waterui::inspector::install(&mut env, inspector);
+        #[cfg(hydrolysis_inspector)]
+        let (main_thread_context, inspector) = init_main_thread_executors();
+        #[cfg(hydrolysis_inspector)]
+        let inspector_probe = inspector.as_ref().map(|inspector| {
+            inspector.task_probe() as Arc<dyn waterui_backend_core::task::RuntimeProbe>
+        });
+        #[cfg(not(hydrolysis_inspector))]
+        let (main_thread_context, inspector_probe): (
+            waterui_backend_core::task::MainThreadContextGuard,
+            Option<Arc<dyn waterui_backend_core::task::RuntimeProbe>>,
+        ) = (super::init_global_executor(), None);
+        waterui_backend_core::install_application_resources(&mut env);
+        #[cfg(hydrolysis_inspector)]
+        waterui_backend_core::inspector::install(&mut env, inspector);
         let pending_window_queue = Rc::new(RefCell::new(Vec::new()));
-        install_native_component_hooks(&mut env);
-        install_headless_window_managers::<crate::text::ParleyEngine>(
-            &mut env,
-            Rc::clone(&pending_window_queue),
+        let prepared = prepared.unwrap_or_else(|| Self::install_view_only_env(&mut env, &style));
+        #[cfg(feature = "accessibility")]
+        let (announcement_channel, assistive_tech_active) = (
+            prepared.announcement_channel,
+            prepared.assistive_tech_active,
         );
-        env.insert(HydrolysisTextContextMenuMode::Overlay);
-        // A headless host has no platform appearance: the scheme is Light
-        // unless the application installs its own.
-        crate::theme::install_theme_tokens(
-            &mut env,
-            Some(&style),
-            waterui::theme::ColorScheme::Light,
-        );
+        #[cfg(not(feature = "accessibility"))]
+        let _ = prepared;
         let theme: Rc<dyn crate::theme::WidgetTheme> = Rc::new(style);
-        // The application's fonts, built once: the platform's collection plus
-        // the staged fonts directory, exactly as the windowed runners load
-        // them.
-        // Every window's renderer is seeded from this collection, and a
-        // self-drawn component that typesets text itself reads it out of the
-        // environment instead of enumerating the system's fonts for itself.
         let fonts = crate::text::fonts::native_collection(&env);
         fonts.clone().install(&mut env);
-        // The capture service mounts its subtree under a snapshot of the
-        // assembled environment — the theme tokens, hooks and font
-        // collection a window's subtree resolves — so it must be installed
-        // last (water-rs/waterui#2703).
-        env.insert(waterui_core::ViewRenderer::new(
-            crate::view_renderer::HydrolysisViewRenderer::new(
-                Rc::clone(&theme),
-                env.clone(),
-                family_resolution,
-            ),
-        ));
-
-        // Headless binaries (preview, tests) have no platform runner to install
-        // a tracing subscriber; honor `RUST_LOG` here so they stay debuggable.
         let _ = tracing_subscriber::fmt()
-            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_env_filter(waterui_backend_core::log::env_filter())
             .with_writer(std::io::stderr)
             .try_init();
         let local_executor = HeadlessMainThreadExecutor::thread_shared();
-        // A headless host paces frames itself, so the executor budgets at the
-        // headless rate.
-        let _ = try_init_local_executor(waterui::task::monitored_local_executor_with_probes(
-            local_executor.clone(),
-            waterui::task::RefreshRate::HEADLESS,
-            inspector_probe,
-        ));
+        let _ = try_init_local_executor(
+            waterui_backend_core::task::monitored_local_executor_with_probes(
+                local_executor.clone(),
+                waterui_backend_core::task::RefreshRate::HEADLESS,
+                inspector_probe,
+            ),
+        );
 
-        window.frame.set(waterui_core::layout::Rect::new(
+        window.frame().set(waterui_core::layout::Rect::new(
             waterui_core::layout::Point::zero(),
             waterui_core::layout::Size::new(
                 crate::num_cast::u32_as_f32(width.max(1)),
@@ -642,24 +1205,27 @@ impl HeadlessRuntime {
 
         window.arm_close_requests(&env);
 
-        let mut platform = HeadlessPlatformWindow::on_context(
-            gpu.clone(),
+        let mut platform = HeadlessPlatformWindow::on_painter_with_format(
+            &painter,
             width.max(1),
             height.max(1),
-            wgpu::TextureFormat::Rgba8Unorm,
+            color_format,
         );
         platform.apply_properties(&window);
         let mut renderer = HydrolysisRenderer::with_engine(
             Rc::clone(&theme),
             ParleyEngine::from_collection(&fonts, family_resolution),
         );
+        #[cfg(waterui_feature = "capture")]
+        renderer.set_offscreen_painter(&painter, family_resolution);
         renderer.set_window_id(
-            env.get::<MenuShortcutRegistry<crate::text::ParleyEngine>>()
-                .expect("install_headless_window_managers seeds MenuShortcutRegistry")
+            env.get::<crate::renderer::WindowIdentities>()
+                .expect("install_window_registries seeds WindowIdentities")
                 .mint_window_id(),
         );
-        renderer.set_window_closable(window.closable);
-        let runtime = RuntimeWindow::new_gpu(
+        renderer.set_window_closable(window.is_closable());
+        install_core_window_openers(&mut renderer, queue_window_opener(&pending_window_queue));
+        let runtime = RuntimeWindow::new_painted(
             window,
             platform,
             renderer,
@@ -680,24 +1246,30 @@ impl HeadlessRuntime {
             fonts,
             family_resolution,
             _executor_teardown: DrainExecutorOnDrop::new(local_executor.clone()),
-            _gpu_reclaim: ReclaimGpuOnDrop(gpu.clone()),
-            gpu,
+            _gpu_reclaim: ReclaimGpuOnDrop(painter.clone()),
+            _main_thread_context: main_thread_context,
+            painter,
+            color_format,
             local_executor,
+            #[cfg(feature = "accessibility")]
+            announcement_channel,
+            #[cfg(feature = "accessibility")]
+            assistive_tech_active,
         }
     }
 
     fn create_popup_runtime(
         &self,
-        window: Window,
+        window: RootWindow<crate::text::ParleyEngine>,
     ) -> RuntimeWindow<HeadlessPlatformWindow, crate::text::ParleyEngine> {
-        let frame = crate::platform::validated_window_frame(window.frame.snapshot());
+        let frame = crate::platform::validated_window_frame(window.frame().snapshot());
         let width = crate::num_cast::f32_as_u32(frame.width().max(1.0));
         let height = crate::num_cast::f32_as_u32(frame.height().max(1.0));
-        let mut platform = HeadlessPlatformWindow::on_context(
-            self.gpu.clone(),
+        let mut platform = HeadlessPlatformWindow::on_painter_with_format(
+            &self.painter,
             width,
             height,
-            wgpu::TextureFormat::Rgba8Unorm,
+            self.color_format,
         );
         // The vended window's host reports the same touch-gesture
         // parameters the main window's does: a `set_touch_scroll_config`
@@ -705,20 +1277,29 @@ impl HeadlessRuntime {
         platform
             .touch_scroll_config
             .set(self.runtime.platform.touch_scroll_config.get());
+        // A popup renders at the main window's scale factor: `apply_properties`
+        // below allocates its surface from the logical frame at that scale.
+        platform.set_scale_factor(self.runtime.platform.scale_factor());
         platform.apply_properties(&window);
         let mut renderer = HydrolysisRenderer::with_engine(
             Rc::clone(&self.theme),
             ParleyEngine::from_collection(&self.fonts, self.family_resolution),
         );
+        #[cfg(waterui_feature = "capture")]
+        renderer.set_offscreen_painter(&self.painter, self.family_resolution);
         renderer.set_window_id(
             self.env
-                .get::<MenuShortcutRegistry<crate::text::ParleyEngine>>()
-                .expect("install_headless_window_managers seeds MenuShortcutRegistry")
+                .get::<crate::renderer::WindowIdentities>()
+                .expect("install_window_registries seeds WindowIdentities")
                 .mint_window_id(),
         );
-        renderer.set_window_closable(window.closable);
+        renderer.set_window_closable(window.is_closable());
+        install_core_window_openers(
+            &mut renderer,
+            queue_window_opener(&self.pending_window_queue),
+        );
         window.arm_close_requests(&self.env);
-        RuntimeWindow::new_gpu(
+        RuntimeWindow::new_painted(
             window,
             platform,
             renderer,
@@ -753,7 +1334,8 @@ impl HeadlessRuntime {
         if let Some((x, y)) = event_position(&event) {
             // The last mounted popup is the topmost one.
             for popup in self.popup_windows.iter_mut().rev() {
-                let frame = crate::platform::validated_window_frame(popup.window.frame.snapshot());
+                let frame =
+                    crate::platform::validated_window_frame(popup.window.frame().snapshot());
                 let (fx, fy) = (frame.x(), frame.y());
                 if x >= fx && x < fx + frame.width() && y >= fy && y < fy + frame.height() {
                     popup
@@ -785,16 +1367,19 @@ impl HeadlessRuntime {
 
     /// The adapter and device this runtime renders on — attribution for a
     /// `frame-profile` report, including whether the device was opened with
-    /// `TIMESTAMP_QUERY`.
-    #[cfg(feature = "frame-profile")]
+    /// `TIMESTAMP_QUERY`. `None` when the runtime renders on the CPU painter.
+    #[cfg(all(feature = "frame-profile", hydrolysis_gpu_painter))]
     #[must_use]
-    pub fn gpu_identity(&self) -> crate::GpuIdentity {
-        let surface = self.runtime.platform.inner.surface_ref();
-        crate::GpuIdentity::new(
-            surface.adapter().get_info(),
-            surface.adapter().features(),
-            surface.device().features(),
-        )
+    pub fn gpu_identity(&self) -> Option<crate::GpuIdentity> {
+        match self.runtime.platform.inner.surface_ref() {
+            HeadlessSurface::Gpu(surface) => Some(crate::GpuIdentity::new(
+                surface.adapter().get_info(),
+                surface.adapter().features(),
+                surface.device().features(),
+            )),
+            #[cfg(hydrolysis_cpu_painter)]
+            HeadlessSurface::Cpu(_) => None,
+        }
     }
 
     /// Performs an accessibility action against the merged tree.
@@ -806,35 +1391,38 @@ impl HeadlessRuntime {
     /// row's selection) live there. Returns whether the action changed state,
     /// in which case the next pump re-emits.
     ///
-    /// # Panics
-    /// Panics when the request targets the node of a popup window that is
-    /// already closed.
+    /// A request that targets the node of a popup window that is already
+    /// closed is a contract violation by the caller: the action is declined.
     #[cfg(feature = "accessibility")]
     pub fn perform_accessibility_action(&mut self, request: AccessibilityActionRequest) -> bool {
         // Popup ranges are the shared `WINDOW_ID_STRIDE` the merge assigns.
         let target = request.target_node.0;
         let (window, request) = if target >= WINDOW_ID_STRIDE {
             let index = target / WINDOW_ID_STRIDE - 1;
-            let popup = self
+            let Some(popup) = self
                 .popup_windows
                 .get_mut(crate::num_cast::u64_as_usize(index))
-                .unwrap_or_else(|| {
-                    panic!(
-                        "hydrolysis headless runtime: accessibility action {:?} targets closed popup \
-                         node {target}",
-                        request.action
-                    )
-                });
+            else {
+                contract_violation!(
+                    "hydrolysis headless runtime: accessibility action {:?} targets closed popup \
+                     node {target}; the action is declined",
+                    request.action
+                );
+                return false;
+            };
             let mut request = request;
             request.target_node = accesskit::NodeId(target % WINDOW_ID_STRIDE);
             (popup, request)
         } else {
             (&mut self.runtime, request)
         };
-        let action_env = self.env.extending(runtime_window_origin(window));
+        #[cfg(any(feature = "menu", feature = "color-picker"))]
+        let action_env = &self.env.extending(runtime_window_origin(window));
+        #[cfg(not(any(feature = "menu", feature = "color-picker")))]
+        let action_env = &self.env;
         let changed = window
             .renderer
-            .handle_accessibility_action(request, &action_env);
+            .handle_accessibility_action(request, action_env);
         if changed {
             window.request_refresh();
             window.request_redraw();
@@ -859,6 +1447,36 @@ impl HeadlessRuntime {
                     .map(|popup| &mut *popup.renderer),
             )
             .map(|merged| merged.tree_update)
+    }
+
+    /// Returns every announcement submitted through
+    /// [`AccessibilityAnnouncer`](waterui_accessibility::AccessibilityAnnouncer)
+    /// so far in this headless session.
+    #[cfg(feature = "accessibility")]
+    #[must_use]
+    pub fn accessibility_announcements(
+        &self,
+    ) -> Vec<waterui_accessibility::AccessibilityAnnouncement> {
+        self.announcement_channel.history()
+    }
+
+    /// Drains and returns all announcements submitted through
+    /// [`AccessibilityAnnouncer`](waterui_accessibility::AccessibilityAnnouncer)
+    /// since the last call.
+    #[cfg(feature = "accessibility")]
+    #[must_use]
+    pub fn take_accessibility_announcements(
+        &self,
+    ) -> Vec<waterui_accessibility::AccessibilityAnnouncement> {
+        self.announcement_channel.take_history()
+    }
+
+    /// Controls whether the headless runtime reports assistive technology as
+    /// active (for example, to exercise screen-reader snackbar timeout
+    /// extension).
+    #[cfg(feature = "accessibility")]
+    pub fn set_assistive_technology_active(&self, active: bool) {
+        self.assistive_tech_active.set(active);
     }
 
     /// The point a pointer could actually reach inside `node`'s accessibility
@@ -917,7 +1535,7 @@ impl HeadlessRuntime {
                 x_fraction,
                 y_fraction,
             )?;
-            let frame = crate::platform::validated_window_frame(popup.window.frame.snapshot());
+            let frame = crate::platform::validated_window_frame(popup.window.frame().snapshot());
             return Ok(kurbo::Point::new(
                 point.x + f64::from(frame.x()),
                 point.y + f64::from(frame.y()),
@@ -938,6 +1556,16 @@ impl HeadlessRuntime {
     #[must_use]
     pub fn focused_text_input_state(&self) -> Option<crate::platform::TextInputState> {
         self.runtime.renderer.focused_text_input_state()
+    }
+
+    /// Replaces where text copy/cut operations write clipboard text, so tests
+    /// can assert copied strings deterministically without touching the OS clipboard.
+    #[cfg(test)]
+    pub(crate) fn set_clipboard_write(
+        &mut self,
+        clipboard: crate::renderer::text_editing::ClipboardWrite,
+    ) {
+        self.runtime.renderer.set_clipboard_write(clipboard);
     }
 
     #[cfg(feature = "accessibility")]
@@ -1058,9 +1686,20 @@ impl HeadlessRuntime {
         }
     }
 
+    /// The input conventions this runtime's host reports — a test's stand-in
+    /// for the platform's double-click and paste-shortcut settings, applied by
+    /// the next input dispatch.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_input_conventions(&mut self, conventions: crate::platform::InputConventions) {
+        self.runtime.platform.set_input_conventions(conventions);
+        for popup in &mut self.popup_windows {
+            popup.platform.set_input_conventions(conventions);
+        }
+    }
+
     /// The environment the runtime renders its windows in, for tests that
     /// read what a frame resolved against — its colour scheme, say.
-    #[cfg(test)]
+    #[cfg(all(test, hydrolysis_gpu_painter))]
     pub(crate) const fn env(&self) -> &Environment {
         &self.env
     }
@@ -1084,8 +1723,13 @@ impl HeadlessRuntime {
     /// popup machinery emitted — so a test can assert on the window the
     /// platform layer will realize.
     #[cfg(test)]
-    pub(crate) fn popup_window(&self, index: usize) -> Option<&Window> {
-        self.popup_windows.get(index).map(|runtime| &runtime.window)
+    pub(crate) fn popup_window(
+        &self,
+        index: usize,
+    ) -> Option<&RootWindow<crate::text::ParleyEngine>> {
+        self.popup_windows
+            .get(index)
+            .map(|runtime| runtime.window.as_ref())
     }
 
     /// Captures the `index`th popup's own rendered frame through
@@ -1099,6 +1743,7 @@ impl HeadlessRuntime {
             self.local_executor.drain()
         })
         .snapshot
+        .and_then(CapturedSnapshot::into_sdr)
     }
 
     /// The mounted popup windows' logical frames — where each transient
@@ -1108,7 +1753,7 @@ impl HeadlessRuntime {
     pub(crate) fn popup_frames(&self) -> Vec<waterui_core::layout::Rect> {
         self.popup_windows
             .iter()
-            .map(|popup| crate::platform::validated_window_frame(popup.window.frame.snapshot()))
+            .map(|popup| crate::platform::validated_window_frame(popup.window.frame().snapshot()))
             .collect()
     }
 
@@ -1117,6 +1762,7 @@ impl HeadlessRuntime {
     /// The drawn menu mounts no popup window, so `popup_frames` stays empty
     /// while it is up.
     #[cfg(test)]
+    #[cfg(feature = "menu")]
     pub(crate) fn context_menu_presentation_frames(
         &self,
     ) -> Option<(kurbo::Rect, Option<kurbo::Rect>)> {
@@ -1126,6 +1772,7 @@ impl HeadlessRuntime {
     /// The row frames inside the open drawn menu, in hit order — empty when
     /// no drawn presentation is open.
     #[cfg(test)]
+    #[cfg(feature = "menu")]
     pub(crate) fn context_menu_row_frames(&self) -> Vec<kurbo::Rect> {
         self.runtime.renderer.context_menu_row_frames()
     }
@@ -1141,6 +1788,7 @@ impl HeadlessRuntime {
     /// presentation — the source's rect unless fitting the stack moved or
     /// cropped it — or `None` when none is open.
     #[cfg(test)]
+    #[cfg(feature = "menu")]
     pub(crate) fn context_menu_lift_frame(&self) -> Option<kurbo::Rect> {
         self.runtime.renderer.context_menu_lift_frame()
     }
@@ -1153,11 +1801,41 @@ impl HeadlessRuntime {
         self.runtime.renderer.layout_signature()
     }
 
+    #[cfg(test)]
+    pub(crate) fn effective_frame_rate_vote(&self) -> Option<waterui_frame_rate::FrameRate> {
+        self.runtime.effective_frame_rate_vote()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn renderer_frame_rate_vote(&self) -> Option<waterui_frame_rate::FrameRate> {
+        self.runtime.renderer.frame_rate_vote()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn frame_instant(&self) -> Instant {
+        self.runtime.renderer.frame_instant()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_hidden_for_tests(&mut self, hidden: bool) {
+        self.runtime.set_hidden(hidden);
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn mount_stats(&self) -> MountStats {
+        self.runtime.renderer.mount_stats()
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "the function drives one continuous scenario through the renderer; splitting it would obscure the sequence"
     )]
     /// Pumps one frame with the frame instant pinned to `at`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `capture_snapshot` is `true` and asynchronous GPU filter
+    /// compilation does not finish within the capture timeout.
     pub fn pump_at(&mut self, capture_snapshot: bool, at: Instant) -> HeadlessPumpResult {
         let frame_started_at = Instant::now();
         self.runtime.renderer.set_frame_instant(at);
@@ -1171,21 +1849,26 @@ impl HeadlessRuntime {
         let _ = advance_runtime(&mut self.runtime, &self.env, at);
         let animation = animation_started_at.elapsed();
         self.mount_pending_popup_windows();
+        if matches!(self.runtime.engine_next, crate::renderer::Next::At { time, .. } if time <= at)
+        {
+            self.runtime.request_redraw();
+        }
         for popup in &mut self.popup_windows {
             popup.renderer.set_frame_instant(at);
             let _ = handle_input_events(popup, &self.env);
             let _ = advance_runtime(popup, &self.env, at);
+            if matches!(popup.engine_next, crate::renderer::Next::At { time, .. } if time <= at) {
+                popup.request_redraw();
+            }
         }
         // A popup whose state flipped `Closed` — its menu group dismissed it
         // — leaves the merged tree. Flag the main window so the update
         // re-emits without it.
-        if self
-            .popup_windows
-            .iter()
-            .any(|popup| popup.window.state.snapshot() == waterui::window::WindowState::Closed)
-        {
+        if self.popup_windows.iter().any(|popup| {
+            popup.window.state().snapshot() == waterui_backend_core::window::WindowState::Closed
+        }) {
             self.popup_windows.retain(|popup| {
-                popup.window.state.snapshot() != waterui::window::WindowState::Closed
+                popup.window.state().snapshot() != waterui_backend_core::window::WindowState::Closed
             });
             self.runtime.request_refresh();
             self.runtime.request_redraw();
@@ -1195,12 +1878,42 @@ impl HeadlessRuntime {
             || self.runtime.mode.is_pending()
             || self.runtime.platform.take_redraw_request();
         let mut render_result = should_render.then(|| {
-            render_window_with_capture(
+            let _ = self.runtime.platform.take_redraw_request();
+            let mut result = render_window_with_capture(
                 &mut self.runtime,
                 &self.env,
                 FrameReader::headless(capture_snapshot),
                 &mut || self.local_executor.drain(),
-            )
+            );
+            #[cfg(hydrolysis_cherenkov)]
+            if capture_snapshot && result.failed.is_none() && !self.runtime.platform.device_lost() {
+                let mut any_rebuilt = result.rebuilt;
+                let mut accumulated_work = result.profile.counters().frame_work();
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while self.runtime.renderer.pending_filter_count() > 0 {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    assert!(
+                        !remaining.is_zero(),
+                        "headless snapshot timed out waiting for {} pending filter(s)",
+                        self.runtime.renderer.pending_filter_count(),
+                    );
+                    let _ = self.runtime.platform.wait_for_redraw(remaining);
+                    result = render_window_with_capture(
+                        &mut self.runtime,
+                        &self.env,
+                        FrameReader::headless(true),
+                        &mut || self.local_executor.drain(),
+                    );
+                    any_rebuilt |= result.rebuilt;
+                    accumulated_work.accumulate(result.profile.counters().frame_work());
+                    if result.failed.is_some() || self.runtime.platform.device_lost() {
+                        break;
+                    }
+                }
+                result.rebuilt = any_rebuilt;
+                *result.profile.counters_mut().frame_work_mut() = accumulated_work;
+            }
+            result
         });
         // The popup renders below can rebuild too; `rebuilt` reports the OR
         // of every pass this pump ran, not only the main window's render.
@@ -1210,6 +1923,14 @@ impl HeadlessRuntime {
         // on the same queue — and the popup passes below only composite their
         // snapshots into it.
         let rendered_profile = render_result.as_ref().map(|result| result.profile);
+        // A window whose surface failed for good reports it here, so a
+        // missing snapshot names its cause.
+        let mut failure = render_result
+            .as_mut()
+            .and_then(|result| result.failed.take());
+        // A device lost under the frame skipped it — or, lost after its
+        // readback, left a complete snapshot — and the next pump recovers it.
+        let mut device_lost = render_result.is_some() && self.runtime.platform.device_lost();
         // A popup window pumps its scene the way the main window does: the
         // scene pump is where its retained tree — and with it the window's
         // accessibility update — is built. A popup that only ever rendered on
@@ -1227,27 +1948,75 @@ impl HeadlessRuntime {
             if !(composite || popup.mode.is_pending() || redraw_requested) {
                 continue;
             }
-            let popup_result = render_window_with_capture(
+            let mut popup_result = render_window_with_capture(
                 popup,
                 &self.env,
                 FrameReader::headless(composite),
                 &mut || self.local_executor.drain(),
             );
+            #[cfg(hydrolysis_cherenkov)]
+            if composite && popup_result.failed.is_none() && !popup.platform.device_lost() {
+                let mut any_rebuilt = popup_result.rebuilt;
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while popup.renderer.pending_filter_count() > 0 {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    assert!(
+                        !remaining.is_zero(),
+                        "headless popup snapshot timed out waiting for {} pending filter(s)",
+                        popup.renderer.pending_filter_count(),
+                    );
+                    let _ = popup.platform.wait_for_redraw(remaining);
+                    popup_result = render_window_with_capture(
+                        popup,
+                        &self.env,
+                        FrameReader::headless(true),
+                        &mut || self.local_executor.drain(),
+                    );
+                    any_rebuilt |= popup_result.rebuilt;
+                    if popup_result.failed.is_some() || popup.platform.device_lost() {
+                        break;
+                    }
+                }
+                popup_result.rebuilt = any_rebuilt;
+            }
             rebuilt |= popup_result.rebuilt;
+            if failure.is_none() {
+                failure = popup_result.failed;
+            }
+            let popup_lost = popup.platform.device_lost();
+            device_lost |= popup_lost;
             if let Some(popup_snapshot) = popup_result.snapshot {
                 popup_snapshots.push((
                     popup_index,
-                    crate::platform::validated_window_frame(popup.window.frame.snapshot()),
+                    crate::platform::validated_window_frame(popup.window.frame().snapshot()),
                     popup_snapshot,
                 ));
+            } else if composite && popup_lost {
+                // The popup's frame was skipped with its device: a main
+                // snapshot without it is not this frame, so the capture
+                // carries none and the next pump captures again.
+                if let Some(result) = render_result.as_mut() {
+                    result.snapshot = None;
+                }
             }
         }
         if let Some(snapshot) = render_result
             .as_mut()
             .and_then(|result| result.snapshot.as_mut())
         {
+            let scale_factor = self.runtime.platform.scale_factor();
             for (_, frame, popup_snapshot) in popup_snapshots {
-                composite_popup_snapshot(snapshot, &popup_snapshot, frame);
+                match (&mut *snapshot, &popup_snapshot) {
+                    (CapturedSnapshot::Sdr(target), CapturedSnapshot::Sdr(source)) => {
+                        composite_popup_snapshot(target, source, frame, scale_factor);
+                    }
+                    (CapturedSnapshot::Hdr(target), CapturedSnapshot::Hdr(source)) => {
+                        composite_popup_hdr_snapshot(target, source, frame, scale_factor);
+                    }
+                    _ => {
+                        unreachable!("main window and popup windows share one HeadlessColorFormat")
+                    }
+                }
             }
         }
         let executor_after_started_at = Instant::now();
@@ -1286,6 +2055,15 @@ impl HeadlessRuntime {
                 (Some(merged.tree_update), merged.content_types)
             });
 
+        let (snapshot, hdr_snapshot) = match render_result
+            .as_mut()
+            .and_then(|result| result.snapshot.take())
+        {
+            Some(CapturedSnapshot::Sdr(snapshot)) => (Some(snapshot), None),
+            Some(CapturedSnapshot::Hdr(hdr_snapshot)) => (None, Some(hdr_snapshot)),
+            None => (None, None),
+        };
+
         HeadlessPumpResult {
             rebuilt: rebuilt
                 || render_result.as_ref().is_some_and(|result| result.rebuilt)
@@ -1302,7 +2080,10 @@ impl HeadlessRuntime {
             tree_update,
             #[cfg(feature = "accessibility")]
             content_types,
-            snapshot: render_result.and_then(|result| result.snapshot),
+            snapshot,
+            hdr_snapshot,
+            failure,
+            device_lost,
             #[cfg(feature = "accessibility")]
             ui_focus: self.runtime.renderer.focused_ui_node(),
         }
@@ -1313,9 +2094,13 @@ fn composite_popup_snapshot(
     target: &mut HeadlessSnapshot,
     source: &HeadlessSnapshot,
     frame: waterui_core::layout::Rect,
+    scale_factor: f64,
 ) {
-    let offset_x = crate::num_cast::f32_as_i32(frame.x().round());
-    let offset_y = crate::num_cast::f32_as_i32(frame.y().round());
+    // The frame is in logical units and both snapshots are physical pixels:
+    // the origin lands on the pixel grid the way the window's own surface
+    // size does (`resize_to_logical` rounds the scaled value).
+    let offset_x = crate::num_cast::f64_as_i32((f64::from(frame.x()) * scale_factor).round());
+    let offset_y = crate::num_cast::f64_as_i32((f64::from(frame.y()) * scale_factor).round());
     for source_y in 0..source.height() {
         let target_y = offset_y + i32::try_from(source_y).expect("source y should fit i32");
         if target_y < 0
@@ -1361,6 +2146,61 @@ fn composite_pixel(target: &mut [u8], source: &[u8]) {
         target[channel] = crate::num_cast::f32_as_u8((out * 255.0).round().clamp(0.0, 255.0));
     }
     target[3] = crate::num_cast::f32_as_u8((out_alpha * 255.0).round().clamp(0.0, 255.0));
+}
+
+fn composite_popup_hdr_snapshot(
+    target: &mut HeadlessHdrSnapshot,
+    source: &HeadlessHdrSnapshot,
+    frame: Rect,
+    scale_factor: f64,
+) {
+    let offset_x = f64_as_i32((f64::from(frame.x()) * scale_factor).round());
+    let offset_y = f64_as_i32((f64::from(frame.y()) * scale_factor).round());
+    for source_y in 0..source.height() {
+        let target_y = offset_y + i32::try_from(source_y).expect("source y should fit i32");
+        if target_y < 0
+            || target_y >= i32::try_from(target.height()).expect("height should fit i32")
+        {
+            continue;
+        }
+        for source_x in 0..source.width() {
+            let target_x = offset_x + i32::try_from(source_x).expect("source x should fit i32");
+            if target_x < 0
+                || target_x >= i32::try_from(target.width()).expect("width should fit i32")
+            {
+                continue;
+            }
+            let source_index = ((source_y * source.width() + source_x) * 4) as usize;
+            let target_index = ((u32::try_from(target_y).expect("target y should be non-negative")
+                * target.width()
+                + u32::try_from(target_x).expect("target x should be non-negative"))
+                * 4) as usize;
+            composite_hdr_pixel(
+                &mut target.rgba_f32_mut()[target_index..target_index + 4],
+                &source.rgba_f32()[source_index..source_index + 4],
+            );
+        }
+    }
+}
+
+fn composite_hdr_pixel(target: &mut [f32], source: &[f32]) {
+    let source_alpha = source[3].clamp(0.0, 1.0);
+    if source_alpha <= 0.0 {
+        return;
+    }
+    let target_alpha = target[3].clamp(0.0, 1.0);
+    let out_alpha = target_alpha.mul_add(1.0 - source_alpha, source_alpha);
+    if out_alpha <= 0.0 {
+        target.copy_from_slice(&[0.0, 0.0, 0.0, 0.0]);
+        return;
+    }
+    for channel in 0..3 {
+        let out = (target[channel] * target_alpha)
+            .mul_add(1.0 - source_alpha, source[channel] * source_alpha)
+            / out_alpha;
+        target[channel] = out;
+    }
+    target[3] = out_alpha;
 }
 
 /// The window-local point a positional event carries, if it is one.
@@ -1464,25 +2304,24 @@ fn translate_input_event(event: InputEvent, dx: f32, dy: f32) -> InputEvent {
 /// bound to a *new* [`OffscreenGpuContext`] — the same shape the platform
 /// runner performs when a device is replaced — then drives the normal
 /// production `pump_at` path.
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(target_arch = "wasm32"), hydrolysis_gpu_painter))]
 mod generation_tests {
     use super::*;
-    use crate::platform::GpuSurfaceWindow;
+    use crate::platform::{OffscreenGpuContext, PaintedWindow as _};
     use crate::renderer::tests::{MinimalTestTheme, test_environment};
     use core::time::Duration;
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
     use std::rc::Rc;
     use std::time::Instant;
-    use waterui_graphics::draw::{
-        Draw as _, FontId, Glyph, GlyphRun, GlyphStyle, ImageId, Recorder, Sampling, WorkingColor,
+    use waterui_core::layout::{Point as LPoint, Rect as LRect, Size as LSize};
+    use waterui_core::{AnyView, Binding, handler::AnyViewBuilder};
+    use waterui_graphics::canvas::{
+        Canvas, Font as CFont, Glyph, GlyphRun, ImageSource, PixelBuffer, PixelFormat, Sampling,
     };
-    use waterui_graphics::{
-        FontSource, ImageData, RecordingResources, Registered, Rgba8, SceneContent,
-        SceneInvalidator, SceneView,
-    };
+    use waterui_graphics::color::WorkingColor;
 
     /// Replaces `runtime`'s GPU context: the platform window is rebuilt on
-    /// `gpu`'s own context id (fresh pooled `SharedEngineState`, fresh
+    /// `gpu`'s own context id (its generation's own `SharedEngineState`, fresh
     /// `SceneResources` table) while the retained `HydrolysisRenderer` and
     /// view tree — including every `Weak` table association — carry over
     /// unchanged. Returns the replaced context so the test can drop it last,
@@ -1496,158 +2335,162 @@ mod generation_tests {
         gpu: OffscreenGpuContext,
     ) -> OffscreenGpuContext {
         let (width, height) = runtime.runtime.platform.content_size();
-        runtime.runtime.platform = HeadlessPlatformWindow::on_context(
-            gpu.clone(),
-            width,
-            height,
-            wgpu::TextureFormat::Rgba8Unorm,
-        );
+        let painter = OffscreenPainter::Gpu(gpu);
+        runtime.runtime.platform = HeadlessPlatformWindow::on_painter(&painter, width, height);
         runtime
             .runtime
             .platform
             .apply_properties(&runtime.runtime.window);
-        runtime._gpu_reclaim = ReclaimGpuOnDrop(gpu.clone());
-        std::mem::replace(&mut runtime.gpu, gpu)
+        runtime._gpu_reclaim = ReclaimGpuOnDrop(painter.clone());
+        match std::mem::replace(&mut runtime.painter, painter) {
+            OffscreenPainter::Gpu(replaced) => replaced,
+            #[cfg(hydrolysis_cpu_painter)]
+            OffscreenPainter::Cpu(_) => panic!("the runtime under test renders on the GPU"),
+        }
     }
 
-    /// Scene content that registers real resources — the installed Roboto
-    /// test font and a synthesized 4x4 image — on whatever
-    /// `RecordingResources` table the engine hands it, then names them into
-    /// the recording (which asserts the table that owns them) and draws a
-    /// fill, a glyph run and the image. Engine-bound `Registered` handles
-    /// and the invalidator are cleared by `rebuild_for_engine`; the
-    /// semantic `builds`/`installs` counters are ordinary view state and
-    /// survive replacement.
-    struct ResourceSceneContent {
-        builds: Rc<Cell<u32>>,
-        rebuilds: Rc<Cell<u32>>,
-        installs: Rc<Cell<u32>>,
-        latest: Rc<RefCell<Option<SceneInvalidator>>>,
-        font: Option<Registered<FontId>>,
-        image: Option<Registered<ImageId>>,
-    }
-
-    impl SceneContent for ResourceSceneContent {
-        fn build_scene(
-            &mut self,
-            recorder: &mut Recorder,
-            resources: &mut RecordingResources<'_>,
-            width: f32,
-            height: f32,
-        ) -> bool {
-            let _ = (width, height);
-            self.builds.set(self.builds.get() + 1);
-            if self.font.is_none() {
-                self.font = Some(
-                    resources
-                        .font(FontSource::bytes(crate::text::fonts::installed_font_bytes(
-                            "Roboto",
-                        )))
-                        .expect("test font registers on the engine's resource table"),
+    fn resource_canvas(draws: Rc<Cell<u32>>, trigger: Binding<u32>) -> Canvas {
+        let font = CFont::from_bytes(crate::text::fonts::installed_font_bytes("Roboto"), 0);
+        let mut pixels = Vec::with_capacity(4 * 4 * 4);
+        for index in 0_u8..16 {
+            pixels.extend_from_slice(&[255, index * 16, 64, 255]);
+        }
+        let image = ImageSource::new(PixelBuffer::new(4, 4, PixelFormat::Rgba8, pixels))
+            .expect("valid image data");
+        Canvas::new(move |cx| {
+            let draws = Rc::clone(&draws);
+            cx.scope(trigger.clone(), move |cx, _| {
+                draws.set(draws.get() + 1);
+                cx.fill(
+                    LRect::new(LPoint::new(8.0, 8.0), LSize::new(32.0, 16.0)),
+                    WorkingColor::new([1.0, 0.0, 0.0, 1.0]),
                 );
-            }
-            if self.image.is_none() {
-                let mut pixels = Vec::with_capacity(4 * 4 * 4);
-                for index in 0_u8..16 {
-                    pixels.extend_from_slice(&[255, index * 16, 64, 255]);
-                }
-                self.image = Some(
-                    resources
-                        .image(ImageData::<Rgba8>::new(4, 4, pixels).expect("valid image data"))
-                        .expect("test image registers on the engine's resource table"),
+                let glyphs: Vec<Glyph> = (10_u32..80)
+                    .step_by(7)
+                    .enumerate()
+                    .map(|(i, id)| Glyph {
+                        id,
+                        x: crate::num_cast::usize_as_f32(i).mul_add(7.0, 8.0),
+                        y: 38.0,
+                    })
+                    .collect();
+                cx.glyphs(
+                    GlyphRun::new(font.clone(), 16.0, glyphs),
+                    WorkingColor::new([0.0, 0.0, 1.0, 1.0]),
                 );
-            }
-            // Naming a `Registered` whose table is not this recording's
-            // table panics — the assertion itself proves the association
-            // retargeted the new engine's table after replacement.
-            let font_id = resources.name(self.font.as_ref().expect("registered"));
-            let image_id = resources.name(self.image.as_ref().expect("registered"));
-            // Red band across the top: fill pixels on the device.
-            recorder.fill(
-                kurbo::Rect::new(8.0, 8.0, 40.0, 24.0),
-                WorkingColor::new([1.0, 0.0, 0.0, 1.0]),
-            );
-            // A row of real glyphs through the registered font: the band
-            // collects whatever outlines the face maps these ids to.
-            recorder.glyphs(
-                GlyphRun {
-                    font: font_id,
-                    size: 16.0,
-                    coords: Vec::new().into(),
-                    glyphs: (10_u32..80)
-                        .step_by(7)
-                        .enumerate()
-                        .map(|(i, id)| Glyph {
-                            id,
-                            x: crate::num_cast::usize_as_f32(i).mul_add(7.0, 8.0),
-                            y: 38.0,
-                            transform: None,
-                        })
-                        .collect::<Vec<_>>()
-                        .into(),
-                    style: GlyphStyle::Fill,
-                },
-                WorkingColor::new([0.0, 0.0, 1.0, 1.0]),
-            );
-            // The registered image, nearest-sampled so each texel lands on a
-            // deterministic 2x2 pixel block.
-            recorder.image(
-                image_id,
-                kurbo::Rect::new(8.0, 48.0, 16.0, 56.0),
-                Sampling::Nearest,
-            );
-            false
-        }
-
-        fn set_invalidator(&mut self, invalidator: Option<SceneInvalidator>) {
-            if invalidator.is_some() {
-                self.installs.set(self.installs.get() + 1);
-            }
-            *self.latest.borrow_mut() = invalidator;
-        }
-
-        /// Engine-bound state drops: the `Registered` handles belong to the
-        /// old engine's table and — as the contract permits — the installed
-        /// invalidator, which the host re-installs before the next record.
-        /// Semantic counters stay.
-        fn rebuild_for_engine(&mut self) {
-            self.rebuilds.set(self.rebuilds.get() + 1);
-            self.latest.replace(None);
-            self.font = None;
-            self.image = None;
-        }
+                cx.image_sampled(
+                    image.clone(),
+                    LRect::new(LPoint::new(8.0, 48.0), LSize::new(8.0, 8.0)),
+                    Sampling::Nearest,
+                );
+            });
+        })
     }
 
-    /// Mounts a resource-registering `SceneView` on a real GPU context,
+    /// Where in the capture frame the driver reports the device lost: the
+    /// loss is delivered from the frame's `poll`th queue poll, the way a
+    /// driver reports a command buffer that hung.
+    #[derive(Clone, Copy)]
+    enum LossPoll {
+        /// The engine render's poll, so the surface acquire sees the loss.
+        First,
+        /// The snapshot readback's poll, after the frame has rendered.
+        Second,
+    }
+
+    /// A capture frame whose device dies under it reports the loss with no
+    /// snapshot and no terminal failure, and the next pump at the same frame
+    /// instant recovers the device and captures.
+    fn capture_survives_a_device_lost_mid_frame(poll: LossPoll) {
+        let mut runtime = HeadlessRuntime::new_for_tests_on_context(
+            OffscreenGpuContext::for_tests(),
+            test_environment(),
+            AnyViewBuilder::<AnyView>::new(|| AnyView::new(waterui::text!("Device loss"))),
+            96,
+            32,
+            MinimalTestTheme::default(),
+        );
+        let t0 = Instant::now();
+        assert!(
+            runtime.pump_at(true, t0).snapshot.is_some(),
+            "the first capture renders on the live device"
+        );
+
+        // Every submission so far has completed, so a work-done callback
+        // registered now runs on the capture frame's first queue poll; one
+        // it registers in turn runs on the poll after that.
+        let surface = runtime.runtime.platform.surface().gpu();
+        let dying = surface.device_loss().clone();
+        let report = dying.loss_reporter("hung mid-capture");
+        match poll {
+            LossPoll::First => surface.queue().on_submitted_work_done(report),
+            LossPoll::Second => {
+                let queue = surface.queue().clone();
+                surface
+                    .queue()
+                    .on_submitted_work_done(move || queue.on_submitted_work_done(report));
+            }
+        }
+
+        let at = t0 + Duration::from_millis(16);
+        let mut lost = runtime.pump_at(true, at);
+        assert!(dying.is_lost(), "the loss landed during the capture frame");
+        assert!(
+            lost.take_failure().is_none(),
+            "one loss is inside the recovery budget"
+        );
+        assert!(lost.device_lost(), "the pump reports the device loss");
+        assert!(
+            lost.snapshot.is_none(),
+            "a frame whose device died carries no snapshot"
+        );
+        assert!(
+            !lost.profile.counters().rendered(),
+            "the frame the loss ended is skipped"
+        );
+
+        let mut recovered = runtime.pump_at(true, at);
+        assert!(
+            recovered.take_failure().is_none(),
+            "the recovery pump renders"
+        );
+        assert!(
+            !recovered.device_lost(),
+            "the recovery pump renders on a live device"
+        );
+        let snapshot = recovered
+            .take_snapshot()
+            .expect("the pump after the loss captures on the recovered device");
+        assert_eq!((snapshot.width(), snapshot.height()), (96, 32));
+    }
+
+    #[test]
+    fn a_device_lost_before_the_capture_acquires_skips_the_frame() {
+        capture_survives_a_device_lost_mid_frame(LossPoll::First);
+    }
+
+    #[test]
+    fn a_device_lost_during_the_capture_readback_skips_the_frame() {
+        capture_survives_a_device_lost_mid_frame(LossPoll::Second);
+    }
+
+    /// Mounts a resource-registering `Canvas` on a real GPU context,
     /// destroys its device (the asynchronous device-lost callback must
     /// arrive within a bounded observation), swaps in a fresh context, and
     /// verifies the retained content rebuilds its engine state exactly once
     /// on the new table while ordinary frames and captures stay quiet.
     #[test]
     fn device_replacement_rebuilds_scene_resources_once() {
-        let builds = Rc::new(Cell::new(0_u32));
-        let rebuilds = Rc::new(Cell::new(0_u32));
-        let installs = Rc::new(Cell::new(0_u32));
-        let latest = Rc::new(RefCell::new(None));
-        let gpu_a = OffscreenGpuContext::new_for_tests_blocking();
+        let draws = Rc::new(Cell::new(0_u32));
+        let trigger = Binding::u32(0);
+        let gpu_a = OffscreenGpuContext::for_tests();
         let mut runtime = HeadlessRuntime::new_for_tests_on_context(
             gpu_a,
             test_environment(),
             AnyViewBuilder::new({
-                let builds = Rc::clone(&builds);
-                let rebuilds = Rc::clone(&rebuilds);
-                let installs = Rc::clone(&installs);
-                let latest = Rc::clone(&latest);
-                move || {
-                    AnyView::new(SceneView::new(ResourceSceneContent {
-                        builds: Rc::clone(&builds),
-                        rebuilds: Rc::clone(&rebuilds),
-                        installs: Rc::clone(&installs),
-                        latest: Rc::clone(&latest),
-                        font: None,
-                        image: None,
-                    }))
-                }
+                let draws = Rc::clone(&draws);
+                let trigger = trigger.clone();
+                move || AnyView::new(resource_canvas(Rc::clone(&draws), trigger.clone()))
             }),
             96,
             64,
@@ -1655,16 +2498,9 @@ mod generation_tests {
         );
         let t0 = Instant::now();
         runtime.pump_at(true, t0);
-        assert_eq!(rebuilds.get(), 0, "first mount must not rebuild");
-        assert!(builds.get() >= 1, "first frame records the scene");
-        let builds_before_replacement = builds.get();
-        assert_eq!(installs.get(), 1, "mount installs the invalidator once");
+        assert_eq!(draws.get(), 1, "first frame draws the canvas once");
 
-        // Destroy the actual device through wgpu, then drive the device's own
-        // reclaim — the mechanism every frame's `reclaim_device` uses — so
-        // wgpu detects the loss lazily and delivers the platform-installed
-        // callback. Bounded wait: a missing callback fails, never skips.
-        let surface = runtime.runtime.platform.surface();
+        let surface = runtime.runtime.platform.surface().gpu();
         let device_loss = surface.device_loss().clone();
         surface.device().destroy();
         let device = surface.device().clone();
@@ -1678,33 +2514,22 @@ mod generation_tests {
             "device.destroy() delivered no device-lost callback within 10s of device polls"
         );
 
-        let gpu_b = OffscreenGpuContext::new_for_tests_blocking();
+        let gpu_b = OffscreenGpuContext::for_tests();
         let _replaced = replace_gpu_context(&mut runtime, gpu_b);
 
         let mut second = runtime.pump_at(true, t0 + Duration::from_millis(16));
-        assert_eq!(
-            rebuilds.get(),
-            1,
-            "replacement rebuilds content exactly once"
-        );
-        assert_eq!(installs.get(), 2, "invalidator re-installed after rebuild");
         let snapshot = second.snapshot.take().expect("capture after replacement");
         assert_eq!((snapshot.width(), snapshot.height()), (96, 64));
         let pixel = |x: usize, y: usize| {
             let offset = (y * 96 + x) * 4;
             &snapshot.rgba8()[offset..offset + 4]
         };
-        // The fill covers (8,8)..(40,24): real red pixels on the new device.
         assert!(pixel(24, 16)[0] > 200, "fill renders on the new device");
-        // The image's first texel is (255,0,64,255); nearest sampling pins it
-        // to a deterministic block on the NEW table's registration.
         assert_eq!(
             pixel(9, 49),
             &[255, 0, 64, 255],
             "registered image texel renders on the replacement device"
         );
-        // The glyphs are opaque blue: require strong B, weak R and G, so the
-        // red fill, image texels and an opaque background cannot pass.
         let glyph_ink = (26..42)
             .flat_map(|y| (8..80).map(move |x| (x, y)))
             .filter(|&(x, y)| {
@@ -1714,26 +2539,275 @@ mod generation_tests {
             .count();
         assert!(glyph_ink > 0, "registered font's blue glyphs render");
 
-        // Ordinary later frames and captures never rebuild again.
+        let draws_after_replacement = draws.get();
         runtime.pump_at(false, t0 + Duration::from_millis(32));
         runtime.pump_at(true, t0 + Duration::from_millis(48));
-        assert_eq!(rebuilds.get(), 1, "later frames do not rebuild again");
-        assert!(
-            builds.get() > builds_before_replacement,
-            "semantic view state survives replacement"
+        assert_eq!(
+            draws.get(),
+            draws_after_replacement,
+            "later frames retain the recorded canvas on the replacement device"
         );
 
-        // The re-installed invalidator is the retained semantic callback:
-        // firing it still requests a frame on the live renderer, so the
-        // fine-grained invalidation path resumed on the new engine.
-        let invalidator = latest
-            .borrow()
-            .clone()
-            .expect("the re-installed invalidator is held by the content");
-        invalidator();
+        trigger.set(1);
         assert!(
             runtime.runtime.renderer.root_is_dirty(),
-            "re-installed invalidator requests a frame on the new engine"
+            "retained signal invalidator requests a frame on the replacement engine"
+        );
+    }
+}
+
+/// The offscreen painter selection of a build with both painters, driven
+/// through its seam: the host's hardware-GPU report.
+#[cfg(all(test, hydrolysis_both_painters))]
+mod painter_selection_tests {
+    use super::*;
+    use crate::renderer::tests::{MinimalTestTheme, test_environment};
+    use waterui_core::{AnyView, handler::AnyViewBuilder};
+
+    /// A host without a hardware GPU takes the CPU painter, and a runtime
+    /// on it renders and reads back its frames through the CPU engine —
+    /// the main window's surface and the readback are the CPU ones.
+    #[test]
+    fn a_host_without_a_hardware_gpu_renders_on_the_cpu_painter() {
+        let painter = OffscreenPainter::select_with(true)
+            .unwrap_or_else(|error| panic!("the CPU painter must open: {error}"));
+        assert!(
+            matches!(painter, OffscreenPainter::Cpu(_)),
+            "a host without a hardware GPU must select the CPU painter, got {painter:?}"
+        );
+        let mut runtime = HeadlessRuntime::new_for_tests_on_context(
+            painter,
+            test_environment(),
+            AnyViewBuilder::<AnyView>::new(|| AnyView::new(waterui::text!("CPU"))),
+            64,
+            32,
+            MinimalTestTheme::default(),
+        );
+        assert!(matches!(
+            runtime.runtime.platform.inner.surface_ref(),
+            HeadlessSurface::Cpu(_)
+        ));
+        let snapshot = runtime
+            .pump_snapshot()
+            .into_snapshot()
+            .expect("a capture pump reads its frame back");
+        assert_eq!((snapshot.width(), snapshot.height()), (64, 32));
+        assert_eq!(snapshot.output_alpha(), cherenkov::OutputAlpha::Straight);
+        assert_eq!(snapshot.rgba8().len(), 64 * 32 * 4);
+    }
+}
+
+#[cfg(test)]
+mod hdr_capture_tests {
+    use super::*;
+    use crate::renderer::tests::{MinimalTestTheme, test_environment};
+    use cherenkov::OutputAlpha;
+    use waterui::{Color, ViewExt as _};
+    use waterui_core::AnyView;
+    use waterui_core::handler::AnyViewBuilder;
+
+    fn hdr_white_view() -> AnyViewBuilder<AnyView> {
+        AnyViewBuilder::new(|| {
+            AnyView::new(
+                Color::srgb(255, 255, 255)
+                    .with_headroom(1.0)
+                    .size(32.0, 32.0),
+            )
+        })
+    }
+
+    #[test]
+    fn headless_hdr_linear_display_p3_preserves_edr_highlights() {
+        let mut runtime = HeadlessRuntime::new_for_tests_with_format(
+            test_environment(),
+            hdr_white_view(),
+            32,
+            32,
+            MinimalTestTheme::default(),
+            HeadlessColorFormat::HdrLinearDisplayP3,
+        );
+        let result = runtime.pump_snapshot();
+        assert!(
+            result.snapshot().is_none(),
+            "HDR runtime yields hdr_snapshot, not sdr snapshot"
+        );
+        let hdr = result
+            .into_hdr_snapshot()
+            .expect("HDR runtime capture must produce HeadlessHdrSnapshot");
+        assert_eq!((hdr.width(), hdr.height()), (32, 32));
+        assert_eq!(hdr.output_alpha(), OutputAlpha::Straight);
+        assert_eq!(hdr.rgba_f32().len(), 32 * 32 * 4);
+        assert!(hdr.headroom() > 1.0);
+        let max_channel = hdr
+            .rgba_f32()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|px| [px[0], px[1], px[2]])
+            .filter(|v| v.is_finite())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_channel > 1.5,
+            "HeadlessColorFormat::HdrLinearDisplayP3 must preserve >1.0 EDR highlights, got max_channel={max_channel}"
+        );
+    }
+
+    #[cfg(hydrolysis_both_painters)]
+    #[test]
+    fn cpu_painter_hdr_linear_display_p3_preserves_edr_highlights() {
+        let painter = OffscreenPainter::select_with(true)
+            .unwrap_or_else(|error| panic!("the CPU painter must open: {error}"));
+        let env = test_environment();
+        let window = root_window(default_window(hdr_white_view()), &env);
+        let mut runtime = HeadlessRuntime::on_painter(
+            painter,
+            env,
+            window,
+            32,
+            32,
+            MinimalTestTheme::default(),
+            FontFamilyResolution::Strict,
+            HeadlessColorFormat::HdrLinearDisplayP3,
+            None,
+        );
+        let hdr = runtime
+            .pump_snapshot()
+            .into_hdr_snapshot()
+            .expect("CPU HDR runtime capture must produce HeadlessHdrSnapshot");
+        let max_channel = hdr
+            .rgba_f32()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|px| [px[0], px[1], px[2]])
+            .filter(|v| v.is_finite())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_channel > 1.5,
+            "CPU painter HDR capture must preserve >1.0 EDR highlights, got max_channel={max_channel}"
+        );
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod engine_next_tests {
+    use super::*;
+    use crate::renderer::Next;
+    use crate::renderer::tests::{MinimalTestTheme, test_environment};
+    use core::time::Duration;
+    use std::time::Instant;
+    use waterui_core::{AnyView, handler::AnyViewBuilder};
+    use waterui_frame_rate::FrameRate;
+
+    fn idle_runtime(start: Instant) -> (HeadlessRuntime, Instant) {
+        let mut runtime = HeadlessRuntime::new_for_tests(
+            test_environment(),
+            AnyViewBuilder::<AnyView>::new(|| AnyView::new(waterui::text!("Idle"))),
+            64,
+            32,
+            MinimalTestTheme::default(),
+        );
+        let mut at = start;
+        let mut quiesced = false;
+        for _ in 0..16 {
+            let result = runtime.pump_at(false, at);
+            if runtime.is_settled() && !result.profile().counters().rendered() {
+                quiesced = true;
+                break;
+            }
+            at += Duration::from_millis(16);
+        }
+        assert!(
+            quiesced,
+            "test runtime never reached an idle non-rendering pump"
+        );
+        (runtime, at)
+    }
+
+    #[test]
+    fn pump_at_renders_due_engine_next_without_busy_spinning_future_deadlines() {
+        let (mut runtime, t0) = idle_runtime(Instant::now());
+
+        let due_at = t0 + Duration::from_millis(16);
+        runtime.runtime.engine_next = Next::At {
+            time: due_at,
+            rate: FrameRate::FAST,
+        };
+
+        let early = runtime.pump_at(false, t0 + Duration::from_millis(8));
+        assert!(
+            !early.profile().counters().rendered(),
+            "a future Next::At deadline must not render before its instant"
+        );
+        assert!(matches!(runtime.runtime.engine_next, Next::At { .. }));
+
+        let due = runtime.pump_at(false, due_at);
+        assert!(
+            due.profile().counters().rendered(),
+            "a due Next::At deadline must render when at reaches time"
+        );
+        assert!(matches!(runtime.runtime.engine_next, Next::Idle));
+
+        runtime.set_hidden_for_tests(true);
+        runtime.runtime.engine_next = Next::At {
+            time: due_at + Duration::from_millis(16),
+            rate: FrameRate::FAST,
+        };
+        let hidden = runtime.pump_at(false, due_at + Duration::from_millis(32));
+        assert!(
+            !hidden.profile().counters().rendered(),
+            "a hidden runtime must not schedule Next::At redraws"
+        );
+
+        runtime.set_hidden_for_tests(false);
+        let restored = runtime.pump_at(false, due_at + Duration::from_millis(32));
+        assert!(
+            restored.profile().counters().rendered(),
+            "un-hiding the runtime must render the pending Next::At frame"
+        );
+        assert!(matches!(runtime.runtime.engine_next, Next::Idle));
+    }
+
+    #[test]
+    fn pump_at_renders_due_popup_engine_next_without_busy_spinning_future_deadlines() {
+        let (mut runtime, t0) = idle_runtime(Instant::now());
+
+        let popup = root_window(
+            Window::new("", || AnyView::new(waterui::text!("Popup"))),
+            &runtime.env,
+        );
+        runtime.pending_window_queue.borrow_mut().push(popup);
+        let mut at = t0 + Duration::from_millis(16);
+        for _ in 0..16 {
+            let _ = runtime.pump_at(false, at);
+            if runtime.popup_windows.len() == 1 && runtime.is_settled() {
+                break;
+            }
+            at += Duration::from_millis(16);
+        }
+        assert_eq!(runtime.popup_windows.len(), 1);
+        assert!(runtime.is_settled(), "popup runtime never settled");
+
+        let settle_at = at + Duration::from_millis(16);
+        let _ = runtime.pump_at(false, settle_at);
+        assert!(matches!(runtime.popup_windows[0].engine_next, Next::Idle));
+
+        let due_at = settle_at + Duration::from_millis(16);
+        runtime.popup_windows[0].engine_next = Next::At {
+            time: due_at,
+            rate: FrameRate::FAST,
+        };
+
+        let _ = runtime.pump_at(false, settle_at + Duration::from_millis(8));
+        assert!(
+            matches!(runtime.popup_windows[0].engine_next, Next::At { .. }),
+            "a popup window must not render before its Next::At deadline"
+        );
+
+        let _ = runtime.pump_at(false, due_at);
+        assert!(
+            matches!(runtime.popup_windows[0].engine_next, Next::Idle),
+            "a popup window must render once at reaches its Next::At deadline"
         );
     }
 }

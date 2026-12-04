@@ -28,10 +28,13 @@ use objc2_ui_kit::{
     UITextContentTypePassword, UITextField, UITextFieldDelegate, UITextInput,
 };
 
+use waterui_contract::contract_violation;
+
 use crate::ActionTarget;
 use crate::action::ControlEvents;
 use crate::callback::guarded;
 use crate::geometry::Size;
+use crate::text_input::{Autocapitalization, Autocorrection, ReturnKey};
 use crate::uikit::key_commands::{KeyCommandRegistry, KeyCommands};
 
 /// The on-screen keyboard a [`TextField`] requests while editing.
@@ -47,8 +50,10 @@ pub enum Keyboard {
     Email,
     /// URL input.
     Url,
-    /// Numeric input.
+    /// Integer numeric input.
     Number,
+    /// Decimal numeric input — digits and the locale's decimal separator.
+    Decimal,
     /// Phone-number input.
     PhoneNumber,
 }
@@ -61,6 +66,7 @@ impl Keyboard {
             Self::Email => UIKeyboardType::EmailAddress,
             Self::Url => UIKeyboardType::URL,
             Self::Number => UIKeyboardType::NumberPad,
+            Self::Decimal => UIKeyboardType::DecimalPad,
             Self::PhoneNumber => UIKeyboardType::PhonePad,
         }
     }
@@ -254,6 +260,37 @@ impl TextField {
         }
     }
 
+    /// How the on-screen keyboard capitalizes typed text (`UITextAutocapitalizationType`).
+    pub fn set_autocapitalization(&self, capitalization: Autocapitalization) {
+        // SAFETY: `setAutocapitalizationType:` is a `UITextInputTraits` setter on
+        // `UITextField` — see `send_trait_setter`.
+        unsafe {
+            send_trait_setter(
+                self,
+                sel!(setAutocapitalizationType:),
+                capitalization.native(),
+            );
+        }
+    }
+
+    /// Whether the on-screen keyboard autocorrects typed text (`UITextAutocorrectionType`).
+    pub fn set_autocorrection(&self, autocorrection: Autocorrection) {
+        // SAFETY: `setAutocorrectionType:` is a `UITextInputTraits` setter on
+        // `UITextField` — see `send_trait_setter`.
+        unsafe {
+            send_trait_setter(self, sel!(setAutocorrectionType:), autocorrection.native());
+        }
+    }
+
+    /// The label and action shown on the software keyboard's Return key (`UIReturnKeyType`).
+    pub fn set_return_key(&self, return_key: ReturnKey) {
+        // SAFETY: `setReturnKeyType:` is a `UITextInputTraits` setter on
+        // `UITextField` — see `send_trait_setter`.
+        unsafe {
+            send_trait_setter(self, sel!(setReturnKeyType:), return_key.native());
+        }
+    }
+
     /// How the field aligns its text — prompt alignment applies to both the
     /// placeholder and the entered text on `UIKit`.
     pub fn set_text_alignment(&self, alignment: NSTextAlignment) {
@@ -264,6 +301,9 @@ impl TextField {
     pub fn set_enabled(&self, enabled: bool) {
         self.setEnabled(enabled);
     }
+
+    /// `UIKit` has no text-field size classes; accepted for platform parity with `AppKit`.
+    pub const fn set_control_size(&self, _size: crate::slider::ControlSize) {}
 
     /// The height the input wants at `width` — the control's `sizeThatFits:`
     /// answer floored at its intrinsic height.
@@ -377,13 +417,15 @@ impl TextField {
     /// `utf16` is empty. Requires an editing session; see
     /// [`Self::begin_editing`].
     ///
-    /// # Panics
-    ///
-    /// If `utf16` reaches past the field's text.
+    /// A `utf16` that reaches past the field's text breaks the contract: it
+    /// is reported and the call is ignored.
     pub fn set_selected_range(&self, utf16: NSRange) {
-        let range = self
-            .text_range(utf16)
-            .expect("set_selected_range reaches past the field's text");
+        let Some(range) = self.text_range(utf16) else {
+            contract_violation!(
+                "set_selected_range reaches past the field's text; the call is ignored"
+            );
+            return;
+        };
         self.setSelectedTextRange(Some(&range));
     }
 
@@ -392,13 +434,13 @@ impl TextField {
     /// change surfaces as the same edit a typed replacement produces and
     /// the caret lands after the inserted text.
     ///
-    /// # Panics
-    ///
-    /// If `utf16` reaches past the field's text.
+    /// A `utf16` that reaches past the field's text breaks the contract: it
+    /// is reported and the call is ignored.
     pub fn replace_range(&self, utf16: NSRange, text: &NSString) {
-        let range = self
-            .text_range(utf16)
-            .expect("replace_range reaches past the field's text");
+        let Some(range) = self.text_range(utf16) else {
+            contract_violation!("replace_range reaches past the field's text; the call is ignored");
+            return;
+        };
         self.replaceRange_withText(&range, text);
     }
 }
@@ -512,6 +554,25 @@ impl SecureField {
         self.setAttributedPlaceholder(Some(placeholder));
     }
 
+    /// The declared content type (`UITextContentType`, e.g. password or new-password).
+    pub fn set_content_type(&self, content_type: crate::ContentType) {
+        // SAFETY: `setTextContentType:` is a `UITextInputTraits` setter on
+        // `UITextField` — see `send_trait_setter`. The constants are
+        // framework statics, so passing one cannot alias.
+        unsafe {
+            send_trait_setter(self, sel!(setTextContentType:), Some(content_type.native()));
+        }
+    }
+
+    /// The label and action shown on the software keyboard's Return key (`UIReturnKeyType`).
+    pub fn set_return_key(&self, return_key: ReturnKey) {
+        // SAFETY: `setReturnKeyType:` is a `UITextInputTraits` setter on
+        // `UITextField` — see `send_trait_setter`.
+        unsafe {
+            send_trait_setter(self, sel!(setReturnKeyType:), return_key.native());
+        }
+    }
+
     /// How the field aligns its text.
     pub fn set_text_alignment(&self, alignment: NSTextAlignment) {
         self.setTextAlignment(alignment);
@@ -526,6 +587,9 @@ impl SecureField {
     pub fn set_enabled(&self, enabled: bool) {
         self.setEnabled(enabled);
     }
+
+    /// `UIKit` has no text-field size classes; accepted for platform parity with `AppKit`.
+    pub const fn set_control_size(&self, _size: crate::slider::ControlSize) {}
 
     /// The height the input wants at `width` — see [`TextField::measured_height`].
     #[must_use]

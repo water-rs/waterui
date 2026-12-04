@@ -235,6 +235,7 @@ pub(crate) async fn apple_dependency_features(
         features.push("chromium".to_string());
     }
     if browser_runtime.cef_webview() {
+        features.retain(|feature| feature != "webview");
         features.push("webview-cef".to_string());
     }
     Ok(features)
@@ -243,23 +244,26 @@ pub(crate) async fn apple_dependency_features(
 async fn apple_build_features(
     project: &Project,
     browser_runtime: &BrowserRuntimePlan,
-    linkage: RustLinkage,
+    options: &BuildOptions,
     target: &Triple,
 ) -> eyre::Result<Vec<String>> {
     let mut features = apple_dependency_features(project, browser_runtime, target).await?;
-    if linkage == RustLinkage::SharedRuntime {
+    let apple_manifest = project.apple_crate_path().join("Cargo.toml");
+    if options.linkage() == RustLinkage::SharedRuntime {
         features.push("dev".to_string());
         // The inspector is devtooling: development sessions get it through the
         // shared-runtime linkage while a packaged build leaves its server
         // stack out. The generated manifest forwards `inspector` only when
         // the resolved `waterui-apple` declares it, so the build can only
         // name it when the scaffold declared it.
-        if crate::templates::generated_manifest_declares(
-            &project.apple_crate_path().join("Cargo.toml"),
-            "inspector",
-        )? {
+        if crate::templates::generated_manifest_declares(&apple_manifest, "inspector")? {
             features.push("inspector".to_string());
         }
+    }
+    if options.uses_erased_dispatch()
+        && crate::templates::generated_manifest_declares(&apple_manifest, "erased-dispatch")?
+    {
+        features.push("erased-dispatch".to_string());
     }
     Ok(features)
 }
@@ -291,19 +295,25 @@ pub(crate) async fn apple_rust_build(
     let browser_runtime_plan = project
         .browser_runtime_plan(platform, TargetBackend::Apple, &triple)
         .await?;
-    let features =
-        apple_build_features(project, &browser_runtime_plan, options.linkage(), &triple).await?;
+    let features = apple_build_features(project, &browser_runtime_plan, options, &triple).await?;
+    let manifest_path = crate_path.join("Cargo.toml");
     let target = triple.to_string();
     let target_underscore = target.replace('-', "_");
-    let mut build = RustBuild::for_project(project, crate_path, triple)
+    let mut build = RustBuild::for_project(project, crate_path, triple.clone())
         .with_features(features)
+        .with_features(options.app_features(project))
         .with_envs(options.cargo_envs().iter().cloned())
         .with_env("PKG_CONFIG_ALLOW_CROSS", "1")
         .with_env(format!("PKG_CONFIG_ALLOW_CROSS_{target_underscore}"), "1")
         .with_env(format!("PKG_CONFIG_ALLOW_CROSS_{target}"), "1")
         .with_target_dir(project.water_target_dir(options.linkage()).await?);
     if options.linkage() == RustLinkage::SharedRuntime {
-        build = build.with_preferred_dynamic_linking();
+        let dylib_features =
+            assets::shared_runtime_features(project, &manifest_path, &triple, build.features())
+                .await?;
+        build = build
+            .with_features(dylib_features)
+            .with_preferred_dynamic_linking();
     }
     if let Some(sccache_path) = options.sccache_path() {
         build = build.with_sccache(sccache_path.to_path_buf());
@@ -376,10 +386,11 @@ pub(crate) async fn build_rust_lib_with_links(
 
     // Resolve fonts BEFORE cargo build - this ensures icons.json is present
     // for crates like fontawesome7 that need it during build.rs
-    let font_declarations = crate::assets::scan_fonts(
+    let font_declarations = crate::assets::scan_fonts_with_features(
         project,
         &project.apple_crate_path().join("Cargo.toml"),
         &[platform.font_platform()],
+        &options.app_features(project).collect::<Vec<_>>(),
     )
     .await?;
     let _resolved_fonts = crate::assets::resolve_fonts(project.host(), font_declarations).await?;
@@ -533,14 +544,14 @@ pub(crate) async fn build_rust_lib_with_links(
         .with_final_rustc_arg("-Clink-arg=-Wl,-rpath,@executable_path/Frameworks")
         .with_final_rustc_arg("-Clink-arg=-lc++");
 
-    // VideoToolbox serves the media codec chain (`waterkit-codec`'s hardware
-    // decode); an app without the media capability never loads it, so it
+    // VideoToolbox serves the video codec chain (`waterkit-codec`'s hardware
+    // decode); an app without the video capability never loads it, so it
     // joins the link line only when the resolved graph says so — the same
-    // predicate that selects the `media` capability surface.
+    // predicate that selects the `video` capability surface.
     if crate::project_model::assets::capability_enabled(
         project,
         &project.apple_crate_path().join("Cargo.toml"),
-        "media",
+        "video",
         &triple,
     )
     .await?
@@ -880,6 +891,11 @@ pub async fn package_apple(
         .ok_or_else(|| eyre::eyre!("Platform {platform:?} is not an Apple platform"))?;
     let (_, deployment_target) = apple_deployment_target(project, platform).await?;
 
+    let app_symbols = built.app_symbols().await?;
+    if !widgets::declared_widgets(&app_symbols)?.is_empty() {
+        apple_declarations.add_widget_app_group(&widgets::widget_app_group_id(&bundle_id))?;
+    }
+
     // Assets are staged into a scratch directory; the bundle copies them out
     // from there (`waterui_assets`, `fonts`) and `actool` compiles the asset
     // catalog (`WaterUIAssets.xcassets`).
@@ -888,8 +904,10 @@ pub async fn package_apple(
         project,
         platform,
         &staging_dir,
-        &built.app_symbols().await?,
+        &project.apple_crate_path().join("Cargo.toml"),
+        &app_symbols,
         options.uses_dev_server(),
+        &built.features,
     )
     .await?;
 
@@ -931,7 +949,7 @@ pub async fn package_apple(
         })?
         .artifact;
     let mut info_plist = app_bundle::apple_info_plist(
-        &ctx,
+        &app_bundle::PlistApp::apple_backend(&ctx),
         project,
         platform,
         &deployment_target,
@@ -956,6 +974,7 @@ pub async fn package_apple(
     // statically linked package carries neither.
     let shared_runtime = if options.uses_shared_rust_runtime(&triple) {
         let bin_built = BuiltTarget {
+            build_scripts: Vec::new(),
             features: built.features.clone(),
             profile_dir: built.profile_dir.clone(),
             artifact: layout.executable_file(&product_name),
@@ -1031,12 +1050,17 @@ pub async fn package_apple(
     )
     .await?;
 
+    let project_entitlements =
+        app_bundle::apple_project_entitlements_path(backend.scheme(), &project_path);
     app_bundle::sign_apple_app(
         &layout,
         platform,
         &options,
-        backend,
-        project_path.as_path(),
+        &app_bundle::SigningFiles {
+            project_entitlements: Some(&project_entitlements),
+            scratch_root: &project_path,
+            name: backend.scheme(),
+        },
         project,
         &deployment_target,
         &apple_declarations,
@@ -1051,24 +1075,29 @@ pub async fn package_apple(
 // ============================================================================
 
 /// Copy project assets and dependency fonts to the app resources directory.
-/// `symbols` is the app library artifact the target build produced, whose
-/// `waterui_meta_bundle_*` statics declare the asset mounts.
-async fn copy_assets_and_fonts(
+/// `build_manifest` is the generated crate the bundle's executable builds
+/// from, whose graph declares the fonts. `symbols` is the app library
+/// artifact the target build produced, whose `waterui_meta_bundle_*`
+/// statics declare the asset mounts.
+pub(crate) async fn copy_assets_and_fonts(
     project: &Project,
     platform: TargetPlatform,
     dest_dir: &Path,
+    build_manifest: &Path,
     symbols: &crate::artifact_symbols::ArtifactSymbols,
     dev_server: bool,
+    features: &[String],
 ) -> eyre::Result<()> {
     // Stage project assets using platform-native conventions.
     let manifest =
         assets::stage_project_assets_for_apple(project, dest_dir, symbols, dev_server).await?;
 
     // Scan and resolve dependency fonts
-    let font_declarations = assets::scan_fonts(
+    let font_declarations = assets::scan_fonts_with_features(
         project,
-        &project.apple_crate_path().join("Cargo.toml"),
+        build_manifest,
         &[platform.font_platform()],
+        features,
     )
     .await?;
     let mut resolved_fonts = assets::resolve_fonts(project.host(), font_declarations).await?;

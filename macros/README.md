@@ -4,12 +4,13 @@ Procedural macros for the `WaterUI` framework, providing automatic derive implem
 
 ## Overview
 
-This crate is the macro engine behind `WaterUI`'s ergonomic APIs. It provides four main categories of macros:
+This crate is the macro engine behind `WaterUI`'s ergonomic APIs. It provides three main categories of macros:
 
 1. **Form Generation** - Automatically generate UI forms from Rust structs with `#[derive(FormBuilder)]` and `#[form]`
-2. **Reactive Projections** - Decompose struct bindings into per-field bindings with `#[derive(Project)]`
-3. **Preview** - Enable instant view previews with `#[preview]`
-4. **UI Testing** - Build accessibility-first unit tests with `#[waterui::test(view_fn)]`
+2. **Preview** - Enable instant view previews with `#[preview]`
+3. **UI Testing** - Build accessibility-first unit tests with `#[waterui::test(view_fn)]`
+
+`#[derive(Project)]` is provided directly by `nami` and re-exported uniformly through `waterui::Project`, `waterui::prelude::Project`, and `waterui::reactive::Project`.
 
 This crate is typically accessed through the main `waterui` crate via `use waterui::prelude::*;` rather than being used directly.
 
@@ -38,13 +39,15 @@ Automatically implements the `FormBuilder` trait for structs, generating form UI
 
 **Type-to-Component Mapping:**
 
-| Rust Type                    | UI Component  | Description                              |
-| ---------------------------- | ------------- | ---------------------------------------- |
-| `String`, `Str`              | `TextField`   | Text input with optional placeholder     |
-| `bool`                       | `Toggle`      | Boolean switch/checkbox                  |
-| `i8`..`isize`, `u8`..`usize` | `Stepper`     | Numeric stepper with increment/decrement |
-| `f32`, `f64`                 | `Slider`      | Slider (0.0-1.0 range)                   |
-| `Color`                      | `ColorPicker` | Color selection widget                   |
+| Rust Type                  | UI Component  | Description                              |
+| -------------------------- | ------------- | ---------------------------------------- |
+| `String`, `Str`            | `TextField`   | Text input (optional `#[form(prompt)]`)  |
+| `Secure`                   | `SecureField` | Masked password input                    |
+| `bool`                     | `Toggle`      | Boolean switch/checkbox                  |
+| `i32`                      | `Stepper`     | Numeric stepper with increment/decrement |
+| `f32`, `f64`               | `Slider`      | Slider (0.0-1.0 range by default)        |
+| `Color`                    | `ColorPicker` | Color selection widget                   |
+| `Date`, `Time`, `DateTime` | `DatePicker`  | Civil date/time picker (`jiff::civil`)   |
 
 **Example from `examples/form/src/lib.rs`:**
 
@@ -54,15 +57,12 @@ use waterui::reactive::binding;
 
 #[form]
 struct RegistrationForm {
-    /// Full name of the user
+    #[form(prompt = "Full name of the user")]
     full_name: String,
-    /// Email address for account
+    #[form(prompt = "Email address for account")]
     email: String,
-    /// Age in years
     age: i32,
-    /// Whether to receive marketing emails
     newsletter: bool,
-    /// Preferred volume level (0.0 - 1.0)
     volume: f64,
 }
 
@@ -83,9 +83,9 @@ fn registration_view() -> impl View {
 **How it works:**
 
 - Converts `snake_case` field names to "Title Case" labels (e.g., `full_name` → "Full Name")
-- Uses doc comments as placeholder text for text fields
+- Ignores Rust `///` doc comments; customize fields explicitly with `#[form(label = "...", prompt = "...", secure, range = a..=b, step = s, skip)]`
 - Automatically calls `Project::project()` on the binding to access individual fields
-- Returns a `VStack` containing all generated form controls
+- Returns a `VStack` containing all non-skipped form controls
 
 #### `#[form]`
 
@@ -120,50 +120,7 @@ struct AppSettings {
 
 ### Reactive Projection
 
-#### `#[derive(Project)]`
-
-Implements the `Project` trait, enabling decomposition of struct bindings into separate bindings for each field. This is essential for reactive form handling where each field needs independent mutation.
-
-**Supports:**
-
-- Named structs
-- Tuple structs
-- Unit structs
-
-**Example from `derive/src/lib.rs` documentation:**
-
-```rust
-use waterui::Signal;
-use waterui::reactive::{Binding, binding, project::Project};
-use waterui_macros::Project;
-
-#[derive(Project, Clone)]
-struct Person {
-    name: String,
-    age: u32,
-}
-
-let person_binding: Binding<Person> = binding(Person {
-    name: "Alice".to_string(),
-    age: 30,
-});
-
-let projected = person_binding.project();
-projected.name.set("Bob".to_string());
-projected.age.set(25u32);
-
-let person = person_binding.snapshot();
-assert_eq!(person.name, "Bob");
-assert_eq!(person.age, 25);
-```
-
-**Generated code:**
-
-For a struct `MyForm`, the macro generates:
-
-1. A `MyFormProjected` struct with each field wrapped in `Binding<T>`
-2. A `Project` implementation that creates mapped bindings for each field
-3. Proper lifetime bounds (`'static`) on generic parameters
+`#[derive(Project)]` is defined by `nami-derive` and re-exported identically at `waterui::Project`, `waterui::prelude::Project`, and `waterui::reactive::Project`. Each projected field keeps its source field's visibility.
 
 ### Preview
 
@@ -187,13 +144,13 @@ fn sidebar() -> impl View {
 
 **How it works:**
 
-1. Generates a C-exported symbol that returns the view:
+1. Generates a module-unique C-exported entry symbol (`waterui_preview_<module_path>::<fn_name>`) and a `.wmeta` metadata record (`waterui_meta_preview_<module_path>::<fn_name>`) under `cfg(debug_assertions)`:
    ```text
-   #[unsafe(no_mangle)]
-   pub unsafe extern "C" fn waterui_preview_my_crate_sidebar() -> *mut WuiAnyView
+   #[unsafe(export_name = "waterui_preview_my_crate::sidebar")]
+   pub unsafe extern "C" fn __waterui_preview_entry() -> *mut ()
    ```
-2. The CLI builds the project as a dylib and loads this symbol
-3. The preview app renders the view using native rendering pipeline
+2. Optional frame dimensions (`#[preview(width = 320, height = 240)]`) are stored in the `.wmeta` record alongside `(symbol, name, module_path, file, line)`
+3. The CLI enumerates `.wmeta` records from compiled artifacts and links the preview binary against the selected entry symbol
 
 **Usage:**
 
@@ -221,7 +178,7 @@ fn login_preview() -> impl View {
 #[waterui::test(login_preview)]
 fn login_smoke(app: &mut waterui_testing::MountedApp) {
     app.assert_exists(
-        waterui_testing::Selector::default()
+        waterui_testing::Selector::new()
             .role(waterui_testing::Role::LABEL)
             .label("Login"),
     );
@@ -234,7 +191,7 @@ For async tests:
 #[waterui::test(login_preview)]
 async fn login_async(app: &mut waterui_testing::MountedApp) {
     let exists = app.wait_for_existence(
-        waterui_testing::Selector::default()
+        waterui_testing::Selector::new()
             .role(waterui_testing::Role::LABEL)
             .label("Login"),
         std::time::Duration::from_millis(200),
@@ -254,7 +211,6 @@ Requirements:
 ### Derive Macros
 
 - **`FormBuilder`** - Generate form UI from struct definition
-- **`Project`** - Enable field-level reactive bindings
 
 ### Attribute Macros
 
@@ -284,7 +240,6 @@ This is a proc-macro crate with no optional features. All macros are always avai
 The macros perform extensive compile-time validation:
 
 - `FormBuilder`: Requires named struct fields
-- `Project`: Rejects enums and unions (only works with structs)
 - `form`: Requires structs with named fields
 
 ### Code Generation Strategy
@@ -294,12 +249,6 @@ The macros perform extensive compile-time validation:
 - Generates type-safe view types using the builder pattern
 - Uses `Quote::quote!` for generating trait implementations
 - Automatically handles `Project` trait bounds for field access
-
-**Project:**
-
-- Creates a parallel struct with `Projected` suffix
-- Uses `Binding::mapping` for bidirectional field synchronization
-- Adds `'static` bounds to generic parameters
 
 **String Formatting:**
 

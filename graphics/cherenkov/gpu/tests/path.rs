@@ -7,11 +7,8 @@ use cherenkov::{__engine_fn as split_fn, __engine_test as split_test, __engine_w
 use cherenkov::{Draw, EvenOdd, WorkingColor};
 use cherenkov::{Engine, EngineError, Offscreen, OffscreenFormat};
 use cherenkov_gpu::{Gpu, GpuConfig};
+use cherenkov_oracle::F32Image;
 use cherenkov_oracle::metrics::assert_images_match;
-
-#[path = "support/visual.rs"]
-mod visual;
-use visual::crop;
 
 const CLEAR: WorkingColor = WorkingColor::new([0.0, 0.0, 0.0, 1.0]);
 const RED: WorkingColor = WorkingColor::new([1.0, 0.0, 0.0, 1.0]);
@@ -38,7 +35,7 @@ fn pending_paths_reuse_their_coverage_layout() -> Result<(), Box<dyn std::error:
     assert_eq!(engine.stats().paths_rasterized, 1);
     let pixels = wait!(surface.readback())?;
     // A whole-pixel translation rasterises the same coverage.
-    assert_images_match(&crop(&pixels, 0..63, 0..80), &crop(&pixels, 65..128, 0..80));
+    assert_images_match(&pixels.crop(0..63, 0..80), &pixels.crop(65..128, 0..80));
     Ok(())
 }
 }
@@ -196,10 +193,7 @@ fn a_clipped_path_is_cached_per_offset() -> Result<(), Box<dyn std::error::Error
         else {
             return Ok(());
         };
-        assert_images_match(
-            &crop(&shifted, 0..64, 0..64),
-            &crop(&fresh, 0..64, 0..64),
-        );
+        assert_images_match(&F32Image::from(shifted), &F32Image::from(fresh));
     }
     Ok(())
 }
@@ -748,15 +742,15 @@ use cherenkov::Instant;
     let start = Instant::now();
     translate.set(Affine::translate((1.2, 0.0)));
     // The track starts at the first sampled frame.
-    wait!(engine.render(cherenkov::FrameTime::at(start)))?;
+    wait!(engine.render(cherenkov::FrameTime::unpresented_at(start)))?;
     // Mid-animation at e = 0.3: snapped to 0.25, the edge lands at 10.25.
-    let next = wait!(engine.render(cherenkov::FrameTime::at(start + Duration::from_millis(250))))?;
+    let next = wait!(engine.render(cherenkov::FrameTime::unpresented_at(start + Duration::from_millis(250))))?;
     assert!(matches!(next, cherenkov::Next::At { .. }));
     let readback = wait!(surface.readback())?;
     let [r, ..] = px(&readback, 10, 25);
     assert!((r - 0.75).abs() < 0.03, "snapped edge: {r}");
     // Settled at e = 1.2 exactly: the edge lands at 11.2.
-    let next = wait!(engine.render(cherenkov::FrameTime::at(start + Duration::from_secs(2))))?;
+    let next = wait!(engine.render(cherenkov::FrameTime::unpresented_at(start + Duration::from_secs(2))))?;
     assert!(matches!(next, cherenkov::Next::Idle));
     let readback = wait!(surface.readback())?;
     let [r, ..] = px(&readback, 11, 25);
@@ -842,7 +836,7 @@ fn a_leaf_with_thousands_of_cells_replays_every_cell() -> Result<(), Box<dyn std
     wait!(engine.render(cherenkov::FrameTime::now()))?;
     assert_eq!(engine.stats().paths_rasterized, 0, "the dots replay");
     let replayed = wait!(surface.readback())?;
-    assert_images_match(&crop(&replayed, 0..512, 0..256), &crop(&produced, 0..512, 0..256));
+    assert_images_match(&replayed.crop(0..512, 0..256), &produced.crop(0..512, 0..256));
     Ok(())
 }
 }
@@ -889,7 +883,7 @@ fn a_gpu_path_replays_under_integer_translation_only() -> Result<(), Box<dyn std
     wait!(engine.render(cherenkov::FrameTime::now()))?;
     assert_eq!(engine.stats().paths_rasterized, 0, "an integer move replays");
     let moved = wait!(surface.readback())?;
-    assert_images_match(&crop(&moved, 3..512, 2..258), &crop(&produced, 0..509, 0..256));
+    assert_images_match(&moved.crop(3..512, 2..258), &produced.crop(0..509, 0..256));
     // A half-pixel translation changes the key: the entry regenerates.
     surface.update(|tx| {
         tx[&dots].transform(Affine::translate((3.5, 2.0)));
@@ -953,7 +947,7 @@ fn a_retained_gpu_entry_serves_two_offsets_and_survives_a_sibling_change(
         "only the changed path regenerates"
     );
     let replayed = wait!(surface.readback())?;
-    assert_images_match(&crop(&replayed, 0..506, 0..264), &crop(&produced, 0..506, 0..264));
+    assert_images_match(&replayed.crop(0..506, 0..264), &produced.crop(0..506, 0..264));
     Ok(())
 }
 }
@@ -1029,9 +1023,9 @@ fn a_cell_paints_the_same_however_its_path_is_cut() -> Result<(), Box<dyn std::e
     let alone = wait!(render_cut(&engine, triangle))?;
     let cut = wait!(render_cut(&engine, with_hairline))?;
     let away = hairline.inflate(2.0, 2.0);
-    let (width, height) = (CUT_SIZE.0 as usize, CUT_SIZE.1 as usize);
-    let reference = crop(&alone, 0..width, 0..height);
-    let mut test = crop(&cut, 0..width, 0..height);
+    let width = CUT_SIZE.0 as usize;
+    let reference = F32Image::from(alone);
+    let mut test = F32Image::from(cut);
     let mut painted = 0;
     for y in 0..CUT_SIZE.1 {
         for x in 0..CUT_SIZE.0 {
@@ -1046,6 +1040,180 @@ fn a_cell_paints_the_same_however_its_path_is_cut() -> Result<(), Box<dyn std::e
     }
     assert_images_match(&reference, &test);
     assert!(painted > 900, "the triangle paints {painted} pixels");
+    Ok(())
+}
+}
+
+split_test! {
+/// Picture pixels survive fractional placement and viewport clipping; a
+/// density change rerasterizes, and a new immutable source replaces pixels.
+fn retained_picture_reuses_pixels_across_fractional_translation() -> Result<(), Box<dyn std::error::Error>> {
+    use cherenkov::kurbo::Affine;
+    use cherenkov::Picture;
+    use nami::Binding;
+    let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
+    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), || {}))?;
+    surface.clear_color(CLEAR);
+    let placement = Binding::container(Affine::IDENTITY);
+    let picture = Picture::record(|c| c.fill(overhang(), RED));
+    surface.update(|tx| {
+        tx[surface.root()].content(surface.record(|c| {
+            c.picture(&picture, placement.clone());
+        }));
+    });
+    wait!(engine.render(cherenkov::FrameTime::now()))?;
+    // The visible 41x41 portion crosses two cells on each axis of the
+    // source-anchored grid. The offscreen part of the 142x142 source is
+    // not rasterized merely to make later rotations free.
+    assert_eq!(engine.stats().paths_rasterized, 4);
+    assert_eq!(engine.stats().picture_tiles_invalidated, 4);
+    assert_eq!(engine.stats().picture_tiles_composed, 4);
+    placement.set(Affine::rotate(0.4));
+    wait!(engine.render(cherenkov::FrameTime::now()))?;
+    assert_eq!(engine.stats().paths_rasterized, 2, "rotation exposes one new row of two cells");
+    for x in [0.25, -10.5, 8.125] {
+        placement.set(Affine::translate((x, 0.375)));
+        wait!(engine.render(cherenkov::FrameTime::now()))?;
+        assert_eq!(engine.stats().paths_rasterized, 0, "picture pixels should move without new coverage");
+        assert_eq!(engine.stats().picture_tiles_invalidated, 0);
+        assert!(engine.stats().picture_tiles_composed > 0);
+        let pixels = wait!(surface.readback())?;
+        assert!(px(&pixels, 20, 20)[0] > 0.99);
+        assert!(px(&pixels, 60, 60)[0] < 0.01);
+    }
+    // A changing parent recording must not hide the stable child's cache.
+    for x in [1.25, -3.5] {
+        let wrapper = Picture::record(|c| c.picture(&picture, Affine::translate((x, 0.0))));
+        surface.update(|tx| {
+            tx[surface.root()].content(surface.record(|c| c.picture(&wrapper, Affine::IDENTITY)));
+        });
+        wait!(engine.render(cherenkov::FrameTime::now()))?;
+        assert_eq!(engine.stats().paths_rasterized, 0, "a new parent must reuse its stable child");
+    }
+    surface.update(|tx| {
+        tx[surface.root()].content(surface.record(|c| c.picture(&picture, placement.clone())));
+    });
+    for scale in [0.25, 2.0] {
+        placement.set(Affine::scale(scale));
+        wait!(engine.render(cherenkov::FrameTime::now()))?;
+        assert_eq!(engine.stats().paths_rasterized, 4, "new density replaces the four visible cells");
+        assert_eq!(engine.stats().picture_tiles_invalidated, 4);
+    }
+    let green = Picture::record(|c| c.fill(overhang(), WorkingColor::new([0.0, 1.0, 0.0, 1.0])));
+    surface.update(|tx| {
+        tx[surface.root()].content(surface.record(|c| c.picture(&green, Affine::IDENTITY)));
+    });
+    wait!(engine.render(cherenkov::FrameTime::now()))?;
+    let pixels = wait!(surface.readback())?;
+    assert!(px(&pixels, 20, 20)[1] > 0.99, "new source must replace retained red pixels");
+    let hdr = Picture::record(|c| c.fill(overhang(), WorkingColor::new([2.0, 0.1, 0.1, 1.0])));
+    surface.update(|tx| {
+        tx[surface.root()].content(surface.record(|c| c.picture(&hdr, Affine::IDENTITY)));
+    });
+    wait!(engine.render(cherenkov::FrameTime::now()))?;
+    let pixels = wait!(surface.readback())?;
+    assert!(px(&pixels, 20, 20)[0] > 1.99, "HDR picture storage must retain superwhite values");
+    Ok(())
+}
+}
+
+split_test! {
+/// A retained standard-range picture keeps the working precision: its
+/// gradient and solid fill read back as the same commands drawn without a
+/// picture, not quantized to an 8-bit store.
+fn a_retained_picture_keeps_working_precision() -> Result<(), Box<dyn std::error::Error>> {
+    use cherenkov::kurbo::{Affine, Rect};
+    use cherenkov::{LinearGradient, Picture};
+    use nami::Binding;
+    let band = Rect::new(0.0, 0.0, 40.0, 20.0);
+    let block = Rect::new(4.0, 4.0, 16.0, 16.0);
+    let blue_to_yellow = || {
+        LinearGradient::new((0.0, 0.0), (40.0, 0.0))
+            .stop(0.0, WorkingColor::new([0.0, 0.2, 1.0, 1.0]))
+            .stop(1.0, WorkingColor::new([1.0, 0.8, 0.0, 1.0]))
+    };
+    let red = WorkingColor::new([0.9, 0.0, 0.0, 1.0]);
+    let scale = Affine::scale(4.0);
+    let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
+    let direct = wait!(engine.surface(Offscreen::new((160, 80), OffscreenFormat::LinearF16), || {}))?;
+    direct.update(|tx| {
+        tx[direct.root()].content(direct.record(|c| {
+            c.transform(scale, |c| {
+                c.fill(band, blue_to_yellow());
+                c.fill(block, red);
+            });
+        }));
+    });
+    let retained = wait!(engine.surface(Offscreen::new((160, 80), OffscreenFormat::LinearF16), || {}))?;
+    let picture = Picture::record(|c| {
+        c.fill(band, blue_to_yellow());
+        c.fill(block, red);
+    });
+    let placement = Binding::container(scale);
+    retained.update(|tx| {
+        tx[retained.root()].content(retained.record(|c| c.picture(&picture, placement.clone())));
+    });
+    wait!(engine.render(cherenkov::FrameTime::now()))?;
+    // A fractional move that rasterizes nothing shows the picture's pixels
+    // come from its retained image; back on the texel grid they are read
+    // unresampled.
+    for place in [Affine::translate((0.5, 0.0)) * scale, scale] {
+        placement.set(place);
+        wait!(engine.render(cherenkov::FrameTime::now()))?;
+        assert_eq!(engine.stats().paths_rasterized, 0, "the picture must draw from its retained image");
+    }
+    assert_images_match(
+        &F32Image::from(wait!(direct.readback())?),
+        &F32Image::from(wait!(retained.readback())?),
+    );
+    Ok(())
+}
+}
+
+split_test! {
+/// Scrolling exposes new cells while previously visible picture pixels remain
+/// equivalent to drawing the same commands directly, across tile boundaries.
+fn tiled_picture_scroll_matches_direct_commands() -> Result<(), Box<dyn std::error::Error>> {
+    use cherenkov::kurbo::{Affine, Rect};
+    use cherenkov::{LinearGradient, Picture};
+    use nami::Binding;
+    fn scene<D: Draw>(c: &mut D)
+    where
+        D::Value<Rect>: From<Rect>,
+        D::Value<LinearGradient>: From<LinearGradient>,
+        D::Value<WorkingColor>: From<WorkingColor>,
+    {
+        c.fill::<Rect, LinearGradient>(Rect::new(0.0, 0.0, 4096.0, 64.0),
+            LinearGradient::new((0.0, 0.0), (4096.0, 64.0))
+                .stop(0.0, WorkingColor::new([0.1, 0.3, 0.8, 1.0]))
+                .stop(1.0, WorkingColor::new([0.8, 0.6, 0.1, 1.0])));
+        for x in (0..4096).step_by(37) {
+            c.fill::<Rect, WorkingColor>(Rect::new(f64::from(x), 14.0, f64::from(x + 13), 50.0),
+                WorkingColor::new([0.8, 0.1, 0.2, 0.6]));
+        }
+    }
+    let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
+    let direct = wait!(engine.surface(Offscreen::new((128, 64), OffscreenFormat::LinearF16), || {}))?;
+    let retained = wait!(engine.surface(Offscreen::new((128, 64), OffscreenFormat::LinearF16), || {}))?;
+    let picture = Picture::record(scene);
+    let placement = Binding::container(Affine::IDENTITY);
+    retained.update(|tx| {
+        tx[retained.root()].content(retained.record(|c| c.picture(&picture, placement.clone())));
+    });
+    for x in [0.0, 0.25, 64.0, 129.0, 257.25, 64.0] {
+        let transform = Affine::translate((-x, 0.0));
+        placement.set(transform);
+        direct.update(|tx| {
+            tx[direct.root()].content(direct.record(|c| c.transform(transform, scene)));
+        });
+        wait!(engine.render(cherenkov::FrameTime::now()))?;
+        let reference = F32Image::from(wait!(direct.readback())?);
+        let image = F32Image::from(wait!(retained.readback())?);
+        let output = std::env::temp_dir();
+        reference.write_png(&output.join("cherenkov-2558-scroll-direct.png"))?;
+        image.write_png(&output.join("cherenkov-2558-scroll-tiled.png"))?;
+        assert_images_match(&reference, &image);
+    }
     Ok(())
 }
 }

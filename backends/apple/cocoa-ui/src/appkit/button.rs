@@ -143,6 +143,11 @@ impl Button {
         self.setTransparent(transparent);
     }
 
+    /// Marks whether the button performs a destructive action (`hasDestructiveAction`).
+    pub fn set_destructive(&self, destructive: bool) {
+        self.setHasDestructiveAction(destructive);
+    }
+
     /// The color a prominent bezel is filled with; `None` restores the
     /// default.
     pub fn set_bezel_color(&self, color: Option<&NSColor>) {
@@ -158,6 +163,16 @@ impl Button {
     #[must_use]
     pub fn is_enabled(&self) -> bool {
         self.isEnabled()
+    }
+
+    /// Arms a native key equivalent on this `NSButton`.
+    ///
+    /// While the button is mounted in a window and enabled, `AppKit` routes
+    /// matching key equivalents through `performKeyEquivalent:` and fires the
+    /// button's action target.
+    pub fn set_key_equivalent(&self, key_equivalent: &str, modifiers: crate::menu::KeyModifiers) {
+        self.setKeyEquivalent(&NSString::from_str(key_equivalent));
+        self.setKeyEquivalentModifierMask(modifiers.native());
     }
 
     /// The plain-text title. A button whose owner lays out the label never
@@ -233,6 +248,12 @@ impl Button {
         if let Some(window) = self.window() {
             window.invalidateCursorRectsForView(self);
         }
+    }
+
+    /// Whether the pointing-hand link cursor is enabled on this button.
+    #[must_use]
+    pub fn has_link_cursor(&self) -> bool {
+        self.ivars().link_cursor.get()
     }
 
     /// The button's intrinsic size — what a measure pass reports.

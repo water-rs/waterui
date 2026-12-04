@@ -7,10 +7,17 @@
 //! takes the harness's real `MainThreadMarker` — the cases build real
 //! `NSWindow`s, which only the process's true main thread may.
 
+#[cfg(any(target_os = "macos", catalyst))]
+use cocoa_ui::ColorScheme;
 use cocoa_ui::MainThreadMarker;
-use waterui::window::WindowManager;
+#[cfg(target_os = "macos")]
+use cocoa_ui::appkit::Application;
 use waterui_backend_core::Environment;
 use waterui_backend_core::scroll::ANIMATED_ROW_SCROLL_APPROACH;
+use waterui_backend_core::window::WindowManager;
+
+#[cfg(any(target_os = "macos", catalyst))]
+use crate::theme::{ThemeSignals, install as install_theme, refresh as refresh_theme_signals};
 
 /// `pump_main_until` for the `AppKit` harnesses.
 #[cfg(target_os = "macos")]
@@ -73,7 +80,7 @@ pub fn block_on_main<F: core::future::Future>(seconds: f64, future: F) -> F::Out
     }
 }
 
-/// The least wall-clock time a native `Animation::Default` scroll takes.
+/// The least wall-clock time a native `Animation::DEFAULT` scroll takes.
 ///
 /// Measured from the request to the landing, it is well under `AppKit`'s
 /// 0.25 s group and `UIKit`'s own scroll animation. A jump lands at once;
@@ -246,7 +253,11 @@ pub fn spawned_window(
 /// Hosts real content through embedding's shared mount/primary-content/layout path.
 #[cfg(target_os = "ios")]
 #[must_use]
-pub fn mount_uikit(mtm: MainThreadMarker, view: waterui::AnyView, env: &Environment) -> UIKitMount {
+pub fn mount_uikit(
+    mtm: MainThreadMarker,
+    view: waterui_core::AnyView,
+    env: &Environment,
+) -> UIKitMount {
     mount_uikit_window(mtm, view, env, spawned_window(mtm))
 }
 
@@ -257,7 +268,7 @@ pub fn mount_uikit(mtm: MainThreadMarker, view: waterui::AnyView, env: &Environm
 #[must_use]
 pub fn mount_uikit_window(
     mtm: MainThreadMarker,
-    view: waterui::AnyView,
+    view: waterui_core::AnyView,
     env: &Environment,
     window: cocoa_ui::Retained<cocoa_ui::objc2_ui_kit::UIWindow>,
 ) -> UIKitMount {
@@ -269,7 +280,7 @@ pub fn mount_uikit_window(
     let mut keepalive = crate::contract::KeepAlive::default();
     let mut env = env.clone();
     crate::theme::install_controller(&mut env, &controller, &mut keepalive);
-    let content = crate::embedding::mount_content(&host, view, &env, &mut keepalive);
+    let content = crate::embedding::mount_content(&host, view, &env, &mut keepalive, mtm);
     window.makeKeyAndVisible();
     window.layoutIfNeeded();
     // A scene window opens an appearance transition only the run loop
@@ -334,7 +345,8 @@ impl core::fmt::Debug for RealizedScene {
 ///
 /// This is the order a launch takes when the declaration lands after the
 /// scene's window displayed: the window is key and visible with the empty
-/// root `windows::connect` gives it, and `realize` then adds the content.
+/// root and the veil `windows::connect` gives it, and `realize` then adds
+/// the content.
 /// The wait is on the root controller's `viewDidAppear:`, the signal the
 /// window displayed.
 ///
@@ -345,10 +357,11 @@ impl core::fmt::Debug for RealizedScene {
 #[must_use]
 pub fn realize_into_shown_scene(
     mtm: MainThreadMarker,
-    declaration: &waterui::window::Window,
+    declaration: waterui_backend_core::window::Window<impl waterui_core::handler::ViewBuilder>,
     env: &Environment,
     window: cocoa_ui::Retained<cocoa_ui::objc2_ui_kit::UIWindow>,
 ) -> RealizedScene {
+    let declaration = crate::windows::root_window(declaration, env);
     let controller = cocoa_ui::uikit::ViewController::new(mtm, cocoa_ui::uikit::window_root(mtm));
     window.setRootViewController(Some(&controller));
     window.makeKeyAndVisible();
@@ -365,13 +378,18 @@ pub fn realize_into_shown_scene(
     let theme = alloc::rc::Rc::new(crate::theme::install(&mut env, controller.color_scheme()));
     let observation =
         controller.observe_color_scheme(move |scheme| crate::theme::refresh(&theme, scheme));
+    let veil = crate::windows::Veil::cover(
+        &window,
+        &waterui_graphics::Color::new(waterui_controls::theme::color::Background).resolve(&env),
+    );
     let host = crate::windows::realize(
-        declaration,
+        &declaration,
         crate::windows::Pending {
             session_id: String::new(),
             window: window.clone(),
             controller,
             observation,
+            veil,
         },
         &env,
         mtm,
@@ -400,7 +418,7 @@ pub fn content_frame(
 #[must_use]
 pub fn mount_uikit_in(
     mtm: MainThreadMarker,
-    view: waterui::AnyView,
+    view: waterui_core::AnyView,
     env: &Environment,
     frame: cocoa_ui::Rect,
 ) -> UIKitMount {
@@ -447,7 +465,7 @@ impl Drop for EmbeddedMount {
 #[must_use]
 pub fn mount_uikit_embedded(
     mtm: MainThreadMarker,
-    view: waterui::AnyView,
+    view: waterui_core::AnyView,
     env: &Environment,
     content_first: bool,
 ) -> EmbeddedMount {
@@ -469,6 +487,7 @@ pub fn mount_uikit_embedded(
             view.take().expect("the view mounts once"),
             env,
             keepalive,
+            mtm,
         )
     };
     let content = content_first.then(|| mount(&host, env, &mut keepalive));
@@ -491,55 +510,109 @@ pub fn mount_uikit_embedded(
 }
 
 #[cfg(target_os = "macos")]
-use waterui::Signal;
+use nami::Signal;
 #[cfg(target_os = "macos")]
-use waterui::color::Color;
+use nami::{Binding, binding};
 #[cfg(target_os = "macos")]
-use waterui::reactive::{Binding, binding};
+use waterui_backend_core::window::{WindowBackground, WindowState, WindowStyle};
 #[cfg(target_os = "macos")]
-use waterui::window::{WindowBackground, WindowState, WindowStyle};
+use waterui_core::layout::Size;
 #[cfg(target_os = "macos")]
-use waterui_core::layout::{Point, Rect, Size};
+use waterui_graphics::color::Color;
 
-/// Checks that native service installation provides a window manager.
-///
-/// Uses the embedding runtime's installer after installing the dispatcher.
+/// Checks that connecting a `WindowChannel` drains pre-queued windows as
+/// typed `RootWindow` declarations without erasing through `Environment`.
 ///
 /// # Panics
-/// Panics if service installation does not provide a window manager.
-pub fn manager_installs_into_the_environment(_mtm: MainThreadMarker) {
+/// Panics if the queued window declaration is lost or altered.
+pub fn channel_connects_typed_declarations(_mtm: MainThreadMarker) {
+    use waterui_backend_core::window::Window;
+
     let mut env = Environment::new();
     crate::dispatch::install(&mut env);
-    crate::embedding::install_services(&mut env);
-    assert!(env.get::<WindowManager>().is_some());
+    let (manager, channel) = WindowManager::new();
+    Window::new("Queued Root", || ()).show(&manager);
+    let declarations = crate::windows::connect_windows(channel, &env);
+    assert_eq!(declarations.len(), 1);
+    assert_eq!(
+        nami::Signal::snapshot(declarations[0].title()).as_str(),
+        "Queued Root"
+    );
 }
 
-/// The environment `embedding` prepares for a window's mount on macOS.
+/// The environment `embedding` prepares for a window's mount on macOS or
+/// Mac Catalyst.
 ///
 /// `create_root` installs the dispatcher and the embedding services and
-/// then the platform theme, resolved from the shared application's
-/// current scheme — a window background resolves the theme's
+/// then the platform theme — a window background resolves the theme's
 /// `Background` token through the environment, so a bare
 /// `Environment::new()` cannot drive a window binding. Answers the
 /// environment plus the theme signals: keep them alive for the window's
 /// lifetime, the way a real mount's keepalive does.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", catalyst))]
 #[must_use]
-pub fn window_environment(mtm: MainThreadMarker) -> (Environment, crate::theme::ThemeSignals) {
+pub fn window_environment(
+    #[cfg_attr(
+        catalyst,
+        expect(
+            unused_variables,
+            reason = "Catalyst initializes theme with Light without NSApplication"
+        )
+    )]
+    mtm: MainThreadMarker,
+) -> (Environment, ThemeSignals) {
+    use crate::dispatch::install as install_dispatch;
+
     let mut env = Environment::new();
-    crate::dispatch::install(&mut env);
-    crate::embedding::install_services(&mut env);
-    let theme = crate::theme::install(
-        &mut env,
-        cocoa_ui::appkit::Application::shared(mtm).color_scheme(),
-    );
+    install_dispatch(&mut env);
+    #[cfg(target_os = "macos")]
+    let initial = Application::shared(mtm).color_scheme();
+    #[cfg(catalyst)]
+    let initial = ColorScheme::Light;
+    let theme = install_theme(&mut env, initial);
     (env, theme)
 }
 
 /// Re-reads every theme slot for `scheme`, as an appearance change does.
+#[cfg(any(target_os = "macos", catalyst))]
+pub fn refresh_theme(theme: &ThemeSignals, scheme: ColorScheme) {
+    refresh_theme_signals(theme, scheme);
+}
+
+/// A real fixture window, already presentable when `content` joins it.
+///
+/// The window orders in empty and the run loop turns until the window
+/// server reports it visible; only then is `content` installed. Its
+/// move-to-window handler meets a presentable window and attaches
+/// synchronously inside that call, so the caller samples the attached
+/// state before any run-loop turn can deliver a display-link update.
+/// Installing first and pumping afterwards lets the occlusion edge attach
+/// mid-pump, and the rest of that turn hands the link its first update.
+///
+/// # Panics
+///
+/// When the window does not become presentable within
+/// [`MAIN_QUEUE_DEADLINE`].
 #[cfg(target_os = "macos")]
-pub fn refresh_theme(theme: &crate::theme::ThemeSignals, scheme: cocoa_ui::ColorScheme) {
-    crate::theme::refresh(theme, scheme);
+#[must_use]
+pub fn presentable_fixture_window(
+    mtm: MainThreadMarker,
+    content: &cocoa_ui::PlatformView,
+) -> cocoa_ui::appkit::Window {
+    let window = cocoa_ui::appkit::Window::new(
+        mtm,
+        cocoa_ui::Rect::new(0.0, 0.0, 64.0, 64.0),
+        cocoa_ui::appkit::WindowStyle::TITLED,
+    );
+    window.make_key_and_order_front();
+    assert!(
+        pump_main_until(MAIN_QUEUE_DEADLINE, || {
+            cocoa_ui::visibility::window_presentable(window.native())
+        }),
+        "the fixture window becomes presentable"
+    );
+    window.set_content_view(content);
+    window
 }
 
 /// Binds a window background without a window.
@@ -551,12 +624,12 @@ pub fn refresh_theme(theme: &crate::theme::ThemeSignals, scheme: cocoa_ui::Color
 pub fn bind_window_background(
     container: &cocoa_ui::PlatformView,
     content: &cocoa_ui::PlatformView,
-    resolved: &waterui::reactive::Computed<waterui::window::ResolvedWindowBackground>,
+    resolved: &nami::Computed<waterui_backend_core::window::ResolvedWindowBackground>,
     env: &Environment,
     mtm: MainThreadMarker,
 ) -> (
     crate::contract::KeepAlive,
-    std::rc::Rc<core::cell::Cell<Option<waterui::graphics::color::WorkingColor>>>,
+    std::rc::Rc<core::cell::Cell<Option<waterui_graphics::color::WorkingColor>>>,
 ) {
     let painted = std::rc::Rc::new(core::cell::Cell::new(None));
     let mut keepalive = crate::contract::KeepAlive::default();
@@ -582,29 +655,29 @@ pub fn bind_window_background(
 /// Panics if the window cannot be realized or an assertion fails.
 #[cfg(target_os = "macos")]
 pub fn a_declared_window_realizes_its_declaration(mtm: MainThreadMarker) {
+    use waterui_backend_core::window::Window;
+    use waterui_text::Text;
+
     let (mut env, _theme) = window_environment(mtm);
     env.insert(crate::first_paint::FirstPaint::default());
     let state: Binding<WindowState> = binding(WindowState::Normal);
     let closed = alloc::rc::Rc::new(core::cell::RefCell::new(false));
-    let declaration = waterui::window::Window::new("Bind Root", state.clone(), || {
-        waterui::component::text::Text::new("x")
-    })
-    .style(WindowStyle::Titled)
-    .background(WindowBackground::Color(Color::srgb(255, 255, 255)))
-    .on_close_request({
-        let closed = alloc::rc::Rc::clone(&closed);
-        move || {
+    let declaration = Window::new("Bind Root", || Text::new("x"))
+        .state(&state)
+        .style(WindowStyle::Titled)
+        .background(WindowBackground::Color(Color::srgb(255, 255, 255)))
+        .default_size(Size::new(640.0, 480.0))
+        .on_close_request({
             let closed = alloc::rc::Rc::clone(&closed);
-            async move {
-                *closed.borrow_mut() = true;
-                waterui::window::CloseReply::Close
+            move || {
+                let closed = alloc::rc::Rc::clone(&closed);
+                async move {
+                    *closed.borrow_mut() = true;
+                    waterui_backend_core::window::CloseReply::Close
+                }
             }
-        }
-    });
+        });
 
-    declaration
-        .frame
-        .set(Rect::new(Point::new(0.0, 0.0), Size::new(640.0, 480.0)));
     let host = crate::windows::realize(declaration, &env, mtm);
     let window = host.window();
     let native = window.native();
@@ -659,17 +732,19 @@ pub mod toolbar_reach {
         NSScrollView, NSTextField, NSView, NSWindowStyleMask, NSWindowToolbarStyle,
     };
     use cocoa_ui::{MainThreadMarker, Retained};
-    use waterui::Str;
-    use waterui::ViewExt as _;
-    use waterui::component::list::{List, ListItem};
-    use waterui::id::SelfId;
-    use waterui::navigation::{
-        NavigationLink, NavigationPath, NavigationStack, NavigationView, Tab, Tabs, tab_style,
+    use nami::binding;
+    use waterui_backend_core::navigation::{
+        NavigationLink, NavigationPath, NavigationStack, NavigationTitleDisplayMode,
+        NavigationView, Tab, TabStyle, Tabs,
     };
-    use waterui::prelude::{scroll, text, vstack, zstack};
-    use waterui::reactive::binding;
-    use waterui::window::{WindowState, WindowStyle};
-    use waterui_core::layout::{Point, Rect, Size};
+    use waterui_backend_core::window::WindowStyle;
+    use waterui_controls::list::List;
+    use waterui_core::id::SelfId;
+    use waterui_core::layout::Size;
+    use waterui_layout::frame::Frame;
+    use waterui_layout::scroll::scroll;
+    use waterui_layout::stack::{vstack, zstack};
+    use waterui_text::text;
 
     use super::{
         ListSurface, MAIN_QUEUE_DEADLINE, ScrollSurface, pump_main_until, row_item,
@@ -730,20 +805,19 @@ pub mod toolbar_reach {
     /// waits until the window carries its unified toolbar over a full-size
     /// content view — and the search row when `searchable` — then lays the
     /// tree out and hands `check` the content view and its edges.
-    fn realized<V: waterui::View>(
+    fn realized<V: waterui_core::View>(
         mtm: MainThreadMarker,
         content: impl Fn() -> V + 'static,
         searchable: bool,
         check: impl FnOnce(&NSView, &Edges),
     ) {
+        use waterui_backend_core::window::Window;
+
         let (mut env, _theme) = window_environment(mtm);
         env.insert(crate::first_paint::FirstPaint::default());
-        let declaration =
-            waterui::window::Window::new("Toolbar Reach", binding(WindowState::Normal), content)
-                .style(WindowStyle::Titled);
-        declaration
-            .frame
-            .set(Rect::new(Point::new(0.0, 0.0), Size::new(700.0, 520.0)));
+        let declaration = Window::new("Toolbar Reach", content)
+            .style(WindowStyle::Titled)
+            .default_size(Size::new(700.0, 520.0));
         let host = crate::windows::realize(declaration, &env, mtm);
         let native = host.window().native();
         assert!(
@@ -871,18 +945,21 @@ pub mod toolbar_reach {
 
     /// The fixtures' scrolling content: the marker over a column tall
     /// enough to overflow the window, so the scroller is tiled.
-    fn tall_scroll() -> impl waterui::View {
-        scroll(vstack((text(MARKER), text("rest").height(2000.0))))
+    fn tall_scroll() -> impl waterui_core::View {
+        scroll(vstack((
+            text(MARKER),
+            Frame::new(text("rest")).height(2000.0),
+        )))
     }
 
     /// `liquid_glass`'s page shape: a backdrop behind the scroll.
-    fn backdrop_scroll() -> impl waterui::View {
+    fn backdrop_scroll() -> impl waterui_core::View {
         zstack((text("backdrop"), tall_scroll()))
     }
 
     /// The fixtures' list: three plain rows.
-    fn rows() -> impl waterui::View {
-        List::content(vec![row_item as fn() -> ListItem; 3])
+    fn rows() -> impl waterui_core::View {
+        List::content(vec![row_item as fn() -> waterui_text::Text; 3])
     }
 
     /// Window → `NavigationStack` → page whose content is a `List`.
@@ -906,7 +983,7 @@ pub mod toolbar_reach {
             || {
                 NavigationStack::new(NavigationView::new(
                     "Inbox",
-                    List::content(vec![row_item as fn() -> ListItem; 60]),
+                    List::content(vec![row_item as fn() -> waterui_text::Text; 60]),
                 ))
             },
             false,
@@ -951,18 +1028,19 @@ pub mod toolbar_reach {
         );
     }
 
-    /// `Tabs` whose first tab is a `NavigationStack` over `inbox`, each tab
-    /// a `Tab::container` — the picker sits in the window toolbar.
-    fn tabbed(inbox: impl Fn() -> NavigationView + 'static) -> impl waterui::View {
-        let inbox = std::rc::Rc::new(inbox);
+    /// `Tabs` whose first tab is a `NavigationStack` over `inbox` —
+    /// the picker sits in the window toolbar.
+    fn tabbed<V: waterui_core::View>(
+        inbox: impl Fn() -> NavigationView<V> + 'static,
+    ) -> impl waterui_core::View {
         Tabs::new(
             &binding(0usize),
-            vec![
-                Tab::container("Inbox", move || NavigationStack::new(inbox())),
-                Tab::container("Settings", || {
+            (
+                Tab::new("Inbox", move || NavigationStack::new(inbox())),
+                Tab::new("Settings", || {
                     NavigationStack::new(NavigationView::new("Settings", text("settings")))
                 }),
-            ],
+            ),
         )
     }
 
@@ -1000,34 +1078,35 @@ pub mod toolbar_reach {
         );
     }
 
-    /// The navigation example's structure: automatic-style `Tabs` of
-    /// `Tab::container`s, the Inbox tab a path-backed `NavigationStack`
-    /// whose root page carries a large title, a subtitle and a search
-    /// field in the bar around `content`.
-    fn inbox_tabs<V: waterui::View>(content: impl Fn() -> V + 'static) -> impl waterui::View {
+    /// The navigation example's structure: automatic-style `Tabs` whose
+    /// Inbox tab is a path-backed `NavigationStack` whose root page carries a
+    /// large title, a subtitle and a search field in the bar around `content`.
+    fn inbox_tabs<V: waterui_core::View>(
+        content: impl Fn() -> V + 'static,
+    ) -> impl waterui_core::View {
         let content = std::rc::Rc::new(content);
         Tabs::new(
             &binding(0usize),
-            vec![
-                Tab::container("Inbox", move || {
+            (
+                Tab::new("Inbox", move || {
                     NavigationStack::with_path(
                         NavigationPath::<u64>::new(),
-                        content()
-                            .title("Inbox")
-                            .large_title()
+                        NavigationView::new("Inbox", content())
+                            .navigation_title_display_mode(NavigationTitleDisplayMode::Large)
                             .navigation_subtitle("3 unread")
-                            .searchable(&binding(Str::from("")), "Search mail"),
+                            .searchable(&binding(""))
+                            .search_prompt("Search mail"),
                     )
                     .destination(|id: u64| {
                         NavigationView::new("Message", text(format!("message {id}")))
                     })
                 }),
-                Tab::container("Settings", || {
+                Tab::new("Settings", || {
                     NavigationStack::new(NavigationView::new("Settings", text("settings")))
                 }),
-            ],
+            ),
         )
-        .style(tab_style::Automatic)
+        .style(TabStyle::Automatic)
     }
 
     /// The navigation example's Inbox: its `List` of navigation-link rows
@@ -1039,9 +1118,7 @@ pub mod toolbar_reach {
                 inbox_tabs(|| {
                     List::for_each(
                         vec![SelfId::new(1_u64), SelfId::new(2), SelfId::new(3)],
-                        |id: SelfId<u64>| {
-                            ListItem::new(NavigationLink::value(text("message"), id.into_inner()))
-                        },
+                        |id: SelfId<u64>| NavigationLink::value(text("message"), id.into_inner()),
                     )
                     .editing(binding::<bool>(false))
                 })
@@ -1066,12 +1143,12 @@ pub mod toolbar_reach {
 /// Re-exports the GPU-surface mounted-scene fixtures.
 ///
 /// The `native_test` module inside `components::gpu_surface` builds a real
-/// `SceneView` mount and drives the production failure drain and
+/// `GpuView` mount and drives the production failure drain and
 /// completion settlement paths on it.
 #[cfg(all(target_os = "macos", feature = "gpu_surface"))]
 pub mod gpu_surface {
     pub use crate::components::gpu_surface::native_test::{
-        MountedSceneSurface, WakeProbe, fixture_env, fixture_scene_view,
+        MountedGpuSurface, WakeProbe, fixture_env, fixture_failed_gpu_view, fixture_gpu_view,
     };
     pub use crate::gpu_completion::{SubmissionFailed, submit_with_completion};
 
@@ -1085,58 +1162,53 @@ pub mod gpu_surface {
 }
 
 /// Re-exports the transition clock a trial drives by hand.
-#[cfg(feature = "transition_sites")]
 pub mod transition {
     pub use crate::transition::clock::ManualTransitionClock;
 }
 
-/// Re-exports the pieces a `ViewRenderer::render` trial needs.
-///
-/// The service installer, the shared-runtime handles a sealed generation
-/// is reached through, and the failure carriers the cause chain asserts
-/// on.
-#[cfg(all(target_os = "macos", feature = "gpu_surface"))]
+/// Re-exports the pieces a [`ViewRenderer`](waterui_capture::ViewRenderer) trial needs.
+#[cfg(all(any(target_os = "macos", catalyst), feature = "gpu_surface"))]
 pub mod view_renderer {
-    pub use crate::components::view_renderer::install_service;
-    pub use crate::gpu_runtime::{EngineGeneration, SceneEngine, scene_engine};
+    pub use crate::backend::AppleBackend;
+    pub use crate::components::view_renderer::AppleOffscreenRenderer;
     pub use waterui_graphics::gpu::GpuRuntime;
     pub use waterui_graphics::gpu::runtime::HostedLayerError;
+
+    /// Performs the once-per-process `startup::initialize` on the main thread.
+    pub fn initialize_process() {
+        use crate::startup::initialize;
+
+        let _ = initialize();
+    }
 }
 
 /// Re-exports the filtered mounted-surface fixtures.
 ///
 /// The `native_test` module inside `components::filtered` mounts a filtered
-/// leaf over a real `SceneView` GPU-surface child through the production
+/// leaf over a real `GpuView` GPU-surface child through the production
 /// `build_filtered_parts` construction, for the settle-contract trials.
 #[cfg(all(target_os = "macos", feature = "gpu_surface"))]
 pub mod filtered {
-    pub use crate::components::filtered::native_test::{MountedFilteredSurface, WakeProbe};
+    pub use crate::components::filtered::native_test::{
+        MountedFilteredSurface, ParentCapture, WakeProbe,
+    };
 }
 
 /// The web view leaf's harness reach.
 ///
-/// Opens a real `WKWebView` through the same late install an application
-/// gets — `install_service` fills the environment's `WebViewController`
-/// slot exactly the way `embedding::mount` does — so a case can drive the
-/// engine without mounting a view tree.
+/// Opens a real `WKWebView` through the backend's [`AppleWebViewController`]
+/// so a case can drive the engine without mounting a view tree.
 #[cfg(feature = "webview")]
 pub mod webview {
     use cocoa_ui::MainThreadMarker;
-    use waterui_backend_core::Environment;
 
-    /// The `WebViewController` the leaf's `install_service` installs.
+    /// The Apple backend's [`WebViewController`](waterui_webview::WebViewController).
     ///
-    /// This is the same construction `open` drives, so a case that opens
-    /// several views shares the one service install. `mtm` is the proof
-    /// the call happened on the real main thread, which `WKWebView`
-    /// requires.
+    /// `mtm` is the proof the call happened on the real main thread, which
+    /// `WKWebView` requires.
     #[must_use]
-    pub fn controller(_mtm: MainThreadMarker) -> waterui_webview::WebViewController {
-        let mut env = Environment::new();
-        crate::components::webview::install_service(&mut env);
-        env.get::<waterui_webview::WebViewController>()
-            .expect("the webview leaf installs its WebViewController")
-            .clone()
+    pub fn controller(_mtm: MainThreadMarker) -> impl waterui_webview::WebViewController {
+        crate::components::webview::AppleWebViewController
     }
 
     /// A fresh `WebView` backed by the backend's own `WKWebView`, never
@@ -1144,7 +1216,7 @@ pub mod webview {
     /// thread, which `WKWebView` requires.
     #[must_use]
     pub fn open(mtm: MainThreadMarker) -> waterui_webview::WebView {
-        controller(mtm).open()
+        waterui_webview::open_webview(&controller(mtm))
     }
 }
 
@@ -1210,46 +1282,66 @@ impl tracing::Subscriber for ErrorLog {
 /// `native_app` harnesses.
 #[must_use]
 pub fn render_environment() -> Environment {
-    use waterui::graphics::color::WorkingColor;
-    use waterui::reactive::{SignalExt, binding};
-    use waterui::text::font::{Body, Caption, FontSlot, Subheadline};
+    use nami::{SignalExt, binding};
+    use waterui_graphics::color::WorkingColor;
+    use waterui_text::font::{Body, Caption, FontSlot, Subheadline};
 
     let mut env = Environment::new();
     crate::dispatch::install(&mut env);
-    waterui::theme::install_color_scheme(
-        &mut env,
-        binding(waterui::theme::ColorScheme::Light).computed(),
-    );
+    let scheme = binding(waterui_controls::theme::ColorScheme::Light).computed();
+    env.insert(waterui_controls::theme::SystemColorScheme::new(
+        scheme.clone(),
+    ));
+    waterui_controls::theme::install_color_scheme(&mut env, scheme);
     let black = || binding(WorkingColor::BLACK).computed();
-    waterui::theme::install_color_signal::<waterui::theme::color::Foreground>(&mut env, black());
+    waterui_controls::theme::install_color_signal::<waterui_controls::theme::color::Foreground>(
+        &mut env,
+        black(),
+    );
     // The richer fixtures (list rows, stacked text) resolve muted and
     // accent roles plus the caption/subheadline slots — install them so
     // a theme miss can't masquerade as a render failure.
-    waterui::theme::install_color_signal::<waterui::theme::color::MutedForeground>(
+    waterui_controls::theme::install_color_signal::<waterui_controls::theme::color::SurfaceVariant>(
         &mut env,
         black(),
     );
-    waterui::theme::install_color_signal::<waterui::theme::color::TertiaryForeground>(
+    waterui_controls::theme::install_color_signal::<waterui_controls::theme::color::MutedForeground>(
         &mut env,
         black(),
     );
-    waterui::theme::install_color_signal::<waterui::theme::color::DisabledForeground>(
+    waterui_controls::theme::install_color_signal::<
+        waterui_controls::theme::color::TertiaryForeground,
+    >(&mut env, black());
+    waterui_controls::theme::install_color_signal::<
+        waterui_controls::theme::color::DisabledForeground,
+    >(&mut env, black());
+    waterui_controls::theme::install_color_signal::<
+        waterui_controls::theme::color::UnemphasizedSelection,
+    >(&mut env, black());
+    waterui_controls::theme::install_color_signal::<waterui_controls::theme::color::Accent>(
         &mut env,
         black(),
     );
-    waterui::theme::install_color_signal::<waterui::theme::color::UnemphasizedSelection>(
-        &mut env,
-        black(),
-    );
-    waterui::theme::install_color_signal::<waterui::theme::color::Accent>(&mut env, black());
     // A selectable list's rows re-theme onto the selection role.
-    waterui::theme::install_color_signal::<waterui::theme::color::SelectionForeground>(
+    waterui_controls::theme::install_color_signal::<
+        waterui_controls::theme::color::SelectionForeground,
+    >(&mut env, black());
+    waterui_controls::theme::install_color_signal::<
+        waterui_controls::theme::color::SelectionContainer,
+    >(&mut env, black());
+    waterui_controls::theme::install_color_signal::<waterui_controls::theme::color::Border>(
         &mut env,
         black(),
     );
-    waterui::theme::install_font_signal::<Body>(&mut env, binding(Body::DEFAULT).computed());
-    waterui::theme::install_font_signal::<Caption>(&mut env, binding(Caption::DEFAULT).computed());
-    waterui::theme::install_font_signal::<Subheadline>(
+    waterui_controls::theme::install_font_signal::<Body>(
+        &mut env,
+        binding(Body::DEFAULT).computed(),
+    );
+    waterui_controls::theme::install_font_signal::<Caption>(
+        &mut env,
+        binding(Caption::DEFAULT).computed(),
+    );
+    waterui_controls::theme::install_font_signal::<Subheadline>(
         &mut env,
         binding(Subheadline::DEFAULT).computed(),
     );
@@ -1293,23 +1385,25 @@ pub fn capture_template_image(
 
 /// Installs the GPU owners onto an existing environment.
 ///
-/// Runtime, scene engine, filter-pipeline cache and the
-/// `PresentationTime` anchor — the set a `captures_content` transition
-/// and the filtered handler resolve. `gpu_runtime::prepare` installs
-/// the same beside the runtime in production; trials that render
-/// `FilteredView` through the dispatcher need it on the env they hand
-/// `dispatch::render`.
+/// The runtime plus the owners `gpu_runtime::install_owners` puts beside
+/// it — the set a `captures_content` transition and the filtered handler
+/// resolve, exactly as `gpu_runtime::prepare` installs it in production;
+/// trials that render `FilteredView` through the dispatcher need it on
+/// the env they hand `dispatch::render`.
+///
+/// # Panics
+///
+/// Off the main thread.
 #[cfg(feature = "gpu_surface")]
 pub fn install_gpu(
     env: &mut waterui_backend_core::Environment,
     runtime: waterui_graphics::gpu::GpuRuntime,
 ) {
-    use std::rc::Rc;
     env.insert(runtime);
-    env.insert(Rc::new(crate::gpu_runtime::SceneEngine::new()));
-    env.insert(Rc::new(crate::gpu_runtime::FilterPipelines::new()));
-    crate::presentation_time::PresentationTime::install(env);
-    crate::components::view_renderer::install_service(env);
+    crate::gpu_runtime::install_owners(
+        env,
+        objc2::MainThreadMarker::new().expect("GPU owners install on the main thread"),
+    );
     // The dispatcher captures the environment at install time — re-run
     // the install so its root env sees the GPU services just inserted
     // (`handler.set`-driven remounts render through it).
@@ -1413,7 +1507,7 @@ async fn gpu_readiness_trip(
     salt: u32,
     deadline: std::time::Instant,
 ) -> Result<(), TripFail> {
-    use waterui_graphics::wgpu;
+    use waterui_graphics::gpu::wgpu;
     {
         let runtime = waterui_graphics::gpu::GpuRuntime::new()
             .await
@@ -1508,6 +1602,25 @@ async fn gpu_readiness_trip(
     }
 }
 
+/// The readiness gate's window: scene-attached when the host connects a
+/// scene — `drawViewHierarchy` only captures composited content under a
+/// real `UIWindowScene`; the scene-less spawn answers `false` forever.
+#[cfg(all(target_os = "ios", not(catalyst), feature = "gpu_surface"))]
+fn readiness_window(mtm: MainThreadMarker) -> cocoa_ui::Retained<cocoa_ui::objc2_ui_kit::UIWindow> {
+    cocoa_ui::bitmap::any_window_scene().map_or_else(
+        || spawned_window(mtm),
+        |scene| {
+            use cocoa_ui::objc2::MainThreadOnly as _;
+            let window = cocoa_ui::objc2_ui_kit::UIWindow::initWithWindowScene(
+                cocoa_ui::objc2_ui_kit::UIWindow::alloc(mtm),
+                &scene,
+            );
+            window.setFrame(window.screen().bounds());
+            window
+        },
+    )
+}
+
 /// Presents one real frame end to end: a `CAMetalLayer` in a visible
 /// window, one clear encoded into the `CAMetalDisplayLink`-delivered
 /// drawable's texture, `presentDrawable` on that same command buffer,
@@ -1531,21 +1644,7 @@ async fn present_readiness_frame(
     let present_tx = std::cell::RefCell::new(Some(present_tx));
     let armed = std::rc::Rc::new(std::cell::Cell::new(false));
     let mtm = MainThreadMarker::new().expect("the readiness gate polls on the main thread");
-    // A scene-attached window when the host connects one —
-    // `drawViewHierarchy` only captures composited content under a real
-    // `UIWindowScene`; the scene-less spawn answers `false` forever.
-    let present_window = cocoa_ui::bitmap::any_window_scene().map_or_else(
-        || spawned_window(mtm),
-        |scene| {
-            use cocoa_ui::objc2::MainThreadOnly as _;
-            let window = cocoa_ui::objc2_ui_kit::UIWindow::initWithWindowScene(
-                cocoa_ui::objc2_ui_kit::UIWindow::alloc(mtm),
-                &scene,
-            );
-            window.setFrame(window.screen().bounds());
-            window
-        },
-    );
+    let present_window = readiness_window(mtm);
     let controller = cocoa_ui::uikit::ViewController::new(mtm, cocoa_ui::uikit::window_root(mtm));
     let host = controller.host_view().retain();
     present_window.setRootViewController(Some(&controller));
@@ -1567,6 +1666,7 @@ async fn present_readiness_frame(
     let armed_slot = armed.clone();
     let pool_queue = render_queue.clone();
     let presenter = cocoa_ui::metal_presenter::MetalPresenter::new(
+        mtm,
         layer,
         std::rc::Rc::new(move |frame| {
             // The probe fires exactly once: the first frame encodes,
@@ -2033,6 +2133,7 @@ pub fn render(view: impl waterui_backend_core::View) -> crate::contract::NativeL
     crate::dispatch::render(
         waterui_backend_core::AnyView::new(view),
         &render_environment(),
+        MainThreadMarker::new().expect("rendering runs on the main thread"),
     )
 }
 
@@ -2083,16 +2184,16 @@ pub fn list_row_top(table: &ListSurface, row: usize) -> cocoa_ui::Point {
 /// offset into `offset` — with the leaf that owns its watchers.
 #[must_use]
 pub fn scroll_surface(
-    controller: &waterui::layout::scroll::ScrollController<waterui_core::layout::Point>,
-    offset: &waterui::reactive::Binding<waterui_core::layout::Point>,
+    controller: &waterui_layout::scroll::ScrollController<waterui_core::layout::Point>,
+    offset: &nami::Binding<waterui_core::layout::Point>,
 ) -> (
     crate::contract::NativeLeaf,
     cocoa_ui::Retained<ScrollSurface>,
 ) {
     use objc2::Message;
-    use waterui::layout::frame::Frame;
-    use waterui::layout::scroll::scroll;
-    use waterui::prelude::text;
+    use waterui_layout::frame::Frame;
+    use waterui_layout::scroll::scroll;
+    use waterui_text::text;
 
     let leaf = render(
         scroll(Frame::new(text("document")).height(2000.0))
@@ -2109,21 +2210,45 @@ pub fn scroll_surface(
 
 /// The list suites' row body — identical one-line rows; the cases assert
 /// positions, not labels.
-#[must_use]
-pub fn row_item() -> waterui::component::list::ListItem {
-    waterui::component::list::ListItem::new(waterui::prelude::text("row"))
+pub fn row_item() -> waterui_text::Text {
+    waterui_text::text("row")
 }
 
 /// The list suites' table, rendered but not mounted: `rows` in a list
 /// driven by `controller`, with the leaf that owns its wiring.
 #[must_use]
-pub fn row_list(
-    rows: Vec<fn() -> waterui::component::list::ListItem>,
-    controller: &waterui::layout::scroll::ScrollController<usize>,
+pub fn row_list<V: waterui_core::View>(
+    rows: Vec<fn() -> V>,
+    controller: &waterui_layout::scroll::ScrollController<usize>,
 ) -> (crate::contract::NativeLeaf, cocoa_ui::Retained<ListSurface>) {
     use objc2::Message;
+    use waterui_controls::list::List;
+    use waterui_core::id::SelfId;
 
-    let leaf = render(waterui::component::list::List::content(rows).scroll_controller(controller));
+    let ids: Vec<SelfId<usize>> = (0..rows.len()).map(SelfId::new).collect();
+    let leaf = render(
+        List::for_each(ids, move |id| rows[id.into_inner()]()).scroll_controller(controller),
+    );
+    let table = leaf
+        .view()
+        .downcast_ref::<ListSurface>()
+        .expect("a List renders the kit's table surface")
+        .retain();
+    (leaf, table)
+}
+
+/// A sectioned list's table, rendered but not mounted: "A" with two rows
+/// and "B" with one, each under a header.
+#[must_use]
+pub fn sectioned_row_list() -> (crate::contract::NativeLeaf, cocoa_ui::Retained<ListSurface>) {
+    use objc2::Message;
+    use waterui_controls::list::{List, Section};
+    use waterui_core::views::ForEach;
+
+    let leaf = render(List::content((
+        Section::new("A").content(ForEach::new(["a1", "a2"], |_| row_item())),
+        Section::new("B").content(ForEach::new(["b1"], |_| row_item())),
+    )));
     let table = leaf
         .view()
         .downcast_ref::<ListSurface>()
@@ -2141,7 +2266,7 @@ pub mod menus {
     use cocoa_ui::appkit::Application;
     use cocoa_ui::objc2_app_kit::{NSApplication, NSEventModifierFlags};
     use cocoa_ui::objc2_foundation::NSString;
-    use waterui::component::menu::{CloseWindowPlacement, Shortcut};
+    use waterui_controls::menu::{CloseWindowPlacement, Shortcut};
 
     /// One row of a built menu — what a case asserts without touching
     /// `NSMenuItem`.
@@ -2248,7 +2373,7 @@ pub mod menus {
 /// the published hierarchy without driving the inspect gesture.
 pub fn inspector_tree(
     root: &cocoa_ui::PlatformView,
-) -> Vec<waterui::inspector::protocol::TreeNode> {
+) -> Vec<waterui_backend_core::inspector::protocol::TreeNode> {
     crate::inspector::recordable_tree(root)
 }
 
@@ -2262,11 +2387,11 @@ pub fn inspector_tree(
 pub mod chrome_top {
     use cocoa_ui::objc2_app_kit::{NSSegmentedControl, NSTextField, NSView};
     use cocoa_ui::{MainThreadMarker, Retained};
-    use waterui::navigation::{NavigationView, Tab, Tabs, tab_style};
-    use waterui::prelude::text;
-    use waterui::reactive::binding;
-    use waterui::window::{WindowState, WindowStyle};
-    use waterui_core::layout::{Point, Rect, Size};
+    use nami::binding;
+    use waterui_backend_core::navigation::{NavigationView, Tab, TabStyle, Tabs};
+    use waterui_backend_core::window::WindowStyle;
+    use waterui_core::layout::Size;
+    use waterui_text::text;
 
     use super::{MAIN_QUEUE_DEADLINE, pump_main_until, window_environment};
 
@@ -2320,19 +2445,18 @@ pub mod chrome_top {
 
     /// Realizes `content` as a borderless window through the production
     /// root, lays it out and hands `check` the content view.
-    fn realized<V: waterui::View>(
+    fn realized<V: waterui_core::View>(
         mtm: MainThreadMarker,
         content: impl Fn() -> V + 'static,
         check: impl FnOnce(&NSView),
     ) {
+        use waterui_backend_core::window::Window;
+
         let (mut env, _theme) = window_environment(mtm);
         env.insert(crate::first_paint::FirstPaint::default());
-        let declaration =
-            waterui::window::Window::new("Chrome Top", binding(WindowState::Normal), content)
-                .style(WindowStyle::Borderless);
-        declaration
-            .frame
-            .set(Rect::new(Point::new(0.0, 0.0), Size::new(700.0, 520.0)));
+        let declaration = Window::new("Chrome Top", content)
+            .style(WindowStyle::Borderless)
+            .default_size(Size::new(700.0, 520.0));
         let host = crate::windows::realize(declaration, &env, mtm);
         let native = host.window().native();
         let root = native
@@ -2387,12 +2511,12 @@ pub mod chrome_top {
             || {
                 Tabs::new(
                     &binding(0usize),
-                    vec![
-                        Tab::container("First", || text(MARKER)),
-                        Tab::container("Second", || text("second")),
-                    ],
+                    (
+                        Tab::new("First", || text(MARKER)),
+                        Tab::new("Second", || text("second")),
+                    ),
                 )
-                .style(tab_style::Automatic)
+                .style(TabStyle::Automatic)
             },
             |root| {
                 let (_, window_top) = in_window(root, root.bounds());

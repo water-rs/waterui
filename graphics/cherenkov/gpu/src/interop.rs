@@ -11,14 +11,20 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use waterui_contract::contract_violation;
+
 /// The device types and drawing contexts exposed to custom GPU producers.
 pub mod wgpu {
     pub use ::wgpu::*;
     use std::time::Duration;
 
+    use cherenkov::Instant;
+
     /// Persistent device resources supplied once before rendering content.
     #[derive(Debug)]
     pub struct Context<'a> {
+        /// Instance that created the adapter.
+        pub instance: &'a Instance,
         /// Adapter that owns the engine's device.
         pub adapter: &'a Adapter,
         /// Engine-owned device.
@@ -29,6 +35,13 @@ pub mod wgpu {
         pub format: TextureFormat,
         /// Requests a new frame after asynchronous producer work completes.
         pub redraw: super::RedrawHandle,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum SourceRateUpdate {
+        Unchanged,
+        Clear,
+        Set(cherenkov::FrameRate),
     }
 
     /// An engine-allocated output texture for one custom content frame.
@@ -54,13 +67,37 @@ pub mod wgpu {
         pub elapsed: Duration,
         /// Time since the previous presentation of this content.
         pub delta: Duration,
-        pub(crate) redraw: bool,
+        /// The platform's target presentation time for this frame, when its
+        /// frame clock reports one.
+        pub presentation_time: Option<Instant>,
+        pub(crate) redraw_rate: Option<cherenkov::FrameRate>,
+        pub(crate) source_rate_update: SourceRateUpdate,
     }
 
     impl Frame<'_> {
-        /// Keeps the engine refreshing for the next frame.
+        /// Keeps the engine refreshing for the next frame at `FrameRate::FAST`.
         pub const fn request_redraw(&mut self) {
-            self.redraw = true;
+            self.request_redraw_at(cherenkov::FrameRate::FAST);
+        }
+
+        /// Keeps the engine refreshing for the next frame at `rate`,
+        /// combining repeated requests within one pass by field-wise max.
+        pub const fn request_redraw_at(&mut self, rate: cherenkov::FrameRate) {
+            self.redraw_rate = Some(match self.redraw_rate {
+                Some(current) => current.combine_with(rate),
+                None => rate,
+            });
+        }
+
+        /// Declares or clears this producer's non-redrawing source cadence
+        /// (latched across subsequent frames until replaced or cleared with
+        /// `None`). Unlike [`Self::request_redraw_at`], this never requests
+        /// another render pass on its own.
+        pub const fn set_source_rate(&mut self, rate: Option<cherenkov::FrameRate>) {
+            self.source_rate_update = match rate {
+                Some(rate) => SourceRateUpdate::Set(rate),
+                None => SourceRateUpdate::Clear,
+            };
         }
     }
 }
@@ -274,6 +311,24 @@ pub const fn memory_hints(backend: wgpu::Backend) -> wgpu::MemoryHints {
     }
 }
 
+/// The largest buffer, in bytes, the allocator [`memory_hints`] selects
+/// suballocates from its device-memory blocks, or `None` where the
+/// backend's allocator takes no hint.
+///
+/// A buffer past it is a dedicated driver allocation, whose release the
+/// driver may keep charged to the process (water-rs/waterui#4108); the
+/// per-frame upload staging chunks are sized within it
+/// (water-rs/waterui#4174).
+#[must_use]
+pub const fn suballocation_limit(backend: wgpu::Backend) -> Option<u64> {
+    match memory_hints(backend) {
+        wgpu::MemoryHints::Manual {
+            suballocated_device_memory_block_size,
+        } => Some(suballocated_device_memory_block_size.end),
+        _ => None,
+    }
+}
+
 /// The compute predicate: wgpu reports the stage as a downlevel flag plus
 /// the workgroup limits it dispatches on.
 const fn supports_compute(flags: wgpu::DownlevelFlags, limits: &wgpu::Limits) -> bool {
@@ -281,7 +336,7 @@ const fn supports_compute(flags: wgpu::DownlevelFlags, limits: &wgpu::Limits) ->
         && limits.max_compute_workgroups_per_dimension > 0
 }
 
-/// A surface whose engine-owned linear P3 texture is handed to a native host.
+/// A surface whose engine-owned texture is handed to a native host.
 ///
 /// The host receives a new texture only on creation and resize, then samples
 /// the retained texture after `Engine::render` completes. Presentation must
@@ -291,7 +346,7 @@ const fn supports_compute(flags: wgpu::DownlevelFlags, limits: &wgpu::Limits) ->
 #[derive(Debug)]
 pub struct TextureTarget {
     pub(crate) size: (u32, u32),
-    pub(crate) refresh: cherenkov::RefreshRange,
+    pub(crate) refresh: cherenkov::FrameRate,
     pub(crate) textures: std::sync::mpsc::Sender<wgpu::Texture>,
     pub(crate) ranges: Option<std::sync::mpsc::Sender<ColorRange>>,
 }
@@ -307,22 +362,18 @@ impl TextureTarget {
         receiver
     }
 
-    /// Sets the refresh range for animated content.
-    ///
-    /// # Panics
-    /// When the range is empty or includes zero.
+    /// Sets the refresh vote for animated content.
     #[must_use]
-    pub fn rate(mut self, rate: cherenkov::RefreshRange) -> Self {
-        assert!(
-            *rate.start() > 0 && !rate.is_empty(),
-            "refresh range must be positive and ordered"
-        );
+    pub const fn rate(mut self, rate: cherenkov::FrameRate) -> Self {
         self.refresh = rate;
         self
     }
 
     /// Creates a target and its resize notification channel.
-    /// Textures contain premultiplied linear Display P3, in `Rgba16Float`.
+    /// Textures contain premultiplied pixels in the surface's
+    /// [storage space](cherenkov::Surface::storage_space), linear Display P3
+    /// unless set otherwise, in `Rgba16Float`; [`Presenter::texture_in`]
+    /// presents them from that space.
     #[must_use]
     pub fn new(size: (u32, u32)) -> (Self, std::sync::mpsc::Receiver<wgpu::Texture>) {
         let (textures, receiver) = std::sync::mpsc::channel();
@@ -331,34 +382,58 @@ impl TextureTarget {
                 size,
                 textures,
                 ranges: None,
-                refresh: cherenkov::DEFAULT_REFRESH,
+                refresh: cherenkov::FrameRate::FAST,
             },
             receiver,
         )
     }
 }
 
-/// Compiles producer WGSL with color conversion helpers.
+/// Compiles producer WGSL with color conversion helpers, validating via `naga`
+/// and (on native targets) a `wgpu` validation error scope before returning.
 ///
-/// `cherenkov_srgb`
-/// accepts straight-alpha encoded sRGB; `cherenkov_premultiplied_srgb` accepts
-/// encoded-domain premultiplied sRGB. Both return premultiplied linear Display P3.
-/// Extended signed components are preserved.
+/// `cherenkov_srgb` accepts straight-alpha encoded sRGB;
+/// `cherenkov_premultiplied_srgb` accepts encoded-domain premultiplied sRGB.
+/// Both return premultiplied linear Display P3. Extended signed components are
+/// preserved.
+///
+/// # Errors
+/// Returns [`cherenkov::ResourceError::Shader`] when `source` fails CPU-side
+/// WGSL validation or (on native targets) fails the device's validation error
+/// scope during shader module creation.
+pub fn try_shader_module(
+    device: &wgpu::Device,
+    label: &str,
+    source: &str,
+) -> Result<wgpu::ShaderModule, cherenkov::ResourceError> {
+    use crate::render::shaders::validate_wgsl;
+
+    let composed = [source, filtrate_core::space::WGSL, cherenkov::wgsl::COLOR].join("\n");
+    let _ = validate_wgsl(&composed)?;
+    let wgsl = cherenkov::wgsl::producer_module(source);
+    #[cfg(not(target_arch = "wasm32"))]
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+    });
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(error) = pollster::block_on(scope.pop()) {
+        return Err(cherenkov::ResourceError::Shader(error.to_string()));
+    }
+    Ok(module)
+}
+
+/// Compiles static producer WGSL with color conversion helpers.
+///
+/// Prefer [`try_shader_module`] when `source` is fallible or untrusted.
 ///
 /// # Panics
-/// Invalid WGSL is reported through wgpu's configured error handler.
+/// Panics if `source` fails [`try_shader_module`] validation.
 #[must_use]
 pub fn shader_module(device: &wgpu::Device, label: &str, source: &str) -> wgpu::ShaderModule {
-    device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(
-            format!(
-                "{}\n{source}",
-                include_str!(concat!(env!("OUT_DIR"), "/color.wgsl"))
-            )
-            .into(),
-        ),
-    })
+    try_shader_module(device, label, source)
+        .unwrap_or_else(|error| panic!("invalid shader module `{label}`: {error}"))
 }
 
 /// A retained external frame the engine composites in place.
@@ -406,7 +481,7 @@ pub struct ExternalFrame {
 #[derive(Clone)]
 pub struct FrameRelease {
     /// Held only to be dropped: the last clone's drop runs the hook.
-    _hook: Arc<ReleaseOnDrop>,
+    _hook: Arc<ReleaseGuard>,
 }
 
 impl std::fmt::Debug for FrameRelease {
@@ -418,21 +493,15 @@ impl std::fmt::Debug for FrameRelease {
 /// A producer's release callback, run at most once.
 pub(crate) type ReleaseFn = Box<dyn FnOnce() + Send + 'static>;
 
-/// Runs its callback when dropped: the last [`FrameRelease`] clone going
-/// away is the release point.
-struct ReleaseOnDrop(std::sync::Mutex<Option<ReleaseFn>>);
+/// Runs the callback when dropped: the last [`FrameRelease`] clone going
+/// away is the release point. The callback sits in a [`Mutex`] only so the
+/// guard is `Sync`, like the handle sharing it.
+type ReleaseGuard =
+    std::mem::DropGuard<std::sync::Mutex<ReleaseFn>, fn(std::sync::Mutex<ReleaseFn>)>;
 
-impl Drop for ReleaseOnDrop {
-    fn drop(&mut self) {
-        let release = self
-            .0
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(release) = release {
-            release();
-        }
-    }
+fn run_release(slot: std::sync::Mutex<ReleaseFn>) {
+    slot.into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)();
 }
 
 /// The planes an [`ExternalFrame`] samples.
@@ -900,30 +969,29 @@ impl ExternalFrame {
         self
     }
 
-    /// Runs `release` exactly once, when the engine will never read the
-    /// frame's planes again — the point a producer may reuse or hand back
-    /// the buffers behind them.
+    /// Runs `release` exactly once, when the engine and any system compositor
+    /// plane it handed the frame to will never read the frame's planes again —
+    /// the point a producer may safely reuse or hand back the buffers behind
+    /// them.
     ///
-    /// - `Yuv` and `Rgb` frames: when the last clone of the frame is
-    ///   dropped, wherever that happens — the render thread replacing or
-    ///   detaching the frame or tearing its surface or engine down, or the
-    ///   producer dropping a frame it never published. Every engine read of
-    ///   the planes has been submitted on the shared queue by then, so
-    ///   producer work submitted on the same queue afterwards — a copy into
-    ///   a pool texture, say — is ordered after those reads.
+    /// - Apple (`Yuv` and `Rgb` frames): once the frame is retired from every
+    ///   slot, the last Metal GPU submission sampling its planes has completed
+    ///   on the GPU (signalled through an `MTLSharedEvent` listener, with no
+    ///   caller poll), and — if promoted to an `AVSampleBufferDisplayLayer` —
+    ///   the display layer and compositor have released the sample buffer.
+    /// - Other non-`Native` `Yuv` and `Rgb` frames: when the last clone of the
+    ///   frame is dropped, wherever that happens — the render thread replacing
+    ///   or detaching the frame or tearing its surface or engine down, or the
+    ///   producer dropping a frame it never published.
     /// - `Native` frames: once the generation's release submission has
     ///   completed on the GPU and its Vulkan objects are destroyed, not when
     ///   the frame value is dropped.
     ///
-    /// A system compositor plane that showed the frame (macOS, iOS) holds
-    /// its own reference to the buffer beyond this point; a producer
-    /// writing into a buffer the system may still display checks the
-    /// buffer's own in-use state.
-    ///
-    /// # Panics
-    /// When the frame already has a release hook — one frame has one
-    /// release point — or when a `Native` frame's generation has already
-    /// retired.
+    /// # Contract
+    /// One frame has one release point: a second hook is a contract
+    /// violation and is dropped unrun. A hook on a `Native` frame whose
+    /// generation has already retired is one too; the frame is already
+    /// released, so the hook runs at once.
     #[must_use]
     pub fn on_release(mut self, release: impl FnOnce() + Send + 'static) -> Self {
         let release: ReleaseFn = Box::new(release);
@@ -931,12 +999,17 @@ impl ExternalFrame {
             #[cfg(all(unix, not(target_vendor = "apple")))]
             FramePlanes::Native(frame) => frame.generation.on_release(release),
             FramePlanes::Yuv { .. } | FramePlanes::Rgb { .. } => {
-                assert!(
-                    self.release.is_none(),
-                    "ExternalFrame::on_release called twice: a frame has one release hook"
-                );
+                if self.release.is_some() {
+                    contract_violation!(
+                        "ExternalFrame::on_release called twice: a frame has one release hook; the second hook is dropped"
+                    );
+                    return self;
+                }
                 self.release = Some(FrameRelease {
-                    _hook: Arc::new(ReleaseOnDrop(std::sync::Mutex::new(Some(release)))),
+                    _hook: Arc::new(std::mem::DropGuard::new(
+                        std::sync::Mutex::new(release),
+                        run_release,
+                    )),
                 });
             }
         }
@@ -1189,7 +1262,7 @@ pub mod dmabuf {
         pub(crate) size: (u32, u32),
         pub(crate) sink: Sender<DmabufFrame>,
         pub(crate) formats: Vec<DmabufFormat>,
-        pub(crate) refresh: cherenkov::RefreshRange,
+        pub(crate) refresh: cherenkov::FrameRate,
         pub(crate) pool_size: usize,
     }
 
@@ -1204,7 +1277,7 @@ pub mod dmabuf {
                     size,
                     sink,
                     formats: Vec::new(),
-                    refresh: cherenkov::DEFAULT_REFRESH,
+                    refresh: cherenkov::FrameRate::FAST,
                     pool_size: 3,
                 },
                 frames,
@@ -1219,17 +1292,10 @@ pub mod dmabuf {
             self
         }
 
-        /// Sets the refresh range for backend animation and presentation
+        /// Sets the refresh vote for backend animation and presentation
         /// retries.
-        ///
-        /// # Panics
-        /// When the range is empty or includes zero.
         #[must_use]
-        pub fn rate(mut self, rate: cherenkov::RefreshRange) -> Self {
-            assert!(
-                *rate.start() > 0 && !rate.is_empty(),
-                "refresh range must be positive and ordered"
-            );
+        pub const fn rate(mut self, rate: cherenkov::FrameRate) -> Self {
             self.refresh = rate;
             self
         }
@@ -1281,7 +1347,7 @@ pub mod android {
         pub(crate) looper: ndk::looper::ForeignLooper,
         pub(crate) size: (u32, u32),
         pub(crate) transparent: bool,
-        pub(crate) refresh: cherenkov::RefreshRange,
+        pub(crate) refresh: cherenkov::FrameRate,
         pub(crate) band_commits: Option<std::sync::mpsc::Sender<BandCommit>>,
     }
 
@@ -1299,7 +1365,7 @@ pub mod android {
                 looper,
                 size,
                 transparent: false,
-                refresh: cherenkov::DEFAULT_REFRESH,
+                refresh: cherenkov::FrameRate::FAST,
                 band_commits: None,
             }
         }
@@ -1323,17 +1389,10 @@ pub mod android {
             self
         }
 
-        /// Sets the refresh range for backend animation and presentation
+        /// Sets the refresh vote for backend animation and presentation
         /// retries.
-        ///
-        /// # Panics
-        /// When the range is empty or includes zero.
         #[must_use]
-        pub fn rate(mut self, rate: cherenkov::RefreshRange) -> Self {
-            assert!(
-                *rate.start() > 0 && !rate.is_empty(),
-                "refresh range must be positive and ordered"
-            );
+        pub const fn rate(mut self, rate: cherenkov::FrameRate) -> Self {
             self.refresh = rate;
             self
         }

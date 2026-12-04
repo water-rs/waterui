@@ -22,17 +22,19 @@ use core::ops::RangeInclusive;
 
 use cocoa_ui::date::{CalendarSelectionMode, DateParts, YearMonth};
 use cocoa_ui::{PlatformView, Rect};
-use waterui::component::form::picker::date::Date;
-use waterui::component::label::Label;
-use waterui::reactive::{Binding, Computed, Signal};
-#[cfg(target_os = "ios")]
-use waterui::resolve::Resolvable;
+use nami::{Binding, Computed, Signal};
+#[cfg(feature = "calendar")]
+use waterui_backend_core::form::calendar::clamp_date_to_range;
+use waterui_backend_core::form::picker::date::Date;
+use waterui_controls::label::ControlLabel;
 use waterui_core::layout::{
     LayoutError, ProposalSize, Rect as LayoutRect, ResolvedExtent, Size, StretchAxis, SubView,
     ViewDimensions,
 };
+#[cfg(target_os = "ios")]
+use waterui_core::resolve::Resolvable;
 
-use crate::contract::{Mounted, NativeLeaf, RenderContext};
+use crate::contract::{Held, Mounted, NativeLeaf, RenderContext};
 use crate::proposal;
 
 #[cfg(target_os = "macos")]
@@ -62,25 +64,29 @@ pub(super) fn parts_of(value: Date) -> DateParts {
 ///
 /// # Panics
 ///
-/// When the parts are not a valid calendar date.
+/// When the parts are not a valid calendar date — impossible for control
+/// output: the platform calendar only reports the date of a real day.
 pub(super) fn to_jiff(parts: DateParts) -> Date {
     Date::new(
-        i16::try_from(parts.year).expect("year in range"),
-        i8::try_from(parts.month).expect("month in range"),
-        i8::try_from(parts.day).expect("day in range"),
+        i16::try_from(parts.year).expect("the calendar reports a year that fits i16"),
+        i8::try_from(parts.month).expect("the calendar reports a month that fits i8"),
+        i8::try_from(parts.day).expect("the calendar reports a day that fits i8"),
     )
-    .expect("WaterUI received an invalid calendar date")
+    .expect("the calendar reports the parts of a real Gregorian date")
 }
 
-/// The `NSDate` at midnight of `value`.
-///
-/// # Panics
-///
-/// When the Gregorian calendar cannot resolve `value`.
+/// The `NSDate` at midnight of `value`. `None`, logged, when the Gregorian
+/// calendar cannot resolve `value`: the caller skips the step that needed it.
 #[cfg(target_os = "ios")]
-fn ns_date(value: Date) -> cocoa_ui::Retained<objc2_foundation::NSDate> {
-    cocoa_ui::date::ns_date_from_date_parts(parts_of(value))
-        .expect("WaterUI received an invalid calendar date")
+fn ns_date(value: Date) -> Option<cocoa_ui::Retained<objc2_foundation::NSDate>> {
+    let date = cocoa_ui::date::ns_date_from_date_parts(parts_of(value));
+    if date.is_none() {
+        tracing::error!(
+            "the Gregorian calendar cannot resolve the calendar date {value}; \
+             the date is not applied"
+        );
+    }
+    date
 }
 
 /// The selection a calendar-shaped component binds, and what a pick does
@@ -94,6 +100,9 @@ pub(super) trait CalendarSelection: Signal + Clone + 'static {
 
     /// Applies the user's pick of `day`.
     fn pick(&self, day: Date);
+
+    /// Clamps the bound selection to `range` in place.
+    fn clamp_to_range(&self, range: &RangeInclusive<Date>);
 }
 
 #[cfg(feature = "calendar")]
@@ -107,16 +116,20 @@ impl CalendarSelection for Binding<Date> {
     fn pick(&self, day: Date) {
         self.set(day);
     }
+
+    fn clamp_to_range(&self, range: &RangeInclusive<Date>) {
+        clamp_date_to_range(self, range);
+    }
 }
 
 /// Everything a calendar leaf realizes.
 pub(super) struct CalendarSpec<S> {
     /// The label above the calendar, already resolved.
-    pub(super) label: Label,
+    pub(super) label: ControlLabel<Held>,
     /// The bound selection.
     pub(super) selection: S,
     /// The selectable days.
-    pub(super) range: RangeInclusive<Date>,
+    pub(super) range: Computed<RangeInclusive<Date>>,
     /// The days carrying a decoration dot.
     pub(super) decorated: Computed<BTreeSet<Date>>,
     /// The month shown: any day of it reads as that month; navigation
@@ -248,7 +261,7 @@ fn parts_set(days: &BTreeSet<Date>) -> impl Iterator<Item = DateParts> + '_ {
 }
 
 /// The calendar's accessible name: the label's text without bidi marks.
-fn plain(text: &waterui::text::styled::StyledStr) -> alloc::string::String {
+fn plain(text: &waterui_text::styled::StyledStr) -> alloc::string::String {
     cocoa_ui::text::strip_bidi_controls(&text.to_plain())
 }
 
@@ -261,25 +274,25 @@ mod appearance {
     use cocoa_ui::appkit::{
         CalendarColorRole, CalendarColors, CalendarNavigation, CalendarNavigationLabels,
     };
-    use waterui::component::form::calendar::{
+    use nami::{Computed, Signal, SignalExt};
+    use waterui_backend_core::form::calendar::{
         calendar_next_month_label, calendar_previous_month_label, calendar_selected_month_label,
     };
-    use waterui::component::label::Label;
-    use waterui::graphics::color::WorkingColor;
-    use waterui::reactive::{Computed, Signal, SignalExt};
-    use waterui::resolve::Resolvable;
-    use waterui::text::styled::StyledStr;
-    use waterui::theme::color::{
+    use waterui_controls::label::Label;
+    use waterui_controls::theme::color::{
         Accent, Border, DisabledForeground, Foreground, MutedForeground, SelectionContainer,
         SelectionForeground, TertiaryForeground, UnemphasizedSelection,
     };
+    use waterui_core::resolve::Resolvable;
+    use waterui_graphics::color::WorkingColor;
+    use waterui_text::styled::StyledStr;
 
     use super::{CalendarLeaf, plain};
     use crate::contract::NativeLeaf;
     use crate::theme::{platform_color, token_color};
 
     /// Every theme token the calendar draws with, by role.
-    fn tokens(env: &waterui::Environment) -> [(CalendarColorRole, Computed<WorkingColor>); 9] {
+    fn tokens(env: &waterui_core::Environment) -> [(CalendarColorRole, Computed<WorkingColor>); 9] {
         [
             (
                 CalendarColorRole::Foreground,
@@ -317,7 +330,7 @@ mod appearance {
     /// The platform colour a role's token draws as: the text tokens as
     /// `AppKit`'s dynamic label colours when they are the theme's own.
     fn color_of(
-        env: &waterui::Environment,
+        env: &waterui_core::Environment,
         role: CalendarColorRole,
         token: &Computed<WorkingColor>,
     ) -> cocoa_ui::Retained<cocoa_ui::objc2_app_kit::NSColor> {
@@ -331,7 +344,7 @@ mod appearance {
     }
 
     /// The colours the calendar starts with.
-    pub(super) fn colors(env: &waterui::Environment) -> CalendarColors {
+    pub(super) fn colors(env: &waterui_core::Environment) -> CalendarColors {
         let [
             foreground,
             muted,
@@ -359,7 +372,7 @@ mod appearance {
     /// Pushes each token's changes to its role alone.
     pub(super) fn watch_colors(
         leaf: &mut NativeLeaf,
-        env: &waterui::Environment,
+        env: &waterui_core::Environment,
         calendar: &Rc<CalendarLeaf>,
     ) {
         for (role, token) in tokens(env) {
@@ -376,8 +389,8 @@ mod appearance {
 
     /// The spoken text of each navigation button, in the environment's
     /// locale.
-    fn labels(env: &waterui::Environment) -> [(CalendarNavigation, Computed<StyledStr>); 3] {
-        let spoken = |mut label: Label| {
+    fn labels(env: &waterui_core::Environment) -> [(CalendarNavigation, Computed<StyledStr>); 3] {
+        let spoken = |mut label: Label<waterui_controls::label::TitleLabel>| {
             label.resolve_in_place(env);
             label.accessibility_label()
         };
@@ -398,7 +411,7 @@ mod appearance {
     }
 
     /// The navigation labels the calendar starts with.
-    pub(super) fn navigation_labels(env: &waterui::Environment) -> CalendarNavigationLabels {
+    pub(super) fn navigation_labels(env: &waterui_core::Environment) -> CalendarNavigationLabels {
         let [previous, selection, next] = labels(env).map(|(_, text)| plain(&text.snapshot()));
         CalendarNavigationLabels {
             previous,
@@ -410,7 +423,7 @@ mod appearance {
     /// Pushes each navigation label's changes to its button alone.
     pub(super) fn watch_navigation_labels(
         leaf: &mut NativeLeaf,
-        env: &waterui::Environment,
+        env: &waterui_core::Environment,
         calendar: &Rc<CalendarLeaf>,
     ) {
         for (button, text) in labels(env) {
@@ -429,14 +442,15 @@ mod appearance {
 fn platform_calendar(
     ctx: &RenderContext<'_>,
     mode: CalendarSelectionMode,
-    range: &RangeInclusive<Date>,
+    range: &Computed<RangeInclusive<Date>>,
     month: YearMonth,
     locale: &str,
 ) -> platform::CalendarView {
+    let initial = range.snapshot();
     platform::CalendarView::new(
         ctx.mtm(),
         mode,
-        parts_of(*range.start())..=parts_of(*range.end()),
+        parts_of(*initial.start())..=parts_of(*initial.end()),
         month,
         locale,
         appearance::colors(ctx.env()),
@@ -449,21 +463,58 @@ fn platform_calendar(
 fn platform_calendar(
     ctx: &RenderContext<'_>,
     mode: CalendarSelectionMode,
-    range: &RangeInclusive<Date>,
+    range: &Computed<RangeInclusive<Date>>,
     month: YearMonth,
     locale: &str,
 ) -> platform::CalendarView {
     let calendar = platform::CalendarView::new(ctx.mtm(), mode, locale);
-    calendar.set_available_range(&cocoa_ui::date::interval(
-        &ns_date(*range.start()),
-        &ns_date(*range.end()),
-    ));
+    let initial = range.snapshot();
+    if let (Some(start), Some(end)) = (ns_date(*initial.start()), ns_date(*initial.end())) {
+        calendar.set_available_range(&cocoa_ui::date::interval(&start, &end));
+    }
     calendar.set_can_select({
         let range = range.clone();
-        move |parts| range.contains(&to_jiff(parts))
+        move |parts| range.snapshot().contains(&to_jiff(parts))
     });
     calendar.set_visible_month(month);
     calendar
+}
+
+fn bind_calendar_range<S: CalendarSelection>(
+    leaf: &mut NativeLeaf,
+    calendar: &Rc<CalendarLeaf>,
+    range: &Computed<RangeInclusive<Date>>,
+    selection: &S,
+    visible_month: &Binding<Date>,
+) {
+    leaf.bind(range, {
+        let calendar = Rc::clone(calendar);
+        let selection = selection.clone();
+        let visible_month = visible_month.clone();
+        move |bounds: RangeInclusive<Date>| {
+            selection.clamp_to_range(&bounds);
+            let shown = visible_month.snapshot();
+            let first_month = Date::new(bounds.start().year(), bounds.start().month(), 1)
+                .expect("calendar range start month must be valid");
+            let last_month = Date::new(bounds.end().year(), bounds.end().month(), 1)
+                .expect("calendar range end month must be valid");
+            let shown_month =
+                Date::new(shown.year(), shown.month(), 1).expect("visible month must be valid");
+            if shown_month < first_month || shown_month > last_month {
+                visible_month.set(first_month);
+            }
+            #[cfg(target_os = "macos")]
+            calendar
+                .calendar
+                .set_range(parts_of(*bounds.start())..=parts_of(*bounds.end()));
+            #[cfg(target_os = "ios")]
+            if let (Some(start), Some(end)) = (ns_date(*bounds.start()), ns_date(*bounds.end())) {
+                calendar
+                    .calendar
+                    .set_available_range(&cocoa_ui::date::interval(&start, &end));
+            }
+        }
+    });
 }
 
 /// Renders a calendar-shaped component: the label over the platform month
@@ -484,9 +535,7 @@ pub(super) fn render_calendar<S: CalendarSelection>(
     let host_view: &PlatformView = &host;
 
     let accessibility_label = label.accessibility_label();
-    let mounted_label = ctx
-        .render(waterui_backend_core::AnyView::new(label))
-        .mount(host_view);
+    let mounted_label = ctx.realize(label.build()).mount(host_view);
     cocoa_ui::view::hide_from_accessibility(mounted_label.view());
 
     let locale = waterui_locale::locale_binding(env);
@@ -532,6 +581,7 @@ pub(super) fn render_calendar<S: CalendarSelection>(
         let calendar = Rc::clone(&calendar);
         move |days: BTreeSet<Date>| calendar.calendar.set_decorations(parts_set(&days))
     });
+    bind_calendar_range(&mut leaf, &calendar, &range, &selection, &visible_month);
     leaf.watch(&visible_month, {
         let calendar = Rc::clone(&calendar);
         move |change| {
@@ -556,9 +606,9 @@ pub(super) fn render_calendar<S: CalendarSelection>(
     }
     // `Accent` tints the navigation, as on every `UIKit` control.
     #[cfg(target_os = "ios")]
-    leaf.bind(&waterui::theme::color::Accent.resolve(env), {
+    leaf.bind(&waterui_controls::theme::color::Accent.resolve(env), {
         let calendar = Rc::clone(&calendar);
-        move |color: waterui::graphics::color::WorkingColor| {
+        move |color: waterui_graphics::color::WorkingColor| {
             cocoa_ui::view::set_tint_color(
                 calendar.calendar_view(),
                 Some(&crate::theme::platform_color(&color)),
@@ -583,18 +633,16 @@ pub(super) fn render_calendar<S: CalendarSelection>(
 /// `Calendar`'s handler.
 #[cfg(feature = "calendar")]
 mod component {
-    use waterui::component::form::calendar::{Calendar, CalendarConfig};
-    use waterui::view::{ConfigurableView, Hook};
+    use waterui_backend_core::form::calendar::CalendarConfig;
 
-    use super::{CalendarSpec, NativeLeaf, RenderContext, render_calendar};
-    use crate::dispatch::Dispatcher;
+    use super::{CalendarSpec, Held, NativeLeaf, RenderContext, render_calendar};
 
     /// Renders `Calendar`'s config.
     #[expect(
         clippy::needless_pass_by_value,
-        reason = "the dispatcher hands the config by value"
+        reason = "NativeBackend hands each payload by value"
     )]
-    fn render(config: CalendarConfig, ctx: &RenderContext<'_>) -> NativeLeaf {
+    fn render(config: CalendarConfig<Held>, ctx: &RenderContext<'_>) -> NativeLeaf {
         render_calendar(
             CalendarSpec {
                 label: config.label().clone(),
@@ -607,25 +655,17 @@ mod component {
         )
     }
 
-    /// Installs the `calendar` handler: the composer claim plus the
-    /// `Native<CalendarConfig>` claim for hook-produced payloads.
-    pub fn install(dispatcher: &mut Dispatcher) {
-        dispatcher.register_native::<CalendarConfig>(render);
-        dispatcher.register_view::<Calendar>(|calendar, ctx| {
-            let mut config = calendar.config();
-            // `body()`: an environment hook wins; otherwise the label
-            // resolves.
-            if let Some(hook) = ctx.env().get::<Hook<CalendarConfig>>() {
-                return ctx.render(hook.apply(ctx.env(), config));
-            }
-            config.label_mut().resolve_in_place(ctx.env());
-            render(config, ctx)
-        });
+    /// `Native<CalendarConfig>`: renders the platform calendar.
+    pub fn realize_calendar_config(
+        config: CalendarConfig<Held>,
+        ctx: &RenderContext<'_>,
+    ) -> NativeLeaf {
+        render(config, ctx)
     }
 }
 
 #[cfg(feature = "calendar")]
-pub use component::install;
+pub use component::realize_calendar_config;
 
 #[cfg(test)]
 mod tests {

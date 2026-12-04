@@ -47,7 +47,7 @@ view.opacity(0.8)
 view
     .blur(3.0)
     .saturation(1.5)
-    .hue_rotation(90.0)
+    .hue_rotation(Angle::degrees(90.0))
 ```
 
 ### Animated Filters
@@ -58,7 +58,7 @@ let blur_radius = Binding::f32(0.0);
 // Apply animation curve to the binding
 let animated_blur = blur_radius
     .clone()
-    .with(Animation::spring(200.0, 15.0));
+    .with(Animation::smooth());
 
 // Use animated value with filter
 sample_view.blur(animated_blur)

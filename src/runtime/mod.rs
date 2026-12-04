@@ -1,24 +1,9 @@
-pub mod app;
+pub use waterui_backend_core::app;
 #[cfg(feature = "dialog")]
-pub mod dialog;
-mod entry;
-pub mod error;
-pub mod fullscreen;
-// Inspection is a TCP endpoint that also launches the inspector application on
-// the developer's machine; a browser page can do neither, so on wasm the
-// endpoint is absent rather than present and permanently unable to work.
-#[cfg(all(feature = "inspector", not(target_arch = "wasm32")))]
-pub mod inspector;
+pub use waterui_controls::dialog;
 pub mod metadata;
-#[cfg(test)]
-mod parked_executor;
-pub mod realization;
+pub use waterui_backend_core::task;
+pub use waterui_backend_core::window;
+pub use waterui_controls::sheet;
 #[cfg(feature = "snackbar")]
-pub mod snackbar;
-pub mod task;
-mod termination;
-pub mod window;
-mod window_close;
-mod window_focus;
-
-pub use entry::entry;
+pub use waterui_controls::snackbar;

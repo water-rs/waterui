@@ -13,7 +13,7 @@
 //! remote commands + audio focus); its command receiver is pumped on a
 //! dedicated thread that hops onto the main queue before touching state.
 //!
-//! `Event`s go to the view's optional `BoundVideoEventHandler`; errors are
+//! `VideoEvent`s go to the view's optional `BoundVideoEventHandler`; errors are
 //! non-fatal unless the contract demands `fatalError` (spherical projection
 //! and required hardware power paths — neither has an `AVPlayer` answer).
 
@@ -37,11 +37,11 @@ use cocoa_ui::avkit::{
 use cocoa_ui::avkit::{PipEvent, PlayerView};
 use cocoa_ui::objc2_av_foundation::{AVAssetVariant, AVMediaSelectionGroup};
 use cocoa_ui::{MainThreadMarker, Retained, Size as CocoaSize, main_queue};
+use nami::{Binding, Computed, Signal};
 use waterkit_audio::{
     MediaCommand, MediaMetadata as SessionMetadata, MediaSession, PlaybackState as SessionState,
     PlaybackStatus as SessionStatus, QueueNavigationControls,
 };
-use waterui::reactive::{Binding, Computed, Signal};
 use waterui_core::layout::{
     LayoutError, ProposalSize, Rect, ResolvedExtent, Size, StretchAxis, SubView, ViewDimensions,
 };
@@ -50,26 +50,34 @@ use waterui_video::video::NativeVideoConfig;
 #[cfg(feature = "video_player")]
 use waterui_video::video::NativeVideoPlayerConfig;
 use waterui_video::video::{
-    AudioTrackInfo, AudioTrackSelection, BoundVideoEventHandler, ContentMode, Event,
-    PlaybackMetrics, PlaybackOutputPath, PlaybackPowerPolicy, SubtitleSelection, SubtitleTrackInfo,
-    SubtitleTrackOrigin, TrackCatalog, VideoTrackInfo, VideoTrackSelection,
+    AudioTrackInfo, AudioTrackSelection, BoundVideoEventHandler, ContentMode, PlaybackMetrics,
+    PlaybackOutputPath, PlaybackPowerPolicy, SubtitleSelection, SubtitleTrackInfo,
+    SubtitleTrackOrigin, TrackCatalog, VideoEvent, VideoTrackInfo, VideoTrackSelection,
 };
 use waterui_video::{
     Delivery, LiveWindow, MediaItem, PlaybackPhase, PlaybackPolicy, PlayerController, RepeatMode,
 };
 
 use crate::contract::{NativeLeaf, RenderContext};
-use crate::dispatch::Dispatcher;
 
 #[cfg(all(target_os = "ios", feature = "video_player"))]
 use cocoa_ui::uikit::HostView;
 
 /// Registers both video leaves; each is still gated by its own feature.
-pub fn install(dispatcher: &mut Dispatcher) {
-    #[cfg(feature = "video")]
-    dispatcher.register_native::<NativeVideoConfig>(render_video);
-    #[cfg(feature = "video_player")]
-    dispatcher.register_native::<NativeVideoPlayerConfig>(render_video_player);
+#[cfg(feature = "video")]
+pub fn realize_native_video_config(
+    value: NativeVideoConfig,
+    ctx: &RenderContext<'_>,
+) -> NativeLeaf {
+    render_video(value, ctx)
+}
+
+#[cfg(feature = "video_player")]
+pub fn realize_native_video_player_config(
+    value: NativeVideoPlayerConfig,
+    ctx: &RenderContext<'_>,
+) -> NativeLeaf {
+    render_video_player(value, ctx)
 }
 
 /// Fallback bounds while the item's own size is unknown: 320 wide, and the
@@ -81,42 +89,37 @@ const FALLBACK_HEIGHT: f32 = FALLBACK_WIDTH / waterui_video::DEFAULT_ASPECT;
 const PERIODIC_SECONDS: f64 = 0.25;
 
 /// Report a transition when the player's empty/waiting state changes.
-const fn buffering_event(buffering: &mut bool, empty: bool, waiting: bool) -> Option<Event> {
+const fn buffering_event(buffering: &mut bool, empty: bool, waiting: bool) -> Option<VideoEvent> {
     let now = empty && waiting;
     if now == *buffering {
         return None;
     }
     *buffering = now;
     Some(if now {
-        Event::Buffering
+        VideoEvent::Buffering
     } else {
-        Event::BufferingEnded
+        VideoEvent::BufferingEnded
     })
 }
 
 /// Duck volume multiplier while audio focus is lossy, per the Swift apply.
 const DUCK_SCALE: f32 = 0.2;
 
-/// Maps the content mode onto the layer gravity.
-const fn gravity(mode: ContentMode) -> VideoGravity {
+/// Maps the content mode onto the layer gravity (`None` stretches per axis).
+const fn gravity(mode: Option<ContentMode>) -> VideoGravity {
     match mode {
-        ContentMode::Fit => VideoGravity::ResizeAspect,
-        ContentMode::Fill => VideoGravity::ResizeAspectFill,
-        ContentMode::Stretch => VideoGravity::Resize,
-        // `ContentMode` is non-exhaustive. A variant this realization does not
-        // map has to fail here; a wildcard that guessed a gravity would ship
-        // the wrong picture. The message stays a literal: this function is const.
-        _ => panic!("apple video: unsupported content mode"),
+        Some(ContentMode::Fit) => VideoGravity::ResizeAspect,
+        Some(ContentMode::Fill) => VideoGravity::ResizeAspectFill,
+        None => VideoGravity::Resize,
     }
 }
 
 /// The stretch axis the leaf reports, identical to `NativeView::stretch_axis`
-/// on the payloads (spherical never reaches here — it panics at render).
-const fn leaf_stretch_axis(mode: ContentMode) -> StretchAxis {
+/// on the payloads (spherical never reaches here — it is flattened at render).
+const fn leaf_stretch_axis(mode: Option<ContentMode>) -> StretchAxis {
     match mode {
-        ContentMode::Fit => StretchAxis::Horizontal,
-        ContentMode::Fill | ContentMode::Stretch => StretchAxis::Both,
-        _ => panic!("apple video: unsupported content mode"),
+        Some(ContentMode::Fit) => StretchAxis::Horizontal,
+        Some(ContentMode::Fill) | None => StretchAxis::Both,
     }
 }
 
@@ -124,11 +127,15 @@ const fn leaf_stretch_axis(mode: ContentMode) -> StretchAxis {
 /// proposed width and the height `source`'s aspect ratio gives at that width
 /// (16:9 until the item reports its size), whatever height is offered; to an
 /// unspecified width its natural size (320×180 until reported); to a maximum
-/// width an unbounded width at its natural height. `Fill` and `Stretch` fill
-/// the proposal, falling back to 320×180 on an unspecified axis.
-fn measure(mode: ContentMode, source: Option<Size>, proposal: ProposalSize) -> ViewDimensions {
+/// width an unbounded width at its natural height. `Fill` and stretched (`None`)
+/// fill the proposal, falling back to 320×180 on an unspecified axis.
+fn measure(
+    mode: Option<ContentMode>,
+    source: Option<Size>,
+    proposal: ProposalSize,
+) -> ViewDimensions {
     match mode {
-        ContentMode::Fit => {
+        Some(ContentMode::Fit) => {
             let aspect = source.map_or(waterui_video::DEFAULT_ASPECT, |size| {
                 size.width / size.height
             });
@@ -141,17 +148,16 @@ fn measure(mode: ContentMode, source: Option<Size>, proposal: ProposalSize) -> V
                 None => Size::new(natural, natural / aspect),
             })
         }
-        ContentMode::Fill | ContentMode::Stretch => ViewDimensions::new(Size::new(
+        Some(ContentMode::Fill) | None => ViewDimensions::new(Size::new(
             proposal.width.unwrap_or(FALLBACK_WIDTH),
             proposal.height.unwrap_or(FALLBACK_HEIGHT),
         )),
-        other => panic!("apple video: unsupported content mode {other:?}"),
     }
 }
 
 /// Layout face shared by both leaves.
 struct VideoSubView {
-    mode: ContentMode,
+    mode: Option<ContentMode>,
     /// The item's presentation size, once it reports one: written by the
     /// coordinator, which relayouts the leaf when it changes.
     source: Rc<core::cell::Cell<Option<Size>>>,
@@ -298,7 +304,7 @@ enum Deferred {
     SeekGeneration(u64),
     /// `State::emit` — the app handler can write bindings, so it too must
     /// run off the borrow.
-    Emit(Event),
+    Emit(VideoEvent),
     /// `State::push_playback_state` — reads the bindings it reports, so it
     /// must run after the queued writes above it.
     PushPlaybackState,
@@ -361,7 +367,6 @@ struct State {
     controller: PlayerController,
     bindings: Bindings,
     playback_policy: PlaybackPolicy,
-    loops: bool,
     emit: Option<Rc<BoundVideoEventHandler>>,
     buffering: bool,
     ducked: bool,
@@ -389,7 +394,6 @@ impl core::fmt::Debug for State {
         f.debug_struct("State")
             .field("media", &self.media)
             .field("source_key", &self.source_key)
-            .field("loops", &self.loops)
             .field("buffering", &self.buffering)
             .field("ducked", &self.ducked)
             .finish_non_exhaustive()
@@ -399,13 +403,13 @@ impl core::fmt::Debug for State {
 impl State {
     /// Queues an event for the view's handler — handlers can write
     /// bindings, so delivery waits for [`update`] to release the borrow.
-    fn emit(&mut self, event: Event) {
+    fn emit(&mut self, event: VideoEvent) {
         self.deferred.push(Deferred::Emit(event));
     }
 
     /// Emits a non-fatal error event.
     fn emit_error(&mut self, message: impl Into<String>) {
-        self.emit(Event::Error {
+        self.emit(VideoEvent::Error {
             message: message.into(),
         });
     }
@@ -527,21 +531,29 @@ impl State {
     fn configure_policy(&self, item: &PlayerItem) {
         match self.playback_policy.get_power() {
             PlaybackPowerPolicy::PlatformManaged => {}
+            // A requirement the AVPlayer realization cannot satisfy is a
+            // contract violation of the framework that selected it; the
+            // playback stays platform-managed.
             PlaybackPowerPolicy::RequireAudioOffload => {
-                panic!(
+                waterui_core::contract_violation!(
                     "RequireAudioOffload cannot be satisfied by the AVPlayer realization; \
-                     select the WaterKit self-drawn video realization"
+                     select the WaterKit self-drawn video realization; \
+                     the playback is platform-managed"
                 );
             }
             PlaybackPowerPolicy::RequireAudioVideoTunneling => {
-                panic!(
+                waterui_core::contract_violation!(
                     "RequireAudioVideoTunneling cannot be satisfied by the AVPlayer realization; \
-                     select the WaterKit self-drawn video realization"
+                     select the WaterKit self-drawn video realization; \
+                     the playback is platform-managed"
                 );
             }
-            // `PlaybackPowerPolicy` is non-exhaustive. An unknown requirement
-            // must not fall through into the platform-managed path.
-            other => panic!("apple video: unsupported playback power policy {other:?}"),
+            // `PlaybackPowerPolicy` is non-exhaustive: an unknown requirement
+            // is the same violation.
+            other => waterui_core::contract_violation!(
+                "apple video: unsupported playback power policy {other:?}; \
+                 the playback is platform-managed"
+            ),
         }
         if self.playback_policy.realtime() {
             self.player
@@ -627,7 +639,7 @@ impl State {
                         f64_as_f32(size.height),
                     )));
                 }
-                self.emit(Event::ReadyToPlay);
+                self.emit(VideoEvent::ReadyToPlay);
                 self.set_phase(PlaybackPhase::Ready);
                 self.report_duration(&item);
                 self.update_live_window();
@@ -695,11 +707,11 @@ impl State {
                 && self.last_buffer_level_ms != Some(level_ms)
             {
                 self.last_buffer_level_ms = Some(level_ms);
-                self.emit(Event::BufferLevel {
+                self.emit(VideoEvent::BufferLevel {
                     buffered_ms: level_ms,
                 });
             }
-            self.emit(Event::PlaybackMetrics {
+            self.emit(VideoEvent::PlaybackMetrics {
                 metrics: self.metrics(&item, position),
             });
         }
@@ -1057,9 +1069,9 @@ impl State {
             return;
         }
         self.ended = true;
-        self.emit(Event::Ended);
+        self.emit(VideoEvent::Ended);
         let repeat = self.bindings.repeat.snapshot();
-        if self.loops || repeat == RepeatMode::One {
+        if repeat == RepeatMode::One {
             self.player.seek_to_seconds(0.0);
             self.start_playing();
             self.ended = false;
@@ -1202,13 +1214,13 @@ impl State {
             MediaCommand::Next => {
                 if self.bindings.has_next.snapshot() {
                     let _ = self.controller.next();
-                    self.emit(Event::NextRequested);
+                    self.emit(VideoEvent::NextRequested);
                 }
             }
             MediaCommand::Previous => {
                 if self.bindings.has_previous.snapshot() {
                     let _ = self.controller.previous();
-                    self.emit(Event::PreviousRequested);
+                    self.emit(VideoEvent::PreviousRequested);
                 }
             }
             MediaCommand::Seek(position) => {
@@ -1433,12 +1445,10 @@ impl Drop for Coordinator {
 }
 
 /// Builds the coordinator: shared player, player-level observations, media
-/// session. `loops` is the leaf's own loop flag — `VideoPlayer` hardcodes it
-/// `false`, matching the Swift leaf.
+/// session.
 fn coordinator(
     mtm: MainThreadMarker,
     playback: waterui_video::video::PlaybackConfiguration<Option<BoundVideoEventHandler>>,
-    loops: bool,
 ) -> (Coordinator, Rc<Player>) {
     let player = Rc::new(Player::new(mtm));
     let state = Rc::new(RefCell::new(State {
@@ -1475,7 +1485,6 @@ fn coordinator(
             _shuffle: playback.shuffle.clone(),
         },
         playback_policy: playback.playback_policy,
-        loops,
         emit: playback.on_event.map(Rc::new),
         deferred: Vec::new(),
         buffering: false,
@@ -1520,7 +1529,7 @@ fn coordinator(
         move || {
             if let Some(state) = state.upgrade() {
                 update(&state, |state| {
-                    state.emit(Event::ExternalPlaybackChanged {
+                    state.emit(VideoEvent::ExternalPlaybackChanged {
                         active: state.player.is_external_playback_active(),
                     });
                 });
@@ -1690,17 +1699,19 @@ fn bind(leaf: &mut NativeLeaf, coordinator: &Coordinator) {
 /// `Native<NativeVideoConfig>` — the raw surface.
 #[cfg(feature = "video")]
 fn render_video(config: NativeVideoConfig, ctx: &RenderContext<'_>) -> NativeLeaf {
-    assert!(
-        !config.projection.is_spherical(),
-        "spherical video projection is not supported by the AVPlayer realization; \
-         select the WaterKit self-drawn video realization"
-    );
+    if config.projection.is_spherical() {
+        waterui_core::contract_violation!(
+            "spherical video projection is not supported by the AVPlayer realization; \
+             select the WaterKit self-drawn video realization; the video is drawn flat"
+        );
+    }
+    let content_mode = config.content_mode;
     let mtm = ctx.mtm();
-    let surface = PlayerLayerView::new(mtm, gravity(config.content_mode));
-    let (coordinator, player) = coordinator(mtm, config.playback, config.loops);
+    let surface = PlayerLayerView::new(mtm, gravity(content_mode));
+    let (coordinator, player) = coordinator(mtm, config.playback);
     surface.set_player(Some(&player));
     update(&coordinator.state, |state| {
-        state.emit(Event::PlaybackOutputPathChanged {
+        state.emit(VideoEvent::PlaybackOutputPathChanged {
             path: PlaybackOutputPath::PlatformManaged,
         });
     });
@@ -1708,7 +1719,7 @@ fn render_video(config: NativeVideoConfig, ctx: &RenderContext<'_>) -> NativeLea
     let mut leaf = NativeLeaf::new(
         surface.view(),
         VideoSubView {
-            mode: config.content_mode,
+            mode: content_mode,
             source: Rc::clone(&coordinator.state.borrow().source_size),
         },
     );
@@ -1722,19 +1733,21 @@ fn render_video(config: NativeVideoConfig, ctx: &RenderContext<'_>) -> NativeLea
 /// `Native<NativeVideoPlayerConfig>` — the controls surface.
 #[cfg(feature = "video_player")]
 fn render_video_player(config: NativeVideoPlayerConfig, ctx: &RenderContext<'_>) -> NativeLeaf {
-    assert!(
-        !config.projection.is_spherical(),
-        "spherical video projection is not supported by the AVPlayer realization; \
-         select the WaterKit self-drawn video realization"
-    );
+    if config.projection.is_spherical() {
+        waterui_core::contract_violation!(
+            "spherical video projection is not supported by the AVPlayer realization; \
+             select the WaterKit self-drawn video realization; the video is drawn flat"
+        );
+    }
+    let content_mode = config.content_mode;
     let mtm = ctx.mtm();
-    let view = Rc::new(PlayerView::new(mtm, gravity(config.content_mode)));
+    let view = Rc::new(PlayerView::new(mtm, gravity(content_mode)));
     view.set_shows_controls(config.show_controls);
     view.set_allows_picture_in_picture(true);
-    let (coordinator, player) = coordinator(mtm, config.playback, false);
+    let (coordinator, player) = coordinator(mtm, config.playback);
     view.set_player(Some(&player));
     update(&coordinator.state, |state| {
-        state.emit(Event::PlaybackOutputPathChanged {
+        state.emit(VideoEvent::PlaybackOutputPathChanged {
             path: PlaybackOutputPath::PlatformManaged,
         });
     });
@@ -1744,14 +1757,14 @@ fn render_video_player(config: NativeVideoPlayerConfig, ctx: &RenderContext<'_>)
             if let Some(state) = state.upgrade() {
                 let active = matches!(event, PipEvent::Started);
                 update(&state, |state| {
-                    state.emit(Event::PictureInPictureChanged { active });
+                    state.emit(VideoEvent::PictureInPictureChanged { active });
                 });
             }
         }
     });
 
     let source = Rc::clone(&coordinator.state.borrow().source_size);
-    let mut leaf = build_player_leaf(&view, config.content_mode, source, mtm);
+    let mut leaf = build_player_leaf(&view, content_mode, source, mtm);
     install_relayout(&leaf, &coordinator);
     bind(&mut leaf, &coordinator);
     leaf.keep(coordinator);
@@ -1765,7 +1778,7 @@ fn render_video_player(config: NativeVideoPlayerConfig, ctx: &RenderContext<'_>)
 #[cfg(feature = "video_player")]
 fn build_player_leaf(
     view: &Rc<PlayerView>,
-    mode: ContentMode,
+    mode: Option<ContentMode>,
     source: Rc<core::cell::Cell<Option<Size>>>,
     mtm: MainThreadMarker,
 ) -> NativeLeaf {
@@ -1809,29 +1822,32 @@ mod tests {
     #[test]
     fn gravity_maps_content_mode() {
         assert!(matches!(
-            gravity(ContentMode::Fit),
+            gravity(Some(ContentMode::Fit)),
             VideoGravity::ResizeAspect
         ));
         assert!(matches!(
-            gravity(ContentMode::Fill),
+            gravity(Some(ContentMode::Fill)),
             VideoGravity::ResizeAspectFill
         ));
-        assert!(matches!(
-            gravity(ContentMode::Stretch),
-            VideoGravity::Resize
-        ));
+        assert!(matches!(gravity(None), VideoGravity::Resize));
     }
 
     #[test]
     fn stretch_axis_matches_contract() {
-        assert_eq!(leaf_stretch_axis(ContentMode::Fit), StretchAxis::Horizontal);
-        assert_eq!(leaf_stretch_axis(ContentMode::Fill), StretchAxis::Both);
-        assert_eq!(leaf_stretch_axis(ContentMode::Stretch), StretchAxis::Both);
+        assert_eq!(
+            leaf_stretch_axis(Some(ContentMode::Fit)),
+            StretchAxis::Horizontal
+        );
+        assert_eq!(
+            leaf_stretch_axis(Some(ContentMode::Fill)),
+            StretchAxis::Both
+        );
+        assert_eq!(leaf_stretch_axis(None), StretchAxis::Both);
     }
 
     #[test]
     fn measure_fill_falls_back_to_320x180() {
-        let empty = measure(ContentMode::Fill, None, ProposalSize::new(None, None));
+        let empty = measure(Some(ContentMode::Fill), None, ProposalSize::new(None, None));
         assert!(f32::abs(empty.size.width - FALLBACK_WIDTH) < f32::EPSILON);
         assert!(f32::abs(empty.size.height - FALLBACK_HEIGHT) < f32::EPSILON);
     }
@@ -1839,7 +1855,7 @@ mod tests {
     #[test]
     fn measure_fill_uses_proposal() {
         let proposal = ProposalSize::new(Some(640.0), Some(360.0));
-        let measured = measure(ContentMode::Stretch, None, proposal);
+        let measured = measure(None, None, proposal);
         assert!(f32::abs(measured.size.width - 640.0) < f32::EPSILON);
         assert!(f32::abs(measured.size.height - 360.0) < f32::EPSILON);
     }
@@ -1850,26 +1866,34 @@ mod tests {
     #[test]
     fn measure_fit_follows_the_source_aspect() {
         let proposal = ProposalSize::new(Some(640.0), Some(100.0));
-        let unknown = measure(ContentMode::Fit, None, proposal);
+        let unknown = measure(Some(ContentMode::Fit), None, proposal);
         assert!(f32::abs(unknown.size.width - 640.0) < f32::EPSILON);
         assert!(f32::abs(unknown.size.height - 360.0) < 1e-3);
-        let square = measure(ContentMode::Fit, Some(Size::new(1080.0, 1080.0)), proposal);
+        let square = measure(
+            Some(ContentMode::Fit),
+            Some(Size::new(1080.0, 1080.0)),
+            proposal,
+        );
         assert!(f32::abs(square.size.height - 640.0) < f32::EPSILON);
         let unspecified = measure(
-            ContentMode::Fit,
+            Some(ContentMode::Fit),
             Some(Size::new(1280.0, 720.0)),
             ProposalSize::new(None, None),
         );
         assert!(f32::abs(unspecified.size.width - 1280.0) < f32::EPSILON);
         assert!(f32::abs(unspecified.size.height - 720.0) < f32::EPSILON);
         let maximum = measure(
-            ContentMode::Fit,
+            Some(ContentMode::Fit),
             Some(Size::new(1280.0, 720.0)),
             ProposalSize::new(Some(f32::INFINITY), None),
         );
         assert!(maximum.size.width.is_infinite());
         assert!(f32::abs(maximum.size.height - 720.0) < f32::EPSILON);
-        let minimum = measure(ContentMode::Fit, None, ProposalSize::new(Some(0.0), None));
+        let minimum = measure(
+            Some(ContentMode::Fit),
+            None,
+            ProposalSize::new(Some(0.0), None),
+        );
         assert!(
             minimum.size.width.abs() < f32::EPSILON && minimum.size.height.abs() < f32::EPSILON
         );
@@ -1913,12 +1937,12 @@ mod tests {
         let mut buffering = false;
         assert!(matches!(
             buffering_event(&mut buffering, true, true),
-            Some(Event::Buffering)
+            Some(VideoEvent::Buffering)
         ));
         assert!(buffering);
         assert!(matches!(
             buffering_event(&mut buffering, false, true),
-            Some(Event::BufferingEnded)
+            Some(VideoEvent::BufferingEnded)
         ));
         assert!(!buffering);
     }
@@ -1931,11 +1955,11 @@ mod tests {
         let mut buffering = false;
         assert!(matches!(
             buffering_event(&mut buffering, true, true),
-            Some(Event::Buffering)
+            Some(VideoEvent::Buffering)
         ));
         assert!(matches!(
             buffering_event(&mut buffering, true, false),
-            Some(Event::BufferingEnded)
+            Some(VideoEvent::BufferingEnded)
         ));
     }
 
@@ -1946,12 +1970,12 @@ mod tests {
         let mut buffering = false;
         assert!(matches!(
             buffering_event(&mut buffering, true, true),
-            Some(Event::Buffering)
+            Some(VideoEvent::Buffering)
         ));
         assert!(buffering_event(&mut buffering, true, true).is_none());
         assert!(matches!(
             buffering_event(&mut buffering, false, false),
-            Some(Event::BufferingEnded)
+            Some(VideoEvent::BufferingEnded)
         ));
         assert!(buffering_event(&mut buffering, false, false).is_none());
     }
@@ -1963,11 +1987,11 @@ mod tests {
         for _ in 0..2 {
             assert!(matches!(
                 buffering_event(&mut buffering, true, true),
-                Some(Event::Buffering)
+                Some(VideoEvent::Buffering)
             ));
             assert!(matches!(
                 buffering_event(&mut buffering, false, false),
-                Some(Event::BufferingEnded)
+                Some(VideoEvent::BufferingEnded)
             ));
         }
     }

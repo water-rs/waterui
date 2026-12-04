@@ -13,10 +13,14 @@
 //! `macro_expansion.rs`, compiled by the test build itself.
 //!
 //! - `first_contact`: the trait-bound errors an author meets first on `View`,
-//!   `Views`, `Handler`, `Extractor`, `Identifiable`, `IntoText` and
-//!   `IntoLabel`; the `.stderr` files pin the WaterUI-specific message, label
-//!   and note each trait reports instead of rustc's bare "trait is not
+//!   `Views`, `Handler`, `Extractor`, `Identifiable`, `IntoText`, `IntoLabel`,
+//!   and `ListContent`; the `.stderr` files pin the WaterUI-specific message,
+//!   label and note each trait reports instead of rustc's bare "trait is not
 //!   implemented".
+//! - `list_selection`: `List::content` rejecting a selection type its rows
+//!   are not tagged by, and a selection over rows none of which is tagged.
+//!   Untagged rows beside tagged ones and `ForEach` sections compile in the
+//!   selection tests of `waterui-testing`.
 //! - `state`: the `#[state]` attribute's own diagnostics — non-item input,
 //!   unions, attribute arguments and a missing `Clone`.
 //! - `text`, `view_builder`, `waterui_test`, `waterui_bench`: the `text!`
@@ -34,6 +38,14 @@ fn macro_contracts() {
     cases.compile_fail("tests/ui/first_contact/identifiable.rs");
     cases.compile_fail("tests/ui/first_contact/into_text.rs");
     cases.compile_fail("tests/ui/first_contact/into_label.rs");
+    cases.compile_fail("tests/ui/first_contact/list_content.rs");
+
+    cases.compile_fail("tests/ui/list_selection/fail_untagged_selection.rs");
+    cases.compile_fail("tests/ui/list_selection/fail_untagged_multi_selection.rs");
+    cases.compile_fail("tests/ui/list_selection/fail_other_tag.rs");
+
+    cases.compile_fail("tests/ui/project/fail_private_field.rs");
+    cases.compile_fail("tests/ui/project/fail_private_tuple_field.rs");
 
     cases.compile_fail("tests/ui/state/fail_on_fn.rs");
     cases.compile_fail("tests/ui/state/fail_union.rs");
@@ -45,6 +57,10 @@ fn macro_contracts() {
     cases.compile_fail("tests/ui/text/fail_positional_format_spec.rs");
     cases.compile_fail("tests/ui/text/fail_positional_plural_marker.rs");
     cases.compile_fail("tests/ui/text/fail_non_identifier_placeholder.rs");
+    cases.compile_fail("tests/ui/text/fail_unused_binding.rs");
+    cases.compile_fail("tests/ui/text/fail_unused_binding_typo.rs");
+    cases.compile_fail("tests/ui/text/fail_duplicate_binding.rs");
+    cases.compile_fail("tests/ui/text/fail_duplicate_and_unused_bindings.rs");
 
     cases.compile_fail("tests/ui/view_builder/fail_async_fn.rs");
     cases.compile_fail("tests/ui/view_builder/fail_impl_attr.rs");
@@ -65,4 +81,8 @@ fn macro_contracts() {
     cases.compile_fail("tests/ui/waterui_bench/fail_unknown_argument.rs");
     cases.compile_fail("tests/ui/waterui_bench/fail_duplicate_budget.rs");
     cases.compile_fail("tests/ui/waterui_bench/fail_async.rs");
+
+    cases.compile_fail("tests/ui/shader/fail_invalid_wgsl.rs");
+    cases.compile_fail("tests/ui/shader/fail_missing_entry_point.rs");
+    cases.compile_fail("tests/ui/shader/fail_missing_file.rs");
 }

@@ -22,15 +22,38 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+#[cfg(feature = "menu")]
+use cherenkov_record::Animation as EngineAnimation;
+use kurbo::Rect;
+#[cfg(feature = "menu")]
+use kurbo::{Affine, Vec2};
 use nami::Binding;
-use waterui::metadata::anchored_overlay::{AnchorEdge, AnchorPlacement, Clamp, Dismissal};
+use waterui_backend_core::overlay::{logical_edge, place_anchored_overlay};
+use waterui_controls::anchored_overlay::{AnchorEdge, AnchorPlacement, Clamp, Dismissal};
 use waterui_core::Environment;
-use waterui_core::layout::layout_direction;
-use waterui_core::transition::TransitionSpec;
+use waterui_core::layout::Size as LayoutSize;
+#[cfg(feature = "menu")]
+use waterui_graphics::animation::engine_animation;
+use waterui_layout::layout_direction;
+use waterui_structural_transition::{ReduceMotion, TransitionSpec};
 
+#[cfg(feature = "menu")]
+use crate::num_cast::f64_as_f32;
+#[cfg(feature = "menu")]
+use crate::renderer::mount::ScopeKey;
+#[cfg(feature = "menu")]
+use crate::renderer::tree::transition::TransitionBlur;
 use crate::renderer::tree::transition::{
     TransitionPaint, TransitionRun, claim_transition, flush_transitioned,
 };
+#[cfg(feature = "menu")]
+use crate::renderer::{NodeCell, RenderNode, SafeAreaLayout, ScopeDelta};
+#[cfg(feature = "menu")]
+use crate::text::TextEngine;
+#[cfg(feature = "menu")]
+use crate::theme::{MenuPresentationMotion, MenuPresentationSample};
+#[cfg(feature = "menu")]
+use crate::time::Instant;
 
 // glob import of the module vocabulary — the renderer internals are designed to be used wholesale
 #[allow(clippy::wildcard_imports)]
@@ -60,12 +83,177 @@ pub struct RegisteredAnchoredOverlay<E: crate::text::TextEngine> {
     pub(crate) env: Environment,
     /// The overlay's view builder: every presentation calls it, so each one
     /// gets an independent view instance.
-    pub(crate) builder: waterui_core::handler::AnyViewBuilder,
+    pub(crate) builder: Rc<dyn Fn() -> HeldChild<E>>,
     /// The presentations the owning effect keeps across frames.
     pub(crate) presentations: Rc<RefCell<AnchoredPresentations<E>>>,
     /// Identity shared between the effect and its registration, so the render
     /// pass can tell a re-registered anchor from a dropped one.
     pub(crate) marker: Rc<()>,
+    /// Whether the placed panel overlays the trigger frame (top-aligned and
+    /// horizontally centered on `anchor`, flipping to bottom-aligned when
+    /// constrained) instead of opening beside an anchor edge.
+    pub(crate) cover_trigger: bool,
+}
+
+/// Live presentation sample handed to [`PopupMenuSurface`] while an animated
+/// anchored overlay is recording its subtree.
+#[cfg(feature = "menu")]
+pub struct ActiveMenuPresentation<E: TextEngine> {
+    /// Sampled bounds, progress, and reveal factors in window coordinates.
+    pub(crate) sample: MenuPresentationSample,
+    /// Scope identity of the presentation owning this menu surface.
+    pub(crate) scope: u64,
+    /// Lazily allocated blur filter host for content reveal blur.
+    pub(crate) blur: Rc<RefCell<Option<TransitionBlur<E>>>>,
+    /// Root cell owning `blur` while the presentation is live.
+    pub(crate) owner: Rc<NodeCell<E>>,
+}
+
+/// Content transform placing a menu panel's content at the centre of the
+/// morphing `surface` scaled uniformly by `scale`.
+#[cfg(feature = "menu")]
+pub fn presentation_content_transform(panel: Rect, surface: Rect, scale: f64) -> Affine {
+    let panel_center = panel.center();
+    let surface_center = surface.center();
+    Affine::translate((surface_center.x, surface_center.y))
+        * Affine::scale(scale)
+        * Affine::translate((-panel_center.x, -panel_center.y))
+}
+
+/// Theme-driven presentation morph progress (`0.0` at trigger -> `1.0` settled)
+/// evaluated through the shared engine timing sampler so isotropic or
+/// anisotropic springs preserve both position and velocity across mid-flight
+/// dismissal.
+#[cfg(feature = "menu")]
+struct PresentationMorph {
+    motion: MenuPresentationMotion,
+    from: [f64; 2],
+    velocity: [f64; 2],
+    target: f64,
+    animation_x: EngineAnimation,
+    animation_y: EngineAnimation,
+    start: Instant,
+    dismissing: bool,
+    settled: bool,
+}
+
+#[cfg(feature = "menu")]
+impl PresentationMorph {
+    fn present(motion: MenuPresentationMotion, now: Instant, reduce_motion: bool) -> Self {
+        let animation_x = engine_animation(&motion.present);
+        let animation_y =
+            engine_animation(motion.present_vertical.as_ref().unwrap_or(&motion.present));
+        if reduce_motion {
+            Self {
+                motion,
+                from: [1.0, 1.0],
+                velocity: [0.0, 0.0],
+                target: 1.0,
+                animation_x,
+                animation_y,
+                start: now,
+                dismissing: false,
+                settled: true,
+            }
+        } else {
+            Self {
+                motion,
+                from: [0.0, 0.0],
+                velocity: [0.0, 0.0],
+                target: 1.0,
+                animation_x,
+                animation_y,
+                start: now,
+                dismissing: false,
+                settled: false,
+            }
+        }
+    }
+
+    fn eval_axis(
+        animation: &EngineAnimation,
+        from: f64,
+        velocity: f64,
+        target: f64,
+        dt: f64,
+    ) -> (f64, f64, bool) {
+        let mut position = [0.0_f64];
+        let mut vel = [0.0_f64];
+        let done = animation
+            .playback()
+            .expect("hydrolysis menu presentation animation is a curve or a spring")
+            .sample_lanes(&[from], &[velocity], &[target], dt, &mut position, &mut vel);
+        (position[0], vel[0], done)
+    }
+
+    fn eval_at(&self, at: Instant) -> ([f64; 2], [f64; 2], bool) {
+        if self.settled {
+            return ([self.target, self.target], [0.0, 0.0], true);
+        }
+        let dt = at.saturating_duration_since(self.start).as_secs_f64();
+        let (px, vx, done_x) = Self::eval_axis(
+            &self.animation_x,
+            self.from[0],
+            self.velocity[0],
+            self.target,
+            dt,
+        );
+        let (py, vy, done_y) = Self::eval_axis(
+            &self.animation_y,
+            self.from[1],
+            self.velocity[1],
+            self.target,
+            dt,
+        );
+        ([px, py], [vx, vy], done_x && done_y)
+    }
+
+    fn advance(&mut self, now: Instant) -> ([f64; 2], bool) {
+        let (progress, _, done) = self.eval_at(now);
+        if done {
+            self.settled = true;
+            self.from = [self.target, self.target];
+            self.velocity = [0.0, 0.0];
+            ([self.target, self.target], true)
+        } else {
+            (progress, false)
+        }
+    }
+
+    fn dismiss(&mut self, now: Instant) {
+        let (progress, velocity, _) = self.eval_at(now);
+        self.from = progress;
+        self.velocity = velocity;
+        self.target = 0.0;
+        self.animation_x = engine_animation(&self.motion.dismiss);
+        self.animation_y = engine_animation(
+            self.motion
+                .dismiss_vertical
+                .as_ref()
+                .unwrap_or(&self.motion.dismiss),
+        );
+        self.start = now;
+        self.dismissing = true;
+        self.settled = false;
+    }
+
+    fn sample_at(&self, origin: Rect, panel: Rect, now: Instant) -> MenuPresentationSample {
+        let ([px, py], _, _) = self.eval_at(now);
+        self.motion
+            .sample_axes(origin, panel, px, py, self.dismissing)
+    }
+
+    fn trigger_opacity_at(&self, now: Instant) -> f64 {
+        let ([px, py], _, _) = self.eval_at(now);
+        let q = px.clamp(0.0, 1.0).min(py.clamp(0.0, 1.0));
+        self.motion.trigger_opacity_for(q, self.dismissing)
+    }
+
+    fn trigger_chrome_opacity_at(&self, now: Instant) -> f64 {
+        let ([px, py], _, _) = self.eval_at(now);
+        let q = px.clamp(0.0, 1.0).min(py.clamp(0.0, 1.0));
+        self.motion.trigger_chrome_opacity_for(q, self.dismissing)
+    }
 }
 
 /// The presentations of one anchored overlay: the one presented now and the
@@ -77,8 +265,45 @@ pub struct AnchoredPresentations<E: crate::text::TextEngine> {
     exiting: Vec<AnchoredPresentation<E>>,
 }
 
+#[cfg(feature = "menu")]
+impl<E: TextEngine> AnchoredPresentations<E> {
+    /// Whether an active (non-exiting) presentation is currently built.
+    pub(crate) const fn has_current(&self) -> bool {
+        self.current.is_some()
+    }
+
+    /// Whether a presentation is currently open or still running its dismiss
+    /// animation.
+    pub(crate) const fn has_presentations(&self) -> bool {
+        self.current.is_some() || !self.exiting.is_empty()
+    }
+
+    /// Minimum trigger opacity across all active and exiting morphing
+    /// presentations at `now`, or `1.0` when no presentation fades the trigger.
+    pub(crate) fn trigger_opacity_at(&self, now: Instant) -> f64 {
+        self.trigger_opacities_at(now).0
+    }
+
+    /// Minimum `(label_opacity, chrome_opacity)` for the triggering anchor
+    /// across all active and exiting morphing presentations at `now`, or
+    /// `(1.0, 1.0)` when no morphing presentation is active.
+    pub(crate) fn trigger_opacities_at(&self, now: Instant) -> (f64, f64) {
+        self.current
+            .iter()
+            .chain(&self.exiting)
+            .filter_map(|presentation| presentation.morph.as_ref())
+            .fold((1.0_f64, 1.0_f64), |(label, chrome), morph| {
+                (
+                    label.min(morph.trigger_opacity_at(now)),
+                    chrome.min(morph.trigger_chrome_opacity_at(now)),
+                )
+            })
+    }
+}
+
 /// One presentation of an anchored overlay: its content instance and the
-/// transition the content's root declares (layout-spec.md §4.5).
+/// transition the content's root declares (layout-spec.md §4.5), or the
+/// theme's [`MenuPresentationMotion`] when no explicit transition was declared.
 pub struct AnchoredPresentation<E: crate::text::TextEngine> {
     content: RetainedSubview<E>,
     /// The identity of this presentation's animation and paint scopes.
@@ -87,6 +312,13 @@ pub struct AnchoredPresentation<E: crate::text::TextEngine> {
     spec: Option<TransitionSpec>,
     /// The insertion (presented) or removal (exiting) running now.
     run: Option<TransitionRun<E>>,
+    /// Theme-driven presentation morph progress when `spec` is `None` and the
+    /// theme's `MenuLook` declares [`MenuPresentationMotion`].
+    #[cfg(feature = "menu")]
+    morph: Option<PresentationMorph>,
+    /// Lazily allocated blur filter host used when `MenuPresentationSample::content_blur > 0`.
+    #[cfg(feature = "menu")]
+    blur: Rc<RefCell<Option<TransitionBlur<E>>>>,
     /// The frame and proposal the presentation was last placed at — the
     /// slot an exiting presentation keeps.
     placed: Option<(kurbo::Rect, ProposalSize)>,
@@ -101,7 +333,7 @@ impl<E: crate::text::TextEngine> AnchoredPresentation<E> {
         reduce_motion: bool,
     ) -> Self {
         let marker = Rc::new(());
-        let mut content = RetainedSubview::new(entry.builder.build());
+        let mut content = RetainedSubview::held((entry.builder)());
         renderer
             .animation_controller
             .begin_animation_scope(scope_of(&marker));
@@ -115,11 +347,26 @@ impl<E: crate::text::TextEngine> AnchoredPresentation<E> {
         let run = spec
             .as_ref()
             .map(|spec| TransitionRun::insertion(spec, reduce_motion, renderer.frame_instant));
+        #[cfg(feature = "menu")]
+        let morph = if spec.is_none() {
+            menu_look(&renderer.theme(), &entry.env)
+                .get_presentation_motion()
+                .cloned()
+                .map(|motion| {
+                    PresentationMorph::present(motion, renderer.frame_instant, reduce_motion)
+                })
+        } else {
+            None
+        };
         Self {
             content,
             marker,
             spec,
             run,
+            #[cfg(feature = "menu")]
+            morph,
+            #[cfg(feature = "menu")]
+            blur: Rc::new(RefCell::new(None)),
             placed: None,
         }
     }
@@ -128,6 +375,12 @@ impl<E: crate::text::TextEngine> AnchoredPresentation<E> {
     fn scope(&self) -> u64 {
         scope_of(&self.marker)
     }
+}
+
+/// The animation-controller scope a presentation marker identifies.
+#[cfg(feature = "menu")]
+pub fn anchored_overlay_scope(marker: &Rc<()>) -> u64 {
+    scope_of(marker)
 }
 
 /// The animation-controller scope a presentation marker identifies.
@@ -235,10 +488,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         let ctx = RenderContext::new(transform, self.window_bounds);
         for entry in registered {
             let mut state = core::mem::take(&mut *entry.presentations.borrow_mut());
-            let reduce_motion = entry
-                .env
-                .get::<waterui_core::transition::ReduceMotion>()
-                .is_some_and(|flag| flag.0);
+            let reduce_motion = ReduceMotion::is_reduced(&entry.env);
             if entry.presented {
                 // A new presentation builds fresh content: still-presented
                 // keeps its subtree — signals already patch it in place —
@@ -251,13 +501,37 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
                 }
             } else if let Some(mut current) = state.current.take() {
                 // Dismissed: a presentation that drew starts leaving — under
-                // its removal transition when its content declares one,
-                // otherwise for as long as the animations its content runs.
+                // its removal transition when its content declares one, under
+                // the theme's dismiss animation when `MenuPresentationMotion`
+                // drives it, or for as long as the animations its content runs.
                 if current.placed.is_some() {
                     current.run = current.spec.as_ref().map(|spec| {
                         TransitionRun::removal(spec, reduce_motion, self.frame_instant)
                     });
-                    state.exiting.push(current);
+                    #[cfg(feature = "menu")]
+                    let keep_exiting = if current.run.is_none()
+                        && let Some(morph) = &mut current.morph
+                    {
+                        if reduce_motion {
+                            false
+                        } else {
+                            morph.dismiss(self.frame_instant);
+                            true
+                        }
+                    } else {
+                        true
+                    };
+                    #[cfg(not(feature = "menu"))]
+                    let keep_exiting = true;
+                    if keep_exiting {
+                        state.exiting.push(current);
+                    } else {
+                        self.animation_controller
+                            .drop_animation_scope(current.scope());
+                        if let Some(node) = current.content.node() {
+                            self.retire_subtrees(vec![Rc::clone(&node.core().cell)]);
+                        }
+                    }
                 } else {
                     self.animation_controller
                         .drop_animation_scope(current.scope());
@@ -334,6 +608,13 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         {
             presentation.run = None;
         }
+        #[cfg(feature = "menu")]
+        let morph_active = presentation
+            .morph
+            .as_mut()
+            .is_some_and(|morph| !morph.advance(self.frame_instant).1);
+        #[cfg(not(feature = "menu"))]
+        let morph_active = false;
         let overlay_size = waterui_core::layout::Size::new(
             ideal.width.min(crate::num_cast::f64_as_f32(window.width())),
             ideal
@@ -341,19 +622,29 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
                 .min(crate::num_cast::f64_as_f32(window.height())),
         );
         let direction = self.read_signal(&layout_direction(&entry.env));
-        let placement = waterui_backend_core::overlay::place_anchored_overlay(
-            kurbo_to_rect(entry.anchor),
-            kurbo_to_rect(window),
-            overlay_size,
-            entry.placement,
-            direction,
-        );
-        let frame = rect_to_kurbo(placement.frame());
+        let (frame, logical) = if entry.cover_trigger {
+            let clamp_margin = match entry.placement.get_clamp() {
+                Clamp::Window { margin } => f64::from(margin),
+                Clamp::Off => 0.0,
+            };
+            place_covering_trigger(entry.anchor, window, overlay_size, clamp_margin)
+        } else {
+            let placement = place_anchored_overlay(
+                kurbo_to_rect(entry.anchor),
+                kurbo_to_rect(window),
+                overlay_size,
+                entry.placement,
+                direction,
+            );
+            (
+                rect_to_kurbo(placement.frame()),
+                logical_edge(placement.edge(), direction),
+            )
+        };
 
         // Every placement writes back the logical edge the overlay was
         // placed against — the physical edge resolved under the layout
         // direction, so `Leading`/`Trailing` read back correctly in RTL.
-        let logical = waterui_backend_core::overlay::logical_edge(placement.edge(), direction);
         if entry.placed_edge.snapshot() != logical {
             entry.placed_edge.set(logical);
         }
@@ -364,7 +655,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         self.register_hit_test_occluder(frame);
         presentation.placed = Some((frame, bounded_proposal(frame)));
         self.record_presentation(entry, presentation, ctx, safe_area, true);
-        if presentation.run.is_some() {
+        if presentation.run.is_some() || morph_active {
             self.context_mark_layout();
         }
         frame
@@ -399,6 +690,22 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
             self.context_mark_layout();
             return Some(frame);
         }
+        #[cfg(feature = "menu")]
+        if let Some(morph) = &mut presentation.morph {
+            // A theme-driven dismiss morph: the presentation stays drawn as an
+            // inert, accessibility-suppressed ghost until the dismiss spring
+            // or curve settles at `0.0`.
+            if morph.advance(self.frame_instant).1 {
+                self.animation_controller.drop_animation_scope(scope);
+                if let Some(node) = presentation.content.node() {
+                    self.retire_subtrees(vec![Rc::clone(&node.core().cell)]);
+                }
+                return None;
+            }
+            self.record_presentation(entry, presentation, ctx, safe_area, false);
+            self.context_mark_layout();
+            return Some(frame);
+        }
         // No removal transition: a slot binds only when its node records —
         // an animation the content started in response to the dismissal does
         // not exist in the controller until this frame's record. So the
@@ -410,6 +717,11 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
             .animation_controller
             .scope_is_active(scope, self.frame_instant)
         {
+            // The engine runs the content's wrapper motions without a host
+            // record per frame; their end re-records the content, and this
+            // decision runs again then.
+            self.animation_controller
+                .arm_scope_settle(scope, self.frame_instant);
             return Some(frame);
         }
         self.program().discard_last_scope();
@@ -461,7 +773,15 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         // inherits the window's boundaries, so it can only touch and release
         // where its frame really sits on one.
         let area = safe_area.with_frame(frame);
-        let AnchoredPresentation { content, run, .. } = presentation;
+        let AnchoredPresentation {
+            content,
+            run,
+            #[cfg(feature = "menu")]
+            morph,
+            #[cfg(feature = "menu")]
+            blur,
+            ..
+        } = presentation;
         match run {
             Some(run) => {
                 let delta = kurbo::Affine::translate((frame.x0, frame.y0));
@@ -503,11 +823,161 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
                     self.with_suppressed_accessibility(record);
                 }
             }
-            None => content.place_detached(self, ctx, &entry.env, proposal, frame, Some(area)),
+            None => {
+                #[cfg(feature = "menu")]
+                if let Some(morph) = morph {
+                    let sample = morph.sample_at(entry.anchor, frame, self.frame_instant);
+                    self.record_morphed_presentation(
+                        entry,
+                        content,
+                        sample,
+                        scope,
+                        Rc::clone(blur),
+                        ctx,
+                        proposal,
+                        frame,
+                        area,
+                        hit,
+                    );
+                } else {
+                    content.place_detached(self, ctx, &entry.env, proposal, frame, Some(area));
+                }
+                #[cfg(not(feature = "menu"))]
+                content.place_detached(self, ctx, &entry.env, proposal, frame, Some(area));
+            }
         }
         self.animation_controller.end_animation_scope();
         self.close_scope();
     }
+
+    /// Records a presentation driven by `MenuPresentationMotion`: when the
+    /// subtree owns a [`PopupMenuSurface`], hands `sample` to
+    /// `apply_popup_menu_surface` so the theme draws the morphing surface and
+    /// reveals its rows inside it; otherwise applies the content scale and
+    /// opacity morph directly around the placed overlay subtree.
+    #[cfg(feature = "menu")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards the presentation's layout, sample, scope, blur host, and hit-test context directly"
+    )]
+    fn record_morphed_presentation(
+        &mut self,
+        entry: &RegisteredAnchoredOverlay<E>,
+        content: &mut RetainedSubview<E>,
+        sample: MenuPresentationSample,
+        scope: u64,
+        blur: Rc<RefCell<Option<TransitionBlur<E>>>>,
+        ctx: RenderContext,
+        proposal: ProposalSize,
+        frame: Rect,
+        area: SafeAreaLayout,
+        hit: bool,
+    ) {
+        let uses_menu_surface = content
+            .node()
+            .is_some_and(RenderNode::has_popup_menu_surface);
+        if uses_menu_surface {
+            let owner = Rc::clone(self.root_cell());
+            let previous =
+                self.popup_menu
+                    .active_menu_presentation
+                    .replace(ActiveMenuPresentation {
+                        sample,
+                        scope,
+                        blur,
+                        owner,
+                    });
+            let record = |renderer: &mut Self| {
+                content.place_detached(renderer, ctx, &entry.env, proposal, frame, Some(area));
+            };
+            if hit {
+                record(self);
+            } else {
+                self.with_suppressed_accessibility(record);
+            }
+            self.popup_menu.active_menu_presentation = previous;
+            return;
+        }
+
+        let at_rest = (sample.progress - 1.0).abs() <= 1e-4
+            && (sample.vertical_progress - 1.0).abs() <= 1e-4
+            && (sample.content_opacity - 1.0).abs() <= 1e-4
+            && (sample.content_scale - 1.0).abs() <= 1e-4
+            && sample.content_blur <= 0.01;
+        if at_rest {
+            let record = |renderer: &mut Self| {
+                content.place_detached(renderer, ctx, &entry.env, proposal, frame, Some(area));
+            };
+            if hit {
+                record(self);
+            } else {
+                self.with_suppressed_accessibility(record);
+            }
+            return;
+        }
+
+        let delta = Affine::translate((frame.x0, frame.y0));
+        let slot = Rect::new(0.0, 0.0, frame.width(), frame.height());
+        let local_surface = sample.surface + Vec2::new(-frame.x0, -frame.y0);
+        let local = presentation_content_transform(slot, local_surface, sample.content_scale);
+        let child_ctx = ctx.child(delta, slot);
+        let paint_space = child_ctx.local() * local;
+        let layer = self.program().origin().inverse() * paint_space;
+        let opacity = f64_as_f32(sample.content_opacity);
+        let key = ScopeKey {
+            role: "menu_presentation",
+            item: scope,
+        };
+        let record = |renderer: &mut Self| {
+            renderer.open_scope_with(
+                key,
+                layer,
+                opacity,
+                None,
+                paint_space,
+                ScopeDelta {
+                    transform: delta * local,
+                    hit_alpha: opacity,
+                },
+                hit,
+            );
+            content.place_detached(renderer, child_ctx, &entry.env, proposal, slot, Some(area));
+            renderer.close_scope();
+        };
+        if hit {
+            record(self);
+        } else {
+            self.with_suppressed_accessibility(record);
+        }
+    }
+}
+
+/// Places a menu panel overlapping `anchor`: top-aligned with `anchor.y0` and
+/// horizontally centred on `anchor`, flipping to bottom-aligned (`anchor.y1`)
+/// when the panel overflows the bottom margin and fits above, then clamping
+/// inside `window` inset by `margin`.
+fn place_covering_trigger(
+    anchor: Rect,
+    window: Rect,
+    overlay: LayoutSize,
+    margin: f64,
+) -> (Rect, AnchorEdge) {
+    let width = f64::from(overlay.width).min(window.width());
+    let height = f64::from(overlay.height).min(window.height());
+    let min_x = window.x0 + margin;
+    let max_x = (window.x1 - margin - width).max(min_x);
+    let x = width.mul_add(-0.5, anchor.center().x).clamp(min_x, max_x);
+
+    let min_y = window.y0 + margin;
+    let max_y = (window.y1 - margin - height).max(min_y);
+    let (y, edge) = if anchor.y0 + height <= window.y1 - margin {
+        (anchor.y0.clamp(min_y, max_y), AnchorEdge::Bottom)
+    } else if anchor.y1 - height >= min_y {
+        ((anchor.y1 - height).clamp(min_y, max_y), AnchorEdge::Top)
+    } else {
+        (anchor.y0.clamp(min_y, max_y), AnchorEdge::Bottom)
+    };
+    (Rect::new(x, y, x + width, y + height), edge)
 }
 
 const fn kurbo_to_rect(rect: kurbo::Rect) -> waterui_core::layout::Rect {

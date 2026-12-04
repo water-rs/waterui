@@ -58,6 +58,40 @@ class SessionTeardownTest {
     }
 
     @Test
+    fun aGpuCompletionAppliesWithoutWaitingForVsync() {
+        val session = HydrolysisSession(context, onCloseRequested = {})
+        session.onNativeFrameCompleted()
+        assertEquals(1, ShadowNativeBridge.completions)
+        assertEquals(0, ShadowNativeBridge.frames)
+        session.destroy()
+    }
+
+    @Test
+    fun aGpuCompletionInsideANativeCallWaitsForItToReturn() {
+        val session = HydrolysisSession(context, onCloseRequested = {})
+        session.withNativePtr("completion-test") {
+            session.onNativeFrameCompleted()
+            assertEquals(0, ShadowNativeBridge.completions)
+        }
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(1, ShadowNativeBridge.completions)
+        session.destroy()
+    }
+
+    @Test
+    fun aQueuedGpuCompletionCannotReachADestroyedSession() {
+        val session = HydrolysisSession(context, onCloseRequested = {})
+        session.withNativePtr("completion-test") {
+            session.onNativeFrameCompleted()
+            session.destroy()
+        }
+        shadowOf(Looper.getMainLooper()).idle()
+        session.onNativeFrameCompleted()
+        assertEquals(0, ShadowNativeBridge.completions)
+        assertTrue(ShadowNativeBridge.destroyed)
+    }
+
+    @Test
     fun aDelayedWakeReleasesHighRefreshUnlessTouchIsHeld() {
         val session = HydrolysisSession(context, onCloseRequested = {})
         val scheduler = FrameScheduler(session)
@@ -75,6 +109,24 @@ class SessionTeardownTest {
         assertEquals(listOf(true, false, true), ShadowNativeBridge.highRefreshDemands)
         scheduler.setInteractionActive(false)
         assertEquals(listOf(true, false, true, false), ShadowNativeBridge.highRefreshDemands)
+        scheduler.stop()
+        session.destroy()
+    }
+
+    @Test
+    fun vsyncFramesPropagateTimelineVsyncIdAndNonVsyncFramesOmitIt() {
+        val session = HydrolysisSession(context, onCloseRequested = {})
+        val scheduler = FrameScheduler(session)
+        scheduler.pumpNow("immediate")
+        scheduler.doFrame(1_000_000L)
+        scheduler.requestFrame("vsync")
+        shadowOf(Looper.getMainLooper()).idleFor(FRAME_WINDOW)
+
+        assertEquals(3, ShadowNativeBridge.frameTimelines.size)
+        assertEquals(false to null, ShadowNativeBridge.frameTimelines[0])
+        assertEquals(false to null, ShadowNativeBridge.frameTimelines[1])
+        assertTrue(ShadowNativeBridge.frameTimelines[2].first)
+        assertTrue(ShadowNativeBridge.frameTimelines[2].second != null)
         scheduler.stop()
         session.destroy()
     }
@@ -568,6 +620,68 @@ class SessionTeardownTest {
         )
     }
 
+    @Test
+    fun instanceContextTracksReboundHostAndLifecycleForwardsResumePause() {
+        val firstActivity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val session = HydrolysisSession(firstActivity, {})
+        val firstHost = HydrolysisHostView(firstActivity, session)
+        firstActivity.setContentView(firstHost)
+
+        val instanceContext = session.acquireInstanceContext(42L)
+        assertEquals(
+            firstHost.context,
+            (instanceContext as android.content.ContextWrapper).baseContext,
+        )
+        val mountedView = View(instanceContext)
+        session.registerPlatformViewInstance(42L, mountedView)
+        ShadowNativeBridge.platformViewFrames =
+            """[{"id":1,"instance":42,"x":0,"y":0,"width":80,"height":40,"order":0,"visible":true}]"""
+        firstHost.platformViewRegistry.publishIfPending()
+        assertEquals(listOf(mountedView), firstHost.platformViewRegistry.accessibilityChildren())
+        val rootA11yInfo = firstHost.accessibilityNodeProvider.createAccessibilityNodeInfo(
+            android.view.accessibility.AccessibilityNodeProvider.HOST_VIEW_ID,
+        )
+        assertTrue(rootA11yInfo != null && rootA11yInfo.childCount >= 1)
+
+        val secondActivity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        (firstHost.parent as ViewGroup).removeView(firstHost)
+        val secondHost = HydrolysisHostView(secondActivity, session)
+        secondActivity.setContentView(secondHost)
+        assertEquals(secondHost.context, instanceContext.baseContext)
+
+        session.setResumed(true)
+        session.setResumed(false)
+        assertTrue(ShadowNativeBridge.resumptions.contains(true))
+        assertTrue(ShadowNativeBridge.resumptions.contains(false))
+
+        session.unregisterPlatformViewInstance(42L)
+        (secondHost.parent as ViewGroup).removeView(secondHost)
+        session.destroy()
+    }
+
+    @Test
+    fun animatorDurationScaleSeedsAndUpdatesReduceMotion() {
+        val context = RuntimeEnvironment.getApplication()
+        android.provider.Settings.Global.putFloat(
+            context.contentResolver,
+            android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
+            0.0f,
+        )
+
+        val session = HydrolysisSession(context, {})
+        assertEquals(listOf(true), ShadowNativeBridge.createReduceMotions)
+
+        android.provider.Settings.Global.putFloat(
+            context.contentResolver,
+            android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
+            1.0f,
+        )
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(listOf(false), ShadowNativeBridge.reduceMotions)
+
+        session.destroy()
+    }
+
     private companion object {
         /** Long enough for Robolectric's Choreographer to run a posted frame. */
         val FRAME_WINDOW: Duration = Duration.ofSeconds(1)
@@ -652,17 +766,34 @@ class ShadowNativeBridge {
         var deadlineQueries = 0
             private set
 
+        var completions = 0
+
         var deadlineNanos = 0L
         val highRefreshDemands = mutableListOf<Boolean>()
 
         /** Every `nativeSetVisible` call, in order. */
         val visibilities = mutableListOf<Boolean>()
 
+        /** Every `nativeSetResumed` call, in order. */
+        val resumptions = mutableListOf<Boolean>()
+
         /** The night-mode flag each `nativeCreateSession` carried. */
         val createNightModes = mutableListOf<Boolean>()
 
+        /** The reduce-motion flag each `nativeCreateSession` carried. */
+        val createReduceMotions = mutableListOf<Boolean>()
+
         /** Every `nativeSetColorScheme` push, in order. */
         val colorSchemes = mutableListOf<Boolean>()
+
+        /** Every `nativeSetReduceMotion` push, in order. */
+        val reduceMotions = mutableListOf<Boolean>()
+
+        /** Every `nativeSetLocale` push, in order. */
+        val locales = mutableListOf<String>()
+
+        /** For each `nativeOnFrame`: `(hasPresentation, vsyncIdOrNull)`. */
+        val frameTimelines = mutableListOf<Pair<Boolean, Long?>>()
 
         /** Every `nativeBackEvent` phase, in order. */
         val backEvents = mutableListOf<Int>()
@@ -686,6 +817,7 @@ class ShadowNativeBridge {
                 isAccessible = true
                 set(NativeBridge, null)
             }
+            completions = 0
             frames = 0
             sessions = 0
             loads = 0
@@ -694,8 +826,13 @@ class ShadowNativeBridge {
             deadlineNanos = 0L
             highRefreshDemands.clear()
             visibilities.clear()
+            resumptions.clear()
             createNightModes.clear()
+            createReduceMotions.clear()
             colorSchemes.clear()
+            reduceMotions.clear()
+            locales.clear()
+            frameTimelines.clear()
             backEvents.clear()
             onDestroy = {}
             onFrame = { 0L }
@@ -730,9 +867,11 @@ class ShadowNativeBridge {
             @Suppress("UNUSED_PARAMETER") painter: SessionPainter?,
             @Suppress("UNUSED_PARAMETER") uiThreadServices: Long,
             nightMode: Boolean,
+            reduceMotion: Boolean,
         ): Long {
             sessions += 1
             createNightModes += nightMode
+            createReduceMotions += reduceMotion
             return SESSION_PTR
         }
 
@@ -741,6 +880,20 @@ class ShadowNativeBridge {
         fun nativeSetColorScheme(sessionPtr: Long, nightMode: Boolean) {
             assertLive(sessionPtr)
             colorSchemes += nightMode
+        }
+
+        @JvmStatic
+        @Implementation
+        fun nativeSetReduceMotion(sessionPtr: Long, reduceMotion: Boolean) {
+            assertLive(sessionPtr)
+            reduceMotions += reduceMotion
+        }
+
+        @JvmStatic
+        @Implementation
+        fun nativeSetLocale(sessionPtr: Long, localeTag: String) {
+            assertLive(sessionPtr)
+            locales += localeTag
         }
 
         @JvmStatic
@@ -762,10 +915,24 @@ class ShadowNativeBridge {
 
         @JvmStatic
         @Implementation
-        fun nativeOnFrame(sessionPtr: Long, @Suppress("UNUSED_PARAMETER") vsyncNanos: Long): Long {
+        fun nativeOnFrame(
+            sessionPtr: Long,
+            hasPresentation: Boolean,
+            @Suppress("UNUSED_PARAMETER") presentationNanos: Long,
+            hasVsyncId: Boolean,
+            vsyncId: Long,
+        ): Long {
             assertLive(sessionPtr)
             frames += 1
+            frameTimelines += hasPresentation to (if (hasVsyncId) vsyncId else null)
             return onFrame()
+        }
+
+        @JvmStatic
+        @Implementation
+        fun nativeCompleteFrame(sessionPtr: Long) {
+            assertLive(sessionPtr)
+            completions += 1
         }
 
         @JvmStatic
@@ -781,6 +948,13 @@ class ShadowNativeBridge {
         fun nativeSetVisible(sessionPtr: Long, visible: Boolean) {
             assertLive(sessionPtr)
             visibilities += visible
+        }
+
+        @JvmStatic
+        @Implementation
+        fun nativeSetResumed(sessionPtr: Long, resumed: Boolean) {
+            assertLive(sessionPtr)
+            resumptions += resumed
         }
 
         @JvmStatic

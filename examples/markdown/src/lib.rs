@@ -1,20 +1,19 @@
-//! Markdown example for WaterUI.
+//! Markdown example for `WaterUI`.
 //!
 //! The document sits under a search panel — opened by the Find control above
 //! it — that demonstrates key bubbling: `on_key_press` on the bar owns Escape
 //! while the field keeps focus, and the field's `on_submit` advances to the
 //! next match.
-use waterui::app::App;
-use waterui::key::{Key, KeyHandling, KeyPress, NamedKey};
-use waterui::prelude::theme_color::Surface;
+use waterui::app::{App, Windows};
 use waterui::prelude::*;
 use waterui::preview;
+use waterui::theme::color::Surface;
 use waterui::widget::condition::when;
 
 const DOCUMENT: &str = include_str!("example.md");
 
 /// Byte offsets where `needle` occurs in `DOCUMENT`, case-insensitive.
-fn match_offsets(needle: Str) -> Vec<usize> {
+fn match_offsets(needle: &Str) -> Vec<usize> {
     if needle.is_empty() {
         return Vec::new();
     }
@@ -38,6 +37,7 @@ fn excerpt(offset: usize) -> String {
     DOCUMENT[start..end].to_string()
 }
 
+/// The markdown demo: a document under a search panel with match navigation.
 #[preview]
 pub fn demo() -> impl View {
     let open: Binding<bool> = binding(false);
@@ -45,7 +45,7 @@ pub fn demo() -> impl View {
     let current: Binding<usize> = Binding::container(0);
     let focus: Binding<Option<&'static str>> = Binding::default();
 
-    let matches = query.map(match_offsets).computed();
+    let matches = query.map(|needle| match_offsets(&needle)).computed();
     let status = matches
         .zip(&current)
         .map(|(matches, current)| {
@@ -87,16 +87,14 @@ pub fn demo() -> impl View {
         ))
         .padding()
         .background(Surface)
-        .on_key_press(
-            |Use(press): Use<KeyPress>, State(open): State<Binding<bool>>| {
-                if *press.key() == Key::Named(NamedKey::Escape) {
-                    open.set(false);
-                    KeyHandling::Handled
-                } else {
-                    KeyHandling::Ignored
-                }
-            },
-        )
+        .on_key_press(|press: KeyPress, State(open): State<Binding<bool>>| {
+            if *press.key() == Key::Named(NamedKey::Escape) {
+                open.set(false);
+                KeyHandling::Handled
+            } else {
+                KeyHandling::Ignored
+            }
+        })
     };
 
     // The Find control sits in the column above the document, so it can
@@ -113,7 +111,7 @@ pub fn demo() -> impl View {
             ),
             spacer(),
         ))
-        .padding_with([14.0, 14.0, 0.0, 14.0]),
+        .padding_on(EdgeSet::TOP | EdgeSet::HORIZONTAL, 14.0),
         zstack((
             scroll(include_markdown!("example.md").padding()),
             vstack((when(open.clone(), search_bar), spacer())).padding(),
@@ -122,8 +120,10 @@ pub fn demo() -> impl View {
     .state(&open)
     .state(&current)
     .state(&focus)
+    .snackbar_host()
 }
 
-pub fn app(env: Environment) -> App {
-    App::new(demo, env)
+/// Builds the example app, showing the markdown demo.
+pub fn app(env: Environment) -> App<impl Windows> {
+    App::new(env).window(Window::new("", demo))
 }

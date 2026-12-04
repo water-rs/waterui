@@ -57,17 +57,23 @@ gpu = [
     "dep:web-time",
     "dep:wgpu",
 ]
+# `LaneProgram`: a filter's composed stages run on the CPU by
+# `cherenkov-shader`'s lane executor, with no wgpu stack.
+lanes = ["dep:cherenkov-shader", "cherenkov-shader/lanes"]
 # WebGL2 backend support for wasm targets: turns on wgpu's `webgl` backend.
 # Every executor pass is a fragment pass, so WebGL2's lack of compute shaders
 # and storage textures does not matter. Enabling this feature for a non-wasm
 # target is a compile error — native and WebGPU devices run the same code
 # without it.
 webgl = ["gpu", "wgpu/webgl"]
+# `video::GpuEffectProcessor`: an `Effect` as a WaterKit video frame processor
+# over `GpuTextureFrame`, driven by the frame's media timing.
+waterkit-video = ["gpu", "dep:waterkit-video-core", "dep:waterkit-video-processing"]
 
 [dependencies]
 bytemuck = "1"
 # The shared shader composer; only the GPU executor composes stages.
-cherenkov-shader = { version = "0.0.0", path = "../cherenkov/shader", optional = true }
+cherenkov-shader = { version = "0.1.0", path = "../cherenkov/shader", optional = true }
 filtrate-core = { version = "0.2.0", path = "core" }
 # f16 aux images and CPU-kernel texels; no_std-capable.
 half = { version = "2.7.1", default-features = false }
@@ -77,9 +83,15 @@ futures-util = { version = "0.3.34", default-features = false, features = ["std"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 thiserror = { version = "2.0.21", optional = true }
 tracing = { version = "0.1.44", optional = true }
+# Reports a broken contract: a panic in debug, an error log in release.
+waterui-contract.workspace = true
+# `video`: the frame-processor trait, texture frames and media timing the
+# adapter implements.
+waterkit-video-core = { workspace = true, optional = true }
+waterkit-video-processing = { workspace = true, optional = true, features = ["wgpu"] }
 # Portable SIMD for the CPU kernels.
 fearless_simd = { version = "1.1", default-features = false, features = ["std"] }
-cherenkov-simd = { version = "0.0.0", path = "../cherenkov/simd", default-features = false, features = ["std"] }
+cherenkov-simd = { version = "0.1.0", path = "../cherenkov/simd", default-features = false, features = ["std"] }
 # `naga-ir`: pass modules reach wgpu as composed naga IR, never as text.
 wgpu = { workspace = true, features = ["naga-ir"], optional = true }
 
@@ -100,7 +112,7 @@ web-time = { version = "1", optional = true }
 cherenkov-oracle = { path = "../cherenkov/oracle" }
 # The evaluator runs snippets on the CPU to cross-check the CPU kernels and
 # the linearity of `LINEAR` filters.
-cherenkov-shader = { version = "0.0.0", path = "../cherenkov/shader", features = ["eval"] }
+cherenkov-shader = { version = "0.1.0", path = "../cherenkov/shader", features = ["eval"] }
 divan = "0.1"
 pollster = "1.0"
 

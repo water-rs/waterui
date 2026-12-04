@@ -4,9 +4,9 @@
 //! frame". A stall without a stack is normal — capturing one costs milliseconds
 //! on the thread being measured, so the target rations them.
 
-use waterui::prelude::theme_color::MutedForeground;
 use waterui::prelude::*;
 use waterui::reactive::collection::SignalCollection;
+use waterui::theme::color::MutedForeground;
 use waterui::widget::condition::when;
 
 use crate::model::{Model, StallRow, TaskRow};
@@ -62,25 +62,23 @@ fn task_header() -> impl View {
     .spacing(8.0)
 }
 
-fn task_row(row: TaskRow) -> ListItem {
+fn task_row(row: TaskRow) -> impl View {
     let (id, polls, mean_us, max_us, over) = row.into_parts();
 
-    ListItem::new(
-        hstack((
-            text(id),
-            spacer(),
-            column(text(Str::from(polls.to_string()))),
-            column(text(parts::format_us(mean_us))),
-            column(text(parts::format_us(u64::from(max_us)))),
-            column(text(Str::from(over.to_string())).foreground(if over > 0 {
-                Color::from(Orange)
-            } else {
-                Color::from(MutedForeground)
-            })),
-        ))
-        .spacing(8.0)
-        .padding_with(EdgeInsets::new(6.0, 0.0, 6.0, 0.0)),
-    )
+    hstack((
+        text(id),
+        spacer(),
+        column(text(Str::from(polls.to_string()))),
+        column(text(parts::format_us(mean_us))),
+        column(text(parts::format_us(u64::from(max_us)))),
+        column(text(Str::from(over.to_string())).foreground(if over > 0 {
+            Color::from(Orange)
+        } else {
+            Color::from(MutedForeground)
+        })),
+    ))
+    .spacing(8.0)
+    .padding_vertical(6.0)
 }
 
 /// Fixed-width numeric column, so the table reads as a table.
@@ -92,7 +90,7 @@ fn column(content: impl View) -> impl View {
     clippy::needless_pass_by_value,
     reason = "a list row builder is handed ownership of its item"
 )]
-fn stall_row(row: StallRow) -> ListItem {
+fn stall_row(row: StallRow) -> impl View {
     let summary = Str::from(format!(
         "{} · {:.0}% of budget · {}",
         row.task_type(),
@@ -100,35 +98,30 @@ fn stall_row(row: StallRow) -> ListItem {
         parts::format_us(row.wall_us())
     ));
 
-    ListItem::new(
-        vstack((
-            text(summary).sub_headline().foreground(Orange),
-            backtrace_view(row.backtrace()),
-        ))
-        .alignment(HorizontalAlignment::Leading)
-        .spacing(4.0)
-        .padding_with(EdgeInsets::new(8.0, 0.0, 8.0, 0.0)),
-    )
+    vstack((
+        text(summary).subheadline().foreground(Orange),
+        backtrace_view(row.backtrace()),
+    ))
+    .alignment(HorizontalAlignment::Leading)
+    .spacing(4.0)
+    .padding_vertical(8.0)
 }
 
 /// The captured stack, or an explanation of why there isn't one.
-fn backtrace_view(backtrace: &[Str]) -> AnyView {
+fn backtrace_view(backtrace: &[Str]) -> impl View + use<> {
     if backtrace.is_empty() {
-        return text("stack not captured — rate-limited to avoid perturbing the target")
-            .caption()
-            .foreground(MutedForeground)
-            .anyview();
+        return OneOf2::A(
+            text("stack not captured — rate-limited to avoid perturbing the target")
+                .caption()
+                .foreground(MutedForeground),
+        );
     }
 
-    backtrace
-        .iter()
-        .map(|frame| {
-            text(frame.clone())
-                .caption()
-                .foreground(MutedForeground)
-                .anyview()
-        })
-        .collect::<VStack<_>>()
-        .alignment(HorizontalAlignment::Leading)
-        .anyview()
+    OneOf2::B(
+        backtrace
+            .iter()
+            .map(|frame| text(frame.clone()).caption().foreground(MutedForeground))
+            .collect::<VStack<_>>()
+            .alignment(HorizontalAlignment::Leading),
+    )
 }

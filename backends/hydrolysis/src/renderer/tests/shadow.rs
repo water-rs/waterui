@@ -11,15 +11,16 @@
 use std::time::Instant;
 
 use waterui::graphics::Color;
-use waterui::style::{FloatingElevation, FloatingStyle, Shadow, Vector};
+use waterui::style::Shadow;
 use waterui::{Binding, View, ViewExt as _};
 use waterui_core::dynamic::watch;
 use waterui_core::handler::AnyViewBuilder;
 use waterui_layout::padding::{EdgeInsets, Padding};
-use waterui_shape::{Ellipse, FixedRoundedRectangle, ShapeExt as _};
+use waterui_shape::{Ellipse, RoundedRectangle, ShapeExt as _};
 
 use super::{MinimalTestTheme, pumped_test_environment};
 use crate::HeadlessRuntime;
+use crate::theme::{FloatingElevation, FloatingOverride, FloatingStyle};
 
 const SURFACE_RGB: [u8; 3] = [60, 120, 200];
 
@@ -27,38 +28,35 @@ const SURFACE_RGB: [u8; 3] = [60, 120, 200];
 /// shadow (blur 1, no offset) whose silhouette is the caster's shape.
 fn caster() -> impl View {
     ().size(56.0, 56.0)
-        .background(FixedRoundedRectangle::new(16.0).fill(Color::srgb(
+        .background(RoundedRectangle::new(16.0).fill(Color::srgb(
             SURFACE_RGB[0],
             SURFACE_RGB[1],
             SURFACE_RGB[2],
         )))
-        .shadow(Shadow::new(
-            Color::srgb(0, 0, 0),
-            Vector::new(0.0, 0.0),
-            1.0,
-            FixedRoundedRectangle::new(16.0),
-        ))
+        .shadow(Shadow::new(1.0).silhouette(RoundedRectangle::new(16.0)))
 }
 
 /// A 56×56 floating surface at (20,20)–(76,76) whose clip and shadows all carry
 /// the same normalized `RoundedRect` silhouette (0.3 × 56 ≈ 16.8px corners).
 fn floating_caster() -> impl View {
-    ().size(56.0, 56.0).floating_with(FloatingStyle {
-        container_color: Color::srgb(SURFACE_RGB[0], SURFACE_RGB[1], SURFACE_RGB[2]),
-        clip_radius: 0.3,
-        minimum_width: 0.0,
-        minimum_height: 0.0,
-        elevation: FloatingElevation {
-            ambient_shadow_color: Color::srgb(0, 0, 0),
-            ambient_shadow_radius: 1.0,
-            ambient_shadow_offset_y: 0.0,
-            key_shadow_color: Color::srgb(0, 0, 0),
-            key_shadow_radius: 1.0,
-            key_shadow_offset_y: 0.0,
-        }
-        .into(),
-        ..FloatingStyle::default()
-    })
+    ().size(56.0, 56.0)
+        .floating()
+        .install(FloatingOverride::style(FloatingStyle {
+            container_color: Color::srgb(SURFACE_RGB[0], SURFACE_RGB[1], SURFACE_RGB[2]),
+            clip_radius: 0.3,
+            minimum_width: 0.0,
+            minimum_height: 0.0,
+            elevation: FloatingElevation {
+                ambient_shadow_color: Color::srgb(0, 0, 0),
+                ambient_shadow_radius: 1.0,
+                ambient_shadow_offset_y: 0.0,
+                key_shadow_color: Color::srgb(0, 0, 0),
+                key_shadow_radius: 1.0,
+                key_shadow_offset_y: 0.0,
+            }
+            .into(),
+            ..FloatingStyle::default()
+        }))
 }
 
 /// The padded block fills the 120×120 window exactly, so the caster lands at
@@ -145,12 +143,7 @@ fn translated_shadow_moves_with_the_caster() {
                         SURFACE_RGB[1],
                         SURFACE_RGB[2],
                     )))
-                    .shadow(Shadow::new(
-                        Color::srgb(0, 0, 0),
-                        Vector::new(0.0, 0.0),
-                        2.0,
-                        Ellipse,
-                    ))
+                    .shadow(Shadow::new(2.0).silhouette(Ellipse))
                     .offset(v, 0.0)
             })
         }

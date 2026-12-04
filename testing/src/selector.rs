@@ -1,3 +1,4 @@
+use core::borrow::Borrow;
 use core::marker::PhantomData;
 use core::ops::Index;
 use std::collections::BTreeMap;
@@ -5,7 +6,7 @@ use std::fmt::Write as _;
 
 use accesskit::{Action as AccessibilityAction, ActionData as AccessibilityActionData};
 use hydrolysis::{AccessibilityActivationPointError, HeadlessRuntime};
-use waterui::component::text_field::ContentType;
+use waterui::component::input::ContentType;
 
 use crate::app::SemanticApp;
 use crate::driver::RuntimeDriver;
@@ -34,6 +35,217 @@ pub struct Selector {
 
 impl Default for Selector {
     fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Defines the shared semantic filter methods once so [`Selector`] and
+/// [`crate::Query`] stay identical in signatures, doc comments, and defaults.
+macro_rules! define_selector_filters {
+    (@selector $self:ident) => {
+        define_selector_filters!(@dispatch selector, $self);
+    };
+    (@query $self:ident) => {
+        define_selector_filters!(@dispatch query, $self);
+    };
+    (@dispatch $mode:ident, $self:ident) => {
+        define_selector_filters!(
+            @entries $mode, $self,
+            {
+                /// Restricts matches to an accessibility role.
+                #[must_use]
+                const fn role(role: Role) {
+                    $self.role = Some(role);
+                }
+            },
+            {
+                /// Restricts matches to a stable automation identifier (`a11y_id`).
+                #[must_use]
+                fn identifier(identifier: impl Into<String>) {
+                    $self.identifier = Some(identifier.into());
+                }
+            },
+            {
+                /// Restricts matches to an exact label.
+                #[must_use]
+                fn label(label: impl Into<String>) {
+                    $self.label_exact = Some(label.into());
+                }
+            },
+            {
+                /// Restricts matches to labels containing text.
+                #[must_use]
+                fn label_contains(label: impl Into<String>) {
+                    $self.label_contains = Some(label.into());
+                }
+            },
+            {
+                /// Restricts matches to descendants of `handle`.
+                #[must_use]
+                fn within<U>(handle: impl Borrow<ElementRef<U>>) {
+                    $self.scope = Some(QueryScope::descendants(handle.borrow().clone().into_anchor()));
+                }
+            },
+            {
+                /// Restricts matches to direct children of `handle`.
+                #[must_use]
+                fn children_of<U>(handle: impl Borrow<ElementRef<U>>) {
+                    $self.scope = Some(QueryScope::children(handle.borrow().clone().into_anchor()));
+                }
+            },
+            {
+                /// Restricts matches to an enabled state.
+                #[must_use]
+                const fn enabled(enabled: bool) {
+                    $self.enabled = Some(enabled);
+                }
+            },
+            {
+                /// Restricts matches to a selected state.
+                #[must_use]
+                const fn selected(selected: bool) {
+                    $self.selected = Some(selected);
+                }
+            },
+            {
+                /// Restricts matches to a checked state.
+                #[must_use]
+                const fn checked(checked: bool) {
+                    $self.checked = Some(if checked {
+                        CheckedState::True
+                    } else {
+                        CheckedState::False
+                    });
+                }
+            },
+            {
+                /// Restricts matches to nodes with an indeterminate checked state.
+                #[must_use]
+                const fn mixed() {
+                    $self.checked = Some(CheckedState::Mixed);
+                }
+            },
+            {
+                /// Restricts matches to an expanded state.
+                #[must_use]
+                const fn expanded(expanded: bool) {
+                    $self.expanded = Some(expanded);
+                }
+            },
+            {
+                /// Restricts matches to nodes with the requested busy state.
+                #[must_use]
+                const fn busy(busy: bool) {
+                    $self.busy = Some(busy);
+                }
+            },
+            {
+                /// Restricts matches to an exact value.
+                #[must_use]
+                fn value(value: impl Into<String>) {
+                    $self.value_exact = Some(value.into());
+                }
+            },
+            {
+                /// Restricts matches to values containing text.
+                #[must_use]
+                fn value_contains(value: impl Into<String>) {
+                    $self.value_contains = Some(value.into());
+                }
+            },
+            {
+                /// Restricts matches to an exact placeholder.
+                #[must_use]
+                fn placeholder(placeholder: impl Into<String>) {
+                    $self.placeholder_exact = Some(placeholder.into());
+                }
+            },
+            {
+                /// Restricts matches to placeholders containing text.
+                #[must_use]
+                fn placeholder_contains(placeholder: impl Into<String>) {
+                    $self.placeholder_contains = Some(placeholder.into());
+                }
+            },
+            {
+                /// Includes or excludes hidden nodes.
+                #[must_use]
+                const fn hidden(hidden: bool) {
+                    $self.hidden = Some(hidden);
+                }
+            },
+            {
+                /// Restricts matches to a declared text-field content type.
+                #[must_use]
+                const fn content_type(content_type: ContentType) {
+                    $self.content_type = Some(content_type);
+                }
+            }
+        );
+    };
+    (@entries $mode:ident, $self:ident, $($item:tt),* $(,)?) => {
+        $(define_selector_filters!(@one $mode, $self, $item);)*
+    };
+    (
+        @one selector, $self:ident,
+        {
+            $(#[$meta:meta])*
+            const fn $name:ident($($arg:ident : $ty:ty),* $(,)?) $body:block
+        }
+    ) => {
+        $(#[$meta])*
+        pub const fn $name(mut $self, $($arg : $ty),*) -> Self {
+            $body
+            $self
+        }
+    };
+    (
+        @one query, $self:ident,
+        {
+            $(#[$meta:meta])*
+            const fn $name:ident($($arg:ident : $ty:ty),* $(,)?) $body:block
+        }
+    ) => {
+        $(#[$meta])*
+        pub fn $name(mut $self, $($arg : $ty),*) -> Self {
+            $self.selector = $self.selector.$name($($arg),*);
+            $self
+        }
+    };
+    (
+        @one selector, $self:ident,
+        {
+            $(#[$meta:meta])*
+            fn $name:ident $(<$gen:ident>)? ($($arg:ident : $ty:ty),* $(,)?) $body:block
+        }
+    ) => {
+        $(#[$meta])*
+        pub fn $name $(<$gen>)? (mut $self, $($arg : $ty),*) -> Self {
+            $body
+            $self
+        }
+    };
+    (
+        @one query, $self:ident,
+        {
+            $(#[$meta:meta])*
+            fn $name:ident $(<$gen:ident>)? ($($arg:ident : $ty:ty),* $(,)?) $body:block
+        }
+    ) => {
+        $(#[$meta])*
+        pub fn $name $(<$gen>)? (mut $self, $($arg : $ty),*) -> Self {
+            $self.selector = $self.selector.$name($($arg),*);
+            $self
+        }
+    };
+}
+
+pub(crate) use define_selector_filters;
+
+impl Selector {
+    /// Creates an empty semantic selector matching visible nodes.
+    #[must_use]
+    pub const fn new() -> Self {
         Self {
             role: None,
             identifier: None,
@@ -53,142 +265,61 @@ impl Default for Selector {
             scope: None,
         }
     }
-}
 
-impl Selector {
-    /// Restricts matches to an accessibility role.
-    #[must_use]
-    pub const fn role(mut self, role: Role) -> Self {
-        self.role = Some(role);
-        self
-    }
-
-    /// Restricts matches to a stable automation identifier (`a11y_id`).
-    #[must_use]
-    pub fn identifier(mut self, identifier: impl Into<String>) -> Self {
-        self.identifier = Some(identifier.into());
-        self
-    }
-
-    /// Restricts matches to an exact label.
-    #[must_use]
-    pub fn label(mut self, label: impl Into<String>) -> Self {
-        self.label_exact = Some(label.into());
-        self
-    }
-
-    /// Restricts matches to labels containing text.
-    #[must_use]
-    pub fn label_contains(mut self, label: impl Into<String>) -> Self {
-        self.label_contains = Some(label.into());
-        self
-    }
-
-    /// Restricts matches to an enabled state.
-    #[must_use]
-    pub const fn enabled(mut self, enabled: bool) -> Self {
-        self.enabled = Some(enabled);
-        self
-    }
-
-    /// Restricts matches to a selected state.
-    #[must_use]
-    pub const fn selected(mut self, selected: bool) -> Self {
-        self.selected = Some(selected);
-        self
-    }
-
-    /// Restricts matches to a checked state.
-    #[must_use]
-    pub const fn checked(mut self, checked: bool) -> Self {
-        self.checked = Some(if checked {
-            CheckedState::True
-        } else {
-            CheckedState::False
-        });
-        self
-    }
-
-    /// Restricts matches to nodes with an indeterminate checked state.
-    #[must_use]
-    pub const fn mixed(mut self) -> Self {
-        self.checked = Some(CheckedState::Mixed);
-        self
-    }
-
-    /// Restricts matches to an expanded state.
-    #[must_use]
-    pub const fn expanded(mut self, expanded: bool) -> Self {
-        self.expanded = Some(expanded);
-        self
-    }
-
-    /// Restricts matches to nodes with the requested busy state.
-    #[must_use]
-    pub const fn busy(mut self, busy: bool) -> Self {
-        self.busy = Some(busy);
-        self
-    }
-
-    /// Restricts matches to an exact value.
-    #[must_use]
-    pub fn value(mut self, value: impl Into<String>) -> Self {
-        self.value_exact = Some(value.into());
-        self
-    }
-
-    /// Restricts matches to values containing text.
-    #[must_use]
-    pub fn value_contains(mut self, value: impl Into<String>) -> Self {
-        self.value_contains = Some(value.into());
-        self
-    }
-
-    /// Restricts matches to an exact placeholder.
-    #[must_use]
-    pub fn placeholder(mut self, placeholder: impl Into<String>) -> Self {
-        self.placeholder_exact = Some(placeholder.into());
-        self
-    }
-
-    /// Restricts matches to placeholders containing text.
-    #[must_use]
-    pub fn placeholder_contains(mut self, placeholder: impl Into<String>) -> Self {
-        self.placeholder_contains = Some(placeholder.into());
-        self
-    }
-
-    /// Includes or excludes hidden nodes.
-    #[must_use]
-    pub const fn hidden(mut self, hidden: bool) -> Self {
-        self.hidden = Some(hidden);
-        self
-    }
-
-    /// Restricts matches to a declared text-field content type.
-    #[must_use]
-    pub const fn content_type(mut self, content_type: ContentType) -> Self {
-        self.content_type = Some(content_type);
-        self
-    }
-
-    /// Restricts matches to descendants of `handle`.
-    #[must_use]
-    pub fn within<R>(mut self, handle: ElementRef<R>) -> Self {
-        self.scope = Some(QueryScope::descendants(handle.into_anchor()));
-        self
-    }
-
-    /// Restricts matches to direct children of `handle`.
-    #[must_use]
-    pub fn children_of<R>(mut self, handle: ElementRef<R>) -> Self {
-        self.scope = Some(QueryScope::children(handle.into_anchor()));
-        self
-    }
+    define_selector_filters!(@selector self);
 
     #[must_use]
     pub(crate) const fn scope(&self) -> Option<&QueryScope> {
         self.scope.as_ref()
+    }
+
+    #[must_use]
+    pub(crate) fn with_expected_value(mut self, value: String) -> Self {
+        self.value_exact = Some(value);
+        self
+    }
+
+    #[must_use]
+    pub(crate) const fn excludes_hidden(&self) -> bool {
+        matches!(self.hidden, Some(false))
+    }
+
+    #[must_use]
+    pub(crate) fn candidate_score(&self, node: &NodeSnapshot) -> u32 {
+        let mut score = 0u32;
+        if let Some(role) = self.role
+            && node.role().as_accesskit() == role.as_accesskit()
+        {
+            score += 4;
+        }
+        score += text_exact_score(self.identifier.as_deref(), node.identifier(), 8, 3, false);
+        score += text_exact_score(self.label_exact.as_deref(), node.label(), 6, 3, true);
+        score += text_contains_score(self.label_contains.as_deref(), node.label(), 5, 3);
+        score += text_exact_score(self.value_exact.as_deref(), node.value(), 3, 1, false);
+        score += text_contains_score(self.value_contains.as_deref(), node.value(), 2, 0);
+        score += text_exact_score(
+            self.placeholder_exact.as_deref(),
+            node.placeholder(),
+            3,
+            1,
+            false,
+        );
+        score += text_contains_score(
+            self.placeholder_contains.as_deref(),
+            node.placeholder(),
+            2,
+            0,
+        );
+        if self.content_type.is_some() && self.content_type == node.content_type() {
+            score += 2;
+        }
+        score += u32::from(self.enabled == Some(node.enabled()));
+        score += u32::from(self.selected == Some(node.selected()));
+        score += u32::from(self.checked.is_some() && self.checked == node.checked_state());
+        score += u32::from(self.expanded.is_some() && self.expanded == node.expanded());
+        score += u32::from(self.busy == Some(node.busy()));
+        score += u32::from(self.hidden == Some(true) && node.hidden());
+        score
     }
 
     #[must_use]
@@ -378,11 +509,6 @@ impl ElementAnchor {
     }
 
     #[must_use]
-    pub(crate) const fn revision(&self) -> u64 {
-        self.revision
-    }
-
-    #[must_use]
     pub(crate) fn debug_summary(&self) -> String {
         let mut summary = format!(
             "id={}, revision={}, role={:?}",
@@ -474,21 +600,108 @@ impl<R> ElementRef<R> {
     }
 }
 
+fn text_exact_score(
+    expected: Option<&str>,
+    actual: Option<&str>,
+    exact_points: u32,
+    partial_points: u32,
+    case_insensitive: bool,
+) -> u32 {
+    let (Some(expected), Some(actual)) = (expected, actual) else {
+        return 0;
+    };
+    if actual == expected {
+        exact_points
+    } else if expected.is_empty() || actual.is_empty() {
+        0
+    } else if case_insensitive && actual.eq_ignore_ascii_case(expected) {
+        exact_points.saturating_sub(1)
+    } else if actual.contains(expected) || expected.contains(actual) {
+        partial_points
+    } else {
+        0
+    }
+}
+
+fn text_contains_score(
+    expected: Option<&str>,
+    actual: Option<&str>,
+    exact_points: u32,
+    insensitive_points: u32,
+) -> u32 {
+    let (Some(expected), Some(actual)) = (expected, actual) else {
+        return 0;
+    };
+    if expected.is_empty() || actual.is_empty() {
+        return 0;
+    }
+    if actual.contains(expected) {
+        exact_points
+    } else if insensitive_points > 0
+        && actual
+            .to_ascii_lowercase()
+            .contains(&expected.to_ascii_lowercase())
+    {
+        insensitive_points
+    } else {
+        0
+    }
+}
+
+#[must_use]
+pub fn format_candidate(node: &NodeSnapshot) -> String {
+    let mut out = format!("{:?}", node.role().as_accesskit());
+    if let Some(label) = node.label() {
+        let _ = write!(out, " {label:?}");
+    }
+    if let Some(identifier) = node.identifier() {
+        let _ = write!(out, " id={identifier:?}");
+    }
+    if let Some(value) = node.value() {
+        let _ = write!(out, " value={value:?}");
+    }
+    if let Some(placeholder) = node.placeholder() {
+        let _ = write!(out, " placeholder={placeholder:?}");
+    }
+    if !node.enabled() {
+        out.push_str(" enabled=false");
+    }
+    if node.selected() {
+        out.push_str(" selected=true");
+    }
+    if let Some(checked) = node.checked_state() {
+        let _ = write!(out, " checked={checked:?}");
+    }
+    if let Some(expanded) = node.expanded() {
+        let _ = write!(out, " expanded={expanded}");
+    }
+    if node.busy() {
+        out.push_str(" busy=true");
+    }
+    if node.hidden() {
+        out.push_str(" hidden=true");
+    }
+    out
+}
+
 /// The semantic surface every element handle exposes: accessibility actions.
 impl<R: RuntimeDriver> ElementRef<R> {
     /// Performs a click/tap action.
+    #[track_caller]
     pub fn tap(&self, app: &mut SemanticApp<R>) {
         app.assert_current_element(self, "tap");
         app.perform_action_expect(self.node_id, AccessibilityAction::Click, None);
     }
 
     /// Requests accessibility focus on the element.
+    #[track_caller]
     pub fn focus(&self, app: &mut SemanticApp<R>) {
         app.assert_current_element(self, "focus");
         app.perform_action_expect(self.node_id, AccessibilityAction::Focus, None);
     }
 
     /// Sets textual value on editable controls.
+    #[track_caller]
     pub fn set_text(&self, app: &mut SemanticApp<R>, value: impl Into<String>) {
         app.assert_current_element(self, "set_text");
         app.perform_action_expect(
@@ -501,30 +714,35 @@ impl<R: RuntimeDriver> ElementRef<R> {
     }
 
     /// Increments current value for slider/stepper-like controls.
+    #[track_caller]
     pub fn increment(&self, app: &mut SemanticApp<R>) {
         app.assert_current_element(self, "increment");
         app.perform_action_expect(self.node_id, AccessibilityAction::Increment, None);
     }
 
     /// Decrements current value for slider/stepper-like controls.
+    #[track_caller]
     pub fn decrement(&self, app: &mut SemanticApp<R>) {
         app.assert_current_element(self, "decrement");
         app.perform_action_expect(self.node_id, AccessibilityAction::Decrement, None);
     }
 
     /// Scrolls down when supported by the node.
+    #[track_caller]
     pub fn scroll_down(&self, app: &mut SemanticApp<R>) {
         app.assert_current_element(self, "scroll_down");
         app.perform_action_expect(self.node_id, AccessibilityAction::ScrollDown, None);
     }
 
     /// Expands a collapsible node.
+    #[track_caller]
     pub fn expand(&self, app: &mut SemanticApp<R>) {
         app.assert_current_element(self, "expand");
         app.perform_action_expect(self.node_id, AccessibilityAction::Expand, None);
     }
 
     /// Collapses an expanded node.
+    #[track_caller]
     pub fn collapse(&self, app: &mut SemanticApp<R>) {
         app.assert_current_element(self, "collapse");
         app.perform_action_expect(self.node_id, AccessibilityAction::Collapse, None);
@@ -532,6 +750,7 @@ impl<R: RuntimeDriver> ElementRef<R> {
 }
 
 /// Asserts normalized element coordinates are finite and inside `[0, 1]`.
+#[track_caller]
 fn assert_normalized(normalized_x: f32, normalized_y: f32) {
     assert!(
         normalized_x.is_finite() && normalized_y.is_finite(),
@@ -560,7 +779,8 @@ impl ElementRef<HeadlessRuntime> {
     /// when no reachable point exists — a fully clipped element reports
     /// itself as not visible instead of touching whatever lies under the
     /// clip.
-    fn pointer_point(
+    #[track_caller]
+    pub(crate) fn pointer_point(
         &self,
         app: &SemanticApp<HeadlessRuntime>,
         op: &str,
@@ -589,6 +809,7 @@ impl ElementRef<HeadlessRuntime> {
     ///
     /// Panics if the accessibility node does not expose bounds.
     #[must_use]
+    #[track_caller]
     pub fn bounds(&self) -> NodeBounds {
         self.node.bounds().unwrap_or_else(|| {
             panic!(
@@ -600,6 +821,7 @@ impl ElementRef<HeadlessRuntime> {
 
     /// Returns the element center point.
     #[must_use]
+    #[track_caller]
     pub fn center(&self) -> (f32, f32) {
         self.bounds().center()
     }
@@ -610,6 +832,7 @@ impl ElementRef<HeadlessRuntime> {
     ///
     /// Panics if either coordinate is non-finite or outside `[0, 1]`.
     #[must_use]
+    #[track_caller]
     pub fn normalized_point(&self, normalized_x: f32, normalized_y: f32) -> (f32, f32) {
         assert_normalized(normalized_x, normalized_y);
         let bounds = self.bounds();
@@ -630,6 +853,7 @@ impl ElementRef<HeadlessRuntime> {
     /// Panics if either coordinate is non-finite or outside `[0, 1]`, or
     /// when no reachable point exists — a fully clipped element reports
     /// itself as not visible instead of dead-tapping inside the clip.
+    #[track_caller]
     pub fn tap_at(
         &self,
         app: &mut SemanticApp<HeadlessRuntime>,
@@ -648,6 +872,7 @@ impl ElementRef<HeadlessRuntime> {
     ///
     /// Panics when no reachable point exists — a fully clipped element
     /// reports itself as not visible instead of hovering under the clip.
+    #[track_caller]
     pub fn hover(&self, app: &mut SemanticApp<HeadlessRuntime>) {
         app.assert_current_element(self, "hover");
         let (x, y) = self.pointer_point(app, "hover", 0.5, 0.5);
@@ -662,6 +887,7 @@ impl ElementRef<HeadlessRuntime> {
     /// Panics if either coordinate is non-finite or outside `[0, 1]`, or
     /// when no reachable point exists — a fully clipped element reports
     /// itself as not visible instead of hovering under the clip.
+    #[track_caller]
     pub fn hover_at(
         &self,
         app: &mut SemanticApp<HeadlessRuntime>,
@@ -674,6 +900,7 @@ impl ElementRef<HeadlessRuntime> {
     }
 
     /// Drags from the element center by the provided delta.
+    #[track_caller]
     pub fn drag_by(&self, app: &mut SemanticApp<HeadlessRuntime>, dx: f32, dy: f32) {
         self.drag_by_with(app, dx, dy, crate::app::DragOptions::default());
     }
@@ -688,6 +915,7 @@ impl ElementRef<HeadlessRuntime> {
     /// Panics when no reachable start point exists — a fully clipped
     /// element reports itself as not visible instead of pressing under
     /// the clip.
+    #[track_caller]
     pub fn drag_by_with(
         &self,
         app: &mut SemanticApp<HeadlessRuntime>,
@@ -708,6 +936,7 @@ impl ElementRef<HeadlessRuntime> {
     /// Panics if a coordinate is non-finite or outside `[0, 1]`, or when
     /// no reachable point exists — a fully clipped element reports itself
     /// as not visible instead of pressing under the clip.
+    #[track_caller]
     pub fn drag_between(
         &self,
         app: &mut SemanticApp<HeadlessRuntime>,
@@ -730,6 +959,7 @@ impl ElementRef<HeadlessRuntime> {
     /// Panics when no reachable point exists — a fully clipped element
     /// reports itself as not visible instead of magnifying under the
     /// clip.
+    #[track_caller]
     pub fn magnify(&self, app: &mut SemanticApp<HeadlessRuntime>, factor: f32) {
         app.assert_current_element(self, "magnify");
         let (x, y) = self.pointer_point(app, "magnify", 0.5, 0.5);
@@ -817,6 +1047,7 @@ impl<R> ElementSet<R> {
 impl<R> Index<usize> for ElementSet<R> {
     type Output = ElementRef<R>;
 
+    #[track_caller]
     fn index(&self, index: usize) -> &Self::Output {
         self.elements.get(index).unwrap_or_else(|| {
             panic!(
@@ -830,6 +1061,7 @@ impl<R> Index<usize> for ElementSet<R> {
 impl<R> Index<NodeId> for ElementSet<R> {
     type Output = ElementRef<R>;
 
+    #[track_caller]
     fn index(&self, index: NodeId) -> &Self::Output {
         let Some(position) = self.by_id.get(&index) else {
             panic!(

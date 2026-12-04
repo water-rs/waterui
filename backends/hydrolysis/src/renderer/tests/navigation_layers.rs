@@ -1,5 +1,5 @@
 //! Content a navigation page presents through its own compositor layer — a
-//! `GpuContentView`, a `SceneView` — belongs to the page: the stack records
+//! `GpuView`, a `SceneView` — belongs to the page: the stack records
 //! each page in the page's own space and presents it at the stack's place in
 //! the window, and those layers have to be placed the same way and only when
 //! the page itself is presented.
@@ -21,7 +21,7 @@ use waterui_core::handler::AnyViewBuilder;
 use waterui_core::layout::Size;
 use waterui_core::{AnyView, Environment};
 use waterui_graphics::gpu::{Context as GpuContext, Frame as GpuFrame};
-use waterui_graphics::{GpuContent, GpuContentView};
+use waterui_graphics::{GpuContent, GpuView};
 use waterui_layout::padding::EdgeInsets;
 use waterui_layout::stack::vstack;
 use waterui_navigation::{NavigationPath, NavigationStack, NavigationView, navigation_transition};
@@ -49,6 +49,8 @@ impl Probe {
 }
 
 impl GpuContent for Probe {
+    type Params = ();
+
     fn setup(&mut self, _gpu: &GpuContext<'_>) {}
 
     fn render(&mut self, frame: &mut GpuFrame<'_>) {
@@ -62,7 +64,7 @@ fn gpu(size: Size) -> impl waterui_core::View {
 }
 
 fn probe_view(probe: Probe, size: Size) -> impl waterui_core::View {
-    GpuContentView::new(probe).size(size.width, size.height)
+    GpuView::new(probe).size(size.width, size.height)
 }
 
 fn env_with_top_inset(top: f32) -> Environment {
@@ -205,7 +207,7 @@ fn a_covered_page_presents_no_gpu_layer() {
     )
     .destination(|_| NavigationView::new("Detail", vstack((gpu(DETAIL_CONTENT),))))
     // Settled at once: the frame shows the detail page alone.
-    .transition(navigation_transition::none());
+    .page_transition(navigation_transition::none());
     let renderer = capture(stack, &env_with_top_inset(TOP_INSET));
     let rect = single(&presented_gpu_rects(&renderer));
     assert!(
@@ -226,7 +228,7 @@ fn a_non_presented_page_unmounts_and_remounts_its_gpu_layers() {
         NavigationView::new("Root", vstack((gpu(ROOT_CONTENT),))),
     )
     .destination(|_| NavigationView::new("Detail", vstack((gpu(DETAIL_CONTENT),))))
-    .transition(navigation_transition::none());
+    .page_transition(navigation_transition::none());
     let env = test_environment();
     let mut renderer = test_renderer();
     let installed = |renderer: &HydrolysisRenderer<crate::text::ParleyEngine>| -> Vec<(f64, f64)> {
@@ -344,7 +346,7 @@ fn a_page_gpu_content_renders_again_after_push_and_pop() {
                 NavigationView::new("Root", vstack((probe_view(probe, ROOT_CONTENT),))),
             )
             .destination(|_| NavigationView::new("Detail", vstack((gpu(DETAIL_CONTENT),))))
-            .transition(navigation_transition::none()),
+            .page_transition(navigation_transition::none()),
         )
     });
     #[expect(

@@ -4,8 +4,124 @@
 // glob import of the module vocabulary — the renderer internals are designed to be used wholesale
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::num_cast::f64_as_f32;
+#[cfg(feature = "menu")]
+use crate::renderer::chrome::record_surface_at_rest;
 use crate::renderer::frame::ScopeClip;
-use waterui_graphics::draw::Draw as _;
+use crate::renderer::input::PressSlot;
+#[cfg(feature = "menu")]
+use crate::renderer::input::{anchored_overlay_scope, menu_look, presentation_content_transform};
+#[cfg(feature = "menu")]
+use crate::renderer::mount::ScopeKey;
+#[cfg(feature = "menu")]
+use crate::renderer::tree::transition::record_with_blur_radius;
+use crate::text::TextEngine;
+#[cfg(feature = "menu")]
+use crate::theme::{MenuLook, MenuPresentationSample};
+#[cfg(feature = "menu")]
+use cherenkov_record::PATH_TOLERANCE;
+use cherenkov_record::{Shadow as EngineShadow, ShapeData, WorkingColor as EngineWorkingColor};
+#[cfg(feature = "menu")]
+use kurbo::{Affine, Shape as _};
+use kurbo::{Rect, RoundedRect, Stroke, Vec2};
+use nami::watcher::Context as WatcherContext;
+use nami::{Computed, Signal, SignalExt as _};
+use waterui_animation::animation::ChangeAnimation;
+use waterui_core::contract_violation;
+use waterui_core::handler::ReportExtraction as _;
+use waterui_core::layout::Point;
+use waterui_graphics::animation::engine_animation;
+use waterui_interaction::gesture::{PointerButton, TapEvent};
+use waterui_shape::{CornerRadius, ShapeKind};
+
+/// Adapts a reactive signal so changes carrying a [`waterui_animation::animation::Animation`]
+/// expose the matching [`cherenkov_record::Animation`] in their metadata.
+#[derive(Clone)]
+pub struct EngineAnimated<S>(pub S);
+
+impl<S: Signal + Clone + 'static> Signal for EngineAnimated<S> {
+    type Output = S::Output;
+    type Guard = S::Guard;
+
+    fn snapshot(&self) -> Self::Output {
+        self.0.snapshot()
+    }
+
+    fn watch(&self, watcher: impl Fn(WatcherContext<Self::Output>) + 'static) -> Self::Guard {
+        self.0.watch(move |change| {
+            let (value, metadata) = change.into_parts();
+            let next_metadata = match (
+                metadata.try_get::<cherenkov_record::Animation>(),
+                ChangeAnimation::of(&metadata).animation(),
+            ) {
+                (None, Some(animation)) => metadata.with(engine_animation(&animation)),
+                _ => metadata,
+            };
+            watcher(WatcherContext::new(value, next_metadata));
+        })
+    }
+}
+
+fn live_border_edge<E: TextEngine>(
+    renderer: &mut HydrolysisRenderer<E>,
+    local: kurbo::Affine,
+    paint: Computed<Paint>,
+    width: &Computed<f32>,
+    rect_for_width: impl Fn(f64) -> Rect + Clone + 'static,
+) {
+    let shape = EngineAnimated(
+        width
+            .clone()
+            .map(move |w| ShapeData::of(&rect_for_width(f64::from(w).max(0.0)))),
+    )
+    .computed();
+    renderer.scene_mut().live_fill_paint(local, paint, shape);
+}
+
+/// Converts a shape kind and unit-space commands into recorded [`ShapeData`] at `bounds`.
+pub fn shape_data_for_parts(kind: ShapeKind, commands: &[PathCommand], bounds: Rect) -> ShapeData {
+    match kind_clip_shape(kind, bounds) {
+        Some(RegularClipShape::RoundedRect { corner_width, .. }) => {
+            ShapeData::of(&RoundedRect::from_rect(bounds, corner_width))
+        }
+        Some(RegularClipShape::Rect(_)) => ShapeData::of(&bounds),
+        None => {
+            let path = shape_kind_path(kind, bounds)
+                .unwrap_or_else(|| path_commands_to_path(commands, bounds));
+            ShapeData::of(&path)
+        }
+    }
+}
+
+/// Resolves a [`ClipShape`] into recorded [`ShapeData`] at `bounds`.
+pub fn shape_data_for_clip(silhouette: &ClipShape, bounds: Rect) -> ShapeData {
+    shape_data_for_parts(silhouette.kind(), silhouette.commands(), bounds)
+}
+
+/// Resolves the shadow's recorded shape from an explicit override or inherited clip.
+pub fn resolve_shadow_shape(
+    bounds: Rect,
+    shadow: &Shadow,
+    inherited_clip: Option<&ClipShape>,
+) -> ShapeData {
+    shadow.get_silhouette().or(inherited_clip).map_or_else(
+        || ShapeData::of(&bounds),
+        |s| shape_data_for_clip(s, bounds),
+    )
+}
+
+#[cfg(feature = "menu")]
+fn presentation_surface_clip(sample: &MenuPresentationSample) -> ScopeClip {
+    if sample.surface_corner_radius > 0.0 {
+        ScopeClip::RoundedRect {
+            path: RoundedRect::from_rect(sample.surface, f64::from(sample.surface_corner_radius))
+                .to_path(PATH_TOLERANCE),
+            rect: sample.surface,
+        }
+    } else {
+        ScopeClip::Rect(sample.surface)
+    }
+}
 
 /// The claim a tap gesture registered for the wrapped view: the node it
 /// stands for, the environment it was registered under — carrying the naming
@@ -18,6 +134,7 @@ use waterui_graphics::draw::Draw as _;
 /// post-walk single-child collapse. An explicit `a11y_role` claim is the
 /// element the author declared, so it never collapses.
 #[cfg(feature = "accessibility")]
+#[cfg(hydrolysis_cherenkov)]
 pub(super) struct GestureA11yClaim {
     /// The registered claim node.
     pub(super) node_id: AccessibilityNodeId,
@@ -28,6 +145,38 @@ pub(super) struct GestureA11yClaim {
     /// (`true`) or came from the view's own accessibility metadata
     /// (`false`).
     pub(super) synthesized: bool,
+}
+
+/// Resolves a shape kind and unit-space commands into its path and [`ScopeClip`] for `bounds`.
+pub fn resolve_scope_clip_parts(
+    kind: ShapeKind,
+    commands: &[PathCommand],
+    bounds: Rect,
+) -> (kurbo::BezPath, ScopeClip) {
+    // Resolve from the structured kind, exactly as a fill of the same shape
+    // does, and fall back to the unit-space commands only for a custom path.
+    // The commands are normalized per axis, so resolving them against a
+    // non-square rect makes every circular corner elliptical.
+    let clip_path =
+        shape_kind_path(kind, bounds).unwrap_or_else(|| path_commands_to_path(commands, bounds));
+    let clip = kind_clip_shape(kind, bounds)
+        .or_else(|| regular_clip_shape(commands, bounds))
+        .map_or_else(
+            || ScopeClip::Path(clip_path.clone()),
+            |regular_clip| match regular_clip {
+                RegularClipShape::Rect(rect) => ScopeClip::Rect(rect),
+                RegularClipShape::RoundedRect { rect, .. } => ScopeClip::RoundedRect {
+                    path: clip_path.clone(),
+                    rect,
+                },
+            },
+        );
+    (clip_path, clip)
+}
+
+/// Resolves a [`ClipShape`] into its path and [`ScopeClip`] for `bounds`.
+pub fn resolve_scope_clip(shape: &ClipShape, bounds: Rect) -> (kurbo::BezPath, ScopeClip) {
+    resolve_scope_clip_parts(shape.kind(), shape.commands(), bounds)
 }
 
 impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
@@ -41,25 +190,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         value: &ClipShape,
         render_content: impl FnOnce(&mut Self),
     ) {
-        // Resolve from the structured kind, exactly as a fill of the same shape
-        // does, and fall back to the unit-space commands only for a custom path.
-        // The commands are normalized per axis, so resolving them against a
-        // non-square rect makes every circular corner elliptical.
-        let clip_path = shape_kind_path(value.kind(), ctx.bounds())
-            .unwrap_or_else(|| path_commands_to_path(value.commands(), ctx.bounds()));
-        let clip = if let Some(regular_clip) = kind_clip_shape(value.kind(), ctx.bounds())
-            .or_else(|| regular_clip_shape(value.commands(), ctx.bounds()))
-        {
-            match regular_clip {
-                RegularClipShape::Rect(rect) => ScopeClip::Rect(rect),
-                RegularClipShape::RoundedRect { rect, .. } => ScopeClip::RoundedRect {
-                    path: clip_path,
-                    rect,
-                },
-            }
-        } else {
-            ScopeClip::Path(clip_path)
-        };
+        let (_clip_path, clip) = resolve_scope_clip(value, ctx.bounds());
         // The layer clip in the frame's content space — the node's own
         // bounds — with the conservative hit bound the placement scope
         // used to carry now on the node's placement itself.
@@ -83,66 +214,81 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
     ) {
         render_content(renderer);
 
-        if border.width() <= 0.0 {
+        let bounds = ctx.bounds();
+        let edges = border.get_edges();
+        let width_signal = border.width().clone();
+        let corner_signal = border.get_corner_radius().clone();
+        let color_signal = border.color().resolve(env);
+        let paint = EngineAnimated(color_signal.zip(&width_signal).map(|(color, width)| {
+            Paint::Solid(if !width.is_finite() || width <= 0.0 {
+                EngineWorkingColor::TRANSPARENT
+            } else {
+                color
+            })
+        }))
+        .computed();
+
+        if let Some(shape) = border.get_shape().cloned() {
+            let stroke = EngineAnimated(
+                width_signal.map(move |width| Stroke::new(effective_stroke_width(bounds, width))),
+            )
+            .computed();
+            let shape_data = EngineAnimated(width_signal.map(move |width| {
+                let path = stroked_shape_path(shape.kind(), shape.commands(), bounds, width);
+                ShapeData::of(&path)
+            }))
+            .computed();
+            renderer
+                .scene_mut()
+                .live_stroke_paint(stroke, ctx.local(), paint, shape_data);
             return;
         }
 
-        let paint = || Paint::Solid(border.color().resolve(env).snapshot());
-        let width = f64::from(border.width());
-
-        if border.get_edges().all() && border.get_corner_radius() > 0.0 {
-            let rounded =
-                kurbo::RoundedRect::from_rect(ctx.bounds(), f64::from(border.get_corner_radius()));
-            let stroke = kurbo::Stroke::new(width);
+        if edges.all() && renderer.read_signal(&corner_signal.map(|r| r > 0.0)) {
+            let shape = EngineAnimated(corner_signal.map(move |radius| {
+                ShapeData::of(&RoundedRect::from_rect(bounds, f64::from(radius).max(0.0)))
+            }))
+            .computed();
+            let stroke =
+                EngineAnimated(width_signal.map(|width| Stroke::new(f64::from(width).max(0.0))))
+                    .computed();
             renderer
                 .scene_mut()
-                .stroke_paint(&stroke, ctx.local(), paint(), &rounded);
+                .live_stroke_paint(stroke, ctx.local(), paint, shape);
             return;
         }
 
-        if border.get_edges().top {
-            let top = kurbo::Rect::new(
-                ctx.bounds().x0,
-                ctx.bounds().y0,
-                ctx.bounds().x1,
-                ctx.bounds().y0 + width,
+        if edges.top {
+            live_border_edge(
+                renderer,
+                ctx.local(),
+                paint.clone(),
+                &width_signal,
+                move |w| Rect::new(bounds.x0, bounds.y0, bounds.x1, bounds.y0 + w),
             );
-            renderer
-                .scene_mut()
-                .fill_paint(peniko::Fill::NonZero, ctx.local(), paint(), &top);
         }
-        if border.get_edges().bottom {
-            let bottom = kurbo::Rect::new(
-                ctx.bounds().x0,
-                ctx.bounds().y1 - width,
-                ctx.bounds().x1,
-                ctx.bounds().y1,
+        if edges.bottom {
+            live_border_edge(
+                renderer,
+                ctx.local(),
+                paint.clone(),
+                &width_signal,
+                move |w| Rect::new(bounds.x0, bounds.y1 - w, bounds.x1, bounds.y1),
             );
-            renderer
-                .scene_mut()
-                .fill_paint(peniko::Fill::NonZero, ctx.local(), paint(), &bottom);
         }
-        if border.get_edges().leading {
-            let leading = kurbo::Rect::new(
-                ctx.bounds().x0,
-                ctx.bounds().y0,
-                ctx.bounds().x0 + width,
-                ctx.bounds().y1,
+        if edges.leading {
+            live_border_edge(
+                renderer,
+                ctx.local(),
+                paint.clone(),
+                &width_signal,
+                move |w| Rect::new(bounds.x0, bounds.y0, bounds.x0 + w, bounds.y1),
             );
-            renderer
-                .scene_mut()
-                .fill_paint(peniko::Fill::NonZero, ctx.local(), paint(), &leading);
         }
-        if border.get_edges().trailing {
-            let trailing = kurbo::Rect::new(
-                ctx.bounds().x1 - width,
-                ctx.bounds().y0,
-                ctx.bounds().x1,
-                ctx.bounds().y1,
-            );
-            renderer
-                .scene_mut()
-                .fill_paint(peniko::Fill::NonZero, ctx.local(), paint(), &trailing);
+        if edges.trailing {
+            live_border_edge(renderer, ctx.local(), paint, &width_signal, move |w| {
+                Rect::new(bounds.x1 - w, bounds.y0, bounds.x1, bounds.y1)
+            });
         }
     }
 
@@ -154,90 +300,29 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         ctx: RenderContext,
         env: &Environment,
         shadow: &Shadow,
+        shape: ShapeData,
         render_content: impl FnOnce(&mut Self),
     ) {
-        let blur = f64::from(shadow.radius().max(0.0));
-        let offset_x = f64::from(shadow.offset().x);
-        let offset_y = f64::from(shadow.offset().y);
-        let shadow_rect = kurbo::Rect::new(
-            ctx.bounds().x0 + offset_x,
-            ctx.bounds().y0 + offset_y,
-            ctx.bounds().x1 + offset_x,
-            ctx.bounds().y1 + offset_y,
-        );
-        let shadow_color = shadow.color().resolve(env).snapshot();
+        let live_shadow = EngineAnimated(
+            shadow
+                .radius()
+                .clone()
+                .zip(shadow.offset_x())
+                .zip(shadow.offset_y())
+                .zip(&shadow.get_color().resolve(env))
+                .map(|(((radius, ox), oy), color)| EngineShadow {
+                    sigma: f64::from(radius.max(0.0)),
+                    offset: Vec2::new(f64::from(ox), f64::from(oy)),
+                    spread: 0.0,
+                    color,
+                }),
+        )
+        .computed();
 
-        // The silhouette states the caster's shape. `kind_clip_shape` — the
-        // same resolver a clip uses to decide between the uniform rounded-rect
-        // fast path and the general path route — answers whether the shadow can
-        // feed the engine's blurred-rounded-rect primitive directly.
-        let silhouette = &shadow.silhouette();
-        let uniform_radius = match kind_clip_shape(silhouette.kind(), shadow_rect) {
-            Some(RegularClipShape::RoundedRect { corner_width, .. }) => Some(corner_width),
-            Some(RegularClipShape::Rect(_)) => Some(0.0),
-            None => None,
-        };
-        match uniform_radius {
-            Some(corner_radius) => renderer.scene_mut().blurred_rounded_rect(
-                ctx.local(),
-                shadow_rect,
-                shadow_color,
-                corner_radius,
-                blur,
-            ),
-            None => Self::draw_blurred_silhouette(
-                renderer,
-                ctx.local(),
-                silhouette,
-                shadow_rect,
-                shadow_color,
-                blur,
-            ),
-        }
+        renderer
+            .scene_mut()
+            .live_shadow(ctx.local(), shape, live_shadow);
         render_content(renderer);
-    }
-
-    /// Draw a non-rounded-rect silhouette's blurred shadow into `rect` — the
-    /// general route for silhouettes `kind_clip_shape` cannot express as a
-    /// uniform rounded rect (ellipse, non-square circle, uneven corners,
-    /// custom path). The engine rasterizes and caches the blur; Hydrolysis
-    /// keeps no pixmap cache of its own.
-    fn draw_blurred_silhouette(
-        renderer: &mut Self,
-        transform: kurbo::Affine,
-        silhouette: &ClipShape,
-        rect: kurbo::Rect,
-        color: WorkingColor,
-        blur: f64,
-    ) {
-        // The same resolution `apply_clip_shape` performs — structured kind
-        // first, unit-space commands only for a custom path — but against the
-        // rect normalized to the origin: the rect's own position is applied
-        // at draw time.
-        let local_rect = kurbo::Rect::new(0.0, 0.0, rect.width(), rect.height());
-        let local_path = shape_kind_path(silhouette.kind(), local_rect)
-            .unwrap_or_else(|| path_commands_to_path(silhouette.commands(), local_rect));
-        let placement = transform * kurbo::Affine::translate((rect.x0, rect.y0));
-
-        if blur <= 0.0 {
-            renderer.scene_mut().fill_paint(
-                peniko::Fill::NonZero,
-                placement,
-                Paint::Solid(color),
-                &local_path,
-            );
-            return;
-        }
-
-        // `blur` is already in device pixels; the engine scales `sigma` by
-        // the transform's axis length, so the path arrives pre-transformed
-        // and the op transform is identity.
-        renderer.scene_mut().shadow(
-            kurbo::Affine::IDENTITY,
-            &(placement * &local_path),
-            blur,
-            color,
-        );
     }
 
     /// Draw the theme's context-menu panel behind the wrapped menu rows,
@@ -245,21 +330,143 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
     /// surface ([`WrapperEffect::PopupMenuSurface`]): on Material 3 themes it
     /// is `md.comp.menu.container.color` (`surface-container`), the extra-small
     /// 4 dp `md.sys.shape.corner.extra-small` shape and
-    /// `md.comp.menu.container.elevation` level 2 — drawn by the theme's
-    /// `draw_text_context_menu_panel`. The window leaves the panel's shadow
-    /// room inside its own bounds via `POPUP_MENU_PANEL_MARGIN`.
+    /// `md.comp.menu.container.elevation` level 2 — drawn by the panel part
+    /// of the theme's `MenuLook`, recorded as the surface it states, with the
+    /// look's selected-row part over `selected_row` (a picker popup's
+    /// selected row, in the panel's own space). The window leaves the
+    /// panel's shadow room inside its own bounds: the panel's elevation
+    /// extent (`popup_menu_panel_margin`) on every side.
+    #[cfg(feature = "menu")]
     pub(super) fn apply_popup_menu_surface(
         renderer: &mut Self,
         ctx: RenderContext,
-        render_content: impl FnOnce(&mut Self),
+        env: &Environment,
+        selected_row: Option<Rect>,
+        render_content: impl FnOnce(&mut Self, RenderContext),
     ) {
-        {
-            let theme = renderer.theme();
-            renderer.scene_mut().record_picture(ctx.local(), |draw| {
-                theme.draw_text_context_menu_panel(&mut *draw, ctx.bounds());
+        let look = menu_look(&renderer.theme(), env);
+        let active = renderer.popup_menu.active_menu_presentation.take();
+        let Some(active) = active else {
+            let rest = MenuPresentationSample::at_rest(ctx.bounds(), ctx.bounds());
+            renderer.draw_context(ctx, |draw| {
+                if !look.record_presentation_panel(draw, &rest) {
+                    record_surface_at_rest(look.panel(), draw, ctx.bounds());
+                }
+                if let Some(row) = selected_row {
+                    let bounds = ctx.bounds();
+                    look.record_selected_row(
+                        draw,
+                        row.with_origin((bounds.x0 + row.x0, bounds.y0 + row.y0)),
+                    );
+                }
             });
+            render_content(renderer, ctx);
+            return;
+        };
+
+        let panel_window = renderer.resolve_window_rect(ctx.bounds());
+        let offset = Vec2::new(
+            ctx.bounds().x0 - panel_window.x0,
+            ctx.bounds().y0 - panel_window.y0,
+        );
+        let local_sample = active.sample.translated(offset);
+        renderer.draw_context(ctx, |draw| {
+            if !look.record_presentation_panel(draw, &local_sample) {
+                record_surface_at_rest(look.panel(), draw, local_sample.surface);
+            }
+        });
+
+        let at_rest = (local_sample.progress - 1.0).abs() <= 1e-4
+            && (local_sample.vertical_progress - 1.0).abs() <= 1e-4
+            && (local_sample.content_opacity - 1.0).abs() <= 1e-4
+            && (local_sample.content_scale - 1.0).abs() <= 1e-4
+            && local_sample.content_blur <= 0.01;
+        if at_rest {
+            if let Some(row) = selected_row {
+                let bounds = ctx.bounds();
+                renderer.draw_context(ctx, |draw| {
+                    look.record_selected_row(
+                        draw,
+                        row.with_origin((bounds.x0 + row.x0, bounds.y0 + row.y0)),
+                    );
+                });
+            }
+            render_content(renderer, ctx);
+            return;
         }
-        render_content(renderer);
+
+        Self::record_morphed_popup_menu_content(
+            renderer,
+            ctx,
+            &look,
+            &local_sample,
+            &active,
+            selected_row,
+            render_content,
+        );
+    }
+
+    #[cfg(feature = "menu")]
+    fn record_morphed_popup_menu_content(
+        renderer: &mut Self,
+        ctx: RenderContext,
+        look: &MenuLook,
+        local_sample: &MenuPresentationSample,
+        active: &ActiveMenuPresentation<E>,
+        selected_row: Option<Rect>,
+        render_content: impl FnOnce(&mut Self, RenderContext),
+    ) {
+        let content_transform = presentation_content_transform(
+            local_sample.panel,
+            local_sample.surface,
+            local_sample.content_scale,
+        );
+        let content_ctx = ctx.child(content_transform, ctx.bounds());
+        let paint_space = content_ctx.local();
+        let layer = renderer.program().origin().inverse() * paint_space;
+        let opacity = f64_as_f32(local_sample.content_opacity);
+        let clip = presentation_surface_clip(local_sample);
+        let key = ScopeKey {
+            role: "menu_presentation_content",
+            item: active.scope,
+        };
+        renderer.open_scope_with(
+            key,
+            layer,
+            opacity,
+            Some(&clip),
+            ctx.local(),
+            ScopeDelta {
+                transform: content_transform,
+                hit_alpha: opacity,
+            },
+            true,
+        );
+        let blur_radius = if local_sample.content_blur > 0.01 {
+            local_sample.content_blur
+        } else {
+            0.0
+        };
+        record_with_blur_radius(
+            renderer,
+            content_ctx,
+            blur_radius,
+            &active.blur,
+            &active.owner,
+            |renderer, inner_ctx| {
+                if let Some(row) = selected_row {
+                    let bounds = inner_ctx.bounds();
+                    renderer.draw_context(inner_ctx, |draw| {
+                        look.record_selected_row(
+                            draw,
+                            row.with_origin((bounds.x0 + row.x0, bounds.y0 + row.y0)),
+                        );
+                    });
+                }
+                render_content(renderer, inner_ctx);
+            },
+        );
+        renderer.close_scope();
     }
 
     /// Render the wrapped content, then bind the single focusable target — a
@@ -286,6 +493,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
     /// wiring over the text-input and surface targets the semantic walk
     /// registered, with no renderer in hand.
     #[cfg(feature = "accessibility")]
+    #[cfg(hydrolysis_cherenkov)]
     pub(super) fn apply_focused_semantic(
         renderer: &mut SemanticCore<E>,
         value: &Focused,
@@ -346,6 +554,36 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         render_content(renderer);
     }
 
+    fn extend_primary_tap_env(runtime_env: &Environment, location: Point) -> Environment {
+        runtime_env.extending(State(TapEvent::new(location, 1, PointerButton::Primary)))
+    }
+
+    fn register_primary_tap_target(
+        renderer: &mut Self,
+        target: Rect,
+        bounds: Rect,
+        press_slot: PressSlot,
+        keyboard_focusable: bool,
+        mut action: BoxedAction<()>,
+    ) {
+        renderer.register_interactive_pointer_target_with_keyboard(
+            target,
+            press_slot,
+            keyboard_focusable,
+            move |_renderer, point, runtime_env| {
+                let tap_env = Self::extend_primary_tap_env(
+                    runtime_env,
+                    Point::new(
+                        f64_as_f32(point.x - bounds.x0),
+                        f64_as_f32(point.y - bounds.y0),
+                    ),
+                );
+                action(&tap_env).report_extraction();
+                false
+            },
+        );
+    }
+
     /// The `Click` → `Activate` wiring of a tap gesture's accessibility node:
     /// invoke the gesture's own action with the same layered environment the
     /// pointer path uses (`captured_env.layered_on(runtime_env)`).
@@ -358,8 +596,9 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         let action = Rc::clone(action);
         Rc::new(RefCell::new(
             move |_renderer: &mut crate::renderer::SemanticCore<E>, runtime_env: &Environment| {
-                let action_env = captured_env.layered_on(runtime_env);
-                action.borrow_mut()(&action_env);
+                let tap_env = Self::extend_primary_tap_env(runtime_env, Point::new(0.0, 0.0));
+                let action_env = captured_env.layered_on(&tap_env);
+                action.borrow_mut()(&action_env).report_extraction();
                 true
             },
         ))
@@ -380,11 +619,19 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         clippy::too_many_lines,
         reason = "the function drives one continuous scenario through the renderer; splitting it would obscure the sequence"
     )]
+    #[cfg_attr(
+        not(feature = "accessibility"),
+        expect(
+            unused_variables,
+            reason = "the content only names the synthesized accessibility claim"
+        )
+    )]
     pub(super) fn apply_gesture_observer(
         renderer: &mut Self,
         ctx: RenderContext,
         env: &Environment,
         effect: &GestureObserverEffect,
+        content: &RenderNode<E>,
         render_content: impl FnOnce(&mut Self, &Environment),
     ) {
         // The action environment contract (water-rs/hydrolysis#177,
@@ -398,7 +645,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         // `captured_env.layered_on(runtime_env)` rule.
         let bounds = ctx.bounds();
         let disabled = env
-            .get::<waterui_core::interaction::Disabled>()
+            .get::<waterui_interaction::interaction::Disabled>()
             .is_some_and(|disabled| renderer.read_signal(disabled.signal()));
         #[cfg(feature = "accessibility")]
         let mut claimed_naming_node = None;
@@ -410,11 +657,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         // would synthesize, which would otherwise take focus ahead of the
         // visible controls (a dialog's pointer-only scrim).
         #[cfg(feature = "accessibility")]
-        if matches!(effect.gesture, Gesture::Tap(_))
-            && !env
-                .get::<AccessibilityHidden>()
-                .is_some_and(AccessibilityHidden::is_hidden)
-        {
+        if matches!(effect.gesture, Gesture::Tap(_)) && !renderer.is_accessibility_hidden(env) {
             let has_role = env.get::<AccessibilityRole>().is_some();
             let has_scope = env.get::<ScopedAccessibilitySemantics<E>>().is_some();
             if !renderer.accessibility_scope_is_claimed(env) && (has_role || !has_scope) {
@@ -441,9 +684,13 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
                         AccessibilityNodeRole::Button,
                     ),
                 );
-                if let Some(label) =
-                    renderer.resolve_accessibility_label(env, effect.default_a11y_label.clone())
-                {
+                let combines = env_for_claim
+                    .get::<AccessibilityChildren>()
+                    .is_some_and(AccessibilityChildren::combines_descendants);
+                let default_label = (!combines)
+                    .then(|| content.accessibility_label(renderer))
+                    .flatten();
+                if let Some(label) = renderer.resolve_accessibility_label(env, default_label) {
                     node.set_label(label);
                 }
                 if let Some(value) = renderer.resolve_accessibility_value(env, None) {
@@ -530,21 +777,43 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         let group_id = renderer.gesture_group_id_for_identity(effect.gesture_group_identity);
         let captured_env = env.clone();
         let action = Rc::clone(&effect.action);
-        let mut layered_action: BoxedAction<()> = Box::new(move |runtime_env: &Environment| {
+        let layered_action: BoxedAction<()> = Box::new(move |runtime_env: &Environment| {
             let action_env = captured_env.layered_on(runtime_env);
-            action.borrow_mut()(&action_env);
+            action.borrow_mut()(&action_env)
         });
 
         if matches!(effect.gesture, Gesture::Tap(_))
-            && let Some(style) = env.get::<crate::theme::InteractionStyle>().cloned()
+            && let Some(chrome) = env.get::<crate::theme::Chrome>().cloned()
         {
             let interaction_key = InteractionKey::for_rc(&effect.action, 0);
-            let (interaction, press_slot, _) = renderer.bind_control_interaction_target(
+            let target = chrome.target(bounds);
+            let (_, press_slot, handles) = renderer.bind_live_chrome_target(
                 interaction_key.clone(),
-                bounds,
+                target,
                 env,
                 disabled,
+                &chrome,
             );
+            let state = renderer.reported_interaction_state(&interaction_key);
+            if effect.chrome_state.snapshot() != state {
+                effect.chrome_state.set(state);
+            }
+            let parts = crate::renderer::chrome::LiveChromeParts::ensure(
+                &mut effect.chrome.borrow_mut(),
+                &chrome,
+                &crate::renderer::chrome::ChromeContent::default(),
+                bounds,
+                state,
+                env,
+                &effect.chrome_state,
+            )
+            .clone();
+            handles.attach_live(Rc::clone(parts.chrome()));
+            // The surface below the composed control's own content, the
+            // optional content effect around it, and the interaction layers
+            // above it.
+            parts.push_below(renderer, ctx);
+            let content_scoped = parts.open_content_effect(renderer, ctx);
             // The claim parents the wrapped content's nodes for the walk, the
             // way a naming container's node parents its children's — without
             // it the content registers beside the claim and the synthesized
@@ -565,50 +834,78 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
                 // sees the key — FOCUSED would never reach
                 // `.interaction_state` reports or the focus ring.
                 renderer.register_accessibility_focus_link(&interaction_key, node_id);
-                renderer.drain_claim_scope(node_id, claim_env.as_ref().unwrap_or(env));
-                if claim_synthesized {
+                let resolved_claim_env = claim_env.as_ref().unwrap_or(env);
+                renderer.drain_claim_scope(node_id, resolved_claim_env);
+                if resolved_claim_env
+                    .get::<AccessibilityChildren>()
+                    .is_some_and(AccessibilityChildren::combines_descendants)
+                {
+                    renderer.combine_accessibility_descendants(node_id);
+                } else if claim_synthesized {
                     renderer.collapse_synthesized_claim(node_id);
                 }
             }
 
-            let state = renderer.reported_interaction_state(&interaction_key);
-            let color_signal = style.state_layer_color.resolve(env);
-            let color = renderer.read_signal(&color_signal);
-            let interaction =
-                local_interaction_state(interaction, renderer.current_hit_transform());
-            {
-                let theme = renderer.theme();
-                let layer_bounds = style.state_layer_bounds(ctx.bounds());
-                let radii = *style.state_layer_radii.resolve(state);
-                let ring =
-                    interaction_focus_ring(renderer, env, layer_bounds, radii, &style, state);
-                renderer.draw_context(ctx, |draw| {
-                    theme.draw_interaction_state_layer(
-                        draw,
-                        layer_bounds,
-                        radii,
-                        color,
-                        interaction,
-                    );
-                    if let Some((ring_bounds, ring_radii, color, width)) = ring {
-                        draw.stroke(
-                            kurbo::RoundedRect::from_rect(ring_bounds, ring_radii),
-                            kurbo::Stroke::new(width),
-                            color,
-                        );
-                    }
-                });
-            }
+            parts.close_content_effect(renderer, content_scoped);
+            parts.push_above(renderer, ctx);
 
             if !disabled {
-                renderer.register_interactive_pointer_target_with_keyboard(
+                Self::register_primary_tap_target(
+                    renderer,
+                    target,
                     bounds,
                     press_slot,
-                    style.keyboard_focusable,
-                    move |_renderer, _point, runtime_env| {
-                        layered_action(runtime_env);
-                        false
-                    },
+                    chrome.keyboard_focusable(),
+                    layered_action,
+                );
+            }
+            return;
+        }
+
+        if let Gesture::Tap(tap) = &effect.gesture
+            && tap.count().get() == 1
+            && tap.get_buttons() == waterui_interaction::gesture::PointerButtons::PRIMARY
+            && env
+                .get::<waterui_interaction::interaction::InteractionReport>()
+                .is_some()
+            && env.get::<crate::theme::Chrome>().is_none()
+        {
+            let interaction_key = InteractionKey::for_rc(&effect.action, 0);
+            #[cfg(feature = "accessibility")]
+            let focus_key = interaction_key.clone();
+            let (_state, press_slot, _handles) =
+                renderer.bind_reported_tap_target(interaction_key, bounds, env, disabled);
+            #[cfg(feature = "accessibility")]
+            if let Some(node_id) = claimed_naming_node {
+                renderer.push_accessibility_parent(node_id);
+            }
+            Self::render_gesture_content(renderer, env, content_env, scope_claimed, render_content);
+            #[cfg(feature = "accessibility")]
+            if claimed_naming_node.is_some() {
+                renderer.pop_accessibility_parent();
+            }
+            #[cfg(feature = "accessibility")]
+            if let Some(node_id) = claimed_naming_node {
+                renderer.register_accessibility_focus_link(&focus_key, node_id);
+                let resolved_claim_env = claim_env.as_ref().unwrap_or(env);
+                renderer.drain_claim_scope(node_id, resolved_claim_env);
+                if resolved_claim_env
+                    .get::<AccessibilityChildren>()
+                    .is_some_and(AccessibilityChildren::combines_descendants)
+                {
+                    renderer.combine_accessibility_descendants(node_id);
+                } else if claim_synthesized {
+                    renderer.collapse_synthesized_claim(node_id);
+                }
+            }
+            if !disabled {
+                Self::register_primary_tap_target(
+                    renderer,
+                    bounds,
+                    bounds,
+                    press_slot,
+                    true,
+                    layered_action,
                 );
             }
             return;
@@ -638,8 +935,14 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         }
         #[cfg(feature = "accessibility")]
         if let Some(node_id) = claimed_naming_node {
-            renderer.drain_claim_scope(node_id, claim_env.as_ref().unwrap_or(env));
-            if claim_synthesized {
+            let resolved_claim_env = claim_env.as_ref().unwrap_or(env);
+            renderer.drain_claim_scope(node_id, resolved_claim_env);
+            if resolved_claim_env
+                .get::<AccessibilityChildren>()
+                .is_some_and(AccessibilityChildren::combines_descendants)
+            {
+                renderer.combine_accessibility_descendants(node_id);
+            } else if claim_synthesized {
                 renderer.collapse_synthesized_claim(node_id);
             }
         }
@@ -691,22 +994,21 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
     /// When a scope exists that the tap did not claim, the activation is
     /// delegated to the scope's representative instead, and `None` returns.
     #[cfg(feature = "accessibility")]
+    #[cfg(hydrolysis_cherenkov)]
     pub(super) fn emit_gesture_observer_accessibility(
         renderer: &mut SemanticCore<E>,
         env: &Environment,
         effect: &GestureObserverEffect,
+        content: &RenderNode<E>,
     ) -> Option<GestureA11yClaim> {
         if !matches!(effect.gesture, Gesture::Tap(_)) {
             return None;
         }
         let disabled = env
-            .get::<waterui_core::interaction::Disabled>()
+            .get::<waterui_interaction::interaction::Disabled>()
             .is_some_and(|disabled| renderer.read_signal(disabled.signal()));
         // A hidden subtree publishes nothing, the claim included.
-        if env
-            .get::<AccessibilityHidden>()
-            .is_some_and(AccessibilityHidden::is_hidden)
-        {
+        if renderer.is_accessibility_hidden(env) {
             return None;
         }
         let has_role = env.get::<AccessibilityRole>().is_some();
@@ -732,9 +1034,13 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
                     AccessibilityNodeRole::Button,
                 ),
             );
-            if let Some(label) =
-                renderer.resolve_accessibility_label(env, effect.default_a11y_label.clone())
-            {
+            let combines = claim_env
+                .get::<AccessibilityChildren>()
+                .is_some_and(AccessibilityChildren::combines_descendants);
+            let default_label = (!combines)
+                .then(|| content.accessibility_label(renderer))
+                .flatten();
+            if let Some(label) = renderer.resolve_accessibility_label(env, default_label) {
                 node.set_label(label);
             }
             node.add_action(AccessibilityAction::Focus);
@@ -808,7 +1114,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
                         crate::num_cast::f64_as_f32(point.y)
                             - crate::num_cast::f64_as_f32(bounds.y0),
                     ));
-                    let hover_env = captured_env.layered_on(&env.extending(hover_event));
+                    let hover_env = captured_env.layered_on(&env.extending(State(hover_event)));
                     handler.borrow_mut().handle(&hover_env);
                     true
                 });
@@ -821,7 +1127,9 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
                     true
                 });
             }
-            _ => panic!("hydrolysis event variant is not supported"),
+            other => contract_violation!(
+                "hydrolysis event variant {other:?} is not supported; its handler is not registered"
+            ),
         }
         render_content(renderer);
     }
@@ -832,6 +1140,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
     /// registration and the preview/accessory slots travel with the target for
     /// the open presentation to mount. The node's environment travels with the
     /// target so the popup opens inside it (water-rs/hydrolysis#140).
+    #[cfg(feature = "menu")]
     pub(super) fn apply_context_menu(
         renderer: &mut Self,
         ctx: RenderContext,
@@ -840,14 +1149,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         render_content: impl FnOnce(&mut Self),
     ) {
         let bounds = ctx.bounds();
-        renderer.register_context_menu_target(
-            bounds,
-            value.items.clone(),
-            env,
-            value.dismiss_requests.clone(),
-            Rc::clone(&value.preview),
-            Rc::clone(&value.accessory),
-        );
+        renderer.register_context_menu_target(bounds, value, env);
         render_content(renderer);
     }
 
@@ -867,6 +1169,11 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
     ) {
         let bounds = renderer.resolve_window_rect(ctx.bounds());
         let presented = renderer.read_signal(&value.is_presented);
+        #[cfg(feature = "menu")]
+        let trigger_opacity = value
+            .presentations
+            .borrow()
+            .trigger_opacity_at(renderer.frame_instant);
         renderer
             .popup_menu
             .anchored_overlays
@@ -877,11 +1184,59 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
                 presented,
                 is_presented: value.is_presented.clone(),
                 placed_edge: value.placed_edge.clone(),
-                env: env.clone(),
-                builder: value.builder.clone(),
+                env: value.overlay_env(env),
+                builder: Rc::clone(&value.builder),
                 presentations: Rc::clone(&value.presentations),
                 marker: Rc::clone(&value.marker),
+                cover_trigger: false,
             });
+        #[cfg(feature = "menu")]
+        if trigger_opacity < 1.0 - 1e-4 {
+            let key = ScopeKey {
+                role: "anchored_trigger",
+                item: anchored_overlay_scope(&value.marker),
+            };
+            renderer.open_scope_with(
+                key,
+                Affine::IDENTITY,
+                f64_as_f32(trigger_opacity),
+                None,
+                Affine::IDENTITY,
+                ScopeDelta::RECORD_SPACE,
+                true,
+            );
+            render_content(renderer);
+            renderer.close_scope();
+            return;
+        }
+        render_content(renderer);
+    }
+
+    /// Report the sheet's presentation to the window's sheet stack and, when
+    /// it is the one on screen, register its modal layer for the post-flush
+    /// render pass; otherwise drop any retained layer so dismissal tears down
+    /// the sheet subtree cleanly.
+    pub(super) fn apply_sheet(
+        renderer: &mut Self,
+        env: &Environment,
+        value: &SheetEffect<E>,
+        render_content: impl FnOnce(&mut Self),
+    ) {
+        let presented = renderer.read_signal(value.sheet.is_presented());
+        let focus = renderer.hit_test.keyboard_focus.clone();
+        if renderer
+            .popup_menu
+            .sheet_stack
+            .report(&value.marker, &value.sheet, presented, focus)
+        {
+            renderer.popup_menu.front_sheet = Some(RegisteredSheet {
+                env: sheet_modal_environment(env, &value.sheet),
+                build_layer: Rc::clone(&value.build_layer),
+                content: Rc::clone(&value.content),
+            });
+        } else {
+            *value.content.borrow_mut() = None;
+        }
         render_content(renderer);
     }
 
@@ -891,6 +1246,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
     /// carries the modal environment — the node's environment plus the
     /// `ModalInteraction` scope that routes Escape to the dialog's cancel
     /// path — so the layer presents modal the moment it draws.
+    #[cfg(waterui_feature = "dialog")]
     pub(super) fn apply_dialog(
         renderer: &mut Self,
         env: &Environment,
@@ -906,6 +1262,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         {
             renderer.popup_menu.front_dialog = Some(RegisteredDialog {
                 env: dialog_modal_environment(env, &value.dialog),
+                build_layer: Rc::clone(&value.build_layer),
                 content: Rc::clone(&value.content),
             });
         }
@@ -971,28 +1328,29 @@ fn kind_clip_shape(kind: ShapeKind, bounds: kurbo::Rect) -> Option<RegularClipSh
             corner_height: corner,
         })
     };
-    let uniform = |radius: f32| rounded(f64::from(radius.clamp(0.0, 0.5)) * min_side);
-    // A fixed radius is already a length in points; only the
-    // half-shorter-side ceiling applies.
-    let fixed = |radius: f32| rounded(f64::from(radius.max(0.0)).min(min_side / 2.0));
+    let resolve_corner = |radius: CornerRadius| {
+        let limit = min_side / 2.0;
+        match (radius.as_points(), radius.as_fraction()) {
+            (Some(points), None) => f64::from(points).min(limit),
+            (None, Some(fraction)) => (f64::from(fraction) * min_side).min(limit),
+            _ => unreachable!("CornerRadius is either points or fraction"),
+        }
+    };
     match kind {
         ShapeKind::Rect => Some(RegularClipShape::Rect(bounds)),
-        ShapeKind::RoundedRect { corner_radius } => uniform(corner_radius),
-        ShapeKind::FixedRoundedRect { corner_radius } => fixed(corner_radius),
-        ShapeKind::Capsule => uniform(0.5),
+        ShapeKind::RoundedRect { radii } => {
+            radii.as_uniform().and_then(|r| rounded(resolve_corner(r)))
+        }
+        ShapeKind::Capsule => rounded(min_side / 2.0),
         // A circle is *inscribed* in the bounds, so only a square one is a
-        // rounded rect: elsewhere `uniform(0.5)` describes a stadium filling
+        // rounded rect: elsewhere `min_side / 2.0` describes a stadium filling
         // the bounds, which is what a capsule is and what a circle is not. The
         // fill path builds a real `kurbo::Circle`, and a clip that disagreed
         // with its own fill is the bug this guard closes.
-        ShapeKind::Circle if bounds.width() == bounds.height() => uniform(0.5),
+        ShapeKind::Circle if bounds.width() == bounds.height() => rounded(min_side / 2.0),
         // An ellipse is not a rounded rect, a non-square circle is not either,
         // and uneven corners need the path mask; all stay on the general route.
-        ShapeKind::Circle
-        | ShapeKind::Ellipse
-        | ShapeKind::UnevenRoundedRect { .. }
-        | ShapeKind::FixedUnevenRoundedRect { .. }
-        | ShapeKind::CustomPath => None,
+        ShapeKind::Circle | ShapeKind::Ellipse | ShapeKind::CustomPath => None,
     }
 }
 
@@ -1043,15 +1401,17 @@ mod clip_shape_tests {
         ));
     }
 
-    /// A fixed radius is a length in points: 12 stays 12 on a wide bar, and
+    /// A point radius is a length in points: 12 stays 12 on a wide bar, and
     /// only the half-shorter-side ceiling cuts it down.
     #[test]
     fn a_fixed_radius_clips_at_its_own_length_up_to_the_ceiling() {
+        use waterui_shape::{CornerRadii, CornerRadius};
+
         let wide = Rect::new(0.0, 0.0, 200.0, 50.0);
         assert!(matches!(
             kind_clip_shape(
-                ShapeKind::FixedRoundedRect {
-                    corner_radius: 12.0
+                ShapeKind::RoundedRect {
+                    radii: CornerRadii::uniform(CornerRadius::points(12.0)),
                 },
                 wide
             ),
@@ -1064,8 +1424,8 @@ mod clip_shape_tests {
         ));
         assert!(matches!(
             kind_clip_shape(
-                ShapeKind::FixedRoundedRect {
-                    corner_radius: 40.0
+                ShapeKind::RoundedRect {
+                    radii: CornerRadii::uniform(CornerRadius::points(40.0)),
                 },
                 wide
             ),
@@ -1081,14 +1441,13 @@ mod clip_shape_tests {
     /// Per-corner radii cannot be a uniform `RoundedRect` clip.
     #[test]
     fn a_fixed_uneven_kind_stays_on_the_path_mask() {
+        use waterui_shape::CornerRadii;
+
         let bounds = Rect::new(0.0, 0.0, 200.0, 100.0);
         assert!(
             kind_clip_shape(
-                ShapeKind::FixedUnevenRoundedRect {
-                    top_left: 0.0,
-                    top_right: 16.0,
-                    bottom_left: 0.0,
-                    bottom_right: 16.0,
+                ShapeKind::RoundedRect {
+                    radii: CornerRadii::new(0.0, 16.0, 0.0, 16.0),
                 },
                 bounds
             )
@@ -1211,14 +1570,14 @@ fn regular_rounded_rect(commands: &[PathCommand], bounds: kurbo::Rect) -> Option
         && approx_eq(*left_end_y, *y0 + *ry)
         && approx_eq(*top_left_cx, *x0 + *rx)
         && approx_eq(*top_left_cy, *y0 + *ry);
-    let angles_match = approx_eq(*top_right_start, -quarter_turn)
-        && approx_eq(*top_right_sweep, quarter_turn)
-        && approx_eq(*bottom_right_start, 0.0)
-        && approx_eq(*bottom_right_sweep, quarter_turn)
-        && approx_eq(*bottom_left_start, quarter_turn)
-        && approx_eq(*bottom_left_sweep, quarter_turn)
-        && approx_eq(*top_left_start, core::f32::consts::PI)
-        && approx_eq(*top_left_sweep, quarter_turn);
+    let angles_match = approx_eq(top_right_start.to_radians(), -quarter_turn)
+        && approx_eq(top_right_sweep.to_radians(), quarter_turn)
+        && approx_eq(bottom_right_start.to_radians(), 0.0)
+        && approx_eq(bottom_right_sweep.to_radians(), quarter_turn)
+        && approx_eq(bottom_left_start.to_radians(), quarter_turn)
+        && approx_eq(bottom_left_sweep.to_radians(), quarter_turn)
+        && approx_eq(top_left_start.to_radians(), core::f32::consts::PI)
+        && approx_eq(top_left_sweep.to_radians(), quarter_turn);
     if !uniform_radii
         || !geometry_matches
         || !angles_match
@@ -1263,7 +1622,7 @@ fn approx_eq(left: f32, right: f32) -> bool {
 
 #[cfg(test)]
 mod regular_clip_tests {
-    use waterui_shape::{Path, Rectangle, RoundedRectangle, Shape as _, UnevenRoundedRectangle};
+    use waterui_shape::{CornerRadii, CornerRadius, Path, Rectangle, RoundedRectangle, Shape as _};
 
     use super::*;
 
@@ -1288,7 +1647,10 @@ mod regular_clip_tests {
             rect,
             corner_width,
             corner_height,
-        }) = regular_clip_shape(&RoundedRectangle::new(0.1).path(), BOUNDS)
+        }) = regular_clip_shape(
+            &RoundedRectangle::new(CornerRadius::fraction(0.1)).path(),
+            BOUNDS,
+        )
         else {
             panic!("uniform rounded rectangle must use the regular clip route");
         };
@@ -1312,7 +1674,10 @@ mod regular_clip_tests {
             corner_width,
             corner_height,
             ..
-        }) = regular_clip_shape(&RoundedRectangle::new(0.5).path(), BOUNDS)
+        }) = regular_clip_shape(
+            &RoundedRectangle::new(CornerRadius::fraction(0.5)).path(),
+            BOUNDS,
+        )
         else {
             panic!("a fully-rounded rectangle must use the regular clip route");
         };
@@ -1325,7 +1690,13 @@ mod regular_clip_tests {
     fn leaves_uneven_and_custom_paths_on_the_path_mask_route() {
         assert_eq!(
             regular_clip_shape(
-                &UnevenRoundedRectangle::new(0.1, 0.2, 0.3, 0.4).path(),
+                &RoundedRectangle::new(CornerRadii::new(
+                    CornerRadius::fraction(0.1),
+                    CornerRadius::fraction(0.2),
+                    CornerRadius::fraction(0.3),
+                    CornerRadius::fraction(0.4),
+                ))
+                .path(),
                 BOUNDS,
             ),
             None

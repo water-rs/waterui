@@ -6,6 +6,7 @@ use cherenkov::FrameStats;
 use objc2_metal::{MTLResource, MTLStorageMode};
 use rustc_hash::FxHashMap;
 
+use super::demand::is_persistent;
 use crate::render::composition as report;
 use crate::render::lower::{PipelineKind, ShaderVariant, Target};
 use crate::render::{Bind1Key, ScratchTarget, SurfaceState, create_target, make_bind1};
@@ -145,7 +146,6 @@ fn tile_module(device: &wgpu::Device, metallib: &'static [u8]) -> wgpu::ShaderMo
             .map(|name| wgpu::PassthroughShaderEntryPoint {
                 name: Cow::Borrowed(name),
                 workgroup_size: (0, 0, 0),
-                workgroup_memory_sizes: std::borrow::Cow::Borrowed(&[]),
             })
             .collect();
     for target in 0..SLOTS {
@@ -157,7 +157,6 @@ fn tile_module(device: &wgpu::Device, metallib: &'static [u8]) -> wgpu::ShaderMo
             entries.push(wgpu::PassthroughShaderEntryPoint {
                 name: Cow::Owned(format!("tile_{target}_{source}")),
                 workgroup_size: (0, 0, 0),
-                workgroup_memory_sizes: std::borrow::Cow::Borrowed(&[]),
             });
         }
     }
@@ -308,7 +307,7 @@ fn note(
 pub struct Resources<'a> {
     pub device: &'a wgpu::Device,
     pub layout: &'a wgpu::PipelineLayout,
-    pub layout1: &'a wgpu::BindGroupLayout,
+    pub group1: &'a crate::render::Group1,
     pub dummy: &'a wgpu::TextureView,
     pub bind0: &'a wgpu::BindGroup,
     pub images: &'a FxHashMap<u64, crate::render::GpuImage>,
@@ -380,7 +379,7 @@ pub fn encode(
                 stats.bind_groups_created += 1;
                 make_bind1(
                     resources.device,
-                    resources.layout1,
+                    resources.group1,
                     resources.dummy,
                     None,
                     None,
@@ -424,9 +423,13 @@ pub fn encode(
         stats.draws += u32::try_from(surf.draw_demand.pass(first_output.pass).rectangles().len())
             .expect("damage rectangle count");
     }
+    let persistent = is_persistent(output.target);
     let load = surf.frame.passes[first_output.pass]
         .clear
-        .filter(|_| partial_clear.is_none())
+        .filter(|_| {
+            partial_clear.is_none()
+                && (!persistent || !surf.draw_demand.pass(first_output.pass).is_empty())
+        })
         .map_or(wgpu::LoadOp::Load, |c| {
             wgpu::LoadOp::Clear(wgpu::Color {
                 r: f64::from(c[0]),
@@ -531,7 +534,7 @@ pub fn encode(
         pass.set_bind_group(
             0,
             resources.bind0,
-            &[(surf.globals_base + u32::try_from(op.pass).unwrap()) * 256],
+            &[(surf.globals_base + u32::try_from(op.pass).expect("pass index")) * 256],
         );
         for (range, source) in canonical.ranges.iter().zip(&op.sources) {
             let variant = match range.variant {
@@ -586,7 +589,7 @@ pub fn encode(
                     stats.bind_groups_created += 1;
                     make_bind1(
                         resources.device,
-                        resources.layout1,
+                        resources.group1,
                         resources.dummy,
                         None,
                         None,

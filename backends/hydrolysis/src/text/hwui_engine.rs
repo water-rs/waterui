@@ -11,14 +11,16 @@ use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
 
+use cherenkov_record::kurbo::{Affine, Rect};
 use waterui_core::layout::HorizontalAlignment;
-use waterui_graphics::draw::kurbo::{Affine, Rect};
 
 use crate::hwui::HwuiError;
 use crate::hwui::text::{
     HwuiTextLayout, PlatformText, ShapeRequest, TextAlignment, TextLayoutIds, TextRun,
 };
 use crate::renderer::{FrameWorkCounters, Recording};
+use cherenkov_record::Paint;
+use nami::Computed;
 
 use super::engine::{FontFamilyResolution, TextEngine};
 use super::input::{ResolvedFontSpec, ResolvedTextLayoutInput};
@@ -58,10 +60,9 @@ impl<P: PlatformText> HwuiTextEngine<P> {
     /// Shapes `input` through the platform — one `shape` call per miss, with
     /// the line limit and ellipsis owned by the platform layout.
     ///
-    /// # Panics
-    /// Panics when the platform refuses the shape or returns a malformed
-    /// reply: a text the platform cannot lay out is a programmer error,
-    /// never a blank fallback.
+    /// When the platform refuses the shape, returns a malformed reply or
+    /// every layout id is live, the failure is logged and the empty layout
+    /// stands in: the text is not drawn and the frame continues.
     fn shape_platform(
         &self,
         input: &ResolvedTextLayoutInput,
@@ -89,7 +90,10 @@ impl<P: PlatformText> HwuiTextEngine<P> {
         let request = {
             let mut literal = ShapeRequest::new(&input.plain, &runs, default_style);
             literal.set_locale(&input.locale);
-            literal.set_max_width(max_width);
+            // Layout containers (such as `HStack`'s max-width probe) pass
+            // `Some(f32::INFINITY)` for unconstrained horizontal measurement;
+            // normalize non-finite widths to `None` (`UNBOUNDED`) like Parley.
+            literal.set_max_width(max_width.filter(|width| width.is_finite()));
             literal.set_max_lines(max_lines.map(NonZeroUsize::get));
             literal.set_ellipsis(max_lines.is_some());
             literal.set_alignment(if input.alignment == HorizontalAlignment::Leading {
@@ -103,8 +107,12 @@ impl<P: PlatformText> HwuiTextEngine<P> {
             literal.set_strict_families(self.family_resolution.is_strict());
             literal
         };
-        HwuiTextLayout::shape(&self.provider, &self.ids, &request)
-            .unwrap_or_else(|error: HwuiError| panic!("HWUI text shaping failed: {error}"))
+        HwuiTextLayout::shape(&self.provider, &self.ids, &request).unwrap_or_else(
+            |error: HwuiError| {
+                tracing::error!(%error, "HWUI text shaping failed; the text is not drawn");
+                HwuiTextLayout::empty()
+            },
+        )
     }
 }
 
@@ -162,6 +170,7 @@ impl<P: PlatformText> TextEngine for HwuiTextEngine<P> {
         layout: &Self::Layout,
         max_lines: Option<usize>,
         x_shift: f32,
+        paint: Option<&Computed<Paint>>,
         scene: &mut Recording,
         _counters: &mut FrameWorkCounters,
     ) {
@@ -183,7 +192,19 @@ impl<P: PlatformText> TextEngine for HwuiTextEngine<P> {
                     .sum::<f64>();
                 Rect::new(bounds.x0, bounds.y0, bounds.x1, bottom)
             });
-        scene.draw_platform_text(resource, Affine::translate((f64::from(x_shift), 0.0)), clip);
+        scene.draw_platform_text(
+            resource,
+            Affine::translate((f64::from(x_shift), 0.0)),
+            clip,
+            paint,
+        );
+    }
+
+    fn platform_text(
+        &self,
+        layout: &Self::Layout,
+    ) -> Option<Arc<crate::hwui::text::TextLayoutResource>> {
+        layout.resource()
     }
 
     /// The engine holds no shape or ink caches of its own — [`TextService`]

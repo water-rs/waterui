@@ -1,6 +1,7 @@
 //! Framework channel resolution and persisted dependency selection.
 
 use std::{
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     fmt,
     path::{Path, PathBuf},
@@ -10,6 +11,7 @@ use std::{
 use crate::project::Project;
 use crate::project_model::apple_targets::{APPLE_PLATFORMS, AppleDeploymentTargets, AppleVersion};
 use crate::project_model::facts::{Disk, Fact, Facts, InputFiles, Scope};
+use crate::self_update::cli_update_command;
 use crate::toolchain::{Host, git};
 use cargo_lock::{Dependency as LockedDependency, Lockfile};
 use cargo_toml::{Dependency, DependencyDetail, PatchSet};
@@ -26,8 +28,8 @@ use git_tree::FrameworkTree;
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum FrameworkChannel {
-    /// The integration branch, resolved to an exact compilation-checked
-    /// commit; the Apple backend's `dev` HEAD resolves the same way.
+    /// The `main` branch (`dev` channel), resolved to an exact compilation-checked
+    /// commit.
     Dev,
     /// An immutable revision certified by the complete nightly suite,
     /// including the backend pin the suite's certification records.
@@ -433,12 +435,14 @@ impl ResolvedFramework {
         project_root: &Path,
     ) -> Result<Self> {
         if let Some(framework) = manifest.framework() {
-            return framework.clone().validated().map_err(|error| {
+            let framework = framework.clone().validated().map_err(|error| {
                 eyre!(
                     "Water.toml records a framework selection waterui-cli {} cannot scaffold: {error:#}",
                     env!("CARGO_PKG_VERSION")
                 )
-            });
+            })?;
+            framework.validate_cli(facts.host())?;
+            return Ok(framework);
         }
         let Some(waterui_path) = &manifest.waterui_path() else {
             bail!(
@@ -496,7 +500,7 @@ impl ResolvedFramework {
     /// `Result` in hand — the scaffold's `minSdk` above all. A framework that
     /// reaches a template context has passed here, so a template accessor
     /// failing on it is an internal invariant, not an input error.
-    fn validated(mut self) -> Result<Self> {
+    pub(crate) fn validated(mut self) -> Result<Self> {
         require_framework_members(&self.metadata, &self.origin())?;
         self.android_min_api_level()?;
         self.android_gradle_version()?;
@@ -543,7 +547,34 @@ impl ResolvedFramework {
             };
             validate_installed_cli(host, minimum, &update)?;
         }
-        Ok(())
+        let contract = backend_contract(&self.metadata)?;
+        let cli_update = match &self.source {
+            Source::Stable { .. } => latest_registry_cli_update(),
+            Source::Dev { .. } | Source::Nightly { .. } | Source::Local { .. } => {
+                checkout_cli_update()
+            }
+        };
+        validate_backend_contract_version(
+            host,
+            contract,
+            &cli_update,
+            &self.framework_update_hint(),
+        )
+    }
+
+    /// The user-facing remedy to update the pinned framework for this selection's channel.
+    fn framework_update_hint(&self) -> String {
+        match &self.source {
+            Source::Stable { .. } => framework_update_hint_for_channel(FrameworkChannel::Stable),
+            Source::Dev { .. } => framework_update_hint_for_channel(FrameworkChannel::Dev),
+            Source::Nightly { .. } => framework_update_hint_for_channel(FrameworkChannel::Nightly),
+            Source::Local { root } => local_checkout_update_hint(root),
+        }
+    }
+
+    pub(crate) fn has_scaffold(&self, name: &str) -> bool {
+        self.scaffold.contains_key(&format!("{name}-version"))
+            || self.experimental_packages.contains_key(name)
     }
 
     pub(crate) fn scaffold_value(&self, key: &str) -> &str {
@@ -584,6 +615,26 @@ impl ResolvedFramework {
     #[must_use]
     pub const fn rust_version(&self) -> Option<&cargo_toml::SemVer> {
         self.rust_version.as_ref()
+    }
+
+    /// Features the selected framework requires for the native demo scaffold.
+    /// Revisions predating feature-gated controls declare no additional features.
+    pub(crate) fn scaffold_features(&self) -> Result<Vec<&str>> {
+        let Some(value) = self.metadata.get("scaffold-features") else {
+            return Ok(Vec::new());
+        };
+        value
+            .as_array()
+            .ok_or_else(|| eyre!("package.metadata.waterui.scaffold-features must be an array"))?
+            .iter()
+            .map(|feature| {
+                feature.as_str().ok_or_else(|| {
+                    eyre!(
+                        "package.metadata.waterui.scaffold-features entries must be feature names"
+                    )
+                })
+            })
+            .collect()
     }
 
     /// The canonical path `member` occupies inside the framework tree —
@@ -901,7 +952,7 @@ impl ResolvedFramework {
 
     /// The framework manifest the selection's metadata was read from, as a
     /// diagnostic names it.
-    fn origin(&self) -> String {
+    pub(crate) fn origin(&self) -> String {
         match &self.source {
             Source::Stable { release, .. } => release.as_ref().map_or_else(
                 || "the stable framework manifest".to_owned(),
@@ -1278,13 +1329,12 @@ impl ResolvedFramework {
             .metadata
             .get(KEY)
             .and_then(toml::Value::as_table)
-            .map(|table| {
+            .map_or_default(|table| {
                 table
                     .iter()
                     .filter_map(|(name, path)| path.as_str().map(|path| (name.as_str(), path)))
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         if reexported.is_empty() {
             return Ok(());
         }
@@ -1591,7 +1641,7 @@ impl ResolvedFramework {
                     seeded.lock_path.display()
                 )
             })?;
-        validate_resolved_cli(host, &metadata)?;
+        validate_resolved_cli(host, &metadata, Some(self))?;
         self.validate_public_api_dependencies(&metadata)?;
         if !allow_new {
             for package in &metadata.packages {
@@ -1988,13 +2038,11 @@ impl ResolvedFramework {
         } else {
             BTreeMap::new()
         };
-        if let Some(minimum) = &minimum_cli_version {
-            let update = match channel {
-                FrameworkChannel::Stable => registry_cli_update(minimum),
-                FrameworkChannel::Dev | FrameworkChannel::Nightly => checkout_cli_update(),
-            };
-            validate_installed_cli(host, minimum, &update)?;
-        }
+        let origin = certification.as_ref().map_or_else(
+            || format!("the {channel} framework {repository}@{revision}"),
+            |certification| format!("the {channel} framework {}", certification.tag),
+        );
+        validate_channel_metadata(host, channel, &origin, &metadata)?;
 
         let submodule_repositories = channel_submodule_repositories(host, tree, channel).await?;
 
@@ -2349,12 +2397,19 @@ impl CliFloor {
     }
 
     /// The checkout's root manifest at `root`, parsed, once its declared
-    /// floor admits the running CLI.
+    /// floor and backend contract admit the running CLI.
     fn checked_manifest(&self, files: &mut dyn InputFiles, root: &Path) -> Result<toml::Value> {
         let manifest: toml::Value = toml::from_slice(&checkout_file(files, root, "Cargo.toml")?)?;
-        if let Some(minimum) = minimum_cli_version(&framework_metadata(&manifest)?)? {
-            validate_installed_cli(&self.host, &minimum, &checkout_cli_update())?;
-        }
+        let metadata = framework_metadata(&manifest)?;
+        let checkout_cli = checkout_cli_update();
+        validate_framework_metadata(
+            &self.host,
+            &metadata,
+            &format!("the WaterUI checkout at {}", root.display()),
+            |_| checkout_cli.clone(),
+            &checkout_cli,
+            &local_checkout_update_hint(root),
+        )?;
         Ok(manifest)
     }
 }
@@ -2768,6 +2823,7 @@ pub(crate) const FRAMEWORK_MEMBERS: &[FrameworkMember] = &[APPLE_BACKEND, HYDROL
 const FRAMEWORK_PACKAGES: &[&str] = &[
     "waterui",
     "waterui-core",
+    "waterui-dylib",
     "waterui-testing",
     "waterui-locale",
     "waterui-browser-cef",
@@ -2810,7 +2866,8 @@ fn framework_metadata(manifest: &toml::Value) -> Result<toml::Table> {
 }
 
 /// The scaffold facts the framework manifest itself declares: each
-/// `scaffold-packages` entry's requirement from `[workspace.dependencies]` —
+/// `scaffold-packages` entry's requirement — its `scaffold-pins` entry, else
+/// its `[workspace.dependencies]` one —
 /// `{name}-version`, plus `{name}-git` and `{name}-rev` when the requirement
 /// pins a repository — and every backend coordinate — `{name}-backend-url`,
 /// plus the `{name}-backend-version` of a backend pinned by release or the
@@ -2829,6 +2886,9 @@ fn framework_scaffold(manifest: &toml::Value) -> Result<BTreeMap<String, String>
         .and_then(|workspace| workspace.get("dependencies"))
         .and_then(toml::Value::as_table)
         .ok_or_else(|| eyre!("framework manifest has no [workspace.dependencies]"))?;
+    let pins = metadata
+        .get("scaffold-pins")
+        .and_then(toml::Value::as_table);
     let packages = metadata
         .get("scaffold-packages")
         .and_then(toml::Value::as_array)
@@ -2840,13 +2900,22 @@ fn framework_scaffold(manifest: &toml::Value) -> Result<BTreeMap<String, String>
         let name = package.as_str().ok_or_else(|| {
             eyre!("package.metadata.waterui.scaffold-packages entries must be crate names")
         })?;
-        let dependency = workspace.get(name).ok_or_else(|| {
-            eyre!("scaffold package {name} has no [workspace.dependencies] requirement")
-        })?;
+        // A package no member links is declared only as a pin.
+        let dependency = pins
+            .and_then(|pins| pins.get(name))
+            .or_else(|| workspace.get(name))
+            .ok_or_else(|| {
+                eyre!(
+                    "scaffold package {name} has no scaffold-pins or [workspace.dependencies] \
+                     requirement"
+                )
+            })?;
         let requirement = dependency
             .as_str()
             .or_else(|| dependency.get("version").and_then(toml::Value::as_str))
-            .ok_or_else(|| eyre!("workspace.dependencies.{name} declares no version"))?;
+            .ok_or_else(|| {
+                eyre!("the requirement of scaffold package {name} declares no version")
+            })?;
         scaffold.insert(format!("{name}-version"), requirement.to_owned());
         // A scaffold package pinned from git keeps that source: a bare
         // `{name}-version` cannot express the commit the framework builds
@@ -2855,11 +2924,8 @@ fn framework_scaffold(manifest: &toml::Value) -> Result<BTreeMap<String, String>
             let revision = dependency
                 .get("rev")
                 .and_then(toml::Value::as_str)
-                .ok_or_else(|| {
-                    eyre!("workspace.dependencies.{name} must pin an immutable Git revision")
-                })?;
-            validate_revision(revision)
-                .wrap_err_with(|| format!("workspace.dependencies.{name}.rev"))?;
+                .ok_or_else(|| eyre!("{name} must pin an immutable Git revision"))?;
+            validate_revision(revision).wrap_err_with(|| format!("{name} rev"))?;
             scaffold.insert(format!("{name}-git"), git.to_owned());
             scaffold.insert(format!("{name}-rev"), revision.to_owned());
         }
@@ -2949,6 +3015,27 @@ pub(crate) fn manifest_rust_version(manifest: &toml::Value) -> Result<Option<car
         .transpose()
 }
 
+/// The backend-crate contract generated by this CLI's templates.
+///
+/// `[package.metadata.waterui].backend-contract` declares the integer contract
+/// a framework revision builds against. Raise both in the same commit when a
+/// change to generated backend crates breaks older framework revisions.
+pub(crate) const BACKEND_CONTRACT: u64 = 2;
+
+/// The backend contract a `package.metadata.waterui` metadata table declares.
+///
+/// A framework without `backend-contract` predates the declaration and is
+/// older than every contract (`0`).
+fn backend_contract(metadata: &toml::Table) -> Result<u64> {
+    let Some(value) = metadata.get("backend-contract") else {
+        return Ok(0);
+    };
+    value
+        .as_integer()
+        .and_then(|contract| u64::try_from(contract).ok())
+        .ok_or_else(|| eyre!("invalid package.metadata.waterui.backend-contract"))
+}
+
 /// The CLI floor a `package.metadata.waterui` metadata table declares —
 /// read the same way from a checked-out root manifest and from a
 /// certification's `metadata` table.
@@ -2976,6 +3063,96 @@ fn registry_cli_update(minimum: &cargo_toml::SemVer) -> String {
     format!(
         "cargo install {} --version '>={minimum}' --locked",
         env!("CARGO_PKG_NAME")
+    )
+}
+
+fn latest_registry_cli_update() -> String {
+    format!("cargo install {} --locked", env!("CARGO_PKG_NAME"))
+}
+
+fn framework_update_hint_for_channel(channel: FrameworkChannel) -> String {
+    match channel {
+        FrameworkChannel::Dev => "Update the framework: `water channel dev`.".to_owned(),
+        FrameworkChannel::Nightly => "Update the framework: `water channel nightly`.".to_owned(),
+        FrameworkChannel::Stable => {
+            "Update the framework: `water channel stable` (or switch with `water channel dev`)."
+                .to_owned()
+        }
+    }
+}
+
+fn local_checkout_update_hint(root: &Path) -> String {
+    format!(
+        "Update the local framework checkout at {} (or switch with `water channel dev`).",
+        root.display()
+    )
+}
+
+fn validate_backend_contract_version(
+    host: &Host,
+    contract: u64,
+    cli_update: &str,
+    framework_update: &str,
+) -> Result<()> {
+    match contract.cmp(&BACKEND_CONTRACT) {
+        Ordering::Equal => Ok(()),
+        Ordering::Less => {
+            let declared = if contract == 0 {
+                "none (older than contract 1)".to_owned()
+            } else {
+                contract.to_string()
+            };
+            bail!(
+                "This WaterUI framework declares backend-contract {declared}, which is older than the backend templates waterui-cli {} generates (backend-contract {BACKEND_CONTRACT}).\n{framework_update}",
+                env!("CARGO_PKG_VERSION"),
+            );
+        }
+        Ordering::Greater => {
+            let update = cli_update_command(host, cli_update);
+            bail!(
+                "This WaterUI framework declares backend-contract {contract}, which is newer than the backend templates waterui-cli {} generates (backend-contract {BACKEND_CONTRACT}).\nUpdate the CLI: {update}\nThen verify the installed version with `water --version`.",
+                env!("CARGO_PKG_VERSION"),
+            );
+        }
+    }
+}
+
+fn validate_framework_metadata(
+    host: &Host,
+    metadata: &toml::Table,
+    origin: &str,
+    cli_update_for_minimum: impl FnOnce(&cargo_toml::SemVer) -> String,
+    cli_update_for_contract: &str,
+    framework_update: &str,
+) -> Result<()> {
+    if let Some(minimum) = minimum_cli_version(metadata)? {
+        validate_installed_cli(host, &minimum, &cli_update_for_minimum(&minimum))?;
+    }
+    require_framework_members(metadata, origin)?;
+    let contract = backend_contract(metadata)?;
+    validate_backend_contract_version(host, contract, cli_update_for_contract, framework_update)
+}
+
+fn validate_channel_metadata(
+    host: &Host,
+    channel: FrameworkChannel,
+    origin: &str,
+    metadata: &toml::Table,
+) -> Result<()> {
+    let cli_update_for_contract = match channel {
+        FrameworkChannel::Stable => latest_registry_cli_update(),
+        FrameworkChannel::Dev | FrameworkChannel::Nightly => checkout_cli_update(),
+    };
+    validate_framework_metadata(
+        host,
+        metadata,
+        origin,
+        |minimum| match channel {
+            FrameworkChannel::Stable => registry_cli_update(minimum),
+            FrameworkChannel::Dev | FrameworkChannel::Nightly => checkout_cli_update(),
+        },
+        &cli_update_for_contract,
+        &framework_update_hint_for_channel(channel),
     )
 }
 
@@ -3079,31 +3256,52 @@ pub(crate) async fn local_checkout_members(
 pub(crate) fn validate_resolved_cli(
     host: &crate::toolchain::Host,
     metadata: &cargo_metadata::Metadata,
+    framework: Option<&ResolvedFramework>,
 ) -> Result<()> {
+    use serde_json::Value;
+
     for package in metadata
         .packages
         .iter()
         .filter(|package| package.name.as_str() == "waterui")
     {
-        let Some(value) = package
-            .metadata
-            .get("waterui")
-            .and_then(|metadata| metadata.get("minimum-cli-version"))
-        else {
-            continue;
-        };
-        let minimum: cargo_toml::SemVer = serde_json::from_value(value.clone())
-            .wrap_err("invalid package.metadata.waterui.minimum-cli-version")?;
         let source = package
             .source
             .as_ref()
             .map(|source| source.repr.parse::<cargo_lock::SourceId>())
             .transpose()?;
-        let update = match source {
-            Some(source) if !source.is_git() => registry_cli_update(&minimum),
+        let waterui_metadata = package.metadata.get("waterui");
+        if let Some(value) = waterui_metadata.and_then(|meta| meta.get("minimum-cli-version")) {
+            let minimum: cargo_toml::SemVer = serde_json::from_value(value.clone())
+                .wrap_err("invalid package.metadata.waterui.minimum-cli-version")?;
+            let update = match &source {
+                Some(source) if !source.is_git() => registry_cli_update(&minimum),
+                Some(_) | None => checkout_cli_update(),
+            };
+            validate_installed_cli(host, &minimum, &update)?;
+        }
+        let contract = match waterui_metadata.and_then(|meta| meta.get("backend-contract")) {
+            None | Some(Value::Null) => 0,
+            Some(value) => value
+                .as_u64()
+                .ok_or_else(|| eyre!("invalid package.metadata.waterui.backend-contract"))?,
+        };
+        let cli_update = match &source {
+            Some(source) if !source.is_git() => latest_registry_cli_update(),
             Some(_) | None => checkout_cli_update(),
         };
-        validate_installed_cli(host, &minimum, &update)?;
+        let framework_update = framework.map_or_else(
+            || match &source {
+                Some(source) if !source.is_git() => {
+                    framework_update_hint_for_channel(FrameworkChannel::Stable)
+                }
+                Some(_) => framework_update_hint_for_channel(FrameworkChannel::Dev),
+                None => "Update the local framework checkout (or switch with `water channel dev`)."
+                    .to_owned(),
+            },
+            ResolvedFramework::framework_update_hint,
+        );
+        validate_backend_contract_version(host, contract, &cli_update, &framework_update)?;
     }
     Ok(())
 }
@@ -3452,6 +3650,7 @@ pub(crate) mod test_fixtures {
             minimum_cli_version: None,
             rust_version: None,
             metadata: toml::toml! {
+                backend-contract = 2
                 apple-deployment-targets = { macos = "26.0", ios = "26.0", tvos = "26.0", watchos = "26.0", visionos = "2.5" }
                 web-frontend-apple-deployment-targets = { macos = "27.0", ios = "27.0", tvos = "27.0", watchos = "27.0", visionos = "27.0" }
                 android-min-api-level = 33
@@ -3499,7 +3698,7 @@ pub(crate) mod test_fixtures {
             ),
             (
                 "waterui-winui".to_owned(),
-                experimental("0.1.0", "https://github.com/water-rs/waterui-winui", 'e'),
+                experimental("0.1.0", "https://github.com/water-rs/winui-backend", 'e'),
             ),
         ])
     }
@@ -3556,6 +3755,7 @@ pub(crate) mod test_fixtures {
             minimum_cli_version: None,
             rust_version: None,
             metadata: toml::toml! {
+                backend-contract = 2
                 apple-deployment-targets = { macos = "26.0", ios = "26.0", tvos = "26.0", watchos = "26.0", visionos = "2.5" }
                 web-frontend-apple-deployment-targets = { macos = "27.0", ios = "27.0", tvos = "27.0", watchos = "27.0", visionos = "27.0" }
                 android-min-api-level = 33
@@ -3701,6 +3901,43 @@ pub(crate) mod test_fixtures {
         Ok(())
     }
 
+    /// A complete local framework checkout workspace carrying `waterui` at the
+    /// root plus minimal `backends/apple` and `backends/hydrolysis` members so
+    /// `Project::create` and `Project::open` resolve entirely offline.
+    pub fn write_local_checkout_workspace(root: &Path) -> std::io::Result<()> {
+        write_local_checkout(root)?;
+        let manifest_path = root.join("Cargo.toml");
+        let mut manifest: toml_edit::DocumentMut = std::fs::read_to_string(&manifest_path)?
+            .parse()
+            .expect("checkout manifest parses");
+        for feature in ["image", "video"] {
+            if manifest
+                .get("features")
+                .and_then(toml_edit::Item::as_table)
+                .and_then(|table| table.get(feature))
+                .is_none()
+            {
+                manifest["features"][feature] = toml_edit::value(toml_edit::Array::new());
+            }
+        }
+        std::fs::write(&manifest_path, manifest.to_string())?;
+        std::fs::create_dir_all(root.join("src"))?;
+        std::fs::write(root.join("src/lib.rs"), "")?;
+        write_vendor_stub(
+            &root.join("utils/dylib"),
+            "waterui-dylib",
+            &["image", "video"],
+        );
+        write_vendor_stub(
+            &root.join("backends/apple"),
+            "waterui-apple",
+            &["map", "video", "webview"],
+        );
+        write_vendor_stub(&root.join("backends/hydrolysis"), "hydrolysis", &[]);
+        git_commit_all(root, "stage member crates")?;
+        Ok(())
+    }
+
     /// A checkout whose manifest declares no `apple-backend-path` — a
     /// revision from before the backend's return, carrying no native Apple
     /// crate.
@@ -3769,14 +4006,14 @@ pub(crate) mod test_fixtures {
 }
 
 async fn resolve_dev(host: &Host, repository: &str, slug: &str) -> Result<String> {
-    gated_dev_head(host, repository, slug, "dev.yml", "framework").await
+    gated_dev_head(host, repository, slug, "ci.yml", "framework").await
 }
 
 /// A `dev` selection pinned to an exact commit: `rev` names a commit of the
-/// integration branch's own history, verified against the branch's head
-/// through the fetched git history. Anything
-/// else — a fork commit, another branch's tip, a commit `dev` never merged —
-/// is not dev history and cannot stand in for the channel.
+/// `main` trunk history, verified against `main`'s head through the fetched git
+/// history. Anything else — a fork commit, another branch's tip, a commit
+/// `main` never merged — is not trunk history and cannot stand in for the
+/// channel.
 async fn resolve_dev_at(
     host: &Host,
     repository: &str,
@@ -3787,7 +4024,7 @@ async fn resolve_dev_at(
     let tree = FrameworkTree::fetch(host, repository, rev).await?;
     tree.ensure_dev_ancestor(host).await?;
     let revision = &tree.revision;
-    if !gate_passed(host, slug, "dev.yml", revision).await? {
+    if !gate_passed(host, slug, "ci.yml", revision).await? {
         bail!("no successful dev gate run exists for --rev {revision}");
     }
     Ok(tree)
@@ -3803,10 +4040,10 @@ fn validate_rev(rev: &str) -> Result<()> {
     Ok(())
 }
 
-/// The `dev` branch head of `repository` — the tip `git ls-remote` reports.
+/// The `main` branch head of `repository` — the tip `git ls-remote` reports.
 async fn remote_dev_head(host: &Host, repository: &str, what: &str) -> Result<String> {
     let output = git::command(host)?
-        .args(["ls-remote", repository, "refs/heads/dev"])
+        .args(["ls-remote", repository, "refs/heads/main"])
         .output()
         .await?;
     if !output.status.success() {
@@ -3818,20 +4055,20 @@ async fn remote_dev_head(host: &Host, repository: &str, what: &str) -> Result<St
     let revision = std::str::from_utf8(&output.stdout)?
         .split_whitespace()
         .next()
-        .ok_or_else(|| eyre!("{what} repository has no dev branch"))?
+        .ok_or_else(|| eyre!("{what} repository has no main branch"))?
         .to_owned();
     validate_revision(&revision)?;
     Ok(revision)
 }
 
-/// Whether `revision` carries a successful `gate` run on `dev` — the query
-/// behind the channel's promise that a resolved commit passed its
+/// Whether `revision` carries a successful `gate` run on `main` — the query
+/// behind the `dev` channel's promise that a resolved commit passed its
 /// compilation gate. `event=push` scopes the run to the branch itself: a
 /// pull-request run on the same commit is not the gate.
 async fn gate_passed(host: &Host, slug: &str, gate: &str, revision: &str) -> Result<bool> {
     let response = fetch(
         host,
-        &format!("https://api.github.com/repos/{slug}/actions/workflows/{gate}/runs?branch=dev&head_sha={revision}&status=success&event=push&per_page=1"),
+        &format!("https://api.github.com/repos/{slug}/actions/workflows/{gate}/runs?branch=main&head_sha={revision}&status=success&event=push&per_page=1"),
     )
     .await?;
     let runs: serde_json::Value = serde_json::from_slice(&response)?;
@@ -3847,9 +4084,8 @@ fn gate_run_succeeded(runs: &serde_json::Value, revision: &str) -> bool {
     })
 }
 
-/// The `dev` HEAD of `repository`, held to the channel's promise that the
-/// resolved commit passed `gate` — the workflow file gating `dev` in that
-/// repository: `dev.yml` for the framework, `ci.yml` for a backend.
+/// The `main` HEAD of `repository`, held to the `dev` channel's promise that
+/// the resolved commit passed `gate` (`ci.yml`).
 async fn gated_dev_head(
     host: &Host,
     repository: &str,
@@ -4105,19 +4341,11 @@ fn verify_certification(
         bail!("{channel} certification does not match its release");
     }
     validate_revision(&certification.revision)?;
-    if let Some(minimum) = &minimum_cli_version(&certification.metadata)? {
-        let update = match channel {
-            FrameworkChannel::Stable => registry_cli_update(minimum),
-            FrameworkChannel::Dev | FrameworkChannel::Nightly => checkout_cli_update(),
-        };
-        validate_installed_cli(host, minimum, &update)?;
-    }
-    // The certification carries the framework's metadata verbatim, so a
-    // framework this CLI cannot scaffold is rejected before its tree is
-    // fetched.
-    require_framework_members(
-        &certification.metadata,
+    validate_channel_metadata(
+        host,
+        channel,
         &format!("the {channel} framework {}", certification.tag),
+        &certification.metadata,
     )?;
     Ok(())
 }
@@ -5432,6 +5660,7 @@ mod tests {
             minimum_cli_version: None,
             rust_version: None,
             metadata: toml::toml! {
+                backend-contract = 2
                 android-min-api-level = 33
                 android-gradle-version = "9.7.1"
                 apple-backend-path = "backends/apple"
@@ -5484,6 +5713,130 @@ mod tests {
         metadata["minimum-cli-version"] = toml::Value::String(">=0.1.4".into());
         assert!(minimum_cli_version(&metadata).is_err());
         assert!(minimum_cli_version(&toml::Table::new()).unwrap().is_none());
+    }
+
+    #[test]
+    fn backend_contract_metadata_parses_and_treats_missing_as_zero() {
+        let mut metadata = toml::toml! {
+            backend-contract = 1
+        };
+        assert_eq!(backend_contract(&metadata).unwrap(), 1);
+        assert_eq!(backend_contract(&toml::Table::new()).unwrap(), 0);
+        for invalid in [
+            toml::Value::String("1".into()),
+            toml::Value::Integer(-1),
+            toml::Value::Boolean(true),
+            toml::Value::Float(1.0),
+        ] {
+            metadata["backend-contract"] = invalid;
+            assert!(backend_contract(&metadata).is_err());
+        }
+    }
+
+    #[test]
+    fn backend_contract_rejects_older_and_newer_frameworks_with_channel_guidance() {
+        let host = Host::current();
+        validate_backend_contract_version(
+            &host,
+            BACKEND_CONTRACT,
+            &checkout_cli_update(),
+            &framework_update_hint_for_channel(FrameworkChannel::Dev),
+        )
+        .unwrap();
+
+        let missing = validate_backend_contract_version(
+            &host,
+            0,
+            &checkout_cli_update(),
+            &framework_update_hint_for_channel(FrameworkChannel::Nightly),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            missing.contains("none (older than contract 1)"),
+            "{missing}"
+        );
+        assert!(
+            missing.contains(&format!("backend-contract {BACKEND_CONTRACT}")),
+            "{missing}"
+        );
+        assert!(missing.contains("water channel nightly"), "{missing}");
+
+        let newer = validate_backend_contract_version(
+            &host,
+            BACKEND_CONTRACT + 1,
+            &checkout_cli_update(),
+            &framework_update_hint_for_channel(FrameworkChannel::Dev),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            newer.contains(&format!("backend-contract {}", BACKEND_CONTRACT + 1)),
+            "{newer}"
+        );
+        assert!(
+            newer.contains(&format!("backend-contract {BACKEND_CONTRACT}")),
+            "{newer}"
+        );
+        assert!(newer.contains(&checkout_cli_update()), "{newer}");
+
+        for (mut framework, expected_hint) in [
+            (test_fixtures::dev_framework(), "water channel dev"),
+            (test_fixtures::nightly_framework(), "water channel nightly"),
+            (test_fixtures::stable_framework(), "water channel stable"),
+        ] {
+            framework.metadata.remove("backend-contract");
+            let error = framework.validate_cli(&host).unwrap_err().to_string();
+            assert!(error.contains("none (older than contract 1)"), "{error}");
+            assert!(error.contains(expected_hint), "{error}");
+        }
+
+        let mut old_cert = certification(FrameworkChannel::Nightly, "nightly-test");
+        old_cert.metadata.remove("backend-contract");
+        let cert_error = verify_certification(&host, &old_cert, None, framework_repository())
+            .unwrap_err()
+            .to_string();
+        assert!(cert_error.contains("water channel nightly"), "{cert_error}");
+
+        let resolved_metadata = |contract: serde_json::Value| -> cargo_metadata::Metadata {
+            serde_json::from_value(serde_json::json!({
+                "packages": [{
+                    "name": "waterui",
+                    "version": "0.6.0",
+                    "id": "registry+https://github.com/rust-lang/crates.io-index#waterui@0.6.0",
+                    "source": "registry+https://github.com/rust-lang/crates.io-index",
+                    "dependencies": [],
+                    "targets": [],
+                    "features": {},
+                    "manifest_path": "/tmp/waterui/Cargo.toml",
+                    "metadata": { "waterui": contract },
+                }],
+                "workspace_members": [],
+                "workspace_default_members": [],
+                "resolve": null,
+                "target_directory": "/tmp/target",
+                "version": 1,
+                "workspace_root": "/tmp",
+            }))
+            .unwrap()
+        };
+        validate_resolved_cli(
+            &host,
+            &resolved_metadata(serde_json::json!({ "backend-contract": BACKEND_CONTRACT })),
+            None,
+        )
+        .unwrap();
+        let resolved_missing = validate_resolved_cli(
+            &host,
+            &resolved_metadata(serde_json::json!({ "minimum-cli-version": "0.1.0" })),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            resolved_missing.contains("water channel stable"),
+            "{resolved_missing}"
+        );
     }
 
     #[test]
@@ -6009,7 +6362,7 @@ mod tests {
             ("waterui-winui-version".to_owned(), "0.1.0".to_owned()),
             (
                 "waterui-winui-git".to_owned(),
-                "https://github.com/water-rs/waterui-winui".to_owned(),
+                "https://github.com/water-rs/winui-backend".to_owned(),
             ),
             ("waterui-winui-rev".to_owned(), "e".repeat(40)),
         ]);
@@ -6795,6 +7148,7 @@ rev = "d68d9e9825bcd1ffee762323881c13a2e7a3f639""#,
             scaffold: BTreeMap::new(),
             experimental_packages: BTreeMap::new(),
             metadata: toml::toml! {
+                backend-contract = 2
                 android-min-api-level = 33
                 android-gradle-version = "9.7.1"
                 apple-backend-path = "backends/apple"
@@ -6917,6 +7271,7 @@ rev = "d68d9e9825bcd1ffee762323881c13a2e7a3f639""#,
             },
             "metadata": {
                 "minimum-cli-version": "0.1.0",
+                "backend-contract": 2,
                 "android-min-api-level": 33,
                 "android-gradle-version": "9.7.1",
                 "apple-backend-path": "backends/apple",
@@ -6958,7 +7313,10 @@ rev = "d68d9e9825bcd1ffee762323881c13a2e7a3f639""#,
         .unwrap();
         let scaffold = framework_scaffold(&root).unwrap();
         let workspace = |name: &str| {
-            let dependency = &root["workspace"]["dependencies"][name];
+            let pins = &root["package"]["metadata"]["waterui"]["scaffold-pins"];
+            let dependency = pins
+                .get(name)
+                .unwrap_or_else(|| &root["workspace"]["dependencies"][name]);
             dependency
                 .as_str()
                 .or_else(|| dependency.get("version").and_then(toml::Value::as_str))
@@ -6987,7 +7345,7 @@ rev = "d68d9e9825bcd1ffee762323881c13a2e7a3f639""#,
                 ),
                 (
                     "waterui-winui-git".to_owned(),
-                    "https://github.com/water-rs/waterui-winui".to_owned()
+                    "https://github.com/water-rs/winui-backend".to_owned()
                 ),
                 (
                     "waterui-winui-rev".to_owned(),
@@ -7012,7 +7370,7 @@ rev = "d68d9e9825bcd1ffee762323881c13a2e7a3f639""#,
             "../../tests/fixtures/framework_checkout_manifest.toml"
         ))
         .unwrap();
-        let gtk = &mut root["workspace"]["dependencies"]["waterui-gtk"];
+        let gtk = &mut root["package"]["metadata"]["waterui"]["scaffold-pins"]["waterui-gtk"];
         gtk.as_table_mut()
             .unwrap()
             .insert("branch".to_owned(), toml::Value::String("dev".to_owned()));
@@ -7466,7 +7824,7 @@ hydrolysis-m3 = { git = "https://github.com/water-rs/hydrolysis-m3", rev = "d887
 
     fn gate_url() -> String {
         format!(
-            "https://api.github.com/repos/water-rs/waterui/actions/workflows/dev.yml/runs?branch=dev&head_sha={}&status=success&event=push&per_page=1",
+            "https://api.github.com/repos/water-rs/waterui/actions/workflows/ci.yml/runs?branch=main&head_sha={}&status=success&event=push&per_page=1",
             "a".repeat(40)
         )
     }

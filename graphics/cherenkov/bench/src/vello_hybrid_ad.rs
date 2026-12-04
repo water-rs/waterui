@@ -394,11 +394,16 @@ impl Engine for VelloHybrid {
 
     fn encode(&mut self, input: &EncodeInput<'_>) -> Result<(), BenchError> {
         self.counters = Counters::default();
-        let mut scene = HybridScene::new(
-            u16::try_from(input.scene.width)
-                .map_err(|_| BenchError::Engine("vello-hybrid: scene exceeds u16 dims".into()))?,
-            u16::try_from(input.scene.height)
-                .map_err(|_| BenchError::Engine("vello-hybrid: scene exceeds u16 dims".into()))?,
+        let width = u16::try_from(input.scene.width)
+            .map_err(|_| BenchError::Engine("vello-hybrid: scene exceeds u16 dims".into()))?;
+        let height = u16::try_from(input.scene.height)
+            .map_err(|_| BenchError::Engine("vello-hybrid: scene exceeds u16 dims".into()))?;
+        let mut scene = self.scene.take().map_or_else(
+            || HybridScene::new(width, height),
+            |mut scene| {
+                scene.reset_and_resize(width, height);
+                scene
+            },
         );
         scene.set_transform(Affine::IDENTITY);
         scene.set_fill_rule(Fill::NonZero);
@@ -426,7 +431,7 @@ impl Engine for VelloHybrid {
             &mut ctx,
             lowered,
             &mut self.counters,
-            input.scroll_transform(),
+            input.frame_transform(),
         );
         // `bytes_uploaded` counts the decoded texels uploaded to the
         // atlas in `prepare` — the same quantity vello-classic reports

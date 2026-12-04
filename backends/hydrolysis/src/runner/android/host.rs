@@ -15,58 +15,99 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::future::Future;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
+use executor_core::{LocalExecutor as _, Task as _};
 use jni::Env;
 use jni::objects::{Global, JMethodID, JObject, JValue};
 use jni::signature::{MethodSignature, Primitive, ReturnType, RuntimeMethodSignature};
 use jni::strings::JNIString;
 use jni::vm::JavaVM;
-use nami::Signal;
+use jni::{jni_sig, jni_str};
+use nami::{Binding, Signal};
 use ndk::looper::{FdEvent, ForeignLooper, ThreadLooper};
-use waterui::Environment;
-use waterui::cursor::CursorStyle;
-use waterui::theme::ColorScheme;
-use waterui::window::WindowState;
+#[cfg(feature = "menu")]
+use waterui_backend_core::app::AppMenuBar;
+use waterui_backend_core::app::{AppPhase, PhaseHandle};
+use waterui_backend_core::gesture::DEFAULT_LONG_PRESS_DURATION;
+use waterui_backend_core::window::{WindowParts, WindowState};
+use waterui_controls::theme::ColorScheme;
+use waterui_core::Environment;
 use waterui_core::layout::LayoutDirection;
+use waterui_core::{Retain, contract_violation};
 #[cfg(hydrolysis_gpu_painter)]
-use waterui_graphics::gpu::RedrawHandle;
+use waterui_frame_rate::{FrameRate, combine};
+use waterui_interaction::cursor::CursorStyle;
+use waterui_structural_transition::ReduceMotion;
+
+#[cfg(hydrolysis_gpu_painter)]
+use super::gpu::RefreshDemand;
 
 use super::accessibility::AccessibilitySnapshot;
 #[cfg(hydrolysis_gpu_painter)]
 use super::gpu::{AndroidGpuContext, AndroidSurface};
+#[cfg(any(feature = "text-field", feature = "secure-field"))]
 use super::ime::ImeBridge;
 use super::jni::JniError;
 #[cfg(hydrolysis_gpu_painter)]
-use crate::platform::GpuSurfaceWindow;
+use crate::platform::PaintedWindow;
 use crate::platform::{InputEvent, PlatformWindow, TextInputState, validated_window_frame};
 #[cfg(hydrolysis_gpu_painter)]
 use crate::renderer::FontFamilyResolution;
 #[cfg(hydrolysis_gpu_painter)]
 use crate::renderer::HydrolysisRenderer;
-use crate::renderer::{HydrolysisTextContextMenuMode, MenuShortcutRegistry};
-use crate::runner::android_executor::{AndroidMainThreadExecutor, UiThreadPoster};
+#[cfg(feature = "menu")]
+use crate::renderer::HydrolysisTextContextMenuMode;
 use crate::runner::android_methods::{HOST_METHODS, HostMethodId};
 use crate::runner::android_metrics::InsetsMetrics;
-#[cfg(hydrolysis_gpu_painter)]
-use crate::runner::window::render_window;
+use crate::runner::host_executor::{AndroidExecutor, EventFdWake, UiThreadPoster, redraw_wake};
+#[cfg(hydrolysis_inspector)]
+use crate::runner::init_main_thread_executors;
+#[cfg(any(test, hydrolysis_platform_services))]
+use crate::runner::install_platform_services;
+#[cfg(feature = "menu")]
+use crate::runner::menu_bar;
+use crate::runner::window::split_open_and_watch_dormant;
 use crate::runner::window::{
-    FrameDemand, FrameTransaction, RuntimeWindow, advance_runtime, handle_input_events,
-    reports_ui_idle,
+    FrameHost, FrameTransaction, RuntimeWindow, reports_ui_idle, run_frame_transaction,
 };
+#[cfg(hydrolysis_gpu_painter)]
+use crate::runner::window::{WindowFrame, render_window};
 use crate::runner::{
-    RenderDiagnosticsConfig, init_main_thread_executors, install_headless_window_managers,
-    install_native_component_hooks, menu_bar,
+    RenderDiagnosticsConfig, install_core_window_openers, install_window_registries,
+    queue_window_opener,
 };
 #[cfg(hydrolysis_gpu_painter)]
 use crate::text::ParleyEngine;
 use crate::theme::WidgetTheme;
 use crate::time::Instant;
 #[cfg(hydrolysis_hwui)]
-use waterui_graphics::draw::SurfaceId;
+use cherenkov_record::SurfaceId;
+
+/// A frame reply wakes the host without requesting another render.
+#[cfg(hydrolysis_gpu_painter)]
+struct FrameCompletionWake {
+    poster: UiThreadPoster<EventFdWake>,
+    bridge: Arc<HostBridge>,
+}
+
+#[cfg(hydrolysis_gpu_painter)]
+impl std::task::Wake for FrameCompletionWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let bridge = Arc::clone(&self.bridge);
+        self.poster.post(move || bridge.frame_completed());
+    }
+}
 
 /// One coherent metrics snapshot the host pushes — size, density, font scale,
 /// display refresh and the system-bar insets arrive together, never piecemeal.
@@ -103,6 +144,14 @@ pub struct MetricsSnapshot {
     /// host, so the creation-time snapshot's `0.0` reads as "not yet
     /// populated" until the first `nativeSetMetrics` lands.
     pub(crate) scroll_friction: f64,
+    /// `ViewConfiguration.getDoubleTapTimeout()`, in milliseconds — `0`
+    /// until the first `nativeSetMetrics` lands, like `scroll_friction`.
+    pub(crate) double_tap_timeout_ms: u32,
+    /// `ViewConfiguration.getScaledDoubleTapSlop()`, in physical px.
+    pub(crate) double_tap_slop_px: f32,
+    /// `ViewConfiguration.getLongPressTimeout()`, in milliseconds — `0`
+    /// until the first `nativeSetMetrics` lands, like `scroll_friction`.
+    pub(crate) long_press_timeout_ms: u32,
 }
 
 impl MetricsSnapshot {
@@ -230,6 +279,11 @@ impl HostBridge {
         self.call(HostMethodId::RequestRedraw, &[]);
     }
 
+    #[cfg(hydrolysis_gpu_painter)]
+    fn frame_completed(&self) {
+        self.call(HostMethodId::FrameCompleted, &[]);
+    }
+
     /// The one query the bridge makes back into Kotlin: whether a mounted
     /// platform-view child holds UI focus right now. A pull — the focus
     /// listener that used to push this re-entered the session synchronously
@@ -251,10 +305,15 @@ impl HostBridge {
                 }?
                 .z()
             })
-            .expect(
-                "the frame's focus pull runs on the attached UI thread, \
-                 and onNativePlatformViewFocus must not throw",
-            )
+            .unwrap_or_else(|error| {
+                tracing::error!(
+                    target: "waterui::hydrolysis::android",
+                    %error,
+                    "the platform-view focus pull failed on the UI thread, or \
+                     onNativePlatformViewFocus threw; focus is reported outside the platform views"
+                );
+                false
+            })
     }
 
     /// `call` for a single `String` argument — the JSON pushes serialize
@@ -278,12 +337,14 @@ impl HostBridge {
 
     /// `session.onNativeEditingState(json)` — the authoritative editing
     /// state for the connection's `Editable` mirror.
+    #[cfg(any(feature = "text-field", feature = "secure-field"))]
     pub(crate) fn editing_state_changed(&self, json: &str) {
         self.call_str(HostMethodId::EditingState, json);
     }
 
     /// `session.onNativeCursorAnchorInfo(json)` — the subscribed cursor
     /// anchor info, in logical units.
+    #[cfg(any(feature = "text-field", feature = "secure-field"))]
     pub(crate) fn cursor_anchor_changed(&self, json: &str) {
         self.call_str(HostMethodId::CursorAnchorInfo, json);
     }
@@ -310,21 +371,30 @@ impl HostBridge {
         self.call(HostMethodId::PlatformViewsChanged, &[]);
     }
 
-    /// `session.onNativeBandShow(view, colorSpace)` — the band `View` above
-    /// the platform view whose placement id is `view` shows the newest
-    /// image its `ImageReader` holds, its pixels encoded in the
-    /// `android.graphics.ColorSpace.Named` constant `color_space`
+    /// `session.onNativeBandShow(view, colorSpace, paintedRects)` — the band
+    /// `View` above the platform view whose placement id is `view` shows the
+    /// newest image its `ImageReader` holds across the packed device-pixel
+    /// rectangles `painted_rects`, encoded in `color_space`
     /// (water-rs/waterui#2225).
     #[cfg(hydrolysis_gpu_painter)]
-    fn band_show(&self, view: u64, color_space: &str) {
+    fn band_show(&self, view: u64, color_space: &str, painted_rects: &[[u32; 4]]) {
         let result: Result<(), jni::errors::Error> = self.vm.with_top_local_frame(|env| {
             let name = env.new_string(color_space)?;
+            let mut flat = Vec::with_capacity(painted_rects.len() * 4);
+            for rect in painted_rects {
+                for &component in rect {
+                    flat.push(i32::try_from(component).unwrap_or(i32::MAX));
+                }
+            }
+            let rects_array = env.new_int_array(flat.len())?;
+            rects_array.set_region(env, 0, &flat)?;
             self.call_with_env(
                 env,
                 HostMethodId::BandShow,
                 &[
                     JValue::Long(crate::num_cast::u64_as_i64(view)),
                     JValue::Object(name.as_ref()),
+                    JValue::Object(rects_array.as_ref()),
                 ],
             );
             Ok(())
@@ -358,6 +428,7 @@ impl HostBridge {
     /// `session.onNativeBackAvailable(available)` — the host enables its back
     /// callback only while a navigation stack can accept the pop. A disabled
     /// callback leaves back to the system, which finishes the activity.
+    #[cfg(feature = "navigation")]
     fn set_back_navigation_available(&self, available: bool) {
         self.call(HostMethodId::BackAvailable, &[JValue::Bool(available)]);
     }
@@ -376,35 +447,274 @@ impl HostBridge {
             ],
         );
     }
+
+    /// `session.onNativeColorMode(colorMode)` — pushes the window's colour-space
+    /// request onto the Activity window (`Window.setColorMode`).
+    fn set_color_mode(&self, color_mode: i32) {
+        self.call(HostMethodId::ColorMode, &[JValue::Int(color_mode)]);
+    }
 }
 
 /// The `android.graphics.ColorSpace.Named` constant a band's hardware
 /// bitmap is tagged with for images its swapchain encoded in `space`
 /// (water-rs/waterui#2225).
 ///
-/// # Panics
-/// For a space `ColorSpace.Named` cannot name: the band would
-/// show its pixels in the wrong space.
+/// `None` for a space `ColorSpace.Named` cannot name — a broken contract,
+/// since the band would show its pixels in the wrong space; the caller
+/// shows nothing for the band then.
 #[cfg(hydrolysis_gpu_painter)]
-fn color_space_name(space: wgpu::SurfaceColorSpace) -> &'static str {
+fn color_space_name(space: wgpu::SurfaceColorSpace) -> Option<&'static str> {
     match space {
-        wgpu::SurfaceColorSpace::Srgb => "SRGB",
-        wgpu::SurfaceColorSpace::DisplayP3 => "DISPLAY_P3",
-        wgpu::SurfaceColorSpace::ExtendedSrgb => "EXTENDED_SRGB",
-        wgpu::SurfaceColorSpace::ExtendedSrgbLinear => "LINEAR_EXTENDED_SRGB",
+        wgpu::SurfaceColorSpace::Srgb => Some("SRGB"),
+        wgpu::SurfaceColorSpace::DisplayP3 => Some("DISPLAY_P3"),
+        wgpu::SurfaceColorSpace::ExtendedSrgb => Some("EXTENDED_SRGB"),
+        wgpu::SurfaceColorSpace::ExtendedSrgbLinear => Some("LINEAR_EXTENDED_SRGB"),
         wgpu::SurfaceColorSpace::Auto
         | wgpu::SurfaceColorSpace::Bt2100Pq
         | wgpu::SurfaceColorSpace::Bt2100Hlg
-        | wgpu::SurfaceColorSpace::ExtendedDisplayP3 => panic!(
-            "a band's swapchain negotiated {space:?}, which android.graphics.ColorSpace.Named \
-             cannot name"
-        ),
+        | wgpu::SurfaceColorSpace::ExtendedDisplayP3 => {
+            contract_violation!(
+                "a band's swapchain negotiated {space:?}, which android.graphics.ColorSpace.Named \
+                 cannot name; the band shows nothing"
+            );
+            None
+        }
+    }
+}
+
+/// Lifecycle subscriber registered on [`AndroidHostBridge`].
+type LifecycleListener = Rc<dyn Fn(&mut Env<'_>, crate::android_content::AndroidLifecycle)>;
+
+#[derive(Default)]
+struct AndroidLifecycleHub {
+    started: bool,
+    resumed: bool,
+    next_token: u64,
+    listeners: Vec<(u64, LifecycleListener)>,
+}
+
+impl AndroidLifecycleHub {
+    fn subscribe(&mut self, listener: LifecycleListener) -> u64 {
+        self.next_token += 1;
+        let token = self.next_token;
+        self.listeners.push((token, listener));
+        token
+    }
+
+    fn unsubscribe(&mut self, token: u64) {
+        self.listeners.retain(|(id, _)| *id != token);
+    }
+
+    fn snapshot(&self) -> Vec<LifecycleListener> {
+        self.listeners
+            .iter()
+            .map(|(_, listener)| Rc::clone(listener))
+            .collect()
+    }
+}
+
+/// The session handle installed in [`Environment`] for [`AndroidView`](crate::AndroidView)
+/// leaves: resolves host `Context` wrappers, registers platform-view instances,
+/// provides cached `android.view.View` measurement/invalidation JNI ids, and
+/// dispatches Activity lifecycle transitions.
+#[derive(Clone)]
+pub struct AndroidHostBridge {
+    vm: JavaVM,
+    session: Arc<Global<JObject<'static>>>,
+    acquire_instance_context: JMethodID,
+    register_instance: JMethodID,
+    unregister_instance: JMethodID,
+    view_post_invalidate: JMethodID,
+    lifecycle: Rc<RefCell<AndroidLifecycleHub>>,
+}
+
+impl AndroidHostBridge {
+    fn resolve(env: &mut Env, bridge: &HostBridge) -> Result<Self, JniError> {
+        let session_class = env.get_object_class(bridge.host_view.as_obj())?;
+        let acquire_instance_context = env.get_method_id(
+            &session_class,
+            jni_str!("acquireInstanceContext"),
+            jni_sig!("(J)Landroid/content/Context;"),
+        )?;
+        let register_instance = env.get_method_id(
+            &session_class,
+            jni_str!("registerPlatformViewInstance"),
+            jni_sig!("(JLandroid/view/View;)V"),
+        )?;
+        let unregister_instance = env.get_method_id(
+            &session_class,
+            jni_str!("unregisterPlatformViewInstance"),
+            jni_sig!("(J)V"),
+        )?;
+        let view_class = env.find_class(jni_str!("android/view/View"))?;
+        let view_post_invalidate =
+            env.get_method_id(&view_class, jni_str!("postInvalidate"), jni_sig!("()V"))?;
+
+        Ok(Self {
+            vm: bridge.vm.clone(),
+            session: Arc::clone(&bridge.host_view),
+            acquire_instance_context,
+            register_instance,
+            unregister_instance,
+            view_post_invalidate,
+            lifecycle: Rc::new(RefCell::new(AndroidLifecycleHub::default())),
+        })
+    }
+
+    pub(crate) const fn vm(&self) -> &JavaVM {
+        &self.vm
+    }
+
+    pub(crate) fn acquire_instance_context<'local>(
+        &self,
+        env: &mut Env<'local>,
+        id: u64,
+    ) -> jni::errors::Result<JObject<'local>> {
+        // SAFETY: `acquire_instance_context` was resolved on `self.session`'s
+        // class with signature `(J)Landroid/content/Context;`.
+        unsafe {
+            env.call_method_unchecked(
+                self.session.as_obj(),
+                self.acquire_instance_context,
+                ReturnType::Object,
+                &[JValue::Long(crate::num_cast::u64_as_i64(id)).as_jni()],
+            )
+        }?
+        .l()
+    }
+
+    pub(crate) fn register_instance(
+        &self,
+        env: &mut Env<'_>,
+        id: u64,
+        view: &JObject<'_>,
+    ) -> jni::errors::Result<()> {
+        // SAFETY: `register_instance` was resolved on `self.session`'s class
+        // with signature `(JLandroid/view/View;)V`.
+        unsafe {
+            env.call_method_unchecked(
+                self.session.as_obj(),
+                self.register_instance,
+                ReturnType::Primitive(Primitive::Void),
+                &[
+                    JValue::Long(crate::num_cast::u64_as_i64(id)).as_jni(),
+                    JValue::Object(view).as_jni(),
+                ],
+            )
+        }?;
+        Ok(())
+    }
+
+    pub(crate) fn unregister_instance(
+        &self,
+        env: &mut Env<'_>,
+        id: u64,
+    ) -> jni::errors::Result<()> {
+        // SAFETY: `unregister_instance` was resolved on `self.session`'s
+        // class with signature `(J)V`.
+        unsafe {
+            env.call_method_unchecked(
+                self.session.as_obj(),
+                self.unregister_instance,
+                ReturnType::Primitive(Primitive::Void),
+                &[JValue::Long(crate::num_cast::u64_as_i64(id)).as_jni()],
+            )
+        }?;
+        Ok(())
+    }
+
+    pub(crate) fn post_invalidate(
+        &self,
+        env: &mut Env<'_>,
+        view: &JObject<'_>,
+    ) -> jni::errors::Result<()> {
+        // SAFETY: `view_post_invalidate` has signature `()V`.
+        unsafe {
+            env.call_method_unchecked(
+                view,
+                self.view_post_invalidate,
+                ReturnType::Primitive(Primitive::Void),
+                &[],
+            )
+        }?;
+        Ok(())
+    }
+
+    pub(crate) fn subscribe_lifecycle(&self, listener: LifecycleListener) -> (u64, bool, bool) {
+        let mut hub = self.lifecycle.borrow_mut();
+        let token = hub.subscribe(listener);
+        (token, hub.started, hub.resumed)
+    }
+
+    pub(crate) fn unsubscribe_lifecycle(&self, token: u64) {
+        self.lifecycle.borrow_mut().unsubscribe(token);
+    }
+
+    pub(crate) fn lifecycle_state(&self) -> (bool, bool) {
+        let hub = self.lifecycle.borrow();
+        (hub.started, hub.resumed)
+    }
+
+    fn set_started(&self, env: &mut Env<'_>, started: bool) {
+        let (pause_first, emit_event, listeners) = {
+            let mut hub = self.lifecycle.borrow_mut();
+            if hub.started == started {
+                return;
+            }
+            let pause_first = !started && hub.resumed;
+            if pause_first {
+                hub.resumed = false;
+            }
+            hub.started = started;
+            let event = if started {
+                crate::android_content::AndroidLifecycle::Start
+            } else {
+                crate::android_content::AndroidLifecycle::Stop
+            };
+            (pause_first, event, hub.snapshot())
+        };
+        if pause_first {
+            for listener in &listeners {
+                listener(env, crate::android_content::AndroidLifecycle::Pause);
+            }
+        }
+        for listener in &listeners {
+            listener(env, emit_event);
+        }
+    }
+
+    fn set_resumed(&self, env: &mut Env<'_>, resumed: bool) {
+        let (start_first, emit_event, listeners) = {
+            let mut hub = self.lifecycle.borrow_mut();
+            if hub.resumed == resumed {
+                return;
+            }
+            let start_first = resumed && !hub.started;
+            if start_first {
+                hub.started = true;
+            }
+            hub.resumed = resumed;
+            let event = if resumed {
+                crate::android_content::AndroidLifecycle::Resume
+            } else {
+                crate::android_content::AndroidLifecycle::Pause
+            };
+            (start_first, event, hub.snapshot())
+        };
+        if start_first {
+            for listener in &listeners {
+                listener(env, crate::android_content::AndroidLifecycle::Start);
+            }
+        }
+        for listener in &listeners {
+            listener(env, emit_event);
+        }
     }
 }
 
 /// The Kotlin host's window on the runner's side: host services only. The
 /// GPU attachment is a separate object — this type's [`PlatformWindow`] impl
-/// never touches it, and [`GpuSurfaceWindow::surface`] is the only path that
+/// never touches it, and [`PaintedWindow::surface`] is the only path that
 /// hands it to the painter.
 pub struct AndroidHostWindow {
     metrics: MetricsSnapshot,
@@ -428,7 +738,7 @@ pub struct AndroidHostWindow {
     /// The cross-thread redraw handle's transport onto the UI thread: a
     /// post rides the executor's shared `eventfd`, coalescing with its
     /// other wakes.
-    ui_poster: UiThreadPoster,
+    ui_poster: UiThreadPoster<EventFdWake>,
     /// A redraw the engine asked for. `on_frame` drains it at the render
     /// boundary — a request raised before the render is demand the render
     /// itself serves — and reads it again at close, where only a request
@@ -454,6 +764,7 @@ pub struct AndroidHostWindow {
     /// the host callback carries. The HWUI painter rejects behind-window
     /// material outright, so the blur half exists only on the GPU build.
     translucent: bool,
+    color_mode_pushed: Option<i32>,
     #[cfg(not(hydrolysis_hwui))]
     blur_behind: Option<crate::renderer::material::BehindWindowLevel>,
     frame_transaction: FrameTransaction,
@@ -465,8 +776,12 @@ impl AndroidHostWindow {
     /// Host-side `MotionEvent` coordinates arrive in physical pixels while the
     /// retained scene is laid out in logical units — the boundary converts,
     /// exactly as the winit runner's `PhysicalPosition::to_logical` does.
-    pub(crate) fn push_event(&mut self, mut event: InputEvent) {
-        let density = crate::num_cast::f64_as_f32(self.metrics.density);
+    pub(crate) fn push_event(&mut self, event: InputEvent) {
+        self.push_event_with_density(event, self.metrics.density);
+    }
+
+    pub(super) fn push_event_with_density(&mut self, mut event: InputEvent, density: f64) {
+        let density = crate::num_cast::f64_as_f32(density);
         match &mut event {
             InputEvent::PointerDown { x, y, .. }
             | InputEvent::PointerUp { x, y, .. }
@@ -565,9 +880,20 @@ impl PlatformWindow for AndroidHostWindow {
         (self.metrics.width_px, self.metrics.height_px)
     }
 
-    fn apply_properties(&mut self, window: &waterui::window::Window) {
-        if window.state.snapshot() == WindowState::Closed {
+    fn apply_properties<C, T>(&mut self, window: &WindowParts<C, T>) {
+        if window.state().snapshot() == WindowState::Closed {
             return;
+        }
+        assert_eq!(
+            window.present_mode(),
+            waterui_backend_core::window::PresentMode::DisplaySynchronized,
+            "unsatisfiable window present_mode {:?}: Android offers only DisplaySynchronized",
+            window.present_mode()
+        );
+        let color_mode = android_color_mode_code(window.color_space());
+        if self.color_mode_pushed != Some(color_mode) {
+            self.color_mode_pushed = Some(color_mode);
+            self.bridge.set_color_mode(color_mode);
         }
         // The host sizes the window; the app's `Window::frame` binding is a
         // mount-time request — validated (never NaN) and then driven by the
@@ -575,7 +901,7 @@ impl PlatformWindow for AndroidHostWindow {
         // value-gated: `window.frame` is subscribed by the render pass itself,
         // so an unconditional `set` re-arms a refresh every frame and the
         // pump never idles.
-        let current = validated_window_frame(window.frame.snapshot());
+        let current = validated_window_frame(window.frame().snapshot());
         let logical_width = f64::from(self.metrics.width_px) / self.metrics.density;
         let logical_height = f64::from(self.metrics.height_px) / self.metrics.density;
         let target = waterui_core::layout::Rect::new(
@@ -586,7 +912,7 @@ impl PlatformWindow for AndroidHostWindow {
             ),
         );
         if current != target {
-            window.frame.set(target);
+            window.frame().set(target);
         }
     }
 
@@ -685,6 +1011,34 @@ impl PlatformWindow for AndroidHostWindow {
         ))
     }
 
+    /// The multi-click run's window is the platform's tap window:
+    /// `ViewConfiguration.getDoubleTapTimeout()` and
+    /// `getScaledDoubleTapSlop()` from the metrics snapshot, the slop in
+    /// logical units. Android's own detector compares the distance as a
+    /// radius; the per-axis tolerance here is the square around it. The
+    /// snapshot's creation-time zeros read as a run that never continues —
+    /// a window still waiting on its first metrics dispatches no press.
+    fn input_conventions(&self) -> crate::platform::InputConventions {
+        let metrics = &self.metrics;
+        let slop = f64::from(metrics.double_tap_slop_px) / metrics.density;
+        crate::platform::InputConventions {
+            multi_click: crate::platform::MultiClickConfig {
+                interval: Duration::from_millis(u64::from(metrics.double_tap_timeout_ms)),
+                tolerance: kurbo::Vec2::new(slop, slop),
+            },
+            long_press_timeout: if metrics.long_press_timeout_ms == 0 {
+                DEFAULT_LONG_PRESS_DURATION
+            } else {
+                Duration::from_millis(u64::from(metrics.long_press_timeout_ms))
+            },
+            // Android's paste shortcut, on a hardware keyboard, is Control-V:
+            // the non-Apple family's.
+            ..crate::platform::InputConventions::for_platform(
+                crate::platform::ScrollPlatform::Other,
+            )
+        }
+    }
+
     fn refresh_rate_hz(&self) -> Option<f64> {
         self.metrics.refresh_hz
     }
@@ -716,59 +1070,40 @@ impl PlatformWindow for AndroidHostWindow {
 }
 
 impl AndroidHostWindow {
-    /// The cross-thread `request_redraw`: a producer's wake (a decoder, an
-    /// external frame, an engine completion) lands on any thread, but
-    /// `FrameScheduler` is UI-thread state. The handle latches the redraw
-    /// the next frame renders and queues one post through the executor's
-    /// shared `eventfd` — the wake the main `ALooper` already watches. On
-    /// the UI thread the post asks for the Choreographer frame through the
-    /// transaction gate: inside a transaction the latch already joins that
-    /// frame, and while occluded the request stays armed for the restore
-    /// frame. Wakes raised before the queued post runs coalesce into it.
+    /// The cross-thread `request_redraw` of the HWUI painter's host redraw
+    /// handle; see [`redraw_wake`], which both painters' handles share.
     #[cfg(hydrolysis_hwui)]
     pub(crate) fn content_redraw_handle(&self) -> crate::renderer::HostRedraw {
         crate::renderer::HostRedraw::new(self.content_redraw_wake())
     }
 
-    /// The wake behind both `HostRedraw` and the GPU surface's
-    /// `RedrawHandle`: one armed flag per request, coalesced until the queued
-    /// post runs.
+    /// The wake behind both painters' `HostRedraw`: on the UI thread it
+    /// posts the Choreographer frame through the transaction gate.
     fn content_redraw_wake(&self) -> impl Fn() + Send + Sync + 'static {
-        let poster = self.ui_poster.clone();
-        let latch = Arc::clone(&self.redraw_pending);
         let bridge = Arc::clone(&self.bridge);
-        let wake = Arc::new(self.frame_transaction.ui_thread_wake(move || {
-            tracing::debug!(
-                target: "waterui::hydrolysis::android",
-                "wake posted: cross-thread redraw requested"
-            );
-            bridge.request_frame();
-        }));
-        let queued = Arc::new(AtomicBool::new(false));
-        move || {
-            latch.store(true, Ordering::Release);
-            if queued.swap(true, Ordering::AcqRel) {
-                return;
-            }
-            let wake = Arc::clone(&wake);
-            let queued = Arc::clone(&queued);
-            poster.post(move || {
-                queued.store(false, Ordering::Release);
-                wake();
-            });
-        }
+        redraw_wake(
+            self.ui_poster.clone(),
+            Arc::clone(&self.redraw_pending),
+            self.frame_transaction.ui_thread_wake(move || {
+                tracing::debug!(
+                    target: "waterui::hydrolysis::android",
+                    "wake posted: cross-thread redraw requested"
+                );
+                bridge.request_frame();
+            }),
+        )
     }
 }
 
 #[cfg(hydrolysis_gpu_painter)]
-impl GpuSurfaceWindow for AndroidHostWindow {
+impl PaintedWindow for AndroidHostWindow {
     type Presentation = AndroidSurface;
     fn surface(&mut self) -> &mut AndroidSurface {
         &mut self.surface
     }
 
-    fn gpu_surface_redraw_handle(&self) -> Option<RedrawHandle> {
-        Some(RedrawHandle::new(self.content_redraw_wake()))
+    fn host_redraw_handle(&self) -> Option<crate::renderer::HostRedraw> {
+        Some(crate::renderer::HostRedraw::new(self.content_redraw_wake()))
     }
 
     /// The compositor blur a behind-window material asks for — the host's
@@ -785,13 +1120,13 @@ impl GpuSurfaceWindow for AndroidHostWindow {
 }
 
 /// Owns the `ALooper` registration that drains an
-/// [`AndroidMainThreadExecutor`]'s wake fd. Dropping unregisters the fd, so
+/// [`AndroidExecutor`]'s wake fd. Dropping unregisters the fd, so
 /// the looper can never fire into a dead executor.
 struct ExecutorWake {
     looper: ForeignLooper,
     /// A share of the executor's wake fd, keeping it open for the looper for
     /// exactly as long as the registration lives.
-    fd: Arc<OwnedFd>,
+    fd: Arc<EventFdWake>,
 }
 
 /// The local-reference capacity the wake drain's frame reserves. The
@@ -804,14 +1139,14 @@ impl ExecutorWake {
     /// looper — must be the UI thread (its main looper exists already). The
     /// executor has no other wake fd, so a wake written while the looper
     /// idles is always observed on the registered fd.
-    fn register(executor: &AndroidMainThreadExecutor) -> Result<Self, JniError> {
-        let fd = Arc::clone(executor.wake_fd());
+    fn register(executor: &AndroidExecutor, vm: &'static JavaVM) -> Result<Self, JniError> {
+        let fd = Arc::clone(executor.wake());
         let looper = ThreadLooper::for_thread().ok_or_else(|| {
             JniError("hydrolysis android: no ALooper on the UI thread".to_owned())
         })?;
         let drain = executor.clone();
         looper
-            .add_fd_with_callback(fd.as_fd(), FdEvent::INPUT, move |fd, _events| {
+            .add_fd_with_callback(fd.fd(), FdEvent::INPUT, move |fd, _events| {
                 let mut count: u64 = 0;
                 // SAFETY: fd is the registered eventfd; eventfd_read consumes
                 // every coalesced wake at once.
@@ -824,12 +1159,20 @@ impl ExecutorWake {
                 // JNI calls create would never be freed. One frame around the
                 // drain gives these tasks the scope a JNI entry gives the
                 // frame callback's drain.
-                let drained = super::jni::java_vm()
+                let drained = vm
                     .with_local_frame(WAKE_DRAIN_LOCALS, |_env| Ok::<_, JniError>(drain.drain()))
-                    .expect(
-                        "hydrolysis android: the looper callback runs on the attached UI thread, \
-                         and PushLocalFrame around the executor drain cannot fail there",
-                    );
+                    .unwrap_or_else(|error| {
+                        // The looper callback runs on the attached UI
+                        // thread, where PushLocalFrame fails only when the
+                        // VM is out of memory. The queued tasks stay queued
+                        // until the next wake.
+                        tracing::error!(
+                            target: "waterui::hydrolysis::android",
+                            ?error,
+                            "executor wake: the local-reference frame around the drain could not be pushed"
+                        );
+                        false
+                    });
                 tracing::debug!(
                     target: "waterui::hydrolysis::android",
                     count,
@@ -850,7 +1193,162 @@ impl ExecutorWake {
 
 impl Drop for ExecutorWake {
     fn drop(&mut self) {
-        let _ = self.looper.remove_fd(self.fd.as_fd());
+        let _ = self.looper.remove_fd(self.fd.fd());
+    }
+}
+
+impl FrameHost for AndroidSession {
+    type Platform = AndroidHostWindow;
+    type Engine = super::AndroidTextEngine;
+
+    fn parts(
+        &mut self,
+    ) -> (
+        &mut RuntimeWindow<AndroidHostWindow, Self::Engine>,
+        &Environment,
+    ) {
+        (&mut self.runtime, &self.env)
+    }
+
+    fn frame_transaction(&self) -> &FrameTransaction {
+        &self.runtime.platform.frame_transaction
+    }
+
+    fn drain_executor(&self) {
+        self.executor.drain();
+    }
+
+    fn before_input(&mut self) {
+        // The frame reads this frame's focus answer: the pull precedes
+        // `render_window`'s `sync_text_input_state` hold gate.
+        self.platform_view_focus_sync();
+    }
+
+    fn input_ready(&self) -> bool {
+        // The GPU painter's first frame completes asynchronously; the HWUI
+        // painter presents its first frame inside the render.
+        #[cfg(hydrolysis_gpu_painter)]
+        let ready = self.presented_once.get();
+        #[cfg(hydrolysis_hwui)]
+        let ready = true;
+        ready
+    }
+
+    fn poll_submitted_frame(&mut self) {
+        #[cfg(hydrolysis_gpu_painter)]
+        self.poll_gpu_frame();
+    }
+
+    fn frame_in_flight(&self) -> bool {
+        #[cfg(hydrolysis_gpu_painter)]
+        return self.gpu_frame_pending();
+        #[cfg(hydrolysis_hwui)]
+        false
+    }
+
+    fn rendering_ended(&self) -> bool {
+        self.rendering_failed
+    }
+
+    fn should_close(&self) -> bool {
+        Self::should_close(self)
+    }
+
+    fn presentation_attached(&self) -> bool {
+        self.runtime.platform.presentation_attached()
+    }
+
+    #[cfg(hydrolysis_hwui)]
+    fn has_pending_scene_changes(&self) -> bool {
+        // Queued scene changes the Kotlin callback's wake posted nothing
+        // for; no Java frame post runs inside the open transaction.
+        self.hwui.surface.has_pending()
+    }
+
+    fn take_redraw_pending(platform: &AndroidHostWindow) -> bool {
+        platform.take_redraw_pending()
+    }
+
+    fn closing_redraw_pending(&mut self) -> bool {
+        #[cfg(hydrolysis_gpu_painter)]
+        if self.gpu_frame_pending() {
+            return self.runtime.platform.redraw_pending.load(Ordering::Acquire);
+        }
+        self.runtime.platform.take_redraw_pending()
+    }
+
+    fn render(&mut self) -> bool {
+        let executor = self.executor.clone();
+        #[cfg(hydrolysis_gpu_painter)]
+        let presented = {
+            let presented =
+                match render_window(&mut self.runtime, &self.env, &mut || executor.drain()) {
+                    WindowFrame::Failed(error) => {
+                        self.end_rendering(&format!("{:#}", waterui_core::Error::from(error)));
+                        false
+                    }
+                    frame => frame.presented(),
+                };
+            self.runtime.engine_next = crate::renderer::Next::Idle;
+            self.poll_gpu_frame();
+            presented
+        };
+        #[cfg(hydrolysis_hwui)]
+        let presented = match self
+            .hwui
+            .render(&mut self.runtime, &self.env, &mut || executor.drain())
+        {
+            Ok(presented) => presented,
+            Err(error) => {
+                self.end_rendering(&format!(
+                    "hydrolysis HWUI: frame render failed: {}",
+                    error.0
+                ));
+                false
+            }
+        };
+        presented
+    }
+
+    fn after_render(&mut self, presented: bool) {
+        if presented {
+            self.presented_once.set(true);
+        }
+        #[cfg(feature = "navigation")]
+        self.sync_back_navigation_available();
+    }
+
+    fn notify_close(&mut self) {
+        self.runtime.platform.bridge.close_requested();
+    }
+
+    fn publish(&mut self, flushed: bool) {
+        // A lost device is recreated inside the frame
+        // (`PresentationSurface::ensure_live`, water-rs/waterui#2742); a
+        // recreation that exhausts its loss budget, like any other terminal
+        // frame failure, ends the session's rendering there: it is logged
+        // once and no further frame is drawn or asked for.
+        super::accessibility::publish_if_pending(self);
+        super::platform_views::publish_if_pending(self, flushed);
+        #[cfg(any(feature = "text-field", feature = "secure-field"))]
+        self.editing_sync();
+
+        // Popup windows mounting mid-frame land on the pending queue: the
+        // host has no second band to put one on, so this is the explicit
+        // unsupported-component error the repository contract wants.
+        let secondary_windows = self.pending_window_queue.borrow().len();
+        if secondary_windows != 0 {
+            // The windows are dropped unmounted so the violation is not
+            // reported again by every later frame.
+            self.pending_window_queue.borrow_mut().clear();
+            contract_violation!(
+                "hydrolysis android: secondary windows are unsupported — the host mounts exactly one window per session; {secondary_windows} popup window(s) dropped"
+            );
+        }
+    }
+
+    fn finished(&mut self, pending: bool) {
+        self.report_idle(pending);
     }
 }
 
@@ -873,9 +1371,13 @@ pub struct FrameOutcome {
 /// executor and the GPU context. Owned by the Kotlin side through a raw
 /// pointer as `jlong`; every entry point runs on the UI thread.
 pub struct AndroidSession {
-    pub(crate) env: Environment,
-    pub(crate) runtime: RuntimeWindow<AndroidHostWindow, super::AndroidTextEngine>,
-    executor: AndroidMainThreadExecutor,
+    pub(super) env: Environment,
+    pub(super) runtime: RuntimeWindow<AndroidHostWindow, super::AndroidTextEngine>,
+    executor: AndroidExecutor,
+    #[cfg(hydrolysis_gpu_painter)]
+    completion_waker: std::task::Waker,
+    #[cfg(hydrolysis_gpu_painter)]
+    host_frame_demand: (bool, bool),
     /// The GPU context outlives the surface and renderer inside `runtime`
     /// (they drop first — field order is teardown order).
     #[cfg(hydrolysis_gpu_painter)]
@@ -892,7 +1394,11 @@ pub struct AndroidSession {
     /// Extra windows the app asks for while mounted: on Android one session
     /// mounts exactly one host view, so a second window is an explicit
     /// unsupported-feature error, not a silently dropped request.
-    pending_window_queue: Rc<RefCell<Vec<waterui::window::Window>>>,
+    pending_window_queue:
+        Rc<RefCell<Vec<super::super::window::RootWindow<super::AndroidTextEngine>>>>,
+    /// Keeps state watchers on dormant `Closed` secondary windows alive so
+    /// opening one at run time reports the unsupported secondary-window error.
+    _dormant_window_watches: Vec<Retain>,
     /// The published accessibility snapshot — read only by the
     /// `accessibility` feature's publish/query paths.
     #[cfg_attr(
@@ -903,6 +1409,8 @@ pub struct AndroidSession {
     /// The platform-view sink the window's `PlatformView` leaves record into;
     /// the published table is serialized for the Kotlin registry.
     pub(crate) platform_views: crate::platform_view::PlatformViewSink,
+    android_bridge: AndroidHostBridge,
+    #[cfg(any(feature = "text-field", feature = "secure-field"))]
     pub(crate) ime: ImeBridge,
     /// The live surface generation, as last reported by the host.
     #[cfg(hydrolysis_gpu_painter)]
@@ -925,18 +1433,39 @@ pub struct AndroidSession {
     /// The live colour-scheme signal the session's theme tokens resolve
     /// against — `set_night_mode` writes it on the host's pushes.
     color_scheme: nami::Binding<ColorScheme>,
+    /// The live Reduce Motion signal driven by Android's
+    /// `Settings.Global.ANIMATOR_DURATION_SCALE` preference.
+    reduce_motion: Binding<bool>,
     /// A frame reached the surface at least once; together with an idle
     /// `wants_next_frame` it arms the one-shot readiness log the device's
     /// idle-CPU sampling waits on.
     presented_once: Cell<bool>,
+    /// A frame failed for good: the surface cannot render again, so the
+    /// session draws and asks for no further frame.
+    rendering_failed: bool,
     /// The readiness line was already logged — it fires exactly once per
     /// session so a later busy window cannot re-arm it.
     ready_logged: Cell<bool>,
     /// The last value reported to the host's back callback. Starts disabled,
     /// matching the callback the activity registers.
+    #[cfg(feature = "navigation")]
     back_navigation_available: bool,
+    /// The lifecycle phase machine driving `Computed<AppPhase>` and
+    /// `App::on_phase_change` hooks from `onStart`/`onResume`/`onPause`/`onStop`.
+    phase: PhaseHandle,
     /// Sessions are owned and driven on the UI thread only.
     _not_send: std::marker::PhantomData<*const ()>,
+}
+
+/// Maps Android's Activity `(started, resumed)` lifecycle state onto [`AppPhase`].
+pub(super) const fn android_phase(started: bool, resumed: bool) -> AppPhase {
+    if started && resumed {
+        AppPhase::Active
+    } else if started {
+        AppPhase::Inactive
+    } else {
+        AppPhase::Background
+    }
 }
 
 /// What the load hook creates once per UI thread: the executor every
@@ -948,7 +1477,7 @@ pub struct AndroidSession {
 pub struct UiThreadServices {
     /// The one executor per UI thread — sessions drain clones of it; the
     /// queue itself is shared.
-    executor: AndroidMainThreadExecutor,
+    pub(super) executor: AndroidExecutor,
     /// Keeps the wake fd registered with the main looper for the process's
     /// life; the looper owns no session state.
     #[expect(
@@ -961,16 +1490,26 @@ pub struct UiThreadServices {
     /// the process started is visible from every session's `env` without a
     /// second runtime.
     env: Environment,
+    /// Keeps the main-thread runtime context (such as Tokio's `EnterGuard`)
+    /// active on the Android UI thread for the process's lifetime.
+    _main_thread_context: waterui_backend_core::task::MainThreadContextGuard,
 }
 
 impl UiThreadServices {
     /// Runs at `nativeUiThreadServices` — the load hook, once per process on
     /// the UI thread (its main looper must already exist).
-    pub(crate) fn init() -> Result<Self, JniError> {
-        let inspector = init_main_thread_executors();
-        let inspector_probe = inspector
-            .as_ref()
-            .map(waterui::inspector::InspectorRuntime::runtime_probe);
+    pub(crate) fn init(vm: &'static JavaVM) -> Result<Self, JniError> {
+        #[cfg(hydrolysis_inspector)]
+        let (main_thread_context, inspector) = init_main_thread_executors();
+        #[cfg(hydrolysis_inspector)]
+        let inspector_probe = inspector.as_ref().map(|inspector| {
+            inspector.task_probe() as Arc<dyn waterui_backend_core::task::RuntimeProbe>
+        });
+        #[cfg(not(hydrolysis_inspector))]
+        let (main_thread_context, inspector_probe): (
+            waterui_backend_core::task::MainThreadContextGuard,
+            Option<Arc<dyn waterui_backend_core::task::RuntimeProbe>>,
+        ) = (crate::runner::init_global_executor(), None);
         // SAFETY: NONBLOCK + CLOEXEC keep a saturated counter from stalling
         // the looper and the fd out of child processes.
         let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
@@ -981,40 +1520,79 @@ impl UiThreadServices {
             )));
         }
         // SAFETY: fd >= 0 checked above.
-        let executor = AndroidMainThreadExecutor::new(unsafe { OwnedFd::from_raw_fd(fd) });
-        let wake = ExecutorWake::register(&executor)?;
+        let executor = AndroidExecutor::new(EventFdWake::new(unsafe { OwnedFd::from_raw_fd(fd) }));
+        let wake = ExecutorWake::register(&executor, vm)?;
         executor_core::try_init_local_executor(
-            waterui::task::monitored_local_executor_with_probes(
+            waterui_backend_core::task::monitored_local_executor_with_probes(
                 executor.clone(),
-                waterui::task::RefreshRate::HEADLESS,
+                waterui_backend_core::task::RefreshRate::HEADLESS,
                 inspector_probe,
             ),
         )
         .map_err(|_| {
             JniError("hydrolysis android: the UI thread's executor is already attached".to_owned())
         })?;
+        #[cfg(hydrolysis_inspector)]
         let mut env = Environment::new();
-        waterui::inspector::install(&mut env, inspector);
+        #[cfg(not(hydrolysis_inspector))]
+        let env = Environment::new();
+        #[cfg(hydrolysis_inspector)]
+        waterui_backend_core::inspector::install(&mut env, inspector);
         Ok(Self {
             executor,
             wake,
             env,
+            _main_thread_context: main_thread_context,
         })
     }
 }
 
-/// Installs the capture service. It mounts its subtree under a snapshot of
-/// `env` — the theme tokens, hooks and font collection a window's subtree
-/// resolves — so it must be installed once the session environment is
-/// otherwise complete (water-rs/waterui#2703).
-#[cfg(hydrolysis_gpu_painter)]
-fn install_view_renderer(env: &mut Environment, theme: &Rc<dyn WidgetTheme>) {
-    let renderer = crate::view_renderer::HydrolysisViewRenderer::new(
-        Rc::clone(theme),
-        env.clone(),
-        FontFamilyResolution::Lenient,
-    );
-    env.insert(waterui_core::ViewRenderer::new(renderer));
+/// Installs the platform-view sink and the surface producers that publish into it.
+fn install_platform_view_surfaces(env: &mut Environment) -> crate::platform_view::PlatformViewSink {
+    // The platform-view sink `PlatformView` leaves record their frames
+    // into; the published table is what `nativePlatformViewFrames` serves.
+    let platform_views = crate::platform_view::PlatformViewSink::new();
+    env.insert(platform_views.clone());
+    // GPU content under the HWUI painter: each view's own platform surface,
+    // placed through the same sink (water-rs/waterui#1812).
+    #[cfg(hydrolysis_hwui_gpu)]
+    env.insert(Rc::new(super::hosted_gpu::HostedGpu::new(
+        platform_views.clone(),
+    )));
+    // The GPU video player's decoder planes, placed through the same sink.
+    #[cfg(hydrolysis_video_plane)]
+    env.insert(Rc::new(super::video_plane::VideoPlanes::new(
+        platform_views.clone(),
+    )));
+    platform_views
+}
+
+/// Appearance inputs supplied by the Android host when creating a session.
+#[derive(Clone, Copy)]
+pub struct HostAppearance {
+    pub color_scheme: ColorScheme,
+    pub reduce_motion: bool,
+}
+
+impl HostAppearance {
+    pub const fn new(night: bool, reduce_motion: bool) -> Self {
+        Self {
+            color_scheme: if night {
+                ColorScheme::Dark
+            } else {
+                ColorScheme::Light
+            },
+            reduce_motion,
+        }
+    }
+}
+
+/// Initial host snapshot supplied to [`AndroidSession::create`]: layout
+/// metrics, system appearance, and initial Activity lifecycle phase.
+pub struct SessionInit {
+    pub metrics: MetricsSnapshot,
+    pub appearance: HostAppearance,
+    pub initial_phase: AppPhase,
 }
 
 /// What `create` wires into the platform host and the session: the one
@@ -1022,7 +1600,7 @@ fn install_view_renderer(env: &mut Environment, theme: &Rc<dyn WidgetTheme>) {
 /// window's registry id, and the bindings and sinks the host later drives.
 struct SessionMounts {
     env: Environment,
-    window: waterui::window::Window,
+    window: super::super::window::RootWindow<super::AndroidTextEngine>,
     theme: Rc<dyn WidgetTheme>,
     /// The collection the env installs; only the GPU runtime's
     /// `ParleyEngine` reads it back — the HWUI engine draws text through
@@ -1030,85 +1608,127 @@ struct SessionMounts {
     #[cfg(hydrolysis_gpu_painter)]
     fonts: waterui_text::FontCollection,
     window_id: crate::renderer::WindowId,
-    pending_window_queue: Rc<RefCell<Vec<waterui::window::Window>>>,
+    pending_window_queue:
+        Rc<RefCell<Vec<super::super::window::RootWindow<super::AndroidTextEngine>>>>,
+    dormant_window_watches: Vec<Retain>,
     platform_views: crate::platform_view::PlatformViewSink,
     platform_view_focus: crate::platform_view::PlatformViewFocus,
+    android_bridge: AndroidHostBridge,
     safe_area: nami::Binding<waterui_layout::padding::EdgeInsets>,
     keyboard_area: nami::Binding<waterui_layout::padding::EdgeInsets>,
     /// The session's colour-scheme signal — the binding `install_theme_tokens`
     /// resolved the default tokens over; `set_night_mode` writes it.
     color_scheme: nami::Binding<ColorScheme>,
+    /// The session's Reduce Motion signal — `set_reduce_motion` writes it.
+    reduce_motion: Binding<bool>,
+    phase: PhaseHandle,
+    #[cfg(hydrolysis_android_system_webview)]
+    android_webview: crate::widgets::platform::webview::AndroidSystemWebViewController,
 }
 
-/// Builds the session's mount inputs: instantiates the app, layers the
-/// window's environment over the process's, installs the component hooks,
-/// theme, fonts and platform-view state, and mints the window's registry
-/// id — everything `create` then wires into the platform host and the
-/// runtime window.
-#[cfg_attr(
-    not(hydrolysis_android_system_webview),
-    expect(
-        clippy::unnecessary_wraps,
-        reason = "the `Result` exists for the system-WebView controller install, which is the only fallible step"
-    )
-)]
-fn session_mounts(
+struct PreparedAndroidHostEnv {
+    env: Environment,
+    color_scheme: Binding<waterui_controls::theme::ColorScheme>,
+    reduce_motion: Binding<bool>,
+    safe_area: Binding<waterui_layout::padding::EdgeInsets>,
+    keyboard_area: Binding<waterui_layout::padding::EdgeInsets>,
+    platform_views: crate::platform_view::PlatformViewSink,
+    android_bridge: AndroidHostBridge,
+}
+
+fn prepare_android_host_env(
     services: &'static UiThreadServices,
-    night: bool,
-    #[cfg(hydrolysis_android_system_webview)] jni_env: &mut Env,
-    #[cfg(hydrolysis_android_system_webview)] bridge: &HostBridge,
-) -> Result<SessionMounts, JniError> {
-    let (app, style) = super::instantiate_app();
-    let waterui::app::AppParts {
-        windows,
-        menu_bar,
-        env,
-        // A phone activity already embodies both policies: when the last
-        // window asks to close the host finishes the activity, and the OS
-        // itself decides whether the process stays resident.
-        last_window: _,
-        // Android kills the process without notice, so the termination
-        // hooks are never called and the machine is never started.
-        termination: _,
-    } = app.into_parts();
-    let mut env = env
-        .extending(waterui_graphics::SceneViewMergeToParent)
-        .layered_on(&services.env);
-    let pending_window_queue = Rc::new(RefCell::new(Vec::new()));
-    install_native_component_hooks(&mut env);
-    install_headless_window_managers::<super::AndroidTextEngine>(
-        &mut env,
-        Rc::clone(&pending_window_queue),
-    );
-    menu_bar::register_menu_bar::<super::AndroidTextEngine>(&menu_bar, &env);
+    appearance: HostAppearance,
+    jni_env: &mut Env,
+    bridge: &HostBridge,
+) -> Result<PreparedAndroidHostEnv, JniError> {
+    let mut env = services.env.clone();
+    #[cfg(any(test, hydrolysis_platform_services))]
+    install_platform_services(&mut env);
+    install_window_registries::<super::AndroidTextEngine>(&mut env);
+    #[cfg(feature = "menu")]
     env.insert(HydrolysisTextContextMenuMode::Overlay);
     // The configuration's night mode is the colour-scheme signal: created
     // with the real `uiMode` the create call carried and kept current by
     // `nativeSetColorScheme` pushes, so the default tokens re-resolve on a
     // theme flip the way macOS's appearance binding does (#1972).
-    let color_scheme = nami::binding(if night {
-        ColorScheme::Dark
-    } else {
-        ColorScheme::Light
-    });
-    crate::theme::install_theme_tokens(&mut env, Some(&*style), color_scheme.clone());
-    let theme: Rc<dyn WidgetTheme> = style;
-    #[cfg(hydrolysis_gpu_painter)]
-    let fonts = crate::text::fonts::native_collection(&env);
-    #[cfg(hydrolysis_gpu_painter)]
-    fonts.clone().install(&mut env);
-    let shortcuts = env
-        .get::<MenuShortcutRegistry<super::AndroidTextEngine>>()
-        .expect("install_headless_window_managers seeds MenuShortcutRegistry")
-        .clone();
+    let color_scheme = nami::binding(appearance.color_scheme);
+    let reduce_motion = Binding::container(appearance.reduce_motion);
+    env.insert(ReduceMotion::new(reduce_motion.clone()));
     let safe_area = nami::binding(waterui_layout::padding::EdgeInsets::default());
     env.insert(crate::platform::WindowSafeArea(safe_area.clone()));
     let keyboard_area = nami::binding(waterui_layout::padding::EdgeInsets::default());
     env.insert(crate::platform::WindowKeyboardArea(keyboard_area.clone()));
-    // The platform-view sink `PlatformView` leaves record their frames
-    // into; the published table is what `nativePlatformViewFrames` serves.
-    let platform_views = crate::platform_view::PlatformViewSink::new();
-    env.insert(platform_views.clone());
+    let platform_views = install_platform_view_surfaces(&mut env);
+    let android_bridge = AndroidHostBridge::resolve(jni_env, bridge)?;
+    env.insert(android_bridge.clone());
+    crate::theme::install_baseline_tokens(&mut env, color_scheme.clone());
+    Ok(PreparedAndroidHostEnv {
+        env,
+        color_scheme,
+        reduce_motion,
+        safe_area,
+        keyboard_area,
+        platform_views,
+        android_bridge,
+    })
+}
+
+/// Builds the session's mount inputs: assembles the host environment and
+/// baseline tokens, instantiates the app, installs the component hooks,
+/// theme, fonts and platform-view state, and mints the window's registry
+/// id — everything `create` then wires into the platform host and the
+/// runtime window.
+///
+/// `None` after a reported contract violation (no registered app, no
+/// seeded shortcut registry, no or several windows).
+fn session_mounts(
+    services: &'static UiThreadServices,
+    appearance: HostAppearance,
+    initial_phase: AppPhase,
+    jni_env: &mut Env,
+    bridge: &HostBridge,
+) -> Result<Option<SessionMounts>, JniError> {
+    let PreparedAndroidHostEnv {
+        env: host_env,
+        color_scheme,
+        reduce_motion,
+        safe_area,
+        keyboard_area,
+        platform_views,
+        android_bridge,
+    } = prepare_android_host_env(services, appearance, jni_env, bridge)?;
+
+    let Some((parts, style)) = super::instantiate_app(host_env) else {
+        return Ok(None);
+    };
+    // A phone activity already embodies both policies: when the last
+    // window asks to close the host finishes the activity, and the OS
+    // itself decides whether the process stays resident.
+    // Android kills the process without notice, so the termination
+    // hooks are never called and the machine is never started.
+    let (windows, mut parts) = parts.take_windows();
+    let env = parts.take_env();
+    let phase = parts.take_phase();
+    let pending_window_queue = Rc::new(RefCell::new(Vec::new()));
+    #[cfg(feature = "menu")]
+    if let Some(menu_bar) = AppMenuBar::declared(parts.menu_bar()) {
+        menu_bar::register_menu_bar::<super::AndroidTextEngine>(menu_bar, &env);
+    }
+    let theme: Rc<dyn WidgetTheme> = style;
+    #[cfg(hydrolysis_gpu_painter)]
+    let mut env = env;
+    #[cfg(hydrolysis_gpu_painter)]
+    let fonts = crate::text::fonts::native_collection(&env);
+    #[cfg(hydrolysis_gpu_painter)]
+    fonts.clone().install(&mut env);
+    let Some(identities) = env.get::<crate::renderer::WindowIdentities>().cloned() else {
+        contract_violation!(
+            "hydrolysis android: install_window_registries did not seed \
+             WindowIdentities; no session is created"
+        );
+        return Ok(None);
+    };
     // The session-wide "focus sits inside a platform-view container"
     // state the Kotlin registry reports through
     // `onNativePlatformViewFocus`: while a mounted child holds the IME,
@@ -1116,44 +1736,64 @@ fn session_mounts(
     // window reads the same state to gate its soft-input pushes.
     let platform_view_focus = crate::platform_view::PlatformViewFocus::default();
 
-    // The system-WebView controller joins the same environment: a
-    // `WebView` opened through it mounts as a platform-view *instance*
-    // the registry resolves by id. Resolving the wrapper class must
+    // The system-WebView controller attaches directly to the renderer's
+    // `SemanticCore` so `NativeBackend::web_view_controller` supplies it
+    // without going through `Environment`. Resolving the wrapper class must
     // happen here, on the JNI thread — a thread that did not enter from
     // Java cannot resolve app classes later.
     #[cfg(hydrolysis_android_system_webview)]
-    crate::widgets::platform::webview::install_controller(
-        &mut env,
+    let android_webview = crate::widgets::platform::webview::AndroidSystemWebViewController::new(
         jni_env,
         Arc::clone(&bridge.host_view),
     )?;
 
-    #[cfg(hydrolysis_gpu_painter)]
-    install_view_renderer(&mut env, &theme);
+    let super::super::window::RootWindows {
+        initial: windows,
+        channels,
+    } = windows;
+    let opener = queue_window_opener(&pending_window_queue);
+    super::super::window::RootWindows::connect_channels(channels, &opener);
+    let (open_windows, dormant_window_watches) = split_open_and_watch_dormant(windows, || {
+        contract_violation!(
+            "hydrolysis android: secondary windows are unsupported — the host mounts exactly one window per session; the window is not shown"
+        );
+    });
+    let mut windows = VecDeque::from(open_windows);
+    let Some(window) = windows.pop_front() else {
+        contract_violation!(
+            "hydrolysis android: the app registered no window to mount; no session is created"
+        );
+        return Ok(None);
+    };
+    if !windows.is_empty() {
+        contract_violation!(
+            "hydrolysis android: multiple windows are unsupported — the host mounts exactly one window per session; no session is created"
+        );
+        return Ok(None);
+    }
 
-    let mut windows = VecDeque::from(windows);
-    let window = windows
-        .pop_front()
-        .unwrap_or_else(|| panic!("hydrolysis android: the app registered no window to mount"));
-    assert!(
-        windows.is_empty(),
-        "hydrolysis android: multiple windows are unsupported — the host mounts exactly one window per session"
-    );
+    let phase = phase.start_with(&env, initial_phase);
 
-    Ok(SessionMounts {
+    Ok(Some(SessionMounts {
         env,
         window,
         theme,
         #[cfg(hydrolysis_gpu_painter)]
         fonts,
-        window_id: shortcuts.mint_window_id(),
+        window_id: identities.mint_window_id(),
         pending_window_queue,
+        dormant_window_watches,
         platform_views,
         platform_view_focus,
+        android_bridge,
         safe_area,
         keyboard_area,
         color_scheme,
-    })
+        reduce_motion,
+        phase,
+        #[cfg(hydrolysis_android_system_webview)]
+        android_webview,
+    }))
 }
 
 /// The GPU build's runtime window: the Parley-engine renderer under
@@ -1161,7 +1801,7 @@ fn session_mounts(
 /// a feature mismatch, not a surface to adopt.
 #[cfg(hydrolysis_gpu_painter)]
 fn gpu_runtime_window(
-    window: waterui::window::Window,
+    window: super::super::window::RootWindow<super::AndroidTextEngine>,
     platform: AndroidHostWindow,
     theme: Rc<dyn WidgetTheme>,
     fonts: &waterui_text::FontCollection,
@@ -1179,8 +1819,8 @@ fn gpu_runtime_window(
         ParleyEngine::from_collection(fonts, FontFamilyResolution::Lenient),
     );
     renderer.set_window_id(window_id);
-    renderer.set_window_closable(window.closable);
-    Ok(RuntimeWindow::new_gpu(
+    renderer.set_window_closable(window.is_closable());
+    Ok(RuntimeWindow::new_painted(
         window,
         platform,
         renderer,
@@ -1189,6 +1829,14 @@ fn gpu_runtime_window(
     ))
 }
 
+/// An HWUI window: the painter peer and the runtime window rendering
+/// through it.
+#[cfg(hydrolysis_hwui)]
+type HwuiRuntimeWindow = (
+    super::hwui::HwuiWindow,
+    RuntimeWindow<AndroidHostWindow, super::AndroidTextEngine>,
+);
+
 /// The HWUI build's runtime window and the painter peer it renders
 /// through: the renderer is wired to the surface's `SurfaceId`, the
 /// registry's window id and the host's redraw handle.
@@ -1196,22 +1844,20 @@ fn gpu_runtime_window(
 fn hwui_runtime_window(
     jni_env: &mut Env,
     painter: &JObject<'_>,
-    window: waterui::window::Window,
+    window: super::super::window::RootWindow<super::AndroidTextEngine>,
     platform: AndroidHostWindow,
     theme: Rc<dyn WidgetTheme>,
     window_id: crate::renderer::WindowId,
     env: &Environment,
-) -> Result<
-    (
-        super::hwui::HwuiWindow,
-        RuntimeWindow<AndroidHostWindow, super::AndroidTextEngine>,
-    ),
-    JniError,
-> {
+) -> Result<Option<HwuiRuntimeWindow>, JniError> {
     let ordinal = match window_id {
         crate::renderer::WindowId::Runner(id) => id,
         crate::renderer::WindowId::Orphan => {
-            unreachable!("the Android window registry minted an orphan")
+            contract_violation!(
+                "hydrolysis android: the Android window registry minted an orphan window id; \
+                 no session is created"
+            );
+            return Ok(None);
         }
     };
     let redraw = platform.content_redraw_handle();
@@ -1223,11 +1869,15 @@ fn hwui_runtime_window(
         theme,
         platform.frame_wake(),
         effect_wake,
+        #[cfg(hydrolysis_hwui_gpu)]
+        env.get::<Rc<super::hosted_gpu::HostedGpu>>()
+            .expect("session_mounts installs the hosted-GPU owner under HWUI with GPU content")
+            .clone(),
     )?;
     renderer.set_window_id(window_id);
-    renderer.set_window_closable(window.closable);
+    renderer.set_window_closable(window.is_closable());
     renderer.set_host_redraw_handle(platform.content_redraw_handle());
-    Ok((
+    Ok(Some((
         hwui,
         RuntimeWindow::new(
             window,
@@ -1236,7 +1886,57 @@ fn hwui_runtime_window(
             RenderDiagnosticsConfig::from_env(),
             env,
         ),
-    ))
+    )))
+}
+
+const fn android_color_mode_code(
+    color_space: Option<waterui_backend_core::window::WindowColorSpace>,
+) -> i32 {
+    use waterui_backend_core::window::{WindowColorRange, WindowColorSpace};
+
+    match color_space {
+        None | Some(WindowColorSpace::Preferred(WindowColorRange::HighDynamicRange)) => 0,
+        Some(
+            WindowColorSpace::Preferred(WindowColorRange::Standard)
+            | WindowColorSpace::Required(WindowColorRange::Standard),
+        ) => 1,
+        Some(WindowColorSpace::Preferred(WindowColorRange::WideGamut)) => 2,
+        Some(WindowColorSpace::Required(WindowColorRange::WideGamut)) => 3,
+        Some(WindowColorSpace::Required(WindowColorRange::HighDynamicRange)) => 4,
+    }
+}
+
+fn android_host_window(
+    metrics: MetricsSnapshot,
+    #[cfg(hydrolysis_gpu_painter)] gpu: &AndroidGpuContext,
+    bridge: Arc<HostBridge>,
+    executor: &AndroidExecutor,
+    platform_view_focus: crate::platform_view::PlatformViewFocus,
+) -> AndroidHostWindow {
+    AndroidHostWindow {
+        metrics,
+        events: Vec::new(),
+        host_attached: false,
+        #[cfg(hydrolysis_gpu_painter)]
+        surface: AndroidSurface::new(gpu.clone(), executor.clone()),
+        #[cfg(hydrolysis_gpu_painter)]
+        bands: std::collections::BTreeMap::new(),
+        bridge,
+        ui_poster: executor.poster(),
+        redraw_pending: Arc::new(AtomicBool::new(false)),
+        started: false,
+        cursor_style: CursorStyle::default(),
+        soft_input: None,
+        platform_view_focus,
+        translucent: false,
+        color_mode_pushed: None,
+        #[cfg(not(hydrolysis_hwui))]
+        blur_behind: None,
+        // The session mounts parked — hidden until `onStart` and the
+        // surface attach report it visible — so the wake's gate opens
+        // on the first occlusion sync, not at construction.
+        frame_transaction: FrameTransaction::default(),
+    }
 }
 
 impl AndroidSession {
@@ -1246,24 +1946,31 @@ impl AndroidSession {
     /// layers its environment over the process's.
     ///
     /// `metrics` is the host's snapshot at creation time — content size and
-    /// scale exist from the start, before the surface band attaches. `night`
-    /// is the configuration's real `uiMode` at the same instant, so the
-    /// colour-scheme signal never starts on a Light default.
+    /// scale exist from the start, before the surface band attaches.
+    /// `appearance` carries the configuration's real `uiMode` and Reduce
+    /// Motion flag at the same instant, so neither signal starts on a static
+    /// default.
+    ///
+    /// `None` after a reported contract violation (no registered app, no or
+    /// several windows, an orphan window id): no session exists then.
     pub(crate) fn create(
         jni_env: &mut Env,
-        vm: JavaVM,
-        host_view: Global<JObject<'static>>,
+        bridge: Arc<HostBridge>,
+        #[cfg(hydrolysis_gpu_painter)] gpu: AndroidGpuContext,
         painter: &JObject<'_>,
-        metrics: MetricsSnapshot,
-        night: bool,
+        init: SessionInit,
         services: &'static UiThreadServices,
-    ) -> Result<Box<Self>, JniError> {
-        let bridge = HostBridge::new(jni_env, vm, host_view)?;
+    ) -> Result<Option<Box<Self>>, JniError> {
+        let SessionInit {
+            metrics,
+            appearance,
+            initial_phase,
+        } = init;
         let executor = services.executor.clone();
 
         waterui_locale::start_system_locale_listener();
 
-        let SessionMounts {
+        let Some(SessionMounts {
             env,
             window,
             theme,
@@ -1271,81 +1978,95 @@ impl AndroidSession {
             fonts,
             window_id,
             pending_window_queue,
+            dormant_window_watches,
             platform_views,
             platform_view_focus,
+            android_bridge,
             safe_area,
             keyboard_area,
             color_scheme,
-        } = session_mounts(
-            services,
-            night,
+            reduce_motion,
+            phase,
             #[cfg(hydrolysis_android_system_webview)]
-            jni_env,
-            #[cfg(hydrolysis_android_system_webview)]
-            &bridge,
-        )?;
-
-        #[cfg(hydrolysis_gpu_painter)]
-        let gpu = AndroidGpuContext::request().map_err(JniError::from)?;
-        let mut platform = AndroidHostWindow {
-            metrics,
-            events: Vec::new(),
-            host_attached: false,
-            #[cfg(hydrolysis_gpu_painter)]
-            surface: AndroidSurface::new(gpu.clone()),
-            #[cfg(hydrolysis_gpu_painter)]
-            bands: std::collections::BTreeMap::new(),
-            bridge: Arc::new(bridge),
-            ui_poster: executor.poster(),
-            redraw_pending: Arc::new(AtomicBool::new(false)),
-            started: false,
-            cursor_style: CursorStyle::default(),
-            soft_input: None,
-            platform_view_focus,
-            translucent: false,
-            #[cfg(not(hydrolysis_hwui))]
-            blur_behind: None,
-            // The session mounts parked — hidden until `onStart` and the
-            // surface attach report it visible — so the wake's gate opens
-            // on the first occlusion sync, not at construction.
-            frame_transaction: FrameTransaction::default(),
+            android_webview,
+        }) = session_mounts(services, appearance, initial_phase, jni_env, &bridge)?
+        else {
+            return Ok(None);
         };
+
+        let insets_direction = waterui_layout::layout_direction(&env).snapshot();
+        safe_area.set(metrics.container_metrics(insets_direction).logical());
+        keyboard_area.set(metrics.keyboard_metrics(insets_direction).logical());
+        let mut platform = android_host_window(
+            metrics,
+            #[cfg(hydrolysis_gpu_painter)]
+            &gpu,
+            bridge,
+            &executor,
+            platform_view_focus,
+        );
         platform.apply_properties(&window);
         #[cfg(hydrolysis_gpu_painter)]
         let mut runtime =
             gpu_runtime_window(window, platform, theme, &fonts, window_id, painter, &env)?;
         #[cfg(hydrolysis_hwui)]
-        let (hwui, mut runtime) =
-            hwui_runtime_window(jni_env, painter, window, platform, theme, window_id, &env)?;
+        let Some((hwui, mut runtime)) =
+            hwui_runtime_window(jni_env, painter, window, platform, theme, window_id, &env)?
+        else {
+            return Ok(None);
+        };
+        install_core_window_openers(
+            &mut runtime.renderer,
+            queue_window_opener(&pending_window_queue),
+        );
+        #[cfg(hydrolysis_android_system_webview)]
+        runtime.renderer.set_android_webview(android_webview);
         // The session mounts parked: the activity's `onStart` and the
         // surface band's attach are the reports that unpark it.
         runtime.set_hidden(runtime.platform.is_occluded());
         runtime.platform.sync_frame_wake_gate();
 
-        Ok(Box::new(Self {
+        #[cfg(hydrolysis_gpu_painter)]
+        let completion_waker = std::task::Waker::from(Arc::new(FrameCompletionWake {
+            poster: executor.poster(),
+            bridge: Arc::clone(&runtime.platform.bridge),
+        }));
+
+        Ok(Some(Box::new(Self {
             env,
             runtime,
             executor,
+            #[cfg(hydrolysis_gpu_painter)]
+            completion_waker,
+            #[cfg(hydrolysis_gpu_painter)]
+            host_frame_demand: (false, false),
             #[cfg(hydrolysis_gpu_painter)]
             gpu,
             #[cfg(hydrolysis_hwui)]
             hwui,
             pending_window_queue,
+            _dormant_window_watches: dormant_window_watches,
             a11y: AccessibilitySnapshot::default(),
             platform_views,
+            android_bridge,
+            #[cfg(any(feature = "text-field", feature = "secure-field"))]
             ime: ImeBridge::default(),
             #[cfg(hydrolysis_gpu_painter)]
             surface_generation: 0,
             frame_deadline_in_nanos: None,
             safe_area,
             keyboard_area,
-            insets_direction: LayoutDirection::default(),
+            insets_direction,
             color_scheme,
+            reduce_motion,
             presented_once: Cell::new(false),
+            rendering_failed: false,
             ready_logged: Cell::new(false),
+            #[cfg(feature = "navigation")]
             back_navigation_available: false,
+            phase,
             _not_send: std::marker::PhantomData,
-        }))
+        })))
     }
 
     /// Pushes a metrics snapshot from the host: size/density/refresh/insets
@@ -1358,7 +2079,7 @@ impl AndroidSession {
         // right-to-left, so the direction is a third input the compared
         // value carries — a direction-only move re-publishes both
         // regions (water-rs/waterui#1827).
-        let direction = waterui_core::layout::layout_direction(&self.env).snapshot();
+        let direction = waterui_layout::layout_direction(&self.env).snapshot();
         let container = metrics.container_metrics(direction);
         let keyboard = metrics.keyboard_metrics(direction);
         let (size_changed, container_changed, keyboard_changed) = {
@@ -1439,20 +2160,143 @@ impl AndroidSession {
         }
     }
 
-    /// The hosting Activity crossed `onStart`/`onStop` — Android's
-    /// visibility signal. Stopping parks the pump even when the surface
-    /// survives; starting posts the single restore frame when the band
-    /// can present again.
-    pub(crate) fn set_visible(&mut self, started: bool) {
+    /// Updates the session's Reduce Motion signal when Android's
+    /// `Settings.Global.ANIMATOR_DURATION_SCALE` changes.
+    pub(crate) fn set_reduce_motion(&self, reduced: bool) {
+        if self.reduce_motion.snapshot() != reduced {
+            self.reduce_motion.set(reduced);
+        }
+    }
+
+    /// Applies the Activity's initial `(started, resumed)` state during async
+    /// GPU startup without firing intermediate `on_phase_change` transitions
+    /// (the phase machine was already seeded with `android_phase(started, resumed)`).
+    #[cfg(hydrolysis_gpu_painter)]
+    pub(crate) fn apply_initial_lifecycle(
+        &mut self,
+        jni_env: &mut Env,
+        started: bool,
+        resumed: bool,
+    ) {
+        self.apply_visible(jni_env, started);
+        self.android_bridge.set_resumed(jni_env, resumed);
+    }
+
+    fn apply_visible(&mut self, jni_env: &mut Env, started: bool) {
         self.runtime.platform.started = started;
+        #[cfg(hydrolysis_gpu_painter)]
+        if !started {
+            self.runtime.platform.surface.cancel_frame();
+            self.runtime.pending_render_diagnostic = None;
+            self.runtime
+                .platform
+                .redraw_pending
+                .store(true, Ordering::Release);
+        }
         self.runtime.platform.sync_frame_wake_gate();
         #[cfg(hydrolysis_hwui)]
         self.hwui
             .surface
             .set_hidden(self.runtime.platform.is_occluded());
+        self.android_bridge.set_started(jni_env, started);
         // Android has no about-to-wait pass to notice an armed mode — the
         // restore frame needs the explicit Choreographer post.
         self.runtime.sync_occlusion_and_post_restore();
+    }
+
+    /// The hosting Activity crossed `onStart`/`onStop` — Android's
+    /// visibility signal. Stopping parks the pump even when the surface
+    /// survives; starting posts the single restore frame when the band
+    /// can present again.
+    pub(crate) fn set_visible(&mut self, jni_env: &mut Env, started: bool) {
+        self.apply_visible(jni_env, started);
+        self.sync_app_phase();
+    }
+
+    /// The hosting Activity crossed `onResume`/`onPause` — forwarded to
+    /// mounted `AndroidContent` views and reflected in [`AppPhase`].
+    pub(crate) fn set_resumed(&self, jni_env: &mut Env, resumed: bool) {
+        self.android_bridge.set_resumed(jni_env, resumed);
+        self.sync_app_phase();
+    }
+
+    fn sync_app_phase(&self) {
+        let (started, resumed) = self.android_bridge.lifecycle_state();
+        let next = android_phase(started, resumed);
+        let Some(work) = self.phase.transition_future(next) else {
+            return;
+        };
+        if next == AppPhase::Background {
+            self.run_background_phase_work(work);
+        } else {
+            self.executor.spawn_local(work).detach();
+        }
+    }
+
+    /// Drives an `AppPhase::Background` hook on the local executor and pumps
+    /// ready tasks — waiting on the executor's `eventfd` within a bounded
+    /// budget — so state persistence completes reliably before `onStop`
+    /// returns and Android freezes or kills the process.
+    fn run_background_phase_work(&self, work: Pin<Box<dyn Future<Output = ()>>>) {
+        // Android enforces a ~5 s ANR window on Activity lifecycle callbacks;
+        // bound synchronous pumping at 2 s so disk/database saves finish
+        // reliably while a stalled hook cannot trigger an ANR.
+        const BACKGROUND_SAVE_BUDGET: Duration = Duration::from_secs(2);
+
+        let done = Rc::new(Cell::new(false));
+        let done_flag = Rc::clone(&done);
+        self.executor
+            .spawn_local(async move {
+                work.await;
+                done_flag.set(true);
+            })
+            .detach();
+
+        let deadline = std::time::Instant::now() + BACKGROUND_SAVE_BUDGET;
+        loop {
+            while self.executor.drain() {
+                if done.get() {
+                    return;
+                }
+            }
+            if done.get() {
+                return;
+            }
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                tracing::warn!(
+                    "hydrolysis android: on_phase_change(Background) did not finish within {BACKGROUND_SAVE_BUDGET:?}; \
+                     returning from onStop with the task still pending on the local executor"
+                );
+                return;
+            };
+            let timeout_ms = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
+            let fd = self.executor.wake().fd().as_raw_fd();
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` points to one valid `pollfd` holding the executor's live eventfd.
+            let ready = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
+            if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                let mut count: u64 = 0;
+                // SAFETY: `fd` is the executor's non-blocking eventfd; reading
+                // acknowledges the wake whose runnables the next iteration drains.
+                unsafe {
+                    libc::eventfd_read(fd, &raw mut count);
+                }
+            } else if ready < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                tracing::error!(
+                    %error,
+                    "hydrolysis android: poll on executor eventfd failed during onStop"
+                );
+                return;
+            }
+        }
     }
 
     /// The Kotlin host bound or unbound the view — the HWUI draw gate.
@@ -1461,6 +2305,11 @@ impl AndroidSession {
     /// `is_occluded` on both paths.
     pub(crate) fn set_host_attached(&mut self, attached: bool) {
         self.runtime.platform.host_attached = attached;
+        #[cfg(hydrolysis_gpu_painter)]
+        if !attached {
+            self.runtime.platform.surface.cancel_frame();
+            self.runtime.pending_render_diagnostic = None;
+        }
         self.runtime.platform.sync_frame_wake_gate();
         #[cfg(hydrolysis_hwui)]
         self.hwui
@@ -1473,6 +2322,7 @@ impl AndroidSession {
     ///
     /// The callback starts disabled. A disabled callback leaves back to the
     /// system, which finishes the activity with its own predictive animation.
+    #[cfg(feature = "navigation")]
     fn sync_back_navigation_available(&mut self) {
         let available = self.runtime.renderer.has_back_navigation_target();
         if available == self.back_navigation_available {
@@ -1486,93 +2336,26 @@ impl AndroidSession {
     }
 
     /// The one coordinated frame transaction — the scheduler's
-    /// Choreographer callback lands here. Executor wakes and input dispatch
-    /// run against the last presented geometry; the pump renders only when
-    /// the engine's `Next` says there is work, and the outcome tells the
-    /// scheduler whether another frame is owed.
-    pub(crate) fn on_frame(&mut self) -> FrameOutcome {
+    /// Choreographer callback lands here. The sequence is the shared
+    /// [`run_frame_transaction`]; this host supplies the steps around it.
+    ///
+    /// `presentation` is when `Choreographer` expects this frame to reach
+    /// the display; the engine renders against it. A frame woken by a
+    /// deadline timer has none and renders at the instant it starts.
+    pub(crate) fn on_frame(
+        &mut self,
+        presentation: Option<Instant>,
+        vsync_id: Option<i64>,
+    ) -> FrameOutcome {
         tracing::debug!(target: "waterui::hydrolysis::android", "frame wake");
-        // Tasks and input callbacks can start animations. Publish this frame's
-        // time before either runs so idle time is not charged to a new track.
-        let now = Instant::now();
-        self.runtime.renderer.set_frame_instant(now);
-        // The transaction is open: a frame request recorded from now on
-        // fires no wake — its scheduling is counted into `wants_next_frame`
-        // below instead of posting into a frame already running.
-        self.runtime.platform.frame_transaction.begin();
-        self.executor.drain();
-        // The frame reads this frame's focus answer: the pull precedes
-        // `render_window`'s `sync_text_input_state` hold gate.
-        self.platform_view_focus_sync();
-        let should_close = handle_input_events(&mut self.runtime, &self.env) || self.should_close();
-        let mut deadline = advance_runtime(&mut self.runtime, &self.env, now);
-        if matches!(self.runtime.engine_next, crate::renderer::Next::At { time, .. } if time <= now)
-            && !self.runtime.is_hidden()
-        {
-            self.runtime.platform.request_redraw();
-        }
-        let flushed = self.render_due_frame();
-        // A lost device is recreated inside the frame above
-        // (`PresentationSurface::ensure_live`, water-rs/waterui#2742); a
-        // recreation that exhausts its loss budget panics there, which the
-        // JNI `guard` raises as `IllegalStateException` — the same explicit
-        // error surface a fatal host callback would have been.
-        if should_close {
-            self.runtime.platform.bridge.close_requested();
-        }
-        super::accessibility::publish_if_pending(self);
-        super::platform_views::publish_if_pending(self, flushed);
-        self.editing_sync();
-
-        // Popup windows mounting mid-frame land on the pending queue: the
-        // host has no second band to put one on, so this is the explicit
-        // unsupported-component error the repository contract wants.
-        assert!(
-            self.pending_window_queue.borrow().is_empty(),
-            "hydrolysis android: secondary windows are unsupported — the host mounts exactly one window per session"
-        );
-
-        // The redraw latch now holds only requests raised after this
-        // frame's render — an animation asking for its next frame; the
-        // requests before it were drained into the render demand above and
-        // served. A hidden session reports no continuation either way: the
-        // armed mode stays armed for the restore frame, but the scheduler
-        // must not keep posting wakes into a parked pump.
-        let redraw_pending = self.runtime.platform.take_redraw_pending();
-        // The signals' pending count covers a frame request raised inside
-        // this transaction after the pump drained the flags: its wake was
-        // suppressed by the gate, so this is its only path to the frame it
-        // needs. One raised while hidden stays armed for the restore frame.
-        let wants_next_frame = self.runtime.platform.frame_transaction.finish(
-            self.runtime.platform.is_occluded(),
-            FrameDemand {
-                mode: self.runtime.mode,
-                redraw_pending,
-                signals_pending: self.runtime.renderer.has_pending_frame_request(),
-            },
-        );
-        if reports_ui_idle(
-            self.presented_once.get(),
-            wants_next_frame
-                || matches!(self.runtime.engine_next, crate::renderer::Next::At { .. }),
-            self.runtime.is_hidden(),
-        ) && !self.ready_logged.get()
-        {
-            tracing::info!(
-                target: "waterui::hydrolysis::android",
-                "hydrolysis android: first frame presented; ui idle"
-            );
-            self.ready_logged.set(true);
-        }
-        // A deadline already elapsed wakes the frame once: its tick then
-        // runs at or after the deadline, which is when the recognizer that
-        // armed it clears itself.
-        if !self.runtime.is_hidden()
-            && let crate::renderer::Next::At { time, .. } = self.runtime.engine_next
-        {
-            deadline = Some(deadline.map_or(time, |other| other.min(time)));
-        }
-        let deadline_in_nanos = deadline.map(|at| {
+        #[cfg(not(hydrolysis_hwui))]
+        self.runtime.renderer.set_frame_timeline(vsync_id);
+        #[cfg(hydrolysis_hwui)]
+        let _ = vsync_id;
+        let outcome = run_frame_transaction(self, presentation);
+        #[cfg(not(hydrolysis_hwui))]
+        self.runtime.renderer.set_frame_timeline(None);
+        let deadline_in_nanos = outcome.deadline.map(|at| {
             i64::try_from(
                 at.checked_duration_since(Instant::now())
                     .unwrap_or_default()
@@ -1580,57 +2363,128 @@ impl AndroidSession {
             )
             .unwrap_or_default()
         });
+        let frame_rate_vote = outcome.frame_rate_vote;
+        #[cfg(hydrolysis_gpu_painter)]
+        {
+            let (continuous, touching) = self.host_frame_demand;
+            if let Err(error) = self.set_frame_demand(continuous, touching) {
+                self.end_rendering(&error);
+            }
+        }
         self.frame_deadline_in_nanos = deadline_in_nanos;
         tracing::debug!(
             target: "waterui::hydrolysis::android",
-            wants_next_frame,
+            wants_next_frame = outcome.wants_next_frame,
             deadline_in_nanos,
-            should_close,
+            should_close = outcome.should_close,
+            ?frame_rate_vote,
             "frame outcome"
         );
         FrameOutcome {
-            wants_next_frame,
+            wants_next_frame: outcome.wants_next_frame,
             deadline_in_nanos,
-            should_close,
+            should_close: outcome.should_close,
         }
     }
 
-    /// The frame's render leg: a redraw request raised before this frame
-    /// renders is served by that render — it drains into the render demand
-    /// here, so only a request raised from this point on, an animation
-    /// asking for its next frame, still counts toward the transaction's
-    /// continuation. Answers whether the pump flushed content.
-    fn render_due_frame(&mut self) -> bool {
-        let surface_attached = self.runtime.platform.presentation_attached();
-        #[cfg(hydrolysis_hwui)]
-        if self.hwui.surface.has_pending() {
-            // Queued scene changes the Kotlin callback's wake posted nothing
-            // for — the transaction counts them into its continuation; no
-            // Java frame post runs inside the open transaction.
-            self.runtime.platform.request_redraw();
+    /// Whether a submitted GPU frame's completion is still outstanding.
+    #[cfg(hydrolysis_gpu_painter)]
+    const fn gpu_frame_pending(&self) -> bool {
+        self.runtime.platform.surface.frame_pending()
+    }
+
+    fn report_idle(&self, pending: bool) {
+        if reports_ui_idle(
+            self.presented_once.get(),
+            pending || matches!(self.runtime.engine_next, crate::renderer::Next::At { .. }),
+            self.runtime.is_hidden(),
+        ) && !self.ready_logged.get()
+        {
+            tracing::info!(target: "waterui::hydrolysis::android", "hydrolysis android: first frame presented; ui idle");
+            self.ready_logged.set(true);
         }
-        if !FrameTransaction::take_render_request(
-            &mut self.runtime,
-            surface_attached,
-            AndroidHostWindow::take_redraw_pending,
-        ) {
-            return false;
+    }
+
+    #[cfg(hydrolysis_gpu_painter)]
+    pub(crate) fn complete_gpu_frame(&mut self) {
+        self.poll_gpu_frame();
+        let (continuous, touching) = self.host_frame_demand;
+        if let Err(error) = self.set_frame_demand(continuous, touching) {
+            self.end_rendering(&error);
         }
-        let executor = self.executor.clone();
-        #[cfg(hydrolysis_gpu_painter)]
-        let presented = render_window(&mut self.runtime, &self.env, &mut || executor.drain());
-        #[cfg(hydrolysis_gpu_painter)]
-        self.commit_bands();
-        #[cfg(hydrolysis_hwui)]
-        let presented = self
-            .hwui
-            .render(&mut self.runtime, &self.env, &mut || executor.drain())
-            .unwrap_or_else(|e| panic!("hydrolysis HWUI: frame render failed: {}", e.0));
-        if presented {
-            self.presented_once.set(true);
+        self.report_idle(
+            self.runtime.platform.surface.frame_pending()
+                || self.runtime.mode.is_pending()
+                || self.runtime.platform.redraw_pending.load(Ordering::Acquire)
+                || self.runtime.renderer.has_pending_frame_request(),
+        );
+        if !self.rendering_failed
+            && !self.runtime.is_hidden()
+            && (self.runtime.mode.is_pending()
+                || self.runtime.platform.redraw_pending.load(Ordering::Acquire)
+                || self.runtime.renderer.has_pending_frame_request()
+                || matches!(self.runtime.engine_next, crate::renderer::Next::At { .. }))
+        {
+            self.runtime.platform.bridge.request_frame();
         }
-        self.sync_back_navigation_available();
-        true
+    }
+
+    #[cfg(hydrolysis_gpu_painter)]
+    fn poll_gpu_frame(&mut self) {
+        let preparing = self.runtime.platform.surface.window_pending();
+        let mut cx = std::task::Context::from_waker(&self.completion_waker);
+        match self
+            .runtime
+            .platform
+            .surface
+            .poll_frame(&mut self.runtime.renderer, &mut cx)
+        {
+            Ok(true) => {
+                if let Some((mut sample, submitted)) = self.runtime.pending_render_diagnostic.take()
+                {
+                    let elapsed = submitted.elapsed();
+                    sample.render += elapsed;
+                    sample.total += elapsed;
+                    let title = self.runtime.window.title().snapshot();
+                    self.runtime
+                        .render_diagnostics
+                        .record_frame(title.as_str(), sample);
+                }
+                self.runtime.presented_frames += 1;
+                tracing::debug!(frames = self.runtime.presented_frames, "frame presented");
+                self.presented_once.set(true);
+                if !self.runtime.platform.events.is_empty() {
+                    self.runtime.platform.request_redraw();
+                }
+                if let Some(next) = self.runtime.renderer.take_engine_next() {
+                    self.runtime.engine_next = next;
+                }
+                self.commit_bands();
+            }
+            Ok(false) => {
+                if preparing && !self.runtime.platform.surface.window_pending() {
+                    self.runtime.request_refresh();
+                }
+            }
+            Err(crate::runner::window::FrameFailure::Skipped(_)) => {
+                self.runtime.request_refresh();
+                self.runtime.platform.request_redraw();
+            }
+            Err(crate::runner::window::FrameFailure::Failed(error)) => {
+                self.end_rendering(&format!("{:#}", waterui_core::Error::from(error)));
+            }
+        }
+    }
+
+    /// Ends the session's rendering after a frame failed for good: the
+    /// surface cannot render again, so `message` is logged once and no
+    /// further frame is drawn or asked for.
+    fn end_rendering(&mut self, message: &str) {
+        tracing::error!(
+            target: "waterui::hydrolysis::android",
+            "{message}; the window cannot render and draws no further frame"
+        );
+        self.rendering_failed = true;
     }
 
     /// The Kotlin GPU band created or replaced its surface; `generation`
@@ -1680,15 +2534,21 @@ impl AndroidSession {
             height,
             "wake posted: surface resized"
         );
-        self.runtime
+        if !self
+            .runtime
             .platform
             .surface
-            .resize_for(width, height, generation);
+            .resize_for(width, height, generation)
+        {
+            return;
+        }
         self.runtime.platform.sync_frame_wake_gate();
-        // A surface parked on a zero-size attach becomes drawable here — the
-        // resize that gave the band a real extent can be its un-hide, and
-        // the Choreographer post is the only wake the restore frame gets.
-        self.runtime.sync_occlusion_and_post_restore();
+        self.runtime.sync_occlusion();
+        // Resizing cancels an in-flight submission or surface preparation.
+        // Its completion can no longer drive the pump, so the new size owns
+        // a refresh and wake even when the window was already visible.
+        self.runtime.request_refresh();
+        self.runtime.request_redraw();
     }
 
     /// The band's surface is going away; `generation` names which one, so a
@@ -1777,10 +2637,12 @@ impl AndroidSession {
                 if !platform.bands.contains_key(&update.window) {
                     continue;
                 }
-                match update.image {
-                    Some(space) => platform
-                        .bridge
-                        .band_show(update.window, color_space_name(space)),
+                match update.image.and_then(color_space_name) {
+                    Some(name) => {
+                        platform
+                            .bridge
+                            .band_show(update.window, name, &update.painted_rects);
+                    }
                     None => platform.bridge.band_clear(update.window),
                 }
             }
@@ -1791,38 +2653,33 @@ impl AndroidSession {
         }
     }
 
-    /// Combines host work with the engine's content-rate range for this window.
+    /// Combines host work with the window's effective refresh-rate vote.
     #[cfg(hydrolysis_gpu_painter)]
     pub(crate) fn set_frame_demand(
         &mut self,
         continuous: bool,
         touching: bool,
     ) -> Result<(), String> {
+        self.host_frame_demand = (continuous, touching);
         let visible = !self.runtime.is_hidden();
-        let engine = match &self.runtime.engine_next {
-            crate::renderer::Next::At { rate, .. } if visible => Some(rate.clone()),
-            _ => None,
-        };
-        let framework = visible
-            .then(|| self.runtime.renderer.animation_refresh_range())
-            .flatten();
-        let content = engine.into_iter().chain(framework).reduce(|left, right| {
-            (*left.start()).max(*right.start())..=(*left.end()).max(*right.end())
-        });
+        let touching_vote = (visible && touching).then_some(FrameRate::FAST);
+        let mut rate = combine(self.runtime.effective_frame_rate_vote(), touching_vote);
+        if rate.is_none()
+            && visible
+            && (continuous || self.runtime.platform.surface.frame_pending())
+        {
+            rate = Some(FrameRate::FAST);
+        }
         self.runtime
             .platform
             .surface
-            .set_refresh_demand(super::gpu::RefreshDemand {
-                continuous: visible && continuous,
-                touching: visible && touching,
-                content,
-            })
+            .set_refresh_demand(RefreshDemand { rate })
             .map_err(|error| error.to_string())
     }
 
     /// Whether the window's content asked the host to close.
     pub(crate) fn should_close(&self) -> bool {
-        self.runtime.window.state.snapshot() == WindowState::Closed
+        self.runtime.window.state().snapshot() == WindowState::Closed
     }
 
     /// The deadline (ns from now) the last frame transaction left behind.

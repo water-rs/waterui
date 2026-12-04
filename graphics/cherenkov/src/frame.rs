@@ -3,35 +3,91 @@
 //!
 //! [`Engine::render`]: crate::Engine::render
 
-use cherenkov_record::RefreshRange;
+use cherenkov_record::FrameRate;
 
 use crate::Instant;
 
-/// The presentation timestamp handed to [`Engine::render`](crate::Engine::render).
+/// The time handed to [`Engine::render`](crate::Engine::render): the instant
+/// the engine animates and schedules against, and whether that instant is a
+/// target presentation time the platform reported.
 ///
-/// Two timestamps are equal when they name the same instant — a host that
-/// batches one engine frame per production target timestamp deduplicates on
-/// this, not on an approximation.
+/// Two frame times are equal when they name the same instant from the same
+/// source — a host that batches one engine frame per production target
+/// timestamp deduplicates on this, not on an approximation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct FrameTime(pub Instant);
-
-impl FrameTime {
-    /// The frame time at `t`.
-    #[must_use]
-    pub const fn at(t: Instant) -> Self {
-        Self(t)
-    }
-
-    /// The frame time now.
-    #[must_use]
-    pub fn now() -> Self {
-        Self(Instant::now())
-    }
+pub struct FrameTime {
+    instant: Instant,
+    reported: bool,
+    #[cfg(target_os = "android")]
+    vsync_id: Option<i64>,
 }
 
-/// The refresh range a surface requests when its host does not set one: up
-/// to 120 Hz, the performance target on current high-refresh displays.
-pub const DEFAULT_REFRESH: RefreshRange = 60..=120;
+impl FrameTime {
+    /// A frame whose platform reported `target` as its presentation time (a
+    /// display link's target timestamp, for example).
+    #[must_use]
+    pub const fn presented_at(target: Instant) -> Self {
+        Self {
+            instant: target,
+            reported: true,
+            #[cfg(target_os = "android")]
+            vsync_id: None,
+        }
+    }
+
+    /// A frame with no reported presentation time, rendered at the current
+    /// instant.
+    #[must_use]
+    pub fn now() -> Self {
+        Self::unpresented_at(Instant::now())
+    }
+
+    /// A frame with no reported presentation time, rendered at `instant`: an
+    /// offscreen capture or a harness's synthetic clock.
+    #[must_use]
+    pub const fn unpresented_at(instant: Instant) -> Self {
+        Self {
+            instant,
+            reported: false,
+            #[cfg(target_os = "android")]
+            vsync_id: None,
+        }
+    }
+
+    /// Attaches Android Choreographer's active frame timeline vsync ID
+    /// (`AVsyncId`) so `SurfaceFlinger` targets this frame's timeline.
+    #[cfg(target_os = "android")]
+    #[must_use]
+    pub const fn with_vsync_id(mut self, vsync_id: i64) -> Self {
+        self.vsync_id = Some(vsync_id);
+        self
+    }
+
+    /// Android Choreographer's active frame timeline vsync ID (`AVsyncId`), if
+    /// this frame was driven from a vsync callback carrying one.
+    #[cfg(target_os = "android")]
+    #[must_use]
+    pub const fn vsync_id(&self) -> Option<i64> {
+        self.vsync_id
+    }
+
+    /// The instant the engine animates and schedules against.
+    #[must_use]
+    pub const fn instant(&self) -> Instant {
+        self.instant
+    }
+
+    /// The target presentation time the platform reported, or `None` when
+    /// the frame has none.
+    #[must_use]
+    pub const fn presentation_time(&self) -> Option<Instant> {
+        if self.reported {
+            Some(self.instant)
+        } else {
+            None
+        }
+    }
+}
 
 /// What the engine needs next, returned by
 /// [`Engine::render`](crate::Engine::render).
@@ -39,12 +95,12 @@ pub const DEFAULT_REFRESH: RefreshRange = 60..=120;
 pub enum Next {
     /// No animation is running; the display link may sleep.
     Idle,
-    /// The next frame is needed at `time`, at a refresh rate in `rate`.
+    /// The next frame is needed at `time`, with refresh vote `rate`.
     At {
         /// When the next frame is due.
         time: Instant,
-        /// The acceptable refresh rates.
-        rate: RefreshRange,
+        /// The requested refresh-rate vote.
+        rate: FrameRate,
     },
 }
 
@@ -141,8 +197,18 @@ pub struct FrameStats {
     pub frame: Option<FrameId>,
     /// CPU time spent in each render phase.
     pub phases: Phases,
+    /// Total pixel area of the surfaces prepared for drawing this frame.
+    /// Retained picture images and other intermediate targets are excluded.
+    pub surface_pixels: u64,
+    /// Union of the pixels rasterized into each prepared surface's root
+    /// outputs. Overlapping passes and compositor parts count each surface
+    /// pixel once; offscreen images are excluded. Zero on an unchanged frame.
+    pub damaged_surface_pixels: u64,
     /// Render passes recorded (`render_to_texture` and effect passes).
     pub passes: u32,
+    /// Planned raster passes skipped because their composition epoch has
+    /// no pixel demand. Excludes filter and mip-generation passes.
+    pub passes_culled: u32,
     /// Scene commands encoded this frame.
     pub draws: u32,
     /// Pipeline state changes issued while encoding draw ranges.
@@ -166,6 +232,20 @@ pub struct FrameStats {
     pub projective_realized: u32,
     /// Projective layers composed this frame, cached or fresh.
     pub projective_composed: u32,
+    /// Retained picture tiles whose source, resources or raster storage
+    /// required preparation. Damage tracking may still cull unchanged pixels.
+    /// Zero for backends without a retained picture tile cache.
+    pub picture_tiles_invalidated: u32,
+    /// Retained picture tiles composed this frame, cached or newly prepared.
+    /// Zero for backends without a retained picture tile cache.
+    pub picture_tiles_composed: u32,
+    /// Layer filters applied this frame: one per filter each rendered
+    /// surface ran over its filtered subtree.
+    pub filters_applied: u32,
+    /// Filters whose asynchronous setup had not finished when this frame
+    /// encoded: the frame presented without their output, and their setup
+    /// completion wakes the surface for a redraw.
+    pub filters_pending: u32,
 }
 
 /// Decoded pixels of a surface readback: premultiplied linear Display P3,
@@ -178,6 +258,20 @@ pub struct Readback {
     pub height: u32,
     /// `width * height` premultiplied RGBA pixels.
     pub pixels: Vec<[f32; 4]>,
+}
+
+/// Alpha convention of a presented frame's pixels: a host-owned GPU
+/// presentation texture, or the bytes a CPU presentation pass produces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputAlpha {
+    /// The destination is opaque.
+    Opaque,
+    /// Channels are multiplied by alpha in the destination encoding. For
+    /// sRGB this multiplication follows transfer encoding, including when the
+    /// texture format applies the transfer in hardware.
+    Premultiplied,
+    /// Channels are independent of alpha.
+    Straight,
 }
 
 /// The storage format of an [`Offscreen`] target.
@@ -201,21 +295,14 @@ pub struct Offscreen {
     pub size: (u32, u32),
     /// The target storage format.
     pub format: OffscreenFormat,
-    /// Refresh range used by animated backend content.
-    pub refresh: RefreshRange,
+    /// Refresh vote used by animated backend content.
+    pub refresh: FrameRate,
 }
 
 impl Offscreen {
-    /// Configure the refresh range of this target.
-    ///
-    /// # Panics
-    /// When the range is empty or contains zero hertz.
+    /// Configure the refresh vote of this target.
     #[must_use]
-    pub fn rate(mut self, rate: RefreshRange) -> Self {
-        assert!(
-            *rate.start() > 0 && !rate.is_empty(),
-            "refresh range must be positive and ordered"
-        );
+    pub const fn rate(mut self, rate: FrameRate) -> Self {
         self.refresh = rate;
         self
     }
@@ -226,7 +313,31 @@ impl Offscreen {
         Self {
             size,
             format,
-            refresh: DEFAULT_REFRESH,
+            refresh: FrameRate::FAST,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FrameTime;
+    use crate::Instant;
+
+    #[test]
+    fn frame_time_preserves_reported_target() {
+        let now = Instant::now();
+        assert_eq!(FrameTime::presented_at(now).presentation_time(), Some(now));
+        assert_eq!(FrameTime::unpresented_at(now).presentation_time(), None);
+    }
+
+    #[cfg(target_os = "android")]
+    #[test]
+    fn frame_time_carries_optional_vsync_id() {
+        let now = Instant::now();
+        let unattached = FrameTime::presented_at(now);
+        assert_eq!(unattached.vsync_id(), None);
+        let attached = unattached.with_vsync_id(9_123_456);
+        assert_eq!(attached.vsync_id(), Some(9_123_456));
+        assert_eq!(attached.presentation_time(), Some(now));
     }
 }

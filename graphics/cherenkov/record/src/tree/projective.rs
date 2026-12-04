@@ -3,7 +3,7 @@
 //! `projection`, `tilt` or `depth` op and removed by `ClearProjection`.
 
 use super::components::sample;
-use super::{Animation, Instant, LayerNode, Prop, Track, Vec2, set_prop};
+use super::{Instant, LayerNode, Prop, Track, Vec2, set_prop};
 use crate::projective::{Pose, Projective, ProjectiveError};
 
 /// One projective layer's projection base, depth components and their
@@ -36,13 +36,16 @@ impl State {
     }
 
     pub(super) fn set_tilt(&mut self, prop: &Prop<Vec2>) {
-        assert_not_decay(prop.animation);
         set_prop(&mut self.tilt_track, &mut self.tilt, prop);
     }
 
     pub(super) fn set_depth(&mut self, prop: &Prop<f64>) {
-        assert_not_decay(prop.animation);
         set_prop(&mut self.depth_track, &mut self.depth, prop);
+    }
+
+    pub(super) const fn note_running(&self, running: &mut super::RunningTracks) {
+        running.note_track(self.tilt_track.as_ref());
+        running.note_track(self.depth_track.as_ref());
     }
 
     /// Steps both tracks; returns `(stepped, still running)`.
@@ -73,22 +76,15 @@ impl State {
     }
 }
 
-fn assert_not_decay(animation: Option<Animation>) {
-    assert!(
-        !matches!(animation, Some(Animation::Decay(_))),
-        "Decay is only legal on scroll_offset"
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use crate::ops::{LayerOp, Prop};
-    use crate::{Curve, Instant, LayerId, Projective, SurfaceTree};
+    use crate::{Animatable, Curve, Instant, LayerId, Projective, SurfaceTree};
     use kurbo::{Affine, Vec2};
     use std::f64::consts::PI;
     use std::time::Duration;
 
-    fn snap<T>(target: T) -> Prop<T> {
+    fn snap<T: Animatable>(target: T) -> Prop<T> {
         Prop {
             target,
             animation: None,
@@ -162,7 +158,7 @@ mod tests {
         let stamp = tree.content_stamp(root);
         tree.sample(start, 1.0);
         let half = tree.sample(start + Duration::from_millis(500), 1.0);
-        assert_eq!(half.rate, Some(crate::tree::RATE_FAST));
+        assert_eq!(half.rate, Some(crate::FrameRate::FAST));
         // Half of a full turn about Y mirrors x.
         let r = *tree.projective_pose(root).unwrap().unwrap().as_rows();
         assert!((r[0][0] + 1.0).abs() < 1e-5, "{}", r[0][0]);

@@ -1,30 +1,29 @@
-//! Map Example - Demonstrates WaterUI's Map component
+//! Map Example - Demonstrates `WaterUI`'s Map component
 //!
 //! This example showcases:
 //! - Displaying a vector map centered on Manhattan
 //! - Zoom controls with reactive updates
 //! - Native-first map configuration with a GPU provider for self-drawn backends
-//! - WaterKit location permission and reactive user-location display
+//! - `WaterKit` location permission and reactive user-location display
 
 use lucide::locate_fixed;
 use lucide::minus;
 use lucide::plus;
 use waterkit_location::{Location, Permission, PermissionStatus};
 use waterkit_permission::request;
-use waterui::app::App;
-use waterui::env::use_env;
-use waterui::prelude::theme_color::Surface;
+use waterui::app::{App, Windows};
+use waterui::map::{Coordinate, Map, MapStyle, Region};
 use waterui::prelude::*;
 use waterui::preview;
 use waterui::reactive::Signal;
 use waterui::reactive::binding;
-use waterui::shape::{RoundedRectangle, ShapeExt as _};
+use waterui::shape::CornerRadius;
+use waterui::theme::color::Surface;
 use waterui_icons_lucide as lucide;
-use waterui_map::{Coordinate, Map, MapStyle, Region};
-use waterui_map_gpu::MapGpuOptions;
-use waterui_map_gpu::install;
+use waterui_map_gpu::MapGpu;
 use waterui_url::Url;
 
+const MAP_CONTROL_WIDTH: f32 = 44.0;
 const MAP_CONTROL_SPACING: f32 = 10.0;
 const MAP_CONTROL_INSET: f32 = 18.0;
 const STATUS_PANEL_WIDTH: f32 = 264.0;
@@ -55,7 +54,6 @@ struct MapExampleState {
     region: Binding<Region>,
     user_location: Binding<Option<Location>>,
     location_status: Binding<Str>,
-    locating: Binding<bool>,
 }
 
 impl MapExampleState {
@@ -65,7 +63,6 @@ impl MapExampleState {
             region: binding(Region::new(manhattan, 0.030, 0.050)),
             user_location: binding(None),
             location_status: binding("Location is not requested"),
-            locating: binding(false),
         }
     }
 }
@@ -75,8 +72,7 @@ fn content(state: MapExampleState) -> impl View {
     let region = state.region;
     let user_location = state.user_location;
     let location_status = state.location_status;
-    let locating = state.locating;
-    let map = Map::new(region.clone())
+    let map = Map::new(&region)
         .style(MapStyle::Standard)
         .optional_user_location(user_location.clone())
         .shows_compass(true)
@@ -88,9 +84,7 @@ fn content(state: MapExampleState) -> impl View {
         .action_async(
             |State(location): State<Binding<Option<Location>>>,
              State(region): State<Binding<Region>>,
-             State(status): State<Binding<Str>>,
-             State(locating): State<Binding<bool>>| async move {
-                locating.set(true);
+             State(status): State<Binding<Str>>| async move {
                 status.set("Requesting WaterKit location…".into());
                 match request(Permission::Location).await {
                     Ok(PermissionStatus::Granted) => match Location::get().await {
@@ -112,15 +106,12 @@ fn content(state: MapExampleState) -> impl View {
                         status.set(format!("Permission failed: {error}").into());
                     }
                 }
-                locating.set(false);
             },
         )
         .state(&user_location)
         .state(&region)
         .state(&location_status)
-        .state(&locating)
-        .floating()
-        .disabled(locating.clone());
+        .floating();
 
     let zoom_in = button(label("Zoom In").icon(plus()))
         .label_style(LabelDisplayMode::IconOnly)
@@ -138,55 +129,46 @@ fn content(state: MapExampleState) -> impl View {
         text!("{location_status}").caption(),
     ))
     .spacing(4.0)
-    .padding_with((10.0, 14.0))
-    .background(RoundedRectangle::new(0.18).fill(Surface))
+    .padding_with(EdgeInsets::vertical(10.0).with_horizontal(14.0))
+    .background(RoundedRectangle::new(CornerRadius::fraction(0.18)).fill(Surface))
     .size(STATUS_PANEL_WIDTH, STATUS_PANEL_HEIGHT)
-    .position_in_offset(
-        UnitPoint::TOP_LEADING,
-        UnitPoint::TOP_LEADING,
-        STATUS_PANEL_INSET,
-        STATUS_PANEL_INSET,
-    );
+    .position_in(UnitPoint::TOP_LEADING)
+    .anchor(UnitPoint::TOP_LEADING)
+    .offset(STATUS_PANEL_INSET, STATUS_PANEL_INSET);
 
-    let controls = use_env(move |env: Environment| {
-        // Ambient theme data: a theme that styles floating surfaces supplies
-        // these, and the framework default applies on backends that do not.
-        let style = env.get::<FloatingStyle>().cloned().unwrap_or_default();
-        let control_width = style.minimum_width as f32;
-        let zoom_controls = vstack((zoom_in, Divider, zoom_out))
-            .width(control_width)
-            .floating_with(style);
-        vstack((location_control, zoom_controls))
-            .spacing(MAP_CONTROL_SPACING)
-            .width(control_width)
-            .position_in_offset(
-                UnitPoint::BOTTOM_TRAILING,
-                UnitPoint::BOTTOM_TRAILING,
-                -MAP_CONTROL_INSET,
-                -MAP_CONTROL_INSET,
-            )
-    });
+    let zoom_controls = vstack((zoom_in, Divider, zoom_out))
+        .width(MAP_CONTROL_WIDTH)
+        .floating();
+    let controls = vstack((location_control, zoom_controls))
+        .spacing(MAP_CONTROL_SPACING)
+        .width(MAP_CONTROL_WIDTH)
+        .position_in(UnitPoint::BOTTOM_TRAILING)
+        .anchor(UnitPoint::BOTTOM_TRAILING)
+        .offset(-MAP_CONTROL_INSET, -MAP_CONTROL_INSET);
 
     absolute((map.pin(PinConstraints::all(0.0)), status_panel, controls))
 }
 
+/// The map demo: a full-screen map with a status panel and zoom and location controls.
 #[preview]
 pub fn demo() -> impl View {
-    content(MapExampleState::new())
+    with_tiles(content(MapExampleState::new()))
 }
 
-/// Builds the example with whichever map realization this platform needs.
+/// `view` with the tile source the GPU map draws from.
 ///
-/// Selecting the map realization is the application's job, not the framework's:
-/// `waterui-map` is the semantic component, `waterui-map-gpu` is one way to draw
-/// it. Apple platforms bridge `MapKit`, so nothing is installed there and the
-/// same `Map` view above draws through the native bridge. Every other platform
-/// draws the map itself, and the tile source below is what it draws from.
-pub fn app(mut env: Environment) -> App {
-    env.insert(MapGpuOptions::new(Url::new(
+/// `waterui-map` is the semantic component. The Apple backend bridges
+/// `MapKit`; Hydrolysis bridges no platform map and draws it with
+/// `waterui-map-gpu`, which this example links, from the tile source below.
+fn with_tiles(view: impl View) -> impl View {
+    view.install(MapGpu::new(Url::new(
         "https://tiles.openfreemap.org/styles/positron",
-    )));
-    install(&mut env);
+    )))
+}
+
+/// Builds the example.
+#[must_use]
+pub fn app(env: Environment) -> App<impl Windows> {
     let state = MapExampleState::new();
-    App::new(move || content(state.clone()), env)
+    App::new(env).window(Window::new("", move || with_tiles(content(state.clone()))))
 }

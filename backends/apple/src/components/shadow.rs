@@ -10,22 +10,26 @@
 
 use alloc::rc::Rc;
 use alloc::vec::Vec;
+use core::cell::Cell;
 
 use cocoa_ui::layer;
+use cocoa_ui::path::ShapeKind as CocoaShapeKind;
 use cocoa_ui::{PlatformView, Rect, Retained, Size, view};
-use waterui::graphics::color::WorkingColor;
-use waterui::shape::{ClipShape, PathCommand, ShapeKind};
-use waterui::style::Shadow;
+use nami::{Computed, Signal};
 use waterui_core::Metadata;
 use waterui_core::layout::{
     LayoutError, ProposalSize, Rect as LayoutRect, ResolvedExtent, StretchAxis, SubView,
     ViewDimensions,
 };
+use waterui_graphics::color::WorkingColor;
+use waterui_shape::style::Shadow;
+use waterui_shape::{PathCommand, ShapeKind};
 
-use crate::contract::{Mounted, NativeLeaf};
-use crate::dispatch::Dispatcher;
+use crate::animation::with_platform_animation;
+use crate::contract::{Held, Mounted, NativeLeaf};
 use crate::proposal;
 
+use crate::contract::RenderContext;
 #[cfg(target_os = "macos")]
 use cocoa_ui::appkit::HostView;
 #[cfg(target_os = "ios")]
@@ -72,6 +76,14 @@ fn platform_color(color: &WorkingColor) -> Retained<platform::PlatformColor> {
     }
 }
 
+fn corner_radius(radius: waterui_shape::CornerRadius) -> cocoa_ui::path::CornerRadius {
+    match (radius.as_points(), radius.as_fraction()) {
+        (Some(points), None) => cocoa_ui::path::CornerRadius::Points(f64::from(points)),
+        (None, Some(fraction)) => cocoa_ui::path::CornerRadius::Fraction(f64::from(fraction)),
+        _ => unreachable!("CornerRadius is either points or fraction"),
+    }
+}
+
 /// The silhouette as its kit kind — `ShapeKind` answers what the shape *is*
 /// so a normalized radius resolves against the shorter side.
 fn shape_kind(kind: ShapeKind) -> cocoa_ui::path::ShapeKind {
@@ -79,37 +91,15 @@ fn shape_kind(kind: ShapeKind) -> cocoa_ui::path::ShapeKind {
         ShapeKind::Rect => cocoa_ui::path::ShapeKind::Rect,
         ShapeKind::Circle => cocoa_ui::path::ShapeKind::Circle,
         ShapeKind::Ellipse => cocoa_ui::path::ShapeKind::Ellipse,
-        ShapeKind::RoundedRect { corner_radius } => cocoa_ui::path::ShapeKind::RoundedRect {
-            corner_radius: f64::from(corner_radius),
-        },
-        ShapeKind::UnevenRoundedRect {
-            top_left,
-            top_right,
-            bottom_left,
-            bottom_right,
-        } => cocoa_ui::path::ShapeKind::UnevenRoundedRect {
-            top_left: f64::from(top_left),
-            top_right: f64::from(top_right),
-            bottom_right: f64::from(bottom_right),
-            bottom_left: f64::from(bottom_left),
+        ShapeKind::RoundedRect { radii } => cocoa_ui::path::ShapeKind::RoundedRect {
+            radii: [
+                corner_radius(radii.top_leading()),
+                corner_radius(radii.top_trailing()),
+                corner_radius(radii.bottom_trailing()),
+                corner_radius(radii.bottom_leading()),
+            ],
         },
         ShapeKind::Capsule => cocoa_ui::path::ShapeKind::Capsule,
-        ShapeKind::FixedRoundedRect { corner_radius } => {
-            cocoa_ui::path::ShapeKind::FixedRoundedRect {
-                corner_radius: f64::from(corner_radius),
-            }
-        }
-        ShapeKind::FixedUnevenRoundedRect {
-            top_left,
-            top_right,
-            bottom_left,
-            bottom_right,
-        } => cocoa_ui::path::ShapeKind::FixedUnevenRoundedRect {
-            top_left: f64::from(top_left),
-            top_right: f64::from(top_right),
-            bottom_right: f64::from(bottom_right),
-            bottom_left: f64::from(bottom_left),
-        },
         ShapeKind::CustomPath => cocoa_ui::path::ShapeKind::CustomPath,
     }
 }
@@ -160,18 +150,21 @@ fn shape_commands(commands: &[PathCommand]) -> Vec<cocoa_ui::path::Command> {
                 cy: f64::from(cy),
                 rx: f64::from(rx),
                 ry: f64::from(ry),
-                start: f64::from(start),
-                sweep: f64::from(sweep),
+                start: f64::from(start.to_radians()),
+                sweep: f64::from(sweep.to_radians()),
             },
             PathCommand::Close => cocoa_ui::path::Command::Close,
         })
         .collect()
 }
 
-/// The leaf's live state: the mounted child.
+/// The leaf's live state: the mounted child and reactive geometry metrics.
 struct ShadowState {
     /// The mounted content.
     child: Mounted,
+    offset_x: Cell<f32>,
+    offset_y: Cell<f32>,
+    radius: Cell<f32>,
 }
 
 impl core::fmt::Debug for ShadowState {
@@ -191,6 +184,39 @@ fn apply_shadow_color(color: &WorkingColor, host: &PlatformView) {
         layer::set_shadow_opacity(&layer, color.components[3]);
     }
     view::invalidate_captured_rendering(host);
+}
+
+fn apply_shadow_geometry(host: &PlatformView, state: &ShadowState) {
+    if let Some(host_layer) = layer::layer_of(host) {
+        layer::set_shadow(
+            &host_layer,
+            Size::new(
+                f64::from(state.offset_x.get()),
+                f64::from(state.offset_y.get()),
+            ),
+            f64::from(state.radius.get().max(0.0)),
+        );
+    }
+    view::invalidate_captured_rendering(host);
+}
+
+fn watch_shadow_metric(
+    leaf: &mut NativeLeaf,
+    signal: &Computed<f32>,
+    slot: impl Fn(&ShadowState) -> &Cell<f32> + 'static,
+    state: &Rc<ShadowState>,
+    host: &Retained<HostView>,
+) {
+    let state = Rc::clone(state);
+    let host = host.clone();
+    leaf.watch(signal, move |wctx| {
+        slot(&state).set(*wctx.value());
+        let state = Rc::clone(&state);
+        let host = host.clone();
+        with_platform_animation(wctx.metadata(), move || {
+            apply_shadow_geometry(&host, &state);
+        });
+    });
 }
 
 /// `updateShadowPath`: the silhouette resolved against the host's bounds —
@@ -248,99 +274,139 @@ impl SubView for ShadowSubView {
     }
 }
 
-/// Installs the `shadow` handler on the dispatcher.
-pub fn install(dispatcher: &mut Dispatcher) {
-    dispatcher.register_view::<Metadata<Shadow>>(|metadata, ctx| {
-        let shadow = metadata.value;
+/// The `shadow` realization.
+pub fn realize_shadow_metadata(
+    metadata: Metadata<Shadow, Held>,
+    ctx: &RenderContext<'_>,
+) -> NativeLeaf {
+    let shadow = metadata.value;
 
-        let mtm = ctx.mtm();
-        let host = HostView::new(mtm, Rect::ZERO);
-        layer::ensure_layer(&host);
-        let mounted = ctx.render(metadata.content).mount(&host);
-        crate::primary_content::forward(&host, mounted.view());
-        view::set_translates_autoresizing(mounted.view(), true);
+    let mtm = ctx.mtm();
+    let host = HostView::new(mtm, Rect::ZERO);
+    layer::ensure_layer(&host);
+    let child_leaf = ctx.realize(metadata.content);
+    let inherited_clip = child_leaf.clip_shape_handle();
+    let mounted = child_leaf.mount(&host);
+    crate::primary_content::forward(&host, mounted.view());
+    view::set_translates_autoresizing(mounted.view(), true);
 
-        // `configureShadow`: offset and radius on the host's layer; the
-        // layer must not mask the shadow it draws.
-        if let Some(host_layer) = layer::layer_of(&host) {
-            layer::set_shadow(
-                &host_layer,
-                Size::new(f64::from(shadow.offset().x), f64::from(shadow.offset().y)),
-                f64::from(shadow.radius()),
-            );
-            layer::set_masks_to_bounds(&host_layer, false);
-        }
+    // `configureShadow`: offset and radius on the host's layer; the
+    // layer must not mask the shadow it draws.
+    let initial_offset_x = shadow.offset_x().snapshot();
+    let initial_offset_y = shadow.offset_y().snapshot();
+    let initial_radius = shadow.radius().snapshot();
+    if let Some(host_layer) = layer::layer_of(&host) {
+        layer::set_shadow(
+            &host_layer,
+            Size::new(f64::from(initial_offset_x), f64::from(initial_offset_y)),
+            f64::from(initial_radius.max(0.0)),
+        );
+        layer::set_masks_to_bounds(&host_layer, false);
+    }
 
-        // The silhouette: `WuiShapePath.commands(from:)`'s pair — the
-        // structured kind first, the unit-space commands as the custom-path
-        // fallback.
-        let silhouette: &ClipShape = shadow.silhouette();
-        let kind = shape_kind(silhouette.kind());
-        let commands = shape_commands(silhouette.commands());
-
-        let state = Rc::new(ShadowState { child: mounted });
-
-        // The content fills the wrapper; the shadow path follows its bounds.
-        host.set_layout_handler({
-            let state = Rc::clone(&state);
-            move |host_view| {
-                view::set_frame(state.child.view(), view::bounds(host_view));
-                update_shadow_path(host_view, kind, &commands);
-            }
-        });
-
-        // `setPlacementProposal`: the proposal selected for this wrapper is
-        // the proposal its content was negotiated with.
-        let sink_guard = proposal::register_sink(&host, {
-            let state = Rc::clone(&state);
-            move |selected| {
-                proposal::deliver(state.child.view(), selected);
-            }
-        });
-
-        let mut leaf = NativeLeaf::new(
-            &*host,
-            ShadowSubView {
-                state: Rc::clone(&state),
+    // The silhouette: explicit `.silhouette(...)` override wins; otherwise follow
+    // the caster's `.clip(...)` shape, or fall back to a rectangle when unclipped.
+    let (kind, commands) = shadow
+        .get_silhouette()
+        .or(inherited_clip.as_deref())
+        .map_or_else(
+            || (CocoaShapeKind::Rect, Vec::new()),
+            |silhouette| {
+                (
+                    shape_kind(silhouette.kind()),
+                    shape_commands(silhouette.commands()),
+                )
             },
         );
-        leaf.keep(sink_guard);
 
-        let resolved = shadow.color().resolve(ctx.env());
-        leaf.bind(&resolved, {
-            move |color| {
-                apply_shadow_color(&color, &host);
-            }
-        });
-        leaf.keep(state);
-        leaf
+    let state = Rc::new(ShadowState {
+        child: mounted,
+        offset_x: Cell::new(initial_offset_x),
+        offset_y: Cell::new(initial_offset_y),
+        radius: Cell::new(initial_radius),
     });
+
+    // The content fills the wrapper; the shadow path follows its bounds.
+    host.set_layout_handler({
+        let state = Rc::clone(&state);
+        move |host_view| {
+            view::set_frame(state.child.view(), view::bounds(host_view));
+            update_shadow_path(host_view, kind, &commands);
+        }
+    });
+
+    // `setPlacementProposal`: the proposal selected for this wrapper is
+    // the proposal its content was negotiated with.
+    let sink_guard = proposal::register_sink(&host, {
+        let state = Rc::clone(&state);
+        move |selected| {
+            proposal::deliver(state.child.view(), selected);
+        }
+    });
+
+    let mut leaf = NativeLeaf::new(
+        &*host,
+        ShadowSubView {
+            state: Rc::clone(&state),
+        },
+    );
+    leaf.keep(sink_guard);
+    leaf.set_clip_shape_handle(inherited_clip);
+
+    let resolved = shadow.get_color().resolve(ctx.env());
+    apply_shadow_color(&resolved.snapshot(), &host);
+    leaf.watch(&resolved, {
+        let host = host.clone();
+        move |wctx| {
+            let color = *wctx.value();
+            let host = host.clone();
+            with_platform_animation(wctx.metadata(), move || {
+                apply_shadow_color(&color, &host);
+            });
+        }
+    });
+    watch_shadow_metric(&mut leaf, shadow.offset_x(), |s| &s.offset_x, &state, &host);
+    watch_shadow_metric(&mut leaf, shadow.offset_y(), |s| &s.offset_y, &state, &host);
+    watch_shadow_metric(&mut leaf, shadow.radius(), |s| &s.radius, &state, &host);
+    leaf.keep(state);
+    leaf
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use waterui::shape::ShapeKind as WaterShapeKind;
+    use waterui_animation::Angle;
+    use waterui_shape::ShapeKind as WaterShapeKind;
 
     #[test]
     fn kind_conversion_preserves_per_corner_radii() {
+        use waterui_shape::{CornerRadii, CornerRadius};
+
         assert_eq!(
-            shape_kind(WaterShapeKind::UnevenRoundedRect {
-                top_left: 0.25,
-                top_right: 0.5,
-                bottom_left: 0.375,
-                bottom_right: 0.125,
+            shape_kind(WaterShapeKind::RoundedRect {
+                radii: CornerRadii::new(
+                    CornerRadius::fraction(0.25),
+                    CornerRadius::fraction(0.5),
+                    CornerRadius::fraction(0.375),
+                    CornerRadius::fraction(0.125),
+                ),
             }),
-            cocoa_ui::path::ShapeKind::UnevenRoundedRect {
-                top_left: 0.25,
-                top_right: 0.5,
-                bottom_right: 0.125,
-                bottom_left: 0.375,
+            cocoa_ui::path::ShapeKind::RoundedRect {
+                radii: [
+                    cocoa_ui::path::CornerRadius::Fraction(0.25),
+                    cocoa_ui::path::CornerRadius::Fraction(0.5),
+                    cocoa_ui::path::CornerRadius::Fraction(0.125),
+                    cocoa_ui::path::CornerRadius::Fraction(0.375),
+                ],
             }
         );
         assert_eq!(
-            shape_kind(WaterShapeKind::RoundedRect { corner_radius: 0.5 }),
-            cocoa_ui::path::ShapeKind::RoundedRect { corner_radius: 0.5 }
+            shape_kind(WaterShapeKind::RoundedRect {
+                radii: CornerRadii::uniform(CornerRadius::points(12.0)),
+            }),
+            cocoa_ui::path::ShapeKind::RoundedRect {
+                radii: [cocoa_ui::path::CornerRadius::Points(12.0); 4],
+            }
         );
         assert_eq!(
             shape_kind(WaterShapeKind::CustomPath),
@@ -363,8 +429,8 @@ mod tests {
                 cy: 0.5,
                 rx: 0.25,
                 ry: 0.5,
-                start: 0.0,
-                sweep: 1.5,
+                start: Angle::ZERO,
+                sweep: Angle::radians(1.5),
             },
             PathCommand::Close,
         ]);

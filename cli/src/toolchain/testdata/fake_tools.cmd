@@ -189,7 +189,7 @@ for /f "tokens=1 delims= " %%x in ("!git_args!") do set "git_cmd=%%x"
 if "!git_cmd!"=="--version" (echo git version 2.43.0 & exit /b 0)
 call :contains git_args "rev-parse --is-shallow-repository"
 if %errorlevel%==0 (call :respond GIT_SHALLOW & exit /b !errorlevel!)
-call :contains git_args "rev-parse --verify refs/remotes/origin/dev"
+call :contains git_args "rev-parse --verify refs/remotes/origin/main"
 if %errorlevel%==0 (call :respond GIT_HEAD & exit /b !errorlevel!)
 call :contains git_args "rev-parse --verify"
 if %errorlevel%==0 (call :respond GIT_REVISION & exit /b !errorlevel!)
@@ -383,7 +383,7 @@ set "krate="
 for %%a in (%*) do (
     if not defined krate (
         set "arg=%%~a"
-        if not "!arg:~0,1!"=="-" if not /i "%%a"=="install" if not /i "%%a"=="binstall" set "krate=%%a"
+        if not "!arg:~0,1!"=="-" if /i not "%%a"=="install" if /i not "%%a"=="binstall" set "krate=%%a"
     )
 )
 if defined krate if not exist "%~dp0!krate!.cmd" copy /y "%~f0" "%~dp0!krate!.cmd" >nul

@@ -25,22 +25,25 @@
 mod support;
 
 use nami::Binding;
-use nami::collection::SignalCollection;
-use waterui::component::list::{List, ListItem};
+use nami::collection::{BindingList, SignalCollection};
+use waterui::component::list::List;
 use waterui::component::table::{col, table};
 use waterui::component::{Link, button, field, label, progress, slider, stepper, toggle};
 use waterui::form::picker::{Picker, PickerItem};
 use waterui::layout::padding::EdgeInsets;
+use waterui::layout::scroll::Axis;
 use waterui::layout::stack::{HStack, HStackLayout, VStack, VStackLayout, ZStack};
 use waterui::layout::{Divider, ScrollView, Spacer};
 use waterui::navigation::tab::{Tab, Tabs};
 use waterui::navigation::{NavigationLink, NavigationStack, NavigationView};
 use waterui::text::text;
-use waterui::widget::{Accordion, Avatar, Card};
+use waterui::widget::{Avatar, Card, Disclosure};
 use waterui::{AnyView, Str, ViewExt as _};
+use waterui_core::handler::AnyViewBuilder;
 use waterui_core::id::SelfId;
 use waterui_core::layout::{Alignment, HorizontalAlignment, VerticalAlignment};
 use waterui_core::views::ForEach;
+use waterui_locale::{Locale, TranslationCatalog, locales};
 use waterui_testing::{OffscreenApp, Role};
 use waterui_ts::engine::JsValue;
 
@@ -57,18 +60,18 @@ fn assert_same(case: &str, source: &str, rust: impl waterui_core::View + 'static
 
 /// A module whose only export builds one element.
 fn module(element: &str) -> String {
-    format!("waterui.installRuntimeGlobal({{ main: () => {element} }});")
+    format!("wateruiRuntime.installRuntimeGlobal({{ main: () => {element} }});")
 }
 
 /// A module that sets up state on `globalThis` before building its element.
 fn stateful(setup: &str, element: &str) -> String {
-    format!("{setup}\nwaterui.installRuntimeGlobal({{ main: () => {element} }});")
+    format!("{setup}\nwateruiRuntime.installRuntimeGlobal({{ main: () => {element} }});")
 }
 
 /// A vertical stack with the framework's own default spacing, which is what a
 /// `<VStack>` with no `spacing` builds.
 fn vstack(alignment: HorizontalAlignment, children: Vec<AnyView>) -> VStack<(Vec<AnyView>,)> {
-    VStack::new(alignment, 0.0, children).spacing(VStackLayout::default().spacing)
+    VStack::new(alignment, VStackLayout::default().spacing, children)
 }
 
 // ---------------------------------------------------------------------------
@@ -82,7 +85,7 @@ fn ts_vstack_is_a_vstack() {
         &module(
             r#"waterui.jsx("VStack", {
                 spacing: 8,
-                alignment: "Leading",
+                alignment: "leading",
                 children: [
                     waterui.jsx("Text", { children: "First" }),
                     waterui.jsx("Text", { children: "Second" }),
@@ -124,7 +127,7 @@ fn ts_hstack_is_an_hstack() {
         &module(
             r#"waterui.jsx("HStack", {
                 spacing: 8,
-                alignment: "Top",
+                alignment: "top",
                 children: [
                     waterui.jsx("Text", { children: "Short" }),
                     waterui.jsx("Text", { height: 60, children: "Tall" }),
@@ -150,10 +153,9 @@ fn ts_hstack_is_an_hstack() {
         ),
         HStack::new(
             VerticalAlignment::Center,
-            0.0,
+            HStackLayout::default().spacing,
             vec![AnyView::new(text("First")), AnyView::new(text("Second"))],
-        )
-        .spacing(HStackLayout::default().spacing),
+        ),
     );
 }
 
@@ -163,7 +165,7 @@ fn ts_zstack_is_a_zstack() {
         "ZStack",
         &module(
             r#"waterui.jsx("ZStack", {
-                alignment: "BottomTrailing",
+                alignment: "bottomTrailing",
                 children: [
                     waterui.jsx("Text", { children: "Back" }),
                     waterui.jsx("Text", { children: "Front" }),
@@ -186,36 +188,45 @@ fn ts_scrollview_is_a_scroll_view() {
                 children: waterui.jsx("Text", { children: "Scrolled" }),
             })"#,
         ),
-        ScrollView::vertical(vstack(
-            HorizontalAlignment::Center,
-            vec![AnyView::new(text("Scrolled"))],
-        )),
+        ScrollView::new(
+            Axis::Vertical,
+            vstack(
+                HorizontalAlignment::Center,
+                vec![AnyView::new(text("Scrolled"))],
+            ),
+        ),
     );
     assert_same(
         "ScrollView, horizontal",
         &module(
             r#"waterui.jsx("ScrollView", {
-                axis: "Horizontal",
+                axis: "horizontal",
                 children: waterui.jsx("Text", { children: "Scrolled" }),
             })"#,
         ),
-        ScrollView::horizontal(vstack(
-            HorizontalAlignment::Center,
-            vec![AnyView::new(text("Scrolled"))],
-        )),
+        ScrollView::new(
+            Axis::Horizontal,
+            vstack(
+                HorizontalAlignment::Center,
+                vec![AnyView::new(text("Scrolled"))],
+            ),
+        ),
     );
     assert_same(
         "ScrollView, both axes",
         &module(
             r#"waterui.jsx("ScrollView", {
-                axis: "Both",
+                axis: "both",
                 children: waterui.jsx("Text", { children: "Scrolled" }),
             })"#,
         ),
-        ScrollView::both(vstack(
-            HorizontalAlignment::Center,
-            vec![AnyView::new(text("Scrolled"))],
-        )),
+        ScrollView::new(
+            Axis::All,
+            vstack(
+                HorizontalAlignment::Center,
+                vec![AnyView::new(text("Scrolled"))],
+            ),
+        ),
     );
 }
 
@@ -240,53 +251,40 @@ fn ts_card_is_a_card() {
 }
 
 #[test]
-fn ts_accordion_is_an_accordion() {
+fn ts_disclosure_is_a_disclosure() {
     assert_same(
-        "Accordion",
+        "Disclosure",
         &module(
-            r#"waterui.jsx("Accordion", {
+            r#"waterui.jsx("Disclosure", {
                 content: () => waterui.jsx("Text", { children: "Body" }),
-                children: waterui.jsx("Text", { children: "Header" }),
+                children: "Header",
             })"#,
         ),
-        Accordion::new(
-            vstack(
-                HorizontalAlignment::Leading,
-                vec![AnyView::new(text("Header"))],
-            ),
-            || text("Body"),
-        ),
+        Disclosure::new("Header", || text("Body")),
     );
     let expanded = Binding::container(true);
     assert_same(
-        "Accordion, expanded by a binding",
+        "Disclosure, expanded by a binding",
         &stateful(
             "globalThis.open = waterui.createSignal(true);",
-            r#"waterui.jsx("Accordion", {
+            r#"waterui.jsx("Disclosure", {
                 expanded: globalThis.open,
                 content: () => waterui.jsx("Text", { children: "Body" }),
-                children: waterui.jsx("Text", { children: "Header" }),
+                children: "Header",
             })"#,
         ),
-        Accordion::with_toggle(
-            &expanded,
-            vstack(
-                HorizontalAlignment::Leading,
-                vec![AnyView::new(text("Header"))],
-            ),
-            || text("Body"),
-        ),
+        Disclosure::new("Header", || text("Body")).expanded(&expanded),
     );
 }
 
 #[test]
-fn ts_an_accordion_header_toggles_the_javascript_signal() {
+fn ts_a_disclosure_header_toggles_the_javascript_signal() {
     let module = Module::mount(&stateful(
         "globalThis.open = waterui.createSignal(false);",
-        r#"waterui.jsx("Accordion", {
+        r#"waterui.jsx("Disclosure", {
             expanded: globalThis.open,
             content: () => waterui.jsx("Text", { children: "Body" }),
-            children: waterui.jsx("Text", { children: "Header" }),
+            children: "Header",
         })"#,
     ));
     let mut app = module.app();
@@ -302,7 +300,7 @@ fn ts_an_accordion_header_toggles_the_javascript_signal() {
     assert_eq!(
         module.eval("globalThis.open()"),
         JsValue::Bool(true),
-        "expanding the accordion wrote the JavaScript signal"
+        "expanding the disclosure wrote the JavaScript signal"
     );
     app.query().label("Body").assert_exists();
     app.query()
@@ -390,7 +388,7 @@ fn ts_badge_is_a_badge() {
                 content: () => waterui.jsx("Text", { children: "Inbox" }),
             })"#,
         ),
-        text("Inbox").badge(3),
+        text("Inbox").badge(3_u32),
     );
 }
 
@@ -441,6 +439,20 @@ fn ts_toggle_is_a_toggle() {
             r#"waterui.jsx("Toggle", { value: globalThis.on, children: "Dark mode" })"#,
         ),
         toggle("Dark mode", &on),
+    );
+}
+
+#[test]
+fn ts_toggle_forwards_mixed_attribute() {
+    let on = Binding::bool(false);
+    let mixed = Binding::bool(true);
+    assert_same(
+        "Toggle mixed",
+        &stateful(
+            "globalThis.on = waterui.createSignal(false); globalThis.mixed = waterui.createSignal(true);",
+            r#"waterui.jsx("Toggle", { value: globalThis.on, mixed: globalThis.mixed, children: "Select all" })"#,
+        ),
+        toggle("Select all", &on).mixed(mixed),
     );
 }
 
@@ -542,6 +554,59 @@ fn ts_picker_is_a_picker() {
             &choice,
         ),
     );
+    assert_same(
+        "Picker, wheel",
+        &stateful(
+            r#"globalThis.choice = waterui.createSignal("alpha");"#,
+            r#"waterui.jsx("Picker", {
+                value: globalThis.choice,
+                style: "wheel",
+                options: [
+                    { value: "alpha", label: "Alpha" },
+                    { value: "beta", label: "Beta" },
+                ],
+                children: "Variant",
+            })"#,
+        ),
+        Picker::new(
+            "Variant",
+            vec![
+                PickerItem::new(Str::from("alpha"), text("Alpha")),
+                PickerItem::new(Str::from("beta"), text("Beta")),
+            ],
+            &choice,
+        )
+        .wheel(),
+    );
+    assert_same(
+        "Picker with ambient pickerStyle",
+        &stateful(
+            r#"globalThis.choice = waterui.createSignal("alpha");"#,
+            r#"waterui.jsx("VStack", {
+                pickerStyle: "radio",
+                children: waterui.jsx("Picker", {
+                    value: globalThis.choice,
+                    options: [
+                        { value: "alpha", label: "Alpha" },
+                        { value: "beta", label: "Beta" },
+                    ],
+                    children: "Variant",
+                }),
+            })"#,
+        ),
+        vstack(
+            HorizontalAlignment::Center,
+            vec![AnyView::new(Picker::new(
+                "Variant",
+                vec![
+                    PickerItem::new(Str::from("alpha"), text("Alpha")),
+                    PickerItem::new(Str::from("beta"), text("Beta")),
+                ],
+                &choice,
+            ))],
+        )
+        .picker_style(waterui::form::picker::PickerStyle::Radio),
+    );
 }
 
 #[test]
@@ -556,7 +621,7 @@ fn ts_progress_is_progress() {
         &module(
             r#"waterui.jsx("Progress", {
                 value: 0.4,
-                style: "Circular",
+                style: "circular",
                 children: "Uploading",
             })"#,
         ),
@@ -567,7 +632,7 @@ fn ts_progress_is_progress() {
         &module(
             r#"waterui.jsx("Progress", {
                 value: 0.4,
-                style: "Loading",
+                style: "loading",
                 children: "Uploading",
             })"#,
         ),
@@ -598,7 +663,7 @@ fn ts_link_is_a_link() {
     assert_same(
         "Link",
         &module(r#"waterui.jsx("Link", { url: "https://waterui.dev", children: "WaterUI" })"#),
-        Link::new(label("WaterUI"), Str::from("https://waterui.dev")),
+        Link::new(label("WaterUI"), "https://waterui.dev"),
     );
 }
 
@@ -822,7 +887,7 @@ fn ts_list_is_a_list() {
         module.tree(),
         rust_tree(List::new(ForEach::new(
             SignalCollection::new(rows),
-            |row: SelfId<Str>| ListItem::new(text(row.into_inner())),
+            |row: SelfId<Str>| text(row.into_inner()),
         ))),
         "the JSX list and the Rust list differ"
     );
@@ -928,6 +993,7 @@ fn ts_a_list_of_written_out_rows_is_refused() {
 
 #[test]
 fn ts_table_is_a_table() {
+    let rows = vec![SelfId::new(("Ada", "1815")), SelfId::new(("Alan", "1912"))];
     assert_same(
         "Table",
         &module(
@@ -936,10 +1002,17 @@ fn ts_table_is_a_table() {
                 waterui.jsx("Column", { label: "Year", children: ["1815", "1912"] }),
             ] })"#,
         ),
-        table(vec![
-            col("Name", vec![text("Ada"), text("Alan")]),
-            col("Year", vec![text("1815"), text("1912")]),
-        ]),
+        table(
+            rows,
+            (
+                col("Name", |row: &SelfId<(&str, &str)>| {
+                    text((*row).into_inner().0)
+                }),
+                col("Year", |row: &SelfId<(&str, &str)>| {
+                    text((*row).into_inner().1)
+                }),
+            ),
+        ),
     );
 }
 
@@ -1080,23 +1153,31 @@ fn ts_tabs_is_a_tabs() {
             let pairs = vec![
                 (
                     Str::from("inbox"),
-                    Tab::new(label("Inbox"), || {
-                        NavigationView::new("All messages", text("Messages"))
-                    }),
+                    Tab::new(
+                        label("Inbox"),
+                        AnyViewBuilder::new(|| {
+                            NavigationView::new("All messages", AnyView::new(text("Messages")))
+                        }),
+                    ),
                 ),
                 (
                     Str::from("sent"),
-                    Tab::new(label("Sent"), || NavigationView::new("", text("Sent mail"))),
+                    Tab::new(
+                        label("Sent"),
+                        AnyViewBuilder::new(|| {
+                            NavigationView::new("", AnyView::new(text("Sent mail")))
+                        }),
+                    ),
                 ),
             ];
-            let tabs: std::collections::BTreeMap<Str, Tab> = pairs.iter().cloned().collect();
+            let tabs: std::collections::BTreeMap<Str, Tab<_>> = pairs.iter().cloned().collect();
             let ids = pairs
                 .into_iter()
                 .map(|(value, _)| SelfId::new(value))
                 .collect::<Vec<_>>();
             Tabs::new(
                 &selection,
-                ForEach::new(nami::collection::List::from(ids), move |id: SelfId<Str>| {
+                ForEach::new(BindingList::from(ids), move |id: SelfId<Str>| {
                     tabs.get(&id.into_inner())
                         .expect("a keyed tab collection reports a tab for every id")
                         .clone()
@@ -1294,19 +1375,20 @@ fn ts_opacity_is_the_rust_opacity() {
 #[test]
 fn ts_shadow_is_the_rust_shadow() {
     use waterui::graphics::color::Color;
-    use waterui::style::{Shadow, Vector};
+    use waterui::style::Shadow;
     assert_same_pixels(
         "shadow",
         &Module::mount(&module(
             r#"waterui.jsx("Text", { shadow: { radius: 4, y: 2 }, children: "Raised" })"#,
         ))
         .pixels(),
-        &rust_pixels(text("Raised").shadow(Shadow::new(
-            Color::srgb(0, 0, 0),
-            Vector { x: 0.0, y: 2.0 },
-            4.0,
-            waterui::shape::FixedRoundedRectangle::new(0.0),
-        ))),
+        &rust_pixels(
+            text("Raised").shadow(
+                Shadow::splat(4.0)
+                    .color(Color::srgb(0, 0, 0))
+                    .offset(0.0, 2.0),
+            ),
+        ),
     );
 }
 
@@ -1336,7 +1418,7 @@ fn ts_clip_is_the_rust_clip() {
             r#"waterui.jsx("Text", {
                 padding: 12,
                 background: { red: 0, green: 0, blue: 1 },
-                clip: "Capsule",
+                clip: "capsule",
                 children: "Rounded",
             })"#,
         ))
@@ -1434,11 +1516,30 @@ fn ts_a_hidden_view_is_hidden_the_way_rust_hides_it() {
 }
 
 #[test]
+fn ts_a11y_children_combine_matches_rust() {
+    assert_same(
+        "a11yChildren combine",
+        &module(
+            r#"waterui.jsx("HStack", {
+                a11yChildren: "combine",
+                children: [
+                    waterui.jsx("Text", { children: "Alice" }),
+                    waterui.jsx("Text", { children: "Hello" }),
+                    waterui.jsx("Text", { children: "2m" }),
+                ],
+            })"#,
+        ),
+        waterui::component::hstack((text("Alice"), text("Hello"), text("2m")))
+            .a11y_children(waterui::accessibility::AccessibilityChildren::Combine),
+    );
+}
+
+#[test]
 fn ts_on_tap_gesture_is_the_rust_gesture() {
     assert_same(
         "onTapGesture",
         &module(r#"waterui.jsx("Text", { onTapGesture: () => {}, children: "Tap me" })"#),
-        text("Tap me").on_tap_gesture(|| {}),
+        text("Tap me").on_tap(|| {}),
     );
 }
 
@@ -1872,6 +1973,11 @@ fn ts_an_attribute_value_of_the_wrong_shape_is_refused() {
             "url",
         ),
         (
+            "a link target that is not a valid URL",
+            r#"waterui.jsx("Link", { url: "not a url", children: "WaterUI" })"#,
+            "not a url",
+        ),
+        (
             "a prompt that is not text",
             r#"waterui.jsx("TextField", {
                 value: waterui.createSignal("a"),
@@ -1892,10 +1998,10 @@ fn ts_an_attribute_value_of_the_wrong_shape_is_refused() {
 #[test]
 fn ts_a_loading_progress_cannot_also_count() {
     let error = mount_error(&module(
-        r#"waterui.jsx("Progress", { value: 1, total: 5, style: "Loading", children: "Files" })"#,
+        r#"waterui.jsx("Progress", { value: 1, total: 5, style: "loading", children: "Files" })"#,
     ));
     assert!(
-        error.contains("Loading") && error.contains("total"),
+        error.contains("loading") && error.contains("total"),
         "the error says an indeterminate bar has nothing to count out of: {error}"
     );
 }
@@ -1906,5 +2012,371 @@ fn ts_a_control_without_a_label_is_refused() {
     assert!(
         error.contains("Button") && error.contains("label"),
         "the error says a control names itself: {error}"
+    );
+}
+
+#[test]
+fn ts_a_button_without_on_tap_is_refused() {
+    let error = mount_error(&module(r#"waterui.jsx("Button", { children: "Save" })"#));
+    assert!(
+        error.contains("onTap"),
+        "the error names the missing required action attribute: {error}"
+    );
+}
+
+#[test]
+fn ts_runtime_strings_and_avatar_names_are_verbatim_never_looked_up() {
+    let catalog = TranslationCatalog::new()
+        .add_toml(
+            locales::EN,
+            r#"
+"secret_key" = "WRONG_TRANSLATION"
+"ada_key" = "WRONG_AVATAR_NAME"
+"#,
+        )
+        .expect("en catalog parses");
+
+    let mounted = Module::mount(
+        r#"
+        const [title, setTitle] = waterui.createSignal("secret_key");
+        const [person, setPerson] = waterui.createSignal("ada_key");
+        globalThis.__setTitle = setTitle;
+        globalThis.__setPerson = setPerson;
+        wateruiRuntime.installRuntimeGlobal({
+          main: () => waterui.jsx("VStack", {
+            children: [
+              waterui.jsx("Text", { children: "secret_key" }),
+              waterui.jsx("Text", { get children() { return title(); } }),
+              waterui.jsx("Avatar", { get name() { return person(); } }),
+            ],
+          }),
+        });
+        "#,
+    );
+    let mut app = mounted.app_with_locale(catalog, Binding::container(locales::EN));
+    app.query().label("WRONG_TRANSLATION").assert_not_exists();
+    app.query().label("WRONG_AVATAR_NAME").assert_not_exists();
+    app.query().label("secret_key").assert_exists();
+    app.query().label("ada_key").assert_exists();
+
+    mounted.eval(r#"globalThis.__setTitle("Order #9")"#);
+    mounted.eval(r#"globalThis.__setPerson("Grace Hopper")"#);
+    app.settle();
+    app.query().label("Order #9").assert_exists();
+    app.query().label("Grace Hopper").assert_exists();
+}
+
+#[test]
+fn ts_localized_literals_and_interpolated_args_resolve_reactively_across_locales() {
+    let catalog = TranslationCatalog::new()
+        .add_toml(
+            locales::EN,
+            r#"
+"Settings" = "Preferences"
+"Hello, {name}" = "Hello, {name}!"
+"Order {id}" = "Order #{id}"
+"Order {0}" = "Tagged #{0}"
+"#,
+        )
+        .expect("en catalog parses")
+        .add_toml(
+            locales::ZH_CN,
+            r#"
+"Settings" = "设置"
+"Hello, {name}" = "你好，{name}"
+"Order {id}" = "订单 #{id}"
+"Order {0}" = "标签 #{0}"
+"#,
+        )
+        .expect("zh-CN catalog parses")
+        .add_toml(
+            locales::JA,
+            r#"
+"Settings" = "設定"
+"Hello, {name}" = "こんにちは、{name}"
+"Order {id}" = "注文 #{id}"
+"Order {0}" = "タグ #{0}"
+"#,
+        )
+        .expect("ja catalog parses")
+        .add_toml(
+            locales::KO,
+            r#"
+"Settings" = "설정"
+"Hello, {name}" = "안녕하세요, {name}"
+"Order {id}" = "주문 #{id}"
+"Order {0}" = "태그 #{0}"
+"#,
+        )
+        .expect("ko catalog parses");
+
+    let locale: Binding<Locale> = Binding::container(locales::EN);
+
+    let mounted = Module::mount(
+        r#"
+        const [name, setName] = waterui.createSignal("Ada");
+        const [orderId, setOrderId] = waterui.createSignal(42);
+        globalThis.__setName = setName;
+        globalThis.__setOrderId = setOrderId;
+        wateruiRuntime.installRuntimeGlobal({
+          main: () => waterui.jsx("VStack", {
+            children: [
+              waterui.jsx("Text", { children: { key: "Settings" } }),
+              waterui.jsx("Text", { children: { key: "Hello, {name}", args: { name } } }),
+              waterui.jsx("Card", {
+                title: waterui.t("Order {id}", { id: orderId }),
+                children: waterui.jsx("Text", { children: waterui.t`Order ${orderId}` }),
+              }),
+            ],
+          }),
+        });
+        "#,
+    );
+
+    let mut app = mounted.app_with_locale(catalog, locale.clone());
+    app.query().label("Preferences").assert_exists();
+    app.query().label("Hello, Ada!").assert_exists();
+    app.query().label("Order #42").assert_exists();
+    app.query().label("Tagged #42").assert_exists();
+
+    // Updating reactive arguments re-interpolates in place.
+    mounted.eval(r#"globalThis.__setName("Grace")"#);
+    mounted.eval("globalThis.__setOrderId(99)");
+    app.settle();
+    app.query().label("Hello, Grace!").assert_exists();
+    app.query().label("Order #99").assert_exists();
+    app.query().label("Tagged #99").assert_exists();
+
+    // Switching across CJK locales re-resolves catalog keys and preserves live arguments.
+    locale.set(locales::ZH_CN);
+    app.settle();
+    app.query().label("设置").assert_exists();
+    app.query().label("你好，Grace").assert_exists();
+    app.query().label("订单 #99").assert_exists();
+    app.query().label("标签 #99").assert_exists();
+
+    locale.set(locales::JA);
+    app.settle();
+    app.query().label("設定").assert_exists();
+    app.query().label("こんにちは、Grace").assert_exists();
+    app.query().label("注文 #99").assert_exists();
+    app.query().label("タグ #99").assert_exists();
+
+    locale.set(locales::KO);
+    app.settle();
+    app.query().label("설정").assert_exists();
+    app.query().label("안녕하세요, Grace").assert_exists();
+    app.query().label("주문 #99").assert_exists();
+    app.query().label("태그 #99").assert_exists();
+}
+
+#[test]
+fn ts_malformed_localized_text_object_is_refused() {
+    let unknown_prop = mount_error(&module(
+        r#"waterui.jsx("Text", { children: { key: "ok", extra: 1 } })"#,
+    ));
+    assert!(
+        unknown_prop.contains("extra"),
+        "unknown localized text property must be named: {unknown_prop}"
+    );
+
+    let bad_args = mount_error(&module(
+        r#"waterui.jsx("Text", { children: { key: "ok", args: 123 } })"#,
+    ));
+    assert!(
+        bad_args.contains("args"),
+        "non-object args must be rejected: {bad_args}"
+    );
+}
+
+#[test]
+fn ts_a11y_label_and_value_respect_verbatim_and_localized_interpolation() {
+    let catalog = TranslationCatalog::new()
+        .add_toml(
+            locales::EN,
+            r#"
+"secret_key" = "WRONG_LABEL"
+"secret_val" = "WRONG_VALUE"
+"Hello, {name}" = "Hello, {name}!"
+"Order {id}" = "Order #{id}"
+"#,
+        )
+        .expect("en catalog parses")
+        .add_toml(
+            locales::ZH_CN,
+            r#"
+"Hello, {name}" = "你好，{name}"
+"Order {id}" = "订单 #{id}"
+"#,
+        )
+        .expect("zh-CN catalog parses")
+        .add_toml(
+            locales::JA,
+            r#"
+"Hello, {name}" = "こんにちは、{name}"
+"Order {id}" = "注文 #{id}"
+"#,
+        )
+        .expect("ja catalog parses")
+        .add_toml(
+            locales::KO,
+            r#"
+"Hello, {name}" = "안녕하세요, {name}"
+"Order {id}" = "주문 #{id}"
+"#,
+        )
+        .expect("ko catalog parses");
+
+    let locale: Binding<Locale> = Binding::container(locales::EN);
+    let mounted = Module::mount(
+        r#"
+        const [name, setName] = waterui.createSignal("Ada");
+        const [orderId, setOrderId] = waterui.createSignal(7);
+        globalThis.__setName = setName;
+        globalThis.__setOrderId = setOrderId;
+        wateruiRuntime.installRuntimeGlobal({
+          main: () => waterui.jsx("VStack", {
+            children: [
+              waterui.jsx("Text", {
+                a11yLabel: "secret_key",
+                a11yValue: "secret_val",
+                children: "verbatim",
+              }),
+              waterui.jsx("Text", {
+                a11yLabel: waterui.t("Hello, {name}", { name }),
+                a11yValue: waterui.t("Order {id}", { id: orderId }),
+                children: "localized",
+              }),
+            ],
+          }),
+        });
+        "#,
+    );
+
+    let mut app = mounted.app_with_locale(catalog, locale.clone());
+    app.query().label("WRONG_LABEL").assert_not_exists();
+    app.query().value("WRONG_VALUE").assert_not_exists();
+    app.query()
+        .label("secret_key")
+        .value("secret_val")
+        .assert_exists();
+    app.query()
+        .label("Hello, Ada!")
+        .value("Order #7")
+        .assert_exists();
+
+    mounted.eval(r#"globalThis.__setName("Grace")"#);
+    mounted.eval("globalThis.__setOrderId(42)");
+    app.settle();
+    app.query()
+        .label("Hello, Grace!")
+        .value("Order #42")
+        .assert_exists();
+
+    locale.set(locales::ZH_CN);
+    app.settle();
+    app.query()
+        .label("你好，Grace")
+        .value("订单 #42")
+        .assert_exists();
+
+    locale.set(locales::JA);
+    app.settle();
+    app.query()
+        .label("こんにちは、Grace")
+        .value("注文 #42")
+        .assert_exists();
+
+    locale.set(locales::KO);
+    app.settle();
+    app.query()
+        .label("안녕하세요, Grace")
+        .value("주문 #42")
+        .assert_exists();
+}
+
+#[test]
+fn repro_13_for_row_at_a_retained_key_shows_the_changed_item() {
+    // The item at key `1` changes its `name` while keeping its `id`. The row
+    // for that key must render the new item, not the one it was built from.
+    let module = Module::mount(&stateful(
+        r#"globalThis.items = waterui.createSignal([{ id: 1, name: "old" }]);"#,
+        r#"waterui.jsx("VStack", {
+            children: waterui.jsx(waterui.For, {
+                each: globalThis.items,
+                by: (item) => item.id,
+                children: (item) => waterui.jsx("Text", { children: item.name }),
+            }),
+        })"#,
+    ));
+    let mut app = module.app();
+    app.query().label("old").assert_exists();
+
+    module.eval(r#"globalThis.items.set([{ id: 1, name: "new" }])"#);
+    app.settle();
+    let tree = support::render(app.tree());
+    assert!(
+        tree.contains("new") && !tree.contains("old"),
+        "the retained key's row shows the changed item: {tree}"
+    );
+}
+
+#[test]
+fn ts_for_retained_key_update_preserves_unchanged_siblings_and_releases_replaced_exports() {
+    // Changing one retained key's item re-renders only that row's branch,
+    // disposes the replaced branch's exports, and leaves unchanged siblings
+    // (and their render counts) undisturbed.
+    let module = Module::mount(&stateful(
+        r#"globalThis.renders = { a: 0, b: 0 };
+           globalThis.live = waterui.createSignal(true);
+           globalThis.items = waterui.createSignal([
+               { id: "a", name: "Alpha" },
+               { id: "b", name: "Beta" },
+           ]);"#,
+        r#"waterui.jsx("VStack", {
+            children: waterui.jsx(waterui.For, {
+                each: globalThis.items,
+                by: (item) => item.id,
+                children: (item) => {
+                    globalThis.renders[item.id] += 1;
+                    return waterui.jsx(waterui.Show, {
+                        when: globalThis.live,
+                        children: () => waterui.jsx("Text", { children: item.name }),
+                    });
+                },
+            }),
+        })"#,
+    ));
+    let mut app = module.app();
+    app.query().label("Alpha").assert_exists();
+    app.query().label("Beta").assert_exists();
+    let baseline = module.bridge().exported_count();
+
+    for round in 0..4 {
+        module.eval(&format!(
+            r#"globalThis.items.set([
+                {{ id: "a", name: "Alpha {round}" }},
+                {{ id: "b", name: "Beta" }},
+            ])"#
+        ));
+        app.settle();
+    }
+
+    app.query().label("Alpha 3").assert_exists();
+    app.query().label("Beta").assert_exists();
+    assert_eq!(
+        module.eval("globalThis.renders.a").as_f64(),
+        Some(5.0),
+        "the changed key re-rendered once initially plus once per item change"
+    );
+    assert_eq!(
+        module.eval("globalThis.renders.b").as_f64(),
+        Some(1.0),
+        "the unchanged sibling kept its branch without re-rendering"
+    );
+    assert_eq!(
+        module.bridge().exported_count(),
+        baseline,
+        "replacing a retained key's branch releases what the old branch exported"
     );
 }

@@ -6,15 +6,16 @@
 //! window.
 
 use core::time::Duration;
-use waterui::app::App;
+use waterui::app::{App, Windows};
 use waterui::prelude::*;
 use waterui::preview;
 use waterui::snackbar::{Snackbar, SnackbarManager};
 
+/// The multi-scene demo: a button that shows a snackbar in the current scene only.
 #[preview]
 pub fn demo() -> impl View {
     vstack((
-        text("Multi-Scene").title().bold(),
+        text("Multi-Scene").title().bold(true),
         text("Every scene builds this content fresh."),
         button("Show snackbar").action(|manager: SnackbarManager| {
             manager.show(Snackbar::new("Only this scene's snackbar").duration(Duration::ZERO));
@@ -22,8 +23,10 @@ pub fn demo() -> impl View {
         spacer(),
     ))
     .padding()
+    .snackbar_host()
 }
 
-pub fn app(env: Environment) -> App {
-    App::new(demo, env)
+/// Builds the example app, showing the multi-scene demo.
+pub fn app(env: Environment) -> App<impl Windows> {
+    App::new(env).window(Window::new("", demo))
 }

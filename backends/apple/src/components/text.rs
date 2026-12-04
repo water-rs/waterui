@@ -14,26 +14,24 @@ use core::num::{NonZero, NonZeroUsize};
 use core::ops::Range;
 
 use cocoa_ui::Retained;
-use waterui::Str;
-use waterui::animation::{Animation, ChangeAnimation};
-use waterui::graphics::color::WorkingColor;
-use waterui::reactive::Signal;
-use waterui::reactive::watcher::Metadata;
-use waterui::resolve::Resolvable;
-use waterui::text::StyledStr;
-use waterui::text::TapSpan;
-use waterui::text::TextConfig;
-use waterui::text::font::ResolvedFont;
-use waterui::theme::color::Foreground;
+use nami::Signal;
+use nami::watcher::Metadata;
 use waterui_backend_core::Environment;
+use waterui_controls::theme::color::Foreground;
+use waterui_core::Str;
 use waterui_core::layout::{
     HorizontalAlignment, LayoutError, ProposalSize, Rect, ResolvedExtent, Size, StretchAxis,
     SubView, VerticalAlignment, ViewDimensions,
 };
+use waterui_core::resolve::Resolvable;
+use waterui_graphics::color::WorkingColor;
+use waterui_text::StyledStr;
+use waterui_text::TapSpan;
+use waterui_text::TextConfig;
+use waterui_text::font::ResolvedFont;
 
 use super::font::platform_font;
 use crate::contract::{NativeLeaf, RenderContext};
-use crate::dispatch::Dispatcher;
 use crate::proposal;
 use crate::theme::platform_color;
 
@@ -104,7 +102,7 @@ mod platform {
     /// A `UILabel` hit-tests only with interaction enabled — required for
     /// the span recognizer to see touches at all.
     pub(super) fn set_interaction_enabled(label: &Label, enabled: bool) {
-        label.setUserInteractionEnabled(enabled);
+        label.set_tap_interaction_enabled(enabled);
     }
 }
 
@@ -251,12 +249,7 @@ fn sync_tap(state: &Rc<RefCell<TextState>>) {
 /// for a change that names no animation or disables it, applies the change
 /// directly — the same table `withCrossDissolveAnimation` uses.
 fn cross_dissolve_duration(metadata: &Metadata) -> Option<f64> {
-    match ChangeAnimation::of(metadata).animation() {
-        None => None,
-        Some(Animation::Default) => Some(0.25),
-        Some(Animation::Bezier { duration, .. }) => Some(duration.as_secs_f64()),
-        Some(Animation::Spring { .. }) => Some(0.15),
-    }
+    crate::animation::cross_dissolve_duration(metadata)
 }
 
 /// A run's foreground: the latest value of its color signal and, on
@@ -585,6 +578,7 @@ fn label_leaf(
     line_limit: Option<NonZeroUsize>,
     styled: &StyledStr,
     alignment: HorizontalAlignment,
+    selectable: bool,
 ) -> (NativeLeaf, Rc<RefCell<TextState>>, Retained<Label>) {
     let mtm = ctx.mtm();
     let host = HostView::new(mtm, cocoa_ui::geometry::Rect::ZERO);
@@ -595,6 +589,7 @@ fn label_leaf(
     #[cfg(not(target_os = "macos"))]
     let label = Label::new(mtm);
     label.set_line_limit(line_limit.map_or(0, NonZero::get));
+    label.set_selectable(selectable);
     let host_view: &PlatformView = &host;
     host.add_subview(as_view(&label));
     host.set_layout_handler({
@@ -669,50 +664,87 @@ fn label_leaf(
     (leaf, state, label)
 }
 
-/// Installs the `text` handler on the dispatcher: `Native<TextConfig>` maps
+/// The `text` realization: `Native<TextConfig>` maps
 /// to a kit label with per-chunk signal watches and baseline measurement,
 /// and `Native<Str>` (a bare string used as a view) maps to the same leaf
 /// with static content.
-pub fn install(dispatcher: &mut Dispatcher) {
-    dispatcher.register_native::<TextConfig>(|config, ctx| {
-        let (mut leaf, state, label) = label_leaf(
-            ctx,
-            config.line_limit(),
-            &config.content().snapshot(),
-            config.paragraph_alignment().snapshot(),
-        );
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "NativeBackend hands each payload by value"
+)]
+pub fn realize_text_config(config: TextConfig, ctx: &RenderContext<'_>) -> NativeLeaf {
+    let content = config.content();
+    let initial_styled = content.snapshot();
+    let selectable = config.selectable().clone();
+    let (mut leaf, state, label) = label_leaf(
+        ctx,
+        config.line_limit().snapshot(),
+        &initial_styled,
+        config.paragraph_alignment().snapshot(),
+        selectable.snapshot(),
+    );
+    let live_region = ctx
+        .env()
+        .get::<super::accessibility_metadata::LiveRegionScope>()
+        .cloned();
+    let last_plain = RefCell::new(initial_styled.to_plain());
 
-        // Content changes re-resolve every chunk signal; paragraph
-        // alignment pushes straight to the label inside the leaf.
-        leaf.watch(config.content(), move |ctx| {
-            let duration = cross_dissolve_duration(ctx.metadata());
-            apply_styled(&state, ctx.value());
-            rebuild(&state.borrow(), duration);
-        });
-        leaf.watch(config.paragraph_alignment(), move |ctx| {
+    // Content changes re-resolve every chunk signal; paragraph alignment,
+    // line limit and selectability push straight to the label inside the leaf.
+    leaf.watch(&content, move |ctx| {
+        let duration = cross_dissolve_duration(ctx.metadata());
+        let styled = ctx.value();
+        apply_styled(&state, styled);
+        rebuild(&state.borrow(), duration);
+        if let Some(scope) = &live_region {
+            let plain = styled.to_plain();
+            let mut prev = last_plain.borrow_mut();
+            if *prev != plain {
+                scope.announce_update(plain.as_str());
+                *prev = plain;
+            }
+        }
+    });
+    leaf.watch(config.paragraph_alignment(), {
+        let label = label.clone();
+        move |ctx| {
             apply_alignment(&label, *ctx.value());
-        });
-        leaf
+        }
     });
+    leaf.watch(config.line_limit(), {
+        let label = label.clone();
+        move |ctx| {
+            label.set_line_limit(ctx.value().map_or(0, NonZero::get));
+            crate::measure_memo::invalidate();
+        }
+    });
+    leaf.watch(&selectable, move |ctx| {
+        label.set_selectable(*ctx.value());
+    });
+    leaf
+}
 
-    // `plain` owns the bare-`Str` leaf when enabled; `text` supplies it
-    // only so a `text`-without-`plain` build still renders strings. Two
-    // claims on the same type are rejected by the dispatcher.
-    #[cfg(not(feature = "plain"))]
-    dispatcher.register_native::<Str>(|text, ctx| {
-        let (leaf, ..) = label_leaf(
-            ctx,
-            None,
-            &StyledStr::from(text),
-            HorizontalAlignment::Leading,
-        );
-        leaf
+#[cfg(not(feature = "plain"))]
+pub fn realize_str(text: Str, ctx: &RenderContext<'_>) -> NativeLeaf {
+    let selectable = waterui_text::TextSelectable::resolve(ctx.env(), None);
+    let (mut leaf, _, label) = label_leaf(
+        ctx,
+        None,
+        &StyledStr::from(text),
+        HorizontalAlignment::Leading,
+        selectable.snapshot(),
+    );
+    leaf.watch(&selectable, move |ctx| {
+        label.set_selectable(*ctx.value());
     });
+    leaf
 }
 
 #[cfg(test)]
 mod tests {
     use core::time::Duration;
+
+    use waterui_animation::animation::Animation;
 
     use super::*;
 
@@ -720,24 +752,12 @@ mod tests {
     fn cross_dissolve_duration_follows_animation_table() {
         assert_eq!(cross_dissolve_duration(&Metadata::new()), None);
         let table: [(Animation, f64); 3] = [
-            (Animation::Default, 0.25),
+            (Animation::default(), 0.25),
             (
-                Animation::Bezier {
-                    duration: Duration::from_millis(300),
-                    x1: 0.0,
-                    y1: 0.0,
-                    x2: 1.0,
-                    y2: 1.0,
-                },
+                Animation::bezier(Duration::from_millis(300), 0.0, 0.0, 1.0, 1.0),
                 0.3,
             ),
-            (
-                Animation::Spring {
-                    stiffness: 170.0,
-                    damping: 15.0,
-                },
-                0.15,
-            ),
+            (Animation::spring(170.0, 15.0), 0.15),
         ];
         for (animation, expected) in table {
             assert_eq!(

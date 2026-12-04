@@ -16,18 +16,19 @@
 //! state changes in `UIView` transition blocks — all documented main-thread
 //! APIs, which the [`MainThreadMarker`] `new` requires guarantees.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::fmt;
+use std::rc::Rc;
 
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_core_foundation::CGRect;
 use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, ns_string};
 use objc2_ui_kit::{
-    NSLayoutConstraint, UIAccessibilityContentSizeCategoryImageAdjusting, UIButton, UIButtonType,
-    UIControl, UIControlState, UIFontTextStyleBody, UIImage, UIImageSymbolConfiguration,
-    UILayoutGuide, UILayoutPriorityDefaultHigh, UILayoutPriorityRequired, UIResponder, UISwitch,
-    UIView,
+    NSLayoutConstraint, NSObjectUIAccessibility, UIAccessibilityContentSizeCategoryImageAdjusting,
+    UIButton, UIButtonType, UIColor, UIControl, UIControlState, UIFontTextStyleBody, UIImage,
+    UIImageRenderingMode, UIImageSymbolConfiguration, UILayoutGuide, UILayoutPriorityDefaultHigh,
+    UILayoutPriorityRequired, UIResponder, UISwitch, UIView,
 };
 
 use crate::action::{ActionTarget, ControlEvents};
@@ -35,6 +36,8 @@ use crate::callback::guarded;
 use crate::core_animation;
 use crate::geometry::{Rect, Size};
 use crate::response::{ReportsResponse, ResponseGeometry};
+use crate::slider::ControlSize;
+use crate::uikit::button::CocoaUiButton;
 
 /// The gap between the label and the control, in points.
 pub const LABEL_SPACING: f64 = 8.0;
@@ -68,14 +71,19 @@ pub enum StateChange {
 #[derive(Clone)]
 enum Control {
     Switch(Retained<UISwitch>),
-    Checkbox(Retained<UIButton>),
+    Checkbox {
+        button: Retained<UIButton>,
+        unchecked: Retained<UIImage>,
+        mixed_image: Retained<UIImage>,
+        mixed: Rc<Cell<bool>>,
+    },
 }
 
 impl fmt::Debug for Control {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Switch(_) => f.write_str("Switch"),
-            Self::Checkbox(_) => f.write_str("Checkbox"),
+            Self::Checkbox { .. } => f.write_str("Checkbox"),
         }
     }
 }
@@ -254,14 +262,23 @@ impl Toggle {
                 Control::Switch(switch)
             }
             Kind::Checkbox => {
-                let unchecked = UIImage::systemImageNamed(ns_string!("square"));
-                let checked = UIImage::systemImageNamed(ns_string!("checkmark.square.fill"));
-                let (Some(unchecked), Some(checked)) = (unchecked, checked) else {
-                    panic!("cocoa-ui checkbox requires the system square symbols");
+                let unchecked = UIImage::systemImageNamed(ns_string!("square"))
+                    .map(|img| img.imageWithRenderingMode(UIImageRenderingMode::AlwaysTemplate));
+                let checked = UIImage::systemImageNamed(ns_string!("checkmark.square.fill"))
+                    .map(|img| img.imageWithRenderingMode(UIImageRenderingMode::AlwaysTemplate));
+                let mixed_image = UIImage::systemImageNamed(ns_string!("minus.square.fill"))
+                    .map(|img| img.imageWithRenderingMode(UIImageRenderingMode::AlwaysTemplate));
+                let (Some(unchecked), Some(checked), Some(mixed_image)) =
+                    (unchecked, checked, mixed_image)
+                else {
+                    panic!(
+                        "SF Symbols ships `square`, `checkmark.square.fill`, and `minus.square.fill` on every supported iOS"
+                    );
                 };
-                let button =
-                    crate::uikit::button::CocoaUiButton::with_type(mtm, UIButtonType::System)
-                        .into_super();
+                // Use `UIButtonType::Custom` rather than `System`: a non-configured
+                // `System` button draws a legacy selection background plate and
+                // inverts the template image to white whenever `isSelected == true`.
+                let button = CocoaUiButton::with_type(mtm, UIButtonType::Custom).into_super();
                 // SAFETY: `UIFontTextStyleBody` is a documented, immutable
                 // shared text style.
                 let configuration = unsafe {
@@ -271,12 +288,21 @@ impl Toggle {
                     Some(&configuration),
                     UIControlState::Normal,
                 );
+                button.setPreferredSymbolConfiguration_forImageInState(
+                    Some(&configuration),
+                    UIControlState::Selected,
+                );
                 button.setImage_forState(Some(&unchecked), UIControlState::Normal);
                 button.setImage_forState(Some(&checked), UIControlState::Selected);
                 button.setSelected(is_on);
                 button.setChangesSelectionAsPrimaryAction(true);
                 button.setAdjustsImageSizeForAccessibilityContentSizeCategory(true);
-                Control::Checkbox(button)
+                Control::Checkbox {
+                    button,
+                    unchecked,
+                    mixed_image,
+                    mixed: Rc::new(Cell::new(false)),
+                }
             }
         };
         Self {
@@ -297,7 +323,7 @@ impl Toggle {
     pub fn control(&self) -> &UIView {
         match &self.control {
             Control::Switch(control) => control,
-            Control::Checkbox(control) => control,
+            Control::Checkbox { button, .. } => button,
         }
     }
 
@@ -335,7 +361,7 @@ impl Toggle {
                 .constraintEqualToAnchor(&container.centerYAnchor()),
         ];
         let placed = match &self.control {
-            Control::Checkbox(_) => [
+            Control::Checkbox { .. } => [
                 control
                     .leadingAnchor()
                     .constraintEqualToAnchor(&container.leadingAnchor()),
@@ -394,6 +420,20 @@ impl Toggle {
     ///
     /// When not called on the main thread.
     pub fn set_on(&self, on: bool, change: StateChange) {
+        self.set_state(on, false, change);
+    }
+
+    /// Writes `(on, mixed)` into the control under `change`'s terms.
+    ///
+    /// On a checkbox, `mixed = true` draws the `minus.square.fill` symbol and
+    /// sets `accessibilityValue` to `"Mixed"`; `mixed = false` restores the
+    /// checked/unchecked symbols and clears `accessibilityValue`. Switches
+    /// have no mixed state and ignore `mixed`.
+    ///
+    /// # Panics
+    ///
+    /// When not called on the main thread.
+    pub fn set_state(&self, on: bool, mixed: bool, change: StateChange) {
         match &self.control {
             Control::Switch(switch) => {
                 if switch.isOn() == on {
@@ -406,18 +446,33 @@ impl Toggle {
                     }
                 }
             }
-            Control::Checkbox(button) => {
-                if button.isSelected() == on {
+            Control::Checkbox {
+                button,
+                unchecked,
+                mixed_image,
+                mixed: mixed_cell,
+            } => {
+                let target_selected = !mixed && on;
+                if mixed_cell.get() == mixed && button.isSelected() == target_selected {
                     return;
                 }
+                mixed_cell.set(mixed);
+                let mtm = MainThreadMarker::from(&**button);
+                let apply = {
+                    let button = Retained::clone(button);
+                    let normal_image = Retained::clone(if mixed { mixed_image } else { unchecked });
+                    move || {
+                        button.setImage_forState(Some(&normal_image), UIControlState::Normal);
+                        button.setSelected(target_selected);
+                        let a11y_value = mixed.then_some(ns_string!("Mixed"));
+                        button.setAccessibilityValue(a11y_value, mtm);
+                    }
+                };
                 match change {
-                    StateChange::Immediate | StateChange::Animated => button.setSelected(on),
+                    StateChange::Immediate | StateChange::Animated => apply(),
                     StateChange::Dissolve { seconds } => {
-                        let button = Retained::clone(button);
-                        let view = Retained::clone(&button);
-                        core_animation::cross_dissolve(&view, seconds, move || {
-                            button.setSelected(on);
-                        });
+                        let view = Retained::clone(button);
+                        core_animation::cross_dissolve(&view, seconds, apply);
                     }
                 }
             }
@@ -430,7 +485,37 @@ impl Toggle {
     pub fn is_on(&self) -> bool {
         match &self.control {
             Control::Switch(switch) => switch.isOn(),
-            Control::Checkbox(button) => button.isSelected(),
+            Control::Checkbox { button, .. } => button.isSelected(),
+        }
+    }
+
+    /// Whether a checkbox control is currently displaying the mixed state.
+    #[must_use]
+    pub fn is_mixed(&self) -> bool {
+        match &self.control {
+            Control::Switch(_) => false,
+            Control::Checkbox { mixed, .. } => mixed.get(),
+        }
+    }
+
+    /// How large the control is drawn.
+    ///
+    /// `UIKit` has no size classes for a switch or a checkbox: the platform
+    /// draws one size at every control size, so the value is ignored.
+    pub const fn set_control_size(&self, _size: ControlSize) {}
+
+    /// The colour the control draws its on state with: a switch's track
+    /// when it is on (`onTintColor`), a checkbox's glyph (`tintColor`).
+    ///
+    /// # Panics
+    ///
+    /// When not called on the main thread.
+    pub fn set_tint(&self, color: &UIColor) {
+        match &self.control {
+            Control::Switch(switch) => switch.setOnTintColor(Some(color)),
+            // SAFETY: `setTintColor:` is marked unsafe in the bindings; it is
+            // an ordinary main-thread `UIKit` setter.
+            Control::Checkbox { button, .. } => unsafe { button.setTintColor(Some(color)) },
         }
     }
 
@@ -442,7 +527,7 @@ impl Toggle {
     pub fn set_enabled(&self, enabled: bool) {
         let control: &UIControl = match &self.control {
             Control::Switch(control) => control,
-            Control::Checkbox(control) => control,
+            Control::Checkbox { button, .. } => button,
         };
         control.setEnabled(enabled);
     }
@@ -460,7 +545,7 @@ impl Toggle {
             Control::Switch(switch) => {
                 ActionTarget::new(switch, ControlEvents::VALUE_CHANGED, handler)
             }
-            Control::Checkbox(button) => {
+            Control::Checkbox { button, .. } => {
                 ActionTarget::new(button, ControlEvents::PRIMARY_ACTION_TRIGGERED, handler)
             }
         }

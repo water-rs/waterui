@@ -7,15 +7,15 @@ use crate::{
 };
 use alloc::{string::String, vec::Vec};
 use core::ops::AddAssign;
-use nami::signal::IntoComputed;
+use nami::signal::IntoSignal;
 use nami::{Signal, impl_constant};
 #[cfg(feature = "markdown")]
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag};
+use waterui_color::Color;
 use waterui_core::{
     Environment, Str, View,
-    handler::{EventHandler, SharedAction},
+    handler::{EventHandler, ReportExtraction, SharedAction},
 };
-use waterui_graphics::color::{Color, SurfaceVariantColor};
 
 /// A set of text attributes for rich text formatting.
 #[derive(Debug, Clone, Default)]
@@ -85,24 +85,25 @@ impl Style {
         Self::default()
     }
 
-    /// Sets the font.
+    /// Applies a font over this style's font, keeping what the new font does
+    /// not set; see [`Font::inherit`].
     #[must_use]
     pub fn font(mut self, font: impl Into<Font>) -> Self {
-        self.font = font.into();
+        self.font = font.into().inherit(&self.font);
         self
     }
 
     /// Sets the text color.
     #[must_use]
-    pub fn foreground(mut self, color: impl Into<Color>) -> Self {
-        self.foreground = Some(color.into());
+    pub fn foreground(mut self, color: impl IntoSignal<Color>) -> Self {
+        self.foreground = Some(Color::from_signal(color));
         self
     }
 
     /// Sets the background color.
     #[must_use]
-    pub fn background(mut self, color: impl Into<Color>) -> Self {
-        self.background = Some(color.into());
+    pub fn background(mut self, color: impl IntoSignal<Color>) -> Self {
+        self.background = Some(Color::from_signal(color));
         self
     }
 
@@ -113,66 +114,45 @@ impl Style {
         self
     }
 
-    /// Asks for the platform's fixed-pitch face, keeping size and weight.
+    /// Sets whether the platform's fixed-pitch face is used, keeping size and weight.
     #[must_use]
-    pub fn monospaced(mut self) -> Self {
-        self.font = self.font.monospaced();
+    pub fn monospaced(mut self, monospaced: bool) -> Self {
+        self.font = self.font.monospaced(monospaced);
         self
     }
 
-    /// Asks for the platform's bold face of the font; see [`Font::bold`].
+    /// Sets whether the platform's bold face is used; see [`Font::bold`].
     #[must_use]
-    pub fn bold(mut self) -> Self {
-        self.font = self.font.bold();
+    pub fn bold(mut self, bold: bool) -> Self {
+        self.font = self.font.bold(bold);
         self
     }
 
     /// Sets the font size in points.
     #[must_use]
-    pub fn size(mut self, size: f32) -> Self {
-        self.font = self.font.size(size);
+    pub fn font_size(mut self, size: f32) -> Self {
+        self.font = self.font.font_size(size);
         self
     }
 
     /// Sets the italic style.
     #[must_use]
-    pub const fn italic(mut self) -> Self {
-        self.italic = true;
-        self
-    }
-
-    /// Disables the italic style.
-    #[must_use]
-    pub const fn not_italic(mut self) -> Self {
-        self.italic = false;
+    pub const fn italic(mut self, italic: bool) -> Self {
+        self.italic = italic;
         self
     }
 
     /// Sets the underline style.
     #[must_use]
-    pub const fn underline(mut self) -> Self {
-        self.underline = true;
-        self
-    }
-
-    /// Disables the underline style.
-    #[must_use]
-    pub const fn not_underline(mut self) -> Self {
-        self.underline = false;
+    pub const fn underline(mut self, underline: bool) -> Self {
+        self.underline = underline;
         self
     }
 
     /// Sets the strikethrough style.
     #[must_use]
-    pub const fn strikethrough(mut self) -> Self {
-        self.strikethrough = true;
-        self
-    }
-
-    /// Disables the strikethrough style.
-    #[must_use]
-    pub const fn not_strikethrough(mut self) -> Self {
-        self.strikethrough = false;
+    pub const fn strikethrough(mut self, strikethrough: bool) -> Self {
+        self.strikethrough = strikethrough;
         self
     }
 
@@ -211,7 +191,7 @@ impl TapSpan {
 
     /// Invokes the span's action against the given environment.
     pub fn activate(&self, env: &Environment) {
-        self.action.call(env);
+        self.action.run(env);
     }
 }
 
@@ -448,7 +428,7 @@ impl StyledStr {
     #[must_use]
     pub fn on_tap<E, Args>(
         mut self,
-        payload: impl IntoComputed<E>,
+        payload: impl IntoSignal<E>,
         mut handler: impl EventHandler<E, Args>,
     ) -> Self
     where
@@ -460,7 +440,7 @@ impl StyledStr {
         }
         let payload = payload.into_computed();
         let action = SharedAction::new(move |env: Environment| {
-            handler.call(payload.snapshot(), &env);
+            handler.call(payload.snapshot(), &env).report_extraction();
         });
         self.tap_spans = alloc::vec![TapSpan {
             range: 0..end,
@@ -496,28 +476,42 @@ impl StyledStr {
 
     /// Sets the font size for all chunks.
     #[must_use]
-    pub fn size(self, size: f32) -> Self {
-        self.apply_style(|s| *s = take(s).size(size))
+    pub fn font_size(self, size: f32) -> Self {
+        self.apply_style(|s| *s = take(s).font_size(size))
     }
 
-    /// Sets the font for all chunks.
+    /// Applies a font over every chunk's font.
+    ///
+    /// A chunk keeps what the font does not set: a slot replaces the chunk's
+    /// slot while the chunk's bold, size and weight stay; see
+    /// [`Font::inherit`].
     #[must_use]
     pub fn font(self, font: impl Into<Font>) -> Self {
         let font = font.into();
-        self.apply_style(|s| s.font = font.clone())
+        self.apply_style(|s| s.font = font.clone().inherit(&s.font))
+    }
+
+    /// Sets every chunk in `base`, the font of the text the string is part
+    /// of: each chunk's font inherits what it does not set from `base`.
+    #[must_use]
+    pub fn inherit_font(self, base: &Font) -> Self {
+        if base.is_inherited() {
+            return self;
+        }
+        self.apply_style(|s| s.font = take(&mut s.font).inherit(base))
     }
 
     /// Sets the foreground color for all chunks.
     #[must_use]
-    pub fn foreground(self, color: impl Into<Color>) -> Self {
-        let color = color.into();
+    pub fn foreground(self, color: impl IntoSignal<Color>) -> Self {
+        let color = Color::from_signal(color);
         self.apply_style(|s| s.foreground = Some(color.clone()))
     }
 
     /// Sets the background color for all chunks.
     #[must_use]
-    pub fn background_color(self, color: impl Into<Color>) -> Self {
-        let color = color.into();
+    pub fn background_color(self, color: impl IntoSignal<Color>) -> Self {
+        let color = Color::from_signal(color);
         self.apply_style(|s| s.background = Some(color.clone()))
     }
 
@@ -529,19 +523,19 @@ impl StyledStr {
         })
     }
 
-    /// Asks for the platform's bold face for all chunks; see [`Font::bold`].
+    /// Sets whether the platform's bold face is used for all chunks; see [`Font::bold`].
     #[must_use]
-    pub fn bold(self) -> Self {
+    pub fn bold(self, bold: bool) -> Self {
         self.apply_style(|s| {
-            *s = take(s).bold();
+            *s = take(s).bold(bold);
         })
     }
 
-    /// Asks for the platform's fixed-pitch face for all chunks.
+    /// Sets whether the platform's fixed-pitch face is used for all chunks.
     #[must_use]
-    pub fn monospaced(self) -> Self {
+    pub fn monospaced(self, monospaced: bool) -> Self {
         self.apply_style(|s| {
-            *s = take(s).monospaced();
+            *s = take(s).monospaced(monospaced);
         })
     }
 
@@ -646,17 +640,17 @@ impl MarkdownInlineBuilder {
 
     /// Enters an italic styled span.
     pub fn enter_emphasis(&mut self) {
-        self.enter_with(Style::italic);
+        self.enter_with(|style| style.italic(true));
     }
 
     /// Enters a strong span, set in the platform's bold face.
     pub fn enter_strong(&mut self) {
-        self.enter_with(Style::bold);
+        self.enter_with(|style| style.bold(true));
     }
 
     /// Enters a strikethrough styled span.
     pub fn enter_strikethrough(&mut self) {
-        self.enter_with(Style::strikethrough);
+        self.enter_with(|style| style.strikethrough(true));
     }
 
     /// Enters an inline code styled span.
@@ -733,13 +727,14 @@ pub fn heading_style(level: HeadingLevel) -> Style {
         HeadingLevel::H6 => Caption.into(),
     };
 
-    Style::default().font(font).bold()
+    Style::default().font(font).bold(true)
 }
 
-fn inline_code_style(style: Style) -> Style {
-    style
-        .monospaced()
-        .background(Color::new(SurfaceVariantColor))
+/// Applies the default inline-code styling (monospaced face on the theme's
+/// `SurfaceVariant` background token) to `style`.
+#[must_use]
+pub fn inline_code_style(style: Style) -> Style {
+    style.monospaced(true).background(Color::surface_variant())
 }
 
 impl View for StyledStr {
@@ -903,9 +898,9 @@ mod tests {
             .on_tap(3_u8, move |v: u8| {
                 seen.borrow_mut().push(v);
             })
-            .foreground(waterui_graphics::color::Srgb::new(1.0, 0.0, 0.0))
+            .foreground(waterui_color::Srgb::new(1.0, 0.0, 0.0))
             .underline(true)
-            .set_style(&Style::new().italic());
+            .set_style(&Style::new().italic(true));
         assert_eq!(text.tap_spans()[0].range(), 0..6);
         text.tap_spans()[0].activate(&env());
         assert_eq!(calls.borrow().as_slice(), [3]);

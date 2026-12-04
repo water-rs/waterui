@@ -48,10 +48,6 @@ macro_rules! raw_view {
             fn body(self, _env: &$crate::Environment) -> impl $crate::View {
                 $crate::Native::new(self)
             }
-
-            fn stretch_axis(&self) -> $crate::layout::StretchAxis {
-                $axis
-            }
         }
     };
 
@@ -62,10 +58,6 @@ macro_rules! raw_view {
         impl $crate::View for $ty {
             fn body(self, _env: &$crate::Environment) -> impl $crate::View {
                 $crate::Native::new(self)
-            }
-
-            fn stretch_axis(&self) -> $crate::layout::StretchAxis {
-                $crate::layout::StretchAxis::None
             }
         }
     };
@@ -130,14 +122,13 @@ macro_rules! configurable {
             }
         }
 
-        impl $crate::view::ConfigurableView for $view {
-            type Config = $config;
-            #[inline] fn config(self) -> Self::Config { self.0 }
-        }
-
-        impl $crate::view::ViewConfiguration for $config {
-            type View = $view;
-            #[inline] fn render(self) -> Self::View { $view(self) }
+        impl $view {
+            /// Returns the configuration for this view.
+            #[inline]
+            #[must_use]
+            pub fn config(self) -> $config {
+                self.0
+            }
         }
 
         impl From<$config> for $view {
@@ -146,17 +137,7 @@ macro_rules! configurable {
 
         impl $crate::view::View for $view {
             fn body(self, env: &$crate::Environment) -> impl $crate::View {
-                use $crate::view::ConfigurableView;
-                let config = self.config();
-                if let Some(hook) = env.get::<$crate::view::Hook<$config>>() {
-                    $crate::AnyView::new(hook.apply(env, config))
-                } else {
-                    $crate::AnyView::new($crate::Native::new(($resolve_native)(config, env)))
-                }
-            }
-
-            fn stretch_axis(&self) -> $crate::layout::StretchAxis {
-                $crate::NativeView::stretch_axis(&self.0)
+                $crate::Native::new(($resolve_native)(self.config(), env))
             }
         }
     };
@@ -185,14 +166,13 @@ macro_rules! configurable {
             }
         }
 
-        impl $crate::view::ConfigurableView for $view {
-            type Config = $config;
-            #[inline] fn config(self) -> Self::Config { self.0 }
-        }
-
-        impl $crate::view::ViewConfiguration for $config {
-            type View = $view;
-            #[inline] fn render(self) -> Self::View { $view(self) }
+        impl $view {
+            /// Returns the configuration for this view.
+            #[inline]
+            #[must_use]
+            pub fn config(self) -> $config {
+                self.0
+            }
         }
 
         impl From<$config> for $view {
@@ -201,17 +181,7 @@ macro_rules! configurable {
 
         impl $crate::view::View for $view {
             fn body(self, env: &$crate::Environment) -> impl $crate::View {
-                use $crate::view::ConfigurableView;
-                let config = self.config();
-                if let Some(hook) = env.get::<$crate::view::Hook<$config>>() {
-                    $crate::AnyView::new(hook.apply(env, config))
-                } else {
-                    $crate::AnyView::new($crate::Native::new(($resolve_native)(config, env)))
-                }
-            }
-
-            fn stretch_axis(&self) -> $crate::layout::StretchAxis {
-                $crate::NativeView::stretch_axis(&self.0)
+                $crate::Native::new(($resolve_native)(self.config(), env))
             }
         }
     };
@@ -265,6 +235,11 @@ macro_rules! configurable {
         $crate::configurable!(@impl $(#[$meta])*; $view, $config, $crate::layout::StretchAxis::None);
     };
 }
+
+/// Invokes `$macro` once for each tuple arity a view sequence supports,
+/// with that many type parameter names.
+#[doc(hidden)]
+#[macro_export]
 macro_rules! tuples {
     ($macro:ident) => {
         $macro!();
@@ -288,22 +263,6 @@ macro_rules! tuples {
     };
 }
 
-/// Implements the `Extractor` trait for a type.
-///
-/// This macro generates an implementation that extracts values from the environment
-/// using the `Use<T>` wrapper, commonly used for dependency injection.
-#[macro_export]
-macro_rules! impl_extractor {
-    ($ty:ty) => {
-        impl $crate::extract::Extractor for $ty {
-            fn extract(env: &$crate::Environment) -> core::result::Result<Self, $crate::Error> {
-                $crate::extract::Extractor::extract(env)
-                    .map(|value: $crate::extract::Use<$ty>| value.0)
-            }
-        }
-    };
-}
-
 /// Implements the `Deref` trait for transparent access to an inner type.
 ///
 /// This macro generates a `Deref` implementation that allows transparent
@@ -324,20 +283,4 @@ macro_rules! impl_deref {
             }
         }
     };
-}
-
-/// Configures a freshly-created environment with compile-time discovered app plugins.
-///
-/// This currently installs the runtime translation catalog generated from the caller's
-/// `i18n/*.toml` files — or the directory `WATERUI_I18N_DIR` names when the caller is a
-/// CLI-generated backend crate without an `i18n/` of its own. It is intended to be used
-/// at environment creation boundaries such as backend entry points.
-#[macro_export]
-macro_rules! configure_environment {
-    ($env:expr) => {{
-        let mut __waterui_env = $env;
-        $crate::install_application_resources(&mut __waterui_env);
-        $crate::plugin::Plugin::install($crate::catalog!(), &mut __waterui_env);
-        __waterui_env
-    }};
 }

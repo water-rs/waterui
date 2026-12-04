@@ -26,11 +26,10 @@ use objc2_core_video::{
 use objc2_metal::{
     MTLDevice, MTLPixelFormat, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
-use waterui_graphics::cherenkov::{Display, FrameTime, Readback};
-use waterui_graphics::cherenkov_gpu::interop::{ExternalFrame, FrameColor, metal};
+use waterui_graphics::gpu::interop::{ExternalFrame, FrameColor, metal};
 use waterui_graphics::gpu::{
-    ExternalFrameRenderer, ExternalFrameSource, ExternalFrameView, FrameOutput, GpuRuntime,
-    PresentedSize, RedrawHandle, RetiredOutput,
+    Display, ExternalFrameRenderer, ExternalFrameSource, ExternalFrameView, FrameOutput, FrameTime,
+    GpuRuntime, PresentedSize, Readback, RedrawHandle, RetiredOutput,
 };
 use waterui_graphics::offscreen::{OffscreenImage, OffscreenSize};
 
@@ -72,13 +71,13 @@ fn size(width: usize, height: usize) -> OffscreenSize {
 }
 
 fn renderer(runtime: &GpuRuntime, view: &ExternalFrameView) -> ExternalFrameRenderer {
-    ExternalFrameRenderer::new(
+    pollster::block_on(ExternalFrameRenderer::new(
         runtime,
         runtime.context(),
         &view.stream(),
         size(FRAME.0, FRAME.1),
         RedrawHandle::new(|| {}),
-    )
+    ))
     .expect("the external frame renderer settles")
 }
 
@@ -377,8 +376,7 @@ fn planes_are_sampled_in_place() {
         .expect("the output is live");
 
     let first = host_target(device, (64, 32));
-    renderer
-        .present(&first, SDR, FrameTime(std::time::Instant::now()))
+    pollster::block_on(renderer.present(&first, SDR, FrameTime::now()))
         .expect("the frame presents");
     let shown = read(device, queue, &first).pixel(32, 16);
     assert!(
@@ -389,8 +387,7 @@ fn planes_are_sampled_in_place() {
     fill(&buffer, Layout::Nv12, dimensions, flat(BLUE));
     // A resize forces the next pass to draw; nothing new was published.
     let second = host_target(device, (96, 48));
-    renderer
-        .present(&second, SDR, FrameTime(std::time::Instant::now()))
+    pollster::block_on(renderer.present(&second, SDR, FrameTime::now()))
         .expect("the frame presents");
     let shown = read(device, queue, &second).pixel(48, 24);
     assert!(
@@ -432,8 +429,7 @@ fn frames_add_no_textures_beyond_their_planes() {
 
     // The first frame builds the engine's external-frame pipeline state.
     publish(RED);
-    renderer
-        .present(&target, SDR, FrameTime(std::time::Instant::now()))
+    pollster::block_on(renderer.present(&target, SDR, FrameTime::now()))
         .expect("the frame presents");
     device
         .poll(wgpu::PollType::wait_indefinitely())
@@ -442,8 +438,7 @@ fn frames_add_no_textures_beyond_their_planes() {
 
     for code in [BLUE, RED, BLUE] {
         publish(code);
-        renderer
-            .present(&target, SDR, FrameTime(std::time::Instant::now()))
+        pollster::block_on(renderer.present(&target, SDR, FrameTime::now()))
             .expect("the frame presents");
         device
             .poll(wgpu::PollType::wait_indefinitely())
@@ -495,8 +490,7 @@ fn frames_are_released_once_the_host_is_done_with_them() {
     };
     let output = outputs.borrow()[0].clone();
     let pass = |renderer: &mut ExternalFrameRenderer| {
-        renderer
-            .present(&target, SDR, FrameTime(std::time::Instant::now()))
+        pollster::block_on(renderer.present(&target, SDR, FrameTime::now()))
             .expect("the frame presents");
     };
 
@@ -524,9 +518,13 @@ fn frames_are_released_once_the_host_is_done_with_them() {
         "a replaced frame is released"
     );
 
+    // Dropping the host never waits on the render thread: the installed
+    // frame is released there, once the worker runs its ordered shutdown.
     drop(renderer);
     assert_eq!(
-        release.try_recv().ok(),
+        release
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .ok(),
         Some("second"),
         "dropping the host releases its installed frame"
     );
@@ -543,7 +541,7 @@ fn the_source_sees_the_presented_size_and_can_request_a_pass() {
     let (view, outputs) = producer_view();
     let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let woken = std::sync::Arc::clone(&wakes);
-    let mut renderer = ExternalFrameRenderer::new(
+    let mut renderer = pollster::block_on(ExternalFrameRenderer::new(
         &runtime,
         runtime.context(),
         &view.stream(),
@@ -551,7 +549,7 @@ fn the_source_sees_the_presented_size_and_can_request_a_pass() {
         RedrawHandle::new(move || {
             woken.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }),
-    )
+    ))
     .expect("the external frame renderer settles");
     let output = outputs.borrow()[0].clone();
     assert_eq!(
@@ -567,8 +565,7 @@ fn the_source_sees_the_presented_size_and_can_request_a_pass() {
     };
     for (width, height) in [(96, 48), (64, 32)] {
         let target = host_target(&device, (width, height));
-        renderer
-            .present(&target, retina, FrameTime(std::time::Instant::now()))
+        pollster::block_on(renderer.present(&target, retina, FrameTime::now()))
             .expect("the pass runs without a frame");
         assert_eq!(
             output.presented_size(),
@@ -648,19 +645,20 @@ fn the_renderer_reports_the_generation_of_the_context_it_was_given() {
     lost_runtime
         .context()
         .mark_device_lost_for_testing("test device loss");
-    let fresh = pollster::block_on(lost_runtime.context_after(0));
+    let fresh = pollster::block_on(lost_runtime.context_after(0))
+        .expect("a lost context within the rebuild budget recovers");
     assert!(
         fresh.generation() > live_runtime.context().generation(),
         "the rebuild advanced the lost runtime past the live one"
     );
     let (view, _outputs) = producer_view();
-    let renderer = ExternalFrameRenderer::new(
+    let renderer = pollster::block_on(ExternalFrameRenderer::new(
         &lost_runtime,
         live_runtime.context(),
         &view.stream(),
         size(FRAME.0, FRAME.1),
         RedrawHandle::new(|| {}),
-    )
+    ))
     .expect("the external frame renderer settles");
     assert_eq!(
         renderer.generation(),
@@ -681,18 +679,19 @@ fn an_idle_device_loss_recovers_through_context_publication() {
     runtime
         .context()
         .mark_device_lost_for_testing("test device loss");
-    let fresh = pollster::block_on(runtime.context_after(stale_generation));
+    let fresh = pollster::block_on(runtime.context_after(stale_generation))
+        .expect("a lost context within the rebuild budget recovers");
     assert!(fresh.generation() > stale_generation);
     drop(stale_renderer);
 
     let device = fresh.device().clone();
-    let mut second = ExternalFrameRenderer::new(
+    let mut second = pollster::block_on(ExternalFrameRenderer::new(
         &runtime,
         fresh.clone(),
         &view.stream(),
         size(FRAME.0, FRAME.1),
         RedrawHandle::new(|| {}),
-    )
+    ))
     .expect("the rebuilt external frame renderer settles");
     assert_eq!(second.generation(), fresh.generation());
     let dimensions = (64, 32);
@@ -709,14 +708,130 @@ fn an_idle_device_loss_recovers_through_context_publication() {
         .present(red)
         .expect("the restarted source's output is live");
     let target = host_target(&device, dimensions);
-    second
-        .present(&target, SDR, FrameTime(std::time::Instant::now()))
-        .expect("the frame presents");
+    pollster::block_on(second.present(&target, SDR, FrameTime::now())).expect("the frame presents");
     let shown = read(&device, fresh.queue(), &target).pixel(32, 16);
     assert!(
         shown[0] > 200 && shown[2] < 40,
         "the rebuilt host presents the red frame, got {shown:?}"
     );
+}
+
+fn flat_nv12_frame(
+    device: &wgpu::Device,
+    dimensions: (usize, usize),
+    ycbcr: [u16; 3],
+) -> (ExternalFrame, [waterui_graphics::gpu::wgpu::Texture; 2]) {
+    let buffer = pixel_buffer(Layout::Nv12, dimensions);
+    fill(&buffer, Layout::Nv12, dimensions, flat(ycbcr));
+    frame(
+        device,
+        &buffer,
+        Layout::Nv12,
+        dimensions,
+        FrameColor::BT709_VIDEO,
+    )
+}
+
+/// While hidden, an external-frame view runs no `on_frame` hooks and its
+/// renderer fires zero host redraw callbacks even as the producer publishes
+/// replacement frames, updates its cadence, or asks for redraws. Superseded
+/// frames still release while hidden, and becoming visible wakes the host
+/// once so the next frame presents the latest published frame and cadence.
+#[test]
+fn hidden_external_frame_suppresses_wakes_and_presents_latest_when_visible() {
+    use std::cell::Cell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use cherenkov::RenderError;
+    use waterui_frame_rate::FrameRate;
+    use waterui_graphics::gpu::HostedLayerError;
+
+    let runtime = runtime();
+    let context = runtime.context();
+    let device = context.device().clone();
+    let dimensions = (64, 32);
+
+    let (base_view, outputs) = producer_view();
+    let hook_runs = Rc::new(Cell::new(0_usize));
+    let view = base_view.on_frame({
+        let hook_runs = Rc::clone(&hook_runs);
+        move || hook_runs.set(hook_runs.get() + 1)
+    });
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let mut renderer = pollster::block_on(ExternalFrameRenderer::new(
+        &runtime,
+        context.clone(),
+        &view.stream(),
+        size(dimensions.0, dimensions.1),
+        RedrawHandle::new({
+            let wakes = Arc::clone(&wakes);
+            move || {
+                wakes.fetch_add(1, Ordering::SeqCst);
+            }
+        }),
+    ))
+    .expect("external frame renderer creates");
+
+    let target = host_target(&device, dimensions);
+    let output = outputs.borrow()[0].clone();
+
+    let (red, _red_planes) = flat_nv12_frame(&device, dimensions, RED);
+    output.present(red).expect("initial frame presents");
+    view.frame();
+    pollster::block_on(renderer.present(&target, SDR, FrameTime::now()))
+        .expect("initial visible frame presents");
+    assert_eq!(hook_runs.get(), 1);
+
+    view.set_visible(false);
+    renderer.set_visible(false).expect("hide succeeds");
+    assert!(!renderer.is_visible());
+
+    let wakes_before = wakes.load(Ordering::SeqCst);
+    view.frame();
+    assert_eq!(hook_runs.get(), 1, "hidden view must not invoke on_frame");
+
+    let superseded_released = Arc::new(AtomicUsize::new(0));
+    let (superseded, _superseded_planes) = flat_nv12_frame(&device, dimensions, RED);
+    let superseded = superseded.on_release({
+        let released = Arc::clone(&superseded_released);
+        move || {
+            released.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let (blue, _blue_planes) = flat_nv12_frame(&device, dimensions, BLUE);
+
+    let cinema = FrameRate::fixed(24.0);
+    output
+        .present(superseded)
+        .expect("first hidden frame accepted");
+    output
+        .present(blue)
+        .expect("second hidden frame supersedes");
+    output.set_source_rate(Some(cinema));
+    output.request_redraw();
+
+    assert_eq!(superseded_released.load(Ordering::SeqCst), 1);
+    assert_eq!(wakes.load(Ordering::SeqCst), wakes_before);
+    let hidden_result = pollster::block_on(renderer.present(&target, SDR, FrameTime::now()));
+    assert!(matches!(
+        hidden_result,
+        Err(HostedLayerError::Render(RenderError::Hidden))
+    ));
+
+    view.set_visible(true);
+    renderer.set_visible(true).expect("show succeeds");
+    assert!(renderer.is_visible());
+    assert_eq!(wakes.load(Ordering::SeqCst), wakes_before + 1);
+
+    view.frame();
+    assert_eq!(hook_runs.get(), 2);
+    pollster::block_on(renderer.present(&target, SDR, FrameTime::now()))
+        .expect("resumed frame presents");
+    let shown = read(&device, context.queue(), &target).pixel(32, 16);
+    assert!(shown[2] > 200 && shown[0] < 40, "got {shown:?}");
+    assert_eq!(renderer.rate_vote(), Some(cinema));
 }
 
 /// The linear-light colours the gallery frames encode, as linear BT.709:
@@ -886,8 +1001,7 @@ fn gpu_export_external_frame_images() {
             .present(frame)
             .expect("the output is live");
         let target = host_target(device, FRAME);
-        renderer
-            .present(&target, SDR, FrameTime(std::time::Instant::now()))
+        pollster::block_on(renderer.present(&target, SDR, FrameTime::now()))
             .expect("the frame presents");
         read(device, queue, &target)
             .save_png(directory.join(name))

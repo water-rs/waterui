@@ -43,9 +43,9 @@ use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
 use objc2_app_kit::{
     NSAccessibilityIndexAttribute, NSAccessibilityRoleAttribute, NSAccessibilityRowRole,
-    NSBezelStyle, NSButton, NSColor, NSControlTextEditingDelegate, NSDragOperation, NSDraggingInfo,
-    NSFont, NSLayoutConstraint, NSPasteboardItem, NSPasteboardType, NSPasteboardWriting,
-    NSRectFill, NSScrollView, NSTableColumn, NSTableRowView, NSTableView,
+    NSBezelStyle, NSBezierPath, NSButton, NSColor, NSControlTextEditingDelegate, NSDragOperation,
+    NSDraggingInfo, NSFont, NSLayoutConstraint, NSPasteboardItem, NSPasteboardType,
+    NSPasteboardWriting, NSRectFill, NSScrollView, NSTableColumn, NSTableRowView, NSTableView,
     NSTableViewAnimationOptions, NSTableViewDataSource, NSTableViewDelegate,
     NSTableViewDropOperation, NSTableViewSelectionHighlightStyle, NSTableViewStyle, NSTextField,
     NSView,
@@ -55,6 +55,9 @@ use objc2_foundation::{
     NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize, NSString,
 };
 
+use crate::ActionTarget;
+use crate::appkit::disclosure::{DisclosureButton, attach_label_click};
+use crate::appkit::gesture::GestureAttachment;
 use crate::callback::guarded;
 use crate::geometry::{EdgeInsets, Point};
 use crate::notification::NotificationObserver;
@@ -66,7 +69,8 @@ const COLUMN_IDENTIFIER: &str = "content";
 
 /// The space the list gains between its top safe-area edge and the first
 /// row — `SwiftUI`'s breathing room above the first row, which scrolls
-/// away with the rows.
+/// away with the rows. A list opening on a section header puts the gap
+/// below that header instead (see [`TableView::TOP_GAP`]).
 const TOP_GAP: f64 = 10.0;
 
 /// The data the wrapped `NSTableView` reads rows from — the list's model.
@@ -97,6 +101,14 @@ pub trait TableSource {
         false
     }
 
+    /// Whether `row` is content an assistive client may see. A row that
+    /// only reserves space answers `false` and is left out of the table's
+    /// accessibility rows and children.
+    fn is_accessibility_element(&self, table: &TableView, row: usize) -> bool {
+        let _ = (table, row);
+        true
+    }
+
     /// Whether a pointer click may select `row`.
     fn should_select(&self, table: &TableView, row: usize) -> bool {
         let _ = (table, row);
@@ -116,10 +128,10 @@ pub trait TableSource {
         None
     }
 
-    /// Whether a drop landing above `row` (`on_row == false`) or on it is
-    /// acceptable.
-    fn validate_drop(&self, table: &TableView, row: usize, on_row: bool) -> bool {
-        let _ = (table, row, on_row);
+    /// Whether a drop landing above `row` (`on_row == false`) or on it with
+    /// `payload` is acceptable.
+    fn validate_drop(&self, table: &TableView, row: usize, on_row: bool, payload: &str) -> bool {
+        let _ = (table, row, on_row, payload);
         false
     }
 
@@ -129,6 +141,41 @@ pub trait TableSource {
         let _ = (table, row, payload);
         false
     }
+}
+
+/// Visual presentation style for an `AppKit` [`TableView`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TableStyle {
+    /// Platform default (`NSTableViewStyle::FullWidth`).
+    #[default]
+    Automatic,
+    /// Edge-to-edge rows (`NSTableViewStyle::Plain`).
+    Plain,
+    /// Horizontally inset rows (`NSTableViewStyle::Inset`).
+    Inset,
+    /// Grouped sections presented as rounded, horizontally inset cards.
+    InsetGrouped,
+    /// Grouped sections separated into full-width bands.
+    Grouped,
+    /// Source-list sidebar (`NSTableViewStyle::SourceList`, clear background,
+    /// unemphasised selection pill).
+    Sidebar,
+}
+
+/// Which corners of a [`TableRowView`] round when drawing an inset-grouped card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RowCardPosition {
+    /// No card surface (regular row).
+    #[default]
+    None,
+    /// Sole row in its section — all four corners round.
+    Single,
+    /// First row in a multi-row section — top corners round.
+    First,
+    /// Interior row in a multi-row section — square corners.
+    Middle,
+    /// Last row in a multi-row section — bottom corners round.
+    Last,
 }
 
 /// The handler [`TableView`] calls after `AppKit` lays it out.
@@ -148,8 +195,8 @@ pub struct TableViewIvars {
     layout: RefCell<Option<LayoutHandler>>,
     /// Window-attach hook (key-state observation).
     window: RefCell<Option<WindowHandler>>,
-    /// Whether the table draws sidebar chrome.
-    sidebar: Cell<bool>,
+    /// The active table presentation style.
+    style: Cell<TableStyle>,
     /// The scroll animation state: at most one flight per surface.
     flight: Rc<ScrollFlight>,
     /// Ends a flight when the user's live scroll reports a bounds change.
@@ -168,7 +215,7 @@ impl TableViewIvars {
             drag_types: RefCell::new(Vec::new()),
             layout: RefCell::new(None),
             window: RefCell::new(None),
-            sidebar: Cell::new(false),
+            style: Cell::new(TableStyle::Automatic),
             flight: ScrollFlight::new(mtm),
             live_scroll: RefCell::new(Vec::new()),
             geometry: ResponseGeometry::default(),
@@ -180,7 +227,7 @@ impl fmt::Debug for TableViewIvars {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TableViewIvars")
             .field("source", &self.source.borrow().is_some())
-            .field("sidebar", &self.sidebar.get())
+            .field("style", &self.style.get())
             .finish_non_exhaustive()
     }
 }
@@ -286,8 +333,24 @@ impl InnerTable {
     fn exposes_row(&self, row: NSInteger, keep_selected: bool) -> bool {
         row >= 0
             && row < self.numberOfRows()
+            && self.is_content_row(row)
             && (self.rowViewAtRow_makeIfNecessary(row, false).is_some()
                 || (keep_selected && self.isRowSelected(row)))
+    }
+
+    /// Whether the table's source counts `row` as content rather than
+    /// reserved space.
+    fn is_content_row(&self, row: NSInteger) -> bool {
+        let Some(table) = self
+            .enclosingScrollView()
+            .and_then(|scroll| scroll.downcast::<TableView>().ok())
+        else {
+            return true;
+        };
+        table
+            .ivars()
+            .source()
+            .is_none_or(|source| source.is_accessibility_element(&table, row.cast_unsigned()))
     }
 }
 
@@ -371,16 +434,19 @@ define_class!(
         #[unsafe(method(tableView:validateDrop:proposedRow:proposedDropOperation:))]
         fn validate_drop(
             &self,
-            table_view: &NSTableView,
-            _info: &ProtocolObject<dyn NSDraggingInfo>,
+            _table_view: &NSTableView,
+            info: &ProtocolObject<dyn NSDraggingInfo>,
             row: NSInteger,
             drop_operation: NSTableViewDropOperation,
         ) -> NSDragOperation {
             let Some(source) = self.ivars().source() else {
                 return NSDragOperation::None;
             };
+            let Some(payload) = self.drag_payload(info) else {
+                return NSDragOperation::None;
+            };
             let on_row = drop_operation == NSTableViewDropOperation::On;
-            if source.validate_drop(self, row.cast_unsigned(), on_row) {
+            if source.validate_drop(self, row.cast_unsigned(), on_row, &payload) {
                 NSDragOperation::Move
             } else {
                 NSDragOperation::None
@@ -398,16 +464,10 @@ define_class!(
             let Some(source) = self.ivars().source() else {
                 return Bool::NO;
             };
-            let payload = (|| {
-                let drag_types = self.ivars().drag_types.borrow();
-                let drag_type = drag_types.first()?;
-                let items = info.draggingPasteboard().pasteboardItems()?;
-                items.firstObject()?.stringForType(drag_type)
-            })();
-            let Some(payload) = payload else {
+            let Some(payload) = self.drag_payload(info) else {
                 return Bool::NO;
             };
-            Bool::new(source.accept_drop(self, row.cast_unsigned(), &payload.to_string()))
+            Bool::new(source.accept_drop(self, row.cast_unsigned(), &payload))
         }
     }
 
@@ -503,7 +563,7 @@ define_class!(
             guarded("TableView layout", || {
                 self.ivars().geometry.commit(self);
                 self.ivars().flight.own_writes(|| {
-                    super::scroll::layout_with_safe_area_insets(self, TOP_GAP, || {
+                    super::scroll::layout_with_safe_area_insets(self, self.top_gap(), || {
                         // SAFETY: see the module safety note.
                         let _: () = unsafe { msg_send![super(self), layout] };
                     });
@@ -545,7 +605,7 @@ define_class!(
         // table for sidebar contents without knowing this class.
         #[unsafe(method(cocoaUiIsSidebarContent))]
         fn cocoa_ui_is_sidebar_content(&self) -> bool {
-            self.ivars().sidebar.get()
+            self.is_sidebar()
         }
 
         // SAFETY: see above — `setValue:forKey:` resolves this setter for
@@ -564,6 +624,35 @@ impl ReportsResponse for TableView {
 }
 
 impl TableView {
+    /// The breathing room above the list's first row, in points — the
+    /// platform list's top inset. A list that opens on a section header
+    /// seats the header at the very top and leaves the gap to its source
+    /// (a spacer row below the header), as `SwiftUI`'s sectioned list does.
+    pub const TOP_GAP: f64 = TOP_GAP;
+
+    /// Extracts the string drag payload from `info` using the table's first
+    /// registered drag type.
+    fn drag_payload(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> Option<String> {
+        let drag_types = self.ivars().drag_types.borrow();
+        let drag_type = drag_types.first()?;
+        let items = info.draggingPasteboard().pasteboardItems()?;
+        items
+            .firstObject()?
+            .stringForType(drag_type)
+            .map(|text| text.to_string())
+    }
+
+    /// The gap this table insets its content by: [`Self::TOP_GAP`], or
+    /// none when a non-sidebar list's first row is a group row.
+    fn top_gap(&self) -> f64 {
+        let opens_on_group_row = !self.is_sidebar()
+            && self
+                .ivars()
+                .source()
+                .is_some_and(|source| source.rows(self) > 0 && source.is_group_row(self, 0));
+        if opens_on_group_row { 0.0 } else { TOP_GAP }
+    }
+
     /// A list-shaped table: one `content` column, no header, `fullWidth`
     /// rows, zero intercell spacing, text-background fill, autohiding
     /// vertical scroller, and content inset by the safe area plus a top
@@ -640,20 +729,54 @@ impl TableView {
         self.ivars().drag_types.replace(types);
     }
 
-    /// Whether the table draws sidebar chrome (`clear` background,
-    /// `sourceList` style). Readable from KVC as `cocoaUiIsSidebarContent`.
-    pub fn set_sidebar(&self, sidebar: bool) {
-        self.ivars().sidebar.set(sidebar);
+    /// Applies `style` to the wrapped `NSTableView` and scroll chrome.
+    pub fn set_style(&self, style: TableStyle) {
+        self.ivars().style.set(style);
         let table = self.table_view();
-        if sidebar {
-            table.setBackgroundColor(&NSColor::clearColor());
-            table.setStyle(NSTableViewStyle::SourceList);
-        } else {
-            table.setBackgroundColor(&NSColor::textBackgroundColor());
-            table.setStyle(NSTableViewStyle::FullWidth);
+        match style {
+            TableStyle::Automatic => {
+                table.setBackgroundColor(&NSColor::textBackgroundColor());
+                table.setStyle(NSTableViewStyle::FullWidth);
+            }
+            TableStyle::Plain => {
+                table.setBackgroundColor(&NSColor::textBackgroundColor());
+                table.setStyle(NSTableViewStyle::Plain);
+            }
+            TableStyle::Inset => {
+                table.setBackgroundColor(&NSColor::textBackgroundColor());
+                table.setStyle(NSTableViewStyle::Inset);
+            }
+            TableStyle::InsetGrouped => {
+                table.setBackgroundColor(&NSColor::windowBackgroundColor());
+                table.setStyle(NSTableViewStyle::Inset);
+            }
+            TableStyle::Grouped => {
+                table.setBackgroundColor(&NSColor::windowBackgroundColor());
+                table.setStyle(NSTableViewStyle::FullWidth);
+            }
+            TableStyle::Sidebar => {
+                table.setBackgroundColor(&NSColor::clearColor());
+                table.setStyle(NSTableViewStyle::SourceList);
+            }
         }
         self.setDrawsBackground(false);
         table.reloadData();
+    }
+
+    /// The active presentation style.
+    #[must_use]
+    pub fn style(&self) -> TableStyle {
+        self.ivars().style.get()
+    }
+
+    /// Whether the table draws sidebar chrome (`clear` background,
+    /// `sourceList` style). Readable from KVC as `cocoaUiIsSidebarContent`.
+    pub fn set_sidebar(&self, sidebar: bool) {
+        self.set_style(if sidebar {
+            TableStyle::Sidebar
+        } else {
+            TableStyle::Automatic
+        });
     }
 
     /// The size `AppKit` reports this view wants — the `fittingSize` the
@@ -666,7 +789,7 @@ impl TableView {
     /// Whether the table is drawing sidebar chrome.
     #[must_use]
     pub fn is_sidebar(&self) -> bool {
-        self.ivars().sidebar.get()
+        self.ivars().style.get() == TableStyle::Sidebar
     }
 
     /// Reloads every row's data and layout.
@@ -707,13 +830,79 @@ pub struct TableRowViewIvars {
     separator: RefCell<Option<SeparatorHandler>>,
     /// Whether the hairline paints — a section's last member draws none.
     shows_separator: Cell<bool>,
+    /// Card corner shape when the enclosing list uses [`TableStyle::InsetGrouped`].
+    card_position: Cell<RowCardPosition>,
+    /// Whether unselected rows fill a grouped content band (`TableStyle::Grouped`).
+    grouped_surface: Cell<bool>,
 }
 
 impl fmt::Debug for TableRowViewIvars {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TableRowViewIvars")
             .field("separator", &self.separator.borrow().is_some())
+            .field("card_position", &self.card_position.get())
+            .field("grouped_surface", &self.grouped_surface.get())
             .finish_non_exhaustive()
+    }
+}
+
+/// Builds a rounded path for a flipped `NSTableRowView` card segment:
+/// `min_y` is the top edge, `max_y` is the bottom edge.
+fn card_row_path(rect: NSRect, position: RowCardPosition, radius: f64) -> Retained<NSBezierPath> {
+    let r = radius
+        .min(rect.size.width * 0.5)
+        .min(rect.size.height * 0.5);
+    match position {
+        RowCardPosition::Single => {
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, r, r)
+        }
+        RowCardPosition::Middle | RowCardPosition::None => NSBezierPath::bezierPathWithRect(rect),
+        RowCardPosition::First | RowCardPosition::Last => {
+            let x0 = rect.origin.x;
+            let y0 = rect.origin.y;
+            let x1 = x0 + rect.size.width;
+            let y1 = y0 + rect.size.height;
+            let round_top = position == RowCardPosition::First;
+            let round_bottom = position == RowCardPosition::Last;
+            let rt = if round_top { r } else { 0.0 };
+            let rb = if round_bottom { r } else { 0.0 };
+            let path = NSBezierPath::bezierPath();
+            path.moveToPoint(NSPoint::new(x0 + rt, y0));
+            path.lineToPoint(NSPoint::new(x1 - rt, y0));
+            if rt > 0.0 {
+                path.appendBezierPathWithArcFromPoint_toPoint_radius(
+                    NSPoint::new(x1, y0),
+                    NSPoint::new(x1, y0 + rt),
+                    rt,
+                );
+            }
+            path.lineToPoint(NSPoint::new(x1, y1 - rb));
+            if rb > 0.0 {
+                path.appendBezierPathWithArcFromPoint_toPoint_radius(
+                    NSPoint::new(x1, y1),
+                    NSPoint::new(x1 - rb, y1),
+                    rb,
+                );
+            }
+            path.lineToPoint(NSPoint::new(x0 + rb, y1));
+            if rb > 0.0 {
+                path.appendBezierPathWithArcFromPoint_toPoint_radius(
+                    NSPoint::new(x0, y1),
+                    NSPoint::new(x0, y1 - rb),
+                    rb,
+                );
+            }
+            path.lineToPoint(NSPoint::new(x0, y0 + rt));
+            if rt > 0.0 {
+                path.appendBezierPathWithArcFromPoint_toPoint_radius(
+                    NSPoint::new(x0, y0),
+                    NSPoint::new(x0 + rt, y0),
+                    rt,
+                );
+            }
+            path.closePath();
+            path
+        }
     }
 }
 
@@ -727,7 +916,8 @@ define_class!(
     #[ivars = TableRowViewIvars]
     #[derive(Debug)]
     /// A table row view that draws a hairline separator along its bottom
-    /// edge when a separator handler is installed.
+    /// edge when a separator handler is installed, and optional grouped or
+    /// inset-grouped card chrome.
     pub struct TableRowView;
 
     unsafe impl NSObjectProtocol for TableRowView {}
@@ -755,6 +945,37 @@ define_class!(
                 ancestor = unsafe { view.superview() };
             };
             !source_list && self.window().is_some_and(|window| window.isKeyWindow())
+        }
+
+        /// Draws the unselected row surface: inset-grouped card fill, grouped
+        /// section band fill, or `AppKit`'s default background.
+        #[unsafe(method(drawBackgroundInRect:))]
+        fn draw_background_in_rect(&self, dirty_rect: NSRect) {
+            let card = self.ivars().card_position.get();
+            if card != RowCardPosition::None {
+                let bounds = self.bounds();
+                // Inset horizontally to align with `NSTableViewStyle::Inset`'s
+                // 10 pt outer margin so card edges hug the inset row content.
+                let inset = 10.0;
+                let card_rect = NSRect::new(
+                    NSPoint::new(bounds.origin.x + inset, bounds.origin.y),
+                    NSSize::new(
+                        inset.mul_add(-2.0, bounds.size.width).max(0.0),
+                        bounds.size.height,
+                    ),
+                );
+                let path = card_row_path(card_rect, card, 10.0);
+                NSColor::controlBackgroundColor().setFill();
+                path.fill();
+                return;
+            }
+            if self.ivars().grouped_surface.get() {
+                NSColor::controlBackgroundColor().setFill();
+                NSRectFill(dirty_rect);
+                return;
+            }
+            // SAFETY: see the module safety note.
+            let _: () = unsafe { msg_send![super(self), drawBackgroundInRect: dirty_rect] };
         }
 
         /// Keeps `AppKit`'s row fill, then paints the hairline inside the
@@ -807,6 +1028,20 @@ impl TableRowView {
     /// row dirty so a gained or lost hairline redraws.
     pub fn set_shows_separator(&self, shows: bool) {
         if self.ivars().shows_separator.replace(shows) != shows {
+            self.setNeedsDisplay(true);
+        }
+    }
+
+    /// Sets the card corner position for [`TableStyle::InsetGrouped`] rows.
+    pub fn set_card_position(&self, position: RowCardPosition) {
+        if self.ivars().card_position.replace(position) != position {
+            self.setNeedsDisplay(true);
+        }
+    }
+
+    /// Sets whether the row fills a grouped section band surface.
+    pub fn set_grouped_surface(&self, grouped: bool) {
+        if self.ivars().grouped_surface.replace(grouped) != grouped {
             self.setNeedsDisplay(true);
         }
     }
@@ -1236,6 +1471,11 @@ impl TableView {
 pub struct SectionHeaderIvars {
     label: RefCell<Option<Retained<NSTextField>>>,
     constraints: RefCell<Vec<Retained<NSLayoutConstraint>>>,
+    label_trailing: RefCell<Option<Retained<NSLayoutConstraint>>>,
+    disclosure: RefCell<Option<Retained<DisclosureButton>>>,
+    disclosure_constraints: RefCell<Vec<Retained<NSLayoutConstraint>>>,
+    disclosure_target: RefCell<Option<ActionTarget>>,
+    label_click: RefCell<Option<GestureAttachment>>,
     payload: RefCell<Option<Box<dyn Any>>>,
 }
 
@@ -1243,6 +1483,7 @@ impl fmt::Debug for SectionHeaderIvars {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SectionHeaderIvars")
             .field("label", &self.label.borrow().is_some())
+            .field("disclosure", &self.disclosure.borrow().is_some())
             .finish_non_exhaustive()
     }
 }
@@ -1270,9 +1511,41 @@ define_class!(
 );
 
 impl SectionHeader {
+    /// The height of a group row band — the platform list's section
+    /// header, text line and padding — up to and including the hairline
+    /// under it. A platform metric: the `SwiftUI` `List` over `NSTableView`
+    /// on macOS seats its first header in a 28 pt band.
+    pub const GROUP_ROW_HEIGHT: f64 = 28.0;
+
+    /// The label's top margin inside a group row band: places the small
+    /// bold system font's cap height 10 pt below the band's top, as the
+    /// platform list does.
+    const GROUP_ROW_LABEL_TOP: f64 = 7.0;
+
     /// Creates an empty band; `kind` picks the top margin a header (14) or
     /// footer (6) draws.
+    #[must_use]
     pub fn new(mtm: MainThreadMarker, kind: SectionKind) -> Retained<Self> {
+        let top = match kind {
+            SectionKind::Header => 14.0,
+            SectionKind::Footer => 6.0,
+        };
+        Self::with_label_top(mtm, top)
+    }
+
+    /// Creates the platform list's group row band: a [`Self::GROUP_ROW_HEIGHT`]
+    /// band whose label takes the small bold system font `AppKit` gives a
+    /// group row. The gap above a later section is not part of the band:
+    /// `AppKit` adds 20 pt above every group row after the first (measured
+    /// on the sectioned reminders list, whose band otherwise reports 28).
+    #[must_use]
+    pub fn group_row(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::with_label_top(mtm, Self::GROUP_ROW_LABEL_TOP);
+        this.set_font(&NSFont::boldSystemFontOfSize(NSFont::smallSystemFontSize()));
+        this
+    }
+
+    fn with_label_top(mtm: MainThreadMarker, top: f64) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(SectionHeaderIvars::default());
         // SAFETY: `initWithFrame:` is `NSView`'s designated initializer.
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
@@ -1280,10 +1553,9 @@ impl SectionHeader {
         let label = NSTextField::labelWithString(&NSString::from_str(""), mtm);
         label.setTranslatesAutoresizingMaskIntoConstraints(false);
         this.addSubview(&label);
-        let top = match kind {
-            SectionKind::Header => 14.0,
-            SectionKind::Footer => 6.0,
-        };
+        let label_trailing = label
+            .trailingAnchor()
+            .constraintLessThanOrEqualToAnchor_constant(&this.trailingAnchor(), -16.0);
         let constraints = vec![
             label
                 .leadingAnchor()
@@ -1291,15 +1563,14 @@ impl SectionHeader {
             label
                 .topAnchor()
                 .constraintEqualToAnchor_constant(&this.topAnchor(), top),
-            label
-                .trailingAnchor()
-                .constraintLessThanOrEqualToAnchor_constant(&this.trailingAnchor(), -16.0),
+            label_trailing.clone(),
             label
                 .bottomAnchor()
                 .constraintLessThanOrEqualToAnchor_constant(&this.bottomAnchor(), -6.0),
         ];
         NSLayoutConstraint::activateConstraints(&NSArray::from_retained_slice(&constraints));
         this.ivars().constraints.replace(constraints);
+        this.ivars().label_trailing.replace(Some(label_trailing));
         this.ivars().label.replace(Some(label));
         this
     }
@@ -1309,6 +1580,86 @@ impl SectionHeader {
         if let Some(label) = self.ivars().label.borrow().as_ref() {
             label.setStringValue(text);
         }
+        if let Some(disclosure) = self.ivars().disclosure.borrow().as_ref() {
+            disclosure.set_accessibility_label(&text.to_string());
+        }
+    }
+
+    /// Attaches a native `AppKit` disclosure triangle button to this header
+    /// band and makes clicking the header toggle it.
+    pub fn set_collapsible(
+        &self,
+        mtm: MainThreadMarker,
+        expanded: bool,
+        on_toggle: impl Fn(bool) + 'static,
+    ) {
+        let ivars = self.ivars();
+        if let Some(old) = ivars.disclosure.borrow_mut().take() {
+            old.removeFromSuperview();
+        }
+        NSLayoutConstraint::deactivateConstraints(&NSArray::from_retained_slice(
+            &ivars.disclosure_constraints.replace(Vec::new()),
+        ));
+        ivars.disclosure_target.replace(None);
+        ivars.label_click.replace(None);
+
+        let Some(label) = ivars.label.borrow().clone() else {
+            return;
+        };
+        if let Some(old_trailing) = ivars.label_trailing.borrow_mut().take() {
+            old_trailing.setActive(false);
+        }
+
+        let button = DisclosureButton::new(mtm, expanded);
+        button.set_accessibility_label(&label.stringValue().to_string());
+        button.setTranslatesAutoresizingMaskIntoConstraints(false);
+        self.addSubview(&button);
+
+        let new_trailing = label
+            .trailingAnchor()
+            .constraintLessThanOrEqualToAnchor_constant(&button.leadingAnchor(), -6.0);
+        let disclosure_constraints = vec![
+            new_trailing.clone(),
+            button
+                .trailingAnchor()
+                .constraintEqualToAnchor_constant(&self.trailingAnchor(), -10.0),
+            button
+                .centerYAnchor()
+                .constraintEqualToAnchor(&label.centerYAnchor()),
+        ];
+        NSLayoutConstraint::activateConstraints(&NSArray::from_retained_slice(
+            &disclosure_constraints,
+        ));
+        ivars.label_trailing.replace(Some(new_trailing));
+        ivars.disclosure_constraints.replace(disclosure_constraints);
+
+        let target = button.on_change({
+            let weak = objc2::rc::Weak::from_retained(&button);
+            move |_| {
+                if let Some(btn) = weak.load() {
+                    let expanded = btn.is_expanded();
+                    btn.set_expanded(expanded);
+                    on_toggle(expanded);
+                }
+            }
+        });
+        let label_click = attach_label_click(self, button.clone());
+        ivars.disclosure_target.replace(Some(target));
+        ivars.label_click.replace(Some(label_click));
+        ivars.disclosure.replace(Some(button));
+    }
+
+    /// Updates the disclosure button's visual and accessibility expanded state.
+    pub fn set_expanded(&self, expanded: bool) {
+        if let Some(disclosure) = self.ivars().disclosure.borrow().as_ref() {
+            disclosure.set_expanded(expanded);
+        }
+    }
+
+    /// The disclosure button mounted on a collapsible section header, if any.
+    #[must_use]
+    pub fn disclosure_button(&self) -> Option<Retained<DisclosureButton>> {
+        self.ivars().disclosure.borrow().clone()
     }
 
     /// Sets the band's text color.

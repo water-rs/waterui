@@ -1,5 +1,6 @@
-//! The Android `InputConnection` range-editing protocol as a Rust state
-//! machine — the editing half of the step-5 work in water-rs/hydrolysis#246.
+//! The platform range-editing protocol as a Rust state machine — Android's
+//! `InputConnection` and the `UIKit` `UITextInput` client, the editing half
+//! of the step-5 work in water-rs/hydrolysis#246.
 //!
 //! The `ImePreedit`/`ImeCommit` input events cannot express Android's
 //! complete protocol: an `InputConnection` carries a text *revision*, a
@@ -34,51 +35,35 @@
 
 use std::ops::Range;
 
-use crate::platform::KeyCode;
-use crate::renderer::{FocusedEditorSnapshot, InteractionKey, SemanticCore, TextContextMenuAction};
+#[cfg(any(android_platform, test))]
+use crate::renderer::TextContextMenuAction;
+use crate::renderer::text_editing::TextInputOptions;
+use crate::renderer::{FocusedEditorSnapshot, InteractionKey, SemanticCore};
 use crate::text::{TextLayout as _, TextPosition};
 
-/// Decodes the W3C `KeyboardEvent.key` value the Kotlin host's `w3cKey`
-/// reports for a `sendKeyEvent` key: the W3C logical key, and the legacy
-/// [`KeyCode`] derived from it. `w3cKey` resolves a character key with the
-/// Ctrl and Meta modifiers masked out of the lookup (Alt only when the
-/// layout maps no Alt character), so a chorded letter reports as the letter
-/// itself — the space bar stays the character `" "`, and a Ctrl+letter
-/// chord still matches on the logical key — while a dead key reports as
-/// `"Dead"`, not as its spacing accent.
-///
-/// # Panics
-///
-/// On a string that is no W3C key value: the host promises one.
-pub fn hardware_key(key: &str) -> (KeyCode, keyboard_types::Key) {
-    let logical_key: keyboard_types::Key = key.parse().unwrap_or_else(|_| {
-        panic!(
-            "the Android host reported the key `{key}`, which is not a W3C KeyboardEvent.key value"
-        )
-    });
-    let code = match &logical_key {
-        keyboard_types::Key::Character(character) => KeyCode::Character(character.clone()),
-        keyboard_types::Key::Named(named) => KeyCode::Named(named.to_string()),
-    };
-    (code, logical_key)
-}
-
 /// `InputConnection.CURSOR_UPDATE_IMMEDIATE` — send the anchor info once.
+#[cfg(any(android_platform, test))]
 pub const CURSOR_UPDATE_IMMEDIATE: i32 = 0x01;
 /// `InputConnection.CURSOR_UPDATE_MONITOR` — keep sending it on every change.
+#[cfg(any(android_platform, test))]
 pub const CURSOR_UPDATE_MONITOR: i32 = 0x02;
 /// `CursorAnchorInfoRequest` filter bit for per-character bounds (API 33+).
+#[cfg(any(android_platform, test))]
 const CURSOR_UPDATE_FILTER_CHARACTER_BOUNDS: i32 = 0x02;
 /// Filter bit for the editor's own bounds.
+#[cfg(any(android_platform, test))]
 const CURSOR_UPDATE_FILTER_EDITOR_BOUNDS: i32 = 0x04;
 /// Filter bit for the composing text payload.
+#[cfg(any(android_platform, test))]
 const CURSOR_UPDATE_FILTER_EDITING_TEXT: i32 = 0x08;
+#[cfg(any(android_platform, hydrolysis_apple, test))]
 /// `EditorInfo.IME_ACTION_UNSPECIFIED` — a plain Enter.
 const IME_ACTION_UNSPECIFIED: i32 = 0;
 
 /// Character-bounds window half-width around the caret/composition, in
 /// UTF-16 units; bounded so a huge document can't make one sync send the
 /// whole text's geometry.
+#[cfg(any(android_platform, test))]
 const CHAR_BOUNDS_RADIUS: usize = 64;
 
 /// A context-menu editing action the host connection forwards
@@ -132,6 +117,7 @@ pub struct EditingState {
     pub(crate) password: bool,
     pub(crate) single_line: bool,
     pub(crate) has_submit: bool,
+    pub(crate) input: TextInputOptions,
 }
 
 /// The cursor-anchor payload a subscribed IME receives: the insertion
@@ -139,6 +125,7 @@ pub struct EditingState {
 /// them — the editor bounds, character bounds and composing text.
 /// `PartialEq` is what lets the bridge suppress unchanged pushes.
 #[derive(PartialEq)]
+#[cfg(any(android_platform, test))]
 pub struct AnchorInfo {
     pub(crate) insertion: kurbo::Rect,
     pub(crate) editor_bounds: Option<kurbo::Rect>,
@@ -241,8 +228,11 @@ pub struct EditingSession {
     password: bool,
     single_line: bool,
     has_submit: bool,
+    input: TextInputOptions,
     /// `requestCursorUpdates` subscription: mode bits and (API 33+) filter.
+    #[cfg(any(android_platform, test))]
     cursor_update_mode: i32,
+    #[cfg(any(android_platform, test))]
     cursor_update_filter: i32,
 }
 
@@ -297,6 +287,7 @@ impl EditingSession {
     }
 
     /// The current push/pull payload for the host.
+    #[cfg(any(android_platform, test))]
     pub fn state(&self) -> EditingState {
         let (comp_start, comp_end) = self.composing.as_ref().map_or((-1, -1), |c| {
             (
@@ -316,6 +307,7 @@ impl EditingSession {
             password: self.password,
             single_line: self.single_line,
             has_submit: self.has_submit,
+            input: self.input,
         }
     }
 
@@ -340,6 +332,7 @@ impl EditingSession {
     /// Whether cursor-anchor pushes were requested (`requestCursorUpdates`).
     /// `IMMEDIATE` asks for one update, `MONITOR` for every change; both are
     /// served by change-gated pushes, so an unchanged frame sends nothing.
+    #[cfg(any(android_platform, test))]
     pub const fn cursor_updates_subscribed(&self) -> bool {
         self.cursor_update_mode & (CURSOR_UPDATE_IMMEDIATE | CURSOR_UPDATE_MONITOR) != 0
     }
@@ -368,7 +361,8 @@ impl EditingSession {
                 || self.sel_start != 0
                 || self.sel_end != 0
                 || self.composing.is_some()
-                || self.has_submit;
+                || self.has_submit
+                || self.input != TextInputOptions::default();
             self.text.clear();
             self.sel_start = 0;
             self.sel_end = 0;
@@ -376,6 +370,7 @@ impl EditingSession {
             self.password = false;
             self.single_line = false;
             self.has_submit = false;
+            self.input = TextInputOptions::default();
             if changed {
                 self.revision += 1;
                 self.dirty = true;
@@ -389,7 +384,8 @@ impl EditingSession {
             || composing != self.composing
             || single_line != self.single_line
             || snap.password != self.password
-            || snap.has_submit != self.has_submit;
+            || snap.has_submit != self.has_submit
+            || snap.input != self.input;
         // While mirror mutations await their deferred batch flush the
         // renderer's snapshot is stale — adopting it would destroy the
         // ops' edits. The mirror stays authoritative until the flush runs.
@@ -401,6 +397,7 @@ impl EditingSession {
             self.single_line = single_line;
             self.password = snap.password;
             self.has_submit = snap.has_submit;
+            self.input = snap.input;
             if changed {
                 self.revision += 1;
                 self.dirty = true;
@@ -545,9 +542,28 @@ impl EditingSession {
         true
     }
 
+    /// A host's `replaceRange:withText:` (`UITextInput` / `NSTextInputClient`):
+    /// replace the UTF-16 range `start..end` of the mirror with `text`. The
+    /// edges are ordered and clamped into the text, and the selection and
+    /// composing endpoints map through the edit exactly as for the other
+    /// mutating ops.
+    #[cfg(any(hydrolysis_apple, hydrolysis_win32, test))]
+    pub fn replace_range(&mut self, editor_id: u64, start: usize, end: usize, text: &str) -> bool {
+        if !self.live(editor_id) {
+            return false;
+        }
+        let len = utf16_len(&self.text);
+        let (a, b) = ordered(start.min(len), end.min(len));
+        self.replace(a, b, text);
+        self.pending_apply = true;
+        self.dirty = true;
+        true
+    }
+
     /// `setComposingRegion`: mark a range of the existing text as composing —
     /// how an IME *uncommits* text it intends to revise (CJK reconversion).
     /// The covered text becomes pre-edit at the next flush.
+    #[cfg(any(android_platform, hydrolysis_win32, test))]
     pub fn set_composing_region(&mut self, editor_id: u64, start: i32, end: i32) -> bool {
         if !self.live(editor_id) {
             return false;
@@ -591,6 +607,7 @@ impl EditingSession {
     /// `deleteSurroundingText` in UTF-16 units: the protected region is the
     /// selection extended over the composing range; `before`/`after` are
     /// deleted outside it, never inside it.
+    #[cfg(any(android_platform, test))]
     pub fn delete_surrounding_text(&mut self, editor_id: u64, before: i32, after: i32) -> bool {
         if !self.live(editor_id) {
             return false;
@@ -606,6 +623,7 @@ impl EditingSession {
 
     /// `deleteSurroundingTextInCodePoints`: same protocol with code-point
     /// counts — a surrogate-pair emoji counts one, not two.
+    #[cfg(any(android_platform, test))]
     pub fn delete_surrounding_text_in_code_points(
         &mut self,
         editor_id: u64,
@@ -636,6 +654,7 @@ impl EditingSession {
     }
 
     /// `beginBatchEdit`: defer renderer writes to the outermost end.
+    #[cfg(any(android_platform, test))]
     pub const fn begin_batch_edit(&mut self, editor_id: u64) -> bool {
         if !self.live(editor_id) {
             return false;
@@ -646,6 +665,7 @@ impl EditingSession {
 
     /// `endBatchEdit` on the outermost batch; the deferred write runs on the
     /// caller's next [`Self::flush`].
+    #[cfg(any(android_platform, test))]
     pub const fn end_batch_edit(&mut self, editor_id: u64) -> bool {
         if !self.live(editor_id) || self.batch_depth == 0 {
             return false;
@@ -657,6 +677,7 @@ impl EditingSession {
     /// `performContextMenuAction` for the actions a platform menu can send —
     /// select-all/cut/copy/paste reach the same primitives the rendered
     /// context menu executes, so a secure field still refuses cut/copy.
+    #[cfg(any(android_platform, test))]
     pub fn perform_context_action<E: crate::text::TextEngine>(
         &self,
         editor_id: u64,
@@ -675,6 +696,7 @@ impl EditingSession {
         core.perform_focused_context_action(action)
     }
 
+    #[cfg(any(android_platform, hydrolysis_apple, test))]
     /// `performEditorAction`: `IME_ACTION_UNSPECIFIED` behaves like Enter —
     /// submit when the field declares it, a newline otherwise; an explicit
     /// action only ever submits, returning false when the field declines it
@@ -698,6 +720,7 @@ impl EditingSession {
     }
 
     /// `requestCursorUpdates(mode[, filter])`.
+    #[cfg(any(android_platform, test))]
     pub const fn set_cursor_update_subscription(
         &mut self,
         editor_id: u64,
@@ -716,6 +739,7 @@ impl EditingSession {
     /// subscription is active or nothing is focused. Character bounds are
     /// resolved from the snapshot's display layout — committed + pre-edit for
     /// a field, the mask glyphs for a secure field.
+    #[cfg(any(android_platform, test))]
     pub fn anchor_info<E: crate::text::TextEngine>(
         &self,
         snapshot: &FocusedEditorSnapshot<E>,
@@ -735,8 +759,7 @@ impl EditingSession {
             || self.cursor_update_filter & CURSOR_UPDATE_FILTER_EDITOR_BOUNDS != 0;
         let want_text = self.cursor_update_filter == 0
             || self.cursor_update_filter & CURSOR_UPDATE_FILTER_EDITING_TEXT != 0;
-        let composing_text = (want_text && self.composing.is_some()).then(|| {
-            let comp = self.composing.as_ref().unwrap_or_else(|| unreachable!());
+        let composing_text = self.composing.as_ref().filter(|_| want_text).map(|comp| {
             self.text[utf16_to_byte(&self.text, comp.start)..utf16_to_byte(&self.text, comp.end)]
                 .to_string()
         });
@@ -760,6 +783,7 @@ impl EditingSession {
     /// snapshot's display layout and offset by `text_bounds`. A surrogate
     /// pair occupies two UTF-16 units but one entry — Android keys
     /// `CursorAnchorInfo` bounds by the character's start index.
+    #[cfg(any(android_platform, test))]
     fn character_bounds<E: crate::text::TextEngine>(
         &self,
         snapshot: &FocusedEditorSnapshot<E>,
@@ -787,17 +811,7 @@ impl EditingSession {
                 let display_next = self.display_byte(snapshot, display, u16_pos + char_u16);
                 let rect =
                     char_rect::<E>(layout_of(snapshot), display, display_start, display_next);
-                {
-                    entries.push((
-                        u16_pos,
-                        kurbo::Rect::new(
-                            snapshot.text_bounds.x0 + rect.x0,
-                            snapshot.text_bounds.y0 + rect.y0,
-                            snapshot.text_bounds.x0 + rect.x1,
-                            snapshot.text_bounds.y0 + rect.y1,
-                        ),
-                    ));
-                }
+                entries.push((u16_pos, offset_rect(rect, snapshot.text_bounds)));
             }
             u16_pos += char_u16;
             if u16_pos >= window_end {
@@ -822,6 +836,63 @@ impl EditingSession {
                 .count()
         } else {
             utf16_to_byte(display, u16_index.min(utf16_len(display)))
+        }
+    }
+
+    /// The caret rectangle at the UTF-16 `offset` of the mirror text, in
+    /// window logical coordinates — the geometry a platform input method
+    /// places its candidate UI against.
+    #[cfg(any(hydrolysis_apple, hydrolysis_win32))]
+    pub fn caret_rect_at<E: crate::text::TextEngine>(
+        &self,
+        snapshot: &FocusedEditorSnapshot<E>,
+        offset: usize,
+    ) -> kurbo::Rect {
+        let display = snapshot.display_text.as_str();
+        let byte = self.display_byte(snapshot, display, offset);
+        let rect = layout_of(snapshot).caret_rect(TextPosition::in_text(byte, display.len()));
+        offset_rect(rect, snapshot.text_bounds)
+    }
+
+    /// The rectangles covering the UTF-16 range `start..end` of the mirror
+    /// text, one per line, in window logical coordinates.
+    #[cfg(any(hydrolysis_apple, hydrolysis_win32))]
+    pub fn range_rects<E: crate::text::TextEngine>(
+        &self,
+        snapshot: &FocusedEditorSnapshot<E>,
+        start: usize,
+        end: usize,
+        mut each: impl FnMut(kurbo::Rect),
+    ) {
+        let display = snapshot.display_text.as_str();
+        let layout = layout_of(snapshot);
+        let anchor =
+            TextPosition::in_text(self.display_byte(snapshot, display, start), display.len());
+        let focus = TextPosition::in_text(self.display_byte(snapshot, display, end), display.len());
+        layout.selection_rects(layout.selection(anchor, focus), |rect| {
+            each(offset_rect(rect, snapshot.text_bounds));
+        });
+    }
+
+    /// The UTF-16 offset of the mirror text nearest the window-logical
+    /// point `(x, y)`.
+    #[cfg(any(hydrolysis_apple, hydrolysis_win32))]
+    pub fn offset_at_point<E: crate::text::TextEngine>(
+        &self,
+        snapshot: &FocusedEditorSnapshot<E>,
+        x: f64,
+        y: f64,
+    ) -> usize {
+        let layout_x = crate::num_cast::f64_as_f32(x - snapshot.text_bounds.x0);
+        let layout_y = crate::num_cast::f64_as_f32(y - snapshot.text_bounds.y0);
+        let byte = layout_of(snapshot).hit_test(layout_x, layout_y).index;
+        if snapshot.password {
+            // The display layout is the mask glyphs, one byte per character
+            // of the mirror text.
+            let prefix: String = self.text.chars().take(byte).collect();
+            utf16_len(&prefix)
+        } else {
+            byte_to_utf16(&snapshot.display_text, byte)
         }
     }
 
@@ -874,6 +945,7 @@ impl EditingSession {
     /// mapping spans through each remove exactly as the host `Editable` does
     /// (selection endpoints are `SPAN_POINT` spans, composing endpoints
     /// `SPAN_MARK` spans).
+    #[cfg(any(android_platform, test))]
     fn delete_around_protected(&mut self, before: usize, after: usize) {
         let (a, _b) = self.protected_region();
         let start = a.saturating_sub(before);
@@ -922,9 +994,21 @@ const fn layout_of<E: crate::text::TextEngine>(snapshot: &FocusedEditorSnapshot<
     &snapshot.display_layout
 }
 
+/// `rect`, given in a layout's own coordinates, moved to window logical
+/// coordinates by the layout's origin.
+fn offset_rect(rect: kurbo::Rect, origin: kurbo::Rect) -> kurbo::Rect {
+    kurbo::Rect::new(
+        origin.x0 + rect.x0,
+        origin.y0 + rect.y0,
+        origin.x0 + rect.x1,
+        origin.y0 + rect.y1,
+    )
+}
+
 /// A character's bounding rect from its display layout: the caret geometry
 /// at its start extended to the next character's caret x — the convention
 /// `CursorAnchorInfo.Builder.addCharacterBounds` expects.
+#[cfg(any(android_platform, test))]
 fn char_rect<E: crate::text::TextEngine>(
     layout: &E::Layout,
     display: &str,
@@ -1011,7 +1095,7 @@ mod tests {
     /// already synced.
     fn focused_field(initial: &str) -> (HeadlessRuntime, Binding<Str>, EditingSession, u64) {
         let value = Binding::container(Str::from(initial.to_owned()));
-        let view = AnyView::new(field("Name", &value).size(300.0, 60.0));
+        let view = AnyView::new(field("Name", &value).width(300.0).height(60.0));
         let mut runtime = runtime_with(view);
         let start = Instant::now();
         settled(&mut runtime, start);
@@ -1150,6 +1234,26 @@ mod tests {
         assert!(session.delete_surrounding_text(id, 10, 10));
         assert_eq!(session.text(), "cd");
         session.flush(runtime.renderer_mut());
+    }
+
+    #[test]
+    fn replace_range_edits_in_utf16_units_and_maps_the_selection() {
+        let (mut runtime, value, mut session, id) = focused_field("a\u{1F600}bc");
+        // "a😀bc": the emoji spans UTF-16 units 1..3.
+        assert!(session.set_selection(id, 5, 5));
+        assert!(session.replace_range(id, 1, 3, "XY"));
+        assert_eq!(session.text(), "aXYbc");
+        // The caret was after the replaced range: it follows the text.
+        assert_eq!(session.selection(), (5, 5));
+        // Reversed edges are ordered and out-of-range edges clamp.
+        assert!(session.replace_range(id, 99, 3, "!"));
+        assert_eq!(session.text(), "aXY!");
+        assert!(
+            !session.replace_range(id + 1, 0, 1, "z"),
+            "a stale id writes nothing"
+        );
+        session.flush(runtime.renderer_mut());
+        assert_eq!(value.snapshot().to_string(), "aXY!");
     }
 
     #[test]
@@ -1296,7 +1400,8 @@ mod tests {
             let submitted_for_action = submitted.clone();
             field("Name", &value)
                 .on_submit(move || submitted_for_action.set(true))
-                .size(300.0, 60.0)
+                .width(300.0)
+                .height(60.0)
         });
         let mut runtime = runtime_with(view);
         let start = Instant::now();
@@ -1379,37 +1484,99 @@ mod tests {
     }
 
     #[test]
-    fn hardware_keys_decode_to_their_w3c_values() {
-        use keyboard_types::{Key, NamedKey};
-        for (reported, code, logical) in [
-            (
-                " ",
-                KeyCode::Character(" ".into()),
-                Key::Character(" ".into()),
-            ),
-            (
-                "a",
-                KeyCode::Character("a".into()),
-                Key::Character("a".into()),
-            ),
-            (
-                "Enter",
-                KeyCode::Named("Enter".into()),
-                Key::Named(NamedKey::Enter),
-            ),
-            ("F5", KeyCode::Named("F5".into()), Key::Named(NamedKey::F5)),
-        ] {
-            assert_eq!(
-                super::hardware_key(reported),
-                (code, logical),
-                "`{reported}`"
-            );
-        }
+    fn editing_state_carries_resolved_input_options() {
+        use waterui_controls::input::{Capitalization, ContentType, KeyboardType, SubmitLabel};
+
+        let email_val = Binding::container(Str::default());
+        let price_val = Binding::container(Str::default());
+        let name_val = Binding::container(Str::default());
+        let view = AnyView::new(waterui_layout::stack::vstack((
+            field("Email", &email_val)
+                .content_type(ContentType::EmailAddress)
+                .width(300.0)
+                .height(60.0),
+            field("Price", &price_val)
+                .keyboard(KeyboardType::Decimal)
+                .submit_label(SubmitLabel::Done)
+                .width(300.0)
+                .height(60.0),
+            field("Name", &name_val)
+                .autocapitalization(Capitalization::Words)
+                .autocorrect(false)
+                .submit_label(SubmitLabel::Next)
+                .width(300.0)
+                .height(60.0),
+        )));
+        let mut runtime = runtime_with(view);
+        let start = Instant::now();
+        settled(&mut runtime, start);
+
+        let mut session = EditingSession::new();
+        press_text_input(&mut runtime, 0);
+        settled(&mut runtime, start + Duration::from_millis(100));
+        assert!(sync(&mut session, &runtime));
+        let email_state = session.state();
+        assert_eq!(email_state.input.keyboard, KeyboardType::Email);
+        assert_eq!(
+            email_state.input.content_type,
+            Some(ContentType::EmailAddress)
+        );
+        assert_eq!(email_state.input.autocapitalization, Capitalization::None);
+        assert!(!email_state.input.autocorrect);
+        assert_eq!(email_state.input.submit_label, SubmitLabel::Return);
+
+        press_text_input(&mut runtime, 1);
+        settled(&mut runtime, start + Duration::from_millis(200));
+        assert!(sync(&mut session, &runtime));
+        let price_state = session.state();
+        assert_eq!(price_state.input.keyboard, KeyboardType::Decimal);
+        assert_eq!(price_state.input.autocapitalization, Capitalization::None);
+        assert!(!price_state.input.autocorrect);
+        assert_eq!(price_state.input.submit_label, SubmitLabel::Done);
+
+        press_text_input(&mut runtime, 2);
+        settled(&mut runtime, start + Duration::from_millis(300));
+        assert!(sync(&mut session, &runtime));
+        let name_state = session.state();
+        assert_eq!(name_state.input.keyboard, KeyboardType::Text);
+        assert_eq!(name_state.input.autocapitalization, Capitalization::Words);
+        assert!(!name_state.input.autocorrect);
+        assert_eq!(name_state.input.submit_label, SubmitLabel::Next);
     }
 
     #[test]
-    #[should_panic(expected = "not a W3C KeyboardEvent.key value")]
-    fn a_hardware_key_outside_the_w3c_vocabulary_panics() {
-        let _ = super::hardware_key("\n");
+    fn secure_field_carries_content_type_submit_label_and_submits() {
+        use waterui_controls::input::{ContentType, SubmitLabel};
+
+        let secret = Binding::container(Secure::default());
+        let submitted = Binding::bool(false);
+        let view = AnyView::new(
+            secure("Password", &secret)
+                .prompt("At least 12 characters")
+                .content_type(ContentType::NewPassword)
+                .submit_label(SubmitLabel::Done)
+                .on_submit({
+                    let submitted = submitted.clone();
+                    move || submitted.set(true)
+                })
+                .size(300.0, 60.0),
+        );
+        let mut runtime = runtime_with(view);
+        let start = Instant::now();
+        settled(&mut runtime, start);
+        press_text_input(&mut runtime, 0);
+        settled(&mut runtime, start + Duration::from_millis(100));
+
+        let mut session = EditingSession::new();
+        assert!(sync(&mut session, &runtime));
+        let state = session.state();
+        assert!(state.password);
+        assert!(state.has_submit);
+        assert_eq!(state.input.content_type, Some(ContentType::NewPassword));
+        assert_eq!(state.input.submit_label, SubmitLabel::Done);
+        assert!(!state.input.autocorrect);
+
+        assert!(session.perform_editor_action(session.editor_id(), 6, runtime.renderer_mut()));
+        assert!(submitted.snapshot());
     }
 }

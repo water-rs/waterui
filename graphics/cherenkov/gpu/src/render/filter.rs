@@ -1,17 +1,26 @@
 //! Engine execution of composed filtrate filters and custom effects.
 
+use core::{future::Future, pin::Pin};
+#[cfg(not(target_arch = "wasm32"))]
+use std::rc::Rc;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+#[cfg(not(target_arch = "wasm32"))]
+use std::task::{Context, Poll, Wake, Waker};
 
 use rustc_hash::FxHashMap;
 
 use cherenkov::{CompletionWaker, RenderError, SurfaceWakes};
 
 use filtrate::{
-    Effect, EffectContext, EffectFrameTiming, EffectInput, EffectOutput, RetainedMemory,
+    Effect, EffectContext, EffectFrameTiming, EffectInput, EffectOutput, EffectRedrawCallback,
+    EffectRenderError, EffectSetupError, Executor, RetainedMemory,
 };
+use filtrate_core::Filter;
+use filtrate_core::kind::{FilterKind, Kind};
+use wgpu::{CommandEncoder, Texture, TextureView};
 
 /// An effect moved to the render thread before its device resources exist.
 pub struct EffectBox(pub(crate) Box<dyn Source>);
@@ -40,9 +49,75 @@ impl<E: Effect + cherenkov::RenderTransfer> Source for E {
 
 pub struct FromFilter<F>(pub F);
 
-impl<F: filtrate_core::Filter + cherenkov::RenderTransfer> Source for FromFilter<F> {
+impl<F: Filter + cherenkov::RenderTransfer> Source for FromFilter<F> {
     fn build(self: Box<Self>) -> Box<dyn Runnable> {
-        Box::new(filtrate::Executor::new(self.0))
+        Box::new(FilterRunnable(Executor::new(self.0)))
+    }
+}
+
+/// An `Executor` over a `FromFilter`, retaining full-surface input bounds
+/// for spatial filters whose blur or convolution halos extend past drawn
+/// subtree bounds.
+struct FilterRunnable<F: Filter>(Executor<F>);
+
+impl<F: Filter> Runnable for FilterRunnable<F> {
+    fn output_size(&self, input_width: u32, input_height: u32) -> (u32, u32) {
+        Effect::output_size(&self.0, input_width, input_height)
+    }
+
+    fn preserves_surface_input(&self) -> bool {
+        <F::Kind as Kind>::VALUE == FilterKind::Spatial
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_setup(
+        mut self: Box<Self>,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        input_format: wgpu::TextureFormat,
+        output_format: wgpu::TextureFormat,
+        pipelines: Rc<filtrate::PipelineCache>,
+    ) -> SetupFuture {
+        Box::pin(async move {
+            let ctx = EffectContext {
+                device: &device,
+                queue: &queue,
+                input_format,
+                output_format,
+                pipelines: &pipelines,
+            };
+            let result = Effect::setup(&mut self.0, &ctx).await;
+            (self as Box<dyn Runnable>, result)
+        })
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn setup<'a>(
+        &'a mut self,
+        ctx: &'a EffectContext<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), EffectSetupError>> + 'a>> {
+        Runnable::setup(&mut self.0, ctx)
+    }
+
+    fn encode(
+        &mut self,
+        input: &EffectInput<'_>,
+        output: &EffectOutput<'_>,
+        encoder: &mut CommandEncoder,
+    ) -> Result<bool, EffectRenderError> {
+        Runnable::encode(&mut self.0, input, output, encoder)
+    }
+
+    fn set_redraw(&mut self, callback: EffectRedrawCallback) {
+        Runnable::set_redraw(&mut self.0, callback);
+    }
+
+    fn retained_memory(&self) -> RetainedMemory {
+        Effect::retained_memory(&self.0)
+    }
+
+    fn trim(&mut self) {
+        Effect::trim(&mut self.0);
     }
 }
 
@@ -74,8 +149,25 @@ where
     F: cherenkov::BackdropChain<K> + cherenkov::RenderTransfer,
 {
     #[cfg(not(target_arch = "wasm32"))]
-    fn setup(&mut self, ctx: &EffectContext<'_>) -> Result<(), filtrate::EffectSetupError> {
-        Runnable::setup(&mut self.0, ctx)
+    fn start_setup(
+        mut self: Box<Self>,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        input_format: wgpu::TextureFormat,
+        output_format: wgpu::TextureFormat,
+        pipelines: Rc<filtrate::PipelineCache>,
+    ) -> SetupFuture {
+        Box::pin(async move {
+            let ctx = EffectContext {
+                device: &device,
+                queue: &queue,
+                input_format,
+                output_format,
+                pipelines: &pipelines,
+            };
+            let result = Effect::setup(&mut self.0, &ctx).await;
+            (self as Box<dyn Runnable>, result)
+        })
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -111,6 +203,10 @@ where
         self.0.set_length_scale(scale);
     }
 
+    fn output_size(&self, input_width: u32, input_height: u32) -> (u32, u32) {
+        Effect::output_size(&self.0, input_width, input_height)
+    }
+
     fn retained_memory(&self) -> RetainedMemory {
         Effect::retained_memory(&self.0)
     }
@@ -135,6 +231,11 @@ pub enum FilterKey {
     },
 }
 
+/// Asynchronous native filter setup future owning the runnable until setup resolves.
+#[cfg(not(target_arch = "wasm32"))]
+pub type SetupFuture =
+    Pin<Box<dyn Future<Output = (Box<dyn Runnable>, Result<(), EffectSetupError>)>>>;
+
 pub trait Runnable {
     /// The filter's spatial footprint bound; `None` for effects without
     /// one (a colour filter contributes no reach either way).
@@ -147,8 +248,29 @@ pub trait Runnable {
     /// scale arrives through this, not only through `EffectInput`.
     fn set_length_scale(&mut self, _scale: f32) {}
 
+    /// Declares the output dimensions `(width, height)` for an input
+    /// capture of `(input_width, input_height)`.
+    fn output_size(&self, input_width: u32, input_height: u32) -> (u32, u32) {
+        (input_width, input_height)
+    }
+
+    /// Whether the filter expects full-surface input bounds (for spatial
+    /// kernels registered via [`FromFilter`] whose halos extend outside
+    /// drawn children).
+    fn preserves_surface_input(&self) -> bool {
+        false
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
-    fn setup(&mut self, ctx: &EffectContext<'_>) -> Result<(), filtrate::EffectSetupError>;
+    fn start_setup(
+        self: Box<Self>,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        input_format: wgpu::TextureFormat,
+        output_format: wgpu::TextureFormat,
+        pipelines: Rc<filtrate::PipelineCache>,
+    ) -> SetupFuture;
+
     #[cfg(target_arch = "wasm32")]
     fn setup<'a>(
         &'a mut self,
@@ -176,9 +298,30 @@ pub trait Runnable {
 }
 
 impl<E: Effect> Runnable for E {
+    fn output_size(&self, input_width: u32, input_height: u32) -> (u32, u32) {
+        Effect::output_size(self, input_width, input_height)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
-    fn setup(&mut self, ctx: &EffectContext<'_>) -> Result<(), filtrate::EffectSetupError> {
-        pollster::block_on(Effect::setup(self, ctx))
+    fn start_setup(
+        mut self: Box<Self>,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        input_format: wgpu::TextureFormat,
+        output_format: wgpu::TextureFormat,
+        pipelines: Rc<filtrate::PipelineCache>,
+    ) -> SetupFuture {
+        Box::pin(async move {
+            let ctx = EffectContext {
+                device: &device,
+                queue: &queue,
+                input_format,
+                output_format,
+                pipelines: &pipelines,
+            };
+            let result = Effect::setup(&mut *self, &ctx).await;
+            (self as Box<dyn Runnable>, result)
+        })
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -209,25 +352,107 @@ impl<E: Effect> Runnable for E {
     }
 }
 
+/// Outcome of attempting to apply a filter during frame encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ApplyOutcome {
+    /// The filter was ready and encoded its output.
+    Applied,
+    /// Setup has not finished yet; the frame presented without the filter's
+    /// output and will redraw once setup completes.
+    #[cfg(not(target_arch = "wasm32"))]
+    Pending,
+}
+
+/// Shared dirty flags for one registered filter, packed into a single `Arc`
+/// allocation so registering a filter adds no extra heap allocation.
+#[derive(Default)]
+struct DirtyFlags {
+    dirty: AtomicBool,
+    /// Set by parameter redraw callbacks only (not setup completion wakes).
+    #[cfg(not(target_arch = "wasm32"))]
+    param: AtomicBool,
+}
+
+/// Waker passed to an in-flight native setup future: when background pipeline
+/// compilation finishes, it marks the filter woken/dirty and wakes every
+/// surface currently drawing it.
+#[cfg(not(target_arch = "wasm32"))]
+struct SetupWake {
+    woken: AtomicBool,
+    flags: Arc<DirtyFlags>,
+    wakes: Arc<SurfaceWakes>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Wake for SetupWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.woken.store(true, Ordering::Release);
+        if !self.flags.dirty.swap(true, Ordering::AcqRel) {
+            self.wakes.wake();
+        }
+    }
+}
+
+/// Native setup lifecycle of one registered filter.
+#[cfg(not(target_arch = "wasm32"))]
+enum Setup {
+    /// Registered; setup starts when the filter is first encoded.
+    Unprepared,
+    /// Setup future is in flight off the frame-encoding path.
+    Preparing {
+        future: SetupFuture,
+        wake: Arc<SetupWake>,
+        waker: Waker,
+        footprint: Option<filtrate_core::Footprint>,
+        output_size: Option<((u32, u32), (u32, u32))>,
+        pending_length_scale: Option<f32>,
+    },
+    /// Setup succeeded; ready to encode.
+    Ready,
+    /// Setup failed; error is sticky.
+    Failed(String),
+}
+
+/// Cache key pairing `(input_size, output_size)` for filter intermediate targets.
+type FilterTargetKey = ((u32, u32), (u32, u32));
+
 struct Entry {
+    /// Present in every state except native `Setup::Preparing`, where the
+    /// in-flight future owns the runnable until it resolves.
+    #[cfg(not(target_arch = "wasm32"))]
+    effect: Option<Box<dyn Runnable>>,
+    #[cfg(target_arch = "wasm32")]
     effect: Box<dyn Runnable>,
-    dirty: Arc<AtomicBool>,
+    preserves_surface_input: bool,
+    flags: Arc<DirtyFlags>,
     /// The wakes of the surfaces whose frames run the filter.
     wakes: Arc<SurfaceWakes>,
     again: bool,
     sequence: Option<u64>,
+    #[cfg(not(target_arch = "wasm32"))]
+    setup: Setup,
+    /// Set when `poll_preparing` completes setup ahead of `apply`, so `apply`
+    /// preserves any redraw request `setup` itself emitted while finishing.
+    #[cfg(not(target_arch = "wasm32"))]
+    setup_completed: bool,
+    #[cfg(target_arch = "wasm32")]
     setup: Option<Result<(), String>>,
     #[cfg(target_arch = "wasm32")]
     setup_pending_frame: bool,
-    /// Input/output targets per size, capped; a frame can apply one filter
-    /// to several region sizes (#117 sparse backdrop captures).
-    io: Vec<((u32, u32), FilterTargets)>,
+    /// Input/output targets per `(input_size, output_size)` pair, capped;
+    /// a frame can apply one filter to several region sizes (#117 sparse
+    /// backdrop captures) and reactive effects can change output dimensions.
+    io: Vec<(FilterTargetKey, FilterTargets)>,
 }
 
 /// The input and output targets of one size.
 struct FilterTargets {
-    input: (wgpu::Texture, wgpu::TextureView),
-    output: (wgpu::Texture, wgpu::TextureView),
+    input: (Texture, TextureView),
+    output: (Texture, TextureView),
     /// The space conversion's bind groups when these targets last served
     /// an sRGB-encoded scope.
     convert: Option<ConvertBinds>,
@@ -294,6 +519,7 @@ impl FilterTargets {
         encoder: &mut wgpu::CommandEncoder,
         scope: Scope<'_>,
         format: wgpu::TextureFormat,
+        output_size: (u32, u32),
     ) {
         let scratch = scope.target;
         if let Some(convert) = scope.encoded {
@@ -306,16 +532,38 @@ impl FilterTargets {
                 encoder,
                 &binds.encode,
                 (&scratch.view, format),
-                scope.size,
+                output_size,
             );
         } else {
             encoder.copy_texture_to_texture(
                 self.output.0.as_image_copy(),
                 scratch.texture.as_image_copy(),
-                extent(scope.size),
+                extent(output_size),
             );
         }
     }
+}
+
+/// Clears a capture target to transparent when a filter's setup has not
+/// finished yet so the frame presents without that filter's output.
+#[cfg(not(target_arch = "wasm32"))]
+fn clear_capture(target: &super::ScratchTarget, encoder: &mut wgpu::CommandEncoder) {
+    let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("pending filter clear"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: &target.view,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                store: wgpu::StoreOp::Store,
+            },
+            depth_slice: None,
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
 }
 
 /// The copy extent of a `size` region.
@@ -341,12 +589,17 @@ struct ConvertBinds {
 /// pixels — the conversion that moves them into the working space every
 /// filter works in and back.
 pub(super) struct Scope<'a> {
+    #[cfg(not(target_arch = "wasm32"))]
     pub cache: &'a super::PipelineCache,
     pub target: &'a super::ScratchTarget,
     pub size: (u32, u32),
     /// The display scale the frame encodes at — device pixels per point,
     /// handed to the effect as its `EffectInput::length_scale`.
     pub length_scale: f32,
+    /// The 2D affine `[a, b, c, d, e, f]` mapping layer-local coordinates into
+    /// the filter's input texture pixels (`IDENTITY_AFFINE` for device-space
+    /// filters).
+    pub transform: [f32; 6],
     pub encoded: Option<&'a mut super::space_convert::Pipelines>,
 }
 
@@ -356,57 +609,176 @@ impl Entry {
         self.io.iter().map(|(_, targets)| targets.bytes()).sum()
     }
 
-    #[cfg_attr(
-        target_arch = "wasm32",
-        expect(
-            clippy::needless_pass_by_ref_mut,
-            reason = "wasm32 only reads the pre-prepared setup; native builds need &mut for lazy setup"
-        )
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_setup(
+        &mut self,
+        mut effect: Box<dyn Runnable>,
+        result: Result<(), EffectSetupError>,
+        pending_length_scale: Option<f32>,
+        cache: &super::PipelineCache,
+    ) {
+        if let Some(scale) = pending_length_scale {
+            effect.set_length_scale(scale);
+        }
+        self.effect = Some(effect);
+        cache.persist();
+        self.setup = match result {
+            Ok(()) => Setup::Ready,
+            Err(error) => Setup::Failed(error.to_string()),
+        };
+        // Clear any setup-completion wake unless the effect's own redraw
+        // callback fired (e.g. a parameter change or setup-time request).
+        if !self.flags.param.load(Ordering::Acquire) {
+            self.flags.dirty.store(false, Ordering::Release);
+            if self.flags.param.load(Ordering::Acquire) {
+                self.flags.dirty.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_preparing(&mut self, cache: &super::PipelineCache) {
+        let Setup::Preparing {
+            future,
+            wake,
+            waker,
+            pending_length_scale,
+            ..
+        } = &mut self.setup
+        else {
+            return;
+        };
+        if !wake.woken.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let mut cx = Context::from_waker(waker);
+        if let Poll::Ready((effect, result)) = future.as_mut().poll(&mut cx) {
+            let scale = *pending_length_scale;
+            self.finish_setup(effect, result, scale, cache);
+            self.setup_completed = true;
+        }
+    }
+
+    /// Ensures setup has started and checks readiness without blocking.
+    /// Returns `Ok(true)` when ready to encode, `Ok(false)` while setup is
+    /// still in flight, or `Err` when setup failed.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "setup needs device, queue, shared pipelines, capture metadata and cache handles"
     )]
     fn check_setup(
         &mut self,
         id: FilterKey,
-        context: &EffectContext<'_>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pipelines: &Rc<filtrate::PipelineCache>,
         format: wgpu::TextureFormat,
+        input_size: (u32, u32),
         cache: &super::PipelineCache,
-    ) -> Result<(), RenderError> {
-        #[cfg(not(target_arch = "wasm32"))]
-        let setup = self.setup.get_or_insert_with(|| {
-            let result = self
-                .effect
-                .setup(&EffectContext {
-                    input_format: format,
-                    output_format: format,
-                    ..*context
-                })
-                .map_err(|error| error.to_string());
-            cache.persist();
-            result
-        });
-        #[cfg(target_arch = "wasm32")]
-        let setup = {
-            let _ = (context, format, cache);
-            self.setup
-                .as_ref()
-                .expect("browser prepares active filters before encoding")
-        };
+        repeated: bool,
+    ) -> Result<bool, RenderError> {
+        match &mut self.setup {
+            Setup::Ready => return Ok(true),
+            Setup::Failed(error) => {
+                return Err(RenderError::Render(format!("filter {id:?} setup: {error}")));
+            }
+            Setup::Unprepared => {
+                let mut effect = self
+                    .effect
+                    .take()
+                    .expect("unprepared entry owns its effect");
+                let footprint = effect.footprint_bound();
+                let output_size =
+                    Some((input_size, effect.output_size(input_size.0, input_size.1)));
+                let wake = Arc::new(SetupWake {
+                    woken: AtomicBool::new(false),
+                    flags: Arc::clone(&self.flags),
+                    wakes: Arc::clone(&self.wakes),
+                });
+                let waker = Waker::from(Arc::clone(&wake));
+                let mut future = effect.start_setup(
+                    device.clone(),
+                    queue.clone(),
+                    format,
+                    format,
+                    Rc::clone(pipelines),
+                );
+                let mut cx = Context::from_waker(&waker);
+                match future.as_mut().poll(&mut cx) {
+                    Poll::Ready((effect, result)) => {
+                        self.finish_setup(effect, result, None, cache);
+                    }
+                    Poll::Pending => {
+                        self.setup = Setup::Preparing {
+                            future,
+                            wake,
+                            waker,
+                            footprint,
+                            output_size,
+                            pending_length_scale: None,
+                        };
+                        return Ok(false);
+                    }
+                }
+            }
+            Setup::Preparing {
+                future,
+                wake,
+                waker,
+                pending_length_scale,
+                ..
+            } => {
+                // Keep repeated uses within the same frame consistent: if the
+                // earlier use saw Pending, let the redraw encode all of them.
+                if repeated || !wake.woken.swap(false, Ordering::AcqRel) {
+                    return Ok(false);
+                }
+                let mut cx = Context::from_waker(waker);
+                match future.as_mut().poll(&mut cx) {
+                    Poll::Ready((effect, result)) => {
+                        let scale = *pending_length_scale;
+                        self.finish_setup(effect, result, scale, cache);
+                    }
+                    Poll::Pending => return Ok(false),
+                }
+            }
+        }
+        match &self.setup {
+            Setup::Ready => Ok(true),
+            Setup::Failed(error) => {
+                Err(RenderError::Render(format!("filter {id:?} setup: {error}")))
+            }
+            Setup::Unprepared | Setup::Preparing { .. } => Ok(false),
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn check_setup(&self, id: FilterKey) -> Result<(), RenderError> {
+        let setup = self
+            .setup
+            .as_ref()
+            .expect("browser prepares active filters before encoding");
         setup
             .as_ref()
             .copied()
             .map_err(|error| RenderError::Render(format!("filter {id:?} setup: {error}")))
     }
 
-    /// The index of `size`'s input/output targets, allocating on first use.
+    /// The index of `(input_size, output_size)`'s input/output targets,
+    /// allocating on first use.
     fn targets_index(
         &mut self,
         device: &wgpu::Device,
-        size: (u32, u32),
+        input_size: (u32, u32),
+        output_size: (u32, u32),
         format: wgpu::TextureFormat,
         sequence: u64,
     ) -> usize {
-        // A used size is live this frame: mark it before stale sizes are
-        // dropped so steady state reuses its targets.
-        if let Some(index) = self.io.iter().position(|(io_size, _)| *io_size == size) {
+        let key = (input_size, output_size);
+        // A used size pair is live this frame: mark it before stale entries
+        // are dropped so steady state reuses its targets.
+        if let Some(index) = self.io.iter().position(|(io_key, _)| *io_key == key) {
             self.io[index].1.last_used = sequence;
         }
         // Stale sizes go first so the lookup below cannot pick them up
@@ -418,7 +790,7 @@ impl Entry {
             .retain(|(_, targets)| targets.last_used.saturating_add(1) >= sequence);
         self.io
             .iter()
-            .position(|(io_size, _)| *io_size == size)
+            .position(|(io_key, _)| *io_key == key)
             .unwrap_or_else(|| {
                 const MAX_FILTER_TARGET_SIZES: usize = 4;
                 if self.io.len() == MAX_FILTER_TARGET_SIZES {
@@ -440,19 +812,19 @@ impl Entry {
                     }
                 }
                 self.io.push((
-                    size,
+                    key,
                     FilterTargets {
                         input: super::create_target(
                             device,
                             "filter input",
-                            size,
+                            input_size,
                             super::TARGET_USAGES,
                             format,
                         ),
                         output: super::create_target(
                             device,
                             "filter output",
-                            size,
+                            output_size,
                             super::TARGET_USAGES,
                             format,
                         ),
@@ -460,14 +832,16 @@ impl Entry {
                         last_used: sequence,
                     },
                 ));
-                let created = u64::from(size.0) * u64::from(size.1) * super::texel_bytes(format);
-                for label in ["filter input", "filter output"] {
+                let texel_bytes = super::texel_bytes(format);
+                for (label, (width, height)) in
+                    [("filter input", input_size), ("filter output", output_size)]
+                {
                     crate::diag::grow(
                         device,
                         label,
                         crate::diag::Class::Target,
                         0,
-                        created,
+                        u64::from(width) * u64::from(height) * texel_bytes,
                         0,
                         true,
                     );
@@ -480,6 +854,8 @@ impl Entry {
 #[derive(Default)]
 pub struct Registry {
     entries: FxHashMap<FilterKey, Entry>,
+    #[cfg(not(target_arch = "wasm32"))]
+    preparing: usize,
 }
 
 impl Registry {
@@ -488,28 +864,78 @@ impl Registry {
     /// it, wakes the host of each surface whose frame runs it.
     pub fn add(&mut self, id: FilterKey, source: Box<dyn Source>) {
         let mut effect = source.build();
-        let dirty = Arc::new(AtomicBool::new(false));
+        let preserves_surface_input = effect.preserves_surface_input();
+        let flags = Arc::new(DirtyFlags::default());
         let wakes = Arc::new(SurfaceWakes::default());
-        let (request, surfaces) = (Arc::clone(&dirty), Arc::clone(&wakes));
+        let (request, surfaces) = (Arc::clone(&flags), Arc::clone(&wakes));
         effect.set_redraw(Arc::new(move || {
-            if !request.swap(true, Ordering::AcqRel) {
+            #[cfg(not(target_arch = "wasm32"))]
+            request.param.store(true, Ordering::Release);
+            if !request.dirty.swap(true, Ordering::AcqRel) {
                 surfaces.wake();
             }
         }));
         self.entries.insert(
             id,
             Entry {
+                #[cfg(not(target_arch = "wasm32"))]
+                effect: Some(effect),
+                #[cfg(target_arch = "wasm32")]
                 effect,
-                dirty,
+                preserves_surface_input,
+                flags,
                 wakes,
                 again: false,
                 sequence: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                setup: Setup::Unprepared,
+                #[cfg(not(target_arch = "wasm32"))]
+                setup_completed: false,
+                #[cfg(target_arch = "wasm32")]
                 setup: None,
                 #[cfg(target_arch = "wasm32")]
                 setup_pending_frame: false,
                 io: Vec::new(),
             },
         );
+    }
+
+    /// Advances any in-flight native filter setup whose background compilation
+    /// woke the entry, ahead of dirty-surface selection and lowering.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(super) fn poll_preparing(&mut self, cache: &super::PipelineCache) {
+        if self.preparing == 0 {
+            return;
+        }
+        self.poll_preparing_slow(cache);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cold]
+    fn poll_preparing_slow(&mut self, cache: &super::PipelineCache) {
+        for entry in self.entries.values_mut() {
+            let was_preparing = matches!(entry.setup, Setup::Preparing { .. });
+            entry.poll_preparing(cache);
+            if was_preparing && !matches!(entry.setup, Setup::Preparing { .. }) {
+                self.preparing -= 1;
+            }
+        }
+    }
+
+    /// Whether any registered filter currently has setup in flight.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(super) const fn has_preparing(&self) -> bool {
+        self.preparing > 0
+    }
+
+    /// Whether `id`'s asynchronous setup is currently in flight.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn is_preparing(&self, id: FilterKey) -> bool {
+        self.entries
+            .get(&id)
+            .is_some_and(|entry| matches!(entry.setup, Setup::Preparing { .. }))
     }
 
     /// Removes an entry; returns the GPU bytes its retired
@@ -520,6 +946,10 @@ impl Registry {
         let Some(entry) = self.entries.remove(&id) else {
             return 0;
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(entry.setup, Setup::Preparing { .. }) {
+            self.preparing -= 1;
+        }
         entry.wakes.clear();
         entry.io_bytes()
     }
@@ -529,16 +959,20 @@ impl Registry {
     pub fn set_surfaces(&self, uses: &FxHashMap<FilterKey, Vec<CompletionWaker>>) {
         for (id, entry) in &self.entries {
             entry.wakes.set(
-                uses.get(id).map(Vec::as_slice).unwrap_or_default(),
-                &entry.dirty,
+                uses.get(id).map_or_default(Vec::as_slice),
+                &entry.flags.dirty,
             );
         }
     }
 
     pub fn wants_redraw(&self, id: FilterKey) -> bool {
-        self.entries
-            .get(&id)
-            .is_some_and(|entry| entry.again || entry.dirty.load(Ordering::Acquire))
+        self.entries.get(&id).is_some_and(|entry| {
+            #[cfg(not(target_arch = "wasm32"))]
+            let setup_completed = entry.setup_completed;
+            #[cfg(target_arch = "wasm32")]
+            let setup_completed = false;
+            entry.again || setup_completed || entry.flags.dirty.load(Ordering::Acquire)
+        })
     }
 
     /// Drops every entry's input/output targets — grow-only caches the
@@ -554,6 +988,11 @@ impl Registry {
             for (_, targets) in std::mem::take(&mut entry.io) {
                 bytes += targets.bytes();
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(effect) = &mut entry.effect {
+                effect.trim();
+            }
+            #[cfg(target_arch = "wasm32")]
             entry.effect.trim();
         }
         bytes
@@ -565,7 +1004,16 @@ impl Registry {
     pub fn target_bytes(&self) -> u64 {
         self.entries
             .values()
-            .map(|entry| entry.io_bytes() + entry.effect.retained_memory().targets)
+            .map(|entry| {
+                #[cfg(not(target_arch = "wasm32"))]
+                let retained = entry
+                    .effect
+                    .as_ref()
+                    .map_or(0, |effect| effect.retained_memory().targets);
+                #[cfg(target_arch = "wasm32")]
+                let retained = entry.effect.retained_memory().targets;
+                entry.io_bytes() + retained
+            })
             .sum()
     }
 
@@ -575,36 +1023,120 @@ impl Registry {
     pub fn image_bytes(&self) -> u64 {
         self.entries
             .values()
-            .map(|entry| entry.effect.retained_memory().images)
+            .map(|entry| {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    entry
+                        .effect
+                        .as_ref()
+                        .map_or(0, |effect| effect.retained_memory().images)
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    entry.effect.retained_memory().images
+                }
+            })
             .sum()
     }
 
     /// The registered filter's footprint bound; `None` when `key` is not
     /// registered (an error for callers).
     pub fn footprint_bound(&mut self, key: FilterKey) -> Option<filtrate_core::Footprint> {
-        self.entries
-            .get_mut(&key)
-            .and_then(|entry| entry.effect.footprint_bound())
+        let entry = self.entries.get_mut(&key)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(effect) = &mut entry.effect {
+                effect.footprint_bound()
+            } else if let Setup::Preparing { footprint, .. } = &entry.setup {
+                *footprint
+            } else {
+                None
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            entry.effect.footprint_bound()
+        }
     }
 
     /// The display scale the registered filter's footprint answers apply —
     /// set from the frame's own scale before planning asks.
     pub fn set_length_scale(&mut self, key: FilterKey, scale: f32) {
         if let Some(entry) = self.entries.get_mut(&key) {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(effect) = &mut entry.effect {
+                effect.set_length_scale(scale);
+            } else if let Setup::Preparing {
+                pending_length_scale,
+                ..
+            } = &mut entry.setup
+            {
+                *pending_length_scale = Some(scale);
+            }
+            #[cfg(target_arch = "wasm32")]
             entry.effect.set_length_scale(scale);
         }
     }
 
+    /// Declares the output dimensions `(width, height)` for an input
+    /// capture of `input_size`.
+    pub fn output_size(
+        &self,
+        id: FilterKey,
+        input_size: (u32, u32),
+    ) -> Result<(u32, u32), RenderError> {
+        let entry = self
+            .entries
+            .get(&id)
+            .ok_or_else(|| RenderError::Render(format!("unregistered filter {id:?}")))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let output_size = entry.effect.as_ref().map_or_else(
+            || {
+                if let Setup::Preparing { output_size, .. } = &entry.setup {
+                    output_size
+                        .and_then(|(in_size, out_size)| (in_size == input_size).then_some(out_size))
+                        .unwrap_or(input_size)
+                } else {
+                    input_size
+                }
+            },
+            |effect| effect.output_size(input_size.0, input_size.1),
+        );
+        #[cfg(target_arch = "wasm32")]
+        let output_size = entry.effect.output_size(input_size.0, input_size.1);
+        if output_size.0 == 0 || output_size.1 == 0 {
+            return Err(RenderError::Render(format!(
+                "filter {id:?} declared invalid output size {output_size:?} for input {input_size:?}"
+            )));
+        }
+        Ok(output_size)
+    }
+
+    /// Whether the registered filter expects full-surface input bounds even
+    /// when its declared output size matches the input.
+    pub fn preserves_surface_input(&self, id: FilterKey) -> bool {
+        self.entries
+            .get(&id)
+            .is_some_and(|entry| entry.preserves_surface_input)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "device, queue, shared pipelines, scope, timing and encoder are distinct frame-encode inputs"
+    )]
     pub(super) fn apply(
         &mut self,
         id: FilterKey,
-        context: &EffectContext<'_>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] pipelines: &std::rc::Rc<
+            filtrate::PipelineCache,
+        >,
         mut scope: Scope<'_>,
         timing: EffectFrameTiming,
         encoder: &mut wgpu::CommandEncoder,
-    ) -> Result<(), RenderError> {
-        let (scratch, size) = (scope.target, scope.size);
-        let (device, queue) = (context.device, context.queue);
+    ) -> Result<ApplyOutcome, RenderError> {
+        let (scratch, input_size) = (scope.target, scope.size);
         let entry = self
             .entries
             .get_mut(&id)
@@ -623,31 +1155,83 @@ impl Registry {
         if !repeated {
             #[cfg(not(target_arch = "wasm32"))]
             {
-                entry.dirty.swap(false, Ordering::AcqRel);
+                if !std::mem::take(&mut entry.setup_completed) {
+                    entry.flags.param.swap(false, Ordering::AcqRel);
+                    entry.flags.dirty.swap(false, Ordering::AcqRel);
+                }
                 entry.again = false;
             }
             #[cfg(target_arch = "wasm32")]
             {
                 // Browser setup consumes the initial request before awaiting.
                 // A request arriving during setup still needs a second frame.
-                let requested = entry.dirty.swap(false, Ordering::AcqRel);
+                let requested = entry.flags.dirty.swap(false, Ordering::AcqRel);
                 entry.again = std::mem::take(&mut entry.setup_pending_frame) && requested;
             }
             entry.sequence = Some(timing.sequence());
         }
         let format = scratch.texture.format();
-        entry.check_setup(id, context, format, scope.cache)?;
-        let targets_index = entry.targets_index(device, size, format, timing.sequence());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let was_preparing = matches!(entry.setup, Setup::Preparing { .. });
+            let ready = entry.check_setup(
+                id,
+                device,
+                queue,
+                pipelines,
+                format,
+                input_size,
+                scope.cache,
+                repeated,
+            );
+            let is_preparing = matches!(entry.setup, Setup::Preparing { .. });
+            match (was_preparing, is_preparing) {
+                (false, true) => self.preparing += 1,
+                (true, false) => self.preparing -= 1,
+                _ => {}
+            }
+            if !ready? {
+                clear_capture(scratch, encoder);
+                return Ok(ApplyOutcome::Pending);
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        entry.check_setup(id)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let output_size = entry
+            .effect
+            .as_ref()
+            .expect("ready entry owns its effect")
+            .output_size(input_size.0, input_size.1);
+        #[cfg(target_arch = "wasm32")]
+        let output_size = entry.effect.output_size(input_size.0, input_size.1);
+        if output_size.0 == 0 || output_size.1 == 0 {
+            return Err(RenderError::Render(format!(
+                "filter {id:?} declared invalid output size {output_size:?} for input {input_size:?}"
+            )));
+        }
+        let target_size = (scratch.texture.width(), scratch.texture.height());
+        if output_size.0 > target_size.0 || output_size.1 > target_size.1 {
+            return Err(RenderError::Render(format!(
+                "filter {id:?} output size {output_size:?} exceeds target texture size {target_size:?}"
+            )));
+        }
+        let targets_index =
+            entry.targets_index(device, input_size, output_size, format, timing.sequence());
         let targets = &mut entry.io[targets_index].1;
         targets.load(device, encoder, &mut scope, format);
-        let input = EffectInput::new(device, queue, &targets.input.0, timing, scope.length_scale);
+        let input = EffectInput::new(device, queue, &targets.input.0, timing, scope.length_scale)
+            .with_transform(scope.transform);
         let output = EffectOutput::new(device, queue, &targets.output.0);
-        entry.again |= entry
-            .effect
+        #[cfg(not(target_arch = "wasm32"))]
+        let effect = entry.effect.as_mut().expect("ready entry owns its effect");
+        #[cfg(target_arch = "wasm32")]
+        let effect = &mut entry.effect;
+        entry.again |= effect
             .encode(&input, &output, encoder)
             .map_err(|error| RenderError::Render(format!("filter {id:?}: {error}")))?;
-        targets.store(device, encoder, scope, format);
-        Ok(())
+        targets.store(device, encoder, scope, format, output_size);
+        Ok(ApplyOutcome::Applied)
     }
 }
 
@@ -675,7 +1259,7 @@ impl Registry {
             .get_mut(&id)
             .ok_or_else(|| RenderError::Render(format!("unregistered filter {id:?}")))?;
         if entry.setup.is_none() {
-            entry.dirty.swap(false, Ordering::AcqRel);
+            entry.flags.dirty.swap(false, Ordering::AcqRel);
             entry.setup_pending_frame = true;
             entry.setup = Some(
                 entry
@@ -699,6 +1283,7 @@ impl Registry {
 mod tests {
     use super::*;
     use filtrate::filters::GaussianBlur;
+    use wgpu::TextureFormat;
 
     /// An adapter plus device, or `None` where no GPU exists.
     fn device_and_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -713,12 +1298,24 @@ mod tests {
     }
 
     fn entry() -> Entry {
+        let effect: Box<dyn Runnable> =
+            Box::new(filtrate::Executor::new(GaussianBlur::new(2.0_f32)));
+        let preserves_surface_input = effect.preserves_surface_input();
         Entry {
-            effect: Box::new(filtrate::Executor::new(GaussianBlur::new(2.0_f32))),
-            dirty: Arc::new(AtomicBool::new(false)),
+            #[cfg(not(target_arch = "wasm32"))]
+            effect: Some(effect),
+            #[cfg(target_arch = "wasm32")]
+            effect,
+            preserves_surface_input,
+            flags: Arc::new(DirtyFlags::default()),
             wakes: Arc::new(SurfaceWakes::default()),
             again: false,
             sequence: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            setup: Setup::Unprepared,
+            #[cfg(not(target_arch = "wasm32"))]
+            setup_completed: false,
+            #[cfg(target_arch = "wasm32")]
             setup: None,
             #[cfg(target_arch = "wasm32")]
             setup_pending_frame: false,
@@ -735,36 +1332,64 @@ mod tests {
             eprintln!("no GPU adapter; skipping");
             return;
         };
-        let format = wgpu::TextureFormat::Rgba16Float;
+        let format = TextureFormat::Rgba16Float;
         let size_a = (64, 64);
         let size_b = (64, 32);
         let mut entry = entry();
-        entry.targets_index(&device, size_a, format, 1);
-        entry.targets_index(&device, size_b, format, 1);
-        entry.targets_index(&device, size_a, format, 2);
+        entry.targets_index(&device, size_a, size_a, format, 1);
+        entry.targets_index(&device, size_b, size_b, format, 1);
+        entry.targets_index(&device, size_a, size_a, format, 2);
         assert!(
-            entry.io.iter().any(|(size, _)| *size == size_b),
+            entry.io.iter().any(|(size, _)| *size == (size_b, size_b)),
             "a size the previous frame used is still live"
         );
-        let index = entry.targets_index(&device, size_b, format, 2);
+        let index = entry.targets_index(&device, size_b, size_b, format, 2);
         let input_b = entry.io[index].1.input.0.clone();
         assert!(
             input_b
                 == entry
                     .io
                     .iter()
-                    .find(|(size, _)| *size == size_b)
+                    .find(|(size, _)| *size == (size_b, size_b))
                     .expect("size B targets")
                     .1
                     .input
                     .0,
             "size B's targets are reused, not reallocated"
         );
-        entry.targets_index(&device, size_a, format, 3);
-        entry.targets_index(&device, size_a, format, 4);
+        entry.targets_index(&device, size_a, size_a, format, 3);
+        entry.targets_index(&device, size_a, size_a, format, 4);
         assert!(
-            !entry.io.iter().any(|(size, _)| *size == size_b),
+            !entry.io.iter().any(|(size, _)| *size == (size_b, size_b)),
             "a size unused for a whole frame is dropped"
+        );
+    }
+
+    #[test]
+    fn targets_index_allocates_distinct_input_and_output_dimensions() {
+        let Some((device, _queue)) = device_and_queue() else {
+            eprintln!("no GPU adapter; skipping");
+            return;
+        };
+        let format = TextureFormat::Rgba16Float;
+        let input_size = (24, 36);
+        let out_a = (72, 48);
+        let out_b = (12, 18);
+        let mut entry = entry();
+        let idx_a = entry.targets_index(&device, input_size, out_a, format, 1);
+        assert_eq!(entry.io[idx_a].1.input.0.width(), input_size.0);
+        assert_eq!(entry.io[idx_a].1.input.0.height(), input_size.1);
+        assert_eq!(entry.io[idx_a].1.output.0.width(), out_a.0);
+        assert_eq!(entry.io[idx_a].1.output.0.height(), out_a.1);
+        let idx_b = entry.targets_index(&device, input_size, out_b, format, 2);
+        assert_eq!(entry.io[idx_b].1.input.0.width(), input_size.0);
+        assert_eq!(entry.io[idx_b].1.input.0.height(), input_size.1);
+        assert_eq!(entry.io[idx_b].1.output.0.width(), out_b.0);
+        assert_eq!(entry.io[idx_b].1.output.0.height(), out_b.1);
+        assert_eq!(
+            entry.io.len(),
+            2,
+            "different output dimensions for the same input size do not overwrite each other"
         );
     }
 }

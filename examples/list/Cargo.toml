@@ -10,11 +10,12 @@ keywords = ["ui", "framework", "example", "list"]
 categories = ["gui"]
 publish = false
 
-[features]
-dev = ["waterui/dynamic_linking"]
+
+[lints]
+workspace = true
 
 [dependencies]
-waterui = { workspace = true, features = ["gpu", "assets", "snackbar", "highlight", "locale-datetime", "locale-list"] }
+waterui = { workspace = true, features = ["list"] }
 
 [dev-dependencies]
 waterui-testing.workspace = true

@@ -15,19 +15,20 @@ use jiff::{
     ToSpan,
     civil::{Date, Weekday},
 };
+use nami::watcher::BoxWatcherGuard;
 use nami::{
-    Binding, Computed, Signal, SignalExt, collection::SignalCollection, signal::IntoComputed,
+    Binding, Computed, Signal, SignalExt, collection::SignalCollection, signal::IntoSignal,
 };
-use waterui_controls::label::Label;
+use waterui_controls::label::{ControlLabel, Label, LabelKind, TitleLabel};
 use waterui_controls::{IntoLabel, button, impl_label_style_methods};
-use waterui_core::interaction::Disabled;
+use waterui_core::backend::{Backend, ChildSlot, MapSlots};
 use waterui_core::layout::StretchAxis;
-use waterui_core::view::{ConfigurableView, Hook, ViewConfiguration};
 use waterui_core::{
-    AnyView, Environment, Metadata, NativeView, View, env::use_env, id::Identifiable,
-    views::ForEach,
+    AnyView, Environment, Metadata, Native, NativeView, OneOf2, Retain, View, contract_violation,
+    env::use_env, views::ForEach,
 };
-use waterui_graphics::color::{AccentColor, AccentForegroundColor, Color, ForegroundColor};
+use waterui_graphics::color::Color;
+use waterui_interaction::interaction::Disabled;
 use waterui_layout::frame::Frame;
 use waterui_layout::padding::{EdgeInsets, Padding};
 use waterui_layout::stack::{Alignment, HStack, HorizontalAlignment, hstack, vstack};
@@ -45,26 +46,60 @@ const CALENDAR_SELECTED_DAY_SIZE: f32 = 36.0;
 const CALENDAR_CELL_SPACING: f32 = 8.0;
 const CALENDAR_WEEKDAY_HEIGHT: f32 = 24.0;
 
+/// Validates a calendar date range: `start <= end`.
+///
+/// # Contract violation
+///
+/// A reversed range panics in debug builds and logs and clamps to
+/// `start..=start` in release builds.
+#[must_use]
+pub fn sanitize_date_range(range: RangeInclusive<Date>) -> RangeInclusive<Date> {
+    let (start, end) = (*range.start(), *range.end());
+    if start <= end {
+        return start..=end;
+    }
+    contract_violation!(
+        "a calendar range must have start <= end, got {start}..={end}; clamping the range"
+    );
+    start..=start
+}
+
+/// Clamps `value` in place when it falls outside `range`.
+pub fn clamp_date_to_range(value: &Binding<Date>, range: &RangeInclusive<Date>) {
+    let range = sanitize_date_range(range.clone());
+    let current = value.snapshot();
+    let clamped = current.clamp(*range.start(), *range.end());
+    if clamped != current {
+        value.set(clamped);
+    }
+}
+
 /// Configuration for the [`Calendar`] component — what a backend realizes
-/// natively through `Hook<CalendarConfig>` or its own `Calendar` handler.
-#[derive(Debug)]
-pub struct CalendarConfig {
-    label: Label,
+/// through its `calendar` method, or a hook targeting `CalendarConfig`.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct CalendarConfig<S> {
+    label: ControlLabel<S>,
     value: Binding<Date>,
-    range: RangeInclusive<Date>,
+    range: Computed<RangeInclusive<Date>>,
     decorated: Computed<BTreeSet<Date>>,
     visible_month: Binding<Date>,
 }
 
-impl CalendarConfig {
+impl<S> CalendarConfig<S> {
     /// The label announced for the calendar and displayed above it.
     #[must_use]
-    pub const fn label(&self) -> &Label {
+    pub const fn label(&self) -> &ControlLabel<S> {
         &self.label
     }
 
+    /// Sets the `label`.
+    pub fn set_label(&mut self, label: ControlLabel<S>) {
+        self.label = label;
+    }
+
     /// The label, for editing it in place.
-    pub const fn label_mut(&mut self) -> &mut Label {
+    pub const fn label_mut(&mut self) -> &mut ControlLabel<S> {
         &mut self.label
     }
 
@@ -76,8 +111,22 @@ impl CalendarConfig {
 
     /// The inclusive range of selectable dates.
     #[must_use]
-    pub const fn range(&self) -> &RangeInclusive<Date> {
+    pub const fn range(&self) -> &Computed<RangeInclusive<Date>> {
         &self.range
+    }
+
+    /// Watches `range` and re-clamps `value` and `visible_month` in place
+    /// whenever the range updates, returning the subscription guard.
+    pub fn watch_range_clamp(&self) -> BoxWatcherGuard {
+        let value = self.value.clone();
+        let visible_month = self.visible_month.clone();
+        let apply = move |range: &RangeInclusive<Date>| {
+            let range = sanitize_date_range(range.clone());
+            clamp_date_to_range(&value, &range);
+            ensure_visible_month_in_range(&visible_month, Some(value.snapshot()), &range);
+        };
+        apply(&self.range.snapshot());
+        self.range.watch(move |ctx| apply(ctx.value()))
     }
 
     /// The days marked with a passive decoration dot.
@@ -95,78 +144,123 @@ impl CalendarConfig {
 }
 
 /// A calendar-style control for selecting a single date.
-#[derive(Debug)]
-pub struct Calendar(CalendarConfig);
+#[derive(Debug, Clone)]
+#[must_use]
+pub struct Calendar<L> {
+    label: Label<L>,
+    value: Binding<Date>,
+    range: Computed<RangeInclusive<Date>>,
+    decorated: Computed<BTreeSet<Date>>,
+    visible_month: Binding<Date>,
+}
 
-impl ConfigurableView for Calendar {
-    type Config = CalendarConfig;
-
-    fn config(self) -> Self::Config {
-        self.0
+impl<L: LabelKind> Calendar<L> {
+    /// Returns the configuration for this calendar.
+    #[must_use]
+    pub fn config(self) -> CalendarConfig<Label<L>> {
+        CalendarConfig {
+            label: self.label.into_unscoped_control_label(),
+            value: self.value,
+            range: self.range,
+            decorated: self.decorated,
+            visible_month: self.visible_month,
+        }
     }
 }
 
-impl ViewConfiguration for CalendarConfig {
-    type View = Calendar;
-
-    fn render(self) -> Self::View {
-        Calendar(self)
+impl<S: View> From<CalendarConfig<S>> for Calendar<ControlLabel<S>> {
+    fn from(value: CalendarConfig<S>) -> Self {
+        let mode = value.label.display_mode_preference();
+        Self {
+            label: Label::from_control_label(value.label, mode),
+            value: value.value,
+            range: value.range,
+            decorated: value.decorated,
+            visible_month: value.visible_month,
+        }
     }
 }
 
-impl From<CalendarConfig> for Calendar {
-    fn from(value: CalendarConfig) -> Self {
-        Self(value)
-    }
-}
-
-impl NativeView for CalendarConfig {
+impl<S: 'static> NativeView for CalendarConfig<S> {
     fn stretch_axis(&self) -> StretchAxis {
         StretchAxis::None
     }
 }
 
-impl Calendar {
-    /// Creates a new `Calendar` with the given semantic label, selected date
-    /// binding, and visible month binding.
+impl<S: 'static> MapSlots<S> for CalendarConfig<S> {
+    type With<T: 'static> = CalendarConfig<T>;
+
+    fn map_slots<T: 'static>(self, f: impl Fn(S) -> T + Clone + 'static) -> CalendarConfig<T> {
+        CalendarConfig {
+            label: self.label.map_slots(f),
+            value: self.value,
+            range: self.range,
+            decorated: self.decorated,
+            visible_month: self.visible_month,
+        }
+    }
+}
+
+impl<L> Calendar<L> {
+    /// Creates a new `Calendar` with the given semantic label and selected date
+    /// binding.
     ///
     /// The label is required so screen readers always have meaningful text to
     /// announce. Use [`hide_label`](Self::hide_label) to omit it visually
     /// while keeping it in the accessibility tree.
-    #[must_use]
-    pub fn new(label: impl IntoLabel, date: &Binding<Date>, visible_month: &Binding<Date>) -> Self {
-        let range = Date::MIN..=Date::MAX;
-        Self(CalendarConfig {
+    pub fn new<M, I: IntoLabel<M, Kind = L>>(label: I, date: &Binding<Date>) -> Self {
+        let initial_range = Date::MIN..=Date::MAX;
+        let visible_month = Binding::container(
+            initial_visible_month(Some(date.snapshot()), &initial_range).first_day(),
+        );
+        Self {
             label: label.into_label(),
             value: date.clone(),
-            range,
+            range: Computed::constant(initial_range),
             decorated: Computed::constant(BTreeSet::new()),
-            visible_month: visible_month.clone(),
-        })
+            visible_month,
+        }
+    }
+
+    pub(crate) const fn label_mut(&mut self) -> &mut Label<L> {
+        &mut self.label
     }
 
     /// Sets the valid date range.
-    #[must_use]
-    pub fn range(mut self, range: RangeInclusive<Date>) -> Self {
-        let visible = VisibleMonth::from_date(self.0.visible_month.snapshot());
-        if !visible_month_in_range(visible, &range) {
-            self.0
-                .visible_month
-                .set(initial_visible_month(Some(self.0.value.snapshot()), &range).first_day());
-        }
-        self.0.range = range;
+    ///
+    /// # Contract violation
+    ///
+    /// A reversed range panics in debug builds and logs and clamps in release
+    /// builds.
+    pub fn range(mut self, range: impl IntoSignal<RangeInclusive<Date>>) -> Self {
+        let mapped = range.into_computed().map(sanitize_date_range).computed();
+        let initial = mapped.snapshot();
+        clamp_date_to_range(&self.value, &initial);
+        ensure_visible_month_in_range(&self.visible_month, Some(self.value.snapshot()), &initial);
+        self.range = mapped;
+        self
+    }
+
+    /// Binds external control over the currently displayed month.
+    pub fn visible_month(mut self, month: &Binding<Date>) -> Self {
+        let visible_month = month.clone();
+        ensure_visible_month_in_range(
+            &visible_month,
+            Some(self.value.snapshot()),
+            &self.range.snapshot(),
+        );
+        self.visible_month = visible_month;
         self
     }
 
     /// Marks calendar days with a passive decoration dot.
-    #[must_use]
-    pub fn decorated(mut self, decorated: impl IntoComputed<BTreeSet<Date>>) -> Self {
-        self.0.decorated = decorated.into_computed();
+    pub fn decorated(mut self, decorated: impl IntoSignal<BTreeSet<Date>>) -> Self {
+        self.decorated = decorated.into_computed();
         self
     }
 }
 
-impl_label_style_methods!(Calendar);
+impl_label_style_methods!(Calendar<L>);
 
 /// Translation key for the control that shows the month before.
 pub const CALENDAR_PREVIOUS_MONTH_LABEL_KEY: &str = "waterui.calendar.previous_month";
@@ -180,46 +274,61 @@ pub const CALENDAR_NEXT_MONTH_LABEL_KEY: &str = "waterui.calendar.next_month";
 /// Backends that draw month navigation speak these labels rather than
 /// strings of their own, so one catalog entry translates them everywhere.
 #[must_use]
-pub fn calendar_previous_month_label() -> Label {
+pub fn calendar_previous_month_label() -> Label<TitleLabel> {
     Text::localized_or(CALENDAR_PREVIOUS_MONTH_LABEL_KEY, "Previous Month").into_label()
 }
 
 /// Semantic label for a calendar's control that returns to the month of the
 /// selection. See [`calendar_previous_month_label`].
 #[must_use]
-pub fn calendar_selected_month_label() -> Label {
+pub fn calendar_selected_month_label() -> Label<TitleLabel> {
     Text::localized_or(CALENDAR_SELECTED_MONTH_LABEL_KEY, "Selected Month").into_label()
 }
 
 /// Semantic label for a calendar's next-month control. See
 /// [`calendar_previous_month_label`].
 #[must_use]
-pub fn calendar_next_month_label() -> Label {
+pub fn calendar_next_month_label() -> Label<TitleLabel> {
     Text::localized_or(CALENDAR_NEXT_MONTH_LABEL_KEY, "Next Month").into_label()
 }
 
-impl View for Calendar {
-    fn body(self, env: &Environment) -> impl View {
-        let config = self.0;
-        if let Some(hook) = env.get::<Hook<CalendarConfig>>() {
-            AnyView::new(hook.apply(env, config))
-        } else {
-            AnyView::new(CalendarGrid(config))
+impl<L: LabelKind> Calendar<L> {
+    fn into_config<S: ChildSlot>(self, env: &Environment) -> CalendarConfig<S> {
+        CalendarConfig {
+            label: self.label.into_control_label::<S>(env),
+            value: self.value,
+            range: self.range,
+            decorated: self.decorated,
+            visible_month: self.visible_month,
         }
-    }
-
-    fn stretch_axis(&self) -> StretchAxis {
-        StretchAxis::None
     }
 }
 
-/// The calendar composed from `WaterUI` views — the realization every backend
-/// without its own `Calendar` handler renders.
-#[derive(Debug)]
-struct CalendarGrid(CalendarConfig);
-
-impl View for CalendarGrid {
+impl<L: LabelKind> View for Calendar<L> {
     fn body(self, env: &Environment) -> impl View {
+        Native::new(self.into_config::<AnyView>(env))
+    }
+
+    fn dispatch<B: Backend>(self, backend: &mut B, env: &Environment, cx: B::Ctx) -> B::Output {
+        backend.native(self.into_config::<B::Slot>(env), env, cx)
+    }
+}
+
+/// The calendar composed from `WaterUI` views: how a self-drawn backend
+/// realizes [`CalendarConfig`].
+#[derive(Debug)]
+pub struct CalendarGrid<S>(CalendarConfig<S>);
+
+impl<S> CalendarGrid<S> {
+    /// The grid for `config`.
+    #[must_use]
+    pub const fn new(config: CalendarConfig<S>) -> Self {
+        Self(config)
+    }
+
+    /// Splits this grid into its resolved label and its composed calendar body.
+    pub fn into_parts(self, env: &Environment) -> (ControlLabel<S>, impl View + use<S>) {
+        let range_guard = self.0.watch_range_clamp();
         let CalendarConfig {
             label,
             value: selection,
@@ -236,8 +345,17 @@ impl View for CalendarGrid {
         let rows = calendar_rows(&visible_month, move |cell| {
             single_day_cell_content(cell, &cell_range, cell_selection.clone(), &cell_decorated)
         });
-        let calendar = CalendarBody::new(locale, range, visible_month, rows);
+        let calendar = Metadata::new(
+            CalendarBody::new(locale, range, visible_month, rows),
+            Retain::new(range_guard),
+        );
+        (label, calendar)
+    }
+}
 
+impl<S: View> View for CalendarGrid<S> {
+    fn body(self, env: &Environment) -> impl View {
+        let (label, calendar) = self.into_parts(env);
         vstack((label, calendar)).spacing(10.0)
     }
 }
@@ -304,7 +422,7 @@ pub(crate) struct DayCell {
 
 pub(crate) struct CalendarBody<Content> {
     locale: Computed<Locale>,
-    range: RangeInclusive<Date>,
+    range: Computed<RangeInclusive<Date>>,
     visible_month: Binding<VisibleMonth>,
     content: Content,
 }
@@ -312,7 +430,7 @@ pub(crate) struct CalendarBody<Content> {
 impl<Content> CalendarBody<Content> {
     pub(crate) const fn new(
         locale: Computed<Locale>,
-        range: RangeInclusive<Date>,
+        range: Computed<RangeInclusive<Date>>,
         visible_month: Binding<VisibleMonth>,
         content: Content,
     ) -> Self {
@@ -330,19 +448,12 @@ impl<Content: View> View for CalendarBody<Content> {
         Padding::new(
             EdgeInsets::all(8.0),
             vstack((
-                build_month_header(&self.locale, self.visible_month, self.range),
+                build_month_header(&self.locale, self.visible_month, &self.range),
                 weekday_header(self.locale),
                 self.content,
             ))
             .spacing(8.0),
         )
-    }
-
-    /// Resolves to `Padding` around a `vstack` of `[header, weekdays,
-    /// content]`; the two headers are content-sized text, so the stack's —
-    /// and the padding's — axis is the content's own.
-    fn stretch_axis(&self) -> waterui_core::layout::StretchAxis {
-        self.content.stretch_axis()
     }
 }
 
@@ -392,6 +503,17 @@ pub(crate) fn visible_month_in_range(month: VisibleMonth, range: &RangeInclusive
     first_day >= month_start(*range.start()) && first_day <= month_start(*range.end())
 }
 
+pub(crate) fn ensure_visible_month_in_range(
+    visible_month: &Binding<Date>,
+    selected: Option<Date>,
+    range: &RangeInclusive<Date>,
+) {
+    let visible = VisibleMonth::from_date(visible_month.snapshot());
+    if !visible_month_in_range(visible, range) {
+        visible_month.set(initial_visible_month(selected, range).first_day());
+    }
+}
+
 pub(crate) fn map_visible_month_binding(month: &Binding<Date>) -> Binding<VisibleMonth> {
     Binding::mapping(
         month,
@@ -405,8 +527,8 @@ pub(crate) fn map_visible_month_binding(month: &Binding<Date>) -> Binding<Visibl
 fn build_month_header(
     locale: &Computed<Locale>,
     visible_month: Binding<VisibleMonth>,
-    range: RangeInclusive<Date>,
-) -> impl View {
+    range: &Computed<RangeInclusive<Date>>,
+) -> impl View + use<> {
     let title = Text::computed(
         locale
             .zip(&visible_month)
@@ -416,13 +538,13 @@ fn build_month_header(
             .computed(),
     )
     .headline();
-    let first_month = month_start(*range.start());
-    let last_month = month_start(*range.end());
     let previous_disabled = visible_month
-        .map(move |month| month.previous().first_day() < first_month)
+        .zip(range)
+        .map(|(month, range)| month.previous().first_day() < month_start(*range.start()))
         .computed();
     let next_disabled = visible_month
-        .map(move |month| month.next().first_day() > last_month)
+        .zip(range)
+        .map(|(month, range)| month.next().first_day() > month_start(*range.end()))
         .computed();
 
     hstack((
@@ -468,7 +590,7 @@ fn month_navigation_button(
 /// Wraps day-grid content in its column cell: ideally [`CALENDAR_DAY_SIZE`]
 /// wide but free to shrink with its row, so the seven columns compress evenly
 /// on layouts narrower than the full grid instead of overflowing the calendar.
-fn day_grid_cell(content: impl View, height: f32) -> Frame {
+fn day_grid_cell<C: View>(content: C, height: f32) -> Frame<C> {
     Frame::new(content)
         .width(CALENDAR_DAY_SIZE)
         .min_width(0.0)
@@ -503,12 +625,10 @@ fn weekday_header(locale: Computed<Locale>) -> impl View {
 
 fn single_day_cell_content(
     cell: DayCell,
-    range: &RangeInclusive<Date>,
+    range: &Computed<RangeInclusive<Date>>,
     selection: Binding<Date>,
     decorated_dates: &Computed<BTreeSet<Date>>,
-) -> AnyView {
-    let is_in_range = range.contains(&cell.date);
-    let is_selectable = cell.in_current_month && is_in_range;
+) -> impl View + use<> {
     let selected = selection
         .map(move |selected_date| selected_date == cell.date)
         .computed();
@@ -516,26 +636,37 @@ fn single_day_cell_content(
         .map(move |dates| dates.contains(&cell.date))
         .computed();
 
-    if is_selectable {
-        selectable_day_cell(cell.date, &decorated, &selected, move || {
-            selection.set(cell.date);
-        })
+    if cell.in_current_month {
+        let disabled = range
+            .map(move |range| !range.contains(&cell.date))
+            .computed();
+        let range = range.clone();
+        OneOf2::A(selectable_day_cell(
+            cell.date,
+            &decorated,
+            &selected,
+            disabled,
+            move || {
+                if range.snapshot().contains(&cell.date) {
+                    selection.set(cell.date);
+                }
+            },
+        ))
     } else {
-        AnyView::new(day_grid_cell(
+        OneOf2::B(day_grid_cell(
             day_cell_placeholder(cell, &decorated),
             CALENDAR_DAY_SIZE,
         ))
     }
 }
 
+#[cfg(feature = "multi-date-picker")]
 pub(crate) fn multi_day_cell_content(
     cell: DayCell,
-    range: &RangeInclusive<Date>,
+    range: &Computed<RangeInclusive<Date>>,
     selection: Binding<BTreeSet<Date>>,
     decorated_dates: &Computed<BTreeSet<Date>>,
-) -> AnyView {
-    let is_in_range = range.contains(&cell.date);
-    let is_selectable = cell.in_current_month && is_in_range;
+) -> impl View + use<> {
     let selected = selection
         .map(move |dates| dates.contains(&cell.date))
         .computed();
@@ -543,52 +674,68 @@ pub(crate) fn multi_day_cell_content(
         .map(move |dates| dates.contains(&cell.date))
         .computed();
 
-    if is_selectable {
-        selectable_day_cell(cell.date, &decorated, &selected, move || {
-            selection.with_mut(|dates| {
-                if !dates.insert(cell.date) {
-                    dates.remove(&cell.date);
+    if cell.in_current_month {
+        let disabled = range
+            .map(move |range| !range.contains(&cell.date))
+            .computed();
+        let range = range.clone();
+        OneOf2::A(selectable_day_cell(
+            cell.date,
+            &decorated,
+            &selected,
+            disabled,
+            move || {
+                if range.snapshot().contains(&cell.date) {
+                    selection.with_mut(|dates| {
+                        if !dates.insert(cell.date) {
+                            dates.remove(&cell.date);
+                        }
+                    });
                 }
-            });
-        })
+            },
+        ))
     } else {
-        AnyView::new(day_grid_cell(
+        OneOf2::B(day_grid_cell(
             day_cell_placeholder(cell, &decorated),
             CALENDAR_DAY_SIZE,
         ))
     }
 }
 
-fn selectable_day_cell(
+fn selection_fill_color(selected: &Computed<bool>) -> Color {
+    Color::tint().with_opacity(selected.map(|selected| if selected { 1.0 } else { 0.0 }))
+}
+
+fn selectable_day_cell<F: FnMut() + 'static>(
     date: Date,
     decorated: &Computed<bool>,
     selected: &Computed<bool>,
-    action: impl FnMut() + 'static,
-) -> AnyView {
+    disabled: Computed<bool>,
+    action: F,
+) -> impl View + use<F> {
     let foreground = selected.map(|selected| {
         if selected {
-            Color::new(AccentForegroundColor)
+            Color::accent_foreground()
         } else {
-            Color::new(ForegroundColor)
+            Color::foreground()
         }
     });
     let button = button(day_cell_label(date, decorated).color(foreground))
         .plain()
-        .accessibility_label(day_cell_accessibility_label(date))
+        .a11y_label(day_cell_accessibility_label(date))
         .action(action);
     let content = day_grid_cell(button, CALENDAR_DAY_SIZE);
 
-    AnyView::new(BackgroundView::new(
+    let cell = BackgroundView::new(
         content,
-        Frame::new(
-            Circle.fill(
-                Color::new(AccentColor)
-                    .with_opacity(selected.map(|selected| if selected { 1.0 } else { 0.0 })),
-            ),
-        )
-        .width(CALENDAR_SELECTED_DAY_SIZE)
-        .height(CALENDAR_SELECTED_DAY_SIZE),
-    ))
+        Frame::new(Circle.fill(selection_fill_color(selected)))
+            .width(CALENDAR_SELECTED_DAY_SIZE)
+            .height(CALENDAR_SELECTED_DAY_SIZE),
+    );
+    use_env(move |mut env: Environment| {
+        Disabled::install(&mut env, disabled);
+        Metadata::new(cell, env)
+    })
 }
 
 fn day_cell_label(date: Date, decorated: &Computed<bool>) -> Text {
@@ -606,11 +753,11 @@ fn day_cell_accessibility_label(date: Date) -> String {
     date.day().to_string()
 }
 
-fn day_cell_placeholder(cell: DayCell, decorated: &Computed<bool>) -> impl View {
+fn day_cell_placeholder(cell: DayCell, decorated: &Computed<bool>) -> impl View + use<> {
     if cell.in_current_month {
-        AnyView::new(day_cell_label(cell.date, decorated).caption())
+        OneOf2::A(day_cell_label(cell.date, decorated).caption())
     } else {
-        AnyView::new(Text::new(String::new()).caption())
+        OneOf2::B(Text::new(String::new()).caption())
     }
 }
 
@@ -638,6 +785,11 @@ fn month_start(date: Date) -> Date {
 
 #[cfg(test)]
 mod tests {
+    use waterui_core::Environment;
+    use waterui_graphics::color::{
+        Tint, Working, WorkingColor, install_color_signal, token::Accent,
+    };
+
     use super::*;
 
     #[test]
@@ -669,5 +821,45 @@ mod tests {
         assert_eq!(december.year, 2024);
         assert_eq!(december.month, 12);
         assert_eq!(next, january);
+    }
+
+    #[test]
+    fn owned_visible_month_defaults_to_selection_and_opt_in_replaces_it() {
+        let selected = Binding::container(Date::new(2025, 6, 15).unwrap());
+        let default_cfg = Calendar::new("Trip", &selected).config();
+        assert_eq!(
+            default_cfg.visible_month().snapshot(),
+            Date::new(2025, 6, 1).unwrap()
+        );
+
+        let shown = Binding::container(Date::new(2025, 10, 12).unwrap());
+        let opt_in_cfg = Calendar::new("Trip", &selected)
+            .range(Date::new(2025, 1, 1).unwrap()..=Date::new(2025, 8, 31).unwrap())
+            .visible_month(&shown)
+            .config();
+        assert_eq!(
+            opt_in_cfg.visible_month().snapshot(),
+            Date::new(2025, 6, 1).unwrap()
+        );
+        assert_eq!(shown.snapshot(), Date::new(2025, 6, 1).unwrap());
+    }
+
+    #[test]
+    fn selection_fill_follows_tint_and_falls_back_to_accent() {
+        let accent = WorkingColor::new([0.0, 0.2, 1.0, 1.0]);
+        let tint = WorkingColor::new([1.0, 0.1, 0.1, 1.0]);
+        let mut env = Environment::new();
+        install_color_signal::<Accent>(&mut env, Computed::constant(accent));
+
+        let selected = Binding::bool(true).computed();
+        let fill = selection_fill_color(&selected);
+
+        assert_eq!(fill.resolve(&env).snapshot().components, accent.components);
+
+        let tinted_env = env.extending(Tint::new(Color::new(Working(tint))));
+        assert_eq!(
+            fill.resolve(&tinted_env).snapshot().components,
+            tint.components
+        );
     }
 }

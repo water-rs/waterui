@@ -10,11 +10,8 @@ use cherenkov::{Draw, WorkingColor};
 use cherenkov::{Engine, EngineError, Next, Offscreen, OffscreenFormat, RenderError, SurfaceError};
 use cherenkov_gpu::interop::{SharedDevice, wgpu};
 use cherenkov_gpu::{Gpu, GpuConfig};
+use cherenkov_oracle::F32Image;
 use cherenkov_oracle::metrics::{assert_close, assert_images_match};
-
-#[path = "support/visual.rs"]
-mod visual;
-use visual::crop;
 
 split_fn! {
 fn render_card(
@@ -80,7 +77,9 @@ fn a_red_rect_renders_and_reads_back() -> Result<(), Box<dyn std::error::Error>>
 split_test! {
 /// Pushing a layer under its own subtree — the surface root under a
 /// descendant included — would close a cycle the lowering recursion
-/// cannot escape; the commit must reject the op.
+/// cannot escape; the commit must reject the op. It is a contract
+/// violation: a debug build panics on the render thread, a release build
+/// refuses the attachment and renders the acyclic tree.
 fn a_cyclic_layer_tree_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
     let Some(engine) = wait!(engine()) else {
         return Ok(());
@@ -93,11 +92,13 @@ fn a_cyclic_layer_tree_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
         tx[&a].push(&b);
         tx[&b].push(&a);
     });
-    // The shared tree fails before lowering can recurse into the cycle.
-    assert!(matches!(
-        wait!(engine.render(cherenkov::FrameTime::now())),
-        Err(RenderError::Thread)
-    ));
+    // The shared tree refuses the cycle before lowering can recurse into it.
+    let rendered = wait!(engine.render(cherenkov::FrameTime::now()));
+    if cfg!(debug_assertions) {
+        assert!(matches!(rendered, Err(RenderError::Thread)));
+    } else {
+        rendered?;
+    }
     Ok(())
 }
 }
@@ -156,6 +157,7 @@ fn a_path_shadow_renders() -> Result<(), Box<dyn std::error::Error>> {
         .push(cherenkov_scene::Item::Draw(cherenkov_scene::Draw::Shadow {
             shape: cherenkov_scene::Shape::Path { path },
             blur_sigma: 4.0,
+            spread: 0.0,
             offset: [0.0; 2],
             color: cherenkov_scene::Color::new(
                 cherenkov_scene::ColorSpace::LinearP3,
@@ -547,7 +549,7 @@ fn retained_painter_commands_follow_content_revisions() -> Result<(), Box<dyn st
         fresh.update(|tx| { tx[fresh.root()].content(fresh.record(record)); });
         wait!(engine.render(cherenkov::FrameTime::now()))?;
         let fresh = wait!(fresh.readback())?;
-        assert_images_match(&crop(&rendered, 0..64, 0..64), &crop(&fresh, 0..64, 0..64));
+        assert_images_match(&F32Image::from(rendered), &F32Image::from(fresh));
     }
     Ok(())
 }
@@ -659,7 +661,7 @@ fn plain_device()
         _ => wgpu::Features::empty(),
     };
     let (device, queue) = block!(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_features,
+        required_features: required_features | wgpu::Features::SHADER_F16,
         ..wgpu::DeviceDescriptor::default()
     }))?;
     Ok((instance, adapter, device, queue))

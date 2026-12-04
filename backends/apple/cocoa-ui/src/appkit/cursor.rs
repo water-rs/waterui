@@ -11,7 +11,7 @@
 use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2_app_kit::{NSCursor, NSImage};
-use objc2_foundation::{NSPoint, NSString};
+use objc2_foundation::{NSPoint, NSSize, NSString};
 
 /// A system cursor style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -49,6 +49,8 @@ pub enum Cursor {
     Wait,
     /// A copy badge, for copy drags.
     Copy,
+    /// No visible pointer cursor.
+    Hidden,
 }
 
 // The legacy resize cursors are the directional `CursorStyle` values.
@@ -76,17 +78,30 @@ impl Cursor {
             Self::ResizeLeftRight => NSCursor::resizeLeftRightCursor(),
             Self::ResizeUpDown => NSCursor::resizeUpDownCursor(),
             Self::Wait => {
-                let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                NSImage::imageWithSystemSymbolName_accessibilityDescription(
                     &NSString::from_str("hourglass"),
                     None,
                 )
-                .expect("the system hourglass cursor image is unavailable");
-                let size = image.size();
-                let hotspot = NSPoint::new(size.width / 2.0, size.height / 2.0);
-                // `image` is a valid cursor image.
-                NSCursor::initWithImage_hotSpot(NSCursor::alloc(), &image, hotspot)
+                .map_or_else(
+                    || {
+                        tracing::error!(
+                            "the system hourglass cursor image is unavailable; the arrow cursor is used"
+                        );
+                        NSCursor::arrowCursor()
+                    },
+                    |image| {
+                        let size = image.size();
+                        let hotspot = NSPoint::new(size.width / 2.0, size.height / 2.0);
+                        // `image` is a valid cursor image.
+                        NSCursor::initWithImage_hotSpot(NSCursor::alloc(), &image, hotspot)
+                    },
+                )
             }
             Self::Copy => NSCursor::dragCopyCursor(),
+            Self::Hidden => {
+                let image = NSImage::initWithSize(NSImage::alloc(), NSSize::new(1.0, 1.0));
+                NSCursor::initWithImage_hotSpot(NSCursor::alloc(), &image, NSPoint::ZERO)
+            }
         }
     }
 

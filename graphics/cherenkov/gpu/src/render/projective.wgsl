@@ -68,13 +68,23 @@ fn projected(i: u32, pixel: vec2<f32>) -> vec4<f32> {
     let r0 = stops[first].color.xyz;
     let r1 = stops[first + 1u].color.xyz;
     let r2 = stops[first + 2u].color.xyz;
-    let d = vec3<f32>(pixel - instances[i].grad.xy, 1.0);
+    let tiled = (instances[i].meta_.w & (FLAG_PICTURE_TILE << 24u)) != 0u;
+    let d = vec3<f32>(select(pixel - instances[i].grad.xy, pixel, tiled), 1.0);
     let q = vec3<f32>(dot(r0, d), dot(r1, d), dot(r2, d));
     // The front half-space is exactly w > 0; nothing is clamped.
     if !(q.z > 0.0) {
         return vec4<f32>(0.0);
     }
-    let center = q.xy / q.z;
+    var center = q.xy / q.z;
+    if tiled {
+        // The common inverse gives every neighboring draw the same point.
+        // Aprons may overlap, but cell interiors own each sample once.
+        let cell = vec4<f32>(stops[first].offset, stops[first].pad0, stops[first].pad1, stops[first].pad2);
+        if any(center < cell.xy) || any(center >= cell.zw) {
+            return vec4<f32>(0.0);
+        }
+        center -= vec2<f32>(stops[first + 1u].offset, stops[first + 1u].pad0);
+    }
     // Jacobian of the division with respect to the device point.
     let w2 = q.z * q.z;
     let j = vec4<f32>(
@@ -127,8 +137,12 @@ fn fs_projective(fragment: VsOut) -> @location(0) vec4<f32> {
     let sample = projected(i, in.device);
     let inside = clamp(clip_mask_coverage(in), 0.0, 1.0);
     let mode = (in.meta_.w >> 16u) & 0xffu;
+    // The space the image stores: linear for a projective layer's local
+    // image, encoded for a retained picture realized in an encoded pass.
+    let flags = (in.meta_.w >> 24u) & 0xffu;
+    let sspace = select(SPACE_LINEAR, SPACE_SRGB, (flags & FLAG_TEX_SRGB) != 0u);
     if mode == 0u {
-        return move_space(sample * (inside * in.params.y), SPACE_LINEAR, globals.space);
+        return move_space(sample * (inside * in.params.y), sspace, globals.space);
     }
     // A blended composite reads the target's prior contents from the
     // backdrop copy of the region and writes the result verbatim.
@@ -136,7 +150,7 @@ fn fs_projective(fragment: VsOut) -> @location(0) vec4<f32> {
     if blend_is_destructive(mode) {
         // The operator applies over its whole domain: a transparent
         // source still replaces the destination there.
-        return mix(cb, composite_space(mode, SPACE_LINEAR, cb, sample * in.params.y), inside);
+        return mix(cb, composite_space(mode, sspace, cb, sample * in.params.y), inside);
     }
-    return composite_space(mode, SPACE_LINEAR, cb, sample * (inside * in.params.y));
+    return composite_space(mode, sspace, cb, sample * (inside * in.params.y));
 }

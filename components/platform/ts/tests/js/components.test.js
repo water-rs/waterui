@@ -3,7 +3,7 @@
 
 import { beforeEach, describe, expect, test } from "bun:test";
 import { installHost, uninstallHost } from "../../src/js/host.js";
-import { Box, For, Show, Suspense } from "../../src/js/components.js";
+import { Box, For, Show } from "../../src/js/components.js";
 import { jsx, spreadProps } from "../../src/js/jsx-runtime.js";
 import { createRoot, createSignal, onCleanup } from "../../src/js/signals.js";
 import { createFakeHost } from "./fake-host.js";
@@ -236,32 +236,30 @@ describe("For", () => {
       createRoot(() => jsx(For, { each: [], children: "nope" })),
     ).toThrow(/function child/);
   });
-});
 
-describe("Suspense", () => {
-  test("mounts its children branch", () => {
+  test("re-renders a retained key when its item value changes without disturbing siblings", () => {
+    const items = createSignal([
+      { id: "a", name: "old" },
+      { id: "b", name: "keep" },
+    ]);
+    const cleanups = [];
     createRoot((dispose) => {
-      const slot = jsx(Suspense, {
-        fallback: () => jsx("Text", { children: "loading" }),
-        children: () => jsx("Text", { children: "ready" }),
-      });
-      expect(slot.branch.handle.children).toEqual(["ready"]);
-      dispose();
-    });
-  });
-
-  test("never builds the fallback, because nothing built from JSX is pending", () => {
-    const log = [];
-    createRoot((dispose) => {
-      const slot = jsx(Suspense, {
-        fallback: () => {
-          log.push("fallback built");
-          return jsx("Text", { children: "loading" });
+      const slot = jsx(For, {
+        each: items,
+        by: (item) => item.id,
+        children: (item) => {
+          onCleanup(() => cleanups.push(`${item.id}:${item.name}`));
+          return jsx("Text", { children: item.name });
         },
-        children: () => jsx("Text", { children: "ready" }),
       });
-      expect(slot.branch.handle.children).toEqual(["ready"]);
-      expect(log).toEqual([]);
+      const beforeB = slot.entries[1].handle;
+      items.set([
+        { id: "a", name: "new" },
+        { id: "b", name: "keep" },
+      ]);
+      expect(slot.entries[0].handle.children).toEqual(["new"]);
+      expect(slot.entries[1].handle).toBe(beforeB);
+      expect(cleanups).toEqual(["a:old"]);
       dispose();
     });
   });

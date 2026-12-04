@@ -1,12 +1,13 @@
-//! The port contract every component handler compiles against.
+//! The port contract every component realization compiles against.
 //!
 //! FROZEN: a component port may rely on exactly these items. Anything it needs
 //! beyond them is a kit addition (a change to `cocoa-ui`, never a reactivity
 //! type), not a change to this file.
 //!
-//! The model: the dispatcher walks an [`AnyView`]; each registered handler
-//! claims a type and answers a [`NativeLeaf`] — a platform view plus the
-//! layout face a container lays out with. A handler that wraps other views
+//! The model: a view tree dispatches statically to [`crate::backend::AppleBackend`],
+//! whose `NativeBackend` methods each realize one payload as a [`NativeLeaf`]
+//! — a platform view plus the layout face a container lays out with. A
+//! realization that wraps other views
 //! renders its children through [`RenderContext::render`] and mounts them
 //! with [`NativeLeaf::mount`]; the returned [`Mounted`] detaches the child's
 //! view when it drops, which is how a container releases a child it replaces.
@@ -25,15 +26,18 @@ use cocoa_ui::appkit::HostView;
 #[cfg(target_os = "ios")]
 use cocoa_ui::uikit::HostView;
 use cocoa_ui::view::retain_base;
-use waterui::reactive::Signal;
-use waterui::reactive::watcher::Context;
-use waterui_backend_core::{AnyView, Environment, View};
+use nami::Signal;
+use nami::watcher::Context;
+use waterui_backend_core::{Child, ChildView, Environment, View};
 use waterui_core::layout::SubView;
+use waterui_shape::ClipShape;
 
 use cocoa_ui::Retained;
 
+use crate::backend::AppleBackend;
 use crate::measure_memo::MemoizingSubView;
 use crate::proposal::{self, CommittedGeometry};
+use crate::transition::adoption::AdoptionOffer;
 
 /// What a rendered component owns beyond its platform view: watcher guards,
 /// action targets, rendered children, the platform objects they act on.
@@ -107,6 +111,36 @@ pub struct NativeLeaf {
     /// but only a leaf a site holds directly can be claimed — the
     /// outermost-modifier rule docs/layout-spec.md §4.5 states.
     transition: Option<crate::transition::TransitionClaim>,
+    /// The environment this leaf's modifier chain resolves in, recorded by
+    /// the environment-only and handler wrappers that pass it through: a
+    /// `with_env` leaf records its scope, a handler wrapper the environment
+    /// its own handler resolved in. A handler wrapped around this leaf
+    /// resolves in it, so a `.state(..)` install on either side of the
+    /// handler in the same chain reaches it (water-rs/waterui#1292). `None`
+    /// for every other leaf: the chain ends there.
+    handler_env: Option<Environment>,
+    /// Whether an accessibility-state scope already applied its state to
+    /// this leaf's view. The innermost scope applies the state merged over
+    /// every enclosing scope (`AccessibilityStateSignal::install`), so an
+    /// enclosing scope rendered around the same leaf must not apply its own,
+    /// less specific state over it.
+    accessibility_state_applied: bool,
+    /// The native control receiving accessibility state when this leaf's outer
+    /// `view` is a layout host wrapping a control (such as a `TextField`,
+    /// `Slider`, or `Stepper`). `None` targets `view` itself.
+    accessibility_target: Option<Retained<PlatformView>>,
+    /// Whether an accessibility-hint or state scope already owns this leaf's
+    /// hint/help channel (`accessibilityHelp` / `accessibilityHint`), so
+    /// hint, busy, and invalid state compose once without overwriting one
+    /// another.
+    accessibility_hint_applied: bool,
+    /// Whether an accessibility-custom-actions scope already applied the
+    /// merged action list to this leaf's view.
+    accessibility_custom_actions_applied: bool,
+    /// The clip shape carried by this leaf when wrapped in `.clip(...)` (and
+    /// preserved across bounds-preserving wrappers), so an enclosing `.shadow(...)`
+    /// follows the caster's clipped silhouette when no explicit override is set.
+    clip_shape: Option<Rc<ClipShape>>,
     /// The view controllers [`mount`] adopted from this leaf's subtree —
     /// `UIKit` only forwards appearance and layout callbacks down a real
     /// containment chain.
@@ -129,7 +163,7 @@ impl NativeLeaf {
     /// A view whose class carries response geometry commits it under the
     /// leaf's rule at the start of every layout pass and reports the
     /// committed response as its accessibility frame; a container driver
-    /// takes the commit over through [`drive_geometry`](Self::drive_geometry).
+    /// takes the commit over through `drive_geometry`.
     pub fn new<V: AsRef<PlatformView> + ?Sized>(view: &V, layout: impl SubView + 'static) -> Self {
         let layout: Rc<dyn SubView> = Rc::new(MemoizingSubView::new(Box::new(layout)));
         let view = retain_base(view);
@@ -140,9 +174,31 @@ impl NativeLeaf {
             view,
             geometry,
             transition: None,
+            handler_env: None,
+            accessibility_state_applied: false,
+            accessibility_target: None,
+            accessibility_hint_applied: false,
+            accessibility_custom_actions_applied: false,
+            clip_shape: None,
             #[cfg(target_os = "ios")]
             attached_controllers: Vec::new(),
         }
+    }
+
+    /// The environment a handler wrapped around this leaf resolves in:
+    /// the environment this leaf's modifier chain resolved in, or `env` —
+    /// the environment the wrapper renders under — when the chain ends at
+    /// this leaf.
+    #[must_use]
+    pub fn handler_env(&self, env: &Environment) -> Environment {
+        self.handler_env.as_ref().unwrap_or(env).clone()
+    }
+
+    /// Records the environment this leaf's modifier chain resolves in —
+    /// called by an environment-only or handler wrapper, so a handler
+    /// wrapped around it resolves through the same chain.
+    pub fn set_handler_env(&mut self, env: Environment) {
+        self.handler_env = Some(env);
     }
 
     /// Stores the leaf's `.transition(...)` declaration — the
@@ -154,7 +210,7 @@ impl NativeLeaf {
     /// outer declaration wins, the inner one dropping unowned.
     pub fn set_transition(&mut self, claim: crate::transition::TransitionClaim) {
         if self.transition.is_some() {
-            crate::transition::transition_violation!(
+            waterui_core::contract_violation!(
                 "waterui-apple: a `.transition(...)` declaration beneath another `.transition(...)` \
                  is never owned — remove the inner declaration (docs/layout-spec.md §4.5)"
             );
@@ -169,6 +225,65 @@ impl NativeLeaf {
     #[must_use]
     pub const fn take_transition(&mut self) -> Option<crate::transition::TransitionClaim> {
         self.transition.take()
+    }
+
+    /// Claims this leaf's view for an accessibility-state scope, answering
+    /// whether the claim is new. `false` means a nested scope already
+    /// applied the state merged over this one, and this scope applies
+    /// nothing.
+    pub(crate) const fn claim_accessibility_state(&mut self) -> bool {
+        !core::mem::replace(&mut self.accessibility_state_applied, true)
+    }
+
+    /// Names the inner native control that receives accessibility state (such
+    /// as invalid/error announcements) when this leaf's outer view is a layout
+    /// host wrapping a control.
+    pub(crate) fn set_accessibility_target<V: AsRef<PlatformView> + ?Sized>(&mut self, target: &V) {
+        self.accessibility_target = Some(retain_base(target));
+    }
+
+    /// The platform view that carries accessibility state for this leaf: the
+    /// named control target when set, otherwise `self.view()`.
+    #[must_use]
+    pub(crate) fn accessibility_target(&self) -> &PlatformView {
+        self.accessibility_target.as_deref().unwrap_or(&self.view)
+    }
+
+    /// Claims this leaf's hint/help channel so `AccessibilityHint`,
+    /// `AccessibilityState::invalid`, and `AccessibilityState::busy` compose
+    /// through a single reactive binding.
+    pub(crate) const fn claim_accessibility_hint(&mut self) -> bool {
+        !core::mem::replace(&mut self.accessibility_hint_applied, true)
+    }
+
+    /// Claims this leaf's custom-actions channel so chained
+    /// `AccessibilityCustomActions` apply once in declaration order.
+    pub(crate) const fn claim_accessibility_custom_actions(&mut self) -> bool {
+        !core::mem::replace(&mut self.accessibility_custom_actions_applied, true)
+    }
+
+    /// The clip shape carried by this leaf, if wrapped in `.clip(...)` or a
+    /// bounds-preserving wrapper over one.
+    #[must_use]
+    pub fn clip_shape(&self) -> Option<&ClipShape> {
+        self.clip_shape.as_deref()
+    }
+
+    /// Returns a cloned handle to the caster's clip shape for bounds-preserving wrappers.
+    #[must_use]
+    pub fn clip_shape_handle(&self) -> Option<Rc<ClipShape>> {
+        self.clip_shape.as_ref().map(Rc::clone)
+    }
+
+    /// Records the caster's clip shape so an enclosing `.shadow(...)` can follow
+    /// it when no explicit `.silhouette(...)` override is given.
+    pub fn set_clip_shape(&mut self, shape: ClipShape) {
+        self.clip_shape = Some(Rc::new(shape));
+    }
+
+    /// Installs a previously captured clip-shape handle on this wrapper leaf.
+    pub fn set_clip_shape_handle(&mut self, shape: Option<Rc<ClipShape>>) {
+        self.clip_shape = shape;
     }
 
     /// The platform view. Borrowed: the leaf owns it.
@@ -268,7 +383,7 @@ impl NativeLeaf {
     #[must_use]
     pub fn mount(mut self, parent: &PlatformView) -> Mounted {
         if self.transition.take().is_some() {
-            crate::transition::transition_violation!(
+            waterui_core::contract_violation!(
                 "waterui-apple: `.transition(...)` reached a view with no structural transition \
                  owner. A transition declares how a view is inserted and removed, so it must be \
                  the outermost modifier of the content a structural site swaps — of a \
@@ -394,6 +509,11 @@ fn view_is_ghost(view: &PlatformView) -> bool {
         || cocoa_ui::view::has_retired_ancestor(view)
 }
 
+/// The invariant behind every `Mounted` accessor: the leaf is taken only by
+/// `unmount`, `into_retired_leaf`, which consume the handle, and by `Drop`.
+const LIVE_MOUNTED: &str =
+    "a `Mounted` holds its leaf until `unmount`, `into_retired_leaf` or `Drop` takes it";
+
 /// A child leaf attached to a parent view. Dropping it detaches the view
 /// from its superview, then drops the leaf: this is how a container
 /// releases a child it replaces or removes.
@@ -409,7 +529,7 @@ impl Mounted {
     /// outside `Drop`.
     #[must_use]
     pub fn view(&self) -> &PlatformView {
-        self.0.as_ref().expect("a live Mounted").view()
+        self.0.as_ref().expect(LIVE_MOUNTED).view()
     }
 
     /// The child's measure handle — the query its `SubView` layout face
@@ -421,7 +541,7 @@ impl Mounted {
     #[cfg(all(target_os = "ios", feature = "context_menu"))]
     #[must_use]
     pub(crate) fn layout_handle(&self) -> Rc<dyn SubView> {
-        self.0.as_ref().expect("a live Mounted").layout_handle()
+        self.0.as_ref().expect(LIVE_MOUNTED).layout_handle()
     }
 
     /// The child's layout face.
@@ -431,7 +551,7 @@ impl Mounted {
     /// When called on a `Mounted` that is already unmounting.
     #[must_use]
     pub fn layout(&self) -> &dyn SubView {
-        self.0.as_ref().expect("a live Mounted").layout()
+        self.0.as_ref().expect(LIVE_MOUNTED).layout()
     }
 
     /// Detaches the view and hands the leaf back, for moving it elsewhere.
@@ -441,7 +561,7 @@ impl Mounted {
     /// When called on a `Mounted` that is already unmounting.
     #[must_use]
     pub fn unmount(mut self) -> NativeLeaf {
-        let mut leaf = self.0.take().expect("a live Mounted");
+        let mut leaf = self.0.take().expect(LIVE_MOUNTED);
         leaf.detach();
         leaf
     }
@@ -454,17 +574,20 @@ impl Mounted {
     ///
     /// # Panics
     ///
-    /// When the view is no retired `HostView` and none of its strict
-    /// ancestors is either — the internal invariant of the hand-off.
-    #[cfg(feature = "transition_sites")]
+    /// In a debug build, when the view is no retired `HostView` and none
+    /// of its strict ancestors is either — the internal invariant of the
+    /// hand-off. A release build logs the violation and unwinds the
+    /// containment as a plain unmount does.
     #[must_use]
     pub(crate) fn into_retired_leaf(mut self) -> NativeLeaf {
-        let mut leaf = self.0.take().expect("a live Mounted");
-        assert!(
-            view_is_ghost(&leaf.view),
-            "waterui-apple: `into_retired_leaf` needs a retired `HostView` — \
-             retire the transition host before ending the mount"
-        );
+        let mut leaf = self.0.take().expect(LIVE_MOUNTED);
+        if !view_is_ghost(&leaf.view) {
+            waterui_core::contract_violation!(
+                "waterui-apple: `into_retired_leaf` needs a retired `HostView` — \
+                 retire the transition host before ending the mount; \
+                 the containment ends as a plain unmount does"
+            );
+        }
         leaf.unwind();
         leaf
     }
@@ -523,11 +646,16 @@ pub(crate) fn adopt_controllers(
     adopted
 }
 
+/// A child view a metadata wrapper or payload held for the Apple backend.
+pub type Held = Child<AppleBackend>;
+
 /// What a handler sees while it renders.
 pub struct RenderContext<'a> {
     env: &'a Environment,
-    dispatcher: Rc<crate::dispatch::Dispatcher>,
     mtm: cocoa_ui::MainThreadMarker,
+    /// The adoption offer this payload took, when it is the first payload
+    /// of a transition's content.
+    offer: Option<AdoptionOffer>,
 }
 
 impl fmt::Debug for RenderContext<'_> {
@@ -537,16 +665,29 @@ impl fmt::Debug for RenderContext<'_> {
 }
 
 impl<'a> RenderContext<'a> {
-    pub(crate) const fn new(
-        env: &'a Environment,
-        dispatcher: Rc<crate::dispatch::Dispatcher>,
-        mtm: cocoa_ui::MainThreadMarker,
-    ) -> Self {
+    pub(crate) const fn new(env: &'a Environment, mtm: cocoa_ui::MainThreadMarker) -> Self {
         Self {
             env,
-            dispatcher,
             mtm,
+            offer: None,
         }
+    }
+
+    /// The context a backend method realizes its payload in: it takes an
+    /// armed [`AdoptionOffer`] from `env`, so only the first payload of a
+    /// transition's content sees it.
+    pub(crate) fn entry(env: &'a Environment, mtm: cocoa_ui::MainThreadMarker) -> Self {
+        Self {
+            env,
+            mtm,
+            offer: env.get::<AdoptionOffer>().and_then(AdoptionOffer::take),
+        }
+    }
+
+    /// The adoption offer this payload took, if any.
+    #[must_use]
+    pub const fn offer(&self) -> Option<&AdoptionOffer> {
+        self.offer.as_ref()
     }
 
     /// The environment this subtree resolves against.
@@ -561,24 +702,17 @@ impl<'a> RenderContext<'a> {
         self.mtm
     }
 
-    /// Renders `view` into a leaf: registered handlers claim it, composers
-    /// expand through `body()`, and anything the backend does not own yet
-    /// crosses to the fallback.
-    ///
-    /// # Panics
-    ///
-    /// When the fallback also declines the view — the same contract
-    /// `WuiAnyView` enforced with a fatal error.
+    /// Renders `view` into a leaf: composites expand through `body()` and
+    /// each native payload or metadata wrapper reaches its realization.
     #[must_use]
-    pub fn render(&self, view: impl Into<AnyView>) -> NativeLeaf {
-        self.try_render(view)
-            .expect("native view has no backend handler")
+    pub fn render(&self, view: impl View) -> NativeLeaf {
+        crate::dispatch::render(view, self.env, self.mtm)
     }
 
-    /// Renders `view`, answering `None` when nothing claims it.
+    /// Realizes a child a payload or metadata wrapper held.
     #[must_use]
-    pub fn try_render(&self, view: impl Into<AnyView>) -> Option<NativeLeaf> {
-        self.dispatcher.render(view.into(), self.env, self.mtm)
+    pub fn realize(&self, child: Child<AppleBackend>) -> NativeLeaf {
+        child.realize(&mut AppleBackend::new(self.mtm), self.env, ())
     }
 
     /// The same context under another environment — for metadata handlers
@@ -587,8 +721,8 @@ impl<'a> RenderContext<'a> {
     /// — and keep the clone in the leaf's [`KeepAlive`] when the subtree's
     /// signals may resolve through it after the handler returns.
     #[must_use]
-    pub fn with_env<'b>(&self, env: &'b Environment) -> RenderContext<'b> {
-        RenderContext::new(env, self.dispatcher.clone(), self.mtm)
+    pub const fn with_env<'b>(&self, env: &'b Environment) -> RenderContext<'b> {
+        RenderContext::new(env, self.mtm)
     }
 
     /// An owned handle that can render after the handler returns — from a
@@ -598,84 +732,41 @@ impl<'a> RenderContext<'a> {
     pub fn renderer(&self) -> Renderer {
         Renderer {
             env: self.env.clone(),
-            dispatcher: self.dispatcher.clone(),
             mtm: self.mtm,
         }
     }
 }
 
-/// A `'static` render capability: an environment clone, the dispatcher and
-/// the main-thread proof. `!Send`, so it can only be used on the main
-/// thread.
+/// A `'static` render capability: an environment clone and the main-thread
+/// proof. `!Send`, so it can only be used on the main thread.
 #[derive(Debug, Clone)]
 pub struct Renderer {
     env: Environment,
-    dispatcher: Rc<crate::dispatch::Dispatcher>,
     mtm: cocoa_ui::MainThreadMarker,
 }
 
 impl Renderer {
+    /// The captured environment.
+    #[must_use]
+    pub const fn env(&self) -> &Environment {
+        &self.env
+    }
+
     /// Renders `view` under the captured environment.
-    ///
-    /// # Panics
-    ///
-    /// When nothing claims the view — same contract as
-    /// [`RenderContext::render`].
     #[must_use]
-    pub fn render(&self, view: impl Into<AnyView>) -> NativeLeaf {
-        self.try_render(view)
-            .expect("native view has no backend handler")
+    pub fn render(&self, view: impl View) -> NativeLeaf {
+        crate::dispatch::render(view, &self.env, self.mtm)
     }
 
-    /// Renders `view`, answering `None` when nothing claims it.
+    /// Realizes a child a payload handed over to be realized later.
     #[must_use]
-    pub fn try_render(&self, view: impl Into<AnyView>) -> Option<NativeLeaf> {
-        self.dispatcher.render(view.into(), &self.env, self.mtm)
+    pub fn realize(&self, child: Child<AppleBackend>) -> NativeLeaf {
+        child.realize(&mut AppleBackend::new(self.mtm), &self.env, ())
     }
 
-    /// Renders `view` and answers the environment its leaf resolved
-    /// under: the scope of the *leading* `Metadata<Environment>` chain —
-    /// the environment layers at the root of `view` and the composite
-    /// bodies that produce them — and nothing below the first
-    /// handler-claimed view, so a scope a descendant installs (a
-    /// `.disabled` child inside the content) never leaks into the
-    /// answer. `body()` runs once per expansion, the same single pass
-    /// [`Renderer::render`] makes, and the peeled view renders under the
-    /// scope its outermost environment layers resolved to — each
-    /// `Metadata<Environment>` replaces the environment for its subtree,
-    /// matching `with_env`.
+    /// The captured environment as a context.
     #[must_use]
-    pub fn render_resolved(&self, view: impl Into<AnyView>) -> (NativeLeaf, Environment) {
-        let mut env = self.env.clone();
-        let mut view = view.into();
-        loop {
-            match view.downcast::<waterui_core::Metadata<Environment>>() {
-                Ok(metadata) => {
-                    let waterui_core::Metadata { content, value } = *metadata;
-                    env = value;
-                    view = content;
-                }
-                Err(back) => {
-                    view = back;
-                    if self.dispatcher.claims(&view) {
-                        break;
-                    }
-                    view = AnyView::new(view.body(&env));
-                }
-            }
-        }
-        let leaf = Self {
-            env: env.clone(),
-            dispatcher: self.dispatcher.clone(),
-            mtm: self.mtm,
-        }
-        .render(view);
-        (leaf, env)
-    }
-
-    /// The captured environment and dispatcher as a context.
-    #[must_use]
-    pub fn context(&self) -> RenderContext<'_> {
-        RenderContext::new(&self.env, self.dispatcher.clone(), self.mtm)
+    pub const fn context(&self) -> RenderContext<'_> {
+        RenderContext::new(&self.env, self.mtm)
     }
 }

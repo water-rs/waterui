@@ -13,12 +13,19 @@
 
 mod support;
 
-use accesskit::Rect;
-use support::{mount_rendered, node_bounds_with_role, node_label_exists};
-use waterui::component::list::{List, ListItem};
+use accesskit::{Rect, Role};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use support::{
+    key_press_event, key_release_event, mount_rendered, node_bounds_with_role, node_label_exists,
+};
+use waterui::component::list::List;
 use waterui::component::{hstack, text, vstack};
 use waterui::id::SelfId;
 use waterui::navigation::{NavigationSplitView, NavigationStack, NavigationView, Tab, Tabs};
+use waterui::reactive::Signal as _;
+use waterui::reactive::collection::BindingList;
+use waterui::views::ForEach;
 use waterui::{Binding, View, ViewExt};
 use waterui_controls::label::{LabelDisplayMode, label};
 use waterui_core::{AnyView, Environment};
@@ -40,9 +47,7 @@ const BAR_HEIGHT: f32 = 48.0;
 /// A lazy `List` of `count` text rows — the chat-log shape from the issue.
 fn rows(count: usize, prefix: &'static str) -> impl View {
     let data: Vec<SelfId<usize>> = (0..count).map(SelfId::new).collect();
-    List::for_each(data, move |item| {
-        ListItem::new(text(format!("{prefix} {}", *item)))
-    })
+    List::for_each(data, move |item| text(format!("{prefix} {}", *item)))
 }
 
 /// The `vstack` content of the detail pane: a lazy 60-row list and a
@@ -191,7 +196,7 @@ fn tabs_content_fits_pane() {
             vstack((
                 Tabs::new(
                     &selection,
-                    vec![
+                    (
                         Tab::new("Messages", move || {
                             NavigationView::new(
                                 "Messages",
@@ -201,7 +206,7 @@ fn tabs_content_fits_pane() {
                         Tab::new("Settings", move || {
                             NavigationView::new("Settings", text("settings"))
                         }),
-                    ],
+                    ),
                 ),
                 text("dock").height(BAR_HEIGHT).a11y_label("dock"),
             ))
@@ -367,26 +372,138 @@ fn a_trailing_bar_action_with_an_icon_label_is_icon_only() {
     );
 }
 
+const fn rect_center(rect: accesskit::Rect) -> (f32, f32) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "test viewport coordinates fit f32"
+    )]
+    (
+        f64::midpoint(rect.x0, rect.x1) as f32,
+        f64::midpoint(rect.y0, rect.y1) as f32,
+    )
+}
+
+fn find_button<'a>(tree: &'a accesskit::TreeUpdate, label: &str) -> Option<&'a accesskit::Node> {
+    tree.nodes
+        .iter()
+        .find(|(_, node)| node.role() == accesskit::Role::Button && node.label() == Some(label))
+        .map(|(_, node)| node)
+}
+
+/// water-rs/waterui#4448: a semantic toolbar action can be disabled or hidden
+/// reactively while preserving its icon-only presentation, disabling
+/// interaction/a11y when disabled, and excluding hidden items from layout,
+/// hit-testing, and accessibility.
+#[test]
+fn semantic_toolbar_action_respects_reactive_disabled_and_visible_states() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    const TITLE: &str = "Send complete draft message now";
+    let disabled = waterui::Binding::bool(true);
+    let visible = waterui::Binding::bool(true);
+    let taps = Rc::new(Cell::new(0usize));
+
+    let mounted_disabled = disabled.clone();
+    let mounted_visible = visible.clone();
+    let mounted_taps = Rc::clone(&taps);
+    let mut app = mount_rendered(
+        Environment::new(),
+        move || {
+            let taps = Rc::clone(&mounted_taps);
+            NavigationView::new("Compose", text("draft body")).navigation_toolbar(
+                waterui::navigation::NavigationToolbar::default()
+                    .item(waterui::navigation::NavigationToolbarItem::action(
+                        waterui::navigation::NavigationToolbarPlacement::SecondaryAction,
+                        "More",
+                        || {},
+                    ))
+                    .item(
+                        waterui::navigation::NavigationToolbarItem::action(
+                            waterui::navigation::NavigationToolbarPlacement::Confirmation,
+                            label(TITLE).icon(text("x")),
+                            move || taps.set(taps.get() + 1),
+                        )
+                        .disabled(mounted_disabled.clone())
+                        .visible(mounted_visible.clone()),
+                    ),
+            )
+        },
+        360,
+        240,
+    );
+    app.settle();
+
+    assert!(
+        find_button(app.tree(), TITLE)
+            .expect("visible semantic action must emit a Button node")
+            .is_disabled(),
+        "disabled semantic toolbar item must mark its accessibility node disabled"
+    );
+    let send_bounds = node_bounds_with_role(app.tree(), accesskit::Role::Button, TITLE);
+    let more_bounds_with_send = node_bounds_with_role(app.tree(), accesskit::Role::Button, "More");
+    let (cx, cy) = rect_center(send_bounds);
+
+    // Disabled item ignores taps.
+    app.tap_at(cx, cy);
+    assert_eq!(taps.get(), 0, "disabled toolbar action must ignore taps");
+
+    // Re-enabling makes the item interactive and clears a11y disabled state.
+    disabled.set(false);
+    app.settle();
+    assert!(
+        !find_button(app.tree(), TITLE)
+            .expect("enabled semantic action must remain present")
+            .is_disabled(),
+        "re-enabled semantic toolbar item must clear accessibility disabled state"
+    );
+    app.tap_at(cx, cy);
+    assert_eq!(taps.get(), 1, "re-enabled toolbar action must handle taps");
+
+    // Hiding removes the item from accessibility, layout, and hit-testing.
+    visible.set(false);
+    app.settle();
+    assert!(
+        find_button(app.tree(), TITLE).is_none(),
+        "hidden toolbar item must not emit an accessibility node"
+    );
+    let more_bounds_without_send =
+        node_bounds_with_role(app.tree(), accesskit::Role::Button, "More");
+    assert!(
+        more_bounds_without_send.x0 > more_bounds_with_send.x0
+            || (more_bounds_without_send.x1 - more_bounds_with_send.x1).abs() > 1.0,
+        "hiding a sibling in the trailing group must reclaim its layout width: \
+         with={more_bounds_with_send:?}, without={more_bounds_without_send:?}"
+    );
+    app.tap_at(cx, cy);
+    assert_eq!(taps.get(), 1, "hidden toolbar action must not accept taps");
+
+    // Showing restores the item cleanly.
+    visible.set(true);
+    app.settle();
+    let (rx, ry) = rect_center(node_bounds_with_role(
+        app.tree(),
+        accesskit::Role::Button,
+        TITLE,
+    ));
+    app.tap_at(rx, ry);
+    assert_eq!(taps.get(), 2, "restored toolbar action must handle taps");
+}
+
 // ---------------------------------------------------------------------------
 // Reactive-collection `Tabs` — water-rs/waterui#1194
 //
-// `Tabs` over `nami::collection::List<SelfId<i32>>`: a tab's `SelfId` is its
+// `Tabs` over `nami::collection::BindingList<SelfId<i32>>`: a tab's `SelfId` is its
 // identity, a surviving id keeps its retained subviews — content, navigation
 // state — and only inserted ids materialize.
 // ---------------------------------------------------------------------------
 
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
-use waterui::reactive::Signal as _;
-use waterui::reactive::collection::List as SignalList;
-use waterui::views::ForEach;
-
 /// The tabs fixture's collection handle, kept mutable outside the app.
-type TabIds = SignalList<SelfId<i32>>;
+type TabIds = BindingList<SelfId<i32>>;
 
 fn keyed_tabs(ids: Vec<i32>) -> (TabIds, Vec<SelfId<i32>>) {
     let panes: Vec<SelfId<i32>> = ids.into_iter().map(SelfId::new).collect();
-    (SignalList::from(panes.clone()), panes)
+    (BindingList::from(panes.clone()), panes)
 }
 
 /// Mounts a `Tabs` whose tabs are keyed by `list`'s `SelfId`s; each tab's
@@ -595,4 +712,128 @@ fn a_selection_watcher_mutating_the_collection_does_not_deadlock() {
         "the watcher's insertion lands on the next pass"
     );
     drop(guard);
+}
+
+#[test]
+fn navigation_search_submit_active_and_suggestions() {
+    let query = Binding::container(waterui::Str::from("mail"));
+    let active = Binding::bool(false);
+    let submits = Rc::new(Cell::new(0usize));
+
+    let mut app = mount_rendered(
+        Environment::new(),
+        {
+            let active = active.clone();
+            let submits = Rc::clone(&submits);
+            move || {
+                let submits = Rc::clone(&submits);
+                NavigationView::new("Inbox", text("Messages"))
+                    .searchable(&query)
+                    .search_prompt("Filter inbox")
+                    .search_active(&active)
+                    .on_search_submit(move || submits.set(submits.get() + 1))
+                    .search_suggestions(|| text("Recent search"))
+            }
+        },
+        480,
+        640,
+    );
+    app.settle();
+
+    assert!(!active.snapshot());
+    assert!(
+        !node_label_exists(app.tree(), "Recent search"),
+        "suggestions stay hidden while search is inactive"
+    );
+
+    let bounds = node_bounds_with_role(app.tree(), Role::TextInput, "Filter inbox");
+    let center_x = support::f64_as_f32(f64::midpoint(bounds.x0, bounds.x1));
+    let center_y = support::f64_as_f32(f64::midpoint(bounds.y0, bounds.y1));
+    app.tap_at(center_x, center_y);
+    app.pump();
+
+    assert!(active.snapshot(), "tapping the search field activates it");
+    assert!(
+        node_label_exists(app.tree(), "Recent search"),
+        "suggestions render while search is active"
+    );
+
+    app.runtime_mut().push_input_event(key_press_event("Enter"));
+    app.runtime_mut()
+        .push_input_event(key_release_event("Enter"));
+    app.pump();
+    assert_eq!(submits.get(), 1, "Enter submits once per submission");
+
+    active.set(false);
+    app.pump();
+    assert!(!active.snapshot());
+    assert!(
+        !node_label_exists(app.tree(), "Recent search"),
+        "setting search_active to false dismisses the field and hides suggestions"
+    );
+}
+
+#[test]
+fn navigation_split_prepares_column_child_before_measure() {
+    let selection = Binding::container(Some(1i32));
+    let mut app = mount_rendered(
+        Environment::new(),
+        move || {
+            let selection = selection.clone();
+            vstack((NavigationSplitView::new(
+                &selection,
+                || text("Sidebar"),
+                |_| {
+                    NavigationView::new("Detail", text("Body")).navigation_toolbar(
+                        waterui::navigation::NavigationToolbar::default().item(
+                            waterui::navigation::NavigationToolbarItem::new(
+                                waterui::navigation::NavigationToolbarPlacement::TopBarTrailing,
+                                waterui::component::button(label("Delete").icon(text("x")))
+                                    .action(|| {}),
+                            ),
+                        ),
+                    )
+                },
+            ),))
+        },
+        WINDOW_WIDTH,
+        WINDOW_HEIGHT,
+    );
+    app.settle();
+    assert!(
+        find_button(app.tree(), "Delete").is_some(),
+        "detail toolbar button must be present after split layout"
+    );
+}
+
+#[test]
+fn tabs_prepares_content_child_before_measure() {
+    let selection = Binding::usize(0);
+    let mut app = mount_rendered(
+        Environment::new(),
+        move || {
+            let selection = selection.clone();
+            vstack((Tabs::new(
+                &selection,
+                vec![Tab::new("Tab", || {
+                    NavigationView::new("Tab", text("Body")).navigation_toolbar(
+                        waterui::navigation::NavigationToolbar::default().item(
+                            waterui::navigation::NavigationToolbarItem::new(
+                                waterui::navigation::NavigationToolbarPlacement::TopBarTrailing,
+                                waterui::component::button(label("Delete").icon(text("x")))
+                                    .action(|| {}),
+                            ),
+                        ),
+                    )
+                })],
+            ),))
+        },
+        480,
+        640,
+    );
+    app.settle();
+    assert!(
+        find_button(app.tree(), "Delete").is_some(),
+        "tab toolbar button must be present after tabs layout"
+    );
 }

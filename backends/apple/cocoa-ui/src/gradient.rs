@@ -1,5 +1,6 @@
 //! A `CALayer` delegate that draws a `CGGradient` in its contents space.
 
+use core::cell::{Cell, RefCell};
 use core::fmt;
 
 use objc2::rc::Retained;
@@ -12,8 +13,10 @@ use objc2_core_graphics::{
 };
 use objc2_foundation::{NSNull, NSObjectProtocol, NSString};
 use objc2_quartz_core::{
-    CAAction, CADynamicRangeHigh, CALayer, CALayerDelegate, kCAContentsFormatRGBA16Float,
+    CAAction, CADynamicRangeAutomatic, CADynamicRangeHigh, CALayer, CALayerDelegate,
+    kCAContentsFormatAutomatic, kCAContentsFormatRGBA16Float,
 };
+use waterui_contract::contract_violation;
 
 use crate::callback::guarded;
 use crate::geometry::{Point, Rect};
@@ -98,40 +101,68 @@ enum ShapeInPoints {
     },
 }
 
+/// The flattened components and locations of `stops`.
+///
+/// A stop breaking the gradient contract is reported and corrected: an empty
+/// list becomes one transparent stop, a location is clamped into `[0, 1]`
+/// (a non-finite one becomes `0`) and raised to the previous stop's, and a
+/// non-finite component becomes `0`.
 fn validate_stops(stops: &[GradientStop]) -> (Vec<f64>, Vec<f64>) {
-    assert!(!stops.is_empty(), "a gradient must have at least one stop");
+    const TRANSPARENT: GradientStop = GradientStop {
+        location: 0.0,
+        components: [0.0; 4],
+    };
+    let stops = if stops.is_empty() {
+        contract_violation!(
+            "a gradient must have at least one stop; a single transparent stop is used"
+        );
+        &[TRANSPARENT][..]
+    } else {
+        stops
+    };
 
     let mut components = Vec::with_capacity(stops.len() * 4);
     let mut locations = Vec::with_capacity(stops.len());
     let mut previous_location = None;
     for stop in stops {
-        assert!(
-            stop.location.is_finite(),
-            "gradient stop location must be finite, got {}",
-            stop.location
-        );
-        assert!(
-            (0.0..=1.0).contains(&stop.location),
-            "gradient stop location must be in [0, 1], got {}",
-            stop.location
-        );
-        if let Some(previous_location) = previous_location {
-            assert!(
-                previous_location <= stop.location,
-                "gradient stop locations must be ascending, got {previous_location} then {}",
-                stop.location
+        let mut location = stop.location;
+        if !location.is_finite() {
+            contract_violation!(
+                "gradient stop location must be finite, got {location}; the location is 0"
             );
+            location = 0.0;
+        } else if !(0.0..=1.0).contains(&location) {
+            contract_violation!(
+                "gradient stop location must be in [0, 1], got {location}; the location is clamped"
+            );
+            location = location.clamp(0.0, 1.0);
         }
-        assert!(
-            stop.components
-                .iter()
-                .all(|component| component.is_finite()),
-            "gradient stop components must be finite, got {:?}",
-            stop.components
-        );
-        components.extend(stop.components);
-        locations.push(stop.location);
-        previous_location = Some(stop.location);
+        if let Some(previous_location) = previous_location
+            && previous_location > location
+        {
+            contract_violation!(
+                "gradient stop locations must be ascending, got {previous_location} then {location}; the location is raised to the previous one"
+            );
+            location = previous_location;
+        }
+        let mut stop_components = stop.components;
+        if stop_components
+            .iter()
+            .any(|component| !component.is_finite())
+        {
+            contract_violation!(
+                "gradient stop components must be finite, got {:?}; the non-finite components are 0",
+                stop.components
+            );
+            for component in &mut stop_components {
+                if !component.is_finite() {
+                    *component = 0.0;
+                }
+            }
+        }
+        components.extend(stop_components);
+        locations.push(location);
+        previous_location = Some(location);
     }
     (components, locations)
 }
@@ -178,14 +209,18 @@ fn shape_in_points(shape: &GradientShape, bounds: Rect) -> ShapeInPoints {
     }
 }
 
-struct PainterIvars {
+struct PainterState {
     gradient: CFRetained<CGGradient>,
     shape: GradientShape,
 }
 
+struct PainterIvars {
+    state: RefCell<PainterState>,
+}
+
 define_class!(
-    // SAFETY: the NSObject subclass retains immutable gradient drawing data
-    // and Quartz invokes its delegate only on the main thread.
+    // SAFETY: the NSObject subclass is MainThreadOnly and Quartz invokes its
+    // delegate only on the main thread.
     #[unsafe(super(NSObject))]
     #[name = "CocoaUiGradientPainter"]
     #[thread_kind = MainThreadOnly]
@@ -218,13 +253,15 @@ define_class!(
                 if bounds.size.width <= 0.0 || bounds.size.height <= 0.0 {
                     return;
                 }
-                let shape = shape_in_points(&self.ivars().shape, bounds);
-                let gradient = &self.ivars().gradient;
+                let (shape, gradient) = {
+                    let state = self.ivars().state.borrow();
+                    (shape_in_points(&state.shape, bounds), state.gradient.clone())
+                };
                 match shape {
                     ShapeInPoints::Linear { start, end } => {
                         CGContext::draw_linear_gradient(
                             Some(context),
-                            Some(gradient),
+                            Some(&gradient),
                             start.into(),
                             end.into(),
                             gradient_drawing_options(),
@@ -238,7 +275,7 @@ define_class!(
                     } => {
                         CGContext::draw_radial_gradient(
                             Some(context),
-                            Some(gradient),
+                            Some(&gradient),
                             start_center.into(),
                             start_radius,
                             end_center.into(),
@@ -247,7 +284,7 @@ define_class!(
                         );
                     }
                     ShapeInPoints::Conic { center, angle } => {
-                        context.draw_conic_gradient(Some(gradient), center.into(), angle);
+                        context.draw_conic_gradient(Some(&gradient), center.into(), angle);
                     }
                 }
             });
@@ -260,15 +297,71 @@ fn gradient_drawing_options() -> CGGradientDrawingOptions {
         | CGGradientDrawingOptions::DrawsAfterEndLocation
 }
 
+fn build_cg_gradient(paint: &GradientPaint) -> CFRetained<CGGradient> {
+    let (components, locations) = validate_stops(&paint.stops);
+    let color_space = match paint.space {
+        GradientSpace::ExtendedLinearDisplayP3 => {
+            // SAFETY: this is the Core Graphics colour-space constant.
+            CGColorSpace::with_name(Some(unsafe { kCGColorSpaceExtendedLinearDisplayP3 }))
+        }
+        GradientSpace::ExtendedSrgb => {
+            // SAFETY: this is the Core Graphics colour-space constant.
+            CGColorSpace::with_name(Some(unsafe { kCGColorSpaceExtendedSRGB }))
+        }
+    }
+    .expect("Core Graphics names both extended colour spaces: the names are its own constants");
+    // SAFETY: both slices are valid for the call; there are four
+    // components per stop and one location per stop.
+    unsafe {
+        CGGradient::with_color_components(
+            Some(&color_space),
+            components.as_ptr(),
+            locations.as_ptr(),
+            locations.len(),
+        )
+    }
+    .expect("Core Graphics creates a gradient from finite, ascending stops: `validate_stops` made them so")
+}
+
+fn apply_dynamic_range(layer: &CALayer, extended: bool) {
+    if extended {
+        // A delegate-drawn layer rasters into its backing store, and the
+        // default `RGBA8Uint` format clamps every channel to [0, 1] —
+        // HDR stops flatten to SDR white before the compositor ever sees
+        // them. A half-float backing preserves the values, and the High
+        // preference asks the display for EDR headroom; on an SDR display
+        // both are inert. An explicit `Metadata<DynamicRangeMetadata>`
+        // ancestor requesting `DynamicRange::Standard` still overrides the
+        // preference — this is the paint's own range, not a subtree pin.
+        // SAFETY: the extern statics are immutable framework constants.
+        unsafe {
+            layer.setContentsFormat(kCAContentsFormatRGBA16Float);
+            layer.setPreferredDynamicRange(CADynamicRangeHigh);
+        }
+    } else {
+        // SAFETY: the extern statics are immutable framework constants.
+        unsafe {
+            layer.setContentsFormat(kCAContentsFormatAutomatic);
+            layer.setPreferredDynamicRange(CADynamicRangeAutomatic);
+        }
+    }
+}
+
 impl Painter {
     fn new(
         mtm: MainThreadMarker,
         gradient: CFRetained<CGGradient>,
         shape: GradientShape,
     ) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(PainterIvars { gradient, shape });
+        let this = Self::alloc(mtm).set_ivars(PainterIvars {
+            state: RefCell::new(PainterState { gradient, shape }),
+        });
         // SAFETY: `init` is NSObject's designated initializer.
         unsafe { msg_send![super(this), init] }
+    }
+
+    fn set_state(&self, gradient: CFRetained<CGGradient>, shape: GradientShape) {
+        *self.ivars().state.borrow_mut() = PainterState { gradient, shape };
     }
 }
 
@@ -283,7 +376,8 @@ impl fmt::Debug for Painter {
 pub struct GradientLayer {
     layer: Retained<CALayer>,
     /// Owns the layer's delegate, which `CALayer` holds weakly.
-    _painter: Retained<Painter>,
+    painter: Retained<Painter>,
+    extended_range: Cell<bool>,
 }
 
 impl GradientLayer {
@@ -295,53 +389,32 @@ impl GradientLayer {
     /// requested gradient or colour space.
     #[must_use]
     pub fn new(mtm: MainThreadMarker, paint: GradientPaint) -> Self {
-        let (components, locations) = validate_stops(&paint.stops);
-        let color_space = match paint.space {
-            GradientSpace::ExtendedLinearDisplayP3 => {
-                // SAFETY: this is the Core Graphics colour-space constant.
-                CGColorSpace::with_name(Some(unsafe { kCGColorSpaceExtendedLinearDisplayP3 }))
-            }
-            GradientSpace::ExtendedSrgb => {
-                // SAFETY: this is the Core Graphics colour-space constant.
-                CGColorSpace::with_name(Some(unsafe { kCGColorSpaceExtendedSRGB }))
-            }
-        }
-        .expect("Core Graphics must provide the requested extended colour space");
-        // SAFETY: both slices are valid for the call; there are four
-        // components per stop and one location per stop.
-        let gradient = unsafe {
-            CGGradient::with_color_components(
-                Some(&color_space),
-                components.as_ptr(),
-                locations.as_ptr(),
-                locations.len(),
-            )
-        }
-        .expect("Core Graphics must create a gradient from validated stops");
+        let extended = needs_extended_range(&paint.stops);
+        let gradient = build_cg_gradient(&paint);
         let painter = Painter::new(mtm, gradient, paint.shape);
         let layer = CALayer::new();
-        if needs_extended_range(&paint.stops) {
-            // A delegate-drawn layer rasters into its backing store, and the
-            // default `RGBA8Uint` format clamps every channel to [0, 1] —
-            // HDR stops flatten to SDR white before the compositor ever sees
-            // them. A half-float backing preserves the values, and the High
-            // preference asks the display for EDR headroom; on an SDR display
-            // both are inert. An explicit `Metadata<StandardDynamicRange>`
-            // ancestor still overrides the preference — this is the paint's
-            // own range, not a subtree pin.
-            // SAFETY: the extern statics are immutable framework constants.
-            unsafe {
-                layer.setContentsFormat(kCAContentsFormatRGBA16Float);
-                layer.setPreferredDynamicRange(CADynamicRangeHigh);
-            }
+        if extended {
+            apply_dynamic_range(&layer, true);
         }
         layer.setDelegate(Some(ProtocolObject::from_ref(&*painter)));
         layer.setNeedsDisplayOnBoundsChange(true);
         layer.setNeedsDisplay();
         Self {
             layer,
-            _painter: painter,
+            painter,
+            extended_range: Cell::new(extended),
         }
+    }
+
+    /// Replaces the layer's gradient paint in place and schedules a redraw.
+    pub fn set_paint(&self, paint: GradientPaint) {
+        let extended = needs_extended_range(&paint.stops);
+        let gradient = build_cg_gradient(&paint);
+        self.painter.set_state(gradient, paint.shape);
+        if self.extended_range.replace(extended) != extended {
+            apply_dynamic_range(&self.layer, extended);
+        }
+        self.layer.setNeedsDisplay();
     }
 
     /// The backing layer, for `addSublayer` and related operations.
@@ -357,14 +430,15 @@ impl GradientLayer {
 
     /// Sets the device-pixels-per-point scale and invalidates when it changes.
     ///
-    /// # Panics
-    ///
-    /// Panics when `scale` is not finite and greater than zero.
+    /// A `scale` that is not finite and greater than zero breaks the
+    /// contract: it is reported and the call is ignored.
     pub fn set_contents_scale(&self, scale: f64) {
-        assert!(
-            scale.is_finite() && scale > 0.0,
-            "gradient contents scale must be finite and > 0, got {scale}"
-        );
+        if !(scale.is_finite() && scale > 0.0) {
+            contract_violation!(
+                "gradient contents scale must be finite and > 0, got {scale}; the call is ignored"
+            );
+            return;
+        }
         if self.layer.contentsScale().to_bits() != scale.to_bits() {
             self.layer.setContentsScale(scale);
             self.layer.setNeedsDisplay();
@@ -467,9 +541,9 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "ascending")]
-    fn gradient_stop_validation_rejects_descending_locations() {
-        validate_stops(&[
+    #[cfg_attr(debug_assertions, should_panic(expected = "ascending"))]
+    fn gradient_stop_validation_raises_descending_locations() {
+        let (_, locations) = validate_stops(&[
             GradientStop {
                 location: 0.75,
                 components: [0.0; 4],
@@ -479,6 +553,24 @@ mod tests {
                 components: [0.0; 4],
             },
         ]);
+        assert_eq!(locations, vec![0.75, 0.75]);
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "at least one stop"))]
+    fn gradient_stop_validation_replaces_an_empty_list_with_a_transparent_stop() {
+        assert_eq!(validate_stops(&[]), (vec![0.0; 4], vec![0.0]));
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "must be finite"))]
+    fn gradient_stop_validation_zeroes_non_finite_components_and_locations() {
+        let (components, locations) = validate_stops(&[GradientStop {
+            location: f64::NAN,
+            components: [f64::INFINITY, 0.5, f64::NAN, 1.0],
+        }]);
+        assert_eq!(components, vec![0.0, 0.5, 0.0, 1.0]);
+        assert_eq!(locations, vec![0.0]);
     }
 
     #[test]
@@ -517,11 +609,12 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "[0, 1]")]
-    fn gradient_stop_validation_rejects_out_of_range_locations() {
-        validate_stops(&[GradientStop {
+    #[cfg_attr(debug_assertions, should_panic(expected = "[0, 1]"))]
+    fn gradient_stop_validation_clamps_out_of_range_locations() {
+        let (_, locations) = validate_stops(&[GradientStop {
             location: 1.5,
             components: [0.0; 4],
         }]);
+        assert_eq!(locations, vec![1.0]);
     }
 }

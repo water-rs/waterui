@@ -121,7 +121,7 @@ const fn fill_tag(rule: FillRule) -> u64 {
 }
 
 /// The paint data shared by every instance kind.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct PaintData {
     /// `PAINT_*`.
     pub kind: u32,
@@ -143,7 +143,7 @@ pub struct PaintData {
 
 /// Resolved solid paint stays inline. Gradient and image fields are only
 /// allocated for paints that use them, keeping every prepared op compact.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum ResolvedPaint {
     /// Working-space solid color.
     Solid([f32; 4]),
@@ -154,7 +154,7 @@ pub enum ResolvedPaint {
 }
 
 /// A shader use and the independent shape-local sampling transform.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct ResolvedShader {
     pub source: cherenkov::ShaderPaint,
     pub sampling: Affine,
@@ -494,6 +494,7 @@ fn resolve_transformed(
 }
 
 /// A clip shape, resolved at lowering.
+#[derive(Clone, PartialEq)]
 pub enum ClipShape {
     /// A shape with no area (`Line`): the scope draws nothing.
     Empty,
@@ -517,6 +518,7 @@ pub enum ClipShape {
 }
 
 /// The outline a `Path` op rasterizes on a cache miss.
+#[derive(Clone, PartialEq)]
 pub enum Outline {
     /// Geometry borrowed from this content's retained source list.
     Source {
@@ -640,6 +642,7 @@ impl OutlineRef<'_> {
 }
 
 /// A prepared glyph run either indexes retained source or owns expanded glyphs.
+#[derive(Clone, PartialEq)]
 pub enum GlyphSource {
     /// A partial run produced by nested pictures or COLR expansion.
     Run(GlyphRun),
@@ -669,6 +672,7 @@ impl GlyphSource {
 }
 
 /// A stage-1 draw or scope op: device-independent.
+#[derive(Clone, PartialEq)]
 pub enum Op {
     /// A shaped SDF instance (fill/stroke box paths, stroked lines, image
     /// draws).
@@ -748,6 +752,12 @@ pub enum Op {
         /// The run size.
         size: f32,
     },
+    /// An immutable picture and its placement in the enclosing recording.
+    BeginPicture {
+        picture: cherenkov::Picture,
+        local: Affine,
+        end: u32,
+    },
     /// Open a clip scope.
     BeginClip {
         /// The ambient transform (the clip's own `extra` is inside
@@ -767,8 +777,9 @@ pub enum Op {
         blend: BlendMode,
         /// The group's declared compositing space: members composite
         /// with each other in it, then the group blends onto the
-        /// backdrop in it.
-        space: BlendSpace,
+        /// backdrop in it. `None` resolves to the enclosing level's
+        /// space when the op lowers.
+        space: Option<BlendSpace>,
         /// Filter over the captured group.
         filter: Option<cherenkov::FilterId>,
         /// Op index of the matching `End` op.
@@ -788,7 +799,8 @@ pub enum Op {
 impl cherenkov::lowering::Operation for Op {
     fn end_mut(&mut self) -> Option<&mut u32> {
         match self {
-            Self::BeginClip { end, .. }
+            Self::BeginPicture { end, .. }
+            | Self::BeginClip { end, .. }
             | Self::BeginIsolate { end, .. }
             | Self::BeginShadow { end, .. } => Some(end),
             _ => None,
@@ -881,19 +893,34 @@ impl cherenkov::lowering::Compiler for Lowerer<'_> {
         group: &cherenkov::Group,
         isolate: bool,
     ) -> Result<Option<Op>, RenderError> {
+        // A declared space isolates: the content compiles before it knows
+        // the space of the level it will composite into, and an isolation
+        // in that same space composites exactly like a pass-through.
         Ok((isolate
             || group.filter.is_some()
             || group.opacity < 1.0
             || group.blend != BlendMode::Normal
-            || group.blend_space != BlendSpace::Linear)
-            .then_some(Op::BeginIsolate {
-                opacity: group.opacity,
-                blend: group.blend,
-                space: group.blend_space,
-                filter: group.filter,
-                end: 0,
-            }))
+            || group.blend_space.is_some())
+        .then_some(Op::BeginIsolate {
+            opacity: group.opacity,
+            blend: group.blend,
+            space: group.blend_space,
+            filter: group.filter,
+            end: 0,
+        }))
     }
+    fn picture(
+        &mut self,
+        picture: &cherenkov::Picture,
+        ambient: Affine,
+    ) -> Result<Option<Op>, RenderError> {
+        Ok(Some(Op::BeginPicture {
+            picture: picture.clone(),
+            local: ambient,
+            end: 0,
+        }))
+    }
+
     fn end(&mut self) -> Op {
         Op::End
     }

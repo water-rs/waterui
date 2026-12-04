@@ -15,9 +15,11 @@ default = []
 svg = ["dep:waterui-svg"]
 
 [dependencies]
+waterui-accessibility.workspace = true
 waterui-core.workspace = true
-waterui-graphics = { workspace = true, default-features = false }
-suiteki.workspace = true
+waterui-layout.workspace = true
+waterui-shape.workspace = true
+waterui-signal.workspace = true
 waterui-text.workspace = true
 waterui-svg = { workspace = true, optional = true }
 

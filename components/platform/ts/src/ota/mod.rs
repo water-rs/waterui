@@ -389,12 +389,13 @@ async fn fetch_bounded(url: &Url, size: u64) -> Result<Vec<u8>, FetchError> {
         return Err(exceeded(0));
     }
     let network = network(url);
-    let mut body = response.into_body();
+    let mut body = response.into_body().into_data_stream();
     let mut bytes = Vec::with_capacity(declared.and_then(|n| usize::try_from(n).ok()).unwrap_or(0));
     let mut received: u64 = 0;
     while let Some(chunk) = body.next().await {
         let chunk = chunk.map_err(|error| network(error.into()))?;
-        received += u64::try_from(chunk.len()).expect("a chunk's length fits in u64");
+        received += u64::try_from(chunk.len())
+            .expect("`usize` is at most 64 bits on every supported target, so a length fits a u64");
         if received > size {
             return Err(exceeded(received));
         }

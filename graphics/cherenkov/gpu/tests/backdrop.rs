@@ -1,17 +1,20 @@
 //! Backdrop groups: bounded f16 captures sampled by member layers.
 
+use std::error::Error;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
+
 use cherenkov::kurbo::{Affine, Circle, Ellipse, Rect, RoundedRect};
 use cherenkov::{__engine_fn as split_fn, __engine_test as split_test, __engine_wait as wait};
 use cherenkov::{
-    BackdropOuter, Bytes, Draw, Engine, FrameTime, Offscreen, OffscreenFormat, Pressure,
-    WorkingColor,
+    BackdropOuter, BackdropShaderSource, BackdropSpec, BackdropUnion, Bytes, Draw, Engine,
+    FrameTime, Next, Offscreen, OffscreenFormat, Pressure, RenderError, WorkingColor,
 };
 use cherenkov_gpu::{Gpu, GpuConfig};
+use cherenkov_oracle::F32Image;
 use cherenkov_oracle::metrics::{assert_f16_close, assert_images_match};
-
-#[path = "support/visual.rs"]
-mod visual;
-use visual::crop;
 
 fn pixel(readback: &cherenkov::Readback, x: usize, y: usize) -> [f32; 4] {
     let p = &readback.pixels[y * readback.width as usize + x];
@@ -85,10 +88,58 @@ fn unfiltered_member_samples_what_is_behind_it() -> Result<(), Box<dyn std::erro
 }
 }
 
+struct WakeSignal {
+    #[cfg(not(target_arch = "wasm32"))]
+    rx: mpsc::Receiver<()>,
+}
+
+fn wake_signal() -> (impl Fn() + Send + Sync + 'static, WakeSignal) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (tx, rx) = mpsc::channel();
+        (
+            move || {
+                let _ = tx.send(());
+            },
+            WakeSignal { rx },
+        )
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        (|| {}, WakeSignal {})
+    }
+}
+
+split_fn! {
+fn render_until_filters_ready(
+    engine: &Engine<Gpu>,
+    wake: &WakeSignal,
+    time: FrameTime,
+) -> Result<Next, RenderError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    while wake.rx.try_recv().is_ok() {}
+    let mut next = wait!(engine.render(time))?;
+    #[cfg(not(target_arch = "wasm32"))]
+    while engine.stats().filters_pending > 0 {
+        if matches!(next, Next::Idle) {
+            wake.rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("async filter setup should wake the surface");
+        }
+        while wake.rx.try_recv().is_ok() {}
+        next = engine.render(time)?;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = wake;
+    Ok(next)
+}
+}
+
 split_test! {
 fn blurred_backdrop_keeps_extended_range() -> Result<(), Box<dyn std::error::Error>> {
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
-    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), || {}))?;
+    let (wake, signal) = wake_signal();
+    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), wake))?;
     let group = surface.backdrop_group(
         filtrate::filters::GaussianBlur::new(4.0f32),
         cherenkov::CaptureScale::FULL,
@@ -110,7 +161,7 @@ fn blurred_backdrop_keeps_extended_range() -> Result<(), Box<dyn std::error::Err
             .clip(Rect::new(8.0, 8.0, 56.0, 56.0))
             .backdrop(group.sample());
     });
-    wait!(engine.render(FrameTime::now()))?;
+    wait!(render_until_filters_ready(&engine, &signal, FrameTime::now()))?;
     let readback = wait!(surface.readback())?;
     // HDR whites survive the capture, blur and sampling unclamped: the
     // blur's support stays inside the left half at x=16.
@@ -140,7 +191,8 @@ split_test! {
 /// with the group.
 fn filtered_group_reports_its_chain_targets() -> Result<(), Box<dyn std::error::Error>> {
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
-    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), || {}))?;
+    let (wake, signal) = wake_signal();
+    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), wake))?;
     let group = surface.backdrop_group(
         filtrate::filters::GaussianBlur::new(4.0f32),
         cherenkov::CaptureScale::FULL,
@@ -158,7 +210,7 @@ fn filtered_group_reports_its_chain_targets() -> Result<(), Box<dyn std::error::
             .clip(Rect::new(8.0, 8.0, 56.0, 56.0))
             .backdrop(group.sample());
     });
-    wait!(engine.render(FrameTime::now()))?;
+    wait!(render_until_filters_ready(&engine, &signal, FrameTime::now()))?;
     let memory = wait!(engine.memory())?;
     // footprint = ceil(4 * 4) = 16 → region (8-16..56+16) ∩ 0..64 = 64×64.
     // The chain holds an input/output pair at the capture's format plus
@@ -181,7 +233,8 @@ split_test! {
 /// the registry's io pair (#2765); the next frame recreates them.
 fn trim_drops_the_chain_targets() -> Result<(), Box<dyn std::error::Error>> {
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
-    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), || {}))?;
+    let (wake, signal) = wake_signal();
+    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), wake))?;
     let group = surface.backdrop_group(
         filtrate::filters::GaussianBlur::new(4.0f32),
         cherenkov::CaptureScale::FULL,
@@ -199,7 +252,7 @@ fn trim_drops_the_chain_targets() -> Result<(), Box<dyn std::error::Error>> {
             .clip(Rect::new(8.0, 8.0, 56.0, 56.0))
             .backdrop(group.sample());
     });
-    wait!(engine.render(FrameTime::now()))?;
+    wait!(render_until_filters_ready(&engine, &signal, FrameTime::now()))?;
     // footprint = ceil(4 * 4) = 16 → region (8-16..56+16) ∩ 0..64 = 64×64.
     // The io pair alone would be two targets; the blur's shared
     // intermediate puts the chain above it.
@@ -477,7 +530,8 @@ fn member_sample_is_attenuated_by_layer_opacity() -> Result<(), Box<dyn std::err
 // clip's coverage are both observable. `filter` gives the member a
 // red↔blue swap or an identity filter.
 fn render(engine: &Engine<Gpu>, opacity: f32, filter: Option<[f32; 12]>, blend: cherenkov::BlendMode) -> Result<cherenkov::Readback, Box<dyn std::error::Error>> {
-        let surface = wait!(engine.surface(Offscreen::new((32, 32), OffscreenFormat::LinearF16), || {}))?;
+        let (wake, signal) = wake_signal();
+        let surface = wait!(engine.surface(Offscreen::new((32, 32), OffscreenFormat::LinearF16), wake))?;
         let group = surface.backdrop_group(
             filtrate::filters::ColorMatrix(SWAP),
             cherenkov::CaptureScale::FULL,
@@ -515,7 +569,7 @@ fn render(engine: &Engine<Gpu>, opacity: f32, filter: Option<[f32; 12]>, blend: 
                 );
             }));
         });
-        wait!(engine.render(FrameTime::now()))?;
+        wait!(render_until_filters_ready(engine, &signal, FrameTime::now()))?;
         Ok(wait!(surface.readback())?)
     }
     }
@@ -1082,8 +1136,8 @@ fn far_members_take_two_regions() -> Result<(), Box<dyn std::error::Error>> {
     // the two single-member groups.
     for y in [0..96, 416..512] {
         assert_images_match(
-            &crop(&readback_a, 0..512, y.clone()),
-            &crop(&readback_b, 0..512, y),
+            &readback_a.crop(0..512, y.clone()),
+            &readback_b.crop(0..512, y),
         );
     }
     Ok(())
@@ -1317,7 +1371,8 @@ fn reduced_capture_composes_clip_only_levels_before_resolving()
 split_test! {
 fn reduced_blur_counts_its_footprint_in_capture_texels() -> Result<(), Box<dyn std::error::Error>> {
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
-    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), || {}))?;
+    let (wake, signal) = wake_signal();
+    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), wake))?;
     let half = cherenkov::CaptureScale::new(0.5)?;
     let group = surface.backdrop_group(filtrate::filters::GaussianBlur::new(2.0f32), half);
     let glass = surface.layer();
@@ -1337,7 +1392,7 @@ fn reduced_blur_counts_its_footprint_in_capture_texels() -> Result<(), Box<dyn s
             .clip(Rect::new(8.0, 8.0, 56.0, 56.0))
             .backdrop(group.sample());
     });
-    wait!(engine.render(FrameTime::now()))?;
+    wait!(render_until_filters_ready(&engine, &signal, FrameTime::now()))?;
     let readback = wait!(surface.readback())?;
     // σ = 2 texels is 4 device pixels: HDR whites survive the resolve,
     // blur and sampling unclamped, and the step blurs to its mean.
@@ -1480,7 +1535,8 @@ fn staged_resolves_share_the_surface_staging_texture() -> Result<(), Box<dyn std
         alloc_diag: Some(sink.clone()),
         ..Default::default()
     }))?;
-    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), || {}))?;
+    let (wake, signal) = wake_signal();
+    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), wake))?;
     let half = cherenkov::CaptureScale::new(0.5)?;
     // Each painted group's filter swaps the capture's red and blue
     // channels, so a missing composite or a zeroed staging changes the
@@ -1544,7 +1600,7 @@ fn staged_resolves_share_the_surface_staging_texture() -> Result<(), Box<dyn std
             .clip(Rect::new(8.0, 8.0, 24.0, 24.0))
             .backdrop(small.sample());
     });
-    wait!(engine.render(FrameTime::now()))?;
+    wait!(render_until_filters_ready(&engine, &signal, FrameTime::now()))?;
     assert!(engine.stats().frame.is_some(), "the frame drew");
     assert_eq!(staging_grows(&sink), vec![(0, 22 * 22 * 8)]);
     let readback = wait!(surface.readback())?;
@@ -1576,7 +1632,7 @@ fn staged_resolves_share_the_surface_staging_texture() -> Result<(), Box<dyn std
             .clip(Rect::new(4.0, 4.0, 60.0, 60.0))
             .backdrop(big.sample());
     });
-    wait!(engine.render(FrameTime::now()))?;
+    wait!(render_until_filters_ready(&engine, &signal, FrameTime::now()))?;
     assert!(engine.stats().frame.is_some(), "the frame drew");
     assert_eq!(staging_grows(&sink), vec![(22 * 22 * 8, 62 * 62 * 8)]);
     // Each painted member shows what its capture saw, permuted by the
@@ -1699,6 +1755,100 @@ fn sample_level_mixes_the_pyramid_trilinearly() -> Result<(), Box<dyn std::error
 }
 }
 
+/// One readback row from a `Linear` group's member and one from an
+/// `SrgbEncoded` group's.
+type EdgeRows = (Vec<[f32; 4]>, Vec<[f32; 4]>);
+
+split_fn! {
+/// A black | white edge at x = 32 under two groups blurred at capture
+/// `scale`, a `Linear` one sampled by rows 2..14 and an `SrgbEncoded` one
+/// by rows 38..62, far enough below that the first member's sample, which
+/// the second group's capture holds, stays outside its blur: columns
+/// 16..48 of row 8 and row 50 of the readback.
+fn blurred_edge_rows(
+    engine: &Engine<Gpu>,
+    scale: f32,
+) -> Result<EdgeRows, Box<dyn std::error::Error>> {
+    let (wake, signal) = wake_signal();
+    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), wake))?;
+    let blur = || filtrate::filters::GaussianBlur::new(2.0f32);
+    let spec = cherenkov::BackdropSpec::from(cherenkov::CaptureScale::new(scale)?);
+    let linear = surface.backdrop_group(blur(), spec);
+    let encoded = surface.backdrop_group(
+        blur(),
+        spec.blend_space(cherenkov::BlendSpace::SrgbEncoded),
+    );
+    let (a, b) = (surface.layer(), surface.layer());
+    surface.update(|tx| {
+        tx[surface.root()].content(surface.record(|r| {
+            r.fill(
+                Rect::new(0.0, 0.0, 32.0, 64.0),
+                WorkingColor::new([0.0, 0.0, 0.0, 1.0]),
+            );
+            r.fill(
+                Rect::new(32.0, 0.0, 64.0, 64.0),
+                WorkingColor::new([1.0, 1.0, 1.0, 1.0]),
+            );
+        }));
+        tx[surface.root()].push(&a);
+        tx[surface.root()].push(&b);
+        tx[&a]
+            .clip(Rect::new(8.0, 2.0, 56.0, 14.0))
+            .backdrop(linear.sample());
+        tx[&b]
+            .clip(Rect::new(8.0, 38.0, 56.0, 62.0))
+            .backdrop(encoded.sample());
+    });
+    wait!(render_until_filters_ready(engine, &signal, FrameTime::now()))?;
+    let readback = wait!(surface.readback())?;
+    let row = |y: usize| (16..48).map(|x| pixel(&readback, x, y)).collect();
+    Ok((row(8), row(50)))
+}
+}
+
+split_test! {
+/// An `SrgbEncoded` group averages encoded values: its capture resolve,
+/// blur and bilinear read run on encoded texels, so across a blurred
+/// black | white edge each of its pixels is the decoded mean of the
+/// encoded backdrop with the linear group's weights — `decode(L)` for the
+/// linear group's `L` — at full and at reduced capture scale. The linear
+/// group still averages linear light, so pixels mirrored about the edge
+/// sum to white.
+fn an_encoded_group_blurs_in_the_encoded_space() -> Result<(), Box<dyn std::error::Error>> {
+    let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
+    for scale in [1.0, 0.5] {
+        let (linear, encoded) = wait!(blurred_edge_rows(&engine, scale))?;
+        // Columns 16..48: the edge lies between indices 15 and 16.
+        for k in 0..16 {
+            let sum = linear[15 - k][0] + linear[16 + k][0];
+            // Two half-float writes, one per pixel of the pair.
+            assert_f16_close(&[sum], &[1.0], 2.0);
+        }
+        let expected: Vec<f32> = linear
+            .iter()
+            .flat_map(|p| {
+                let gray = cherenkov_oracle::color::srgb_decode(f64::from(p[0]));
+                #[expect(clippy::cast_possible_truncation, reason = "a decoded unit value")]
+                let gray = gray as f32;
+                [gray, gray, gray, 1.0]
+            })
+            .collect();
+        let actual: Vec<f32> = encoded.iter().flatten().copied().collect();
+        // The encoded route stores the capture and the blur's
+        // intermediates encoded (2.4 each) and writes the result once; the
+        // linear row it is checked against carries one more write, read
+        // through the decode (2.4).
+        assert_f16_close(&actual, &expected, 4.0f64.mul_add(2.4, 1.0));
+        // Two pixels into the black side the encoded mean is far darker.
+        assert!(
+            encoded[14][0] < linear[14][0] - 0.1,
+            "scale {scale}: {encoded:?}"
+        );
+    }
+    Ok(())
+}
+}
+
 split_test! {
 /// Under `ScratchFormat::Rgba8Unorm` the two staging slots serve
 /// different copy sources in one frame: a staged capture copying a part
@@ -1711,7 +1861,8 @@ fn staged_resolves_use_one_staging_per_format() -> Result<(), Box<dyn std::error
         alloc_diag: Some(sink.clone()),
         ..Default::default()
     }))?;
-    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), || {}))?;
+    let (wake, signal) = wake_signal();
+    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), wake))?;
     let identity = engine.filter(filtrate::filters::ColorMatrix([
         1.0_f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
     ]));
@@ -1778,7 +1929,7 @@ fn staged_resolves_use_one_staging_per_format() -> Result<(), Box<dyn std::error
             .clip(Rect::new(36.0, 36.0, 60.0, 60.0))
             .backdrop(scratch_group.sample());
     });
-    wait!(engine.render(FrameTime::now()))?;
+    wait!(render_until_filters_ready(&engine, &signal, FrameTime::now()))?;
     assert!(engine.stats().frame.is_some(), "the frame drew");
     // One grow per slot: the part-copying capture's f16 staging at
     // its 22² device rect, then the scratch-copying capture's rgba8
@@ -1967,7 +2118,8 @@ fn deep_level_reads_are_independent_of_the_other_members()
 -> Result<(), Box<dyn std::error::Error>> {
     split_fn! {
 fn render(engine: &Engine<Gpu>, with_plain: bool) -> Result<cherenkov::Readback, Box<dyn std::error::Error>> {
-        let surface = wait!(engine.surface(Offscreen::new((1024, 64), OffscreenFormat::LinearF16), || {}))?;
+        let (wake, signal) = wake_signal();
+        let surface = wait!(engine.surface(Offscreen::new((1024, 64), OffscreenFormat::LinearF16), wake))?;
         let spec = cherenkov::BackdropSpec::new(
             cherenkov::CaptureScale::new(0.25)?,
             cherenkov::CaptureLevels::new(5)?,
@@ -2001,7 +2153,7 @@ fn render(engine: &Engine<Gpu>, with_plain: bool) -> Result<cherenkov::Readback,
                     .backdrop(group.sample());
             }
         });
-        wait!(engine.render(FrameTime::now()))?;
+        wait!(render_until_filters_ready(engine, &signal, FrameTime::now()))?;
         Ok(wait!(surface.readback())?)
     }
     }
@@ -2009,10 +2161,7 @@ fn render(engine: &Engine<Gpu>, with_plain: bool) -> Result<cherenkov::Readback,
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
     let alone = wait!(render(&engine, false))?;
     let shared = wait!(render(&engine, true))?;
-    assert_images_match(
-        &crop(&alone, 600..840, 8..56),
-        &crop(&shared, 600..840, 8..56),
-    );
+    assert_images_match(&alone.crop(600..840, 8..56), &shared.crop(600..840, 8..56));
     Ok(())
 }
 }
@@ -3147,9 +3296,10 @@ fn masked_ancestor_isolation(
     mode: u32,
 ) -> Result<cherenkov::Readback, Box<dyn std::error::Error>> {
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
+    let (wake, signal) = wake_signal();
     let surface = wait!(engine.surface(
         Offscreen::new((48, 40), OffscreenFormat::LinearF32),
-        || {},
+        wake,
     ))?;
     let identity = engine.filter(filtrate::filters::ColorMatrix([
         1.0_f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
@@ -3228,7 +3378,7 @@ fn masked_ancestor_isolation(
             .backdrop(group.sample())
             .opacity(0.5f32);
     });
-    wait!(engine.render(FrameTime::now()))?;
+    wait!(render_until_filters_ready(&engine, &signal, FrameTime::now()))?;
     Ok(wait!(surface.readback())?)
 }
 }
@@ -3812,6 +3962,780 @@ fn a_member_inside_the_anchors_blended_child_is_unsupported() -> Result<(), Box<
         ),
         "unexpected result {result:?}"
     );
+    Ok(())
+}
+}
+
+/// The capture the `backdrop_sample_blur` tests read, a 256×160 grid of
+/// values exact in `f16`: a grid of 4-texel lines on an 8-texel pitch
+/// (x < 64), flat 0.25 (64..128) and 0.75 (128..192) with step edges
+/// between the zones, and past x = 192 a three-texel stripe period over the
+/// top half (y < 80) with a flat 0.5 below it.
+fn blur_capture(x: usize, y: usize) -> f64 {
+    if x < 64 {
+        f64::from(u8::from(x % 8 < 4 || y % 8 < 4))
+    } else if x < 128 {
+        0.25
+    } else if x < 192 {
+        0.75
+    } else if y < STRIPE_ROWS {
+        f64::from(u8::from(!x.is_multiple_of(3)))
+    } else {
+        0.5
+    }
+}
+
+const BLUR_SIZE: (usize, usize) = (256, 160);
+/// The first column of [`blur_capture`]'s stripe zone.
+const STRIPE_COLUMN: usize = 192;
+/// The stripe zone's height.
+const STRIPE_ROWS: usize = 80;
+/// The tolerance of a blurred read over band-limited content (step edges,
+/// flat zones, the grid of period 8): 2% of the capture's unit contrast.
+const BAND_LIMITED: f64 = 0.02;
+/// The tolerance where a pixel's kernel reaches the period-3 stripes: the
+/// reduction kernel leaks 3.1% of that frequency (f = 1/3 cycles per
+/// texel) into level 1, times the read's response there, plus the
+/// reference's own residual on a contrast-1 pattern.
+const STRIPED: f64 = 0.05;
+
+/// A 5-level Gaussian pyramid over [`blur_capture`], read per pixel by
+/// `shader` with `params`: the whole-surface member's readback.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the capture's size is 256×160"
+)]
+fn render_blur_capture(
+    engine: &Engine<Gpu>,
+    shader: &cherenkov::BackdropShader,
+    params: Vec<f32>,
+    pyramid: cherenkov::CapturePyramid,
+) -> Result<cherenkov::Readback, Box<dyn std::error::Error>> {
+    let surface = wait!(engine.surface(
+        Offscreen::new(
+            (BLUR_SIZE.0 as u32, BLUR_SIZE.1 as u32),
+            OffscreenFormat::LinearF16
+        ),
+        || {}
+    ))?;
+    let spec = cherenkov::BackdropSpec::new(
+        cherenkov::CaptureScale::FULL,
+        cherenkov::CaptureLevels::new(5)?,
+    )
+    .pyramid(pyramid);
+    let group = surface.backdrop_group_unfiltered(spec);
+    let member = surface.layer();
+    surface.update(|tx| {
+        tx[surface.root()].content(surface.record(|r| {
+            let gray = |v: f32| WorkingColor::new([v, v, v, 1.0]);
+            r.fill(Rect::new(0.0, 0.0, 256.0, 160.0), gray(0.0));
+            r.fill(Rect::new(64.0, 0.0, 128.0, 160.0), gray(0.25));
+            r.fill(Rect::new(128.0, 0.0, 192.0, 160.0), gray(0.75));
+            r.fill(Rect::new(192.0, 80.0, 256.0, 160.0), gray(0.5));
+            for i in 0..8u8 {
+                let x = f64::from(i) * 8.0;
+                r.fill(Rect::new(x, 0.0, x + 4.0, 160.0), gray(1.0));
+            }
+            for j in 0..20u8 {
+                let y = f64::from(j) * 8.0;
+                r.fill(Rect::new(0.0, y, 64.0, y + 4.0), gray(1.0));
+            }
+            for x in (192..256u16).filter(|x| x % 3 != 0) {
+                let x = f64::from(x);
+                r.fill(Rect::new(x, 0.0, x + 1.0, 80.0), gray(1.0));
+            }
+        }));
+        tx[surface.root()].push(&member);
+        tx[&member]
+            .clip(Rect::new(0.0, 0.0, 256.0, 160.0))
+            .backdrop(group.sample_with(shader.effect(params)));
+    });
+    wait!(engine.render(FrameTime::now()))?;
+    Ok(wait!(surface.readback())?)
+}
+
+/// `erf` in `f64`: the Maclaurin series, whose cancellation at |x| < 4
+/// leaves far more than the reference needs; beyond that `erfc < 2e-8`.
+fn erf(x: f64) -> f64 {
+    if x.abs() >= 4.0 {
+        return x.signum();
+    }
+    let (mut term, mut sum) = (x, x);
+    for n in 1..80 {
+        let n = f64::from(n);
+        term *= -x * x / n;
+        sum += term / 2.0f64.mul_add(n, 1.0);
+    }
+    sum * 2.0 / std::f64::consts::PI.sqrt()
+}
+
+/// `H(x) = x·Φ(x / s) + s·ϕ(x / s)`, the second antiderivative of the
+/// Gaussian of deviation `s` (`max(x, 0)` for `s² ≤ 0`), in `f64`.
+fn gaussian_h(x: f64, variance: f64) -> f64 {
+    if variance <= 0.0 {
+        return x.max(0.0);
+    }
+    let s = variance.sqrt();
+    let z = x / s;
+    let cdf = f64::midpoint(1.0, erf(z / std::f64::consts::SQRT_2));
+    let pdf = (-0.5 * z * z).exp() / (2.0 * std::f64::consts::PI).sqrt();
+    s.mul_add(pdf, x * cdf)
+}
+
+/// Per output pixel `p` along one axis of `len` texels, the weight of each
+/// texel `t` in the bilinearly interpolated capture convolved with a
+/// Gaussian of variance `variance` (`sigma² − 1/6`; the bilinear weights
+/// when it is not positive), centred at `p + 0.5 + offset` (texel `t`
+/// spans `[t, t + 1)`, its centre at `t + 0.5`). A texel's weight is the
+/// second difference of `H` at unit spacing, `F(t) − F(t − 1)` with
+/// `F(t) = H(t + 1 − c) − H(t − c)` for `c = p + offset`, the first and
+/// last texels extending to infinity (clamp to edge): `F(0)` and
+/// `1 − F(len − 2)`.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "texel indices are below 256, exact in f64"
+)]
+fn gaussian_weights(len: usize, variance: f64, offset: f64) -> Vec<Vec<f64>> {
+    (0..len)
+        .map(|p| {
+            let c = p as f64 + offset;
+            let f = |t: usize| {
+                gaussian_h(t as f64 + 1.0 - c, variance) - gaussian_h(t as f64 - c, variance)
+            };
+            (0..len)
+                .map(|t| {
+                    if t == 0 {
+                        f(0)
+                    } else if t + 1 == len {
+                        1.0 - f(t - 1)
+                    } else {
+                        f(t) - f(t - 1)
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// [`blur_capture`] under `backdrop_sample_blur`'s contract in `f64`: the
+/// capture bilinearly interpolated, convolved with a Gaussian of variance
+/// `max(sigma² − 1/6, 0)` texels² per axis (bilinear interpolation alone
+/// has variance 1/6), at the pixel centres shifted by `offset`.
+fn reference_blur(sigma: f64, offset: (f64, f64)) -> Vec<Vec<f64>> {
+    let (w, h) = BLUR_SIZE;
+    let variance = sigma.mul_add(sigma, -(1.0 / 6.0));
+    let wx = gaussian_weights(w, variance, offset.0);
+    let wy = gaussian_weights(h, variance, offset.1);
+    // Horizontal pass: `rows[t_y][x]`.
+    let rows: Vec<Vec<f64>> = (0..h)
+        .map(|ty| {
+            (0..w)
+                .map(|x| (0..w).map(|tx| blur_capture(tx, ty) * wx[x][tx]).sum())
+                .collect()
+        })
+        .collect();
+    (0..h)
+        .map(|y| {
+            (0..w)
+                .map(|x| (0..h).map(|ty| rows[ty][x] * wy[y][ty]).sum())
+                .collect()
+        })
+        .collect()
+}
+
+/// How far from the sample point (level-0 texels) a `backdrop_sample_blur`
+/// of deviation `sigma` over a pyramid reads: `4.5 · 2^k` for the deepest
+/// level `k` the read takes, the deepest with `V(k) + 4^k / 6 ≤ sigma²`
+/// (level 0 below that), among the five levels the pyramid keeps.
+fn blur_footprint(sigma: f64) -> f64 {
+    let v = sigma * sigma;
+    let k = (0.5 * (12.0f64.mul_add(v, 5.0) / 7.0).log2())
+        .floor()
+        .clamp(0.0, 4.0);
+    4.5 * k.exp2()
+}
+
+/// The pixel margin a comparison skips at the surface edge for `sigma`: the
+/// Gaussian's `3σ` plus the read's footprint, so no compared pixel's
+/// kernel reaches a level's clamped edge texel.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the margin is a small positive pixel count"
+)]
+fn blur_margin(sigma: f64) -> usize {
+    3.0f64.mul_add(sigma, blur_footprint(sigma)).ceil() as usize
+}
+
+/// The most a pixel exceeds its tolerance by: `(excess, error, at)` over
+/// every pixel and channel at least `margin` pixels from the surface edge,
+/// `tolerance(x, y)` the allowed `|readback − expected|` there (`expected`
+/// is the gray value; the capture is opaque). A non-positive excess means
+/// every pixel is within its tolerance.
+fn max_blur_excess(
+    readback: &cherenkov::Readback,
+    expected: &[Vec<f64>],
+    margin: usize,
+    tolerance: impl Fn(usize, usize) -> f64,
+) -> (f64, f64, (usize, usize)) {
+    let mut worst = (f64::NEG_INFINITY, 0.0, (0, 0));
+    for (y, row) in expected.iter().enumerate() {
+        for (x, &e) in row.iter().enumerate() {
+            if x < margin || y < margin || x + margin >= row.len() || y + margin >= expected.len() {
+                continue;
+            }
+            let p = pixel(readback, x, y);
+            let err = (0..3)
+                .map(|c| (f64::from(p[c]) - e).abs())
+                .chain([(f64::from(p[3]) - 1.0).abs()])
+                .fold(0.0, f64::max);
+            let excess = err - tolerance(x, y);
+            if excess > worst.0 {
+                worst = (excess, err, (x, y));
+            }
+        }
+    }
+    worst
+}
+
+split_test! {
+/// `backdrop_sample_blur(q, sigma)` over a Gaussian pyramid against its
+/// contract computed independently in `f64` (`reference_blur`): the
+/// capture, bilinearly interpolated, convolved with a Gaussian of variance
+/// `max(sigma² − 1/6, 0)` with unbounded support. `sigma` 0 — equal to
+/// `backdrop_sample` —, the bilinear range (σ ≤ 1/√6 ≈ 0.41), single-level
+/// reads on levels 0 to 3 (σ = 0.5, 1.0, 1.3 on level 0, 2.0 on level 1,
+/// 4.5 on level 2, 9.0 on level 3), the cross-fades into levels 1 to 3
+/// (σ = 1.4, 1.5, 1.7; 3.0, 3.3; 6.5) and the clamp
+/// `sqrt(V(4) + (23/12)·256)` ≈ 24.43 (past which the read must not
+/// change), at pixel centres, at a fractional offset and at a half-texel
+/// offset. A level `k` read touches texels `4.5·2^k` away, so the
+/// comparison skips the pixels within `3σ` plus that footprint of the
+/// surface edge.
+fn sample_blur_matches_a_true_gaussian() -> Result<(), Box<dyn std::error::Error>> {
+    let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
+    let blur = engine.backdrop_shader(cherenkov::BackdropShaderSource::wgsl(
+        "fn backdrop_effect(px: BackdropPixel, params: array<vec4<f32>, 16>) -> vec4<f32> {
+            return backdrop_sample_blur(px.p + params[0].yz, params[0].x);
+        }",
+    ))?;
+    let plain = engine.backdrop_shader(cherenkov::BackdropShaderSource::wgsl(
+        "fn backdrop_effect(px: BackdropPixel, params: array<vec4<f32>, 16>) -> vec4<f32> {
+            return backdrop_sample(px.p + params[0].yz);
+        }",
+    ))?;
+    let gaussian = cherenkov::CapturePyramid::Gaussian;
+    // The capture the reference is computed over is the one on screen.
+    let capture = render_blur_capture(&engine, &plain, vec![0.0, 0.0, 0.0], gaussian)?;
+    for y in 0..BLUR_SIZE.1 {
+        for x in 0..BLUR_SIZE.0 {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "the capture's values are exact in f16"
+            )]
+            let v = blur_capture(x, y) as f32;
+            assert_pixel(pixel(&capture, x, y), [v, v, v, 1.0], 1e-3);
+        }
+    }
+    // `sigma = 0` is the bilinear read `backdrop_sample` makes, at pixel
+    // centres and between them.
+    for offset in [[0.0, 0.0], [0.37, -0.21]] {
+        let want = render_blur_capture(&engine, &plain, vec![0.0, offset[0], offset[1]], gaussian)?;
+        let got = render_blur_capture(&engine, &blur, vec![0.0, offset[0], offset[1]], gaussian)?;
+        for y in 0..BLUR_SIZE.1 {
+            for x in 0..BLUR_SIZE.0 {
+                assert_pixel(pixel(&got, x, y), pixel(&want, x, y), 1e-3);
+            }
+        }
+    }
+    // The two tolerances are fixed, neither adjusted to a case.
+    let sigmas = [
+        0.3f32, 0.5, 1.0, 1.3, 1.4, 1.5, 1.7, 2.0, 3.0, 3.3, 4.5, 6.5, 9.0,
+    ];
+    let offsets = [(0.0f32, 0.0f32), (0.37, -0.21), (0.5, 0.5)];
+    let cases = sigmas
+        .into_iter()
+        .flat_map(|sigma| offsets.into_iter().map(move |offset| (sigma, offset)));
+    let mut failures = Vec::new();
+    for (sigma, offset) in cases {
+        let readback = render_blur_capture(
+            &engine,
+            &blur,
+            vec![sigma, offset.0, offset.1],
+            gaussian,
+        )?;
+        let reference = reference_blur(
+            f64::from(sigma),
+            (f64::from(offset.0), f64::from(offset.1)),
+        );
+        let margin = blur_margin(f64::from(sigma));
+        // A pixel whose kernel (`margin` texels) reaches the stripe zone.
+        let tolerance = |x: usize, y: usize| {
+            if x + margin >= STRIPE_COLUMN && y < STRIPE_ROWS + margin {
+                STRIPED
+            } else {
+                BAND_LIMITED
+            }
+        };
+        let (excess, error, at) = max_blur_excess(&readback, &reference, margin, tolerance);
+        if excess > 0.0 {
+            failures.push(format!(
+                "sigma {sigma} offset {offset:?}: error {error} at {at:?} exceeds its tolerance {}",
+                tolerance(at.0, at.1)
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    // Past the clamp `sqrt(V(4) + (23/12)·256)` ≈ 24.43 the read holds.
+    let reach = render_blur_capture(&engine, &blur, vec![24.5, 0.0, 0.0], gaussian)?;
+    let beyond = render_blur_capture(&engine, &blur, vec![40.0, 0.0, 0.0], gaussian)?;
+    for y in 0..BLUR_SIZE.1 {
+        for x in 0..BLUR_SIZE.0 {
+            assert_pixel(pixel(&beyond, x, y), pixel(&reach, x, y), 1e-3);
+        }
+    }
+    Ok(())
+}
+}
+
+split_test! {
+/// `backdrop_sample_blur` is defined only on a Gaussian pyramid: a shader
+/// reaching it fails the frame when it composites over a Box group, and
+/// the same shader renders over a Gaussian one.
+fn sample_blur_over_a_box_group_fails_the_frame() -> Result<(), Box<dyn std::error::Error>> {
+    let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
+    let shader = engine.backdrop_shader(cherenkov::BackdropShaderSource::wgsl(
+        "fn blurred(q: vec2<f32>) -> vec4<f32> {
+            return backdrop_sample_blur(q, 2.0);
+        }
+        fn backdrop_effect(px: BackdropPixel, params: array<vec4<f32>, 16>) -> vec4<f32> {
+            return blurred(px.p);
+        }",
+    ))?;
+    for (pyramid, ok) in [
+        (cherenkov::CapturePyramid::Box, false),
+        (cherenkov::CapturePyramid::Gaussian, true),
+    ] {
+        let surface = wait!(engine.surface(Offscreen::new((32, 32), OffscreenFormat::LinearF16), || {}))?;
+        let spec = cherenkov::BackdropSpec::new(
+            cherenkov::CaptureScale::FULL,
+            cherenkov::CaptureLevels::new(3)?,
+        )
+        .pyramid(pyramid);
+        let group = surface.backdrop_group_unfiltered(spec);
+        let member = surface.layer();
+        surface.update(|tx| {
+            tx[surface.root()].content(surface.record(|r| {
+                r.fill(
+                    Rect::new(0.0, 0.0, 32.0, 32.0),
+                    WorkingColor::new([1.0, 0.0, 0.0, 1.0]),
+                );
+            }));
+            tx[surface.root()].push(&member);
+            tx[&member]
+                .clip(Rect::new(0.0, 0.0, 32.0, 32.0))
+                .backdrop(group.sample_with(shader.effect(Vec::new())));
+        });
+        let result = wait!(engine.render(FrameTime::now()));
+        if ok {
+            result?;
+        } else {
+            assert!(
+                matches!(
+                    &result,
+                    Err(cherenkov::RenderError::Render(message))
+                        if message.contains("backdrop_sample_blur") && message.contains("Box")
+                ),
+                "unexpected result {result:?}"
+            );
+        }
+    }
+    Ok(())
+}
+}
+
+/// The left half of a 64 × 64 surface red, the right half blue.
+fn red_and_blue(r: &mut cherenkov::Recorder) {
+    r.fill(
+        Rect::new(0.0, 0.0, 32.0, 64.0),
+        WorkingColor::new([1.0, 0.0, 0.0, 1.0]),
+    );
+    r.fill(
+        Rect::new(32.0, 0.0, 64.0, 64.0),
+        WorkingColor::new([0.0, 0.0, 1.0, 1.0]),
+    );
+}
+
+/// A layer over [`red_and_blue`] holding a green panel and a member of a
+/// blurring group, with the handles that keep them alive.
+struct FadedGlass {
+    layer: cherenkov::Layer,
+    _glass: cherenkov::Layer,
+    _group: cherenkov::BackdropGroup,
+}
+
+/// [`FadedGlass`] on `surface`, the layer at `fade`'s opacity; with no
+/// `fade` the layer is left out.
+fn faded_glass(surface: &cherenkov::Surface<Gpu>, fade: Option<f32>) -> FadedGlass {
+    let group = surface.backdrop_group(
+        filtrate::filters::GaussianBlur::new(3.0f32),
+        cherenkov::CaptureScale::FULL,
+    );
+    let layer = surface.layer();
+    let glass = surface.layer();
+    surface.update(|tx| {
+        tx[surface.root()].content(surface.record(red_and_blue));
+        if let Some(opacity) = fade {
+            tx[surface.root()].push(&layer);
+            tx[&layer]
+                .opacity(opacity)
+                .push(&glass)
+                .content(surface.record(|r| {
+                    r.fill(
+                        Rect::new(4.0, 4.0, 60.0, 20.0),
+                        WorkingColor::new([0.0, 1.0, 0.0, 1.0]),
+                    );
+                }));
+            tx[&glass]
+                .clip(Rect::new(8.0, 24.0, 56.0, 56.0))
+                .backdrop(group.sample());
+        }
+    });
+    FadedGlass {
+        layer,
+        _glass: glass,
+        _group: group,
+    }
+}
+
+split_fn! {
+/// [`faded_glass`] rendered alone on an engine of its own: its image and
+/// the passes its frame recorded.
+fn faded_glass_reference(fade: Option<f32>) -> Result<(cherenkov::Readback, u32), Box<dyn std::error::Error>> {
+    let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
+    let (wake, signal) = wake_signal();
+    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), wake))?;
+    let _scene = faded_glass(&surface, fade);
+    wait!(render_until_filters_ready(&engine, &signal, FrameTime::now()))?;
+    let passes = engine.stats().passes;
+    Ok((wait!(surface.readback())?, passes))
+}
+}
+
+split_test! {
+/// A layer at opacity 0 draws nothing beneath it, its member's capture
+/// included, and shows again when its opacity rises.
+fn a_layer_at_opacity_zero_skips_its_content_and_its_captures() -> Result<(), Box<dyn std::error::Error>> {
+    let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
+    let (wake, signal) = wake_signal();
+    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), wake))?;
+    let scene = faded_glass(&surface, Some(0.0));
+    for opacity in [0.0_f32, 0.5, 0.0, 1.0] {
+        surface.update(|tx| {
+            tx[&scene.layer].opacity(opacity);
+        });
+        wait!(render_until_filters_ready(&engine, &signal, FrameTime::now()))?;
+        let passes = engine.stats().passes;
+        let actual = wait!(surface.readback())?;
+        // At opacity 0 the reference has no faded layer.
+        let (expected, reference_passes) =
+            wait!(faded_glass_reference((opacity > 0.0).then_some(opacity)))?;
+        assert_images_match(&F32Image::from(expected), &F32Image::from(actual));
+        if opacity == 0.0 {
+            assert_eq!(passes, reference_passes, "a hidden layer captures nothing");
+        }
+    }
+    Ok(())
+}
+}
+
+split_fn! {
+/// Two members of one blurring group: the first, at the top, under a
+/// layer at opacity 0 when `hidden`, else left out; the second shown.
+fn hidden_capture_point(hidden: bool) -> Result<cherenkov::Readback, Box<dyn std::error::Error>> {
+    let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
+    let (wake, signal) = wake_signal();
+    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), wake))?;
+    let group = surface.backdrop_group(
+        filtrate::filters::GaussianBlur::new(3.0f32),
+        cherenkov::CaptureScale::FULL,
+    );
+    let fade = surface.layer();
+    let first = surface.layer();
+    let second = surface.layer();
+    surface.update(|tx| {
+        tx[surface.root()].content(surface.record(red_and_blue));
+        if hidden {
+            tx[surface.root()].push(&fade);
+            tx[&fade].opacity(0.0_f32).push(&first);
+            tx[&first]
+                .clip(Rect::new(4.0, 4.0, 60.0, 20.0))
+                .backdrop(group.sample());
+        }
+        tx[surface.root()].push(&second);
+        tx[&second]
+            .clip(Rect::new(8.0, 32.0, 56.0, 56.0))
+            .backdrop(group.sample());
+    });
+    wait!(render_until_filters_ready(&engine, &signal, FrameTime::now()))?;
+    Ok(wait!(surface.readback())?)
+}
+}
+
+split_test! {
+/// A hidden member that is its group's capture point still captures for
+/// a later member that shows.
+fn a_hidden_capture_point_still_captures_for_a_shown_member() -> Result<(), Box<dyn std::error::Error>> {
+    let shown = wait!(hidden_capture_point(false))?;
+    // The shown member samples the blurred backdrop: the red and blue
+    // halves mix across its middle.
+    let mixed = pixel(&shown, 32, 44);
+    assert!(mixed[0] > 0.2 && mixed[2] > 0.2, "pixel {mixed:?}");
+    let hidden = wait!(hidden_capture_point(true))?;
+    assert_images_match(&F32Image::from(shown), &F32Image::from(hidden));
+    Ok(())
+}
+}
+
+split_test! {
+/// Union members query adjacent siblings' SDF, outward unit normal, and
+/// optional emission via `backdrop_sibling_count`, `backdrop_sibling_index`,
+/// and `backdrop_sibling`, skipping `self_idx` and guarding out-of-bounds.
+fn backdrop_sibling_reads_adjacent_emitting_member_sdf_normal_and_emission() -> Result<(), Box<dyn Error>> {
+    let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
+    let shader = engine.backdrop_shader(BackdropShaderSource::wgsl(
+        "fn backdrop_effect(px: BackdropPixel, params: array<vec4<f32>, 16>) -> vec4<f32> {
+            let n = backdrop_sibling_count();
+            let self_idx = backdrop_sibling_index();
+            let oob = backdrop_sibling(n, px.p);
+            if n != 2u || oob.sdf != 0.0 || oob.normal.x != 0.0 || oob.normal.y != 0.0
+                || any(oob.emission != vec4<f32>(0.0)) {
+                return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+            }
+            for (var i = 0u; i < n; i = i + 1u) {
+                if i == self_idx {
+                    continue;
+                }
+                let sib = backdrop_sibling(i, px.p);
+                if params[0].x > 0.5 {
+                    return vec4<f32>(sib.emission.rgb, max(sib.emission.a, 1.0));
+                }
+                if abs(sib.emission.a - select(1.0, 0.0, self_idx == 1u)) > 0.001 {
+                    return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+                }
+                return vec4<f32>(
+                    sib.sdf / 20.0,
+                    sib.normal.x * 0.5 + 0.5,
+                    sib.normal.y * 0.5 + 0.5,
+                    1.0,
+                );
+            }
+            return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+        }",
+    ))?;
+    let surface = wait!(engine.surface(Offscreen::new((48, 32), OffscreenFormat::LinearF32), || {}))?;
+    let group = surface.backdrop_group_unfiltered(
+        BackdropSpec::FULL
+            .union(BackdropUnion::new(20.0).expect("union")),
+    );
+    let a = surface.layer();
+    let b = surface.layer();
+    let emit = [0.25, 0.5, 0.75, 1.0];
+    surface.update(|tx| {
+        tx[surface.root()].content(surface.record(|r| {
+            r.fill(
+                Rect::new(0.0, 0.0, 48.0, 32.0),
+                WorkingColor::new([0.0, 0.0, 0.0, 0.0]),
+            );
+        }));
+        tx[surface.root()].push(&a);
+        tx[&a]
+            .clip(Rect::new(4.0, 8.0, 20.0, 24.0))
+            .backdrop(group.sample_with(shader.effect(vec![0.0])));
+        tx[surface.root()].push(&b);
+        tx[&b]
+            .clip(Rect::new(26.0, 8.0, 42.0, 24.0))
+            .backdrop(group.sample_with(shader.effect(vec![0.0])).emission(emit));
+    });
+    wait!(engine.render(FrameTime::now()))?;
+    let readback = wait!(surface.readback())?;
+    // Pixel (16.5, 16.5) inside `a`: `b` sits at x = [26..42], so sdf = +9.5, normal = (-1, 0).
+    let pa = pixel(&readback, 16, 16);
+    assert!(pa[0].mul_add(20.0, -9.5).abs() <= 0.01, "a->b sdf {}, expected 9.5", pa[0] * 20.0);
+    assert!((pa[1].mul_add(2.0, -1.0) + 1.0).abs() <= 0.01, "a->b normal.x {}", pa[1].mul_add(2.0, -1.0));
+    assert!(pa[2].mul_add(2.0, -1.0).abs() <= 0.01, "a->b normal.y {}", pa[2].mul_add(2.0, -1.0));
+    // Pixel (34.5, 16.5) inside `b`: `a` sits at x = [4..20], so sdf = +14.5, normal = (+1, 0).
+    let pb = pixel(&readback, 34, 16);
+    assert!(pb[0].mul_add(20.0, -14.5).abs() <= 0.01, "b->a sdf {}, expected 14.5", pb[0] * 20.0);
+    assert!((pb[1].mul_add(2.0, -1.0) - 1.0).abs() <= 0.01, "b->a normal.x {}", pb[1].mul_add(2.0, -1.0));
+    assert!(pb[2].mul_add(2.0, -1.0).abs() <= 0.01, "b->a normal.y {}", pb[2].mul_add(2.0, -1.0));
+
+    surface.update(|tx| {
+        tx[&a].backdrop(group.sample_with(shader.effect(vec![1.0])));
+        tx[&b].backdrop(group.sample_with(shader.effect(vec![1.0])).emission(emit));
+    });
+    wait!(engine.render(FrameTime::now()))?;
+    let emit_readback = wait!(surface.readback())?;
+    let ea = pixel(&emit_readback, 16, 16);
+    for (c, (actual, expected)) in ea[..3].iter().zip(&emit[..3]).enumerate() {
+        assert!((actual - expected).abs() <= 0.002, "channel {c}: {actual} vs {expected}");
+    }
+    let eb = pixel(&emit_readback, 34, 16);
+    for (c, actual) in eb[..3].iter().enumerate() {
+        assert!(actual.abs() <= 0.002, "non-emitting sibling channel {c}: {actual}");
+    }
+    Ok(())
+}
+}
+
+split_test! {
+/// Without a union (including a lone `outer` member) `backdrop_sibling_count`
+/// returns `0u` and `backdrop_sibling` returns zero; in a union with no
+/// emission set, every sibling reports zero emission.
+fn backdrop_sibling_non_union_and_non_emitting_union_return_zero() -> Result<(), Box<dyn Error>> {
+    let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
+    let non_union_shader = engine.backdrop_shader(BackdropShaderSource::wgsl(
+        "fn backdrop_effect(px: BackdropPixel, params: array<vec4<f32>, 16>) -> vec4<f32> {
+            let s = backdrop_sibling(0u, px.p);
+            if backdrop_sibling_count() == 0u && backdrop_sibling_index() == 0u
+                && s.sdf == 0.0 && all(s.normal == vec2<f32>(0.0))
+                && all(s.emission == vec4<f32>(0.0)) {
+                return vec4<f32>(0.0, 1.0, 0.0, 1.0);
+            }
+            return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+        }",
+    ))?;
+    let union_shader = engine.backdrop_shader(BackdropShaderSource::wgsl(
+        "fn backdrop_effect(px: BackdropPixel, params: array<vec4<f32>, 16>) -> vec4<f32> {
+            if backdrop_sibling_count() != 2u || backdrop_sibling_index() != 0u {
+                return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+            }
+            let sib = backdrop_sibling(1u, px.p);
+            if sib.sdf > 0.0 && all(sib.emission == vec4<f32>(0.0)) {
+                return vec4<f32>(0.0, 1.0, 0.0, 1.0);
+            }
+            return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+        }",
+    ))?;
+    let surface = wait!(engine.surface(Offscreen::new((48, 32), OffscreenFormat::LinearF32), || {}))?;
+    let solo_group = surface.backdrop_group_unfiltered(BackdropSpec::FULL);
+    let union_group = surface.backdrop_group_unfiltered(
+        BackdropSpec::FULL
+            .union(BackdropUnion::new(20.0).expect("union")),
+    );
+    let solo = surface.layer();
+    let u0 = surface.layer();
+    let u1 = surface.layer();
+    surface.update(|tx| {
+        tx[surface.root()].content(surface.record(|r| {
+            r.fill(
+                Rect::new(0.0, 0.0, 48.0, 32.0),
+                WorkingColor::new([0.0, 0.0, 0.0, 0.0]),
+            );
+        }));
+        tx[surface.root()].push(&solo);
+        tx[&solo]
+            .clip(Rect::new(4.0, 4.0, 16.0, 16.0))
+            .backdrop(
+                solo_group
+                    .sample_with(non_union_shader.effect(Vec::new()))
+                    .outer(BackdropOuter::new(2.0).expect("outer")),
+            );
+        tx[surface.root()].push(&u0);
+        tx[&u0]
+            .clip(Rect::new(4.0, 20.0, 20.0, 30.0))
+            .backdrop(union_group.sample_with(union_shader.effect(Vec::new())));
+        tx[surface.root()].push(&u1);
+        tx[&u1]
+            .clip(Rect::new(26.0, 20.0, 42.0, 30.0))
+            .backdrop(union_group.sample());
+    });
+    wait!(engine.render(FrameTime::now()))?;
+    let readback = wait!(surface.readback())?;
+    let p_solo = pixel(&readback, 10, 10);
+    assert!((p_solo[1] - 1.0).abs() <= 0.002 && p_solo[0].abs() <= 0.002, "solo {p_solo:?}");
+    let p_union = pixel(&readback, 12, 25);
+    assert!((p_union[1] - 1.0).abs() <= 0.002 && p_union[0].abs() <= 0.002, "union {p_union:?}");
+    Ok(())
+}
+}
+
+split_test! {
+/// Changing a sibling's `emission` marks the sibling run dirty so adjacent
+/// members re-render without any edit to their own layer.
+fn backdrop_sibling_emission_change_rerenders_sibling() -> Result<(), Box<dyn Error>> {
+    let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
+    let shader = engine.backdrop_shader(BackdropShaderSource::wgsl(
+        "fn backdrop_effect(px: BackdropPixel, params: array<vec4<f32>, 16>) -> vec4<f32> {
+            let sib = backdrop_sibling(1u, px.p);
+            return vec4<f32>(sib.emission.rgb, 1.0);
+        }",
+    ))?;
+    let surface = wait!(engine.surface(Offscreen::new((48, 32), OffscreenFormat::LinearF32), || {}))?;
+    let group = surface.backdrop_group_unfiltered(
+        BackdropSpec::FULL
+            .union(BackdropUnion::new(20.0).expect("union")),
+    );
+    let a = surface.layer();
+    let b = surface.layer();
+    surface.update(|tx| {
+        tx[surface.root()].content(surface.record(|r| {
+            r.fill(
+                Rect::new(0.0, 0.0, 48.0, 32.0),
+                WorkingColor::new([0.0, 0.0, 0.0, 0.0]),
+            );
+        }));
+        tx[surface.root()].push(&a);
+        tx[&a]
+            .clip(Rect::new(4.0, 8.0, 20.0, 24.0))
+            .backdrop(group.sample_with(shader.effect(Vec::new())));
+        tx[surface.root()].push(&b);
+        tx[&b]
+            .clip(Rect::new(26.0, 8.0, 42.0, 24.0))
+            .backdrop(group.sample());
+    });
+    wait!(engine.render(FrameTime::now()))?;
+    let first = wait!(surface.readback())?;
+    assert!(pixel(&first, 12, 16)[0].abs() <= 0.002, "initial pixel {:?}", pixel(&first, 12, 16));
+
+    let next_emit = [0.6, 0.4, 0.2, 1.0];
+    surface.update(|tx| {
+        tx[&b].backdrop(group.sample().emission(next_emit));
+    });
+    wait!(engine.render(FrameTime::now()))?;
+    let second = wait!(surface.readback())?;
+    let px = pixel(&second, 12, 16);
+    for (c, (actual, expected)) in px[..3].iter().zip(&next_emit[..3]).enumerate() {
+        assert!((actual - expected).abs() <= 0.002, "channel {c}: {actual} vs {expected}");
+    }
+    Ok(())
+}
+}
+
+split_test! {
+/// Non-finite `BackdropSample::emission` values fail the frame at lowering
+/// time rather than reaching the union stop buffer.
+fn non_finite_backdrop_emission_fails_the_frame() -> Result<(), Box<dyn Error>> {
+    let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
+    for bad in [[f32::NAN, 0.0, 0.0, 1.0], [0.0, 0.0, f32::INFINITY, 1.0]] {
+        let surface = wait!(engine.surface(Offscreen::new((32, 32), OffscreenFormat::LinearF32), || {}))?;
+        let group = surface.backdrop_group_unfiltered(
+            BackdropSpec::FULL
+                .union(BackdropUnion::new(20.0).expect("union")),
+        );
+        let member = surface.layer();
+        surface.update(|tx| {
+            tx[surface.root()].push(&member);
+            tx[&member]
+                .clip(Rect::new(4.0, 4.0, 28.0, 28.0))
+                .backdrop(group.sample().emission(bad));
+        });
+        let result = wait!(engine.render(FrameTime::now()));
+        assert!(
+            matches!(result, Err(RenderError::Render(_))),
+            "expected RenderError::Render for {bad:?}, got {result:?}",
+        );
+    }
     Ok(())
 }
 }

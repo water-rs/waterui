@@ -2,25 +2,40 @@ use crate::renderer::bounded_proposal;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use crate::num_cast::usize_as_f64;
 #[cfg(feature = "accessibility")]
 use crate::renderer::AccessibilityActionTarget;
+use crate::renderer::HeldChild;
+use crate::renderer::live_tabs::{LiveTabs, LiveTabsParts, TabsFrames};
 use crate::renderer::{
-    Edge, HydroNativeView, HydroState, RetainedSubview, WidgetRenderContext, measure_tabs_layout,
-    tabs_button_rect, tabs_content_proposal,
+    ChromeBar, Edge, HydroState, HydrolysisRenderer, RetainedSubview, SemanticCore, Track,
+    TrackAction, WidgetRenderContext, tabs_button_rect, tabs_content_proposal,
 };
-use crate::theme::{TabItemGeometry, TabItemLayout};
+use crate::text::TextEngine;
+use crate::theme::{
+    TabBarWidth, TabItemGeometry, TabItemLayout, TabsLook, TabsMetrics, TabsSpec, WidgetTheme,
+};
 #[cfg(feature = "accessibility")]
 use accesskit::{
     Action as AccessibilityAction, Node as AccessibilityNode, Role as AccessibilityNodeRole,
 };
+use kurbo::{Point, Rect, Vec2};
 use nami::watcher::BoxWatcherGuard;
-use nami::{Binding, Signal};
-use waterui::navigation::tab::{NativeTabStyle, Tab, TabIcon, TabsLayout};
+use nami::{Binding, Signal, SignalExt as _};
+use waterui_backend_core::navigation::tab::{TabItem, TabStyle, TabsLayout};
+use waterui_controls::badge::BadgeValue;
 use waterui_controls::label::LabelDisplayMode;
+use waterui_controls::theme::color::Foreground;
+use waterui_controls::theme::{ForegroundOverride, install_font_signal};
+use waterui_core::Environment;
+use waterui_core::contract_violation;
 use waterui_core::id::Id;
 use waterui_core::layout::{LayoutDirection, ProposalSize, Size as LayoutSize, ViewDimensions};
-use waterui_core::views::{AnyViewsSnapshot, ViewSnapshot, Views};
-use waterui_core::{AnyView, Environment, Native};
+use waterui_core::plugin::Plugin;
+use waterui_core::views::AnyViewsSnapshot;
+use waterui_graphics::color::Color;
+use waterui_icon::{DEFAULT_ICON_SIZE, IconSize};
+use waterui_text::font::Body;
 
 #[cfg(feature = "accessibility")]
 use crate::widgets::util::widget_disabled;
@@ -37,23 +52,18 @@ struct TabRenderState<E: crate::text::TextEngine> {
     icon: Option<RetainedSubview<E>>,
     content: RetainedSubview<E>,
     enabled: nami::Computed<bool>,
-    /// The reactive badge count drawn on the item; zero draws nothing.
-    badge: Option<nami::Computed<i32>>,
+    /// The reactive badge value drawn on the item.
+    badge: Option<nami::Computed<BadgeValue>>,
 }
 
 impl<E: crate::text::TextEngine> TabRenderState<E> {
-    fn from_tab(tag: Id, tab: Tab) -> Self {
+    fn from_tab(tag: Id, tab: TabItem<HeldChild<E>>) -> Self {
         let (label, icon, content, badge, enabled, _) = tab.into_parts();
         Self {
             tag,
-            label: RetainedSubview::new(label.build()),
-            icon: icon.map(|icon| {
-                RetainedSubview::new(match icon {
-                    TabIcon::System(icon) => AnyView::new(icon),
-                    TabIcon::View(builder) => builder.build(),
-                })
-            }),
-            content: RetainedSubview::new(AnyView::new(content.build())),
+            label: RetainedSubview::held(label.build()),
+            icon: icon.map(|slot| RetainedSubview::held(slot.build())),
+            content: RetainedSubview::held(content.build()),
             enabled,
             badge,
         }
@@ -70,11 +80,11 @@ impl<E: crate::text::TextEngine> TabRenderState<E> {
 /// removed tabs materialize or drop theirs.
 pub struct TabsRenderState<E: crate::text::TextEngine> {
     selection: Binding<Id>,
-    style: NativeTabStyle,
+    style: TabStyle,
     tabs: Vec<TabRenderState<E>>,
     /// The collection snapshot the last applied change reported — every
     /// reconcile works this membership, never the live collection.
-    snapshot: Rc<RefCell<AnyViewsSnapshot<Tab>>>,
+    snapshot: Rc<RefCell<AnyViewsSnapshot<TabItem<HeldChild<E>>>>>,
     /// A relocation [`reconcile`] decided but has not published: callers run
     /// it under a `borrow_mut` of the whole state, and writing `selection`
     /// there would let a user watcher re-enter the borrowed state. The id
@@ -82,11 +92,24 @@ pub struct TabsRenderState<E: crate::text::TextEngine> {
     /// borrow drops.
     pending_selection: Cell<Option<Id>>,
     tabs_dirty: Rc<Cell<bool>>,
+    /// The look the theme gave for the container's spec, held while the
+    /// spec stays the same.
+    look: Option<(TabsSpec, TabsLook)>,
+    /// The parts recorded from the look, held while the look, the frames
+    /// and the tabs stay the same.
+    parts: Option<LiveTabsParts>,
+    /// Live icon point size installed into each tab item's icon environment
+    /// via [`IconSize`], kept in sync with the active [`TabsMetrics::icon_size`]
+    /// so layout switches resize icons without rebuilding sub-views.
+    icon_size: Binding<f32>,
     _watch: BoxWatcherGuard,
 }
 
 impl<E: crate::text::TextEngine> TabsRenderState<E> {
-    pub(crate) fn from_tabs(tabs: TabsLayout, renderer: &crate::renderer::SemanticCore<E>) -> Self {
+    pub(crate) fn from_tabs(
+        tabs: TabsLayout<HeldChild<E>>,
+        renderer: &crate::renderer::SemanticCore<E>,
+    ) -> Self {
         let (selection, tabs, style, ..) = tabs.into_parts();
         let snapshot = Rc::new(RefCell::new(tabs.snapshot()));
         // Membership changes mark the owning widget's cell — the node whose
@@ -115,11 +138,58 @@ impl<E: crate::text::TextEngine> TabsRenderState<E> {
             snapshot,
             pending_selection: Cell::new(None),
             tabs_dirty,
+            look: None,
+            parts: None,
+            icon_size: Binding::container(DEFAULT_ICON_SIZE),
             _watch: watch,
         };
         state.reconcile();
         state.flush_pending_selection();
         state
+    }
+
+    /// Updates the live [`IconSize`] binding when `size` differs from its
+    /// current value, avoiding redundant reactive notifications.
+    fn set_icon_size(&self, size: f32) {
+        if (self.icon_size.snapshot() - size).abs() > f32::EPSILON {
+            self.icon_size.set(size);
+        }
+    }
+
+    /// The container's spec.
+    const fn spec(&self) -> TabsSpec {
+        TabsSpec::new(self.style)
+    }
+
+    /// The look for the container's spec in `env`: the one already held
+    /// when the spec is unchanged, otherwise requested again, which drops
+    /// the parts recorded from the old one.
+    pub(crate) fn look(&mut self, theme: &Rc<dyn WidgetTheme>, env: &Environment) -> TabsLook {
+        let spec = self.spec();
+        if self.held(spec).is_none() {
+            self.parts = None;
+            let look = theme.tabs(&spec, env);
+            self.set_icon_size(look.metrics(TabItemLayout::Vertical).icon_size);
+            self.look = Some((spec, look));
+        }
+        self.held(spec).expect("the look was just ensured").clone()
+    }
+
+    fn held(&self, spec: TabsSpec) -> Option<&TabsLook> {
+        self.look
+            .as_ref()
+            .filter(|(held, _)| *held == spec)
+            .map(|(_, look)| look)
+    }
+
+    /// The look for the container's spec in `env` without holding it: the
+    /// held one, or a fresh one for a measurement ahead of the render that
+    /// holds it.
+    fn peek(&self, theme: &Rc<dyn WidgetTheme>, env: &Environment) -> TabsLook {
+        let spec = self.spec();
+        self.held(spec)
+            .cloned()
+            .unwrap_or_else(|| theme.tabs(&spec, env))
     }
 
     /// Applies the membership change the watcher reported, when there is
@@ -143,17 +213,23 @@ impl<E: crate::text::TextEngine> TabsRenderState<E> {
             self.tabs.drain(..).map(|tab| (tab.tag, tab)).collect();
         let mut tabs = Vec::with_capacity(snapshot.len());
         for index in 0..snapshot.len() {
-            let tag = snapshot
-                .get_id(index)
-                .expect("a collection snapshot reports an id for every index");
-            let tab = old.remove(&tag).unwrap_or_else(|| {
-                TabRenderState::from_tab(
-                    tag,
-                    snapshot
-                        .get_view(index)
-                        .expect("a collection snapshot reports a view for every index"),
-                )
-            });
+            let Some(tag) = snapshot.get_id(index) else {
+                contract_violation!(
+                    "hydrolysis Tabs: tab {index} has no id although it is in the snapshot's range; the tab is skipped"
+                );
+                continue;
+            };
+            let tab = if let Some(tab) = old.remove(&tag) {
+                tab
+            } else {
+                let Some(view) = snapshot.get_view(index) else {
+                    contract_violation!(
+                        "hydrolysis Tabs: tab {index} failed to materialize although it is in the snapshot's range; the tab is skipped"
+                    );
+                    continue;
+                };
+                TabRenderState::from_tab(tag, view)
+            };
             tabs.push(tab);
         }
         self.tabs = tabs;
@@ -181,62 +257,96 @@ impl<E: crate::text::TextEngine> TabsRenderState<E> {
     }
 
     /// The `impl_widget_behavior` `prepare` hook: reconciles a pending
-    /// membership change before measure and render touch `self.tabs`, and
-    /// builds the inserted tabs' sub-views — the measure pass that follows
-    /// has no renderer to build on.
-    pub(crate) fn prepare_tabs(
-        &mut self,
-        renderer: &mut crate::renderer::HydrolysisRenderer<E>,
-        env: &Environment,
-    ) {
+    /// membership change before measure and render touch `self.tabs`, builds
+    /// the inserted tabs' sub-views, and forwards `prepare_for_measure` so
+    /// nested widgets that materialize during `prepare` are ready before
+    /// measurement.
+    pub(crate) fn prepare_tabs(&mut self, renderer: &mut HydrolysisRenderer<E>, env: &Environment) {
         self.reconcile();
-        self.prebuild_labels(renderer, env);
+        let theme = renderer.theme();
+        let look = self.look(&theme, env);
+        self.prebuild_labels_for_look(renderer, env, Some(&look));
+        for tab in &mut self.tabs {
+            tab.label.prepare_for_measure(renderer);
+            if let Some(icon) = &mut tab.icon {
+                icon.prepare_for_measure(renderer);
+            }
+            tab.content.prepare_for_measure(renderer);
+        }
+    }
+
+    /// Eagerly build each tab's content sub-view during node construction.
+    /// Labels and icons depend on `TabsLook` foreground overrides and wait for
+    /// [`Self::prepare_tabs`] (or [`Self::prebuild_labels`] in semantic-only
+    /// mode).
+    pub(crate) fn prebuild_contents(&mut self, renderer: &mut SemanticCore<E>, env: &Environment) {
+        self.reconcile();
+        for tab in &mut self.tabs {
+            tab.content.ensure_built(renderer, env);
+        }
     }
 
     /// Eagerly build the tab-label and icon sub-views (the measure path has
     /// no renderer to build on). The label builds title-only: the bar places
     /// the icon itself, so the label must not draw it a second time.
-    pub(crate) fn prebuild_labels(
+    #[cfg(feature = "accessibility")]
+    pub(crate) fn prebuild_labels(&mut self, renderer: &mut SemanticCore<E>, env: &Environment) {
+        self.reconcile();
+        let look = self.held(self.spec()).cloned();
+        self.prebuild_labels_for_look(renderer, env, look.as_ref());
+    }
+
+    pub(crate) fn prebuild_labels_for_look(
         &mut self,
-        renderer: &mut crate::renderer::SemanticCore<E>,
+        renderer: &mut SemanticCore<E>,
         env: &Environment,
+        look: Option<&TabsLook>,
     ) {
         self.reconcile();
-        let label_env = tab_label_env(env);
         for tab in &mut self.tabs {
+            let item_env = tab_reactive_env(tab.tag, &self.selection, look, env);
+            let label_env = tab_label_env(&item_env, look);
+            let icon_env = tab_icon_env(&item_env, &self.icon_size);
             tab.label.ensure_built(renderer, &label_env);
             if let Some(icon) = &mut tab.icon {
-                icon.ensure_built(renderer, env);
+                icon.ensure_built(renderer, &icon_env);
             }
             tab.content.ensure_built(renderer, env);
         }
     }
 
     /// The selected tab's index, or `None` when the set is empty. A
-    /// selection naming no tab of a non-empty set fails as it always has.
+    /// selection naming no tab of a non-empty set is a contract violation by
+    /// the app, reported; no tab is then selected (`None`).
     fn selected_index(&self, selected_id: Id) -> Option<usize> {
         if self.tabs.is_empty() {
             return None;
         }
         let selected_id = self.pending_selection.get().unwrap_or(selected_id);
-        Some(
-            self.tabs
-                .iter()
-                .position(|tab| tab.tag == selected_id)
-                .unwrap_or_else(|| panic!("hydrolysis Tabs selection is not present in tabs")),
-        )
+        let index = self.tabs.iter().position(|tab| tab.tag == selected_id);
+        if index.is_none() {
+            contract_violation!(
+                "hydrolysis Tabs selection is not present in tabs; no tab is selected"
+            );
+        }
+        index
     }
 
-    /// Each tab's live badge count, read through `renderer` so a change
-    /// schedules a frame. A tab without a badge reads zero.
+    /// Each tab's live accessible badge text, read through `renderer` so a
+    /// change schedules a frame. Hidden and dot badges report `None`.
     #[cfg(feature = "accessibility")]
-    fn badge_counts(&self, renderer: &mut crate::renderer::SemanticCore<E>) -> Vec<i32> {
+    fn badge_values(
+        &self,
+        renderer: &mut crate::renderer::SemanticCore<E>,
+        env: &Environment,
+    ) -> Vec<Option<String>> {
         self.tabs
             .iter()
             .map(|tab| {
-                tab.badge
-                    .as_ref()
-                    .map_or(0, |badge| renderer.read_signal(badge))
+                tab.badge.as_ref().and_then(|badge| {
+                    let value = renderer.read_signal(badge);
+                    crate::widgets::layout::badge::badge_accessibility_text(&value, renderer, env)
+                })
             })
             .collect()
     }
@@ -260,48 +370,15 @@ impl<E: crate::text::TextEngine> TabsRenderState<E> {
     }
 }
 
-impl<E: crate::text::TextEngine> HydroNativeView<E> for Native<TabsLayout> {
-    fn intrinsic(
-        state: &mut HydroState<E>,
-        view: &Self,
-        env: &Environment,
-        theme: &Rc<dyn crate::theme::WidgetTheme>,
-    ) -> LayoutSize {
-        measure_tabs_layout(
-            view.as_inner(),
-            ProposalSize::UNSPECIFIED,
-            state,
-            env,
-            theme,
-        )
-    }
-
-    fn dimensions(
-        state: &mut HydroState<E>,
-        view: &Self,
-        env: &Environment,
-        theme: &Rc<dyn crate::theme::WidgetTheme>,
-        proposal: ProposalSize,
-    ) -> ViewDimensions {
-        ViewDimensions::new(measure_tabs_layout(
-            view.as_inner(),
-            proposal,
-            state,
-            env,
-            theme,
-        ))
-    }
-}
-
 /// One tab's accessibility inputs: `(tag, interaction_key, default_label,
-/// is_selected, badge_count)`; a zero badge count is not announced.
+/// is_selected, badge_text)`.
 #[cfg(feature = "accessibility")]
 type TabAccessibilityEntry = (
     Id,
     crate::renderer::InteractionKey,
     Option<String>,
     bool,
-    i32,
+    Option<String>,
 );
 
 /// Emits a tab list's accessibility tree from per-tab [`TabAccessibilityEntry`]
@@ -311,11 +388,11 @@ type TabAccessibilityEntry = (
 /// rect — the docked band [`WidgetRenderContext::chrome_splits`] carves out;
 /// the semantic walk has no bounds and passes `None`.
 #[cfg(feature = "accessibility")]
-pub fn tabs_accessibility<E: crate::text::TextEngine>(
-    renderer: &mut crate::renderer::SemanticCore<E>,
-    bar_rect: Option<kurbo::Rect>,
+pub fn tabs_accessibility<E: TextEngine>(
+    renderer: &mut SemanticCore<E>,
+    bar_rects: Option<(Rect, Rect)>,
     selection: &Binding<Id>,
-    style: NativeTabStyle,
+    style: TabStyle,
     labels: &[TabAccessibilityEntry],
     env: &Environment,
 ) {
@@ -347,8 +424,8 @@ pub fn tabs_accessibility<E: crate::text::TextEngine>(
             tab_node.set_label(label);
         }
         tab_node.set_selected(*is_selected);
-        if *badge != 0 {
-            tab_node.set_value(badge.to_string());
+        if let Some(badge) = badge {
+            tab_node.set_value(badge.clone());
         }
         tab_node.add_action(AccessibilityAction::Focus);
         if disabled {
@@ -361,11 +438,11 @@ pub fn tabs_accessibility<E: crate::text::TextEngine>(
             selection: selection.clone(),
             target: *tag,
         });
-        let tab_node_id = match bar_rect {
-            Some(bar_rect) => renderer.register_accessibility_child_node_with_key(
+        let tab_node_id = match bar_rects {
+            Some((_, items_rect)) => renderer.register_accessibility_child_node_with_key(
                 key,
                 tab_node,
-                tabs_button_rect(bar_rect, labels.len(), index, style),
+                tabs_button_rect(items_rect, labels.len(), index, style),
                 env,
                 target,
             ),
@@ -377,8 +454,8 @@ pub fn tabs_accessibility<E: crate::text::TextEngine>(
             renderer.register_accessibility_focus_link(interaction_key, tab_node_id);
         }
     }
-    match bar_rect {
-        Some(bar_rect) => {
+    match bar_rects {
+        Some((bar_rect, _)) => {
             // The bounds-space band resolves through the current placement
             // inside `register_accessibility_node`, the same anchor the
             // `tabs_button_rect` locals above resolve through.
@@ -403,33 +480,34 @@ pub fn measure_tabs_node<E: crate::text::TextEngine>(
     env: &Environment,
     theme: &Rc<dyn crate::theme::WidgetTheme>,
 ) -> ViewDimensions {
-    let label_env = tab_label_env(env);
-    let item_sizes: Vec<(LayoutSize, Option<LayoutSize>)> = state
-        .tabs
-        .iter()
-        .map(|tab| {
-            let label_size = tab.label.measure_built(hydro, &label_env, theme);
-            let icon_size = tab
-                .icon
-                .as_ref()
-                .map(|icon| icon.measure_built(hydro, env, theme));
-            (label_size, icon_size)
-        })
-        .collect();
     // Decide the layout once from the bar's own extent so the measured bar
-    // and the drawn bar answer the same layout (see `tabs_decide_layout`).
-    let (layout, metrics) = tabs_decide_layout(
+    // and the drawn bar answer the same layout (see `decide_tabs_placement`).
+    let look = state.peek(theme, env);
+    let margin = bottom_floating_margin(&look, state.style);
+    let DecidedTabsPlacement {
+        layout,
+        metrics,
+        compact_width,
+        item_sizes,
+    } = decide_tabs_placement(
+        state,
+        hydro,
+        env,
         theme,
+        &look,
         state.style,
         proposal.width.map(f64::from),
-        &item_sizes,
     );
-    let content_proposal = tabs_content_proposal(proposal, state.style, metrics.bar_height);
+    let content_proposal = tabs_content_proposal(
+        proposal,
+        state.style,
+        f64::from(metrics.bar_height) + margin,
+    );
     let mut max_content_width: f64 = 0.0;
     let mut max_content_height: f64 = 0.0;
-    let mut bar_width = 0.0;
+    let mut natural_bar_width = 0.0;
     for (tab, (label_size, icon_size)) in state.tabs.iter().zip(item_sizes.iter()) {
-        bar_width += tabs_item_natural_width(*label_size, *icon_size, &metrics, layout);
+        natural_bar_width += tabs_item_natural_width(*label_size, *icon_size, &metrics, layout);
 
         let content_size =
             tab.content
@@ -437,16 +515,20 @@ pub fn measure_tabs_node<E: crate::text::TextEngine>(
         max_content_width = max_content_width.max(f64::from(content_size.width));
         max_content_height = max_content_height.max(f64::from(content_size.height));
     }
-    let (width, height) = match state.style {
-        NativeTabStyle::Automatic | NativeTabStyle::TabBar => (
+    let bar_width = margin.mul_add(2.0, compact_width.unwrap_or(natural_bar_width));
+    let (width, height) = if matches!(state.style, TabStyle::Sidebar) {
+        (
+            max_content_width + f64::from(metrics.bar_height),
+            max_content_height.max(
+                f64::from(metrics.button_min_width)
+                    * crate::num_cast::usize_as_f64(state.tabs.len()),
+            ),
+        )
+    } else {
+        (
             max_content_width.max(bar_width),
-            max_content_height + metrics.bar_height,
-        ),
-        NativeTabStyle::Sidebar => (
-            max_content_width + metrics.bar_height,
-            max_content_height
-                .max(metrics.button_min_width * crate::num_cast::usize_as_f64(state.tabs.len())),
-        ),
+            max_content_height + f64::from(metrics.bar_height) + margin,
+        )
     };
     ViewDimensions::new(LayoutSize::new(
         proposal
@@ -472,31 +554,31 @@ pub fn render_tabs_node<E: crate::text::TextEngine>(
     // split: `render_tabs_parts` draws the bar the split carved, so the
     // layout it places items under is the one the band was derived from.
     let dock_edge = tabs_dock_edge(style, waterui_layout::layout_direction(env).snapshot());
-    let (chrome, layout, theme_metrics) = {
-        let theme = ctx.theme();
-        let extent = tabs_bar_item_extent(ctx.bounds.width(), style, &theme);
-        let layout = theme.tabs_item_layout(extent, state.borrow().tabs.len());
-        let metrics = theme.tabs_metrics(layout);
-        (
-            ctx.chrome_splits([(dock_edge, metrics.bar_height)]),
-            layout,
-            metrics,
-        )
-    };
+    let theme = ctx.theme();
+    let look = state.borrow_mut().look(&theme, env);
+    let (layout, theme_metrics, compact_width, margin) =
+        resolve_tabs_layout(ctx, state, env, &theme, &look, style);
+    let chrome = ctx.chrome_splits([(dock_edge, f64::from(theme_metrics.bar_height) + margin)]);
+    let bar_geometry = tabs_bar_geometry(
+        &chrome.bars[0],
+        &look,
+        style,
+        dock_edge,
+        &theme_metrics,
+        compact_width,
+    );
     #[cfg(feature = "accessibility")]
     {
-        let [bar] = &chrome.bars;
-        let hidden = env
-            .get::<waterui::accessibility::AccessibilityHidden>()
-            .is_some_and(waterui::accessibility::AccessibilityHidden::is_hidden);
+        let hidden = ctx.renderer_mut().is_accessibility_hidden(env);
         if !hidden {
             let selected_id = ctx.renderer_mut().read_signal(&state.borrow().selection);
             let (selection, labels, relocation) = {
                 let mut st = state.borrow_mut();
                 st.reconcile();
-                st.prebuild_labels(ctx.renderer_mut(), env);
+                st.prebuild_labels_for_look(ctx.renderer_mut(), env, Some(&look));
                 let selected_index = st.selected_index(selected_id);
-                let badges = st.badge_counts(ctx.renderer_mut());
+                let badges = st.badge_values(ctx.renderer_mut(), env);
+                let renderer = ctx.renderer_mut();
                 let labels: Vec<TabAccessibilityEntry> = st
                     .tabs
                     .iter()
@@ -508,9 +590,9 @@ pub fn render_tabs_node<E: crate::text::TextEngine>(
                                 state,
                                 crate::num_cast::i32_as_u32(i32::from(tab.tag)) as usize,
                             ),
-                            tab.label.default_a11y_label(),
+                            tab.label.accessibility_label(renderer),
                             Some(index) == selected_index,
-                            badges[index],
+                            badges[index].clone(),
                         )
                     })
                     .collect();
@@ -523,7 +605,7 @@ pub fn render_tabs_node<E: crate::text::TextEngine>(
             }
             tabs_accessibility(
                 ctx.renderer_mut(),
-                Some(bar.band),
+                Some((bar_geometry.bar_rect, bar_geometry.items_rect)),
                 &selection,
                 style,
                 &labels,
@@ -531,7 +613,48 @@ pub fn render_tabs_node<E: crate::text::TextEngine>(
             );
         }
     }
-    render_tabs_parts(ctx, state, env, chrome, layout, theme_metrics, dock_edge);
+    render_tabs_parts(
+        ctx,
+        state,
+        env,
+        TabsPlacement {
+            chrome,
+            bar_geometry,
+            look,
+            layout,
+            metrics: theme_metrics,
+        },
+    );
+}
+
+/// Concrete placement rectangles derived for the tab bar chrome split.
+#[derive(Clone, Copy)]
+struct TabsBarGeometry {
+    #[cfg(feature = "accessibility")]
+    bar_rect: Rect,
+    items_rect: Rect,
+    bar_surface: Rect,
+    divider: Rect,
+}
+
+/// How a render places a tab container: the chrome split its bar was carved
+/// from, its bar geometry, its look, and the item layout and measures decided
+/// with that split.
+struct TabsPlacement {
+    chrome: crate::renderer::ChromeGroup<1>,
+    bar_geometry: TabsBarGeometry,
+    look: TabsLook,
+    layout: TabItemLayout,
+    metrics: TabsMetrics,
+}
+
+/// One tab item as a render places it: its button, where its icon and label
+/// lie and the geometry its parts follow.
+struct ItemPlan {
+    button: kurbo::Rect,
+    icon: Option<kurbo::Rect>,
+    label: kurbo::Rect,
+    geometry: TabItemGeometry,
 }
 
 #[expect(
@@ -542,15 +665,19 @@ fn render_tabs_parts<E: crate::text::TextEngine>(
     ctx: &mut WidgetRenderContext<'_, E>,
     state: &Rc<RefCell<TabsRenderState<E>>>,
     env: &Environment,
-    chrome: crate::renderer::ChromeGroup<1>,
-    layout: TabItemLayout,
-    theme_metrics: crate::theme::TabsMetrics,
-    dock_edge: Edge,
+    placement: TabsPlacement,
 ) {
+    let TabsPlacement {
+        chrome,
+        bar_geometry,
+        look,
+        layout,
+        metrics: theme_metrics,
+    } = placement;
     let (selection, style, tab_count, relocation) = {
         let mut st = state.borrow_mut();
         st.reconcile();
-        st.prebuild_labels(ctx.renderer_mut(), env);
+        st.prebuild_labels_for_look(ctx.renderer_mut(), env, Some(&look));
         (
             st.selection.clone(),
             st.style,
@@ -567,207 +694,98 @@ fn render_tabs_parts<E: crate::text::TextEngine>(
     let selected_index = state.borrow().selected_index(selected_id);
 
     // §7.1's chrome split — derived once by `render_tabs_node` together
-    // with `layout` and `theme_metrics`: the bar docks to its edge clear
-    // of the container region only, so the keyboard covers it instead of
-    // lifting it, while the content keeps the laid-out frame — clear of
-    // both regions — with the bar's edge docked on the band's inner edge.
+    // with `layout`, `theme_metrics`, and `bar_geometry`.
     let [bar] = &chrome.bars;
-    let (bar_rect, content_rect) = (bar.band, chrome.content);
-    let label_env = tab_label_env(env);
+    let content_rect = chrome.content;
+    let measure_label_env = tab_label_env(env, Some(&look));
+    let measure_icon_env = {
+        let st = state.borrow();
+        st.set_icon_size(theme_metrics.icon_size);
+        tab_icon_env(env, &st.icon_size)
+    };
+    let (bar_surface, divider, items_rect) = (
+        bar_geometry.bar_surface,
+        bar_geometry.divider,
+        bar_geometry.items_rect,
+    );
 
-    // §7.1 "Chrome": the bar's surface extends through the regions of the
-    // edges it touches to the window edge — a leading-docked strip reaches
-    // the top, leading and bottom edges, a bottom bar the leading, bottom
-    // and trailing ones. The divider stays on the bar's inner edge — the
-    // top row of a bottom bar, the trailing column of a sidebar strip —
-    // spanning the surface's reach, so a strip's divider runs from the
-    // window's top edge to its bottom one.
-    let bar_surface = bar.surface(dock_edge);
-    {
-        let theme = ctx.theme();
-        ctx.draw_context(|draw| {
-            theme.draw_tabs_bar(&mut *draw, bar_surface);
-            let divider = match style {
-                NativeTabStyle::Sidebar => {
-                    // One pixel on the band's inner edge — the right edge
-                    // of a left-docked strip, the left edge of a
-                    // right-docked one under right-to-left.
-                    let inner = dock_edge.inner_edge(bar_rect);
-                    match dock_edge {
-                        Edge::Leading => kurbo::Rect::new(
-                            (inner - 1.0).max(bar_rect.x0),
-                            bar_surface.y0,
-                            inner,
-                            bar_surface.y1,
-                        ),
-                        _ => kurbo::Rect::new(
-                            inner,
-                            bar_surface.y0,
-                            (inner + 1.0).min(bar_rect.x1),
-                            bar_surface.y1,
-                        ),
-                    }
-                }
-                NativeTabStyle::Automatic | NativeTabStyle::TabBar => kurbo::Rect::new(
-                    bar_surface.x0,
-                    bar_rect.y0,
-                    bar_surface.x1,
-                    (bar_rect.y0 + 1.0).min(bar_rect.y1),
-                ),
+    // Each item's rects and geometry first: the look's parts are realized
+    // from all of them together, and recorded once while they hold.
+    let plans: Vec<ItemPlan> = (0..tab_count)
+        .map(|index| {
+            let button = tabs_button_rect(items_rect, tab_count, index, style);
+            // The label and icon sub-views are prebuilt,
+            // so measure them directly for placement.
+            let (label_size, icon_size) = {
+                let cell = state.borrow();
+                let theme = ctx.theme();
+                let label_size = cell.tabs[index].label.measure_built(
+                    ctx.state_mut(),
+                    &measure_label_env,
+                    &theme,
+                );
+                let icon_size = cell.tabs[index]
+                    .icon
+                    .as_ref()
+                    .map(|icon| icon.measure_built(ctx.state_mut(), &measure_icon_env, &theme));
+                (label_size, icon_size)
             };
-            theme.draw_tabs_bar_divider(&mut *draw, divider);
-        });
-    }
-
-    for index in 0..tab_count {
-        let button_rect = tabs_button_rect(bar_rect, tab_count, index, style);
-        let tab_id = state.borrow().tabs[index].tag;
-        let interaction_key = crate::renderer::InteractionKey::for_rc(
-            state,
-            crate::num_cast::i32_as_u32(i32::from(tab_id)) as usize,
-        );
-        // The label and icon sub-views are prebuilt (node path:
-        // `prebuild_labels`; dispatch path: `render` calls `prebuild_labels`),
-        // so measure them directly for placement.
-        let (label_size, icon_size) = {
-            let cell = state.borrow();
-            let theme = ctx.theme();
-            let label_size =
-                cell.tabs[index]
-                    .label
-                    .measure_built(ctx.state_mut(), &label_env, &theme);
-            let icon_size = cell.tabs[index]
-                .icon
-                .as_ref()
-                .map(|icon| icon.measure_built(ctx.state_mut(), env, &theme));
-            (label_size, icon_size)
-        };
-        let (icon_rect, label_rect) =
-            tabs_item_content_rects(button_rect, icon_size, label_size, &theme_metrics, layout);
-        {
-            let hit_transform = ctx.renderer_mut().current_hit_transform();
-            let hit_bounds = button_rect;
-            let (interaction, press_slot, _) =
-                ctx.renderer_mut()
-                    .bind_interaction_target(interaction_key, hit_bounds, env);
-            let interaction = crate::renderer::local_interaction_state(interaction, hit_transform);
-            let is_selected = Some(index) == selected_index;
+            let (icon, label) =
+                tabs_item_content_rects(button, icon_size, label_size, &theme_metrics, layout);
             // A horizontal item's indicator and state layer hug the icon+label
             // content grown by the button inset, not the whole button share;
             // vertical items keep the button-wide bounds. The hit target stays
             // the full button rect either way.
-            let chrome_bounds = match layout {
+            let bounds = match layout {
                 TabItemLayout::Horizontal => {
-                    let content_x0 =
-                        icon_rect.map_or(label_rect.x0, |rect| rect.x0.min(label_rect.x0));
-                    let content_x1 =
-                        icon_rect.map_or(label_rect.x1, |rect| rect.x1.max(label_rect.x1));
-                    let inset = theme_metrics.button_horizontal_inset;
+                    let content_x0 = icon.map_or(label.x0, |rect| rect.x0.min(label.x0));
+                    let content_x1 = icon.map_or(label.x1, |rect| rect.x1.max(label.x1));
+                    let inset = f64::from(theme_metrics.button_horizontal_inset);
                     kurbo::Rect::new(
-                        (content_x0 - inset).max(button_rect.x0),
-                        button_rect.y0,
-                        (content_x1 + inset).min(button_rect.x1),
-                        button_rect.y1,
+                        (content_x0 - inset).max(button.x0),
+                        button.y0,
+                        (content_x1 + inset).min(button.x1),
+                        button.y1,
                     )
                 }
-                TabItemLayout::Vertical => button_rect,
+                TabItemLayout::Vertical => button,
             };
-            {
-                let theme = ctx.theme();
-                let item = TabItemGeometry {
-                    bounds: chrome_bounds,
-                    icon: icon_rect,
-                    title: label_rect,
+            ItemPlan {
+                button,
+                icon,
+                label,
+                geometry: TabItemGeometry {
+                    bounds,
+                    icon,
+                    title: label,
                     layout,
                     placement: style,
-                };
-                ctx.draw_context(|draw| {
-                    if is_selected {
-                        theme.draw_tabs_highlight(&mut *draw, item);
-                    }
-                    theme.draw_tabs_button_state_layer(&mut *draw, item, is_selected, interaction);
-                });
-            }
-            let selection_binding = selection.clone();
-            let enabled = {
-                let st = state.borrow();
-                ctx.renderer_mut().read_signal(&st.tabs[index].enabled)
-            };
-            if enabled {
-                ctx.renderer_mut().register_interactive_pointer_target(
-                    hit_bounds,
-                    press_slot,
-                    move |_renderer, _point, _env| {
-                        if selection_binding.snapshot() != tab_id {
-                            selection_binding.set(tab_id);
-                        }
-                        true
-                    },
-                );
-            }
-        }
-        let has_label = label_rect.width() > 0.0 && label_rect.height() > 0.0;
-        let badge = {
-            let badge = state.borrow().tabs[index].badge.clone();
-            badge.map_or(0, |badge| ctx.renderer_mut().read_signal(&badge))
-        };
-        if icon_rect.is_some() || has_label {
-            // The tab item's a11y is emitted by `tabs_accessibility`, so suppress
-            // the sub-views' own a11y (matching the dispatch path's
-            // `dispatch_in_rect_without_accessibility`).
-            #[cfg(feature = "accessibility")]
-            ctx.renderer_mut().push_accessibility_suppression();
-            // A tab gets an equal share of the bar and no more. Without this a
-            // long label drew straight over its neighbour and off the edge of
-            // the bar, since the label lays out at its natural width.
-            ctx.with_scope(
-                crate::renderer::mount::ScopeKey {
-                    role: "tab",
-                    item: index as u64,
                 },
-                1.0,
-                button_rect,
-                |ctx| {
-                    let render_ctx = ctx.render_context();
-                    let mut st = state.borrow_mut();
-                    // The icon draws whether or not the label has text to show.
-                    if let (Some(icon), Some(icon_rect)) = (&mut st.tabs[index].icon, icon_rect) {
-                        let icon_area = bar.area_for(icon_rect);
-                        icon.place(
-                            ctx.renderer_mut(),
-                            render_ctx,
-                            env,
-                            ProposalSize::UNSPECIFIED,
-                            icon_rect,
-                            icon_area,
-                        );
-                    }
-                    if has_label {
-                        let label_area = bar.area_for(label_rect);
-                        st.tabs[index].label.place(
-                            ctx.renderer_mut(),
-                            render_ctx,
-                            &label_env,
-                            ProposalSize::UNSPECIFIED,
-                            label_rect,
-                            label_area,
-                        );
-                    }
-                    drop(st);
-                    // The count anchors on the icon, on the title without one.
-                    if badge != 0 {
-                        let anchor = icon_rect.unwrap_or(label_rect);
-                        crate::widgets::layout::badge::draw_badge_indicator(
-                            ctx, anchor, badge, env,
-                        );
-                    }
-                },
-            );
-            #[cfg(feature = "accessibility")]
-            ctx.renderer_mut().pop_accessibility_suppression();
-        }
-    }
+            }
+        })
+        .collect();
+    let tags: Vec<Id> = state.borrow().tabs.iter().map(|tab| tab.tag).collect();
+    let frames = TabsFrames {
+        surface: bar_surface,
+        divider,
+        items: plans.iter().map(|plan| plan.geometry).collect(),
+    };
+    let parts = LiveTabsParts::ensure(
+        &mut state.borrow_mut().parts,
+        &look,
+        frames,
+        &tags,
+        selected_index,
+        &selection,
+        env,
+    )
+    .clone();
+    let live = Rc::clone(parts.tabs());
 
+    // Place the selected tab's content before recording the tab bar so a
+    // translucent or floating bar backdrop captures the content behind it, and
+    // so tab button hit targets register after content targets (higher
+    // hit-test priority).
     if let Some(selected_index) = selected_index
         && content_rect.width() > 0.0
         && content_rect.height() > 0.0
@@ -787,12 +805,705 @@ fn render_tabs_parts<E: crate::text::TextEngine>(
             content_area,
         );
     }
+
+    // Each item binds its own interaction on its own touch target, and its
+    // chrome follows what the handles report.
+    let targets: Vec<_> = plans
+        .iter()
+        .zip(&tags)
+        .enumerate()
+        .map(|(index, (plan, tag))| {
+            let key = crate::renderer::InteractionKey::for_rc(
+                state,
+                crate::num_cast::i32_as_u32(i32::from(*tag)) as usize,
+            );
+            let item_chrome = live.chrome(index);
+            let target = item_chrome
+                .get_hit()
+                .target(plan.button, item_chrome.frame(plan.geometry.bounds));
+            let (_, press_slot, handles) = ctx.renderer_mut().bind_live_chrome_target(
+                key.clone(),
+                target,
+                env,
+                false,
+                item_chrome,
+            );
+            let flags = ctx.renderer_mut().reported_interaction_state(&key);
+            live.sync(index, flags);
+            handles.attach_live_tab(Rc::clone(&live), index);
+            (target, press_slot)
+        })
+        .collect();
+    let render_ctx = ctx.render_context();
+    parts.push(ctx.renderer_mut(), render_ctx);
+
+    for (index, (plan, (target, press_slot))) in plans.iter().zip(targets).enumerate() {
+        let (button_rect, icon_rect, label_rect) = (plan.button, plan.icon, plan.label);
+        let tab_id = tags[index];
+        {
+            let selection_binding = selection.clone();
+            let enabled = {
+                let st = state.borrow();
+                ctx.renderer_mut().read_signal(&st.tabs[index].enabled)
+            };
+            if enabled {
+                if live.drags() {
+                    let slop = press_slot.slop;
+                    let track = tab_track(
+                        Rc::clone(&live),
+                        index,
+                        tab_id,
+                        style,
+                        selection_binding.clone(),
+                        slop,
+                    );
+                    ctx.renderer_mut().register_tracked_pointer_target(
+                        target,
+                        press_slot,
+                        track,
+                        move |_renderer, _point, _env| {
+                            if selection_binding.snapshot() != tab_id {
+                                selection_binding.set(tab_id);
+                            }
+                            true
+                        },
+                    );
+                } else {
+                    ctx.renderer_mut().register_interactive_pointer_target(
+                        target,
+                        press_slot,
+                        move |_renderer, _point, _env| {
+                            if selection_binding.snapshot() != tab_id {
+                                selection_binding.set(tab_id);
+                            }
+                            true
+                        },
+                    );
+                }
+            }
+        }
+        let has_label = label_rect.width() > 0.0 && label_rect.height() > 0.0;
+        let badge = {
+            let badge = state.borrow().tabs[index].badge.clone();
+            badge.map_or(BadgeValue::Hidden, |badge| {
+                ctx.renderer_mut().read_signal(&badge)
+            })
+        };
+        if icon_rect.is_some() || has_label {
+            // The tab item's a11y is emitted by `tabs_accessibility`, so suppress
+            // the sub-views' own a11y (matching the dispatch path's
+            // `dispatch_in_rect_without_accessibility`).
+            #[cfg(feature = "accessibility")]
+            ctx.renderer_mut().push_accessibility_suppression();
+            // A tab gets an equal share of the bar and no more. Without this a
+            // long label drew straight over its neighbour and off the edge of
+            // the bar, since the label lays out at its natural width.
+            ctx.with_scope(
+                crate::renderer::mount::ScopeKey {
+                    role: "tab",
+                    item: index as u64,
+                },
+                1.0,
+                button_rect,
+                |ctx| {
+                    let render_ctx = ctx.render_context();
+                    let item_env = tab_item_env(env, &look, Some(index) == selected_index);
+                    let item_label_env = tab_label_env(&item_env, Some(&look));
+                    let mut st = state.borrow_mut();
+                    let item_icon_env = tab_icon_env(&item_env, &st.icon_size);
+                    // The icon draws whether or not the label has text to show.
+                    if let (Some(icon), Some(icon_rect)) = (&mut st.tabs[index].icon, icon_rect) {
+                        let icon_area = bar.area_for(icon_rect);
+                        icon.place(
+                            ctx.renderer_mut(),
+                            render_ctx,
+                            &item_icon_env,
+                            ProposalSize::UNSPECIFIED,
+                            icon_rect,
+                            icon_area,
+                        );
+                    }
+                    if has_label {
+                        let label_area = bar.area_for(label_rect);
+                        st.tabs[index].label.place(
+                            ctx.renderer_mut(),
+                            render_ctx,
+                            &item_label_env,
+                            ProposalSize::UNSPECIFIED,
+                            label_rect,
+                            label_area,
+                        );
+                    }
+                    drop(st);
+                    // The indicator anchors on the icon, on the title without one.
+                    if !badge.is_hidden() {
+                        let anchor = icon_rect.unwrap_or(label_rect);
+                        crate::widgets::layout::badge::draw_badge_indicator(
+                            ctx, anchor, &badge, env,
+                        );
+                    }
+                },
+            );
+            #[cfg(feature = "accessibility")]
+            ctx.renderer_mut().pop_accessibility_suppression();
+        }
+    }
+    parts.push_over_labels(ctx.renderer_mut(), render_ctx);
 }
 
-/// The environment a tab's label builds under: the bar owns the icon's
-/// placement, so the label always renders its title alone.
-fn tab_label_env(env: &Environment) -> Environment {
-    env.extending(LabelDisplayMode::TitleOnly)
+/// The handler of a draggable tab's press: a press on the selected tab that
+/// moves farther than `slop` along the bar's axis drags the selection
+/// indicator and settles on the nearest tab on release; any other tap within
+/// reach selects the tab.
+fn tab_track(
+    tabs: Rc<LiveTabs>,
+    index: usize,
+    tag: Id,
+    style: TabStyle,
+    selection: Binding<Id>,
+    slop: f64,
+) -> TrackAction {
+    let start = Cell::new(None::<Point>);
+    let dragging = Cell::new(false);
+    let vertical = matches!(style, TabStyle::Sidebar);
+    Rc::new(RefCell::new(move |step: Track| match step {
+        Track::Begin(point) => {
+            start.set(Some(point));
+            dragging.set(false);
+        }
+        Track::Move(point, at) => {
+            if !tabs.drags() || tabs.selected() != Some(index) {
+                return;
+            }
+            let Some(from) = start.get() else {
+                return;
+            };
+            let offset = Vec2::new(point.x - from.x, point.y - from.y);
+            let along = if vertical { offset.y } else { offset.x };
+            if !dragging.get() && along.abs() > slop {
+                dragging.set(true);
+                tabs.begin_drag(at);
+            }
+            if dragging.get() {
+                tabs.drag_to(offset, at);
+            }
+        }
+        Track::Release { within_reach, .. } => {
+            start.set(None);
+            if dragging.replace(false) {
+                tabs.end_drag(&selection);
+            } else if within_reach && selection.snapshot() != tag {
+                selection.set(tag);
+            }
+        }
+        Track::Cancel => {
+            start.set(None);
+            if dragging.replace(false) {
+                tabs.cancel_drag();
+            }
+        }
+    }))
+}
+
+/// The environment a tab's label builds, measures, and places under: the bar
+/// owns the icon's placement, so the label always renders its title alone, and
+/// `Body` is overridden when `look` sets [`TabsLook::label_font`].
+fn tab_label_env(env: &Environment, look: Option<&TabsLook>) -> Environment {
+    let mut scoped = env.extending(LabelDisplayMode::TitleOnly);
+    if let Some(font) = look.and_then(TabsLook::get_label_font) {
+        install_font_signal::<Body>(&mut scoped, font.resolve(env));
+    }
+    scoped
+}
+
+/// The environment a tab's icon builds, measures, and places under: installs
+/// the reactive [`IconSize`] channel driven by the active [`TabsMetrics::icon_size`].
+fn tab_icon_env(env: &Environment, icon_size: &Binding<f32>) -> Environment {
+    let mut scoped = env.clone();
+    Plugin::install(IconSize::new(icon_size.clone()), &mut scoped);
+    scoped
+}
+
+fn tab_foreground_env(env: &Environment, color: Color) -> Environment {
+    let mut scoped = env.clone();
+    Plugin::install(ForegroundOverride::new(color), &mut scoped);
+    scoped
+}
+
+/// Environment for a tab item's icon and label during placement, overriding
+/// `Foreground` when `look` supplies a selected or unselected colour.
+fn tab_item_env(env: &Environment, look: &TabsLook, selected: bool) -> Environment {
+    let fg = if selected {
+        look.get_selected_foreground()
+    } else {
+        look.get_unselected_foreground()
+    };
+    fg.map_or_else(
+        || env.clone(),
+        |color| tab_foreground_env(env, color.clone()),
+    )
+}
+
+fn resolve_tabs_layout<E: TextEngine>(
+    ctx: &mut WidgetRenderContext<'_, E>,
+    state: &Rc<RefCell<TabsRenderState<E>>>,
+    env: &Environment,
+    theme: &Rc<dyn WidgetTheme>,
+    look: &TabsLook,
+    style: TabStyle,
+) -> (TabItemLayout, TabsMetrics, Option<f64>, f64) {
+    let margin = bottom_floating_margin(look, style);
+    if style != TabStyle::Sidebar && matches!(look.get_bar_width(), TabBarWidth::Compact { .. }) {
+        {
+            let mut st = state.borrow_mut();
+            st.prebuild_labels_for_look(ctx.renderer_mut(), env, Some(look));
+        }
+        let st = state.borrow();
+        let bounds_width = ctx.bounds.width();
+        let decided = decide_tabs_placement(
+            &st,
+            ctx.state_mut(),
+            env,
+            theme,
+            look,
+            style,
+            Some(bounds_width),
+        );
+        return (
+            decided.layout,
+            decided.metrics,
+            decided.compact_width,
+            margin,
+        );
+    }
+    let base_extent = tabs_bar_item_extent(ctx.bounds.width(), style, look);
+    let extent = if style == TabStyle::Sidebar {
+        base_extent
+    } else {
+        margin.mul_add(-2.0, base_extent).max(0.0)
+    };
+    let layout = look.item_layout(crate::num_cast::f64_as_f32(extent));
+    let metrics = look.metrics(layout);
+    state.borrow().set_icon_size(metrics.icon_size);
+    (layout, metrics, None, margin)
+}
+
+/// Reactive `Foreground` override installed when building a tab item's icon
+/// and label so views that capture `Foreground` at build time follow `selection`.
+fn tab_reactive_env(
+    tag: Id,
+    selection: &Binding<Id>,
+    look: Option<&TabsLook>,
+    env: &Environment,
+) -> Environment {
+    let Some(look) = look else {
+        return env.clone();
+    };
+    let selected_fg = look.get_selected_foreground().cloned();
+    let unselected_fg = look.get_unselected_foreground().cloned();
+    if selected_fg.is_none() && unselected_fg.is_none() {
+        return env.clone();
+    }
+    let selected_color = selected_fg.unwrap_or_else(|| Color::new(Foreground));
+    let unselected_color = unselected_fg.unwrap_or_else(|| Color::new(Foreground));
+    let is_selected = selection.clone().map(move |id| id == tag).distinct();
+    let combined = is_selected.map(move |selected| {
+        if selected {
+            selected_color.clone()
+        } else {
+            unselected_color.clone()
+        }
+    });
+    tab_foreground_env(env, Color::from_signal(combined))
+}
+
+fn bottom_floating_margin(look: &TabsLook, style: TabStyle) -> f64 {
+    if matches!(style, TabStyle::Sidebar) {
+        return 0.0;
+    }
+    let margin = look.get_floating_margin();
+    if margin.is_finite() && margin > 0.0 {
+        f64::from(margin)
+    } else {
+        0.0
+    }
+}
+
+fn compact_bar_width(
+    item_sizes: &[(LayoutSize, Option<LayoutSize>)],
+    metrics: &TabsMetrics,
+    layout: TabItemLayout,
+    item_min_width: f64,
+    max_width: Option<f64>,
+    horizontal_padding: f64,
+) -> f64 {
+    let min_slot = if item_min_width.is_finite() && item_min_width > 0.0 {
+        item_min_width
+    } else {
+        0.0
+    };
+    let pad = if horizontal_padding.is_finite() && horizontal_padding > 0.0 {
+        horizontal_padding
+    } else {
+        0.0
+    };
+    let slot = item_sizes
+        .iter()
+        .map(|(label_size, icon_size)| {
+            tabs_item_natural_width(*label_size, *icon_size, metrics, layout)
+        })
+        .fold(min_slot, f64::max);
+    let desired = slot.mul_add(usize_as_f64(item_sizes.len()), pad * 2.0);
+    match max_width {
+        Some(max) if max.is_finite() && max >= 0.0 => desired.min(max),
+        _ => desired,
+    }
+}
+
+fn measure_tab_labels<E: TextEngine>(
+    tabs: &[TabRenderState<E>],
+    hydro: &mut HydroState<E>,
+    label_env: &Environment,
+    theme: &Rc<dyn WidgetTheme>,
+) -> Vec<LayoutSize> {
+    tabs.iter()
+        .map(|tab| tab.label.measure_built(hydro, label_env, theme))
+        .collect()
+}
+
+fn measure_tab_icons<E: TextEngine>(
+    tabs: &[TabRenderState<E>],
+    hydro: &mut HydroState<E>,
+    icon_env: &Environment,
+    theme: &Rc<dyn WidgetTheme>,
+) -> Vec<Option<LayoutSize>> {
+    tabs.iter()
+        .map(|tab| {
+            tab.icon
+                .as_ref()
+                .map(|icon| icon.measure_built(hydro, icon_env, theme))
+        })
+        .collect()
+}
+
+fn zip_tab_item_sizes(
+    label_sizes: &[LayoutSize],
+    icon_sizes: Vec<Option<LayoutSize>>,
+) -> Vec<(LayoutSize, Option<LayoutSize>)> {
+    label_sizes.iter().copied().zip(icon_sizes).collect()
+}
+
+struct DecidedTabsPlacement {
+    layout: TabItemLayout,
+    metrics: TabsMetrics,
+    compact_width: Option<f64>,
+    item_sizes: Vec<(LayoutSize, Option<LayoutSize>)>,
+}
+
+/// Decides item layout, active [`TabsMetrics`], optional compact pill width,
+/// and measured `(label, icon)` sizes while keeping [`TabsRenderState::icon_size`]
+/// synchronized with the active metrics without rebuilding icon sub-views.
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles fixed-extent, unconstrained full-width, and compact-pill breakpoint resolution in one pass"
+)]
+fn decide_tabs_placement<E: TextEngine>(
+    state: &TabsRenderState<E>,
+    hydro: &mut HydroState<E>,
+    env: &Environment,
+    theme: &Rc<dyn WidgetTheme>,
+    look: &TabsLook,
+    style: TabStyle,
+    proposed_width: Option<f64>,
+) -> DecidedTabsPlacement {
+    let label_env = tab_label_env(env, Some(look));
+    let icon_env = tab_icon_env(env, &state.icon_size);
+    let label_sizes = measure_tab_labels(&state.tabs, hydro, &label_env, theme);
+
+    if style == TabStyle::Sidebar {
+        let extent = tabs_bar_item_extent(proposed_width.unwrap_or(0.0), style, look);
+        let layout = look.item_layout(crate::num_cast::f64_as_f32(extent));
+        let metrics = look.metrics(layout);
+        state.set_icon_size(metrics.icon_size);
+        let icon_sizes = measure_tab_icons(&state.tabs, hydro, &icon_env, theme);
+        return DecidedTabsPlacement {
+            layout,
+            metrics,
+            compact_width: None,
+            item_sizes: zip_tab_item_sizes(&label_sizes, icon_sizes),
+        };
+    }
+
+    let margin = bottom_floating_margin(look, style);
+    let available = proposed_width.map(|width| margin.mul_add(-2.0, width).max(0.0));
+    match look.get_bar_width() {
+        TabBarWidth::Full => {
+            if let Some(available_width) = available {
+                let extent = tabs_bar_item_extent(available_width, style, look);
+                let layout = look.item_layout(crate::num_cast::f64_as_f32(extent));
+                let metrics = look.metrics(layout);
+                state.set_icon_size(metrics.icon_size);
+                let icon_sizes = measure_tab_icons(&state.tabs, hydro, &icon_env, theme);
+                return DecidedTabsPlacement {
+                    layout,
+                    metrics,
+                    compact_width: None,
+                    item_sizes: zip_tab_item_sizes(&label_sizes, icon_sizes),
+                };
+            }
+            let vertical_metrics = look.metrics(TabItemLayout::Vertical);
+            let horizontal_metrics = look.metrics(TabItemLayout::Horizontal);
+            let label_only_extent: f64 = label_sizes
+                .iter()
+                .map(|&label_size| {
+                    tabs_item_natural_width(
+                        label_size,
+                        None,
+                        &vertical_metrics,
+                        TabItemLayout::Vertical,
+                    )
+                })
+                .sum();
+            if look.item_layout(crate::num_cast::f64_as_f32(label_only_extent))
+                == TabItemLayout::Horizontal
+            {
+                state.set_icon_size(horizontal_metrics.icon_size);
+                let icon_sizes = measure_tab_icons(&state.tabs, hydro, &icon_env, theme);
+                return DecidedTabsPlacement {
+                    layout: TabItemLayout::Horizontal,
+                    metrics: horizontal_metrics,
+                    compact_width: None,
+                    item_sizes: zip_tab_item_sizes(&label_sizes, icon_sizes),
+                };
+            }
+            state.set_icon_size(vertical_metrics.icon_size);
+            let mut item_sizes = zip_tab_item_sizes(
+                &label_sizes,
+                measure_tab_icons(&state.tabs, hydro, &icon_env, theme),
+            );
+            let (layout, metrics) = tabs_decide_layout(look, style, None, &item_sizes);
+            if (metrics.icon_size - vertical_metrics.icon_size).abs() > f32::EPSILON {
+                state.set_icon_size(metrics.icon_size);
+                item_sizes = zip_tab_item_sizes(
+                    &label_sizes,
+                    measure_tab_icons(&state.tabs, hydro, &icon_env, theme),
+                );
+            }
+            DecidedTabsPlacement {
+                layout,
+                metrics,
+                compact_width: None,
+                item_sizes,
+            }
+        }
+        TabBarWidth::Compact {
+            item_min_width,
+            max_width,
+            horizontal_padding,
+        } => {
+            let item_min_width = f64::from(item_min_width);
+            let max_width = max_width.map(f64::from);
+            let horizontal_padding = f64::from(horizontal_padding);
+            let vertical_metrics = look.metrics(TabItemLayout::Vertical);
+            let horizontal_metrics = look.metrics(TabItemLayout::Horizontal);
+
+            let upper_bound = match (available, max_width) {
+                (Some(a), Some(m)) if m.is_finite() && m >= 0.0 => Some(a.min(m)),
+                (Some(a), _) => Some(a),
+                (None, Some(m)) if m.is_finite() && m >= 0.0 => Some(m),
+                (None, _) => None,
+            };
+            let cannot_be_horizontal = upper_bound.is_some_and(|bound| {
+                look.item_layout(crate::num_cast::f64_as_f32(bound)) == TabItemLayout::Vertical
+            });
+            if cannot_be_horizontal {
+                state.set_icon_size(vertical_metrics.icon_size);
+                let item_sizes = zip_tab_item_sizes(
+                    &label_sizes,
+                    measure_tab_icons(&state.tabs, hydro, &icon_env, theme),
+                );
+                let mut pill_width = compact_bar_width(
+                    &item_sizes,
+                    &vertical_metrics,
+                    TabItemLayout::Vertical,
+                    item_min_width,
+                    max_width,
+                    horizontal_padding,
+                );
+                if let Some(available) = available {
+                    pill_width = pill_width.min(available);
+                }
+                return DecidedTabsPlacement {
+                    layout: TabItemLayout::Vertical,
+                    metrics: vertical_metrics,
+                    compact_width: Some(pill_width),
+                    item_sizes,
+                };
+            }
+
+            let label_only_items: Vec<(LayoutSize, Option<LayoutSize>)> =
+                label_sizes.iter().map(|&label| (label, None)).collect();
+            let mut min_vertical_width = compact_bar_width(
+                &label_only_items,
+                &vertical_metrics,
+                TabItemLayout::Vertical,
+                item_min_width,
+                max_width,
+                horizontal_padding,
+            );
+            if let Some(available) = available {
+                min_vertical_width = min_vertical_width.min(available);
+            }
+            if look.item_layout(crate::num_cast::f64_as_f32(min_vertical_width))
+                == TabItemLayout::Horizontal
+            {
+                state.set_icon_size(horizontal_metrics.icon_size);
+                let item_sizes = zip_tab_item_sizes(
+                    &label_sizes,
+                    measure_tab_icons(&state.tabs, hydro, &icon_env, theme),
+                );
+                let mut pill_width = compact_bar_width(
+                    &item_sizes,
+                    &horizontal_metrics,
+                    TabItemLayout::Horizontal,
+                    item_min_width,
+                    max_width,
+                    horizontal_padding,
+                );
+                if let Some(available) = available {
+                    pill_width = pill_width.min(available);
+                }
+                return DecidedTabsPlacement {
+                    layout: TabItemLayout::Horizontal,
+                    metrics: horizontal_metrics,
+                    compact_width: Some(pill_width),
+                    item_sizes,
+                };
+            }
+
+            state.set_icon_size(vertical_metrics.icon_size);
+            let mut item_sizes = zip_tab_item_sizes(
+                &label_sizes,
+                measure_tab_icons(&state.tabs, hydro, &icon_env, theme),
+            );
+            let mut vertical_width = compact_bar_width(
+                &item_sizes,
+                &vertical_metrics,
+                TabItemLayout::Vertical,
+                item_min_width,
+                max_width,
+                horizontal_padding,
+            );
+            if let Some(available) = available {
+                vertical_width = vertical_width.min(available);
+            }
+            let layout = look.item_layout(crate::num_cast::f64_as_f32(vertical_width));
+            let metrics = look.metrics(layout);
+            if (metrics.icon_size - vertical_metrics.icon_size).abs() > f32::EPSILON {
+                state.set_icon_size(metrics.icon_size);
+                item_sizes = zip_tab_item_sizes(
+                    &label_sizes,
+                    measure_tab_icons(&state.tabs, hydro, &icon_env, theme),
+                );
+            }
+            let mut pill_width = match layout {
+                TabItemLayout::Vertical => vertical_width,
+                TabItemLayout::Horizontal => compact_bar_width(
+                    &item_sizes,
+                    &metrics,
+                    TabItemLayout::Horizontal,
+                    item_min_width,
+                    max_width,
+                    horizontal_padding,
+                ),
+            };
+            if let Some(available) = available {
+                pill_width = pill_width.min(available);
+            }
+            DecidedTabsPlacement {
+                layout,
+                metrics,
+                compact_width: Some(pill_width),
+                item_sizes,
+            }
+        }
+    }
+}
+
+fn tabs_bar_geometry(
+    bar: &ChromeBar,
+    look: &TabsLook,
+    style: TabStyle,
+    dock_edge: Edge,
+    metrics: &TabsMetrics,
+    compact_width: Option<f64>,
+) -> TabsBarGeometry {
+    let bar_band = bar.band;
+    if style == TabStyle::Sidebar {
+        let bar_surface = bar.surface(dock_edge);
+        let inner = dock_edge.inner_edge(bar_band);
+        let divider = match dock_edge {
+            Edge::Leading => Rect::new(
+                (inner - 1.0).max(bar_band.x0),
+                bar_surface.y0,
+                inner,
+                bar_surface.y1,
+            ),
+            _ => Rect::new(
+                inner,
+                bar_surface.y0,
+                (inner + 1.0).min(bar_band.x1),
+                bar_surface.y1,
+            ),
+        };
+        return TabsBarGeometry {
+            #[cfg(feature = "accessibility")]
+            bar_rect: bar_band,
+            items_rect: bar_band,
+            bar_surface,
+            divider,
+        };
+    }
+    let margin = bottom_floating_margin(look, style);
+    let height = f64::from(metrics.bar_height).min(bar_band.height());
+    let y1 = (bar_band.y1 - margin).max(bar_band.y0);
+    let y0 = (y1 - height).max(bar_band.y0);
+    let available = margin.mul_add(-2.0, bar_band.width()).max(0.0);
+    let bar_width = compact_width.map_or(available, |width| width.min(available));
+    let x0 = (bar_band.width() - bar_width).mul_add(0.5, bar_band.x0);
+    let bar_rect = Rect::new(x0, y0, x0 + bar_width, y1);
+    let horizontal_padding = match look.get_bar_width() {
+        TabBarWidth::Compact {
+            horizontal_padding, ..
+        } if horizontal_padding.is_finite() && horizontal_padding > 0.0 => {
+            f64::from(horizontal_padding).min(bar_rect.width() * 0.5)
+        }
+        _ => 0.0,
+    };
+    let items_rect = Rect::new(
+        bar_rect.x0 + horizontal_padding,
+        bar_rect.y0,
+        bar_rect.x1 - horizontal_padding,
+        bar_rect.y1,
+    );
+    let bar_surface = if margin > 0.0 || compact_width.is_some() {
+        bar_rect
+    } else {
+        bar.surface(dock_edge)
+    };
+    let divider = Rect::new(
+        bar_surface.x0,
+        bar_rect.y0,
+        bar_surface.x1,
+        (bar_rect.y0 + 1.0).min(bar_rect.y1),
+    );
+    TabsBarGeometry {
+        #[cfg(feature = "accessibility")]
+        bar_rect,
+        items_rect,
+        bar_surface,
+        divider,
+    }
 }
 
 /// The edge a style's tab bar docks to — the bottom edge for
@@ -801,36 +1512,34 @@ fn tab_label_env(env: &Environment) -> Environment {
 /// are physical, so the leading dock resolves under `direction` — a
 /// sidebar lands on the right edge under right-to-left
 /// (water-rs/waterui#1827).
-const fn tabs_dock_edge(style: NativeTabStyle, direction: LayoutDirection) -> Edge {
-    match style {
-        NativeTabStyle::Sidebar => {
-            if direction.is_right_to_left() {
-                Edge::Trailing
-            } else {
-                Edge::Leading
-            }
+const fn tabs_dock_edge(style: TabStyle, direction: LayoutDirection) -> Edge {
+    if matches!(style, TabStyle::Sidebar) {
+        if direction.is_right_to_left() {
+            Edge::Trailing
+        } else {
+            Edge::Leading
         }
-        NativeTabStyle::Automatic | NativeTabStyle::TabBar => Edge::Bottom,
+    } else {
+        // `Automatic`, `TabBar`, and any future horizontal bar style dock at the bottom.
+        Edge::Bottom
     }
 }
 
-/// The extent a style's tab bar reports to `WidgetTheme::tabs_item_layout`
-/// when the container is `container_width` wide: a bottom bar's extent is the
+/// The extent a style's tab bar reports to [`TabsLook::item_layout`] when
+/// the container is `container_width` wide: a bottom bar's extent is the
 /// container's width; a sidebar strip reports its own thickness — the
 /// vertical metrics' `bar_height` — which never widens into the pane.
-pub fn tabs_bar_item_extent(
-    container_width: f64,
-    style: NativeTabStyle,
-    theme: &Rc<dyn crate::theme::WidgetTheme>,
-) -> f64 {
-    match style {
-        NativeTabStyle::Sidebar => theme.tabs_metrics(TabItemLayout::Vertical).bar_height,
-        NativeTabStyle::Automatic | NativeTabStyle::TabBar => container_width,
+pub fn tabs_bar_item_extent(container_width: f64, style: TabStyle, look: &TabsLook) -> f64 {
+    if matches!(style, TabStyle::Sidebar) {
+        f64::from(look.metrics(TabItemLayout::Vertical).bar_height)
+    } else {
+        // `Automatic`, `TabBar`, and any future bar style span `container_width`.
+        container_width
     }
 }
 
 /// Decides the bar's item layout and metrics once for a measure pass: the
-/// theme answers `tabs_item_layout` from the bar's own extent (see
+/// look answers [`TabsLook::item_layout`] from the bar's own extent (see
 /// [`tabs_bar_item_extent`]) computed from `item_sizes`, so the bar this pass
 /// measures and the one the render pass draws under the same bounds agree.
 #[expect(
@@ -838,18 +1547,18 @@ pub fn tabs_bar_item_extent(
     reason = "the if-let/else mirrors the control flow more clearly than the combinator chain here"
 )]
 pub fn tabs_decide_layout(
-    theme: &Rc<dyn crate::theme::WidgetTheme>,
-    style: NativeTabStyle,
+    look: &TabsLook,
+    style: TabStyle,
     proposed_width: Option<f64>,
     item_sizes: &[(LayoutSize, Option<LayoutSize>)],
 ) -> (TabItemLayout, crate::theme::TabsMetrics) {
     let extent = match proposed_width {
-        Some(width) => tabs_bar_item_extent(width, style, theme),
+        Some(width) => tabs_bar_item_extent(width, style, look),
         None => {
-            if style == NativeTabStyle::Sidebar {
-                tabs_bar_item_extent(0.0, style, theme)
+            if style == TabStyle::Sidebar {
+                tabs_bar_item_extent(0.0, style, look)
             } else {
-                let vertical_metrics = theme.tabs_metrics(TabItemLayout::Vertical);
+                let vertical_metrics = look.metrics(TabItemLayout::Vertical);
                 item_sizes
                     .iter()
                     .map(|(label_size, icon_size)| {
@@ -864,8 +1573,8 @@ pub fn tabs_decide_layout(
             }
         }
     };
-    let layout = theme.tabs_item_layout(extent, item_sizes.len());
-    (layout, theme.tabs_metrics(layout))
+    let layout = look.item_layout(crate::num_cast::f64_as_f32(extent));
+    (layout, look.metrics(layout))
 }
 
 /// A tab item's natural width for the bar's item layout: icon above the label
@@ -878,15 +1587,16 @@ pub fn tabs_item_natural_width(
 ) -> f64 {
     let content_width = match (layout, icon_size) {
         (TabItemLayout::Horizontal, Some(icon_size)) => {
-            f64::from(icon_size.width) + metrics.icon_label_spacing + f64::from(label_size.width)
+            f64::from(icon_size.width)
+                + f64::from(metrics.icon_label_spacing)
+                + f64::from(label_size.width)
         }
         (_, Some(icon_size)) => f64::from(label_size.width).max(f64::from(icon_size.width)),
         (_, None) => f64::from(label_size.width),
     };
-    metrics
-        .button_horizontal_inset
+    f64::from(metrics.button_horizontal_inset)
         .mul_add(2.0, content_width)
-        .max(metrics.button_min_width)
+        .max(f64::from(metrics.button_min_width))
 }
 
 /// Places a tab item's icon and label inside its button rect. Vertical stacks
@@ -901,18 +1611,18 @@ fn tabs_item_content_rects(
     let Some(icon_size) = icon_size else {
         return (None, tabs_label_rect(button_rect, label_size, metrics));
     };
-    let max_width = metrics
-        .button_horizontal_inset
+    let max_width = f64::from(metrics.button_horizontal_inset)
         .mul_add(-2.0, button_rect.width())
         .max(0.0);
+    let icon_label_spacing = f64::from(metrics.icon_label_spacing);
     match layout {
         TabItemLayout::Vertical => {
             let icon_width = f64::from(icon_size.width).min(max_width);
             let icon_height = f64::from(icon_size.height).min(button_rect.height());
             let label_width = f64::from(label_size.width).min(max_width);
             let label_height = f64::from(label_size.height)
-                .min((button_rect.height() - icon_height - metrics.icon_label_spacing).max(0.0));
-            let total_height = icon_height + metrics.icon_label_spacing + label_height;
+                .min((button_rect.height() - icon_height - icon_label_spacing).max(0.0));
+            let total_height = icon_height + icon_label_spacing + label_height;
             let y0 = (button_rect.height() - total_height)
                 .max(0.0)
                 .mul_add(0.5, button_rect.y0);
@@ -925,19 +1635,19 @@ fn tabs_item_content_rects(
                 )),
                 kurbo::Rect::new(
                     (button_rect.width() - label_width).mul_add(0.5, button_rect.x0),
-                    y0 + icon_height + metrics.icon_label_spacing,
+                    y0 + icon_height + icon_label_spacing,
                     button_rect.x0 + f64::midpoint(button_rect.width(), label_width),
-                    y0 + icon_height + metrics.icon_label_spacing + label_height,
+                    y0 + icon_height + icon_label_spacing + label_height,
                 ),
             )
         }
         TabItemLayout::Horizontal => {
             let icon_width = f64::from(icon_size.width).min(max_width);
             let label_width = f64::from(label_size.width)
-                .min((max_width - icon_width - metrics.icon_label_spacing).max(0.0));
+                .min((max_width - icon_width - icon_label_spacing).max(0.0));
             let icon_height = f64::from(icon_size.height).min(button_rect.height());
             let label_height = f64::from(label_size.height).min(button_rect.height());
-            let total_width = icon_width + metrics.icon_label_spacing + label_width;
+            let total_width = icon_width + icon_label_spacing + label_width;
             let x0 = (button_rect.width() - total_width)
                 .max(0.0)
                 .mul_add(0.5, button_rect.x0);
@@ -949,9 +1659,9 @@ fn tabs_item_content_rects(
                     button_rect.y0 + f64::midpoint(button_rect.height(), icon_height),
                 )),
                 kurbo::Rect::new(
-                    x0 + icon_width + metrics.icon_label_spacing,
+                    x0 + icon_width + icon_label_spacing,
                     (button_rect.height() - label_height).mul_add(0.5, button_rect.y0),
-                    x0 + icon_width + metrics.icon_label_spacing + label_width,
+                    x0 + icon_width + icon_label_spacing + label_width,
                     button_rect.y0 + f64::midpoint(button_rect.height(), label_height),
                 ),
             )
@@ -964,8 +1674,7 @@ fn tabs_label_rect(
     label_size: waterui_core::layout::Size,
     metrics: &crate::theme::TabsMetrics,
 ) -> kurbo::Rect {
-    let max_width = metrics
-        .button_horizontal_inset
+    let max_width = f64::from(metrics.button_horizontal_inset)
         .mul_add(-2.0, button_rect.width())
         .max(0.0);
     let width = f64::from(label_size.width).min(max_width);
@@ -981,6 +1690,7 @@ fn tabs_label_rect(
 /// the selected tab's content subtree — it flushes unsuppressed in the
 /// rendered path, so it emits its own nodes here too.
 #[cfg(feature = "accessibility")]
+#[cfg(hydrolysis_cherenkov)]
 pub fn emit_tabs_accessibility<E: crate::text::TextEngine>(
     renderer: &mut crate::renderer::SemanticCore<E>,
     state: &Rc<RefCell<TabsRenderState<E>>>,
@@ -1003,7 +1713,7 @@ pub fn emit_tabs_accessibility<E: crate::text::TextEngine>(
     let selected_id = renderer.read_signal(&state.selection);
     let (selection, style, labels) = {
         let selected_index = state.selected_index(selected_id);
-        let badges = state.badge_counts(renderer);
+        let badges = state.badge_values(renderer, env);
         let labels: Vec<TabAccessibilityEntry> = state
             .tabs
             .iter()
@@ -1015,15 +1725,17 @@ pub fn emit_tabs_accessibility<E: crate::text::TextEngine>(
                         owner,
                         crate::num_cast::i32_as_u32(i32::from(tab.tag)) as usize,
                     ),
-                    tab.label.default_a11y_label(),
+                    tab.label.accessibility_label(renderer),
                     Some(index) == selected_index,
-                    badges[index],
+                    badges[index].clone(),
                 )
             })
             .collect();
         (state.selection.clone(), state.style, labels)
     };
-    tabs_accessibility(renderer, None, &selection, style, &labels, env);
+    if !renderer.is_accessibility_hidden(env) {
+        tabs_accessibility(renderer, None, &selection, style, &labels, env);
+    }
     if let Some(selected_index) = state.selected_index(selected_id) {
         state.tabs[selected_index]
             .content

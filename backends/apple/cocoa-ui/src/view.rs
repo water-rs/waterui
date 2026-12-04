@@ -101,13 +101,13 @@ pub fn convert_point(view: &PlatformView, point: Point, to: &PlatformView) -> Po
 ///
 /// # Panics
 ///
-/// `view` retains to a non-null object; unreachable for a live view.
+/// Never: retaining a live view answers non-null.
 #[must_use]
 pub fn retain_base<V: AsRef<PlatformView> + ?Sized>(view: &V) -> Retained<PlatformView> {
     // SAFETY: `view.as_ref()` is a live `PlatformView` for the call; the
     // returned `Retained` owns the new +1.
     unsafe { Retained::retain(std::ptr::from_ref(view.as_ref()).cast_mut()) }
-        .expect("a live view cannot retain to null")
+        .expect("retaining a live view answers non-null")
 }
 
 /// The frame in the superview's coordinate space.
@@ -422,35 +422,20 @@ pub fn is_hidden_in_hierarchy(view: &PlatformView) -> bool {
 /// `hasVisibleAncestry` — this view and every ancestor visible: neither
 /// hidden nor fully transparent.
 ///
-/// A hidden or alpha-0 view ancestor parks the surface. On `UIKit` the
-/// terminal ancestor is the `UIWindow` itself (a `UIView`): a *hidden*
-/// window still rejects, but its alpha is outside content visibility —
-/// an ordered, unrevealed window holds `alpha = 0` until first paint and
-/// must not reject the way a transparent view ancestor does. `AppKit`
-/// windows sit outside the `NSView` chain, so behavior is unchanged.
+/// A hidden or alpha-0 ancestor parks the surface. On `UIKit` the terminal
+/// ancestor is the `UIWindow` itself (a `UIView`), whose hidden state and
+/// alpha count like any other ancestor's. `AppKit` windows sit outside the
+/// `NSView` chain.
 #[must_use]
 pub fn has_visible_ancestry(view: &PlatformView) -> bool {
     let mut node = Some(retain_base(view));
     while let Some(current) = node {
-        if is_hidden(&current) || (!is_window_view(&current) && alpha(&current) <= 0.0) {
+        if is_hidden(&current) || alpha(&current) <= 0.0 {
             return false;
         }
         node = superview(&current);
     }
     true
-}
-
-/// Whether `view` is the window itself. Only `UIKit` keeps the window in
-/// the view-ancestor chain (`UIWindow` is a `UIView`); `AppKit` windows
-/// never appear there.
-#[cfg(target_os = "ios")]
-fn is_window_view(view: &PlatformView) -> bool {
-    use objc2::ClassType;
-    view.isKindOfClass(objc2_ui_kit::UIWindow::class())
-}
-#[cfg(not(target_os = "ios"))]
-const fn is_window_view(_view: &PlatformView) -> bool {
-    false
 }
 
 /// `view`'s opacity (`alphaValue`/`alpha`).
@@ -561,12 +546,19 @@ pub fn ensure_layer_backed(view: &PlatformView) {
 
 /// Prepares `view` for an off-screen layer capture: everything
 /// layer-backed, laid out, and displayed.
+///
+/// The window's display pass is what attaches a layer-backed subview's
+/// layer to its superview's layer; without it a freshly mounted subtree is
+/// absent from the model tree `renderInContext` draws.
 #[cfg(target_os = "macos")]
 pub fn prepare_for_capture(view: &PlatformView) {
     ensure_layer_backed(view);
     layout_immediately(view);
     layout_layer_immediately(view);
     display_immediately(view);
+    if let Some(window) = view.window() {
+        window.displayIfNeeded();
+    }
 }
 
 /// Prepares `view` for an off-screen layer capture: pending layout and
@@ -598,7 +590,15 @@ pub fn bitmap_rep_for_caching_display(
 /// Draws `view`'s tree into its cached bitmap rep.
 #[cfg(target_os = "macos")]
 pub fn cache_display(view: &PlatformView, rep: &objc2_app_kit::NSBitmapImageRep) {
-    view.cacheDisplayInRect_toBitmapImageRep(view.bounds(), rep);
+    use crate::bitmap::without_sdf_layers;
+    let bounds = view.bounds();
+    if let Some(layer) = view.layer() {
+        without_sdf_layers(&layer, || {
+            view.cacheDisplayInRect_toBitmapImageRep(bounds, rep);
+        });
+    } else {
+        view.cacheDisplayInRect_toBitmapImageRep(bounds, rep);
+    }
 }
 
 /// The display-scale factor `view`'s window renders at, `1.0` detached.
@@ -740,6 +740,9 @@ fn covering_pixels(pixels: f64) -> f64 {
 pub fn hide_from_accessibility(view: &PlatformView) {
     use objc2_app_kit::NSAccessibility;
     use objc2_foundation::NSArray;
+    if let Some(host) = view.downcast_ref::<crate::appkit::HostView>() {
+        host.set_accessibility_hidden(true);
+    }
     view.setAccessibilityElement(false);
     // SAFETY: installing an empty children array on a live view is the
     // documented way to strip its accessibility subtree.
@@ -801,6 +804,29 @@ pub fn set_accessibility_label(view: &PlatformView, label: &str) {
         view.setIsAccessibilityElement(true, mtm);
         view.setAccessibilityLabel(Some(&label), mtm);
     }
+}
+
+/// Sets or clears `view`'s hover tooltip on `AppKit`.
+#[cfg(target_os = "macos")]
+pub fn set_tooltip<V: AsRef<PlatformView> + ?Sized>(view: &V, tooltip: Option<&str>) {
+    let ns = tooltip
+        .filter(|s| !s.is_empty())
+        .map(objc2_foundation::NSString::from_str);
+    view.as_ref().setToolTip(ns.as_deref());
+}
+
+/// Applies `role` to `view` and marks it an accessibility element.
+pub fn set_accessibility_role(view: &PlatformView, role: crate::accessibility::Role) {
+    use crate::accessibility::set_role;
+
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::runtime::ProtocolObject;
+        use objc2_app_kit::NSAccessibility;
+        set_role(ProtocolObject::<dyn NSAccessibility>::from_ref(view), role);
+    }
+    #[cfg(target_os = "ios")]
+    set_role(view, role);
 }
 
 /// Whether `view` clips its subviews to its bounds — `UIView`'s
@@ -1027,20 +1053,14 @@ pub fn set_accessibility_content(view: &PlatformView, label: Option<&str>, value
 /// controls whether the view is an accessibility element; a value only ever
 /// marks it.
 ///
-/// # Panics
-///
-/// If not called on the main thread.
 #[cfg(target_os = "ios")]
 pub fn set_accessibility_content(view: &PlatformView, label: Option<&str>, value: Option<&str>) {
     use objc2_foundation::NSString;
     use objc2_ui_kit::NSObjectUIAccessibility;
-    let mtm = objc2::MainThreadMarker::new().expect("main thread");
+    let mtm = objc2::MainThreadOnly::mtm(view);
     view.setAccessibilityLabel(label.map(NSString::from_str).as_deref(), mtm);
     let value = value.map(NSString::from_str);
-    view.setAccessibilityValue(
-        value.as_deref(),
-        objc2::MainThreadMarker::new().expect("main thread"),
-    );
+    view.setAccessibilityValue(value.as_deref(), mtm);
     if label.is_some() || value.is_some() {
         view.setIsAccessibilityElement(true, mtm);
     }

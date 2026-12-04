@@ -1,0 +1,197 @@
+name: Reachability
+
+# Builds the minimal release application (`tests/reachability`, using only
+# `text` and `button`) through `water package` on both mainline backends and
+# inspects its `.wreach` (`__DATA,__wreach` on Apple) linker section (#4694).
+#
+# Fails when the erased dispatch entry (`erased`) or any unused component
+# realization survives dead-code elimination into the shipped artifact, or when
+# the application's own `text` and `button` realizations are missing.
+#
+# Invoked by the Nightly workflow through `workflow_call` (#5314): packaging a
+# release application per leg costs far more than the per-change gate's budget,
+# so certification — not the merge queue — carries the gate. Each leg installs
+# the release CLI the Nightly's `cli-build` already built (#4048's pattern);
+# verifying a fix manually is the local pairing of `water package --release`
+# and `.github/tools/reachability`.
+
+permissions:
+  contents: read
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit or ref to test (defaults to caller HEAD)
+        required: false
+        type: string
+        default: ""
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: "10"
+  RUSTUP_MAX_RETRIES: "10"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  hydrolysis:
+    name: hydrolysis (linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          shared-key: reachability-linux
+          workspaces: |
+            .
+            .github/tools/reachability
+            tests/reachability
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/setup-linux-deps
+        with:
+          runtime-fonts: "false"
+          extra: libclang
+      - uses: actions/cache@v4
+        id: reachability-tool
+        with:
+          path: .github/tools/reachability/target/release/reachability
+          key: reachability-tool-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/tools/reachability/Cargo.lock', '.github/tools/reachability/Cargo.toml', '.github/tools/reachability/src/**', 'utils/meta/Cargo.toml', 'utils/meta/src/**') }}
+      - name: Build and test the reachability checker
+        run: |
+          cargo test --locked --manifest-path .github/tools/reachability/Cargo.toml
+          if [ "${{ steps.reachability-tool.outputs.cache-hit }}" != "true" ]; then
+            cargo build --timings --locked --release --manifest-path .github/tools/reachability/Cargo.toml
+          fi
+      # The release CLI of the same revision, built once by the Nightly's
+      # `cli-build`; upload-artifact drops the executable bit.
+      - name: Install the CLI under test
+        uses: actions/download-artifact@v4
+        with:
+          name: water-cli-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ runner.temp }}/water-cli
+      - name: Put the CLI on PATH
+        run: |
+          chmod +x "$RUNNER_TEMP/water-cli/water"
+          echo "$RUNNER_TEMP/water-cli" >> "$GITHUB_PATH"
+      - name: Package minimal release application (Hydrolysis)
+        id: package
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          set -euo pipefail
+          water package --platform linux --backend hydrolysis --path tests/reachability --release --yes 2>&1 | tee package.log
+          artifact=$(sed -n 's/.*Packaged at //p' package.log | tail -n 1)
+          [ -f "$artifact" ] || { echo "::error::water package reported '$artifact', which is not a file"; exit 1; }
+          echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
+      - name: Check reachability markers
+        run: |
+          set -euo pipefail
+          tool=".github/tools/reachability/target/release/reachability"
+          artifact="${{ steps.package.outputs.artifact }}"
+          {
+            echo "### Reached realizations (Hydrolysis)"
+            echo '```'
+            "$tool" list "$artifact"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          "$tool" check "$artifact" \
+            --require text \
+            --require button \
+            --require fixed_container \
+            --allow empty \
+            --allow environment \
+            --allow label \
+            --allow retain \
+            --allow accessibility_label \
+            --allow accessibility_role \
+            --allow accessibility_hidden
+      - uses: ./.github/actions/upload-cargo-timings
+        if: always()
+        with:
+          name: reachability-hydrolysis
+
+  apple:
+    name: apple (macos)
+    runs-on: xcode-27
+    timeout-minutes: 40
+    env:
+      CARGO_BUILD_TARGET: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - name: Setup Rust & caches
+        uses: ./.github/actions/setup-rust
+        with:
+          targets: aarch64-apple-darwin
+          shared-key: reachability-apple
+          workspaces: |
+            .
+            .github/tools/reachability
+            tests/reachability
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/metal-toolchain
+      - uses: actions/cache@v4
+        id: reachability-tool
+        with:
+          path: .github/tools/reachability/target/release/reachability
+          key: reachability-tool-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/tools/reachability/Cargo.lock', '.github/tools/reachability/Cargo.toml', '.github/tools/reachability/src/**', 'utils/meta/Cargo.toml', 'utils/meta/src/**') }}
+      - name: Build and test the reachability checker
+        run: |
+          unset CARGO_BUILD_TARGET
+          cargo test --locked --manifest-path .github/tools/reachability/Cargo.toml
+          if [ "${{ steps.reachability-tool.outputs.cache-hit }}" != "true" ]; then
+            cargo build --timings --locked --release --manifest-path .github/tools/reachability/Cargo.toml
+          fi
+      # The release CLI of the same revision, built once by the Nightly's
+      # `cli-build`; upload-artifact drops the executable bit.
+      - name: Install the CLI under test
+        uses: actions/download-artifact@v4
+        with:
+          name: water-cli-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ runner.temp }}/water-cli
+      - name: Put the CLI on PATH
+        run: |
+          chmod +x "$RUNNER_TEMP/water-cli/water"
+          echo "$RUNNER_TEMP/water-cli" >> "$GITHUB_PATH"
+      - name: Package minimal release application (Apple)
+        id: package
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          set -euo pipefail
+          water package --platform macos --backend apple --path tests/reachability --release --yes 2>&1 | tee package.log
+          artifact=$(sed -n 's/.*Packaged at //p' package.log | tail -n 1)
+          [ -d "$artifact" ] || [ -f "$artifact" ] || { echo "::error::water package reported '$artifact', which does not exist"; exit 1; }
+          echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
+      - name: Check reachability markers
+        run: |
+          set -euo pipefail
+          tool=".github/tools/reachability/target/release/reachability"
+          artifact="${{ steps.package.outputs.artifact }}"
+          {
+            echo "### Reached realizations (Apple)"
+            echo '```'
+            "$tool" list "$artifact"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          "$tool" check "$artifact" \
+            --require text \
+            --require button \
+            --require fixed_container \
+            --allow empty \
+            --allow environment \
+            --allow label \
+            --allow retain \
+            --allow accessibility_label \
+            --allow accessibility_role \
+            --allow accessibility_hidden
+      - uses: ./.github/actions/upload-cargo-timings
+        if: always()
+        with:
+          name: reachability-apple

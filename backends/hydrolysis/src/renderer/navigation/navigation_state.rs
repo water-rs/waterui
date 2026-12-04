@@ -1,13 +1,19 @@
 // glob import of the module vocabulary — the renderer internals are designed to be used wholesale
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::renderer::tree::transition::TransitionRun;
+use crate::text::TextEngine;
 use crate::theme::{ModalInteraction, NavigationMotion};
 use std::collections::BTreeSet;
-use waterui::navigation::{
+use waterui_backend_core::navigation::{
     AnyNavigationTransition, NavigationDestinationState, NavigationTransactionId,
-    NavigationTransitionDirection,
+    NavigationTransitionDirection, NavigationTransitionPair, ResolvedNavigationView,
 };
+use waterui_core::contract_violation;
 use waterui_core::id::Id;
+use waterui_core::layout::{LayoutDirection, Size as LayoutSize};
+use waterui_layout::layout_direction;
+use waterui_structural_transition::ReduceMotion;
 
 pub const ROOT_NAVIGATION_IDENTITY: u64 = 0;
 
@@ -60,11 +66,11 @@ pub struct NavigationPageRecord<E: crate::text::TextEngine> {
 /// built, before anything can walk it.
 pub struct StackPage<E: crate::text::TextEngine> {
     content: RetainedSubview<E>,
-    transition: Option<waterui_core::transition::TransitionSpec>,
+    transition: Option<waterui_structural_transition::TransitionSpec>,
 }
 
 impl<E: crate::text::TextEngine> StackPage<E> {
-    pub(crate) const fn new(view: AnyView) -> Self {
+    pub(crate) fn new(view: impl View) -> Self {
         Self {
             content: RetainedSubview::new(view),
             transition: None,
@@ -86,7 +92,9 @@ impl<E: crate::text::TextEngine> StackPage<E> {
 
     /// The transition the page's root declares — its insertion on a push and
     /// its removal on a pop. Read after [`Self::ensure_built`].
-    pub(crate) const fn transition(&self) -> Option<&waterui_core::transition::TransitionSpec> {
+    pub(crate) const fn transition(
+        &self,
+    ) -> Option<&waterui_structural_transition::TransitionSpec> {
         self.transition.as_ref()
     }
 
@@ -110,6 +118,7 @@ impl<E: crate::text::TextEngine> StackPage<E> {
     }
 
     #[cfg(feature = "accessibility")]
+    #[cfg(hydrolysis_cherenkov)]
     pub(crate) fn emit_accessibility(&mut self, renderer: &mut SemanticCore<E>, env: &Environment) {
         self.ensure_built(renderer, env);
         self.content.emit_accessibility(renderer, env);
@@ -126,27 +135,51 @@ pub struct HydroNavigationEntry<E: crate::text::TextEngine> {
     /// stack cannot name it once for all of them; the entry carries what its
     /// own destination declared, and the stack's style is the fallback.
     pub(crate) transition: Option<AnyNavigationTransition>,
+    /// Dismiss handle popping this pushed entry.
+    pub(crate) dismiss: Option<waterui_interaction::Dismiss>,
+    /// Cached `(base_env.identity(), reserve_bits, extended_env)` so per-frame
+    /// page builds/records keep a stable environment identity.
+    cached_env: Option<(usize, Option<u64>, Environment)>,
 }
 
 impl<E: crate::text::TextEngine> HydroNavigationEntry<E> {
-    fn new(identity: u64, view: NavigationView) -> Self {
-        let NavigationView {
-            bar,
-            content,
-            state,
-            transition,
-        } = view;
+    fn new(
+        identity: u64,
+        mut view: ResolvedNavigationView<HeldChild<E>>,
+        dismiss: Option<waterui_interaction::Dismiss>,
+    ) -> Self {
+        let state = view.take_state();
+        let transition = view.take_transition();
         Self {
             identity,
-            content: StackPage::new(AnyView::new(NavigationView {
-                bar,
-                content,
-                state: NavigationDestinationState::default(),
-                transition: None,
-            })),
+            content: StackPage::new(waterui_core::Native::new(view)),
             state,
             transition,
+            dismiss,
+            cached_env: None,
         }
+    }
+
+    pub(crate) fn page_env(&mut self, base: &Environment, reserve: Option<f64>) -> Environment {
+        let base_id = base.identity();
+        let reserve_bits = reserve.map(f64::to_bits);
+        if let Some((cached_id, cached_reserve, cached_env)) = &self.cached_env
+            && *cached_id == base_id
+            && *cached_reserve == reserve_bits
+        {
+            return cached_env.clone();
+        }
+        let mut env = base.clone();
+        if let Some(reserve) = reserve {
+            env.insert(crate::widgets::nav::navigation::NavigationLeadingReserve(
+                reserve,
+            ));
+        }
+        if let Some(dismiss) = &self.dismiss {
+            env = env.extending(waterui_core::extract::State(dismiss.clone()));
+        }
+        self.cached_env = Some((base_id, reserve_bits, env.clone()));
+        env
     }
 }
 
@@ -225,6 +258,70 @@ pub struct NavigationTransitionState<E: crate::text::TextEngine> {
     /// replaces `style` for this push or pop, and the transaction lasts as
     /// long as its clock.
     pub(crate) page: Option<Rc<RefCell<PageTransition<E>>>>,
+    /// Core `(outgoing, incoming)` transition pair running when `style` uses
+    /// `RetainedNavigationTransition::Transitions`, so each side follows its
+    /// own `TransitionSpec` animation timing.
+    pub(crate) pair: Option<Rc<RefCell<PagePairTransition<E>>>>,
+}
+
+/// Core `(outgoing, incoming)` transition runs for one navigation push or pop.
+pub struct PagePairTransition<E: TextEngine> {
+    outgoing: TransitionRun<E>,
+    incoming: TransitionRun<E>,
+    running: bool,
+    direction: LayoutDirection,
+}
+
+impl<E: TextEngine> PagePairTransition<E> {
+    pub(crate) fn start(pair: &NavigationTransitionPair, env: &Environment, now: Instant) -> Self {
+        let reduce_motion = ReduceMotion::is_reduced(env);
+        let outgoing = TransitionRun::removal(&pair.outgoing, reduce_motion, now);
+        let incoming = TransitionRun::insertion(&pair.incoming, reduce_motion, now);
+        Self {
+            outgoing,
+            incoming,
+            running: true,
+            direction: layout_direction(env).snapshot(),
+        }
+    }
+
+    pub(crate) fn advance(&mut self, now: Instant) {
+        let out_running = self.outgoing.advance(now);
+        let in_running = self.incoming.advance(now);
+        self.running = out_running || in_running;
+    }
+
+    pub(crate) fn paint_outgoing<'a>(
+        &'a self,
+        size: LayoutSize,
+        hit: bool,
+        owner: &'a Rc<NodeCell<E>>,
+    ) -> TransitionPaint<'a, E> {
+        TransitionPaint::sample(
+            &self.outgoing.state,
+            size,
+            self.direction,
+            hit,
+            &self.outgoing.runtime,
+            owner,
+        )
+    }
+
+    pub(crate) fn paint_incoming<'a>(
+        &'a self,
+        size: LayoutSize,
+        hit: bool,
+        owner: &'a Rc<NodeCell<E>>,
+    ) -> TransitionPaint<'a, E> {
+        TransitionPaint::sample(
+            &self.incoming.state,
+            size,
+            self.direction,
+            hit,
+            &self.incoming.runtime,
+            owner,
+        )
+    }
 }
 
 /// A page-root declaration running for one push (its insertion) or pop (its
@@ -243,14 +340,12 @@ pub struct PageTransition<E: crate::text::TextEngine> {
 impl<E: crate::text::TextEngine> PageTransition<E> {
     pub(crate) fn start(
         identity: u64,
-        spec: &waterui_core::transition::TransitionSpec,
+        spec: &waterui_structural_transition::TransitionSpec,
         navigation: NavigationTransitionDirection,
         env: &Environment,
         now: Instant,
     ) -> Self {
-        let reduce_motion = env
-            .get::<waterui_core::transition::ReduceMotion>()
-            .is_some_and(|flag| flag.0);
+        let reduce_motion = ReduceMotion::is_reduced(env);
         let run = match navigation {
             NavigationTransitionDirection::Push => {
                 crate::renderer::tree::transition::TransitionRun::insertion(
@@ -340,7 +435,7 @@ impl<E: crate::text::TextEngine> PageMotion<E> for InteractivePageTransition<E> 
     ) -> crate::renderer::TransitionPaint<'a, E> {
         self.removal.paint(
             self.progress,
-            waterui_core::transition::TransitionGeometry::new(size, self.direction),
+            waterui_structural_transition::TransitionGeometry::new(size, self.direction),
             hit,
             owner,
         )
@@ -424,6 +519,7 @@ pub enum SystemBackGesture {
 pub struct NavigationInteractivePop<E: crate::text::TextEngine> {
     pub(crate) start_x: f64,
     pub width: f64,
+    direction: LayoutDirection,
     pub(crate) progress: f64,
     pub(crate) phase: NavigationInteractivePopPhase,
     pub(crate) from_page: NavigationPage,
@@ -487,6 +583,7 @@ impl<E: crate::text::TextEngine> NavigationInteractivePop<E> {
     pub(crate) fn new(
         start_x: f64,
         width: f64,
+        direction: LayoutDirection,
         from_page: NavigationPage,
         to_page: NavigationPage,
     ) -> Self {
@@ -494,6 +591,7 @@ impl<E: crate::text::TextEngine> NavigationInteractivePop<E> {
         Self {
             start_x,
             width,
+            direction,
             progress: 0.0,
             phase: NavigationInteractivePopPhase::Dragging,
             from_page,
@@ -507,15 +605,13 @@ impl<E: crate::text::TextEngine> NavigationInteractivePop<E> {
     /// stack style (layout-spec.md §4.5), as it does on a programmatic pop.
     pub(crate) fn page_motion(
         &mut self,
-        spec: &waterui_core::transition::TransitionSpec,
+        spec: &waterui_structural_transition::TransitionSpec,
         env: &Environment,
         now: Instant,
     ) -> Rc<RefCell<InteractivePageTransition<E>>> {
         let identity = self.from_page.identity;
         let page = self.page.get_or_insert_with(|| {
-            let reduce_motion = env
-                .get::<waterui_core::transition::ReduceMotion>()
-                .is_some_and(|flag| flag.0);
+            let reduce_motion = ReduceMotion::is_reduced(env);
             Rc::new(RefCell::new(InteractivePageTransition {
                 identity,
                 removal: crate::renderer::tree::transition::ScrubbedRemoval::new(
@@ -535,7 +631,12 @@ impl<E: crate::text::TextEngine> NavigationInteractivePop<E> {
         if !matches!(self.phase, NavigationInteractivePopPhase::Dragging) {
             return false;
         }
-        let progress = ((x - self.start_x) / self.width).clamp(0.0, 1.0);
+        let delta = if self.direction.is_right_to_left() {
+            self.start_x - x
+        } else {
+            x - self.start_x
+        };
+        let progress = (delta / self.width).clamp(0.0, 1.0);
         if (progress - self.progress).abs() <= f64::EPSILON {
             return false;
         }
@@ -549,10 +650,12 @@ impl<E: crate::text::TextEngine> NavigationInteractivePop<E> {
     /// breach. Returns whether the stored progress changed. A pop that has
     /// already left the dragging phase ignores the report.
     pub(crate) fn set_progress(&mut self, progress: f64) -> bool {
-        assert!(
-            progress.is_finite(),
-            "interactive navigation progress must be finite"
-        );
+        if !progress.is_finite() {
+            contract_violation!(
+                "interactive navigation progress must be finite; the report is ignored"
+            );
+            return false;
+        }
         if !matches!(self.phase, NavigationInteractivePopPhase::Dragging) {
             return false;
         }
@@ -634,12 +737,19 @@ impl<E: crate::text::TextEngine> NavigationTransitionState<E> {
             started_at,
             duration,
             page: None,
+            pair: None,
         }
     }
 
     /// Runs the moving page's own declaration in place of the stack style.
     pub(crate) fn with_page(mut self, page: PageTransition<E>) -> Self {
         self.page = Some(Rc::new(RefCell::new(page)));
+        self
+    }
+
+    /// Runs a core `(outgoing, incoming)` transition pair for `style`.
+    pub(crate) fn with_pair(mut self, pair: PagePairTransition<E>) -> Self {
+        self.pair = Some(Rc::new(RefCell::new(pair)));
         self
     }
 
@@ -653,24 +763,24 @@ impl<E: crate::text::TextEngine> NavigationTransitionState<E> {
     }
 
     pub(crate) fn is_active(&self, now: Instant) -> bool {
-        self.page
-            .as_ref()
-            .map_or_else(|| self.progress(now) < 1.0, |page| page.borrow().running)
+        if let Some(page) = &self.page {
+            return page.borrow().running;
+        }
+        if let Some(pair) = &self.pair {
+            return pair.borrow().running;
+        }
+        self.progress(now) < 1.0
     }
 }
 
-#[allow(clippy::cast_possible_truncation)]
 fn eased_progress(progress: f64, motion: NavigationMotion) -> f64 {
-    f64::from(
-        motion
-            .transition_easing
-            .ease(progress as f32)
-            .clamp(0.0, 1.0),
-    )
+    motion.transition_easing.ease(progress).clamp(0.0, 1.0)
 }
 
 impl<E: crate::text::TextEngine> CustomNavigationController for HydroNavigationController<E> {
-    fn apply(&mut self, transaction: NavigationTransaction) {
+    type Slot = HeldChild<E>;
+
+    fn apply(&mut self, transaction: NavigationTransaction<HeldChild<E>>) {
         let NavigationTransaction {
             id: transaction_id,
             retained_prefix,
@@ -687,13 +797,14 @@ impl<E: crate::text::TextEngine> CustomNavigationController for HydroNavigationC
             .last()
             .map_or(ROOT_NAVIGATION_IDENTITY, |entry| entry.identity);
         let removed = entries.drain(retained_prefix..).collect();
-        entries.extend(inserted.into_iter().map(|builder| {
+        entries.extend(inserted.into_iter().map(|mut builder| {
             let identity = self.next_entry_identity;
             self.next_entry_identity = self
                 .next_entry_identity
                 .checked_add(1)
                 .expect("Hydrolysis navigation entry identity overflowed");
-            HydroNavigationEntry::new(identity, builder.build())
+            let dismiss = builder.take_dismiss();
+            HydroNavigationEntry::new(identity, builder.build(), dismiss)
         }));
         let current_identity = entries
             .last()
@@ -973,6 +1084,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         slot.interactive_pop = Some(NavigationInteractivePop::<E>::new(
             0.0,
             target.width,
+            layout_direction(env).snapshot(),
             target.from_page,
             target.to_page,
         ));
@@ -996,8 +1108,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                 .navigation
                 .slots
                 .get(&key)
-                .map(|slot| slot.target.borrow().clone())
-                .unwrap_or_default();
+                .map_or_default(|slot| slot.target.borrow().clone());
             Self::mark_owner(&owner, crate::renderer::mount::Dirty::LAYOUT);
         }
         changed
@@ -1294,10 +1405,11 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
             &mut record.page.destinations
         };
         let previous = elements.insert(id, element);
-        assert!(
-            previous.is_none(),
-            "navigation transition id {id:?} was declared more than once in one page"
-        );
+        if previous.is_some() {
+            contract_violation!(
+                "navigation transition id {id:?} was declared more than once in one page; the later declaration is the one matched"
+            );
+        }
     }
 }
 
@@ -1324,6 +1436,7 @@ impl<E: crate::text::TextEngine> Clone for NavigationTransitionState<E> {
             started_at: self.started_at,
             duration: self.duration,
             page: self.page.clone(),
+            pair: self.pair.clone(),
         }
     }
 }
@@ -1364,9 +1477,11 @@ mod tests {
         NavigationInteractivePop, NavigationInteractivePopOutcome, NavigationInteractivePopPhase,
         NavigationPage,
     };
+    use crate::text::ParleyEngine;
     use crate::theme::NavigationMotion;
     use std::time::{Duration, Instant};
-    use waterui_core::EasingCurve;
+    use waterui_animation::EasingCurve;
+    use waterui_core::layout::LayoutDirection;
 
     fn material_navigation_motion() -> NavigationMotion {
         NavigationMotion {
@@ -1383,6 +1498,7 @@ mod tests {
         let mut pop = NavigationInteractivePop::<crate::text::ParleyEngine>::new(
             0.0,
             100.0,
+            LayoutDirection::LeftToRight,
             NavigationPage::default(),
             NavigationPage::default(),
         );
@@ -1408,6 +1524,7 @@ mod tests {
         let mut pop = NavigationInteractivePop::<crate::text::ParleyEngine>::new(
             0.0,
             100.0,
+            LayoutDirection::LeftToRight,
             NavigationPage::default(),
             NavigationPage::default(),
         );
@@ -1433,6 +1550,7 @@ mod tests {
         let mut pop = NavigationInteractivePop::<crate::text::ParleyEngine>::new(
             0.0,
             100.0,
+            LayoutDirection::LeftToRight,
             NavigationPage::default(),
             NavigationPage::default(),
         );
@@ -1450,6 +1568,7 @@ mod tests {
         let mut pop = NavigationInteractivePop::<crate::text::ParleyEngine>::new(
             0.0,
             100.0,
+            LayoutDirection::LeftToRight,
             NavigationPage::default(),
             NavigationPage::default(),
         );
@@ -1459,5 +1578,18 @@ mod tests {
             pop.phase,
             NavigationInteractivePopPhase::Cancelling { .. }
         ));
+    }
+
+    #[test]
+    fn rtl_interactive_pop_advances_when_dragging_left_from_right_edge() {
+        let mut pop = NavigationInteractivePop::<ParleyEngine>::new(
+            100.0,
+            100.0,
+            LayoutDirection::RightToLeft,
+            NavigationPage::default(),
+            NavigationPage::default(),
+        );
+        assert!(pop.update(40.0));
+        assert!((pop.progress - 0.6).abs() < 1e-9);
     }
 }

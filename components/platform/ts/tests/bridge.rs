@@ -11,12 +11,13 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use nami::{Binding, Computed, Signal};
+use waterui_core::handler::ViewBuilder as _;
 use waterui_core::{AnyView, Environment, Error};
 use waterui_graphics::WorkingColor;
-use waterui_graphics::color::{AccentColor, ColorScheme};
+use waterui_graphics::color::{ColorScheme, install_color_signal, token::Accent};
 use waterui_ts::engine::{JsError, JsFunction, JsRuntime, JsValue};
 use waterui_ts::schema::{TsProps, TsType, TypeSchema};
-use waterui_ts::{Bridge, FromJs, HostTable, IntoJs, TsRuntime};
+use waterui_ts::{Bridge, FromJs, HostTable, IntoJs, JsViewBuilder, TsRuntime};
 
 /// The runtime global a real bundle publishes, faked for a Rust test.
 const FIXTURE: &str = include_str!("fixtures/runtime.js");
@@ -36,7 +37,6 @@ enum Call {
     Text,
     Show,
     Each,
-    Suspense,
 }
 
 /// A host table that records its calls and hands back empty views.
@@ -105,16 +105,6 @@ impl HostTable for TestHost {
         _by: Option<&JsFunction>,
     ) -> Result<AnyView, Error> {
         self.calls.borrow_mut().push(Call::Each);
-        Ok(AnyView::new(()))
-    }
-
-    fn suspense(
-        &self,
-        _bridge: &Bridge,
-        _children: &JsFunction,
-        _fallback: Option<&JsFunction>,
-    ) -> Result<AnyView, Error> {
-        self.calls.borrow_mut().push(Call::Suspense);
         Ok(AnyView::new(()))
     }
 }
@@ -1125,7 +1115,7 @@ fn a_derived_struct_projects_the_shape_the_schema_declares() {
     assert_eq!(field("title"), JsValue::String(String::from("Promo")));
     assert_eq!(
         field("status"),
-        JsValue::String(String::from("Running")),
+        JsValue::String(String::from("running")),
         "a unit-only enum is a string"
     );
     assert_eq!(
@@ -1347,7 +1337,7 @@ fn props_cross_one_way_with_their_contract_intact() {
 
     let (_, callback) = entries
         .iter()
-        .find(|(key, _)| key == "on_dismiss")
+        .find(|(key, _)| key == "onDismiss")
         .expect("the props carry the callback");
     let JsValue::Function(callback) = callback else {
         panic!("a callback crosses as a function");
@@ -1577,11 +1567,12 @@ fn the_host_table_is_installed_and_reached_from_javascript() {
 
 #[test]
 fn the_environment_reaches_javascript_as_theme_and_locale() {
-    let environment = Environment::new()
-        .store::<ColorScheme, Computed<ColorScheme>>(Computed::constant(ColorScheme::Dark))
-        .store::<AccentColor, Computed<WorkingColor>>(Computed::constant(WorkingColor::new([
-            0.25, 0.5, 0.75, 1.0,
-        ])));
+    let mut environment = Environment::new()
+        .store::<ColorScheme, Computed<ColorScheme>>(Computed::constant(ColorScheme::Dark));
+    install_color_signal::<Accent>(
+        &mut environment,
+        Computed::constant(WorkingColor::new([0.25, 0.5, 0.75, 1.0])),
+    );
     let runtime = with_environment(environment);
     // Everything exported into JavaScript belongs to the mount that asked
     // for it; the mount leaf opens this scope, a test opens its own.
@@ -1673,4 +1664,15 @@ fn an_environment_without_a_colour_scheme_says_so() {
         error.message().contains("ColorScheme"),
         "the error names what a backend must install: {error}"
     );
+}
+
+/// `ViewBuilder::build` has no error channel: a render function that throws is
+/// a contract violation, and a release build builds an empty view instead.
+#[test]
+#[cfg_attr(debug_assertions, should_panic(expected = "an empty view is built"))]
+fn a_render_function_that_throws_builds_an_empty_view() {
+    let runtime = runtime();
+    let render = function(&runtime, "(() => { throw new Error('boom'); })");
+    let builder = JsViewBuilder::new(render, runtime.bridge());
+    let _view = builder.build();
 }

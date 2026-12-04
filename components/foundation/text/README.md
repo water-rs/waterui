@@ -35,7 +35,7 @@ use waterui_text::text;
 let greeting = text("Hello, World!");
 
 // Styled text with method chaining
-let title = text("Welcome").bold().title().foreground(Color::blue());
+let title = text("Welcome").bold(true).title().foreground(Color::blue());
 
 // Reactive text that updates automatically
 let count = binding(0);
@@ -80,8 +80,8 @@ text("Plain text")
 
 // Bold text with custom size
 text("Large Title")
-    .bold()
-    .size(32.0)
+    .bold(true)
+    .font_size(32.0)
 
 // Custom font and color
 text("Custom Style")
@@ -146,7 +146,7 @@ use waterui::color::Color;
 // Build styled text from chunks
 let mut styled = StyledStr::empty();
 styled.push("Normal ", Style::default());
-styled.push("Bold ", Style::default().bold());
+styled.push("Bold ", Style::default().bold(true));
 styled.push("Red", Style::default().foreground(Color::red()));
 
 // Parse markdown
@@ -168,7 +168,7 @@ waterui-text = { version = "0.5", features = ["highlight"] }
 ```rust
 use waterui_text::highlight::{DefaultHighlighter, Language, highlight_text};
 use waterui_core::Str;
-use waterui_graphics::color::ColorScheme;
+use waterui_color::ColorScheme;
 
 // Create highlighter with the palette for the surface it is read against
 let mut highlighter = DefaultHighlighter::new(ColorScheme::Light);
@@ -192,10 +192,12 @@ let highlighted = highlight_text(Language::Rust, &code, &mut highlighter);
 
 ### Text Methods
 
-- `.bold()` - Apply bold weight
+- `.bold(bool)` - Toggle the platform's bold face
+- `.monospaced(bool)` - Toggle the platform's fixed-pitch face
 - `.italic(bool)` - Toggle italic style
 - `.underline(bool)` - Toggle underline decoration
-- `.size(f64)` - Set font size in points
+- `.strikethrough(bool)` - Toggle strikethrough decoration
+- `.font_size(f64)` - Set font size in points
 - `.weight(FontWeight)` - Set font weight
 - `.font(Font)` - Set complete font configuration
 - `.foreground(Color)` - Set text color
@@ -207,7 +209,7 @@ let highlighted = highlight_text(Language::Rust, &code, &mut highlighter);
 - `StyledStr::plain(text)` - Create plain styled text
 - `StyledStr::from_markdown(md)` - Parse markdown into styled text
 - `.push(text, style)` - Add styled chunk
-- `.bold()`, `.italic(bool)`, `.underline(bool)` - Apply styling to all chunks
+- `.bold(bool)`, `.monospaced(bool)`, `.italic(bool)`, `.underline(bool)`, `.strikethrough(bool)` - Apply styling to all chunks
 - `.foreground(color)`, `.background_color(color)` - Color all chunks
 - `.to_plain()` - Extract plain text without styling
 
@@ -229,16 +231,14 @@ let highlighted = highlight_text(Language::Rust, &code, &mut highlighter);
   syntax highlighter, and the `Code` fenced-code widget built on it.
 - `markdown` — `StyledStr::from_markdown` and the `pulldown-cmark` grammar
   behind it.
-- `font-collection` — `FontCollection`, the one font collection a host
-  installs into the `Environment` and every component that draws text itself
-  reads back out, as semantic `faces`: `parley` stays the collection's engine
-  and out of its API. Turned on by those components, not by
-  applications: text drawn by the platform's own engine never reaches for it,
-  and a build that does not need it carries neither the type nor the font stack
-  behind it.
-- `engine` — `FontCollection::from_parley` and `FontCollection::with_parley`,
-  the `parley` context behind the collection, for the self-drawn text engine
-  that shapes with it.
+- `font-collection` — `FontCollection`, `FontProvider`, `FontFace`,
+  `FontBytes`, `ShapedText`, `ShapedRun`, and `ShapedGlyph`: the one font
+  collection a host installs into the `Environment` and every component that
+  draws text itself reads back out (as semantic `faces` or shaped glyph runs),
+  with no font-engine dependency. Turned on by those components and by hosts
+  that supply their own `FontProvider`, not by applications: text drawn by the
+  platform's own engine never reaches for it, and a build that does not need it
+  carries neither the type nor any font stack behind it.
 - `system-fonts` — discovering the platform's fonts, which is how a host that
   owns no font stack of its own obtains the collection it installs through
   `install_system_font_collection`.
@@ -249,7 +249,7 @@ Key dependencies that shape the API:
 
 - **waterui-core** - Provides `View` trait, `Environment`, and reactive primitives
 - **nami** - Fine-grained reactivity system (`Binding`, `Computed`, `Signal`)
-- **waterui-graphics** - Color types for text and background styling
+- **waterui-color** - Color types for text and background styling
 - **pulldown-cmark** - Markdown parsing engine
 - **syntect** - Syntax highlighting for code blocks
 - **two-face** - Extended syntax definitions including Swift

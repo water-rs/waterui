@@ -21,8 +21,9 @@ use objc2::runtime::ProtocolObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSAnimatablePropertyContainer, NSAnimationContext, NSAppearance, NSAppearanceCustomization,
-    NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSBackingStoreType, NSFloatingWindowLevel,
-    NSNormalWindowLevel, NSView, NSWindow, NSWindowDelegate, NSWindowLevel, NSWindowStyleMask,
+    NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSBackingStoreType, NSColorSpace,
+    NSDisplayGamut, NSFloatingWindowLevel, NSNormalWindowLevel, NSScreen, NSView, NSWindow,
+    NSWindowDelegate, NSWindowLevel, NSWindowStyleMask,
 };
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSString};
 
@@ -442,12 +443,57 @@ impl Window {
         self.window.setContentResizeIncrements(size.into());
     }
 
+    /// Sets `NSWindow.colorSpace` to sRGB (`NSColorSpace.sRGBColorSpace`).
+    pub fn set_srgb_color_space(&self) {
+        let space = NSColorSpace::sRGBColorSpace();
+        self.window.setColorSpace(Some(&space));
+    }
+
+    /// Sets `NSWindow.colorSpace` to Display P3 (`NSColorSpace.displayP3ColorSpace`).
+    pub fn set_display_p3_color_space(&self) {
+        let space = NSColorSpace::displayP3ColorSpace();
+        self.window.setColorSpace(Some(&space));
+    }
+
+    /// Whether the window's screen (or main screen when not yet placed) can
+    /// represent Display P3 (`NSScreen.canRepresentDisplayGamut(.P3)`).
+    #[must_use]
+    pub fn screen_supports_display_p3(&self) -> bool {
+        let mtm = MainThreadMarker::from(&*self.window);
+        self.window
+            .screen()
+            .or_else(|| NSScreen::mainScreen(mtm))
+            .is_some_and(|screen| screen.canRepresentDisplayGamut(NSDisplayGamut::P3))
+    }
+
+    /// Potential extended dynamic range headroom of the window's screen (or
+    /// main screen when not yet placed), `1.0` when no screen is attached.
+    #[must_use]
+    pub fn screen_potential_edr_headroom(&self) -> f64 {
+        let mtm = MainThreadMarker::from(&*self.window);
+        self.window
+            .screen()
+            .or_else(|| NSScreen::mainScreen(mtm))
+            .map_or(1.0, |screen| {
+                screen.maximumPotentialExtendedDynamicRangeColorComponentValue()
+            })
+    }
+
     /// Calls `handler` after the window becomes key, replacing any handler
     /// set before.
     pub fn on_became_key(&self, handler: impl Fn() + 'static) {
         self.delegate
             .ivars()
             .became_key
+            .replace(Some(Rc::new(handler)));
+    }
+
+    /// Calls `handler` after the window resigns key, replacing any handler
+    /// set before.
+    pub fn on_resigned_key(&self, handler: impl Fn() + 'static) {
+        self.delegate
+            .ivars()
+            .resigned_key
             .replace(Some(Rc::new(handler)));
     }
 
@@ -553,6 +599,7 @@ struct DelegateIvars {
     moved: RefCell<Option<Handler>>,
     live_resize_end: RefCell<Option<Handler>>,
     became_key: RefCell<Option<Handler>>,
+    resigned_key: RefCell<Option<Handler>>,
     miniaturized: RefCell<Option<Handler>>,
     deminiaturized: RefCell<Option<Handler>>,
     entered_fullscreen: RefCell<Option<Handler>>,
@@ -628,6 +675,13 @@ define_class!(
             });
         }
 
+        #[unsafe(method(windowDidResignKey:))]
+        fn window_did_resign_key(&self, _notification: &NSNotification) {
+            guarded("windowDidResignKey:", || {
+                DelegateIvars::fire(&self.ivars().resigned_key);
+            });
+        }
+
         #[unsafe(method(windowDidMiniaturize:))]
         fn window_did_miniaturize(&self, _notification: &NSNotification) {
             guarded("windowDidMiniaturize:", || {
@@ -669,13 +723,17 @@ impl Delegate {
 /// The main screen's backing scale — the display scale an off-window view
 /// rasterizes at, `1.0` when there is no main screen.
 ///
-/// # Panics
-///
-/// Off the main thread.
+/// Off the main thread this breaks the contract: it is reported and `1.0` is
+/// answered.
 #[must_use]
 pub fn main_screen_scale() -> f64 {
-    objc2_app_kit::NSScreen::mainScreen(objc2::MainThreadMarker::new().expect("main thread"))
-        .map_or(1.0, |screen| screen.backingScaleFactor())
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        waterui_contract::contract_violation!(
+            "main_screen_scale runs on the main thread; 1.0 is answered"
+        );
+        return 1.0;
+    };
+    objc2_app_kit::NSScreen::mainScreen(mtm).map_or(1.0, |screen| screen.backingScaleFactor())
 }
 
 /// Whether `window` could show a frame it was handed: visible and not

@@ -60,11 +60,11 @@ mod real {
     use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSRunLoop};
     use serde_json::Value;
     use tiny_http::{Header, Response, Server};
-    use waterui_core::MainThreadBound;
+    use waterui_signal::MainThreadBound;
     use waterui_webview::{
-        BackendEvent, BridgeOrigins, CustomWebViewController as _, IntoJsReply, JsReply, Json,
-        OriginPolicy, ScriptInjectionTime, ScriptMessageHandler, Url, UserScript, WatcherGuard,
-        WebViewConfig, WebViewEvent, WebViewHandle,
+        BackendEvent, BridgeOrigins, IntoJsReply, JsReply, Json, OriginPolicy, ScriptInjectionTime,
+        ScriptMessageHandler, Url, UserScript, WatcherGuard, WebViewConfig, WebViewController as _,
+        WebViewEvent, WebViewHandle,
     };
 
     /// How long one wait may take before a scenario gives up.
@@ -261,15 +261,17 @@ mod real {
         // Exactly what the renderer gets: a genuine WKWebView behind the
         // shared handle contract, created with its admission rules and
         // scripts.
-        let handle = MacSystemWebViewController.open(
-            WebViewConfig::default()
-                .with_bridge_origins(origins(&initial))
-                .with_scripts(vec![UserScript::new(
-                    "waterui:test-state-seed",
-                    STATE_SEED_JS,
-                    ScriptInjectionTime::DocumentStart,
-                )]),
-        );
+        let handle = MacSystemWebViewController
+            .open(
+                WebViewConfig::default()
+                    .with_bridge_origins(origins(&initial))
+                    .with_scripts(vec![UserScript::new(
+                        "waterui:test-state-seed",
+                        STATE_SEED_JS,
+                        ScriptInjectionTime::DocumentStart,
+                    )]),
+            )
+            .expect("the real-engine suite opens its view on the main thread");
 
         let events = Rc::new(RefCell::new(Vec::new()));
         let guard = handle.watch({
@@ -755,10 +757,9 @@ mod real {
     /// ticks — bounded by [`CONFORMANCE_TIMEOUT`], which covers the whole
     /// multi-navigation scenario rather than one wait.
     fn mirrored_state_reaches_only_admitted_documents(executor: &TestExecutor) {
-        let controller = waterui_webview::WebViewController::new(MacSystemWebViewController);
         let mut future = pin!(
             waterui_webview::conformance::mirrored_state_reaches_only_admitted_documents(
-                &controller
+                &MacSystemWebViewController
             )
         );
         let mut context = Context::from_waker(Waker::noop());

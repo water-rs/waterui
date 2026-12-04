@@ -4,12 +4,9 @@
 //! index: rows carry one to three text lines plus a colored chip, exercising
 //! lazy realization, measurement, and recycling of non-uniform cells.
 
-use waterui::Identifiable;
-use waterui::app::App;
+use waterui::app::{App, Windows};
 use waterui::prelude::*;
 use waterui::preview;
-use waterui::reactive::collection::List as ReactiveList;
-use waterui::shape::{Circle, ShapeExt};
 
 const ROW_COUNT: u64 = 200_000;
 
@@ -32,11 +29,11 @@ fn detail_line(n: u64, label: &'static str) -> impl View {
     text(text!("detail line {n} {label}")).caption().muted()
 }
 
-fn record_row(index: u64) -> ListItem {
+fn record_row(index: u64) -> impl View {
     let lines = index % 3 + 1;
     let header = hstack((
         Circle.fill(chip_color(index)).size(10.0, 10.0),
-        text(text!("Row #{index} - {#lines} detail line(s)")).sub_headline(),
+        text(text!("Row #{index} - {#lines} detail line(s)")).subheadline(),
     ))
     .spacing(8.0)
     .centered();
@@ -62,19 +59,20 @@ fn record_row(index: u64) -> ListItem {
         ),
     };
 
-    ListItem::new(content.padding_with((8.0, 16.0)))
+    content.padding_with(EdgeInsets::vertical(8.0).with_horizontal(16.0))
 }
 
+/// The edge-list example page: a list of records with per-row detail.
 #[preview]
 pub fn demo() -> impl View {
-    let records = ReactiveList::from((0..ROW_COUNT).map(|id| Row { id }).collect::<Vec<_>>());
+    let records = BindingList::from((0..ROW_COUNT).map(|id| Row { id }).collect::<Vec<_>>());
     let list = List::for_each(records, |row| record_row(row.id));
 
     vstack((
         vstack((
             text("200,000 variable-height rows").title(),
             text("Rows cycle 1-3 detail lines; only viewport rows materialize.")
-                .sub_headline()
+                .subheadline()
                 .muted(),
         ))
         .leading()
@@ -85,6 +83,7 @@ pub fn demo() -> impl View {
     .leading()
 }
 
-pub fn app(env: Environment) -> App {
-    App::new(demo, env)
+/// Builds the edge-list example app.
+pub fn app(env: Environment) -> App<impl Windows> {
+    App::new(env).window(Window::new("", demo))
 }

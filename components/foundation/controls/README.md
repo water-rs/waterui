@@ -6,7 +6,7 @@ The interactive controls every WaterUI app is built from: buttons, toggles, slid
 
 `waterui-controls` supplies WaterUI's foundational control set. Each control is bound
 to reactive state — a `Binding<T>` the control reads and writes, or an
-`impl IntoComputed<T>` for the values that only flow inward — so a control and the
+`impl IntoSignal<T>` for the values that only flow inward — so a control and the
 state behind it never drift apart and never need a manual refresh.
 
 Two rules shape the whole API surface. **Every control takes a semantic label at
@@ -61,6 +61,7 @@ fn settings_form() -> impl View {
         slider("Volume", &volume).range(0.0..=1.0),
         button("Save")
             .bordered_prominent()
+            .keyboard_shortcut(Shortcut::new('s').command())
             .action(|State(saved): State<Binding<bool>>| saved.set(true))
             .state(&saved),
     ))
@@ -98,23 +99,23 @@ surrounding scope installed. Installing a mode on a subtree adapts a whole strip
 of chrome at once:
 
 ```rust,no_run
-use waterui::icon::system_icon;
 use waterui::prelude::*;
+use waterui_icons_lucide as lucide;
 
 fn toolbar() -> impl View {
     hstack((
-        button(label("Search").system_icon(system_icon::search())).action(|| {}),
-        button(label("Settings").system_icon(system_icon::settings())).action(|| {}),
+        button(label("Search").icon(lucide::search())).action(|| {}),
+        button(label("Settings").icon(lucide::settings())).action(|| {}),
     ))
     // Both buttons render icon-only; both still announce their titles.
     .install(LabelDisplayMode::IconOnly)
 }
 ```
 
-`system_icon` renders SF Symbols on Apple platforms and is deliberately
-unsupported elsewhere. For portable icons pass any view to `Label::icon` — the
-`waterui-icons-lucide`, `waterui-icons-material-icon`, and
-`waterui-icons-fontawesome7` packs are built for this.
+Pass any icon view to `Label::icon` — `waterui-icons-lucide`,
+`waterui-icons-material-icon`, and `waterui-icons-fontawesome7` provide
+portable packs across all backends, and on Apple platforms `waterui_apple::SfSymbol`
+projects natively as SF Symbols.
 
 When the visible label is an arbitrary composition rather than text, `Label::new`
 keeps the spoken text separate from what is drawn:
@@ -176,20 +177,20 @@ fn counter(count: &Binding<i32>) -> impl View {
 ```
 
 `action_async` takes the same handler shape and returns a future, spawned on the
-local executor:
+local executor. It is single-flight: while the future runs, presses are ignored,
+the button's interaction state reports disabled, and accessibility reports busy
+until the future completes or drops. Chain `.pending(&busy)` in either order
+with `.action_async(..)` to mirror that in-flight state into a `Binding<bool>`:
 
 ```rust,no_run
 use waterui::prelude::*;
 
 fn refresh(busy: &Binding<bool>) -> impl View {
     button("Refresh")
-        .action_async(|State(busy): State<Binding<bool>>| async move {
-            busy.set(true);
+        .action_async(|| async {
             // ... await the work ...
-            busy.set(false);
         })
-        .state(busy)
-        .disabled(busy.clone())
+        .pending(busy)
 }
 ```
 
@@ -245,14 +246,14 @@ fn quantity(value: &Binding<i32>) -> impl View {
 ```
 
 `range` accepts any `RangeBounds<i32>`, and `step` accepts any
-`impl IntoComputed<i32>`, so the step size can itself follow app state. The
+`impl IntoSignal<i32>`, so the step size can itself follow app state. The
 formatter styles the inline value only — the semantic label is untouched.
 
 ### Text fields
 
 ```rust,no_run
 use core::num::NonZeroUsize;
-use text_field::KeyboardType;
+use input::KeyboardType;
 use waterui::prelude::*;
 
 fn email(value: &Binding<Str>) -> impl View {
@@ -262,18 +263,19 @@ fn email(value: &Binding<Str>) -> impl View {
 }
 
 fn notes(value: &Binding<Str>) -> impl View {
-    // Fields are single-line by default; the limit is a NonZeroUsize, so
-    // "zero lines" cannot be expressed. `disable_line_limit()` removes it.
-    field("Notes", value).line_limit(NonZeroUsize::new(4).expect("four lines"))
+    // Fields are single-line by default; `line_limit` takes any signal of
+    // `Option<NonZeroUsize>`, so `None` removes the limit and `NonZeroUsize`
+    // values cannot express zero lines.
+    field("Notes", value).line_limit(NonZeroUsize::new(4))
 }
 
 fn body(value: &Binding<styled::StyledStr>) -> impl View {
-    TextField::styled("Body", value).disable_line_limit()
+    TextField::new("Body", value).line_limit(None::<NonZeroUsize>)
 }
 ```
 
-`TextField::new` takes a plain `Binding<Str>` and rejects styled write-back; use
-`TextField::styled` for rich text. Both take the label first, and the prompt
+`TextField::new` accepts both `&Binding<Str>` (rejecting styled write-back) and
+`&Binding<StyledStr>` for rich text. Both take the label first, and the prompt
 stays a separate concept: it is the placeholder inside an empty field, not the
 field's name. `keyboard(...)` is a hint that platforms without a software
 keyboard ignore.
@@ -286,10 +288,11 @@ those. `CommandExt` lets any label-like value start a command directly.
 
 ```rust,no_run
 use waterui::prelude::*;
+use waterui_icons_lucide as lucide;
 
 fn actions(log: &Binding<Str>) -> impl View {
     Menu::new(
-        label("Actions").system_icon(waterui::icon::system_icon::plus()),
+        label("Actions").icon(lucide::plus()),
         (
             "Refresh"
                 .action(|State(log): State<Binding<Str>>| log.set(Str::from("refreshed")))
@@ -342,11 +345,11 @@ fn note(value: &Binding<Str>) -> impl View {
 
 | Type | Constructors | Notes |
 | --- | --- | --- |
-| `Button<Action>` | `Button::new(Label)`, `button(impl IntoLabel)` | `action` / `action_async`, `style`, `size`; content-sized |
+| `Button<Action>` | `Button::new(label)`, `button(impl IntoLabel)` | `action` / `action_async`, `style`, `size`; content-sized |
 | `Toggle` | `Toggle::new(label, &Binding<bool>)`, `toggle(label, &binding)` | `switch()` / `checkbox()` presentation |
-| `Slider` | `Slider::new(Label, &Binding<f64>)`, `slider(label, &binding)` | `range`, `min_value_label`, `max_value_label` |
-| `Stepper` | `Stepper::new(Label, &Binding<i32>)`, `stepper(label, &binding)` | `range`, `step`, `value_formatter` |
-| `TextField` | `TextField::new(label, &Binding<Str>)`, `TextField::styled(label, &Binding<StyledStr>)`, `field(label, &binding)` | `prompt`, `keyboard`, `line_limit`, `selection_menu` |
+| `Slider` | `Slider::new(label, &Binding<T: SliderValue>)`, `slider(label, &binding)` | `range`, `step`, `value_formatter`, `min_value_label`, `max_value_label` |
+| `Stepper` | `Stepper::new(label, &Binding<T: StepperValue>)`, `stepper(label, &binding)` | `range`, `step`, `value_formatter` |
+| `TextField` | `TextField::new(label, &Binding<T: TextFieldValue>)`, `field(label, &binding)` | `prompt`, `keyboard`, `content_type`, `autocapitalization`, `autocorrect`, `submit_label`, `line_limit`, `selection_menu`, `on_submit` |
 | `Menu` | `Menu::new(label, impl MenuView)` | Renders as a popup trigger, or nests inside another menu |
 
 ### Labels
@@ -356,8 +359,9 @@ fn note(value: &Binding<Str>) -> impl View {
 - `label(impl IntoText)` — ergonomic constructor for a text label.
 - `Label::new(semantic_text, content_builder)` — arbitrary visual content with
   separate spoken text.
-- `IntoLabel` — implemented for `&'static str`, `String`, `Str`, `Text`,
-  `StyledStr`, `Binding<T>`, `Computed<T>`, and `Label`.
+- `IntoLabel` — implemented for `Label<K>` and any `IntoText` value (`&'static str`,
+  `String`, `Str`, `Text`, `StyledStr`, and arbitrary `Signal`s such as `Binding`,
+  `Computed`, `map`, `zip`, `select`, and `s!(..)`).
 - `LabelDisplayMode`, `IconPosition` — presentation attributes; `LabelDisplayMode`
   is also a `Plugin`, installable on a subtree.
 
@@ -379,7 +383,9 @@ fn note(value: &Binding<Str>) -> impl View {
 - `ControlSize` — `ExtraSmall`, `Small`, `Medium`, `Large`, `ExtraLarge`, shared by buttons and sliders;
   scales height, padding, icon size, and corner shape together.
 - `ToggleStyle` — `Automatic`, `Switch`, `Checkbox`.
-- `text_field::KeyboardType` — `Text`, `Email`, `URL`, `Number`, `PhoneNumber`.
+- `input::KeyboardType` — `Text`, `Email`, `URL`, `Number`, `Decimal`, `PhoneNumber`.
+- `input::Capitalization` — `None`, `Words`, `Sentences`, `Characters`.
+- `input::SubmitLabel` — `Return`, `Done`, `Go`, `Next`, `Search`, `Send`, `Join`, `Continue`.
 
 ### Backend-facing configuration
 
@@ -395,7 +401,5 @@ names them; theme hooks that restyle a control receive one and hand back a view.
   `Environment`, extractors, and the handler machinery behind `action`.
 - [`waterui-text`](https://crates.io/crates/waterui-text) — `Text`, `StyledStr`,
   and the i18n-aware pipeline every label flows through.
-- [`waterui-icon`](https://crates.io/crates/waterui-icon) — `SystemIcon` and the
-  `system_icon` catalog used by labels.
 - [`waterui-form`](https://crates.io/crates/waterui-form) — form building and
   validation layered on these controls, plus `Picker` and friends.

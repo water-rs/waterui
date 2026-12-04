@@ -18,15 +18,18 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
-use waterui_graphics::filter_view::{self as fv, AnyEffect};
-use waterui_graphics::filtrate::{
+use kurbo::Affine;
+use waterui_graphics::backend::AnyEffect;
+use waterui_graphics::backend::filtrate::{
     AnimatedTarget, AnimationTrack, ColorFilter, ColorStage, FilterLink, Placed, SpatialStage,
     StageCollector, WatchGuard, filters,
     space::{P3_LUMA, P3_TO_SRGB, SRGB_TO_P3},
 };
+use waterui_graphics::filter_view as fv;
 
 use super::HwuiError;
 use super::buffer::{CommandBuffer, Field};
+use super::geometry::narrow;
 use super::protocol::{Op, effect_kind};
 use super::resources::{Dropped, Kind, SharedRegistry};
 
@@ -74,10 +77,12 @@ struct EffectEntry {
     /// The param watches: dropping them ends wakes.
     _guards: Vec<WatchGuard>,
     plan: Plan,
-    /// Where the drawn node's top-left corner sits in device pixels: the
-    /// stretch stage's frame is carried from device pixels to the node's
-    /// own space by it. Zero until the encoder resolves the node.
-    origin: [f32; 2],
+    /// The map from the drawn node's own pixels — the layer the platform
+    /// rasterizes the node into and runs its filters on — to device
+    /// pixels: the stretch stage's frame is carried from device pixels
+    /// into the node's pixels by its inverse. Identity until the encoder
+    /// resolves the node.
+    pose: Affine,
     /// The declared stage names sampled errors carry.
     names: Vec<&'static str>,
     tracks: Vec<AnimationTrack>,
@@ -109,6 +114,10 @@ struct EffectStore {
     pending: Vec<(u32, Vec<EffectStage>)>,
     entries: BTreeMap<u32, EffectEntry>,
     last: Option<Instant>,
+    /// Device pixels per logical point: an effect node rasterizes its
+    /// layer at device resolution, so a length the filter declares in
+    /// points is that many times longer in the node's pixels.
+    density: f64,
 }
 
 /// The registration a `FilteredView` mount retains; its drop releases the
@@ -141,6 +150,7 @@ impl Effects {
             pending: Vec::new(),
             entries: BTreeMap::new(),
             last: None,
+            density: 1.0,
         })))
     }
 
@@ -183,7 +193,13 @@ impl Effects {
         // Every fallible check precedes the id's allocation and the
         // subscriptions: a rejected registration leaves nothing behind.
         let tracks: Vec<AnimationTrack> = params.iter().map(|&v| AnimationTrack::new(v)).collect();
-        let stages = sample(&plan, &tracks, &names, [0.0; 2])?;
+        let stages = sample(
+            &plan,
+            &tracks,
+            &names,
+            Affine::IDENTITY,
+            self.0.borrow().density,
+        )?;
         let mut store = self.0.borrow_mut();
         let wire = store.registry.lock().acquire(Kind::Effect)?;
         let dropped = store.registry.dropped();
@@ -205,7 +221,7 @@ impl Effects {
                 _source: source,
                 _guards: guards,
                 plan,
-                origin: [0.0; 2],
+                pose: Affine::IDENTITY,
                 names: names.clone(),
                 tracks,
                 events: rx,
@@ -250,6 +266,7 @@ impl Effects {
                 entry.emitted = Some(stages);
             }
         }
+        let density = store.density;
         let mut animating = false;
         for (&wire, entry) in &mut store.entries {
             // Advance past targets; a snap arriving below still cancels the
@@ -263,7 +280,13 @@ impl Effects {
             for track in &mut entry.tracks {
                 animating |= track.is_active();
             }
-            let stages = sample(&entry.plan, &entry.tracks, &entry.names, entry.origin)?;
+            let stages = sample(
+                &entry.plan,
+                &entry.tracks,
+                &entry.names,
+                entry.pose,
+                density,
+            )?;
             if entry.emitted.as_ref() != Some(&stages) {
                 emit_effect(buffer, wire, &stages)?;
                 entry.emitted = Some(stages);
@@ -272,9 +295,20 @@ impl Effects {
         Ok(animating)
     }
 
+    /// Records the window's density, the scale between the points a
+    /// filter's lengths are declared in and the pixels of the node that
+    /// draws it; `true` when it moved, so the next [`encode`](Self::encode)
+    /// redefines the effects.
+    pub(crate) fn set_density(&self, density: f64) -> bool {
+        let mut store = self.0.borrow_mut();
+        let moved = store.density.to_bits() != density.to_bits();
+        store.density = density;
+        moved
+    }
+
     /// Whether the effect `wire` draws in window device pixels, so its
-    /// node's [origin](Self::set_origin) is part of its definition.
-    pub(crate) fn takes_origin(&self, wire: u32) -> bool {
+    /// node's [pose](Self::set_pose) is part of its definition.
+    pub(crate) fn takes_pose(&self, wire: u32) -> bool {
         self.0.borrow().entries.get(&wire).is_some_and(|entry| {
             entry
                 .plan
@@ -284,16 +318,16 @@ impl Effects {
         })
     }
 
-    /// Records where the node drawing effect `wire` has its top-left
-    /// corner in device pixels; `true` when that moved the node, so the
-    /// next [`encode`](Self::encode) redefines the effect.
-    pub(crate) fn set_origin(&self, wire: u32, origin: [f32; 2]) -> bool {
+    /// Records the map from the own pixels of the node drawing effect
+    /// `wire` to device pixels; `true` when it moved, so
+    /// the next [`encode`](Self::encode) redefines the effect.
+    pub(crate) fn set_pose(&self, wire: u32, pose: Affine) -> bool {
         let mut store = self.0.borrow_mut();
         let Some(entry) = store.entries.get_mut(&wire) else {
             return false;
         };
-        let moved = entry.origin.map(f32::to_bits) != origin.map(f32::to_bits);
-        entry.origin = origin;
+        let moved = entry.pose.as_coeffs().map(f64::to_bits) != pose.as_coeffs().map(f64::to_bits);
+        entry.pose = pose;
         moved
     }
 }
@@ -391,51 +425,26 @@ fn map_link(link: &FilterLink<'_>) -> Option<Mapped> {
             return Some(Mapped::Color($f));
         }};
     }
-    if link.downcast_ref::<fv::Brightness>().is_some()
-        || link.downcast_ref::<filters::Brightness<f32>>().is_some()
-    {
-        color!(filters::Brightness<f32>, brightness);
+    macro_rules! color_param {
+        ($ty:ident, $f:expr) => {
+            if link.downcast_ref::<filters::$ty<fv::Reactive>>().is_some()
+                || link.downcast_ref::<filters::$ty<f32>>().is_some()
+            {
+                color!(filters::$ty<f32>, $f);
+            }
+        };
     }
-    if link.downcast_ref::<fv::Contrast>().is_some()
-        || link.downcast_ref::<filters::Contrast<f32>>().is_some()
-    {
-        color!(filters::Contrast<f32>, contrast);
-    }
-    if link.downcast_ref::<fv::Exposure>().is_some()
-        || link.downcast_ref::<filters::Exposure<f32>>().is_some()
-    {
-        color!(filters::Exposure<f32>, exposure);
-    }
-    if link.downcast_ref::<fv::Saturation>().is_some()
-        || link.downcast_ref::<filters::Saturation<f32>>().is_some()
-    {
-        color!(filters::Saturation<f32>, saturation);
-    }
-    if link.downcast_ref::<fv::Grayscale>().is_some()
-        || link.downcast_ref::<filters::Grayscale<f32>>().is_some()
-    {
-        color!(filters::Grayscale<f32>, grayscale);
-    }
-    if link.downcast_ref::<fv::Sepia>().is_some()
-        || link.downcast_ref::<filters::Sepia<f32>>().is_some()
-    {
-        color!(filters::Sepia<f32>, sepia);
-    }
-    if link.downcast_ref::<fv::HueRotation>().is_some()
-        || link.downcast_ref::<filters::HueRotation<f32>>().is_some()
-    {
-        color!(filters::HueRotation<f32>, hue_rotation);
-    }
+    color_param!(Brightness, brightness);
+    color_param!(Contrast, contrast);
+    color_param!(Exposure, exposure);
+    color_param!(Saturation, saturation);
+    color_param!(Grayscale, grayscale);
+    color_param!(Sepia, sepia);
+    color_param!(HueRotation, hue_rotation);
     if link.downcast_ref::<fv::Invert>().is_some() {
         color!(filters::Invert, invert);
     }
-    if link.downcast_ref::<fv::ColorMatrix>().is_some()
-        || link
-            .downcast_ref::<filters::ColorMatrix<fv::Reactive>>()
-            .is_some()
-    {
-        color!(filters::ColorMatrix<f32>, color_matrix);
-    }
+    color_param!(ColorMatrix, color_matrix);
     if link
         .downcast_ref::<filters::WhitePoint<fv::Reactive, fv::Reactive, fv::Reactive>>()
         .is_some()
@@ -652,24 +661,27 @@ fn conjugate(m: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
 }
 
 /// The stretch stage's wire values: the ten filter parameters with the
-/// frame carried from device pixels to the drawn node's own space (the
-/// shader runs in it), then HWUI's interpolation strength.
-fn stretch_values(params: &[f32], origin: [f32; 2]) -> [f32; 12] {
+/// frame carried from device pixels into the drawn node's own pixels, the
+/// space the platform runs the shader in (`pose` maps them to device
+/// pixels), then HWUI's interpolation strength.
+fn stretch_values(params: &[f32], pose: Affine) -> [f32; 12] {
+    let frame = Affine::new(std::array::from_fn(|i| f64::from(params[i])));
+    let node_frame = pose.inverse() * frame;
     let mut values = [0f32; 12];
-    values[..10].copy_from_slice(&params[..10]);
-    values[4] -= origin[0];
-    values[5] -= origin[1];
+    values[..6].copy_from_slice(&node_frame.as_coeffs().map(narrow));
+    values[6..10].copy_from_slice(&params[6..10]);
     values[10] = filters::STRETCH_INTERPOLATION_STRENGTH;
     values
 }
 
-/// The current sample as wire stages, for a node whose top-left corner is
-/// at `origin` device pixels.
+/// The current sample as wire stages, for a node whose own pixels `pose`
+/// maps to device pixels, at `density` pixels per point.
 fn sample(
     plan: &Plan,
     tracks: &[AnimationTrack],
     names: &[&'static str],
-    origin: [f32; 2],
+    pose: Affine,
+    density: f64,
 ) -> Result<Vec<EffectStage>, HwuiError> {
     let params: Vec<f32> = tracks.iter().map(AnimationTrack::value).collect();
     if params.iter().any(|p| !p.is_finite()) {
@@ -683,7 +695,7 @@ fn sample(
             PlanStep::Blur { param } => {
                 let radius = params[*param].max(0.0);
                 let mut values = [0f32; 12];
-                values[0] = radius;
+                values[0] = narrow(f64::from(radius) * density);
                 stages.push(EffectStage {
                     kind: effect_kind::BLUR,
                     values,
@@ -691,7 +703,7 @@ fn sample(
             }
             PlanStep::Stretch { param_base } => stages.push(EffectStage {
                 kind: effect_kind::OVERSCROLL_STRETCH,
-                values: stretch_values(&params[*param_base..], origin),
+                values: stretch_values(&params[*param_base..], pose),
             }),
             PlanStep::ColorRun(links) => {
                 // Links compose in application order: the next link's matrix
@@ -784,17 +796,25 @@ mod tests {
     }
 
     #[test]
+    fn blur_radius_is_in_the_pixels_of_the_node() {
+        let plan = Plan(vec![PlanStep::Blur { param: 0 }]);
+        let tracks = vec![AnimationTrack::new(4.0)];
+        let stages = sample(&plan, &tracks, &[], Affine::IDENTITY, 2.5).unwrap();
+        assert_eq!(stages[0].values[0], 10.0);
+    }
+
+    #[test]
     fn blur_radius_is_clamped_nonnegative() {
         let plan = Plan(vec![PlanStep::Blur { param: 0 }]);
         let tracks = vec![AnimationTrack::new(-2.0)];
-        let stages = sample(&plan, &tracks, &[], [0.0; 2]).unwrap();
+        let stages = sample(&plan, &tracks, &[], Affine::IDENTITY, 1.0).unwrap();
         assert_eq!(stages[0].kind, effect_kind::BLUR);
         assert_eq!(stages[0].values[0], 0.0);
     }
 
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use waterui_graphics::filtrate::{FilterExt, Interpolator};
+    use waterui_graphics::backend::filtrate::{FilterExt, Interpolator};
 
     fn fixture() -> (
         SharedRegistry,
@@ -1129,7 +1149,7 @@ mod tests {
 
     #[test]
     fn parameter_animations_sample_deterministically() {
-        use waterui_graphics::filtrate::AnimatedTarget;
+        use waterui_graphics::backend::filtrate::AnimatedTarget;
         let (_registry, effects, _, wake) = fixture();
         let registration = effects
             .register(AnyEffect::filter(filters::Brightness(0.0f32)), wake)
@@ -1223,11 +1243,11 @@ mod tests {
     #[test]
     fn an_output_size_override_rejects_at_registration() {
         let view = fv::FilteredView {
-            content: waterui_core::AnyView::new(()),
+            content: (),
             effect: AnyEffect::filter(filters::Brightness(0.5f32)),
             guards: fv::ParamGuards::default(),
         }
-        .output_size(waterui_graphics::filter_view::OutputSize::Fixed {
+        .output_size(waterui_graphics::backend::OutputSize::Fixed {
             width: 4,
             height: 4,
         });
@@ -1247,28 +1267,28 @@ mod tests {
     fn a_custom_stage_is_named_in_its_rejection() {
         // A filter type nobody mapped: its declared stage name reaches the
         // error rather than a guess at the type name.
-        static STAGE: waterui_graphics::filtrate::ColorStage =
-            waterui_graphics::filtrate::ColorStage {
+        static STAGE: waterui_graphics::backend::filtrate::ColorStage =
+            waterui_graphics::backend::filtrate::ColorStage {
                 name: "custom_unsupported",
                 source: "",
                 params: &[],
-                space: waterui_graphics::filtrate::OperatingSpace::Working,
+                space: waterui_graphics::backend::filtrate::OperatingSpace::Working,
             };
         struct Custom;
-        impl waterui_graphics::filtrate::Filter for Custom {
-            type Kind = waterui_graphics::filtrate::kind::Color;
+        impl waterui_graphics::backend::filtrate::Filter for Custom {
+            type Kind = waterui_graphics::backend::filtrate::kind::Color;
             type Params = [f32; 0];
             fn params(&self) -> Self::Params {
                 []
             }
-            fn collect_stages<C: waterui_graphics::filtrate::StageCollector>(
+            fn collect_stages<C: waterui_graphics::backend::filtrate::StageCollector>(
                 &self,
                 collector: &mut C,
             ) {
-                collector.color(waterui_graphics::filtrate::Placed::new(&STAGE));
+                collector.color(waterui_graphics::backend::filtrate::Placed::new(&STAGE));
             }
         }
-        impl waterui_graphics::filtrate::ColorFilter for Custom {
+        impl waterui_graphics::backend::filtrate::ColorFilter for Custom {
             const LINEAR: bool = true;
         }
         let (_, effects, _, wake) = fixture();
@@ -1290,7 +1310,7 @@ mod tests {
         };
         let plan = Plan(vec![run(0), PlanStep::Blur { param: 0 }, run(1)]);
         let tracks = vec![AnimationTrack::new(0.5), AnimationTrack::new(0.25)];
-        let stages = sample(&plan, &tracks, &[], [0.0; 2]).unwrap();
+        let stages = sample(&plan, &tracks, &[], Affine::IDENTITY, 1.0).unwrap();
         assert_eq!(
             stages.iter().map(|s| s.kind).collect::<Vec<_>>(),
             vec![
@@ -1315,9 +1335,9 @@ mod tests {
             .register(AnyEffect::filter(stretch), wake)
             .expect("the stretch lowers to a RenderEffect stage");
         let wire = u32::try_from(wire_of(&registration)).unwrap();
-        assert!(effects.takes_origin(wire));
-        assert!(effects.set_origin(wire, [10.0, 4.0]));
-        assert!(!effects.set_origin(wire, [10.0, 4.0]));
+        assert!(effects.takes_pose(wire));
+        assert!(effects.set_pose(wire, Affine::translate((10.0, 4.0))));
+        assert!(!effects.set_pose(wire, Affine::translate((10.0, 4.0))));
 
         let mut buffer = CommandBuffer::new();
         buffer.begin_frame();

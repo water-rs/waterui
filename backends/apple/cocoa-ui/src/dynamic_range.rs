@@ -20,6 +20,7 @@ use objc2::ffi::{
 use objc2::runtime::AnyObject;
 use objc2_foundation::NSNumber;
 use objc2_quartz_core::{CADynamicRangeHigh, CADynamicRangeStandard, CALayer};
+use waterui_contract::contract_violation;
 
 use crate::{PlatformView, Retained};
 
@@ -112,18 +113,17 @@ fn set_preferred(layer: &CALayer, mode: DynamicRange) {
 
 fn sublayers(layer: &CALayer) -> Vec<Retained<CALayer>> {
     // SAFETY: `layer` is live and the hierarchy is read on the main thread.
-    unsafe { layer.sublayers() }
-        .map(|layers| layers.to_vec())
-        .unwrap_or_default()
+    unsafe { layer.sublayers() }.map_or_default(|layers| layers.to_vec())
 }
 
 /// Applies `mode` to `layer` and recursively to its sublayers.
 ///
-/// A sublayer carrying its own tag keeps that local mode and propagates it
-/// to its children; this preserves explicit nested overrides.
+/// A sublayer carrying its own explicit tag (from [`apply_to_view`]) keeps
+/// that local mode and propagates it to its children; untagged sublayers
+/// inherit `mode` without being tagged, so later parent updates propagate
+/// through them.
 pub fn apply_to_layer(mode: DynamicRange, layer: &CALayer) {
     let local_mode = layer_tag(layer).unwrap_or(mode);
-    set_layer_tag(layer, local_mode);
     set_preferred(layer, local_mode);
     for sublayer in sublayers(layer) {
         apply_to_layer(local_mode, &sublayer);
@@ -201,14 +201,19 @@ pub fn resolve(view: &PlatformView) -> Option<DynamicRange> {
 /// Resolves the inherited mode for content inside `view`: tagged ancestors
 /// are considered before the display's EDR capability.
 ///
-/// # Panics
-///
-/// When `view` is not attached to a display and no ancestor is tagged.
+/// A `view` that is not attached to a display, with no ancestor tagged,
+/// breaks the contract: it is reported and standard dynamic range is
+/// answered.
 #[must_use]
 pub fn require_inherited(view: &PlatformView) -> DynamicRange {
     override_starting_at(superview(view).as_deref())
         .or_else(|| display_mode(view))
-        .expect("Dynamic range resolution requires a view attached to a display")
+        .unwrap_or_else(|| {
+            contract_violation!(
+                "dynamic range resolution requires a view attached to a display; standard dynamic range is used"
+            );
+            DynamicRange::Standard
+        })
 }
 
 /// Resolves `view`'s effective dynamic range and applies it to `layer`.

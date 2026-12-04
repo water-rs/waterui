@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 use alloc::{string::ToString, vec};
 use nami::Binding;
-use waterui_controls::label::{Label, LabelDisplayMode};
+use waterui_controls::label::{Label, LabelDisplayMode, LabelKind};
 use waterui_controls::{Button, IntoLabel};
 use waterui_core::View;
 use waterui_url::Url;
@@ -16,8 +16,8 @@ use waterkit_dialog::FileDialog;
 
 /// Configuration for a file picker component.
 #[derive(Debug, Clone)]
-pub struct FilePicker {
-    label: Label,
+pub struct FilePicker<L> {
+    label: Label<L>,
     /// The selected file URLs.
     value: Binding<Vec<Url>>,
     /// The maximum number of files that can be selected.
@@ -26,13 +26,13 @@ pub struct FilePicker {
     import: bool,
 }
 
-impl FilePicker {
-    /// Select files without importing them, with the given semantic label
-    /// driving the picker button.
+impl<L> FilePicker<L> {
+    /// Select files with the given semantic label driving the picker button.
     ///
-    /// You will get URLs that point to the original file locations.
+    /// Returns URLs that point to the original file locations unless
+    /// [`Self::import`] is enabled.
     #[must_use]
-    pub fn open(label: impl IntoLabel, value: &Binding<Vec<Url>>) -> Self {
+    pub fn new<M, I: IntoLabel<M, Kind = L>>(label: I, value: &Binding<Vec<Url>>) -> Self {
         Self {
             label: label.into_label(),
             value: value.clone(),
@@ -41,16 +41,12 @@ impl FilePicker {
         }
     }
 
-    /// Select files and import them into the app's sandboxed storage, with
-    /// the given semantic label driving the picker button.
+    /// Imports selected files into the app's sandboxed storage instead of
+    /// returning URLs to their original locations.
     #[must_use]
-    pub fn import(label: impl IntoLabel, value: &Binding<Vec<Url>>) -> Self {
-        Self {
-            label: label.into_label(),
-            value: value.clone(),
-            num: 1,
-            import: true,
-        }
+    pub const fn import(mut self) -> Self {
+        self.import = true;
+        self
     }
 
     /// Set the maximum number of files that can be selected.
@@ -79,7 +75,7 @@ impl FilePicker {
     }
 }
 
-impl View for FilePicker {
+impl<L: LabelKind> View for FilePicker<L> {
     fn body(self, _env: &waterui_core::Environment) -> impl View {
         Button::new(self.label).action_async(move || {
             let value = self.value.clone();
@@ -112,10 +108,12 @@ impl View for FilePicker {
                     let Some(selected_paths) = selected_paths else {
                         return;
                     };
-                    assert!(
-                        !selected_paths.is_empty(),
-                        "FilePicker dialog returned an empty selection"
-                    );
+                    if selected_paths.is_empty() {
+                        tracing::error!(
+                            "FilePicker dialog returned an empty selection; the selection is left unchanged"
+                        );
+                        return;
+                    }
 
                     let mut urls = Vec::with_capacity(selected_paths.len());
                     for path in selected_paths.into_iter().take(self.num.max(1)) {
@@ -130,12 +128,36 @@ impl View for FilePicker {
                 )))]
                 {
                     let _ = value;
-                    panic!(
-                        "FilePicker native file dialog is unavailable on this target (import={}, max_count={})",
+                    tracing::error!(
+                        "FilePicker native file dialog is unavailable on this target (import={}, max_count={}); the selection is left unchanged",
                         self.import, self.num
                     );
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+    use nami::Binding;
+    use waterui_url::Url;
+
+    use super::FilePicker;
+
+    #[test]
+    fn new_defaults_to_open_and_import_enables_sandbox_copy() {
+        let files = Binding::container(Vec::<Url>::new());
+
+        let opened = FilePicker::new("Select Files", &files);
+        assert!(!opened.import);
+        assert_eq!(opened.num, 1);
+
+        let imported = FilePicker::new("Import Files", &files)
+            .import()
+            .max_count(3);
+        assert!(imported.import);
+        assert_eq!(imported.num, 3);
     }
 }

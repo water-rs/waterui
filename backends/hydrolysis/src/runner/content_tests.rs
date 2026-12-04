@@ -1,4 +1,4 @@
-//! `HydrolysisViewRenderer` captures await the content a view owes: a
+//! `HydrolysisOffscreenRenderer` captures await the content a view owes: a
 //! loader the test resolves by hand stands in for a `Photo` decode, and the
 //! render future runs on the pump-driven executor, driven on its wake edge.
 
@@ -10,15 +10,14 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
 
-use waterui_core::view_renderer::{
-    CustomViewRenderer as _, RenderError, RenderRequest, RenderResult,
-};
-use waterui_core::{AnyView, ContentLedger, Environment, View, layout::Size};
+use waterui::ContentLedger;
+use waterui::view_renderer::{RenderError, RenderRequest, RenderResult, ViewRenderer as _};
+use waterui_core::{AnyView, Environment, View, layout::Size};
 
 use super::executor::HeadlessMainThreadExecutor;
 use crate::renderer::FontFamilyResolution;
 use crate::renderer::tests::MinimalTestTheme;
-use crate::view_renderer::HydrolysisViewRenderer;
+use crate::view_renderer::HydrolysisOffscreenRenderer;
 
 /// How a [`Gate`] resolves.
 type Outcome = Result<(), String>;
@@ -94,11 +93,11 @@ struct Capture {
 }
 
 /// The environment a capture mounts under: the assembled runner environment
-/// a [`HydrolysisViewRenderer`] is installed with — theme tokens, so `text`
+/// a [`HydrolysisOffscreenRenderer`] runs against — theme tokens, so `text`
 /// resolves its `Body` slot, and the shared font collection its text engine
 /// shapes from.
 fn capture_environment() -> Environment {
-    capture_environment_with_fonts(waterui_text::FontCollection::from_parley(
+    capture_environment_with_fonts(crate::text::fonts::from_parley_context(
         parley::FontContext::new(),
     ))
 }
@@ -128,11 +127,11 @@ fn isolated_collection(blobs: &[&[u8]]) -> waterui_text::FontCollection {
             None,
         );
     }
-    waterui_text::FontCollection::from_parley(font_cx)
+    crate::text::fonts::from_parley_context(font_cx)
 }
 
 impl Capture {
-    fn start(view: AnyView, content_deadline: Duration) -> Self {
+    fn start(view: impl View, content_deadline: Duration) -> Self {
         Self::start_in(
             view,
             content_deadline,
@@ -142,16 +141,16 @@ impl Capture {
     }
 
     fn start_in(
-        view: AnyView,
+        view: impl View,
         content_deadline: Duration,
         env: Environment,
         family_resolution: FontFamilyResolution,
     ) -> Self {
         let executor = HeadlessMainThreadExecutor::thread_shared();
         let _ = executor_core::try_init_local_executor(executor.clone());
-        let renderer = HydrolysisViewRenderer::new(
+        let renderer = HydrolysisOffscreenRenderer::on_painter(
+            &crate::platform::OffscreenPainter::for_tests(),
             Rc::new(MinimalTestTheme::default()),
-            env,
             family_resolution,
         );
         let result: Rc<RefCell<Option<Result<RenderResult, RenderError>>>> = Rc::default();
@@ -161,6 +160,7 @@ impl Capture {
                 let capture = renderer
                     .render_to_rgba(
                         view,
+                        &env,
                         RenderRequest::new(Size::new(64.0, 32.0), content_deadline),
                     )
                     .await;
@@ -172,11 +172,11 @@ impl Capture {
     }
 
     fn start_loader(gate: &Gate, content_deadline: Duration) -> Self {
-        Self::start(AnyView::new(FakeLoader(gate.clone())), content_deadline)
+        Self::start(FakeLoader(gate.clone()), content_deadline)
     }
 
     /// Renders `view` to completion, driving the executor on its wake edges.
-    fn render(view: AnyView) -> Result<RenderResult, RenderError> {
+    fn render(view: impl View) -> Result<RenderResult, RenderError> {
         Self::start(view, Duration::from_secs(30)).finish()
     }
 
@@ -247,7 +247,12 @@ fn a_capture_resolves_a_family_the_installed_collection_carries() {
 /// as the capture's was before water-rs/waterui#1963, resolves the family
 /// and renders instead.
 #[test]
-#[should_panic(expected = "is neither installed on this host nor provided by a declared font file")]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(
+        expected = "is neither installed on this host nor provided by a declared font file"
+    )
+)]
 fn a_capture_shapes_only_against_the_installed_collection() {
     use waterui::prelude::text;
     use waterui_text::font::Font;
@@ -264,13 +269,17 @@ fn a_capture_shapes_only_against_the_installed_collection() {
         .to_owned();
 
     let view = text("probe").font(Font::default().family(host_family));
-    let _ = Capture::start_in(
+    // A debug build panics on the uninstalled family. A release build reports
+    // it and the shape falls through to the next family, so the capture
+    // still renders.
+    Capture::start_in(
         AnyView::new(view),
         Duration::from_secs(30),
         env,
         FontFamilyResolution::Strict,
     )
-    .finish();
+    .finish()
+    .expect("a release build shapes the uninstalled family through the next family");
 }
 
 #[test]
@@ -327,4 +336,53 @@ fn a_capture_reports_a_failed_load() {
         core::error::Error::source(&error).map(ToString::to_string),
         Some("decode failed".into())
     );
+}
+
+#[test]
+fn a_capture_handle_renders_a_typed_view_through_the_headless_backend() {
+    use waterui::{CaptureHandle, ViewExt as _};
+
+    let handle = CaptureHandle::new();
+    let gate = Gate::default();
+    let env = capture_environment();
+    let mut runtime = crate::runner::HeadlessRuntime::new_for_tests(
+        env.clone(),
+        {
+            let handle = handle.clone();
+            move || ().capture(&handle)
+        },
+        64,
+        32,
+        MinimalTestTheme::default(),
+    );
+    let _ = runtime.pump_offscreen();
+    assert!(handle.is_wired());
+
+    let executor = HeadlessMainThreadExecutor::thread_shared();
+    let _ = executor_core::try_init_local_executor(executor.clone());
+    let result: Rc<RefCell<Option<Result<RenderResult, RenderError>>>> = Rc::default();
+    let loader = FakeLoader(gate.clone());
+    let capture_future = handle.render_to_rgba_in(
+        loader,
+        &env,
+        RenderRequest::new(Size::new(48.0, 24.0), Duration::from_secs(30)),
+    );
+    executor_core::spawn_local({
+        let result = Rc::clone(&result);
+        async move {
+            *result.borrow_mut() = Some(capture_future.await);
+        }
+    })
+    .detach();
+    let capture = Capture { executor, result };
+    assert!(!capture.drain());
+    gate.open(Ok(()));
+    let rendered = capture
+        .finish()
+        .expect("CaptureHandle renders a concrete view through HeadlessRuntime");
+    assert_eq!((rendered.width(), rendered.height()), (48, 24));
+    // Explicit dynamic callers can still invoke render_to_rgba::<AnyView>.
+    let erased = Capture::render(AnyView::new(waterui::prelude::text("erased")))
+        .expect("render_to_rgba::<AnyView> continues to work for explicit AnyView callers");
+    assert_eq!((erased.width(), erased.height()), (64, 32));
 }

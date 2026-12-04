@@ -20,12 +20,12 @@
 
 use core::time::Duration;
 
-use waterui::animation::Animation;
-use waterui::app::App;
+use waterui::animation::Repeat;
+use waterui::app::{App, Windows};
 use waterui::prelude::*;
 use waterui::preview;
 use waterui::reactive::Binding;
-use waterui::shape::{Circle, RoundedRectangle, ShapeExt};
+use waterui::shape::CornerRadius;
 use waterui::task::{sleep, spawn_local};
 
 fn env_usize(name: &str, default: usize) -> usize {
@@ -53,25 +53,23 @@ fn stress_card_background(index: usize) -> Color {
     }
 }
 
-fn system_tile(toggle: &Binding<bool>, index: usize) -> impl View {
+fn system_tile(toggle: &Binding<bool>, index: usize) -> impl View + use<> {
     let fast = Duration::from_millis(520);
     let easing = Animation::bezier(fast, 0.22, 1.0, 0.36, 1.0);
 
     let amp = ((index % 5) as f32).mul_add(2.0, 8.0);
     let hi_scale = ((index % 4) as f32).mul_add(0.09, 0.9);
     let lo_scale = ((index % 3) as f32).mul_add(0.08, 0.45);
-    let hi_rot = (index % 8) as f32 * 22.5;
+    let hi_rot = Angle::degrees((index % 8) as f32 * 22.5);
 
     let scale = toggle.select(hi_scale, lo_scale).with(easing.clone());
     let rotation = toggle.select(hi_rot, -hi_rot).with(easing);
-    let offset_x = toggle
-        .select(amp, -amp)
-        .with(Animation::spring(260.0, 20.0));
+    let offset_x = toggle.select(amp, -amp).with(Animation::snappy());
 
-    RoundedRectangle::new(0.22)
+    RoundedRectangle::new(CornerRadius::fraction(0.22))
         .fill(stress_card_background(index))
         .size(24.0, 24.0)
-        .scale(scale.clone(), scale)
+        .scale(scale)
         .rotation(rotation)
         .offset(offset_x, 0.0)
 }
@@ -79,8 +77,14 @@ fn system_tile(toggle: &Binding<bool>, index: usize) -> impl View {
 fn custom_tile(index: usize) -> impl View {
     let duration = 520 + (index % 7) as u64 * 110;
     Circle
-        .morph_to(RoundedRectangle::new(0.26), stress_card_background(index))
-        .duration(Duration::from_millis(duration))
+        .morph_to(
+            RoundedRectangle::new(CornerRadius::fraction(0.26)),
+            stress_card_background(index),
+        )
+        .animation(
+            Animation::ease_in_out(Duration::from_millis(duration))
+                .repeat(Repeat::Forever { autoreverse: true }),
+        )
         .size(42.0, 42.0)
 }
 
@@ -89,13 +93,13 @@ fn filter_tile(
     saturation_target: &Binding<f64>,
     hue_target: &Binding<f64>,
     index: usize,
-) -> impl View {
+) -> impl View + use<> {
     let idx = index as f64;
 
     let blur = blur_target
         .clone()
         .map(move |v| (idx * 0.17).sin().mul_add(1.6, v).clamp(0.0, 12.0) as f32)
-        .with(Animation::spring(220.0, 14.0));
+        .with(Animation::smooth());
 
     let saturation = saturation_target
         .clone()
@@ -104,7 +108,7 @@ fn filter_tile(
 
     let hue = hue_target
         .clone()
-        .map(move |v| idx.mul_add(11.0, v).rem_euclid(360.0) as f32)
+        .map(move |v| Angle::degrees(idx.mul_add(11.0, v).rem_euclid(360.0) as f32))
         .with(Animation::ease_in_out(Duration::from_millis(420)));
 
     zstack((
@@ -117,7 +121,7 @@ fn filter_tile(
     .hue_rotation(hue)
 }
 
-fn system_section(count: usize, toggle: &Binding<bool>) -> impl View {
+fn system_section(count: usize, toggle: &Binding<bool>) -> impl View + use<> {
     let columns = 18usize;
     let rows = count.div_ceil(columns);
 
@@ -170,7 +174,7 @@ fn filter_section(
     blur_target: &Binding<f64>,
     saturation_target: &Binding<f64>,
     hue_target: &Binding<f64>,
-) -> impl View {
+) -> impl View + use<> {
     let columns = 12usize;
     let rows = count.div_ceil(columns);
 
@@ -289,8 +293,8 @@ pub fn demo() -> impl View {
 }
 
 /// Standalone entry point for the stress example.
-pub fn app(env: Environment) -> App {
-    App::new(demo, env)
+pub fn app(env: Environment) -> App<impl Windows> {
+    App::new(env).window(Window::new("", demo))
 }
 
 #[cfg(test)]

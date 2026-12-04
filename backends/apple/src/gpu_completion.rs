@@ -28,9 +28,9 @@ use block2::RcBlock;
 use cocoa_ui::Retained;
 use objc2::MainThreadMarker;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLCommandBuffer, MTLCommandBufferHandler};
+use objc2_metal::{MTLCommandBuffer, MTLCommandBufferHandler, MTLCommandBufferStatus};
 use waterui_graphics::gpu::SharedGpuContext;
-use waterui_graphics::wgpu;
+use waterui_graphics::gpu::wgpu;
 use wgpu_hal::api::Metal as MetalApi;
 
 /// The submission's pixels were never vouched for.
@@ -155,13 +155,42 @@ pub fn submit_with_completion(
             })
         })
     }
-    .expect("a recording Metal marker encoder must expose its raw command buffer");
+    .expect(
+        "the Metal HAL begins native encoding when the marker encoder is created, so it \
+         exposes its raw command buffer",
+    );
 
     let service_context = Arc::clone(context);
     let service = RcBlock::new(
-        move |_cmd_buf: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+        move |cmd_buf: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            // TODO(water-rs/waterui#5446): remove once upstream wgpu ships
+            // gfx-rs/wgpu#10875 & #11169 so wgpu-hal Metal reports every
+            // errored command buffer as device loss. Checking the marker buffer
+            // catches errors on the marker itself (e.g. background
+            // `NotPermitted` or a blacklisted queue); isolated errors on an
+            // earlier wgpu-recorded buffer still retire a trailing marker as
+            // `Completed` and require the upstream fix.
+            let marker_failure = {
+                // SAFETY: Metal invokes this completion handler with the live
+                // `MTLCommandBuffer` that just finished.
+                let cmd_buf = unsafe { cmd_buf.as_ref() };
+                (cmd_buf.status() == MTLCommandBufferStatus::Error).then(|| {
+                    cmd_buf.error().map_or_else(
+                        || "Metal completion marker command buffer ended with an error".to_owned(),
+                        |err| {
+                            format!(
+                                "Metal completion marker command buffer failed: {}",
+                                err.localizedDescription()
+                            )
+                        },
+                    )
+                })
+            };
             let context = service_context.clone();
             cocoa_ui::main_queue::enqueue(move |_mtm| {
+                if let Some(reason) = marker_failure {
+                    context.record_external_device_loss(reason);
+                }
                 context.device().poll(wgpu::PollType::Poll).expect(
                     "a nonblocking poll returns Ok even on a lost device: wgpu reports \
                      the loss through the device-lost callback, never as a poll error",

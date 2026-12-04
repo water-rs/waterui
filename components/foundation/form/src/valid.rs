@@ -11,8 +11,11 @@ use alloc::string::{String, ToString};
 use nami::{Binding, SignalExt};
 #[cfg(feature = "regex-validation")]
 use regex::Regex;
+use waterui_accessibility::{AccessibilityHidden, AccessibilityState, AccessibilityStateSignal};
+use waterui_controls::LabelKind;
 use waterui_controls::text_field::TextField;
-use waterui_core::{Str, View};
+use waterui_core::dynamic::Dynamic;
+use waterui_core::{Metadata, Str, View};
 use waterui_layout::stack::vstack;
 use waterui_text::Text;
 use waterui_text::styled::StyledStr;
@@ -90,6 +93,18 @@ pub trait Validator<T>: Clone + 'static {
     }
 }
 
+impl<T, E, F> Validator<T> for F
+where
+    E: Error,
+    F: Fn(T) -> Result<(), E> + Clone + 'static,
+{
+    type Err = E;
+
+    fn validate(&self, value: T) -> Result<(), Self::Err> {
+        self(value)
+    }
+}
+
 /// A view that combines a view with a validator.
 /// This struct holds a view and a validator, allowing the view's value
 /// to be validated
@@ -105,37 +120,32 @@ where
     V: Validatable<Value: Clone>,
 {
     fn body(mut self, _env: &waterui_core::Environment) -> impl View {
-        let value = {
-            let value = self.view.validable();
-            let validator = self.validator.clone();
-            let new_binding = value.filter(move |v| validator.validate(v.clone()).is_ok());
-
-            *value = new_binding;
-            value.clone()
-        };
+        // Observe the field's own binding so a rejected entry immediately
+        // surfaces its error through `AccessibilityState::invalid` on the
+        // control and a visual error row below it; while valid, the error row
+        // is omitted entirely.
+        let value = self.view.validable().clone();
+        let validator = self.validator;
+        let error = value.map(move |v| {
+            validator
+                .validate(v)
+                .err()
+                .map(|reason| Str::from(reason.to_string()))
+        });
+        let a11y_state = error.map(|err| AccessibilityState::new().invalid(err));
+        let error_row = Dynamic::watch(error, |err| {
+            err.map(|msg| Metadata::new(Text::new(msg), AccessibilityHidden::new(true)))
+        });
         vstack((
-            self.view,
-            Text::computed(value.map(move |v| {
-                if let Err(reason) = self.validator.validate(v) {
-                    reason.to_string().into()
-                } else {
-                    Str::new()
-                }
-            })),
+            Metadata::new(self.view, AccessibilityStateSignal::new(a11y_state)),
+            error_row,
         ))
-    }
-
-    /// Resolves to a `vstack` over `[view, error-label]`; the label is
-    /// content-sized text, so the stack's axis is the validated view's own.
-    fn stretch_axis(&self) -> waterui_core::layout::StretchAxis {
-        self.view.stretch_axis()
     }
 }
 
 /// An error indicating that a value is out of a specified range.
 #[derive(Debug, Clone)]
-#[non_exhaustive]
-pub struct OutOfRange<T>(pub Range<T>);
+pub struct OutOfRange<T>(Range<T>);
 
 impl<T> OutOfRange<T> {
     /// Reports a value outside `range`.
@@ -235,6 +245,15 @@ impl Validator<String> for Regex {
     type Err = NotMatch;
     fn validate(&self, value: String) -> Result<(), Self::Err> {
         self.is_match(value.as_ref()).then_some(()).ok_or(NotMatch)
+    }
+}
+
+#[cfg(all(feature = "regex-validation", feature = "secure-field"))]
+impl Validator<crate::secure::Secure> for Regex {
+    type Err = NotMatch;
+
+    fn validate(&self, value: crate::secure::Secure) -> Result<(), Self::Err> {
+        self.is_match(value.expose()).then_some(()).ok_or(NotMatch)
     }
 }
 
@@ -366,6 +385,17 @@ macro_rules! impl_required_for_text {
 
 impl_required_for_text!(&str, Str, String);
 
+#[cfg(feature = "secure-field")]
+impl Validator<crate::secure::Secure> for Required {
+    type Err = RequiredError;
+
+    fn validate(&self, value: crate::secure::Secure) -> Result<(), Self::Err> {
+        (!value.expose().trim().is_empty())
+            .then_some(())
+            .ok_or(RequiredError)
+    }
+}
+
 /// Lifts a validator over plain text onto styled text.
 ///
 /// Text inputs are backed by [`StyledStr`], but validators are naturally written
@@ -390,7 +420,7 @@ where
     }
 }
 
-impl Validatable for TextField {
+impl<L: LabelKind> Validatable for TextField<L> {
     type Value = StyledStr;
 
     fn validable(&mut self) -> &mut Binding<Self::Value> {
@@ -398,16 +428,46 @@ impl Validatable for TextField {
     }
 }
 
-impl Validatable for waterui_controls::Stepper {
-    type Value = i32;
+#[cfg(feature = "stepper")]
+impl<L: LabelKind, T: 'static> Validatable for waterui_controls::Stepper<L, T> {
+    type Value = i64;
 
     fn validable(&mut self) -> &mut Binding<Self::Value> {
         self.value_binding()
     }
 }
 
-impl Validatable for waterui_controls::Slider {
+#[cfg(feature = "slider")]
+impl<L: LabelKind, Min: View, Max: View, T: 'static> Validatable
+    for waterui_controls::Slider<L, Min, Max, T>
+{
     type Value = f64;
+
+    fn validable(&mut self) -> &mut Binding<Self::Value> {
+        self.value_binding()
+    }
+}
+
+#[cfg(feature = "secure-field")]
+impl<L: LabelKind> Validatable for crate::secure::SecureField<L> {
+    type Value = crate::secure::Secure;
+
+    fn validable(&mut self) -> &mut Binding<Self::Value> {
+        self.value_binding()
+    }
+}
+
+#[cfg(feature = "date-picker")]
+impl<L: LabelKind, T: 'static> Validatable for crate::picker::DatePicker<L, T> {
+    type Value = crate::picker::date::DateTime;
+
+    fn validable(&mut self) -> &mut Binding<Self::Value> {
+        self.value_binding()
+    }
+}
+
+impl<T: crate::FormBuilder> Validatable for crate::Form<T> {
+    type Value = T;
 
     fn validable(&mut self) -> &mut Binding<Self::Value> {
         self.value_binding()

@@ -13,6 +13,7 @@
 // `shared.wgsl` precedes this file in every build: the consts, instance
 // layout, vertex stage and coverage machinery live there.
 
+// non-effect
 // The Rust side prepends `const VARIANT: u32 = <n>u;` when building each
 // module; the file stays compilable standalone.
 const VARIANT_SIMPLE: u32 = 0u;
@@ -25,11 +26,19 @@ const VARIANT_CELL: u32 = 5u;
 const VARIANT_IMAGE: u32 = 6u;
 const VARIANT_GLYPH: u32 = 7u;
 const VARIANT_COMPOSITE: u32 = 8u;
+// non-effect
 
 @group(1) @binding(0) var source: texture_2d<f32>;
 // The blend backdrop: a copy of the target's region, sampled like `source`.
 @group(1) @binding(1) var backdrop: texture_2d<f32>;
+// non-effect
 @group(1) @binding(2) var image_tex: texture_2d<f32>;
+// non-effect
+// backdrop-only
+// Linear mag/min, nearest mipmap, clamp-to-edge: the hardware bilinear
+// fetches of `backdrop_sample_blur` read `source` through it.
+@group(1) @binding(4) var backdrop_sampler: sampler;
+// backdrop-only
 
 // image-source
 // The sRGB transfer decode of each 8-bit code (`image_storage::transfer_table`).
@@ -39,17 +48,23 @@ struct ImageDecode {
 @group(0) @binding(5) var<storage, read> image_decode: ImageDecode;
 // image-source
 
-// Abramowitz & Stegun 7.1.26, |error| < 1.5e-7.
-fn erf(x: f32) -> f32 {
-    let s = sign(x);
-    let a = abs(x);
-    let t = 1.0 / (1.0 + 0.3275911 * a);
-    let y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-a * a);
-    return s * y;
+// backdrop-only
+// Abramowitz & Stegun 7.1.26: `erf(x) ≈ 1 − erf_tail(t)·exp(−x²)` for
+// `x ≥ 0` with `t = 1 / (1 + 0.3275911·x)`, `|error| < 1.5e-7`.
+fn erf_tail(t: f32) -> f32 {
+    return (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
 }
+// backdrop-only
 
-fn gaussian(x: f32, sigma: f32) -> f32 {
-    return exp(-(x * x) / (2.0 * sigma * sigma)) / (2.5066282746 * sigma);
+// non-effect
+fn erf(x: f32) -> f32 {
+    let a = abs(x);
+    if a >= 4.0 {
+        return sign(x);
+    }
+    let t = 1.0 / (1.0 + 0.3275911 * a);
+    let y = 1.0 - erf_tail(t) * exp(-a * a);
+    return sign(x) * y;
 }
 
 // Horizontal inset of a circular corner of radius `r` at distance `dy` past
@@ -62,33 +77,70 @@ fn corner_inset(r: f32, dy: f32) -> f32 {
     return r - sqrt(max(r * r - dd * dd, 0.0));
 }
 
-// One corner-band row of the shadow integrand: the analytic x integral of
-// row `y` (sides inset by the corners of radii `rl`, `rr`) times the
-// Gaussian weight of its distance to `p.y`.
-fn corner_row(s: Shape, p: vec2<f32>, sigma: f32, k: f32, rl: f32, rr: f32, y: f32) -> f32 {
+// Unscaled corner-band row of the shadow integrand: `(erf_r - erf_l) * exp(-dk^2)`.
+// The band-constant factor `0.5 / (sqrt(2*pi) * sigma) * hw = 0.2820947918 * k * hw`
+// is applied once after summing the Gauss–Legendre pairs.
+fn corner_row(
+    s: Shape,
+    p: vec2<f32>,
+    k: f32,
+    rl: f32,
+    rr: f32,
+    far_left: bool,
+    far_right: bool,
+    y: f32,
+) -> f32 {
     let ay = abs(y);
-    let xl = -s.half.x + corner_inset(rl, ay - (s.half.y - rl));
-    let xr = s.half.x - corner_inset(rr, ay - (s.half.y - rr));
-    if xr <= xl {
-        return 0.0;
+    var erf_l: f32;
+    var erf_r: f32;
+    if far_left && far_right {
+        erf_l = -1.0;
+        erf_r = 1.0;
+    } else if far_left {
+        let xr = s.half.x - corner_inset(rr, ay - (s.half.y - rr));
+        erf_l = -1.0;
+        erf_r = erf((xr - p.x) * k);
+    } else if far_right {
+        let xl = -s.half.x + corner_inset(rl, ay - (s.half.y - rl));
+        erf_l = erf((xl - p.x) * k);
+        erf_r = 1.0;
+    } else {
+        let xl = -s.half.x + corner_inset(rl, ay - (s.half.y - rl));
+        let xr = s.half.x - corner_inset(rr, ay - (s.half.y - rr));
+        if xr <= xl {
+            return 0.0;
+        }
+        erf_l = erf((xl - p.x) * k);
+        erf_r = erf((xr - p.x) * k);
     }
-    let row = 0.5 * (erf((xr - p.x) * k) - erf((xl - p.x) * k));
-    return row * gaussian(y - p.y, sigma);
+    let dk = (y - p.y) * k;
+    return (erf_r - erf_l) * exp(-(dk * dk));
 }
 
-// The symmetric pair of Gauss–Legendre nodes `mid ± hw * x` with weight `w`.
+// The symmetric pair of Gauss–Legendre nodes `mid ± hw * x` with weight `w`
+// (without the band-constant `0.2820947918 * k * hw` factor).
 fn corner_pair(
-    s: Shape, p: vec2<f32>, sigma: f32, k: f32, rl: f32, rr: f32,
-    mid: f32, hw: f32, x: f32, w: f32,
+    s: Shape,
+    p: vec2<f32>,
+    k: f32,
+    rl: f32,
+    rr: f32,
+    far_left: bool,
+    far_right: bool,
+    mid: f32,
+    hw: f32,
+    x: f32,
+    w: f32,
 ) -> f32 {
-    return (corner_row(s, p, sigma, k, rl, rr, mid - hw * x)
-        + corner_row(s, p, sigma, k, rl, rr, mid + hw * x)) * w * hw;
+    return (corner_row(s, p, k, rl, rr, far_left, far_right, mid - hw * x)
+        + corner_row(s, p, k, rl, rr, far_left, far_right, mid + hw * x)) * w;
 }
 
 // Indicator of the rounded box `s` (circular corners), convolved with an
 // isotropic Gaussian of standard deviation `sigma`, evaluated at `p`. The x
 // integral of each row is analytic (erf); the y integral over the corner
-// bands within ±3σ is an 8-point Gauss–Legendre rule.
+// bands within ±3σ uses an adaptive 4-, 6- or 8-point Gauss–Legendre rule
+// sized to the band half-width in units of `sigma`.
 fn shadow(s: Shape, p: vec2<f32>, sigma: f32) -> f32 {
     let k = 1.0 / (sigma * 1.4142135624);
     // Rows within ±3σ of p that intersect the box.
@@ -109,7 +161,7 @@ fn shadow(s: Shape, p: vec2<f32>, sigma: f32) -> f32 {
         let row = 0.5 * (erf((s.half.x - p.x) * k) - erf((-s.half.x - p.x) * k));
         acc += row * 0.5 * (erf((yb - p.y) * k) - erf((ya - p.y) * k));
     }
-    // Corner bands: Gauss–Legendre over the rows still inside ±3σ.
+    // Corner bands: adaptive Gauss–Legendre over the rows still inside ±3σ.
     for (var side = 0; side < 2; side++) {
         let top = side == 0;
         let a = max(select(band, lo, top), lo);
@@ -119,12 +171,27 @@ fn shadow(s: Shape, p: vec2<f32>, sigma: f32) -> f32 {
         }
         let rl = select(s.radii.w, s.radii.x, top);
         let rr = select(s.radii.z, s.radii.y, top);
+        let valid_radii = rl + rr <= 2.0 * s.half.x;
+        let far_left = valid_radii && (-s.half.x + rl - p.x) * k <= -4.0;
+        let far_right = valid_radii && (s.half.x - rr - p.x) * k >= 4.0;
         let mid = 0.5 * (a + b);
         let hw = 0.5 * (b - a);
-        acc += corner_pair(s, p, sigma, k, rl, rr, mid, hw, 0.1834346425, 0.3626837834);
-        acc += corner_pair(s, p, sigma, k, rl, rr, mid, hw, 0.5255324099, 0.3137066459);
-        acc += corner_pair(s, p, sigma, k, rl, rr, mid, hw, 0.7966664774, 0.2223810345);
-        acc += corner_pair(s, p, sigma, k, rl, rr, mid, hw, 0.9602898565, 0.1012285363);
+        var sum = 0.0;
+        if hw <= sigma {
+            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.3399810436, 0.6521451549);
+            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.8611363116, 0.3478548451);
+        } else if hw <= 2.0 * sigma {
+            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.2386191861, 0.4679139346);
+            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.6612093865, 0.3607615730);
+            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.9324695142, 0.1713244924);
+        } else {
+            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.1834346425, 0.3626837834);
+            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.5255324099, 0.3137066459);
+            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.7966664774, 0.2223810345);
+            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.9602898565, 0.1012285363);
+        }
+        // `0.5 / (sqrt(2*pi) * sigma) * hw = (0.5 / sqrt(pi)) * k * hw`.
+        acc += sum * (0.2820947918 * k * hw);
     }
     return clamp(acc, 0.0, 1.0);
 }
@@ -437,7 +504,7 @@ fn paint_mesh(first: u32, count: u32, point: vec2<f32>, smooth_color: bool) -> v
     return vec4<f32>(0.0);
 }
 
-fn paint(i: u32, meta_: vec4<u32>, color: vec4<f32>, local: vec2<f32>, device: vec2<f32>) -> vec4<f32> {
+fn paint(i: u32, meta_: vec4<u32>, color: Color, local: vec2<f32>, device: vec2<f32>) -> vec4<f32> {
     let kind = meta_.y & 0xffffu;
     var point = local;
     if (meta_.y & 0x10000u) != 0u {
@@ -449,7 +516,7 @@ fn paint(i: u32, meta_: vec4<u32>, color: vec4<f32>, local: vec2<f32>, device: v
     // non-gradient-paint
     switch kind {
         case PAINT_SOLID: {
-            return vec4<f32>(color.rgb * color.a, color.a);
+            return vec4<f32>(color);
         }
         case PAINT_TEXTURE: {
             // `grad.xy` carries the source region's device-space origin.
@@ -503,17 +570,27 @@ fn paint(i: u32, meta_: vec4<u32>, color: vec4<f32>, local: vec2<f32>, device: v
     }
     // non-gradient-paint
 }
+// non-effect
 
-// Per-member backdrop effects: a member composite bilinearly samples the
-// bound capture and applies the effect packed in meta_.w's low bits.
-// `backdrop_origin`/`backdrop_size`/`backdrop_scale`/`backdrop_levels`
-// are set per instance by paint_backdrop; registered effect shaders call
-// backdrop_sample and backdrop_sample_level.
+// Per-member effect capture state set per instance by paint_backdrop. The
+// capture stores its group's working space (`backdrop_space`, from
+// FLAG_TEX_SRGB): every read interpolates there and returns the linear
+// working space.
 var<private> backdrop_origin: vec2<f32>;
 var<private> backdrop_size: vec2<f32>;
+// backdrop-only
 var<private> backdrop_scale: f32;
 var<private> backdrop_levels: f32;
+// backdrop-only
+var<private> backdrop_space: u32;
 
+// A read of the capture, interpolated in its group's working space, in
+// the linear working space.
+fn backdrop_read(raw: vec4<f32>) -> vec4<f32> {
+    return move_space(raw, backdrop_space, SPACE_LINEAR);
+}
+
+// backdrop-only
 // Bilinear sample of the bound capture's level `k` at device point `q`:
 // on the level-k grid `q` is `q · scale / 2^k`, the four texels around
 // it minus 0.5 (texel centres) are read at mip `k`, clamped to the
@@ -543,7 +620,7 @@ fn backdrop_sample_at(q: vec2<f32>, k: u32) -> vec4<f32> {
 // 0.5 (texel centres) are read, clamped to the capture region, values
 // unclamped.
 fn backdrop_sample(q: vec2<f32>) -> vec4<f32> {
-    return backdrop_sample_at(q, 0u);
+    return backdrop_read(backdrop_sample_at(q, 0u));
 }
 
 // Trilinear sample of the capture pyramid at device point `q`: `level`
@@ -555,10 +632,149 @@ fn backdrop_sample_level(q: vec2<f32>, level: f32) -> vec4<f32> {
     let k0 = u32(base);
     let lo = backdrop_sample_at(q, k0);
     let phase = lc - base;
-    if phase == 0.0 { return lo; }
+    if phase == 0.0 { return backdrop_read(lo); }
     let k1 = min(k0 + 1u, u32(backdrop_levels) - 1u);
     let hi = backdrop_sample_at(q, k1);
-    return mix(lo, hi, phase);
+    return backdrop_read(mix(lo, hi, phase));
+}
+
+// The variance, in texels², a bilinear read adds along each axis: the
+// least residual a level is read at (`A = 1/6`).
+const BLUR_BILINEAR_VARIANCE: f32 = 0.16666666666666666;
+// The residual variance, in level texels², over which a level's read
+// cross-fades in from the level below.
+const BLUR_FADE: f32 = 0.25;
+// The largest residual a level takes where it is the deepest:
+// `5/4 + 4·A`, the residual at which the next level would begin.
+const BLUR_CAP: f32 = 1.9166666666666667;
+
+// `H(x) = x·Φ(x / s) + s·ϕ(x / s)` for `s > 0`, `Φ` the standard normal
+// CDF and `ϕ` its density: the second antiderivative of the Gaussian of
+// deviation `s`, whose second difference at unit spacing is the
+// Gaussian's weight on a texel. `erf` is Abramowitz & Stegun 7.1.26
+// (`erf_tail`), and the `exp(−u²)` it needs is the one `ϕ` needs.
+fn backdrop_gaussian_h(x: f32, s: f32) -> f32 {
+    let u = x / (s * 1.4142135623730951);
+    let e = exp(-u * u);
+    let t = 1.0 / (1.0 + 0.3275911 * abs(u));
+    let cdf = 0.5 * (1.0 + sign(u) * (1.0 - erf_tail(t) * e));
+    return x * cdf + s * 0.3989422804014327 * e;
+}
+
+// One axis of a level read: four bilinear fetches, `w` their weights
+// (summing to 1) and `pos` their positions in level-texel-index
+// coordinates (texel `i` at `i`).
+struct BackdropTaps {
+    w: vec4<f32>,
+    pos: vec4<f32>,
+}
+
+// The weights of the eight texels `c + n`, `n = −3 ..= 4`, around
+// texel-index coordinate `p` (`c = floor(p)`, `φ = p − c`) under a
+// Gaussian of deviation `s` level texels applied to the bilinearly
+// interpolated level: `w_n = H(n + 1 − φ) − 2·H(n − φ) + H(n − 1 − φ)`,
+// normalised to sum to 1. At (near) zero `s`, `H(x) = max(x, 0)` and the
+// weights are the bilinear `1 − φ` and `φ`. Each adjacent pair
+// `(−3, −2), (−1, 0), (1, 2), (3, 4)` is realised as one hardware
+// bilinear fetch of the pair's total weight at the pair's weighted
+// centre; a pair of zero weight contributes nothing.
+fn backdrop_taps(p: f32, s: f32) -> BackdropTaps {
+    let c = floor(p);
+    let phi = p - c;
+    // `H` at the ten nodes `m − φ`, `m = −4 ..= 5`.
+    var h: array<f32, 10>;
+    for (var i = 0u; i < 10u; i++) {
+        let x = f32(i) - 4.0 - phi;
+        if s < 1e-3 {
+            h[i] = max(x, 0.0);
+        } else {
+            h[i] = backdrop_gaussian_h(x, s);
+        }
+    }
+    var taps: BackdropTaps;
+    var total = 0.0;
+    for (var i = 0u; i < 4u; i++) {
+        // The weights of texels `n_a = 2i − 3` and `n_a + 1`.
+        let a = 2u * i;
+        let wa = h[a + 2u] - 2.0 * h[a + 1u] + h[a];
+        let wb = h[a + 3u] - 2.0 * h[a + 2u] + h[a + 1u];
+        let pair = wa + wb;
+        total += pair;
+        taps.w[i] = pair;
+        taps.pos[i] = c + f32(a) - 3.0 + select(0.5, wb / pair, pair != 0.0);
+    }
+    taps.w /= total;
+    return taps;
+}
+
+// Level `k` of the capture, bilinearly interpolated and convolved with a
+// Gaussian of per-axis variance `rv − 1/6` level-`k` texels² (the
+// bilinear interpolation supplies the other 1/6; no Gaussian below it),
+// at device point `q`: a separable 4×4 of hardware bilinear fetches on
+// mip `k`. Each fetch's coordinate is clamped to the level's extent
+// `ceil(backdrop_size / 2^k)` as `backdrop_sample_at` clamps its texel
+// indices, values unclamped, and converted to UV by the bound mip's own
+// dimensions (the texture is aligned up to the deepest level, so they
+// are at least the extent). It touches level-0 texels up to `4.5·2^k`
+// from `q`.
+fn backdrop_level_read(q: vec2<f32>, k: u32, rv: f32) -> vec4<f32> {
+    let size = vec2<f32>(
+        (vec2<u32>(backdrop_size) + vec2<u32>((1u << k) - 1u)) >> vec2<u32>(k),
+    );
+    let dims = vec2<f32>(textureDimensions(source, i32(k)));
+    let p = (q * backdrop_scale - backdrop_origin) / f32(1u << k) - 0.5;
+    let s = sqrt(max(rv - BLUR_BILINEAR_VARIANCE, 0.0));
+    let tx = backdrop_taps(p.x, s);
+    let ty = backdrop_taps(p.y, s);
+    var sum = vec4<f32>(0.0);
+    for (var j = 0u; j < 4u; j++) {
+        let v = clamp(ty.pos[j] + 0.5, 0.5, size.y - 0.5) / dims.y;
+        var row = vec4<f32>(0.0);
+        for (var i = 0u; i < 4u; i++) {
+            let u = clamp(tx.pos[i] + 0.5, 0.5, size.x - 0.5) / dims.x;
+            row += tx.w[i] * textureSampleLevel(source, backdrop_sampler, vec2<f32>(u, v), f32(k));
+        }
+        sum += ty.w[j] * row;
+    }
+    return sum;
+}
+
+// The capture, bilinearly interpolated, convolved with a Gaussian, at
+// device point `q`: a kernel of mean `q` and variance `sigma²` level-0
+// texels² per axis, read from a Gaussian pyramid (level `k` is the
+// capture under variance `V(k) = 5·(4^k − 1) / 12`). Bilinear
+// interpolation alone has variance 1/6, so the Gaussian's variance is
+// `max(sigma² − 1/6, 0)` and at `sigma ≤ 1/√6` the read is
+// `backdrop_sample`. With `v = sigma²` it reads the deepest level `k`
+// with `V(k) + 4^k / 6 ≤ v` — the deepest whose bilinear read is not
+// already wider than the kernel — at the residual `(v − V(k)) / 4^k`,
+// and cross-fades from level `k − 1` over the first quarter texel² of
+// that residual above `1/6`. `sigma` clamps to
+// `sqrt(V(top) + (23/12)·4^top)` for the deepest level `top`;
+// `sigma = 0` is `backdrop_sample`.
+fn backdrop_sample_blur(q: vec2<f32>, sigma: f32) -> vec4<f32> {
+    let v = sigma * sigma;
+    if v == 0.0 {
+        return backdrop_sample(q);
+    }
+    let top = u32(backdrop_levels) - 1u;
+    let deepest = floor(0.5 * log2((12.0 * v + 5.0) / 7.0));
+    let k = u32(clamp(deepest, 0.0, f32(top)));
+    let texels = f32(1u << (2u * k));
+    var rv = (v - 5.0 * (texels - 1.0) / 12.0) / texels;
+    if k == top {
+        rv = min(rv, BLUR_CAP);
+    }
+    let upper = backdrop_level_read(q, k, rv);
+    if k > 0u {
+        let t = (rv - BLUR_BILINEAR_VARIANCE) / BLUR_FADE;
+        if t < 1.0 {
+            let below = f32(1u << (2u * (k - 1u)));
+            let lower = backdrop_level_read(q, k - 1u, (v - 5.0 * (below - 1.0) / 12.0) / below);
+            return backdrop_read(mix(lower, upper, t));
+        }
+    }
+    return backdrop_read(upper);
 }
 
 // The effect entry's pixel input: the device-space sample point, the
@@ -608,11 +824,91 @@ fn backdrop_field(q: vec2<f32>) -> BackdropField {
     return BackdropField(own.x, own.yz, 1.0);
 }
 
+struct BackdropSibling {
+    sdf: f32,
+    normal: vec2<f32>,
+    emission: vec4<f32>,
+}
+
+fn backdrop_sibling_count() -> u32 {
+    // union-stub
+    let inst = instances[backdrop_member];
+    if ((inst.meta_.w >> 24u) & FLAG_UNION) != 0u {
+        return union_sibling_count(bitcast<u32>(inst.uv.x));
+    }
+    // union-stub
+    return 0u;
+}
+
+fn backdrop_sibling_index() -> u32 {
+    // union-stub
+    let inst = instances[backdrop_member];
+    if ((inst.meta_.w >> 24u) & FLAG_UNION) != 0u {
+        if union_sibling_count(bitcast<u32>(inst.uv.x)) != 0u {
+            return bitcast<u32>(inst.uv.y);
+        }
+    }
+    // union-stub
+    return 0u;
+}
+
+fn backdrop_sibling(i: u32, q: vec2<f32>) -> BackdropSibling {
+    // union-stub
+    let inst = instances[backdrop_member];
+    if ((inst.meta_.w >> 24u) & FLAG_UNION) != 0u {
+        let u = union_sibling(bitcast<u32>(inst.uv.x), i, q);
+        return BackdropSibling(u.sdf, u.normal, u.emission);
+    }
+    // union-stub
+    return BackdropSibling(0.0, vec2<f32>(0.0), vec4<f32>(0.0));
+}
+// backdrop-only
+
 // backdrop-effect-stub
 fn backdrop_effect(px: BackdropPixel, params: array<vec4<f32>, 16>) -> vec4<f32> {
     return backdrop_sample(px.p);
 }
 // backdrop-effect-stub
+
+// content-effect-only
+struct ContentPixel {
+    p: vec2<f32>,
+    sdf: f32,
+    normal: vec2<f32>,
+    size: vec2<f32>,
+    scale: f32,
+    local: vec2<f32>,
+}
+
+fn content_texel(c: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
+    if c.x < 0 || c.y < 0 || c.x >= size.x || c.y >= size.y {
+        return vec4<f32>(0.0);
+    }
+    return textureLoad(source, c, 0);
+}
+
+// Bilinear read of the layer's isolated content at device point `q`,
+// returning premultiplied extended linear Display P3 and transparent
+// outside the isolated content bounds.
+fn content_sample(q: vec2<f32>) -> vec4<f32> {
+    let f = q - backdrop_origin - vec2<f32>(0.5);
+    let lo = vec2<i32>(floor(f));
+    let t = f - vec2<f32>(lo);
+    let hi = lo + vec2<i32>(1);
+    let size = vec2<i32>(backdrop_size);
+    let c00 = content_texel(lo, size);
+    let c10 = content_texel(vec2<i32>(hi.x, lo.y), size);
+    let c01 = content_texel(vec2<i32>(lo.x, hi.y), size);
+    let c11 = content_texel(hi, size);
+    return backdrop_read(mix(mix(c00, c10, t.x), mix(c01, c11, t.x), t.y));
+}
+
+// content-effect-stub
+fn content_effect(px: ContentPixel, params: array<vec4<f32>, 16>) -> vec4<f32> {
+    return content_sample(px.p);
+}
+// content-effect-stub
+// content-effect-only
 
 // The member composite for a PAINT_BACKDROP instance: the effect in
 // meta_.w's low bits (`kind | stop count << 8`) evaluated at the device
@@ -622,13 +918,23 @@ fn backdrop_effect(px: BackdropPixel, params: array<vec4<f32>, 16>) -> vec4<f32>
 // affine the member layer's local-to-device transform.
 fn paint_backdrop(i: u32, pixel: vec2<f32>) -> vec4<f32> {
     let inst = instances[i];
+    // backdrop-only
     backdrop_member = i;
+    // backdrop-only
     backdrop_origin = inst.grad.xy;
+    // backdrop-only
     backdrop_scale = inst.grad.z;
     backdrop_levels = inst.grad.w;
+    // backdrop-only
     backdrop_size = inst.grad2.xy;
-    let kind = inst.meta_.w & 0xffu;
+    backdrop_space = select(
+        SPACE_LINEAR,
+        SPACE_SRGB,
+        ((inst.meta_.w >> 24u) & FLAG_TEX_SRGB) != 0u,
+    );
     let first = inst.meta_.z;
+    // builtin-effects
+    let kind = inst.meta_.w & 0xffu;
     if kind == EFFECT_SAMPLE {
         return backdrop_sample(pixel);
     }
@@ -643,33 +949,36 @@ fn paint_backdrop(i: u32, pixel: vec2<f32>) -> vec4<f32> {
             c.a,
         );
     }
+    // builtin-effects
     // Refraction and effect shaders need the member clip's SDF: signed
     // distance and unit outward normal in device space, the same
     // J^-T math the clip coverage block uses. A union member's own clip
     // lives in its union record — the instance clip then carries the
     // ancestors only — and the shared field replaces both `sdf` and
     // `normal` for every effect kind.
-    var px: BackdropPixel;
-    px.p = pixel;
-    px.size = inst.grad2.zw;
-    px.scale = inst.color.x;
-    px.local = apply_inverse(inst.affine, pixel);
+    let px_size = inst.grad2.zw;
+    let px_scale = inst.color.x;
+    let px_local = apply_inverse(inst.affine, pixel);
+    var px_own_sdf: f32;
+    var px_sdf: f32;
+    var px_normal: vec2<f32>;
     // union-stub
     if ((inst.meta_.w >> 24u) & FLAG_UNION) != 0u {
         let field = member_field;
-        px.own_sdf = field.own;
-        px.sdf = field.d;
-        px.normal = field.n;
+        px_own_sdf = field.own;
+        px_sdf = field.d;
+        px_normal = field.n;
     } else
     // union-stub
     {
         let own = device_sdf(inst.clip_inv, inst.clip, pixel);
-        px.own_sdf = own.x;
-        px.sdf = own.x;
-        px.normal = own.yz;
+        px_own_sdf = own.x;
+        px_sdf = own.x;
+        px_normal = own.yz;
     }
-    let d = px.sdf;
-    let n = px.normal;
+    // builtin-effects
+    let d = px_sdf;
+    let n = px_normal;
     if kind == EFFECT_REFRACTION {
         // stops[first].color.xy = (depth, strength).
         let p0 = stops[first].color;
@@ -695,24 +1004,45 @@ fn paint_backdrop(i: u32, pixel: vec2<f32>) -> vec4<f32> {
         let t = clamp(1.0 + d / p0.x, 0.0, 1.0);
         return backdrop_sample_level(pixel, p0.z + (p0.y - p0.z) * t);
     }
+    // builtin-effects
     var params = array<vec4<f32>, 16>();
     let count = (inst.meta_.w >> 8u) & 0xffu;
     for (var j = 0u; j < count; j = j + 1u) {
         params[j] = stops[first + j].color;
     }
-    return backdrop_effect(px, params);
+    // content-effect-branch
+    // content-effect-guard
+    if kind == EFFECT_CONTENT {
+    // content-effect-guard
+        return content_effect(
+            ContentPixel(pixel, px_own_sdf, px_normal, px_size, px_scale, px_local),
+            params,
+        );
+    // content-effect-guard
+    }
+    // content-effect-guard
+    // content-effect-branch
+    // backdrop-effect-branch
+    return backdrop_effect(
+        BackdropPixel(pixel, px_sdf, px_normal, px_own_sdf, px_size, px_scale, px_local),
+        params,
+    );
+    // backdrop-effect-branch
 }
 
+// non-effect
 // The tile build profile replaces these two interfaces with attachment
 // inputs. Coverage, colour conversion and blend arithmetic remain shared.
 fn read_composite_source(coord: vec2<i32>) -> vec4<f32> {
     return textureLoad(source, coord, 0);
 }
+// non-effect
 
 fn read_composite_backdrop(coord: vec2<i32>) -> vec4<f32> {
     return textureLoad(backdrop, coord, 0);
 }
 
+// non-effect
 // Solid fill/span/glyph coverage: no clip, mask, inner, or paint()
 // evaluation, and no `instances` reads at all.
 fn fs_simple(in: VsOut, classified: bool) -> vec4<f32> {
@@ -750,7 +1080,7 @@ fn fs_simple(in: VsOut, classified: bool) -> vec4<f32> {
         }
     }
     cov = clamp(cov, 0.0, 1.0) * in.params.y;
-    return move_space(vec4<f32>(in.color.rgb * in.color.a, in.color.a) * cov, SPACE_LINEAR, globals.space);
+    return move_space(vec4<f32>(in.color * ColorScalar(cov)), SPACE_LINEAR, globals.space);
 }
 
 // Retained path spans already describe full coverage. Their opacity is
@@ -762,7 +1092,7 @@ fn opaque_span(inst: Instance) -> bool {
 
 struct OpaqueOut {
     @builtin(position) position: vec4<f32>,
-    @location(0) @interpolate(flat) color: vec3<f32>,
+    @location(0) @interpolate(flat) color: ColorRgb,
 }
 
 // Coverage replay needs only the original local/atlas coordinate, the
@@ -899,7 +1229,10 @@ fn vs_partial(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) 
         let m = inst.affine[0];
         let r = vec2<f32>(s.half.x, s.half.x * s.aspect);
         let h = 0.5 * device_grad_scale(inst.affine) * vec2<f32>(abs(m.w) + abs(m.z), abs(m.y) + abs(m.x));
-        let margin = length(h) / min(r.x, r.y);
+        // Bound the pixel in normalized ellipse space. Scaling each axis
+        // by its own radius keeps the bound conservative without widening
+        // the costly rim to the shortest radius on both axes.
+        let margin = length(h / r);
         out.affine1.z = max(1.0 - margin, 0.0) * max(1.0 - margin, 0.0);
         out.affine1.w = (1.0 + margin) * (1.0 + margin);
     }
@@ -923,7 +1256,7 @@ fn vs_partial(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) 
 
 @fragment
 fn fs_opaque(in: OpaqueOut) -> @location(0) vec4<f32> {
-    return move_space(vec4<f32>(in.color, 1.0), SPACE_LINEAR, globals.space);
+    return move_space(vec4<f32>(vec3<f32>(in.color), 1.0), SPACE_LINEAR, globals.space);
 }
 
 @fragment
@@ -943,7 +1276,7 @@ fn fs_partial(in: PartialOut) -> @location(0) vec4<f32> {
     kind = in.cell_meta.x;
     // cell-buffer
     data.meta_.x = select(kind, KIND_GLYPH, kind == KIND_REGION);
-    data.color = inst.color;
+    data.color = premultiplied_color(inst.color);
     data.params.y = inst.params.y;
     if data.meta_.x != KIND_GLYPH && data.meta_.x != KIND_SPAN {
         data.shape_a = vec4<f32>(inst.shape.half, inst.shape.aspect, inst.shape.exponent);
@@ -966,7 +1299,7 @@ fn fs_shadow(in: VsOut) -> vec4<f32> {
         cov = shadow(s, in.local, sigma);
     }
     cov = clamp(cov, 0.0, 1.0) * in.params.y;
-    return move_space(vec4<f32>(in.color.rgb * in.color.a, in.color.a) * cov, SPACE_LINEAR, globals.space);
+    return move_space(vec4<f32>(in.color * ColorScalar(cov)), SPACE_LINEAR, globals.space);
 }
 
 fn glyph_coverage(in: VsOut) -> f32 {
@@ -980,6 +1313,7 @@ fn plain_composite(in: VsOut, cov: f32) -> vec4<f32> {
     let coord = vec2<i32>(floor(in.device - instances[in.instance].grad.xy));
     return move_space(read_composite_source(coord), tspace, globals.space) * cov;
 }
+// non-effect
 
 // full-fragment
 fn fs_full(fragment: VsOut) -> vec4<f32> {
@@ -1120,9 +1454,9 @@ fn fs_full(fragment: VsOut) -> vec4<f32> {
         return composite_space(mode, tspace, cb, cs);
     }
     if in.meta_.y == PAINT_BACKDROP {
-        // The bound capture stores its own space (FLAG_TEX_SRGB): the
-        // effect evaluates on it and the result lands in globals.space.
-        let tspace = select(SPACE_LINEAR, SPACE_SRGB, (flags & FLAG_TEX_SRGB) != 0u);
+        // The capture's reads return the linear working space whatever
+        // space it stores: the effect evaluates there and the result
+        // lands in globals.space.
         if (flags & FLAG_BLEND_SRC) != 0u {
             // The member blends in its group's space, unlike the pass's
             // storage (two spaces exist, so it is the other one): the
@@ -1136,14 +1470,14 @@ fn fs_full(fragment: VsOut) -> vec4<f32> {
                 return cb;
             }
             let space = select(SPACE_SRGB, SPACE_LINEAR, globals.space == SPACE_SRGB);
-            let cs = move_space(paint_backdrop(i, in.device) * cov, tspace, space);
+            let cs = move_space(paint_backdrop(i, in.device) * cov, SPACE_LINEAR, space);
             let over = cs + move_space(cb, globals.space, space) * (1.0 - cs.a);
             return move_space(over, space, globals.space);
         }
-        return move_space(paint_backdrop(i, in.device) * cov, tspace, globals.space);
+        return move_space(paint_backdrop(i, in.device) * cov, SPACE_LINEAR, globals.space);
     }
     // generic-composite
-    return move_space(paint(i, in.meta_, in.color, in.local, in.device) * cov, SPACE_LINEAR, globals.space);
+    return move_space(color_coverage(paint(i, in.meta_, in.color, in.local, in.device), cov), SPACE_LINEAR, globals.space);
 }
 
 // full-fragment

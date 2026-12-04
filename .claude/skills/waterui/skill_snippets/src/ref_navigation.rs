@@ -1,7 +1,8 @@
 //! Snippets from `.claude/skills/waterui/references/navigation.md`, in file
 //! order. Transcription conventions are documented in the crate README.
 
-use waterui::app::App;
+use waterui::app::{App, AppMenuBar, Windows};
+use waterui::navigation::NavigationToolbarItems;
 use waterui::prelude::*;
 use waterui::reactive::binding;
 use waterui_icons_material_icon as mdi;
@@ -24,7 +25,7 @@ pub enum SettingsRoute {
     Appearance,
 }
 
-/// Glue: blocks 3, 4 and 7 name `MailRoute` outside the module that declares
+/// Glue: blocks 3, 4, 5 and 8 name `MailRoute` outside the module that declares
 /// it, so they get an identical file-scope copy rather than a `pub` added to
 /// the snippet's own `enum MailRoute { .. }` line.
 #[derive(Clone, PartialEq, Eq)]
@@ -36,14 +37,14 @@ pub enum MailRoute {
 // `NavigationStack::with_path` and `.destination(..)` both take a
 // `NavigationView`, so these glue helpers apply a navigation title the way
 // navigation.md's own "Bar chrome on a destination" section prescribes.
-fn inbox_root(_mail: Mail) -> NavigationView {
-    vstack((text("inbox"), Divider)).title("Inbox")
+fn inbox_root(_mail: Mail) -> NavigationView<impl View> {
+    vstack((text("inbox"), Divider)).navigation_title("Inbox")
 }
-fn message_detail(_mail: Mail, _id: u64) -> NavigationView {
-    vstack((text("message"), Divider)).title("Message")
+fn message_detail(_mail: Mail, _id: u64) -> NavigationView<impl View> {
+    vstack((text("message"), Divider)).navigation_title("Message")
 }
-fn compose_page(_mail: Mail) -> NavigationView {
-    vstack((text("compose"), Divider)).title("Compose")
+fn compose_page(_mail: Mail) -> NavigationView<impl View> {
+    vstack((text("compose"), Divider)).navigation_title("Compose")
 }
 fn message_list(_mail: Mail) -> impl View {
     vstack((text("a"), text("b")))
@@ -62,20 +63,17 @@ fn now_playing_bar() -> impl View {
 }
 
 // ---------------------------------------------------------------------------
-// navigation.md § "## Tabs" — rust block 1/13
+// navigation.md § "## Tabs" — rust block 1/16
 // ---------------------------------------------------------------------------
 // navigation.md writes `mdi::` qualified so the icon set stays visible.
 #[allow(unknown_lints, qualified_waterui_path)]
 pub fn navigation_block_01() -> impl View {
-    use waterui::id::SelfId;
-    use waterui::navigation::tab_style;
-    use waterui::reactive::collection::List;
-    use waterui::views::ForEach;
+    use waterui::navigation::TabStyle;
 
     fn inbox_stack() -> impl View {
         text("inbox stack")
     }
-    let unread_count = Binding::i32(3);
+    let unread_count: Binding<u32> = binding(3_u32);
 
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     enum Pane {
@@ -87,45 +85,57 @@ pub fn navigation_block_01() -> impl View {
 
     let pane = binding(Pane::Inbox);
 
-    // Tabs takes any `Views` collection keyed by the selection's type:
-    // `ForEach` over a `List` of `SelfId`s makes each pane variant the tab's
-    // identity; a fixed set can also be `vec![Tab::new(..), ..]` with a
-    // `Binding<usize>` selecting by position.
-    let tabs = std::collections::BTreeMap::from([
-        (
-            Pane::Inbox,
-            Tab::container(label("Inbox").icon(mdi::inbox()), inbox_stack).badge(unread_count),
-        ),
-        (
-            Pane::Library,
-            Tab::container(label("Library").icon(mdi::image_album()), library_split),
-        ),
-        (
-            Pane::Settings,
-            Tab::container(label("Settings").icon(mdi::cog()), settings_stack),
-        ),
-        (
-            Pane::Search,
-            Tab::container(label("Search").icon(mdi::magnify()), search_stack)
-                .role(TabRole::Search), // iOS: the trailing system search tab; elsewhere a regular tab
-        ),
-    ]);
-    let panes = [Pane::Inbox, Pane::Library, Pane::Settings, Pane::Search].map(SelfId::new);
     Tabs::new(
         &pane,
-        ForEach::new(List::from(panes.to_vec()), move |pane: SelfId<Pane>| {
-            tabs.get(&pane.into_inner())
-                .expect("a keyed tab collection reports a tab for every id")
-                .clone()
-        }),
+        (
+            Tab::new(label("Inbox").icon(mdi::inbox()), inbox_stack)
+                .tag(Pane::Inbox)
+                .badge(unread_count.clone()),
+            Tab::new(label("Library").icon(mdi::image_album()), library_split).tag(Pane::Library),
+            Tab::new(label("Settings").icon(mdi::cog()), settings_stack).tag(Pane::Settings),
+            Tab::new(label("Search").icon(mdi::magnify()), search_stack)
+                .tag(Pane::Search)
+                .role(TabRole::Search), // iOS: the trailing system search tab; elsewhere a regular tab
+        ),
     )
-    .style(tab_style::automatic())
+    .style(TabStyle::Automatic)
     .minimize_behavior(TabBarMinimizeBehavior::OnScrollDown) // iOS 26 collapses the bar while scrolling; ignored elsewhere
     .bottom_accessory(now_playing_bar()) // iOS 26 glass bar above the tab bar (mini-player slot); not shown elsewhere
 }
 
 // ---------------------------------------------------------------------------
-// navigation.md § "## Navigation stacks and routes" — rust block 2/13
+// navigation.md § "## Tabs" (prose): a tuple and a `vec![Tab..]` selected by
+// a `Binding<usize>`, `.enabled(..)`, `Tab::new`, the other tab styles and the
+// `TabBarMinimizeBehavior` variants. Not counted as a rust block.
+// ---------------------------------------------------------------------------
+pub fn navigation_tabs_prose() -> impl View {
+    use waterui::navigation::TabStyle;
+
+    let selected = binding(0_usize);
+    let _ = TabBarMinimizeBehavior::Automatic;
+    let _ = TabBarMinimizeBehavior::Never;
+    let _ = TabBarMinimizeBehavior::OnScrollUp;
+    let _ = Tabs::new(
+        &selected,
+        vec![Tab::new("Raw", || NavigationView::new("Raw", text("raw")))],
+    )
+    .style(TabStyle::Sidebar);
+    let _ = Tabs::new(
+        &selected,
+        vec![Tab::new(label("Library"), library_split).enabled(true)],
+    )
+    .style(TabStyle::TabBar);
+    Tabs::new(
+        &selected,
+        (
+            Tab::new(label("Library"), library_split),
+            Tab::new(label("Settings"), settings_stack),
+        ),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// navigation.md § "## Navigation stacks and routes" — rust block 2/16
 // ---------------------------------------------------------------------------
 pub mod navigation_block_02 {
     use super::{Mail, compose_page, inbox_root, message_detail};
@@ -140,8 +150,8 @@ pub mod navigation_block_02 {
     fn inbox_stack(mail: Mail) -> impl View {
         NavigationStack::with_path(NavigationPath::<MailRoute>::new(), inbox_root(mail.clone()))
             .destination(move |route| match route {
-                MailRoute::Message(id) => message_detail(mail.clone(), id),
-                MailRoute::Compose => compose_page(mail.clone()),
+                MailRoute::Message(id) => message_detail(mail.clone(), id).map_content(OneOf2::A),
+                MailRoute::Compose => compose_page(mail.clone()).map_content(OneOf2::B),
             })
     }
 
@@ -154,7 +164,7 @@ pub mod navigation_block_02 {
 }
 
 // ---------------------------------------------------------------------------
-// navigation.md § "## Navigation stacks and routes" — rust block 3/13
+// navigation.md § "## Navigation stacks and routes" — rust block 3/16
 // Listing: a declarative link, then an imperative handler closure.
 // ---------------------------------------------------------------------------
 pub fn navigation_block_03() {
@@ -189,23 +199,87 @@ pub fn navigation_extractor_spellings_prose() {
 }
 
 // ---------------------------------------------------------------------------
-// navigation.md § "## Going back, and destination lifecycle" — rust block 4/13
+// navigation.md § "## Navigation stacks and routes" (prose): the other
+// `Navigator` and `NavigationPath` operations, and a route-free
+// `NavigationLink::new` inside `NavigationStack::new`.
+// Not counted as a rust block.
 // ---------------------------------------------------------------------------
-pub fn send_draft(mail: Mail, navigator: Navigator<MailRoute>) {
-    mail.send_draft();
-    let _ = navigator.pop(); // returns Option<T> and is #[must_use] — bind it
+pub fn navigation_path_operations_prose(navigator: Navigator<MailRoute>) -> impl View {
+    navigator.pop_n(2);
+    navigator.clear();
+    navigator.pop_to_root();
+    navigator.replace([MailRoute::Compose, MailRoute::Message(1)]);
+
+    let path = NavigationPath::from(vec![MailRoute::Compose]);
+    path.push(MailRoute::Message(2));
+    let _ = path.pop();
+    path.pop_n(1);
+    path.clear();
+    path.replace([MailRoute::Compose]);
+    let _ = (path.len(), path.is_empty(), path.snapshot());
+    let _ = (path.len_signal(), path.is_empty_signal());
+    path.truncate(0);
+
+    NavigationStack::new(inbox_root(Mail)).page_transition(navigation_transition::automatic())
 }
 
 // ---------------------------------------------------------------------------
-// navigation.md § "## Going back, and destination lifecycle" — rust block 5/13
+// navigation.md § "## Navigation stacks and routes" — rust block 4/17
 // ---------------------------------------------------------------------------
-pub fn navigation_block_05() -> impl View {
+pub fn navigation_block_path_signal() -> impl View {
+    let path = NavigationPath::<MailRoute>::new();
+    let back_path = path.clone();
+
+    vstack((button("Back to root")
+        .action(move || back_path.clear())
+        .visible(path.is_empty_signal().map(|empty| !empty)),))
+    .on_change(&path, |routes: Vec<MailRoute>| {
+        let _depth = routes.len();
+    })
+}
+
+pub fn navigation_route_free_link_prose() -> impl View {
+    let _ = NavigationLink::new("Details", || message_detail(Mail, 1));
+    NavigationStack::new(inbox_root(Mail))
+}
+
+// ---------------------------------------------------------------------------
+// navigation.md § "## Navigation stacks and routes" — rust block 4/16
+// ---------------------------------------------------------------------------
+pub fn navigation_block_04() {
+    use waterui::Url;
+
+    let path = NavigationPath::<MailRoute>::new();
+    let router = NavigationRouter::new(path.clone())
+        .route(|url| (url.path() == "/compose").then(|| vec![MailRoute::Compose]));
+
+    let opened = router.open(&Url::new("waterui://app/compose"));
+    let _ = opened;
+}
+
+// ---------------------------------------------------------------------------
+// navigation.md § "## Going back, and destination lifecycle" — rust block 5/16
+// ---------------------------------------------------------------------------
+pub fn send_draft(mail: Mail, dismiss: Dismiss) {
+    mail.send_draft();
+    dismiss.dismiss(); // pops the pushed destination (or closes an enclosing Sheet / AnchoredOverlay)
+}
+
+// ---------------------------------------------------------------------------
+// navigation.md § "## Going back, and destination lifecycle" — rust block 6/16
+// ---------------------------------------------------------------------------
+pub fn navigation_block_06() -> impl View {
+    // Glue: the page body before `.navigation_title(..)` makes it a `NavigationView`;
+    // block 2's `message_detail` is the titled destination built from it.
+    fn message_body(_mail: Mail, _id: u64) -> impl View {
+        vstack((text("message"), Divider))
+    }
     let mail = Mail;
     let id = 7_u64;
     let subject = Binding::container(Str::from("Re: hello"));
 
-    message_detail(mail.clone(), id)
-        .title(text!("{subject}"))
+    message_body(mail.clone(), id)
+        .navigation_title(text!("{subject}"))
         .on_navigation_appear({
             let mail = mail.clone();
             move || mail.mark_read(id)
@@ -213,19 +287,24 @@ pub fn navigation_block_05() -> impl View {
 }
 
 // ---------------------------------------------------------------------------
-// navigation.md § "## Bar chrome on a destination" — rust block 6/13
+// navigation.md § "## Bar chrome on a destination" — rust block 7/16
 // ---------------------------------------------------------------------------
-pub fn navigation_block_06() -> NavigationView {
-    fn message_list_page(mail: Mail) -> NavigationView {
+pub fn navigation_block_07() -> NavigationView<impl View> {
+    fn message_list_page(mail: Mail) -> NavigationView<impl View> {
         let query = Binding::container(Str::from(""));
         let can_leave = Binding::bool(true);
         let unread = Binding::i32(2);
 
+        let searching = Binding::bool(false);
+
         message_list(mail)
-            .title("Inbox") // or .title(text!("{subject}"))
+            .navigation_title("Inbox") // or .navigation_title(text!("{subject}"))
             .large_title() // or .inline_title()
             .navigation_subtitle(text!("{unread} unread"))
-            .searchable(&query, "Search mail") // a field inside the bar, not above the content
+            .searchable(&query)
+            .search_prompt("Search mail") // a field inside the bar, not above the content
+            .search_active(&searching) // two-way Binding<bool>
+            .on_search_submit(|| {}) // fires when the user commits the query
             .navigation_pop_enabled(can_leave) // refuse a back gesture reactively
             .on_navigation_pop_attempted(|m: SnackbarManager| {
                 m.show(Snackbar::new("Finish the draft first"));
@@ -242,16 +321,34 @@ pub fn navigation_block_06() -> NavigationView {
 // ---------------------------------------------------------------------------
 pub fn navigation_view_new_prose() {
     let _ = NavigationView::new("Inbox", vstack((text("a"), Divider)));
-    let _ = vstack((text("a"), Divider)).title("Inbox").inline_title();
+    let _ = vstack((text("a"), Divider))
+        .navigation_title("Inbox")
+        .inline_title();
+    let _ = navigation("Inbox", vstack((text("a"), Divider)));
 }
 
 // ---------------------------------------------------------------------------
-// navigation.md § "## Toolbars" — rust block 7/13
+// navigation.md § "## Bar chrome on a destination" (prose): the rest of the
+// destination's chrome. Not counted as a rust block.
+// ---------------------------------------------------------------------------
+pub fn navigation_bar_chrome_prose() -> NavigationView<impl View> {
+    let visible = Binding::bool(true);
+
+    message_list(Mail)
+        .navigation_title("Inbox")
+        .navigation_title_display_mode(NavigationTitleDisplayMode::Medium)
+        .navigation_bar_visibility(visible)
+        .navigation_bar_color(Color::srgb(0, 0, 0))
+        .on_navigation_pop(|| ())
+}
+
+// ---------------------------------------------------------------------------
+// navigation.md § "## Toolbars" — rust block 8/16
 // A bare method fragment; applied to a navigation destination receiver.
 // ---------------------------------------------------------------------------
 // navigation.md writes `mdi::` qualified so the icon set stays visible.
 #[allow(unknown_lints, qualified_waterui_path)]
-pub fn navigation_block_07() -> NavigationView {
+pub fn navigation_block_08() -> NavigationView<impl View, impl NavigationToolbarItems> {
     use waterui::navigation::{
         NavigationToolbar, NavigationToolbarItem, NavigationToolbarPlacement,
     };
@@ -259,20 +356,42 @@ pub fn navigation_block_07() -> NavigationView {
     fn toggle_editing() {}
     let edit_title = Binding::container(Str::from("Edit"));
 
-    message_list(Mail).title("Inbox").navigation_toolbar(
-        NavigationToolbar::default()
-            .item(NavigationToolbarItem::new(
-                NavigationToolbarPlacement::TopBarLeading,
-                button(text!("{edit_title}"))
-                    .style(ButtonStyle::Plain)
-                    .action(toggle_editing),
-            ))
-            .item(NavigationToolbarItem::action(
-                NavigationToolbarPlacement::PrimaryAction,
-                label("Compose").icon(mdi::pencil()),
-                |navigator: Navigator<MailRoute>| navigator.push(MailRoute::Compose),
-            )),
+    message_list(Mail)
+        .navigation_title("Inbox")
+        .navigation_toolbar(
+            NavigationToolbar::default()
+                .item(NavigationToolbarItem::new(
+                    NavigationToolbarPlacement::TopBarLeading,
+                    button(text!("{edit_title}"))
+                        .style(ButtonStyle::Plain)
+                        .action(toggle_editing),
+                ))
+                .item(NavigationToolbarItem::action(
+                    NavigationToolbarPlacement::PrimaryAction,
+                    label("Compose").icon(mdi::pencil()),
+                    |navigator: Navigator<MailRoute>| navigator.push(MailRoute::Compose),
+                )),
+        )
+}
+
+// ---------------------------------------------------------------------------
+// navigation.md § "## Toolbars" — rust block 9/17
+// ---------------------------------------------------------------------------
+// navigation.md writes `mdi::` qualified so the icon set stays visible.
+#[allow(unknown_lints, qualified_waterui_path)]
+pub fn navigation_block_toolbar_item_state() {
+    use waterui::navigation::{NavigationToolbarItem, NavigationToolbarPlacement};
+
+    let draft_empty = Binding::bool(true);
+    let is_editing = Binding::bool(true);
+
+    let _ = NavigationToolbarItem::action(
+        NavigationToolbarPlacement::Confirmation,
+        label("Send").icon(mdi::send()),
+        send_draft,
     )
+    .disabled(draft_empty)
+    .visible(is_editing);
 }
 
 // ---------------------------------------------------------------------------
@@ -289,6 +408,11 @@ pub fn navigation_toolbar_prose() {
         button("Item").action(|| ()),
     )]);
 
+    let _ = NavigationToolbarItem::action(
+        NavigationToolbarPlacement::SecondaryAction,
+        label("Share"),
+        || (),
+    );
     let _ = NavigationToolbarPlacement::PrimaryAction;
     let _ = NavigationToolbarPlacement::SecondaryAction;
     let _ = NavigationToolbarPlacement::Confirmation;
@@ -300,47 +424,47 @@ pub fn navigation_toolbar_prose() {
 }
 
 // ---------------------------------------------------------------------------
-// navigation.md § "## Transitions" — rust block 8/13
+// navigation.md § "## Transitions" — rust block 9/16
 // Method-fragment listing applied to a navigation destination receiver.
 // ---------------------------------------------------------------------------
-pub fn navigation_block_08() {
-    use waterui::id::Id;
+pub fn navigation_block_09() {
+    use waterui::PropertyTransition;
     use waterui::navigation::navigation_transition;
 
-    let id = Id::try_from(1_i32).expect("non-zero");
+    #[derive(Clone, Copy, Hash, PartialEq, Eq)]
+    struct PhotoRoute(usize);
 
-    let dest = message_list(Mail).title("Inbox");
-    let _ = { dest.transition(navigation_transition::zoom(id)) };
-    let dest = message_list(Mail).title("Inbox");
-    let _ = { dest.transition(navigation_transition::fade()) };
-    let dest = message_list(Mail).title("Inbox");
-    let _ = { dest.transition(navigation_transition::none()) };
+    let dest = message_list(Mail).navigation_title("Inbox");
+    let _ = { dest.page_transition(navigation_transition::zoom(PhotoRoute(1))) };
+    let dest = message_list(Mail).navigation_title("Inbox");
+    let _ = { dest.page_transition(navigation_transition::fade()) };
+    let dest = message_list(Mail).navigation_title("Inbox");
+    let _ = { dest.page_transition(navigation_transition::none()) };
+    let dest = message_list(Mail).navigation_title("Inbox");
+    let _ = { dest.page_transition(PropertyTransition::opacity()) };
 }
 
 // ---------------------------------------------------------------------------
-// navigation.md § "## Transitions" — rust block 9/13
+// navigation.md § "## Transitions" — rust block 10/16
 // Listing: the two halves of a matched zoom.
 // ---------------------------------------------------------------------------
-pub fn navigation_block_09() {
-    use waterui::id::Id;
+pub fn navigation_block_10() {
+    #[derive(Clone, Copy, Hash, PartialEq, Eq)]
+    struct PhotoRoute(usize);
 
-    // The prose spells out the construction: `Id::try_from(index_i32 + 1)`.
-    fn photo_transition(index: i32) -> Id {
-        Id::try_from(index + 1).expect("non-zero")
-    }
-    let index = 3_i32;
+    let index = 3_usize;
 
     let tile = text("tile");
-    let _ = { tile.navigation_transition_source(photo_transition(index)) };
+    let _ = { tile.navigation_transition_source(PhotoRoute(index)) };
     let hero = text("hero");
-    let _ = { hero.navigation_transition_destination(photo_transition(index)) };
+    let _ = { hero.navigation_transition_destination(PhotoRoute(index)) };
 }
 
 // ---------------------------------------------------------------------------
-// navigation.md § "## Split views" — rust block 10/13
+// navigation.md § "## Split views" — rust block 11/16
 // ---------------------------------------------------------------------------
-pub fn navigation_block_10() -> impl View {
-    use waterui::navigation::{ColumnWidth, split_style};
+pub fn navigation_block_11() -> impl View {
+    use waterui::navigation::{ColumnWidth, NavigationSplitStyle};
 
     #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
     enum Album {
@@ -350,8 +474,8 @@ pub fn navigation_block_10() -> impl View {
     fn album_sidebar(_sel: Binding<Option<Album>>) -> impl View {
         text("sidebar")
     }
-    fn album_detail(_album: Album) -> NavigationView {
-        vstack((text("detail"), Divider)).title("Detail")
+    fn album_detail(_album: Album) -> NavigationView<impl View> {
+        vstack((text("detail"), Divider)).navigation_title("Detail")
     }
 
     use waterui::navigation::NavigationSplitView;
@@ -365,38 +489,70 @@ pub fn navigation_block_10() -> impl View {
         album_detail,
     )
     .sidebar_width(ColumnWidth::new(220.0, 280.0, 360.0)) // min, ideal, max
-    .style(split_style::prominent_detail())
+    .style(NavigationSplitStyle::ProminentDetail)
     .placeholder(|| text("No album selected"))
 }
 
 // ---------------------------------------------------------------------------
-// navigation.md § "## Windows" — rust block 11/14
+// navigation.md § "## Split views" (prose): `three_column`,
+// `.column_visibility(..)` and the other split styles. Not counted as a rust
+// block.
+// ---------------------------------------------------------------------------
+pub fn navigation_split_prose() -> impl View {
+    use waterui::navigation::{
+        NavigationSplitColumnVisibility, NavigationSplitStyle, NavigationSplitView,
+    };
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Section {
+        Recents,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Item {
+        First,
+    }
+
+    let sidebar_selection: Binding<Option<Section>> = binding(Some(Section::Recents));
+    let content_selection: Binding<Option<Item>> = binding(Some(Item::First));
+
+    let _ = NavigationSplitView::new(&sidebar_selection, text("sidebar"), |_: Section| {
+        vstack((text("detail"), Divider)).navigation_title("Detail")
+    })
+    .style(NavigationSplitStyle::Automatic)
+    .style(NavigationSplitStyle::Balanced);
+
+    NavigationSplitView::three_column(
+        &sidebar_selection,
+        &content_selection,
+        text("sidebar"),
+        |_: Section| vstack((text("content"), Divider)).navigation_title("Content"),
+        |_: Item| vstack((text("detail"), Divider)).navigation_title("Detail"),
+    )
+    .column_visibility(NavigationSplitColumnVisibility::DoubleColumn)
+}
+
+// ---------------------------------------------------------------------------
+// navigation.md § "## Windows" — rust block 12/16
 // ---------------------------------------------------------------------------
 #[expect(
     clippy::redundant_closure,
     reason = "the snippet is transcribed verbatim from the skill; rewriting it to satisfy the lint would defeat this crate's purpose"
 )]
-pub fn navigation_block_11(env: Environment) -> App {
+pub fn navigation_block_12(env: Environment) -> App<impl Windows> {
     fn scene() -> impl View {
         text("scene")
     }
-    fn window_toolbar(_status: &Binding<Str>) -> impl View {
-        hstack((button("Refresh"), Divider))
+    fn window_toolbar(_status: &Binding<Str>) -> impl View + use<> {
+        hstack((button("Refresh").action(|| {}), Divider))
     }
     let status = Binding::container(Str::from("ready"));
 
-    use waterui::window::{Window, WindowState, WindowStyle};
+    use waterui::window::{Window, WindowStyle};
 
     let _: Option<WindowStyle> = None;
 
-    App::new_with_windows(
-        [Window::new(
-            "WaterUI Menu Examples",
-            binding(WindowState::Normal),
-            move || scene(),
-        )
-        .toolbar(window_toolbar(&status))],
-        env,
+    App::new(env).window(
+        Window::new("WaterUI Menu Examples", move || scene()).toolbar(window_toolbar(&status)),
     )
 }
 
@@ -407,19 +563,24 @@ pub fn navigation_block_11(env: Environment) -> App {
 // with a colour and a material, `.background(..)` with a Color or a Material,
 // the three `WindowBackground` variants, `.icon(..)` with a `WindowIcon` or a
 // `Binding<Option<WindowIcon>>`, `set_icon(..)`, `.resizable(bool)`,
-// `.min_size(..)` / `.max_size(..)` (one `impl IntoComputed<Size>` each),
-// `.level(..)` / `.resize_increments(..)`, the `WindowState` variants, and the
-// `WindowHandle` controls. Not counted as a rust block.
+// `.min_size(..)` / `.max_size(..)` (one `impl IntoSignal<Size>` each),
+// `.level(..)` / `.resize_increments(..)`, `.title(..)`, `.placement(..)`,
+// `.activation(..)`, `.app_id(..)` / `.instance_name(..)`, `.closable(..)`,
+// `.default_size(..)`, `.frame(..)`, `.attention(..)`, the `WindowState`
+// variants, and `WindowHandle` controls & handler extraction. Not counted as a
+// rust block.
 // ---------------------------------------------------------------------------
 pub fn navigation_window_builder_prose() {
     use waterui::background::Material;
     use waterui::window::{
-        UserAttention, Window, WindowBackground, WindowIcon, WindowLevel, WindowState, WindowStyle,
+        Activation, Monitor, MonitorSelector, UserAttention, Window, WindowBackground,
+        WindowHandle, WindowIcon, WindowLevel, WindowState, WindowStyle,
     };
 
     let state = binding::<WindowState>(WindowState::default());
 
-    let window = Window::new("W", state.clone(), || text("c"))
+    let window = Window::new("W", || text("c"))
+        .state(&state)
         .style(WindowStyle::Titled)
         .background(Color::transparent())
         .resizable(true)
@@ -432,12 +593,14 @@ pub fn navigation_window_builder_prose() {
     handle.request_close();
     handle.request_attention(UserAttention::Informational);
     handle.cancel_attention();
-    let _ = Window::new("W", state.clone(), || text("c"))
+    let _ = Window::new("W", || text("c"))
+        .state(&state)
         .style(WindowStyle::Borderless)
         .background(Material::Regular);
     let style = binding(WindowStyle::Titled);
     let background = binding(WindowBackground::Opaque);
-    let window = Window::new("W", state, || text("c"))
+    let window = Window::new("W", || text("c"))
+        .state(&state)
         .style(style.clone())
         .background(background.clone());
     window.handle().set_style(WindowStyle::Borderless);
@@ -447,13 +610,48 @@ pub fn navigation_window_builder_prose() {
     window.handle().set_background(Material::UltraThin);
     background.set(WindowBackground::Material(Material::Thin));
     background.set(WindowBackground::Color(Color::transparent()));
-    let icon = WindowIcon::new(1, 1, vec![255_u8, 0, 0, 255]);
+    let icon = WindowIcon::new(1, 1, vec![255_u8, 0, 0, 255]).expect("a one-pixel RGBA icon");
     let themed_icon = binding(None::<WindowIcon>);
-    let _ = Window::new("W", binding(WindowState::Closed), || text("c")).icon(icon.clone());
-    let window =
-        Window::new("W", binding(WindowState::Closed), || text("c")).icon(themed_icon.clone());
+    let _ = Window::new("W", || text("c")).icon(icon.clone());
+    let window = Window::new("W", || text("c")).icon(themed_icon.clone());
     window.handle().set_icon(icon);
     window.handle().set_icon(None);
+
+    let attention = binding(None::<UserAttention>);
+    let window = Window::new("W", || {
+        button("Max").action(|window: WindowHandle| window.maximize())
+    })
+    .title("Renamed")
+    .default_size(Size::new(1024.0, 768.0))
+    .closable(false)
+    .attention(&attention)
+    .icon(None::<WindowIcon>)
+    .placement(MonitorSelector::Pointer, |monitor: &Monitor| {
+        Rect::new(
+            monitor.visible_frame().origin(),
+            Size::new(monitor.visible_frame().width(), 320.0),
+        )
+    })
+    .activation(Activation::OnClick)
+    .app_id("cool.lexo.terminal")
+    .instance_name("dropdown")
+    .present_mode(waterui::window::PresentMode::DisplaySynchronized)
+    .color_space(waterui::window::WindowColorSpace::Preferred(
+        waterui::window::WindowColorRange::WideGamut,
+    ));
+    let _ = (
+        waterui::window::PresentMode::Unsynchronized,
+        waterui::window::WindowColorSpace::Required(waterui::window::WindowColorRange::Standard),
+        waterui::window::WindowColorRange::HighDynamicRange,
+    );
+    attention.set(Some(UserAttention::Critical));
+    window.handle().focus();
+    let _ = (
+        MonitorSelector::Primary,
+        MonitorSelector::Focused,
+        Activation::OnShow,
+        Activation::Never,
+    );
 
     let _ = WindowStyle::FullSizeContentView;
     let _ = WindowState::Normal;
@@ -464,9 +662,9 @@ pub fn navigation_window_builder_prose() {
 }
 
 // ---------------------------------------------------------------------------
-// navigation.md § "## Windows" — rust block 12/14
+// navigation.md § "## Windows" — rust block 13/16
 // ---------------------------------------------------------------------------
-pub fn navigation_block_12() -> impl View {
+pub fn navigation_block_13() -> impl View {
     use waterui::window::WindowState;
 
     let window_state = binding::<WindowState>(WindowState::default());
@@ -477,9 +675,9 @@ pub fn navigation_block_12() -> impl View {
 }
 
 // ---------------------------------------------------------------------------
-// navigation.md § "## Windows" — rust block 13/14
+// navigation.md § "## Windows" — rust block 14/16
 // ---------------------------------------------------------------------------
-pub fn navigation_block_13() -> waterui::window::Window {
+pub fn navigation_block_14() -> waterui::window::Window<impl waterui::handler::ViewBuilder> {
     fn editor_content() -> impl View {
         text("editor")
     }
@@ -493,38 +691,154 @@ pub fn navigation_block_13() -> waterui::window::Window {
     let confirm_discard = binding(false);
     let window_state = binding(WindowState::Normal);
 
-    Window::new("Editor", window_state.clone(), editor_content).on_close_request(move || {
-        let ask = unsaved.snapshot();
-        confirm_discard.set(ask);
-        async move {
-            if ask {
-                CloseReply::Cancel
-            } else {
-                CloseReply::Close
+    Window::new("Editor", editor_content)
+        .state(&window_state)
+        .on_close_request(move || {
+            let ask = unsaved.snapshot();
+            confirm_discard.set(ask);
+            async move {
+                if ask {
+                    CloseReply::Cancel
+                } else {
+                    CloseReply::Close
+                }
             }
-        }
-    })
+        })
 }
 
 // ---------------------------------------------------------------------------
-// navigation.md § "## Windows that open and close" — rust block 14/14
+// navigation.md § "## Windows that open and close" — rust block 15/16
 // ---------------------------------------------------------------------------
-pub fn navigation_block_14() -> impl View {
+pub fn navigation_block_15(env: Environment) -> App<impl Windows> {
     fn inspector_content() -> impl View {
         text("inspector")
     }
 
-    use waterui::window::{
-        Window, WindowPresentation, WindowState, WindowStyle, conditional_window,
-    };
+    use waterui::app::{App, Windows};
+    use waterui::window::{Window, WindowState, WindowStyle};
 
-    let state = binding::<WindowState>(WindowState::default());
-    let presentation = WindowPresentation::new(&state); // guards against duplicate opens
+    fn app(env: Environment) -> App<impl Windows> {
+        let inspector_state = binding::<WindowState>(WindowState::default()); // starts Closed
+        let main_state = inspector_state.clone();
+        App::new(env)
+            .window(Window::new("Main", move || {
+                button("Inspector")
+                    .action(|State(s): State<Binding<WindowState>>| s.set(WindowState::Normal))
+                    .state(&main_state)
+            }))
+            .window(
+                Window::new("Inspector", inspector_content)
+                    .state(&inspector_state)
+                    .style(WindowStyle::Titled)
+                    .resizable(true),
+            )
+    }
 
-    // An INVISIBLE view — it must still be placed in the tree (e.g. a later zstack child).
-    conditional_window(&presentation, |state| {
-        Window::new("Inspector", state, inspector_content)
-            .style(WindowStyle::Titled)
-            .resizable(true)
-    })
+    app(env)
+}
+
+// ---------------------------------------------------------------------------
+// navigation.md § "## Resident apps and windows on demand" — rust block 16/17
+// ---------------------------------------------------------------------------
+pub fn navigation_block_16(env: Environment) -> App<impl Windows, impl AppMenuBar> {
+    fn scratch_content() -> impl View {
+        text("scratch")
+    }
+
+    use waterui::app::{App, AppMenuBar, LastWindowPolicy, QuitReply, Windows};
+    use waterui::window::{Window, WindowManager};
+
+    fn app(env: Environment) -> App<impl Windows, impl AppMenuBar> {
+        let (windows, channel) = WindowManager::new();
+        App::new(env)
+            .window(channel)
+            .on_last_window_closed(LastWindowPolicy::StayResident)
+            .on_quit_request(|| async { QuitReply::Quit })
+            .on_terminate(|| async {})
+            .menu_bar(Menu::new(
+                "App",
+                "New Window".action(move || {
+                    Window::new("Scratch", scratch_content).show(&windows);
+                }),
+            ))
+    }
+
+    app(env)
+}
+
+// ---------------------------------------------------------------------------
+// navigation.md § "## Resident apps and windows on demand" — quit confirmation
+// ---------------------------------------------------------------------------
+pub fn navigation_block_quit_confirm(env: Environment) -> App<impl Windows> {
+    fn editor_content() -> impl View {
+        text("editor")
+    }
+
+    use waterui::app::{App, Quit, QuitReply, Windows};
+    use waterui::dialog::{Dialog, DialogAction};
+
+    fn app(env: Environment) -> App<impl Windows> {
+        let unsaved = binding(true);
+        let confirm_quit = binding(false);
+        let dialog_presented = confirm_quit.clone();
+
+        App::new(env)
+            .on_quit_request(move || {
+                let ask = unsaved.snapshot();
+                confirm_quit.set(ask);
+                async move {
+                    if ask {
+                        QuitReply::Cancel
+                    } else {
+                        QuitReply::Quit
+                    }
+                }
+            })
+            .window(Window::new("Editor", move || {
+                editor_content().dialog(
+                    Dialog::new(&dialog_presented, "Unsaved changes")
+                        .action(DialogAction::cancel("Cancel", || {}))
+                        .action(DialogAction::destructive("Quit Anyway", |q: Quit| {
+                            q.terminate();
+                        })),
+                )
+            }))
+    }
+
+    app(env)
+}
+
+// ---------------------------------------------------------------------------
+// navigation.md § "## Resident apps and windows on demand" — rust block 17/17
+// ---------------------------------------------------------------------------
+pub fn navigation_block_17(env: Environment) -> App<impl Windows> {
+    use waterui::app::{App, AppPhase, Windows};
+    use waterui::env::use_env;
+    use waterui::prelude::*;
+
+    #[waterui::state]
+    #[derive(Clone)]
+    struct Store;
+
+    impl Store {
+        async fn save(&self) {}
+    }
+
+    fn app(env: Environment) -> App<impl Windows> {
+        let store = Store;
+        App::new(env)
+            .state(&store)
+            .on_phase_change(|phase: AppPhase, store: Store| async move {
+                if phase == AppPhase::Background {
+                    store.save().await;
+                }
+            })
+            .window(Window::new("Editor", || {
+                use_env(|State(phase): State<Computed<AppPhase>>| {
+                    text(phase.map(|p| format!("{p:?}")))
+                })
+            }))
+    }
+
+    app(env)
 }

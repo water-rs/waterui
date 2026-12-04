@@ -1,4 +1,4 @@
-//! Filter Example - Demonstrates WaterUI's visual filter system
+//! Filter Example - Demonstrates `WaterUI`'s visual filter system
 //!
 //! This example showcases visual filters that can be applied to any view:
 //! - Blur - Gaussian blur effect
@@ -12,23 +12,28 @@
 //! All filters support reactive values and can be animated using
 //! the `.with(Animation::...)` modifier.
 
+use core::future::ready;
 use core::time::Duration;
-use waterui::animation::Animation;
-use waterui::app::App;
-use waterui::graphics::filtrate::{
+use waterui::app::{App, Windows};
+use waterui::graphics::filter_view::{
     Effect, EffectContext, EffectInput, EffectOutput, EffectRenderResult, EffectSetupResult,
     RetainedMemory, TextureViews,
 };
-use waterui::graphics::wgpu;
+use waterui::graphics::gpu::wgpu;
 use waterui::prelude::slider::slider;
 use waterui::prelude::*;
 use waterui::preview;
-use waterui::reactive::Binding;
+use waterui::reactive::{Binding, Signal};
 
-fn set_f64_button(label: &'static str, value: f64, binding: &Binding<f64>) -> impl View {
+fn set_f32_button(label: &'static str, value: f32, binding: &Binding<f32>) -> impl View + use<> {
     button(label)
-        .action(move |State(current): State<Binding<f64>>| current.set(value))
+        .action(move |State(current): State<Binding<f32>>| current.set(value))
         .state(binding)
+}
+
+/// Animates a filter's `f32` binding directly without any f64 conversion.
+fn animated_filter_value(value: &Binding<f32>, animation: Animation) -> impl Signal<Output = f32> {
+    value.clone().with(animation)
 }
 
 /// Sample content for demonstrating filters
@@ -52,11 +57,11 @@ fn sample_content() -> impl View {
 }
 
 /// Demo: Blur filter - Gaussian blur effect
-fn blur_section(blur_radius: &Binding<f64>) -> impl View {
-    let animated_blur = blur_radius
-        .clone()
-        .map(|v| v as f32)
-        .with(Animation::ease_in_out(Duration::from_millis(300)));
+fn blur_section(blur_radius: &Binding<f32>) -> impl View + use<> {
+    let animated_blur = animated_filter_value(
+        blur_radius,
+        Animation::ease_in_out(Duration::from_millis(300)),
+    );
 
     vstack((
         text("Blur").headline(),
@@ -66,21 +71,21 @@ fn blur_section(blur_radius: &Binding<f64>) -> impl View {
             .range(0.0..=20.0)
             .hide_label(),
         hstack((
-            set_f64_button("0", 0.0, blur_radius),
-            set_f64_button("5", 5.0, blur_radius),
-            set_f64_button("10", 10.0, blur_radius),
-            set_f64_button("20", 20.0, blur_radius),
+            set_f32_button("0", 0.0, blur_radius),
+            set_f32_button("5", 5.0, blur_radius),
+            set_f32_button("10", 10.0, blur_radius),
+            set_f32_button("20", 20.0, blur_radius),
         )),
     ))
     .padding()
 }
 
 /// Demo: Brightness filter - lighten or darken
-fn brightness_section(brightness: &Binding<f64>) -> impl View {
-    let animated_brightness = brightness
-        .clone()
-        .map(|v| v as f32)
-        .with(Animation::ease_in_out(Duration::from_millis(300)));
+fn brightness_section(brightness: &Binding<f32>) -> impl View + use<> {
+    let animated_brightness = animated_filter_value(
+        brightness,
+        Animation::ease_in_out(Duration::from_millis(300)),
+    );
 
     vstack((
         text("Brightness").headline(),
@@ -92,21 +97,21 @@ fn brightness_section(brightness: &Binding<f64>) -> impl View {
             .range(-1.0..=1.0)
             .hide_label(),
         hstack((
-            set_f64_button("-1", -1.0, brightness),
-            set_f64_button("0", 0.0, brightness),
-            set_f64_button("0.5", 0.5, brightness),
-            set_f64_button("1", 1.0, brightness),
+            set_f32_button("-1", -1.0, brightness),
+            set_f32_button("0", 0.0, brightness),
+            set_f32_button("0.5", 0.5, brightness),
+            set_f32_button("1", 1.0, brightness),
         )),
     ))
     .padding()
 }
 
 /// Demo: Saturation filter - color intensity
-fn saturation_section(saturation: &Binding<f64>) -> impl View {
-    let animated_saturation = saturation
-        .clone()
-        .map(|v| v as f32)
-        .with(Animation::ease_in_out(Duration::from_millis(300)));
+fn saturation_section(saturation: &Binding<f32>) -> impl View + use<> {
+    let animated_saturation = animated_filter_value(
+        saturation,
+        Animation::ease_in_out(Duration::from_millis(300)),
+    );
 
     vstack((
         text("Saturation").headline(),
@@ -118,21 +123,19 @@ fn saturation_section(saturation: &Binding<f64>) -> impl View {
             .range(0.0..=2.0)
             .hide_label(),
         hstack((
-            set_f64_button("0", 0.0, saturation),
-            set_f64_button("1", 1.0, saturation),
-            set_f64_button("1.5", 1.5, saturation),
-            set_f64_button("2", 2.0, saturation),
+            set_f32_button("0", 0.0, saturation),
+            set_f32_button("1", 1.0, saturation),
+            set_f32_button("1.5", 1.5, saturation),
+            set_f32_button("2", 2.0, saturation),
         )),
     ))
     .padding()
 }
 
 /// Demo: Contrast filter
-fn contrast_section(contrast: &Binding<f64>) -> impl View {
-    let animated_contrast = contrast
-        .clone()
-        .map(|v| v as f32)
-        .with(Animation::ease_in_out(Duration::from_millis(300)));
+fn contrast_section(contrast: &Binding<f32>) -> impl View + use<> {
+    let animated_contrast =
+        animated_filter_value(contrast, Animation::ease_in_out(Duration::from_millis(300)));
 
     vstack((
         text("Contrast").headline(),
@@ -142,20 +145,20 @@ fn contrast_section(contrast: &Binding<f64>) -> impl View {
             .min_height(100.0),
         slider("Contrast", contrast).range(0.0..=2.0).hide_label(),
         hstack((
-            set_f64_button("0", 0.0, contrast),
-            set_f64_button("1", 1.0, contrast),
-            set_f64_button("1.5", 1.5, contrast),
-            set_f64_button("2", 2.0, contrast),
+            set_f32_button("0", 0.0, contrast),
+            set_f32_button("1", 1.0, contrast),
+            set_f32_button("1.5", 1.5, contrast),
+            set_f32_button("2", 2.0, contrast),
         )),
     ))
     .padding()
 }
 
 /// Demo: Hue rotation filter - shift colors
-fn hue_rotation_section(hue: &Binding<f64>) -> impl View {
+fn hue_rotation_section(hue: &Binding<f32>) -> impl View + use<> {
     let animated_hue = hue
         .clone()
-        .map(|v| v as f32)
+        .map(Angle::degrees)
         .with(Animation::ease_in_out(Duration::from_millis(400)));
 
     vstack((
@@ -166,21 +169,21 @@ fn hue_rotation_section(hue: &Binding<f64>) -> impl View {
             .min_height(100.0),
         slider("Hue rotation", hue).range(0.0..=360.0).hide_label(),
         hstack((
-            set_f64_button("0", 0.0, hue),
-            set_f64_button("90", 90.0, hue),
-            set_f64_button("180", 180.0, hue),
-            set_f64_button("270", 270.0, hue),
+            set_f32_button("0", 0.0, hue),
+            set_f32_button("90", 90.0, hue),
+            set_f32_button("180", 180.0, hue),
+            set_f32_button("270", 270.0, hue),
         )),
     ))
     .padding()
 }
 
 /// Demo: Grayscale filter
-fn grayscale_section(grayscale: &Binding<f64>) -> impl View {
-    let animated_grayscale = grayscale
-        .clone()
-        .map(|v| v as f32)
-        .with(Animation::ease_in_out(Duration::from_millis(300)));
+fn grayscale_section(grayscale: &Binding<f32>) -> impl View + use<> {
+    let animated_grayscale = animated_filter_value(
+        grayscale,
+        Animation::ease_in_out(Duration::from_millis(300)),
+    );
 
     vstack((
         text("Grayscale").headline(),
@@ -190,20 +193,18 @@ fn grayscale_section(grayscale: &Binding<f64>) -> impl View {
             .min_height(100.0),
         slider("Grayscale", grayscale).hide_label(),
         hstack((
-            set_f64_button("0", 0.0, grayscale),
-            set_f64_button("0.5", 0.5, grayscale),
-            set_f64_button("1", 1.0, grayscale),
+            set_f32_button("0", 0.0, grayscale),
+            set_f32_button("0.5", 0.5, grayscale),
+            set_f32_button("1", 1.0, grayscale),
         )),
     ))
     .padding()
 }
 
 /// Demo: Opacity filter
-fn opacity_section(opacity: &Binding<f64>) -> impl View {
-    let animated_opacity = opacity
-        .clone()
-        .map(|v| v as f32)
-        .with(Animation::ease_in_out(Duration::from_millis(300)));
+fn opacity_section(opacity: &Binding<f32>) -> impl View + use<> {
+    let animated_opacity =
+        animated_filter_value(opacity, Animation::ease_in_out(Duration::from_millis(300)));
 
     vstack((
         text("Opacity").headline(),
@@ -211,9 +212,9 @@ fn opacity_section(opacity: &Binding<f64>) -> impl View {
         sample_content().opacity(animated_opacity).min_height(100.0),
         slider("Opacity", opacity).hide_label(),
         hstack((
-            set_f64_button("0", 0.0, opacity),
-            set_f64_button("0.5", 0.5, opacity),
-            set_f64_button("1", 1.0, opacity),
+            set_f32_button("0", 0.0, opacity),
+            set_f32_button("0.5", 0.5, opacity),
+            set_f32_button("1", 1.0, opacity),
         )),
     ))
     .padding()
@@ -223,33 +224,27 @@ fn opacity_section(opacity: &Binding<f64>) -> impl View {
 #[state]
 #[derive(Clone)]
 struct CombinedFilters {
-    blur: Binding<f64>,
-    saturation: Binding<f64>,
-    hue: Binding<f64>,
+    blur: Binding<f32>,
+    saturation: Binding<f32>,
+    hue: Binding<f32>,
 }
 
 /// Demo: Combined filters with animation
 fn combined_section(
-    combined_blur: &Binding<f64>,
-    combined_saturation: &Binding<f64>,
-    combined_hue: &Binding<f64>,
-) -> impl View {
+    combined_blur: &Binding<f32>,
+    combined_saturation: &Binding<f32>,
+    combined_hue: &Binding<f32>,
+) -> impl View + use<> {
     let filters = CombinedFilters {
         blur: combined_blur.clone(),
         saturation: combined_saturation.clone(),
         hue: combined_hue.clone(),
     };
-    let animated_blur = combined_blur
-        .clone()
-        .map(|v| v as f32)
-        .with(Animation::spring(200.0, 15.0));
-    let animated_saturation = combined_saturation
-        .clone()
-        .map(|v| v as f32)
-        .with(Animation::spring(200.0, 15.0));
+    let animated_blur = animated_filter_value(combined_blur, Animation::smooth());
+    let animated_saturation = animated_filter_value(combined_saturation, Animation::smooth());
     let animated_hue = combined_hue
         .clone()
-        .map(|v| v as f32)
+        .map(Angle::degrees)
         .with(Animation::ease_in_out(Duration::from_millis(500)));
 
     vstack((
@@ -294,19 +289,19 @@ fn combined_section(
 
 /// Root view: interactive showcase of every filter section.
 pub fn demo() -> impl View {
-    // State for individual filter sections (using f64 for Slider compatibility)
-    let blur_radius = Binding::f64(0.0);
-    let brightness = Binding::f64(0.0);
-    let saturation = Binding::f64(1.0);
-    let contrast = Binding::f64(1.0);
-    let hue = Binding::f64(0.0);
-    let grayscale = Binding::f64(0.0);
-    let opacity = Binding::f64(1.0);
+    // State for individual filter sections
+    let blur_radius = Binding::f32(0.0);
+    let brightness = Binding::f32(0.0);
+    let saturation = Binding::f32(1.0);
+    let contrast = Binding::f32(1.0);
+    let hue = Binding::f32(0.0);
+    let grayscale = Binding::f32(0.0);
+    let opacity = Binding::f32(1.0);
 
     // State for combined filter section
-    let combined_blur = Binding::f64(0.0);
-    let combined_saturation = Binding::f64(1.0);
-    let combined_hue = Binding::f64(0.0);
+    let combined_blur = Binding::f32(0.0);
+    let combined_saturation = Binding::f32(1.0);
+    let combined_hue = Binding::f32(0.0);
 
     scroll(
         vstack((
@@ -376,8 +371,8 @@ struct FillEffect {
 }
 
 impl Effect for FillEffect {
-    async fn setup(&mut self, _ctx: &EffectContext<'_>) -> EffectSetupResult {
-        Ok(())
+    fn setup(&mut self, _ctx: &EffectContext<'_>) -> impl Future<Output = EffectSetupResult> {
+        ready(Ok(()))
     }
 
     fn encode_render(
@@ -469,13 +464,14 @@ fn filter_preview() -> impl View {
         sample_content()
             .blur(4.0)
             .saturation(1.3)
-            .hue_rotation(36.0)
+            .hue_rotation(Angle::degrees(36.0))
             .contrast(1.1)
             .size(220.0, 140.0),
     ))
     .padding()
 }
 
-pub fn app(env: Environment) -> App {
-    App::new(demo, env)
+/// Builds the example app, showing the filter demo.
+pub fn app(env: Environment) -> App<impl Windows> {
+    App::new(env).window(Window::new("", demo))
 }

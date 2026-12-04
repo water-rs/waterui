@@ -33,7 +33,7 @@ use waterui::widget::condition::when;
 use waterui_core::AnyView;
 use waterui_core::handler::AnyViewBuilder;
 use waterui_core::id::SelfId;
-use waterui_layout::scroll::ScrollView;
+use waterui_layout::scroll::{Axis, ScrollView};
 use waterui_layout::stack::{VStack, vstack};
 use waterui_navigation::NavigationView;
 
@@ -138,61 +138,66 @@ fn mid_flush_dynamic_apply_in_retained_subview_relayouts() {
             AnyView::new(
                 NavigationView::new(
                     "Chat",
-                    ScrollView::vertical(vstack((
-                        VStack::for_each(messages.clone(), {
-                            let open = open.clone();
-                            move |m: SelfId<u64>| {
+                    ScrollView::new(
+                        Axis::Vertical,
+                        vstack((
+                            VStack::for_each(messages.clone(), {
                                 let open = open.clone();
-                                let inner_items = inner_items.clone();
-                                if m.into_inner() == 2 {
-                                    // Setter row: a lazy stack that gains a row
-                                    // when `inner_items` grows; the row's builder
-                                    // runs at materialization and sets `open`.
-                                    // The rows size to content like the real
-                                    // popup — a fixed-height clamp here would
-                                    // under-provision them and `Frame` would
-                                    // center the overflow into the sibling row.
-                                    AnyView::new(vstack((
-                                        text("setter row")
-                                            .body()
-                                            .background(Srgb::from_hex("#404040")),
-                                        VStack::for_each(
-                                            SignalCollection::new(inner_items.clone()),
-                                            move |i: SelfId<u64>| {
-                                                if inner_items.snapshot().len() > 1 {
-                                                    open.set(true);
-                                                }
-                                                text("inner").body().background(Srgb::from_hex(
-                                                    if i.into_inner() == 7 {
-                                                        "#406040"
-                                                    } else {
-                                                        "#604060"
-                                                    },
-                                                ))
-                                            },
-                                        ),
-                                    )))
-                                } else {
-                                    AnyView::new(text(format!("message {}", m.into_inner())).body())
+                                move |m: SelfId<u64>| {
+                                    let open = open.clone();
+                                    let inner_items = inner_items.clone();
+                                    if m.into_inner() == 2 {
+                                        // Setter row: a lazy stack that gains a row
+                                        // when `inner_items` grows; the row's builder
+                                        // runs at materialization and sets `open`.
+                                        // The rows size to content like the real
+                                        // popup — a fixed-height clamp here would
+                                        // under-provision them and `Frame` would
+                                        // center the overflow into the sibling row.
+                                        AnyView::new(vstack((
+                                            text("setter row")
+                                                .body()
+                                                .background(Srgb::from_hex("#404040")),
+                                            VStack::for_each(
+                                                SignalCollection::new(inner_items.clone()),
+                                                move |i: SelfId<u64>| {
+                                                    if inner_items.snapshot().len() > 1 {
+                                                        open.set(true);
+                                                    }
+                                                    text("inner").body().background(Srgb::from_hex(
+                                                        if i.into_inner() == 7 {
+                                                            "#406040"
+                                                        } else {
+                                                            "#604060"
+                                                        },
+                                                    ))
+                                                },
+                                            ),
+                                        )))
+                                    } else {
+                                        AnyView::new(
+                                            text(format!("message {}", m.into_inner())).body(),
+                                        )
+                                    }
                                 }
-                            }
-                        }),
-                        when(open, || {
-                            VStack::for_each(
-                                SignalCollection::new(Binding::container(
-                                    (1..=2_u64).map(SelfId::new).collect::<Vec<_>>(),
-                                )),
-                                move |id: SelfId<u64>| {
-                                    text(format!("suggestion {}", id.into_inner())).body()
-                                },
-                            )
-                            .spacing(0.0)
-                            .padding_with((4.0, 0.0))
-                            .background(Surface)
-                            .clip(RoundedRectangle::new(6.0))
-                        }),
-                        text("tail").body(),
-                    ))),
+                            }),
+                            when(open, || {
+                                VStack::for_each(
+                                    SignalCollection::new(Binding::container(
+                                        (1..=2_u64).map(SelfId::new).collect::<Vec<_>>(),
+                                    )),
+                                    move |id: SelfId<u64>| {
+                                        text(format!("suggestion {}", id.into_inner())).body()
+                                    },
+                                )
+                                .spacing(0.0)
+                                .padding_vertical(4.0)
+                                .background(Surface)
+                                .clip(RoundedRectangle::new(6.0))
+                            }),
+                            text("tail").body(),
+                        )),
+                    ),
                 )
                 .background(Srgb::from_hex("#141218")),
             )
@@ -313,4 +318,107 @@ fn mid_flush_dynamic_apply_in_retained_subview_relayouts() {
         inner_b.0,
         inner_b.1
     );
+}
+
+/// water-rs/waterui#5319 — conditional content that materializes mid-flush
+/// (here from an earlier sibling's `on_appear` write) must run
+/// `prepare_for_measure` before laying out its new child, so a measuring
+/// container measuring a control with a retained custom-view label does not
+/// panic on an unbuilt `RetainedSubview`.
+#[test]
+fn mid_flush_when_materializing_custom_label_button_prepares_before_layout() {
+    use waterui_controls::button::Button;
+    use waterui_controls::label::Label;
+
+    let open = Binding::bool(false);
+    let hits = Binding::i32(0);
+    let open_for_appear = open.clone();
+    let hits_for_view = hits.clone();
+
+    let builder = AnyViewBuilder::<AnyView>::new(move || {
+        let open = open.clone();
+        let open_for_appear = open_for_appear.clone();
+        let hits = hits_for_view.clone();
+        AnyView::new(vstack((
+            text("trigger").on_appear(move || open_for_appear.set(true)),
+            when(open, move || {
+                let hits = hits.clone();
+                vstack((Button::new(Label::new("palette", || ())).action(move || {
+                    hits.set(hits.snapshot() + 1);
+                }),))
+            }),
+        )))
+    });
+
+    let mut runtime = runtime(builder);
+    let mut at = Instant::now();
+    // First frame runs `on_appear` while flushing the first sibling, then
+    // applies the pending `when` branch mid-flush and lays it out.
+    let _ = runtime.pump_at(true, at);
+
+    // Subsequent frames settle the re-layout requested by the mid-pass apply.
+    for _ in 0..64 {
+        at += Duration::from_millis(16);
+        let _ = runtime.pump_at(false, at);
+        if runtime.is_settled() {
+            break;
+        }
+    }
+
+    #[cfg(feature = "accessibility")]
+    {
+        use accesskit::Role;
+
+        use super::popup_windows::find_by_label;
+        use crate::platform::{InputEvent, PointerButton, PointerKind};
+
+        let update = runtime
+            .accessibility_tree()
+            .expect("the settled frame publishes an accessibility tree");
+        let (_, button) = find_by_label(&update, Role::Button, "palette")
+            .expect("the mid-flush custom-labeled button emits");
+        let bounds = button
+            .bounds()
+            .expect("the settled button has layout bounds");
+        assert!(
+            bounds.x1 > bounds.x0 && bounds.y1 > bounds.y0,
+            "the settled button must occupy non-zero bounds, got {bounds:?}"
+        );
+
+        let cx = crate::num_cast::f64_as_f32(f64::midpoint(bounds.x0, bounds.x1));
+        let cy = crate::num_cast::f64_as_f32(f64::midpoint(bounds.y0, bounds.y1));
+        for event in [
+            InputEvent::PointerDown {
+                id: 1,
+                kind: PointerKind::Mouse,
+                x: cx,
+                y: cy,
+                button: PointerButton::Primary,
+            },
+            InputEvent::PointerUp {
+                id: 1,
+                kind: PointerKind::Mouse,
+                x: cx,
+                y: cy,
+                button: PointerButton::Primary,
+            },
+        ] {
+            runtime.push_input_event(event);
+        }
+        for _ in 0..64 {
+            at += Duration::from_millis(16);
+            let _ = runtime.pump_at(false, at);
+            if runtime.is_settled() {
+                break;
+            }
+        }
+        assert_eq!(
+            hits.snapshot(),
+            1,
+            "clicking the mid-flush materialized custom-labeled button must invoke its action"
+        );
+    }
+
+    #[cfg(not(feature = "accessibility"))]
+    let _ = hits;
 }

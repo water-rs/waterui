@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use cherenkov::kurbo::Rect;
 use cherenkov::{
-    BlendMode, Draw, Engine, FrameTime, Group, Next, Offscreen, OffscreenFormat, Visibility,
-    WorkingColor,
+    BlendMode, Draw, Engine, FrameRate, FrameTime, Group, Next, Offscreen, OffscreenFormat,
+    Visibility, WorkingColor,
 };
 use cherenkov_cpu::{BandPixels, Bands, Raster, RasterConfig};
 use cherenkov_oracle::F32Image;
@@ -22,9 +22,6 @@ use filtrate::{
     OperatingSpace, Placed, SpatialFilter, SpatialStage, StageCollector, WatchGuard, WorkingSpace,
     filters,
 };
-
-#[path = "support/visual.rs"]
-mod visual;
 
 fn engine() -> Engine<Raster> {
     Engine::<Raster>::new(RasterConfig::default()).expect("engine")
@@ -247,7 +244,7 @@ fn nested_spatial_filters_match_full_surface_application_at_band_edges() {
         height: actual.height,
         pixels: expected,
     };
-    assert_images_match(&expected, &visual::image(&actual));
+    assert_images_match(&expected, &F32Image::from(actual));
 }
 
 #[test]
@@ -293,6 +290,9 @@ fn band_streamed_filtered_groups_match_offscreen_linear_f32() {
         tx[offscreen.root()].content(content(&offscreen));
     });
     engine.render(FrameTime::now()).expect("render");
+    let pixels = u64::from(size.0) * u64::from(size.1);
+    assert_eq!(engine.stats().surface_pixels, 2 * pixels);
+    assert_eq!(engine.stats().damaged_surface_pixels, 2 * pixels);
 
     let mut streamed = Vec::with_capacity(width * height);
     let mut next_y = 0_u32;
@@ -316,6 +316,16 @@ fn band_streamed_filtered_groups_match_offscreen_linear_f32() {
             pixels: streamed,
         },
     );
+    bands.update(|tx| {
+        tx[bands.root()].content(bands.record(|r| {
+            r.fill(Rect::new(1.0, 1.0, 2.0, 2.0), WorkingColor::WHITE);
+        }));
+    });
+    engine
+        .render(FrameTime::now())
+        .expect("stream a changed frame");
+    assert_eq!(engine.stats().surface_pixels, pixels);
+    assert_eq!(engine.stats().damaged_surface_pixels, pixels);
 }
 
 #[test]
@@ -424,13 +434,15 @@ fn animated_parameters_rerender_and_request_frames() {
     let engine = Engine::<Raster>::new(RasterConfig::default()).expect("engine");
     let surface = engine
         .surface(
-            Offscreen::new((4, 4), OffscreenFormat::LinearF32).rate(30..=60),
+            Offscreen::new((4, 4), OffscreenFormat::LinearF32)
+                .rate(FrameRate::range(30.0..=60.0, 60.0)),
             counting(&wakes),
         )
         .expect("surface");
     let other_surface = engine
         .surface(
-            Offscreen::new((4, 4), OffscreenFormat::LinearF32).rate(45..=90),
+            Offscreen::new((4, 4), OffscreenFormat::LinearF32)
+                .rate(FrameRate::range(45.0..=90.0, 90.0)),
             counting(&wakes),
         )
         .expect("other surface");
@@ -451,7 +463,9 @@ fn animated_parameters_rerender_and_request_frames() {
     }
     let start = Instant::now();
     assert_eq!(
-        engine.render(FrameTime::at(start)).expect("initial frame"),
+        engine
+            .render(FrameTime::unpresented_at(start))
+            .expect("initial frame"),
         Next::Idle
     );
     // Count only the filter's wakes: installing it woke both hosts.
@@ -465,7 +479,7 @@ fn animated_parameters_rerender_and_request_frames() {
     );
     assert_eq!(
         engine
-            .render(FrameTime::at(start + Duration::from_millis(10)))
+            .render(FrameTime::unpresented_at(start + Duration::from_millis(10)))
             .expect("snap frame"),
         Next::Idle
     );
@@ -486,17 +500,17 @@ fn animated_parameters_rerender_and_request_frames() {
     );
     let mid_time = start + Duration::from_millis(60);
     let next = engine
-        .render(FrameTime::at(mid_time))
+        .render(FrameTime::unpresented_at(mid_time))
         .expect("animated frame");
     assert!(matches!(next, Next::At { .. }));
     if let Next::At { rate, .. } = next {
-        assert_eq!(rate, 30..=90);
+        assert_eq!(rate, FrameRate::range(45.0..=90.0, 90.0));
     }
     let mid = surface.readback().expect("mid readback").pixels[2 * 4 + 2];
     assert!((mid[0] - 0.6).abs() < 1.0e-6, "mid pixel: {mid:?}");
 
     let repeated = engine
-        .render(FrameTime::at(mid_time))
+        .render(FrameTime::unpresented_at(mid_time))
         .expect("repeated frame");
     assert!(matches!(repeated, Next::At { .. }));
     let unchanged = surface.readback().expect("repeated readback").pixels[2 * 4 + 2];
@@ -504,7 +518,9 @@ fn animated_parameters_rerender_and_request_frames() {
 
     assert_eq!(
         engine
-            .render(FrameTime::at(start + Duration::from_millis(120)))
+            .render(FrameTime::unpresented_at(
+                start + Duration::from_millis(120)
+            ))
             .expect("settled frame"),
         Next::Idle
     );
@@ -568,7 +584,9 @@ fn hidden_surface_filters_wake_nothing_and_ask_no_frame() {
     });
     let start = Instant::now();
     assert_eq!(
-        engine.render(FrameTime::at(start)).expect("initial frame"),
+        engine
+            .render(FrameTime::unpresented_at(start))
+            .expect("initial frame"),
         Next::Idle
     );
     // Count only the filter's wakes: installing it woke the host.
@@ -604,7 +622,7 @@ fn hidden_surface_filters_wake_nothing_and_ask_no_frame() {
     );
     assert_eq!(
         engine
-            .render(FrameTime::at(start + Duration::from_millis(10)))
+            .render(FrameTime::unpresented_at(start + Duration::from_millis(10)))
             .expect("visible frame"),
         Next::Idle,
         "a hidden surface's animating filter asks for no frame"
@@ -618,7 +636,9 @@ fn hidden_surface_filters_wake_nothing_and_ask_no_frame() {
     );
     assert_eq!(
         engine
-            .render(FrameTime::at(start + Duration::from_millis(500)))
+            .render(FrameTime::unpresented_at(
+                start + Duration::from_millis(500)
+            ))
             .expect("shown frame"),
         Next::Idle,
         "the filter's animation is sampled at the frame time, past its end"
@@ -755,4 +775,135 @@ fn removing_a_registered_filter_does_not_silently_fallback() {
         matches!(error, cherenkov::RenderError::Render(ref message) if message.contains("unregistered filter")),
         "stale filter error: {error}"
     );
+}
+
+#[test]
+fn deeply_nested_filtered_groups_render_without_stack_overflow() {
+    let engine = engine();
+    let filter = engine.filter(filters::Brightness(0.05_f32));
+    let surface = engine
+        .surface(Offscreen::new((32, 32), OffscreenFormat::LinearF32), || {})
+        .expect("surface");
+    surface.update(|tx| {
+        tx[surface.root()].content(surface.record(|r| {
+            r.group(Group::new().filter(filter.id()), |r| {
+                r.group(Group::new().filter(filter.id()), |r| {
+                    r.group(Group::new().filter(filter.id()), |r| {
+                        r.group(Group::new().filter(filter.id()), |r| {
+                            r.fill(
+                                Rect::new(0.0, 0.0, 32.0, 32.0),
+                                WorkingColor::new([0.2, 0.4, 0.6, 1.0]),
+                            );
+                        });
+                    });
+                });
+            });
+        }));
+    });
+    engine.render(FrameTime::now()).expect("render");
+    let pixel = surface.readback().expect("readback").pixels[16 * 32 + 16];
+    assert_close(&pixel, &[0.4_f32, 0.6, 0.8, 1.0]);
+}
+
+#[test]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "small exact test coordinates fit in f32"
+)]
+fn local_filter_space_matches_precomposed_device_frame() {
+    use cherenkov::kurbo::{Affine, Vec2};
+    use cherenkov::{Display, FilterSpace};
+
+    let engine = engine();
+    let size = (128_u32, 128_u32);
+    let scale = 2.0_f64;
+    let offset = Vec2::new(10.0, 6.0);
+    let viewport = Rect::new(4.0, 6.0, 36.0, 54.0);
+    let stretch = [0.0_f32, 0.35_f32];
+
+    let local_filter = engine.filter(filters::OverscrollStretch {
+        frame: [
+            1.0_f32,
+            0.0,
+            0.0,
+            1.0,
+            viewport.x0 as f32,
+            viewport.y0 as f32,
+        ],
+        size: [viewport.width() as f32, viewport.height() as f32],
+        stretch,
+    });
+    let world = Affine::scale(scale) * Affine::translate(offset);
+    let device_frame = (world * Affine::translate(viewport.origin().to_vec2()))
+        .as_coeffs()
+        .map(|c| c as f32);
+    let device_filter = engine.filter(filters::OverscrollStretch {
+        frame: device_frame,
+        size: [viewport.width() as f32, viewport.height() as f32],
+        stretch,
+    });
+
+    let draw_stripes = |surface: &cherenkov::Surface<Raster>| {
+        surface.record(|r| {
+            for row in 0..8 {
+                let y0 = f64::mul_add(f64::from(row), 6.0, viewport.y0);
+                let color = if row % 2 == 0 {
+                    WorkingColor::new([0.9, 0.2, 0.1, 1.0])
+                } else {
+                    WorkingColor::new([0.1, 0.4, 0.9, 1.0])
+                };
+                r.fill(Rect::new(viewport.x0, y0, viewport.x1, y0 + 6.0), color);
+            }
+        })
+    };
+
+    let surface_local = engine
+        .surface(Offscreen::new(size, OffscreenFormat::LinearF32), || {})
+        .expect("local surface");
+    surface_local
+        .display(Display {
+            scale,
+            ..Display::default()
+        })
+        .expect("local display");
+    let ancestor = surface_local.layer();
+    let child = surface_local.layer();
+    surface_local.update(|tx| {
+        tx[surface_local.root()]
+            .transform(Affine::scale(scale))
+            .push(&ancestor);
+        tx[&ancestor].translation(offset).push(&child);
+        tx[&child]
+            .clip(viewport)
+            .filter(local_filter.id())
+            .filter_space(FilterSpace::Local)
+            .content(draw_stripes(&surface_local));
+    });
+
+    let surface_ref = engine
+        .surface(Offscreen::new(size, OffscreenFormat::LinearF32), || {})
+        .expect("ref surface");
+    surface_ref
+        .display(Display {
+            scale,
+            ..Display::default()
+        })
+        .expect("ref display");
+    let ref_ancestor = surface_ref.layer();
+    let ref_child = surface_ref.layer();
+    surface_ref.update(|tx| {
+        tx[surface_ref.root()]
+            .transform(Affine::scale(scale))
+            .push(&ref_ancestor);
+        tx[&ref_ancestor].translation(offset).push(&ref_child);
+        tx[&ref_child]
+            .clip(viewport)
+            .filter(device_filter.id())
+            .content(draw_stripes(&surface_ref));
+    });
+
+    engine.render(FrameTime::now()).expect("render");
+    let actual = surface_local.readback().expect("local readback");
+    let expected = surface_ref.readback().expect("ref readback");
+    assert_images_match(&F32Image::from(expected), &F32Image::from(actual));
 }

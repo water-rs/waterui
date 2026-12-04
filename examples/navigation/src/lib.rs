@@ -14,11 +14,11 @@
 //! | `List` with sections | grouped `UITableView`, swipe-to-delete | Material list, drag handles | list box | themed rows |
 //!
 //! The style axis works the same way: `.large_title()` collapses on scroll on
-//! iOS and becomes a large app bar on Android, and `tab_style::automatic()`
+//! iOS and becomes a large app bar on Android, and `TabStyle::Automatic`
 //! resolves to a tab bar on a phone and a sidebar on a desktop-class window.
 //! None of that is decided by this file.
 //!
-//! Each tab owns its own navigation container (`Tab::container`), which is what
+//! Each tab owns its own navigation container (`Tab::new`), which is what
 //! makes a tab remember where you left it: push twice in Inbox, visit Settings,
 //! come back, and the two pushed pages are still there.
 
@@ -29,18 +29,20 @@ use mdi::image_album;
 use mdi::inbox;
 use mdi::pencil;
 use mdi::view_gallery;
-use waterui::Identifiable;
-use waterui::app::App;
-use waterui::component::list::{List, ListDelete, ListItem, ListMove, Section, row};
-use waterui::id::{Id, SelfId};
-use waterui::navigation::{NavigationSplitView, NavigationView, Navigator};
-use waterui::prelude::theme_color::{Accent, Foreground, SurfaceVariant};
+use waterui::app::{App, Windows};
+use waterui::component::list::{
+    List, ListContent, ListDelete, ListMove, Section, SectionScope, TaggedBy,
+};
+use waterui::navigation::{
+    NavigationSplitStyle, NavigationSplitView, NavigationToolbarItems, NavigationView, Navigator,
+    TabStyle,
+};
 use waterui::prelude::*;
 use waterui::preview;
 use waterui::reactive::binding;
 use waterui::reactive::collection::SignalCollection;
-use waterui::shape::{Circle, RoundedRectangle};
-use waterui::views::ForEach;
+use waterui::shape::CornerRadius;
+use waterui::theme::color::{Accent, Foreground, SurfaceVariant};
 use waterui_icons_material_icon as mdi;
 
 // ---------------------------------------------------------------------------
@@ -64,7 +66,7 @@ enum MailRoute {
     Compose,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PhotoRoute(usize);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,10 +196,13 @@ impl Mail {
         )
     }
 
-    fn unread_count(&self) -> Computed<i32> {
+    fn unread_count(&self) -> Computed<u32> {
         self.messages
             .clone()
-            .map(|messages| messages.iter().filter(|message| message.unread).count() as i32)
+            .map(|messages| {
+                let unread = messages.iter().filter(|message| message.unread).count();
+                u32::try_from(unread).expect("a mailbox holds fewer than 2^32 unread messages")
+            })
             .computed()
     }
 
@@ -264,45 +269,30 @@ pub fn library_pane() -> impl View {
     library_split()
 }
 
+/// The navigation tour: an inbox, a library, a gallery and settings, each in its own tab.
 #[preview]
 pub fn demo() -> impl View {
     let mail = Mail::new();
     let pane = binding(Pane::Inbox);
 
-    let tabs = std::collections::BTreeMap::from([
+    Tabs::new(
+        &pane,
         (
-            Pane::Inbox,
-            Tab::container(label("Inbox").icon(inbox()), {
+            Tab::new(label("Inbox").icon(inbox()), {
                 let mail = mail.clone();
                 move || inbox_stack(mail.clone())
             })
+            .tag(Pane::Inbox)
             .badge(mail.unread_count()),
+            Tab::new(label("Library").icon(image_album()), library_split).tag(Pane::Library),
+            Tab::new(label("Gallery").icon(view_gallery()), gallery_stack).tag(Pane::Gallery),
+            Tab::new(label("Settings").icon(cog()), settings_stack).tag(Pane::Settings),
         ),
-        (
-            Pane::Library,
-            Tab::container(label("Library").icon(image_album()), library_split),
-        ),
-        (
-            Pane::Gallery,
-            Tab::container(label("Gallery").icon(view_gallery()), gallery_stack),
-        ),
-        (
-            Pane::Settings,
-            Tab::container(label("Settings").icon(cog()), settings_stack),
-        ),
-    ]);
-    let panes = [Pane::Inbox, Pane::Library, Pane::Gallery, Pane::Settings].map(SelfId::new);
-    Tabs::new(
-        &pane,
-        ForEach::new(panes.to_vec(), move |pane: SelfId<Pane>| {
-            tabs.get(&pane.into_inner())
-                .expect("a keyed tab collection reports a tab for every id")
-                .clone()
-        }),
     )
     // A tab bar on a phone, a sidebar or navigation rail on a large window: the
     // backend decides from the platform and the current window size.
-    .style(tab_style::automatic())
+    .style(TabStyle::Automatic)
+    .snackbar_host()
 }
 
 // ---------------------------------------------------------------------------
@@ -310,29 +300,34 @@ pub fn demo() -> impl View {
 // ---------------------------------------------------------------------------
 
 fn inbox_stack(mail: Mail) -> impl View {
-    NavigationStack::with_path(NavigationPath::<MailRoute>::new(), inbox_root(mail.clone()))
-        .destination(move |route| match route {
-            MailRoute::Message(id) => message_detail(mail.clone(), id),
-            MailRoute::Compose => compose_page(mail.clone()),
-        })
+    NavigationStack::with_path(NavigationPath::<MailRoute>::new(), inbox_root(&mail)).destination(
+        move |route| match route {
+            MailRoute::Message(id) => message_detail(&mail, id)
+                .map_content(OneOf2::A)
+                .map_toolbar(OneOf2::A),
+            MailRoute::Compose => compose_page(&mail)
+                .map_content(OneOf2::B)
+                .map_toolbar(OneOf2::B),
+        },
+    )
 }
 
-fn inbox_root(mail: Mail) -> NavigationView {
+fn inbox_root(
+    mail: &Mail,
+) -> NavigationView<impl View + use<>, impl NavigationToolbarItems + use<>> {
     let unread = mail.unread_count();
-    let edit_title = mail
-        .editing
-        .clone()
-        .select(Str::from("Done"), Str::from("Edit"));
+    let edit_title = mail.editing.select(Str::from("Done"), Str::from("Edit"));
 
     message_list(mail.clone())
-        .title("Inbox")
+        .navigation_title("Inbox")
         // Starts large and collapses as the list scrolls: the iOS large-title
         // bar, Android's large app bar.
         .large_title()
         .navigation_subtitle(text!("{unread} unread"))
         // A search field inside the bar chrome, not a text field drawn above
         // the content.
-        .searchable(&mail.query, "Search mail")
+        .searchable(&mail.query)
+        .search_prompt("Search mail")
         .navigation_toolbar(
             NavigationToolbar::default()
                 // Leading: the edit affordance, where each platform puts it.
@@ -357,8 +352,8 @@ fn inbox_root(mail: Mail) -> NavigationView {
                     NavigationToolbarPlacement::BottomBar,
                     button("Mark All Read")
                         .style(ButtonStyle::Plain)
-                        .action(mark_all_read)
-                        .state(&mail),
+                        .action(|mail: Mail| mark_all_read(&mail))
+                        .state(mail),
                 ))
                 .item(NavigationToolbarItem::new(
                     NavigationToolbarPlacement::Status,
@@ -367,7 +362,7 @@ fn inbox_root(mail: Mail) -> NavigationView {
         )
 }
 
-fn mark_all_read(mail: Mail) {
+fn mark_all_read(mail: &Mail) {
     for message in mail.messages.get_mut().iter_mut() {
         message.unread = false;
     }
@@ -380,12 +375,12 @@ fn message_list(mail: Mail) -> impl View {
         let mail = mail.clone();
         move |message| message_row(&mail, message)
     })
-    .editing(mail.editing.clone())
-    .on_delete(delete_message)
-    .on_move(move_message)
+    .editing(mail.editing)
+    .on_delete(|delete: ListDelete<u64>, mail: Mail| delete_message(delete, &mail))
+    .on_move(|list_move: ListMove<u64>, mail: Mail| move_message(list_move, &mail))
 }
 
-fn message_row(mail: &Mail, message: Message) -> ListItem {
+fn message_row(mail: &Mail, message: Message) -> impl View + use<> {
     let id = message.id;
     // The dot has to *derive* from the state that owns it. `List::for_each`
     // diffs membership by id, so marking every message read changes no ids and
@@ -405,7 +400,7 @@ fn message_row(mail: &Mail, message: Message) -> ListItem {
         .computed();
     let announced = Str::from(format!("{}: {}", message.sender, message.subject));
 
-    ListItem::new(NavigationLink::value(
+    NavigationLink::value(
         // A row that reads as one thing to assistive technology and shows
         // three lines on screen: `Label::new` keeps both, and requires the
         // spoken text rather than guessing it from the layout.
@@ -420,7 +415,7 @@ fn message_row(mail: &Mail, message: Message) -> ListItem {
                 hstack((Accent.size(8.0, 8.0).clip(Circle).visible(unread),)).size(8.0, 8.0),
                 vstack((
                     hstack((
-                        text(message.sender).sub_headline().foreground(Foreground),
+                        text(message.sender).subheadline().foreground(Foreground),
                         spacer(),
                         message
                             .flagged
@@ -438,27 +433,22 @@ fn message_row(mail: &Mail, message: Message) -> ListItem {
             .padding_vertical(8.0)
         }),
         MailRoute::Message(id),
-    ))
+    )
 }
 
-fn delete_message(ListDelete(index): ListDelete, mail: Mail) {
-    let Some(id) = visible_id(&mail, index) else {
-        return;
-    };
+fn delete_message(ListDelete(id): ListDelete<u64>, mail: &Mail) {
     mail.messages.get_mut().retain(|message| message.id != id);
 }
 
-fn move_message(ListMove(movement): ListMove, mail: Mail) {
-    let (Some(moved), Some(target)) = (
-        visible_id(&mail, movement.from()),
-        visible_id(&mail, movement.to()),
-    ) else {
-        return;
-    };
+fn move_message(ListMove(movement): ListMove<u64>, mail: &Mail) {
     let mut messages = mail.messages.get_mut();
     let (Some(from), Some(to)) = (
-        messages.iter().position(|message| message.id == moved),
-        messages.iter().position(|message| message.id == target),
+        messages
+            .iter()
+            .position(|message| message.id == *movement.id()),
+        messages
+            .iter()
+            .position(|message| message.id == *movement.target()),
     ) else {
         return;
     };
@@ -466,39 +456,28 @@ fn move_message(ListMove(movement): ListMove, mail: Mail) {
     messages.insert(to, message);
 }
 
-/// Rows are addressed by position in the *filtered* list, so an edit maps back
-/// through the same filter the user is looking at.
-fn visible_id(mail: &Mail, index: usize) -> Option<u64> {
-    let messages = mail.messages.snapshot();
-    let query = mail.query.snapshot();
-    let visible = filter_messages(&messages, &query);
-    visible.as_slice().get(index).map(|message| message.id)
-}
-
-fn message_detail(mail: Mail, id: u64) -> NavigationView {
+fn message_detail(
+    mail: &Mail,
+    id: u64,
+) -> NavigationView<impl View + use<>, impl NavigationToolbarItems + use<>> {
     let message = mail.message(id);
-    let subject = message
-        .clone()
-        .map(|message| message.map_or_else(Str::default, |message| message.subject));
-    let sender = message
-        .clone()
-        .map(|message| message.map_or_else(Str::default, |message| message.sender));
-    let body = message
-        .clone()
-        .map(|message| message.map_or_else(Str::default, |message| message.preview));
+    let subject =
+        message.map(|message| message.map_or_else(Str::default, |message| message.subject));
+    let sender = message.map(|message| message.map_or_else(Str::default, |message| message.sender));
+    let body = message.map(|message| message.map_or_else(Str::default, |message| message.preview));
     let flagged = message.map(|message| message.is_some_and(|message| message.flagged));
     let flag_title = flagged.select(Str::from("Unflag"), Str::from("Flag"));
 
     scroll(
         vstack((
-            text!("{sender}").sub_headline().muted(),
+            text!("{sender}").subheadline().muted(),
             text!("{body}").body().foreground(Foreground),
         ))
         .leading()
         .spacing(12.0)
         .padding_with(16.0),
     )
-    .title(text!("{subject}"))
+    .navigation_title(text!("{subject}"))
     // A pushed page keeps its title inline, the way a platform back stack does.
     .inline_title()
     .navigation_toolbar(
@@ -509,7 +488,7 @@ fn message_detail(mail: Mail, id: u64) -> NavigationView {
                 .action(move |mail: Mail| {
                     mail.update(id, |message| message.flagged = !message.flagged);
                 })
-                .state(&mail),
+                .state(mail),
         )),
     )
     // Opening the message is what marks it read: a destination lifecycle event,
@@ -522,7 +501,9 @@ fn message_detail(mail: Mail, id: u64) -> NavigationView {
 
 /// An editing flow: confirmation and cancellation are semantic placements, and
 /// the platform's own back gesture is refused while the draft is dirty.
-fn compose_page(mail: Mail) -> NavigationView {
+fn compose_page(
+    mail: &Mail,
+) -> NavigationView<impl View + use<>, impl NavigationToolbarItems + use<>> {
     let is_empty = mail.draft_is_empty();
 
     vstack((
@@ -538,7 +519,7 @@ fn compose_page(mail: Mail) -> NavigationView {
     .leading()
     .spacing(12.0)
     .padding_with(16.0)
-    .title("New Message")
+    .navigation_title("New Message")
     .inline_title()
     .navigation_toolbar(
         NavigationToolbar::default()
@@ -546,16 +527,20 @@ fn compose_page(mail: Mail) -> NavigationView {
                 NavigationToolbarPlacement::Confirmation,
                 button("Send")
                     .style(ButtonStyle::BorderedProminent)
-                    .action(send_draft)
-                    .state(&mail)
+                    .action(|mail: Mail, dismiss: Dismiss| {
+                        send_draft(&mail, &dismiss);
+                    })
+                    .state(mail)
                     .disabled(is_empty.clone()),
             ))
             .item(NavigationToolbarItem::new(
                 NavigationToolbarPlacement::Cancellation,
                 button("Cancel")
                     .style(ButtonStyle::Plain)
-                    .action(cancel_draft)
-                    .state(&mail),
+                    .action(|mail: Mail, dismiss: Dismiss| {
+                        cancel_draft(&mail, &dismiss);
+                    })
+                    .state(mail),
             )),
     )
     .navigation_pop_enabled(is_empty)
@@ -564,7 +549,7 @@ fn compose_page(mail: Mail) -> NavigationView {
     })
 }
 
-fn send_draft(mail: Mail, navigator: Navigator<MailRoute>) {
+fn send_draft(mail: &Mail, dismiss: &Dismiss) {
     let messages = mail.messages.snapshot();
     let next_id = messages
         .as_slice()
@@ -585,12 +570,12 @@ fn send_draft(mail: Mail, navigator: Navigator<MailRoute>) {
         },
     );
     mail.discard_draft();
-    let _ = navigator.pop();
+    dismiss.dismiss();
 }
 
-fn cancel_draft(mail: Mail, navigator: Navigator<MailRoute>) {
+fn cancel_draft(mail: &Mail, dismiss: &Dismiss) {
     mail.discard_draft();
-    let _ = navigator.pop();
+    dismiss.dismiss();
 }
 
 // ---------------------------------------------------------------------------
@@ -603,63 +588,57 @@ fn library_split() -> impl View {
 
     NavigationSplitView::new(
         &selection,
-        move || album_sidebar(sidebar_selection.clone()),
+        move || album_sidebar(&sidebar_selection),
         album_detail,
     )
     .sidebar_width(ColumnWidth::new(220.0, 280.0, 360.0))
-    .style(split_style::prominent_detail())
+    .style(NavigationSplitStyle::ProminentDetail)
     .placeholder(placeholder)
 }
 
 fn placeholder() -> impl View {
     vstack((
         text("No album selected")
-            .sub_headline()
+            .subheadline()
             .foreground(Foreground),
         text("Pick one from the sidebar.").caption().muted(),
     ))
     .spacing(6.0)
 }
 
-fn album_sidebar(selection: Binding<Option<Album>>) -> impl View {
-    const ALBUMS: [Album; 3] = [Album::Recents, Album::Favorites, Album::Shared];
-    // `List::content` keys rows by index, so the album selection travels
-    // through a binding mapped to and from those row ids.
-    let selection = Binding::mapping(
-        &selection,
-        |album| album.map(|album| album as usize),
-        move |binding, index| binding.set(index.map(|index| ALBUMS[index])),
-    );
+fn album_sidebar(selection: &Binding<Option<Album>>) -> impl View + use<> {
     List::content((Section::new("Albums").content((
         album_row(Album::Recents),
         album_row(Album::Favorites),
         album_row(Album::Shared),
     )),))
-    // The framework writes the binding on pointer, keyboard and accessibility
-    // input; the platform draws its own selection chrome for the row.
-    .selection(&selection)
+    // Each row is tagged with its album, so the selection is the album
+    // itself. The framework writes the binding on pointer, keyboard and
+    // accessibility input; the platform draws its own selection chrome for
+    // the row.
+    .selection(selection)
 }
 
 /// Static list content is built from row *builders*, so the platform list can
-/// rematerialize a row whenever it scrolls back into view.
-fn album_row(album: Album) -> impl Fn() -> ListItem + 'static {
+/// rematerialize a row whenever it scrolls back into view. The tag is the
+/// value that selects the row.
+fn album_row(album: Album) -> impl ListContent<SectionScope> + TaggedBy<Album> {
     let count = album.count();
 
-    move || {
-        ListItem::new(
-            hstack((
-                album_icon().size(20.0, 20.0).foreground(Accent),
-                text(album.title()).body().foreground(Foreground),
-                spacer(),
-                text!("{count}").caption().muted(),
-            ))
-            .spacing(10.0)
-            .padding_with((10.0, 12.0)),
-        )
-    }
+    (move || {
+        hstack((
+            album_icon().size(20.0, 20.0).foreground(Accent),
+            text(album.title()).body().foreground(Foreground),
+            spacer(),
+            text!("{count}").caption().muted(),
+        ))
+        .spacing(10.0)
+        .padding_with(EdgeInsets::vertical(10.0).with_horizontal(12.0))
+    })
+    .tag(album)
 }
 
-fn album_detail(album: Album) -> NavigationView {
+fn album_detail(album: Album) -> NavigationView<impl View + use<>> {
     let count = album.count();
 
     scroll(
@@ -677,33 +656,23 @@ fn album_detail(album: Album) -> NavigationView {
         .spacing(10.0)
         .padding_with(16.0),
     )
-    .title(album.title())
+    .navigation_title(album.title())
 }
 
 // ---------------------------------------------------------------------------
 // Gallery: a matched zoom transition between the grid and the photo
 // ---------------------------------------------------------------------------
 
-/// One stable id per photo ties a tapped tile to the page it opens.
-///
-/// A matched pair belongs to one destination, not to the stack: tile 3 and the
-/// page it opens share an identity that tile 4 does not. So every photo gets its
-/// own id, and each page names the one it arrives by.
-fn photo_transition(index: usize) -> Id {
-    Id::try_from(i32::try_from(index).expect("photo index must fit an id") + 1)
-        .expect("transition id must be non-zero")
-}
-
 fn gallery_stack() -> impl View {
     NavigationStack::with_path(NavigationPath::<PhotoRoute>::new(), gallery_root())
         .destination(|PhotoRoute(index)| photo_page(index))
 }
 
-fn gallery_root() -> NavigationView {
+fn gallery_root() -> NavigationView<impl View + use<>> {
     let tiles: VStack<_> = (0..6).map(photo_tile).collect();
 
     scroll(tiles.spacing(12.0).padding_with(16.0))
-        .title("Gallery")
+        .navigation_title("Gallery")
         .large_title()
 }
 
@@ -712,33 +681,32 @@ fn photo_tile(index: usize) -> impl View {
         Label::new(text!("Photo {index}"), move || {
             zstack((
                 photo_color(index).size(160.0, 120.0),
-                text!("Photo {index}").sub_headline().foreground(Foreground),
+                text!("Photo {index}").subheadline().foreground(Foreground),
             ))
-            .clip(RoundedRectangle::new(0.1))
+            .clip(RoundedRectangle::new(CornerRadius::fraction(0.1)))
         }),
         PhotoRoute(index),
     )
-    .navigation_transition_source(photo_transition(index))
+    .navigation_transition_source(PhotoRoute(index))
 }
 
-fn photo_page(index: usize) -> NavigationView {
+fn photo_page(index: usize) -> NavigationView<impl View + use<>> {
     vstack((
         photo_color(index)
             .height(280.0)
-            // A `RoundedRectangle` radius is a fraction of the shorter side,
-            // not a point value.
-            .clip(RoundedRectangle::new(0.06))
-            .navigation_transition_destination(photo_transition(index)),
+            // Proportional radius scales with the shorter side.
+            .clip(RoundedRectangle::new(CornerRadius::fraction(0.06)))
+            .navigation_transition_destination(PhotoRoute(index)),
         text(include_str!("gallery_transition_description.txt"))
             .caption()
             .muted(),
     ))
     .spacing(12.0)
     .padding_with(16.0)
-    .title(text!("Photo {index}"))
+    .navigation_title(text!("Photo {index}"))
     .inline_title()
     // The declaration lives on the destination, because the pair it names does.
-    .transition(navigation_transition::zoom(photo_transition(index)))
+    .page_transition(navigation_transition::zoom(PhotoRoute(index)))
 }
 
 /// Six flat swatches standing in for photographs.
@@ -767,12 +735,15 @@ fn settings_stack() -> impl View {
         settings_root(&notifications, &compact),
     )
     .destination(move |route| match route {
-        SettingsRoute::Appearance => appearance_page(compact.clone()),
-        SettingsRoute::About => about_page(),
+        SettingsRoute::Appearance => appearance_page(compact.clone()).map_content(OneOf2::A),
+        SettingsRoute::About => about_page().map_content(OneOf2::B),
     })
 }
 
-fn settings_root(notifications: &Binding<bool>, compact: &Binding<bool>) -> NavigationView {
+fn settings_root(
+    notifications: &Binding<bool>,
+    compact: &Binding<bool>,
+) -> NavigationView<impl View + use<>> {
     // `List::content` with sections is the grouped list every platform already
     // has: inset-grouped on iOS, section headers on macOS, Material groups on
     // Android.
@@ -781,8 +752,8 @@ fn settings_root(notifications: &Binding<bool>, compact: &Binding<bool>) -> Navi
 
     List::content((
         Section::new("General").content((
-            move || ListItem::new(Toggle::new("Notifications", &notifications)),
-            move || ListItem::new(Toggle::new("Compact rows", &compact)),
+            move || Toggle::new("Notifications", &notifications),
+            move || Toggle::new("Compact rows", &compact),
         )),
         Section::new("More")
             .footer("Sub-pages push onto this tab's own stack.")
@@ -791,36 +762,36 @@ fn settings_root(notifications: &Binding<bool>, compact: &Binding<bool>) -> Navi
                 || settings_link("About", SettingsRoute::About),
             )),
     ))
-    .title("Settings")
+    .navigation_title("Settings")
     .large_title()
 }
 
-fn settings_link(title: &'static str, route: SettingsRoute) -> ListItem {
+fn settings_link(title: &'static str, route: SettingsRoute) -> impl View {
     // No disclosure indicator here: whether a row that pushes shows one is the
     // platform's own convention — iOS draws a chevron, a Mac does not — so the
     // link decides, not the application.
-    ListItem::new(NavigationLink::value(title, route))
+    NavigationLink::value(title, route)
 }
 
-fn appearance_page(compact: Binding<bool>) -> NavigationView {
-    let density = compact
-        .clone()
-        .select(Str::from("Compact"), Str::from("Comfortable"));
+fn appearance_page(compact: Binding<bool>) -> NavigationView<impl View + use<>> {
+    use waterui::component::list::row;
+
+    let density = compact.select(Str::from("Compact"), Str::from("Comfortable"));
 
     List::content((Section::new("Density")
         .footer("The row height the message list uses.")
         .content((
-            move || ListItem::new(Toggle::new("Compact rows", &compact)),
+            move || Toggle::new("Compact rows", &compact),
             row("Current", text!("{density}")),
         )),))
-    .title("Appearance")
+    .navigation_title("Appearance")
     .inline_title()
 }
 
-fn about_page() -> NavigationView {
+fn about_page() -> NavigationView<impl View + use<>> {
     vstack((
         text("Navigation chrome tour")
-            .sub_headline()
+            .subheadline()
             .foreground(Foreground),
         text(
             "Every bar, tab strip, sidebar, search field, and transition in \
@@ -833,10 +804,11 @@ fn about_page() -> NavigationView {
     .spacing(10.0)
     .padding_with(16.0)
     .background(SurfaceVariant)
-    .title("About")
+    .navigation_title("About")
     .inline_title()
 }
 
-pub fn app(env: Environment) -> App {
-    App::new(demo, env)
+/// Builds the navigation tour app around [`demo`].
+pub fn app(env: Environment) -> App<impl Windows> {
+    App::new(env).window(Window::new("", demo))
 }

@@ -7,17 +7,26 @@
 //! [`Item::Scope`]. The finished [`Program`] waits on the node until the
 //! commit lowers it.
 
+use core::fmt::{Debug, Formatter, Result as FmtResult};
 use std::cell::RefCell;
 use std::num::NonZeroU64;
 use std::rc::Rc;
 
+use cherenkov_record::BlendMode;
+use cherenkov_record::BlendSpace;
+use cherenkov_record::ContentShader;
+use cherenkov_record::Live;
+use cherenkov_record::MaterialEffect;
+use cherenkov_record::ShapeData;
+use nami::Signal as _;
 use rustc_hash::FxHashSet;
-use waterui_graphics::draw::ShapeData;
 
 use super::cell::NodeCell;
+use super::motion::{LayerMotion, Motion};
 use super::placement::Placement;
 use crate::renderer::chrome::LiveSource;
 use crate::renderer::recording::Recording;
+use crate::theme::live::Operand;
 
 /// A widget-internal scope's identity: a literal role and an item (a row
 /// id, a page identity, or `0`). Within one record a key is unique.
@@ -62,11 +71,186 @@ pub enum RunKey<E: crate::text::TextEngine> {
 /// state lives on its placement instead — `open_scope_with` gates the
 /// registrations inside through [`crate::renderer::mount::HitGate`],
 /// never here.
+///
+/// `transform` and `alpha` are the scope's values at rest — what layout,
+/// hit testing and the scope's children are placed under. A [`ScopeLive`]
+/// property follows a live operand on the layer instead, so the engine
+/// moves it between renders.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScopeProps {
     pub transform: kurbo::Affine,
     pub clip: Option<ShapeData>,
     pub alpha: f32,
+    /// The Porter-Duff / separable blend mode this scope composites onto its
+    /// owning layer with.
+    pub blend: BlendMode,
+    /// The space the scope's members composite in and its layer composites
+    /// onto the owning layer in; `None` composites them in the owning
+    /// layer's space.
+    pub blend_space: Option<BlendSpace>,
+    pub live: ScopeLive,
+}
+
+/// A scope layer's properties that follow live operands. Two are the same
+/// when they follow the same operands the same way, whatever value the
+/// operands hold.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScopeLive {
+    /// The group opacity.
+    pub opacity: Option<LiveOpacity>,
+    /// The layer transform over its at-rest one.
+    pub transform: Option<LiveTransform>,
+    /// The layer clip silhouette following a live operand.
+    pub clip: Option<LiveClip>,
+    /// The content-effect shader applied to this isolated scope's subtree.
+    pub content_effect: Option<LiveContentEffect>,
+}
+
+impl ScopeLive {
+    /// No live property: the scope's at-rest values are its layer's.
+    pub const NONE: Self = Self {
+        opacity: None,
+        transform: None,
+        clip: None,
+        content_effect: None,
+    };
+}
+
+/// A layer clip silhouette following a live operand.
+#[derive(Clone)]
+pub struct LiveClip(Operand<ShapeData>);
+
+impl LiveClip {
+    pub(crate) const fn new(operand: Operand<ShapeData>) -> Self {
+        Self(operand)
+    }
+
+    /// The clip shape, live.
+    pub(crate) fn live(&self) -> Live<ShapeData> {
+        self.0.live()
+    }
+}
+
+impl PartialEq for LiveClip {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.same(&other.0)
+    }
+}
+
+impl Debug for LiveClip {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.debug_tuple("LiveClip").field(&self.0.snapshot()).finish()
+    }
+}
+
+/// A layer content-effect shader following a live [`MaterialEffect`] operand.
+#[derive(Clone)]
+pub struct LiveContentEffect {
+    shader: ContentShader,
+    effect: Operand<MaterialEffect>,
+}
+
+impl LiveContentEffect {
+    pub(crate) const fn new(shader: ContentShader, effect: Operand<MaterialEffect>) -> Self {
+        Self { shader, effect }
+    }
+
+    pub(crate) const fn shader(&self) -> ContentShader {
+        self.shader
+    }
+
+    pub(crate) const fn effect(&self) -> &Operand<MaterialEffect> {
+        &self.effect
+    }
+}
+
+impl PartialEq for LiveContentEffect {
+    fn eq(&self, other: &Self) -> bool {
+        self.shader == other.shader && self.effect.same(&other.effect)
+    }
+}
+
+impl Debug for LiveContentEffect {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.debug_struct("LiveContentEffect")
+            .field("shader", &self.shader)
+            .field("effect", &self.effect.snapshot())
+            .finish()
+    }
+}
+
+/// A layer opacity following an operand.
+#[derive(Clone)]
+pub struct LiveOpacity(Operand<f32>);
+
+impl LiveOpacity {
+    pub(crate) const fn new(operand: Operand<f32>) -> Self {
+        Self(operand)
+    }
+
+    /// The opacity, live.
+    pub(crate) fn live(&self) -> Live<f32> {
+        self.0.live()
+    }
+
+    /// The opacity the operand holds now.
+    pub(crate) fn now(&self) -> f32 {
+        self.0.snapshot()
+    }
+}
+
+impl PartialEq for LiveOpacity {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.same(&other.0)
+    }
+}
+
+impl core::fmt::Debug for LiveOpacity {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("LiveOpacity").field(&self.now()).finish()
+    }
+}
+
+/// A layer transform following an operand given in another space: the
+/// layer's transform is `placement * value * placement⁻¹`, `placement`
+/// mapping the operand's space into the layer's parent space.
+#[derive(Clone)]
+pub struct LiveTransform {
+    operand: Operand<kurbo::Affine>,
+    placement: kurbo::Affine,
+}
+
+impl LiveTransform {
+    /// `operand`, in the space `placement` maps into the layer's parent.
+    pub(crate) const fn new(operand: Operand<kurbo::Affine>, placement: kurbo::Affine) -> Self {
+        Self { operand, placement }
+    }
+
+    /// The transform, live.
+    pub(crate) fn live(&self) -> Live<kurbo::Affine> {
+        let placement = self.placement;
+        let into_operand = placement.inverse();
+        self.operand
+            .live()
+            .map(move |value| placement * value * into_operand)
+    }
+
+    /// The transform the operand holds now.
+    pub(crate) fn now(&self) -> kurbo::Affine {
+        self.placement * self.operand.snapshot() * self.placement.inverse()
+    }
+}
+
+impl PartialEq for LiveTransform {
+    fn eq(&self, other: &Self) -> bool {
+        self.operand.same(&other.operand) && self.placement == other.placement
+    }
+}
+
+impl core::fmt::Debug for LiveTransform {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("LiveTransform").field(&self.now()).finish()
+    }
 }
 
 /// A `ChromeMaterial` render layer (water-rs/waterui#1788): one backdrop
@@ -158,7 +342,10 @@ pub enum ProducerContent {
         runtime: Rc<crate::hosted::HostedRuntime>,
         bounds: kurbo::Rect,
     },
-    Scene(SceneContentSource),
+    #[cfg(hydrolysis_canvas)]
+    Canvas(CanvasSource),
+    #[cfg(hydrolysis_shader_paint)]
+    ShaderPaint(ShaderPaintSource),
     #[cfg(hydrolysis_gpu)]
     Gpu {
         runtime: Rc<RefCell<crate::gpu_view::GpuContentRuntime>>,
@@ -173,13 +360,24 @@ pub enum ProducerContent {
     },
 }
 
-/// A `SceneView`'s content: it records at commit against the target's
+/// A `Canvas` leaf's content: it records at commit against the target's
 /// resources (§C).
-pub struct SceneContentSource {
-    pub content: Rc<RefCell<Box<dyn waterui_graphics::SceneContent>>>,
-    pub invalidator: waterui_graphics::SceneInvalidator,
-    pub association: Rc<RefCell<Option<std::rc::Weak<crate::renderer::recording::SceneResources>>>>,
+#[cfg(hydrolysis_canvas)]
+pub struct CanvasSource {
+    pub runtime: Rc<RefCell<crate::renderer::tree::CanvasRuntime>>,
     pub bounds: kurbo::Rect,
+    /// The instant of the frame the commit presents.
+    pub time: crate::time::Instant,
+}
+
+/// A `ShaderPaintView` leaf's content: it records at commit against the
+/// target's resources (§C).
+#[cfg(hydrolysis_shader_paint)]
+pub struct ShaderPaintSource {
+    pub runtime: Rc<RefCell<crate::renderer::tree::ShaderPaintRuntime>>,
+    pub bounds: kurbo::Rect,
+    /// The instant of the frame the commit presents.
+    pub time: crate::time::Instant,
 }
 
 /// A material wrapper's backdrop request: the member's backdrop-group
@@ -195,7 +393,7 @@ pub struct MaterialRequest {
     pub level: crate::renderer::material::WithinWindowLevel,
     /// The member's resolved colour scheme at flush: a subtree may
     /// install its own scheme, so the scheme keys the backdrop group.
-    pub scheme: waterui::theme::ColorScheme,
+    pub scheme: waterui_controls::theme::ColorScheme,
     /// The view's rect in its own space: the member's clip.
     pub bounds: kurbo::Rect,
     /// Whether the member presents this frame: an invisible member
@@ -205,7 +403,15 @@ pub struct MaterialRequest {
 
 /// A node's finished record.
 pub struct Program<E: crate::text::TextEngine> {
+    /// The alpha the record is made under: what decides whether content
+    /// recorded here can show at all. The frame layer's opacity is this
+    /// value unless `opacity_motion` drives it.
     pub opacity: f32,
+    /// The engine-run opacity the frame layer follows (water-rs/waterui#2203).
+    pub opacity_motion: Option<Motion<f32>>,
+    /// The engine-run transform components the frame layer follows over its
+    /// place (water-rs/waterui#2203).
+    pub motion: Option<Rc<LayerMotion>>,
     pub clip: Option<ShapeData>,
     pub filter: Option<Rc<RefCell<crate::renderer::effects::FilteredRuntime>>>,
     pub material: Option<MaterialRequest>,
@@ -218,6 +424,8 @@ impl<E: crate::text::TextEngine> Program<E> {
     const fn new() -> Self {
         Self {
             opacity: 1.0,
+            opacity_motion: None,
+            motion: None,
             clip: None,
             filter: None,
             material: None,

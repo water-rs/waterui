@@ -7,10 +7,15 @@ use std::ops::Range;
 
 use kurbo::Affine;
 use smallvec::SmallVec;
+use waterui_contract::contract_violation;
 
-use crate::{BlendMode, Command, Dirty, DisplayList, FillRule, Group, RenderError, ShapeData};
+use crate::{
+    BlendMode, Command, Dirty, DisplayList, FillRule, Group, RenderError, ShapeData, TextLayouts,
+};
 
 mod disjoint;
+pub mod hidden;
+pub mod memory;
 pub mod projective;
 pub mod rounded_box;
 pub mod scanline;
@@ -114,6 +119,19 @@ pub trait Compiler {
     /// # Errors
     /// Returns a backend error for unsupported or invalid content.
     fn group(&mut self, group: &Group, isolate: bool) -> Result<Option<Self::Op>, Self::Error>;
+    /// Preserve a nested picture boundary when the backend retains its raster.
+    /// Returning `None` keeps the ordinary inline command traversal.
+    ///
+    /// # Errors
+    /// Propagates the backend compiler's error.
+    fn picture(
+        &mut self,
+        _picture: &crate::Picture,
+        _ambient: Affine,
+    ) -> Result<Option<Self::Op>, Self::Error> {
+        Ok(None)
+    }
+
     /// Close a retained scope.
     fn end(&mut self) -> Self::Op;
 }
@@ -130,6 +148,9 @@ pub struct Lowered<T> {
     /// Draws and paired scopes in painter order.
     pub ops: Vec<T>,
     spans: Vec<Span>,
+    /// Whether the operations open a picture scope. Only a full walk can add
+    /// or remove one: a patch preserves every operation's kind.
+    pictures: bool,
 }
 
 impl<T: Operation> Lowered<T> {
@@ -140,12 +161,14 @@ impl<T: Operation> Lowered<T> {
     pub fn full<C: Compiler<Op = T>>(
         list: &DisplayList,
         compiler: &mut C,
+        text: &TextLayouts,
     ) -> Result<Self, C::Error> {
         let mut lowered = Self {
             ops: Vec::with_capacity(list.len()),
             spans: Vec::with_capacity(list.len()),
+            pictures: false,
         };
-        lowered.refill(list, compiler)?;
+        lowered.refill(list, compiler, text)?;
         Ok(lowered)
     }
 
@@ -153,18 +176,20 @@ impl<T: Operation> Lowered<T> {
         &mut self,
         list: &DisplayList,
         compiler: &mut C,
+        text: &TextLayouts,
     ) -> Result<(), C::Error> {
         self.ops.clear();
         self.spans.clear();
-        walk(
-            list,
+        self.pictures = walk(
+            Source { list, text },
             0..list.len(),
             Affine::IDENTITY,
             compiler,
             &mut self.ops,
             &mut self.spans,
             true,
-        )
+        )?;
+        Ok(())
     }
 
     /// Patch dirty command spans in place. `None` means the operation count or
@@ -181,6 +206,7 @@ impl<T: Operation> Lowered<T> {
         list: &DisplayList,
         dirty: &Dirty,
         compiler: &mut C,
+        text: &TextLayouts,
     ) -> Result<Option<Vec<Range<usize>>>, C::Error> {
         let mut patches = Vec::new();
         for range in dirty.ranges() {
@@ -188,7 +214,7 @@ impl<T: Operation> Lowered<T> {
             let mut ops = Vec::new();
             let mut spans = Vec::with_capacity(range.len());
             walk(
-                list,
+                Source { list, text },
                 range.clone(),
                 self.spans[range.start].ambient,
                 compiler,
@@ -209,7 +235,7 @@ impl<T: Operation> Lowered<T> {
                     .zip(&ops)
                     .any(|(a, b)| !a.same_structure(b))
             {
-                *self = Self::full(list, compiler)?;
+                *self = Self::full(list, compiler, text)?;
                 return Ok(None);
             }
             let offset = u32::try_from(lo).expect("op index fits u32");
@@ -255,27 +281,50 @@ pub fn append<C: Compiler>(
     compiler: &mut C,
     ops: &mut Vec<C::Op>,
 ) -> Result<(), C::Error> {
+    append_with(list, ambient, compiler, &TextLayouts::default(), ops)
+}
+
+/// [`append`] for content that may draw registered text layouts.
+fn append_with<C: Compiler>(
+    list: &DisplayList,
+    ambient: Affine,
+    compiler: &mut C,
+    text: &TextLayouts,
+    ops: &mut Vec<C::Op>,
+) -> Result<(), C::Error> {
     let mut spans = Vec::with_capacity(list.len());
     walk(
-        list,
+        Source { list, text },
         0..list.len(),
         ambient,
         compiler,
         ops,
         &mut spans,
         false,
-    )
+    )?;
+    Ok(())
 }
 
+/// A display list and the text layouts its `Command::Text`s may name.
+#[derive(Clone, Copy)]
+struct Source<'a> {
+    list: &'a DisplayList,
+    text: &'a TextLayouts,
+}
+
+/// Lowers `range` of `source`'s list, returning whether it opened a picture
+/// scope.
 fn walk<C: Compiler>(
-    list: &DisplayList,
+    source: Source<'_>,
     range: Range<usize>,
     ambient: Affine,
     compiler: &mut C,
     ops: &mut Vec<C::Op>,
     spans: &mut Vec<Span>,
     root: bool,
-) -> Result<(), C::Error> {
+) -> Result<bool, C::Error> {
+    let Source { list, text } = source;
+    let mut pictures = false;
     let mut i = range.start;
     while i < range.end {
         let start = u32::try_from(ops.len()).expect("op index fits u32");
@@ -297,13 +346,36 @@ fn walk<C: Compiler>(
                 Some((*end as usize, ambient, compiler.group(group, isolate)?))
             }
             Command::Picture { picture, transform } => {
-                append(picture.display_list(), ambient * *transform, compiler, ops)?;
+                let inner = ambient * *transform;
+                let opener = compiler.picture(picture, inner)?;
+                let emitted = opener.is_some();
+                pictures |= emitted;
+                ops.extend(opener);
+                append_with(picture.display_list(), inner, compiler, text, ops)?;
+                if emitted {
+                    let close = u32::try_from(ops.len()).expect("op index fits u32");
+                    *ops[start as usize]
+                        .end_mut()
+                        .expect("picture opener has an end") = close;
+                    ops.push(compiler.end());
+                }
                 None
             }
-            Command::Text { layout, .. } => panic!(
-                "text layout {} reached Cherenkov, which draws text as glyph runs and registers no text layouts: the recorder is bound to another target's text engine",
-                layout.raw()
-            ),
+            Command::Text {
+                layout,
+                transform,
+                paint,
+            } => {
+                let expansion = text.expand(*layout, paint.as_ref());
+                append_with(
+                    expansion.display_list(),
+                    ambient * *transform,
+                    compiler,
+                    text,
+                    ops,
+                )?;
+                None
+            }
             Command::End => unreachable!("validated scopes consume their end"),
             command => {
                 compiler.draw_at(command, ambient, ops, root.then_some(i))?;
@@ -317,7 +389,7 @@ fn walk<C: Compiler>(
                 ops: start..u32::try_from(ops.len()).expect("op index fits u32"),
                 ambient,
             });
-            walk(list, i + 1..end, inner, compiler, ops, spans, root)?;
+            pictures |= walk(source, i + 1..end, inner, compiler, ops, spans, root)?;
             let close = u32::try_from(ops.len()).expect("op index fits u32");
             if emitted {
                 *ops[start as usize]
@@ -338,7 +410,7 @@ fn walk<C: Compiler>(
             i += 1;
         }
     }
-    Ok(())
+    Ok(pictures)
 }
 
 /// A retained device realization. Invalidation keeps the storage available for
@@ -358,6 +430,16 @@ impl<T> Default for Realization<T> {
             valid: false,
         }
     }
+}
+
+/// What one [`Content::prepare`] did and found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Prepared {
+    /// Source commands lowered by this call.
+    pub commands: u32,
+    /// Whether the prepared operations open a picture scope, which happens
+    /// only where the compiler preserved a picture boundary.
+    pub pictures: bool,
 }
 
 /// One layer's display list, accumulated dirty commands, and retained output.
@@ -428,8 +510,8 @@ impl<O: Operation, E> Content<O, E> {
     /// Whether the current source commands, slot updates applied and nested
     /// pictures included, sample `resource`.
     #[must_use]
-    pub fn references(&self, resource: crate::ResourceId) -> bool {
-        self.list.display_list().references(resource)
+    pub fn references(&self, resource: crate::ResourceId, text: &TextLayouts) -> bool {
+        text.samples(self.list.display_list(), resource)
     }
 
     /// Current prepared operations and the source they index. Dirty or
@@ -454,48 +536,94 @@ impl<O: Operation, E> Content<O, E> {
     /// Returns whether anything was discarded.
     pub fn invalidate_image(&mut self, id: crate::ImageId) -> bool {
         let stale = self.lowered.is_some()
-            && (!self.dirty.is_empty() || self.references(crate::ResourceId::Image(id)));
+            && (!self.dirty.is_empty()
+                || self
+                    .list
+                    .display_list()
+                    .references(crate::ResourceId::Image(id)));
         if stale {
             self.invalidate();
         }
         stale
     }
 
+    /// Apply a structural edit of live content: its splices change the
+    /// command structure, so the content is lowered again at the next
+    /// prepare, as after a replacement, while the layer keeps it.
+    ///
+    /// # Contract
+    /// An edit targeting immutable picture content is a contract violation;
+    /// the content stays as it is.
+    pub fn edit(&mut self, edit: crate::Edit) {
+        if !self.live {
+            contract_violation!(
+                "a structural edit targets immutable picture content; the edit is dropped"
+            );
+            return;
+        }
+        self.list.edit(edit);
+        self.dirty = Dirty::default();
+        self.emissions.clear();
+        if let Some(lowered) = &mut self.lowered {
+            lowered.ops.clear();
+            lowered.spans.clear();
+        }
+        self.rebuild = true;
+    }
+
     /// Accumulate every commit arriving before the next render.
     ///
-    /// # Panics
-    /// When slot updates target immutable picture content.
+    /// # Contract
+    /// Slot updates targeting immutable picture content are a contract
+    /// violation; the content stays as it is.
     pub fn update(&mut self, updates: Vec<crate::SlotUpdate>) {
-        assert!(self.live, "slot update targets immutable picture content");
+        if !self.live {
+            contract_violation!(
+                "slot update targets immutable picture content; the updates are dropped"
+            );
+            return;
+        }
         self.dirty.union(self.list.apply(updates));
     }
 
-    /// Resolve dirty source commands; return the number lowered.
+    /// Resolve dirty source commands.
     ///
     /// # Errors
     /// Propagates the backend compiler's error.
     ///
     /// # Panics
     /// When the command count exceeds u32.
-    pub fn prepare<C: Compiler<Op = O>>(&mut self, compiler: &mut C) -> Result<u32, C::Error> {
+    pub fn prepare<C: Compiler<Op = O>>(
+        &mut self,
+        compiler: &mut C,
+        text: &TextLayouts,
+    ) -> Result<Prepared, C::Error> {
         let count;
+        let pictures;
         if self.rebuild
             && let Some(lowered) = &mut self.lowered
         {
-            lowered.refill(self.list.display_list(), compiler)?;
+            lowered.refill(self.list.display_list(), compiler, text)?;
             self.emissions
                 .resize_with(lowered.ops.len(), Realization::default);
             self.dirty = Dirty::default();
             self.rebuild = false;
-            return Ok(
-                u32::try_from(self.list.display_list().len()).expect("command count fits u32")
-            );
+            return Ok(Prepared {
+                commands: u32::try_from(self.list.display_list().len())
+                    .expect("command count fits u32"),
+                pictures: lowered.pictures,
+            });
         }
         if let Some(lowered) = &mut self.lowered {
             if self.dirty.is_empty() {
-                return Ok(0);
+                return Ok(Prepared {
+                    commands: 0,
+                    pictures: lowered.pictures,
+                });
             }
-            if let Some(patches) = lowered.patch(self.list.display_list(), &self.dirty, compiler)? {
+            if let Some(patches) =
+                lowered.patch(self.list.display_list(), &self.dirty, compiler, text)?
+            {
                 for range in patches {
                     for emission in &mut self.emissions[range] {
                         emission.valid = false;
@@ -509,16 +637,21 @@ impl<O: Operation, E> Content<O, E> {
                 count =
                     u32::try_from(self.list.display_list().len()).expect("command count fits u32");
             }
+            pictures = lowered.pictures;
         } else {
-            let lowered = Lowered::full(self.list.display_list(), compiler)?;
+            let lowered = Lowered::full(self.list.display_list(), compiler, text)?;
             self.emissions
                 .resize_with(lowered.ops.len(), Realization::default);
+            pictures = lowered.pictures;
             self.lowered = Some(lowered);
             count = u32::try_from(self.list.display_list().len()).expect("command count fits u32");
         }
         self.dirty = Dirty::default();
         self.rebuild = false;
-        Ok(count)
+        Ok(Prepared {
+            commands: count,
+            pictures,
+        })
     }
 
     /// The prepared ops and their independently mutable device realizations.
@@ -589,6 +722,31 @@ impl<O: Operation, E> Content<O, E> {
 /// Comparison epsilon for sweep positions and boundary times.
 const EPS: f64 = 1e-9;
 
+/// Multiply-add that uses hardware FMA where available (`aarch64`, `fma`) and
+/// inline IEEE-754 `a * b + c` on baseline targets where `f64::mul_add` lowers
+/// to an out-of-line libm `fma` call.
+#[expect(
+    clippy::inline_always,
+    reason = "hot inner-loop arithmetic in x_at and sweep bounds"
+)]
+#[inline(always)]
+const fn mul_add_fast(a: f64, b: f64, c: f64) -> f64 {
+    #[cfg(any(target_arch = "aarch64", target_feature = "fma"))]
+    {
+        a.mul_add(b, c)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_feature = "fma")))]
+    {
+        #[expect(
+            clippy::suboptimal_flops,
+            reason = "avoid software libm fma call on targets without hardware FMA"
+        )]
+        {
+            a * b + c
+        }
+    }
+}
+
 /// One non-horizontal segment normalized to run top-to-bottom in `f64`.
 #[derive(Clone, Copy)]
 struct Seg {
@@ -605,6 +763,7 @@ struct Seg {
 }
 
 impl Seg {
+    #[inline]
     fn x_at(&self, y: f64) -> f64 {
         self.slope.mul_add(y - self.y0, self.x0)
     }
@@ -619,6 +778,7 @@ impl Seg {
 /// always evaluated in the pair's current `active` order — the order
 /// the old per-band midpoint sort would produce, which is the operand
 /// order its crossing scan used.
+#[inline]
 fn xing_y(p: &Seg, q: &Seg) -> f64 {
     // p.x0 + p.slope*(y-p.y0) == q.x0 + q.slope*(y-q.y0)
     q.slope.mul_add(q.y0, p.slope.mul_add(-p.y0, p.x0) - q.x0) / (q.slope - p.slope)
@@ -689,7 +849,7 @@ fn push_xing(
         sp.y0.max(sq.y0)
     };
     let gap = sq.x_at(y) - sp.x_at(y);
-    let magnitude = (sp.slope.abs() + sq.slope.abs()).mul_add(y.abs(), m_glob);
+    let magnitude = mul_add_fast(sp.slope.abs() + sq.slope.abs(), y.abs(), m_glob);
     if gap > magnitude * (256.0 * f64::EPSILON) {
         return;
     }
@@ -916,8 +1076,33 @@ struct Chunk {
     /// First offset shifted by admissions, refreshed before retirement or
     /// crossing processing can read cached locations. None means current.
     positions_from: Option<u8>,
+    /// Offsets whose `(chunk, offset)` position changed since the last
+    /// `JoinIndex` publish (`start >= end` means none moved).
+    moved_start: u8,
+    moved_end: u8,
     /// Union of offsets edited since the last emission; MAX denotes a suffix.
     changed: Range<usize>,
+}
+
+impl Chunk {
+    #[inline]
+    fn mark_moved(&mut self, start: u8, end: u8) {
+        if self.moved_start >= self.moved_end {
+            self.moved_start = start;
+            self.moved_end = end;
+        } else {
+            self.moved_start = self.moved_start.min(start);
+            self.moved_end = self.moved_end.max(end);
+        }
+    }
+
+    #[inline]
+    const fn take_moved(&mut self) -> (u8, u8) {
+        let range = (self.moved_start, self.moved_end);
+        self.moved_start = 0;
+        self.moved_end = 0;
+        range
+    }
 }
 
 impl Active {
@@ -1019,23 +1204,27 @@ impl Active {
     }
 
     /// Fenwick point update: add `(dc, dd)` to chunk `pos`.
+    #[inline]
     fn fadd(&mut self, pos: usize, dc: i32, dd: f64) {
+        let ft = self.ft.as_mut_slice();
         let mut k = pos + 1;
-        while k < self.ft.len() {
-            self.ft[k].0 = self.ft[k].0.wrapping_add_signed(dc);
-            self.ft[k].1 += dd;
-            k += k & k.wrapping_neg();
+        while k < ft.len() {
+            ft[k].0 = ft[k].0.wrapping_add_signed(dc);
+            ft[k].1 += dd;
+            k += k.isolate_lowest_one();
         }
     }
 
     /// Fenwick prefix over chunks `0..pos` — element count and
     /// direction sum of the chunks before `pos`.
+    #[inline]
     fn fsum(&self, pos: usize) -> (u32, f64) {
+        let ft = self.ft.as_slice();
         let mut k = pos;
         let (mut c, mut d) = (0u32, 0.0);
         while k > 0 {
-            c += self.ft[k].0;
-            d += self.ft[k].1;
+            c += ft[k].0;
+            d += ft[k].1;
             k &= k - 1;
         }
         (c, d)
@@ -1043,14 +1232,16 @@ impl Active {
 
     /// Number of chunks whose combined length is `<= k` — the index
     /// of the chunk holding rank `k`.
+    #[inline]
     fn flower(&self, k: u32) -> usize {
+        let ft = self.ft.as_slice();
         let mut pos = 0usize;
         let mut k = k;
-        let mut bit = self.ft.len().next_power_of_two() >> 1;
+        let mut bit = ft.len().next_power_of_two() >> 1;
         while bit > 0 {
             let next = pos + bit;
-            if next < self.ft.len() && self.ft[next].0 <= k {
-                k -= self.ft[next].0;
+            if next < ft.len() && ft[next].0 <= k {
+                k -= ft[next].0;
                 pos = next;
             }
             bit >>= 1;
@@ -1069,7 +1260,7 @@ impl Active {
             let ch = &self.chunks[i - 1];
             self.ft[i].0 += u32::try_from(ch.els.len()).expect("a chunk holds at most 2*CHUNK");
             self.ft[i].1 += ch.ds;
-            let j = i + (i & i.wrapping_neg());
+            let j = i + i.isolate_lowest_one();
             if j <= n {
                 let v = self.ft[i];
                 self.ft[j].0 += v.0;
@@ -1193,6 +1384,7 @@ impl Active {
         self.len += 1;
         let position = Position::new(self.chunks[c].id, o);
         self.state[e as usize].position = Some(position);
+        self.chunks[c].mark_moved(position.offset, u8::MAX);
         let from = &mut self.chunks[c].positions_from;
         *from = Some(from.map_or(position.offset, |old| old.min(position.offset)));
         self.fadd(c, 1, segs[e as usize].dir);
@@ -1200,6 +1392,15 @@ impl Active {
         self.chunks[c].prefix_dirty = true;
         if self.chunks[c].els.len() > 2 * CHUNK {
             let tail = self.chunks[c].els.split_off(CHUNK);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "CHUNK is 64, which fits in u8"
+            )]
+            {
+                // Elements at `CHUNK..` moved into the new tail chunk; clamp
+                // the prefix's moved span so `moved_start >= CHUNK` collapses.
+                self.chunks[c].moved_end = self.chunks[c].moved_end.min(CHUNK as u8);
+            }
             let live = tail
                 .iter()
                 .filter(|entry| self.state[entry.segment as usize].run.is_live())
@@ -1213,6 +1414,8 @@ impl Active {
                     els: tail,
                     live,
                     positions_from: Some(0),
+                    moved_start: 0,
+                    moved_end: u8::MAX,
                     ..Chunk::default()
                 },
             );
@@ -1329,23 +1532,50 @@ impl Active {
 
     #[expect(
         clippy::needless_pass_by_value,
-        reason = "packing consumes the offsets belonging to the unpacked chunk"
+        clippy::cast_possible_truncation,
+        reason = "packing consumes the offsets belonging to the unpacked chunk; offsets are <= 2*CHUNK"
     )]
     fn finish_retirements(&mut self, batch: RetiringChunk) {
         let ch = &mut self.chunks[batch.index];
         let first = batch.removed.trailing_zeros() as usize;
-        let mut offset = first;
-        // Preserve the untouched prefix and move each surviving suffix entry
-        // once, instead of shifting it after every preceding retirement.
-        for read in first + 1..ch.els.len() {
-            if batch.removed & (1 << read) == 0 {
-                let entry = ch.els[read];
-                ch.els[offset] = entry;
-                self.state[entry.segment as usize].position = Some(Position::new(ch.id, offset));
-                offset += 1;
+        ch.mark_moved(first as u8, u8::MAX);
+        let chunk_nz = NonZeroU32::new(ch.id + 1).expect("chunk count is below u32::MAX");
+        let state = self.state.as_mut_slice();
+        let len = ch.els.len();
+        if batch.removed.is_power_of_two() {
+            // Single-element removal: shift suffix and update positions in one pass
+            // without per-element bit tests or a separate memmove call.
+            let new_len = len - 1;
+            let els = ch.els.as_mut_slice();
+            for offset in first..new_len {
+                let entry = els[offset + 1];
+                els[offset] = entry;
+                state[entry.segment as usize].position = Some(Position {
+                    chunk: chunk_nz,
+                    offset: offset as u8,
+                });
             }
+            ch.els.truncate(new_len);
+        } else {
+            let els = ch.els.as_mut_slice();
+            let mut offset = first;
+            let mut mask = batch.removed >> (first + 1);
+            // Preserve the untouched prefix and move each surviving suffix entry
+            // once, instead of shifting it after every preceding retirement.
+            for read in first + 1..len {
+                if mask & 1 == 0 {
+                    let entry = els[read];
+                    els[offset] = entry;
+                    state[entry.segment as usize].position = Some(Position {
+                        chunk: chunk_nz,
+                        offset: offset as u8,
+                    });
+                    offset += 1;
+                }
+                mask >>= 1;
+            }
+            ch.els.truncate(offset);
         }
-        ch.els.truncate(offset);
         if ch.els.is_empty() {
             self.empty += 1;
             if self.empty * 4 > self.chunks.len() && self.chunks.len() > 8 {
@@ -1366,7 +1596,7 @@ impl Active {
         ya: f64,
         retire: &mut BinaryHeap<Reverse<(Split, u32)>>,
         dead: &mut SmallVec<[(u32, u32); 4]>,
-        retired: &mut SmallVec<[u32; 4]>,
+        retired: &mut SmallVec<[u32; 16]>,
         xings: &mut BinaryHeap<Reverse<Crossing>>,
         posts: &mut BinaryHeap<(Split, u32, u32, u32)>,
         eqs: &mut SmallVec<[(u32, u32); 4]>,
@@ -1443,6 +1673,8 @@ impl Active {
                     .iter()
                     .filter(|entry| self.state[entry.segment as usize].run.is_live())
                     .count(),
+                moved_start: 0,
+                moved_end: u8::MAX,
                 ..Chunk::default()
             });
             let last = self.chunks.len() - 1;
@@ -1463,6 +1695,8 @@ impl Active {
         );
         self.mark(c0, o0..o0 + 1);
         self.mark(c1, o1..o1 + 1);
+        self.chunks[c0].mark_moved(p0.offset, p0.offset + 1);
+        self.chunks[c1].mark_moved(p1.offset, p1.offset + 1);
         let left = self.state[x as usize].neighbours.previous;
         let right = self.state[y as usize].neighbours.next;
         if let Some(left) = left {
@@ -1575,7 +1809,9 @@ impl Active {
                 ch.dirty = false;
                 ch.base = base;
                 base += ch.ds;
-                if !range.is_empty() {
+                if range.is_empty() {
+                    let _ = ch.take_moved();
+                } else {
                     changed.push((c, range));
                 }
                 c += 1;
@@ -1627,9 +1863,11 @@ impl Occupied {
         }
     }
 
+    #[inline]
     fn set(&mut self, mut slot: usize, present: bool) {
-        for level in &self.levels {
-            let word = &mut self.words[level.start + slot / 64];
+        let words = self.words.as_mut_slice();
+        for level in self.levels.as_slice() {
+            let word = &mut words[level.start + slot / 64];
             let mask = 1 << (slot % 64);
             let was_empty = *word == 0;
             if present {
@@ -1644,18 +1882,20 @@ impl Occupied {
         }
     }
 
+    #[inline]
     fn next(&self, level: usize, from: usize) -> Option<usize> {
-        let range = self.levels.get(level)?;
+        let words = self.words.as_slice();
+        let range = self.levels.as_slice().get(level)?;
         let word = from / 64;
         if word >= range.len() {
             return None;
         }
-        let bits = self.words[range.start + word] & (u64::MAX << (from % 64));
+        let bits = words[range.start + word] & (u64::MAX << (from % 64));
         if bits != 0 {
             Some(word * 64 + bits.trailing_zeros() as usize)
         } else {
             let word = self.next(level + 1, word + 1)?;
-            Some(word * 64 + self.words[range.start + word].trailing_zeros() as usize)
+            Some(word * 64 + words[range.start + word].trailing_zeros() as usize)
         }
     }
 }
@@ -1714,34 +1954,47 @@ impl JoinIndex {
         }
     }
 
+    #[inline]
     #[expect(clippy::cast_possible_truncation, reason = "snapshot counts fit u32")]
-    fn set(&mut self, slot: u32, previous: Option<PreviousRun>) {
+    fn set_live(&mut self, slot: u32, previous: PreviousRun) {
         let index = slot as usize;
-        match (self.slots[index].snapshot, previous) {
-            (Some(snapshot), Some(previous)) => {
-                self.snapshots[snapshot.get() as usize - 1].previous = previous;
-            }
-            (None, Some(previous)) => {
-                self.snapshots.push(JoinSnapshot { previous, slot });
-                self.slots[index].snapshot = NonZeroU32::new(self.snapshots.len() as u32);
-                self.occupied.set(index, true);
-            }
-            (Some(snapshot), None) => {
-                let removed = snapshot.get() as usize - 1;
-                self.snapshots.swap_remove(removed);
-                if let Some(moved) = self.snapshots.get(removed) {
-                    self.slots[moved.slot as usize].snapshot = Some(snapshot);
-                }
-                self.slots[index].snapshot = None;
-                self.occupied.set(index, false);
-            }
-            (None, None) => {}
+        let slots = self.slots.as_mut_slice();
+        if let Some(snapshot) = slots[index].snapshot {
+            self.snapshots.as_mut_slice()[snapshot.get() as usize - 1].previous = previous;
+        } else {
+            self.snapshots.push(JoinSnapshot { previous, slot });
+            slots[index].snapshot = NonZeroU32::new(self.snapshots.len() as u32);
+            self.occupied.set(index, true);
         }
     }
 
-    fn retire(&mut self, retired: &mut SmallVec<[u32; 4]>, state: &[SegmentState]) {
+    #[inline]
+    fn update_position(&mut self, slot: u32, chunk: u32, offset: u8) {
+        if let Some(snapshot) = self.slots.as_slice()[slot as usize].snapshot {
+            let prev = &mut self.snapshots.as_mut_slice()[snapshot.get() as usize - 1].previous;
+            prev.chunk = chunk;
+            prev.offset = offset;
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, slot: u32) {
+        let index = slot as usize;
+        let slots = self.slots.as_mut_slice();
+        if let Some(snapshot) = slots[index].snapshot {
+            let removed = snapshot.get() as usize - 1;
+            self.snapshots.swap_remove(removed);
+            if let Some(moved) = self.snapshots.as_slice().get(removed) {
+                slots[moved.slot as usize].snapshot = Some(snapshot);
+            }
+            slots[index].snapshot = None;
+            self.occupied.set(index, false);
+        }
+    }
+
+    fn retire(&mut self, retired: &mut SmallVec<[u32; 16]>, state: &[SegmentState]) {
         for segment in retired.drain(..) {
-            self.set(state[segment as usize].candidate, None);
+            self.remove(state[segment as usize].candidate);
         }
     }
 
@@ -1767,29 +2020,35 @@ impl JoinIndex {
         order: &[u32],
         m_glob: f64,
     ) -> Option<u32> {
-        if self.snapshots.is_empty() {
+        let snapshots = self.snapshots.as_slice();
+        if snapshots.is_empty() {
             return None;
         }
+        let slots = self.slots.as_slice();
         let tol = EPS * (1.0 + x.abs());
         let spread = (self.slopes.0 - slope)
             .abs()
             .max((self.slopes.1 - slope).abs());
         let delta = spread.next_up().min(EPS.next_up());
-        let magnitude = (slope.abs() + delta).mul_add(y.abs(), m_glob) + x.abs();
-        let radius = magnitude.mul_add(64.0 * f64::EPSILON, delta.mul_add(y.abs(), tol));
+        let magnitude = mul_add_fast(slope.abs() + delta, y.abs(), m_glob) + x.abs();
+        let radius = mul_add_fast(
+            magnitude,
+            64.0 * f64::EPSILON,
+            mul_add_fast(delta, y.abs(), tol),
+        );
         let center = (-slope).mul_add(y, x);
         let low = (center - radius).next_down();
         let high = (center + radius).next_up();
-        let first = self.slots.partition_point(|slot| slot.intercept < low);
+        let first = slots.partition_point(|slot| slot.intercept < low);
         let mut next = self.occupied.next(0, first);
         let mut best: Option<((u32, u8), u32)> = None;
         while let Some(rank) = next {
-            let slot = &self.slots[rank];
+            let slot = &slots[rank];
             if slot.intercept > high {
                 break;
             }
             if let Some(snapshot) = slot.snapshot {
-                let prev = self.snapshots[snapshot.get() as usize - 1].previous;
+                let prev = snapshots[snapshot.get() as usize - 1].previous;
                 let seg = &segs[slot.segment as usize];
                 let xe = seg.x_at(y);
                 if xe >= x - tol
@@ -2198,7 +2457,8 @@ fn sweep(prepared: disjoint::Prepared, rule: FillRule) -> Option<Vec<(f32, f32, 
     let mut candidates = JoinIndex::new(&segs, &mut active.state);
     let mut previous_order = SmallVec::<[u32; 4]>::new();
     let mut changed = SmallVec::<[(usize, Range<usize>); 4]>::new();
-    let mut retired = SmallVec::<[u32; 4]>::new();
+    let mut retired = SmallVec::<[u32; 16]>::new();
+    let mut published = SmallVec::<[(u32, PreviousRun); 64]>::new();
     // Runs awaiting their final endpoint write, ordered by (rank, segment).
     let mut dead = SmallVec::<[(u32, u32); 4]>::new();
     // Previous processed and emitting band bottoms for deferred writes.
@@ -2354,8 +2614,11 @@ fn sweep(prepared: disjoint::Prepared, rule: FillRule) -> Option<Vec<(f32, f32, 
         // Unchanged runs keep firing without touching their edges.
         let pend = previous_yb.unwrap_or(last_yb);
         active.changed_chunks(rule, &mut changed);
+        let state = active.state.as_mut_slice();
+        let chunks = active.chunks.as_mut_slice();
         for (c, range) in &changed {
-            let ch = &active.chunks[*c];
+            let ch = &mut chunks[*c];
+            let chunk_id = ch.id;
             let mut live = ch.live;
             let mut w = ch.base
                 + if range.start == 0 {
@@ -2363,7 +2626,8 @@ fn sweep(prepared: disjoint::Prepared, rule: FillRule) -> Option<Vec<(f32, f32, 
                 } else {
                     f64::from(ch.els[range.start - 1].level)
                 };
-            for entry in &ch.els[range.clone()] {
+            for (offset, entry) in ch.els[range.clone()].iter().enumerate() {
+                let offset = range.start + offset;
                 let e = entry.segment;
                 let i = e as usize;
                 let seg = &segs[i];
@@ -2385,16 +2649,16 @@ fn sweep(prepared: disjoint::Prepared, rule: FillRule) -> Option<Vec<(f32, f32, 
                     // No transition here any more: if the run was
                     // live, it died — its last firing was the
                     // previous band.
-                    if active.state[i].run.is_live() {
+                    if state[i].run.is_live() {
                         live -= 1;
-                        active.state[i].run.retire();
+                        state[i].run.retire();
                         dead.push((0, e));
+                        retired.push(e);
                     }
                     continue;
                 }
-                let (xa, xb) = (seg.x_at(ya), seg.x_at(yb));
-                let was_live = active.state[i].run.is_live();
-                if let BoundaryRun::Live { orient, .. } = active.state[i].run {
+                let was_live = state[i].run.is_live();
+                if let BoundaryRun::Live { orient, .. } = state[i].run {
                     if orient == now {
                         // Same run keeps firing — its piece was
                         // already emitted; nothing changes.
@@ -2402,11 +2666,13 @@ fn sweep(prepared: disjoint::Prepared, rule: FillRule) -> Option<Vec<(f32, f32, 
                     }
                     // The orientation flipped: the old run's last
                     // firing was the previous band — close its piece.
-                    active.state[i].run.finish(seg, pend, &mut out);
+                    state[i].run.finish(seg, pend, &mut out);
                 }
+                let xa = seg.x_at(ya);
                 let edge = candidates
                     .find(&segs, seg.slope, xa, pend, now, &previous_order, m_glob)
                     .unwrap_or_else(|| {
+                        let xb = seg.x_at(yb);
                         if now {
                             out.push((xa as f32, ya as f32, xb as f32, yb as f32));
                         } else {
@@ -2414,30 +2680,43 @@ fn sweep(prepared: disjoint::Prepared, rule: FillRule) -> Option<Vec<(f32, f32, 
                         }
                         (out.len() - 1) as u32
                     });
-                active.state[i].run = BoundaryRun::Live { edge, orient: now };
+                state[i].run = BoundaryRun::Live { edge, orient: now };
+                published.push((
+                    state[i].candidate,
+                    PreviousRun {
+                        edge,
+                        orient: now,
+                        chunk: chunk_id,
+                        offset: offset as u8,
+                    },
+                ));
                 live += usize::from(!was_live);
             }
-            active.chunks[*c].live = live;
+            ch.live = live;
         }
         // Publish only after every new transition has queried the old
         // snapshot, including candidates retired during a split retry.
-        candidates.retire(&mut retired, &active.state);
-        for (c, range) in &changed {
-            let ch = &active.chunks[*c];
-            for offset in range.clone() {
-                let e = ch.els[offset].segment;
-                let i = e as usize;
-                let previous = if let BoundaryRun::Live { edge, orient } = active.state[i].run {
-                    Some(PreviousRun {
-                        edge,
-                        orient,
-                        chunk: ch.id,
-                        offset: offset as u8,
-                    })
-                } else {
-                    None
-                };
-                candidates.set(active.state[i].candidate, previous);
+        candidates.retire(&mut retired, state);
+        for (slot, previous) in published.drain(..) {
+            candidates.set_live(slot, previous);
+        }
+        for (c, _) in &changed {
+            let ch = &mut chunks[*c];
+            let (moved_start, moved_end) = ch.take_moved();
+            if ch.live == 0 || moved_start >= moved_end {
+                continue;
+            }
+            let lo = usize::from(moved_start).min(ch.els.len());
+            let hi = usize::from(moved_end).min(ch.els.len());
+            if lo >= hi {
+                continue;
+            }
+            let chunk_id = ch.id;
+            for (offset, entry) in ch.els[lo..hi].iter().enumerate() {
+                let i = entry.segment as usize;
+                if state[i].run.is_live() {
+                    candidates.update_position(state[i].candidate, chunk_id, (lo + offset) as u8);
+                }
             }
         }
         changed.clear();
@@ -2773,12 +3052,56 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn chunk_split_after_late_mark_moved_keeps_join_positions_valid() {
+        // 64 active rectangles fill one chunk to capacity (`2 * CHUNK == 128`).
+        // The first two overlap (`[0, 3]` and `[1, 4]`) so the sweep runs and
+        // live boundary runs populate both halves; the rightmost rectangle also
+        // continues across `y = 10` so `JoinIndex` must track its moved chunk.
+        let mut segs = square(0.0, 0.0, 3.0, 10.0);
+        segs.extend(square(1.0, 0.0, 4.0, 10.0));
+        for i in 2..63u16 {
+            let x = f32::from(i) * 4.0;
+            segs.extend(square(x, 0.0, x + 2.0, 10.0));
+        }
+        let last_x = 63.0 * 4.0;
+        segs.extend(square(last_x, 0.0, last_x + 2.0, 10.0));
+        // Collinear continuation for the rightmost rectangle across `y = 10`,
+        // plus an insertion at `y = 5` past offset `CHUNK` that splits the
+        // full chunk after `mark_moved` recorded `moved_start >= CHUNK`.
+        segs.extend(square(last_x, 10.0, last_x + 2.0, 15.0));
+        segs.extend(square(last_x + 10.0, 5.0, last_x + 12.0, 10.0));
+
+        let resolved = resolve_winding(&segs, FillRule::NonZero)
+            .into_resolved()
+            .expect("initial rectangles overlap");
+        // Union area: `[0, 4] x [0, 10]` (40) + 61 `[x, x+2] x [0, 10]` (61*20)
+        // + `[last_x, last_x+2] x [0, 15]` (30) + `[last_x+10, last_x+12] x [5, 10]` (10).
+        let expected_area = 1300.0;
+        assert!(
+            (area(&resolved).abs() - expected_area).abs() < 1e-3,
+            "union area {} != {expected_area}",
+            area(&resolved).abs()
+        );
+        // The moved rightmost rectangle's left and right edges merge across
+        // `y = 10` into full `[0, 15]` segments via `JoinIndex`.
+        assert!(
+            resolved.iter().any(|&(x0, y0, x1, y1)| {
+                (x0 - last_x).abs() < 1e-5 && (x1 - last_x).abs() < 1e-5 && (y0 - y1).abs() > 14.0
+            }),
+            "moved tail edge did not join across y = 10: {resolved:?}"
+        );
+    }
 }
 
 #[cfg(test)]
 mod content_tests {
-    use super::{Content, Operation};
-    use crate::Draw;
+    use kurbo::{Affine, Rect};
+
+    use super::{Command, Compiler, Content, Operation, TextLayouts, append, append_with};
+    use crate::shape::ShapeData;
+    use crate::{Draw, Group};
 
     struct TestOp;
 
@@ -2790,6 +3113,106 @@ mod content_tests {
         fn same_structure(&self, _other: &Self) -> bool {
             true
         }
+    }
+
+    /// A compiler that keeps each drawn command's fill rectangle and the
+    /// ambient transform it was drawn under.
+    struct Collect;
+
+    impl Compiler for Collect {
+        type Op = (Affine, Rect);
+        type Error = ();
+
+        fn draw(
+            &mut self,
+            command: &Command,
+            ambient: Affine,
+            ops: &mut Vec<Self::Op>,
+        ) -> Result<(), ()> {
+            let Command::Fill {
+                shape: ShapeData::Rect(rect),
+                ..
+            } = command
+            else {
+                panic!("unexpected command {command:?}")
+            };
+            ops.push((ambient, *rect));
+            Ok(())
+        }
+
+        fn clip(&mut self, _: &ShapeData, _: Affine) -> Result<Self::Op, ()> {
+            unreachable!("no clips")
+        }
+
+        fn group(&mut self, _: &Group, _: bool) -> Result<Option<Self::Op>, ()> {
+            unreachable!("no groups")
+        }
+
+        fn end(&mut self) -> Self::Op {
+            unreachable!("no scopes")
+        }
+    }
+
+    impl Operation for (Affine, Rect) {
+        fn end_mut(&mut self) -> Option<&mut u32> {
+            None
+        }
+
+        fn same_structure(&self, _: &Self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_text_command_lowers_as_its_expansion_under_its_transform() {
+        use crate::text::{TextCommand, TextLayoutData};
+        use crate::{Draw as _, Fixed, TextLayoutId, WorkingColor};
+
+        let id = TextLayoutId::new(5);
+        let rect = Rect::new(1., 2., 3., 4.);
+        let mut layouts = TextLayouts::default();
+        layouts.add(
+            id,
+            TextLayoutData::new(
+                vec![TextCommand::Fill(rect, WorkingColor::WHITE.into())],
+                None,
+                &[],
+            ),
+        );
+        let list = crate::Picture::record(|c| {
+            c.transform(Fixed(Affine::translate((10., 20.))), |c| {
+                c.text(id, Fixed(Affine::scale(2.)));
+            });
+        });
+        let mut ops = Vec::new();
+        append_with(
+            list.display_list(),
+            Affine::IDENTITY,
+            &mut Collect,
+            &layouts,
+            &mut ops,
+        )
+        .expect("lowers");
+        assert_eq!(
+            ops,
+            [(Affine::translate((10., 20.)) * Affine::scale(2.), rect)]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "not registered")]
+    fn a_text_command_naming_an_unregistered_layout_panics() {
+        use crate::{Draw as _, Fixed, TextLayoutId};
+
+        let list = crate::Picture::record(|c| {
+            c.text(TextLayoutId::new(8), Fixed(Affine::IDENTITY));
+        });
+        let _ = append(
+            list.display_list(),
+            Affine::IDENTITY,
+            &mut Collect,
+            &mut Vec::new(),
+        );
     }
 
     #[test]
@@ -2809,5 +3232,41 @@ mod content_tests {
             (replacement.clone(), false)
         );
         assert_eq!(content.into_picture(), replacement);
+    }
+
+    fn immutable() -> Content<TestOp, ()> {
+        Content::picture(crate::Picture::record(|c| {
+            c.fill(
+                crate::kurbo::Rect::new(0., 0., 1., 1.),
+                crate::WorkingColor::WHITE,
+            );
+        }))
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "a structural edit targets immutable picture content")
+    )]
+    fn an_edit_of_immutable_content_is_dropped() {
+        let mut content = immutable();
+        let before = content.list.clone();
+        content.edit(crate::Edit::default());
+        assert!(!content.rebuild, "the dropped edit forces no rebuild");
+        assert_eq!(content.list, before);
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "slot update targets immutable picture content")
+    )]
+    fn slot_updates_of_immutable_content_are_dropped() {
+        let mut content = immutable();
+        content.update(Vec::new());
+        assert!(
+            content.dirty.is_empty(),
+            "the dropped updates dirty nothing"
+        );
     }
 }

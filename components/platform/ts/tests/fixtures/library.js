@@ -23,31 +23,21 @@
   // src/js/index.js
   var exports_js = {};
   __export(exports_js, {
-    write: () => write,
     useTheme: () => useTheme,
     useLocale: () => useLocale,
     useContext: () => useContext,
     untrack: () => untrack,
-    uninstallHost: () => uninstallHost,
-    toSignal: () => toSignal,
-    toAccessor: () => toAccessor,
-    subscribe: () => subscribe,
+    t: () => t,
     spreadProps: () => spreadProps,
     runWithOwner: () => runWithOwner,
-    read: () => read,
     onCleanup: () => onCleanup,
-    mount: () => mount,
-    makeCallback: () => makeCallback,
     jsxs: () => jsxs,
     jsxDEV: () => jsxDEV,
     jsx: () => jsx,
     isSignal: () => isSignal,
     isMemo: () => isMemo,
     isAccessor: () => isAccessor,
-    installRuntimeGlobal: () => installRuntimeGlobal,
-    installHost: () => installHost,
     getOwner: () => getOwner,
-    getHost: () => getHost,
     createStore: () => createStore,
     createSignal: () => createSignal,
     createScope: () => createScope,
@@ -56,7 +46,6 @@
     createEffect: () => createEffect,
     createContext: () => createContext,
     batch: () => batch,
-    Suspense: () => Suspense,
     Show: () => Show,
     Fragment: () => Fragment,
     For: () => For,
@@ -664,7 +653,6 @@
       "text",
       "show",
       "each",
-      "suspense",
       "environment",
       "invoke"
     ]) {
@@ -762,6 +750,7 @@
     }
     return createSignal(source);
   }
+
   // src/js/jsx-runtime.js
   var CONTAINS_SPREAD = Symbol("waterui.contains-spread");
   function spreadProps(props) {
@@ -869,11 +858,6 @@
     }
     return host.each(reactiveInput(props, "each"), branch((item, index) => renderFn(item, index)), propValue(props, "by"));
   }
-  function Suspense(props) {
-    const host = getHost();
-    const fallback = propValue(props, "fallback") === undefined ? undefined : branch(() => resolveElement(lazyProp(props, "fallback")()));
-    return host.suspense(branch(() => resolveElement(lazyProp(props, "children")())), fallback);
-  }
   function Box(props) {
     const host = getHost();
     const child = resolveElement(propValue(props, "children"));
@@ -930,6 +914,59 @@
       return { handle: render(), dispose };
     });
   }
+  // src/js/i18n.js
+  function t(stringsOrKey, ...values) {
+    if (typeof stringsOrKey === "string") {
+      if (values.length > 1) {
+        throw new TypeError("t(key, args?) takes at most two arguments");
+      }
+      const args2 = values[0];
+      if (args2 === undefined) {
+        return { key: stringsOrKey };
+      }
+      if (args2 === null || typeof args2 !== "object" || Array.isArray(args2)) {
+        throw new TypeError("t(key, args) expects an arguments object");
+      }
+      return { key: stringsOrKey, args: args2 };
+    }
+    if (!Array.isArray(stringsOrKey) || stringsOrKey.length === 0) {
+      throw new TypeError("t must be called as a tagged template or with a key string");
+    }
+    if (typeof stringsOrKey[0] !== "string") {
+      throw new TypeError("t template segments must be strings");
+    }
+    if (values.length === 0) {
+      return { key: stringsOrKey[0] };
+    }
+    let key = stringsOrKey[0];
+    const args = {};
+    for (let i = 0;i < values.length; i += 1) {
+      const slot = String(i);
+      const segment = stringsOrKey[i + 1];
+      if (typeof segment !== "string") {
+        throw new TypeError("t template segments must be strings");
+      }
+      key += `{${slot}}${segment}`;
+      args[slot] = values[i];
+    }
+    return { key, args };
+  }
+  // src/js/runtime.js
+  var exports_runtime = {};
+  __export(exports_runtime, {
+    write: () => write,
+    uninstallHost: () => uninstallHost,
+    toSignal: () => toSignal,
+    toAccessor: () => toAccessor,
+    subscribe: () => subscribe,
+    read: () => read,
+    mount: () => mount,
+    makeCallback: () => makeCallback,
+    installRuntimeGlobal: () => installRuntimeGlobal,
+    installHost: () => installHost,
+    getHost: () => getHost
+  });
+
   // src/js/runtime-global.js
   var RUNTIME_GLOBAL = "__waterui_runtime";
   function makeCallback(id) {
@@ -968,4 +1005,5 @@
   }
   // tests/fixtures/library.entry.js
   globalThis.waterui = exports_js;
+  globalThis.wateruiRuntime = exports_runtime;
 })();

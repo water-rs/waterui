@@ -11,7 +11,7 @@ use hydrolysis::{
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, get_current_pid};
 
 use crate::semantics::NodeId;
-use crate::snapshot::Snapshot;
+use crate::snapshot::{HdrSnapshot, Snapshot};
 
 const TEST_POINTER_ID: u64 = 0;
 
@@ -27,7 +27,7 @@ pub const VIRTUAL_FRAME: Duration = Duration::from_millis(16);
 /// Implemented by Hydrolysis's two headless runtimes: [`SemanticRuntime`], the
 /// semantic pipeline a [`crate::UiBuilder`] mounts with [`crate::UiBuilder::mount`],
 /// and [`HeadlessRuntime`], the rendered pipeline a styled builder mounts with
-/// `UiBuilder<Styled<S>>::mount_offscreen`. The trait is closed to this crate's
+/// [`crate::UiBuilder::mount_offscreen`]. The trait is closed to this crate's
 /// use: every method is a pass-through to the runtime's inherent API, so a
 /// downstream crate never needs to name it — [`crate::SemanticApp`] is
 /// parameterized by the runtime itself.
@@ -70,8 +70,9 @@ pub trait RuntimeDriver {
 
 /// What one pump produced: whether it rebuilt, the phase timings, the
 /// accessibility tree update plus the content types its nodes declared, the
-/// captured snapshot when one was requested, and the UI focus target when
-/// the runtime tracks one.
+/// captured snapshot when one was requested, whether the runtime's GPU
+/// device was lost during the pump, and the UI focus target when the runtime
+/// tracks one.
 #[derive(Debug)]
 pub struct DriverPumpResult {
     pub(crate) rebuilt: bool,
@@ -79,6 +80,10 @@ pub struct DriverPumpResult {
     pub(crate) tree_update: Option<AccessibilityTreeUpdate>,
     pub(crate) content_types: AccessibilityContentTypes,
     pub(crate) snapshot: Option<Snapshot>,
+    pub(crate) hdr_snapshot: Option<HdrSnapshot>,
+    /// A recoverable loss: the next pump recreates the device, and a device
+    /// that keeps dying ends in the terminal failure the driver panics with.
+    pub(crate) device_lost: bool,
     pub(crate) ui_focus: Option<NodeId>,
 }
 
@@ -95,6 +100,8 @@ impl RuntimeDriver for SemanticRuntime {
             tree_update: result.take_tree_update(),
             content_types: result.take_content_types(),
             snapshot: None,
+            hdr_snapshot: None,
+            device_lost: false,
             ui_focus: result.ui_focus().map(NodeId::from),
         }
     }
@@ -135,6 +142,14 @@ impl RuntimeDriver for HeadlessRuntime {
 
     fn pump_at(&mut self, at: Instant, capture_snapshot: bool) -> DriverPumpResult {
         let mut result = Self::pump_at(self, capture_snapshot, at);
+        // A window whose surface failed for good never renders again: the
+        // test host cannot go on, and the failure names why.
+        if let Some(error) = result.take_failure() {
+            panic!(
+                "waterui-testing: the window's surface failed for good: {:#}",
+                waterui_core::Error::from(error)
+            );
+        }
         DriverPumpResult {
             rebuilt: result.rebuilt(),
             profile: result.profile(),
@@ -144,6 +159,12 @@ impl RuntimeDriver for HeadlessRuntime {
                 let (width, height, rgba8, _) = snapshot.into_parts();
                 Snapshot::new(width, height, rgba8)
             }),
+            hdr_snapshot: result.take_hdr_snapshot().map(|snapshot| {
+                let (width, height, rgba_f32, headroom, _) = snapshot.into_parts();
+                HdrSnapshot::with_headroom(width, height, rgba_f32, headroom)
+                    .expect("hydrolysis HDR snapshot buffer length matches its dimensions")
+            }),
+            device_lost: result.device_lost(),
             ui_focus: result.ui_focus().map(NodeId::from),
         }
     }

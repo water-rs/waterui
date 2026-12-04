@@ -7,12 +7,12 @@ A comprehensive form building system for `WaterUI` applications with automatic c
 `waterui-form` provides an ergonomic, type-safe approach to building interactive forms in `WaterUI` applications. The crate centers around the `FormBuilder` trait, which enables automatic mapping from Rust data structures to platform-native UI components. It includes specialized pickers (color, date, multi-date), secure input handling with automatic memory zeroing, and a flexible validation system.
 
 Key features:
-- **Automatic form generation** via `#[derive(FormBuilder)]` macro
+- **Automatic form generation** via `#[derive(FormBuilder)]` / `#[form]` macro
 - **Type-to-component mapping** - primitives automatically map to appropriate controls
-- **Field labels from field names** - `user_name` becomes "User Name"
-- **Placeholder text from doc comments** - documentation becomes UI hints
+- **Field labels from field names** - `user_name` becomes "User Name", or override with `#[form(label = "...")]`
+- **Explicit field attributes** - `#[form(label = "...", prompt = "...", secure, range = a..=b, step = s, skip)]`
 - **Secure data handling** - password fields with bcrypt hashing and memory zeroing
-- **Validation system** - composable validators with error messages
+- **Validation system** - composable validators with error messages on controls and derived forms
 - **Specialized pickers** - color, date/time, and multi-date selection
 - **Reactive bindings** - forms automatically update when data changes
 
@@ -40,11 +40,10 @@ use waterui_form::{FormBuilder, form};
 
 #[derive(Default, Clone, Debug, FormBuilder, Project)]
 struct UserProfile {
-    /// Enter your full name
+    #[form(prompt = "Enter your full name")]
     name: String,
-    /// Your current age
+    #[form(range = 0..=120, step = 1)]
     age: i32,
-    /// Account is active
     active: bool,
 }
 
@@ -59,9 +58,9 @@ fn profile_form() -> impl View {
 ```
 
 This generates a vertical stack with:
-- A text field labeled "Name" with placeholder "Enter your full name"
-- A stepper labeled "Age" with placeholder "Your current age"
-- A toggle labeled "Active" with placeholder "Account is active"
+- A text field labeled "Name" with prompt "Enter your full name"
+- A stepper labeled "Age" bounded to `0..=120` with step `1`
+- A toggle labeled "Active"
 
 ## Core Concepts
 
@@ -85,10 +84,10 @@ The `FormBuilder` trait is the foundation of the form system. It maps Rust types
 
 The derive macro automatically implements `FormBuilder` by:
 
-1. **Converting field names to labels**: `user_name` → "User Name"
-2. **Extracting doc comments as placeholders**: `/// Enter email` becomes placeholder text
+1. **Converting field names to labels**: `user_name` → "User Name" (overridable with `#[form(label = "...")]`)
+2. **Applying explicit `#[form(...)]` field attributes**: `label`, `prompt`, `secure`, `range`, `step`, and `skip` (Rust `///` doc comments are ignored and never injected into UI)
 3. **Mapping field types to components**: Uses the table above
-4. **Arranging fields in a `VStack`**: Creates a vertical layout of all fields
+4. **Arranging non-skipped fields in a `VStack`**: Creates a vertical layout of all visible fields
 
 The macro requires the struct to have named fields and generates an implementation compatible with the `Project` trait for field-level reactive bindings.
 
@@ -186,15 +185,20 @@ Use `SecureField` for sensitive data with automatic memory zeroing:
 
 ```rust
 use waterui::prelude::*;
-use waterui_form::secure::{Secure, SecureField, secure};
+use waterui_form::secure::{ContentType, Secure, SubmitLabel, secure};
 
 fn password_form() -> impl View {
     let password = binding(Secure::default());
     let confirm = binding(Secure::default());
 
     vstack((
-        secure("Password", &password),
-        secure("Confirm Password", &confirm),
+        secure("Password", &password)
+            .prompt("At least 12 characters")
+            .content_type(ContentType::NewPassword)
+            .submit_label(SubmitLabel::Next),
+        secure("Confirm Password", &confirm)
+            .content_type(ContentType::NewPassword)
+            .submit_label(SubmitLabel::Done),
         button("Create Account").action(move || {
             let hash = password.snapshot().hash();
             tracing::debug!("Password hash: {}", hash);
@@ -224,7 +228,8 @@ fn validated_age() -> impl View {
 ```
 
 A control can be validated when it says which binding carries its value —
-the `Validatable` trait — which `TextField`, `Stepper` and `Slider` do.
+the `Validatable` trait — which `TextField`, `SecureField`, `Stepper`, `Slider`,
+`DatePicker`, and `Form` (`form(&binding)`) do.
 
 Validators can be combined:
 - `.and(other)` - both must succeed
@@ -241,8 +246,7 @@ Use the constructor that matches your binding type:
 
 ```rust
 use waterui::prelude::*;
-use waterui_form::picker::{DatePicker, DatePickerType};
-use jiff::civil::{Date, DateTime, Time};
+use waterui_form::picker::date::{Date, DateTime, Time};
 
 fn event_form() -> impl View {
     let event_date: Binding<Date> = binding(Date::new(2025, 6, 15).unwrap());
@@ -253,20 +257,16 @@ fn event_form() -> impl View {
         DatePicker::new("Date Only", &event_date).range(
             Date::new(2025, 1, 1).unwrap()..=Date::new(2025, 12, 31).unwrap(),
         ),
-        DatePicker::new("Time Only", &event_time)
-            .ty(DatePickerType::HourMinuteAndSecond),
-        DatePicker::new("Date & Time", &event_datetime)
-            .ty(DatePickerType::DateHourMinuteAndSecond),
+        DatePicker::new("Time Only", &event_time).seconds(),
+        DatePicker::new("Date & Time", &event_datetime).seconds(),
     ))
 }
 ```
 
-Available picker types:
-- `DatePickerType::Date` - Date only
-- `DatePickerType::HourAndMinute` - Time only (hour:minute)
-- `DatePickerType::HourMinuteAndSecond` - Time with seconds
-- `DatePickerType::DateHourAndMinute` - Date and time (default)
-- `DatePickerType::DateHourMinuteAndSecond` - Date and time with seconds
+Available presentation configurations follow the bound type:
+- `Date`: date only (`.range(RangeInclusive<Date>)`)
+- `Time`: hour/minute by default, or `.seconds()` / `.components(TimePickerComponents::HourMinuteAndSecond)`
+- `DateTime`: date + hour/minute by default, with `.seconds()`, `.date_only()`, `.time_only()`, or `.components(DateTimePickerComponents::*)`
 
 ### Calendar
 
@@ -274,16 +274,14 @@ Use `Calendar` for a month-grid calendar with single-date selection:
 
 ```rust
 use waterui::prelude::*;
-use waterui_form::Calendar;
 use jiff::civil::Date;
 
 fn trip_calendar() -> impl View {
     let trip_date: Binding<Date> = binding(Date::new(2025, 6, 15).unwrap());
-    let visible_month: Binding<Date> = binding(Date::new(2025, 6, 1).unwrap());
     let selected = trip_date.clone();
 
     vstack((
-        Calendar::new("Trip Date", &trip_date, &visible_month)
+        Calendar::new("Trip Date", &trip_date)
             .range(Date::new(2025, 1, 1).unwrap()..=Date::new(2025, 12, 31).unwrap()),
         text!("Selected date: {selected}"),
     ))
@@ -296,7 +294,6 @@ Use `ColorPicker` for platform-native color selection:
 
 ```rust
 use waterui::prelude::*;
-use waterui_form::picker::ColorPicker;
 use waterui::color::Color;
 
 fn theme_editor() -> impl View {
@@ -316,7 +313,6 @@ Use `MultiDatePicker` for selecting multiple dates:
 
 ```rust
 use waterui::prelude::*;
-use waterui_form::picker::multi_date::MultiDatePicker;
 use std::collections::BTreeSet;
 use jiff::civil::Date;
 
@@ -326,12 +322,9 @@ fn availability_calendar() -> impl View {
     let count = available_dates.clone().map(|dates| dates.len());
 
     vstack((
-        MultiDatePicker::new(
-            "Select Available Dates",
-            &available_dates,
-            &visible_month,
-        )
-        .range(Date::new(2025, 1, 1).unwrap()..=Date::new(2025, 12, 31).unwrap()),
+        MultiDatePicker::new("Select Available Dates", &available_dates)
+            .visible_month(&visible_month)
+            .range(Date::new(2025, 1, 1).unwrap()..=Date::new(2025, 12, 31).unwrap()),
         text!("Selected {count} dates"),
     ))
 }
@@ -353,14 +346,20 @@ struct TwoColumnForm {
 }
 
 impl FormBuilder for TwoColumnForm {
-    type View = AnyView;
+    type View<L: waterui_controls::LabelKind> = waterui::component::stack::HStack<((
+        waterui_controls::TextField<waterui_controls::TitleLabel>,
+        waterui_controls::TextField<waterui_controls::TitleLabel>,
+    ),)>;
 
-    fn view<L: IntoLabel>(binding: &Binding<Self>, _label: L, _placeholder: Str) -> Self::View {
+    fn view<M, L: IntoLabel<M>>(
+        binding: &Binding<Self>,
+        _label: L,
+    ) -> Self::View<L::Kind> {
         let projected = binding.project();
-        AnyView::new(hstack((
+        hstack((
             field("Left", &projected.left_field),
             field("Right", &projected.right_field),
-        )))
+        ))
     }
 }
 ```

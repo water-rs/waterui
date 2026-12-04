@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use waterui::animation::Animation;
 use waterui::graphics::color::{Blue, Color, Green, Grey, Red};
-use waterui::graphics::filtrate::filters;
+use waterui::graphics::filter_view::filters;
 use waterui::layout::frame::Frame;
 use waterui::prelude::*;
 use waterui::reactive::binding;
@@ -70,7 +70,7 @@ pub fn view() -> impl View {
         )),
         hstack((
             tile("Saturation", sample().saturation(0.25f32)),
-            tile("Hue rotation", sample().hue_rotation(90.0f32)),
+            tile("Hue rotation", sample().hue_rotation(Angle::degrees(90.0))),
             tile("Grayscale", sample().grayscale(0.6f32)),
         )),
         hstack((

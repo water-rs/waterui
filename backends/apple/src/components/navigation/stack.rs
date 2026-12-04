@@ -21,55 +21,44 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use cocoa_ui::{Retained, view};
-use waterui::Environment;
-use waterui::navigation::{
+#[cfg(target_os = "ios")]
+use waterui_backend_core::navigation::ResolvedNavigationView;
+use waterui_backend_core::navigation::{
     AnyNavigationTransition, CustomNavigationController, NativeNavigationTransition,
-    NavigationController, NavigationStack, NavigationTransaction, resolve_navigation_root,
+    NavigationController, NavigationStackLayout, NavigationTransaction,
 };
-use waterui_core::layout::{
-    LayoutError, ProposalSize, Rect, ResolvedExtent, Size, StretchAxis, SubView, ViewDimensions,
-};
+use waterui_core::{Environment, State};
 
-use crate::contract::{NativeLeaf, RenderContext};
-use crate::dispatch::Dispatcher;
+use super::Fill;
+use crate::contract::{Held, NativeLeaf, RenderContext};
 use crate::transition::ghost::Ghost;
 use crate::transition::live::{LiveChild, Removal};
 
-/// Installs the stack's claim on the dispatcher.
-pub fn install(dispatcher: &mut Dispatcher) {
-    dispatcher.register_native::<NavigationStack<(), ()>>(stack_leaf);
+/// The navigation stack realization.
+pub fn realize_navigation_stack(
+    value: NavigationStackLayout<Held>,
+    ctx: &RenderContext<'_>,
+) -> NativeLeaf {
+    stack_leaf(value, ctx)
 }
 
 /// The stack's leaf: a `NavigationController` is inserted into the child
 /// environment so `NavigationLink`/path bindings reach this driver, the
 /// deferred root resolves against that environment, and the platform
 /// driver is retained by the leaf's keep-alive.
-fn stack_leaf(stack: NavigationStack<(), ()>, ctx: &RenderContext<'_>) -> NativeLeaf {
+fn stack_leaf(stack: NavigationStackLayout<Held>, ctx: &RenderContext<'_>) -> NativeLeaf {
     let driver = Rc::new(platform::Stack::new(stack.transition_style().clone()));
     let erased: Rc<dyn Sink> = driver.clone();
     let mut env = ctx.env().clone();
     let controller = NavigationController::new(Receiver {
         driver: Rc::downgrade(&erased),
     });
-    env.insert(controller);
+    env.insert(State(controller));
     driver.prepare(ctx, env.clone());
-    let root = resolve_navigation_root(stack.into_inner(), &env);
+    let root = stack.resolve(&env);
     let mut leaf = driver.build(root);
     leaf.keep(driver);
     leaf
-}
-
-/// What roots a split column's `UINavigationController`: always a
-/// `NavigationView`, either already built or still to be resolved from a
-/// selected destination. A plain view (the empty-selection placeholder)
-/// cannot be expressed, so it can never reach [`resolve_navigation_root`].
-#[cfg(target_os = "ios")]
-pub(super) enum ColumnRoot {
-    /// A navigation page the caller built.
-    Resolved(Box<waterui::navigation::NavigationView>),
-    /// A selected destination, resolved once the column's controller is
-    /// installed in its environment.
-    Destination(waterui_backend_core::AnyView),
 }
 
 /// The split-column leaf: `content` renders as the root page of a fresh
@@ -80,7 +69,7 @@ pub(super) enum ColumnRoot {
 /// toolbar items — applies instead of drawing in-content.
 #[cfg(target_os = "ios")]
 pub(super) fn column_leaf(
-    content: ColumnRoot,
+    root: ResolvedNavigationView<Held>,
     ctx: &RenderContext<'_>,
 ) -> (
     NativeLeaf,
@@ -92,12 +81,8 @@ pub(super) fn column_leaf(
     let controller = NavigationController::new(Receiver {
         driver: Rc::downgrade(&erased),
     });
-    env.insert(controller);
-    driver.prepare(ctx, env.clone());
-    let root = match content {
-        ColumnRoot::Resolved(root) => *root,
-        ColumnRoot::Destination(destination) => resolve_navigation_root(destination, &env),
-    };
+    env.insert(State(controller));
+    driver.prepare(ctx, env);
     let mut leaf = driver.build(root);
     let nav = driver.nav();
     leaf.keep(driver);
@@ -107,7 +92,7 @@ pub(super) fn column_leaf(
 /// What each platform driver answers to transactions.
 pub(super) trait Sink {
     /// Applies one suffix-replacing transaction.
-    fn apply(&self, transaction: NavigationTransaction);
+    fn apply(&self, transaction: NavigationTransaction<Held>);
 }
 
 /// The controller side of the model-to-native handoff: transactions land
@@ -120,7 +105,9 @@ struct Receiver {
 }
 
 impl CustomNavigationController for Receiver {
-    fn apply(&mut self, transaction: NavigationTransaction) {
+    type Slot = Held;
+
+    fn apply(&mut self, transaction: NavigationTransaction<Held>) {
         if let Some(driver) = self.driver.upgrade() {
             driver.apply(transaction);
         }
@@ -183,30 +170,6 @@ fn retire_page(leaf: LiveChild, env: &Environment, ghosts: &Ghosts) {
     }
 }
 
-/// The stack's layout: fills its parent — a navigation container claims
-/// the whole space it is offered.
-#[derive(Debug)]
-struct Fill;
-
-impl SubView for Fill {
-    fn resolve_extent(
-        &self,
-        bounds: Rect,
-        proposal: ProposalSize,
-    ) -> Result<ResolvedExtent, LayoutError> {
-        ResolvedExtent::centred(bounds, self.measure(proposal).size)
-    }
-    fn measure(&self, _proposal: ProposalSize) -> ViewDimensions {
-        ViewDimensions::new(Size::new(0.0, 0.0))
-    }
-    fn stretch_axis(&self) -> StretchAxis {
-        StretchAxis::Both
-    }
-    fn priority(&self) -> i32 {
-        0
-    }
-}
-
 #[cfg(target_os = "ios")]
 mod platform {
     use alloc::rc::Rc;
@@ -218,27 +181,30 @@ mod platform {
     use cocoa_ui::MainThreadMarker;
     use cocoa_ui::Retained;
     use cocoa_ui::geometry::Rect as KitRect;
+    use cocoa_ui::objc2::MainThreadOnly as _;
     use cocoa_ui::objc2_ui_kit::UIBarButtonItem;
     use cocoa_ui::uikit::{
         HostView, LargeTitle, NavContentController, NavPage, NavSearch, bar_item,
     };
     use cocoa_ui::view;
-    use waterui::Environment;
-    use waterui::Str;
-    use waterui::navigation::{
+    use nami::Signal;
+    use waterui_backend_core::navigation::{
         AnyNavigationTransition, NativeNavigationTransition, NavigationController,
         NavigationDestinationState, NavigationSearch, NavigationTitleDisplayMode,
-        NavigationTransaction, NavigationTransactionId, NavigationView,
+        NavigationTransaction, NavigationTransactionId, ResolvedNavigationView, SlotBuilder,
     };
-    use waterui::reactive::Signal;
-    use waterui::resolve::Resolvable;
-    use waterui::theme::color::Foreground;
+    use waterui_controls::theme::color::Foreground;
+    use waterui_core::Environment;
+    use waterui_core::Str;
+    use waterui_core::resolve::Resolvable;
 
-    use crate::contract::{KeepAlive, NativeLeaf, RenderContext, Renderer};
+    use crate::contract::{Held, KeepAlive, NativeLeaf, RenderContext, Renderer};
     use crate::theme::platform_color;
     use crate::transition::live::LiveChild;
 
-    use super::super::bar::{BarItem, BarState, bar_item_frame, search_prompt};
+    use super::super::bar::{
+        BarItem, BarState, bar_item_frame, ios_suggestions_controller, search_prompt,
+    };
     use super::{Fill, Ghosts, Mount, Sink, is_claimed, page_transition, retire_page};
 
     /// A pending transaction: it completes when `UINavigationController`
@@ -250,7 +216,7 @@ mod platform {
         /// The depth that settles it.
         expected: usize,
         /// The states it removed — `popped` when it completes.
-        removed: Vec<Rc<RefCell<NavigationDestinationState>>>,
+        removed: Vec<(Rc<RefCell<NavigationDestinationState>>, Environment)>,
     }
 
     impl fmt::Debug for Pending {
@@ -276,6 +242,8 @@ mod platform {
         bar: BarState,
         /// The destination's reactive state.
         state: Rc<RefCell<NavigationDestinationState>>,
+        /// The environment this page and its handlers resolve under.
+        env: Environment,
         /// The transition this page arrives and leaves with.
         transition: NativeNavigationTransition,
         /// The entry's own watchers.
@@ -311,6 +279,9 @@ mod platform {
         /// Removal transitions in flight — the stack owns the ghosts of
         /// claimed pages a pop replaced, held until `on_complete` fires.
         ghosts: Ghosts,
+        /// Transactions emitted while `stack.resolve` attaches the path
+        /// subscription before `build` mounts the root page at index 0.
+        initial: RefCell<Option<Vec<NavigationTransaction<Held>>>>,
         /// The outstanding transaction, when any.
         pending: RefCell<Option<Pending>>,
         /// The main-thread proof.
@@ -342,6 +313,7 @@ mod platform {
                 transition,
                 pages: RefCell::new(Vec::new()),
                 ghosts: Ghosts::default(),
+                initial: RefCell::new(Some(Vec::new())),
                 pending: RefCell::new(None),
                 mtm: MainThreadMarker::new().expect("views resolve on the main thread"),
                 column: false,
@@ -354,14 +326,17 @@ mod platform {
             Self {
                 column: true,
                 ..Self::new(AnyNavigationTransition::new(
-                    waterui::navigation::navigation_transition::automatic(),
+                    waterui_backend_core::navigation::navigation_transition::automatic(),
                 ))
             }
         }
 
         /// The column's `UINavigationController`, once `build` ran.
         pub(super) fn nav(&self) -> Retained<cocoa_ui::uikit::NavigationController> {
-            self.nav.get().expect("built").clone()
+            self.nav
+                .get()
+                .expect("the stack is built before any callback that reads it")
+                .clone()
         }
 
         /// Captures the environment the children resolve against and the
@@ -369,22 +344,23 @@ mod platform {
         pub(super) fn prepare(&self, ctx: &RenderContext<'_>, env: Environment) {
             let _ = self.renderer.set(ctx.with_env(&env).renderer());
             let _ = self.model.set(
-                env.get::<NavigationController>()
-                    .expect("installed")
-                    .clone(),
+                env.extract::<NavigationController>()
+                    .expect("the NavigationStack installs its NavigationController in the environment before rendering"),
             );
             let _ = self.env.set(env);
         }
 
         /// The environment children render under.
         fn env(&self) -> &Environment {
-            self.env.get().expect("prepared")
+            self.env
+                .get()
+                .expect("`prepare` runs before any callback that reads the stack")
         }
 
         /// Renders the root page, installs the native controller's handlers
         /// and returns the stack's leaf.
-        pub(super) fn build(self: &Rc<Self>, root: NavigationView) -> NativeLeaf {
-            let root = self.make_entry(root, Mount::Root);
+        pub(super) fn build(self: &Rc<Self>, root: ResolvedNavigationView<Held>) -> NativeLeaf {
+            let root = self.make_entry(root, Mount::Root, None);
             let nav = cocoa_ui::uikit::NavigationController::new(self.mtm, &root.controller);
             nav.set_prefers_large_titles(true);
             let driver = Rc::downgrade(self);
@@ -407,6 +383,10 @@ mod platform {
             });
             self.pages.borrow_mut().push(Rc::new(root));
             let _ = self.nav.set(nav);
+            let initial = self.initial.borrow_mut().take().unwrap_or_default();
+            for transaction in initial {
+                self.apply_transaction(transaction, true);
+            }
             // A `UINavigationController` owns the bar and the scroll insets of
             // the content it hosts — `WuiSafeAreaManaging` in the baseline —
             // so the leaf reports it through a kit host and the window root
@@ -416,9 +396,9 @@ mod platform {
             let nav_view = self
                 .nav
                 .get()
-                .expect("installed")
+                .expect("the navigation controller is built before the host mounts it")
                 .view()
-                .expect("navigation view");
+                .expect("a navigation controller always has a view");
             view::add_subview(&host, &nav_view);
             host.set_primary_content_handler({
                 let nav_view = nav_view.clone();
@@ -441,11 +421,25 @@ mod platform {
         /// `controller.view` — through `LiveChild`, so a page-root
         /// `.transition(...)` is claimed by the stack (§5.5); `Bar`
         /// chrome applies on `navigationItem` as before.
-        fn make_entry(&self, mut view: NavigationView, mount: Mount) -> Entry {
-            let renderer = self.renderer.get().expect("prepared");
-            let ctx = renderer.context();
-            let leaf = ctx.render(core::mem::take(&mut view.content));
-            let bar = BarState::new(&mut view.bar, &ctx);
+        fn make_entry(
+            &self,
+            view: ResolvedNavigationView<Held>,
+            mount: Mount,
+            dismiss: Option<waterui_interaction::Dismiss>,
+        ) -> Entry {
+            let renderer = self
+                .renderer
+                .get()
+                .expect("`prepare` runs before any callback that reads the stack");
+            let entry_env = dismiss.map_or_else(
+                || self.env().clone(),
+                |dismiss| self.env().extending(waterui_core::State(dismiss)),
+            );
+            let entry_renderer = renderer.context().with_env(&entry_env).renderer();
+            let ctx = entry_renderer.context();
+            let (body, mut view) = view.split_content();
+            let leaf = ctx.realize(body);
+            let bar = BarState::new(view.bar_mut(), &ctx);
             let host = HostView::new(self.mtm, KitRect::ZERO);
             host.set_layout_handler(|host| {
                 let rect = view::bounds(host);
@@ -455,7 +449,7 @@ mod platform {
             });
             let controller = NavContentController::new(self.mtm, &host);
             let leaf = match mount {
-                Mount::Top => LiveChild::mount_inserted(leaf, &host, None, self.env()),
+                Mount::Top => LiveChild::mount_inserted(leaf, &host, None, &entry_env),
                 Mount::Root | Mount::Below => LiveChild::mount(leaf, &host, None),
             };
             // The page root is a transparent wrapper: the tab controller's
@@ -472,16 +466,23 @@ mod platform {
                 crate::primary_content::declared_scroll_view(controller.view()?.as_ref())
             });
             let root = matches!(mount, Mount::Root);
-            let state = Rc::new(RefCell::new(core::mem::take(&mut view.state)));
-            let transition = page_transition(view.transition.as_ref(), &self.transition);
+            let state = Rc::new(RefCell::new(view.take_state()));
+            let transition = page_transition(view.transition(), &self.transition);
             let mut keep = KeepAlive::default();
-            let mut page = self.nav_page(&bar, root, &mut keep, &state);
+            let mut page = self.nav_page(&bar, root, &controller, &mut keep, &state, &entry_env);
             if let Some(search) = bar.search.as_ref() {
-                page.search = Some(attach_search(search, ctx.env(), &controller, &mut keep));
+                page.search = Some(attach_search(
+                    search,
+                    bar.search_suggestions.as_ref(),
+                    &entry_env,
+                    &entry_renderer,
+                    &controller,
+                    &mut keep,
+                ));
             }
             page.hidden = bar.hidden.snapshot();
             controller.set_page(&page);
-            keep.bind(&Foreground.resolve(ctx.env()), {
+            keep.bind(&Foreground.resolve(&entry_env), {
                 let controller = controller.clone();
                 move |color| controller.set_title_color(&platform_color(&color))
             });
@@ -509,12 +510,12 @@ mod platform {
             }
             {
                 let appear_state = Rc::clone(&state);
-                let env = self.env().clone();
+                let env = entry_env.clone();
                 controller.set_appear_handler(move || {
                     appear_state.borrow_mut().appeared(&env);
                 });
                 let disappear_state = Rc::clone(&state);
-                let env = self.env().clone();
+                let env = entry_env.clone();
                 controller.set_disappear_handler(move || {
                     disappear_state.borrow_mut().disappeared(&env);
                 });
@@ -530,43 +531,51 @@ mod platform {
                 leaf: RefCell::new(Some(leaf)),
                 bar,
                 state,
+                env: entry_env,
                 transition,
                 keep,
             }
         }
 
         /// Assembles the `NavPage` record from a page's bar state —
-        /// title, principal, item buttons and large-title mode — plus
+        /// title, principal, item buttons and large-title mode — watches each
+        /// item's reactive visibility to refresh `controller`, and attaches
         /// the back affordance a non-root page carries.
         fn nav_page(
             &self,
             bar: &BarState,
             root: bool,
+            controller: &Retained<NavContentController>,
             keep: &mut KeepAlive,
             state: &Rc<RefCell<NavigationDestinationState>>,
+            entry_env: &Environment,
         ) -> NavPage {
+            let built_items = Rc::new(crate::components::navigation::BuiltBarItems::build(
+                bar,
+                keep,
+                |item, keep| self.button(item, keep),
+            ));
             let mut page = NavPage {
                 title: bar.title.text.clone().unwrap_or_default(),
+                title_view: built_items.visible_title_view(),
                 subtitle: bar.subtitle.text.clone(),
+                leading: built_items.visible_leading(),
+                trailing: built_items.visible_trailing(),
+                bottom: built_items.visible_bottom(),
                 ..NavPage::default()
             };
-            if let Some(principal) = bar.principal() {
-                page.title_view = Some(cocoa_ui::view::retain_base(principal.leaf.view()));
-            } else if bar.title.text.is_none() {
-                page.title_view = Some(cocoa_ui::view::retain_base(bar.title.leaf.view()));
-            }
-            page.leading = bar
-                .leading_items()
-                .map(|item| self.button(item, keep))
-                .collect();
-            page.trailing = bar
-                .trailing_items()
-                .map(|item| self.button(item, keep))
-                .collect();
-            page.bottom = bar
-                .bottom_items()
-                .map(|item| self.button(item, keep))
-                .collect();
+            built_items.watch_visibility(keep, {
+                let controller = controller.clone();
+                let built_items = Rc::clone(&built_items);
+                move || {
+                    let title_view = built_items.visible_title_view();
+                    let leading = built_items.visible_leading();
+                    let trailing = built_items.visible_trailing();
+                    let bottom = built_items.visible_bottom();
+                    controller.set_items(title_view.as_deref(), &leading, &trailing, &bottom);
+                }
+            });
+            keep.keep(built_items);
             page.large_title = match bar.display_mode {
                 NavigationTitleDisplayMode::Automatic => LargeTitle::Automatic,
                 NavigationTitleDisplayMode::Inline => LargeTitle::Inline,
@@ -580,8 +589,12 @@ mod platform {
             page.hides_back = root && !self.column;
             if !root {
                 let state = Rc::clone(state);
-                let env = self.env().clone();
-                let model = self.model.get().expect("prepared").clone();
+                let env = entry_env.clone();
+                let model = self
+                    .model
+                    .get()
+                    .expect("`prepare` runs before any callback that reads the stack")
+                    .clone();
                 page.on_back = Some(Rc::new(move || {
                     if state.borrow_mut().attempt_pop(&env) {
                         model.request_pop(1);
@@ -661,14 +674,16 @@ mod platform {
             let Some(pending) = self.pending.borrow_mut().take() else {
                 return;
             };
-            let model = self.model.get().expect("prepared");
+            let model = self
+                .model
+                .get()
+                .expect("`prepare` runs before any callback that reads the stack");
             if depth == pending.expected {
                 let _ = model.transition_completed(pending.id);
             } else {
                 let _ = model.transition_cancelled(pending.id);
             }
-            let env = self.env().clone();
-            for state in pending.removed {
+            for (state, env) in pending.removed {
                 state.borrow_mut().popped(&env);
             }
         }
@@ -684,12 +699,17 @@ mod platform {
                 .pages
                 .borrow()
                 .len()
-                .saturating_sub(self.nav.get().expect("built").viewControllers().count())
+                .saturating_sub(
+                    self.nav
+                        .get()
+                        .expect("the stack is built before any callback that reads it")
+                        .viewControllers()
+                        .count(),
+                )
                 .min(count);
             if count == 0 {
                 return;
             }
-            let env = self.env().clone();
             let popped: Vec<Rc<Entry>> = {
                 let pages = self.pages.borrow();
                 pages
@@ -699,11 +719,11 @@ mod platform {
                     .collect()
             };
             for entry in &popped {
-                entry.state.borrow_mut().popped(&env);
+                entry.state.borrow_mut().popped(&entry.env);
             }
             self.model
                 .get()
-                .expect("prepared")
+                .expect("`prepare` runs before any callback that reads the stack")
                 .complete_native_pop(count);
             let mut pages = self.pages.borrow_mut();
             let keep = pages.len().saturating_sub(count);
@@ -712,26 +732,21 @@ mod platform {
 
         /// The top page's pop verdict for the interactive gesture.
         fn top_attempt_pop(&self) -> bool {
-            let env = self.env().clone();
             self.pages
                 .borrow()
                 .last()
-                .is_none_or(|entry| entry.state.borrow_mut().attempt_pop(&env))
+                .is_none_or(|entry| entry.state.borrow_mut().attempt_pop(&entry.env))
         }
-    }
-
-    impl Sink for Stack {
-        fn apply(&self, transaction: NavigationTransaction) {
+        fn apply_transaction(&self, transaction: NavigationTransaction<Held>, initial_mount: bool) {
             // A superseded transaction is cancelled; its removed states
             // still hear `popped` — they are off the stack either way.
             if let Some(pending) = self.pending.borrow_mut().take() {
                 let _ = self
                     .model
                     .get()
-                    .expect("prepared")
+                    .expect("`prepare` runs before any callback that reads the stack")
                     .transition_cancelled(pending.id);
-                let env = self.env().clone();
-                for state in pending.removed {
+                for (state, env) in pending.removed {
                     state.borrow_mut().popped(&env);
                 }
             }
@@ -739,19 +754,21 @@ mod platform {
             let mut pages = self.pages.borrow_mut();
             let cut = prefix.min(pages.len());
             let removed: Vec<Rc<Entry>> = pages.split_off(cut);
-            let removed_states: Vec<Rc<RefCell<NavigationDestinationState>>> = removed
-                .iter()
-                .map(|entry| Rc::clone(&entry.state))
-                .collect();
+            let removed_states: Vec<(Rc<RefCell<NavigationDestinationState>>, Environment)> =
+                removed
+                    .iter()
+                    .map(|entry| (Rc::clone(&entry.state), entry.env.clone()))
+                    .collect();
             let inserted_count = transaction.inserted.len();
             let mut inserted = Vec::new();
-            for (index, builder) in transaction.inserted.into_iter().enumerate() {
-                let mount = if index + 1 == inserted_count {
+            for (index, mut builder) in transaction.inserted.into_iter().enumerate() {
+                let mount = if !initial_mount && index + 1 == inserted_count {
                     Mount::Top
                 } else {
                     Mount::Below
                 };
-                inserted.push(Rc::new(self.make_entry(builder.build(), mount)));
+                let dismiss = builder.take_dismiss();
+                inserted.push(Rc::new(self.make_entry(builder.build(), mount, dismiss)));
             }
             // A claimed top page — leaving or entering — replaces the
             // stack's own animation for this change (§5.5).
@@ -769,15 +786,21 @@ mod platform {
                     .borrow_mut()
                     .take()
                     .expect("a live page entry holds its child");
-                let nav = self.nav.get().expect("built");
-                let nav_view = nav.view().expect("nav view");
+                let nav = self
+                    .nav
+                    .get()
+                    .expect("the stack is built before any callback that reads it");
+                let nav_view = nav
+                    .view()
+                    .expect("a navigation controller always has a view");
                 let frame =
                     view::convert_rect(leaf.view(), view::bounds(leaf.view()), Some(&nav_view));
                 nav.insert_beneath_bars(leaf.view());
                 view::set_frame(leaf.view(), frame);
                 retire_page(leaf, self.env(), &self.ghosts);
             }
-            let animated = !claimed
+            let animated = !initial_mount
+                && !claimed
                 && inserted
                     .last()
                     .or_else(|| pages.last())
@@ -787,27 +810,63 @@ mod platform {
                 pages.iter().map(|entry| entry.controller.clone()).collect();
             self.nav
                 .get()
-                .expect("built")
+                .expect("the stack is built before any callback that reads it")
                 .set_pages(&controllers, animated);
-            *self.pending.borrow_mut() = Some(Pending {
-                id: transaction.id,
-                expected: pages.len(),
-                removed: removed_states,
-            });
+            if initial_mount {
+                let _ = self
+                    .model
+                    .get()
+                    .expect("`prepare` runs before any callback that reads the stack")
+                    .transition_completed(transaction.id);
+            } else {
+                *self.pending.borrow_mut() = Some(Pending {
+                    id: transaction.id,
+                    expected: pages.len(),
+                    removed: removed_states,
+                });
+            }
         }
     }
 
-    /// The page's search config plus the live bindings that keep the
-    /// drawer's text and placeholder signals flowing both ways.
+    impl Sink for Stack {
+        fn apply(&self, transaction: NavigationTransaction<Held>) {
+            if let Some(initial) = self.initial.borrow_mut().as_mut() {
+                initial.push(transaction);
+                return;
+            }
+            self.apply_transaction(transaction, false);
+        }
+    }
+
+    /// Installs `UISearchController` for `search`, keeping the search
+    /// drawer's text, placeholder, active state, submit action and suggestions
+    /// flowing both ways.
     fn attach_search(
         search: &NavigationSearch,
+        suggestions: Option<&SlotBuilder<Held>>,
         env: &Environment,
+        renderer: &Renderer,
         controller: &Retained<NavContentController>,
         keep: &mut KeepAlive,
     ) -> NavSearch {
+        let prompt = search_prompt(search, env);
+        let (results_host, sync_results) =
+            ios_suggestions_controller(controller.mtm(), None, suggestions, renderer, keep);
+        let results_view = results_host.as_ref().map(|host| view::retain_base(&**host));
+        if let Some(host) = results_host {
+            keep.keep(host);
+        }
+        let initial_active = search.active().is_some_and(Signal::snapshot);
+        if initial_active {
+            sync_results(true);
+        }
         let config = NavSearch {
-            placeholder: search_prompt(search, env).snapshot().to_plain().to_string(),
+            placeholder: prompt
+                .as_ref()
+                .map(|prompt| prompt.snapshot().to_plain().to_string()),
             text: search.text().snapshot().to_string(),
+            active: initial_active,
+            results_view,
             // `.automatic`: on iOS 26 a page pushed by a collapsed split
             // carries the field in the bottom toolbar, matching the
             // platform's own `.searchable` presentation; `Stacked` would
@@ -822,14 +881,42 @@ mod platform {
         controller.set_search_change_handler(move |text| {
             binding.set(Str::from(text));
         });
+        if let Some(on_submit) = search.on_submit().cloned() {
+            let env = env.clone();
+            controller.set_search_submit_handler(move || {
+                let _ = on_submit.call(&env);
+            });
+        }
+        controller.set_search_active_change_handler({
+            let active = search.active().cloned();
+            let sync_results = Rc::clone(&sync_results);
+            move |is_active| {
+                if let Some(active) = active.as_ref()
+                    && active.snapshot() != is_active
+                {
+                    active.set(is_active);
+                }
+                sync_results(is_active);
+            }
+        });
+        if let Some(active) = search.active().cloned() {
+            let target = controller.clone();
+            let sync_results = Rc::clone(&sync_results);
+            keep.bind(&active, move |is_active| {
+                target.set_search_active(is_active);
+                sync_results(is_active);
+            });
+        }
         let target = controller.clone();
         keep.bind(&search.text().clone(), move |text| {
             target.set_search_text(text.as_ref());
         });
-        let target = controller.clone();
-        keep.bind(&search_prompt(search, env), move |prompt| {
-            target.set_search_placeholder(&prompt.to_plain());
-        });
+        if let Some(prompt) = prompt {
+            let target = controller.clone();
+            keep.bind(&prompt, move |prompt| {
+                target.set_search_placeholder(Some(&prompt.to_plain()));
+            });
+        }
         config
     }
 }
@@ -850,19 +937,18 @@ mod platform {
     use cocoa_ui::geometry::Size as KitSize;
     use cocoa_ui::objc2_app_kit::{NSImage, NSView, NSWindowStyleMask};
     use cocoa_ui::view::{self, bounds, set_frame};
-    use waterui::Environment;
-    use waterui::Str;
-    use waterui::navigation::{
+    use nami::Signal;
+    use waterui_backend_core::navigation::{
         AnyNavigationTransition, NativeNavigationTransition, NavigationController,
-        NavigationDestinationState, NavigationTransaction, NavigationView,
+        NavigationDestinationState, NavigationTransaction, ResolvedNavigationView,
     };
-    use waterui::reactive::Signal;
+    use waterui_core::Environment;
     use waterui_core::layout::ProposalSize;
 
-    use crate::contract::{KeepAlive, NativeLeaf, RenderContext, Renderer};
+    use crate::contract::{Held, KeepAlive, NativeLeaf, RenderContext, Renderer};
     use crate::transition::live::LiveChild;
 
-    use super::super::bar::{BarItem, BarItemIcon, BarState, search_prompt};
+    use super::super::bar::{BarItem, BarItemIcon, BarState, bind_macos_search_field};
     use super::{Fill, Ghosts, Mount, Sink, is_claimed, page_transition, retire_page};
 
     /// One page on the stack.
@@ -877,6 +963,8 @@ mod platform {
         bar: BarState,
         /// The destination's reactive state.
         state: Rc<RefCell<NavigationDestinationState>>,
+        /// The environment this page and its handlers resolve under.
+        env: Environment,
         /// The transition this page arrives and leaves with.
         transition: NativeNavigationTransition,
         /// The entry's own watchers.
@@ -915,10 +1003,15 @@ mod platform {
         /// Removal transitions in flight — the stack owns the ghosts of
         /// claimed pages a pop replaced, held until `on_complete` fires.
         ghosts: Ghosts,
+        /// Transactions emitted while `stack.resolve` attaches the path
+        /// subscription before `build` mounts the root page at index 0.
+        initial: RefCell<Option<Vec<NavigationTransaction<Held>>>>,
         /// The window's toolbar coordinator, while a titled window hosts us.
         toolbar: RefCell<Option<Retained<WindowToolbar>>>,
         /// The search field published for the current top page.
         search_field: RefCell<Option<Retained<SearchField>>>,
+        /// Watchers and suggestion panel for the currently published search field.
+        keep_search: RefCell<KeepAlive>,
         /// Whether the stack currently owns its chrome — `false` inside a
         /// hidden tab page.
         chrome_active: Cell<bool>,
@@ -943,7 +1036,7 @@ mod platform {
     impl Stack {
         /// A driver holding the declared transition and its host view.
         pub(super) fn new(transition: AnyNavigationTransition) -> Self {
-            let mtm = cocoa_ui::MainThreadMarker::new().expect("main thread");
+            let mtm = cocoa_ui::MainThreadMarker::new().expect("views render on the main thread");
             Self {
                 env: OnceCell::new(),
                 renderer: OnceCell::new(),
@@ -952,8 +1045,10 @@ mod platform {
                 transition,
                 entries: RefCell::new(Vec::new()),
                 ghosts: Ghosts::default(),
+                initial: RefCell::new(Some(Vec::new())),
                 toolbar: RefCell::new(None),
                 search_field: RefCell::new(None),
+                keep_search: RefCell::new(KeepAlive::default()),
                 chrome_active: Cell::new(true),
                 top_view: Cell::new(None),
                 mtm,
@@ -962,24 +1057,26 @@ mod platform {
         }
 
         /// Captures the environment and render capability.
-        pub(super) fn prepare(&self, ctx: &RenderContext<'_>, env: Environment) {
+        pub(super) fn prepare(self: &Rc<Self>, ctx: &RenderContext<'_>, env: Environment) {
+            let _ = self.self_weak.set(Rc::downgrade(self));
             let _ = self.renderer.set(ctx.with_env(&env).renderer());
             let _ = self.model.set(
-                env.get::<NavigationController>()
-                    .expect("installed")
-                    .clone(),
+                env.extract::<NavigationController>()
+                    .expect("the NavigationStack installs its NavigationController in the environment before rendering"),
             );
             let _ = self.env.set(env);
         }
 
         /// The environment children render under.
         fn env(&self) -> &Environment {
-            self.env.get().expect("prepared")
+            self.env
+                .get()
+                .expect("`prepare` runs before any callback that reads the stack")
         }
 
         /// Builds the leaf: root entry pushed, layout/window/hidden
         /// handlers wired.
-        pub(super) fn build(self: &Rc<Self>, root: NavigationView) -> NativeLeaf {
+        pub(super) fn build(self: &Rc<Self>, root: ResolvedNavigationView<Held>) -> NativeLeaf {
             let _ = self.self_weak.set(Rc::downgrade(self));
             // The stack owns its pages' safe-area answer —
             // `WuiSafeAreaManaging` in the baseline — so the window root
@@ -999,9 +1096,16 @@ mod platform {
             self.host.set_hidden_handler(move |_host, hidden| {
                 driver.set_chrome_active(!hidden);
             });
-            let entry = self.make_entry(root, Mount::Root);
+            let entry = self.make_entry(root, Mount::Root, None);
             self.entries.borrow_mut().push(Rc::new(entry));
-            self.place_entries();
+            let initial = self.initial.borrow_mut().take().unwrap_or_default();
+            if initial.is_empty() {
+                self.place_entries();
+            } else {
+                for transaction in initial {
+                    self.apply_transaction(transaction, true);
+                }
+            }
             NativeLeaf::new(&*self.host, Fill)
         }
 
@@ -1009,14 +1113,28 @@ mod platform {
         /// view through `LiveChild`, so a page-root `.transition(...)`
         /// is claimed by the stack (§5.5); bar state and the hidden
         /// watcher republish chrome — `refreshChromeIfTop`.
-        fn make_entry(&self, mut view: NavigationView, mount: Mount) -> Entry {
-            let renderer = self.renderer.get().expect("prepared");
-            let ctx = renderer.context();
-            let leaf = ctx.render(core::mem::take(&mut view.content));
-            let bar = BarState::new(&mut view.bar, &ctx);
+        fn make_entry(
+            &self,
+            view: ResolvedNavigationView<Held>,
+            mount: Mount,
+            dismiss: Option<waterui_interaction::Dismiss>,
+        ) -> Entry {
+            let renderer = self
+                .renderer
+                .get()
+                .expect("`prepare` runs before any callback that reads the stack");
+            let entry_env = dismiss.map_or_else(
+                || self.env().clone(),
+                |dismiss| self.env().extending(waterui_core::State(dismiss)),
+            );
+            let entry_renderer = renderer.context().with_env(&entry_env).renderer();
+            let ctx = entry_renderer.context();
+            let (body, mut view) = view.split_content();
+            let leaf = ctx.realize(body);
+            let bar = BarState::new(view.bar_mut(), &ctx);
             let host = HostView::new(self.mtm, cocoa_ui::geometry::Rect::ZERO);
             let leaf = match mount {
-                Mount::Top => LiveChild::mount_inserted(leaf, &host, None, self.env()),
+                Mount::Top => LiveChild::mount_inserted(leaf, &host, None, &entry_env),
                 Mount::Root | Mount::Below => LiveChild::mount(leaf, &host, None),
             };
             crate::primary_content::forward_current(&host, |host| {
@@ -1034,22 +1152,53 @@ mod platform {
                     set_frame(&subview, context.content_frame(&subview));
                 }
             });
-            let state = Rc::new(RefCell::new(core::mem::take(&mut view.state)));
-            let transition = page_transition(view.transition.as_ref(), &self.transition);
+            let state = Rc::new(RefCell::new(view.take_state()));
+            let transition = page_transition(view.transition(), &self.transition);
             let mut keep = KeepAlive::default();
             {
-                let driver = self.self_weak.get().expect("built").clone();
+                let driver = self
+                    .self_weak
+                    .get()
+                    .expect("the stack is built before any callback that reads it")
+                    .clone();
                 keep.watch(&bar.hidden, move |_| {
                     if let Some(driver) = driver.upgrade() {
                         driver.publish();
                     }
                 });
+                for item in &bar.items {
+                    if let Some(visible) = &item.visible {
+                        let driver = self
+                            .self_weak
+                            .get()
+                            .expect("the stack is built before any callback that reads it")
+                            .clone();
+                        keep.watch(visible, move |_| {
+                            if let Some(driver) = driver.upgrade() {
+                                driver.publish();
+                            }
+                        });
+                    }
+                    if let Some(disabled) = &item.disabled {
+                        let driver = self
+                            .self_weak
+                            .get()
+                            .expect("the stack is built before any callback that reads it")
+                            .clone();
+                        keep.watch(disabled, move |_| {
+                            if let Some(driver) = driver.upgrade() {
+                                driver.publish();
+                            }
+                        });
+                    }
+                }
             }
             Entry {
                 view: host.into_super(),
                 leaf: RefCell::new(Some(leaf)),
                 bar,
                 state,
+                env: entry_env,
                 transition,
                 keep,
                 #[cfg(feature = "gpu_surface")]
@@ -1093,7 +1242,8 @@ mod platform {
             // A claimed top entry carries its own insertion — the stack's
             // fade is skipped for it (§5.5).
             let claimed_top = top.as_ref().is_some_and(|entry| is_claimed(&entry.leaf));
-            let fade = !claimed_top
+            let fade = previous_top.is_some()
+                && !claimed_top
                 && top
                     .as_ref()
                     .is_some_and(|entry| entry.transition == NativeNavigationTransition::Fade);
@@ -1137,7 +1287,6 @@ mod platform {
 
         /// `appear`/`disappear` on the top edge — `pageTransitions`.
         fn report_top_change(&self, previous: Option<usize>) {
-            let env = self.env().clone();
             let entries = self.entries.borrow();
             let current = entries
                 .last()
@@ -1150,14 +1299,14 @@ mod platform {
                             .iter()
                             .find(|entry| std::ptr::from_ref(&**entry) as usize == previous)
                     {
-                        old.state.borrow_mut().disappeared(&env);
+                        old.state.borrow_mut().disappeared(&old.env);
                     }
                     if let Some(current) = current
                         && let Some(new) = entries
                             .iter()
                             .find(|entry| std::ptr::from_ref(&**entry) as usize == current)
                     {
-                        new.state.borrow_mut().appeared(&env);
+                        new.state.borrow_mut().appeared(&new.env);
                     }
                 }
             }
@@ -1175,6 +1324,7 @@ mod platform {
             let withdraw = |stack: &Self| {
                 toolbar.clear_content(owner);
                 stack.search_field.replace(None);
+                *stack.keep_search.borrow_mut() = KeepAlive::default();
             };
             if !self.chrome_active.get() {
                 withdraw(self);
@@ -1197,8 +1347,12 @@ mod platform {
             };
             if content.shows_back {
                 let state = Rc::clone(&top.state);
-                let env = self.env().clone();
-                let model = self.model.get().expect("prepared").clone();
+                let env = top.env.clone();
+                let model = self
+                    .model
+                    .get()
+                    .expect("`prepare` runs before any callback that reads the stack")
+                    .clone();
                 content.on_back = Some(Rc::new(move || {
                     if state.borrow_mut().attempt_pop(&env) {
                         model.request_pop(1);
@@ -1221,22 +1375,27 @@ mod platform {
             });
             if let Some(search) = top.bar.search.as_ref() {
                 let field = SearchField::new(self.mtm);
-                field.set_placeholder(
-                    search_prompt(search, self.env())
-                        .snapshot()
-                        .to_plain()
-                        .as_ref(),
+                let mut keep_search = KeepAlive::default();
+                let renderer = self
+                    .renderer
+                    .get()
+                    .expect("`prepare` runs before any callback that reads the stack");
+                bind_macos_search_field(
+                    self.mtm,
+                    &field,
+                    search,
+                    top.bar.search_suggestions.as_ref(),
+                    renderer,
+                    &top.env,
+                    &mut keep_search,
                 );
-                field.set_text(search.text().snapshot().as_ref());
-                let binding = search.text().clone();
-                field.set_change_handler(move |field| {
-                    binding.set(Str::from(field.text()));
-                });
                 let source_id = std::ptr::from_ref(&**top) as usize;
                 self.search_field.replace(Some(field.clone()));
+                *self.keep_search.borrow_mut() = keep_search;
                 content.search = Some(HostedSearch { field, source_id });
             } else {
                 self.search_field.replace(None);
+                *self.keep_search.borrow_mut() = KeepAlive::default();
             }
             drop(entries);
             toolbar.set_content(content, owner);
@@ -1250,6 +1409,7 @@ mod platform {
             // The item's action comes from the button inside it, the way
             // `firstButton` informed `actionItem`.
             let button = first_button(item.leaf.view());
+            let enabled = !item.is_disabled() && button.as_ref().is_none_or(|b| b.isEnabled());
             let action = button.as_ref().map(|button| {
                 let button = button.clone();
                 Rc::new(move || {
@@ -1260,8 +1420,7 @@ mod platform {
             let label = item
                 .title
                 .as_ref()
-                .map(|title| title.snapshot().to_plain().to_string())
-                .unwrap_or_default();
+                .map_or_default(|title| title.snapshot().to_plain().to_string());
             match item.icon.as_ref() {
                 Some(BarItemIcon::System(name)) => ToolbarChild {
                     view: HostedItem {
@@ -1274,6 +1433,7 @@ mod platform {
                     ),
                     label,
                     action,
+                    enabled,
                 },
                 Some(BarItemIcon::View(icon)) => {
                     let size = measure(icon);
@@ -1289,6 +1449,7 @@ mod platform {
                         icon: Self::view_icon(self, entry, item, icon),
                         label,
                         action,
+                        enabled,
                     }
                 }
                 None => ToolbarChild {
@@ -1299,6 +1460,7 @@ mod platform {
                     icon: None,
                     label,
                     action,
+                    enabled,
                 },
             }
         }
@@ -1349,15 +1511,11 @@ mod platform {
                 jobs
             })
         }
-    }
-
-    impl Sink for Stack {
-        fn apply(&self, transaction: NavigationTransaction) {
+        fn apply_transaction(&self, transaction: NavigationTransaction<Held>, initial_mount: bool) {
             let prefix = transaction.retained_prefix.saturating_add(1);
             let mut entries = self.entries.borrow_mut();
             let cut = prefix.min(entries.len());
             let removed: Vec<Rc<Entry>> = entries.split_off(cut);
-            let env = self.env().clone();
             let last = removed.len().saturating_sub(1);
             for (index, entry) in removed.iter().enumerate() {
                 // Only the top page leaving ghosts: a claimed entry's
@@ -1374,16 +1532,17 @@ mod platform {
                     retire_page(leaf, self.env(), &self.ghosts);
                 }
                 cocoa_ui::view::remove_from_superview(&entry.view);
-                entry.state.borrow_mut().popped(&env);
+                entry.state.borrow_mut().popped(&entry.env);
             }
             let inserted_count = transaction.inserted.len();
-            for (index, builder) in transaction.inserted.into_iter().enumerate() {
-                let mount = if index + 1 == inserted_count {
+            for (index, mut builder) in transaction.inserted.into_iter().enumerate() {
+                let mount = if !initial_mount && index + 1 == inserted_count {
                     Mount::Top
                 } else {
                     Mount::Below
                 };
-                entries.push(Rc::new(self.make_entry(builder.build(), mount)));
+                let dismiss = builder.take_dismiss();
+                entries.push(Rc::new(self.make_entry(builder.build(), mount, dismiss)));
             }
             drop(entries);
             self.place_entries();
@@ -1392,8 +1551,18 @@ mod platform {
             let _ = self
                 .model
                 .get()
-                .expect("prepared")
+                .expect("`prepare` runs before any callback that reads the stack")
                 .transition_completed(transaction.id);
+        }
+    }
+
+    impl Sink for Stack {
+        fn apply(&self, transaction: NavigationTransaction<Held>) {
+            if let Some(initial) = self.initial.borrow_mut().as_mut() {
+                initial.push(transaction);
+                return;
+            }
+            self.apply_transaction(transaction, false);
         }
     }
 
@@ -1408,5 +1577,102 @@ mod platform {
             })
             .size;
         KitSize::new(f64::from(size.width), f64::from(size.height))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::format;
+    use alloc::rc::Rc;
+    use alloc::vec::Vec;
+    use core::cell::RefCell;
+
+    use waterui_backend_core::navigation::{
+        IntoNavigationStackLayout as _, NavigationController, NavigationPath, NavigationStack,
+        NavigationTransaction, NavigationView,
+    };
+    use waterui_core::{Environment, State};
+    use waterui_text::text;
+
+    use super::{Held, Receiver, Sink};
+
+    struct TestSink {
+        initial: RefCell<Option<Vec<NavigationTransaction<Held>>>>,
+        applied: RefCell<Vec<(bool, usize, usize)>>,
+    }
+
+    impl TestSink {
+        const fn new() -> Self {
+            Self {
+                initial: RefCell::new(Some(Vec::new())),
+                applied: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn finish_root_mount(&self) {
+            let queued = self.initial.borrow_mut().take().unwrap_or_default();
+            for transaction in queued {
+                self.record(&transaction, true);
+            }
+        }
+
+        fn record(&self, transaction: &NavigationTransaction<Held>, initial_mount: bool) {
+            self.applied.borrow_mut().push((
+                initial_mount,
+                transaction.retained_prefix,
+                transaction.inserted.len(),
+            ));
+        }
+    }
+
+    impl Sink for TestSink {
+        fn apply(&self, transaction: NavigationTransaction<Held>) {
+            if let Some(initial) = self.initial.borrow_mut().as_mut() {
+                initial.push(transaction);
+                return;
+            }
+            self.record(&transaction, false);
+        }
+    }
+
+    #[test]
+    fn prepopulated_navigation_path_defers_initial_transaction_until_root_mounts() {
+        let sink = Rc::new(TestSink::new());
+        let erased: Rc<dyn Sink> = sink.clone();
+        let mut env = Environment::new();
+        env.insert(State(NavigationController::new(Receiver {
+            driver: Rc::downgrade(&erased),
+        })));
+
+        let path = NavigationPath::<i32>::new();
+        path.push(1_i32);
+        path.push(2_i32);
+
+        let stack =
+            NavigationStack::with_path(path.clone(), NavigationView::new("Root", text("Root")))
+                .destination(|route: i32| {
+                    NavigationView::new(format!("Page {route}"), text(format!("Page {route}")))
+                })
+                .into_layout::<Held>();
+
+        let _root = stack.resolve(&env);
+        assert!(
+            sink.applied.borrow().is_empty(),
+            "initial path transaction stays buffered until the root entry mounts"
+        );
+
+        sink.finish_root_mount();
+        assert_eq!(
+            *sink.applied.borrow(),
+            alloc::vec![(true, 0, 2)],
+            "draining after root mount applies the two pre-populated pages as an initial mount"
+        );
+
+        path.push(3_i32);
+        assert_eq!(
+            *sink.applied.borrow(),
+            alloc::vec![(true, 0, 2), (false, 2, 1)],
+            "subsequent path mutations apply immediately against the mounted stack"
+        );
     }
 }

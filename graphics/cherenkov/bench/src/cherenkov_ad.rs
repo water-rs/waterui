@@ -32,7 +32,8 @@ use kurbo::{Affine, BezPath, Circle, Ellipse, Line, Rect, RoundedRect, Vec2};
 
 use crate::convert::AnchorLayer as _;
 use crate::convert::{
-    self, Blobs, Op, ShapeKind, engine_blend, group_op, op, shape_kind, text_op, working,
+    self, Blobs, Op, ShapeKind, engine_blend, engine_blend_space, group_op, op, shape_kind,
+    text_op, working,
 };
 use crate::memory::{
     AdapterMemory, EngineBytes, Reading, wgpu_allocator, wgpu_metal_allocated_bytes,
@@ -410,6 +411,20 @@ fn record_ops_static(c: &mut cherenkov::Recorder, ops: &[Op], live: &[LiveRun]) 
     }
 }
 
+/// Records [`record_ops_static`]'s content under the frame's drift, when it
+/// has one.
+fn record_ops_drifted(
+    c: &mut cherenkov::Recorder,
+    ops: &[Op],
+    live: &[LiveRun],
+    drift: Option<kurbo::Affine>,
+) {
+    match drift {
+        Some(drift) => c.transform(Fixed(drift), |c| record_ops_static(c, ops, live)),
+        None => record_ops_static(c, ops, live),
+    }
+}
+
 /// Records `ops` with `live` slot bindings and `motions` animated paint
 /// bindings, reached only on scenes that carry motions.
 #[expect(
@@ -472,6 +487,8 @@ struct PrepLayer {
     opacity: f64,
     /// Blend onto the parent.
     blend: cherenkov::BlendMode,
+    /// The space the layer composites in.
+    blend_space: Option<cherenkov::BlendSpace>,
     /// Registered layer filter.
     filter: Option<cherenkov::Filter>,
     /// Scroll offset applied to content and children.
@@ -521,21 +538,90 @@ impl convert::AnchorLayer<Gpu> for ContentLayer {
 }
 
 /// `cherenkov-gpu` adapter.
-pub struct Cherenkov {
+pub type Cherenkov = Adapter<false>;
+
+/// The same scene adapter recording immutable pictures for cache measurements.
+pub type PictureCache = Adapter<true>;
+
+/// Zero-allocation wake signal used only while waiting for asynchronous native
+/// filter pipeline setup to complete before offscreen readback.
+struct FilterWake {
+    waiting: std::sync::atomic::AtomicBool,
+    woken: std::sync::atomic::AtomicBool,
+    lock: std::sync::Mutex<()>,
+    cv: std::sync::Condvar,
+}
+
+impl FilterWake {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            waiting: std::sync::atomic::AtomicBool::new(false),
+            woken: std::sync::atomic::AtomicBool::new(false),
+            lock: std::sync::Mutex::new(()),
+            cv: std::sync::Condvar::new(),
+        })
+    }
+
+    #[inline]
+    fn notify(&self) {
+        use std::sync::atomic::Ordering;
+        if !self.waiting.load(Ordering::Acquire) {
+            return;
+        }
+        self.notify_slow();
+    }
+
+    #[cold]
+    fn notify_slow(&self) {
+        use std::sync::atomic::Ordering;
+        let _guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.woken.store(true, Ordering::Release);
+        self.cv.notify_one();
+    }
+
+    #[cold]
+    fn wait_timeout(&self, timeout: std::time::Duration) {
+        use std::sync::atomic::Ordering;
+        let mut guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.woken.swap(false, Ordering::AcqRel) {
+            let _ = self.cv.wait_timeout(guard, timeout);
+            guard = self
+                .lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.woken.store(false, Ordering::Release);
+        }
+        drop(guard);
+    }
+}
+
+/// Recording policy is selected at compile time so the direct adapter's
+/// measured recording path has no runtime mode dispatch.
+pub struct Adapter<const PICTURES: bool> {
     info: EngineInfo,
     engine: GpuEngine<Gpu>,
     shared_device: SharedDevice,
     surface: Option<Surface<Gpu>>,
+    /// Zero-allocation wake signal for asynchronous native filter setup.
+    filter_wake: Option<std::sync::Arc<FilterWake>>,
     /// Registered fonts per `(blob hash, face index)`.
     fonts: HashMap<(ResourceHash, u32), cherenkov::Font>,
-    /// Registered images per (blob hash, declared encoding).
-    images: HashMap<(ResourceHash, ImageEncoding), cherenkov::ImageId>,
-    /// The `Image` handles keeping `images` registered.
+    /// Registered images per (blob hash, declared encoding), shader paints
+    /// and backdrop shaders.
+    resources: convert::PaintResources,
+    /// The `Image` handles keeping `resources.images` registered.
     image_handles: Vec<ImageHandle>,
     /// Registered filters referenced by prepared layers.
     filter_handles: Vec<cherenkov::Filter>,
     /// Layers holding recorded content, in draw order.
     content_layers: Vec<ContentLayer>,
+    pictures: Vec<cherenkov::Picture>,
     /// Whether any layer carries a `motion`.
     has_motion: bool,
     /// Whether the motion commits have been sent (first encode).
@@ -581,6 +667,9 @@ struct Present {
     destination: Option<wgpu::Texture>,
     /// The scene's declared display headroom for `read`'s present pass.
     headroom: f32,
+    /// The space the prepared surface stores, which the present pass
+    /// decodes from.
+    storage: cherenkov::BlendSpace,
 }
 
 /// The destination texture format of a `--present` kind.
@@ -806,10 +895,13 @@ impl Present {
             .as_ref()
             .ok_or_else(|| BenchError::Engine("present before prepare".into()))?;
         let destination = self.destination.as_ref().expect("set at prepare");
-        self.presenter.texture(
+        self.presenter.texture_in(
             &shared.device,
             &shared.queue,
-            &source.create_view(&wgpu::TextureViewDescriptor::default()),
+            (
+                &source.create_view(&wgpu::TextureViewDescriptor::default()),
+                self.storage,
+            ),
             TextureOutput {
                 texture: destination,
                 color: present_color(self.kind),
@@ -860,6 +952,7 @@ fn cherenkov_features() -> Vec<Feature> {
         Feature::MeshGradient,
         Feature::Image,
         Feature::ImagePaint,
+        Feature::ShaderPaint,
         Feature::ExtendNone,
         // Display P3 PNGs upload verbatim; the `Rgba16F` path carries the
         // linear primaries as well.
@@ -874,8 +967,10 @@ fn cherenkov_features() -> Vec<Feature> {
         Feature::BackdropBlur,
         Feature::BackdropColorMatrix,
         Feature::BackdropEffect,
+        Feature::BackdropShader,
         Feature::BackdropScale,
         Feature::BackdropLevels,
+        Feature::BackdropGaussianPyramid,
         Feature::BackdropAnchor,
         Feature::BackdropUnion,
         Feature::BackdropOuter,
@@ -896,22 +991,23 @@ fn cherenkov_features() -> Vec<Feature> {
 
 /// The scene [`Feature`] a render-time unsupported name maps back to.
 ///
-/// `shader-paint` and `mesh-gradient` have no scene feature of their own;
-/// they report the nearest declared one (`Fill`) while the `api` string
-/// names the real construct.
+/// `mesh-gradient` has no render-time feature of its own; it reports the
+/// nearest declared one (`Fill`) while the `api` string names the real
+/// construct.
 fn unsupported_feature(u: &str) -> Feature {
     match u {
         "filter" => Feature::Filter,
+        "shader-paint" => Feature::ShaderPaint,
+        "backdrop-shader" => Feature::BackdropShader,
         "path" | "path-clip-too-large" => Feature::Path,
         "sweep-gradient" => Feature::SweepGradient,
         "stroke-dash" => Feature::StrokeDash,
         "glyph-stroke" | "color-font" => Feature::Glyphs,
         "glyph-transform" => Feature::GlyphTransform,
         "shadow" => Feature::Shadow,
-        "backdrop-unclipped"
-        | "backdrop-footprint"
-        | "backdrop-effect-sdf-path"
-        | "backdrop-shader" => Feature::Backdrop,
+        "backdrop-unclipped" | "backdrop-footprint" | "backdrop-effect-sdf-path" => {
+            Feature::Backdrop
+        }
         "backdrop-member-before-anchor" | "backdrop-member-outside-anchor-canvas" => {
             Feature::BackdropAnchor
         }
@@ -1147,33 +1243,21 @@ fn register_image(
     Ok(())
 }
 
-/// Registers every image referenced by draws or image paints in `layer`.
+/// Registers every image referenced by draws or image paints in `layer`,
+/// every shader paint, and every backdrop shader effect.
 fn register_images(
-    images: &mut HashMap<(ResourceHash, ImageEncoding), cherenkov::ImageId>,
+    resources: &mut convert::PaintResources,
     handles: &mut Vec<ImageHandle>,
     engine: &GpuEngine<Gpu>,
     layer: &SceneLayer,
     blobs: &Blobs,
 ) -> Result<(), BenchError> {
+    convert::register_backdrop_shader(resources, engine, layer)?;
     for item in &layer.items {
         match item {
-            Item::Layer(l) => register_images(images, handles, engine, l, blobs)?,
-            Item::Group(g) => register_group_images(images, handles, engine, g, blobs)?,
-            Item::Draw(SceneDraw::Image {
-                image, encoding, ..
-            }) => {
-                register_image(images, handles, engine, image, *encoding, blobs)?;
-            }
-            Item::Draw(d) => {
-                let paint = match d {
-                    SceneDraw::Fill { paint, .. } | SceneDraw::Stroke { paint, .. } => Some(paint),
-                    SceneDraw::Glyphs(run) => Some(&run.paint),
-                    _ => None,
-                };
-                if let Some(p) = paint.and_then(crate::convert::image_paint) {
-                    register_image(images, handles, engine, &p.image, p.encoding, blobs)?;
-                }
-            }
+            Item::Layer(l) => register_images(resources, handles, engine, l, blobs)?,
+            Item::Group(g) => register_group_images(resources, handles, engine, g, blobs)?,
+            Item::Draw(d) => register_draw(resources, handles, engine, d, blobs)?,
         }
     }
     Ok(())
@@ -1181,7 +1265,7 @@ fn register_images(
 
 /// [`register_images`] over a group's member list.
 fn register_group_images(
-    images: &mut HashMap<(ResourceHash, ImageEncoding), cherenkov::ImageId>,
+    resources: &mut convert::PaintResources,
     handles: &mut Vec<ImageHandle>,
     engine: &GpuEngine<Gpu>,
     group: &cherenkov_scene::Group,
@@ -1189,25 +1273,35 @@ fn register_group_images(
 ) -> Result<(), BenchError> {
     for item in &group.items {
         match item {
-            GroupItem::Group(g) => register_group_images(images, handles, engine, g, blobs)?,
-            GroupItem::Draw(SceneDraw::Image {
-                image, encoding, ..
-            }) => {
-                register_image(images, handles, engine, image, *encoding, blobs)?;
-            }
-            GroupItem::Draw(d) => {
-                let paint = match d {
-                    SceneDraw::Fill { paint, .. } | SceneDraw::Stroke { paint, .. } => Some(paint),
-                    SceneDraw::Glyphs(run) => Some(&run.paint),
-                    _ => None,
-                };
-                if let Some(p) = paint.and_then(crate::convert::image_paint) {
-                    register_image(images, handles, engine, &p.image, p.encoding, blobs)?;
-                }
-            }
+            GroupItem::Group(g) => register_group_images(resources, handles, engine, g, blobs)?,
+            GroupItem::Draw(d) => register_draw(resources, handles, engine, d, blobs)?,
         }
     }
     Ok(())
+}
+
+/// [`register_images`] for one draw: its image, or its paint's image or
+/// shader.
+fn register_draw(
+    resources: &mut convert::PaintResources,
+    handles: &mut Vec<ImageHandle>,
+    engine: &GpuEngine<Gpu>,
+    draw: &SceneDraw,
+    blobs: &Blobs,
+) -> Result<(), BenchError> {
+    let images = &mut resources.images;
+    let paint = match draw {
+        SceneDraw::Image {
+            image, encoding, ..
+        } => return register_image(images, handles, engine, image, *encoding, blobs),
+        SceneDraw::Fill { paint, .. } | SceneDraw::Stroke { paint, .. } => paint,
+        SceneDraw::Glyphs(run) => &run.paint,
+        SceneDraw::Shadow { .. } => return Ok(()),
+    };
+    if let Some(p) = crate::convert::image_paint(paint) {
+        register_image(images, handles, engine, &p.image, p.encoding, blobs)?;
+    }
+    convert::register_shader_paint(resources, engine, paint)
 }
 
 #[expect(
@@ -1231,6 +1325,9 @@ fn register_filter(
             engine.filter(filters::GaussianBlur::new(*sigma as f32))
         }
         LayerFilter::BoxBlur { radius } => engine.filter(filters::Blur(*radius as f32)),
+        LayerFilter::Convolution3x3 { kernel } => {
+            engine.filter(filters::Convolution3x3(kernel.map(|v| v as f32)))
+        }
         LayerFilter::OverscrollStretch {
             frame,
             size,
@@ -1282,7 +1379,7 @@ fn prep_layer(
     layer: &SceneLayer,
     engine: &GpuEngine<Gpu>,
     fonts: &HashMap<(ResourceHash, u32), cherenkov::Font>,
-    images: &HashMap<(ResourceHash, ImageEncoding), cherenkov::ImageId>,
+    resources: &convert::PaintResources,
     blobs: &Blobs,
 ) -> Result<PrepLayer, BenchError> {
     // The engine draws a layer's content before its children, so the draws
@@ -1306,6 +1403,7 @@ fn prep_layer(
             .map(|shape| shape_kind(shape, cherenkov::FillRule::NonZero)),
         opacity: layer.opacity,
         blend: engine_blend(layer.blend),
+        blend_space: layer.blend_space.map(engine_blend_space),
         filter: layer
             .filter
             .as_deref()
@@ -1317,7 +1415,7 @@ fn prep_layer(
         backdrop_effect: layer
             .backdrop_effect
             .as_ref()
-            .map(crate::convert::backdrop_effect)
+            .map(|spec| crate::convert::backdrop_effect(spec, resources))
             .transpose()?,
         id: layer.id.map(std::num::NonZeroU32::get),
         backdrop_outer: match layer.backdrop {
@@ -1343,16 +1441,16 @@ fn prep_layer(
     if let Some(text) = &layer.text {
         prep.own
             .ops
-            .push(text_op(text, fonts, images, blobs, &FRONT)?);
+            .push(text_op(text, fonts, resources, blobs, &FRONT)?);
         return Ok(prep);
     }
     if own {
         for (index, item) in layer.items.iter().enumerate() {
             match item {
                 Item::Layer(l) => prep.items.push(PrepItem::Layer(Box::new(prep_layer(
-                    l, engine, fonts, images, blobs,
+                    l, engine, fonts, resources, blobs,
                 )?))),
-                _ => prep_run_item(&mut prep.own, engine, layer, index, fonts, images, blobs)?,
+                _ => prep_run_item(&mut prep.own, engine, layer, index, fonts, resources, blobs)?,
             }
         }
     } else {
@@ -1367,10 +1465,10 @@ fn prep_layer(
                         )));
                     }
                     prep.items.push(PrepItem::Layer(Box::new(prep_layer(
-                        l, engine, fonts, images, blobs,
+                        l, engine, fonts, resources, blobs,
                     )?)));
                 }
-                _ => prep_run_item(&mut run, engine, layer, index, fonts, images, blobs)?,
+                _ => prep_run_item(&mut run, engine, layer, index, fonts, resources, blobs)?,
             }
         }
         if !run.ops.is_empty() {
@@ -1389,24 +1487,25 @@ fn prep_run_item(
     layer: &SceneLayer,
     index: usize,
     fonts: &HashMap<(ResourceHash, u32), cherenkov::Font>,
-    images: &HashMap<(ResourceHash, ImageEncoding), cherenkov::ImageId>,
+    resources: &convert::PaintResources,
     blobs: &Blobs,
 ) -> Result<(), BenchError> {
     match &layer.items[index] {
         Item::Draw(d) => {
-            run.ops.push(op(d, fonts, images, blobs, &FRONT)?);
+            run.ops.push(op(d, fonts, resources, blobs, &FRONT)?);
             let position = run.ops.len() - 1;
-            if let Some(live) = live_run(layer, index, position, fonts, images, blobs)? {
+            if let Some(live) = live_run(layer, index, position, fonts, resources, blobs)? {
                 run.live.push(live);
             }
-            if let Some(motion) = paint_motion(layer, index, position, &run.ops[position], images)?
+            if let Some(motion) =
+                paint_motion(layer, index, position, &run.ops[position], resources)?
             {
                 run.motions.push(motion);
             }
         }
         Item::Group(g) => {
             let filters = &mut run.filters;
-            let op = group_op(g, fonts, images, blobs, &FRONT, &mut |filter| {
+            let op = group_op(g, fonts, resources, blobs, &FRONT, &mut |filter| {
                 let filter = register_filter(engine, filter, blobs)?;
                 let id = filter.id();
                 filters.push(filter);
@@ -1428,7 +1527,7 @@ fn paint_motion(
     index: usize,
     position: usize,
     op: &Op,
-    images: &HashMap<(ResourceHash, ImageEncoding), cherenkov::ImageId>,
+    resources: &convert::PaintResources,
 ) -> Result<Option<PaintMotion>, BenchError> {
     let Some(Motion::Paint {
         item,
@@ -1453,7 +1552,7 @@ fn paint_motion(
     };
     Ok(Some(PaintMotion {
         index: position,
-        binding: nami::binding(convert::front_paint(from.as_ref(), images, &FRONT)?),
+        binding: nami::binding(convert::front_paint(from.as_ref(), resources, &FRONT)?),
         target,
         animation: motion_animation(*animation),
     }))
@@ -1468,7 +1567,7 @@ fn live_run(
     index: usize,
     position: usize,
     fonts: &HashMap<(ResourceHash, u32), cherenkov::Font>,
-    images: &HashMap<(ResourceHash, ImageEncoding), cherenkov::ImageId>,
+    resources: &convert::PaintResources,
     blobs: &Blobs,
 ) -> Result<Option<LiveRun>, BenchError> {
     let Some(entry) = layer.live.iter().find(|live| live.item == index) else {
@@ -1480,12 +1579,12 @@ fn live_run(
         ));
     }
     let kind = std::mem::discriminant(&match &layer.items[index] {
-        Item::Draw(d) => op(d, fonts, images, blobs, &FRONT)?,
+        Item::Draw(d) => op(d, fonts, resources, blobs, &FRONT)?,
         Item::Layer(_) | Item::Group(_) => unreachable!("checked above"),
     });
     let mut frames = Vec::with_capacity(entry.frames.len());
     for draw in &entry.frames {
-        let op = op(draw, fonts, images, blobs, &FRONT)?;
+        let op = op(draw, fonts, resources, blobs, &FRONT)?;
         if std::mem::discriminant(&op) != kind {
             return Err(BenchError::Engine(
                 "cherenkov: a live frame is not the item's draw variant".into(),
@@ -1529,6 +1628,11 @@ fn build_layer(
         edit.scroll_offset(prep.scroll_offset);
         edit.opacity(prep.opacity as f32);
         edit.blend(prep.blend);
+        if let Some(space) = prep.blend_space {
+            edit.blend_space(space);
+        } else {
+            edit.clear_blend_space();
+        }
         if let Some(filter) = &prep.filter {
             edit.filter(filter.id());
         }
@@ -1676,7 +1780,7 @@ fn composition_sample(reports: &[cherenkov_gpu::composition::FrameReport]) -> cr
 }
 
 /// The engine, device and prepared scene state do not format.
-impl std::fmt::Debug for Cherenkov {
+impl<const PICTURES: bool> std::fmt::Debug for Adapter<PICTURES> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Cherenkov")
             .field("info", &self.info)
@@ -1684,9 +1788,13 @@ impl std::fmt::Debug for Cherenkov {
     }
 }
 
-impl Cherenkov {
+impl<const PICTURES: bool> Adapter<PICTURES> {
     /// Adapter key.
-    pub const NAME: &'static str = "cherenkov";
+    pub const NAME: &'static str = if PICTURES {
+        "cherenkov-picture"
+    } else {
+        "cherenkov"
+    };
 
     /// Creates the adapter, initializing the GPU engine.
     ///
@@ -1720,6 +1828,38 @@ impl Cherenkov {
         if let Some(sink) = &self.alloc_diag {
             sink.teardown(&self.shared_device.device);
         }
+    }
+
+    /// Creates the offscreen or presentation-backed surface for `size`.
+    fn create_surface(&mut self, size: (u32, u32)) -> Result<Surface<Gpu>, BenchError> {
+        let filter_wake = FilterWake::new();
+        let wake_handle = std::sync::Arc::clone(&filter_wake);
+        let wake = move || wake_handle.notify();
+        let surface = match self.present.as_deref_mut() {
+            Some(present) => {
+                let (target, textures) = TextureTarget::new(size);
+                let surface = self
+                    .engine
+                    .surface(target, wake)
+                    .map_err(|e| BenchError::Gpu(format!("cherenkov surface: {e}")))?;
+                present.source =
+                    Some(textures.try_recv().map_err(|e| {
+                        BenchError::Engine(format!("cherenkov texture target: {e}"))
+                    })?);
+                present.destination = Some(present_target(
+                    &self.shared_device.device,
+                    size,
+                    present.kind,
+                ));
+                surface
+            }
+            None => self
+                .engine
+                .surface(Offscreen::new(size, OffscreenFormat::LinearF16), wake)
+                .map_err(|e| BenchError::Gpu(format!("cherenkov surface: {e}")))?,
+        };
+        self.filter_wake = Some(filter_wake);
+        Ok(surface)
     }
 
     fn make(
@@ -1759,18 +1899,23 @@ impl Cherenkov {
                 precision: "analytic f32 quad instances; f16 working-space target",
                 route: "wgpu (gpu slice)",
                 color_note: "premultiplied linear Display P3 end to end; HDR channels unclamped",
-                encode_scope: "records `cherenkov::Content` calls (fill/stroke/shadow/glyphs) \
-                               against fonts and the layer tree prepared once",
+                encode_scope: if PICTURES {
+                    "records immutable pictures on first use and live-content changes; records picture placements on drift frames, with fonts and layers prepared once"
+                } else {
+                    "records `cherenkov::Content` calls (fill/stroke/shadow/glyphs) against fonts and the layer tree prepared once"
+                },
             },
             engine,
             shared_device,
             surface: None,
+            filter_wake: None,
             timings: Timings::default(),
             fonts: HashMap::new(),
-            images: HashMap::new(),
+            resources: convert::PaintResources::default(),
             image_handles: Vec::new(),
             filter_handles: Vec::new(),
             content_layers: Vec::new(),
+            pictures: Vec::new(),
             backdrop_groups: HashMap::new(),
             has_motion: false,
             motion_committed: false,
@@ -1786,9 +1931,20 @@ impl Cherenkov {
     }
 }
 
-impl Engine for Cherenkov {
+impl<const PICTURES: bool> Engine for Adapter<PICTURES> {
     fn info(&self) -> &EngineInfo {
         &self.info
+    }
+
+    fn gpu_timing_unavailable(&self) -> Option<&'static str> {
+        // `GpuConfig::timestamps` enables the queries exactly when the
+        // adapter supports them.
+        (!self
+            .shared_device
+            .device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY))
+        .then_some("the device does not support GPU timestamp queries")
     }
 
     fn supported(&self) -> BTreeSet<Feature> {
@@ -1810,6 +1966,7 @@ impl Engine for Cherenkov {
             source: None,
             destination: None,
             headroom: 1.0,
+            storage: cherenkov::BlendSpace::Linear,
         }));
         Ok(())
     }
@@ -1826,39 +1983,19 @@ impl Engine for Cherenkov {
             convert::missing_api(&FRONT, f)
         })?;
         let size = (input.scene.width, input.scene.height);
-        let surface = match self.present.as_deref_mut() {
-            Some(present) => {
-                let (target, textures) = TextureTarget::new(size);
-                let surface = self
-                    .engine
-                    .surface(target, || {})
-                    .map_err(|e| BenchError::Gpu(format!("cherenkov surface: {e}")))?;
-                present.source =
-                    Some(textures.try_recv().map_err(|e| {
-                        BenchError::Engine(format!("cherenkov texture target: {e}"))
-                    })?);
-                present.destination = Some(present_target(
-                    &self.shared_device.device,
-                    size,
-                    present.kind,
-                ));
-                surface
-            }
-            None => self
-                .engine
-                .surface(Offscreen::new(size, OffscreenFormat::LinearF16), || {})
-                .map_err(|e| BenchError::Gpu(format!("cherenkov surface: {e}")))?,
-        };
+        let surface = self.create_surface(size)?;
         if let Some(present) = self.present.as_deref_mut() {
             // Announce the scene's declared headroom as a host display
             // would; the present pass reads it every frame (#97).
             present.headroom = input.scene.present_headroom as f32;
+            present.storage = engine_blend_space(input.scene.storage_space);
             let _ = surface.display(cherenkov::Display {
                 headroom: input.scene.present_headroom as f32,
                 ..cherenkov::Display::default()
             });
         }
         surface.clear_color(working(&input.scene.clear));
+        surface.storage_space(engine_blend_space(input.scene.storage_space));
         register_fonts(
             &mut self.fonts,
             &self.engine,
@@ -1866,7 +2003,7 @@ impl Engine for Cherenkov {
             input.blobs,
         )?;
         register_images(
-            &mut self.images,
+            &mut self.resources,
             &mut self.image_handles,
             &self.engine,
             &input.scene.root,
@@ -1876,10 +2013,11 @@ impl Engine for Cherenkov {
             &input.scene.root,
             &self.engine,
             &self.fonts,
-            &self.images,
+            &self.resources,
             input.blobs,
         )?;
         self.content_layers.clear();
+        self.pictures.clear();
         self.backdrop_groups.clear();
         let mut content_layers = Vec::new();
         let mut filter_handles = Vec::new();
@@ -1905,6 +2043,11 @@ impl Engine for Cherenkov {
             backdrop_group,
         )?;
         convert::apply_backdrop_members(&surface, pending, &content_layers, &self.backdrop_groups);
+        if PICTURES && content_layers.iter().any(|layer| !layer.motions.is_empty()) {
+            return Err(BenchError::Engine(
+                "cherenkov-picture: immutable recordings cannot preserve paint-motion interpolation".into(),
+            ));
+        }
         self.has_motion = content_layers
             .iter()
             .any(|c| c.motion.is_some() || !c.motions.is_empty());
@@ -1936,21 +2079,64 @@ impl Engine for Cherenkov {
             }
             self.motion_committed = true;
         }
-        // Motion and live scenes record their content once: later encodes
-        // only set live bindings and advance the clock. Static scenes keep
-        // re-recording each frame so their numbers stay comparable.
-        if first_frame || !(self.has_motion || self.has_live || input.scroll_offset.is_some()) {
+        if PICTURES {
+            if first_frame {
+                self.pictures = self
+                    .content_layers
+                    .iter()
+                    .map(|layer| {
+                        surface
+                            .record(|c| record_ops_static(c, &layer.ops, &layer.live))
+                            .into_picture()
+                    })
+                    .collect();
+            } else if input.drift.is_none() {
+                for (layer, picture) in self.content_layers.iter_mut().zip(&mut self.pictures) {
+                    if !layer.live.is_empty() {
+                        for live in &mut layer.live {
+                            live.advance(self.frame);
+                        }
+                        *picture = surface
+                            .record(|c| record_ops_static(c, &layer.ops, &layer.live))
+                            .into_picture();
+                    }
+                }
+            }
+            if first_frame || input.drift.is_some() || self.has_live {
+                surface.update(|tx| {
+                    for (layer, picture) in self.content_layers.iter().zip(&self.pictures) {
+                        tx[layer.handle(surface)].record(|c| {
+                            c.picture(picture, Fixed(input.drift.unwrap_or(Affine::IDENTITY)));
+                        });
+                    }
+                });
+            }
+            self.frame += 1;
+            self.clock.advance();
+            return Ok(());
+        }
+        // Content is recorded on the first frame and again on every frame
+        // the bench drifts — each frame of a static scene, and a motion
+        // scene's frames once its motion has come to rest — so no frame
+        // repeats the last. Otherwise encodes only set live bindings and
+        // advance the clock.
+        if first_frame || input.drift.is_some() {
             surface.update(|tx| {
                 if self.has_motion {
                     for cl in &self.content_layers {
-                        tx[cl.handle(surface)]
-                            .record(|c| record_ops(c, &cl.ops, &cl.live, &cl.motions));
+                        tx[cl.handle(surface)].record(|c| match input.drift {
+                            Some(drift) => c.transform(Fixed(drift), |c| {
+                                record_ops(c, &cl.ops, &cl.live, &cl.motions);
+                            }),
+                            None => record_ops(c, &cl.ops, &cl.live, &cl.motions),
+                        });
                     }
                 } else {
                     for cl in &self.content_layers {
                         // A motionless scene's record keeps the dev shape:
                         // no motions reach it at all.
-                        tx[cl.handle(surface)].record(|c| record_ops_static(c, &cl.ops, &cl.live));
+                        tx[cl.handle(surface)]
+                            .record(|c| record_ops_drifted(c, &cl.ops, &cl.live, input.drift));
                     }
                 }
             });
@@ -1990,7 +2176,34 @@ impl Engine for Cherenkov {
             readback && self.has_motion,
             render_error,
         )?;
-        let stats = self.engine.stats();
+        let mut stats = self.engine.stats();
+        if stats.filters_pending > 0 {
+            if let Some(wake) = &self.filter_wake {
+                wake.waiting
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            while stats.filters_pending > 0 {
+                if matches!(
+                    self.surface.as_ref().map(cherenkov::Surface::next_frame),
+                    Some(cherenkov::Next::Idle)
+                ) && let Some(wake) = &self.filter_wake
+                {
+                    wake.wait_timeout(std::time::Duration::from_secs(30));
+                }
+                self.timings.render_frame(
+                    &self.engine,
+                    &mut self.clock,
+                    frame,
+                    readback && self.has_motion,
+                    render_error,
+                )?;
+                stats = self.engine.stats();
+            }
+            if let Some(wake) = &self.filter_wake {
+                wake.waiting
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
         let render_seconds = render_at.elapsed().as_secs_f64();
         self.awaiting_completion = Some(frame);
         let readback_at = std::time::Instant::now();
@@ -2025,6 +2238,21 @@ impl Engine for Cherenkov {
             render_seconds: Some(render_seconds),
             readback_seconds: readback.then(|| readback_at.elapsed().as_secs_f64()),
         })
+    }
+
+    fn animating(&self) -> bool {
+        self.surface
+            .as_ref()
+            .is_some_and(|surface| matches!(surface.next_frame(), cherenkov::Next::At { .. }))
+    }
+
+    fn drew_nothing(&self) -> bool {
+        // A surface marked changed whose content leaves the frame empty
+        // (a pixel-snapped scroll offset that did not move the content) is
+        // reported as rendered but records no pass, so it submits no GPU
+        // work and has no timestamps.
+        let stats = self.engine.stats();
+        stats.frame.is_none() || stats.passes == 0
     }
 
     fn completion_signal(&self) -> crate::CompletionSignal {
@@ -2065,11 +2293,27 @@ impl Engine for Cherenkov {
             .map_err(|e| BenchError::Gpu(format!("cherenkov: wait for the GPU: {e}")))
     }
 
+    fn damage(&self) -> Option<crate::DamageSample> {
+        let stats = self.engine.stats();
+        Some(crate::DamageSample {
+            surface_pixels: stats.surface_pixels,
+            damaged_surface_pixels: stats.damaged_surface_pixels,
+            passes_culled: Some(stats.passes_culled),
+            picture_tiles_invalidated: Some(stats.picture_tiles_invalidated),
+            picture_tiles_composed: Some(stats.picture_tiles_composed),
+        })
+    }
+
     fn counters(&self) -> Counters {
         let mut counters = self.counters.clone();
         let stats = self.engine.stats();
         counters.dispatches = Some(stats.draws);
         counters.passes = Some(stats.passes);
+        counters.passes_culled = Some(stats.passes_culled);
+        counters.picture_tiles_invalidated = Some(stats.picture_tiles_invalidated);
+        counters.picture_tiles_composed = Some(stats.picture_tiles_composed);
+        counters.surface_pixels = Some(stats.surface_pixels);
+        counters.damaged_surface_pixels = Some(stats.damaged_surface_pixels);
         if let Ok(memory) = self.engine.memory() {
             counters.memory_gpu_bytes = Some(memory.gpu.0);
             counters.memory_cpu_bytes = Some(memory.cpu.0);
@@ -2210,4 +2454,131 @@ pub(crate) fn phase_samples(phases: &cherenkov::Phases) -> Vec<crate::PhaseSampl
         ("stamp", phases.stamp_seconds),
         ("wait", phases.wait_seconds),
     ])
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+    use cherenkov_oracle::metrics::assert_images_match;
+    use cherenkov_scene::{Color, FillRule, Live, Scene, Shape};
+
+    fn compare(scene: &Scene, drifts: &[Option<Affine>]) -> Result<Vec<Counters>, BenchError> {
+        let blobs = Blobs::default();
+        let mut input = EncodeInput {
+            scene,
+            blobs: &blobs,
+            scroll_offset: None,
+            drift: None,
+        };
+        let mut direct = Cherenkov::new()?;
+        let mut pictures = PictureCache::new()?;
+        direct.prepare(&input)?;
+        pictures.prepare(&input)?;
+        let mut counters = Vec::new();
+        for (frame, drift) in drifts.iter().enumerate() {
+            input.drift = *drift;
+            direct.encode(&input)?;
+            pictures.encode(&input)?;
+            let expected = direct
+                .submit(frame as u64, true)?
+                .image
+                .expect("requested readback");
+            let actual = pictures
+                .submit(frame as u64, true)?
+                .image
+                .expect("requested readback");
+            assert_images_match(&expected, &actual);
+            let sample = pictures.counters();
+            assert!(sample.picture_tiles_composed.expect("GPU tile counters") > 0);
+            counters.push(sample);
+        }
+        Ok(counters)
+    }
+
+    #[test]
+    fn picture_adapter_reuses_static_content() -> Result<(), BenchError> {
+        let scene = Scene::builder(64, 64)
+            .fill(
+                Shape::rect(-64.0, -64.0, 256.0, 256.0),
+                Color::srgb(0.1, 0.2, 0.3).into(),
+            )
+            .fill(
+                Shape::rect(10.0, 10.0, 8.0, 8.0),
+                Color::srgb(1.0, 0.0, 0.0).into(),
+            )
+            .build();
+        let counts = compare(&scene, &[None, Some(Affine::translate((0.25, 0.25)))])?;
+        assert!(
+            counts[0]
+                .picture_tiles_invalidated
+                .expect("GPU tile counters")
+                > 0
+        );
+        assert_eq!(counts[1].picture_tiles_invalidated, Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn picture_adapter_rerecords_live_content() -> Result<(), BenchError> {
+        let mut scene = Scene::builder(64, 64)
+            .fill(
+                Shape::rect(0.0, 0.0, 64.0, 64.0),
+                Color::srgb(0.1, 0.2, 0.3).into(),
+            )
+            .fill(
+                Shape::rect(10.0, 10.0, 4.0, 4.0),
+                Color::srgb(1.0, 0.0, 0.0).into(),
+            )
+            .build();
+        let Item::Draw(first) = scene.root.items[1].clone() else {
+            unreachable!()
+        };
+        scene.root.live.push(Live {
+            item: 1,
+            frames: vec![
+                first,
+                SceneDraw::Fill {
+                    shape: Shape::rect(10.0, 10.0, 4.0, 4.0),
+                    rule: FillRule::NonZero,
+                    paint: Color::srgb(0.0, 1.0, 0.0).into(),
+                },
+            ],
+        });
+        scene.compute_features();
+        let single = compare(&scene, &[None, None, None])?;
+        for sample in &single[1..] {
+            assert!(sample.damaged_surface_pixels.expect("GPU damage counters") * 20 < 64 * 64);
+        }
+        scene.root.items.push(Item::Draw(SceneDraw::Fill {
+            shape: Shape::rect(54.0, 54.0, 4.0, 4.0),
+            rule: FillRule::NonZero,
+            paint: Color::srgb(1.0, 0.0, 0.0).into(),
+        }));
+        let Item::Draw(second) = scene.root.items[2].clone() else {
+            unreachable!()
+        };
+        scene.root.live.push(Live {
+            item: 2,
+            frames: vec![
+                second,
+                SceneDraw::Fill {
+                    shape: Shape::rect(54.0, 54.0, 4.0, 4.0),
+                    rule: FillRule::NonZero,
+                    paint: Color::srgb(0.0, 1.0, 0.0).into(),
+                },
+            ],
+        });
+        scene.compute_features();
+        let counts = compare(&scene, &[None, None, None])?;
+        for (sample, single) in counts[1..].iter().zip(&single[1..]) {
+            assert!(sample.picture_tiles_invalidated.expect("GPU tile counters") > 0);
+            let pixels = sample.damaged_surface_pixels.expect("GPU damage counters");
+            let one = single.damaged_surface_pixels.expect("GPU damage counters");
+            assert!(
+                pixels <= 2 * one,
+                "two distant updates damage {pixels} pixels; one damages {one}"
+            );
+        }
+        Ok(())
+    }
 }

@@ -68,13 +68,13 @@ runs:
       # `webview-system` is the WKWebView bridge, which compiles on the macOS
       # host alone — no other leg can lint it (water-rs/waterui#1795), and
       # `--all-targets` with it on also lints the `real_engine_macos` target.
-      run: cargo clippy --timings --locked --profile ci-check -p hydrolysis --all-targets --features accessibility,inspector-signals,testing,web,winit,webview-system -- -D warnings
+      run: cargo clippy --timings --locked --profile ci-check -p hydrolysis --all-targets --features accessibility,inspector-signals,testing,web,webview-system -- -D warnings
     - name: Clippy (hydrolysis, checked feature set, iOS simulator)
       if: inputs.target != '' && inputs.hydrolysis == 'true'
       shell: bash
       env:
         TARGET: ${{ inputs.target }}
-      run: cargo clippy --timings --locked --profile ci-check -p hydrolysis --target "$TARGET" --features accessibility,inspector-signals,testing,web,winit --all-targets -- -D warnings
+      run: cargo clippy --timings --locked --profile ci-check -p hydrolysis --target "$TARGET" --features accessibility,inspector-signals,testing,web --all-targets -- -D warnings
     - name: Clippy (waterui-cli)
       if: inputs.target == '' && inputs['waterui-cli'] == 'true'
       shell: bash

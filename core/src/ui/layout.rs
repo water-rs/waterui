@@ -54,38 +54,12 @@ pub enum LayoutDirection {
     RightToLeft,
 }
 
-/// Locale-derived application direction, lower priority than scoped overrides.
-#[doc(hidden)]
-#[derive(Clone, Debug)]
-pub struct AutomaticLayoutDirection(pub nami::Computed<LayoutDirection>);
-
 impl LayoutDirection {
     /// Returns whether leading is the physical right edge.
     #[must_use]
     pub const fn is_right_to_left(self) -> bool {
         matches!(self, Self::RightToLeft)
     }
-}
-
-/// Resolves the reactive layout direction installed in an environment.
-///
-/// Applications normally receive a locale-derived value automatically. A
-/// static value, binding, or computed value can be inserted to override it.
-#[must_use]
-pub fn layout_direction(environment: &crate::Environment) -> nami::Computed<LayoutDirection> {
-    if let Some(direction) = environment.get::<LayoutDirection>() {
-        return nami::Computed::constant(*direction);
-    }
-    if let Some(direction) = environment.get::<nami::Binding<LayoutDirection>>() {
-        return direction.clone().into();
-    }
-    if let Some(direction) = environment.get::<nami::Computed<LayoutDirection>>() {
-        return direction.clone();
-    }
-    environment.get::<AutomaticLayoutDirection>().map_or_else(
-        || nami::Computed::constant(LayoutDirection::default()),
-        |direction| direction.0.clone(),
-    )
 }
 
 // ============================================================================
@@ -1495,11 +1469,12 @@ impl Rect {
     /// `min + (extent - size) * anchor`. Overflow is not clamped — a larger
     /// `size` crosses the edges the anchor puts it across.
     #[must_use]
+    #[allow(clippy::suboptimal_flops)] // `f32::mul_add` requires `std`
     pub fn align(&self, size: Size, anchor: UnitPoint) -> Self {
         Self::new(
             Point::new(
-                (self.size.width - size.width).mul_add(anchor.x, self.origin.x),
-                (self.size.height - size.height).mul_add(anchor.y, self.origin.y),
+                self.origin.x + (self.size.width - size.width) * anchor.x,
+                self.origin.y + (self.size.height - size.height) * anchor.y,
             ),
             size,
         )
@@ -1617,46 +1592,6 @@ impl From<[f32; 2]> for Size {
 }
 
 // ============================================================================
-// Vec2
-// ============================================================================
-
-/// Two-dimensional displacement vector (e.g. velocity, gravity, wind, offset).
-///
-/// Distinct from [`Point`], which represents an absolute position. A `Vec2`
-/// encodes a delta and is the natural input for physics-style modifiers such
-/// as `gravity(...)` and `wind(...)` on a particle system.
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
-pub struct Vec2 {
-    /// Displacement along the x axis.
-    pub dx: f32,
-    /// Displacement along the y axis.
-    pub dy: f32,
-}
-
-impl Vec2 {
-    /// Constructs a [`Vec2`] with the given components.
-    #[must_use]
-    pub const fn new(dx: f32, dy: f32) -> Self {
-        Self { dx, dy }
-    }
-
-    /// The zero vector.
-    pub const ZERO: Self = Self { dx: 0.0, dy: 0.0 };
-}
-
-impl From<(f32, f32)> for Vec2 {
-    fn from((dx, dy): (f32, f32)) -> Self {
-        Self { dx, dy }
-    }
-}
-
-impl From<[f32; 2]> for Vec2 {
-    fn from([dx, dy]: [f32; 2]) -> Self {
-        Self { dx, dy }
-    }
-}
-
-// ============================================================================
 // UnitPoint
 // ============================================================================
 
@@ -1742,129 +1677,6 @@ impl From<Alignment> for UnitPoint {
     }
 }
 
-// ============================================================================
-// Affine2
-// ============================================================================
-
-/// 2D affine transform stored as a row-major 2x3 matrix.
-///
-/// The transform maps a point `(x, y)` to:
-///
-/// ```text
-/// x' = a * x + c * y + e
-/// y' = b * x + d * y + f
-/// ```
-///
-/// Layout matches the canonical 6-coefficient ordering used by `kurbo` and the
-/// HTML Canvas 2D context, so a transform built here can be losslessly handed to
-/// a 2D rendering backend.
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
-pub struct Affine2 {
-    /// Scale on the x axis.
-    pub a: f32,
-    /// Shear on the y axis (i.e. y component of the transformed x basis).
-    pub b: f32,
-    /// Shear on the x axis (i.e. x component of the transformed y basis).
-    pub c: f32,
-    /// Scale on the y axis.
-    pub d: f32,
-    /// Translation on the x axis.
-    pub e: f32,
-    /// Translation on the y axis.
-    pub f: f32,
-}
-
-impl Affine2 {
-    /// Identity transform: leaves any point unchanged.
-    pub const IDENTITY: Self = Self {
-        a: 1.0,
-        b: 0.0,
-        c: 0.0,
-        d: 1.0,
-        e: 0.0,
-        f: 0.0,
-    };
-
-    /// Constructs an affine transform from raw coefficients.
-    #[must_use]
-    pub const fn new(
-        scale_x: f32,
-        shear_y: f32,
-        shear_x: f32,
-        scale_y: f32,
-        translate_x: f32,
-        translate_y: f32,
-    ) -> Self {
-        Self {
-            a: scale_x,
-            b: shear_y,
-            c: shear_x,
-            d: scale_y,
-            e: translate_x,
-            f: translate_y,
-        }
-    }
-
-    /// Pure translation by `(tx, ty)`.
-    #[must_use]
-    pub const fn translate(tx: f32, ty: f32) -> Self {
-        Self {
-            a: 1.0,
-            b: 0.0,
-            c: 0.0,
-            d: 1.0,
-            e: tx,
-            f: ty,
-        }
-    }
-
-    /// Non-uniform scale around the origin.
-    #[must_use]
-    pub const fn scale(sx: f32, sy: f32) -> Self {
-        Self {
-            a: sx,
-            b: 0.0,
-            c: 0.0,
-            d: sy,
-            e: 0.0,
-            f: 0.0,
-        }
-    }
-
-    /// Rotation around the origin by `radians`.
-    #[must_use]
-    pub fn rotate(radians: f32) -> Self {
-        let (s, c) = radians.sin_cos();
-        Self {
-            a: c,
-            b: s,
-            c: -s,
-            d: c,
-            e: 0.0,
-            f: 0.0,
-        }
-    }
-}
-
-impl From<[f32; 6]> for Affine2 {
-    fn from(coefficients: [f32; 6]) -> Self {
-        Self {
-            a: coefficients[0],
-            b: coefficients[1],
-            c: coefficients[2],
-            d: coefficients[3],
-            e: coefficients[4],
-            f: coefficients[5],
-        }
-    }
-}
-
-impl From<Affine2> for [f32; 6] {
-    fn from(t: Affine2) -> Self {
-        [t.a, t.b, t.c, t.d, t.e, t.f]
-    }
-}
-
 macro_rules! impl_layout_signal_constant {
     ($($ty:ty),+ $(,)?) => {
         $(
@@ -1891,9 +1703,7 @@ impl_layout_signal_constant!(
     Point,
     Size,
     Rect,
-    Vec2,
     UnitPoint,
-    Affine2,
     HorizontalAlignment,
     VerticalAlignment,
     Alignment

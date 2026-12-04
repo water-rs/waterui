@@ -58,19 +58,19 @@ pub struct ComputeProgram {
 /// painter, then the opaque and partial coverage phases.
 pub type EnginePrograms = [RenderProgram; 3];
 
-/// The engine programs of `module`, a checked WGSL module holding every
-/// engine entry point — a user backdrop effect's composed module.
+/// The painter program of `module`, a checked WGSL effect module holding
+/// `vs_main` and `fs_main`.
 #[must_use]
-pub fn wgsl_engine_programs(module: &wgpu::ShaderModule) -> EnginePrograms {
-    programs::ENGINE.map(|program| match program {
+pub fn wgsl_painter_program(module: &wgpu::ShaderModule) -> RenderProgram {
+    match programs::MAIN[0] {
         Program::Render { vertex, fragment } => RenderProgram {
             vertex: module.clone(),
             vertex_entry: vertex,
             fragment: module.clone(),
             fragment_entry: fragment,
         },
-        Program::Compute { .. } => unreachable!("programs::ENGINE is render only"),
-    })
+        Program::Compute { .. } => unreachable!("programs::MAIN is render only"),
+    }
 }
 
 /// The `dxc` output `build.rs` embeds per module: per program in order,
@@ -149,30 +149,211 @@ const ENGINE_WGSL9: &str = include_str!(concat!(env!("OUT_DIR"), "/engine9.wgsl"
 const ENGINE_WGSL10: &str = include_str!(concat!(env!("OUT_DIR"), "/engine10.wgsl"));
 const ENGINE_WGSL11: &str = include_str!(concat!(env!("OUT_DIR"), "/engine11.wgsl"));
 
+/// Specialized WGSL templates emitted by `build.rs` for runtime user effect
+/// shaders (`backdrop_effect_text` and `content_effect_text`).
+const EFFECT_BACKDROP_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/effect_backdrop.wgsl"));
+const EFFECT_BACKDROP_UNION_WGSL: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/effect_backdrop_union.wgsl"));
+const EFFECT_CONTENT_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/effect_content.wgsl"));
+const NO_STORAGE_TABLES_WGSL: &str = include_str!("no_storage_tables.wgsl");
+const NO_STORAGE_IMAGE_DECODE_WGSL: &str = include_str!("no_storage_image_decode.wgsl");
+const SHADOW_NO_STORAGE_WGSL: &str = include_str!("shadow_no_storage.wgsl");
+
 /// The effect-module text for a user `backdrop_effect` source.
 ///
-/// The full engine module — `ENGINE_WGSL5`, which keeps the cell-buffer
-/// reads and the source image conversion, or `ENGINE_WGSL3` when `union`
-/// marks a member of a union group, since one effect pipeline serves
-/// whatever route and paint its draws carry — with the stub
-/// `backdrop_effect` removed and the user source appended. The stub sits
-/// between two `// backdrop-effect-stub` marker lines, so removal is a
-/// plain string split.
-///
-/// # Panics
-///
-/// If the stub markers are missing from `shader.wgsl` (a build bug).
+/// Uses the specialized `KIND_SPAN` + `PAINT_BACKDROP` template emitted by
+/// `build.rs` (plain or union), with the user source appended.
 #[must_use]
 pub fn backdrop_effect_text(user: &str, union: bool) -> Cow<'static, str> {
-    const MARK: &str = "// backdrop-effect-stub";
-    let module = if union { ENGINE_WGSL3 } else { ENGINE_WGSL5 };
-    let (head, rest) = module
-        .split_once(MARK)
-        .expect("the backdrop-effect stub marker is part of shader.wgsl");
-    let (_, tail) = rest
-        .split_once(MARK)
-        .expect("the backdrop-effect stub has a closing marker");
-    format!("{head}{tail}\n{user}").into()
+    let template = if union {
+        EFFECT_BACKDROP_UNION_WGSL
+    } else {
+        EFFECT_BACKDROP_WGSL
+    };
+    format!("{template}\n{user}").into()
+}
+
+/// The effect-module text for a user `content_effect` source.
+///
+/// Uses the specialized `KIND_SPAN` + `PAINT_BACKDROP` content-effect template
+/// emitted by `build.rs`, with the user source appended.
+#[must_use]
+pub fn content_effect_text(user: &str) -> Cow<'static, str> {
+    format!("{EFFECT_CONTENT_WGSL}\n{user}").into()
+}
+
+/// Removes every `// <marker>`-bracketed span from `source`.
+fn drop_marked(source: &str, marker: &str) -> String {
+    let tag = format!("// {marker}");
+    let mut out = String::with_capacity(source.len());
+    let mut dropping = false;
+    for line in source.split_inclusive('\n') {
+        if line.trim() == tag {
+            dropping = !dropping;
+        } else if !dropping {
+            out.push_str(line);
+        }
+    }
+    assert!(!dropping, "unpaired `{tag}` marker");
+    out
+}
+
+const fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// Rewrites `name[idx]` (and optional `.field`) expressions using a balanced
+/// bracket scan so nested indices (e.g. `stops[i + 1u]`) stay exact.
+fn rewrite_indexed(
+    source: &str,
+    name: &str,
+    mut replace: impl FnMut(&str, Option<&str>) -> Option<(String, bool)>,
+) -> String {
+    let bytes = source.as_bytes();
+    let needle = format!("{name}[");
+    let mut out = String::with_capacity(source.len());
+    let mut pos = 0;
+    while let Some(rel) = source[pos..].find(&needle) {
+        let start = pos + rel;
+        let boundary = start == 0 || (!is_ident_byte(bytes[start - 1]) && bytes[start - 1] != b'.');
+        if !boundary {
+            out.push_str(&source[pos..start + needle.len()]);
+            pos = start + needle.len();
+            continue;
+        }
+        let idx_start = start + needle.len();
+        let mut depth = 1usize;
+        let mut cursor = idx_start;
+        while cursor < bytes.len() && depth > 0 {
+            match bytes[cursor] {
+                b'[' => depth += 1,
+                b']' => depth -= 1,
+                _ => {}
+            }
+            cursor += 1;
+        }
+        assert_eq!(depth, 0, "unbalanced brackets in `{name}[...]`");
+        let idx_end = cursor - 1;
+        let idx = &source[idx_start..idx_end];
+        let (field, after_field) = if cursor < bytes.len() && bytes[cursor] == b'.' {
+            let field_start = cursor + 1;
+            let mut field_end = field_start;
+            while field_end < bytes.len() && is_ident_byte(bytes[field_end]) {
+                field_end += 1;
+            }
+            if field_end > field_start {
+                (Some(&source[field_start..field_end]), field_end)
+            } else {
+                (None, cursor)
+            }
+        } else {
+            (None, cursor)
+        };
+        out.push_str(&source[pos..start]);
+        if let Some((replacement, consumed_field)) = replace(idx, field) {
+            out.push_str(&replacement);
+            pos = if consumed_field { after_field } else { cursor };
+        } else {
+            out.push_str(&source[start..cursor]);
+            pos = cursor;
+        }
+    }
+    out.push_str(&source[pos..]);
+    out
+}
+
+/// Lowers an engine/effect/external/projective WGSL module's storage buffers
+/// (`instances`, `stops`, `image_decode`) to texture/uniform bindings for
+/// storage-less devices (WebGL2).
+#[must_use]
+pub fn rewrite_storage_to_texture(source: &str) -> String {
+    const STORAGE_DECLS: &str = concat!(
+        "alias InstanceBuffer = array<Instance>;\n",
+        "alias StopBuffer = array<Stop>;\n",
+        "@group(0) @binding(1) var<storage, read> instances: InstanceBuffer;\n",
+        "@group(0) @binding(2) var<storage, read> stops: StopBuffer;",
+    );
+    const IMAGE_DECODE_DECL: &str = concat!(
+        "struct ImageDecode {\n",
+        "    linear: array<f32, 256>,\n",
+        "}\n",
+        "@group(0) @binding(5) var<storage, read> image_decode: ImageDecode;",
+    );
+    const TEXTURE_NUM_LEVELS: &str = "let top = f32(textureNumLevels(image) - 1u);";
+    // Compute coverage never runs without storage buffers, so strip any
+    // remaining `// cell-buffer` spans (`external`, `projective`, `engine3`).
+    let mut wgsl = drop_marked(source, "cell-buffer");
+    if wgsl.contains(STORAGE_DECLS) {
+        wgsl = wgsl.replacen(STORAGE_DECLS, NO_STORAGE_TABLES_WGSL.trim_end(), 1);
+    }
+    if wgsl.contains(IMAGE_DECODE_DECL) {
+        wgsl = wgsl.replacen(
+            IMAGE_DECODE_DECL,
+            NO_STORAGE_IMAGE_DECODE_WGSL.trim_end(),
+            1,
+        );
+        wgsl = rewrite_indexed(&wgsl, "image_decode.linear", |idx, _| {
+            Some((format!("load_image_decode({idx})"), false))
+        });
+    }
+    wgsl = rewrite_indexed(&wgsl, "instances", |idx, field| {
+        let (call, consumed) = match field {
+            Some("affine") => (format!("load_inst_affine({idx}, 0u)"), true),
+            Some("bounds") => (format!("load_inst_f({idx}, 2u)"), true),
+            Some("shape") => (format!("load_inst_shape({idx}, 3u)"), true),
+            Some("inner") => (format!("load_inst_shape({idx}, 5u)"), true),
+            Some("clip_inv") => (format!("load_inst_affine({idx}, 7u)"), true),
+            Some("clip") => (format!("load_inst_shape({idx}, 9u)"), true),
+            Some("color") => (format!("load_inst_f({idx}, 11u)"), true),
+            Some("grad") => (format!("load_inst_f({idx}, 12u)"), true),
+            Some("grad2") => (format!("load_inst_f({idx}, 13u)"), true),
+            Some("uv") => (format!("load_inst_f({idx}, 14u)"), true),
+            Some("params") => (format!("load_inst_f({idx}, 15u)"), true),
+            Some("meta_") => (format!("load_inst_u({idx}, 16u)"), true),
+            _ => (format!("load_instance({idx})"), false),
+        };
+        Some((call, consumed))
+    });
+    wgsl = rewrite_indexed(&wgsl, "stops", |idx, field| {
+        let (call, consumed) = match field {
+            Some("color") => (format!("load_stop_v0({idx})"), true),
+            Some("offset") => (format!("load_stop_v1({idx}).x"), true),
+            Some("pad0") => (format!("load_stop_v1({idx}).y"), true),
+            Some("pad1") => (format!("load_stop_v1({idx}).z"), true),
+            Some("pad2") => (format!("load_stop_v1({idx}).w"), true),
+            _ => (format!("load_stop({idx})"), false),
+        };
+        Some((call, consumed))
+    });
+    // GLSL ES 300 / WebGL2 has no `textureQueryLevels` (`textureNumLevels`).
+    // Projective local images always carry a complete mip chain down to 1x1
+    // (`lowering::projective::mip_levels`), so `top = ilog2(max(w, h))`.
+    if wgsl.contains(TEXTURE_NUM_LEVELS) {
+        wgsl = wgsl.replacen(
+            TEXTURE_NUM_LEVELS,
+            "var top_s = max(textureDimensions(image, 0u).x, textureDimensions(image, 0u).y); var top_u = 0u; loop { if top_s <= 1u { break; } top_s = top_s >> 1u; top_u += 1u; } let top = f32(top_u);",
+            1,
+        );
+    }
+    assert!(
+        !wgsl.contains("var<storage"),
+        "storage buffer binding survived no-storage WGSL lowering"
+    );
+    wgsl
+}
+
+/// Whether the validated effect module's entry points reach the
+/// prelude's `backdrop_sample_blur`, which reads a Gaussian pyramid only.
+/// Compaction drops every function no entry point reaches, so the
+/// function survives exactly when the user's `backdrop_effect` (called
+/// from the engine's member composite) reaches it.
+#[must_use]
+pub fn reads_backdrop_blur(mut module: naga::Module) -> bool {
+    naga::compact::compact(&mut module, naga::compact::KeepUnused::No);
+    module
+        .functions
+        .iter()
+        .any(|(_, function)| function.name.as_deref() == Some("backdrop_sample_blur"))
 }
 
 /// Parses and validates WGSL `text` on the caller thread, with the
@@ -364,15 +545,45 @@ const SPACE_CONVERT_METALLIB: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/space_convert.metallib"));
 #[cfg(not(target_vendor = "apple"))]
 const SPACE_CONVERT_METALLIB: &[u8] = &[];
-#[cfg(target_vendor = "apple")]
-const COVERAGE_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/coverage.metallib"));
-#[cfg(not(target_vendor = "apple"))]
-const COVERAGE_METALLIB: &[u8] = &[];
 
 #[cfg(target_vendor = "apple")]
 const HEADROOM_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/headroom.metallib"));
 #[cfg(target_os = "android")]
 const HEADROOM_METALLIB: &[u8] = &[];
+
+macro_rules! precise_engine {
+    ($name:literal, $entry:ident) => {
+        Fixed {
+            wgsl: include_str!(concat!(env!("OUT_DIR"), "/", $name, ".wgsl")),
+            #[cfg(cherenkov_spirv)]
+            spirv: include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")),
+            #[cfg(target_vendor = "apple")]
+            metallib: include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".metallib")),
+            #[cfg(not(target_vendor = "apple"))]
+            metallib: &[],
+            #[cfg(cherenkov_dxil)]
+            dxil: dxil::$entry,
+            programs: programs::ENGINE,
+            entries: entries::$entry,
+        }
+    };
+}
+
+/// The full-precision colour variants of `ENGINE`, for `Rgba32Float` targets.
+const ENGINE_F32: [Fixed; 12] = [
+    precise_engine!("engine0_f32", ENGINE0_F32),
+    precise_engine!("engine1_f32", ENGINE1_F32),
+    precise_engine!("engine2_f32", ENGINE2_F32),
+    precise_engine!("engine3_f32", ENGINE3_F32),
+    precise_engine!("engine4_f32", ENGINE4_F32),
+    precise_engine!("engine5_f32", ENGINE5_F32),
+    precise_engine!("engine6_f32", ENGINE6_F32),
+    precise_engine!("engine7_f32", ENGINE7_F32),
+    precise_engine!("engine8_f32", ENGINE8_F32),
+    precise_engine!("engine9_f32", ENGINE9_F32),
+    precise_engine!("engine10_f32", ENGINE10_F32),
+    precise_engine!("engine11_f32", ENGINE11_F32),
+];
 
 /// The paint/coverage specializations of `shader.wgsl`, indexed by
 /// `variant_index`.
@@ -550,9 +761,10 @@ const MIP: Fixed = Fixed {
     entries: entries::MIP,
 };
 
-/// `resolve.wgsl`, the backdrop capture resolve module.
+/// The space fragment plus `resolve.wgsl`, the backdrop capture resolve
+/// module.
 const RESOLVE: Fixed = Fixed {
-    wgsl: include_str!("resolve.wgsl"),
+    wgsl: include_str!(concat!(env!("OUT_DIR"), "/resolve.wgsl")),
     #[cfg(cherenkov_spirv)]
     spirv: spirv::RESOLVE,
     metallib: RESOLVE_METALLIB,
@@ -577,13 +789,13 @@ const REDUCE: Fixed = Fixed {
 /// Source headroom reduction for immutable captures.
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 const HEADROOM: Fixed = Fixed {
-    wgsl: include_str!("headroom.wgsl"),
+    wgsl: include_str!(concat!(env!("OUT_DIR"), "/headroom.wgsl")),
     #[cfg(cherenkov_spirv)]
     spirv: spirv::HEADROOM,
     metallib: HEADROOM_METALLIB,
     #[cfg(cherenkov_dxil)]
     dxil: dxil::HEADROOM,
-    programs: programs::MAIN,
+    programs: programs::HEADROOM,
     entries: entries::HEADROOM,
 };
 
@@ -595,6 +807,18 @@ const SHADOW: Fixed = Fixed {
     metallib: SHADOW_METALLIB,
     #[cfg(cherenkov_dxil)]
     dxil: dxil::SHADOW,
+    programs: programs::SHADOW,
+    entries: entries::SHADOW,
+};
+
+/// General silhouette convolution for devices without storage buffers (WebGL2).
+const SHADOW_NO_STORAGE: Fixed = Fixed {
+    wgsl: SHADOW_NO_STORAGE_WGSL,
+    #[cfg(cherenkov_spirv)]
+    spirv: &[],
+    metallib: &[],
+    #[cfg(cherenkov_dxil)]
+    dxil: &[],
     programs: programs::SHADOW,
     entries: entries::SHADOW,
 };
@@ -617,7 +841,9 @@ const COVERAGE: Fixed = Fixed {
     wgsl: include_str!(concat!(env!("OUT_DIR"), "/coverage.wgsl")),
     #[cfg(cherenkov_spirv)]
     spirv: spirv::COVERAGE,
-    metallib: COVERAGE_METALLIB,
+    // TODO(water-rs/waterui#5446): restore `COVERAGE_METALLIB` once upstream
+    // wgpu ships gfx-rs/wgpu#10800 for `var<workgroup>` Metal passthrough.
+    metallib: &[],
     #[cfg(cherenkov_dxil)]
     dxil: dxil::COVERAGE,
     programs: programs::COVERAGE,
@@ -644,8 +870,19 @@ pub enum ShaderDelivery {
     /// emits `.dxil` artifacts for (issue #2726).
     #[cfg(cherenkov_dxil)]
     Dxil,
-    /// WGSL source.
+    /// WGSL source with storage buffers (WebGPU).
     Wgsl,
+    /// WGSL source with texture/uniform fallbacks for storage-less devices
+    /// (WebGL2).
+    WgslNoStorage,
+}
+
+/// Whether `device` supports read-only storage buffers for `ENGINE_GROUP0`
+/// and `SHADOW_GROUP0`.
+#[must_use]
+pub fn supports_storage_buffers(device: &wgpu::Device) -> bool {
+    let limits = device.limits();
+    limits.max_storage_buffers_per_shader_stage >= 4 && limits.max_storage_buffer_binding_size > 0
 }
 
 /// Selects the delivery for `backend`.
@@ -672,7 +909,13 @@ pub fn delivery(
         wgpu::Backend::Metal => ShaderDelivery::Metallib,
         #[cfg(cherenkov_dxil)]
         wgpu::Backend::Dx12 => ShaderDelivery::Dxil,
-        _ => return Ok(ShaderDelivery::Wgsl),
+        _ => {
+            return Ok(if supports_storage_buffers(device) {
+                ShaderDelivery::Wgsl
+            } else {
+                ShaderDelivery::WgslNoStorage
+            });
+        }
     };
     if device
         .features()
@@ -690,11 +933,56 @@ pub fn delivery(
 }
 
 impl ShaderDelivery {
+    /// Whether this delivery binds engine tables (`instances`, `stops`,
+    /// `image_decode`, shadow `kernel`) as storage buffers rather than
+    /// textures/uniforms.
+    #[must_use]
+    pub const fn uses_storage_buffers(self) -> bool {
+        !matches!(self, Self::WgslNoStorage)
+    }
+
+    /// The effect-module WGSL for a user `backdrop_effect` source, adapted
+    /// for this delivery's storage-buffer support.
+    #[must_use]
+    pub fn backdrop_effect_text(self, user: &str, union: bool) -> Cow<'static, str> {
+        let text = backdrop_effect_text(user, union);
+        if self.uses_storage_buffers() {
+            text
+        } else {
+            rewrite_storage_to_texture(&text).into()
+        }
+    }
+
+    /// The effect-module WGSL for a user `content_effect` source, adapted
+    /// for this delivery's storage-buffer support.
+    #[must_use]
+    pub fn content_effect_text(self, user: &str) -> Cow<'static, str> {
+        let text = content_effect_text(user);
+        if self.uses_storage_buffers() {
+            text
+        } else {
+            rewrite_storage_to_texture(&text).into()
+        }
+    }
+
     /// The engine `VARIANT` module's programs, the variant indexed by
     /// `variant_index`.
     #[must_use]
-    pub fn engine_programs(self, device: &wgpu::Device, variant: usize) -> EnginePrograms {
-        self.render_programs(device, "cherenkov", &ENGINE[variant])
+    pub fn engine_programs(
+        self,
+        device: &wgpu::Device,
+        variant: usize,
+        format: wgpu::TextureFormat,
+    ) -> EnginePrograms {
+        let modules = if format == wgpu::TextureFormat::Rgba32Float
+            || !self.uses_storage_buffers()
+            || !device.features().contains(wgpu::Features::SHADER_F16)
+        {
+            &ENGINE_F32
+        } else {
+            &ENGINE
+        };
+        self.render_programs(device, "cherenkov", &modules[variant])
             .try_into()
             .unwrap_or_else(|_| unreachable!("programs::ENGINE has three programs"))
     }
@@ -735,17 +1023,25 @@ impl ShaderDelivery {
         self.render_program(device, "cherenkov reduce", &REDUCE)
     }
 
-    /// Source headroom reduction for immutable captures.
+    /// Source headroom reduction for immutable captures: over
+    /// working-space texels, then over texels decoded from encoded sRGB.
     #[cfg(any(target_vendor = "apple", target_os = "android"))]
     #[must_use]
-    pub fn headroom_program(self, device: &wgpu::Device) -> RenderProgram {
-        self.render_program(device, "capture headroom", &HEADROOM)
+    pub fn headroom_programs(self, device: &wgpu::Device) -> [RenderProgram; 2] {
+        self.render_programs(device, "capture headroom", &HEADROOM)
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("programs::HEADROOM has two programs"))
     }
 
     /// The general silhouette convolution program.
     #[must_use]
     pub fn shadow_program(self, device: &wgpu::Device) -> RenderProgram {
-        self.render_program(device, "cherenkov silhouette convolution", &SHADOW)
+        let fixed = if self.uses_storage_buffers() {
+            &SHADOW
+        } else {
+            &SHADOW_NO_STORAGE
+        };
+        self.render_program(device, "cherenkov silhouette convolution", fixed)
     }
 
     /// The space conversion programs: decode, then encode.
@@ -765,7 +1061,14 @@ impl ShaderDelivery {
             Program::Compute { entry, layout } => (entry, layout),
             Program::Render { .. } => unreachable!("programs::COVERAGE is compute only"),
         };
-        match self.load(device, label, &COVERAGE) {
+        // TODO(water-rs/waterui#5446): route `COVERAGE` back through
+        // `Self::Metallib` once upstream wgpu ships gfx-rs/wgpu#10800
+        // (threadgroup-memory sizes for `var<workgroup>` Metal passthrough).
+        let delivery = match self {
+            Self::Metallib => Self::Wgsl,
+            other => other,
+        };
+        match delivery.load(device, label, &COVERAGE) {
             Loaded::Shared(module) => COVERAGE
                 .programs
                 .iter()
@@ -870,6 +1173,25 @@ impl ShaderDelivery {
                     )
                 }
             }
+            Self::WgslNoStorage => {
+                let source = if fixed.wgsl.contains("var<storage") {
+                    Cow::Owned(rewrite_storage_to_texture(fixed.wgsl))
+                } else {
+                    Cow::Borrowed(fixed.wgsl)
+                };
+                // SAFETY: the source comes from the fixed engine WGSL
+                // lowered for storage-less devices and checked by the
+                // WebGL2 GLSL unit tests.
+                unsafe {
+                    device.create_shader_module_trusted(
+                        wgpu::ShaderModuleDescriptor {
+                            label: Some(label),
+                            source: wgpu::ShaderSource::Wgsl(source),
+                        },
+                        wgpu::ShaderRuntimeChecks::unchecked(),
+                    )
+                }
+            }
             #[cfg(cherenkov_spirv)]
             Self::Spirv => {
                 // SAFETY: `fixed.spirv` is naga output embedded
@@ -959,3 +1281,112 @@ fn words(spirv: &[u8]) -> Cow<'static, [u32]> {
 #[cfg(all(test, windows))]
 #[path = "dxil_parity.rs"]
 mod dxil_parity;
+
+#[cfg(test)]
+mod no_storage_tests {
+    use super::*;
+
+    fn validate_webgl2_glsl(label: &str, wgsl: &str) {
+        assert!(
+            !wgsl.contains("var<storage"),
+            "{label}: storage buffer survived lowering"
+        );
+        assert!(
+            !wgsl.contains("enable f16"),
+            "{label}: f16 extension survived lowering"
+        );
+        let module = naga::front::wgsl::parse_str(wgsl).unwrap_or_else(|err| {
+            panic!("{label}: WGSL parse failed:\n{}", err.emit_to_string(wgsl))
+        });
+        // WebGL2 / GLES 3.0 supports `packHalf2x16`/`unpackHalf2x16`
+        // (`SHADER_FLOAT16_IN_FLOAT32` for `quantizeToF16`) but NOT `SHADER_FLOAT16`.
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+        )
+        .validate(&module)
+        .unwrap_or_else(|err| {
+            panic!(
+                "{label}: WGSL validation failed without f16:\n{}",
+                err.emit_to_string(wgsl)
+            )
+        });
+
+        for ep in &module.entry_points {
+            let mut glsl = String::new();
+            let options = naga::back::glsl::Options {
+                version: naga::back::glsl::Version::Embedded {
+                    version: 300,
+                    is_webgl: true,
+                },
+                writer_flags: naga::back::glsl::WriterFlags::ADJUST_COORDINATE_SPACE,
+                ..Default::default()
+            };
+            let pipeline_options = naga::back::glsl::PipelineOptions {
+                shader_stage: ep.stage,
+                entry_point: ep.name.clone(),
+                multiview: None,
+            };
+            let policies = naga::proc::BoundsCheckPolicies::default();
+            let mut writer = naga::back::glsl::Writer::new(
+                &mut glsl,
+                &module,
+                &info,
+                &options,
+                &pipeline_options,
+                policies,
+            )
+            .unwrap_or_else(|err| {
+                panic!(
+                    "{label}::{}: GLSL ES 300 writer init failed: {err}",
+                    ep.name
+                )
+            });
+            writer.write().unwrap_or_else(|err| {
+                panic!("{label}::{}: GLSL ES 300 emit failed: {err}", ep.name)
+            });
+            assert!(!glsl.is_empty(), "{label}::{}: emitted empty GLSL", ep.name);
+        }
+    }
+
+    #[test]
+    fn all_non_compute_shaders_compile_to_webgl2_glsl_without_storage_buffers() {
+        // Non-cell engine variants (0..=4, 6..=8); cell variants (5, 9, 10, 11)
+        // only execute when `has_compute()` is true.
+        for variant in [0usize, 1, 2, 3, 4, 6, 7, 8] {
+            let lowered = rewrite_storage_to_texture(ENGINE_F32[variant].wgsl);
+            validate_webgl2_glsl(&format!("engine{variant}_f32"), &lowered);
+        }
+        for (name, fixed) in [
+            ("present", &PRESENT),
+            ("external", &EXTERNAL),
+            ("projective", &PROJECTIVE),
+            ("mip", &MIP),
+            ("resolve", &RESOLVE),
+            ("reduce", &REDUCE),
+            ("shadow_no_storage", &SHADOW_NO_STORAGE),
+            ("space_convert", &SPACE_CONVERT),
+        ] {
+            let lowered = if fixed.wgsl.contains("var<storage") {
+                Cow::Owned(rewrite_storage_to_texture(fixed.wgsl))
+            } else {
+                Cow::Borrowed(fixed.wgsl)
+            };
+            validate_webgl2_glsl(name, &lowered);
+        }
+        let backdrop_user = "fn backdrop_effect(pixel: BackdropPixel, _params: array<vec4<f32>, 16>) -> vec4<f32> { return backdrop_sample(pixel.p); }";
+        let content_user = "fn content_effect(pixel: ContentPixel, _params: array<vec4<f32>, 16>) -> vec4<f32> { return content_sample(pixel.p); }";
+        validate_webgl2_glsl(
+            "effect_backdrop",
+            &ShaderDelivery::WgslNoStorage.backdrop_effect_text(backdrop_user, false),
+        );
+        validate_webgl2_glsl(
+            "effect_backdrop_union",
+            &ShaderDelivery::WgslNoStorage.backdrop_effect_text(backdrop_user, true),
+        );
+        validate_webgl2_glsl(
+            "effect_content",
+            &ShaderDelivery::WgslNoStorage.content_effect_text(content_user),
+        );
+    }
+}

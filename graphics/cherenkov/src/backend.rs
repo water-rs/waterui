@@ -5,7 +5,13 @@
 //! [`Backend`] implementation, its capability implementations and an
 //! `interop` module.
 
+#[cfg(target_arch = "wasm32")]
+use core::future::{Future, ready};
+
+use crate::FrameRate;
 use crate::WorkingColor;
+use rustc_hash::FxHashMap;
+use waterui_frame_rate::combine_all;
 
 /// Values crossing the native render-thread boundary. On wasm32 the render
 /// executor is local to the creating JS thread, so transfer is not required.
@@ -21,8 +27,8 @@ pub trait RenderTransfer {}
 impl<T: ?Sized> RenderTransfer for T {}
 
 use rustc_hash::FxHashSet;
+use waterui_contract::contract_violation;
 
-use crate::Picture;
 use crate::config::{MemoryUsage, Pressure};
 use crate::error::{EngineError, RenderError, ResourceError, SurfaceError};
 use crate::frame::{FrameId, FrameStats, FrameTime, FrameTiming, Readback};
@@ -30,7 +36,9 @@ use crate::glyph::FontId;
 use crate::image::ImageUpload;
 use crate::message::FontData;
 use crate::paint::ImageId;
-use cherenkov_record::{ContentOp, LayerId, SurfaceId};
+use crate::text::TextLayoutData;
+use crate::{Instant, Picture};
+use cherenkov_record::{ContentOp, LayerId, SurfaceId, TextLayoutId};
 use cherenkov_record::{ResourceId, SurfaceTree};
 
 /// The render-thread contract, a zero-sized marker type (`Gpu`, `Raster`).
@@ -87,17 +95,20 @@ pub trait Renderer: 'static {
     /// presentation, the work that must land on the platform's main
     /// thread for the frame's parts to present (Apple window surfaces:
     /// the `CATransaction` of layer geometry and drawable presents).
-    /// [`Engine::render`](crate::Engine::render) applies it on the
-    /// awaiting thread right after the reply arrives, so a frame's
-    /// present is ordered before the next frame's acquire. `()` where a
-    /// frame commits nothing off the render thread.
+    /// The frame applies it on the thread that resolves it, right after
+    /// the reply arrives, so a frame's present is ordered before the next
+    /// frame's acquire; a frame dropped before it resolves drops its
+    /// commit unapplied on the thread that next claims the frame slot.
+    /// `()` where a frame commits nothing off the render thread.
     type FrameCommit: RenderTransfer + 'static;
 
-    /// Applies the frame's [`Self::FrameCommit`] on the awaiting caller's
-    /// thread. Called by [`Engine::render`](crate::Engine::render) before
-    /// it returns. A backend whose commits are main-thread-bound asserts
-    /// the caller is on that thread here: a render whose surfaces present
-    /// on the platform main thread must be awaited on it.
+    /// Applies the frame's [`Self::FrameCommit`] on the thread that
+    /// resolves the frame: the thread polling the native
+    /// [`PendingFrame`](crate::PendingFrame) [`Engine::submit`](crate::Engine::submit)
+    /// returned, or waiting in [`Engine::render`](crate::Engine::render).
+    /// A backend whose commits are main-thread-bound asserts the caller is
+    /// on that thread here: a frame whose surfaces present on the
+    /// platform main thread must be resolved on it.
     #[cfg(not(target_arch = "wasm32"))]
     fn apply_frame_commit(_commit: Self::FrameCommit) {}
 
@@ -141,12 +152,16 @@ pub trait Renderer: 'static {
     /// region with no band, and its content is not shown rather than
     /// drawn beneath a window it covers.
     ///
-    /// # Panics
+    /// # Contract
     /// The default: the renderer has no band realization, so a host that
-    /// splits a surface into bands is using the wrong renderer.
+    /// splits a surface into bands is using the wrong renderer. That is a
+    /// contract violation; the band is dropped and its content is not
+    /// shown.
     fn set_band(&mut self, id: SurfaceId, window: u64, target: Option<Self::Target>) {
-        let _ = target;
-        panic!("surface {id:?}: this renderer cannot present host window {window}'s band");
+        drop(target);
+        contract_violation!(
+            "surface {id:?}: this renderer cannot present host window {window}'s band; the band is dropped and its content is not shown"
+        );
     }
 
     /// Destroys a surface's render-side state.
@@ -165,6 +180,15 @@ pub trait Renderer: 'static {
 
     /// Unregisters a font no installed content draws any more.
     fn remove_font(&mut self, id: FontId);
+
+    /// Registers a laid-out text. Content that draws it as a
+    /// `Command::Text` is expanded through the renderer's
+    /// [`TextLayouts`](crate::TextLayouts), and the fonts its runs name are
+    /// registered before this runs.
+    fn add_text_layout(&mut self, id: TextLayoutId, layout: TextLayoutData);
+
+    /// Unregisters a text layout no installed content draws any more.
+    fn remove_text_layout(&mut self, id: TextLayoutId);
 
     /// The images this renderer admits: the largest image in each
     /// dimension (the device's texture limit), and the image budget, the
@@ -306,10 +330,8 @@ pub trait Renderer: 'static {
     /// # Errors
     /// Returns a timeout or readback error.
     #[cfg(target_arch = "wasm32")]
-    fn finish_timings(
-        &mut self,
-    ) -> impl core::future::Future<Output = Result<Vec<FrameTiming>, RenderError>> {
-        core::future::ready(Ok(Vec::new()))
+    fn finish_timings(&mut self) -> impl Future<Output = Result<Vec<FrameTiming>, RenderError>> {
+        ready(Ok(Vec::new()))
     }
 
     /// Reads back a surface's pixels.
@@ -345,6 +367,28 @@ pub trait Renderer: 'static {
 
     /// Releases memory under system `pressure`.
     fn trim(&mut self, pressure: Pressure);
+
+    /// When resources the renderer retains across frames only to serve the
+    /// next one (the GPU coverage generation scratch) become due for
+    /// release: the idle interval after the last frame that used them.
+    /// `None` while it retains nothing of the kind, which is every
+    /// renderer's default.
+    ///
+    /// The render thread waits for this deadline in its message wait, so a
+    /// frame that never comes still releases them, and applies
+    /// [`Renderer::release_idle`] when it passes. A later frame that uses
+    /// the resources moves the deadline out; consecutive frames therefore
+    /// keep reusing them while an input-driven `Next::Idle` between frames
+    /// releases nothing.
+    fn idle_release_deadline(&self) -> Option<Instant> {
+        None
+    }
+
+    /// Releases what [`Renderer::idle_release_deadline`] reported due as of
+    /// `now`. Afterwards the deadline is `None` or after `now`.
+    fn release_idle(&mut self, now: Instant) {
+        let _ = now;
+    }
 
     /// Submits the native external-frame releases retirement work has
     /// queued since the last submission. An external frame's release
@@ -388,50 +432,62 @@ pub struct SurfaceInfo {
 /// render.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FrameRedraw {
-    /// The unioned request per surface that asked for the next frame.
-    requests: rustc_hash::FxHashMap<SurfaceId, crate::RefreshRange>,
+    /// The combined redraw request per surface that asked for the next frame.
+    requests: FxHashMap<SurfaceId, FrameRate>,
+    /// Non-redrawing source cadence votes per surface (e.g. a source-paced or
+    /// paused video stream). Propagated through [`SurfaceNext::rate_vote`]
+    /// without requesting another render pass.
+    votes: FxHashMap<SurfaceId, FrameRate>,
 }
 
 impl FrameRedraw {
-    /// Records that `surface` wants the next frame at `rate`, unioning
-    /// repeated requests for the same surface into one entry.
-    pub fn request(&mut self, surface: SurfaceId, rate: crate::RefreshRange) {
+    /// Records that `surface` wants the next frame at `rate`, combining
+    /// repeated requests for the same surface via field-wise max.
+    pub fn request(&mut self, surface: SurfaceId, rate: FrameRate) {
         self.requests
             .entry(surface)
-            .and_modify(|kept| *kept = union_rate(kept.clone(), rate.clone()))
+            .and_modify(|kept| *kept = kept.combine_with(rate))
             .or_insert(rate);
     }
 
-    /// Removes every request.
-    pub fn clear(&mut self) {
-        self.requests.clear();
+    /// Records a non-redrawing cadence vote for `surface`, combining repeated
+    /// votes via field-wise max without requesting a redraw.
+    pub fn vote(&mut self, surface: SurfaceId, rate: FrameRate) {
+        self.votes
+            .entry(surface)
+            .and_modify(|kept| *kept = kept.combine_with(rate))
+            .or_insert(rate);
     }
 
-    /// The request `surface` made, when it asked for the next frame.
+    /// Removes every request and source vote.
+    pub fn clear(&mut self) {
+        self.requests.clear();
+        self.votes.clear();
+    }
+
+    /// The redraw request `surface` made, when it asked for the next frame.
     #[must_use]
-    pub fn for_surface(&self, surface: SurfaceId) -> Option<&crate::RefreshRange> {
+    pub fn for_surface(&self, surface: SurfaceId) -> Option<&FrameRate> {
         self.requests.get(&surface)
     }
 
+    /// The non-redrawing source cadence vote for `surface`, if any.
+    #[must_use]
+    pub fn vote_only_for_surface(&self, surface: SurfaceId) -> Option<&FrameRate> {
+        self.votes.get(&surface)
+    }
+
     /// The requests, one per surface — unordered.
-    pub fn iter(&self) -> impl Iterator<Item = (&SurfaceId, &crate::RefreshRange)> {
+    pub fn iter(&self) -> impl Iterator<Item = (&SurfaceId, &FrameRate)> {
         self.requests.iter()
     }
 
-    /// The union of every request's refresh range — the frame's aggregate
-    /// backend demand.
+    /// The combined refresh-rate vote across every surface that asked for the
+    /// next frame.
     #[must_use]
-    pub fn rate(&self) -> Option<crate::RefreshRange> {
-        self.requests.values().fold(None, |rate, next| {
-            Some(rate.map_or_else(|| next.clone(), |rate| union_rate(rate, next.clone())))
-        })
+    pub fn rate(&self) -> Option<FrameRate> {
+        combine_all(self.requests.values().copied().map(Some))
     }
-}
-
-/// The union of two refresh ranges: the slowest floor, the fastest
-/// ceiling — a frame serving both rates ticks at the covered range.
-pub fn union_rate(a: crate::RefreshRange, b: crate::RefreshRange) -> crate::RefreshRange {
-    (*a.start()).min(*b.start())..=(*a.end()).max(*b.end())
 }
 
 /// One frame's render input: every live surface with its sampled tree.
@@ -457,6 +513,9 @@ pub struct SurfaceFrame<'a> {
     pub display: Display,
     /// The clear colour.
     pub clear: WorkingColor,
+    /// The space the surface's root canvas stores its pixels in
+    /// ([`Surface::storage_space`](crate::Surface::storage_space)).
+    pub storage_space: crate::BlendSpace,
     /// Whether a property op, a content op or an animation step touched the
     /// surface since the last render.
     pub changed: bool,

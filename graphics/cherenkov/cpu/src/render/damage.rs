@@ -67,8 +67,11 @@ pub struct Damage {
     bands: Region,
     filter_aprons: Vec<usize>,
     captures: Vec<Dependency>,
-    baseline: Option<([u32; 4], u64)>,
-    pending: ([u32; 4], u64),
+    /// The clear colour, the surface's storage space and the image
+    /// replacement count the retained output was rendered with: any
+    /// change repaints the whole surface.
+    baseline: Option<([u32; 4], cherenkov::BlendSpace, u64)>,
+    pending: ([u32; 4], cherenkov::BlendSpace, u64),
 }
 
 impl Default for Damage {
@@ -83,7 +86,7 @@ impl Default for Damage {
             filter_aprons: Vec::new(),
             captures: Vec::new(),
             baseline: None,
-            pending: ([0; 4], 0),
+            pending: ([0; 4], cherenkov::BlendSpace::Linear, 0),
         }
     }
 }
@@ -107,11 +110,11 @@ impl Damage {
         &mut self,
         items: &[Item],
         h: usize,
-        clear: [f32; 4],
+        (clear, storage): ([f32; 4], cherenkov::BlendSpace),
         images: u64,
         animated: bool,
     ) {
-        self.pending = (clear.map(f32::to_bits), images);
+        self.pending = (clear.map(f32::to_bits), storage, images);
         // Footprints update in place. Until rasterization commits, neither
         // this metadata nor a partially written output is a valid baseline.
         let full = self.baseline.take() != Some(self.pending) || animated;
@@ -208,14 +211,43 @@ impl Damage {
                     active += apron;
                     maximum = maximum.max(active);
                 }
+                #[cfg(feature = "shaders")]
+                Item::PushContentEffect { apron, .. } => {
+                    self.filter_aprons.push(*apron);
+                    active += apron;
+                    maximum = maximum.max(active);
+                }
                 Item::PopFilter { .. } => {
                     active -= self.filter_aprons.pop().expect("paired filter scope");
+                }
+                #[cfg(feature = "shaders")]
+                Item::PopContentEffect { .. } => {
+                    active -= self
+                        .filter_aprons
+                        .pop()
+                        .expect("paired content-effect scope");
                 }
                 Item::Capture(capture) => self.captures.push(Dependency::capture(capture, h)),
                 _ => {}
             }
         }
         maximum.min(h)
+    }
+
+    /// Pixels in the selected full-width bands, clipping the final band.
+    pub fn pixels(&self, (width, height): (u32, u32)) -> u64 {
+        let height = u64::from(height);
+        let rows: u64 = self
+            .bands
+            .rectangles()
+            .iter()
+            .map(|rect| {
+                let start = (u64::from(rect.y0()) * BAND_H as u64).min(height);
+                let end = (u64::from(rect.y1()) * BAND_H as u64).min(height);
+                end - start
+            })
+            .sum();
+        rows * u64::from(width)
     }
 
     pub const fn bands(&self) -> &Region {
@@ -240,7 +272,7 @@ pub(super) fn extend_items(rows: &mut (usize, usize), items: &[Item], h: usize) 
         // blending and filters can write transparent source pixels too.
         match item {
             Item::PushIsolate { .. } => {}
-            Item::PopIsolate { blend, .. } if !super::blend::is_destructive(blend.0) => {}
+            Item::PopIsolate { blend, .. } if !blend.0.is_destructive() => {}
             item => union(rows, bins::item_rows(item, h)),
         }
     }
@@ -279,5 +311,23 @@ pub(super) fn record_rows(
             commands.push(rows);
             span.end = commands.len();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn damage_pixels_clip_the_last_band_and_clear_on_idle() {
+        let height = BAND_H + 3;
+        let size = (37, u32::try_from(height).expect("test height fits u32"));
+        let clear = ([0.0; 4], cherenkov::BlendSpace::Linear);
+        let mut damage = Damage::default();
+        damage.prepare(&[], height, clear, 0, false);
+        assert_eq!(damage.pixels(size), u64::from(size.0) * u64::from(size.1));
+        damage.commit();
+        damage.prepare(&[], height, clear, 0, false);
+        assert_eq!(damage.pixels(size), 0);
     }
 }

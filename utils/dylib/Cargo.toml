@@ -21,28 +21,74 @@ crate-type = ["dylib", "rlib"]
 waterui-internal.workspace = true
 
 [features]
+form = ["waterui-internal/form"]
+link = ["waterui-internal/link"]
+avatar = ["waterui-internal/avatar"]
+cpu-time = ["waterui-internal/cpu-time"]
+list = ["waterui-internal/list"]
+table = ["waterui-internal/table"]
+navigation = ["waterui-internal/navigation"]
+menu = ["waterui-internal/menu"]
+calendar = ["waterui-internal/calendar"]
+color-picker = ["waterui-internal/color-picker"]
+date-picker = ["waterui-internal/date-picker"]
+file-picker = ["waterui-internal/file-picker"]
+multi-date-picker = ["waterui-internal/multi-date-picker"]
+picker = ["waterui-internal/picker"]
+secure-field = ["waterui-internal/secure-field"]
+slider = ["waterui-internal/slider"]
+stepper = ["waterui-internal/stepper"]
+text-field = ["waterui-internal/text-field"]
+toggle = ["waterui-internal/toggle"]
+validation = ["waterui-internal/validation"]
 default = [
+    "avatar",
+    "cpu-time",
+    "link",
+    "list",
+    "table",
+    "navigation",
+    "menu",
+    "calendar",
+    "color-picker",
+    "date-picker",
+    "file-picker",
+    "multi-date-picker",
+    "picker",
+    "secure-field",
+    "slider",
+    "stepper",
+    "text-field",
+    "toggle",
+    "validation",
+    "canvas",
     "gpu",
     "assets",
-    "webview",
     "snackbar",
     "dialog",
     "highlight",
     "locale-datetime",
     "locale-list",
+    "locale-relative-time",
 ]
 gpu = ["effects", "waterui-internal/gpu"]
+cpu = ["effects", "waterui-internal/cpu"]
 effects = ["waterui-internal/effects"]
 highlight = ["waterui-internal/highlight"]
 locale-datetime = ["waterui-internal/locale-datetime"]
 locale-list = ["waterui-internal/locale-list"]
+locale-relative-time = ["waterui-internal/locale-relative-time"]
 inspector = ["waterui-internal/inspector"]
+inspector-signals = ["inspector", "waterui-internal/inspector-signals"]
 assets = ["waterui-internal/assets"]
-media = ["waterui-internal/media"]
+image = ["waterui-internal/image"]
 video = ["waterui-internal/video"]
 remote = ["waterui-internal/remote"]
-video-gpu = ["waterui-internal/video-gpu"]
+video-gpu = ["video", "gpu", "waterui-internal/video-gpu"]
+camera = ["gpu", "waterui-internal/camera"]
 webview = ["waterui-internal/webview"]
+map = ["waterui-internal/map"]
+map-gpu = ["map", "waterui-internal/map-gpu"]
 widgets = ["waterui-internal/widgets"]
 ts = ["waterui-internal/ts"]
 ts-ota = ["ts", "waterui-internal/ts-ota"]
@@ -50,18 +96,63 @@ navigation-restoration = ["waterui-internal/navigation-restoration"]
 snackbar = ["waterui-internal/snackbar"]
 dialog = ["waterui-internal/dialog"]
 flow-markdown = ["waterui-internal/flow-markdown"]
-markdown-math = ["waterui-internal/markdown-math"]
+math = ["waterui-internal/math"]
+markdown-math = ["flow-markdown", "math", "waterui-internal/markdown-math"]
+haptics = ["waterui-internal/haptics"]
+hotkey = ["waterui-internal/hotkey"]
 std = ["waterui-internal/std"]
+erased-dispatch = ["waterui-internal/erased-dispatch"]
+capture = ["waterui-internal/capture"]
 canvas = ["waterui-internal/canvas"]
 chart = ["waterui-internal/chart"]
 barcode = ["waterui-internal/barcode"]
 particle = ["waterui-internal/particle"]
 all = [
-    "waterui-internal/all",
-    "navigation-restoration",
+    "avatar",
+    "cpu-time",
+    "link",
+    "list",
+    "table",
+    "navigation",
+    "menu",
+    "calendar",
+    "color-picker",
+    "date-picker",
+    "file-picker",
+    "multi-date-picker",
+    "picker",
+    "secure-field",
+    "slider",
+    "stepper",
+    "text-field",
+    "toggle",
+    "validation",
+    "capture",
+    "canvas",
+    "chart",
+    "barcode",
+    "particle",
+    "haptics",
+    "hotkey",
+    "std",
+    "gpu",
     "highlight",
     "locale-datetime",
     "locale-list",
+    "locale-relative-time",
+    "inspector",
+    "inspector-signals",
+    "assets",
+    "image",
+    "webview",
+    "map",
+    "map-gpu",
+    "flow-markdown",
+    "video-gpu",
+    "navigation-restoration",
+    "snackbar",
+    "dialog",
+    "remote",
 ]
 
 [lints]

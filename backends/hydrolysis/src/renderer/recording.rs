@@ -2,7 +2,7 @@
 //!
 //! [`Recording`] keeps the fixed imperative API drawing code records through;
 //! internally it is an ordered op list. The flush lowers each contiguous run
-//! into a [`waterui_graphics::draw::Content`] the mounted engine layer shows, so engine
+//! into a [`cherenkov_record::Content`] the mounted engine layer shows, so engine
 //! mounts and hierarchy persist across frames while only the content payload
 //! is replaced.
 //!
@@ -14,19 +14,28 @@
 use core::cell::RefCell;
 use core::fmt;
 use core::hash::Hash;
-use kurbo::{Affine, Rect, Shape, Vec2};
+use kurbo::{
+    Affine, Circle, Ellipse, Line, PathEl, Point, Rect, RoundedRect, RoundedRectRadii, Shape,
+    Stroke, Vec2,
+};
 use nami::{Computed, Signal as _};
-use peniko::{BlendMode, Fill, FontData};
+#[cfg(any(feature = "menu", test))]
+use peniko::BlendMode;
+#[cfg(any(test, hydrolysis_cherenkov, feature = "menu"))]
+use peniko::Brush;
+use peniko::{Fill, FontData};
 use rustc_hash::FxHashMap;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
-use waterui_graphics::draw::{
-    BlendSpace, ColorStop, Content, Draw, EvenOdd, Extend, FontId, Glyph as EngineGlyph,
-    GlyphStyle, Group, ImageId, ImagePattern, Interpolation, LayoutSize, LinearGradient, Paint,
+use cherenkov_record::{
+    ColorStop, Command, ContinuousRect, Draw, EvenOdd, Extend, FontId, Glyph as EngineGlyph,
+    GlyphStyle, Group, ImageId, ImagePattern, Interpolation, LinearGradient, Paint, Picture,
     RadialGradient, Recorder, Sampling, Shadow, ShapeData, SweepGradient, WorkingColor,
 };
-use waterui_graphics::{
+use cherenkov_record::{Content, LayoutSize};
+use waterui_core::contract_violation;
+use waterui_graphics::backend::{
     FontSource, HeldResources, ImageColorSpace, ImageData, PlainId, RecordingResources, Registered,
     ResourceError, Rgba8,
 };
@@ -93,6 +102,7 @@ enum Op {
         rect: Computed<Rect>,
         color: Computed<WorkingColor>,
     },
+    #[cfg(any(test, hydrolysis_cherenkov, feature = "menu"))]
     Fill {
         transform: Affine,
         brush: peniko::Brush,
@@ -107,11 +117,18 @@ enum Op {
         paint: Paint,
         shape: ShapeData,
     },
-    StrokePaint {
-        stroke: kurbo::Stroke,
+    /// A filled shape whose geometry and paint remain live engine operands.
+    LiveFillPaint {
         transform: Affine,
-        paint: Paint,
-        shape: ShapeData,
+        paint: Computed<Paint>,
+        shape: Computed<ShapeData>,
+    },
+    /// A stroked shape whose geometry, stroke width, and paint remain live engine operands.
+    LiveStrokePaint {
+        stroke: Computed<kurbo::Stroke>,
+        transform: Affine,
+        paint: Computed<Paint>,
+        shape: Computed<ShapeData>,
     },
     #[cfg_attr(hydrolysis_hwui, expect(dead_code))]
     Glyphs {
@@ -123,6 +140,8 @@ enum Op {
         brush_alpha: f32,
         style: peniko::Style,
         glyphs: Arc<[Glyph]>,
+        /// A live paint drawn in place of `brush`.
+        paint: Option<Computed<Paint>>,
     },
     BlurredRoundedRect {
         transform: Affine,
@@ -131,15 +150,13 @@ enum Op {
         radius: f64,
         sigma: f64,
     },
-    /// A shape's blurred silhouette in one colour — the shadow view's
-    /// output, rasterized and cached by the engine rather than a
-    /// renderer-owned pixmap cache.
-    Shadow {
+    /// A shape's blurred shadow whose metrics and colour remain live engine operands.
+    LiveShadow {
         transform: Affine,
         shape: ShapeData,
-        color: WorkingColor,
-        sigma: f64,
+        shadow: Computed<Shadow>,
     },
+    #[cfg(any(feature = "menu", test))]
     PushGroup {
         blend: BlendMode,
         opacity: f32,
@@ -148,7 +165,15 @@ enum Op {
     },
     Picture {
         transform: Affine,
-        picture: waterui_graphics::draw::Picture,
+        picture: cherenkov_record::Picture,
+    },
+    #[cfg(all(target_vendor = "apple", hydrolysis_cherenkov))]
+    Image {
+        transform: Affine,
+        rect: Rect,
+        key: u64,
+        image: ImageData<Rgba8>,
+        sampling: cherenkov_record::Sampling,
     },
     /// A platform text layout, drawn through the retained lease the painter
     /// handed over — the HWUI seam (water-rs/waterui#1811).
@@ -157,35 +182,41 @@ enum Op {
         resource: Arc<crate::hwui::text::TextLayoutResource>,
         transform: Affine,
         clip: Option<Rect>,
+        /// A live paint the layout's default-coloured runs draw with.
+        paint: Option<Computed<Paint>>,
     },
+    #[cfg(any(feature = "menu", test))]
     PopLayer,
 }
 
-/// Panics unless `image`'s blob is exactly `format.size_in_bytes(width,
+/// Checks that `image`'s blob is exactly `format.size_in_bytes(width,
 /// height)` — the `width * height * bytes_per_pixel` contract the upload
 /// enforces. Checked at this boundary — the first hydrolysis-owned point —
-/// so a malformed `peniko::ImageData` fails fast with the expected and
+/// so a malformed `peniko::ImageData` is refused with the expected and
 /// actual byte counts instead of surfacing deep inside the engine.
-pub fn assert_well_formed_image(image: &peniko::ImageData) {
+///
+/// # Errors
+///
+/// [`ResourceError::Image`] naming the format, the dimensions and the byte
+/// counts when the blob does not match them.
+pub fn check_well_formed_image(image: &peniko::ImageData) -> Result<(), ResourceError> {
     let actual = image.data.len();
     let Some(expected) = image.format.size_in_bytes(image.width, image.height) else {
-        panic!(
+        return Err(ResourceError::Image(format!(
             "hydrolysis scene ingest: malformed peniko::ImageData — format {:?} at {}x{} \
              overflows the byte-size calculation",
             image.format, image.width, image.height,
-        );
+        )));
     };
-    assert!(
-        actual == expected,
-        "hydrolysis scene ingest: malformed peniko::ImageData — format {:?} at {}x{} needs \
-         width*height*bytes_per_pixel = {} bytes, but the blob holds {} bytes; re-encode the \
-         image or fix its declared format and dimensions",
-        image.format,
-        image.width,
-        image.height,
-        expected,
-        actual,
-    );
+    if actual != expected {
+        return Err(ResourceError::Image(format!(
+            "hydrolysis scene ingest: malformed peniko::ImageData — format {:?} at {}x{} needs \
+             width*height*bytes_per_pixel = {} bytes, but the blob holds {} bytes; re-encode the \
+             image or fix its declared format and dimensions",
+            image.format, image.width, image.height, expected, actual,
+        )));
+    }
+    Ok(())
 }
 
 /// `image`'s RGBA8 bytes fitted to `limits`: an admitted source passes
@@ -194,34 +225,39 @@ pub fn assert_well_formed_image(image: &peniko::ImageData) {
 /// Lanczos3-resampled to the largest admitted size at the same aspect
 /// ratio, so the registration below still holds the engine's contract
 /// rather than panicking on it. Returns `(width, height, bytes)`.
+///
+/// # Errors
+///
+/// [`ResourceError::Image`] when the engine's limits admit no image at all.
 fn fit_image_to_limits(
     image: &peniko::ImageData,
-    limits: waterui_graphics::draw::ImageLimits,
-) -> (u32, u32, Arc<[u8]>) {
-    let (width, height) = limits.fit::<waterui_graphics::draw::Rgba8>(image.width, image.height);
-    assert!(
-        (width, height) != (0, 0),
-        "hydrolysis renderer: engine image limits admit no image at all"
-    );
+    limits: cherenkov_record::ImageLimits,
+) -> Result<(u32, u32, Arc<[u8]>), ResourceError> {
+    let (width, height) = limits.fit::<cherenkov_record::Rgba8>(image.width, image.height);
+    if (width, height) == (0, 0) {
+        return Err(ResourceError::Image(
+            "hydrolysis renderer: engine image limits admit no image at all".to_owned(),
+        ));
+    }
     if (width, height) == (image.width, image.height) {
-        return (width, height, Arc::from(image.data.data()));
+        return Ok((width, height, Arc::from(image.data.data())));
     }
     let source = image::RgbaImage::from_raw(image.width, image.height, image.data.data().to_vec())
-        .expect("hydrolysis renderer: a well-formed image fits RgbaImage::from_raw");
+        .expect("a well-formed Rgba8 image (checked at ingest) fits RgbaImage::from_raw");
     let resized = image::imageops::resize(
         &source,
         width,
         height,
         image::imageops::FilterType::Lanczos3,
     );
-    (width, height, Arc::from(resized.into_raw()))
+    Ok((width, height, Arc::from(resized.into_raw())))
 }
 
 /// Engine-facing caches shared by every lowered scene: registered fonts and
 /// images, keyed by the identity of the peniko resource they came from.
 ///
 /// Registration itself goes through the one `SceneResources` table
-/// (`waterui_graphics::resources::SceneResources`, the #1324 contract) the
+/// (`waterui_graphics::backend::SceneResources`, the #1324 contract) the
 /// host built over its `Engine`. The table alone already dedups by content
 /// hash — the identity key here keeps that hash, the copy of a peniko blob
 /// into the table's source bytes, and the engine upload behind a cache miss,
@@ -233,9 +269,9 @@ fn fit_image_to_limits(
 /// recording that names it may still be drawn; when the last such set drops,
 /// the entry leaves its cache and lets go of its registration.
 pub struct SceneResources {
-    /// The `SceneContent::build_scene` resource table, shared with every scene
-    /// view this engine draws.
-    inner: waterui_graphics::SceneResources,
+    /// The `waterui_graphics::backend::SceneResources` table, shared with every
+    /// `CanvasView` and `ShaderPaintScene` this engine draws.
+    inner: waterui_graphics::backend::SceneResources,
     fonts: IdentityCache<FontKey, FontId>,
     images: IdentityCache<ImageKey, ImageId>,
     /// Fresh engine registrations since the last
@@ -243,6 +279,10 @@ pub struct SceneResources {
     /// that fonts and images are not re-registered per frame.
     font_registrations: std::cell::Cell<u64>,
     image_registrations: std::cell::Cell<u64>,
+    /// The address of the text service the table's canvas-text registry was
+    /// built over; the registry holds the service, so the address names it
+    /// for as long as it is installed.
+    text_owner: std::cell::Cell<usize>,
 }
 
 /// What identifies a peniko resource in an identity cache.
@@ -311,6 +351,18 @@ impl<K: CacheKey, I: PlainId> Drop for Cached<K, I> {
     }
 }
 
+/// The refusal for a cached font registered on another target: the command
+/// that names it is skipped like any font the engine did not register.
+fn font_off_target() -> ResourceError {
+    ResourceError::Font("registered on another target".to_owned())
+}
+
+/// The refusal for a cached image registered on another target: the command
+/// that names it is skipped like any image the engine did not register.
+fn image_off_target() -> ResourceError {
+    ResourceError::Image("registered on another target".to_owned())
+}
+
 /// The resource side of one recording as Hydrolysis lowers it: the shared
 /// table's naming, plus the identity-cache entries the recording names.
 pub struct LoweringNames<'a> {
@@ -320,7 +372,7 @@ pub struct LoweringNames<'a> {
     /// Text-layout leases this recording's `Text` ops name.
     #[cfg(any(test, hydrolysis_hwui))]
     text_layouts:
-        FxHashMap<waterui_graphics::draw::TextLayoutId, Arc<crate::hwui::text::TextLayoutResource>>,
+        FxHashMap<cherenkov_record::TextLayoutId, Arc<crate::hwui::text::TextLayoutResource>>,
 }
 
 impl LoweringNames<'_> {
@@ -389,23 +441,44 @@ impl fmt::Debug for SceneResources {
 }
 
 impl SceneResources {
-    /// Creates caches served by `engine`.
-    #[cfg(hydrolysis_gpu_painter)]
-    pub(crate) fn new(engine: &Rc<crate::engine::GpuEngine>) -> Self {
-        Self::over(waterui_graphics::SceneResources::with_shaders(
-            engine.clone(),
-            engine.clone(),
-        ))
+    /// Creates caches served by `engine`, with the registries its backend
+    /// offers (`SceneCaps`): both Cherenkov backends register shader
+    /// paints.
+    #[cfg(hydrolysis_cherenkov)]
+    pub(crate) fn new<B>(engine: &Rc<cherenkov::Engine<B>>) -> Self
+    where
+        B: waterui_graphics::backend::SceneCaps
+            + cherenkov::Uploads<cherenkov::Rgba8>
+            + cherenkov::Uploads<cherenkov::Rgba16F>,
+    {
+        Self::over(B::resources(Rc::clone(engine)))
     }
 
     /// Creates caches over the registration table `inner`.
-    pub(crate) fn over(inner: waterui_graphics::SceneResources) -> Self {
+    pub(crate) fn over(inner: waterui_graphics::backend::SceneResources) -> Self {
         Self {
             inner,
             fonts: IdentityCache::new(),
             images: IdentityCache::new(),
             font_registrations: std::cell::Cell::new(0),
             image_registrations: std::cell::Cell::new(0),
+            text_owner: std::cell::Cell::new(0),
+        }
+    }
+
+    /// Installs the registry canvas text lays out through, built by `make`
+    /// over `service`, unless the table already has the one over `service`.
+    pub(crate) fn install_text<
+        E: crate::text::TextEngine,
+        B: waterui_graphics::backend::TextBackend,
+    >(
+        &self,
+        service: &Arc<crate::text::TextService<E>>,
+        make: impl FnOnce() -> Rc<B>,
+    ) {
+        let owner = Arc::as_ptr(service).addr();
+        if self.text_owner.replace(owner) != owner {
+            self.inner.set_text(make());
         }
     }
 
@@ -439,35 +512,50 @@ impl SceneResources {
         stats
     }
 
-    /// The table `SceneContent::build_scene` calls register through.
-    pub(crate) const fn waterui(&self) -> &waterui_graphics::SceneResources {
+    /// The table recorded leaves (`Canvas`, `ShaderPaintView`) register through.
+    #[cfg(hydrolysis_recorded_leaf)]
+    pub(crate) const fn waterui(&self) -> &waterui_graphics::backend::SceneResources {
         &self.inner
     }
 
     /// The registered font id for `font`, uploading the face on first use and
     /// holding the registration for `names`' recording.
-    pub(crate) fn font(&self, names: &mut LoweringNames<'_>, font: &FontData) -> FontId {
+    ///
+    /// # Errors
+    ///
+    /// The engine's [`ResourceError::Font`] when the font bytes are not a
+    /// font it registers; nothing is cached for them.
+    pub(crate) fn font(
+        &self,
+        names: &mut LoweringNames<'_>,
+        font: &FontData,
+    ) -> Result<FontId, ResourceError> {
         let key = FontKey {
             blob: font.data.id(),
             index: font.index,
         };
         if let Some(cached) = names.fonts.get(&key) {
-            return names.table.name(&cached.registered);
+            return names
+                .table
+                .name(&cached.registered)
+                .ok_or_else(font_off_target);
         }
-        let cached = self.fonts.get(key).unwrap_or_else(|| {
+        let cached = if let Some(cached) = self.fonts.get(key) {
+            cached
+        } else {
             let source =
                 FontSource::bytes(Arc::<[u8]>::from(font.data.data())).with_index(font.index);
-            let registered = self
-                .inner
-                .font(source)
-                .expect("hydrolysis renderer: engine rejected a font source it must accept");
+            let registered = self.inner.font(source)?;
             self.font_registrations
                 .set(self.font_registrations.get() + 1);
             self.fonts.insert(key, registered)
-        });
-        let id = names.table.name(&cached.registered);
+        };
+        let id = names
+            .table
+            .name(&cached.registered)
+            .ok_or_else(font_off_target)?;
         names.fonts.insert(key, cached);
-        id
+        Ok(id)
     }
 
     /// The registered image id for `image`, uploading the pixels on first use
@@ -491,23 +579,26 @@ impl SceneResources {
             alpha: image.alpha_type as u8,
         };
         if let Some(cached) = names.images.get(&key) {
-            return Ok(names.table.name(&cached.registered));
+            return names
+                .table
+                .name(&cached.registered)
+                .ok_or_else(image_off_target);
         }
         let cached = if let Some(cached) = self.images.get(key) {
             cached
         } else {
-            assert_eq!(
-                image.format,
-                peniko::ImageFormat::Rgba8,
-                "hydrolysis renderer: unsupported image format {:?}; only Rgba8 uploads reach the engine",
-                image.format
-            );
-            assert_well_formed_image(image);
+            if image.format != peniko::ImageFormat::Rgba8 {
+                return Err(ResourceError::Image(format!(
+                    "hydrolysis renderer: unsupported image format {:?}; only Rgba8 uploads reach the engine",
+                    image.format
+                )));
+            }
+            check_well_formed_image(image)?;
             // A decoded image can exceed what the engine holds: resample to
             // the limits' fit so the registration is the contract it asserts.
-            let (width, height, bytes) = fit_image_to_limits(image, self.inner.image_limits());
+            let (width, height, bytes) = fit_image_to_limits(image, self.inner.image_limits())?;
             let data = ImageData::<Rgba8>::new(width, height, bytes)
-                .expect("hydrolysis renderer: well-formed Rgba8 image rejected")
+                .map_err(|error| ResourceError::Image(error.to_string()))?
                 .color_space(ImageColorSpace::Srgb);
             let data = if image.alpha_type == peniko::ImageAlphaType::AlphaPremultiplied {
                 data.premultiplied()
@@ -521,7 +612,48 @@ impl SceneResources {
                 .set(self.image_registrations.get() + 1);
             self.images.insert(key, registered)
         };
-        let id = names.table.name(&cached.registered);
+        let id = names
+            .table
+            .name(&cached.registered)
+            .ok_or_else(image_off_target)?;
+        names.images.insert(key, cached);
+        Ok(id)
+    }
+
+    /// Registers a pre-built `ImageData<Rgba8>` (such as a Display P3 tinted
+    /// SF Symbol bitmap) under `key_id`, reusing existing uploads across frames.
+    #[cfg(all(target_vendor = "apple", hydrolysis_cherenkov))]
+    pub(crate) fn register_image_data(
+        &self,
+        names: &mut LoweringNames<'_>,
+        key_id: u64,
+        data: &ImageData<Rgba8>,
+    ) -> Result<ImageId, ResourceError> {
+        let key = ImageKey {
+            blob: key_id,
+            width: data.width(),
+            height: data.height(),
+            format: 0xFF,
+            alpha: u8::from(data.premultiplied),
+        };
+        if let Some(cached) = names.images.get(&key) {
+            return names
+                .table
+                .name(&cached.registered)
+                .ok_or_else(image_off_target);
+        }
+        let cached = if let Some(cached) = self.images.get(key) {
+            cached
+        } else {
+            let registered = self.inner.image(data.clone())?;
+            self.image_registrations
+                .set(self.image_registrations.get() + 1);
+            self.images.insert(key, registered)
+        };
+        let id = names
+            .table
+            .name(&cached.registered)
+            .ok_or_else(image_off_target)?;
         names.images.insert(key, cached);
         Ok(id)
     }
@@ -560,6 +692,7 @@ impl SceneResources {
     ///
     /// The engine's [`ResourceError`] when it does not register the
     /// brush's image; see [`image`](Self::image).
+    #[cfg(any(test, hydrolysis_cherenkov, feature = "menu"))]
     pub(crate) fn transformed_paint(
         &self,
         names: &mut LoweringNames<'_>,
@@ -583,13 +716,14 @@ impl Recording {
     }
 
     /// Clears all recorded commands.
-    #[cfg(test)]
+    #[cfg(all(test, hydrolysis_gpu_painter))]
     pub(crate) fn reset(&mut self) {
         self.ops.clear();
         self.open_layers = 0;
     }
 
     /// Fills `shape` under `transform` with `brush`.
+    #[cfg(any(test, hydrolysis_cherenkov, feature = "menu"))]
     pub(crate) fn fill<S: Shape + 'static>(
         &mut self,
         rule: Fill,
@@ -635,25 +769,51 @@ impl Recording {
         });
     }
 
-    /// Strokes `shape` under `transform` with an engine paint.
-    pub(crate) fn stroke_paint<S: Shape + 'static>(
+    /// Fills a shape whose paint and geometry remain live engine operands.
+    pub(crate) fn live_fill_paint(
         &mut self,
-        stroke: &kurbo::Stroke,
         transform: Affine,
-        paint: Paint,
-        shape: &S,
+        paint: Computed<Paint>,
+        shape: Computed<ShapeData>,
     ) {
-        self.ops.push(Op::StrokePaint {
-            stroke: stroke.clone(),
+        self.ops.push(Op::LiveFillPaint {
             transform,
             paint,
-            shape: shape_data(Fill::NonZero, shape),
+            shape,
+        });
+    }
+
+    /// Strokes a shape whose geometry, width, and paint remain live engine operands.
+    pub(crate) fn live_stroke_paint(
+        &mut self,
+        stroke: Computed<kurbo::Stroke>,
+        transform: Affine,
+        paint: Computed<Paint>,
+        shape: Computed<ShapeData>,
+    ) {
+        self.ops.push(Op::LiveStrokePaint {
+            stroke,
+            transform,
+            paint,
+            shape,
         });
     }
 
     /// Draws a run of shaped glyphs.
     #[cfg_attr(hydrolysis_hwui, expect(dead_code))]
     pub(crate) fn glyphs(&mut self, run: &GlyphRun<'_>) {
+        self.push_glyphs(run, None);
+    }
+
+    /// Draws a run of shaped glyphs with `paint`, live, in place of the
+    /// run's brush.
+    #[cfg_attr(hydrolysis_hwui, expect(dead_code))]
+    pub(crate) fn painted_glyphs(&mut self, run: &GlyphRun<'_>, paint: &Computed<Paint>) {
+        self.push_glyphs(run, Some(paint.clone()));
+    }
+
+    #[cfg_attr(hydrolysis_hwui, expect(dead_code))]
+    fn push_glyphs(&mut self, run: &GlyphRun<'_>, paint: Option<Computed<Paint>>) {
         if run.glyphs.is_empty() {
             return;
         }
@@ -666,6 +826,7 @@ impl Recording {
             brush_alpha: run.brush_alpha,
             style: run.style.to_owned(),
             glyphs: Arc::from(run.glyphs),
+            paint,
         });
     }
 
@@ -689,48 +850,64 @@ impl Recording {
 
     /// Draws a recorded picture under `transform` — the content of a child
     /// view recorded against the same engine.
-    pub(crate) fn draw_picture(
+    pub(crate) fn draw_picture(&mut self, transform: Affine, picture: cherenkov_record::Picture) {
+        self.ops.push(Op::Picture { transform, picture });
+    }
+
+    /// Draws a pre-built `ImageData<Rgba8>` into `rect` under `transform`.
+    #[cfg(all(target_vendor = "apple", hydrolysis_cherenkov))]
+    pub(crate) fn draw_image(
         &mut self,
         transform: Affine,
-        picture: waterui_graphics::draw::Picture,
+        rect: Rect,
+        key: u64,
+        image: ImageData<Rgba8>,
+        sampling: cherenkov_record::Sampling,
     ) {
-        self.ops.push(Op::Picture { transform, picture });
+        self.ops.push(Op::Image {
+            transform,
+            rect,
+            key,
+            image,
+            sampling,
+        });
     }
 
     /// Draws the platform text layout `resource` leases, under `transform`
     /// and clipped to `clip` in layout-local coordinates.
+    /// Its default-coloured runs draw with `paint`, live, when given.
     #[cfg(any(test, hydrolysis_hwui))]
     pub(crate) fn draw_platform_text(
         &mut self,
         resource: Arc<crate::hwui::text::TextLayoutResource>,
         transform: Affine,
         clip: Option<Rect>,
+        paint: Option<&Computed<Paint>>,
     ) {
         self.ops.push(Op::Text {
             resource,
             transform,
             clip,
+            paint: paint.cloned(),
         });
     }
 
-    /// Draws `shape`'s Gaussian-blurred silhouette in `color` under
-    /// `transform` — `sigma` in the shape's units.
-    pub(crate) fn shadow<S: Shape + 'static>(
+    /// Draws `shape`'s Gaussian-blurred shadow with live engine operands.
+    pub(crate) fn live_shadow(
         &mut self,
         transform: Affine,
-        shape: &S,
-        sigma: f64,
-        color: WorkingColor,
+        shape: ShapeData,
+        shadow: Computed<Shadow>,
     ) {
-        self.ops.push(Op::Shadow {
+        self.ops.push(Op::LiveShadow {
             transform,
-            shape: shape_data(Fill::NonZero, shape),
-            color,
-            sigma,
+            shape,
+            shadow,
         });
     }
 
     /// Pushes a compositing scope with blend mode, opacity and clip.
+    #[cfg(any(feature = "menu", test))]
     pub(crate) fn push_group<S: Shape + 'static>(
         &mut self,
         rule: Fill,
@@ -751,6 +928,7 @@ impl Recording {
     /// Opens a compositing scope, runs `f` inside it, then closes it — the
     /// lexical pairing recording call sites use when their content is not a
     /// whole renderer traversal (`&mut Recording`, not `&mut Renderer`).
+    #[cfg(any(feature = "menu", test))]
     pub(crate) fn with_group<S: Shape + 'static>(
         &mut self,
         rule: Fill,
@@ -766,6 +944,7 @@ impl Recording {
     }
 
     /// Closes the current scope.
+    #[cfg(any(feature = "menu", test))]
     pub(crate) fn pop_scope(&mut self) {
         assert!(
             self.open_layers > 0,
@@ -779,17 +958,23 @@ impl Recording {
     pub(crate) fn append(&mut self, other: &Self, placement: Affine) {
         self.ops.extend(other.ops.iter().cloned().map(|mut op| {
             match &mut op {
+                #[cfg(any(test, hydrolysis_cherenkov, feature = "menu"))]
+                Op::Fill { transform, .. } => *transform = placement * *transform,
                 Op::LiveRect { transform, .. }
-                | Op::Fill { transform, .. }
                 | Op::FillPaint { transform, .. }
-                | Op::StrokePaint { transform, .. }
+                | Op::LiveFillPaint { transform, .. }
+                | Op::LiveStrokePaint { transform, .. }
                 | Op::Glyphs { transform, .. }
                 | Op::BlurredRoundedRect { transform, .. }
-                | Op::Shadow { transform, .. }
-                | Op::PushGroup { transform, .. }
+                | Op::LiveShadow { transform, .. }
                 | Op::Picture { transform, .. } => *transform = placement * *transform,
+                #[cfg(all(target_vendor = "apple", hydrolysis_cherenkov))]
+                Op::Image { transform, .. } => *transform = placement * *transform,
                 #[cfg(any(test, hydrolysis_hwui))]
                 Op::Text { transform, .. } => *transform = placement * *transform,
+                #[cfg(any(feature = "menu", test))]
+                Op::PushGroup { transform, .. } => *transform = placement * *transform,
+                #[cfg(any(feature = "menu", test))]
                 Op::PopLayer => {}
             }
             op
@@ -800,9 +985,10 @@ impl Recording {
     /// under, in op order — `transform` maps the clip's own rect into scene
     /// space, so `transform * clip` is the rect the scope clips to. For
     /// tests asserting clip geometry.
-    #[cfg(test)]
+    #[cfg(all(test, hydrolysis_gpu_painter))]
     pub(crate) fn clip_scopes(&self) -> impl Iterator<Item = (Affine, Rect)> {
         self.ops.iter().filter_map(|op| match op {
+            #[cfg(any(feature = "menu", test))]
             Op::PushGroup {
                 transform, clip, ..
             } => Some((*transform, clip.bounds())),
@@ -826,12 +1012,15 @@ impl Recording {
     /// Each fill op's shape bounds with the transform it was drawn under,
     /// in op order — `transform * shape` is the rect the fill paints. For
     /// tests asserting paint geometry.
-    #[cfg(test)]
+    #[cfg(all(test, hydrolysis_gpu_painter))]
     pub(crate) fn fill_bounds(&self) -> impl Iterator<Item = (Affine, Rect)> {
         self.ops.iter().filter_map(|op| match op {
             Op::LiveRect {
                 transform, rect, ..
             } => Some((*transform, rect.snapshot())),
+            Op::LiveFillPaint {
+                transform, shape, ..
+            } => Some((*transform, shape.snapshot().bounds())),
             Op::Fill {
                 transform, shape, ..
             }
@@ -856,6 +1045,37 @@ impl Recording {
         })
     }
 
+    /// The current value of each glyph run's live paint, in op order; a run
+    /// drawn in its fixed brush reads `None`. For tests asserting that a
+    /// label colour follows its operand without a new recording.
+    #[cfg(test)]
+    pub(crate) fn glyph_paints(&self) -> Vec<Option<Paint>> {
+        self.ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Glyphs { paint, .. } => Some(paint.as_ref().map(nami::Signal::snapshot)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The sRGB colour of each glyph run's fixed solid brush, in op order, as
+    /// RGBA bytes; a run whose brush is not solid is skipped. For tests
+    /// asserting the colour text recorded in.
+    #[cfg(test)]
+    pub(crate) fn glyph_brush_colours(&self) -> Vec<[u8; 4]> {
+        self.ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Glyphs {
+                    brush: peniko::Brush::Solid(color),
+                    ..
+                } => Some(color.to_rgba8().to_u8_array()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The premultiplied sRGB colours of every solid fill or stroke op, for
     /// tests asserting a colour reached the recording.
     #[cfg(test)]
@@ -863,6 +1083,7 @@ impl Recording {
         self.ops
             .iter()
             .filter_map(|op| match op {
+                #[cfg(any(test, hydrolysis_cherenkov, feature = "menu"))]
                 Op::Fill {
                     brush: peniko::Brush::Solid(color),
                     ..
@@ -916,10 +1137,14 @@ impl Recording {
         /// An open scope: the clip it narrows to and its opacity, or
         /// `None` when nothing inside it can be summarised.
         type Scope = Option<(Rect, f32)>;
+        #[cfg(any(feature = "menu", test))]
         let mut scopes: Vec<Scope> = Vec::new();
+        #[cfg(not(any(feature = "menu", test)))]
+        let scopes: Vec<Scope> = Vec::new();
         let mut rects = Vec::new();
         for op in &self.ops {
             let (transform, color, rect) = match op {
+                #[cfg(any(test, hydrolysis_cherenkov, feature = "menu"))]
                 Op::Fill {
                     transform,
                     brush: peniko::Brush::Solid(color),
@@ -944,6 +1169,7 @@ impl Recording {
                     rect,
                     color,
                 } => (transform, color.clone(), rect.clone()),
+                #[cfg(any(feature = "menu", test))]
                 Op::PushGroup {
                     blend,
                     opacity,
@@ -964,6 +1190,7 @@ impl Recording {
                     });
                     continue;
                 }
+                #[cfg(any(feature = "menu", test))]
                 Op::PopLayer => {
                     scopes.pop();
                     continue;
@@ -1063,6 +1290,7 @@ fn lower(
             } => {
                 recorder.transform(*transform, |r| r.fill(rect.clone(), color.clone()));
             }
+            #[cfg(any(test, hydrolysis_cherenkov, feature = "menu"))]
             Op::Fill {
                 transform,
                 brush,
@@ -1084,7 +1312,14 @@ fn lower(
             } => {
                 recorder.transform(*transform, |r| r.fill(shape.clone(), paint.clone()));
             }
-            Op::StrokePaint {
+            Op::LiveFillPaint {
+                transform,
+                paint,
+                shape,
+            } => {
+                recorder.transform(*transform, |r| r.fill(shape.clone(), paint.clone()));
+            }
+            Op::LiveStrokePaint {
                 stroke,
                 transform,
                 paint,
@@ -1103,19 +1338,22 @@ fn lower(
                 brush_alpha,
                 style,
                 glyphs,
+                paint: live,
             } => {
-                let font = resources.font(names, font);
-                let Some(mut paint) = drawable(resources.paint(names, brush)) else {
+                let Some(font) = resources
+                    .font(names, font)
+                    .inspect_err(|error| {
+                        tracing::warn!(%error, "hydrolysis renderer: the engine did not register a font; the glyph run that uses it is not drawn");
+                    })
+                    .ok()
+                else {
                     continue;
                 };
-                if *brush_alpha < 1.0 {
-                    paint = alpha_scaled_paint(paint, *brush_alpha);
-                }
                 let style = match style {
                     peniko::Style::Fill(_) => GlyphStyle::Fill,
                     peniko::Style::Stroke(stroke) => GlyphStyle::Stroke(stroke.clone()),
                 };
-                let run = waterui_graphics::draw::GlyphRun {
+                let run = cherenkov_record::GlyphRun {
                     font,
                     size: *font_size,
                     coords: coords.to_vec().into(),
@@ -1130,7 +1368,24 @@ fn lower(
                         .collect(),
                     style,
                 };
-                recorder.transform(*transform, |r| r.glyphs(run, paint));
+                let alpha = *brush_alpha;
+                let scaled = move |paint| {
+                    if alpha < 1.0 {
+                        alpha_scaled_paint(paint, alpha)
+                    } else {
+                        paint
+                    }
+                };
+                if let Some(live) = live {
+                    let paint = nami::SignalExt::map(live, scaled);
+                    recorder.transform(*transform, |r| r.glyphs(run, paint));
+                } else {
+                    let Some(paint) = drawable(resources.paint(names, brush)) else {
+                        continue;
+                    };
+                    let paint = scaled(paint);
+                    recorder.transform(*transform, |r| r.glyphs(run, paint));
+                }
             }
             Op::BlurredRoundedRect {
                 transform,
@@ -1148,20 +1403,14 @@ fn lower(
                 };
                 recorder.transform(*transform, |r| r.shadow(shape, shadow));
             }
-            Op::Shadow {
+            Op::LiveShadow {
                 transform,
                 shape,
-                color,
-                sigma,
+                shadow,
             } => {
-                let shadow = Shadow {
-                    sigma: *sigma,
-                    offset: Vec2::ZERO,
-                    spread: 0.0,
-                    color: *color,
-                };
-                recorder.transform(*transform, |r| r.shadow(shape.clone(), shadow));
+                recorder.transform(*transform, |r| r.shadow(shape.clone(), shadow.clone()));
             }
+            #[cfg(any(feature = "menu", test))]
             Op::PushGroup {
                 transform,
                 clip,
@@ -1179,13 +1428,13 @@ fn lower(
                         // under the push site's ambient, restored inside the
                         // scope to keep it from compounding onto every op.
                         r.transform(transform.inverse(), |r| {
-                            if alpha >= 1.0 && blend == waterui_graphics::draw::BlendMode::Normal {
+                            if alpha >= 1.0 && blend == cherenkov_record::BlendMode::Normal {
                                 lower(ops, index, r, resources, names);
                             } else {
                                 let group = Group {
                                     opacity: alpha,
                                     blend,
-                                    blend_space: BlendSpace::Linear,
+                                    blend_space: None,
                                     filter: None,
                                 };
                                 r.group(group, |r| lower(ops, index, r, resources, names));
@@ -1195,25 +1444,52 @@ fn lower(
                 });
             }
             Op::Picture { transform, picture } => recorder.picture(picture, *transform),
+            #[cfg(all(target_vendor = "apple", hydrolysis_cherenkov))]
+            Op::Image {
+                transform,
+                rect,
+                key,
+                image,
+                sampling,
+            } => {
+                let Ok(id) = resources
+                    .register_image_data(names, *key, image)
+                    .inspect_err(|error| {
+                        tracing::warn!(
+                            %error,
+                            "hydrolysis renderer: the engine did not register an image; the image op is skipped"
+                        );
+                    })
+                else {
+                    continue;
+                };
+                recorder.transform(*transform, |r| r.image(id, *rect, *sampling));
+            }
             #[cfg(any(test, hydrolysis_hwui))]
             Op::Text {
                 resource,
                 transform,
                 clip,
+                paint,
             } => {
                 let id = resource.id();
                 names
                     .text_layouts
                     .entry(id)
                     .or_insert_with(|| Arc::clone(resource));
+                let draw = |r: &mut Recorder, transform: Affine| match paint {
+                    Some(paint) => r.painted_text(id, transform, paint.clone()),
+                    None => r.text(id, transform),
+                };
                 if let Some(clip) = clip {
                     recorder.transform(*transform, |r| {
-                        r.clip(*clip, |r| r.text(id, Affine::IDENTITY));
+                        r.clip(*clip, |r| draw(r, Affine::IDENTITY));
                     });
                 } else {
-                    recorder.text(id, *transform);
+                    draw(recorder, *transform);
                 }
             }
+            #[cfg(any(feature = "menu", test))]
             Op::PopLayer => return,
         }
     }
@@ -1223,9 +1499,7 @@ fn lower(
 fn shape_data<S: Shape + 'static>(rule: Fill, shape: &S) -> ShapeData {
     match rule {
         Fill::NonZero => ShapeData::of(shape),
-        Fill::EvenOdd => ShapeData::of(&EvenOdd(
-            shape.to_path(waterui_graphics::draw::PATH_TOLERANCE),
-        )),
+        Fill::EvenOdd => ShapeData::of(&EvenOdd(shape.to_path(cherenkov_record::PATH_TOLERANCE))),
     }
 }
 
@@ -1233,7 +1507,7 @@ fn shape_data<S: Shape + 'static>(rule: Fill, shape: &S) -> ShapeData {
 pub fn working_color(color: peniko::Color) -> WorkingColor {
     WorkingColor::new(
         color
-            .convert::<waterui_graphics::draw::LinearDisplayP3>()
+            .convert::<cherenkov_record::LinearDisplayP3>()
             .components,
     )
 }
@@ -1281,23 +1555,27 @@ fn gradient_paint(gradient: &peniko::Gradient) -> Paint {
 /// The working colour of a run-time colour space colour.
 fn dynamic_working_color(color: peniko::color::DynamicColor) -> WorkingColor {
     let linear = color.convert(peniko::color::ColorSpaceTag::LinearSrgb);
-    let alpha = linear.to_alpha_color::<waterui_graphics::draw::LinearSrgb>();
+    let alpha = linear.to_alpha_color::<cherenkov_record::LinearSrgb>();
     WorkingColor::new(
         alpha
-            .convert::<waterui_graphics::draw::LinearDisplayP3>()
+            .convert::<cherenkov_record::LinearDisplayP3>()
             .components,
     )
 }
 
 /// The gradient interpolation space the engine supports; any other space is
-/// a programmer error on the waterui side, not something to approximate.
+/// a contract violation of the view that built the gradient, which then
+/// interpolates in encoded sRGB.
 fn interpolation(cs: peniko::color::ColorSpaceTag) -> Interpolation {
     match cs {
         peniko::color::ColorSpaceTag::Srgb => Interpolation::SrgbEncoded,
         peniko::color::ColorSpaceTag::LinearSrgb => Interpolation::Working,
-        other => panic!(
-            "hydrolysis renderer: gradient interpolation space {other:?} has no engine mapping"
-        ),
+        other => {
+            contract_violation!(
+                "hydrolysis renderer: gradient interpolation space {other:?} has no engine mapping; the gradient interpolates in encoded sRGB"
+            );
+            Interpolation::SrgbEncoded
+        }
     }
 }
 
@@ -1320,40 +1598,44 @@ const fn sampling(quality: peniko::ImageQuality) -> Sampling {
 /// one combined mode; peniko's separable pair collapses where Porter-Duff and
 /// CSS compositing overlap, and the remaining combinations have no engine
 /// equivalent.
-fn blend_mode(mode: BlendMode) -> waterui_graphics::draw::BlendMode {
+#[cfg(any(feature = "menu", test))]
+fn blend_mode(mode: BlendMode) -> cherenkov_record::BlendMode {
     use peniko::{Compose, Mix};
     match (mode.mix, mode.compose) {
-        (Mix::Normal, Compose::SrcOver) => waterui_graphics::draw::BlendMode::Normal,
-        (Mix::Multiply, Compose::SrcOver) => waterui_graphics::draw::BlendMode::Multiply,
-        (Mix::Screen, Compose::SrcOver) => waterui_graphics::draw::BlendMode::Screen,
-        (Mix::Overlay, Compose::SrcOver) => waterui_graphics::draw::BlendMode::Overlay,
-        (Mix::Darken, Compose::SrcOver) => waterui_graphics::draw::BlendMode::Darken,
-        (Mix::Lighten, Compose::SrcOver) => waterui_graphics::draw::BlendMode::Lighten,
-        (Mix::ColorDodge, Compose::SrcOver) => waterui_graphics::draw::BlendMode::ColorDodge,
-        (Mix::ColorBurn, Compose::SrcOver) => waterui_graphics::draw::BlendMode::ColorBurn,
-        (Mix::HardLight, Compose::SrcOver) => waterui_graphics::draw::BlendMode::HardLight,
-        (Mix::SoftLight, Compose::SrcOver) => waterui_graphics::draw::BlendMode::SoftLight,
-        (Mix::Difference, Compose::SrcOver) => waterui_graphics::draw::BlendMode::Difference,
-        (Mix::Exclusion, Compose::SrcOver) => waterui_graphics::draw::BlendMode::Exclusion,
-        (Mix::Hue, Compose::SrcOver) => waterui_graphics::draw::BlendMode::Hue,
-        (Mix::Saturation, Compose::SrcOver) => waterui_graphics::draw::BlendMode::Saturation,
-        (Mix::Color, Compose::SrcOver) => waterui_graphics::draw::BlendMode::Color,
-        (Mix::Luminosity, Compose::SrcOver) => waterui_graphics::draw::BlendMode::Luminosity,
-        (Mix::Normal, Compose::Clear) => waterui_graphics::draw::BlendMode::Clear,
-        (Mix::Normal, Compose::Copy) => waterui_graphics::draw::BlendMode::Src,
-        (Mix::Normal, Compose::Dest) => waterui_graphics::draw::BlendMode::Dst,
-        (Mix::Normal, Compose::DestOver) => waterui_graphics::draw::BlendMode::DestOver,
-        (Mix::Normal, Compose::SrcIn) => waterui_graphics::draw::BlendMode::SrcIn,
-        (Mix::Normal, Compose::DestIn) => waterui_graphics::draw::BlendMode::DestIn,
-        (Mix::Normal, Compose::SrcOut) => waterui_graphics::draw::BlendMode::SrcOut,
-        (Mix::Normal, Compose::DestOut) => waterui_graphics::draw::BlendMode::DestOut,
-        (Mix::Normal, Compose::SrcAtop) => waterui_graphics::draw::BlendMode::SrcAtop,
-        (Mix::Normal, Compose::DestAtop) => waterui_graphics::draw::BlendMode::DestAtop,
-        (Mix::Normal, Compose::Xor) => waterui_graphics::draw::BlendMode::Xor,
-        (Mix::Normal, Compose::PlusLighter) => waterui_graphics::draw::BlendMode::PlusLighter,
-        (mix, compose) => panic!(
-            "hydrolysis renderer: blend mode ({mix:?}, {compose:?}) has no engine equivalent"
-        ),
+        (Mix::Normal, Compose::SrcOver) => cherenkov_record::BlendMode::Normal,
+        (Mix::Multiply, Compose::SrcOver) => cherenkov_record::BlendMode::Multiply,
+        (Mix::Screen, Compose::SrcOver) => cherenkov_record::BlendMode::Screen,
+        (Mix::Overlay, Compose::SrcOver) => cherenkov_record::BlendMode::Overlay,
+        (Mix::Darken, Compose::SrcOver) => cherenkov_record::BlendMode::Darken,
+        (Mix::Lighten, Compose::SrcOver) => cherenkov_record::BlendMode::Lighten,
+        (Mix::ColorDodge, Compose::SrcOver) => cherenkov_record::BlendMode::ColorDodge,
+        (Mix::ColorBurn, Compose::SrcOver) => cherenkov_record::BlendMode::ColorBurn,
+        (Mix::HardLight, Compose::SrcOver) => cherenkov_record::BlendMode::HardLight,
+        (Mix::SoftLight, Compose::SrcOver) => cherenkov_record::BlendMode::SoftLight,
+        (Mix::Difference, Compose::SrcOver) => cherenkov_record::BlendMode::Difference,
+        (Mix::Exclusion, Compose::SrcOver) => cherenkov_record::BlendMode::Exclusion,
+        (Mix::Hue, Compose::SrcOver) => cherenkov_record::BlendMode::Hue,
+        (Mix::Saturation, Compose::SrcOver) => cherenkov_record::BlendMode::Saturation,
+        (Mix::Color, Compose::SrcOver) => cherenkov_record::BlendMode::Color,
+        (Mix::Luminosity, Compose::SrcOver) => cherenkov_record::BlendMode::Luminosity,
+        (Mix::Normal, Compose::Clear) => cherenkov_record::BlendMode::Clear,
+        (Mix::Normal, Compose::Copy) => cherenkov_record::BlendMode::Src,
+        (Mix::Normal, Compose::Dest) => cherenkov_record::BlendMode::Dst,
+        (Mix::Normal, Compose::DestOver) => cherenkov_record::BlendMode::DestOver,
+        (Mix::Normal, Compose::SrcIn) => cherenkov_record::BlendMode::SrcIn,
+        (Mix::Normal, Compose::DestIn) => cherenkov_record::BlendMode::DestIn,
+        (Mix::Normal, Compose::SrcOut) => cherenkov_record::BlendMode::SrcOut,
+        (Mix::Normal, Compose::DestOut) => cherenkov_record::BlendMode::DestOut,
+        (Mix::Normal, Compose::SrcAtop) => cherenkov_record::BlendMode::SrcAtop,
+        (Mix::Normal, Compose::DestAtop) => cherenkov_record::BlendMode::DestAtop,
+        (Mix::Normal, Compose::Xor) => cherenkov_record::BlendMode::Xor,
+        (Mix::Normal, Compose::PlusLighter) => cherenkov_record::BlendMode::PlusLighter,
+        (mix, compose) => {
+            contract_violation!(
+                "hydrolysis renderer: blend mode ({mix:?}, {compose:?}) has no engine equivalent; the content draws with normal source-over blending"
+            );
+            cherenkov_record::BlendMode::Normal
+        }
     }
 }
 
@@ -1390,12 +1672,13 @@ pub fn transform_paint(paint: Paint, transform: Option<Affine>) -> Paint {
             Paint::Sweep(gradient)
         }
         Paint::Mesh(mesh) => Paint::Mesh(
-            waterui_graphics::draw::MeshGradient::new(
+            cherenkov_record::MeshGradient::new(
                 mesh.columns(),
                 mesh.rows(),
                 mesh.points().iter().map(|p| transform * *p).collect(),
                 mesh.colors().to_vec(),
             )
+            .expect("a transformed mesh keeps the grid of the valid mesh it came from")
             .interpolation(mesh.interpolation_mode()),
         ),
         Paint::Image(mut pattern) => {
@@ -1418,9 +1701,530 @@ fn alpha_scaled_paint(paint: Paint, alpha: f32) -> Paint {
     }
 }
 
+/// Maximum draw commands retained on a cached compact static [`Recording`].
+/// Covers chrome and list-row decorations (fills, strokes, shadows, separators,
+/// small vector paths) without retaining large scene recordings in memory.
+const MAX_COMPACT_STATIC_COMMANDS: usize = 16;
+
+/// Maximum path elements retained inside a cached static [`ShapeData::Path`].
+const MAX_COMPACT_STATIC_PATH_ELEMENTS: usize = 32;
+
+/// Maximum gradient stops or stroke dashes retained inside a cached static op.
+const MAX_COMPACT_STATIC_ARRAY_LEN: usize = 8;
+
+const fn f32_bits_eq(a: f32, b: f32) -> bool {
+    a.to_bits() == b.to_bits()
+}
+
+const fn f64_bits_eq(a: f64, b: f64) -> bool {
+    a.to_bits() == b.to_bits()
+}
+
+const fn point_bits_eq(a: Point, b: Point) -> bool {
+    f64_bits_eq(a.x, b.x) && f64_bits_eq(a.y, b.y)
+}
+
+const fn vec2_bits_eq(a: Vec2, b: Vec2) -> bool {
+    f64_bits_eq(a.x, b.x) && f64_bits_eq(a.y, b.y)
+}
+
+const fn rect_bits_eq(a: Rect, b: Rect) -> bool {
+    f64_bits_eq(a.x0, b.x0)
+        && f64_bits_eq(a.y0, b.y0)
+        && f64_bits_eq(a.x1, b.x1)
+        && f64_bits_eq(a.y1, b.y1)
+}
+
+const fn affine_bits_eq(a: Affine, b: Affine) -> bool {
+    let ac = a.as_coeffs();
+    let bc = b.as_coeffs();
+    f64_bits_eq(ac[0], bc[0])
+        && f64_bits_eq(ac[1], bc[1])
+        && f64_bits_eq(ac[2], bc[2])
+        && f64_bits_eq(ac[3], bc[3])
+        && f64_bits_eq(ac[4], bc[4])
+        && f64_bits_eq(ac[5], bc[5])
+}
+
+#[cfg(any(test, hydrolysis_cherenkov, feature = "menu"))]
+const fn opt_affine_bits_eq(a: Option<Affine>, b: Option<Affine>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => affine_bits_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+const fn working_color_bits_eq(a: WorkingColor, b: WorkingColor) -> bool {
+    let ac = a.components;
+    let bc = b.components;
+    f32_bits_eq(ac[0], bc[0])
+        && f32_bits_eq(ac[1], bc[1])
+        && f32_bits_eq(ac[2], bc[2])
+        && f32_bits_eq(ac[3], bc[3])
+}
+
+const fn radii_bits_eq(a: RoundedRectRadii, b: RoundedRectRadii) -> bool {
+    f64_bits_eq(a.top_left, b.top_left)
+        && f64_bits_eq(a.top_right, b.top_right)
+        && f64_bits_eq(a.bottom_right, b.bottom_right)
+        && f64_bits_eq(a.bottom_left, b.bottom_left)
+}
+
+const fn rounded_rect_bits_eq(a: RoundedRect, b: RoundedRect) -> bool {
+    rect_bits_eq(a.rect(), b.rect()) && radii_bits_eq(a.radii(), b.radii())
+}
+
+const fn continuous_rect_bits_eq(a: ContinuousRect, b: ContinuousRect) -> bool {
+    rect_bits_eq(a.rect, b.rect)
+        && radii_bits_eq(a.radii, b.radii)
+        && f64_bits_eq(a.smoothing, b.smoothing)
+}
+
+const fn circle_bits_eq(a: Circle, b: Circle) -> bool {
+    point_bits_eq(a.center, b.center) && f64_bits_eq(a.radius, b.radius)
+}
+
+fn ellipse_bits_eq(a: Ellipse, b: Ellipse) -> bool {
+    point_bits_eq(a.center(), b.center())
+        && vec2_bits_eq(a.radii(), b.radii())
+        && f64_bits_eq(a.rotation(), b.rotation())
+}
+
+const fn line_bits_eq(a: Line, b: Line) -> bool {
+    point_bits_eq(a.p0, b.p0) && point_bits_eq(a.p1, b.p1)
+}
+
+const fn path_el_bits_eq(a: &PathEl, b: &PathEl) -> bool {
+    match (a, b) {
+        (PathEl::MoveTo(pa), PathEl::MoveTo(pb)) | (PathEl::LineTo(pa), PathEl::LineTo(pb)) => {
+            point_bits_eq(*pa, *pb)
+        }
+        (PathEl::QuadTo(a0, a1), PathEl::QuadTo(b0, b1)) => {
+            point_bits_eq(*a0, *b0) && point_bits_eq(*a1, *b1)
+        }
+        (PathEl::CurveTo(a0, a1, a2), PathEl::CurveTo(b0, b1, b2)) => {
+            point_bits_eq(*a0, *b0) && point_bits_eq(*a1, *b1) && point_bits_eq(*a2, *b2)
+        }
+        (PathEl::ClosePath, PathEl::ClosePath) => true,
+        _ => false,
+    }
+}
+
+fn is_compact_static_shape(shape: &ShapeData) -> bool {
+    match shape {
+        ShapeData::Rect(_)
+        | ShapeData::RoundedRect(_)
+        | ShapeData::Continuous(_)
+        | ShapeData::Circle(_)
+        | ShapeData::Ellipse(_)
+        | ShapeData::Line(_) => true,
+        ShapeData::Path { elements, .. } => elements.len() <= MAX_COMPACT_STATIC_PATH_ELEMENTS,
+    }
+}
+
+fn shape_static_eq(a: &ShapeData, b: &ShapeData) -> bool {
+    match (a, b) {
+        (ShapeData::Rect(ra), ShapeData::Rect(rb)) => rect_bits_eq(*ra, *rb),
+        (ShapeData::RoundedRect(ra), ShapeData::RoundedRect(rb)) => rounded_rect_bits_eq(*ra, *rb),
+        (ShapeData::Continuous(ca), ShapeData::Continuous(cb)) => continuous_rect_bits_eq(*ca, *cb),
+        (ShapeData::Circle(ca), ShapeData::Circle(cb)) => circle_bits_eq(*ca, *cb),
+        (ShapeData::Ellipse(ea), ShapeData::Ellipse(eb)) => ellipse_bits_eq(*ea, *eb),
+        (ShapeData::Line(la), ShapeData::Line(lb)) => line_bits_eq(*la, *lb),
+        (
+            ShapeData::Path {
+                elements: ea,
+                rule: ra,
+            },
+            ShapeData::Path {
+                elements: eb,
+                rule: rb,
+            },
+        ) => {
+            ra == rb
+                && ea.len() == eb.len()
+                && ea.len() <= MAX_COMPACT_STATIC_PATH_ELEMENTS
+                && ea.iter().zip(eb.iter()).all(|(x, y)| path_el_bits_eq(x, y))
+        }
+        _ => false,
+    }
+}
+
+fn is_compact_static_stroke(stroke: &Stroke) -> bool {
+    stroke.dash_pattern.len() <= MAX_COMPACT_STATIC_ARRAY_LEN
+}
+
+fn stroke_static_eq(a: &Stroke, b: &Stroke) -> bool {
+    f64_bits_eq(a.width, b.width)
+        && a.join == b.join
+        && f64_bits_eq(a.miter_limit, b.miter_limit)
+        && a.start_cap == b.start_cap
+        && a.end_cap == b.end_cap
+        && f64_bits_eq(a.dash_offset, b.dash_offset)
+        && a.dash_pattern.len() == b.dash_pattern.len()
+        && a.dash_pattern.len() <= MAX_COMPACT_STATIC_ARRAY_LEN
+        && a.dash_pattern
+            .iter()
+            .zip(b.dash_pattern.iter())
+            .all(|(&x, &y)| f64_bits_eq(x, y))
+}
+
+fn stops_static_eq(a: &[ColorStop], b: &[ColorStop]) -> bool {
+    a.len() == b.len()
+        && a.len() <= MAX_COMPACT_STATIC_ARRAY_LEN
+        && a.iter().zip(b.iter()).all(|(sa, sb)| {
+            f32_bits_eq(sa.offset, sb.offset) && working_color_bits_eq(sa.color, sb.color)
+        })
+}
+
+const fn is_compact_static_paint(paint: &Paint) -> bool {
+    match paint {
+        Paint::Solid(_) => true,
+        Paint::Linear(gradient) => gradient.stops.len() <= MAX_COMPACT_STATIC_ARRAY_LEN,
+        Paint::Radial(gradient) => gradient.stops.len() <= MAX_COMPACT_STATIC_ARRAY_LEN,
+        Paint::Sweep(gradient) => gradient.stops.len() <= MAX_COMPACT_STATIC_ARRAY_LEN,
+        Paint::Mesh(_) | Paint::Image(_) | Paint::Shader(_) | Paint::Transformed(_) => false,
+    }
+}
+
+fn paint_static_eq(a: &Paint, b: &Paint) -> bool {
+    match (a, b) {
+        (Paint::Solid(ca), Paint::Solid(cb)) => working_color_bits_eq(*ca, *cb),
+        (Paint::Linear(ga), Paint::Linear(gb)) => {
+            point_bits_eq(ga.start, gb.start)
+                && point_bits_eq(ga.end, gb.end)
+                && ga.extend == gb.extend
+                && ga.interpolation == gb.interpolation
+                && stops_static_eq(&ga.stops, &gb.stops)
+        }
+        (Paint::Radial(ga), Paint::Radial(gb)) => {
+            point_bits_eq(ga.start_center, gb.start_center)
+                && f64_bits_eq(ga.start_radius, gb.start_radius)
+                && point_bits_eq(ga.end_center, gb.end_center)
+                && f64_bits_eq(ga.end_radius, gb.end_radius)
+                && ga.extend == gb.extend
+                && ga.interpolation == gb.interpolation
+                && stops_static_eq(&ga.stops, &gb.stops)
+        }
+        (Paint::Sweep(ga), Paint::Sweep(gb)) => {
+            point_bits_eq(ga.center, gb.center)
+                && f64_bits_eq(ga.start_angle, gb.start_angle)
+                && f64_bits_eq(ga.end_angle, gb.end_angle)
+                && ga.extend == gb.extend
+                && ga.interpolation == gb.interpolation
+                && stops_static_eq(&ga.stops, &gb.stops)
+        }
+        _ => false,
+    }
+}
+
+const fn shadow_bits_eq(a: Shadow, b: Shadow) -> bool {
+    f64_bits_eq(a.sigma, b.sigma)
+        && vec2_bits_eq(a.offset, b.offset)
+        && f64_bits_eq(a.spread, b.spread)
+        && working_color_bits_eq(a.color, b.color)
+}
+
+fn group_static_eq(a: Group, b: Group) -> bool {
+    a.filter.is_none()
+        && b.filter.is_none()
+        && f32_bits_eq(a.opacity, b.opacity)
+        && a.blend == b.blend
+        && a.blend_space == b.blend_space
+}
+
+fn is_compact_static_command(command: &Command) -> bool {
+    match command {
+        Command::Fill { shape, paint } => {
+            is_compact_static_shape(shape) && is_compact_static_paint(paint)
+        }
+        Command::Stroke {
+            shape,
+            stroke,
+            paint,
+        } => {
+            is_compact_static_shape(shape)
+                && is_compact_static_stroke(stroke)
+                && is_compact_static_paint(paint)
+        }
+        Command::Shadow { shape, .. } | Command::BeginClip { shape, .. } => {
+            is_compact_static_shape(shape)
+        }
+        Command::BeginTransform { .. } | Command::End => true,
+        Command::BeginGroup { group, .. } => group.filter.is_none(),
+        Command::Glyphs { .. }
+        | Command::Image { .. }
+        | Command::Picture { .. }
+        | Command::Text { .. } => false,
+    }
+}
+
+fn command_static_eq(a: &Command, b: &Command) -> bool {
+    match (a, b) {
+        (
+            Command::Fill {
+                shape: sa,
+                paint: pa,
+            },
+            Command::Fill {
+                shape: sb,
+                paint: pb,
+            },
+        ) => shape_static_eq(sa, sb) && paint_static_eq(pa, pb),
+        (
+            Command::Stroke {
+                shape: sa,
+                stroke: sta,
+                paint: pa,
+            },
+            Command::Stroke {
+                shape: sb,
+                stroke: stb,
+                paint: pb,
+            },
+        ) => shape_static_eq(sa, sb) && stroke_static_eq(sta, stb) && paint_static_eq(pa, pb),
+        (
+            Command::Shadow {
+                shape: sa,
+                shadow: sha,
+            },
+            Command::Shadow {
+                shape: sb,
+                shadow: shb,
+            },
+        ) => shape_static_eq(sa, sb) && shadow_bits_eq(*sha, *shb),
+        (Command::BeginClip { shape: sa, end: ea }, Command::BeginClip { shape: sb, end: eb }) => {
+            ea == eb && shape_static_eq(sa, sb)
+        }
+        (
+            Command::BeginTransform {
+                transform: ta,
+                end: ea,
+            },
+            Command::BeginTransform {
+                transform: tb,
+                end: eb,
+            },
+        ) => ea == eb && affine_bits_eq(*ta, *tb),
+        (
+            Command::BeginGroup { group: ga, end: ea },
+            Command::BeginGroup { group: gb, end: eb },
+        ) => ea == eb && group_static_eq(*ga, *gb),
+        (Command::End, Command::End) => true,
+        _ => false,
+    }
+}
+
+fn picture_compact_static_cost(picture: &Picture) -> Option<usize> {
+    let commands = picture.display_list().commands();
+    if commands.len() > MAX_COMPACT_STATIC_COMMANDS {
+        return None;
+    }
+    commands
+        .iter()
+        .all(is_compact_static_command)
+        .then(|| commands.len().max(1))
+}
+
+fn picture_static_eq_cost(a: &Picture, b: &Picture) -> Option<usize> {
+    let ca = a.display_list().commands();
+    let cb = b.display_list().commands();
+    if ca.len() != cb.len() || ca.len() > MAX_COMPACT_STATIC_COMMANDS {
+        return None;
+    }
+    ca.iter()
+        .zip(cb.iter())
+        .all(|(x, y)| command_static_eq(x, y))
+        .then(|| ca.len().max(1))
+}
+
+fn op_compact_static_cost(op: &Op) -> Option<usize> {
+    match op {
+        Op::LiveRect { .. }
+        | Op::LiveFillPaint { .. }
+        | Op::LiveStrokePaint { .. }
+        | Op::LiveShadow { .. }
+        | Op::Glyphs { .. } => None,
+        #[cfg(any(test, hydrolysis_hwui))]
+        Op::Text { .. } => None,
+        #[cfg(any(test, hydrolysis_cherenkov, feature = "menu"))]
+        Op::Fill { brush, shape, .. } => {
+            (matches!(brush, Brush::Solid(_)) && is_compact_static_shape(shape)).then_some(1)
+        }
+        Op::FillPaint { paint, shape, .. } => {
+            (is_compact_static_paint(paint) && is_compact_static_shape(shape)).then_some(1)
+        }
+        Op::BlurredRoundedRect { .. } => Some(1),
+        #[cfg(any(feature = "menu", test))]
+        Op::PushGroup { clip, .. } => is_compact_static_shape(clip).then_some(1),
+        #[cfg(any(feature = "menu", test))]
+        Op::PopLayer => Some(1),
+        Op::Picture { picture, .. } => picture_compact_static_cost(picture),
+        #[cfg(all(target_vendor = "apple", hydrolysis_cherenkov))]
+        Op::Image { .. } => None,
+    }
+}
+
+#[cfg(any(test, hydrolysis_cherenkov, feature = "menu"))]
+const fn solid_brush_bits_eq(left: &Brush, right: &Brush) -> bool {
+    let (Brush::Solid(left_color), Brush::Solid(right_color)) = (left, right) else {
+        return false;
+    };
+    let lc = left_color.components;
+    let rc = right_color.components;
+    f32_bits_eq(lc[0], rc[0])
+        && f32_bits_eq(lc[1], rc[1])
+        && f32_bits_eq(lc[2], rc[2])
+        && f32_bits_eq(lc[3], rc[3])
+}
+
+fn effect_op_static_eq(left: &Op, right: &Op) -> bool {
+    match (left, right) {
+        (
+            Op::BlurredRoundedRect {
+                transform: left_tf,
+                rect: left_rect,
+                color: left_color,
+                radius: left_radius,
+                sigma: left_sigma,
+            },
+            Op::BlurredRoundedRect {
+                transform: right_tf,
+                rect: right_rect,
+                color: right_color,
+                radius: right_radius,
+                sigma: right_sigma,
+            },
+        ) => {
+            affine_bits_eq(*left_tf, *right_tf)
+                && rect_bits_eq(*left_rect, *right_rect)
+                && working_color_bits_eq(*left_color, *right_color)
+                && f64_bits_eq(*left_radius, *right_radius)
+                && f64_bits_eq(*left_sigma, *right_sigma)
+        }
+        #[cfg(any(feature = "menu", test))]
+        (
+            Op::PushGroup {
+                blend: left_blend,
+                opacity: left_opacity,
+                transform: left_tf,
+                clip: left_clip,
+            },
+            Op::PushGroup {
+                blend: right_blend,
+                opacity: right_opacity,
+                transform: right_tf,
+                clip: right_clip,
+            },
+        ) => {
+            left_blend == right_blend
+                && f32_bits_eq(*left_opacity, *right_opacity)
+                && affine_bits_eq(*left_tf, *right_tf)
+                && shape_static_eq(left_clip, right_clip)
+        }
+        #[cfg(any(feature = "menu", test))]
+        (Op::PopLayer, Op::PopLayer) => true,
+        _ => false,
+    }
+}
+
+fn op_static_eq_cost(left: &Op, right: &Op) -> Option<usize> {
+    match (left, right) {
+        #[cfg(any(test, hydrolysis_cherenkov, feature = "menu"))]
+        (
+            Op::Fill {
+                transform: left_tf,
+                brush: left_brush,
+                brush_transform: left_brush_tf,
+                shape: left_shape,
+            },
+            Op::Fill {
+                transform: right_tf,
+                brush: right_brush,
+                brush_transform: right_brush_tf,
+                shape: right_shape,
+            },
+        ) => (affine_bits_eq(*left_tf, *right_tf)
+            && opt_affine_bits_eq(*left_brush_tf, *right_brush_tf)
+            && solid_brush_bits_eq(left_brush, right_brush)
+            && shape_static_eq(left_shape, right_shape))
+        .then_some(1),
+        (
+            Op::FillPaint {
+                transform: left_tf,
+                paint: left_paint,
+                shape: left_shape,
+            },
+            Op::FillPaint {
+                transform: right_tf,
+                paint: right_paint,
+                shape: right_shape,
+            },
+        ) => (affine_bits_eq(*left_tf, *right_tf)
+            && paint_static_eq(left_paint, right_paint)
+            && shape_static_eq(left_shape, right_shape))
+        .then_some(1),
+        (
+            Op::Picture {
+                transform: left_tf,
+                picture: left_pic,
+            },
+            Op::Picture {
+                transform: right_tf,
+                picture: right_pic,
+            },
+        ) => affine_bits_eq(*left_tf, *right_tf)
+            .then(|| picture_static_eq_cost(left_pic, right_pic))
+            .flatten(),
+        _ => effect_op_static_eq(left, right).then_some(1),
+    }
+}
+
 /// The drawing facade widget chrome records through.
 ///
 impl Recording {
+    /// Whether this recording holds only compact, purely static draw operations
+    /// (no live `Computed` operands, no font/image/filter/text-layout
+    /// resources, bounded command and path size), so a mounted `RunLayer` can
+    /// retain a copy and skip re-recording when the next frame emits an
+    /// identical run.
+    pub(crate) fn is_compact_static(&self) -> bool {
+        if self.open_layers != 0 {
+            return false;
+        }
+        let mut total_commands = 0usize;
+        for op in &self.ops {
+            let Some(cost) = op_compact_static_cost(op) else {
+                return false;
+            };
+            total_commands = total_commands.saturating_add(cost);
+            if total_commands > MAX_COMPACT_STATIC_COMMANDS {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Exact bitwise equivalence between two compact static recordings. Returns
+    /// `false` if either recording is not compact static or any operand differs
+    /// in value or bit representation.
+    pub(crate) fn static_eq(&self, other: &Self) -> bool {
+        if self.open_layers != 0 || other.open_layers != 0 || self.ops.len() != other.ops.len() {
+            return false;
+        }
+        let mut total_commands = 0usize;
+        for (a, b) in self.ops.iter().zip(&other.ops) {
+            let Some(cost) = op_static_eq_cost(a, b) else {
+                return false;
+            };
+            total_commands = total_commands.saturating_add(cost);
+            if total_commands > MAX_COMPACT_STATIC_COMMANDS {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Records `body` into a picture drawn under `transform` — how detached
     /// chrome (context menus, caret overlays, navigation bars) splices a
     /// sealed subtree into the scene. A [`Recorder`] exists only inside a
@@ -1452,8 +2256,8 @@ impl crate::renderer::chrome::LiveSource for Recording {
 
 #[cfg(test)]
 mod tests {
+    use cherenkov_record::{MeshColorInterpolation, MeshGradient};
     use kurbo::Point;
-    use waterui_graphics::draw::{MeshColorInterpolation, MeshGradient};
 
     use super::*;
 
@@ -1475,6 +2279,7 @@ mod tests {
                 WorkingColor::BLACK,
             ],
         )
+        .expect("one patch, four vertices")
         .interpolation(MeshColorInterpolation::Smoothstep);
         let Paint::Mesh(transformed) =
             transform_paint(Paint::Mesh(mesh), Some(Affine::translate((4.0, 2.0))))
@@ -1508,7 +2313,7 @@ mod tests {
                     cherenkov::testing::NullConfig {
                         events,
                         reject: std::collections::HashSet::new(),
-                        image_limits: waterui_graphics::draw::ImageLimits::UNLIMITED,
+                        image_limits: cherenkov_record::ImageLimits::UNLIMITED,
                     },
                 )
                 .expect("the null engine starts"),
@@ -1519,8 +2324,9 @@ mod tests {
                     || {},
                 )
                 .expect("surface");
-            let resources =
-                SceneResources::over(waterui_graphics::SceneResources::new(Rc::clone(&engine)));
+            let resources = SceneResources::over(waterui_graphics::backend::SceneResources::new(
+                Rc::clone(&engine),
+            ));
             Self {
                 engine,
                 probe,
@@ -1558,13 +2364,14 @@ mod tests {
         let wire = ids.acquire().expect("a fresh table has ids");
         let resource = Arc::new(crate::hwui::text::TextLayoutResource::new(wire, ids));
         let weak = Arc::downgrade(&resource);
-        let layout_id = waterui_graphics::draw::TextLayoutId::new(u64::from(wire));
+        let layout_id = cherenkov_record::TextLayoutId::new(u64::from(wire));
 
         let mut recording = Recording::new();
         recording.draw_platform_text(
             Arc::clone(&resource),
             Affine::translate((3.0, 4.0)),
             Some(Rect::new(0.0, 0.0, 30.0, 20.0)),
+            None,
         );
 
         // The resource also survives a clone through `append` into a placed
@@ -1578,7 +2385,7 @@ mod tests {
         let content = mount.surface.record(|recorder| {
             lowered = Some(placed.record_on(recorder, &mount.resources));
         });
-        assert!(content.references(waterui_graphics::draw::ResourceId::TextLayout(layout_id)));
+        assert!(content.references(cherenkov_record::ResourceId::TextLayout(layout_id)));
 
         drop(placed);
         drop(resource);
@@ -1703,10 +2510,10 @@ mod tests {
     #[test]
     fn an_image_past_the_image_budget_reports_the_error() {
         let (events, _events) = std::sync::mpsc::channel();
-        let limits = waterui_graphics::draw::ImageLimits {
+        let limits = cherenkov_record::ImageLimits {
             max_dimension: 8,
             max_bytes: 64 * 4,
-            ..waterui_graphics::draw::ImageLimits::UNLIMITED
+            ..cherenkov_record::ImageLimits::UNLIMITED
         };
         let engine = std::rc::Rc::new(
             cherenkov::Engine::<cherenkov::testing::Null>::new(cherenkov::testing::NullConfig {
@@ -1716,7 +2523,8 @@ mod tests {
             })
             .expect("engine"),
         );
-        let resources = SceneResources::over(waterui_graphics::SceneResources::new(engine));
+        let resources =
+            SceneResources::over(waterui_graphics::backend::SceneResources::new(engine));
         let mut names = resources.recording();
         let square = |side: u32, fill: u8| peniko::ImageData {
             data: peniko::Blob::from(vec![fill; 4 * side as usize * side as usize]),
@@ -1767,17 +2575,104 @@ mod tests {
             width: 16,
             height: 4,
         };
-        let limits = waterui_graphics::draw::ImageLimits {
+        let limits = cherenkov_record::ImageLimits {
             max_dimension: 8,
             max_bytes: 64 * 4,
-            ..waterui_graphics::draw::ImageLimits::UNLIMITED
+            ..cherenkov_record::ImageLimits::UNLIMITED
         };
-        let (width, height, bytes) = fit_image_to_limits(&source, limits);
+        let (width, height, bytes) = fit_image_to_limits(&source, limits).expect("fits");
         assert_eq!((width, height), (8, 2));
         assert_eq!(bytes.len(), 8 * 2 * 4);
         let (width, height, bytes) =
-            fit_image_to_limits(&source, waterui_graphics::draw::ImageLimits::UNLIMITED);
+            fit_image_to_limits(&source, cherenkov_record::ImageLimits::UNLIMITED)
+                .expect("unlimited");
         assert_eq!((width, height), (16, 4));
+        let none = cherenkov_record::ImageLimits {
+            max_dimension: 0,
+            ..cherenkov_record::ImageLimits::UNLIMITED
+        };
+        assert!(matches!(
+            fit_image_to_limits(&source, none),
+            Err(ResourceError::Image(_))
+        ));
         assert_eq!(&*bytes, &[255u8; 16 * 4 * 4][..]);
+    }
+
+    #[test]
+    fn compact_static_recording_equality_and_rejection() {
+        use peniko::{Blob, ImageAlphaType, ImageBrush, ImageData, ImageFormat};
+
+        let row_rect = Rect::new(0.0, 0.0, 320.0, 44.0);
+        let bg = WorkingColor::new([0.1, 0.2, 0.3, 1.0]);
+        let mut a = Recording::new();
+        a.record_picture(Affine::IDENTITY, |rec| {
+            rec.fill(row_rect, Paint::Solid(bg));
+        });
+        let mut b = Recording::new();
+        b.record_picture(Affine::IDENTITY, |rec| {
+            rec.fill(row_rect, Paint::Solid(bg));
+        });
+        assert!(a.is_compact_static());
+        assert!(a.static_eq(&b));
+
+        // Signed-zero difference is distinguished bitwise.
+        let mut neg_zero = Recording::new();
+        neg_zero.record_picture(Affine::IDENTITY, |rec| {
+            rec.fill(Rect::new(-0.0, 0.0, 320.0, 44.0), Paint::Solid(bg));
+        });
+        assert!(!a.static_eq(&neg_zero));
+
+        // Geometry or colour delta invalidates static equivalence.
+        let mut shifted = Recording::new();
+        shifted.record_picture(Affine::translate((0.0, 1.0)), |rec| {
+            rec.fill(row_rect, Paint::Solid(bg));
+        });
+        assert!(!a.static_eq(&shifted));
+
+        let mut recolored = Recording::new();
+        recolored.record_picture(Affine::IDENTITY, |rec| {
+            rec.fill(
+                row_rect,
+                Paint::Solid(WorkingColor::new([0.2, 0.2, 0.3, 1.0])),
+            );
+        });
+        assert!(!a.static_eq(&recolored));
+
+        // LiveRect is never compact static.
+        let mut live = Recording::new();
+        live.live_rect(
+            Affine::IDENTITY,
+            Computed::constant(row_rect),
+            Computed::constant(bg),
+        );
+        assert!(!live.is_compact_static());
+        assert!(!live.static_eq(&live));
+
+        // Image brushes are rejected so pixel blobs are never retained.
+        let photo = ImageData {
+            data: Blob::from(vec![255u8; 4 * 4 * 4]),
+            format: ImageFormat::Rgba8,
+            alpha_type: ImageAlphaType::Alpha,
+            width: 4,
+            height: 4,
+        };
+        let mut imaged = Recording::new();
+        imaged.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            &Brush::Image(ImageBrush::new(photo)),
+            None,
+            &row_rect,
+        );
+        assert!(!imaged.is_compact_static());
+        assert!(!imaged.static_eq(&imaged));
+
+        // Exceeding MAX_COMPACT_STATIC_COMMANDS is rejected.
+        let mut large = Recording::new();
+        for _ in 0..=MAX_COMPACT_STATIC_COMMANDS {
+            large.fill_paint(Fill::NonZero, Affine::IDENTITY, Paint::Solid(bg), &row_rect);
+        }
+        assert!(!large.is_compact_static());
+        assert!(!large.static_eq(&large));
     }
 }

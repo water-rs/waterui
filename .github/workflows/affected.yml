@@ -93,14 +93,11 @@ jobs:
           fetch-depth: 0
       - uses: ./.github/actions/setup-rust
         with:
-          cache: "false"
-      # Reads the shared `cargo-sources` archive owned by this OS's single
-      # writer job (lint in test.yml); read-only lanes never save. The
-      # `cargo-home-*` rust-cache family this replaced had no writer at
-      # all — every restore was a guaranteed miss on content identical to
-      # this archive (#1441).
-      - name: Restore Cargo sources
-        uses: ./.github/actions/cargo-sources
+          shared-key: affected
+          workspaces: |
+            .
+            .github/tools/nextest-fixtures
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'merge_group' }}
       # The `nextest-fixtures` checker is in-tree, so no prebuilt release
       # exists. Cache the built binary the way install-tool caches
       # downloaded ones: an exact key on everything it is built from, and no
@@ -133,8 +130,6 @@ jobs:
           locked: "true"
       - name: Compute the affected set
         id: compute
-        env:
-          AFFECTED_REPORT: ${{ steps.shared.outputs.report }}
         run: |
           if [ -z "${{ inputs.base }}" ]; then
             # No base to diff against: the whole workspace is in scope,
@@ -151,7 +146,13 @@ jobs:
               echo "wasm=true"
             } >> "$GITHUB_OUTPUT"
           else
-            uv run .github/scripts/affected.py --base "${{ inputs.base }}"
+            # Write the JSON report to disk instead of passing it via env so
+            # large diffs cannot overflow Linux MAX_ARG_STRLEN (#4591).
+            report_file="${RUNNER_TEMP}/affected-report.json"
+            cat <<'__WATERUI_AFFECTED_REPORT__' > "${report_file}"
+          ${{ steps.shared.outputs.report }}
+          __WATERUI_AFFECTED_REPORT__
+            uv run .github/scripts/affected.py --base "${{ inputs.base }}" --report-file "${report_file}"
           fi
       - uses: ./.github/actions/upload-cargo-timings
         if: always()

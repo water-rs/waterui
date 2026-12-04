@@ -5,11 +5,30 @@ use kurbo::Affine;
 use wgpu::util::DeviceExt;
 
 /// The local-to-device covariance and spread of a captured silhouette.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Parameters {
     pub transform: Affine,
     pub sigma: f64,
     pub spread: f64,
+}
+
+enum KernelData {
+    Storage(wgpu::Buffer),
+    Texture {
+        header: wgpu::Buffer,
+        _taps: wgpu::Texture,
+        taps_view: wgpu::TextureView,
+        bytes: u64,
+    },
+}
+
+impl KernelData {
+    fn bytes(&self) -> u64 {
+        match self {
+            Self::Storage(buffer) => buffer.size(),
+            Self::Texture { header, bytes, .. } => header.size() + *bytes,
+        }
+    }
 }
 
 struct Kernel {
@@ -18,7 +37,7 @@ struct Kernel {
     /// exact f32 taps, with `(0, 0)` folded in for the erosion
     /// initializer. Bounds the texel offsets the stage can sample.
     offsets: [f32; 4],
-    buffer: wgpu::Buffer,
+    data: KernelData,
 }
 
 /// Fixed pipeline, reusable morphology/blur intermediates and a capture pyramid.
@@ -27,10 +46,11 @@ pub struct Blur {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    use_storage: bool,
     kernels: [Option<Kernel>; 3],
     temporary: [Option<super::ScratchTarget>; 2],
     levels: Vec<super::ScratchTarget>,
-    resampling: Vec<wgpu::Buffer>,
+    resampling: Vec<KernelData>,
 }
 
 impl Blur {
@@ -40,15 +60,21 @@ impl Blur {
         format: wgpu::TextureFormat,
         cache: &super::PipelineCache,
     ) -> Self {
+        let use_storage = delivery.uses_storage_buffers();
+        let group = if use_storage {
+            super::bindings::SHADOW_GROUP0
+        } else {
+            super::bindings::SHADOW_GROUP0_NO_STORAGE
+        };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("silhouette blur"),
-            entries: &super::layout_entries(super::bindings::SHADOW_GROUP0),
+            entries: &super::layout_entries(group),
         });
         // Passthrough delivery trusts the fixed module's own bounds: the
         // vertex stage draws 0..3, `sample_at` clamps to the logical source
         // size, which is within the scratch texture, and the
         // uploaded count equals the following tap array's length, capped to
-        // the storage binding limit.
+        // the binding limit.
         let program = delivery.shadow_program(device);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("silhouette blur"),
@@ -90,6 +116,7 @@ impl Blur {
                 min_filter: wgpu::FilterMode::Linear,
                 ..Default::default()
             }),
+            use_storage,
             kernels: std::array::from_fn(|_| None),
             temporary: [None, None],
             levels: Vec::new(),
@@ -109,7 +136,7 @@ impl Blur {
         self.kernels
             .iter()
             .flatten()
-            .map(|kernel| kernel.buffer.size())
+            .map(|kernel| kernel.data.bytes())
             .sum::<u64>()
             + self
                 .temporary
@@ -118,7 +145,75 @@ impl Blur {
                 .chain(&self.levels)
                 .map(super::ScratchTarget::bytes)
                 .sum::<u64>()
-            + self.resampling.iter().map(wgpu::Buffer::size).sum::<u64>()
+            + self.resampling.iter().map(KernelData::bytes).sum::<u64>()
+    }
+
+    fn upload_kernel(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        header: [u32; 4],
+        taps: &[[f32; 4]],
+    ) -> KernelData {
+        if self.use_storage {
+            let mut bytes = bytemuck::cast_slice(&header).to_vec();
+            bytes.extend_from_slice(bytemuck::cast_slice(taps));
+            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: &bytes,
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            return KernelData::Storage(buffer);
+        }
+        let header_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: bytemuck::cast_slice(&header),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
+        let tap_count = u32::try_from(taps.len()).expect("tap count fits u32");
+        let width = tap_count.clamp(1, max_dim);
+        let height = tap_count.max(1).div_ceil(width);
+        let total_texels = usize::try_from(width * height).expect("tap texture fits usize");
+        let mut padded = Vec::with_capacity(total_texels);
+        padded.extend_from_slice(taps);
+        padded.resize(total_texels, [0.0; 4]);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            texture.as_image_copy(),
+            bytemuck::cast_slice(&padded),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 16),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        KernelData::Texture {
+            header: header_buf,
+            _taps: texture,
+            taps_view: view,
+            bytes: u64::from(width) * u64::from(height) * 16,
+        }
     }
 
     /// Convolves `input`'s capture in place. `support` is the
@@ -127,7 +222,7 @@ impl Blur {
     /// still reach from it. Returns the number of passes encoded.
     fn convolve(
         &mut self,
-        device: &wgpu::Device,
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
         encoder: &mut wgpu::CommandEncoder,
         input: &super::ScratchTarget,
         mut support: [u32; 4],
@@ -183,13 +278,18 @@ impl Blur {
             {
                 #[expect(
                     clippy::cast_precision_loss,
-                    reason = "storage limits stay far below 2^53 bytes"
+                    reason = "storage and texture limits stay far below 2^53"
                 )]
-                let count_limit = device
-                    .limits()
-                    .max_storage_buffer_binding_size
-                    .saturating_sub(16) as f64
-                    / 16.0;
+                let count_limit = if self.use_storage {
+                    device
+                        .limits()
+                        .max_storage_buffer_binding_size
+                        .saturating_sub(16) as f64
+                        / 16.0
+                } else {
+                    let dim = f64::from(device.limits().max_texture_dimension_2d);
+                    dim * dim
+                };
                 let taps = if slot == 0 {
                     shadow_taps::spread_taps([a, b, c, d], parameters.spread, count_limit)?
                 } else {
@@ -207,18 +307,14 @@ impl Blur {
                 let count = u32::try_from(taps.len()).map_err(|_| {
                     RenderError::Render("shadow kernel exceeds addressable storage".into())
                 })?;
-                let mut bytes = bytemuck::cast_slice(&[size.0, size.1, count, mode]).to_vec();
-                bytes.extend_from_slice(bytemuck::cast_slice(&taps));
-                let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("silhouette kernel"),
-                    contents: &bytes,
-                    usage: wgpu::BufferUsages::STORAGE,
-                });
-                self.kernels[slot] = Some(Kernel {
-                    key,
-                    offsets,
-                    buffer,
-                });
+                let data = self.upload_kernel(
+                    device,
+                    queue,
+                    "silhouette kernel",
+                    [size.0, size.1, count, mode],
+                    &taps,
+                );
+                self.kernels[slot] = Some(Kernel { key, offsets, data });
             }
             if support[2] == 0 || support[3] == 0 {
                 // The input is identically transparent, so the output is
@@ -246,7 +342,7 @@ impl Blur {
         let temporary = self.temporary[usize::from(slot != 0)]
             .as_ref()
             .expect("intermediate prepared");
-        self.draw(device, encoder, input, temporary, &kernel.buffer, region);
+        self.draw(device, encoder, input, temporary, &kernel.data, region);
         encoder.copy_texture_to_texture(
             temporary.texture.as_image_copy(),
             input.texture.as_image_copy(),
@@ -263,27 +359,53 @@ impl Blur {
         encoder: &mut wgpu::CommandEncoder,
         input: &super::ScratchTarget,
         output: &super::ScratchTarget,
-        kernel: &wgpu::Buffer,
+        kernel: &KernelData,
         region: [u32; 4],
     ) {
-        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("silhouette blur"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&input.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: kernel.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        });
+        let bindings = match kernel {
+            KernelData::Storage(buffer) => device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("silhouette blur"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&input.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            }),
+            KernelData::Texture {
+                header, taps_view, ..
+            } => device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("silhouette blur"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&input.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: header.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(taps_view),
+                    },
+                ],
+            }),
+        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("silhouette convolution"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -311,32 +433,38 @@ impl Blur {
     fn resample(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         input: &super::ScratchTarget,
         output: &super::ScratchTarget,
         scale: f32,
     ) {
-        let mut bytes = bytemuck::cast_slice(&[input.width, input.height, 1, 3]).to_vec();
-        bytes.extend_from_slice(bytemuck::cast_slice(&[scale, scale, 0.0, 0.0]));
-        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("silhouette resampling"),
-            contents: &bytes,
-            usage: wgpu::BufferUsages::STORAGE,
-        });
+        let data = self.upload_kernel(
+            device,
+            queue,
+            "silhouette resampling",
+            [input.width, input.height, 1, 3],
+            &[[scale, scale, 0.0, 0.0]],
+        );
         self.draw(
             device,
             encoder,
             input,
             output,
-            &buffer,
+            &data,
             [0, 0, output.width, output.height],
         );
-        self.resampling.push(buffer);
+        self.resampling.push(data);
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the shadow pass takes device, queue, encoder, target, bounds and parameters directly"
+    )]
     pub fn apply(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         input: &super::ScratchTarget,
         size: (u32, u32),
@@ -352,8 +480,14 @@ impl Blur {
         if parameters.spread == 0.0 {
             self.temporary[0] = None;
         } else {
-            (passes, support) =
-                self.convolve(device, encoder, &full_target, support, parameters, 0..1)?;
+            (passes, support) = self.convolve(
+                (device, queue),
+                encoder,
+                &full_target,
+                support,
+                parameters,
+                0..1,
+            )?;
         }
         let (factor, scaled) = blur_resolution(parameters, size)?;
         let mut extent = size;
@@ -387,7 +521,7 @@ impl Blur {
                 }
             }
             let destination = self.levels[level].clone();
-            self.resample(device, encoder, &source, &destination, 2.0);
+            self.resample(device, queue, encoder, &source, &destination, 2.0);
             source = destination;
             passes += 1;
             reconstruction_scale *= 0.5;
@@ -403,10 +537,17 @@ impl Blur {
             end[1] - support[1] / factor,
         ];
         passes += self
-            .convolve(device, encoder, &source, support, scaled, 1..3)?
+            .convolve((device, queue), encoder, &source, support, scaled, 1..3)?
             .0;
         if factor != 1 {
-            self.resample(device, encoder, &source, &full_target, reconstruction_scale);
+            self.resample(
+                device,
+                queue,
+                encoder,
+                &source,
+                &full_target,
+                reconstruction_scale,
+            );
             passes += 1;
         }
         Ok(passes)

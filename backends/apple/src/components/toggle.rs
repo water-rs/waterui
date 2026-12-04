@@ -5,21 +5,26 @@
 //! watcher metadata's animation, the control's action writes user edits back
 //! into the binding, `Disabled` pushes `set_enabled`, and the label renders
 //! as a mounted child beside the control. The payload's style arrives
-//! resolved — `ToggleStyle::resolved` owns the platform default — and picks
+//! resolved — [`ToggleStyle::resolve`] reads the environment and the
+//! backend's installed platform default — and picks
 //! the control; the payload's stretch axis picks how the row fills its
 //! offer (`docs/layout-spec.md` §3, §6).
 
-use waterui::animation::{Animation, ChangeAnimation};
-use waterui::component::toggle::{ToggleConfig, ToggleStyle};
-use waterui::reactive::Signal;
-use waterui::reactive::watcher::Metadata;
-use waterui_core::interaction::Disabled;
+use nami::Signal;
+use nami::watcher::Metadata;
+#[cfg(target_os = "macos")]
+use waterui_animation::animation::ChangeAnimation;
+use waterui_controls::ControlSize;
+use waterui_controls::toggle::{ToggleConfig, ToggleStyle};
 use waterui_core::layout::{
     LayoutError, ProposalSize, Rect, ResolvedExtent, Size, StretchAxis, SubView, ViewDimensions,
 };
+use waterui_interaction::interaction::Disabled;
 
-use crate::contract::{Mounted, NativeLeaf};
-use crate::dispatch::Dispatcher;
+#[cfg(target_os = "ios")]
+use crate::components::button_chrome;
+use crate::components::control_size::platform_control_size;
+use crate::contract::{Held, Mounted, NativeLeaf};
 
 #[cfg(target_os = "macos")]
 mod platform {
@@ -31,19 +36,32 @@ mod platform {
     pub(super) use cocoa_ui::uikit::toggle::{Kind, StateChange, Toggle};
 }
 
+use crate::contract::RenderContext;
 use platform::{Kind, StateChange, Toggle};
 
 /// The control a resolved style draws. The native payload never carries
-/// `Automatic`: `ToggleConfig`'s resolver replaces it with the platform
-/// default before the backend sees the config.
-const fn kind(style: ToggleStyle) -> Kind {
+/// `Automatic`: [`ToggleStyle::resolve`] replaces it with the environment
+/// or platform default before the backend sees the config.
+///
+/// An unresolved `Automatic` or a style the backend does not know is a
+/// contract violation of the framework above; the switch is drawn.
+fn kind(style: ToggleStyle) -> Kind {
     match style {
         ToggleStyle::Switch => Kind::Switch,
         ToggleStyle::Checkbox => Kind::Checkbox,
         ToggleStyle::Automatic => {
-            panic!("the toggle payload reached the backend with an unresolved Automatic style")
+            waterui_core::contract_violation!(
+                "the toggle payload reached the backend with an unresolved Automatic style; \
+                 the switch is drawn"
+            );
+            Kind::Switch
         }
-        _ => panic!("unsupported WaterUI toggle style"),
+        _ => {
+            waterui_core::contract_violation!(
+                "unsupported WaterUI toggle style; the switch is drawn"
+            );
+            Kind::Switch
+        }
     }
 }
 
@@ -53,44 +71,45 @@ const fn kind(style: ToggleStyle) -> Kind {
 /// for the seconds the table gives.
 #[cfg(target_os = "ios")]
 fn state_change(metadata: &Metadata) -> StateChange {
-    match ChangeAnimation::of(metadata).animation() {
-        None => StateChange::Immediate,
-        Some(Animation::Default) => StateChange::Dissolve { seconds: 0.25 },
-        Some(Animation::Bezier { duration, .. }) => StateChange::Dissolve {
-            seconds: duration.as_secs_f64(),
-        },
-        Some(Animation::Spring { .. }) => StateChange::Dissolve { seconds: 0.15 },
-    }
+    crate::animation::cross_dissolve_duration(metadata).map_or(StateChange::Immediate, |seconds| {
+        StateChange::Dissolve { seconds }
+    })
 }
 
 /// The `StateChange` the metadata asks for, `withPlatformAnimation`'s table:
 /// a bezier becomes an implicit group under its curve, a spring an implicit
-/// group under its clamped estimate.
+/// group lasting the spring's settling duration.
 #[cfg(target_os = "macos")]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "CAMediaTimingFunction stores f32 control points"
+)]
 fn state_change(metadata: &Metadata) -> StateChange {
-    match ChangeAnimation::of(metadata).animation() {
-        None => StateChange::Immediate,
-        Some(Animation::Default) => StateChange::Implicit {
-            seconds: 0.25,
+    use cocoa_ui::core_animation::Timing;
+
+    let Some(animation) = ChangeAnimation::of(metadata).animation() else {
+        return StateChange::Immediate;
+    };
+    let playback = crate::animation::timing(&animation);
+    let speed = playback.effective_speed();
+    match playback.timing {
+        Timing::Curve { curve, duration } => StateChange::Implicit {
+            seconds: duration.max(0.0) / speed,
+            control_points: if animation.is_default() {
+                None
+            } else {
+                Some((
+                    curve.x1 as f32,
+                    curve.y1 as f32,
+                    curve.x2 as f32,
+                    curve.y2 as f32,
+                ))
+            },
+        },
+        Timing::Spring(_) => StateChange::Implicit {
+            seconds: playback.cycle_duration().unwrap_or(0.0) / speed,
             control_points: None,
         },
-        Some(Animation::Bezier {
-            duration,
-            x1,
-            y1,
-            x2,
-            y2,
-        }) => StateChange::Implicit {
-            seconds: duration.as_secs_f64(),
-            control_points: Some((x1, y1, x2, y2)),
-        },
-        Some(Animation::Spring { stiffness, damping }) => {
-            let estimate = 2.0 * f64::sqrt(1.0 / f64::from(stiffness)) * f64::from(damping);
-            StateChange::Implicit {
-                seconds: estimate.clamp(0.1, 2.0),
-                control_points: None,
-            }
-        }
     }
 }
 
@@ -168,103 +187,176 @@ impl SubView for ToggleSubView {
     }
 }
 
-/// Installs the `toggle` handler on the dispatcher: `Native<ToggleConfig>`
+/// The `toggle` realization: `Native<ToggleConfig>`
 /// maps to a kit row whose binding, enabled state, and accessibility name
 /// stay live through watchers.
-pub fn install(dispatcher: &mut Dispatcher) {
-    dispatcher.register_native::<ToggleConfig>(|config, ctx| {
-        let mtm = ctx.mtm();
-        let stretch = waterui_core::NativeView::stretch_axis(&config);
-        let (label, binding, style) = config.into_parts();
-        let toggle = Toggle::new(mtm, kind(style), binding.snapshot());
-        let disabled = Disabled::resolve(ctx.env(), false);
+pub fn realize_toggle_config(config: ToggleConfig<Held>, ctx: &RenderContext<'_>) -> NativeLeaf {
+    let mtm = ctx.mtm();
+    let stretch = waterui_core::NativeView::stretch_axis(&config);
+    let (label, binding, style, size, mixed) = config.into_parts();
+    let toggle_kind = kind(style);
+    let is_checkbox = matches!(toggle_kind, Kind::Checkbox);
+    let toggle = Toggle::new(mtm, toggle_kind, binding.snapshot());
+    if is_checkbox && mixed.snapshot() {
+        toggle.set_state(binding.snapshot(), true, StateChange::Immediate);
+    }
+    // `Toggle`'s documented default size is `Small`; the mapping is
+    // relative to it, so a bare toggle draws at the platform's regular
+    // size like a bare `NSSwitch` or checkbox. `AppKit` honours every
+    // size on the switch and the checkbox; `UIKit` draws one size at
+    // every control size, so the platform fixes the size on iOS and
+    // `set_control_size` ignores the value there.
+    toggle.set_control_size(platform_control_size(size, ControlSize::Small));
+    let disabled = Disabled::resolve(ctx.env(), false);
 
-        // The label's spoken name lands on the control; the visual label
-        // leaves the accessibility tree — `WuiControlAccessibility`'s split.
-        let accessibility_label = label.accessibility_label();
+    // The label's spoken name lands on the control; the visual label
+    // leaves the accessibility tree — `WuiControlAccessibility`'s split.
+    let accessibility_label = label.accessibility_label();
 
-        // The label renders as a mounted child of the row's container.
-        let child = ctx.render(waterui_backend_core::AnyView::new(label));
-        let mounted = child.mount(toggle.container());
-        toggle.set_label(mounted.view());
-        cocoa_ui::view::hide_from_accessibility(mounted.view());
+    // The label renders as a mounted child of the row's container.
+    let child_env = crate::components::accessibility_metadata::child_env(ctx.env());
+    let child = ctx.with_env(&child_env).realize(label.build());
+    let mounted = child.mount(toggle.container());
+    toggle.set_label(mounted.view());
+    cocoa_ui::view::hide_from_accessibility(mounted.view());
 
-        let mut leaf = NativeLeaf::new(
-            toggle.container(),
-            ToggleSubView {
-                toggle: toggle.clone(),
-                stretch,
-                label: mounted,
-            },
-        );
+    let mut leaf = NativeLeaf::new(
+        toggle.container(),
+        ToggleSubView {
+            toggle: toggle.clone(),
+            stretch,
+            label: mounted,
+        },
+    );
 
-        // Signal → control, under the watcher metadata's animation.
-        leaf.watch(&binding, {
+    // Signal → control, under the watcher metadata's animation.
+    leaf.watch(&binding, {
+        let toggle = toggle.clone();
+        let mixed = mixed.clone();
+        move |ctx| {
+            let is_mixed = is_checkbox && mixed.snapshot();
+            toggle.set_state(*ctx.value(), is_mixed, state_change(ctx.metadata()));
+        }
+    });
+
+    if is_checkbox {
+        leaf.watch(&mixed, {
             let toggle = toggle.clone();
+            let binding = binding.clone();
             move |ctx| {
-                toggle.set_on(*ctx.value(), state_change(ctx.metadata()));
+                toggle.set_state(
+                    binding.snapshot(),
+                    *ctx.value(),
+                    state_change(ctx.metadata()),
+                );
             }
         });
+    }
 
-        // Control → binding: user edits write back through the action.
-        leaf.keep(toggle.on_change({
-            let toggle = toggle.clone();
-            move |_| binding.set(toggle.is_on())
-        }));
+    // Control → binding: user edits write back through the action.
+    // Activating a mixed checkbox resolves to `true` (`on`) rather than
+    // cycling through `Off -> Mixed -> On`.
+    leaf.keep(toggle.on_change({
+        let toggle = toggle.clone();
+        let mixed = mixed.clone();
+        move |_| {
+            if is_checkbox && mixed.snapshot() {
+                binding.set(true);
+                toggle.set_state(binding.snapshot(), mixed.snapshot(), StateChange::Immediate);
+            } else {
+                binding.set(toggle.is_on());
+            }
+        }
+    }));
 
-        leaf.bind(&disabled, {
-            let toggle = toggle.clone();
-            move |is_disabled| toggle.set_enabled(!is_disabled)
-        });
-
-        let control = cocoa_ui::view::retain_base(toggle.control());
-        leaf.bind(&accessibility_label, move |styled| {
-            let plain = cocoa_ui::text::strip_bidi_controls(&styled.to_plain());
-            cocoa_ui::view::set_accessibility_label(&control, &plain);
-        });
-
-        leaf
+    leaf.bind(&disabled, {
+        let toggle = toggle.clone();
+        move |is_disabled| toggle.set_enabled(!is_disabled)
     });
+
+    // The tint colours the on state: a switch's track, a checkbox's
+    // glyph. `AppKit` has no per-control tint for `NSSwitch` or the
+    // checkbox `NSButton` (`contentTintColor` touches borderless
+    // buttons only, `bezelColor` bordered ones), so they draw with the
+    // application's accent colour there.
+    #[cfg(target_os = "ios")]
+    leaf.bind(&button_chrome::tint_signal(ctx.env()), {
+        let toggle = toggle.clone();
+        move |color| toggle.set_tint(&button_chrome::platform_color(&color))
+    });
+
+    let control = cocoa_ui::view::retain_base(toggle.control());
+    leaf.bind(&accessibility_label, move |styled| {
+        let plain = cocoa_ui::text::strip_bidi_controls(&styled.to_plain());
+        cocoa_ui::view::set_accessibility_label(&control, &plain);
+    });
+
+    leaf
 }
 
 #[cfg(test)]
 mod tests {
     use core::time::Duration;
 
-    use waterui::animation::NoAnimation;
+    use waterui_animation::animation::{Animation, NoAnimation};
 
     use super::*;
 
     #[test]
     fn kind_maps_resolved_styles_like_the_swift_table() {
+        use crate::dispatch;
+        use waterui_core::Environment;
+        use waterui_core::plugin::Plugin as _;
+
+        let mut default_env = Environment::new();
+        dispatch::install(&mut default_env);
         #[cfg(target_os = "macos")]
-        let table = [
-            (ToggleStyle::Automatic, Kind::Checkbox),
-            (ToggleStyle::Switch, Kind::Switch),
-            (ToggleStyle::Checkbox, Kind::Checkbox),
-        ];
+        let default_kind = Kind::Checkbox;
         #[cfg(target_os = "ios")]
-        let table = [
-            (ToggleStyle::Automatic, Kind::Switch),
-            (ToggleStyle::Switch, Kind::Switch),
-            (ToggleStyle::Checkbox, Kind::Checkbox),
-        ];
-        for (style, expected) in table {
-            assert_eq!(kind(style.resolved()), expected);
-        }
+        let default_kind = Kind::Switch;
+
+        assert_eq!(
+            kind(ToggleStyle::Automatic.resolve(&default_env)),
+            default_kind
+        );
+        assert_eq!(
+            kind(ToggleStyle::Switch.resolve(&default_env)),
+            Kind::Switch
+        );
+        assert_eq!(
+            kind(ToggleStyle::Checkbox.resolve(&default_env)),
+            Kind::Checkbox
+        );
+
+        let mut switch_env = default_env.clone();
+        ToggleStyle::Switch.install(&mut switch_env);
+        assert_eq!(
+            kind(ToggleStyle::Automatic.resolve(&switch_env)),
+            Kind::Switch
+        );
+
+        let mut checkbox_env = default_env;
+        ToggleStyle::Checkbox.install(&mut checkbox_env);
+        assert_eq!(
+            kind(ToggleStyle::Automatic.resolve(&checkbox_env)),
+            Kind::Checkbox
+        );
     }
 
     #[test]
-    #[should_panic(expected = "unresolved Automatic style")]
-    fn kind_rejects_an_unresolved_automatic_style() {
-        let _ = kind(ToggleStyle::Automatic);
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "unresolved Automatic style")
+    )]
+    fn kind_draws_a_switch_for_an_unresolved_automatic_style() {
+        assert_eq!(kind(ToggleStyle::Automatic), Kind::Switch);
     }
 
     /// A change that disables animation writes directly, even when an
     /// animation is attached too.
     #[test]
     fn state_change_snaps_when_animation_is_disabled() {
-        let disabled = Metadata::new().with(Animation::Default).with(NoAnimation);
+        let disabled = Metadata::new().with(Animation::default()).with(NoAnimation);
         let StateChange::Immediate = state_change(&disabled) else {
             panic!("a change that disables animation must write immediately");
         };
@@ -277,24 +369,12 @@ mod tests {
             panic!("absent animation must write immediately");
         };
         let table: [(Animation, f64); 3] = [
-            (Animation::Default, 0.25),
+            (Animation::default(), 0.25),
             (
-                Animation::Bezier {
-                    duration: Duration::from_millis(300),
-                    x1: 0.0,
-                    y1: 0.0,
-                    x2: 1.0,
-                    y2: 1.0,
-                },
+                Animation::bezier(Duration::from_millis(300), 0.0, 0.0, 1.0, 1.0),
                 0.3,
             ),
-            (
-                Animation::Spring {
-                    stiffness: 170.0,
-                    damping: 15.0,
-                },
-                0.15,
-            ),
+            (Animation::spring(170.0, 15.0), 0.15),
         ];
         for (animation, expected) in table {
             let StateChange::Dissolve { seconds } = state_change(&Metadata::new().with(animation))
@@ -313,24 +393,16 @@ mod tests {
             panic!("absent animation must write immediately");
         };
         let table: [Row; 3] = [
-            (Animation::Default, 0.25, None),
+            (Animation::default(), 0.25, None),
             (
-                Animation::Bezier {
-                    duration: Duration::from_millis(300),
-                    x1: 0.0,
-                    y1: 0.0,
-                    x2: 1.0,
-                    y2: 1.0,
-                },
+                Animation::bezier(Duration::from_millis(300), 0.0, 0.0, 1.0, 1.0),
                 0.3,
                 Some((0.0, 0.0, 1.0, 1.0)),
             ),
             (
-                Animation::Spring {
-                    stiffness: 170.0,
-                    damping: 15.0,
-                },
-                2.0,
+                Animation::spring(170.0, 15.0),
+                // The spring runs for its own settling duration.
+                Animation::spring(170.0, 15.0).duration().as_secs_f64(),
                 None,
             ),
         ];

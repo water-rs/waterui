@@ -6,8 +6,8 @@
 //! surface.
 //!
 //! The tests mount the shape a real engine deployment has — a
-//! [`WebViewController`] carried in the environment plus the `Hook<WebView>`
-//! that draws the component — with [`TestController`] standing in for the
+//! [`WebViewController`] carried in the environment plus the engine's
+//! `WebView` hook scoped over the view — with [`TestController`] standing in for the
 //! engine so no page ever loads. What they assert is what the harness can
 //! still observe: the realization publishes exactly one accessibility node,
 //! and writing a new URL into a bound `Binding` navigates the web view it
@@ -20,17 +20,18 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use waterui::ViewExt as _;
+use waterui::accessibility::{AccessibilityRole, default_role};
 use waterui::component::vstack;
 use waterui::shape::{Rectangle, ShapeExt as _};
 use waterui::text;
 use waterui::{Color, Environment, SignalExt as _, Str};
-use waterui_core::accessibility::{AccessibilityRole, default_role};
-use waterui_core::{AnyView, Metadata, Retain, Signal, binding};
+use waterui_core::view::hook::Hook;
+use waterui_core::{Metadata, Retain, Signal, View, binding};
 use waterui_testing::{Role, UiBuilder};
 use waterui_webview::{
-    BackendEvent, Cookie, CustomWebViewController, ScriptInjectionTime, ScriptMessageHandler, Url,
-    UserScript, WatcherGuard, WatcherSet, WebView, WebViewConfig, WebViewController, WebViewHandle,
-    WebViewProxy,
+    AssetResponse, BackendEvent, Cookie, OpenedWebView, ScriptInjectionTime, ScriptMessageHandler,
+    Url, UserScript, WatcherGuard, WatcherSet, WebView, WebViewConfig, WebViewController,
+    WebViewHandle, WebViewOpen, WebViewOpenError, WebViewProxy, open_webview, open_webview_with,
 };
 
 const DOCS_URL: &str = "https://waterui.dev/docs";
@@ -64,14 +65,16 @@ impl TestController {
     }
 }
 
-impl CustomWebViewController for TestController {
-    fn open(&self, _config: WebViewConfig) -> impl WebViewHandle {
+impl WebViewController for TestController {
+    type Handle = TestHandle;
+
+    fn open(&self, _config: WebViewConfig) -> Result<Self::Handle, WebViewOpenError> {
         self.opens.set(self.opens.get() + 1);
-        TestHandle {
+        Ok(TestHandle {
             navigations: Rc::clone(&self.navigations),
             injections: Rc::clone(&self.injections),
             watchers: WatcherSet::new(),
-        }
+        })
     }
 
     /// No engine means no interception facility an asset origin could stand on.
@@ -165,22 +168,45 @@ impl WebViewHandle for TestHandle {
     }
 }
 
-/// The realization both tests install in place of a linked engine.
+/// The engine the tests scope in place of a backend-selected engine.
 ///
-/// It stands in for `waterui_browser_cef::install` / `..._wpe::install` the
-/// way those look from the tree: [`default_role`] wrapped around opaque
-/// self-drawn content, holding the `WebView` alive for the surface's
-/// lifetime. A filled shape stands in for the surface because it reaches the
-/// renderer's self-drawn-graphics leaf the same way and needs no GPU device.
-fn realization(env: &Environment, webview: WebView) -> AnyView {
-    AnyView::new(Metadata::new(
-        default_role(
-            env,
-            Rectangle.fill(Color::srgb_hex("#3B82F6")),
-            AccessibilityRole::Group,
-        ),
-        Retain::new(webview),
-    ))
+/// It stands in for a GPU-backed engine realization the way it looks from the
+/// tree: [`default_role`] wrapped around opaque self-drawn content, holding the
+/// `WebView` alive for the surface's lifetime. A filled shape stands in for the
+/// surface because it reaches the renderer's self-drawn-graphics leaf the same
+/// way and needs no GPU device.
+#[derive(Clone)]
+struct TestEngine {
+    controller: TestController,
+    drawn: Rc<Cell<bool>>,
+}
+
+impl TestEngine {
+    fn new(controller: TestController) -> Self {
+        Self {
+            controller,
+            drawn: Rc::new(Cell::new(false)),
+        }
+    }
+}
+
+impl Hook for TestEngine {
+    type Target = WebViewOpen;
+
+    fn apply(&self, open: WebViewOpen, env: &Environment) -> Result<impl View, WebViewOpen> {
+        self.drawn.set(true);
+        let opened = open.open_with(&self.controller, env);
+        // The realization owns the semantic component for the surface's
+        // lifetime, the way every engine does.
+        Ok(Metadata::new(
+            default_role(
+                env,
+                Rectangle.fill(Color::srgb_hex("#3B82F6")),
+                AccessibilityRole::Group,
+            ),
+            Retain::new(opened.map(OpenedWebView::into_webview)),
+        ))
+    }
 }
 
 /// Writing a new URL into the binding a web view opened with navigates that
@@ -194,10 +220,8 @@ fn changing_the_url_binding_keeps_the_same_webview(ui: UiBuilder) {
     let url_for_view = url.clone();
 
     let controller = TestController::new();
-    let mut env = Environment::new();
-    env.insert(WebViewController::new(controller.clone()));
-    env.insert_hook::<WebView, AnyView>(realization);
-    let mut app = ui.environment(env).mount(move || {
+    let engine = TestEngine::new(controller.clone());
+    let mut app = ui.mount(move || {
         let address = url_for_view
             .clone()
             .map(|url: Url| Str::from(url.as_str().to_owned()));
@@ -207,6 +231,7 @@ fn changing_the_url_binding_keeps_the_same_webview(ui: UiBuilder) {
                 .a11y_label("Docs WebView")
                 .size(WEBVIEW_WIDTH, WEBVIEW_HEIGHT),
         ))
+        .hooks(engine.clone())
     });
 
     app.query()
@@ -236,10 +261,9 @@ fn changing_the_url_binding_keeps_the_same_webview(ui: UiBuilder) {
     );
 }
 
-/// A browser engine the application links installs a `Hook<WebView>`, and that
-/// realization is what draws the component — including on a backend that
-/// bridges a platform engine of its own and would otherwise take the
-/// component by type before `body` ever ran.
+/// A browser engine's hook scoped over the views is what draws the
+/// component — including on a backend that bridges a platform engine of its
+/// own and would otherwise realize the component itself.
 ///
 /// The filled shape the hook returns also proves the accessibility half of
 /// the engine path: the node a screen reader gets when nothing in the host
@@ -247,23 +271,14 @@ fn changing_the_url_binding_keeps_the_same_webview(ui: UiBuilder) {
 /// of the `Image` a graphics leaf would default to.
 #[waterui::test(viewport = (420, 420))]
 fn an_installed_realization_draws_the_webview_and_keeps_its_node(ui: UiBuilder) {
-    let drawn = Rc::new(Cell::new(false));
-    let mut env = Environment::new();
-    env.insert(WebViewController::new(TestController::new()));
-    env.insert_hook::<WebView, AnyView>({
-        let drawn = Rc::clone(&drawn);
-        move |env: &Environment, webview: WebView| {
-            drawn.set(true);
-            // The realization owns the semantic component for the surface's
-            // lifetime, the way every engine install does.
-            realization(env, webview)
-        }
-    });
+    let engine = TestEngine::new(TestController::new());
+    let drawn = Rc::clone(&engine.drawn);
 
-    let mut app = ui.environment(env).mount(|| {
+    let mut app = ui.mount(move || {
         WebView::open(DOCS_URL)
             .a11y_label("Docs WebView")
             .size(WEBVIEW_WIDTH, WEBVIEW_HEIGHT)
+            .hooks(engine.clone())
     });
 
     assert!(
@@ -293,7 +308,8 @@ fn an_installed_realization_draws_the_webview_and_keeps_its_node(ui: UiBuilder) 
 #[test]
 fn inject_script_rejects_a_creation_time_key_before_the_backend() {
     let controller = TestController::new();
-    let webview = WebViewController::new(controller.clone()).open_with(
+    let webview = open_webview_with(
+        &controller,
         WebViewConfig::default().with_scripts(vec![UserScript::new(
             "theme",
             "document.body.dataset.theme = 'dark';",
@@ -302,20 +318,30 @@ fn inject_script_rejects_a_creation_time_key_before_the_backend() {
     );
     let proxy = WebViewProxy::new(webview.handle().clone());
 
+    // A debug build panics with the contract violation; a release build logs
+    // it and ignores the call, so only the message is lost there.
     let rejection = |inject: &dyn Fn()| {
+        if !cfg!(debug_assertions) {
+            inject();
+            return None;
+        }
         let payload = catch_unwind(AssertUnwindSafe(inject))
             .expect_err("a creation-time key must be rejected");
-        *payload
-            .downcast::<String>()
-            .expect("the rejection carries a formatted message")
+        Some(
+            *payload
+                .downcast::<String>()
+                .expect("the rejection carries a formatted message"),
+        )
     };
     let from_view = rejection(&|| {
         webview.inject_script("theme", "void 0;", ScriptInjectionTime::DocumentStart);
     });
-    assert!(
-        from_view.contains("`theme`") && from_view.contains("opened with"),
-        "the message names the key and why it is fixed: {from_view}"
-    );
+    if let Some(from_view) = from_view {
+        assert!(
+            from_view.contains("`theme`") && from_view.contains("opened with"),
+            "the message names the key and why it is fixed: {from_view}"
+        );
+    }
     let from_proxy = rejection(&|| {
         proxy.inject_script(
             "waterui:state-seed",
@@ -323,10 +349,12 @@ fn inject_script_rejects_a_creation_time_key_before_the_backend() {
             ScriptInjectionTime::DocumentStart,
         );
     });
-    assert!(
-        from_proxy.contains("`waterui:state-seed`"),
-        "the mirrored-state seed is a creation-time script too: {from_proxy}"
-    );
+    if let Some(from_proxy) = from_proxy {
+        assert!(
+            from_proxy.contains("`waterui:state-seed`"),
+            "the mirrored-state seed is a creation-time script too: {from_proxy}"
+        );
+    }
     assert!(
         controller.injections.borrow().is_empty(),
         "a rejected injection never reaches the backend"
@@ -338,5 +366,69 @@ fn inject_script_rejects_a_creation_time_key_before_the_backend() {
         controller.injections.borrow().as_slice(),
         ["later", "later"],
         "a post-creation key reaches the backend every time it is injected"
+    );
+}
+
+/// An engine with no interception facility has no asset origin to stand a
+/// bundled site on. That is a contract violation of the engine; a release
+/// build logs it and the view is not opened.
+#[waterui::test(viewport = (420, 420))]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "interceptable local asset origin")
+)]
+fn open_assets_without_an_asset_origin_opens_no_view(ui: UiBuilder) {
+    let controller = TestController::new();
+    let engine = TestEngine::new(controller.clone());
+
+    let _app = ui.mount(move || {
+        WebView::open_assets(|_request| AssetResponse::not_found(), "/index.html")
+            .a11y_label("Bundled site")
+            .size(WEBVIEW_WIDTH, WEBVIEW_HEIGHT)
+            .hooks(engine.clone())
+    });
+
+    assert_eq!(
+        controller.opens.get(),
+        0,
+        "an engine without an asset origin never opens the view"
+    );
+}
+
+/// An engine that cannot create a view.
+struct RefusingController;
+
+impl WebViewController for RefusingController {
+    type Handle = TestHandle;
+
+    fn open(&self, _config: WebViewConfig) -> Result<Self::Handle, WebViewOpenError> {
+        Err(WebViewOpenError::MainThreadRequired)
+    }
+
+    fn asset_origin(&self) -> Option<Url> {
+        None
+    }
+}
+
+/// An engine failing to open a view is a contract violation of the engine; a
+/// release build logs it and the application gets an unavailable view, not a
+/// crash. Every operation on it does nothing and evaluation answers an error.
+#[test]
+#[cfg_attr(debug_assertions, should_panic(expected = "could not open a web view"))]
+fn a_view_the_engine_cannot_open_is_unavailable_and_inert() {
+    let webview = open_webview(&RefusingController);
+
+    assert!(webview.handle().is_unavailable());
+    webview.handle().go_to(&Url::new(DOCS_URL));
+    webview.handle().go_back();
+    webview.handle().refresh();
+    webview
+        .handle()
+        .inject_script("later", "void 0;", ScriptInjectionTime::DocumentStart);
+    assert!(!webview.handle().can_go_back());
+    assert!(!webview.handle().can_go_forward());
+    assert!(
+        futures::executor::block_on(webview.handle().run_javascript("1")).is_err(),
+        "an unavailable view has no page to evaluate in"
     );
 }

@@ -7,9 +7,9 @@
 //! ## Components
 //!
 //! - [`Photo`]: Display static images with customizable placeholders
-//! - [`Video`]: Video sources that can be used with [`VideoPlayer`]
-//! - [`VideoPlayer`]: Video playback with reactive volume control
-//! - [`LivePhoto`]: Live media display with paired still and motion resources
+//! - `Video`: Video sources that can be used with `VideoPlayer` (feature: `video`)
+//! - `VideoPlayer`: Video playback with reactive volume control (feature: `video`)
+//! - `LivePhoto`: Live media display with paired still and motion resources (feature: `video`)
 //! - [`Media`]: Unified enum for different media types
 //!
 //! ## Features
@@ -54,6 +54,9 @@
 
 extern crate alloc;
 
+/// Live camera preview view and session controller.
+#[cfg(feature = "camera")]
+pub mod camera;
 /// Live Photo components and types.
 ///
 /// This module provides the [`LivePhoto`] component for displaying paired still
@@ -67,25 +70,38 @@ pub mod live;
 pub mod photo;
 
 /// Media picker functionality for platform-native media selection.
+#[cfg(all(feature = "media-picker", feature = "std"))]
 pub mod media_picker;
 /// Video components and types re-exported from `waterui-video`.
 #[cfg(feature = "video")]
 pub mod video {
     pub use waterui_video::video::*;
 }
+#[cfg(feature = "camera")]
+pub use camera::{
+    CameraFacing, CameraOrientation, CameraPreview, CameraPreviewConfig, CameraSession,
+    CameraSessionState, IntoCameraSource, IntoContentMode, camera_preview,
+};
+#[cfg(all(feature = "media-picker", feature = "std"))]
+pub use media_picker::{MediaPicker, PickerStatus};
 #[cfg(feature = "video")]
 pub use {
-    live::LivePhoto,
-    // `ContentMode` is deliberately not re-exported unqualified: the layout crate
-    // owns that name in the prelude for its ratio-box fill mode. Video's own
-    // gravity mode stays at `media::video::ContentMode`.
-    video::{Event, SubtitleSelection, Video, VideoConfig, VideoPlayer, VideoPlayerConfig, Volume},
+    live::{LivePhoto, LivePhotoEvent},
+    video::{
+        SubtitleSelection, Video, VideoConfig, VideoEvent, VideoPlayer, VideoPlayerConfig, Volume,
+    },
     waterui_video::{
         Delivery, MediaItem, MediaItemId, PlaybackError, PlaybackPhase, PlaybackSession,
         PlayerController, Playlist, RepeatMode, SubtitleTrack, video_player,
     },
 };
-pub use {media_picker::MediaPicker, photo::Photo, waterui_image::Image};
+pub use {
+    photo::{
+        FailureSlot, IntoPhotoSource, Photo, PhotoCache, PhotoEvent, PhotoSource, PhotoStatus,
+        PlaceholderSlot, ResolvePhotoUrl, photo,
+    },
+    waterui_image::Image,
+};
 
 /// Re-export the stable [`Filter`] trait from `filtrate-core` for
 /// GPU-accelerated image filters.
@@ -96,8 +112,9 @@ pub mod url;
 pub use url::Url;
 
 #[cfg(feature = "video")]
+use waterui_core::OneOf3;
 use waterui_core::reactive::impl_constant;
-use waterui_core::{AnyView, Environment, View};
+use waterui_core::{Environment, View};
 
 #[cfg(feature = "video")]
 use crate::live::LivePhotoSource;
@@ -106,8 +123,8 @@ use crate::live::LivePhotoSource;
 ///
 /// This enum automatically chooses the appropriate component when used as a View:
 /// - [`Media::Image`] renders as a [`Photo`] component
-/// - [`Media::Video`] renders as a [`VideoPlayer`] component
-/// - [`Media::LivePhoto`] renders as a [`LivePhoto`] component
+/// - `Media::Video` renders as a `VideoPlayer` component (requires `video`)
+/// - `Media::LivePhoto` renders as a `LivePhoto` component (requires `video`)
 ///
 /// # Examples
 ///
@@ -140,29 +157,21 @@ pub enum Media {
     Video(Url),
 }
 
+impl_constant!(Media);
 #[cfg(feature = "video")]
-impl_constant!(LivePhotoSource, Media);
+impl_constant!(LivePhotoSource);
 
 impl View for Media {
     fn body(self, _env: &Environment) -> impl View {
+        #[cfg(feature = "video")]
         match self {
-            Self::Image(url) => AnyView::new(Photo::new(url)),
-            #[cfg(feature = "video")]
-            Self::LivePhoto(live) => AnyView::new(LivePhoto::new(live)),
-            #[cfg(feature = "video")]
-            Self::Video(url) => AnyView::new(waterui_video::video_player(url)),
+            Self::Image(url) => OneOf3::A(Photo::new(url)),
+            Self::LivePhoto(live) => OneOf3::B(LivePhoto::new(live)),
+            Self::Video(url) => OneOf3::C(waterui_video::video_player(url)),
         }
-    }
-
-    /// The axis depends on the variant; each resolves to a different leaf, so
-    /// ask that leaf.
-    fn stretch_axis(&self) -> waterui_core::layout::StretchAxis {
+        #[cfg(not(feature = "video"))]
         match self {
-            Self::Image(url) => Photo::new(url.clone()).stretch_axis(),
-            #[cfg(feature = "video")]
-            Self::LivePhoto(live) => LivePhoto::new(live.clone()).stretch_axis(),
-            #[cfg(feature = "video")]
-            Self::Video(url) => waterui_video::video_player(url.clone()).stretch_axis(),
+            Self::Image(url) => Photo::new(url),
         }
     }
 }

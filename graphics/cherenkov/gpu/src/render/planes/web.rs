@@ -35,7 +35,7 @@ use rustc_hash::FxHashMap;
 use wasm_bindgen::JsCast as _;
 use web_sys::{Element, HtmlCanvasElement, HtmlElement};
 
-use cherenkov::{FillRule, LayerId, RenderError, ShapeData, SurfaceError};
+use cherenkov::{FillRule, FrameTime, LayerId, RenderError, ShapeData, SurfaceError};
 
 use super::{
     Candidate, Composition, Compositor, Level, Placement, PlaneContent, Presentation, SystemPlanes,
@@ -70,7 +70,11 @@ pub struct DomTarget {
     pub(crate) size: (u32, u32),
     pub(crate) transparent: bool,
     pub(crate) color_space: ColorSpaceRequest,
-    pub(crate) refresh: cherenkov::RefreshRange,
+    pub(crate) refresh: cherenkov::FrameRate,
+    /// Optional pre-created primary `<canvas>` adopted as part 0 — required
+    /// on WebGL2 where `wgpu-hal` binds the adapter and device to the one
+    /// canvas context passed as `compatible_surface` to `request_adapter`.
+    pub(crate) canvas: Option<HtmlCanvasElement>,
 }
 
 impl DomTarget {
@@ -82,8 +86,20 @@ impl DomTarget {
             size,
             transparent: false,
             color_space: ColorSpaceRequest::Content,
-            refresh: cherenkov::DEFAULT_REFRESH,
+            refresh: cherenkov::FrameRate::FAST,
+            canvas: None,
         }
+    }
+
+    /// Adopts `canvas` as part 0 instead of creating a new `<canvas>` element.
+    ///
+    /// On WebGL2, `wgpu` binds the device to the `WebGl2RenderingContext` of
+    /// the canvas passed to `request_adapter`, so part 0 must present to that
+    /// same canvas.
+    #[must_use]
+    pub fn canvas(mut self, canvas: HtmlCanvasElement) -> Self {
+        self.canvas = Some(canvas);
+        self
     }
 
     /// Lets the page show through transparent pixels: the bottom part
@@ -107,17 +123,9 @@ impl DomTarget {
         self
     }
 
-    /// Sets the refresh range for backend animation and presentation
-    /// retries.
-    ///
-    /// # Panics
-    /// When the range is empty or includes zero.
+    /// Sets the refresh vote for backend animation and presentation retries.
     #[must_use]
-    pub fn rate(mut self, rate: cherenkov::RefreshRange) -> Self {
-        assert!(
-            *rate.start() > 0 && !rate.is_empty(),
-            "refresh range must be positive and ordered"
-        );
+    pub const fn rate(mut self, rate: cherenkov::FrameRate) -> Self {
         self.refresh = rate;
         self
     }
@@ -173,10 +181,11 @@ impl std::fmt::Debug for HostedElement {
     }
 }
 
-/// One engine part: its canvas and the canvas's WebGPU swapchain.
+/// One engine part: its canvas and the canvas's swapchain.
 struct PartCanvas {
     canvas: HtmlCanvasElement,
     surface: WindowSurface,
+    is_webgpu: bool,
 }
 
 #[wasm_bindgen::prelude::wasm_bindgen]
@@ -191,17 +200,20 @@ extern "C" {
 }
 
 impl Drop for PartCanvas {
-    /// Unconfigures the canvas's context, then detaches the canvas. A
-    /// configured context holds its device and its current texture until
-    /// the garbage collector finds the canvas, and dropping wgpu's surface
-    /// does not unconfigure it on the web.
+    /// Unconfigures the WebGPU context, then detaches the canvas. A
+    /// configured WebGPU context holds its device and its current texture
+    /// until the garbage collector finds the canvas, and dropping wgpu's
+    /// surface does not unconfigure it on the web. WebGL2 contexts do not
+    /// have `GPUCanvasContext::unconfigure`.
     fn drop(&mut self) {
-        let context = self
-            .canvas
-            .get_context("webgpu")
-            .expect("a part canvas has a WebGPU context")
-            .expect("a part canvas keeps its WebGPU context");
-        context.unchecked_into::<CanvasContext>().unconfigure();
+        if self.is_webgpu {
+            let context = self
+                .canvas
+                .get_context("webgpu")
+                .expect("a part canvas has a WebGPU context")
+                .expect("a part canvas keeps its WebGPU context");
+            context.unchecked_into::<CanvasContext>().unconfigure();
+        }
         self.canvas.remove();
     }
 }
@@ -229,6 +241,8 @@ pub struct DomPlanes {
     root: HtmlElement,
     /// The `<defs>` of the root's `<svg>`, which holds every clip chain.
     defs: Element,
+    /// Pre-created `<canvas>` adopted for part 0 on WebGL2.
+    primary_canvas: Option<HtmlCanvasElement>,
     parts: Vec<PartCanvas>,
     hosted: FxHashMap<LayerId, HostedNode>,
     /// Counts compositions, to find the bound elements one does not place.
@@ -309,6 +323,7 @@ impl DomPlanes {
             device: device.clone(),
             root,
             defs,
+            primary_canvas: target.canvas.clone(),
             parts: Vec::new(),
             hosted: FxHashMap::default(),
             epoch: 0,
@@ -333,13 +348,18 @@ impl DomPlanes {
         }
         while self.parts.len() < count {
             let index = self.parts.len();
-            let canvas: HtmlCanvasElement = self
-                .root
-                .owner_document()
-                .ok_or_else(|| unsupported("the stacking root left its document"))?
-                .create_element("canvas")
-                .map_err(|_| unsupported("cannot create a part canvas"))?
-                .unchecked_into();
+            let canvas: HtmlCanvasElement = if index == 0
+                && let Some(canvas) = self.primary_canvas.take()
+            {
+                canvas
+            } else {
+                self.root
+                    .owner_document()
+                    .ok_or_else(|| unsupported("the stacking root left its document"))?
+                    .create_element("canvas")
+                    .map_err(|_| unsupported("cannot create a part canvas"))?
+                    .unchecked_into()
+            };
             style(
                 &canvas,
                 &[
@@ -365,7 +385,12 @@ impl DomPlanes {
                 self.size,
                 request,
             )?;
-            self.parts.push(PartCanvas { canvas, surface });
+            let is_webgpu = self.adapter.get_info().backend == wgpu::Backend::BrowserWebGpu;
+            self.parts.push(PartCanvas {
+                canvas,
+                surface,
+                is_webgpu,
+            });
         }
         Ok(())
     }
@@ -731,7 +756,7 @@ impl SystemPlanes for DomPlanes {
                 composition.device,
                 composition.queue,
                 &canvas.surface,
-                part.view,
+                (part.view, composition.storage_space),
                 composition.display.headroom,
             )?;
         }
@@ -750,6 +775,7 @@ impl SystemPlanes for DomPlanes {
     fn refresh<'a>(
         &mut self,
         frames: impl Iterator<Item = super::Plane<'a>>,
+        _: FrameTime,
     ) -> Result<(), RenderError> {
         let mut scale = None;
         for plane in frames {

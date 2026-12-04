@@ -1,103 +1,57 @@
-//! Rendered-runtime contracts for `SceneView`: intrinsic-size layout
-//! proposals and the captured-frame path that runs `build_scene`. The layout
-//! semantics are the engine's — how `SceneContent::intrinsic_size` feeds a
-//! proposal — so these stay with the backend, mounted under `TestStyle`.
-//!
-//! Received from water-rs/waterui under water-rs/waterui#1130 (class 2 —
-//! renderer presentation); every case names its origin file and asserts what
-//! it asserted there.
+//! Rendered-runtime contracts for `Canvas`: intrinsic-size layout
+//! proposals and the captured-frame path that runs `CanvasView::record`.
 
 mod support;
 
 use std::cell::Cell;
 use std::rc::Rc;
 
-use kurbo::Rect;
 use support::{mount_rendered, node_bounds_with_role};
 use waterui::View;
 use waterui::ViewExt as _;
 use waterui::component::hstack;
-use waterui::graphics::draw::{Draw, Recorder};
-use waterui::graphics::{RecordingResources, SceneContent, SceneView};
+use waterui::graphics::canvas::Canvas;
+use waterui::graphics::color::WorkingColor;
 use waterui::layout::frame::Frame;
-use waterui::layout::scroll::ScrollView;
+use waterui::layout::scroll::{Axis, ScrollView};
 use waterui::text::text;
 use waterui_core::Environment;
-use waterui_core::layout::Size;
+use waterui_core::layout::{Point as LPoint, Rect as LRect, Size};
 
-struct TestSceneContent(Rc<Cell<bool>>);
+const NATURAL_SIZE: Size = Size {
+    width: 100.0,
+    height: 200.0,
+};
 
-impl SceneContent for TestSceneContent {
-    fn build_scene(
-        &mut self,
-        recorder: &mut Recorder,
-        _resources: &mut RecordingResources<'_>,
-        width: f32,
-        height: f32,
-    ) -> bool {
-        self.0.set(true);
-        recorder.fill(
-            Rect::from_origin_size(
-                kurbo::Point::new(8.0, 8.0),
-                kurbo::Size::new(f64::from(width.min(40.0)), f64::from(height.min(24.0))),
-            ),
-            waterui::graphics::draw::Paint::Solid(waterui::graphics::draw::WorkingColor::new([
-                1.0, 0.0, 0.0, 1.0,
-            ])),
-        );
-        false
-    }
-
-    fn rebuild_for_engine(&mut self) {}
-}
-
-/// Scene content that *is* a size: 100 x 200 logical points, twice as tall as
-/// it is wide. Stands in for an SVG's `viewBox`, an image's pixel dimensions,
-/// or a formula's typeset box — everything the intrinsic-size hook exists for.
-struct NaturallySizedContent;
-
-impl NaturallySizedContent {
-    const NATURAL: Size = Size {
-        width: 100.0,
-        height: 200.0,
-    };
-}
-
-impl SceneContent for NaturallySizedContent {
-    fn build_scene(
-        &mut self,
-        recorder: &mut Recorder,
-        _resources: &mut RecordingResources<'_>,
-        width: f32,
-        height: f32,
-    ) -> bool {
-        recorder.fill(
-            Rect::from_origin_size(
-                kurbo::Point::ZERO,
-                kurbo::Size::new(f64::from(width), f64::from(height)),
-            ),
-            waterui::graphics::draw::Paint::Solid(waterui::graphics::draw::WorkingColor::new([
-                0.0, 0.4, 1.0, 1.0,
-            ])),
-        );
-        false
-    }
-
-    fn rebuild_for_engine(&mut self) {}
-
-    fn intrinsic_size(&self) -> Option<Size> {
-        Some(Self::NATURAL)
-    }
+fn test_canvas(recorded: Rc<Cell<bool>>) -> Canvas {
+    use waterui::SignalExt as _;
+    Canvas::new(move |cx| {
+        recorded.set(true);
+        let rect = cx.size().map(|size| {
+            LRect::new(
+                LPoint::new(8.0, 8.0),
+                Size::new(size.width.min(40.0), size.height.min(24.0)),
+            )
+        });
+        cx.fill(rect, WorkingColor::new([1.0, 0.0, 0.0, 1.0]));
+    })
 }
 
 fn naturally_sized_scene() -> impl View {
-    SceneView::new(NaturallySizedContent)
-        .a11y_role(waterui::accessibility::AccessibilityRole::Image)
-        .a11y_label("Intrinsic scene")
+    use waterui::SignalExt as _;
+    Canvas::new(|cx| {
+        cx.fill(
+            cx.size().map(LRect::from_size),
+            WorkingColor::new([0.0, 0.4, 1.0, 1.0]),
+        );
+    })
+    .intrinsic_size(NATURAL_SIZE)
+    .a11y_role(waterui::accessibility::AccessibilityRole::Image)
+    .a11y_label("Intrinsic scene")
 }
 
 fn sizeless_scene() -> impl View {
-    SceneView::new(TestSceneContent(Rc::new(Cell::new(false))))
+    test_canvas(Rc::new(Cell::new(false)))
         .a11y_role(waterui::accessibility::AccessibilityRole::Image)
         .a11y_label("Sizeless scene")
 }
@@ -112,7 +66,7 @@ fn sizeless_scene() -> impl View {
 fn scene_with_a_natural_size_keeps_it_on_an_unconstrained_scroll_axis() {
     let mut app = mount_rendered(
         Environment::new(),
-        || ScrollView::vertical(naturally_sized_scene()),
+        || ScrollView::new(Axis::Vertical, naturally_sized_scene()),
         100,
         120,
     );
@@ -120,7 +74,7 @@ fn scene_with_a_natural_size_keeps_it_on_an_unconstrained_scroll_axis() {
 
     let bounds = node_bounds_with_role(app.tree(), accesskit::Role::Image, "Intrinsic scene");
     assert!(
-        (bounds.height() - f64::from(NaturallySizedContent::NATURAL.height)).abs() < 0.5,
+        (bounds.height() - f64::from(NATURAL_SIZE.height)).abs() < 0.5,
         "the unconstrained scroll axis must resolve to the natural height, got {}",
         bounds.height()
     );
@@ -162,7 +116,7 @@ fn scene_with_a_natural_size_still_fills_a_frame() {
 fn one_named_axis_drives_the_other_by_the_natural_aspect_ratio() {
     let mut app = mount_rendered(
         Environment::new(),
-        || ScrollView::vertical(naturally_sized_scene()),
+        || ScrollView::new(Axis::Vertical, naturally_sized_scene()),
         200,
         120,
     );
@@ -186,7 +140,7 @@ fn one_named_axis_drives_the_other_by_the_natural_aspect_ratio() {
 fn scene_without_a_natural_size_still_fills_its_container() {
     let mut app = mount_rendered(
         Environment::new(),
-        || ScrollView::vertical(sizeless_scene()),
+        || ScrollView::new(Axis::Vertical, sizeless_scene()),
         200,
         120,
     );
@@ -223,15 +177,15 @@ fn a_naturally_sized_scene_does_not_eat_the_row() {
 
     let bounds = node_bounds_with_role(app.tree(), accesskit::Role::Image, "Intrinsic scene");
     assert!(
-        (bounds.width() - f64::from(NaturallySizedContent::NATURAL.width)).abs() < 0.5,
+        (bounds.width() - f64::from(NATURAL_SIZE.width)).abs() < 0.5,
         "a content-sized scene takes its own width and leaves the rest of the row \
          to its sibling, got {}",
         bounds.width()
     );
 }
 
-/// A `SceneView` mounted on the rendered runtime runs `build_scene` and the
-/// frame it produces reads back as a buffer of the window's size.
+/// A `Canvas` mounted on the rendered runtime runs its recording closure and
+/// the frame it produces reads back as a buffer of the window's size.
 ///
 /// Origin: waterui `testing/src/tests.rs`
 /// (`smoke_scene_view_snapshot_runs_build_scene_and_returns_buffer`), exercised
@@ -247,7 +201,7 @@ fn smoke_scene_view_snapshot_runs_build_scene_and_returns_buffer() {
     let build_called = Rc::new(Cell::new(false));
     let content = AnyViewBuilder::new({
         let build_called = Rc::clone(&build_called);
-        move || AnyView::new(SceneView::new(TestSceneContent(Rc::clone(&build_called))))
+        move || AnyView::new(test_canvas(Rc::clone(&build_called)))
     });
     let mut runtime = hydrolysis::HeadlessRuntime::new_for_tests(
         Environment::new(),
@@ -274,4 +228,114 @@ fn smoke_scene_view_snapshot_runs_build_scene_and_returns_buffer() {
     assert_eq!(snapshot.width(), 96);
     assert_eq!(snapshot.height(), 72);
     assert_eq!(snapshot.rgba8().len(), 96 * 72 * 4);
+}
+
+/// One 60 Hz frame of the pumped clock.
+const FRAME: std::time::Duration = std::time::Duration::from_micros(16_667);
+
+/// A rendered runtime showing a 40 x 40 canvas whose square slides along the
+/// clock `clock` hands it, the seconds it has read reported to `seen`.
+fn clocked_canvas(
+    seen: &Rc<Cell<std::time::Duration>>,
+    clock: impl Fn(&waterui::graphics::canvas::Cx) -> waterui::reactive::Computed<std::time::Duration>
+    + 'static,
+) -> hydrolysis::HeadlessRuntime {
+    use hydrolysis::testing::TestStyle;
+    use waterui::SignalExt as _;
+    use waterui::graphics::canvas::Canvas;
+    use waterui::graphics::color::WorkingColor;
+    use waterui_core::AnyView;
+    use waterui_core::handler::AnyViewBuilder;
+    use waterui_core::layout::Rect;
+    use waterui_layout::Affine2;
+
+    let clock = Rc::new(clock);
+    let seen = Rc::clone(seen);
+    let content = AnyViewBuilder::new(move || {
+        let clock = Rc::clone(&clock);
+        let seen = Rc::clone(&seen);
+        AnyView::new(
+            Canvas::new(move |cx| {
+                let time = clock(cx);
+                let seen = Rc::clone(&seen);
+                cx.transform(
+                    time.map(move |t| {
+                        seen.set(t);
+                        Affine2::translate(t.as_secs_f32(), 0.0)
+                    }),
+                    |cx| {
+                        cx.fill(
+                            Rect::from_size(Size::new(8.0, 8.0)),
+                            WorkingColor::new([1.0, 0.0, 0.0, 1.0]),
+                        );
+                    },
+                );
+            })
+            .size(40.0, 40.0),
+        )
+    });
+    hydrolysis::HeadlessRuntime::new_for_tests(
+        Environment::new(),
+        content,
+        96,
+        72,
+        TestStyle::new(),
+    )
+}
+
+/// A canvas following its unbounded clock asks for every frame for as long
+/// as it is shown: the runtime presents them, and counts them as perpetual
+/// work — never settled, yet with nothing left that ends on its own.
+#[test]
+fn a_canvas_on_its_unbounded_clock_is_perpetual_work() {
+    let seen = Rc::new(Cell::new(std::time::Duration::ZERO));
+    let mut runtime = clocked_canvas(&seen, waterui::graphics::canvas::Cx::time);
+    let mut at = std::time::Instant::now();
+    for _ in 0..30 {
+        at += FRAME;
+        let _ = runtime.pump_at(false, at);
+    }
+    assert!(
+        seen.get() >= FRAME * 25,
+        "the canvas clock advances with the presented frames: {:?}",
+        seen.get()
+    );
+    assert!(
+        !runtime.is_settled(),
+        "the clocked canvas is scheduled work for as long as it is shown"
+    );
+    assert!(
+        runtime.is_settled_except_perpetual(),
+        "nothing but work with no end remains"
+    );
+    assert!(
+        !runtime.has_pending_semantic_update(),
+        "the frames it asks for continue it; they are no unapplied change"
+    );
+}
+
+/// A canvas whose only clock holds at an end asks for frames until it gets
+/// there: that is finite work, and the runtime comes fully to rest after it.
+#[test]
+fn a_canvas_on_a_bounded_clock_is_finite_work_until_its_end() {
+    let end = std::time::Duration::from_millis(200);
+    let seen = Rc::new(Cell::new(std::time::Duration::ZERO));
+    let mut runtime = clocked_canvas(&seen, move |cx| cx.time_until(end));
+    let mut at = std::time::Instant::now();
+    for _ in 0..4 {
+        at += FRAME;
+        let _ = runtime.pump_at(false, at);
+    }
+    assert!(
+        !runtime.is_settled_except_perpetual(),
+        "short of its end the bounded clock is work that will finish"
+    );
+    let mut frames = 0;
+    while !runtime.is_settled() {
+        assert!(frames < 60, "the bounded clock never reached its end");
+        at += FRAME;
+        let _ = runtime.pump_at(false, at);
+        frames += 1;
+    }
+    assert_eq!(seen.get(), end, "the clock holds at its end");
 }

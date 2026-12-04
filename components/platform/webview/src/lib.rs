@@ -6,7 +6,7 @@
 //!
 //! - [`WebViewHandle`] - Imperative trait that native backends implement
 //! - [`AnyWebViewHandle`] - Type-erased wrapper with downcast support
-//! - [`WebViewController`] - Factory injected into Environment by native backends
+//! - [`WebViewController`] - Engine-specific factory exposed through `NativeBackend::WebViewController`
 //! - [`WebView`] - Reactive wrapper with `Binding<T>` state
 //!
 //! # Platform behaviour
@@ -58,16 +58,20 @@ use std::{cell::Cell, fmt, rc::Rc};
 #[macro_use]
 mod handle_layers;
 mod handler;
-pub use handler::*;
+pub use handler::{AnyWebViewHandle, WeakWebViewHandle, WebViewHandle};
+#[cfg(not(target_arch = "wasm32"))]
+pub use handler::{HandlerFuture, HandlerResult, ScriptInjectionTime, ScriptMessageHandler};
+use handler::{Opened, opened_handle};
+mod unavailable;
+pub use unavailable::{UnavailableWebViewController, UnavailableWebViewHandle, WebViewOpenError};
 #[cfg(all(feature = "conformance", not(target_arch = "wasm32")))]
 pub mod conformance;
 mod proxy;
 pub use proxy::WebViewProxy;
+use proxy::{DeferredProxySlot, WebViewPageState};
 
 // Re-export waterui-internal types for FFI layer
 pub use waterui_url::{IntoUrl, Url};
-mod url_signal;
-pub use url_signal::IntoUrlSignal;
 pub use waterui_watcher_set::{WatcherGuard, WatcherSet};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bridge;
@@ -88,141 +92,34 @@ mod navigation;
 const NAVIGATION_POLICY_OS: (u16, u16) = (27, 0);
 #[cfg(not(target_arch = "wasm32"))]
 type NavigationPolicyOs =
-    waterui_apple_os::AppleOs<{ NAVIGATION_POLICY_OS.0 }, { NAVIGATION_POLICY_OS.1 }>;
+    apple_availability::AppleOs<{ NAVIGATION_POLICY_OS.0 }, { NAVIGATION_POLICY_OS.1 }>;
 #[cfg(not(target_arch = "wasm32"))]
 pub use navigation::{NavigationDecision, NavigationPolicy, NavigationRequest, stay_on_origin};
 #[cfg(not(target_arch = "wasm32"))]
 mod origins;
 #[cfg(not(target_arch = "wasm32"))]
 pub use origins::{BridgeOrigins, IntoBridgeOrigins, OriginPolicy, OriginRule};
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-mod webkit;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-pub use webkit::AnsweredNavigations;
 
 #[cfg(not(target_arch = "wasm32"))]
-/// An object whose methods and state are exposed to the page.
-///
-/// Implemented by `#[js_api]`; there is no reason to write one by hand, and
-/// nothing stops you calling [`WebViewOpen::handler`] and
-/// [`WebViewOpen::expose`] directly instead — the macro emits exactly those
-/// calls, so the two paths stay interchangeable.
-///
-/// How a method is exposed follows from its shape:
-///
-/// | Shape | Exposed as | Page writes it back? |
-/// | --- | --- | --- |
-/// | `async fn(&self, ..) -> R` | a handler the page awaits | — |
-/// | `fn(&self) -> Binding<T>` | mirrored state | yes |
-/// | `fn(&self) -> Computed<T>` | mirrored state | no |
-/// | `#[js(skip)]` anything | not exposed | — |
-///
-/// ```
-/// use waterui::webview::WebView;
-/// use waterui::{Binding, js_api};
-///
-/// struct Counter {
-///     count: Binding<u32>,
-/// }
-///
-/// #[js_api(namespace = "counter")]
-/// impl Counter {
-///     /// The page reads and assigns `counter.count`.
-///     fn count(&self) -> Binding<u32> {
-///         self.count.clone()
-///     }
-///
-///     /// The page calls `await counter.add({ by: 2 })`.
-///     async fn add(&self, by: u32) {
-///         *self.count.get_mut() += by;
-///     }
-/// }
-///
-/// let view = WebView::open("https://app.waterui.dev").serve(Counter {
-///     count: Binding::container(0),
-/// });
-/// ```
-///
-/// A synchronous method that takes arguments is neither of those things — it
-/// cannot be state, and a handler must be able to await a reply — so it is
-/// rejected rather than silently ignored:
-///
-/// ```compile_fail
-/// use waterui::js_api;
-///
-/// struct Api;
-///
-/// #[js_api]
-/// impl Api {
-///     fn add(&self, by: u32) -> u32 {
-///         by + 1
-///     }
-/// }
-/// ```
-pub trait JsApi: Sized + 'static {
-    /// Registers everything this object exposes.
-    fn register(api: std::rc::Rc<Self>, builder: WebViewOpen) -> WebViewOpen;
-
-    /// The members of this surface, as TypeScript.
-    ///
-    /// One line per exposed method or field, indented to sit inside an
-    /// interface. [`typescript_declarations`] wraps these into a file a page's
-    /// tooling can consume; this is the part `#[js_api]` knows.
-    fn typescript() -> &'static str;
-}
+mod js_api;
+#[cfg(not(target_arch = "wasm32"))]
+pub use js_api::{
+    JsApi, JsApiMethod, JsApiParam, JsApiReturn, JsApiSchema, JsApiStateField, JsReplySchema,
+    typescript_declarations,
+};
+pub use waterui_ts_schema::{self as ts_schema, TsType};
 
 #[cfg(not(target_arch = "wasm32"))]
-/// A `.d.ts` describing what `A` exposes, for a page's TypeScript to consume.
-///
-/// Write it next to the page's sources from a test, the way `ts-rs` does, so a
-/// surface that changes without the declarations being regenerated fails on the
-/// page rather than in production:
-///
-/// ```ignore
-/// #[test]
-/// fn declarations_are_current() {
-///     let generated = waterui::webview::typescript_declarations::<PageApi>();
-///     let checked_in = std::fs::read_to_string("web/waterui.d.ts").unwrap();
-///     assert_eq!(generated, checked_in, "run with UPDATE=1 to refresh");
-/// }
-/// ```
-///
-/// # What the types are worth
-///
-/// Names, arity and the shape of each argument object are exact: the macro reads
-/// them from the signature. Payload *types* are named only for the ones this
-/// boundary deals in directly — strings, numbers, booleans, arrays, options,
-/// maps, bytes. An application's own struct becomes `unknown`, because a
-/// declaration TypeScript believes is worse than one that admits it does not
-/// know. Catching `invoke("gret", ...)` and a misspelled argument is most of the
-/// value, and both work without knowing what a `Greeting` is.
-#[must_use]
-pub fn typescript_declarations<A: JsApi>() -> String {
-    format!(
-        "// Generated from a #[js_api] surface. Do not edit.\n\
-         \n\
-         interface WaterUiApi {{\n\
-         {}\n\
-         \x20 readonly ready: Promise<void>;\n\
-         \x20 watch(key: string, callback: (value: unknown) => void): () => void;\n\
-         }}\n\
-         \n\
-         declare const waterui: WaterUiApi;\n",
-        A::typescript()
-    )
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-/// Re-exported so `#[js_api]` can derive `Deserialize` for its argument structs
-/// without the calling crate having to depend on `serde` itself.
 #[doc(hidden)]
-pub use serde;
-#[cfg(not(target_arch = "wasm32"))]
-/// Re-exported for the same reason as [`serde`]: `exec!` and `eval!` serialize
-/// each `@{...}` hole, and the calling crate must not have to depend on
-/// `serde_json` just to write a JavaScript literal.
-#[doc(hidden)]
-pub use serde_json;
+pub mod __private {
+    /// Re-exported so `#[js_api]` can derive `Deserialize` for its argument structs
+    /// without the calling crate having to depend on `serde` itself.
+    pub use serde;
+    /// Re-exported for the same reason as [`serde`]: `exec!` and `eval!` serialize
+    /// each `@{...}` hole, and the calling crate must not have to depend on
+    /// `serde_json` just to write a JavaScript literal.
+    pub use serde_json;
+}
 #[cfg(not(target_arch = "wasm32"))]
 mod big_integers;
 #[cfg(not(target_arch = "wasm32"))]
@@ -235,15 +132,10 @@ mod state;
 pub use state::{FieldEntry, JsField, StateDeclarations, StateWriteError};
 
 use suiteki::Str;
-#[cfg(not(target_arch = "wasm32"))]
-use waterui_core::reactive::signal::IntoComputed;
 use waterui_core::{
-    AnyView, Binding, Computed, Environment, Native, Signal, View, binding,
-    layout::StretchAxis,
-    view::{Hook, ViewConfiguration},
+    Binding, Computed, Environment, Native, Signal, State, View, binding, env::with,
+    layout::StretchAxis, reactive::signal::IntoSignal,
 };
-use waterui_layout::spacer;
-use waterui_layout::stack::vstack;
 
 /// Something that happened in a `WebView`.
 ///
@@ -303,6 +195,10 @@ pub enum BackendEvent {
         /// Whether the web view can navigate forward.
         can_go_forward: bool,
     },
+    /// The current page title changed.
+    TitleChanged(Str),
+    /// The current page URL changed.
+    UrlChanged(Url),
 }
 
 /// Errors that can occur in the `WebView` component.
@@ -335,16 +231,13 @@ pub enum WebViewError {
 pub struct WebView {
     event: Binding<Option<WebViewEvent>>,
     handle: AnyWebViewHandle,
-    #[cfg(not(target_arch = "wasm32"))]
-    can_go_back: Binding<bool>,
-    #[cfg(not(target_arch = "wasm32"))]
-    can_go_forward: Binding<bool>,
+    state: WebViewPageState,
     /// Signal subscriptions that must outlive this view: the URL and user-agent
     /// bindings. Erased because their value types differ; only their lifetime
     /// matters here.
     retained: Vec<Rc<dyn core::any::Any>>,
-    /// Keeps the internal watcher that drives `can_go_back` / `can_go_forward`
-    /// and the public event signal subscribed for as long as any clone lives.
+    /// Keeps the internal watcher that drives page state and the public event
+    /// signal subscribed for as long as any clone lives.
     state_watcher: Rc<WatcherGuard>,
 }
 
@@ -353,10 +246,7 @@ impl Clone for WebView {
         Self {
             event: self.event.clone(),
             handle: self.handle.clone(),
-            #[cfg(not(target_arch = "wasm32"))]
-            can_go_back: self.can_go_back.clone(),
-            #[cfg(not(target_arch = "wasm32"))]
-            can_go_forward: self.can_go_forward.clone(),
+            state: self.state.clone(),
             retained: self.retained.clone(),
             state_watcher: Rc::clone(&self.state_watcher),
         }
@@ -365,15 +255,10 @@ impl Clone for WebView {
 
 impl fmt::Debug for WebView {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut debug = f.debug_struct("WebView");
-        debug
+        f.debug_struct("WebView")
             .field("event", &self.event)
-            .field("handle", &self.handle);
-        #[cfg(not(target_arch = "wasm32"))]
-        debug
-            .field("can_go_back", &self.can_go_back)
-            .field("can_go_forward", &self.can_go_forward);
-        debug
+            .field("handle", &self.handle)
+            .field("state", &self.state)
             .field("retained_subscriptions", &self.retained.len())
             .finish_non_exhaustive()
     }
@@ -383,39 +268,30 @@ impl WebView {
     /// Creates a new `WebView` component with the given handle.
     #[must_use]
     pub(crate) fn from_handle(handle: AnyWebViewHandle) -> Self {
+        Self::from_handle_with_state(handle, WebViewPageState::new())
+    }
+
+    #[must_use]
+    fn from_handle_with_state(handle: AnyWebViewHandle, state: WebViewPageState) -> Self {
         let event: Binding<Option<WebViewEvent>> = binding(None);
         #[cfg(not(target_arch = "wasm32"))]
-        let can_go_back = binding(handle.can_go_back());
-        #[cfg(not(target_arch = "wasm32"))]
-        let can_go_forward = binding(handle.can_go_forward());
+        state.seed_navigation_state(&handle);
 
-        // Set up event handler to update reactive state
         let state_watcher = handle.watch({
             let event = event.clone();
-            #[cfg(not(target_arch = "wasm32"))]
-            let can_go_back = can_go_back.clone();
-            #[cfg(not(target_arch = "wasm32"))]
-            let can_go_forward = can_go_forward.clone();
-            move |backend_event| match backend_event {
-                #[cfg(not(target_arch = "wasm32"))]
-                BackendEvent::NavigationState {
-                    can_go_back: back,
-                    can_go_forward: forward,
-                } => {
-                    can_go_back.set(back);
-                    can_go_forward.set(forward);
+            let state = state.clone();
+            move |backend_event| {
+                state.apply(&backend_event);
+                if let BackendEvent::Event(webview_event) = backend_event {
+                    event.set(Some(webview_event));
                 }
-                BackendEvent::Event(e) => event.set(Some(e)),
             }
         });
 
         Self {
             handle,
             event,
-            #[cfg(not(target_arch = "wasm32"))]
-            can_go_back,
-            #[cfg(not(target_arch = "wasm32"))]
-            can_go_forward,
+            state,
             retained: Vec::new(),
             state_watcher: Rc::new(state_watcher),
         }
@@ -434,7 +310,7 @@ impl WebView {
     /// let webview = controller.open().redirects_enabled(allow_redirects.clone());
     /// ```
     #[must_use]
-    pub fn redirects_enabled(self, enabled: impl IntoComputed<bool>) -> Self {
+    pub fn redirects_enabled(self, enabled: impl IntoSignal<bool>) -> Self {
         self.handle.set_redirects_enabled(enabled);
         self
     }
@@ -444,9 +320,8 @@ impl WebView {
     /// This is the L1 fire-and-forget entry point. Native creation and the
     /// initial navigation are deferred until the view is rendered in an
     /// environment containing a [`WebViewController`]. Use
-    /// [`WebViewOpen::with_proxy`] to attach an imperative
-    /// [`WebViewProxy`] when you need refresh / history navigation /
-    /// `run_javascript` from a child handler.
+    /// [`WebViewOpen::proxy_scope`] to obtain a [`WebViewProxy`] with live
+    /// page state and imperative commands while choosing your own layout.
     ///
     /// `url` is reactive: writing a new [`Url`] into a bound `Binding<Url>`
     /// navigates the existing native web view without rebuilding it.
@@ -456,9 +331,9 @@ impl WebView {
     /// let webview = WebView::open(url.clone());
     /// url.set(Url::new("https://waterui.dev/docs"));
     /// ```
-    pub fn open(url: impl IntoUrlSignal) -> WebViewOpen {
+    pub fn open(url: impl IntoSignal<Url>) -> WebViewOpen {
         WebViewOpen {
-            target: WebViewTarget::Url(url.into_url_signal()),
+            target: WebViewTarget::Url(url.into_computed()),
             #[cfg(not(target_arch = "wasm32"))]
             redirects_enabled: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -474,6 +349,7 @@ impl WebView {
             bridge_origins: BridgeOrigins::default(),
             #[cfg(not(target_arch = "wasm32"))]
             navigation_policy: None,
+            proxy_slot: None,
         }
     }
 
@@ -492,10 +368,11 @@ impl WebView {
     /// percent-encoded, traversal refused before the server is consulted. See
     /// [`assets`] for the contract every engine routes through.
     ///
-    /// # Panics
+    /// # Contract violation
     ///
-    /// At render time, when the installed [`WebViewController`]'s engine has no
-    /// interception facility to stand an asset origin on.
+    /// At render time, when the selected [`WebViewController`]'s engine has no
+    /// interception facility to stand an asset origin on: a debug build
+    /// panics, a release build logs it and the view is not opened.
     pub fn open_assets(
         server: impl Fn(&AssetRequest) -> AssetResponse + Send + Sync + 'static,
         entry: impl Into<Str>,
@@ -513,19 +390,60 @@ impl WebView {
             state: Vec::new(),
             bridge_origins: BridgeOrigins::default(),
             navigation_policy: None,
+            proxy_slot: None,
         }
     }
 
-    /// Injects this web view's [`WebViewProxy`] into `content`'s environment.
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Opens a new `WebView` whose local asset server is built from the
+    /// rendering [`Environment`] when the view mounts, then navigates to
+    /// `entry`.
     ///
-    /// Any handler inside `content` can then take a `WebViewProxy` parameter and
-    /// drive the web view, through the same `Extractor` machinery that powers
-    /// `Button::action`.
+    /// Used by `include_web!` so bundled web frontends resolve their staged
+    /// bundle directory against the environment's `ResourceContext` at render
+    /// time without callers threading the context by hand.
+    pub fn open_assets_with(
+        build_server: impl FnOnce(&Environment) -> Option<AssetServer> + 'static,
+        entry: impl Into<Str>,
+    ) -> WebViewOpen {
+        WebViewOpen {
+            target: WebViewTarget::DeferredAssets {
+                build_server: Box::new(build_server),
+                entry: entry.into(),
+            },
+            redirects_enabled: None,
+            user_agent: None,
+            scripts: Vec::new(),
+            handlers: Vec::new(),
+            event_watchers: Vec::new(),
+            state: Vec::new(),
+            bridge_origins: BridgeOrigins::default(),
+            navigation_policy: None,
+            proxy_slot: None,
+        }
+    }
+
+    /// Returns a [`WebViewProxy`] sharing this web view's handle and reactive
+    /// page state.
+    #[must_use]
+    pub fn proxy(&self) -> WebViewProxy {
+        WebViewProxy::from_parts(
+            self.handle.clone(),
+            self.state.clone(),
+            Rc::clone(&self.state_watcher),
+        )
+    }
+
+    /// Injects this web view's [`WebViewProxy`] into `content`'s environment
+    /// and passes it directly to `content`.
+    ///
+    /// Controls built inside `content` can read live page state
+    /// (`can_go_back`, `can_go_forward`, `url`, `title`, `progress`) from the
+    /// proxy argument, and handlers inside `content` can extract `WebViewProxy`
+    /// through the same `Extractor` machinery that powers `Button::action`.
     ///
     /// This returns `content` with the proxy attached and nothing else: it does
-    /// not place the web view, so the layout is yours. An earlier version wrapped
-    /// both in a `vstack`, which silently decided that controls go above the page
-    /// and made an overlay or a side panel impossible to express.
+    /// not place the web view, so the layout is yours.
     ///
     /// # Example
     ///
@@ -533,23 +451,27 @@ impl WebView {
     /// use waterui::prelude::*;
     /// use waterui_webview::{WebView, WebViewProxy};
     ///
-    /// let webview = controller.open();
-    /// let toolbar = webview.proxy_scope(|| {
+    /// let toolbar = webview.proxy_scope(|web| {
     ///     hstack((
-    ///         button("←").action(|p: WebViewProxy| p.go_back()),
-    ///         button("→").action(|p: WebViewProxy| p.go_forward()),
-    ///         button("⟳").action(|p: WebViewProxy| p.refresh()),
+    ///         button("←")
+    ///             .action(|p: WebViewProxy| p.go_back())
+    ///             .disabled(web.can_go_back().map(|can| !can)),
+    ///         button("→")
+    ///             .action(|p: WebViewProxy| p.go_forward())
+    ///             .disabled(web.can_go_forward().map(|can| !can)),
+    ///         text(web.title()),
+    ///         progress(web.progress()),
     ///     ))
     /// });
-    /// vstack((toolbar, webview))   // or hstack, or zstack — your choice
+    /// vstack((toolbar, backend_surface))   // or hstack, or zstack — your choice
     /// ```
-    pub fn proxy_scope<V, F>(&self, content: F) -> impl View
+    pub fn proxy_scope<V, F>(&self, content: F) -> impl View + use<V, F>
     where
         V: View,
-        F: FnOnce() -> V + 'static,
+        F: FnOnce(WebViewProxy) -> V,
     {
-        use waterui_core::env::with;
-        with(content(), WebViewProxy::new(self.handle.clone()))
+        let proxy = self.proxy();
+        with(content(proxy.clone()), State(proxy))
     }
 
     /// The most recent event, or `None` before anything has happened.
@@ -622,14 +544,33 @@ impl WebView {
     /// Returns a reactive signal for whether the web view can navigate back.
     #[must_use]
     pub fn can_go_back(&self) -> Computed<bool> {
-        Computed::from(self.can_go_back.clone())
+        self.state.can_go_back()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     /// Returns a reactive signal for whether the web view can navigate forward.
     #[must_use]
     pub fn can_go_forward(&self) -> Computed<bool> {
-        Computed::from(self.can_go_forward.clone())
+        self.state.can_go_forward()
+    }
+
+    /// Returns a reactive signal for the current page URL, or `None` before
+    /// any navigation has started.
+    #[must_use]
+    pub fn url(&self) -> Computed<Option<Url>> {
+        self.state.url()
+    }
+
+    /// Returns a reactive signal for the current page title.
+    #[must_use]
+    pub fn title(&self) -> Computed<Str> {
+        self.state.title()
+    }
+
+    /// Returns a reactive signal for the current load progress (`0.0` to `1.0`).
+    #[must_use]
+    pub fn progress(&self) -> Computed<f64> {
+        self.state.progress()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -750,11 +691,12 @@ impl WebView {
     /// so a script whose content depends on current state can be kept current
     /// without stacking a new copy on every update.
     ///
-    /// # Panics
+    /// # Contract violation
     ///
-    /// Panics when `key` names a script the view was opened with
+    /// When `key` names a script the view was opened with
     /// ([`WebViewOpen::inject`]): those are fixed for its life, on every
-    /// backend alike.
+    /// backend alike. A debug build panics, a release build logs it and
+    /// ignores the call.
     pub fn inject_script(&self, key: &str, script: &str, time: ScriptInjectionTime) {
         self.handle.inject_script(key, script, time);
     }
@@ -762,7 +704,7 @@ impl WebView {
     #[cfg(not(target_arch = "wasm32"))]
     /// Enables or disables following redirects.
     ///
-    pub fn set_redirects_enabled(&self, enabled: impl IntoComputed<bool>) {
+    pub fn set_redirects_enabled(&self, enabled: impl IntoSignal<bool>) {
         self.handle.set_redirects_enabled(enabled);
     }
 
@@ -828,6 +770,9 @@ where
 type BoxedMessageHandler = Box<dyn FnOnce(Environment) -> Box<ScriptMessageHandler>>;
 
 /// Where a [`WebViewOpen`] points the native view once it exists.
+#[cfg(not(target_arch = "wasm32"))]
+type AssetServerBuilder = Box<dyn FnOnce(&Environment) -> Option<AssetServer>>;
+
 enum WebViewTarget {
     /// A reactive URL — writing a new one navigates the live view.
     Url(Computed<Url>),
@@ -836,6 +781,15 @@ enum WebViewTarget {
     Assets {
         /// The serving function behind the origin.
         server: AssetServer,
+        /// The path inside the asset set the view navigates to.
+        entry: Str,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    /// A bundled asset set whose server is resolved from the rendering
+    /// [`Environment`] when the view opens.
+    DeferredAssets {
+        /// Builds the asset server against the rendering environment.
+        build_server: AssetServerBuilder,
         /// The path inside the asset set the view navigates to.
         entry: Str,
     },
@@ -850,16 +804,21 @@ impl fmt::Debug for WebViewTarget {
                 .debug_struct("Assets")
                 .field("entry", entry)
                 .finish_non_exhaustive(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::DeferredAssets { entry, .. } => f
+                .debug_struct("DeferredAssets")
+                .field("entry", entry)
+                .finish_non_exhaustive(),
         }
     }
 }
 
 /// A deferred web view created by [`WebView::open`].
 ///
-/// The native handle is created when this view is rendered, once its
-/// [`WebViewController`] can be extracted from the live environment. Everything
-/// configured here is applied to that handle the moment it exists, so a web view
-/// can be fully described before a backend is anywhere in sight.
+/// Native creation happens when the backend realizes this view through its
+/// [`WebViewController`]. Everything configured here is applied to the opened
+/// handle the moment it exists, so a web view can be fully described before a
+/// backend is anywhere in sight.
 #[must_use = "a WebViewOpen must be rendered to create its native web view"]
 pub struct WebViewOpen {
     target: WebViewTarget,
@@ -878,6 +837,43 @@ pub struct WebViewOpen {
     bridge_origins: BridgeOrigins,
     #[cfg(not(target_arch = "wasm32"))]
     navigation_policy: Option<NavigationPolicy>,
+    proxy_slot: Option<DeferredProxySlot>,
+}
+
+/// The result of realizing a [`WebViewOpen`] with a concrete
+/// [`WebViewController`], carrying both the typed backend handle and the
+/// reactive [`WebView`] keeping subscriptions alive.
+pub struct OpenedWebView<H: WebViewHandle> {
+    typed: Rc<Opened<H>>,
+    webview: WebView,
+}
+
+impl<H: WebViewHandle> fmt::Debug for OpenedWebView<H> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenedWebView")
+            .field("webview", &self.webview)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<H: WebViewHandle> OpenedWebView<H> {
+    /// Returns the concrete backend handle opened for this web view.
+    #[must_use]
+    pub fn handle(&self) -> &H {
+        opened_handle(&self.typed)
+    }
+
+    /// Returns the reactive [`WebView`] wrapper owning subscriptions for this view.
+    #[must_use]
+    pub const fn webview(&self) -> &WebView {
+        &self.webview
+    }
+
+    /// Consumes this wrapper and returns the reactive [`WebView`].
+    #[must_use]
+    pub fn into_webview(self) -> WebView {
+        self.webview
+    }
 }
 
 impl fmt::Debug for WebViewOpen {
@@ -896,21 +892,23 @@ impl fmt::Debug for WebViewOpen {
             .field("state_fields", &self.state.len())
             .field("bridge_origins", &self.bridge_origins)
             .field("navigation_policy", &self.navigation_policy.is_some());
-        debug.finish()
+        debug
+            .field("proxy_slot", &self.proxy_slot.is_some())
+            .finish()
     }
 }
 
 impl WebViewOpen {
     #[cfg(not(target_arch = "wasm32"))]
     /// Sets the reactive redirect policy applied when the web view is created.
-    pub fn redirects_enabled(mut self, enabled: impl IntoComputed<bool>) -> Self {
+    pub fn redirects_enabled(mut self, enabled: impl IntoSignal<bool>) -> Self {
         self.redirects_enabled = Some(enabled.into_computed());
         self
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     /// Sets the user agent, reactively.
-    pub fn user_agent(mut self, user_agent: impl IntoComputed<Str>) -> Self {
+    pub fn user_agent(mut self, user_agent: impl IntoSignal<Str>) -> Self {
         self.user_agent = Some(user_agent.into_computed());
         self
     }
@@ -942,9 +940,10 @@ impl WebViewOpen {
     #[cfg(not(target_arch = "wasm32"))]
     /// Registers a handler the page can call as `waterui.invoke(name, payload)`.
     ///
-    /// # Panics
+    /// # Contract violation
     ///
-    /// Panics when rendered without a [`WebViewController`] in the environment.
+    /// When rendered without a [`WebViewController`] in the environment: a
+    /// debug build panics, a release build logs it and renders nothing.
     ///
     /// The closure is written the way `Button::action` is: take the extractors you
     /// need — [`Json<T>`], [`Bytes`], [`HandlerName`], `State<T>`,
@@ -1049,7 +1048,7 @@ impl WebViewOpen {
     /// through `WKNavigationAction.mainFrameNavigation`, public API from
     /// macOS and iOS 27. A build targeting an earlier Apple OS does not
     /// compile a call to this method: the policy's type must satisfy
-    /// [`waterui_apple_os::Available`], which holds only when the deployment
+    /// [`apple_availability::Available`], which holds only when the deployment
     /// target reaches OS 27. Raise the platform under
     /// `[apple.deployment-targets]` in `Water.toml` to `27.0`; other targets
     /// are unaffected. `include_web!` installs [`stay_on_origin`] through this
@@ -1057,7 +1056,7 @@ impl WebViewOpen {
     pub fn navigation_policy<F>(self, policy: F) -> Self
     where
         F: Fn(&NavigationRequest) -> NavigationDecision + Send + Sync + 'static,
-        F: waterui_apple_os::Available<NavigationPolicyOs, NavigationPolicy>,
+        F: apple_availability::Available<NavigationPolicyOs, NavigationPolicy>,
     {
         self.with_navigation_policy(NavigationPolicy::new(policy))
     }
@@ -1081,48 +1080,63 @@ impl WebViewOpen {
         self
     }
 
-    /// Injects a proxy for the same deferred web view into `content`.
+    /// Provides a [`WebViewProxy`] bound to this deferred web view while
+    /// letting `content` place the view itself in any layout.
     ///
-    /// The content and web view are created together at render time, so every
-    /// extracted [`WebViewProxy`] targets the handle displayed by this view.
+    /// `content` receives both this [`WebViewOpen`] (with all configured
+    /// scripts, handlers, state bindings, navigation policy, and event
+    /// watchers intact) and its [`WebViewProxy`]. The proxy is also injected
+    /// into the returned view's environment so action handlers inside can
+    /// extract `WebViewProxy`.
     ///
-    /// The web view is placed below `content`. When you need any other
-    /// arrangement, open the web view yourself and use
-    /// [`WebView::proxy_scope`], which attaches the proxy without placing
-    /// anything.
+    /// # Example
     ///
-    /// # Panics
+    /// ```ignore
+    /// use waterui::prelude::*;
+    /// use waterui_webview::{WebView, WebViewProxy};
     ///
-    /// Panics when rendered without a [`WebViewController`] in the environment.
-    pub fn with_proxy<V, F>(self, content: F) -> impl View
+    /// WebView::open("https://waterui.dev")
+    ///     .handler("greet", greet)
+    ///     .proxy_scope(|page, web| {
+    ///         vstack((
+    ///             page,
+    ///             hstack((
+    ///                 button("←")
+    ///                     .action(|p: WebViewProxy| p.go_back())
+    ///                     .disabled(web.can_go_back().map(|can| !can)),
+    ///                 text(web.title()),
+    ///                 progress(web.progress()),
+    ///             )),
+    ///         ))
+    ///     })
+    /// ```
+    pub fn proxy_scope<V, F>(mut self, content: F) -> impl View
     where
         V: View,
-        F: FnOnce() -> V + 'static,
+        F: FnOnce(Self, WebViewProxy) -> V,
     {
-        use waterui_core::env::with;
-        waterui_core::env::UseEnv::new(move |env: &Environment| {
-            let controller = env
-                .get::<WebViewController>()
-                .cloned()
-                .expect("a WebView needs a WebViewController in its environment");
-            let webview = self.create(&controller, env);
-            let scoped = with(content(), WebViewProxy::new(webview.handle().clone()));
-            vstack((scoped, webview))
-        })
+        let (proxy, slot) = WebViewProxy::deferred();
+        self.proxy_slot = Some(slot);
+        with(content(self, proxy.clone()), State(proxy))
     }
 
-    fn create(
+    /// Opens this deferred web view with `controller`, wiring its initial URL,
+    /// scripts, handlers, event watchers, and any [`WebViewProxy`] scope.
+    ///
+    /// Returns `None` after reporting a contract violation if the engine failed
+    /// to open the view or had no asset origin for `WebView::open_assets`.
+    #[cfg_attr(
+        target_arch = "wasm32",
+        expect(
+            unused_variables,
+            reason = "the environment reaches only the page's handlers, which the web has none of"
+        )
+    )]
+    pub fn open_with<C: WebViewController>(
         self,
-        controller: &WebViewController,
-        #[cfg_attr(
-            target_arch = "wasm32",
-            expect(
-                unused_variables,
-                reason = "the environment reaches only the page's handlers, which the web has none of"
-            )
-        )]
+        controller: &C,
         environment: &Environment,
-    ) -> WebView {
+    ) -> Option<OpenedWebView<C::Handle>> {
         let Self {
             target,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1140,33 +1154,20 @@ impl WebViewOpen {
             bridge_origins,
             #[cfg(not(target_arch = "wasm32"))]
             navigation_policy,
+            proxy_slot,
         } = self;
         // Everything a document may receive before its first line of script
         // is resolved here, before the engine creates anything: the URL the
         // view opens at, the admission rules resolved against it, the
         // application's scripts and the state declarations.
         #[cfg(not(target_arch = "wasm32"))]
-        let (initial, url, asset_server) = match target {
-            WebViewTarget::Url(url) => (url.snapshot(), Some(url), None),
-            WebViewTarget::Assets { server, entry } => {
-                // The origin is the engine's answer, not a constant the shared
-                // layer guesses: it differs across engines by design.
-                let origin = controller.asset_origin().expect(
-                    "WebView::open_assets requires an engine that exposes an \
-                     interceptable local asset origin; this WebViewController \
-                     has none",
-                );
-                let entry: Url = format!(
-                    "{}/{}",
-                    origin.as_str().trim_end_matches('/'),
-                    entry.trim_start_matches('/')
-                )
-                .parse()
-                .unwrap_or_else(|_| {
-                    panic!("the asset entry `{entry}` did not form a URL under {origin}")
-                });
-                (entry, None, Some(server))
+        let Some((initial, url, asset_server)) =
+            resolve_webview_target(target, controller, environment)
+        else {
+            if let Some(slot) = proxy_slot {
+                slot.bind_unavailable(AnyWebViewHandle::unavailable());
             }
+            return None;
         };
         #[cfg(target_arch = "wasm32")]
         let (initial, url) = match target {
@@ -1180,14 +1181,22 @@ impl WebViewOpen {
             OriginPolicy::new(bridge_origins, &initial),
             navigation_policy,
             scripts,
-            mirror
-                .as_ref()
-                .map(state::Mirror::declarations)
-                .unwrap_or_default(),
+            mirror.as_ref().map_or_default(state::Mirror::declarations),
         );
         #[cfg(target_arch = "wasm32")]
         let config = WebViewConfig::default();
-        let webview = controller.open_with(config);
+        let (handle, typed) =
+            match AnyWebViewHandle::open_typed(config, |config| controller.open(config)) {
+                Ok(opened) => opened,
+                Err(unavailable) => {
+                    if let Some(slot) = proxy_slot {
+                        slot.bind_unavailable(unavailable);
+                    }
+                    return None;
+                }
+            };
+        let state = proxy_slot.map_or_else(WebViewPageState::new, |slot| slot.bind(handle.clone()));
+        let webview = WebView::from_handle_with_state(handle, state);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(enabled) = redirects_enabled {
             webview.set_redirects_enabled(enabled);
@@ -1205,10 +1214,10 @@ impl WebViewOpen {
             // case `WatcherGuard::forget` documents.
             webview
                 .handle()
-                .watch(move |backend_event| match backend_event {
-                    BackendEvent::Event(event) => watcher(event),
-                    #[cfg(not(target_arch = "wasm32"))]
-                    BackendEvent::NavigationState { .. } => {}
+                .watch(move |backend_event| {
+                    if let BackendEvent::Event(event) = backend_event {
+                        watcher(event);
+                    }
                 })
                 .forget();
         }
@@ -1231,67 +1240,79 @@ impl WebViewOpen {
         } else {
             webview
         };
-        webview
+        Some(OpenedWebView { typed, webview })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_webview_target<C: WebViewController>(
+    target: WebViewTarget,
+    controller: &C,
+    environment: &Environment,
+) -> Option<(Url, Option<Computed<Url>>, Option<AssetServer>)> {
+    match target {
+        WebViewTarget::Url(url) => Some((url.snapshot(), Some(url), None)),
+        WebViewTarget::Assets { server, entry } => {
+            // The origin is the engine's answer, not a constant the shared
+            // layer guesses: it differs across engines by design.
+            let entry_url = asset_entry_url(controller, &entry)?;
+            Some((entry_url, None, Some(server)))
+        }
+        WebViewTarget::DeferredAssets {
+            build_server,
+            entry,
+        } => {
+            let server = build_server(environment)?;
+            let entry_url = asset_entry_url(controller, &entry)?;
+            Some((entry_url, None, Some(server)))
+        }
+    }
+}
+
+/// The URL an asset-origin view opens at: `entry` under the origin the engine
+/// serves bundled assets from, or `None` after reporting that the engine has
+/// none.
+#[cfg(not(target_arch = "wasm32"))]
+fn asset_entry_url<C: WebViewController>(controller: &C, entry: &str) -> Option<Url> {
+    // The origin is the engine's answer, not a constant the shared layer
+    // guesses: it differs across engines by design.
+    let Some(origin) = controller.asset_origin() else {
+        waterui_core::contract_violation!(
+            "WebView::open_assets requires an engine that exposes an \
+             interceptable local asset origin; this WebViewController \
+             has none; the view is not opened"
+        );
+        return None;
+    };
+    let url = format!(
+        "{}/{}",
+        origin.as_str().trim_end_matches('/'),
+        entry.trim_start_matches('/')
+    )
+    .parse()
+    .unwrap_or_else(|_| {
+        waterui_core::contract_violation!(
+            "the asset entry `{entry}` did not form a URL under {origin}; \
+             the view opens at the origin's root"
+        );
+        origin.clone()
+    });
+    Some(url)
+}
+
+// `WebViewOpen` is realized by the backend through `NativeBackend::web_view`
+// using `NativeBackend::WebViewController`. `raw_view!` is not used because
+// reaching `body` must not abort.
+impl waterui_core::NativeView for WebViewOpen {
+    fn stretch_axis(&self) -> StretchAxis {
+        StretchAxis::Both
     }
 }
 
 impl View for WebViewOpen {
+    /// Realized by the backend through `NativeBackend::web_view`.
     fn body(self, _env: &Environment) -> impl View {
-        waterui_core::env::UseEnv::new(move |env: &Environment| {
-            let controller = env
-                .get::<WebViewController>()
-                .cloned()
-                .expect("a WebView needs a WebViewController in its environment");
-            self.create(&controller, env)
-        })
-    }
-
-    fn stretch_axis(&self) -> StretchAxis {
-        StretchAxis::Both
-    }
-}
-
-// `WebView` is a raw view for a backend that bridges a platform web engine: it
-// intercepts the component by type before `View::body` ever runs. `raw_view!` is
-// not used because reaching `body` must not abort — see [`WebView::render`].
-impl waterui_core::NativeView for WebView {
-    fn stretch_axis(&self) -> StretchAxis {
-        StretchAxis::Both
-    }
-}
-
-/// The view a backend sees when nothing realized the component.
-///
-/// It is what `View::body` produces when the environment carries no
-/// [`Hook<WebView>`], and — because [`Hook`] strips its own type from the
-/// environment before calling the closure — it is also the recursion floor
-/// under one, which is why it must produce a view rather than abort.
-impl ViewConfiguration for WebView {
-    type View = Native<Self>;
-
-    fn render(self) -> Self::View {
-        // `Native` keeps the component available to a backend that consumes it
-        // by type; the `spacer` fallback exists only so this stays a view in
-        // the stripped-hook recursion described above.
-        Native::new(self).with_fallback(spacer())
-    }
-}
-
-impl View for WebView {
-    fn body(self, env: &Environment) -> impl View {
-        // A browser engine linked by the application installs a `Hook<WebView>`
-        // that draws the page — the same seam `video` and `map` use for their
-        // self-drawn realizations. A backend that bridges a platform engine
-        // never gets here: it takes the component by type first.
-        if let Some(hook) = env.get::<Hook<Self>>() {
-            AnyView::new(hook.apply(env, self))
-        } else {
-            AnyView::new(self.render())
-        }
-    }
-
-    fn stretch_axis(&self) -> StretchAxis {
-        StretchAxis::Both
+        Native::new(self)
     }
 }
 
@@ -1299,8 +1320,8 @@ impl View for WebView {
 mod tests {
     use std::{cell::RefCell, rc::Rc};
 
-    use super::{WebView, subscribe_navigation};
-    use waterui_core::{Binding, Signal, reactive::watcher::Context};
+    use super::{WebView, WebViewProxy, subscribe_navigation};
+    use waterui_core::{AnyView, Binding, Signal, View, reactive::watcher::Context};
     use waterui_url::Url;
 
     /// The redirect policy is a signal the web view keeps reading, not a `bool`
@@ -1318,6 +1339,23 @@ mod tests {
         assert!(!configured.snapshot());
         redirects.set(true);
         assert!(configured.snapshot());
+    }
+
+    /// `proxy_scope` clones the handle it attaches, so the controls it returns
+    /// must not borrow the web view: the documented layout moves the web view
+    /// into the same container as its controls.
+    #[test]
+    fn proxy_scope_does_not_borrow_the_web_view() {
+        fn controls_outlive_the_web_view<V: View>(
+            webview: WebView,
+            content: fn(WebViewProxy) -> V,
+        ) -> impl View {
+            let controls = webview.proxy_scope(content);
+            drop(webview);
+            controls
+        }
+
+        let _ = controls_outlive_the_web_view::<AnyView>;
     }
 
     #[derive(Clone)]
@@ -1390,6 +1428,295 @@ mod tests {
         source.set(next.clone());
 
         assert_eq!(*navigations.borrow(), vec![replacement, next]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod proxy_scope_tests {
+        use std::{
+            cell::{Cell, RefCell},
+            future::ready,
+            rc::Rc,
+        };
+
+        use suiteki::Str;
+        use waterui_core::{
+            AnyView, Computed, Environment, Error, Metadata, Signal, View as _,
+            extract::Extractor as _,
+        };
+        use waterui_url::Url;
+
+        use crate::{
+            BackendEvent, Cookie, ScriptInjectionTime, ScriptMessageHandler, WatcherGuard,
+            WatcherSet, WebView, WebViewConfig, WebViewController, WebViewEvent, WebViewHandle,
+            WebViewOpen, WebViewOpenError, WebViewProxy,
+        };
+
+        #[derive(Clone, Default)]
+        struct FakeHandle {
+            watchers: Rc<WatcherSet<BackendEvent>>,
+            handlers: Rc<RefCell<Vec<String>>>,
+            navigated: Rc<RefCell<Vec<Url>>>,
+            went_back: Rc<Cell<bool>>,
+            can_go_back: Rc<Cell<bool>>,
+            can_go_forward: Rc<Cell<bool>>,
+        }
+
+        impl FakeHandle {
+            fn emit(&self, event: &BackendEvent) {
+                self.watchers.emit(event);
+            }
+        }
+
+        impl WebViewHandle for FakeHandle {
+            fn go_back(&self) {
+                self.went_back.set(true);
+            }
+
+            fn go_forward(&self) {}
+
+            fn go_to(&self, url: &Url) {
+                self.navigated.borrow_mut().push(url.clone());
+                self.emit(&BackendEvent::Event(WebViewEvent::WillNavigate {
+                    url: url.clone(),
+                }));
+            }
+
+            fn stop(&self) {}
+
+            fn refresh(&self) {}
+
+            fn set_user_agent(&self, _user_agent: &str) {}
+
+            fn can_go_back(&self) -> bool {
+                self.can_go_back.get()
+            }
+
+            fn can_go_forward(&self) -> bool {
+                self.can_go_forward.get()
+            }
+
+            fn add_handler(&self, name: &str, _handler: Box<ScriptMessageHandler>) {
+                self.handlers.borrow_mut().push(name.to_owned());
+            }
+
+            fn remove_handler(&self, _name: &str) {}
+
+            fn set_cookie(&self, _cookie: Cookie<'static>) {}
+
+            fn inject_script(&self, _key: &str, _script: &str, _time: ScriptInjectionTime) {}
+
+            fn set_redirects_enabled(&self, _enabled: impl Signal<Output = bool>) {}
+
+            fn watch(&self, f: impl Fn(BackendEvent) + 'static) -> WatcherGuard {
+                self.watchers.insert(f)
+            }
+
+            fn get_cookies(&self) -> impl Future<Output = Result<Vec<Cookie<'static>>, Error>> {
+                ready(Ok(Vec::new()))
+            }
+
+            #[expect(
+                clippy::future_not_send,
+                reason = "a web view and its handle are main-thread-affine"
+            )]
+            fn run_javascript(&self, _script: &str) -> impl Future<Output = Result<Str, Str>> {
+                ready(Ok(Str::from_static("null")))
+            }
+
+            #[expect(
+                clippy::future_not_send,
+                reason = "a web view and its handle are main-thread-affine"
+            )]
+            fn call_async_javascript(&self, _body: &str) -> impl Future<Output = Result<Str, Str>> {
+                ready(Ok(Str::from_static("null")))
+            }
+        }
+
+        struct FakeController;
+
+        impl WebViewController for FakeController {
+            type Handle = FakeHandle;
+
+            fn open(&self, _config: WebViewConfig) -> Result<Self::Handle, WebViewOpenError> {
+                Ok(FakeHandle::default())
+            }
+
+            fn asset_origin(&self) -> Option<Url> {
+                None
+            }
+        }
+
+        #[test]
+        fn proxy_scope_preserves_handlers_and_updates_page_state() {
+            let captured_page: Rc<RefCell<Option<WebViewOpen>>> = Rc::new(RefCell::new(None));
+            let captured_proxy: Rc<RefCell<Option<WebViewProxy>>> = Rc::new(RefCell::new(None));
+
+            let scoped = WebView::open("https://waterui.dev")
+                .handler("greet", || async { String::from("hi") })
+                .proxy_scope({
+                    let captured_page = Rc::clone(&captured_page);
+                    let captured_proxy = Rc::clone(&captured_proxy);
+                    move |page, web| {
+                        *captured_page.borrow_mut() = Some(page);
+                        *captured_proxy.borrow_mut() = Some(web);
+                    }
+                });
+
+            let env_view = AnyView::new(scoped.body(&Environment::new()))
+                .downcast::<Metadata<Environment, ()>>()
+                .expect("proxy_scope injects WebViewProxy into the environment");
+            let extracted =
+                WebViewProxy::extract(&env_view.value).expect("WebViewProxy must be extractable");
+
+            let web = captured_proxy
+                .borrow_mut()
+                .take()
+                .expect("proxy_scope must pass WebViewProxy to its closure");
+            let can_back: Computed<bool> = web.can_go_back();
+            let can_forward: Computed<bool> = web.can_go_forward();
+            let url = web.url();
+            let title = web.title();
+            let progress = web.progress();
+
+            assert!(!can_back.snapshot());
+            assert!(!can_forward.snapshot());
+            assert_eq!(url.snapshot(), None);
+            assert_eq!(title.snapshot().as_str(), "");
+            assert!((progress.snapshot() - 0.0).abs() < f64::EPSILON);
+
+            let page = captured_page
+                .borrow_mut()
+                .take()
+                .expect("proxy_scope must pass WebViewOpen to its closure");
+            let opened = page
+                .open_with(&FakeController, &Environment::new())
+                .expect("fake controller must open the web view");
+            let handle = opened.handle();
+
+            assert_eq!(handle.handlers.borrow().as_slice(), &["greet"]);
+            assert_eq!(
+                url.snapshot().as_ref().map(Url::as_str),
+                Some("https://waterui.dev")
+            );
+
+            handle.emit(&BackendEvent::Event(WebViewEvent::Loading {
+                progress: 0.4,
+            }));
+            assert!((progress.snapshot() - f64::from(0.4_f32)).abs() < 1e-6);
+
+            handle.emit(&BackendEvent::TitleChanged(Str::from_static(
+                "WaterUI Docs",
+            )));
+            assert_eq!(title.snapshot().as_str(), "WaterUI Docs");
+            assert_eq!(opened.webview().title().snapshot().as_str(), "WaterUI Docs");
+
+            let docs_url = Url::new("https://waterui.dev/docs");
+            handle.emit(&BackendEvent::UrlChanged(docs_url.clone()));
+            assert_eq!(url.snapshot(), Some(docs_url.clone()));
+            assert_eq!(opened.webview().url().snapshot(), Some(docs_url));
+
+            handle.emit(&BackendEvent::NavigationState {
+                can_go_back: true,
+                can_go_forward: false,
+            });
+            assert!(can_back.snapshot());
+            assert!(!can_forward.snapshot());
+            assert!(extracted.can_go_back().snapshot());
+
+            handle.emit(&BackendEvent::Event(WebViewEvent::Loaded));
+            assert!((progress.snapshot() - 1.0).abs() < f64::EPSILON);
+
+            extracted.go_back();
+            assert!(handle.went_back.get());
+        }
+
+        #[test]
+        fn proxy_keeps_page_state_live_after_webview_is_dropped() {
+            let opened = WebView::open("https://waterui.dev")
+                .open_with(&FakeController, &Environment::new())
+                .expect("fake controller must open the web view");
+            let handle = opened.handle().clone();
+            let webview = opened.into_webview();
+            let proxy = webview.proxy();
+            drop(webview);
+
+            let title = proxy.title();
+            let url = proxy.url();
+            let progress = proxy.progress();
+
+            handle.emit(&BackendEvent::TitleChanged(Str::from_static("After Drop")));
+            let next_url = Url::new("https://waterui.dev/after-drop");
+            handle.emit(&BackendEvent::UrlChanged(next_url.clone()));
+            handle.emit(&BackendEvent::Event(WebViewEvent::Loading {
+                progress: 0.75,
+            }));
+
+            assert_eq!(title.snapshot().as_str(), "After Drop");
+            assert_eq!(url.snapshot(), Some(next_url));
+            assert!((progress.snapshot() - f64::from(0.75_f32)).abs() < 1e-6);
+        }
+
+        #[test]
+        fn open_assets_with_resolves_server_from_environment() {
+            use crate::assets::{AssetMethod, AssetRequest, AssetResponse, AssetServer};
+            use std::sync::Arc;
+
+            struct AssetRoot(String);
+            struct AssetOriginController {
+                captured: Rc<RefCell<Option<AssetServer>>>,
+            }
+
+            impl WebViewController for AssetOriginController {
+                type Handle = FakeHandle;
+
+                fn open(&self, config: WebViewConfig) -> Result<Self::Handle, WebViewOpenError> {
+                    *self.captured.borrow_mut() = config.asset_server().cloned();
+                    Ok(FakeHandle::default())
+                }
+
+                fn asset_origin(&self) -> Option<Url> {
+                    Some(Url::new("waterui://localhost"))
+                }
+            }
+
+            let captured = Rc::new(RefCell::new(None));
+            let controller = AssetOriginController {
+                captured: Rc::clone(&captured),
+            };
+            let mut env = Environment::new();
+            env.insert(AssetRoot(String::from("staged-web")));
+
+            let opened = WebView::open_assets_with(
+                |env| {
+                    let root = env.get::<AssetRoot>()?.0.clone();
+                    Some(Arc::new(move |_request: &AssetRequest| {
+                        AssetResponse::ok("text/plain", root.as_bytes().to_vec())
+                    }))
+                },
+                "index.html",
+            )
+            .open_with(&controller, &env)
+            .expect("asset origin controller opens deferred asset web view");
+
+            assert_eq!(
+                opened.webview().url().snapshot().as_ref().map(Url::as_str),
+                Some("waterui://localhost/index.html")
+            );
+            let server = captured
+                .borrow()
+                .clone()
+                .expect("WebViewConfig receives resolved AssetServer");
+            let response = server(&AssetRequest::new(
+                AssetMethod::Get,
+                Str::from_static("/index.html"),
+                None,
+            ));
+            assert_eq!(response.body(), b"staged-web");
+
+            let missing = WebView::open_assets_with(|_env| None, "index.html")
+                .open_with(&controller, &Environment::new());
+            assert!(missing.is_none());
+        }
     }
 
     /// The framework metadata `water create` reads to scaffold a web frontend

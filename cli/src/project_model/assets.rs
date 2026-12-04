@@ -30,6 +30,7 @@ use zenwave::{Client as _, Method};
 
 use crate::project::Project;
 use crate::project_model::facts::{Fact, Scope};
+use crate::project_model::project::ResolvedManifestFeatures;
 use crate::project_model::project_types::PermissionKey;
 
 mod android_manifest;
@@ -37,6 +38,7 @@ mod app_values;
 mod apple_metadata;
 mod gradle_plugins;
 pub mod icon;
+mod keep_rules;
 mod unified;
 mod web;
 
@@ -120,7 +122,7 @@ const HYDROLYSIS_DEFAULT_FONT_FAMILY: &str = "Roboto";
 const FONT_MANIFEST_FILE_NAME: &str = "waterui-fonts.json";
 
 /// A resolved font with its absolute path.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedFont {
     /// Font family name.
     pub name: String,
@@ -255,6 +257,9 @@ struct AndroidTable {
     /// Gradle plugins to apply to the generated application module.
     #[serde(default)]
     gradle_plugin: Vec<gradle_plugins::GradlePlugin>,
+    /// Classes and members R8 keeps because JNI reaches them by name.
+    #[serde(default)]
+    keep: Vec<keep_rules::KeepRule>,
 }
 
 impl AndroidTable {
@@ -268,6 +273,7 @@ impl AndroidTable {
             && self.receiver.is_empty()
             && self.meta_data.is_empty()
             && self.gradle_plugin.is_empty()
+            && self.keep.is_empty()
     }
 }
 
@@ -373,8 +379,18 @@ pub async fn scan_fonts(
     build_manifest: &Path,
     platforms: &[FontPlatform],
 ) -> eyre::Result<Vec<FontDeclaration>> {
+    scan_fonts_with_features(project, build_manifest, platforms, &[]).await
+}
+
+/// Scan fonts in the dependency graph selected by the build's Cargo features.
+pub async fn scan_fonts_with_features(
+    project: &Project,
+    build_manifest: &Path,
+    platforms: &[FontPlatform],
+    features: &[String],
+) -> eyre::Result<Vec<FontDeclaration>> {
     let mut declarations = manifest_font_declarations(project.manifest(), project.root())?;
-    declarations.extend(scan_crate_font_declarations(project, build_manifest).await?);
+    declarations.extend(scan_crate_font_declarations(project, build_manifest, features).await?);
     declarations.retain(|declaration| {
         platforms
             .iter()
@@ -476,17 +492,13 @@ fn crate_metadata_command(
 /// The features cargo resolved on each package of `metadata`'s graph — what
 /// every feature-gated declaration is checked against.
 fn resolved_features(metadata: &cargo_metadata::Metadata) -> HashMap<&PackageId, HashSet<&str>> {
-    metadata
-        .resolve
-        .as_ref()
-        .map(|resolve| {
-            resolve
-                .nodes
-                .iter()
-                .map(|node| (&node.id, node.features.iter().map(|f| f.as_str()).collect()))
-                .collect()
-        })
-        .unwrap_or_default()
+    metadata.resolve.as_ref().map_or_default(|resolve| {
+        resolve
+            .nodes
+            .iter()
+            .map(|node| (&node.id, node.features.iter().map(|f| f.as_str()).collect()))
+            .collect()
+    })
 }
 
 /// Whether cargo resolved `feature` on `package`.
@@ -536,6 +548,7 @@ fn parse_waterui_metadata(
 async fn scan_crate_font_declarations(
     project: &Project,
     build_manifest: &Path,
+    features: &[String],
 ) -> eyre::Result<Vec<FontDeclaration>> {
     debug!(
         "Scanning fonts from dependencies via cargo metadata on {}",
@@ -548,6 +561,7 @@ async fn scan_crate_font_declarations(
         .facts()
         .answer(&DependencyFonts {
             manifest: build_manifest.to_path_buf(),
+            features: features.to_vec(),
         })
         .await
         .wrap_err_with(|| {
@@ -583,20 +597,21 @@ async fn scan_crate_font_declarations(
 /// `cargo metadata` document it was read from.
 struct DependencyFonts {
     manifest: PathBuf,
+    features: Vec<String>,
 }
 
 impl Fact for DependencyFonts {
     const KIND: &'static str = "dependency-fonts";
-    type Question = PathBuf;
+    type Question = (PathBuf, Vec<String>);
     type Value = Vec<RecordedFont>;
 
-    fn question(&self) -> PathBuf {
-        self.manifest.clone()
+    fn question(&self) -> Self::Question {
+        (self.manifest.clone(), self.features.clone())
     }
 
     async fn resolve(&self, scope: &Scope<'_>) -> eyre::Result<Vec<RecordedFont>> {
         let metadata = scope
-            .cargo_metadata(&crate_metadata_command(&self.manifest, &[]))
+            .cargo_metadata(&crate_metadata_command(&self.manifest, &self.features))
             .await?;
         let fonts =
             dependency_font_declarations(&metadata, GraphScope::Build).wrap_err_with(|| {
@@ -697,6 +712,8 @@ pub struct AndroidClasspath {
     pub kotlin_sources: Vec<PathBuf>,
     /// `group:artifact:version` coordinates to emit as Gradle dependencies.
     pub maven: BTreeSet<String>,
+    /// Classes and members R8 keeps because JNI reaches them by name.
+    pub keep: keep_rules::KeepRules,
 }
 
 /// Which Gradle configuration a module's classpath dependencies land on.
@@ -833,6 +850,7 @@ fn collect_android_declarations(
                 );
                 declarations.classpath.maven.insert(coordinate);
             }
+            declarations.classpath.keep.merge(table.keep);
             declarations
                 .manifest
                 .merge(package.name.as_str(), components)?;
@@ -1017,8 +1035,6 @@ async fn stage_classpath_files(
     module_dir: &Path,
     scope: AndroidDependencyScope,
 ) -> eyre::Result<()> {
-    let mut keep_packages = BTreeSet::new();
-
     let java_dir = module_dir.join("src/main/java/waterui");
     let mut staged = HashSet::new();
     if classpath.kotlin_sources.is_empty() {
@@ -1036,22 +1052,10 @@ async fn stage_classpath_files(
                 "two crates declare a Kotlin source named `{}`",
                 name.to_string_lossy()
             );
-            let package = fs::read_to_string(source)
-                .await?
-                .lines()
-                .find_map(|line| line.strip_prefix("package "))
-                .map(|rest| rest.trim().trim_end_matches(';').to_owned())
-                .ok_or_else(|| {
-                    eyre::eyre!(
-                        "Kotlin source {} has no `package` declaration; the staged-class keep rule cannot name it",
-                        source.display()
-                    )
-                })?;
-            keep_packages.insert(package);
             crate::utils::copy_file_if_changed(source, &java_dir.join(name)).await?;
         }
         // Files an earlier classpath staged that no source still declares
-        // would keep a stale `keep` rule — drop them. The rest write only
+        // would keep a stale class — drop them. The rest write only
         // on change, so an unchanged build leaves Gradle's inputs alone.
         let mut entries = fs::read_dir(&java_dir).await?;
         while let Some(entry) = entries.next().await {
@@ -1081,7 +1085,7 @@ async fn stage_classpath_files(
     }
 
     write_android_dependencies(module_dir, &classpath.maven, scope).await?;
-    write_android_keeps(module_dir, &keep_packages).await?;
+    write_android_keeps(module_dir, &classpath.keep).await?;
     Ok(())
 }
 
@@ -1183,12 +1187,15 @@ async fn write_android_dependencies(
         .map_err(Into::into)
 }
 
-/// Rewrites the managed keep block in `module_dir/proguard-rules.pro`: one
-/// `-keep class <pkg>.** { *; }` per package the staged classpath carries, so
-/// R8's release shrink cannot remove or rename classes JNI loads by name.
+/// Rewrites the managed keep block in `module_dir/proguard-rules.pro` with the
+/// declared classes and members JNI reaches by name, so R8's release shrink
+/// cannot remove or rename them without falling back to package-wide keeps.
 /// An empty set removes a block an earlier stage left; the file itself is
 /// only written when its contents change.
-async fn write_android_keeps(module_dir: &Path, packages: &BTreeSet<String>) -> eyre::Result<()> {
+async fn write_android_keeps(
+    module_dir: &Path,
+    declared: &keep_rules::KeepRules,
+) -> eyre::Result<()> {
     let rules_path = module_dir.join("proguard-rules.pro");
     let existing = match fs::read_to_string(&rules_path).await {
         Ok(contents) => contents,
@@ -1212,15 +1219,11 @@ async fn write_android_keeps(module_dir: &Path, packages: &BTreeSet<String>) -> 
         body.pop();
     }
 
-    if !packages.is_empty() {
-        body.push_str(ANDROID_KEEPS_BEGIN);
-        body.push('\n');
-        for package in packages {
-            body.push_str("-keep class ");
-            body.push_str(package);
-            body.push_str(".** { *; }\n");
-        }
-        body.push_str(ANDROID_KEEPS_END);
+    if !declared.is_empty() {
+        let block = declared
+            .block(ANDROID_KEEPS_BEGIN, ANDROID_KEEPS_END)
+            .wrap_err("failed to render the managed keep block")?;
+        body.push_str(&block);
         body.push('\n');
     }
 
@@ -1697,7 +1700,7 @@ async fn seed_font_cache_scoped(
         .map_err(SeedFontCacheError::Scaffold)?;
     for manifest in manifests {
         declarations.extend(
-            scan_crate_font_declarations(project, &manifest)
+            scan_crate_font_declarations(project, &manifest, &[])
                 .await
                 .map_err(SeedFontCacheError::Fonts)?,
         );
@@ -2334,6 +2337,8 @@ pub fn scan_project_font_assets(manifest: &BundleManifest) -> eyre::Result<Vec<R
     unified::scan_project_fonts(manifest)
 }
 
+pub use unified::cached_project_fonts;
+
 pub use unified::LaunchAssets;
 
 /// Resolve the project's launch screen and load its artwork.
@@ -2386,13 +2391,15 @@ pub async fn stage_hydrolysis_web_fonts(
     project: &Project,
     backend_path: &Path,
     site_root: &Path,
+    features: &[String],
 ) -> eyre::Result<()> {
     let mut resolved_fonts = resolve_fonts(
         project.host(),
-        scan_fonts(
+        scan_fonts_with_features(
             project,
             &backend_path.join("Cargo.toml"),
             &[FontPlatform::Web],
+            features,
         )
         .await?,
     )
@@ -2483,7 +2490,7 @@ pub async fn package_feature_enabled(
     target: &Triple,
 ) -> eyre::Result<bool> {
     let enabled = project
-        .generated_manifest_features(build_manifest, target)
+        .generated_manifest_features(build_manifest, target, &[])
         .await
         .wrap_err_with(|| {
             format!(
@@ -2491,6 +2498,7 @@ pub async fn package_feature_enabled(
                 build_manifest.display()
             )
         })?
+        .enabled
         .get(package)
         .is_some_and(|features| features.contains(feature));
     debug!("resolved feature {package}/{feature} for {target}: {enabled}");
@@ -2546,13 +2554,13 @@ const OPTIONAL_CAPABILITIES: &[Capability] = &[
         package: "waterui-map",
         feature: None,
     },
-    // The `Video`/`Media` playback surface and the `waterkit_audio`
+    // The `Video`/`VideoPlayer` playback surface and the `waterkit_audio`
     // keep-alive behind it. `waterui-video` is an optional dependency of the
-    // facade (`media`/`video` features), so linking it *is* the opt-in — an app
-    // that never plays media stops rooting the codec/streaming graph through
+    // facade (`video` feature), so linking it *is* the opt-in — an app that
+    // never plays video stops rooting the codec/streaming graph through
     // `waterui_video_*` exports.
     Capability {
-        name: "media",
+        name: "video",
         package: "waterui-video",
         feature: None,
     },
@@ -2566,6 +2574,199 @@ const OPTIONAL_CAPABILITIES: &[Capability] = &[
         feature: None,
     },
 ];
+
+/// Backend capabilities are selected by their defining components, including
+/// direct component imports that do not pass through the facade.
+const BACKEND_CAPABILITIES: &[Capability] = &[
+    Capability {
+        name: "inspector",
+        package: "waterui-internal",
+        feature: Some("inspector"),
+    },
+    Capability {
+        name: "inspector-signals",
+        package: "waterui-internal",
+        feature: Some("inspector-signals"),
+    },
+    Capability {
+        name: "menu",
+        package: "waterui-controls",
+        feature: Some("menu"),
+    },
+    Capability {
+        name: "calendar",
+        package: "waterui-form",
+        feature: Some("calendar"),
+    },
+    Capability {
+        name: "color-picker",
+        package: "waterui-form",
+        feature: Some("color-picker"),
+    },
+    Capability {
+        name: "date-picker",
+        package: "waterui-form",
+        feature: Some("date-picker"),
+    },
+    Capability {
+        name: "file-picker",
+        package: "waterui-form",
+        feature: Some("file-picker"),
+    },
+    Capability {
+        name: "multi-date-picker",
+        package: "waterui-form",
+        feature: Some("multi-date-picker"),
+    },
+    Capability {
+        name: "picker",
+        package: "waterui-form",
+        feature: Some("picker"),
+    },
+    Capability {
+        name: "secure-field",
+        package: "waterui-form",
+        feature: Some("secure-field"),
+    },
+    Capability {
+        name: "slider",
+        package: "waterui-controls",
+        feature: Some("slider"),
+    },
+    Capability {
+        name: "stepper",
+        package: "waterui-controls",
+        feature: Some("stepper"),
+    },
+    Capability {
+        name: "text-field",
+        package: "waterui-controls",
+        feature: Some("text-field"),
+    },
+    Capability {
+        name: "toggle",
+        package: "waterui-controls",
+        feature: Some("toggle"),
+    },
+    Capability {
+        name: "validation",
+        package: "waterui-form",
+        feature: Some("validation"),
+    },
+    Capability {
+        name: "link",
+        package: "waterui-internal",
+        feature: Some("link"),
+    },
+    Capability {
+        name: "list",
+        package: "waterui-internal",
+        feature: Some("list"),
+    },
+    Capability {
+        name: "table",
+        package: "waterui-internal",
+        feature: Some("table"),
+    },
+    Capability {
+        name: "navigation",
+        package: "waterui-navigation",
+        feature: None,
+    },
+];
+
+fn selected_backend_capabilities(graph: &BTreeMap<String, BTreeSet<String>>) -> Vec<&'static str> {
+    BACKEND_CAPABILITIES
+        .iter()
+        .filter(|capability| {
+            graph.get(capability.package).is_some_and(|features| {
+                capability
+                    .feature
+                    .is_none_or(|feature| features.contains(feature))
+            })
+        })
+        .map(|capability| capability.name)
+        .collect()
+}
+
+/// Resolve backend capabilities for this exact target and Cargo feature selection.
+///
+/// # Errors
+/// Returns an error when Cargo cannot resolve the generated manifest.
+pub async fn backend_features(
+    project: &Project,
+    build_manifest: &Path,
+    target: &Triple,
+    features: &[String],
+    destinations: &[&str],
+) -> eyre::Result<Vec<String>> {
+    seed_managed_crate_lock(project, build_manifest).await?;
+    let graph = project
+        .generated_manifest_features(build_manifest, target, features)
+        .await?;
+    Ok(forwarded_backend_features(&graph, destinations))
+}
+
+/// Resolve the `waterui-dylib/<feature>` forwards for a shared-runtime host build.
+///
+/// Generated non-Windows host crates depend on `waterui-dylib` with
+/// `default-features = false` behind their own `dev` feature. Forwarding every
+/// enabled `waterui` / `waterui-internal` feature that `waterui-dylib` declares
+/// compiles the shared runtime with the exact resolved feature set of the
+/// application.
+///
+/// # Errors
+/// Returns an error when the managed crate's lock cannot be seeded or Cargo
+/// cannot resolve the generated manifest.
+pub async fn shared_runtime_features(
+    project: &Project,
+    build_manifest: &Path,
+    target: &Triple,
+    features: &[String],
+) -> eyre::Result<Vec<String>> {
+    seed_managed_crate_lock(project, build_manifest).await?;
+    let graph = project
+        .generated_manifest_features(build_manifest, target, features)
+        .await?;
+    Ok(forwarded_shared_runtime_features(&graph))
+}
+
+fn forwarded_shared_runtime_features(graph: &ResolvedManifestFeatures) -> Vec<String> {
+    let Some(declared) = graph.declared.get("waterui-dylib") else {
+        return Vec::new();
+    };
+    let mut active = BTreeSet::new();
+    for package in ["waterui", "waterui-internal"] {
+        if let Some(enabled) = graph.enabled.get(package) {
+            active.extend(enabled.iter().map(String::as_str));
+        }
+    }
+    active
+        .into_iter()
+        .filter(|feature| !matches!(*feature, "default" | "all") && declared.contains(*feature))
+        .map(|feature| format!("waterui-dylib/{feature}"))
+        .collect()
+}
+
+fn forwarded_backend_features(
+    graph: &super::project::ResolvedManifestFeatures,
+    destinations: &[&str],
+) -> Vec<String> {
+    selected_backend_capabilities(&graph.enabled)
+        .into_iter()
+        .flat_map(|capability| {
+            destinations
+                .iter()
+                .filter(move |destination| {
+                    graph
+                        .declared
+                        .get(**destination)
+                        .is_some_and(|declared| declared.contains(capability))
+                })
+                .map(move |destination| format!("{destination}/{capability}"))
+        })
+        .collect()
+}
 
 /// Returns whether this app's resolved graph carries the named capability.
 ///
@@ -2651,6 +2852,110 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn widget_capabilities_follow_defining_components() {
+        let graph = BTreeMap::from([
+            (
+                "waterui-form".into(),
+                BTreeSet::from(["secure-field".into()]),
+            ),
+            ("waterui-controls".into(), BTreeSet::from(["menu".into()])),
+            ("waterui-navigation".into(), BTreeSet::new()),
+            ("unrelated".into(), BTreeSet::from(["slider".into()])),
+        ]);
+        assert_eq!(
+            selected_backend_capabilities(&graph),
+            ["menu", "secure-field", "navigation"]
+        );
+    }
+
+    #[test]
+    fn widget_features_only_forward_capabilities_declared_by_each_backend() {
+        let graph = super::super::project::ResolvedManifestFeatures {
+            enabled: BTreeMap::from([
+                (
+                    "waterui-internal".into(),
+                    BTreeSet::from([
+                        "list".into(),
+                        "inspector".into(),
+                        "inspector-signals".into(),
+                    ]),
+                ),
+                ("waterui-controls".into(), BTreeSet::from(["slider".into()])),
+            ]),
+            declared: BTreeMap::from([
+                (
+                    "hydrolysis".into(),
+                    BTreeSet::from([
+                        "list".into(),
+                        "slider".into(),
+                        "inspector".into(),
+                        "inspector-signals".into(),
+                    ]),
+                ),
+                ("hydrolysis-m3".into(), BTreeSet::from(["list".into()])),
+            ]),
+        };
+        assert_eq!(
+            forwarded_backend_features(&graph, &["hydrolysis", "hydrolysis-m3"]),
+            [
+                "hydrolysis/inspector",
+                "hydrolysis/inspector-signals",
+                "hydrolysis/slider",
+                "hydrolysis/list",
+                "hydrolysis-m3/list"
+            ]
+        );
+        assert_eq!(
+            forwarded_backend_features(&graph, &["older-backend"]),
+            [] as [std::string::String; 0]
+        );
+    }
+
+    #[test]
+    fn shared_runtime_features_forward_resolved_waterui_features_to_dylib() {
+        let graph = ResolvedManifestFeatures {
+            enabled: BTreeMap::from([
+                (
+                    "waterui".into(),
+                    BTreeSet::from(["default".into(), "gpu".into(), "list".into()]),
+                ),
+                (
+                    "waterui-internal".into(),
+                    BTreeSet::from(["inspector".into(), "map".into(), "all".into()]),
+                ),
+            ]),
+            declared: BTreeMap::from([(
+                "waterui-dylib".into(),
+                BTreeSet::from([
+                    "default".into(),
+                    "all".into(),
+                    "gpu".into(),
+                    "inspector".into(),
+                    "list".into(),
+                ]),
+            )]),
+        };
+        assert_eq!(
+            forwarded_shared_runtime_features(&graph),
+            [
+                "waterui-dylib/gpu",
+                "waterui-dylib/inspector",
+                "waterui-dylib/list",
+            ]
+        );
+    }
+
+    #[test]
+    fn list_capability_does_not_select_other_controls() {
+        let graph = BTreeMap::from([
+            ("waterui-internal".into(), BTreeSet::from(["list".into()])),
+            ("waterui-form".into(), BTreeSet::new()),
+            ("waterui-controls".into(), BTreeSet::new()),
+        ]);
+        assert_eq!(selected_backend_capabilities(&graph), ["list"]);
+    }
 
     /// A `FontFetch` stub for declarations that must never be downloaded.
     fn must_not_download<'a>(
@@ -3436,7 +3741,7 @@ fn required_permissions(
             required.push(RequiredPermission {
                 package: package.name.to_string(),
                 key,
-                reason: requirement.reason.clone(),
+                reason: requirement.reason,
                 evidence: PermissionEvidence::Declared,
             });
         }
@@ -3652,6 +3957,43 @@ mod permission_audit_tests {
             app.is_empty(),
             "the app graph does not carry `theme` and must stay silent"
         );
+    }
+
+    #[test]
+    fn font_queries_distinguish_feature_selected_dependency_graphs() {
+        smol::block_on(async {
+            let directory = tempdir().expect("temp project");
+            let root = directory.path().join("app");
+            write_crate(
+                &directory.path().join("fonts"),
+                "fonts",
+                "[[package.metadata.waterui.assets.font]]\nname = \"Feature Face\"\nlocal_path = \"face.ttf\"\n",
+            );
+            let manifest = write_crate(
+                &root,
+                "app",
+                "[features]\nextra = [\"dep:fonts\"]\n[dependencies]\nfonts = { path = \"../fonts\", optional = true }\n",
+            );
+            std::fs::write(root.join("Water.toml"),
+                "[package]\nname = \"Feature Fonts\"\nbundle_identifier = \"dev.waterui.featurefonts\"\n")
+                .expect("project manifest");
+            let host = crate::toolchain::testing::real_toolchain_host(directory.path());
+            let project =
+                crate::project::Project::open(&host, &root, crate::project::ManagedBackends::NONE)
+                    .await
+                    .expect("project opens");
+            for (features, count) in [(vec![], 0), (vec![String::from("extra")], 1), (vec![], 0)] {
+                let fonts = super::scan_fonts_with_features(
+                    &project,
+                    &manifest,
+                    &[FontPlatform::Android],
+                    &features,
+                )
+                .await
+                .expect("fonts scan");
+                assert_eq!(fonts.len(), count);
+            }
+        });
     }
 
     #[test]
@@ -4035,6 +4377,75 @@ mod permission_audit_tests {
         assert!(message.contains("`other-push`"), "{message}");
     }
 
+    /// Keep rules are collected across the resolved graph — two crates
+    /// keeping one class keep the union of their members — and a wildcard
+    /// fails the collection naming the declaring crate.
+    #[test]
+    fn keep_rules_are_collected_across_the_graph() {
+        let project = tempdir().expect("temp project");
+        write_crate(
+            &project.path().join("sdk"),
+            "sdk-bridge",
+            "[[package.metadata.waterui.android.keep]]\n\
+             class = \"com.example.sdk.Entry\"\n\
+             members = [\"public static void start(android.content.Context)\"]\n",
+        );
+        write_crate(
+            &project.path().join("ads"),
+            "ads-bridge",
+            "[[package.metadata.waterui.android.keep]]\n\
+             class = \"com.example.sdk.Entry\"\n\
+             members = [\"void stop()\"]\n",
+        );
+        let app = write_crate(
+            &project.path().join("app"),
+            "app",
+            "[dependencies]\n\
+             sdk-bridge = { path = \"../sdk\" }\n\
+             ads-bridge = { path = \"../ads\" }\n",
+        );
+        let collect = |manifest: &Path| {
+            let metadata = smol::block_on(crate_metadata(
+                &crate::toolchain::Host::current(),
+                manifest,
+                &[],
+            ))
+            .expect("resolve the fixture graph");
+            collect_android_declarations(&metadata)
+        };
+
+        let declarations = collect(&app).expect("collect the graph");
+        let block = declarations
+            .classpath
+            .keep
+            .block("# begin", "# end")
+            .expect("render");
+        assert_eq!(
+            block,
+            "# begin\n\
+             -keep class com.example.sdk.Entry {\n    \
+             public static void start(android.content.Context);\n    void stop();\n}\n\
+             # end"
+        );
+
+        write_crate(
+            &project.path().join("broad"),
+            "broad-bridge",
+            "[[package.metadata.waterui.android.keep]]\n\
+             class = \"com.example.sdk.Entry\"\n\
+             members = [\"*** get*(...)\"]\n",
+        );
+        let broad = write_crate(
+            &project.path().join("broad-app"),
+            "broad-app",
+            "[dependencies]\nbroad-bridge = { path = \"../broad\" }\n",
+        );
+        let message = collect(&broad)
+            .expect_err("a wildcard keep must fail")
+            .to_string();
+        assert!(message.contains("broad-bridge"), "{message}");
+    }
+
     /// The iOS development entitlements `declarations` merge into an empty
     /// table.
     fn signed_entitlements(declarations: &AppleDeclarations) -> plist::Dictionary {
@@ -4300,10 +4711,20 @@ mod permission_audit_tests {
         .expect("kotlin source");
         let module_dir = module_dir_with_deps_block(root.path());
 
+        let mut keep = keep_rules::KeepRules::default();
+        keep.merge(vec![
+            toml::from_str(
+                "class = \"waterkit.dialog.DialogHelper\"\n\
+                 members = [\"public static void showDialog(android.content.Context)\"]\n",
+            )
+            .expect("declared keep rule"),
+        ]);
+
         smol::block_on(stage_classpath_files(
             &AndroidClasspath {
                 kotlin_sources: vec![source],
                 maven: BTreeSet::from(["androidx.health.connect:connect-client:1.1.0".to_string()]),
+                keep,
             },
             &module_dir,
             AndroidDependencyScope::Implementation,
@@ -4323,8 +4744,12 @@ mod permission_audit_tests {
         );
         let rules =
             std::fs::read_to_string(module_dir.join("proguard-rules.pro")).expect("keep rules");
+        assert!(!rules.contains(".**"), "{rules}");
         assert!(
-            rules.contains("-keep class waterkit.dialog.** { *; }"),
+            rules.contains(
+                "-keep class waterkit.dialog.DialogHelper {\n    \
+                 public static void showDialog(android.content.Context);\n}"
+            ),
             "{rules}"
         );
     }
@@ -4340,6 +4765,7 @@ mod permission_audit_tests {
             &AndroidClasspath {
                 kotlin_sources: Vec::new(),
                 maven: BTreeSet::from(["androidx.health.connect:connect-client:1.1.0".to_string()]),
+                keep: keep_rules::KeepRules::default(),
             },
             &module_dir,
             AndroidDependencyScope::Api,
@@ -4366,10 +4792,20 @@ mod permission_audit_tests {
         std::fs::write(&source, "package waterkit.permission\n").expect("kotlin source");
         let module_dir = module_dir_with_deps_block(root.path());
 
+        let mut keep = keep_rules::KeepRules::default();
+        keep.merge(vec![
+            toml::from_str(
+                "class = \"waterkit.permission.PermissionHelper\"\n\
+                 members = [\"public static int checkPermission(android.app.Activity, int)\"]\n",
+            )
+            .expect("declared keep rule"),
+        ]);
+
         smol::block_on(stage_classpath_files(
             &AndroidClasspath {
                 kotlin_sources: vec![source],
                 maven: BTreeSet::from(["androidx.health.connect:connect-client:1.1.0".to_string()]),
+                keep,
             },
             &module_dir,
             AndroidDependencyScope::Implementation,
@@ -4396,28 +4832,6 @@ mod permission_audit_tests {
         assert!(build.contains(ANDROID_DEPS_BEGIN), "{build}");
     }
 
-    /// A declared Kotlin source without a `package` directive cannot be kept
-    /// by R8 — it fails the stage rather than silently shipping an
-    /// unresolvable class.
-    #[test]
-    fn a_kotlin_source_without_a_package_declaration_fails() {
-        let root = tempdir().expect("temp root");
-        let source = root.path().join("NoPackage.kt");
-        std::fs::write(&source, "object NoPackage {}\n").expect("kotlin source");
-        let module_dir = module_dir_with_deps_block(root.path());
-
-        let error = smol::block_on(stage_classpath_files(
-            &AndroidClasspath {
-                kotlin_sources: vec![source],
-                maven: BTreeSet::new(),
-            },
-            &module_dir,
-            AndroidDependencyScope::Implementation,
-        ))
-        .expect_err("a package-less Kotlin source must fail the stage");
-        assert!(error.to_string().contains("package"), "{error}");
-    }
-
     /// A module build script without the managed markers was hand-edited or
     /// predates the mechanism — error rather than silently skipping the deps.
     #[test]
@@ -4432,6 +4846,7 @@ mod permission_audit_tests {
             &AndroidClasspath {
                 kotlin_sources: Vec::new(),
                 maven: BTreeSet::from(["androidx.health.connect:connect-client:1.1.0".to_string()]),
+                keep: keep_rules::KeepRules::default(),
             },
             &module_dir,
             AndroidDependencyScope::Implementation,
@@ -4457,6 +4872,7 @@ mod permission_audit_tests {
             &AndroidClasspath {
                 kotlin_sources: Vec::new(),
                 maven: BTreeSet::new(),
+                keep: keep_rules::KeepRules::default(),
             },
             &module_dir,
             AndroidDependencyScope::Implementation,
@@ -4473,6 +4889,7 @@ mod permission_audit_tests {
             &AndroidClasspath {
                 kotlin_sources: Vec::new(),
                 maven: BTreeSet::new(),
+                keep: keep_rules::KeepRules::default(),
             },
             &module_dir,
             AndroidDependencyScope::Implementation,

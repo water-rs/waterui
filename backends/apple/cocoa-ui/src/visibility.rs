@@ -50,6 +50,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
+use objc2::MainThreadOnly;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 
@@ -203,18 +204,19 @@ impl std::fmt::Debug for VisibilityEmitter {
 
 /// One registered wake's detach-on-drop handle.
 #[must_use = "dropping detaches the subscription immediately"]
-pub struct Subscription(Option<Box<dyn FnOnce()>>);
+pub struct Subscription {
+    _guard: DetachGuard,
+}
+
+type DetachGuard = core::mem::DropGuard<Box<dyn FnOnce()>, fn(Box<dyn FnOnce()>)>;
 
 impl Subscription {
     fn new(detach: impl FnOnce() + 'static) -> Self {
-        Self(Some(Box::new(detach)))
-    }
-}
-
-impl Drop for Subscription {
-    fn drop(&mut self) {
-        if let Some(detach) = self.0.take() {
-            detach();
+        Self {
+            _guard: core::mem::DropGuard::new(
+                Box::new(detach),
+                (|detach| detach()) as fn(Box<dyn FnOnce()>),
+            ),
         }
     }
 }
@@ -392,11 +394,6 @@ impl VisibilityWatch {
     /// subscribe the window watch at all), and vice versa. The whole
     /// sequence is synchronous on the main thread, so no wake can be
     /// lost between the detach and the re-subscribe.
-    ///
-    /// # Panics
-    ///
-    /// Off the main thread — the scroll and lifecycle registrations,
-    /// like every `UIKit`/`AppKit` call here, are main-thread only.
     pub fn refresh(&self, view: &PlatformView) {
         self.wakes.borrow_mut().take();
         *self.wakes.borrow_mut() = Some(subscribe_visibility_wakes(view, &self.handler));
@@ -443,8 +440,7 @@ impl VisibilityWatch {
         };
         if !window_unchanged {
             *window_slot = owner.map(|owner| {
-                let mtm = crate::MainThreadMarker::new()
-                    .expect("visibility refresh runs on the main thread");
+                let mtm = view.mtm();
                 WindowBinding {
                     _observers: imp::window_lifecycle_names()
                         .iter()
@@ -534,10 +530,9 @@ mod imp {
     }
 
     /// `UIKit`: windowed on a foreground-active scene, the ancestor chain
-    /// clear of hidden or transparent links ([`crate::view::has_visible_ancestry`]:
-    /// the window's own alpha is a reveal state, not hidden content), and
-    /// the window-space bounds inside the window and every clipping
-    /// ancestor's window-space bounds.
+    /// clear of hidden or transparent links, the window included
+    /// ([`crate::view::has_visible_ancestry`]), and the window-space bounds
+    /// inside the window and every clipping ancestor's window-space bounds.
     pub fn presentable(view: &UIView) -> bool {
         let Some(window) = view.window() else {
             return false;

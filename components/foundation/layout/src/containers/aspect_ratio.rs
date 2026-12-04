@@ -2,7 +2,9 @@
 
 use alloc::{vec, vec::Vec};
 use nami::{Computed, Signal, SignalExt};
-use waterui_core::{AnyView, IntoSignalF32, View, layout::LayoutInvalidationCallback};
+use waterui_contract::contract_violation;
+use waterui_core::{View, layout::LayoutInvalidationCallback};
+use waterui_signal::IntoSignalF32;
 
 use crate::{
     Layout, LayoutError, PlacementInput, Point, ProposalSize, Rect, Size, StretchAxis, SubView,
@@ -37,11 +39,13 @@ impl AspectRatioLayout {
     /// and `Fill` the larger. With one axis offered the other follows from the
     /// ratio, and with neither the child's own size sets the scale.
     fn resolve(&self, available: ProposalSize, content: Size) -> Size {
-        let ratio = self.ratio.snapshot();
-        assert!(
-            ratio > 0.0 && ratio.is_finite(),
-            "aspect ratio must be a positive, finite width-to-height ratio, got {ratio}"
-        );
+        let mut ratio = self.ratio.snapshot();
+        if !(ratio > 0.0 && ratio.is_finite()) {
+            contract_violation!(
+                "aspect ratio must be a positive, finite width-to-height ratio, got {ratio}; laying out with ratio 1.0"
+            );
+            ratio = 1.0;
+        }
 
         match (available.width, available.height) {
             (Some(width), Some(height)) if width.is_finite() && height.is_finite() => {
@@ -129,43 +133,44 @@ impl Layout for AspectRatioLayout {
 
 /// A view constrained to a width-to-height ratio.
 #[derive(Debug)]
-pub struct AspectRatio {
+pub struct AspectRatio<C> {
     layout: AspectRatioLayout,
-    content: AnyView,
+    content: C,
 }
 
-impl AspectRatio {
+impl<C: View> AspectRatio<C> {
     /// Constrains `content` to `ratio`, expressed as width divided by height.
     ///
-    /// # Panics
-    ///
-    /// Measuring panics if the ratio is not positive and finite.
+    /// A ratio that is not positive and finite is a contract violation: a
+    /// debug build panics when it is measured, a release build logs it and
+    /// lays out with a ratio of 1.0.
     #[must_use]
-    pub fn new(content: impl View, ratio: impl IntoSignalF32 + 'static, mode: ContentMode) -> Self {
+    pub fn new(content: C, ratio: impl IntoSignalF32, mode: ContentMode) -> Self {
         Self {
             layout: AspectRatioLayout {
                 ratio: ratio.into_signal_f32().computed(),
                 mode,
             },
-            content: AnyView::new(content),
+            content,
         }
+    }
+
+    /// Sets how `content` fills the ratio-constrained box.
+    #[must_use]
+    pub const fn content_mode(mut self, mode: ContentMode) -> Self {
+        self.layout.mode = mode;
+        self
     }
 }
 
-impl View for AspectRatio {
+impl<C: View> View for AspectRatio<C> {
     fn body(self, _env: &waterui_core::Environment) -> impl View {
         FixedContainer::new(self.layout, (self.content,))
-    }
-
-    /// Resolves to `FixedContainer` over the same layout and single child;
-    /// reports what that container would.
-    fn stretch_axis(&self) -> StretchAxis {
-        self.layout.stretch_axis(&[self.content.stretch_axis()])
     }
 }
 
 /// Constrains `content` to `ratio`, shrinking to fit inside what is offered.
-pub fn aspect_ratio(content: impl View, ratio: impl IntoSignalF32 + 'static) -> AspectRatio {
+pub fn aspect_ratio<C: View>(content: C, ratio: impl IntoSignalF32) -> AspectRatio<C> {
     AspectRatio::new(content, ratio, ContentMode::Fit)
 }
 
@@ -238,6 +243,26 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "aspect ratio must be a positive, finite")
+    )]
+    fn an_invalid_ratio_lays_out_as_a_square() {
+        for ratio in [0.0, -2.0, f32::NAN, f32::INFINITY] {
+            let layout = AspectRatioLayout {
+                ratio: Computed::constant(ratio),
+                mode: ContentMode::Fit,
+            };
+            let child = Content(Size::new(10.0, 10.0));
+            let size = layout.size_that_fits(ProposalSize::new(300.0, 100.0), &[&child]);
+            assert!(
+                (size.width - 100.0).abs() < 0.01 && (size.height - 100.0).abs() < 0.01,
+                "ratio {ratio} must lay out as 1.0, got {size:?}"
+            );
+        }
+    }
+
+    #[test]
     fn the_child_is_centred_in_the_bounds_it_does_not_fill_bounded_proposal() {
         let child = Content(Size::new(10.0, 10.0));
         let bounds = Rect::new(Point::zero(), Size::new(300.0, 100.0));
@@ -253,5 +278,29 @@ mod tests {
             "got {:?}",
             placements[0].frame
         );
+    }
+
+    #[test]
+    fn content_mode_builder_defaults_to_fit_and_switches_to_fill() {
+        let child = Content(Size::new(10.0, 10.0));
+
+        let fit = aspect_ratio((), 2.0);
+        assert_eq!(fit.layout.mode, ContentMode::Fit);
+        let fit_size = fit
+            .layout
+            .size_that_fits(ProposalSize::new(300.0, 100.0), &[&child]);
+        assert!((fit_size.width - 200.0).abs() < 0.01, "got {fit_size:?}");
+        assert!((fit_size.height - 100.0).abs() < 0.01, "got {fit_size:?}");
+
+        let fill = aspect_ratio((), 2.0).content_mode(ContentMode::Fill);
+        assert_eq!(fill.layout.mode, ContentMode::Fill);
+        let fill_size = fill
+            .layout
+            .size_that_fits(ProposalSize::new(300.0, 100.0), &[&child]);
+        assert!((fill_size.width - 300.0).abs() < 0.01, "got {fill_size:?}");
+        assert!((fill_size.height - 150.0).abs() < 0.01, "got {fill_size:?}");
+
+        let back_to_fit = fill.content_mode(ContentMode::Fit);
+        assert_eq!(back_to_fit.layout.mode, ContentMode::Fit);
     }
 }

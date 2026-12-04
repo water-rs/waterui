@@ -8,12 +8,12 @@
 
 use std::time::{Duration, Instant};
 
-use crate::theme::WidgetTheme;
 use accesskit::{Action, ActionRequest, Role, TreeId, TreeUpdate};
 use nami::Binding;
 use nami::Signal as _;
 use waterui::ViewExt as _;
-use waterui::prelude::{ContextMenu, DismissContextMenu, Use};
+use waterui::metadata::context_menu::IntoContextMenu;
+use waterui::prelude::{ContextMenu, DismissContextMenu};
 use waterui_controls::button::button;
 use waterui_controls::menu::{CommandExt as _, MenuItem};
 use waterui_core::AnyView;
@@ -74,9 +74,9 @@ fn primary_click(x: f32, y: f32) -> [InputEvent; 2] {
 /// what `bounds_of` returns is what the preview lifts and the menu clears.
 /// `menu` is a factory because the builder closure is `Fn`, and `ContextMenu`
 /// is not `Clone`.
-fn host_view_with_spacer(
+fn host_view_with_spacer<M: IntoContextMenu + 'static>(
     spacer: f32,
-    menu: impl Fn() -> ContextMenu + 'static,
+    menu: impl Fn() -> M + 'static,
 ) -> AnyViewBuilder<AnyView> {
     // The trailing spacer fills the window column, so the host sits `spacer`
     // points below the window's top edge rather than in a centred block
@@ -92,11 +92,13 @@ fn host_view_with_spacer(
     })
 }
 
-fn host_view(menu: impl Fn() -> ContextMenu + 'static) -> AnyViewBuilder<AnyView> {
+fn host_view<M: IntoContextMenu + 'static>(
+    menu: impl Fn() -> M + 'static,
+) -> AnyViewBuilder<AnyView> {
     host_view_with_spacer(110.0, menu)
 }
 
-fn runtime(menu: impl Fn() -> ContextMenu + 'static) -> HeadlessRuntime {
+fn runtime<M: IntoContextMenu + 'static>(menu: impl Fn() -> M + 'static) -> HeadlessRuntime {
     HeadlessRuntime::new_for_tests(
         test_environment(),
         host_view(menu),
@@ -106,14 +108,14 @@ fn runtime(menu: impl Fn() -> ContextMenu + 'static) -> HeadlessRuntime {
     )
 }
 
-/// Same, in a taller window: under `debug_assertions` the inspector joins
+/// Same, in a taller window: debug builds with the inspector feature extend
 /// every context menu with a divider and an "Inspect element" row, so the
 /// menu stands `3 * row_height + padding` tall — a `240`-high window leaves
 /// no room beside any source for the below/above placements to show.
-fn runtime_sized(
+fn runtime_sized<M: IntoContextMenu + 'static>(
     spacer: f32,
     window: (u32, u32),
-    menu: impl Fn() -> ContextMenu + 'static,
+    menu: impl Fn() -> M + 'static,
 ) -> HeadlessRuntime {
     let mut runtime = HeadlessRuntime::new_for_tests(
         test_environment(),
@@ -130,22 +132,32 @@ fn runtime_sized(
 
 /// Pumps until the runtime settles (with a cap), then returns the merged
 /// tree as of that settle — `None` when no window has ever produced one.
+///
+/// Each pump advances the frame clock one 16 ms frame, so an animation
+/// started inside the loop finishes within it however fast a pump runs:
+/// wall-clock stamps leave the loop's cap racing the animation's real
+/// duration (the race `popup_windows`'s settle loop fixed,
+/// water-rs/waterui#1969).
 fn pump_until_settled(runtime: &mut HeadlessRuntime) -> Option<TreeUpdate> {
-    for _ in 0..64 {
-        let _ = runtime.pump_at(false, Instant::now());
+    let start = Instant::now();
+    for frame in 0..64u32 {
+        let _ = runtime.pump_at(false, start + Duration::from_millis(16) * frame);
         if runtime.is_settled() {
             break;
         }
     }
+    assert!(runtime.is_settled(), "the headless runtime never settled");
     runtime.accessibility_tree()
 }
 
 /// Same, capturing the composited frame on every pump — the pixel assertions
-/// read the last one.
+/// read the last one. The frame clock advances as [`pump_until_settled`]'s
+/// does.
 fn capture_until_settled(runtime: &mut HeadlessRuntime) -> HeadlessSnapshot {
+    let start = Instant::now();
     let mut snapshot = None;
-    for _ in 0..64 {
-        let result = runtime.pump_at(true, Instant::now());
+    for frame in 0..64u32 {
+        let result = runtime.pump_at(true, start + Duration::from_millis(16) * frame);
         if let Some(frame) = result.into_snapshot() {
             snapshot = Some(frame);
         }
@@ -153,6 +165,7 @@ fn capture_until_settled(runtime: &mut HeadlessRuntime) -> HeadlessSnapshot {
             break;
         }
     }
+    assert!(runtime.is_settled(), "the headless runtime never settled");
     snapshot.expect("a settled runtime must capture a frame")
 }
 
@@ -263,7 +276,7 @@ fn a_dismiss_request_from_the_accessory_closes_the_menu() {
     let mut runtime = runtime(move || {
         let fired = fired_for_view.clone();
         ContextMenu::new(vec!["Copy".action(|| {})]).accessory(Frame::new(button("Done").action(
-            move |Use(dismiss): Use<DismissContextMenu>| {
+            move |dismiss: DismissContextMenu| {
                 fired.set(true);
                 dismiss.dismiss();
             },
@@ -390,10 +403,10 @@ fn destructive_draws_in_error_colour_and_subtitle_grows_its_row() {
         .expect("the drawn menu mounts");
     // The test theme is not M3 — derive the expectation from its metrics so
     // the test cannot drift from the tokens it is fed.
-    let menu_metrics = MinimalTestTheme::default().text_context_menu_metrics();
-    let three_plain_rows = 3.0 * menu_metrics.row_height;
+    let menu_metrics = MinimalTestTheme::menu_layout();
+    let three_plain_rows = 3.0 * f64::from(menu_metrics.row_height);
     assert!(
-        menu_frame.height() > three_plain_rows + menu_metrics.vertical_padding,
+        menu_frame.height() > three_plain_rows + f64::from(menu_metrics.vertical_padding),
         "a subtitled row grows the menu, height {}",
         menu_frame.height()
     );
@@ -843,21 +856,23 @@ fn a_divider_row_takes_the_themes_divider_spacing() {
     // the test cannot drift from the tokens it is fed: two rows + a divider
     // (separator_thickness + vertical_padding above and below) + the theme's
     // container vertical padding; the window frame adds the panel margin on
-    // every side. The debug build's "Inspect element" affordance appends its
-    // own divider and row.
-    let menu_metrics = MinimalTestTheme::default().text_context_menu_metrics();
+    // every side. Debug builds with the inspector feature append the
+    // "Inspect element" affordance with its own divider and row.
+    let menu_metrics = MinimalTestTheme::menu_layout();
     let divider = crate::renderer::input::popup_menu_divider_height(menu_metrics);
-    let row = menu_metrics.row_height;
+    let row = f64::from(menu_metrics.row_height);
     let rows = row
         + row
         + divider
-        + if cfg!(debug_assertions) {
+        + if cfg!(all(debug_assertions, hydrolysis_inspector)) {
             divider + row
         } else {
             0.0
         };
-    let expected = crate::renderer::POPUP_MENU_PANEL_MARGIN
-        .mul_add(2.0, f64::mul_add(menu_metrics.vertical_padding, 2.0, rows));
+    let expected = MinimalTestTheme::panel_margin().mul_add(
+        2.0,
+        f64::mul_add(f64::from(menu_metrics.vertical_padding), 2.0, rows),
+    );
     assert!(
         (f64::from(frame.height()) - expected).abs() < 1.0,
         "the divider takes the theme's divider spacing, height {} vs {expected}",
@@ -876,7 +891,7 @@ fn the_plain_popup_draws_the_theme_panel() {
     let _ = secondary_click_label(&mut runtime, "host");
     let pop = runtime.popup_frame(0).expect("the popup mounts");
 
-    let m = crate::num_cast::f64_as_u32(crate::renderer::POPUP_MENU_PANEL_MARGIN);
+    let m = crate::num_cast::f64_as_u32(MinimalTestTheme::panel_margin());
     // The window's transparent ring: well outside the panel.
     assert!(
         pixel(&pop, 1, 1)[3] < 16,
@@ -931,10 +946,10 @@ fn a_disabled_command_draws_its_label_dimmed_and_stays_inert() {
 
     // Rows lay out under the panel margin: first the disabled `Copy`, then
     // `Paste` — each `row_height` tall inside `vertical_padding`.
-    let metrics = MinimalTestTheme::default().text_context_menu_metrics();
-    let margin = crate::num_cast::f64_as_u32(crate::renderer::POPUP_MENU_PANEL_MARGIN);
-    let row_top = margin + crate::num_cast::f64_as_u32(metrics.vertical_padding);
-    let row_bottom = row_top + crate::num_cast::f64_as_u32(metrics.row_height);
+    let metrics = MinimalTestTheme::menu_layout();
+    let margin = crate::num_cast::f64_as_u32(MinimalTestTheme::panel_margin());
+    let row_top = margin + crate::num_cast::f64_as_u32(f64::from(metrics.vertical_padding));
+    let row_bottom = row_top + crate::num_cast::f64_as_u32(f64::from(metrics.row_height));
     let (x0, x1) = (margin + 2, pop.width() - margin - 2);
     let darkest_ink = |y0: u32, y1: u32| -> u32 {
         let mut darkest = u32::MAX;
@@ -949,7 +964,7 @@ fn a_disabled_command_draws_its_label_dimmed_and_stays_inert() {
     let disabled_ink = darkest_ink(row_top, row_bottom);
     let enabled_ink = darkest_ink(
         row_bottom,
-        row_bottom + crate::num_cast::f64_as_u32(metrics.row_height),
+        row_bottom + crate::num_cast::f64_as_u32(f64::from(metrics.row_height)),
     );
 
     assert!(
@@ -999,5 +1014,99 @@ fn destructive_rows_draw_in_error_colour_on_the_plain_popup_path() {
     assert!(
         error_colored > 20,
         "the destructive command's label draws in the theme's error colour on the plain popup path"
+    );
+}
+
+/// A divider row inside a popup menu spans the menu panel horizontally and
+/// paints through `MenuLook::record_separator` rather than collapsing to a
+/// 1x1 leading-edge dot (`water-rs/waterui#4890`).
+#[test]
+fn popup_menu_divider_draws_through_menu_look_record_separator() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use cherenkov_record::{Draw as _, WorkingColor};
+    use kurbo::Rect;
+
+    use crate::num_cast::f64_as_u32;
+    use crate::renderer::input::popup_menu_divider_height;
+    use crate::theme::{Custom, MenuLook};
+
+    let recorded: Rc<RefCell<Vec<Rect>>> = Rc::new(RefCell::new(Vec::new()));
+    let recorded_for_draw = Rc::clone(&recorded);
+    let base = MinimalTestTheme::menu_look();
+    let metrics = base.layout();
+    let separator_color = WorkingColor::new([0.05, 0.85, 0.20, 1.0]);
+    let look = MenuLook::new(
+        metrics,
+        base.panel().clone(),
+        Custom::new((), move |recorder, frame, ()| {
+            recorded_for_draw.borrow_mut().push(frame);
+            recorder.fill(frame, separator_color);
+        }),
+    );
+
+    let mut runtime = HeadlessRuntime::new_for_tests(
+        test_environment(),
+        host_view_with_spacer(20.0, || {
+            ContextMenu::new(vec![
+                MenuItem::from("Copy".action(|| {})),
+                MenuItem::Divider,
+                MenuItem::from("Paste".action(|| {})),
+            ])
+        }),
+        320,
+        560,
+        MinimalTestTheme::default().with_menu_look(look),
+    );
+    let _ = secondary_click_label(&mut runtime, "host");
+    let pop = runtime.popup_frame(0).expect("the popup mounts");
+
+    let margin = MinimalTestTheme::panel_margin();
+    let panel_width = margin.mul_add(-2.0, f64::from(pop.width()));
+    let expected_width = f64::from(metrics.separator_horizontal_inset).mul_add(-2.0, panel_width);
+    let draws = recorded.borrow();
+    assert!(
+        !draws.is_empty(),
+        "popup menu divider must invoke MenuLook::record_separator"
+    );
+    let first = draws[0];
+    assert!(
+        (first.width() - expected_width).abs() < 1.5,
+        "separator must span panel width minus horizontal insets ({expected_width}), got {first:?}"
+    );
+    assert!(
+        (first.height() - f64::from(metrics.separator_thickness)).abs() < 0.1,
+        "separator must use separator_thickness ({}), got {first:?}",
+        metrics.separator_thickness
+    );
+
+    // Inspect the rendered popup framebuffer along the first divider's vertical
+    // centre: green ink spans from leading inset to trailing inset, while the
+    // leading inset margin itself remains the panel surface colour.
+    let divider_y = f64_as_u32(
+        margin
+            + f64::from(metrics.vertical_padding)
+            + f64::from(metrics.row_height)
+            + popup_menu_divider_height(metrics) / 2.0,
+    );
+    let margin_u32 = f64_as_u32(margin);
+    let inset_u32 = f64_as_u32(f64::from(metrics.separator_horizontal_inset));
+    let sample_xs = [
+        margin_u32 + inset_u32 + 4,
+        pop.width() / 2,
+        pop.width() - margin_u32 - inset_u32 - 4,
+    ];
+    for x in sample_xs {
+        let px = pixel(&pop, x, divider_y);
+        assert!(
+            px[1] > px[0] + 40 && px[1] > px[2] + 40,
+            "separator ink must span horizontally at x={x}, y={divider_y}, got {px:?}"
+        );
+    }
+    let inset_px = pixel(&pop, margin_u32 + 4, divider_y);
+    assert!(
+        inset_px[0] > 220 && inset_px[1] > 220 && inset_px[2] > 220,
+        "horizontal separator inset must remain panel surface colour, got {inset_px:?}"
     );
 }

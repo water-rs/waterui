@@ -4,12 +4,12 @@
 //! lines, empty/whitespace text, and size extremes — the cases that break
 //! text measurement and line breaking.
 
-use waterui::app::App;
+use waterui::app::{App, Windows};
 use waterui::prelude::*;
 use waterui::preview;
 
 fn section(title: &'static str, content: impl View) -> impl View {
-    vstack((text(title).sub_headline().muted(), content))
+    vstack((text(title).subheadline().muted(), content))
         .leading()
         .spacing(6.0)
         .padding_with(12.0)
@@ -66,8 +66,8 @@ fn size_extremes() -> impl View {
     section(
         "Size extremes",
         hstack((
-            text("tiny 9").size(9.0),
-            text("huge 48").size(48.0),
+            text("tiny 9").font_size(9.0),
+            text("huge 48").font_size(48.0),
             text("body").body(),
         ))
         .spacing(8.0)
@@ -85,13 +85,14 @@ fn long_paragraph() -> impl View {
     )
 }
 
+/// The edge-case text demo: unbroken, combining, emoji, mixed-script and empty text.
 #[preview]
 pub fn demo() -> impl View {
     scroll(
         vstack((
             text("Edge Text").title(),
             text("Extreme text measurement and line breaking")
-                .sub_headline()
+                .subheadline()
                 .muted(),
             Divider,
             vstack((
@@ -120,6 +121,7 @@ pub fn demo() -> impl View {
     )
 }
 
-pub fn app(env: Environment) -> App {
-    App::new(demo, env)
+/// Builds the edge-case text app around [`demo`].
+pub fn app(env: Environment) -> App<impl Windows> {
+    App::new(env).window(Window::new("", demo))
 }

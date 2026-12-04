@@ -2,15 +2,16 @@
 //! each `VARIANT` pipeline, so a Metal or D3D regression shows on Linux.
 
 use cherenkov::__engine_test as split_test;
+use cherenkov_gpu::{backdrop_effect_text, content_effect_text};
 use cherenkov_shader::SPIRV_WRITER_FLAGS;
 use naga::back::{hlsl, msl, spv};
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 use naga::{Module, front::wgsl};
 
-/// The engine modules exactly as `build.rs` composed, validated
+/// Both colour precisions of the twelve engine modules exactly as `build.rs` composed, validated
 /// and emitted them — read from `OUT_DIR` so the test exercises the
 /// shipped source rather than a copy of its composition logic.
-const ENGINE_SOURCES: [&str; 12] = [
+const ENGINE_SOURCES: [&str; 24] = [
     include_str!(concat!(env!("OUT_DIR"), "/engine0.wgsl")),
     include_str!(concat!(env!("OUT_DIR"), "/engine1.wgsl")),
     include_str!(concat!(env!("OUT_DIR"), "/engine2.wgsl")),
@@ -23,12 +24,24 @@ const ENGINE_SOURCES: [&str; 12] = [
     include_str!(concat!(env!("OUT_DIR"), "/engine9.wgsl")),
     include_str!(concat!(env!("OUT_DIR"), "/engine10.wgsl")),
     include_str!(concat!(env!("OUT_DIR"), "/engine11.wgsl")),
+    include_str!(concat!(env!("OUT_DIR"), "/engine0_f32.wgsl")),
+    include_str!(concat!(env!("OUT_DIR"), "/engine1_f32.wgsl")),
+    include_str!(concat!(env!("OUT_DIR"), "/engine2_f32.wgsl")),
+    include_str!(concat!(env!("OUT_DIR"), "/engine3_f32.wgsl")),
+    include_str!(concat!(env!("OUT_DIR"), "/engine4_f32.wgsl")),
+    include_str!(concat!(env!("OUT_DIR"), "/engine5_f32.wgsl")),
+    include_str!(concat!(env!("OUT_DIR"), "/engine6_f32.wgsl")),
+    include_str!(concat!(env!("OUT_DIR"), "/engine7_f32.wgsl")),
+    include_str!(concat!(env!("OUT_DIR"), "/engine8_f32.wgsl")),
+    include_str!(concat!(env!("OUT_DIR"), "/engine9_f32.wgsl")),
+    include_str!(concat!(env!("OUT_DIR"), "/engine10_f32.wgsl")),
+    include_str!(concat!(env!("OUT_DIR"), "/engine11_f32.wgsl")),
 ];
 const SHARED: &str = include_str!(concat!(env!("OUT_DIR"), "/shared.wgsl"));
 const BLEND: &str = include_str!("../src/render/blend.wgsl");
 const PROJECTIVE: &str = include_str!("../src/render/projective.wgsl");
 const MIP: &str = include_str!("../src/render/mip.wgsl");
-const RESOLVE: &str = include_str!("../src/render/resolve.wgsl");
+const RESOLVE: &str = include_str!(concat!(env!("OUT_DIR"), "/resolve.wgsl"));
 
 /// The Metal language version `build.rs` precompiles the engine modules
 /// at: 2.3, the first to take `-ftexture-write-rounding-mode` (#2773).
@@ -46,7 +59,7 @@ fn composed(variant: usize) -> (Module, naga::valid::ModuleInfo) {
     // image-source conversion rounds through `quantizeToF16`.
     let info = Validator::new(
         ValidationFlags::all(),
-        Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+        Capabilities::SHADER_FLOAT16_IN_FLOAT32.union(Capabilities::SHADER_FLOAT16),
     )
     .validate(&module)
     .unwrap_or_else(|e| panic!("variant {variant}: {e:?}"));
@@ -90,7 +103,7 @@ split_test! {
 fn every_variant_emits_hlsl() {
     for variant in 0..ENGINE_SOURCES.len() {
         let (module, info) = composed(variant);
-        let options = hlsl::Options::default();
+        let options = hlsl::Options { shader_model: hlsl::ShaderModel::V6_2, ..hlsl::Options::default() };
         let mut out = String::new();
         let pipeline_options = hlsl::PipelineOptions::default();
         let mut writer = hlsl::Writer::new(&mut out, &options, &pipeline_options);
@@ -114,7 +127,7 @@ fn effect_module(name: &str, user: &str) -> (Module, naga::valid::ModuleInfo) {
         wgsl::parse_str(&union_text).unwrap_or_else(|e| panic!("{name} (union): {e}"));
     Validator::new(
         ValidationFlags::all(),
-        Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+        Capabilities::SHADER_FLOAT16_IN_FLOAT32.union(Capabilities::SHADER_FLOAT16),
     )
     .validate(&union_module)
     .unwrap_or_else(|e| panic!("{name} (union): {e:?}"));
@@ -122,7 +135,7 @@ fn effect_module(name: &str, user: &str) -> (Module, naga::valid::ModuleInfo) {
     let module = wgsl::parse_str(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
     let info = Validator::new(
         ValidationFlags::all(),
-        Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+        Capabilities::SHADER_FLOAT16_IN_FLOAT32.union(Capabilities::SHADER_FLOAT16),
     )
     .validate(&module)
     .unwrap_or_else(|e| panic!("{name}: {e:?}"));
@@ -147,7 +160,10 @@ fn effect_emits(name: &str, module: &Module, info: &naga::valid::ModuleInfo) {
         .write(module, info, None, &None, &mut words)
         .unwrap_or_else(|e| panic!("{name}: spv: {e}"));
     assert_ne!(words, Vec::<u32>::new());
-    let options = hlsl::Options::default();
+    let options = hlsl::Options {
+        shader_model: hlsl::ShaderModel::V6_2,
+        ..hlsl::Options::default()
+    };
     let mut out = String::new();
     let pipeline_options = hlsl::PipelineOptions::default();
     let mut hlsl_writer = hlsl::Writer::new(&mut out, &options, &pipeline_options);
@@ -160,7 +176,7 @@ fn effect_emits(name: &str, module: &Module, info: &naga::valid::ModuleInfo) {
 split_test! {
 fn silhouette_shadow_emits() {
     let module = wgsl::parse_str(include_str!("../src/render/shadow.wgsl")).expect("silhouette WGSL");
-    let info = Validator::new(ValidationFlags::all(), Capabilities::SHADER_FLOAT16_IN_FLOAT32)
+    let info = Validator::new(ValidationFlags::all(), Capabilities::SHADER_FLOAT16_IN_FLOAT32.union(Capabilities::SHADER_FLOAT16))
         .validate(&module).expect("valid silhouette module");
     effect_emits("silhouette shadow", &module, &info);
 }
@@ -229,10 +245,103 @@ fn standalone_modules_emit() {
         ("resolve", RESOLVE.to_owned()),
     ] {
         let module = wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let info = Validator::new(ValidationFlags::all(), Capabilities::SHADER_FLOAT16_IN_FLOAT32)
+        let info = Validator::new(ValidationFlags::all(), Capabilities::SHADER_FLOAT16_IN_FLOAT32.union(Capabilities::SHADER_FLOAT16))
             .validate(&module)
             .unwrap_or_else(|e| panic!("{name}: {e:?}"));
         effect_emits(name, &module, &info);
     }
+}
+}
+
+split_test! {
+/// Specialized backdrop and content effect modules strip each other's unused
+/// stubs and dispatch branches, and translate through every naga backend.
+fn specialized_effect_modules_strip_unused_stubs_and_emit() {
+    let common_forbidden = [
+        "paint_mesh",
+        "paint_image",
+        "eval_stops",
+        "composite_space",
+        "plain_composite",
+        "glyph_coverage",
+        "vs_opaque",
+        "fs_opaque",
+        "vs_partial",
+        "fs_partial",
+        "if kind == EFFECT_SAMPLE",
+        "if kind == EFFECT_COLOR",
+        "if kind == EFFECT_REFRACTION",
+        "if kind == EFFECT_RIM",
+        "if kind == EFFECT_LEVEL",
+        "image_tex",
+        "image_decode",
+        "coverage_arena",
+    ];
+    let backdrop_user = "fn backdrop_effect(px: BackdropPixel, params: array<vec4<f32>, 16>) -> vec4<f32> {
+        return backdrop_sample(px.p) + params[0];
+    }";
+    for union in [false, true] {
+        let source = backdrop_effect_text(backdrop_user, union);
+        for forbidden in common_forbidden.into_iter().chain([
+            "ContentPixel",
+            "content_texel",
+            "content_sample",
+            "content_effect",
+            "if kind == EFFECT_CONTENT",
+        ]) {
+            assert!(
+                !source.contains(forbidden),
+                "backdrop_effect_text(union={union}) retained `{forbidden}`"
+            );
+        }
+        let label = if union { "backdrop-union" } else { "backdrop-plain" };
+        let module = wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let info = Validator::new(
+            ValidationFlags::all(),
+            Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        effect_emits(label, &module, &info);
+    }
+
+    let content_user = "fn content_effect(px: ContentPixel, params: array<vec4<f32>, 16>) -> vec4<f32> {
+        let t = clamp(1.0 + px.sdf / (12.0 * px.scale), 0.0, 1.0);
+        return content_sample(px.p - px.normal * params[0].x * t * t);
+    }";
+    let source = content_effect_text(content_user);
+    for forbidden in common_forbidden.into_iter().chain([
+        "BackdropPixel",
+        "BackdropField",
+        "BackdropSibling",
+        "UnionSibling",
+        "backdrop_sampler",
+        "backdrop_sample",
+        "backdrop_sample_level",
+        "backdrop_sample_blur",
+        "backdrop_field",
+        "backdrop_sibling_count",
+        "backdrop_sibling_index",
+        "backdrop_sibling",
+        "backdrop_effect",
+        "erf_tail",
+        "union_field",
+        "union_sibling_count",
+        "union_sibling",
+        "if kind == EFFECT_CONTENT",
+    ]) {
+        assert!(
+            !source.contains(forbidden),
+            "content_effect_text retained `{forbidden}`"
+        );
+    }
+    let module = wgsl::parse_str(&source).unwrap_or_else(|e| panic!("content-effect: {e}"));
+    let info = Validator::new(
+        ValidationFlags::all(),
+        Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+    )
+    .validate(&module)
+    .unwrap_or_else(|e| panic!("content-effect: {e:?}"));
+    effect_emits("content-effect", &module, &info);
 }
 }

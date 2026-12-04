@@ -1,4 +1,4 @@
-//! Drag and Drop Example - Demonstrates WaterUI's drag and drop system
+//! Drag and Drop Example - Demonstrates `WaterUI`'s drag and drop system
 //!
 //! This example shows:
 //! - Making views draggable with `.draggable()`, carrying an app-defined
@@ -9,30 +9,26 @@
 //! - Spring animations on successful drop
 
 use core::time::Duration;
-use waterui::animation::Animation;
-use waterui::app::App;
-use waterui::drag_drop::Transferable;
+use waterui::app::{App, Windows};
+use waterui::drag_drop::{DropInfo, Transferable};
 use waterui::prelude::font::Title;
 use waterui::prelude::*;
 use waterui::preview;
-use waterui::reactive::{Binding, impl_constant};
+use waterui::reactive::Binding;
 use waterui::task::{sleep, spawn_local};
 
 const FRUIT_CARD_WIDTH: f32 = 160.0;
 
 /// The value a fruit card's drag carries. Only the basket accepts it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Transferable)]
 struct Fruit {
     emoji: &'static str,
     label: &'static str,
 }
 
-impl Transferable for Fruit {}
-impl_constant!(Fruit);
-
 /// A draggable fruit card
-fn fruit_card(emoji: &'static str, label: &'static str, color: Color) -> impl View {
-    hstack((text(emoji).size(28.0), text(label).size(16.0)))
+fn fruit_card(emoji: &'static str, label: &'static str, color: Color) -> impl View + use<> {
+    hstack((text(emoji).font_size(28.0), text(label).font_size(16.0)))
         .spacing(8.0)
         .padding()
         .width(FRUIT_CARD_WIDTH)
@@ -42,17 +38,15 @@ fn fruit_card(emoji: &'static str, label: &'static str, color: Color) -> impl Vi
 
 /// Animated basket that collects dropped items
 fn fruit_basket(
-    is_hovering: Binding<bool>,
-    collected: Binding<Vec<String>>,
-    bounce: Binding<f32>,
-) -> impl View {
+    is_hovering: &Binding<bool>,
+    collected: &Binding<Vec<String>>,
+    bounce: &Binding<f32>,
+) -> impl View + use<> {
     // Scale up when hovering (SignalExt methods take &self and clone internally)
-    let hover_scale = is_hovering
-        .select(1.05, 1.0)
-        .with(Animation::spring(400.0, 15.0));
+    let hover_scale = is_hovering.select(1.05, 1.0).with(Animation::snappy());
 
     // Bounce animation on drop
-    let drop_bounce = bounce.with(Animation::spring(500.0, 10.0));
+    let drop_bounce = bounce.with(Animation::bouncy());
 
     // Combined scale for uniform scaling
     let combined_scale = hover_scale.zip(&drop_bounce).map(|(a, b)| a * b);
@@ -82,20 +76,28 @@ fn fruit_basket(
     });
 
     vstack((
-        text!("{emojis_display}").size(40.0),
-        text!("{count_display}").size(14.0),
+        text!("{emojis_display}").font_size(40.0),
+        text!("{count_display}").font_size(14.0),
     ))
     .spacing(12.0)
     .padding_with(24.0)
     .min_width(280.0)
     .min_height(120.0)
     .background(Color::srgb_hex("#10B981").with_opacity(0.2))
-    .scale(combined_scale.clone(), combined_scale)
+    .scale(combined_scale)
     .border(Color::srgb_hex("#10B981"), 3.0)
     .drop_destination(
         |fruit: Fruit,
+         info: DropInfo,
          State(collected): State<Binding<Vec<String>>>,
          State(bounce): State<Binding<f32>>| {
+            let point = info.location();
+            waterui::log::debug!(
+                x = point.x,
+                y = point.y,
+                fruit = fruit.label,
+                "Dropped fruit into basket"
+            );
             // Add to collection
             let dropped_item = format!("{} {}", fruit.emoji, fruit.label);
             let mut current_items = collected.snapshot();
@@ -118,11 +120,20 @@ fn fruit_basket(
             .detach();
         },
     )
-    .drop_hover(&is_hovering)
-    .state(&collected)
-    .state(&bounce)
+    .on_enter(|info: DropInfo, State(hover): State<Binding<bool>>| {
+        let point = info.location();
+        waterui::log::debug!(x = point.x, y = point.y, "Drag entered basket");
+        hover.set(true);
+    })
+    .on_exit(|State(hover): State<Binding<bool>>| {
+        hover.set(false);
+    })
+    .state(is_hovering)
+    .state(collected)
+    .state(bounce)
 }
 
+/// The drag-and-drop demo: draggable fruit cards and a basket that collects them.
 #[preview]
 pub fn demo() -> impl View {
     let is_hovering = Binding::bool(false);
@@ -136,7 +147,7 @@ pub fn demo() -> impl View {
             Divider,
             // Fruits to drag
             vstack((
-                text("Drag these fruits").size(14.0),
+                text("Drag these fruits").font_size(14.0),
                 hstack((
                     fruit_card("🍎", "Apple", Color::srgb_hex("#EF4444")),
                     fruit_card("🍊", "Orange", Color::srgb_hex("#F97316")),
@@ -157,7 +168,7 @@ pub fn demo() -> impl View {
             .padding(),
             spacer().height(32.0),
             // Drop basket
-            fruit_basket(is_hovering, collected.clone(), bounce),
+            fruit_basket(&is_hovering, &collected, &bounce),
             spacer().height(16.0),
             // Reset button
             button("Clear Basket")
@@ -169,6 +180,7 @@ pub fn demo() -> impl View {
     )
 }
 
-pub fn app(env: Environment) -> App {
-    App::new(demo, env)
+/// Builds the drag-and-drop app around [`demo`].
+pub fn app(env: Environment) -> App<impl Windows> {
+    App::new(env).window(Window::new("", demo))
 }

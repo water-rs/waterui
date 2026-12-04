@@ -1,5 +1,6 @@
 //! End-to-end checks for the public `hydrolysis` API surface consumed
 //! through the `waterui` facade: GPU content views, environments, and frames.
+#![cfg(feature = "gpu")]
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -7,25 +8,24 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use hydrolysis::testing::TestStyle;
 use hydrolysis::{
-    FontFamilyResolution, HydrolysisRenderTarget, HydrolysisRenderer, OffscreenGpuContext,
-    OffscreenWindow, readback_texture_rgba8,
+    FontFamilyResolution, HydrolysisRenderer, OffscreenGpuContext, OffscreenWindow,
+    readback_texture_rgba8,
 };
 use waterui::Color;
 use waterui::View;
 use waterui::color::WorkingColor;
 use waterui::env::Environment;
 use waterui::graphics::gpu::{Context as GpuContext, Frame as GpuFrame};
-use waterui::graphics::{GpuContent, GpuContentView};
+use waterui::graphics::{GpuContent, GpuView};
 use waterui::prelude::zstack;
-use waterui::shape::RoundedRectangle;
+use waterui::shape::{CornerRadius, RoundedRectangle};
 use waterui::{FilterViewExt, ViewExt};
 use waterui_core::AnyView;
-use waterui_graphics::FilteredView;
-use waterui_graphics::filtrate::{
+use waterui_graphics::backend::FilteredView;
+use waterui_graphics::filter_view::{
     Effect, EffectContext, EffectInput, EffectOutput, EffectRenderResult, EffectSetupResult,
     RetainedMemory,
 };
-use waterui_graphics::scene_view::SceneViewMergeToParent;
 
 #[derive(Clone)]
 struct CloneableRect;
@@ -42,11 +42,13 @@ struct SolidClearRenderer {
 }
 
 impl GpuContent for SolidClearRenderer {
+    type Params = ();
+
     fn setup(&mut self, _gpu: &GpuContext<'_>) {}
 
     fn render(&mut self, frame: &mut GpuFrame<'_>) {
         let mut encoder = frame
-            .device
+            .device()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("hydrolysis_ext_gpu_surface_test_encoder"),
             });
@@ -54,7 +56,7 @@ impl GpuContent for SolidClearRenderer {
             let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("hydrolysis_ext_gpu_surface_test_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: frame.view,
+                    view: frame.view(),
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -68,7 +70,7 @@ impl GpuContent for SolidClearRenderer {
                 multiview_mask: None,
             });
         }
-        frame.queue.submit([encoder.finish()]);
+        frame.queue().submit([encoder.finish()]);
     }
 }
 
@@ -79,12 +81,14 @@ struct CountingClearRenderer {
 }
 
 impl GpuContent for CountingClearRenderer {
+    type Params = ();
+
     fn setup(&mut self, _gpu: &GpuContext<'_>) {}
 
     fn render(&mut self, frame: &mut GpuFrame<'_>) {
         self.calls.fetch_add(1, Ordering::Relaxed);
         let mut encoder = frame
-            .device
+            .device()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("hydrolysis_ext_counting_gpu_surface_test_encoder"),
             });
@@ -92,7 +96,7 @@ impl GpuContent for CountingClearRenderer {
             let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("hydrolysis_ext_counting_gpu_surface_test_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: frame.view,
+                    view: frame.view(),
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -106,7 +110,7 @@ impl GpuContent for CountingClearRenderer {
                 multiview_mask: None,
             });
         }
-        frame.queue.submit([encoder.finish()]);
+        frame.queue().submit([encoder.finish()]);
     }
 }
 
@@ -154,7 +158,7 @@ struct GpuSurfaceOpacityView;
 
 impl View for GpuSurfaceOpacityView {
     fn body(self, _env: &Environment) -> impl View {
-        GpuContentView::new(SolidClearRenderer {
+        GpuView::new(SolidClearRenderer {
             color: wgpu::Color {
                 r: 0.9,
                 g: 0.3,
@@ -172,7 +176,7 @@ struct GpuSurfaceUnderOverlayView;
 impl View for GpuSurfaceUnderOverlayView {
     fn body(self, _env: &Environment) -> impl View {
         zstack((
-            GpuContentView::new(SolidClearRenderer {
+            GpuView::new(SolidClearRenderer {
                 color: wgpu::Color {
                     r: 0.9,
                     g: 0.3,
@@ -192,7 +196,7 @@ struct TransparentGpuSurfaceOpacityView {
 
 impl View for TransparentGpuSurfaceOpacityView {
     fn body(self, _env: &Environment) -> impl View {
-        GpuContentView::new(CountingClearRenderer {
+        GpuView::new(CountingClearRenderer {
             color: wgpu::Color {
                 r: 0.9,
                 g: 0.3,
@@ -210,7 +214,7 @@ struct GpuSurfaceClipView;
 
 impl View for GpuSurfaceClipView {
     fn body(self, _env: &Environment) -> impl View {
-        GpuContentView::new(SolidClearRenderer {
+        GpuView::new(SolidClearRenderer {
             color: wgpu::Color {
                 r: 0.2,
                 g: 0.8,
@@ -218,7 +222,7 @@ impl View for GpuSurfaceClipView {
                 a: 1.0,
             },
         })
-        .clip(RoundedRectangle::new(0.25))
+        .clip(RoundedRectangle::new(CornerRadius::fraction(0.25)))
     }
 }
 
@@ -228,7 +232,7 @@ struct GpuSurfaceFilteredView;
 impl View for GpuSurfaceFilteredView {
     fn body(self, _env: &Environment) -> impl View {
         FilteredView::new(
-            GpuContentView::new(SolidClearRenderer {
+            GpuView::new(SolidClearRenderer {
                 color: wgpu::Color {
                     r: 0.35,
                     g: 0.55,
@@ -246,7 +250,7 @@ struct GpuSurfaceAppliedFilterView;
 
 impl View for GpuSurfaceAppliedFilterView {
     fn body(self, _env: &Environment) -> impl View {
-        GpuContentView::new(SolidClearRenderer {
+        GpuView::new(SolidClearRenderer {
             color: wgpu::Color {
                 r: 0.85,
                 g: 0.45,
@@ -285,22 +289,22 @@ struct Snapshot {
 }
 
 /// Renders `view` into an offscreen RGBA8 texture under [`TestStyle`] and
-/// reads it back — the same capture pipeline `waterui_testing`'s `TestHost`
-/// runs, expressed against Hydrolysis's public surface: a shared offscreen
-/// GPU context, an `OffscreenWindow`, a `HydrolysisRenderer` and a
+/// reads it back via Hydrolysis's public surface: a shared offscreen GPU
+/// context, an `OffscreenWindow`, a `HydrolysisRenderer` and a
 /// transparent-base `render_scene_to_texture`.
 fn render(view: impl View, width: u32, height: u32) -> Snapshot {
     let width = width.max(1);
     let height = height.max(1);
     let style = TestStyle::new();
     let mut env = Environment::new();
-    waterui_core::install_application_resources(&mut env);
+    waterui::install_application_resources(&mut env);
     hydrolysis::theme::install_default_tokens(&mut env);
     hydrolysis::Style::install_tokens(&style, &mut env);
     let fonts = hydrolysis::native_collection(&env);
     fonts.clone().install(&mut env);
 
-    let gpu = OffscreenGpuContext::new_for_tests_blocking();
+    let gpu = OffscreenGpuContext::new_blocking()
+        .unwrap_or_else(|error| panic!("the test host has no usable GPU: {error}"));
     let mut platform =
         OffscreenWindow::on_context(gpu.clone(), width, height, wgpu::TextureFormat::Rgba8Unorm);
     let mut renderer =
@@ -310,7 +314,6 @@ fn render(view: impl View, width: u32, height: u32) -> Snapshot {
     let surface = platform.surface();
     renderer.reset_scene();
     renderer.begin_rebuild_frame();
-    let env = env.extending(SceneViewMergeToParent);
     renderer.capture_window_tree(
         AnyView::new(view),
         &env,
@@ -320,19 +323,11 @@ fn render(view: impl View, width: u32, height: u32) -> Snapshot {
     );
     renderer.finish_rebuild_frame();
 
-    let frame = surface.acquire();
+    let frame = surface
+        .acquire()
+        .unwrap_or_else(|error| panic!("offscreen frame acquisition failed: {error}"));
     renderer
-        .render_scene_to_texture(HydrolysisRenderTarget {
-            adapter: surface.adapter(),
-            device: surface.device(),
-            queue: surface.queue(),
-            device_loss: surface.device_loss().clone(),
-            texture: frame.texture(),
-            format: surface.format(),
-            width,
-            height,
-            base_color: WorkingColor::TRANSPARENT,
-        })
+        .render_scene_to_texture(surface, frame.texture(), WorkingColor::TRANSPARENT)
         .unwrap_or_else(|error| panic!("offscreen render failed: {error}"));
     let rgba8 = readback_texture_rgba8(&*surface, frame.texture(), width, height)
         .unwrap_or_else(|error| panic!("frame readback failed: {error}"));
@@ -408,7 +403,7 @@ fn hydrolysis_ext_skips_transparent_gpu_surface_inside_opacity_layer() {
     assert_eq!(
         calls.load(Ordering::Relaxed),
         0,
-        "transparent opacity layer should not render hidden GpuContentView content"
+        "transparent opacity layer should not render hidden GpuView content"
     );
     let center =
         ((output.width as usize / 2) + (output.height as usize / 2) * output.width as usize) * 4;
@@ -439,7 +434,7 @@ fn hydrolysis_ext_captures_gpu_surface_inside_filtered_view() {
     let center_alpha = center_pixel(&output.rgba8, output.width, output.height)[3];
     assert!(
         center_alpha > 200,
-        "FilteredView must capture its nested GpuContentView"
+        "FilteredView must capture its nested GpuView"
     );
 }
 
@@ -450,7 +445,7 @@ fn hydrolysis_ext_captures_gpu_surface_inside_applied_filter() {
     let center_alpha = center_pixel(&output.rgba8, output.width, output.height)[3];
     assert!(
         center_alpha > 200,
-        "AppliedFilter must capture its nested GpuContentView"
+        "AppliedFilter must capture its nested GpuView"
     );
 }
 
@@ -460,8 +455,10 @@ fn hydrolysis_ext_captures_gpu_surface_inside_applied_filter() {
 fn offscreen_window_scale_factor_scales_the_surface_only() {
     use hydrolysis::PlatformWindow as _;
 
-    let window =
-        hydrolysis::OffscreenWindow::new_for_tests(320, 200, wgpu::TextureFormat::Rgba8Unorm);
+    let window = hydrolysis::OffscreenWindow::new(
+        hydrolysis::OffscreenSurface::new_blocking(320, 200, wgpu::TextureFormat::Rgba8Unorm)
+            .unwrap_or_else(|error| panic!("the test host has no usable GPU: {error}")),
+    );
     assert_eq!(window.surface_ref().size(), (320, 200));
     assert!((window.scale_factor() - 1.0).abs() < f64::EPSILON);
 

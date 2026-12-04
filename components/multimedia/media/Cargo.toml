@@ -12,19 +12,27 @@ categories = ["gui", "multimedia"]
 
 
 [dependencies]
+waterui-accessibility.workspace = true
 waterui-core.workspace = true
+waterui-watcher-set.workspace = true
+waterui-interaction.workspace = true
+waterui-capture.workspace = true
 waterui-macros.workspace = true
 waterui-url.workspace = true
 waterui-image.workspace = true
 waterui-layout.workspace = true
-waterui-controls.workspace = true
-waterui-text.workspace = true
+waterui-controls = { workspace = true, optional = true }
+waterui-text = { workspace = true, optional = true }
 waterui-video = { workspace = true, optional = true }
+waterui-graphics = { workspace = true, default-features = false, optional = true }
+waterui-frame-rate = { workspace = true, optional = true }
+waterkit-camera = { workspace = true, optional = true }
 waterkit-dialog = { workspace = true, optional = true }
 filtrate-core.workspace = true
 executor-core.workspace = true
+lru.workspace = true
 tracing.workspace = true
-futures.workspace = true
+futures = { workspace = true, optional = true }
 blocking = "1.7.0"
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
@@ -43,31 +51,45 @@ zenwave = { workspace = true, optional = true }
 waterkit-fs.workspace = true
 
 [features]
-default = ["std"]
-std = ["waterui-core/std", "dep:waterkit-dialog"]
+default = ["std", "media-picker"]
+std = ["waterui-core/std"]
+# Platform-native media selection (`MediaPicker`): pulls UI controls, text,
+# and native picker dialogs. Off with `default-features = false` so image-only
+# consumers (`Photo`, `Image`) carry no control, text, or locale stack.
+media-picker = ["std", "dep:waterui-controls", "dep:waterui-text", "dep:waterkit-dialog", "dep:futures"]
 # Video playback (`Video`, `VideoPlayer`, `LivePhoto`, video picks in the media
 # picker) re-exports `waterui-video`. Off by default so an image-only
 # application carries no video graph.
 video = ["dep:waterui-video"]
+# Live camera preview (`CameraPreview`, `camera_preview`, `CameraSession`) over
+# `waterkit-camera` and zero-copy GPU external frames. Off by default so apps
+# without camera capture carry none of the camera or codec stack.
+camera = [
+    "std",
+    "dep:waterkit-camera",
+    "dep:waterui-graphics",
+    "waterui-graphics/gpu",
+    "dep:waterui-frame-rate",
+    "dep:futures",
+]
 # Remote media sources (`Photo`/`video` pointed at web URLs) link the `zenwave`
 # HTTP client. Off by default so an application showing only bundled media
 # carries no HTTP client.
-remote = ["dep:zenwave", "waterui-url/remote"]
+remote = ["dep:zenwave", "dep:futures", "waterui-url/remote"]
 
 [dev-dependencies]
 futures-lite.workspace = true
 waterui = { path = "../../..", features = ["video-gpu"] }
-waterui-testing = { path = "../../../testing" }
+waterui-testing = { path = "../../../testing", features = ["video-gpu"] }
+waterui-graphics = { workspace = true, default-features = false }
 # This crate's own tests cover `LivePhoto` and `Media::Video`, which are behind
 # `video`, not in `default`. A dev-dependency on itself turns the feature on for
 # this crate's test targets without turning it on for anything that depends on
 # the crate.
 waterui-media = { path = ".", features = ["video"] }
-waterkit-codec = { version = "0.2", features = ["software-decode"] }
+waterkit-codec = { version = "0.3", features = ["software-decode"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff"] }
 
 
 [lints]
 workspace = true
-[package.metadata.cargo-machete]
-ignored = ["waterui-macros"]

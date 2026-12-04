@@ -18,19 +18,20 @@
 
 use alloc::rc::{Rc, Weak};
 use core::cell::{Cell, RefCell};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use cocoa_ui::capture::{CaptureError, ViewCapture};
 use cocoa_ui::{MainThreadMarker, PlatformView, Retained, view};
+use nami::{Binding, SignalExt};
 use objc2::runtime::ProtocolObject;
 use objc2_metal::MTLTexture;
-use waterui::reactive::{Binding, SignalExt};
-use waterui_backend_core::{AnyView, Environment};
+use waterui_backend_core::Environment;
 use waterui_core::layout::{LayoutDirection, Point, Rect as CoreRect, Size};
-use waterui_core::transition::{TransitionFrame, TransitionState};
+use waterui_graphics::backend::{AnyEffect, ParamGuards};
 use waterui_graphics::gpu::GpuRuntime;
+use waterui_structural_transition::{TransitionFrame, TransitionState};
 
-use crate::components::filtered::{FrozenEffect, LiveEffect, Sendable};
+use crate::components::filtered::{FrozenEffect, LiveEffect, Sendable, effects_from_transition};
 use crate::transition::ghost::GhostRun;
 use crate::transition::host::TransitionHost;
 use crate::transition::retire::RetiredVisual;
@@ -84,8 +85,12 @@ impl FrozenInput {
             on_ready(Err(CaptureError::Deferred));
             return Rc::new(Self { capture });
         }
-        let window =
-            view::window(&visual.host).expect("a ghost runs only while its host is windowed");
+        let Some(window) = view::window(&visual.host) else {
+            // The host's window closed mid-flight — nothing to size the
+            // capture by; the next tick retries until the clock ends the run.
+            on_ready(Err(CaptureError::Deferred));
+            return Rc::new(Self { capture });
+        };
         #[cfg(target_os = "macos")]
         let scale = window.backingScaleFactor();
         #[cfg(target_os = "ios")]
@@ -98,7 +103,13 @@ impl FrozenInput {
             on_ready(Err(CaptureError::Deferred));
             return Rc::new(Self { capture });
         }
-        let target = crate::components::filtered::new_capture_input(&context, width, height);
+        let target = match crate::components::filtered::new_capture_input(&context, width, height) {
+            Ok(target) => target,
+            Err(error) => {
+                on_ready(Err(CaptureError::Failed(Arc::new(error))));
+                return Rc::new(Self { capture });
+            }
+        };
         // The completion is `Fn` and `Send`-bound — the texture and the
         // non-`Send` callback cross it inside slots, and `ViewCapture`
         // lands them on the main queue.
@@ -158,18 +169,16 @@ impl core::fmt::Debug for PixelOverlay {
 
 /// The view a pixel overlay mounts into for `within`'s window — the
 /// content view on `AppKit`, the `UIWindow` itself on `UIKit`.
-fn overlay_parent(within: &PlatformView) -> Retained<PlatformView> {
-    let window =
-        view::window(within).expect("a pixel transition runs only while its host is windowed");
+/// `None` while `within` is in no window — a window that closes mid-flight.
+fn overlay_parent(within: &PlatformView) -> Option<Retained<PlatformView>> {
+    let window = view::window(within)?;
     #[cfg(target_os = "macos")]
     {
-        window
-            .contentView()
-            .expect("an `NSWindow` with a mounted transition host has a content view")
+        window.contentView()
     }
     #[cfg(target_os = "ios")]
     {
-        Retained::into_super(window)
+        Some(Retained::into_super(window))
     }
 }
 
@@ -177,7 +186,8 @@ impl PixelOverlay {
     /// A fresh retired overlay covering `within`'s window.
     pub fn over(within: &PlatformView) -> Self {
         let mtm = MainThreadMarker::new().expect("a pixel overlay builds on the main thread");
-        let parent = overlay_parent(within);
+        let parent = overlay_parent(within)
+            .expect("a pixel transition starts only while its host is in a window");
         let host = HostView::new(mtm, view::bounds(&parent));
         host.retire();
         let view: &PlatformView = &host;
@@ -190,9 +200,12 @@ impl PixelOverlay {
     }
 
     /// Re-homes the overlay when `within` moved to another window — an
-    /// insertion whose host changed windows mid-flight.
+    /// insertion whose host changed windows mid-flight. A host in no window
+    /// leaves the overlay where it is.
     fn sync_window(&self, within: &PlatformView) {
-        let current = overlay_parent(within);
+        let Some(current) = overlay_parent(within) else {
+            return;
+        };
         let mut stored = self.window.borrow_mut();
         if !core::ptr::eq(&raw const *current, &raw const **stored) {
             view::remove_from_superview(&self.host);
@@ -261,9 +274,9 @@ pub struct PixelRemoval {
     overlay: PixelOverlay,
     /// The published frame — written on every tick.
     frame: Binding<TransitionFrame>,
-    /// The transition's effect body — consumed when the capture lands.
-    body: RefCell<Option<AnyView>>,
-    /// The site's environment — `FrozenEffect::from_body` reads its GPU
+    /// The probed transition effect chain — consumed when the capture lands.
+    effects: RefCell<Option<Vec<(AnyEffect, ParamGuards)>>>,
+    /// The site's environment — `FrozenEffect::from_effects` reads its GPU
     /// services from it.
     env: Environment,
     /// A frozen capture is in flight — the next tick waits for it.
@@ -285,8 +298,8 @@ impl core::fmt::Debug for PixelRemoval {
 }
 
 impl PixelRemoval {
-    /// Builds the removal's overlay, frame binding and effect body. The
-    /// first frozen capture waits for the first [`update`] — the tick
+    /// Builds the removal's overlay, frame binding and probed effect chain.
+    /// The first frozen capture waits for the first [`update`] — the tick
     /// runs after the site's borrow released, where the capture's
     /// synchronous layout preparation cannot re-enter the site's own
     /// layout handler.
@@ -297,11 +310,11 @@ impl PixelRemoval {
             &visual.host,
             visual.geometry.direction(),
         ));
-        let body = state.body(AnyView::new(()), frame.computed());
+        let effects = effects_from_transition(state, frame.computed(), env);
         Rc::new(Self {
             overlay,
             frame,
-            body: RefCell::new(Some(body)),
+            effects: RefCell::new(effects),
             env: env.clone(),
             pending: Cell::new(false),
             first_presented: Cell::new(false),
@@ -338,8 +351,24 @@ impl PixelRemoval {
     /// installs on its texture, a `Deferred` outcome waits a tick and a
     /// `Failed` one ends the run (§10).
     fn attempt(this: &Rc<Self>, visual: &RetiredVisual, weak_run: Weak<GhostRun>) {
+        // An invalid body chain already reported in `start` — end at once
+        // without issuing a capture.
+        if this.effects.borrow().is_none() {
+            if let Some(run) = weak_run.upgrade() {
+                run.complete();
+            }
+            return;
+        }
+        // No GPU runtime: nothing can capture or draw the effect, so the
+        // removal ends at once instead of retrying every tick.
+        let Some(runtime) = crate::gpu_runtime::runtime(&this.env) else {
+            tracing::error!("GPU runtime unavailable; a pixel removal's effect is not drawn");
+            if let Some(run) = weak_run.upgrade() {
+                run.complete();
+            }
+            return;
+        };
         this.pending.set(true);
-        let runtime = crate::gpu_runtime::runtime(&this.env);
         let weak_this = Rc::downgrade(this);
         *this.input.borrow_mut() = Some(FrozenInput::start(visual, &runtime, move |outcome| {
             let Some(this) = weak_this.upgrade() else {
@@ -351,12 +380,12 @@ impl PixelRemoval {
                     let Some(run) = weak_run.upgrade() else {
                         return;
                     };
-                    let body = this
-                        .body
+                    let effects = this
+                        .effects
                         .borrow_mut()
                         .take()
-                        .expect("the effect body is consumed exactly once");
-                    match FrozenEffect::from_body(body, &this.env, texture) {
+                        .expect("the effect chain is consumed exactly once");
+                    match FrozenEffect::from_effects(effects, &this.env, texture) {
                         Some(effect) => {
                             view::add_subview(this.overlay.view(), effect.view());
                             view::set_frame(effect.view(), view::bounds(this.overlay.view()));
@@ -425,8 +454,8 @@ impl PixelInsertion {
     ) -> Option<Self> {
         let overlay = PixelOverlay::over(&host.host);
         let frame = Binding::container(frame_now(overlay.view(), &host.host, direction));
-        let body = state.body(AnyView::new(()), frame.computed());
-        let effect = LiveEffect::from_body(body, &host.content_view, overlay.view(), env)?;
+        let effects = effects_from_transition(state, frame.computed(), env)?;
+        let effect = LiveEffect::from_effects(effects, &host.content_view, overlay.view(), env)?;
         Some(Self {
             overlay,
             frame,

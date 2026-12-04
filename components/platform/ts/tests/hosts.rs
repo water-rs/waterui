@@ -15,11 +15,12 @@ use std::rc::Rc;
 use nami::Binding;
 use waterui::app::App;
 use waterui::tsx;
-use waterui_core::{AnyView, Environment};
+use waterui::window::Window;
+use waterui_core::AnyView;
 #[path = "support/host_view.rs"]
 mod host_view;
 use host_view::with_configured_runtime;
-use waterui_testing::{Style, UiBuilder, ui};
+use waterui_testing::{UiBuilder, ui};
 use waterui_ts::schema::TsProps;
 
 #[path = "support/bundle.rs"]
@@ -30,7 +31,6 @@ mod bundle;
 struct PromoProps {
     headline: String,
     unread: Binding<u32>,
-    #[ts(rename = "onDismiss")]
     on_dismiss: Box<dyn Fn()>,
 }
 
@@ -96,30 +96,23 @@ fn ts_a_host_scoped_render_installs_the_runtime_for_the_view() {
     // from nothing else.
     bundle::configure(PromoProps::CONTRACT_HASH);
     let dismissed = Rc::new(Cell::new(false));
-    // The host's environment carries its backend's theme, which the module
-    // reads its colours from; the session's theme stands in.
-    let mut environment = Environment::new();
-    hydrolysis_m3::Material3::defaults().install_tokens(&mut environment);
-    let view = with_configured_runtime(
-        &environment,
-        AnyView::new(promo(Binding::container(3), &dismissed)),
-    )
-    .unwrap_or_else(|error| panic!("installing the runtime for the view: {error}"));
-
-    // A view crosses once, so the builder hands it over exactly once.
-    let view = RefCell::new(Some(view));
-    let app = App::new(
-        move || {
-            view.borrow_mut()
-                .take()
-                .expect("the application realizes its root once")
-        },
-        environment,
-    );
     let mut app = ui()
         .theme(hydrolysis_m3::Material3::defaults())
         .viewport(320, 240)
-        .mount_app(app);
+        .mount_app(|env| {
+            let view = with_configured_runtime(
+                &env,
+                AnyView::new(promo(Binding::container(3), &dismissed)),
+            )
+            .unwrap_or_else(|error| panic!("installing the runtime for the view: {error}"));
+            // A view crosses once, so the builder hands it over exactly once.
+            let view = RefCell::new(Some(view));
+            App::new(env).window(Window::new("", move || {
+                view.borrow_mut()
+                    .take()
+                    .expect("the application realizes its root once")
+            }))
+        });
 
     app.query().label(HEADLINE).assert_exists();
     app.query().label("3 unread").assert_exists();

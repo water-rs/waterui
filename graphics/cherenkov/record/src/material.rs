@@ -36,12 +36,22 @@
 //! the backdrop as it stood where the scope paints, so no member of the
 //! scope — in any class — sees another; a group of its own samples it as
 //! it stood at its member.
+//!
+//! Inside a scope, a material whose shader has a [`ContainerRecipe`]
+//! registered joins the group keyed by the scope, the shader and the
+//! canvas instead, whatever class it recorded: the recipe resolves the
+//! group's capture class from all its members, and each member's effect
+//! within the group. Any other material keeps the class key.
 
+use std::collections::hash_map::Entry;
 use std::num::NonZeroU64;
+use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
+use waterui_contract::contract_violation;
 
-use crate::backdrop::{BackdropShaderSource, CaptureLevels, CaptureScale};
+use crate::backdrop::{BackdropShaderSource, CaptureLevels, CapturePyramid, CaptureScale};
+use crate::content_effect::ContentShaderSource;
 use crate::record::{Content, SharedLive};
 use crate::shape::ShapeData;
 use crate::style::BlendSpace;
@@ -57,6 +67,29 @@ use crate::style::BlendSpace;
 pub struct MaterialShader(u32);
 
 impl MaterialShader {
+    /// The key with raw value `raw`.
+    #[must_use]
+    pub const fn new(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    /// The key's raw value.
+    #[must_use]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+/// The key a widget theme chooses for one of its content effect shaders.
+///
+/// The theme registers the shader's source under it in a
+/// [`MaterialRegistry`]; a surface's content effect names it there. It is
+/// engine-independent: the realizing host registers the source with every
+/// engine it attaches and maps the key to that engine's handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ContentShader(u32);
+
+impl ContentShader {
     /// The key with raw value `raw`.
     #[must_use]
     pub const fn new(raw: u32) -> Self {
@@ -105,12 +138,20 @@ pub struct MaterialCapture {
     /// ([`CaptureLevels`]): the pyramid a `backdrop_sample_level` shader
     /// reads.
     pub levels: CaptureLevels,
+    /// How the class's pyramids reduce a level into the next
+    /// ([`CapturePyramid`]): a Gaussian pyramid is the one a
+    /// `backdrop_sample_blur` shader reads.
+    pub pyramid: CapturePyramid,
     /// How the class's members form groups inside a material scope.
     pub grouping: MaterialGrouping,
-    /// The space the class's members composite their samples onto their
-    /// canvas in ([`BackdropSpec::blend_space`]): a material specified
-    /// in sRGB-encoded space composites its antialiased edge and outer
-    /// extent with [`BlendSpace::SrgbEncoded`].
+    /// The class's groups' working space ([`BackdropSpec::blend_space`]):
+    /// their captures' area mean, filters, pyramid reduction and every
+    /// `backdrop_sample*` read average premultiplied values in it — reads
+    /// still return the linear working space — and their members
+    /// composite their samples onto their canvas in it. A material
+    /// specified in sRGB-encoded space, as display glass blurs, uses
+    /// [`BlendSpace::SrgbEncoded`] for its blur and its antialiased edge
+    /// and outer extent alike.
     ///
     /// [`BackdropSpec::blend_space`]: crate::BackdropSpec::blend_space
     pub blend_space: BlendSpace,
@@ -251,6 +292,9 @@ pub struct MaterialEffect {
     ///
     /// [`BackdropOuter`]: crate::BackdropOuter
     outer: OuterExtent,
+    /// Optional member emission in straight linear Display P3 RGB plus
+    /// scalar emission strength; `[0.0; 4]` when unset.
+    emission: [f32; 4],
 }
 
 impl MaterialEffect {
@@ -260,26 +304,38 @@ impl MaterialEffect {
 
     /// An effect with `uniforms` in the shader's declared order.
     ///
-    /// # Panics
-    /// Panics, naming the violated rule, unless there are at most
-    /// [`MAX_UNIFORMS`](Self::MAX_UNIFORMS) uniforms and each is finite.
+    /// # Contract
+    /// There are at most [`MAX_UNIFORMS`](Self::MAX_UNIFORMS) uniforms and
+    /// each is finite. Otherwise it is a contract violation naming the
+    /// rule: the surplus uniforms are dropped and a non-finite one becomes
+    /// zero.
     #[must_use]
-    pub fn new(uniforms: Vec<f32>) -> Self {
-        assert!(
-            uniforms.len() <= Self::MAX_UNIFORMS,
-            "a backdrop material effect carries {} uniforms; a backdrop shader takes at most {}",
-            uniforms.len(),
-            Self::MAX_UNIFORMS,
-        );
+    pub fn new(mut uniforms: Vec<f32>) -> Self {
+        if uniforms.len() > Self::MAX_UNIFORMS {
+            contract_violation!(
+                "a backdrop material effect carries {} uniforms; a backdrop shader takes at most \
+                 {}; the surplus is dropped",
+                uniforms.len(),
+                Self::MAX_UNIFORMS,
+            );
+            uniforms.truncate(Self::MAX_UNIFORMS);
+        }
         if let Some(index) = uniforms.iter().position(|u| !u.is_finite()) {
-            panic!(
-                "backdrop material uniform {index} is {}; every uniform must be finite",
+            contract_violation!(
+                "backdrop material uniform {index} is {}; every uniform must be finite; it \
+                 becomes zero",
                 uniforms[index]
             );
+            for uniform in &mut uniforms {
+                if !uniform.is_finite() {
+                    *uniform = 0.0;
+                }
+            }
         }
         Self {
             uniforms,
             outer: OuterExtent::ZERO,
+            emission: [0.0; 4],
         }
     }
 
@@ -296,7 +352,34 @@ impl MaterialEffect {
         Self {
             uniforms: self.uniforms,
             outer: extent,
+            emission: self.emission,
         }
+    }
+
+    /// Sets the member's optional emission in straight linear Display P3
+    /// RGB plus scalar emission strength (`[r, g, b, strength]`), forwarded
+    /// to [`BackdropSample::emission`](crate::BackdropSample::emission).
+    /// Defaults to `[0.0; 4]`.
+    ///
+    /// # Contract
+    /// Every entry must be finite; otherwise it is a contract violation
+    /// naming the rule and the non-finite entry becomes zero.
+    #[must_use]
+    pub fn emission(mut self, mut emission: [f32; 4]) -> Self {
+        if let Some(index) = emission.iter().position(|v| !v.is_finite()) {
+            contract_violation!(
+                "backdrop material emission channel {index} is {}; every entry must be finite; it \
+                 becomes zero",
+                emission[index]
+            );
+            for value in &mut emission {
+                if !value.is_finite() {
+                    *value = 0.0;
+                }
+            }
+        }
+        self.emission = emission;
+        self
     }
 
     /// The uniforms the effect was made with, in the shader's declared
@@ -312,6 +395,14 @@ impl MaterialEffect {
     #[must_use]
     pub const fn outer_extent(&self) -> OuterExtent {
         self.outer
+    }
+
+    /// The member's emission (`[r, g, b, strength]` in straight linear
+    /// Display P3 plus scalar strength; `[0.0; 4]` unless
+    /// [`emission`](Self::emission) set it).
+    #[must_use]
+    pub const fn member_emission(&self) -> [f32; 4] {
+        self.emission
     }
 }
 
@@ -445,6 +536,40 @@ pub struct LayeredContent {
     pub runs: Vec<MaterialRun>,
 }
 
+/// One member of a container group, as the theme's [`ContainerRecipe`]
+/// sees it.
+///
+/// It carries the member's current shape, in its own recording's logical
+/// coordinates, and the capture class and effect it recorded for itself
+/// standing alone.
+#[derive(Clone, Copy, Debug)]
+pub struct GroupMember<'a> {
+    /// The member's current shape.
+    pub shape: &'a ShapeData,
+    /// The capture class the member recorded.
+    pub capture: CaptureClass,
+    /// The effect the member recorded.
+    pub effect: &'a MaterialEffect,
+}
+
+/// How a theme derives, from all members of a container, the terms the
+/// container's one group is drawn with (registered per shader, since the
+/// effect's uniform layout is the shader's).
+///
+/// # Contract
+/// Both methods depend on the set of members, never on their order.
+/// `capture` names a registered class whose grouping is not
+/// [`MaterialGrouping::Solo`]. `effects` returns one effect per member, in
+/// the order given.
+pub trait ContainerRecipe: core::fmt::Debug {
+    /// The capture class the group is created with; called at commit when
+    /// the group's membership or a member's recording changes.
+    fn capture(&self, members: &[GroupMember<'_>]) -> CaptureClass;
+    /// Each member's effect within the group; called whenever a member's
+    /// shape or effect changes, with no re-recording.
+    fn effects(&self, members: &[GroupMember<'_>]) -> Vec<MaterialEffect>;
+}
+
 /// The backdrop shaders and capture classes a widget theme declares, under
 /// its own keys.
 ///
@@ -455,7 +580,9 @@ pub struct LayeredContent {
 #[derive(Clone, Debug, Default)]
 pub struct MaterialRegistry {
     shaders: FxHashMap<MaterialShader, BackdropShaderSource>,
+    content_shaders: FxHashMap<ContentShader, ContentShaderSource>,
     captures: FxHashMap<CaptureClass, MaterialCapture>,
+    containers: FxHashMap<MaterialShader, Rc<dyn ContainerRecipe>>,
 }
 
 impl MaterialRegistry {
@@ -467,42 +594,108 @@ impl MaterialRegistry {
 
     /// Registers the backdrop shader `source` under `key`.
     ///
-    /// # Panics
-    /// Panics when `key` is already registered.
+    /// # Contract
+    /// A `key` registered twice is a contract violation; the first
+    /// registration stays and `source` is dropped.
     pub fn register_shader(
         &mut self,
         key: MaterialShader,
         source: BackdropShaderSource,
     ) -> &mut Self {
-        let previous = self.shaders.insert(key, source);
-        assert!(
-            previous.is_none(),
-            "backdrop material shader {key:?} is registered twice"
-        );
+        match self.shaders.entry(key) {
+            Entry::Vacant(slot) => {
+                slot.insert(source);
+            }
+            Entry::Occupied(_) => contract_violation!(
+                "backdrop material shader {key:?} is registered twice; the first registration \
+                 stays"
+            ),
+        }
+        self
+    }
+
+    /// Registers the content effect shader `source` under `key`.
+    ///
+    /// # Contract
+    /// A `key` registered twice is a contract violation; the first
+    /// registration stays and `source` is dropped.
+    pub fn register_content_shader(
+        &mut self,
+        key: ContentShader,
+        source: ContentShaderSource,
+    ) -> &mut Self {
+        match self.content_shaders.entry(key) {
+            Entry::Vacant(slot) => {
+                slot.insert(source);
+            }
+            Entry::Occupied(_) => contract_violation!(
+                "content effect shader {key:?} is registered twice; the first registration stays"
+            ),
+        }
         self
     }
 
     /// Registers the capture class `capture` under `key`.
     ///
-    /// # Panics
-    /// Panics when `key` is already registered.
+    /// # Contract
+    /// A `key` registered twice is a contract violation; the first
+    /// registration stays and `capture` is dropped.
     pub fn register_capture_class(
         &mut self,
         key: CaptureClass,
         capture: MaterialCapture,
     ) -> &mut Self {
-        let previous = self.captures.insert(key, capture);
-        assert!(
-            previous.is_none(),
-            "backdrop material capture class {key:?} is registered twice"
-        );
+        match self.captures.entry(key) {
+            Entry::Vacant(slot) => {
+                slot.insert(capture);
+            }
+            Entry::Occupied(_) => contract_violation!(
+                "backdrop material capture class {key:?} is registered twice; the first \
+                 registration stays"
+            ),
+        }
         self
+    }
+
+    /// Registers the container `recipe` for the members whose material
+    /// runs `shader`.
+    ///
+    /// # Contract
+    /// A `shader` registered twice is a contract violation; the first
+    /// registration stays and `recipe` is dropped.
+    pub fn register_container_recipe(
+        &mut self,
+        shader: MaterialShader,
+        recipe: impl ContainerRecipe + 'static,
+    ) -> &mut Self {
+        match self.containers.entry(shader) {
+            Entry::Vacant(slot) => {
+                slot.insert(Rc::new(recipe));
+            }
+            Entry::Occupied(_) => contract_violation!(
+                "backdrop material container recipe for shader {shader:?} is registered twice; \
+                 the first registration stays"
+            ),
+        }
+        self
+    }
+
+    /// The container recipe registered for `shader`.
+    #[must_use]
+    pub fn container_recipe(&self, shader: MaterialShader) -> Option<&dyn ContainerRecipe> {
+        self.containers.get(&shader).map(Rc::as_ref)
     }
 
     /// The shader source registered under `key`.
     #[must_use]
     pub fn shader(&self, key: MaterialShader) -> Option<&BackdropShaderSource> {
         self.shaders.get(&key)
+    }
+
+    /// The content effect shader source registered under `key`.
+    #[must_use]
+    pub fn content_shader(&self, key: ContentShader) -> Option<&ContentShaderSource> {
+        self.content_shaders.get(&key)
     }
 
     /// The capture parameters registered under `key`.
@@ -516,6 +709,13 @@ impl MaterialRegistry {
         self.shaders.iter().map(|(key, source)| (*key, source))
     }
 
+    /// Every registered content effect shader, in no particular order.
+    pub fn content_shaders(&self) -> impl Iterator<Item = (ContentShader, &ContentShaderSource)> {
+        self.content_shaders
+            .iter()
+            .map(|(key, source)| (*key, source))
+    }
+
     /// Every registered capture class, in no particular order.
     pub fn capture_classes(&self) -> impl Iterator<Item = (CaptureClass, &MaterialCapture)> {
         self.captures.iter().map(|(key, capture)| (*key, capture))
@@ -524,7 +724,10 @@ impl MaterialRegistry {
     /// Whether nothing is registered.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.shaders.is_empty() && self.captures.is_empty()
+        self.shaders.is_empty()
+            && self.content_shaders.is_empty()
+            && self.captures.is_empty()
+            && self.containers.is_empty()
     }
 }
 
@@ -761,58 +964,92 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "opened with `Content::record_layered`")]
-    fn a_material_in_a_plain_recording_panics() {
-        let _ = Content::record(&LayoutSize::new(), |r| material(r, 0.));
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "opened with `Content::record_layered`")
+    )]
+    fn a_material_in_a_plain_recording_is_dropped() {
+        let mut content = Content::record(&LayoutSize::new(), |r| {
+            r.fill(Rect::new(0., 0., 1., 1.), white());
+            material(r, 0.);
+        });
+        assert_eq!(fills(&mut content), [Rect::new(0., 0., 1., 1.)]);
     }
 
-    fn layered(body: impl FnOnce(&mut Recorder)) {
-        let _ = Content::record_layered(&LayoutSize::new(), MaterialScope::SOLO, body);
+    /// The runs a layered recording split into: one per material.
+    fn layered(body: impl FnOnce(&mut Recorder)) -> usize {
+        let LayeredContent { runs, .. } =
+            Content::record_layered(&LayoutSize::new(), MaterialScope::SOLO, body);
+        runs.len()
     }
 
     #[test]
-    #[should_panic(expected = "outside every clip, transform and group scope")]
-    fn a_material_inside_a_clip_panics() {
-        layered(|r| r.clip(Rect::new(0., 0., 5., 5.), |r| material(r, 0.)));
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "outside every clip, transform and group scope")
+    )]
+    fn a_material_inside_a_clip_is_dropped() {
+        assert_eq!(
+            layered(|r| r.clip(Rect::new(0., 0., 5., 5.), |r| material(r, 0.))),
+            0
+        );
     }
 
     #[test]
-    #[should_panic(expected = "outside every clip, transform and group scope")]
-    fn a_material_inside_a_transform_panics() {
-        layered(|r| r.transform(Affine::IDENTITY, |r| material(r, 0.)));
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "outside every clip, transform and group scope")
+    )]
+    fn a_material_inside_a_transform_is_dropped() {
+        assert_eq!(
+            layered(|r| r.transform(Affine::IDENTITY, |r| material(r, 0.))),
+            0
+        );
     }
 
     #[test]
-    #[should_panic(expected = "outside every clip, transform and group scope")]
-    fn a_material_inside_a_group_panics() {
-        layered(|r| r.group(Group::default(), |r| material(r, 0.)));
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "outside every clip, transform and group scope")
+    )]
+    fn a_material_inside_a_group_is_dropped() {
+        assert_eq!(
+            layered(|r| r.group(Group::default(), |r| material(r, 0.))),
+            0
+        );
     }
 
     #[test]
     fn a_material_after_a_closed_scope_is_top_level() {
-        layered(|r| {
+        let runs = layered(|r| {
             r.clip(Rect::new(0., 0., 5., 5.), |r| {
                 r.fill(Circle::new((1., 1.), 1.), white());
             });
             material(r, 0.);
         });
+        assert_eq!(runs, 1);
     }
 
     #[test]
-    #[should_panic(expected = "a backdrop shader takes at most 64")]
-    fn an_effect_with_more_than_64_uniforms_panics() {
-        let _ = MaterialEffect::new(vec![0.; 65]);
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "a backdrop shader takes at most 64")
+    )]
+    fn an_effect_with_more_than_64_uniforms_drops_the_surplus() {
+        let effect = MaterialEffect::new(vec![0.5; 65]);
+        assert_eq!(effect, MaterialEffect::new(vec![0.5; 64]));
     }
 
     #[test]
-    #[should_panic(expected = "uniform 1 is NaN")]
-    fn an_effect_with_a_non_finite_uniform_panics() {
-        let _ = MaterialEffect::new(vec![0., f32::NAN]);
+    #[cfg_attr(debug_assertions, should_panic(expected = "uniform 1 is NaN"))]
+    fn an_effect_with_a_non_finite_uniform_zeroes_it() {
+        let effect = MaterialEffect::new(vec![0.5, f32::NAN, f32::INFINITY]);
+        assert_eq!(effect, MaterialEffect::new(vec![0.5, 0., 0.]));
     }
 
     #[test]
-    #[should_panic(expected = "uniform 0 is inf")]
-    fn a_non_finite_uniform_change_panics_in_its_signal_map() {
+    #[cfg_attr(debug_assertions, should_panic(expected = "uniform 0 is inf"))]
+    fn a_non_finite_uniform_change_zeroes_it_in_its_signal_map() {
         let gain = binding(1.0_f32);
         let LayeredContent { runs, .. } =
             Content::record_layered(&LayoutSize::new(), MaterialScope::SOLO, |r| {
@@ -830,31 +1067,119 @@ mod tests {
             .material
             .effect()
             .clone();
-        let (_, _guard) = effect.watch(|_| {});
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let (_, _guard) = effect.watch({
+            let seen = Rc::clone(&seen);
+            move |context| seen.borrow_mut().push(context.into_value())
+        });
         gain.set(f32::INFINITY);
+        assert_eq!(*seen.borrow(), [MaterialEffect::new(vec![0.])]);
     }
 
     #[test]
-    #[should_panic(expected = "shader MaterialShader(1) is registered twice")]
-    fn a_duplicate_shader_key_panics() {
-        let source = || BackdropShaderSource::wgsl("");
-        MaterialRegistry::new()
-            .register_shader(GLASS, source())
-            .register_shader(GLASS, source());
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "shader MaterialShader(1) is registered twice")
+    )]
+    fn a_duplicate_shader_key_keeps_the_first_registration() {
+        let mut registry = MaterialRegistry::new();
+        registry
+            .register_shader(GLASS, BackdropShaderSource::wgsl("first"))
+            .register_shader(GLASS, BackdropShaderSource::wgsl("second"));
+        let kept = registry.shader(GLASS).expect("registered");
+        assert_eq!(kept.source, "first");
     }
 
     #[test]
-    #[should_panic(expected = "capture class CaptureClass(7) is registered twice")]
-    fn a_duplicate_capture_class_key_panics() {
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "capture class CaptureClass(7) is registered twice")
+    )]
+    fn a_duplicate_capture_class_key_keeps_the_first_registration() {
         let capture = MaterialCapture {
             scale: CaptureScale::FULL,
             levels: CaptureLevels::ONE,
+            pyramid: CapturePyramid::Box,
             grouping: MaterialGrouping::Shared,
             blend_space: BlendSpace::Linear,
         };
-        MaterialRegistry::new()
+        let other = MaterialCapture {
+            grouping: MaterialGrouping::Solo,
+            ..capture
+        };
+        let mut registry = MaterialRegistry::new();
+        registry
             .register_capture_class(CHROME, capture)
-            .register_capture_class(CHROME, capture);
+            .register_capture_class(CHROME, other);
+        assert_eq!(registry.capture_class(CHROME), Some(&capture));
+    }
+
+    /// A recipe that names [`CHROME`] and gives every member its index.
+    #[derive(Debug)]
+    struct IndexRecipe;
+
+    impl ContainerRecipe for IndexRecipe {
+        fn capture(&self, _: &[GroupMember<'_>]) -> CaptureClass {
+            CHROME
+        }
+
+        #[allow(clippy::cast_precision_loss)]
+        fn effects(&self, members: &[GroupMember<'_>]) -> Vec<MaterialEffect> {
+            (0..members.len())
+                .map(|index| MaterialEffect::new(vec![index as f32]))
+                .collect()
+        }
+    }
+
+    #[test]
+    fn a_container_recipe_is_found_by_its_shader() {
+        let mut registry = MaterialRegistry::new();
+        assert!(registry.container_recipe(GLASS).is_none());
+        registry.register_container_recipe(GLASS, IndexRecipe);
+        assert!(!registry.is_empty());
+        assert!(registry.container_recipe(MaterialShader::new(2)).is_none());
+        let recipe = registry.container_recipe(GLASS).expect("registered");
+        let shape = ShapeData::Rect(Rect::new(0., 0., 1., 1.));
+        let effect = MaterialEffect::default();
+        let members = [GroupMember {
+            shape: &shape,
+            capture: CaptureClass::new(1),
+            effect: &effect,
+        }; 2];
+        assert_eq!(recipe.capture(&members), CHROME);
+        assert_eq!(
+            recipe.effects(&members),
+            [MaterialEffect::new(vec![0.]), MaterialEffect::new(vec![1.])]
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(
+            expected = "container recipe for shader MaterialShader(1) is registered twice"
+        )
+    )]
+    fn a_duplicate_container_recipe_keeps_the_first_registration() {
+        #[derive(Debug)]
+        struct Other;
+
+        impl ContainerRecipe for Other {
+            fn capture(&self, _: &[GroupMember<'_>]) -> CaptureClass {
+                CaptureClass::new(9)
+            }
+
+            fn effects(&self, _: &[GroupMember<'_>]) -> Vec<MaterialEffect> {
+                Vec::new()
+            }
+        }
+
+        let mut registry = MaterialRegistry::new();
+        registry
+            .register_container_recipe(GLASS, IndexRecipe)
+            .register_container_recipe(GLASS, Other);
+        let recipe = registry.container_recipe(GLASS).expect("registered");
+        assert_eq!(recipe.capture(&[]), CHROME);
     }
 
     #[test]
@@ -862,6 +1187,7 @@ mod tests {
         let capture = MaterialCapture {
             scale: CaptureScale::new(0.25).expect("in range"),
             levels: CaptureLevels::new(3).expect("in range"),
+            pyramid: CapturePyramid::Gaussian,
             grouping: MaterialGrouping::Solo,
             blend_space: BlendSpace::SrgbEncoded,
         };
@@ -880,5 +1206,32 @@ mod tests {
         assert_eq!(registry.capture_class(CaptureClass::new(8)), None);
         assert_eq!(registry.shaders().count(), 1);
         assert_eq!(registry.capture_classes().count(), 1);
+    }
+
+    #[test]
+    fn emission_defaults_to_zero_and_survives_builder_order() {
+        let default = MaterialEffect::new(vec![1.0]);
+        assert_eq!(default.member_emission(), [0.0; 4]);
+
+        let outer = OuterExtent::new(4.0).expect("finite");
+        let a = MaterialEffect::new(vec![1.0])
+            .emission([0.25, 0.5, 0.75, 1.0])
+            .outer(outer);
+        let b = MaterialEffect::new(vec![1.0])
+            .outer(outer)
+            .emission([0.25, 0.5, 0.75, 1.0]);
+        assert_eq!(a, b);
+        assert_eq!(a.member_emission(), [0.25, 0.5, 0.75, 1.0]);
+        assert_eq!(a.outer_extent(), outer);
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "backdrop material emission channel 1 is NaN")
+    )]
+    fn non_finite_emission_zeroes_it() {
+        let effect = MaterialEffect::new(vec![]).emission([0.5, f32::NAN, f32::INFINITY, 1.0]);
+        assert_eq!(effect.member_emission(), [0.5, 0.0, 0.0, 1.0]);
     }
 }

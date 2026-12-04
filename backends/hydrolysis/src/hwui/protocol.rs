@@ -8,8 +8,7 @@
 //! replayer reads floats in bulk.
 //!
 //! The Kotlin constants (`Protocol.kt` under `android/hwui/build/`) are
-//! generated from this file and `text/wire.rs` by the `hwui::kotlin` test,
-//! which Gradle runs with the contract scenes. A fixed-size op's payload length must equal its [`Op::fixed_words`];
+//! generated from this file and `text/constants.rs` by the Cargo build. A fixed-size op's payload length must equal its [`Op::fixed_words`];
 //! a variable op's length must equal what its counts imply. The decoder fails
 //! on any mismatch and on an unknown opcode. Any change here bumps
 //! `JNI_SCHEMA` on both sides.
@@ -112,6 +111,10 @@ pub enum Op {
     Mesh = 0x020C,
     /// `node`. Draws a child node.
     DrawNode = 0x020D,
+    /// `layout`, a [`MATRIX_WORDS`] matrix, `color` as a `ColorLong`: draws
+    /// a platform text layout with its default-coloured runs in `color`;
+    /// runs the text styled with their own colour keep it.
+    PaintedText = 0x020E,
 
     /// `path, fill_type` ([`fill_type`]), `verb_count, point_count`, then
     /// the verbs ([`verb`]) one to a word and `2 × point_count` coordinates.
@@ -146,9 +149,9 @@ pub enum Op {
 }
 
 impl Op {
+    code_metadata! {
     /// Every opcode, in code order.
-    #[cfg(test)]
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 37] = [
         Self::CreateNode,
         Self::ReleaseNode,
         Self::SetPosition,
@@ -173,6 +176,7 @@ impl Op {
         Self::Image,
         Self::Mesh,
         Self::DrawNode,
+        Self::PaintedText,
         Self::DefinePath,
         Self::ReleasePath,
         Self::DefineShader,
@@ -186,6 +190,7 @@ impl Op {
         Self::DefineEffect,
         Self::HostOrder,
     ];
+    }
 
     /// The wire code.
     #[must_use]
@@ -217,6 +222,7 @@ impl Op {
             Self::SetClip => 7,
             Self::Concat => MATRIX_WORDS,
             Self::Text => 1 + MATRIX_WORDS,
+            Self::PaintedText => 3 + MATRIX_WORDS,
             Self::SetTransform => 1 + TRANSFORM_VALUES,
             Self::BindPlatformView => 17,
             Self::Fill => SHAPE_WORDS + PAINT_WORDS,
@@ -257,6 +263,7 @@ impl Op {
             Self::Shadow => "Shadow",
             Self::Glyphs => "Glyphs",
             Self::Text => "Text",
+            Self::PaintedText => "PaintedText",
             Self::Image => "Image",
             Self::Mesh => "Mesh",
             Self::DrawNode => "DrawNode",

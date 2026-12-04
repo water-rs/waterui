@@ -3,14 +3,16 @@
 use alloc::{vec, vec::Vec};
 use nami::{Computed, Signal, SignalExt, collection::Collection};
 use waterui_core::{
-    AnyView, IntoSignalF32, View, env::with, id::Identifiable, layout::LayoutInvalidationCallback,
-    view::TupleViews, views::ForEach,
+    Environment, View, env::with, layout::LayoutInvalidationCallback, view::ViewSequence,
+    views::ForEach,
 };
+use waterui_signal::IntoSignalF32;
 
 use crate::{
     HorizontalAlignment, Layout, LayoutError, LazyContainer, PlacedSubview, PlacementInput, Point,
     ProposalSize, Rect, Size, StretchAxis, SubView, SubviewPlacement, UnitPoint,
     container::FixedContainer,
+    scroll::Axis as ScrollAxis,
     stack::{
         Axis,
         distribute::{
@@ -35,6 +37,7 @@ impl Default for VStackLayout {
     fn default() -> Self {
         Self {
             alignment: HorizontalAlignment::default(),
+            // Frozen default stack spacing from docs/layout-spec.md (§4.1).
             spacing: Computed::constant(10.0),
         }
     }
@@ -268,23 +271,34 @@ impl Layout for VStackLayout {
 pub struct VStack<C> {
     layout: VStackLayout,
     contents: C,
+    virtualize_axes: Option<ScrollAxis>,
 }
 
-impl<C: TupleViews> VStack<(C,)> {
+impl<C: ViewSequence> VStack<(C,)> {
     /// Creates a vertical stack with the provided alignment, spacing, and
     /// children.
-    pub fn new(alignment: HorizontalAlignment, spacing: f32, contents: C) -> Self {
+    ///
+    /// Accepts the same alignment tokens ([`Leading`](crate::Leading),
+    /// [`Center`](crate::Center), [`Trailing`](crate::Trailing)) as
+    /// [`VStack::alignment`], and any numeric literal or `f32` signal accepted
+    /// by [`VStack::spacing`].
+    pub fn new(
+        alignment: impl Into<HorizontalAlignment>,
+        spacing: impl IntoSignalF32,
+        contents: C,
+    ) -> Self {
         Self {
             layout: VStackLayout {
-                alignment,
-                spacing: Computed::constant(spacing),
+                alignment: alignment.into(),
+                spacing: spacing.into_signal_f32().computed(),
             },
             contents: (contents,),
+            virtualize_axes: None,
         }
     }
 }
 
-crate::stack::impl_stack_for_each!(VStack, VStackLayout);
+crate::stack::impl_stack_for_each!(VStack, VStackLayout, Some(ScrollAxis::Vertical));
 
 impl<C> VStack<C> {
     /// Sets the horizontal alignment for children in the stack — a
@@ -307,64 +321,62 @@ impl<C> VStack<C> {
     /// Accepts any numeric literal or signal of `f32`. Signal changes invalidate
     /// only this stack's layout.
     #[must_use]
-    pub fn spacing(mut self, spacing: impl IntoSignalF32 + 'static) -> Self {
+    pub fn spacing(mut self, spacing: impl IntoSignalF32) -> Self {
         self.layout.spacing = spacing.into_signal_f32().computed();
         self
     }
 }
 
-impl<V> FromIterator<V> for VStack<(Vec<AnyView>,)>
+impl<V> FromIterator<V> for VStack<(Vec<V>,)>
 where
     V: View,
 {
     fn from_iter<T: IntoIterator<Item = V>>(iter: T) -> Self {
-        let contents = iter.into_iter().map(AnyView::new).collect::<Vec<_>>();
-        Self::new(HorizontalAlignment::default(), 10.0, contents)
+        let contents = iter.into_iter().collect::<Vec<_>>();
+        Self {
+            layout: VStackLayout::default(),
+            contents: (contents,),
+            virtualize_axes: None,
+        }
     }
 }
 
 /// Convenience constructor that centres children and uses the default spacing.
-pub fn vstack<C: TupleViews>(contents: C) -> VStack<(C,)> {
-    VStack::new(HorizontalAlignment::Center, 10.0, contents)
+pub fn vstack<C: ViewSequence>(contents: C) -> VStack<(C,)> {
+    VStack {
+        layout: VStackLayout::default(),
+        contents: (contents,),
+        virtualize_axes: None,
+    }
 }
 
 impl<C, F, V> View for VStack<ForEach<C, F, V>>
 where
     C: Collection + Clone,
-    C::Item: Identifiable + Clone,
+    C::Item: Clone,
     F: 'static + Fn(C::Item) -> V,
     V: View,
 {
-    fn body(self, _env: &waterui_core::Environment) -> impl View {
+    fn body(self, env: &Environment) -> impl View {
+        let virtualize_axes = self.virtualize_axes.and_then(|axes| {
+            env.get::<ScrollAxis>()
+                .and_then(|scroll_axis| scroll_axis.intersect(axes))
+        });
         // Inject the vertical axis into the container
         with(
-            LazyContainer::new(self.layout, self.contents),
+            LazyContainer::new(self.layout, self.contents).virtualize(virtualize_axes),
             Axis::Vertical,
         )
     }
-
-    /// Resolves to `LazyContainer`, which cannot enumerate children without
-    /// materializing them and answers its layout's axis over an empty child
-    /// set — matching `LazyContainer::stretch_axis`.
-    fn stretch_axis(&self) -> StretchAxis {
-        self.layout.stretch_axis(&[])
-    }
 }
 
-impl<C: TupleViews + 'static> View for VStack<(C,)> {
+impl<C: ViewSequence + 'static> View for VStack<(C,)> {
     fn body(self, _env: &waterui_core::Environment) -> impl View {
         // Inject the vertical axis into the container
         with(
             FixedContainer::new(self.layout, self.contents.0),
             Axis::Vertical,
         )
-    }
-
-    /// Resolves to `FixedContainer` over the same layout and children;
-    /// reports what that container would — matching `FixedContainer`'s
-    /// `View::stretch_axis`.
-    fn stretch_axis(&self) -> StretchAxis {
-        self.layout.stretch_axis(&self.contents.0.stretch_axes())
     }
 }
 
@@ -400,10 +412,7 @@ mod tests {
 
     #[test]
     fn test_vstack_size_two_children() {
-        let layout = VStackLayout {
-            alignment: HorizontalAlignment::Center,
-            spacing: Computed::constant(10.0),
-        };
+        let layout = VStackLayout::default();
 
         let mut child1 = MockSubView {
             size: Size::new(100.0, 30.0),
@@ -541,10 +550,7 @@ mod tests {
     #[test]
     fn a_cross_filling_child_still_sets_the_column_width() {
         // TextField-like component: stretches horizontally but has fixed height
-        let layout = VStackLayout {
-            alignment: HorizontalAlignment::Center,
-            spacing: Computed::constant(10.0),
-        };
+        let layout = VStackLayout::default();
 
         let mut label = MockSubView {
             size: Size::new(50.0, 20.0),
@@ -579,10 +585,7 @@ mod tests {
     /// are the same question about the same children.
     #[test]
     fn a_column_reports_its_widest_child_however_it_is_asked() {
-        let layout = VStackLayout {
-            alignment: HorizontalAlignment::Center,
-            spacing: Computed::constant(10.0),
-        };
+        let layout = VStackLayout::default();
 
         let mut label = MockSubView {
             size: Size::new(50.0, 20.0),
@@ -679,5 +682,18 @@ mod tests {
             "the middle row reported a 50pt floor, got {}",
             placements[1].frame.height()
         );
+    }
+
+    #[test]
+    fn constructor_accepts_alignment_token_and_signal_spacing() {
+        use crate::Leading;
+        use nami::Binding;
+
+        let spacing = Binding::f32(6.0);
+        let stack = VStack::new(Leading, spacing.clone(), ((), ()));
+        assert_eq!(stack.layout.alignment, HorizontalAlignment::Leading);
+        assert_eq!(stack.layout.spacing.snapshot(), 6.0);
+        spacing.set(14.0);
+        assert_eq!(stack.layout.spacing.snapshot(), 14.0);
     }
 }

@@ -3,20 +3,22 @@
 //! This crate provides the `text!` macro for internationalized text.
 //! The macro loads translation files from the `i18n/` folder at compile time.
 
-use std::collections::BTreeMap;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
-use toml::value::Table;
+use std::result::Result as StdResult;
 
+use icu_locale_core::{LanguageIdentifier, Locale as IcuLocale};
 use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::quote;
 use syn::parse::{Parse, ParseStream};
 use syn::{Expr, Ident, LitStr, Result, Token};
+use waterui_locale_parser::{
+    DualPluralForms, PluralCategory, PluralForms, TranslationFile, TranslationValue,
+};
 
-const VALID_PLURAL_FIELDS: &[&str] = &["zero", "one", "two", "few", "many", "other"];
-const VALID_DUAL_PLURAL_FIELDS: &[&str] = &["one_one", "one_other", "other_one", "other_other"];
 const PLACEHOLDER_RULE: &str = "placeholders are bare identifiers (`{count}`), optionally with a format spec (`{blur:.1}`) or a plural marker (`{#count}`), and an expression is bound with `name = expr`";
 
 fn waterui_crate_path() -> std::result::Result<TokenStream2, TokenStream2> {
@@ -60,49 +62,11 @@ fn current_package_name() -> Option<String> {
     std::env::var("CARGO_PKG_NAME").ok()
 }
 
-/// Parsed translation value from TOML
-#[derive(Debug, Clone)]
-enum TranslationValue {
-    Simple(String),
-    Plural {
-        zero: Option<String>,
-        one: Option<String>,
-        two: Option<String>,
-        few: Option<String>,
-        many: Option<String>,
-        other: String,
-    },
-    DualPlural {
-        one_one: Option<String>,
-        one_other: Option<String>,
-        other_one: Option<String>,
-        other_other: String,
-    },
-}
-
-#[derive(Clone, Copy)]
-struct PluralFormsRef<'a> {
-    zero: Option<&'a String>,
-    one: Option<&'a String>,
-    two: Option<&'a String>,
-    few: Option<&'a String>,
-    many: Option<&'a String>,
-    other: &'a str,
-}
-
-#[derive(Clone, Copy)]
-struct DualPluralFormsRef<'a> {
-    one_one: Option<&'a String>,
-    one_other: Option<&'a String>,
-    other_one: Option<&'a String>,
-    other_other: &'a str,
-}
-
-/// All translations loaded from i18n folder
+/// All translations loaded from i18n folder.
 #[derive(Debug, Default)]
 struct TranslationBundle {
-    /// Map of locale code -> (key -> value)
-    locales: BTreeMap<String, BTreeMap<String, TranslationValue>>,
+    /// Map of canonical locale tag -> (parsed identifier, parsed translation file).
+    locales: BTreeMap<String, (LanguageIdentifier, TranslationFile)>,
     /// Translation files loaded from disk (used for build invalidation tracking).
     tracked_files: Vec<PathBuf>,
 }
@@ -126,6 +90,10 @@ impl TranslationBundle {
                 PathBuf::from,
             );
 
+        Self::load_from_dir(&i18n_path)
+    }
+
+    fn load_from_dir(i18n_path: &Path) -> StdResult<Self, String> {
         let mut bundle = Self::default();
 
         if !i18n_path.exists() {
@@ -133,7 +101,7 @@ impl TranslationBundle {
         }
 
         // Load all .toml files in i18n/
-        let entries = std::fs::read_dir(&i18n_path).map_err(|err| {
+        let entries = fs::read_dir(i18n_path).map_err(|err| {
             format!(
                 "Failed to read i18n directory '{}': {err}",
                 i18n_path.display()
@@ -150,130 +118,24 @@ impl TranslationBundle {
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .ok_or_else(|| format!("Invalid locale filename '{}'", path.display()))?;
+            let parsed_locale = stem.parse::<IcuLocale>().map_err(|err| {
+                format!(
+                    "Invalid BCP-47 locale tag '{stem}' in '{}': {err}",
+                    path.display()
+                )
+            })?;
             let content = std::fs::read_to_string(&path)
                 .map_err(|err| format!("Failed to read '{}': {err}", path.display()))?;
-            let translations = Self::parse_toml(&content, &path)?;
+            let translations = TranslationFile::parse_named(&content, &path.display().to_string())
+                .map_err(|err| err.to_string())?;
 
-            bundle.locales.insert(stem.to_string(), translations);
+            bundle
+                .locales
+                .insert(stem.to_string(), (parsed_locale.id, translations));
             bundle.tracked_files.push(path);
         }
 
         Ok(bundle)
-    }
-
-    fn parse_plural_field(
-        table: &Table,
-        key: &str,
-        source: &Path,
-        translation_key: &str,
-    ) -> std::result::Result<Option<String>, String> {
-        match table.get(key) {
-            None => Ok(None),
-            Some(toml::Value::String(value)) => Ok(Some(value.clone())),
-            Some(_) => Err(format!(
-                "Plural field '{key}' for key '{translation_key}' in '{}' must be a string",
-                source.display()
-            )),
-        }
-    }
-
-    fn parse_toml(
-        content: &str,
-        source: &Path,
-    ) -> std::result::Result<BTreeMap<String, TranslationValue>, String> {
-        let table: toml::Table = toml::from_str(content)
-            .map_err(|err| format!("Failed to parse '{}': {err}", source.display()))?;
-        let mut translations = BTreeMap::new();
-
-        for (key, value) in table {
-            let tv =
-                match value {
-                    toml::Value::String(s) => TranslationValue::Simple(s),
-                    toml::Value::Table(t) => {
-                        let is_dual_plural = t.keys().any(|field| field.contains('_'));
-                        if is_dual_plural {
-                            for field in t.keys() {
-                                if !VALID_DUAL_PLURAL_FIELDS.contains(&field.as_str()) {
-                                    return Err(format!(
-                                        "Unknown dual plural field '{}' for key '{}' in '{}'",
-                                        field,
-                                        key,
-                                        source.display()
-                                    ));
-                                }
-                            }
-
-                            let one_one = Self::parse_plural_field(&t, "one_one", source, &key)?;
-                            let one_other =
-                                Self::parse_plural_field(&t, "one_other", source, &key)?;
-                            let other_one =
-                                Self::parse_plural_field(&t, "other_one", source, &key)?;
-                            let other_other =
-                            Self::parse_plural_field(&t, "other_other", source, &key)?
-                                .filter(|s| !s.trim().is_empty())
-                                .ok_or_else(|| {
-                                    format!(
-                                "Dual plural key '{}' in '{}' must define non-empty 'other_other'",
-                                key,
-                                source.display()
-                            )
-                                })?;
-
-                            TranslationValue::DualPlural {
-                                one_one,
-                                one_other,
-                                other_one,
-                                other_other,
-                            }
-                        } else {
-                            for field in t.keys() {
-                                if !VALID_PLURAL_FIELDS.contains(&field.as_str()) {
-                                    return Err(format!(
-                                        "Unknown plural field '{}' for key '{}' in '{}'",
-                                        field,
-                                        key,
-                                        source.display()
-                                    ));
-                                }
-                            }
-
-                            let zero = Self::parse_plural_field(&t, "zero", source, &key)?;
-                            let one = Self::parse_plural_field(&t, "one", source, &key)?;
-                            let two = Self::parse_plural_field(&t, "two", source, &key)?;
-                            let few = Self::parse_plural_field(&t, "few", source, &key)?;
-                            let many = Self::parse_plural_field(&t, "many", source, &key)?;
-                            let other = Self::parse_plural_field(&t, "other", source, &key)?
-                                .filter(|s| !s.trim().is_empty())
-                                .ok_or_else(|| {
-                                    format!(
-                                        "Plural key '{}' in '{}' must define non-empty 'other'",
-                                        key,
-                                        source.display()
-                                    )
-                                })?;
-
-                            TranslationValue::Plural {
-                                zero,
-                                one,
-                                two,
-                                few,
-                                many,
-                                other,
-                            }
-                        }
-                    }
-                    _ => {
-                        return Err(format!(
-                            "Invalid translation value type for key '{}' in '{}'",
-                            key,
-                            source.display()
-                        ));
-                    }
-                };
-            translations.insert(key, tv);
-        }
-
-        Ok(translations)
     }
 }
 
@@ -467,13 +329,9 @@ fn build_format_signal(
     idents: &[Ident],
 ) -> TokenStream2 {
     let locale_ident = unique_ident("__waterui_format_locale", idents);
-    let bindings = idents.iter().map(|ident| {
-        quote! {
-            let #ident = #waterui::locale::LocalizedArgument::new(&#ident, &#locale_ident);
-        }
-    });
+    let bindings = localized_argument_bindings(waterui, idents, &locale_ident);
     let body = quote! {
-        #(#bindings)*
+        #bindings
         #waterui::reactive::__alloc::format!(#format_str)
     };
     let signal = build_signal_map(waterui, idents, &body);
@@ -489,7 +347,15 @@ fn localized_argument_bindings(
     locale_ident: &Ident,
 ) -> TokenStream2 {
     quote! {
-        #(let #idents = #waterui::locale::LocalizedArgument::new(&#idents, &#locale_ident);)*
+        #(let #idents = {
+            use #waterui::locale::{
+                __LocalizedArgFallback as _,
+                __LocalizedArgNumber as _,
+                __LocalizedArgToPrimitive as _,
+                __LocalizedArgToPrimitiveDisplay as _,
+            };
+            (&&&&#waterui::locale::__LocalizedArgProbe(&#idents)).__waterui_localized_arg(&#locale_ident)
+        };)*
     }
 }
 
@@ -519,11 +385,56 @@ fn collect_plural_names(placeholders: &[Placeholder]) -> Vec<&str> {
         .collect()
 }
 
-fn build_binding_map(bindings: &[(Ident, Expr)]) -> HashMap<String, &Expr> {
-    bindings
+fn push_syn_error(errors: &mut Option<syn::Error>, err: syn::Error) {
+    if let Some(existing) = errors.as_mut() {
+        existing.combine(err);
+    } else {
+        *errors = Some(err);
+    }
+}
+
+fn build_binding_map<'a>(
+    format_string: &str,
+    placeholders: &[Placeholder],
+    bindings: &'a [(Ident, Expr)],
+) -> Result<HashMap<String, &'a Expr>> {
+    let placeholder_names: HashSet<&str> = placeholders
         .iter()
-        .map(|(name, expr)| (name.to_string(), expr))
-        .collect()
+        .map(|placeholder| match placeholder {
+            Placeholder::Regular(name) | Placeholder::Plural(name) => name.as_str(),
+        })
+        .collect();
+
+    let mut seen = HashSet::with_capacity(bindings.len());
+    let mut map = HashMap::with_capacity(bindings.len());
+    let mut errors = None;
+
+    for (name, expr) in bindings {
+        let key = name.to_string();
+        if !seen.insert(key.clone()) {
+            push_syn_error(
+                &mut errors,
+                syn::Error::new(name.span(), format!("duplicate binding `{key}` in `text!`")),
+            );
+            continue;
+        }
+        if !placeholder_names.contains(key.as_str()) {
+            push_syn_error(
+                &mut errors,
+                syn::Error::new(
+                    name.span(),
+                    format!("`{key}` is not a placeholder in {format_string:?}"),
+                ),
+            );
+            continue;
+        }
+        map.insert(key, expr);
+    }
+
+    if let Some(err) = errors {
+        return Err(err);
+    }
+    Ok(map)
 }
 
 fn build_captures_and_idents(
@@ -579,10 +490,9 @@ fn build_locale_arms(
     plural_names: &[&str],
 ) -> Vec<TokenStream2> {
     let mut locale_arms = Vec::new();
-    for (locale_code, translations) in &bundle.locales {
+    for (locale_id, translations) in bundle.locales.values() {
         if let Some(value) = translations.get(translation_key) {
-            let arm =
-                generate_translation_arm(waterui, locale_code, value, all_idents, plural_names);
+            let arm = generate_translation_arm(waterui, locale_id, value, all_idents, plural_names);
             locale_arms.push(arm);
         }
     }
@@ -669,6 +579,14 @@ fn compile_error(message: &str) -> TokenStream2 {
     quote! { compile_error!(#message) }
 }
 
+fn syn_errors_expr(err: syn::Error) -> TokenStream2 {
+    let errors = err.into_iter().map(|error| {
+        let item = error.to_compile_error();
+        quote! { #item; }
+    });
+    quote! { { #(#errors)* } }
+}
+
 fn expand_text_macro(input: &TextInput) -> TokenStream2 {
     let waterui = match waterui_crate_path() {
         Ok(path) => path,
@@ -681,6 +599,10 @@ fn expand_text_macro(input: &TextInput) -> TokenStream2 {
         Ok(placeholders) => placeholders,
         Err(err) => return compile_error(&err),
     };
+    let binding_map = match build_binding_map(&key, &placeholders, &input.bindings) {
+        Ok(map) => map,
+        Err(err) => return syn_errors_expr(err),
+    };
 
     // Load translations at compile time
     let bundle = match TranslationBundle::load_from_manifest_dir() {
@@ -689,7 +611,6 @@ fn expand_text_macro(input: &TextInput) -> TokenStream2 {
     };
 
     let plural_names = collect_plural_names(&placeholders);
-    let binding_map = build_binding_map(&input.bindings);
     let (captures, all_idents) = build_captures_and_idents(&waterui, &placeholders, &binding_map);
     let locale_arms = build_locale_arms(
         &bundle,
@@ -745,63 +666,32 @@ fn expand_text_macro(input: &TextInput) -> TokenStream2 {
 
 fn generate_translation_arm(
     waterui: &TokenStream2,
-    locale_code: &str,
+    locale: &LanguageIdentifier,
     value: &TranslationValue,
     all_idents: &[Ident],
     plural_names: &[&str],
 ) -> TokenStream2 {
     match value {
         TranslationValue::Simple(text) => {
-            generate_simple_translation_arm(waterui, locale_code, text, all_idents)
+            generate_simple_translation_arm(waterui, locale, text, all_idents)
         }
-        TranslationValue::Plural {
-            zero,
-            one,
-            two,
-            few,
-            many,
-            other,
-        } => generate_plural_translation_arm(
-            waterui,
-            locale_code,
-            PluralFormsRef {
-                zero: zero.as_ref(),
-                one: one.as_ref(),
-                two: two.as_ref(),
-                few: few.as_ref(),
-                many: many.as_ref(),
-                other,
-            },
-            all_idents,
-            plural_names,
-        ),
-        TranslationValue::DualPlural {
-            one_one,
-            one_other,
-            other_one,
-            other_other,
-        } => generate_dual_plural_translation_arm(
-            waterui,
-            locale_code,
-            DualPluralFormsRef {
-                one_one: one_one.as_ref(),
-                one_other: one_other.as_ref(),
-                other_one: other_one.as_ref(),
-                other_other,
-            },
-            all_idents,
-            plural_names,
-        ),
+        TranslationValue::Plural(forms) => {
+            generate_plural_translation_arm(waterui, locale, forms, all_idents, plural_names)
+        }
+        TranslationValue::DualPlural(forms) => {
+            generate_dual_plural_translation_arm(waterui, locale, forms, all_idents, plural_names)
+        }
+        _ => TokenStream2::new(),
     }
 }
 
 fn generate_simple_translation_arm(
     waterui: &TokenStream2,
-    locale_code: &str,
+    locale: &LanguageIdentifier,
     text: &str,
     all_idents: &[Ident],
 ) -> TokenStream2 {
-    let condition = locale_match_condition(locale_code);
+    let condition = locale_match_condition(locale);
     let format_lit = translation_format_lit(text);
     let text_config = build_text_config_expr(waterui, &format_lit, all_idents);
     quote! {
@@ -811,10 +701,7 @@ fn generate_simple_translation_arm(
     }
 }
 
-fn locale_match_condition(locale_code: &str) -> TokenStream2 {
-    let locale = locale_code
-        .parse::<icu_locale_core::LanguageIdentifier>()
-        .unwrap_or_else(|error| panic!("invalid translation locale '{locale_code}': {error}"));
+fn locale_match_condition(locale: &LanguageIdentifier) -> TokenStream2 {
     let language = LitStr::new(locale.language.as_str(), Span::call_site());
     let script = locale
         .script
@@ -873,7 +760,7 @@ fn push_plural_category_arm(
     category_arms: &mut Vec<TokenStream2>,
     waterui: &TokenStream2,
     category: &TokenStream2,
-    text: Option<&String>,
+    text: Option<&str>,
 ) {
     if let Some(text) = text {
         let format_lit = translation_format_lit(text);
@@ -887,27 +774,27 @@ fn push_plural_category_arm(
 
 fn generate_plural_translation_arm(
     waterui: &TokenStream2,
-    locale_code: &str,
-    forms: PluralFormsRef<'_>,
+    locale: &LanguageIdentifier,
+    forms: &PluralForms,
     all_idents: &[Ident],
     plural_names: &[&str],
 ) -> TokenStream2 {
-    let condition = locale_match_condition(locale_code);
+    let condition = locale_match_condition(locale);
     let plural_var = plural_names.first().copied().unwrap_or("count");
-    let plural_ident = Ident::new(plural_var, proc_macro2::Span::call_site());
+    let plural_ident = Ident::new(plural_var, Span::call_site());
     let mut category_arms = Vec::new();
     let zero = quote! { #waterui::locale::PluralCategory::Zero };
     let one = quote! { #waterui::locale::PluralCategory::One };
     let two = quote! { #waterui::locale::PluralCategory::Two };
     let few = quote! { #waterui::locale::PluralCategory::Few };
     let many = quote! { #waterui::locale::PluralCategory::Many };
-    push_plural_category_arm(&mut category_arms, waterui, &zero, forms.zero);
-    push_plural_category_arm(&mut category_arms, waterui, &one, forms.one);
-    push_plural_category_arm(&mut category_arms, waterui, &two, forms.two);
-    push_plural_category_arm(&mut category_arms, waterui, &few, forms.few);
-    push_plural_category_arm(&mut category_arms, waterui, &many, forms.many);
+    push_plural_category_arm(&mut category_arms, waterui, &zero, forms.zero.as_deref());
+    push_plural_category_arm(&mut category_arms, waterui, &one, forms.one.as_deref());
+    push_plural_category_arm(&mut category_arms, waterui, &two, forms.two.as_deref());
+    push_plural_category_arm(&mut category_arms, waterui, &few, forms.few.as_deref());
+    push_plural_category_arm(&mut category_arms, waterui, &many, forms.many.as_deref());
 
-    let other_format_lit = translation_format_lit(forms.other);
+    let other_format_lit = translation_format_lit(&forms.other);
     let locale_ident = unique_ident("__waterui_locale_value", all_idents);
     let localized_bindings = localized_argument_bindings(waterui, all_idents, &locale_ident);
     let body = quote! {
@@ -928,55 +815,70 @@ fn generate_plural_translation_arm(
     }
 }
 
-fn optional_format_expr(
-    waterui: &TokenStream2,
-    format_lit: Option<LitStr>,
-    fallback: &LitStr,
-) -> TokenStream2 {
-    format_lit.map_or_else(
-        || quote! { #waterui::reactive::__alloc::format!(#fallback) },
-        |lit| quote! { #waterui::reactive::__alloc::format!(#lit) },
-    )
+fn plural_category_tokens(waterui: &TokenStream2, category: PluralCategory) -> TokenStream2 {
+    match category {
+        PluralCategory::Zero => quote! { #waterui::locale::PluralCategory::Zero },
+        PluralCategory::One => quote! { #waterui::locale::PluralCategory::One },
+        PluralCategory::Two => quote! { #waterui::locale::PluralCategory::Two },
+        PluralCategory::Few => quote! { #waterui::locale::PluralCategory::Few },
+        PluralCategory::Many => quote! { #waterui::locale::PluralCategory::Many },
+        PluralCategory::Other | _ => quote! { #waterui::locale::PluralCategory::Other },
+    }
 }
 
 fn generate_dual_plural_translation_arm(
     waterui: &TokenStream2,
-    locale_code: &str,
-    forms: DualPluralFormsRef<'_>,
+    locale: &LanguageIdentifier,
+    forms: &DualPluralForms,
     all_idents: &[Ident],
     plural_names: &[&str],
 ) -> TokenStream2 {
-    let condition = locale_match_condition(locale_code);
+    let condition = locale_match_condition(locale);
     let plural_var_1 = plural_names.first().copied().unwrap_or("count");
     let plural_var_2 = plural_names.get(1).copied().unwrap_or(plural_var_1);
-    let plural_ident_1 = Ident::new(plural_var_1, proc_macro2::Span::call_site());
-    let plural_ident_2 = Ident::new(plural_var_2, proc_macro2::Span::call_site());
+    let plural_ident_1 = Ident::new(plural_var_1, Span::call_site());
+    let plural_ident_2 = Ident::new(plural_var_2, Span::call_site());
 
-    let one_one_format = forms.one_one.map(|text| translation_format_lit(text));
-    let one_other_format = forms.one_other.map(|text| translation_format_lit(text));
-    let other_one_format = forms.other_one.map(|text| translation_format_lit(text));
-    let other_other_lit = translation_format_lit(forms.other_other);
+    let mut match_arms = Vec::new();
+    for ((cat1, cat2), text) in forms.iter_forms() {
+        if cat1 != PluralCategory::Other && cat2 != PluralCategory::Other {
+            let pat1 = plural_category_tokens(waterui, cat1);
+            let pat2 = plural_category_tokens(waterui, cat2);
+            let lit = translation_format_lit(text);
+            match_arms.push(quote! {
+                (#pat1, #pat2) => #waterui::reactive::__alloc::format!(#lit),
+            });
+        }
+    }
+    for ((cat1, cat2), text) in forms.iter_forms() {
+        if cat1 != PluralCategory::Other && cat2 == PluralCategory::Other {
+            let pat1 = plural_category_tokens(waterui, cat1);
+            let lit = translation_format_lit(text);
+            match_arms.push(quote! {
+                (#pat1, _) => #waterui::reactive::__alloc::format!(#lit),
+            });
+        }
+    }
+    for ((cat1, cat2), text) in forms.iter_forms() {
+        if cat1 == PluralCategory::Other && cat2 != PluralCategory::Other {
+            let pat2 = plural_category_tokens(waterui, cat2);
+            let lit = translation_format_lit(text);
+            match_arms.push(quote! {
+                (_, #pat2) => #waterui::reactive::__alloc::format!(#lit),
+            });
+        }
+    }
+
+    let other_other_lit = translation_format_lit(forms.other_other());
     let locale_ident = unique_ident("__waterui_locale_value", all_idents);
     let localized_bindings = localized_argument_bindings(waterui, all_idents, &locale_ident);
-
-    let one_one_expr = optional_format_expr(waterui, one_one_format, &other_other_lit);
-    let one_other_expr = optional_format_expr(waterui, one_other_format, &other_other_lit);
-    let other_one_expr = optional_format_expr(waterui, other_one_format, &other_other_lit);
 
     let body = quote! {
         let category_1 = #waterui::locale::select_plural(&#locale_ident, &#plural_ident_1);
         let category_2 = #waterui::locale::select_plural(&#locale_ident, &#plural_ident_2);
         #localized_bindings
         match (category_1, category_2) {
-            (#waterui::locale::PluralCategory::One, #waterui::locale::PluralCategory::One) => {
-                #one_one_expr
-            }
-            (#waterui::locale::PluralCategory::One, _) => {
-                #one_other_expr
-            }
-            (_, #waterui::locale::PluralCategory::One) => {
-                #other_one_expr
-            }
+            #(#match_arms)*
             _ => #waterui::reactive::__alloc::format!(#other_other_lit),
         }
     };
@@ -990,24 +892,21 @@ fn generate_dual_plural_translation_arm(
     }
 }
 
-/// The path the expanding crate uses to name `TranslationCatalog`.
+/// The path the expanding crate uses to name `waterui-locale` items.
 ///
-/// `TranslationCatalog` is defined in `waterui-locale` and re-exported at
-/// `waterui::locale`. Most callers have the `waterui` facade as a dependency;
-/// generated crates that stay slim and do not depend on the facade go
-/// through the component crate directly instead.
-fn translation_catalog_path() -> std::result::Result<TokenStream2, TokenStream2> {
+/// `TranslationCatalog` and `Locale` are defined in `waterui-locale` and
+/// re-exported at `waterui::locale`. Most callers have the `waterui` facade as
+/// a dependency; generated crates that stay slim and do not depend on the
+/// facade go through the component crate directly instead.
+fn locale_crate_path() -> StdResult<TokenStream2, TokenStream2> {
     if let Ok(waterui) = waterui_crate_path() {
-        return Ok(quote!(#waterui::locale::TranslationCatalog));
+        return Ok(quote!(#waterui::locale));
     }
     match crate_name("waterui-locale") {
-        Ok(FoundCrate::Itself) => {
-            let own = own_crate_path("waterui-locale");
-            Ok(quote!(#own::TranslationCatalog))
-        }
+        Ok(FoundCrate::Itself) => Ok(own_crate_path("waterui-locale")),
         Ok(FoundCrate::Name(name)) => {
             let ident = Ident::new(&name, Span::call_site());
-            Ok(quote!(::#ident::TranslationCatalog))
+            Ok(quote!(::#ident))
         }
         Err(_) => Err(quote! {
             compile_error!("`catalog!` requires the `waterui` or `waterui-locale` crate as a dependency (either may be renamed; Cargo.toml must include one).");
@@ -1022,7 +921,7 @@ pub fn catalog(input: &TokenStream) -> TokenStream {
             .into();
     }
 
-    let catalog_ty = match translation_catalog_path() {
+    let locale_mod = match locale_crate_path() {
         Ok(path) => path,
         Err(err) => return TokenStream::from(err),
     };
@@ -1041,14 +940,19 @@ pub fn catalog(input: &TokenStream) -> TokenStream {
             let path_lit = LitStr::new(path.to_str()?, Span::call_site());
             Some(quote! {
                 __catalog = __catalog
-                    .add_toml(#locale_lit, include_str!(#path_lit))
-                    .expect("catalog! generated invalid translation file");
+                    .add_toml(
+                        #locale_lit
+                            .parse::<#locale_mod::Locale>()
+                            .expect("catalog! validated BCP-47 locale tag"),
+                        include_str!(#path_lit),
+                    )
+                    .expect("catalog! validated translation file");
             })
         })
         .collect();
 
     TokenStream::from(quote! {{
-        let mut __catalog = #catalog_ty::new();
+        let mut __catalog = #locale_mod::TranslationCatalog::new();
         #(#inserts)*
         __catalog
     }})
@@ -1056,9 +960,13 @@ pub fn catalog(input: &TokenStream) -> TokenStream {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{env, fs, process};
 
-    use super::{TranslationBundle, parse_placeholders};
+    use proc_macro2::Span;
+    use syn::{Expr, Ident, parse_quote};
+    use waterui_locale_parser::TranslationFile;
+
+    use super::{TranslationBundle, build_binding_map, parse_placeholders};
 
     #[test]
     fn parse_placeholders_accepts_named_plural_spec_and_escaped_forms() {
@@ -1120,10 +1028,9 @@ mod tests {
         let content = r#"
 "I have {#count} apple" = { one = "I have {count} apple" }
 "#;
-        let source = PathBuf::from("i18n/en.toml");
-        let err = TranslationBundle::parse_toml(content, &source)
+        let err = TranslationFile::parse_named(content, "i18n/en.toml")
             .expect_err("missing 'other' should fail");
-        assert!(err.contains("must define non-empty 'other'"));
+        assert!(err.to_string().contains("must define non-empty 'other'"));
     }
 
     #[test]
@@ -1131,10 +1038,9 @@ mod tests {
         let content = r#"
 "I have {#count} apple" = { one = "I have {count} apple", manyy = "oops", other = "I have {count} apples" }
 "#;
-        let source = PathBuf::from("i18n/en.toml");
-        let err = TranslationBundle::parse_toml(content, &source)
+        let err = TranslationFile::parse_named(content, "i18n/en.toml")
             .expect_err("unknown plural field should fail");
-        assert!(err.contains("Unknown plural field"));
+        assert!(err.to_string().contains("Unknown plural field"));
     }
 
     #[test]
@@ -1142,8 +1048,7 @@ mod tests {
         let content = r#"
 "I have {#apples} apple and {#oranges} orange" = { one_one = "I have {apples} apple and {oranges} orange", one_other = "I have {apples} apple and {oranges} oranges", other_one = "I have {apples} apples and {oranges} orange", other_other = "I have {apples} apples and {oranges} oranges" }
 "#;
-        let source = PathBuf::from("i18n/en.toml");
-        let parsed = TranslationBundle::parse_toml(content, &source)
+        let parsed = TranslationFile::parse_named(content, "i18n/en.toml")
             .expect("valid dual plural should parse");
         assert!(parsed.contains_key("I have {#apples} apple and {#oranges} orange"));
     }
@@ -1153,9 +1058,143 @@ mod tests {
         let content = r#"
 "I have {#apples} apple and {#oranges} orange" = { one_one = "x", one_other = "x", other_one = "x", other_others = "x" }
 "#;
-        let source = PathBuf::from("i18n/en.toml");
-        let err = TranslationBundle::parse_toml(content, &source)
+        let err = TranslationFile::parse_named(content, "i18n/en.toml")
             .expect_err("unknown dual plural field should fail");
-        assert!(err.contains("Unknown dual plural field"));
+        assert!(err.to_string().contains("Unknown dual plural field"));
+    }
+
+    #[test]
+    fn repro_50_dual_plural_expresses_few_many() {
+        // Polish needs `few` and `many` for both counts; a dual table must accept them.
+        let content = r#"
+"{#apples} jabłko i {#oranges} pomarańcza" = { one_one = "a", one_few = "b", few_one = "c", few_few = "d", other_other = "e" }
+"#;
+        TranslationFile::parse_named(content, "i18n/pl.toml")
+            .expect("dual plural tables must be able to express CLDR few/many categories");
+    }
+
+    #[test]
+    fn generate_dual_plural_arm_emits_arbitrary_cldr_pairs_and_fallbacks() {
+        let content = r#"
+"{#apples} items and {#oranges} items" = { zero_two = "zt", one_few = "of", few_many = "fm", one_other = "oo", other_many = "om", other_other = "other" }
+"#;
+        let file = TranslationFile::parse_named(content, "i18n/ar-EG.toml")
+            .expect("dual plural categories should parse");
+        let Some(super::TranslationValue::DualPlural(forms)) =
+            file.get("{#apples} items and {#oranges} items")
+        else {
+            panic!("expected DualPlural");
+        };
+        let waterui = quote::quote!(::waterui);
+        let locale: icu_locale_core::LanguageIdentifier = "ar-EG".parse().unwrap();
+        let idents = [
+            Ident::new("apples", Span::call_site()),
+            Ident::new("oranges", Span::call_site()),
+        ];
+        let tokens = super::generate_dual_plural_translation_arm(
+            &waterui,
+            &locale,
+            forms,
+            &idents,
+            &["apples", "oranges"],
+        )
+        .to_string();
+
+        assert!(
+            tokens
+                .contains("PluralCategory :: Zero , :: waterui :: locale :: PluralCategory :: Two")
+        );
+        assert!(
+            tokens
+                .contains("PluralCategory :: One , :: waterui :: locale :: PluralCategory :: Few")
+        );
+        assert!(
+            tokens
+                .contains("PluralCategory :: Few , :: waterui :: locale :: PluralCategory :: Many")
+        );
+        assert!(tokens.contains("PluralCategory :: One , _"));
+        assert!(tokens.contains("_ , :: waterui :: locale :: PluralCategory :: Many"));
+        // Exact matches must precede wildcard fallbacks.
+        let exact_pos = tokens
+            .find("PluralCategory :: One , :: waterui :: locale :: PluralCategory :: Few")
+            .unwrap();
+        let fallback_pos = tokens.find("PluralCategory :: One , _").unwrap();
+        assert!(exact_pos < fallback_pos);
+
+        // Also cover CJK + de + en-US dual-plural files in one bundle check.
+        for tag in ["zh-CN", "ja", "ko", "de", "en-US"] {
+            let parsed = TranslationFile::parse_named(
+                r#""{#a} {#b}" = { other_other = "{a} {b}" }"#,
+                &format!("i18n/{tag}.toml"),
+            )
+            .expect("locale dual plural should parse");
+            assert!(parsed.contains_key("{#a} {#b}"));
+        }
+    }
+
+    #[test]
+    fn load_from_dir_rejects_invalid_locale_filename() {
+        let dir = env::temp_dir().join(format!("waterui-locale-invalid-tag-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp i18n dir");
+        fs::write(dir.join("not a locale!.toml"), r#"hello = "Hello""#)
+            .expect("write invalid locale file");
+
+        let err = TranslationBundle::load_from_dir(&dir)
+            .expect_err("invalid locale filename should produce an error");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(err.contains("Invalid BCP-47 locale tag 'not a locale!'"));
+    }
+
+    #[test]
+    fn build_binding_map_accepts_regular_plural_and_repeated_placeholders() {
+        let format_str = "{#count} items for {name} ({count})";
+        let placeholders = parse_placeholders(format_str).expect("valid placeholders");
+        let bindings: Vec<(Ident, Expr)> = vec![
+            (Ident::new("count", Span::call_site()), parse_quote!(42)),
+            (Ident::new("name", Span::call_site()), parse_quote!("Alice")),
+        ];
+        let map = build_binding_map(format_str, &placeholders, &bindings)
+            .expect("matching bindings should succeed");
+        assert_eq!(map.len(), 2);
+        assert!(map.contains_key("count"));
+        assert!(map.contains_key("name"));
+    }
+
+    #[test]
+    fn build_binding_map_rejects_unused_binding() {
+        let format_str = "{count} items";
+        let placeholders = parse_placeholders(format_str).expect("valid placeholders");
+        let bindings: Vec<(Ident, Expr)> = vec![(
+            Ident::new("cnt", Span::call_site()),
+            parse_quote!(files.len()),
+        )];
+        let err = build_binding_map(format_str, &placeholders, &bindings)
+            .expect_err("unused binding should fail");
+        assert_eq!(
+            err.to_string(),
+            "`cnt` is not a placeholder in \"{count} items\""
+        );
+    }
+
+    #[test]
+    fn build_binding_map_rejects_duplicate_and_unused_bindings_together() {
+        let format_str = "{count} items";
+        let placeholders = parse_placeholders(format_str).expect("valid placeholders");
+        let bindings: Vec<(Ident, Expr)> = vec![
+            (Ident::new("count", Span::call_site()), parse_quote!(1)),
+            (Ident::new("count", Span::call_site()), parse_quote!(2)),
+            (Ident::new("extra", Span::call_site()), parse_quote!(3)),
+        ];
+        let err = build_binding_map(format_str, &placeholders, &bindings)
+            .expect_err("duplicate and unused bindings should fail");
+        let messages: Vec<String> = err.into_iter().map(|e| e.to_string()).collect();
+        assert_eq!(
+            messages,
+            vec![
+                "duplicate binding `count` in `text!`".to_string(),
+                "`extra` is not a placeholder in \"{count} items\"".to_string(),
+            ]
+        );
     }
 }

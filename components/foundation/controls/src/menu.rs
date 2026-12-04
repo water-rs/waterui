@@ -1,483 +1,157 @@
 //! Semantic menu and command APIs shared by popup menus and future system chrome.
 
-use alloc::{
-    format,
-    rc::Rc,
-    string::{String, ToString},
-    vec,
-    vec::Vec,
-};
-use core::fmt;
+use alloc::{rc::Rc, vec, vec::Vec};
 
 use nami::{
     Computed, Signal, SignalExt, SignalIdentity, impl_constant,
-    signal::IntoComputed,
+    signal::IntoSignal,
     watcher::{BoxWatcherGuard, Context, WatcherGuard},
 };
 use waterui_core::Str;
-pub use waterui_core::key::NamedKey;
 use waterui_core::{
-    AnyView, Environment, View,
+    AnyView, Environment, Native, NativeView, View,
+    backend::{Backend, ChildSlot, MapSlots},
+    contract_violation,
     extract::State,
     handler::{Handler, SharedAction, shared_action},
-    interaction::Disabled,
-    key::Key,
-    layout::StretchAxis,
-    raw_view,
 };
-use waterui_icon::SystemIcon;
-use waterui_layout::Divider;
+use waterui_interaction::interaction::Disabled;
+pub use waterui_interaction::key::NamedKey;
 use waterui_locale::locale_binding;
-use waterui_text::{TextConfig, styled::StyledStr};
+use waterui_text::{IntoText, Text, TextConfig, styled::StyledStr};
 
-use crate::{
-    button::Button,
-    label::{IntoLabel, Label},
+pub use crate::shortcut::{
+    InvalidShortcutKey, Shortcut, ShortcutKey, ShortcutModifiers, ShortcutNamedKey,
 };
-
-/// Keyboard shortcut modifiers used by commands and system menus.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ShortcutModifiers {
-    flags: u8,
-}
-
-impl ShortcutModifiers {
-    const COMMAND: u8 = 1 << 0;
-    const SHIFT: u8 = 1 << 1;
-    const OPTION: u8 = 1 << 2;
-    const CONTROL: u8 = 1 << 3;
-
-    /// Returns whether the command modifier is active.
-    #[must_use]
-    pub const fn command(self) -> bool {
-        self.flags & Self::COMMAND != 0
-    }
-
-    /// Returns whether the shift modifier is active.
-    #[must_use]
-    pub const fn shift(self) -> bool {
-        self.flags & Self::SHIFT != 0
-    }
-
-    /// Returns whether the option/alt modifier is active.
-    #[must_use]
-    pub const fn option(self) -> bool {
-        self.flags & Self::OPTION != 0
-    }
-
-    /// Returns whether the control modifier is active.
-    #[must_use]
-    pub const fn control(self) -> bool {
-        self.flags & Self::CONTROL != 0
-    }
-
-    const fn inserting(mut self, flag: u8) -> Self {
-        self.flags |= flag;
-        self
-    }
-}
-
-/// The key a [`Shortcut`] fires on: one character, or a named key from the
-/// W3C `KeyboardEvent.key` vocabulary — the same [`NamedKey`] that
-/// `SurfaceInputEvent::Key` carries.
-///
-/// The variants are public so backends can match on them; constructing one
-/// directly bypasses validation — a `Named` modifier or lock key, or a
-/// `Character` control character, names a key no press reports, so build
-/// keys through the `From`/`FromStr` conversions that refuse them.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[expect(
-    clippy::exhaustive_enums,
-    reason = "backends realize each shortcut key form variant by variant; a new shortcut key form must fail their build instead of falling into a wildcard arm"
-)]
-pub enum ShortcutKey {
-    /// A key that produces one character. Letters match regardless of case;
-    /// Shift is a separate modifier.
-    Character(char),
-    /// A named key such as `Delete`, `Enter`, `F5` or `ArrowLeft`.
-    Named(NamedKey),
-}
-
-impl ShortcutKey {
-    /// Whether a key press reporting `key` fires this shortcut key. A
-    /// character matches case-insensitively, so `Shift` stays a separate
-    /// modifier rather than changing which key a chord names.
-    #[must_use]
-    pub fn matches(&self, key: &Key) -> bool {
-        match (self, key) {
-            (Self::Character(expected), Key::Character(pressed)) => {
-                let mut chars = pressed.chars();
-                chars.next().is_some_and(|pressed| {
-                    chars.next().is_none() && expected.to_lowercase().eq(pressed.to_lowercase())
-                })
-            }
-            (Self::Named(expected), Key::Named(pressed)) => expected == pressed,
-            _ => false,
-        }
-    }
-
-    /// The W3C key value of a press that fires this shortcut key.
-    #[must_use]
-    pub fn to_key(&self) -> Key {
-        match self {
-            Self::Character(character) => Key::Character(character.to_string()),
-            Self::Named(named) => Key::Named(*named),
-        }
-    }
-}
-
-/// The label a menu hint draws for a shortcut key: a letter in upper case,
-/// the space bar as `Space`, and a named key in the platform's own notation —
-/// the `⌦`/`↩`/`←` glyphs of Apple menus, the `Del`/`Enter`/`Left` text of
-/// Windows and Linux menus. A named key without a platform abbreviation
-/// shows its W3C name, which is already the label those menus print (`F5`,
-/// `Home`).
-impl fmt::Display for ShortcutKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Character(' ') => f.write_str("Space"),
-            Self::Character(character) => {
-                for upper in character.to_uppercase() {
-                    write!(f, "{upper}")?;
-                }
-                Ok(())
-            }
-            Self::Named(named) => match named_key_label(*named) {
-                Some(label) => f.write_str(label),
-                None => fmt::Display::fmt(named, f),
-            },
-        }
-    }
-}
-
-#[cfg(target_vendor = "apple")]
-const fn named_key_label(key: NamedKey) -> Option<&'static str> {
-    Some(match key {
-        NamedKey::Delete => "⌦",
-        NamedKey::Backspace => "⌫",
-        NamedKey::Enter => "↩",
-        NamedKey::Escape => "⎋",
-        NamedKey::Tab => "⇥",
-        NamedKey::ArrowUp => "↑",
-        NamedKey::ArrowDown => "↓",
-        NamedKey::ArrowLeft => "←",
-        NamedKey::ArrowRight => "→",
-        NamedKey::PageUp => "⇞",
-        NamedKey::PageDown => "⇟",
-        NamedKey::Home => "↖",
-        NamedKey::End => "↘",
-        NamedKey::Clear => "⌧",
-        _ => return None,
-    })
-}
-
-#[cfg(not(target_vendor = "apple"))]
-const fn named_key_label(key: NamedKey) -> Option<&'static str> {
-    Some(match key {
-        NamedKey::Delete => "Del",
-        NamedKey::Insert => "Ins",
-        NamedKey::Escape => "Esc",
-        NamedKey::PageUp => "PgUp",
-        NamedKey::PageDown => "PgDn",
-        NamedKey::ArrowUp => "Up",
-        NamedKey::ArrowDown => "Down",
-        NamedKey::ArrowLeft => "Left",
-        NamedKey::ArrowRight => "Right",
-        _ => return None,
-    })
-}
-
-/// Whether `key` can name a shortcut: `Unidentified` and `Dead` are reported
-/// for presses the layout could not or did not resolve, and a modifier or
-/// lock key only changes the presses around it, so a chord on any of them
-/// could never fire.
-#[expect(
-    deprecated,
-    reason = "the legacy `Hyper` and `Super` still parse from their W3C names, so they are refused \
-              like the other modifiers"
-)]
-const fn named_key_fires(key: NamedKey) -> bool {
-    !matches!(
-        key,
-        NamedKey::Unidentified
-            | NamedKey::Dead
-            | NamedKey::Alt
-            | NamedKey::AltGraph
-            | NamedKey::CapsLock
-            | NamedKey::Control
-            | NamedKey::Fn
-            | NamedKey::FnLock
-            | NamedKey::Meta
-            | NamedKey::NumLock
-            | NamedKey::ScrollLock
-            | NamedKey::Shift
-            | NamedKey::Symbol
-            | NamedKey::SymbolLock
-            | NamedKey::Hyper
-            | NamedKey::Super
-    )
-}
-
-/// The named key a control character stands for, when it has one.
-const fn named_key_for_control(character: char) -> Option<NamedKey> {
-    match character {
-        '\u{8}' => Some(NamedKey::Backspace),
-        '\t' => Some(NamedKey::Tab),
-        '\n' | '\r' => Some(NamedKey::Enter),
-        '\u{1b}' => Some(NamedKey::Escape),
-        '\u{7f}' => Some(NamedKey::Delete),
-        _ => None,
-    }
-}
-
-impl From<char> for ShortcutKey {
-    /// # Panics
-    ///
-    /// Panics on a control character: a press reports the key it stands for
-    /// as a named key (`'\t'` is `NamedKey::Tab`), never as that character.
-    fn from(character: char) -> Self {
-        assert!(
-            !character.is_control(),
-            "{character:?} is a control character, not a shortcut key: {}",
-            named_key_for_control(character).map_or_else(
-                || String::from("no key press reports it, so the shortcut could never fire"),
-                |named| format!("the key press reports it as `NamedKey::{named}`, so use that"),
-            )
-        );
-        Self::Character(character)
-    }
-}
-
-impl From<NamedKey> for ShortcutKey {
-    /// # Panics
-    ///
-    /// Panics on `NamedKey::Unidentified`, `NamedKey::Dead` and the modifier
-    /// and lock keys: a shortcut on them could never fire.
-    fn from(key: NamedKey) -> Self {
-        assert!(
-            named_key_fires(key),
-            "`NamedKey::{key}` is not a valid shortcut key: it is unidentified, dead, a modifier \
-             or a lock key, so the shortcut could never fire"
-        );
-        Self::Named(key)
-    }
-}
-
-/// Parses a single character or a W3C named key; anything else is an error.
-impl core::str::FromStr for ShortcutKey {
-    type Err = InvalidShortcutKey;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let mut chars = value.chars();
-        if let (Some(character), None) = (chars.next(), chars.next()) {
-            if character.is_control() {
-                return Err(InvalidShortcutKey::new(value.to_string()));
-            }
-            return Ok(Self::Character(character));
-        }
-        value
-            .parse::<NamedKey>()
-            .ok()
-            .filter(|key| named_key_fires(*key))
-            .map(Self::Named)
-            .ok_or_else(|| InvalidShortcutKey::new(value.to_string()))
-    }
-}
-
-/// A string that is neither a single character nor a W3C named key.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("`{0}` is neither a single character nor a W3C KeyboardEvent.key name")]
-#[non_exhaustive]
-pub struct InvalidShortcutKey(pub String);
-
-impl InvalidShortcutKey {
-    /// Rejects `key`.
-    #[must_use]
-    pub const fn new(key: String) -> Self {
-        Self(key)
-    }
-
-    /// The rejected string.
-    #[must_use]
-    pub fn key(&self) -> &str {
-        &self.0
-    }
-}
-
-/// Keyboard shortcut metadata attached to a command.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Shortcut {
-    /// The key the shortcut fires on.
-    key: ShortcutKey,
-    /// Modifier flags required alongside the key.
-    modifiers: ShortcutModifiers,
-}
-
-impl Shortcut {
-    /// The key the shortcut fires on.
-    #[must_use]
-    pub const fn key(&self) -> &ShortcutKey {
-        &self.key
-    }
-
-    /// Modifier flags required alongside the key.
-    #[must_use]
-    pub const fn modifiers(&self) -> ShortcutModifiers {
-        self.modifiers
-    }
-}
-
-impl Shortcut {
-    /// Creates a shortcut on `key` — a `char` or a [`NamedKey`].
-    ///
-    /// A backend whose platform menu cannot arm `key` — as an `AppKit` key
-    /// equivalent, a `UIKit` key command, a Win32 menu accelerator or an
-    /// Android menu shortcut character — panics when it builds the menu
-    /// item, so choose a key the target platforms' menus support.
-    #[must_use]
-    pub fn new(key: impl Into<ShortcutKey>) -> Self {
-        Self {
-            key: key.into(),
-            modifiers: ShortcutModifiers::default(),
-        }
-    }
-
-    /// Adds the command modifier.
-    #[must_use]
-    pub const fn command(mut self) -> Self {
-        self.modifiers = self.modifiers.inserting(ShortcutModifiers::COMMAND);
-        self
-    }
-
-    /// Adds the shift modifier.
-    #[must_use]
-    pub const fn shift(mut self) -> Self {
-        self.modifiers = self.modifiers.inserting(ShortcutModifiers::SHIFT);
-        self
-    }
-
-    /// Adds the option/alt modifier.
-    #[must_use]
-    pub const fn option(mut self) -> Self {
-        self.modifiers = self.modifiers.inserting(ShortcutModifiers::OPTION);
-        self
-    }
-
-    /// Adds the control modifier.
-    #[must_use]
-    pub const fn control(mut self) -> Self {
-        self.modifiers = self.modifiers.inserting(ShortcutModifiers::CONTROL);
-        self
-    }
-}
-
-/// The trailing hint a menu row draws for the shortcut — `⌃⌥⇧⌘` glyphs on
-/// Apple targets, `Ctrl+Alt+Shift+` text elsewhere, where the command
-/// modifier is control, the platform's menu accelerator. The key renders
-/// through [`ShortcutKey`]'s own `Display`, so a menu row and an
-/// application's own listing of its chords cannot disagree.
-impl fmt::Display for Shortcut {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let modifiers = self.modifiers;
-        #[cfg(target_vendor = "apple")]
-        {
-            if modifiers.control() {
-                f.write_str("⌃")?;
-            }
-            if modifiers.option() {
-                f.write_str("⌥")?;
-            }
-            if modifiers.shift() {
-                f.write_str("⇧")?;
-            }
-            if modifiers.command() {
-                f.write_str("⌘")?;
-            }
-        }
-        #[cfg(not(target_vendor = "apple"))]
-        {
-            if modifiers.control() || modifiers.command() {
-                f.write_str("Ctrl+")?;
-            }
-            if modifiers.option() {
-                f.write_str("Alt+")?;
-            }
-            if modifiers.shift() {
-                f.write_str("Shift+")?;
-            }
-        }
-        fmt::Display::fmt(&self.key, f)
-    }
-}
-
-impl_constant!(Shortcut, ShortcutModifiers);
+use crate::{
+    button::{Button, ButtonRole, ButtonStyle},
+    label::{
+        ControlLabel, IntoLabel, Label, LabelDisplayMode, LabelKind, SemanticLabel, TextLabelMarker,
+    },
+    size::ControlSize,
+    slot::{IconSlot, NoopSlot},
+};
 
 /// A semantic menu that can be rendered as a popup button or nested inside other menus.
 #[derive(Debug, Clone)]
-pub struct Menu {
-    label: Label,
+pub struct Menu<L> {
+    label: Label<L>,
     /// The menu items to display when the menu is opened.
-    pub items: Computed<Vec<MenuItem>>,
+    items: Computed<Vec<MenuItem>>,
     identity: Rc<()>,
+    style: ButtonStyle,
+    size: Option<ControlSize>,
 }
 
-impl Menu {
-    /// Creates a menu with a semantic label.
+impl<L> Menu<L> {
+    /// Creates a menu with a semantic label. Its trigger is drawn as an
+    /// [`Automatic`](ButtonStyle::Automatic) button inheriting any ambient
+    /// [`ControlSize`] or falling back to [`ControlSize::Small`], like a
+    /// [`Button`].
     #[must_use]
-    pub fn new(label: impl IntoLabel, items: impl MenuView) -> Self {
+    pub fn new<M, I: IntoLabel<M, Kind = L>>(label: I, items: impl MenuView) -> Self {
         Self {
             label: label.into_label(),
             items: items.into_menu_items(),
             identity: Rc::new(()),
+            style: ButtonStyle::Automatic,
+            size: None,
+        }
+    }
+
+    /// The menu items to display when the menu is opened.
+    #[must_use]
+    pub const fn items(&self) -> &Computed<Vec<MenuItem>> {
+        &self.items
+    }
+
+    /// Sets the style the menu's trigger button is drawn in.
+    #[must_use]
+    pub const fn style(mut self, style: ButtonStyle) -> Self {
+        self.style = style;
+        self
+    }
+
+    /// Sets how large the menu's trigger button is drawn.
+    #[must_use]
+    pub const fn size(mut self, size: ControlSize) -> Self {
+        self.size = Some(size);
+        self
+    }
+
+    /// Sets the visual presentation mode of the menu's trigger label.
+    #[must_use]
+    pub const fn label_style(mut self, mode: LabelDisplayMode) -> Self {
+        self.label.set_display_mode(mode);
+        self
+    }
+
+    /// Visually hides the menu's trigger label while keeping its semantic text
+    /// for assistive technology.
+    #[must_use]
+    pub const fn hide_label(self) -> Self {
+        self.label_style(LabelDisplayMode::Hidden)
+    }
+
+    /// Overrides the spoken accessibility text announced by assistive
+    /// technology without changing the visual trigger label.
+    #[must_use]
+    pub fn a11y_label(mut self, label: impl IntoText) -> Self {
+        self.label.set_accessibility_text(label);
+        self
+    }
+}
+
+impl<L: LabelKind> Menu<L> {
+    /// Strips any custom trigger visual view, leaving the semantic menu item
+    /// used inside nested menus and menu bars.
+    #[must_use]
+    pub fn into_semantic(self) -> Menu<SemanticLabel> {
+        Menu {
+            label: self.label.into_semantic(),
+            items: self.items,
+            identity: self.identity,
+            style: self.style,
+            size: self.size,
         }
     }
 
     #[must_use]
-    fn resolve(self, env: &Environment) -> ResolvedNestedMenu {
-        let label = self.label;
+    fn resolve<S: ChildSlot>(self, env: &Environment) -> ResolvedNestedMenu<S> {
+        let label = self.label.into_semantic();
         let resolved_label = label.semantic_text().resolve(env);
-        let icon = label.semantic_icon();
+        let icon = label.icon_slot::<S>();
         let semantic_label = label.resolve(env);
         ResolvedNestedMenu {
             label: resolved_label,
             semantic_label,
             icon,
-            items: resolve_menu_items(&self.items, env),
+            items: resolve_menu_items::<S>(&self.items, env),
             identity: self.identity,
+        }
+    }
+
+    fn into_resolved<S: ChildSlot>(self, env: &Environment) -> ResolvedMenu<S> {
+        let label = self.label.into_control_label::<S>(env);
+        let accessibility_label = label.accessibility_label();
+        ResolvedMenu {
+            label,
+            items: resolve_menu_items::<S>(&self.items, env),
+            accessibility_label,
+            style: self.style.resolve(env),
+            size: ControlSize::resolve(self.size, env, ControlSize::Small),
         }
     }
 }
 
-impl View for Menu {
+impl<L: LabelKind> View for Menu<L> {
     fn body(self, env: &Environment) -> impl View {
-        let label = self.label.resolve(env);
-        let accessibility_label = label.accessibility_label();
-        AnyView::new(ResolvedMenu {
-            label: AnyView::new(label),
-            items: resolve_menu_items(&self.items, env),
-            accessibility_label,
-        })
+        Native::new(self.into_resolved::<AnyView>(env))
     }
 
-    fn stretch_axis(&self) -> StretchAxis {
-        StretchAxis::None
+    fn dispatch<B: Backend>(self, backend: &mut B, env: &Environment, cx: B::Ctx) -> B::Output {
+        backend.native(self.into_resolved::<B::Slot>(env), env, cx)
     }
-}
-
-/// What a command does to the thing it acts on, which decides how every
-/// menu presents it.
-///
-/// A destructive command is drawn in the platform's destructive style: red
-/// text on iOS, macOS and Android, and the error colour in drawn menus.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[non_exhaustive]
-pub enum CommandRole {
-    /// An ordinary command.
-    #[default]
-    Standard,
-    /// A command that deletes or irreversibly changes data.
-    Destructive,
 }
 
 /// A semantic command that can be reused across menu-like surfaces.
@@ -485,7 +159,7 @@ pub enum CommandRole {
 #[non_exhaustive]
 pub struct Command {
     /// The semantic label for the command.
-    label: Label,
+    label: Label<SemanticLabel>,
     /// The action to perform when the command is selected.
     action: SharedAction<()>,
     /// Whether the command is currently disabled.
@@ -495,9 +169,9 @@ pub struct Command {
     /// Optional keyboard shortcut metadata.
     shortcut: Option<Shortcut>,
     /// What the command does, which decides its presentation.
-    role: CommandRole,
+    role: Option<ButtonRole>,
     /// An optional secondary line shown under the label.
-    subtitle: Option<Str>,
+    subtitle: Option<Text>,
     /// Local state layered onto the environment when the action runs.
     captured_env: Environment,
     identity: Rc<()>,
@@ -506,7 +180,7 @@ pub struct Command {
 impl Command {
     /// The semantic label for the command.
     #[must_use]
-    pub const fn label(&self) -> &Label {
+    pub const fn label(&self) -> &Label<SemanticLabel> {
         &self.label
     }
 
@@ -518,31 +192,31 @@ impl Command {
 
     /// Whether the command is currently disabled.
     #[must_use]
-    pub const fn get_disabled(&self) -> &Computed<bool> {
+    pub const fn is_disabled(&self) -> &Computed<bool> {
         &self.disabled
     }
 
     /// Whether the command is currently selected or checked.
     #[must_use]
-    pub const fn get_selected(&self) -> &Computed<bool> {
+    pub const fn is_selected(&self) -> &Computed<bool> {
         &self.selected
     }
 
     /// Optional keyboard shortcut metadata.
     #[must_use]
-    pub const fn get_shortcut(&self) -> Option<&Shortcut> {
+    pub const fn command_shortcut(&self) -> Option<&Shortcut> {
         self.shortcut.as_ref()
     }
 
     /// What the command does, which decides its presentation.
     #[must_use]
-    pub const fn get_role(&self) -> CommandRole {
+    pub const fn command_role(&self) -> Option<ButtonRole> {
         self.role
     }
 
     /// An optional secondary line shown under the label.
     #[must_use]
-    pub const fn get_subtitle(&self) -> Option<&Str> {
+    pub const fn command_subtitle(&self) -> Option<&Text> {
         self.subtitle.as_ref()
     }
 
@@ -558,10 +232,12 @@ impl_constant!(Command);
 impl Command {
     /// Creates a command builder with the given label.
     #[must_use]
-    pub fn builder(label: impl IntoLabel) -> CommandBuilder {
-        CommandBuilder {
-            label: label.into_label(),
-        }
+    pub fn builder<M>(label: impl IntoLabel<M>) -> CommandBuilder {
+        Self::from_semantic_label(label.into_label().into_semantic())
+    }
+
+    pub(crate) const fn from_semantic_label(label: Label<SemanticLabel>) -> CommandBuilder {
+        CommandBuilder { label }
     }
 
     /// Resolves the command against `env` into the payload backends render
@@ -569,10 +245,10 @@ impl Command {
     /// a command of its own (the platform's Quit) on the same path.
     #[doc(hidden)]
     #[must_use]
-    pub fn resolve(self, env: &Environment) -> ResolvedCommand {
+    pub fn resolve<S: ChildSlot>(self, env: &Environment) -> ResolvedCommand<S> {
         let label = self.label;
         let resolved_label = label.semantic_text().resolve(env);
-        let icon = label.semantic_icon();
+        let icon = label.icon_slot::<S>();
         let semantic_label = label.resolve(env);
         let action = self.action;
         let captured_env = self.captured_env;
@@ -581,27 +257,33 @@ impl Command {
             semantic_label,
             icon,
             action: shared_action(move |env: Environment| {
-                action.call(&captured_env.layered_on(&env));
+                action.run(&captured_env.layered_on(&env));
             }),
             disabled: Disabled::resolve(env, self.disabled),
             selected: self.selected,
             shortcut: self.shortcut,
             role: self.role,
-            subtitle: self.subtitle,
+            subtitle: self.subtitle.map(|subtitle| {
+                subtitle
+                    .resolve(env)
+                    .content()
+                    .map(|styled| styled.to_plain())
+                    .computed()
+            }),
             identity: self.identity,
         }
     }
 
     /// Marks the command as disabled according to the provided signal.
     #[must_use]
-    pub fn disabled(mut self, disabled: impl IntoComputed<bool>) -> Self {
+    pub fn disabled(mut self, disabled: impl IntoSignal<bool>) -> Self {
         self.disabled = disabled.into_computed();
         self
     }
 
     /// Marks the command as selected according to the provided signal.
     #[must_use]
-    pub fn selected(mut self, selected: impl IntoComputed<bool>) -> Self {
+    pub fn selected(mut self, selected: impl IntoSignal<bool>) -> Self {
         self.selected = selected.into_computed();
         self
     }
@@ -615,21 +297,24 @@ impl Command {
 
     /// Sets what the command does, which decides its presentation.
     #[must_use]
-    pub const fn role(mut self, role: CommandRole) -> Self {
-        self.role = role;
+    pub const fn role(mut self, role: ButtonRole) -> Self {
+        self.role = Some(role);
         self
     }
 
     /// Marks the command as destructive.
     #[must_use]
     pub const fn destructive(self) -> Self {
-        self.role(CommandRole::Destructive)
+        self.role(ButtonRole::Destructive)
     }
 
     /// Shows a secondary line under the command's label.
+    ///
+    /// Accepts any [`IntoText`] value so string literals resolve through the
+    /// active translation catalog in the surrounding [`Environment`].
     #[must_use]
-    pub fn subtitle(mut self, subtitle: impl Into<Str>) -> Self {
-        self.subtitle = Some(subtitle.into());
+    pub fn subtitle(mut self, subtitle: impl IntoText) -> Self {
+        self.subtitle = Some(subtitle.into_text());
         self
     }
 
@@ -642,7 +327,7 @@ impl Command {
 }
 
 /// Ergonomic extension for constructing commands from label-like values.
-pub trait CommandExt: IntoLabel + Sized {
+pub trait CommandExt<M = TextLabelMarker>: IntoLabel<M> + Sized {
     /// Starts building a command from this label.
     #[must_use]
     fn command(self) -> CommandBuilder {
@@ -656,12 +341,12 @@ pub trait CommandExt: IntoLabel + Sized {
     }
 }
 
-impl<T: IntoLabel> CommandExt for T {}
+impl<M, T: IntoLabel<M>> CommandExt<M> for T {}
 
 /// Builder for creating commands.
 #[derive(Debug, Clone)]
 pub struct CommandBuilder {
-    label: Label,
+    label: Label<SemanticLabel>,
 }
 
 impl CommandBuilder {
@@ -674,7 +359,7 @@ impl CommandBuilder {
             disabled: Computed::constant(false),
             selected: Computed::constant(false),
             shortcut: None,
-            role: CommandRole::Standard,
+            role: None,
             subtitle: None,
             captured_env: Environment::new(),
             identity: Rc::new(()),
@@ -691,7 +376,7 @@ pub enum MenuItem {
     /// A divider separating adjacent commands or menus.
     Divider,
     /// A nested menu.
-    Menu(Menu),
+    Menu(Menu<SemanticLabel>),
     /// The application's own Quit item.
     ///
     /// Declaring it is how an application relocates the standard Quit — it
@@ -756,11 +441,11 @@ impl_constant!(MenuItem);
 
 impl MenuItem {
     #[must_use]
-    fn resolve(self, env: &Environment) -> ResolvedMenuItem {
+    fn resolve<S: ChildSlot>(self, env: &Environment) -> ResolvedMenuItem<S> {
         match self {
-            Self::Command(command) => ResolvedMenuItem::Command(command.resolve(env)),
+            Self::Command(command) => ResolvedMenuItem::Command(command.resolve::<S>(env)),
             Self::Divider => ResolvedMenuItem::Divider,
-            Self::Menu(menu) => ResolvedMenuItem::Menu(menu.resolve(env)),
+            Self::Menu(menu) => ResolvedMenuItem::Menu(menu.resolve::<S>(env)),
             Self::Quit => ResolvedMenuItem::Quit,
             Self::CloseWindow => ResolvedMenuItem::CloseWindow,
         }
@@ -777,11 +462,11 @@ impl MenuItem {
     /// reaches, and how it closes.
     #[doc(hidden)]
     #[must_use]
-    pub fn close_window_command<Args>(
+    pub fn close_window_command<S: ChildSlot, Args>(
         env: &Environment,
         chord: Option<Shortcut>,
         action: impl Handler<Args, ()> + 'static,
-    ) -> ResolvedCommand {
+    ) -> ResolvedCommand<S> {
         // "Close" is the item AppKit's File and Window menus, the Windows
         // window menu and GTK/Qt desktops all carry for ⌘W / Ctrl+W.
         let command = "Close".action(action);
@@ -790,7 +475,7 @@ impl MenuItem {
         } else {
             command
         };
-        command.resolve(env)
+        command.resolve::<S>(env)
     }
 }
 
@@ -800,22 +485,16 @@ impl From<Command> for MenuItem {
     }
 }
 
-impl From<Divider> for MenuItem {
-    fn from(_: Divider) -> Self {
-        Self::Divider
-    }
-}
-
-impl From<Menu> for MenuItem {
-    fn from(value: Menu) -> Self {
-        Self::Menu(value)
+impl<L: LabelKind> From<Menu<L>> for MenuItem {
+    fn from(value: Menu<L>) -> Self {
+        Self::Menu(value.into_semantic())
     }
 }
 
 /// Converts semantic menu content into menu items.
 ///
 /// This trait is implemented for the supported menu content building blocks:
-/// [`Command`], [`Menu`], [`Divider`], ordinary [`Button`] values, and
+/// [`Command`], [`Menu`], `Divider` (in `waterui`), ordinary [`Button`] values, and
 /// containers such as tuples, arrays, vectors, and [`Option`].
 pub trait MenuView {
     /// Converts this value into reactive menu items.
@@ -825,7 +504,7 @@ pub trait MenuView {
 /// Converts top-level system menu bar content into menus.
 pub trait MenuBarView {
     /// Converts this value into reactive top-level menus.
-    fn into_menus(self) -> Computed<Vec<Menu>>;
+    fn into_menus(self) -> Computed<Vec<Menu<SemanticLabel>>>;
 }
 
 impl MenuView for () {
@@ -858,21 +537,15 @@ impl MenuView for Command {
     }
 }
 
-impl MenuView for Menu {
+impl<L: LabelKind> MenuView for Menu<L> {
     fn into_menu_items(self) -> Computed<Vec<MenuItem>> {
-        Computed::constant(vec![MenuItem::Menu(self)])
+        Computed::constant(vec![MenuItem::Menu(self.into_semantic())])
     }
 }
 
-impl MenuView for Divider {
-    fn into_menu_items(self) -> Computed<Vec<MenuItem>> {
-        Computed::constant(vec![MenuItem::Divider])
-    }
-}
-
-impl<Action> MenuView for Button<Action>
+impl<L: LabelKind, Action> MenuView for Button<L, Action>
 where
-    Action: FnMut(&Environment) + 'static,
+    Action: FnMut(&Environment) -> Result<(), waterui_core::handler::ExtractionError> + 'static,
 {
     fn into_menu_items(self) -> Computed<Vec<MenuItem>> {
         Computed::constant(vec![self.into()])
@@ -880,38 +553,39 @@ where
 }
 
 impl MenuBarView for () {
-    fn into_menus(self) -> Computed<Vec<Menu>> {
+    fn into_menus(self) -> Computed<Vec<Menu<SemanticLabel>>> {
         Computed::constant(Vec::new())
     }
 }
 
 impl<T: MenuBarView> MenuBarView for Option<T> {
-    fn into_menus(self) -> Computed<Vec<Menu>> {
+    fn into_menus(self) -> Computed<Vec<Menu<SemanticLabel>>> {
         self.map_or_else(|| Computed::constant(Vec::new()), MenuBarView::into_menus)
     }
 }
 
-impl MenuBarView for Computed<Vec<Menu>> {
-    fn into_menus(self) -> Computed<Vec<Menu>> {
-        self
+impl<L: LabelKind + Clone> MenuBarView for Computed<Vec<Menu<L>>> {
+    fn into_menus(self) -> Computed<Vec<Menu<SemanticLabel>>> {
+        self.map(|menus| menus.into_iter().map(Menu::into_semantic).collect())
+            .computed()
     }
 }
 
-impl MenuBarView for Menu {
-    fn into_menus(self) -> Computed<Vec<Menu>> {
-        Computed::constant(vec![self])
+impl<L: LabelKind> MenuBarView for Menu<L> {
+    fn into_menus(self) -> Computed<Vec<Menu<SemanticLabel>>> {
+        Computed::constant(vec![self.into_semantic()])
     }
 }
 
-impl MenuBarView for Vec<Menu> {
-    fn into_menus(self) -> Computed<Vec<Menu>> {
-        Computed::constant(self)
+impl<L: LabelKind> MenuBarView for Vec<Menu<L>> {
+    fn into_menus(self) -> Computed<Vec<Menu<SemanticLabel>>> {
+        Computed::constant(self.into_iter().map(Menu::into_semantic).collect())
     }
 }
 
-impl<const N: usize> MenuBarView for [Menu; N] {
-    fn into_menus(self) -> Computed<Vec<Menu>> {
-        Computed::constant(self.into_iter().collect())
+impl<L: LabelKind, const N: usize> MenuBarView for [Menu<L>; N] {
+    fn into_menus(self) -> Computed<Vec<Menu<SemanticLabel>>> {
+        Computed::constant(self.into_iter().map(Menu::into_semantic).collect())
     }
 }
 
@@ -1038,7 +712,7 @@ menu_tuples!(impl_tuple_menu_view);
 macro_rules! impl_tuple_menu_bar_view {
     ($T0:ident) => {
         impl<$T0: MenuBarView> MenuBarView for ($T0,) {
-            fn into_menus(self) -> Computed<Vec<Menu>> {
+            fn into_menus(self) -> Computed<Vec<Menu<SemanticLabel>>> {
                 self.0.into_menus()
             }
         }
@@ -1046,7 +720,7 @@ macro_rules! impl_tuple_menu_bar_view {
     ($T0:ident, $($T:ident),+) => {
         #[allow(non_snake_case)]
         impl<$T0: MenuBarView, $($T: MenuBarView),+> MenuBarView for ($T0, $($T,)+) {
-            fn into_menus(self) -> Computed<Vec<Menu>> {
+            fn into_menus(self) -> Computed<Vec<Menu<SemanticLabel>>> {
                 let ($T0, $($T),+) = self;
                 concat_vec_children(vec![$T0.into_menus(), $($T.into_menus()),+])
             }
@@ -1056,30 +730,36 @@ macro_rules! impl_tuple_menu_bar_view {
 
 menu_tuples!(impl_tuple_menu_bar_view);
 
-fn resolve_menu_items_now(items: Vec<MenuItem>, env: &Environment) -> Vec<ResolvedMenuItem> {
-    items.into_iter().map(|item| item.resolve(env)).collect()
+fn resolve_menu_items_now<S: ChildSlot>(
+    items: Vec<MenuItem>,
+    env: &Environment,
+) -> Vec<ResolvedMenuItem<S>> {
+    items
+        .into_iter()
+        .map(|item| item.resolve::<S>(env))
+        .collect()
 }
 
 #[doc(hidden)]
 #[must_use]
-pub fn resolve_menu_items(
+pub fn resolve_menu_items<S: ChildSlot>(
     items: &Computed<Vec<MenuItem>>,
     env: &Environment,
-) -> Computed<Vec<ResolvedMenuItem>> {
+) -> Computed<Vec<ResolvedMenuItem<S>>> {
     let locale = locale_binding(env);
     let env = env.clone();
     items
         .zip(&locale)
-        .map(move |(items, _locale)| resolve_menu_items_now(items, &env))
+        .map(move |(items, _locale)| resolve_menu_items_now::<S>(items, &env))
         .computed()
 }
 
 #[doc(hidden)]
 #[must_use]
-pub fn resolve_menu_bar_items(
-    menus: &Computed<Vec<Menu>>,
+pub fn resolve_menu_bar_items<L: LabelKind + Clone, S: ChildSlot>(
+    menus: &Computed<Vec<Menu<L>>>,
     env: &Environment,
-) -> Computed<Vec<ResolvedMenuItem>> {
+) -> Computed<Vec<ResolvedMenuItem<S>>> {
     let locale = locale_binding(env);
     let env = env.clone();
     menus
@@ -1087,7 +767,7 @@ pub fn resolve_menu_bar_items(
         .map(move |(menus, _locale)| {
             menus
                 .into_iter()
-                .map(|menu| ResolvedMenuItem::Menu(menu.resolve(&env)))
+                .map(|menu| ResolvedMenuItem::Menu(menu.into_semantic().resolve::<S>(&env)))
                 .collect()
         })
         .computed()
@@ -1095,32 +775,136 @@ pub fn resolve_menu_bar_items(
 
 /// Raw resolved command payload consumed by native backends.
 #[doc(hidden)]
-#[derive(Debug, Clone)]
-pub struct ResolvedCommand {
+#[derive(Debug)]
+pub struct ResolvedCommand<S = NoopSlot> {
     /// Resolved text config for native menu presentation.
-    pub label: TextConfig,
+    label: TextConfig,
     /// The full semantic label retained for self-drawn menu renderers.
-    pub semantic_label: Label,
-    /// Optional platform icon shown alongside the label.
-    pub icon: Option<SystemIcon>,
+    semantic_label: Label<SemanticLabel>,
+    /// Optional icon slot lifted out of the label for platform chrome.
+    icon: Option<IconSlot<S>>,
     /// Shared action invoked by the native backend.
-    pub action: SharedAction<()>,
+    action: SharedAction<()>,
     /// Whether the command is currently disabled.
-    pub disabled: Computed<bool>,
+    disabled: Computed<bool>,
     /// Whether the command is currently selected or checked.
-    pub selected: Computed<bool>,
+    selected: Computed<bool>,
     /// Optional keyboard shortcut metadata.
-    pub shortcut: Option<Shortcut>,
+    shortcut: Option<Shortcut>,
     /// What the command does, which decides its presentation.
-    pub role: CommandRole,
+    role: Option<ButtonRole>,
     /// An optional secondary line shown under the label.
-    pub subtitle: Option<Str>,
+    subtitle: Option<Computed<Str>>,
     identity: Rc<()>,
 }
 
-impl_constant!(ResolvedCommand);
+impl<S> Clone for ResolvedCommand<S> {
+    fn clone(&self) -> Self {
+        Self {
+            label: self.label.clone(),
+            semantic_label: self.semantic_label.clone(),
+            icon: self.icon.clone(),
+            action: self.action.clone(),
+            disabled: self.disabled.clone(),
+            selected: self.selected.clone(),
+            shortcut: self.shortcut.clone(),
+            role: self.role,
+            subtitle: self.subtitle.clone(),
+            identity: Rc::clone(&self.identity),
+        }
+    }
+}
 
-impl ResolvedCommand {
+impl<S: 'static> nami::Signal for ResolvedCommand<S> {
+    type Output = Self;
+    type Guard = ();
+
+    fn snapshot(&self) -> Self::Output {
+        self.clone()
+    }
+
+    fn watch(&self, _watcher: impl Fn(Context<Self::Output>) + 'static) -> Self::Guard {}
+}
+
+impl<S: 'static> ResolvedCommand<S> {
+    /// Maps the optional icon slot through `f`.
+    #[must_use]
+    pub fn map_slots<T: 'static>(self, f: impl Fn(S) -> T + Clone + 'static) -> ResolvedCommand<T> {
+        ResolvedCommand {
+            label: self.label,
+            semantic_label: self.semantic_label,
+            icon: self.icon.map(|icon| icon.map_slot(f)),
+            action: self.action,
+            disabled: self.disabled,
+            selected: self.selected,
+            shortcut: self.shortcut,
+            role: self.role,
+            subtitle: self.subtitle,
+            identity: self.identity,
+        }
+    }
+}
+
+impl<S> ResolvedCommand<S> {
+    /// Resolved text config for native menu presentation.
+    #[must_use]
+    pub const fn label(&self) -> &TextConfig {
+        &self.label
+    }
+
+    /// The full semantic label retained for self-drawn menu renderers.
+    #[must_use]
+    pub const fn semantic_label(&self) -> &Label<SemanticLabel> {
+        &self.semantic_label
+    }
+
+    /// Optional icon slot lifted out of the label for platform chrome.
+    #[must_use]
+    pub const fn icon(&self) -> Option<&IconSlot<S>> {
+        self.icon.as_ref()
+    }
+
+    /// Shared action invoked by the native backend.
+    #[must_use]
+    pub const fn action(&self) -> &SharedAction<()> {
+        &self.action
+    }
+
+    /// Whether the command is currently disabled.
+    #[must_use]
+    pub const fn is_disabled(&self) -> &Computed<bool> {
+        &self.disabled
+    }
+
+    /// Replaces the disabled signal for a resolved command.
+    pub fn set_disabled(&mut self, disabled: Computed<bool>) {
+        self.disabled = disabled;
+    }
+
+    /// Whether the command is currently selected or checked.
+    #[must_use]
+    pub const fn is_selected(&self) -> &Computed<bool> {
+        &self.selected
+    }
+
+    /// Optional keyboard shortcut metadata.
+    #[must_use]
+    pub const fn shortcut(&self) -> Option<&Shortcut> {
+        self.shortcut.as_ref()
+    }
+
+    /// What the command does, which decides its presentation.
+    #[must_use]
+    pub const fn role(&self) -> Option<ButtonRole> {
+        self.role
+    }
+
+    /// An optional secondary line shown under the label.
+    #[must_use]
+    pub const fn subtitle(&self) -> Option<&Computed<Str>> {
+        self.subtitle.as_ref()
+    }
+
     /// Stable semantic identity used by native collection reconciliation.
     #[doc(hidden)]
     #[must_use]
@@ -1128,7 +912,8 @@ impl ResolvedCommand {
         Rc::as_ptr(&self.identity) as usize
     }
 
-    /// Rejects a command the macOS menu bar may not carry.
+    /// Whether the macOS menu bar may carry this command, reporting a
+    /// contract violation when it may not.
     ///
     /// ⌘Q, ⌘H and ⌥⌘H belong to the standard application-menu items — Quit,
     /// Hide, Hide Others. A plain command redeclaring one would shadow the
@@ -1137,15 +922,17 @@ impl ResolvedCommand {
     /// this for each declared command, so the rule holds whichever backend
     /// renders the bar.
     ///
-    /// # Panics
+    /// # Contract violation
     ///
     /// When the command's shortcut is one of the reserved chords; the
     /// message names `MenuItem::Quit` and `App::on_terminate` as the APIs to
-    /// use instead.
+    /// use instead. A debug build panics; a release build logs it, returns
+    /// `false`, and the backend leaves the command out of the bar.
     #[doc(hidden)]
-    pub fn assert_allowed_in_macos_menu_bar(&self) {
+    #[must_use]
+    pub fn allowed_in_macos_menu_bar(&self) -> bool {
         let Some(shortcut) = &self.shortcut else {
-            return;
+            return true;
         };
         let reserved = [
             (Shortcut::new('q').command(), "⌘Q", "Quit"),
@@ -1153,36 +940,111 @@ impl ResolvedCommand {
             (Shortcut::new('h').command().option(), "⌥⌘H", "Hide Others"),
         ];
         for (chord, chord_text, item) in reserved {
-            assert!(
-                !(chord.modifiers == shortcut.modifiers
-                    && shortcut.key.matches(&chord.key.to_key())),
-                "a menu command in the macOS menu bar may not use the {chord_text} chord — it \
-                 belongs to the standard {item} item; declare `MenuItem::Quit` for Quit \
-                 behavior and `App::on_terminate` for shutdown work instead of redeclaring the \
-                 chord"
-            );
+            if chord.modifiers() == shortcut.modifiers()
+                && shortcut.key().matches(&chord.key().to_key())
+            {
+                contract_violation!(
+                    "a menu command in the macOS menu bar may not use the {chord_text} chord — it \
+                     belongs to the standard {item} item; declare `MenuItem::Quit` for Quit \
+                     behavior and `App::on_terminate` for shutdown work instead of redeclaring the \
+                     chord; the command is left out of the menu bar"
+                );
+                return false;
+            }
         }
+        true
     }
 }
 
 /// Raw resolved nested menu payload consumed by native backends.
 #[doc(hidden)]
-#[derive(Debug, Clone)]
-pub struct ResolvedNestedMenu {
+#[derive(Debug)]
+pub struct ResolvedNestedMenu<S = NoopSlot> {
     /// Resolved text config for the nested menu title.
-    pub label: TextConfig,
+    label: TextConfig,
     /// The full semantic label retained for self-drawn menu renderers.
-    pub semantic_label: Label,
-    /// Optional platform icon shown alongside the title.
-    pub icon: Option<SystemIcon>,
+    semantic_label: Label<SemanticLabel>,
+    /// Optional icon slot lifted out of the label for platform chrome.
+    icon: Option<IconSlot<S>>,
     /// Resolved nested menu items.
-    pub items: Computed<Vec<ResolvedMenuItem>>,
+    items: Computed<Vec<ResolvedMenuItem<S>>>,
     identity: Rc<()>,
 }
 
-impl_constant!(ResolvedNestedMenu);
+impl<S> Clone for ResolvedNestedMenu<S> {
+    fn clone(&self) -> Self {
+        Self {
+            label: self.label.clone(),
+            semantic_label: self.semantic_label.clone(),
+            icon: self.icon.clone(),
+            items: self.items.clone(),
+            identity: Rc::clone(&self.identity),
+        }
+    }
+}
 
-impl ResolvedNestedMenu {
+impl<S: 'static> nami::Signal for ResolvedNestedMenu<S> {
+    type Output = Self;
+    type Guard = ();
+
+    fn snapshot(&self) -> Self::Output {
+        self.clone()
+    }
+
+    fn watch(&self, _watcher: impl Fn(Context<Self::Output>) + 'static) -> Self::Guard {}
+}
+
+impl<S: 'static> ResolvedNestedMenu<S> {
+    /// Maps every icon slot inside this nested menu through `f`.
+    #[must_use]
+    pub fn map_slots<T: 'static>(
+        self,
+        f: impl Fn(S) -> T + Clone + 'static,
+    ) -> ResolvedNestedMenu<T> {
+        let item_f = f.clone();
+        ResolvedNestedMenu {
+            label: self.label,
+            semantic_label: self.semantic_label,
+            icon: self.icon.map(|icon| icon.map_slot(f)),
+            items: self
+                .items
+                .map(move |items| {
+                    items
+                        .into_iter()
+                        .map(|item| item.map_slots(item_f.clone()))
+                        .collect()
+                })
+                .computed(),
+            identity: self.identity,
+        }
+    }
+}
+
+impl<S> ResolvedNestedMenu<S> {
+    /// Resolved text config for the nested menu title.
+    #[must_use]
+    pub const fn label(&self) -> &TextConfig {
+        &self.label
+    }
+
+    /// The full semantic label retained for self-drawn menu renderers.
+    #[must_use]
+    pub const fn semantic_label(&self) -> &Label<SemanticLabel> {
+        &self.semantic_label
+    }
+
+    /// Optional icon slot lifted out of the label for platform chrome.
+    #[must_use]
+    pub const fn icon(&self) -> Option<&IconSlot<S>> {
+        self.icon.as_ref()
+    }
+
+    /// Resolved nested menu items.
+    #[must_use]
+    pub const fn items(&self) -> &Computed<Vec<ResolvedMenuItem<S>>> {
+        &self.items
+    }
+
     /// Stable semantic identity used by native collection reconciliation.
     #[doc(hidden)]
     #[must_use]
@@ -1193,18 +1055,18 @@ impl ResolvedNestedMenu {
 
 /// Raw menu item config resolved against the environment locale.
 #[doc(hidden)]
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 #[expect(
     clippy::exhaustive_enums,
     reason = "backends realize each menu item variant by variant; a new menu item must fail their build instead of falling into a wildcard arm"
 )]
-pub enum ResolvedMenuItem {
+pub enum ResolvedMenuItem<S = NoopSlot> {
     /// A resolved leaf command.
-    Command(ResolvedCommand),
+    Command(ResolvedCommand<S>),
     /// A divider separating sibling items.
     Divider,
     /// A resolved nested menu.
-    Menu(ResolvedNestedMenu),
+    Menu(ResolvedNestedMenu<S>),
     /// The application's declared Quit item — see [`MenuItem::Quit`].
     Quit,
     /// The application's declared Close Window item — see
@@ -1212,7 +1074,36 @@ pub enum ResolvedMenuItem {
     CloseWindow,
 }
 
-impl ResolvedMenuItem {
+impl<S> Clone for ResolvedMenuItem<S> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Command(command) => Self::Command(command.clone()),
+            Self::Divider => Self::Divider,
+            Self::Menu(menu) => Self::Menu(menu.clone()),
+            Self::Quit => Self::Quit,
+            Self::CloseWindow => Self::CloseWindow,
+        }
+    }
+}
+
+impl<S: 'static> ResolvedMenuItem<S> {
+    /// Maps every icon slot inside this resolved menu item through `f`.
+    #[must_use]
+    pub fn map_slots<T: 'static>(
+        self,
+        f: impl Fn(S) -> T + Clone + 'static,
+    ) -> ResolvedMenuItem<T> {
+        match self {
+            Self::Command(command) => ResolvedMenuItem::Command(command.map_slots(f)),
+            Self::Divider => ResolvedMenuItem::Divider,
+            Self::Menu(menu) => ResolvedMenuItem::Menu(menu.map_slots(f)),
+            Self::Quit => ResolvedMenuItem::Quit,
+            Self::CloseWindow => ResolvedMenuItem::CloseWindow,
+        }
+    }
+}
+
+impl<S: 'static> ResolvedMenuItem<S> {
     /// Whether `items` declare [`MenuItem::CloseWindow`] at any depth.
     ///
     /// A backend that supplies a standard Close Window item when the
@@ -1236,7 +1127,7 @@ impl ResolvedMenuItem {
     /// Close Tab); and no chord at all when the application binds both, so
     /// Close Window never shadows a command's own binding.
     ///
-    /// The comparison is [`ResolvedCommand::assert_allowed_in_macos_menu_bar`]'s:
+    /// The comparison is [`ResolvedCommand::allowed_in_macos_menu_bar`]'s:
     /// equal modifier sets, and the key matched case-insensitively.
     #[doc(hidden)]
     #[must_use]
@@ -1252,12 +1143,13 @@ impl ResolvedMenuItem {
 }
 
 /// Whether a declared command in `items` — at any depth — binds `chord`,
-/// compared the way [`ResolvedCommand::assert_allowed_in_macos_menu_bar`]
+/// compared the way [`ResolvedCommand::allowed_in_macos_menu_bar`]
 /// does: equal modifiers, key matched case-insensitively.
-fn binds_chord(items: &[ResolvedMenuItem], chord: &Shortcut) -> bool {
+fn binds_chord<S: 'static>(items: &[ResolvedMenuItem<S>], chord: &Shortcut) -> bool {
     items.iter().any(|item| match item {
         ResolvedMenuItem::Command(command) => command.shortcut.as_ref().is_some_and(|shortcut| {
-            chord.modifiers == shortcut.modifiers && shortcut.key.matches(&chord.key.to_key())
+            chord.modifiers() == shortcut.modifiers()
+                && shortcut.key().matches(&chord.key().to_key())
         }),
         ResolvedMenuItem::Menu(menu) => binds_chord(&menu.items.snapshot(), chord),
         ResolvedMenuItem::Divider | ResolvedMenuItem::Quit | ResolvedMenuItem::CloseWindow => false,
@@ -1278,12 +1170,18 @@ fn binds_chord(items: &[ResolvedMenuItem], chord: &Shortcut) -> bool {
 pub struct CloseWindowChord(Computed<Option<Shortcut>>);
 
 impl CloseWindowChord {
+    /// The standard close-window chord when an application declares no menu bar.
+    #[must_use]
+    pub fn standard() -> Self {
+        Self(Computed::constant(Some(Shortcut::new('w').command())))
+    }
+
     /// The decision over `menu_bar`, resolved under `env` — a signal, so a
     /// menu bar whose items change re-decides the chord.
     #[must_use]
-    pub fn new(menu_bar: &Computed<Vec<Menu>>, env: &Environment) -> Self {
+    pub fn new(menu_bar: &Computed<Vec<Menu<SemanticLabel>>>, env: &Environment) -> Self {
         Self(
-            resolve_menu_bar_items(menu_bar, env)
+            resolve_menu_bar_items::<SemanticLabel, NoopSlot>(menu_bar, env)
                 .map(|items| ResolvedMenuItem::close_window_chord(&items))
                 .computed(),
         )
@@ -1324,7 +1222,7 @@ pub enum CloseWindowPlacement {
 impl CloseWindowPlacement {
     /// The placement the declared menu bar's resolved `items` call for.
     #[must_use]
-    pub fn for_declared(items: &[ResolvedMenuItem]) -> Self {
+    pub fn for_declared<S: 'static>(items: &[ResolvedMenuItem<S>]) -> Self {
         if ResolvedMenuItem::declares_close_window(items) {
             Self::Declared
         } else {
@@ -1333,38 +1231,101 @@ impl CloseWindowPlacement {
     }
 }
 
-impl_constant!(ResolvedMenuItem);
+impl<S: 'static> nami::Signal for ResolvedMenuItem<S> {
+    type Output = Self;
+    type Guard = ();
+
+    fn snapshot(&self) -> Self::Output {
+        self.clone()
+    }
+
+    fn watch(&self, _watcher: impl Fn(Context<Self::Output>) + 'static) -> Self::Guard {}
+}
 
 /// Raw native popup menu config resolved against the environment locale.
 #[doc(hidden)]
-#[derive(Debug)]
-pub struct ResolvedMenu {
-    /// The label view displayed on the menu button.
-    pub label: AnyView,
+#[derive(Debug, Clone)]
+pub struct ResolvedMenu<S> {
+    /// The label displayed on the menu button.
+    pub label: ControlLabel<S>,
     /// The fully resolved menu items.
-    pub items: Computed<Vec<ResolvedMenuItem>>,
+    pub items: Computed<Vec<ResolvedMenuItem<S>>>,
     /// Semantic accessibility label for the menu trigger.
     pub accessibility_label: Computed<StyledStr>,
+    /// The style the trigger button is drawn in, `Automatic` already
+    /// resolved against the ambient [`ButtonStyle`].
+    pub style: ButtonStyle,
+    /// How large the trigger button is drawn.
+    pub size: ControlSize,
 }
 
-raw_view!(ResolvedMenu, StretchAxis::None);
+impl<S: 'static> NativeView for ResolvedMenu<S> {}
+
+impl<S: 'static> MapSlots<S> for ResolvedMenu<S> {
+    type With<T: 'static> = ResolvedMenu<T>;
+
+    fn map_slots<T: 'static>(self, f: impl Fn(S) -> T + Clone + 'static) -> ResolvedMenu<T> {
+        let item_f = f.clone();
+        ResolvedMenu {
+            label: self.label.map_slots(f),
+            items: self
+                .items
+                .map(move |items| {
+                    items
+                        .into_iter()
+                        .map(|item| item.map_slots(item_f.clone()))
+                        .collect()
+                })
+                .computed(),
+            accessibility_label: self.accessibility_label,
+            style: self.style,
+            size: self.size,
+        }
+    }
+}
+
+impl<S: View> View for ResolvedMenu<S> {
+    fn body(self, _env: &Environment) -> impl View {
+        Native::new(self.map_slots(AnyView::new))
+    }
+
+    fn dispatch<B: Backend>(self, backend: &mut B, env: &Environment, cx: B::Ctx) -> B::Output {
+        backend.native(self.map_slots(B::Slot::from_view), env, cx)
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::button::button;
     use alloc::rc::Rc;
+    use alloc::string::ToString;
     use core::cell::Cell;
     use nami::Signal;
-    use waterui_icon::system_icon;
+    use waterui_interaction::key::Key;
 
     #[test]
-    fn shortcut_key_parses_characters_and_w3c_named_keys() {
+    fn shortcut_key_parses_characters_and_armable_named_keys() {
         assert_eq!("q".parse(), Ok(ShortcutKey::Character('q')));
         assert_eq!("Q".parse(), Ok(ShortcutKey::Character('Q')));
-        assert_eq!("Delete".parse(), Ok(ShortcutKey::Named(NamedKey::Delete)));
-        assert_eq!("F5".parse(), Ok(ShortcutKey::Named(NamedKey::F5)));
-        for rejected in ["", "ab", "Unidentified", "Dead", "\t", "Shift", "CapsLock"] {
+        assert_eq!(
+            "Delete".parse(),
+            Ok(ShortcutKey::Named(ShortcutNamedKey::Delete))
+        );
+        assert_eq!("F5".parse(), Ok(ShortcutKey::Named(ShortcutNamedKey::F5)));
+        assert_eq!("F24".parse(), Ok(ShortcutKey::Named(ShortcutNamedKey::F24)));
+        for rejected in [
+            "",
+            "ab",
+            "Unidentified",
+            "Dead",
+            "\t",
+            "Shift",
+            "CapsLock",
+            "MediaPlayPause",
+            "AudioVolumeUp",
+            "F25",
+        ] {
             assert_eq!(
                 rejected.parse::<ShortcutKey>(),
                 Err(InvalidShortcutKey::new(rejected.to_string())),
@@ -1385,27 +1346,71 @@ mod tests {
         assert!(!lower.matches(&Key::Character("w".to_string())));
         assert!(!lower.matches(&Key::Character("qq".to_string())));
         assert!(!lower.matches(&Key::Named(NamedKey::Delete)));
-        let delete = ShortcutKey::from(NamedKey::Delete);
+        let delete = ShortcutKey::from(ShortcutNamedKey::Delete);
         assert!(delete.matches(&Key::Named(NamedKey::Delete)));
         assert!(!delete.matches(&Key::Named(NamedKey::Backspace)));
     }
 
     #[test]
-    #[should_panic(expected = "is not a valid shortcut key")]
-    fn shortcut_key_refuses_a_named_key_no_press_resolves_to() {
-        let _ = ShortcutKey::from(NamedKey::Unidentified);
+    fn try_from_named_key_accepts_armable_and_rejects_unarmable_keys() {
+        assert_eq!(
+            ShortcutKey::try_from(NamedKey::Delete),
+            Ok(ShortcutKey::Named(ShortcutNamedKey::Delete))
+        );
+        assert_eq!(
+            ShortcutKey::try_from(NamedKey::F24),
+            Ok(ShortcutKey::Named(ShortcutNamedKey::F24))
+        );
+        for unsupported in [
+            NamedKey::Unidentified,
+            NamedKey::Dead,
+            NamedKey::Shift,
+            NamedKey::MediaPlayPause,
+            NamedKey::AudioVolumeUp,
+            NamedKey::BrowserBack,
+            NamedKey::F25,
+        ] {
+            assert_eq!(
+                ShortcutKey::try_from(unsupported),
+                Err(InvalidShortcutKey::new(unsupported.to_string()))
+            );
+        }
     }
 
     #[test]
-    #[should_panic(expected = "is not a valid shortcut key")]
-    fn shortcut_key_refuses_a_modifier_key() {
-        let _ = ShortcutKey::from(NamedKey::Shift);
-    }
-
-    #[test]
-    #[should_panic(expected = "`NamedKey::Tab`")]
+    #[cfg_attr(debug_assertions, should_panic(expected = "`ShortcutNamedKey::Tab`"))]
     fn shortcut_key_refuses_a_control_character_naming_its_key() {
-        let _ = ShortcutKey::from('\t');
+        let key = ShortcutKey::from('\t');
+        assert_eq!(key, ShortcutKey::Character('\t'));
+        assert!(!key.matches(&Key::Named(NamedKey::Tab)));
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "may not use the ⌘Q chord"))]
+    fn macos_menu_bar_refuses_the_reserved_quit_chord() {
+        crate::init_test_executor();
+        let env = Environment::default();
+        let items = vec![
+            Command::builder("Quit")
+                .action(|| {})
+                .shortcut(Shortcut::new('q').command())
+                .into(),
+            Command::builder("Open")
+                .action(|| {})
+                .shortcut(Shortcut::new('o').command())
+                .into(),
+        ];
+        let resolved = resolve_menu_items_now::<NoopSlot>(items, &env);
+        let ResolvedMenuItem::Command(quit) = &resolved[0] else {
+            panic!("first resolved item should be a command");
+        };
+        let ResolvedMenuItem::Command(open) = &resolved[1] else {
+            panic!("second resolved item should be a command");
+        };
+        assert!(open.allowed_in_macos_menu_bar());
+        // Release outcome: the command is reported not allowed, so the
+        // backend leaves it out of the bar.
+        assert!(!quit.allowed_in_macos_menu_bar());
     }
 
     /// `Display` is the platform's menu hint: `⇧⌘P` on Apple targets,
@@ -1423,7 +1428,7 @@ mod tests {
     /// `Del` elsewhere.
     #[test]
     fn shortcut_displays_named_key_labels() {
-        let shortcut = Shortcut::new(NamedKey::Delete).command();
+        let shortcut = Shortcut::new(ShortcutNamedKey::Delete).command();
         #[cfg(target_vendor = "apple")]
         assert_eq!(shortcut.to_string(), "⌘⌦");
         #[cfg(not(target_vendor = "apple"))]
@@ -1433,7 +1438,7 @@ mod tests {
     #[test]
     fn menu_view_accepts_plain_buttons() {
         crate::init_test_executor();
-        let items = button(crate::label::label("Search").system_icon(system_icon::search()))
+        let items = button(crate::label::label("Search").icon("Q"))
             .action(|| {})
             .into_menu_items()
             .snapshot();
@@ -1458,7 +1463,7 @@ mod tests {
     fn menu_view_flattens_vectors_of_supported_items() {
         let items: Vec<MenuItem> = vec![
             button("Edit").action(|| {}).into(),
-            Divider.into(),
+            MenuItem::Divider,
             Menu::new("More", (button("Duplicate").action(|| {}),)).into(),
         ];
         let items = items.into_menu_items().snapshot();
@@ -1481,18 +1486,45 @@ mod tests {
                 .into(),
         ];
 
-        let resolved = resolve_menu_items_now(items, &env);
+        let resolved = resolve_menu_items_now::<NoopSlot>(items, &env);
         let ResolvedMenuItem::Command(reply) = &resolved[0] else {
             panic!("first resolved item should be a command");
         };
-        assert_eq!(reply.role, CommandRole::Standard);
+        assert_eq!(reply.role, None);
         assert!(reply.subtitle.is_none());
 
         let ResolvedMenuItem::Command(delete) = &resolved[1] else {
             panic!("second resolved item should be a command");
         };
-        assert_eq!(delete.role, CommandRole::Destructive);
-        assert_eq!(delete.subtitle.as_deref(), Some("For everyone"));
+        assert_eq!(delete.role, Some(ButtonRole::Destructive));
+        assert_eq!(
+            delete.subtitle.as_ref().map(Signal::snapshot).as_deref(),
+            Some("For everyone")
+        );
+    }
+
+    #[test]
+    fn command_subtitle_resolves_through_translation_catalog() {
+        use waterui_locale::{TranslationCatalog, locales};
+
+        crate::init_test_executor();
+        let mut env = Environment::default();
+        env.insert(locales::FR);
+        env.insert(
+            TranslationCatalog::new()
+                .add_toml(locales::FR, "\"For everyone\" = \"Pour tous\"")
+                .expect("test catalog must parse"),
+        );
+
+        let resolved = Command::builder("Delete")
+            .action(|| {})
+            .subtitle("For everyone")
+            .resolve::<NoopSlot>(&env);
+
+        assert_eq!(
+            resolved.subtitle.as_ref().map(Signal::snapshot).as_deref(),
+            Some("Pour tous")
+        );
     }
 
     #[test]
@@ -1508,7 +1540,7 @@ mod tests {
             Menu::new("Advanced", (button("Archive").action(|| {}),)).into(),
         ];
 
-        let resolved = resolve_menu_items_now(items, &env);
+        let resolved = resolve_menu_items_now::<NoopSlot>(items, &env);
         assert_eq!(resolved.len(), 3);
 
         let ResolvedMenuItem::Command(refresh) = &resolved[0] else {
@@ -1622,7 +1654,7 @@ mod tests {
         };
 
         assert_eq!(
-            ResolvedMenuItem::close_window_chord(&resolve_menu_items_now(
+            ResolvedMenuItem::close_window_chord(&resolve_menu_items_now::<NoopSlot>(
                 vec![MenuItem::CloseWindow],
                 &env
             )),
@@ -1630,7 +1662,7 @@ mod tests {
             "⌘W is Close Window's while no command binds it"
         );
 
-        let bound = resolve_menu_items_now(
+        let bound = resolve_menu_items_now::<NoopSlot>(
             vec![
                 Menu::new(
                     "File",
@@ -1647,7 +1679,7 @@ mod tests {
             "a declared ⌘W at any depth moves Close Window to ⇧⌘W"
         );
 
-        let both = resolve_menu_items_now(
+        let both = resolve_menu_items_now::<NoopSlot>(
             vec![
                 command("Close Tab", Shortcut::new('w').command()),
                 command("Close All Tabs", Shortcut::new('w').command().shift()),
@@ -1666,11 +1698,11 @@ mod tests {
     fn close_window_resolves_and_is_found_at_any_depth() {
         crate::init_test_executor();
         let env = Environment::default();
-        let top_level = resolve_menu_items_now(vec![MenuItem::CloseWindow], &env);
+        let top_level = resolve_menu_items_now::<NoopSlot>(vec![MenuItem::CloseWindow], &env);
         assert!(matches!(top_level[..], [ResolvedMenuItem::CloseWindow]));
         assert!(ResolvedMenuItem::declares_close_window(&top_level));
 
-        let nested = resolve_menu_items_now(
+        let nested = resolve_menu_items_now::<NoopSlot>(
             vec![
                 Menu::new("File", (button("Open").action(|| {}),)).into(),
                 Menu::new(
@@ -1683,7 +1715,7 @@ mod tests {
         );
         assert!(ResolvedMenuItem::declares_close_window(&nested));
 
-        let without = resolve_menu_items_now(
+        let without = resolve_menu_items_now::<NoopSlot>(
             vec![
                 MenuItem::Quit,
                 Menu::new("File", (button("Open").action(|| {}),)).into(),
@@ -1700,11 +1732,40 @@ mod tests {
         let command = Command::builder("Increment")
             .action(|State(count): State<Rc<Cell<i32>>>| count.set(count.get() + 1))
             .state(&count);
-        let resolved = command.resolve(&Environment::default());
+        let resolved = command.resolve::<NoopSlot>(&Environment::default());
 
-        resolved.action.call(&Environment::default());
-        resolved.action.call(&Environment::default());
+        resolved.action.run(&Environment::default());
+        resolved.action.run(&Environment::default());
 
         assert_eq!(count.get(), 2);
+    }
+
+    #[test]
+    fn menu_control_size_inherits_from_environment_and_explicit_size_wins() {
+        use waterui_core::plugin::Plugin as _;
+
+        let base_env = Environment::default();
+        let mut ambient_env = Environment::default();
+        ControlSize::ExtraSmall.install(&mut ambient_env);
+
+        assert_eq!(
+            Menu::new("File", ())
+                .into_resolved::<NoopSlot>(&base_env)
+                .size,
+            ControlSize::Small
+        );
+        assert_eq!(
+            Menu::new("File", ())
+                .into_resolved::<NoopSlot>(&ambient_env)
+                .size,
+            ControlSize::ExtraSmall
+        );
+        assert_eq!(
+            Menu::new("File", ())
+                .size(ControlSize::Large)
+                .into_resolved::<NoopSlot>(&ambient_env)
+                .size,
+            ControlSize::Large
+        );
     }
 }

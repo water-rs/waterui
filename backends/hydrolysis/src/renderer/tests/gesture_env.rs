@@ -30,16 +30,16 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::theme::{ButtonMetrics, InteractionStyle};
 use accesskit::{Action, ActionRequest, NodeId, Role, TreeId, TreeUpdate};
 use waterui::accessibility::AccessibilityRole;
-use waterui::gesture::{DragEvent, DragGesture, GesturePoint, TapEvent, TapGesture};
+use waterui::gesture::{DragEvent, DragGesture, TapEvent, TapGesture};
+use waterui::layout::Point;
 use waterui::style::Anchor;
 use waterui::{AnyView, Binding, Color, ViewExt as _};
 use waterui_core::Environment;
-use waterui_core::event::{Event, HoverEvent};
-use waterui_core::extract::{State, Use};
+use waterui_core::extract::State;
 use waterui_core::handler::AnyViewBuilder;
+use waterui_interaction::event::{HoverEvent, HoverMove};
 use waterui_layout::stack::hstack;
 
 use super::{MinimalTestTheme, test_environment};
@@ -149,21 +149,28 @@ fn split(handle: AnyView) -> AnyView {
 /// The drag action body both orders share: extract `State` optionally so the
 /// action still runs when the environment cannot satisfy the extractor —
 /// which is what a regression to the old contract produces.
-fn drag_action(fired: Fired) -> impl Fn(Use<DragEvent>, OptState<Vec<f32>>, OptState<f32>) {
-    move |_drag: Use<DragEvent>, sizes: OptState<Vec<f32>>, grab: OptState<f32>| {
-        fired.borrow_mut().push((
-            sizes.map(|State(s)| s.get_mut()[0]),
-            grab.map(|State(g)| *g.get_mut()),
-        ));
+fn record_fired(fired: &Fired, sizes: OptState<Vec<f32>>, grab: OptState<f32>) {
+    fired.borrow_mut().push((
+        sizes.map(|State(s)| s.get_mut()[0]),
+        grab.map(|State(g)| *g.get_mut()),
+    ));
+}
+
+fn drag_action(fired: Fired) -> impl Fn(DragEvent, OptState<Vec<f32>>, OptState<f32>) {
+    move |_drag: DragEvent, sizes: OptState<Vec<f32>>, grab: OptState<f32>| {
+        record_fired(&fired, sizes, grab);
     }
 }
 
-fn tap_action(fired: Fired) -> impl Fn(OptState<Vec<f32>>, OptState<f32>) {
+fn tap_action(fired: Fired) -> impl Fn(TapEvent, OptState<Vec<f32>>, OptState<f32>) {
+    move |_tap: TapEvent, sizes: OptState<Vec<f32>>, grab: OptState<f32>| {
+        record_fired(&fired, sizes, grab);
+    }
+}
+
+fn state_action(fired: Fired) -> impl Fn(OptState<Vec<f32>>, OptState<f32>) {
     move |sizes: OptState<Vec<f32>>, grab: OptState<f32>| {
-        fired.borrow_mut().push((
-            sizes.map(|State(s)| s.get_mut()[0]),
-            grab.map(|State(g)| *g.get_mut()),
-        ));
+        record_fired(&fired, sizes, grab);
     }
 }
 
@@ -273,10 +280,15 @@ fn tap_gesture_extracts_state_installed_between_view_and_gesture() {
 fn on_tap_extracts_state_installed_between_view_and_handler() {
     let fired = fired_sink();
     let (sizes, grab) = state_bindings();
-    let view = handle()
-        .state(&sizes)
-        .state(&grab)
-        .on_tap(tap_action(Rc::clone(&fired)));
+    let view = handle().state(&sizes).state(&grab).on_tap({
+        let fired = Rc::clone(&fired);
+        move |sizes: OptState<Vec<f32>>, grab: OptState<f32>| {
+            fired.borrow_mut().push((
+                sizes.map(|State(s)| s.get_mut()[0]),
+                grab.map(|State(g)| *g.get_mut()),
+            ));
+        }
+    });
     let mut runtime = runtime_with(split(AnyView::new(view)));
 
     pointer_down(&mut runtime, 400.0, 300.0);
@@ -285,17 +297,13 @@ fn on_tap_extracts_state_installed_between_view_and_handler() {
     assert_all_extracted(&fired, "on_tap, state-then-handler order");
 }
 
-/// Press/keyboard: with an `InteractionStyle` installed, a tap activates
+/// Press/keyboard: with a `Chrome` installed, a tap activates
 /// through `register_interactive_pointer_target_with_keyboard` rather than the
 /// recognizer — still `captured_env.layered_on(runtime_env)` (metadata.rs).
 #[test]
 fn press_activation_extracts_state_installed_on_an_ancestor() {
     let mut env = test_environment();
-    env.install(InteractionStyle::new(
-        ButtonMetrics::new(16.0, 8.0, 0.0, 0.0),
-        Color::srgb(0, 0, 0),
-        0.0_f64,
-    ));
+    env.install(super::invisible_chrome());
     let fired = fired_sink();
     let (sizes, grab) = state_bindings();
     let view = handle()
@@ -314,11 +322,7 @@ fn press_activation_extracts_state_installed_on_an_ancestor() {
 #[test]
 fn press_activation_extracts_state_installed_between_view_and_gesture() {
     let mut env = test_environment();
-    env.install(InteractionStyle::new(
-        ButtonMetrics::new(16.0, 8.0, 0.0, 0.0),
-        Color::srgb(0, 0, 0),
-        0.0_f64,
-    ));
+    env.install(super::invisible_chrome());
     let fired = fired_sink();
     let (sizes, grab) = state_bindings();
     let view = handle()
@@ -337,11 +341,7 @@ fn press_activation_extracts_state_installed_between_view_and_gesture() {
 #[test]
 fn keyboard_activation_extracts_state_installed_on_an_ancestor() {
     let mut env = test_environment();
-    env.install(InteractionStyle::new(
-        ButtonMetrics::new(16.0, 8.0, 0.0, 0.0),
-        Color::srgb(0, 0, 0),
-        0.0_f64,
-    ));
+    env.install(super::invisible_chrome());
     let fired = fired_sink();
     let (sizes, grab) = state_bindings();
     let view = handle()
@@ -374,7 +374,7 @@ fn hover_enter_extracts_state_installed_on_an_ancestor() {
     let fired = fired_sink();
     let (sizes, grab) = state_bindings();
     let view = handle()
-        .on_hover_enter(tap_action(Rc::clone(&fired)))
+        .on_hover_enter(state_action(Rc::clone(&fired)))
         .state(&sizes)
         .state(&grab);
     let mut runtime = runtime_with(split(AnyView::new(view)));
@@ -392,7 +392,7 @@ fn hover_enter_extracts_state_installed_between_view_and_handler() {
     let view = handle()
         .state(&sizes)
         .state(&grab)
-        .on_hover_enter(tap_action(Rc::clone(&fired)));
+        .on_hover_enter(state_action(Rc::clone(&fired)));
     let mut runtime = runtime_with(split(AnyView::new(view)));
 
     pointer_move(&mut runtime, 400.0, 300.0);
@@ -471,6 +471,58 @@ fn hover_exit_delivers_state_installed_on_an_ancestor() {
     );
 }
 
+#[test]
+fn on_hover_tracks_enter_and_exit_with_state_in_both_placements() {
+    for state_after in [false, true] {
+        let hovered: Binding<bool> = nami::binding(false);
+        let transitions: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&transitions);
+        let handler = move |is_hovered: bool, State(flag): State<Binding<bool>>| {
+            sink.borrow_mut().push(is_hovered);
+            flag.set(is_hovered);
+        };
+        let view = if state_after {
+            AnyView::new(handle().on_hover(handler).state(&hovered))
+        } else {
+            AnyView::new(handle().state(&hovered).on_hover(handler))
+        };
+        let mut runtime = runtime_with(split(view));
+
+        pointer_move(&mut runtime, 400.0, 300.0);
+        assert!(*hovered.get_mut(), "enter must set hovered state to true");
+        assert_eq!(*transitions.borrow(), vec![true]);
+
+        pointer_move(&mut runtime, 10.0, 10.0);
+        assert!(!*hovered.get_mut(), "exit must set hovered state to false");
+        assert_eq!(*transitions.borrow(), vec![true, false]);
+    }
+}
+
+#[test]
+fn on_hover_delivers_false_on_pointer_cancel() {
+    let transitions: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&transitions);
+    let hovered: Binding<bool> = nami::binding(false);
+    let view = handle()
+        .on_hover(move |is_hovered: bool, State(flag): State<Binding<bool>>| {
+            sink.borrow_mut().push(is_hovered);
+            flag.set(is_hovered);
+        })
+        .state(&hovered);
+    let mut runtime = runtime_with(split(AnyView::new(view)));
+
+    pointer_move(&mut runtime, 400.0, 300.0);
+    assert!(*hovered.get_mut());
+    runtime.push_input_event(InputEvent::PointerCancel {
+        id: POINTER_ID,
+        kind: PointerKind::Mouse,
+    });
+    let _ = runtime.pump(false);
+
+    assert!(!*hovered.get_mut());
+    assert_eq!(*transitions.borrow(), vec![true, false]);
+}
+
 /// Repeated `.state` of the same type binds positionally — `.state(&a)` feeds
 /// the first `State<Binding<i32>>` parameter, `.state(&b)` the second — and the
 /// order is identical whether the installs sit inside or outside the handler.
@@ -527,7 +579,7 @@ fn repeated_state_binding_order_is_identical_in_both_placements() {
 #[test]
 fn hover_move_location_is_view_local() {
     let record = |sink: Rc<RefCell<Vec<(f32, f32)>>>| {
-        move |Use(event): Use<HoverEvent>| {
+        move |event: HoverEvent| {
             sink.borrow_mut()
                 .push((event.location().x, event.location().y));
         }
@@ -535,7 +587,7 @@ fn hover_move_location_is_view_local() {
 
     // The handle sits at x = 390 between two 390-point panes.
     let translated_fired = Rc::new(RefCell::new(Vec::new()));
-    let translated = handle().event(Event::HoverMove, record(Rc::clone(&translated_fired)));
+    let translated = handle().event(HoverMove, record(Rc::clone(&translated_fired)));
     let mut runtime = runtime_with(split(AnyView::new(translated)));
     pointer_move(&mut runtime, 400.0, 300.0);
     assert_eq!(
@@ -547,8 +599,8 @@ fn hover_move_location_is_view_local() {
     // Doubled from its top-left corner: window (400, 300) is local (5, 150).
     let scaled_fired = Rc::new(RefCell::new(Vec::new()));
     let scaled = handle()
-        .event(Event::HoverMove, record(Rc::clone(&scaled_fired)))
-        .scale_from(2.0, 2.0, Anchor::TOP_LEFT);
+        .event(HoverMove, record(Rc::clone(&scaled_fired)))
+        .scale_from(2.0, Anchor::TOP_LEFT);
     let mut runtime = runtime_with(split(AnyView::new(scaled)));
     pointer_move(&mut runtime, 400.0, 300.0);
     assert_eq!(
@@ -569,15 +621,15 @@ fn gesture_event_locations_are_view_local_under_scale() {
     let tapped = handle()
         .gesture(TapGesture::new(), {
             let taps = Rc::clone(&taps);
-            move |Use(event): Use<TapEvent>| taps.borrow_mut().push(event.location())
+            move |event: TapEvent| taps.borrow_mut().push(event.location())
         })
-        .scale_from(2.0, 2.0, Anchor::TOP_LEFT);
+        .scale_from(2.0, Anchor::TOP_LEFT);
     let mut runtime = runtime_with(split(AnyView::new(tapped)));
     pointer_down(&mut runtime, 410.0, 20.0);
     pointer_up(&mut runtime, 410.0, 20.0);
     assert_eq!(
         taps.borrow().as_slice(),
-        [GesturePoint::new(10.0, 10.0)],
+        [Point::new(10.0, 10.0)],
         "a scaled view's tap location must be mapped through the inverse transform"
     );
 
@@ -585,19 +637,19 @@ fn gesture_event_locations_are_view_local_under_scale() {
     let dragged = handle()
         .gesture(DragGesture::new(0.0), {
             let drags = Rc::clone(&drags);
-            move |Use(event): Use<DragEvent>| {
+            move |event: DragEvent| {
                 drags
                     .borrow_mut()
                     .push((event.location(), event.translation()));
             }
         })
-        .scale_from(2.0, 2.0, Anchor::TOP_LEFT);
+        .scale_from(2.0, Anchor::TOP_LEFT);
     let mut runtime = runtime_with(split(AnyView::new(dragged)));
     pointer_down(&mut runtime, 410.0, 20.0);
     pointer_move(&mut runtime, 450.0, 20.0);
     assert_eq!(
         drags.borrow().last().copied(),
-        Some((GesturePoint::new(30.0, 10.0), GesturePoint::new(20.0, 0.0))),
+        Some((Point::new(30.0, 10.0), Point::new(20.0, 0.0))),
         "a scaled view's drag location maps as a point and its translation as a vector"
     );
 }

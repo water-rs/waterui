@@ -53,6 +53,11 @@ pub enum EffectSetupError {
         /// What disagrees.
         reason: String,
     },
+    /// The filter's auxiliary images disagree with its declaration: an image
+    /// is visited out of range or twice, never visited, or has neither CPU
+    /// texels nor a texture.
+    #[error("auxiliary images: {0}")]
+    AuxImages(String),
     /// A stage's snippet breaks the composer's snippet contract.
     #[error("{0}")]
     Snippet(String),
@@ -336,6 +341,12 @@ pub struct EffectInput<'a> {
     /// at the shader multiplied by it: a blur radius or offset declared in
     /// points lands in device pixels.
     length_scale: f32,
+    /// The 2D affine `[a, b, c, d, e, f]` mapping the filtered layer's local
+    /// coordinate space into input texture pixels. Identity for device-space
+    /// filters; set by hosts running a filter in its layer's local frame so
+    /// [`ParamSource::Frame`](filtrate_core::ParamSource::Frame) parameters
+    /// compose with it before reaching the shader.
+    transform: [f32; 6],
 }
 
 impl<'a> EffectInput<'a> {
@@ -356,7 +367,16 @@ impl<'a> EffectInput<'a> {
             texture,
             timing,
             length_scale,
+            transform: filtrate_core::IDENTITY_AFFINE,
         }
+    }
+
+    /// Sets the 2D affine `[a, b, c, d, e, f]` mapping the filtered layer's
+    /// local coordinate space into input texture pixels.
+    #[must_use]
+    pub const fn with_transform(mut self, transform: [f32; 6]) -> Self {
+        self.transform = transform;
+        self
     }
 
     /// The deterministic host-selected timing of this frame.
@@ -370,6 +390,13 @@ impl<'a> EffectInput<'a> {
     #[must_use]
     pub const fn length_scale(&self) -> f32 {
         self.length_scale
+    }
+
+    /// The 2D affine `[a, b, c, d, e, f]` mapping the filtered layer's local
+    /// coordinate space into input texture pixels.
+    #[must_use]
+    pub const fn transform(&self) -> [f32; 6] {
+        self.transform
     }
 }
 

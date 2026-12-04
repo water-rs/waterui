@@ -19,32 +19,38 @@
 //!     .show_controls(true);
 //! ```
 
+use core::cell::RefCell;
 use core::fmt;
 use nami::{Signal as _, SignalExt as _};
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::rc::Rc;
 use std::time::Duration;
+use waterui_animation::Angle;
+use waterui_core::handler::{
+    BoxedEventAction, EventHandler, ReportExtraction as _, boxed_event_handler,
+};
 use waterui_core::{
-    Binding, Computed, Environment, NativeView, SerialDispatch, binding, configurable,
+    Binding, Computed, Environment, Native, NativeView, View, binding, contract_violation,
     layout::StretchAxis,
 };
+pub use waterui_layout::ContentMode;
+use waterui_watcher_set::SerialDispatch;
 
 use crate::{
-    session::{PlaybackSession, PlayerController, Playlist},
+    Url,
+    session::{PlaybackSession, PlayerController, Playlist, RepeatMode},
     source::{MediaItem, OfflineDrmKeySet},
 };
 
-/// How the decoded picture fills the bounds it is given.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[repr(i32)]
-#[non_exhaustive]
-pub enum ContentMode {
-    /// Fit the video within the bounds while maintaining aspect ratio (letterbox/pillarbox).
-    #[default]
-    Fit = 0,
-    /// Fill the entire bounds, potentially cropping the video.
-    Fill = 1,
-    /// Stretch the video to fill the bounds, ignoring aspect ratio.
-    Stretch = 2,
+const fn resolve_content_mode(
+    resizable: bool,
+    content_mode: Option<ContentMode>,
+) -> Option<ContentMode> {
+    match (resizable, content_mode) {
+        (_, Some(mode)) => Some(mode),
+        (true, None) => None,
+        (false, None) => Some(ContentMode::Fit),
+    }
 }
 
 /// Packing layout for an equirectangular spherical-video source.
@@ -67,19 +73,19 @@ pub enum SphericalStereoLayout {
 /// Reactive camera orientation shared by spherical presentation and input.
 #[derive(Clone)]
 pub struct SphericalViewport {
-    yaw: Binding<f32>,
-    pitch: Binding<f32>,
-    vertical_field_of_view: Binding<f32>,
+    yaw: Binding<Angle>,
+    pitch: Binding<Angle>,
+    vertical_field_of_view: Binding<Angle>,
 }
 
 impl fmt::Debug for SphericalViewport {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("SphericalViewport")
-            .field("yaw_degrees", &self.yaw.snapshot())
-            .field("pitch_degrees", &self.pitch.snapshot())
+            .field("yaw", &self.yaw.snapshot())
+            .field("pitch", &self.pitch.snapshot())
             .field(
-                "vertical_field_of_view_degrees",
+                "vertical_field_of_view",
                 &self.vertical_field_of_view.snapshot(),
             )
             .finish()
@@ -89,111 +95,121 @@ impl fmt::Debug for SphericalViewport {
 impl SphericalViewport {
     /// Creates a spherical camera with a validated orientation and vertical field of view.
     ///
-    /// # Panics
+    /// # Contract violation
     ///
-    /// Panics unless all values are finite, pitch is within `-90..=90`, and
-    /// vertical field of view is within `30..=120` degrees.
+    /// All values must be finite, pitch within `-90°..=90°`, and vertical field
+    /// of view within `30°..=120°`. Otherwise a debug build panics; a
+    /// release build logs it and uses the nearest valid value, with a
+    /// non-finite value replaced by the centered camera's.
     #[must_use]
-    pub fn new(yaw_degrees: f32, pitch_degrees: f32, vertical_field_of_view_degrees: f32) -> Self {
-        validate_spherical_orientation(yaw_degrees, pitch_degrees);
-        validate_spherical_field_of_view(vertical_field_of_view_degrees);
+    pub fn new(yaw: Angle, pitch: Angle, vertical_field_of_view: Angle) -> Self {
+        let (yaw, pitch) = checked_spherical_orientation(yaw, pitch);
+        let vertical_field_of_view = checked_spherical_field_of_view(vertical_field_of_view);
         Self {
-            yaw: binding(normalize_yaw(yaw_degrees)),
-            pitch: binding(pitch_degrees),
-            vertical_field_of_view: binding(vertical_field_of_view_degrees),
+            yaw: binding(normalize_yaw(yaw)),
+            pitch: binding(pitch),
+            vertical_field_of_view: binding(vertical_field_of_view),
         }
     }
 
     /// Creates a forward-facing 90-degree camera.
     #[must_use]
     pub fn centered() -> Self {
-        Self::new(0.0, 0.0, 90.0)
+        Self::new(Angle::ZERO, Angle::ZERO, Angle::QUARTER)
     }
 
-    /// Returns the current normalized yaw in degrees.
+    /// Returns the current normalized yaw.
     #[must_use]
-    pub fn yaw_degrees(&self) -> f32 {
+    pub fn yaw(&self) -> Angle {
         self.yaw.snapshot()
     }
 
-    /// Returns the current pitch in degrees.
+    /// Returns the current pitch.
     #[must_use]
-    pub fn pitch_degrees(&self) -> f32 {
+    pub fn pitch(&self) -> Angle {
         self.pitch.snapshot()
     }
 
-    /// Returns the current vertical field of view in degrees.
+    /// Returns the current vertical field of view.
     #[must_use]
-    pub fn vertical_field_of_view_degrees(&self) -> f32 {
+    pub fn vertical_field_of_view(&self) -> Angle {
         self.vertical_field_of_view.snapshot()
     }
 
     /// Updates the camera orientation.
     ///
-    /// # Panics
+    /// # Contract violation
     ///
-    /// Panics unless both values are finite and pitch is within `-90..=90`.
-    pub fn set_orientation(&self, yaw_degrees: f32, pitch_degrees: f32) {
-        validate_spherical_orientation(yaw_degrees, pitch_degrees);
-        self.yaw.set(normalize_yaw(yaw_degrees));
-        self.pitch.set(pitch_degrees);
+    /// Both values must be finite and pitch within `-90°..=90°`. Otherwise a
+    /// debug build panics; a release build logs it and applies the nearest
+    /// valid orientation, with a non-finite value replaced by [`Angle::ZERO`].
+    pub fn set_orientation(&self, yaw: Angle, pitch: Angle) {
+        let (yaw, pitch) = checked_spherical_orientation(yaw, pitch);
+        self.yaw.set(normalize_yaw(yaw));
+        self.pitch.set(pitch);
     }
 
     /// Applies an interactive orientation delta, clamping pitch at the poles.
     ///
-    /// # Panics
+    /// # Contract violation
     ///
-    /// Panics unless both deltas are finite.
-    pub fn pan_by(&self, yaw_delta_degrees: f32, pitch_delta_degrees: f32) {
-        assert!(
-            yaw_delta_degrees.is_finite() && pitch_delta_degrees.is_finite(),
-            "spherical camera deltas must be finite"
-        );
+    /// Both deltas must be finite. Otherwise a debug build panics; a release
+    /// build logs it and ignores the call.
+    pub fn pan_by(&self, yaw_delta: Angle, pitch_delta: Angle) {
+        if !(yaw_delta.is_finite() && pitch_delta.is_finite()) {
+            contract_violation!("spherical camera deltas must be finite; the call is ignored");
+            return;
+        }
         self.set_orientation(
-            self.yaw_degrees() + yaw_delta_degrees,
-            (self.pitch_degrees() + pitch_delta_degrees).clamp(-90.0, 90.0),
+            self.yaw() + yaw_delta,
+            (self.pitch() + pitch_delta).clamp(-Angle::QUARTER, Angle::QUARTER),
         );
     }
 
     /// Updates the vertical field of view.
     ///
-    /// # Panics
+    /// # Contract violation
     ///
-    /// Panics unless `degrees` is finite and within `30..=120`.
-    pub fn set_vertical_field_of_view_degrees(&self, degrees: f32) {
-        validate_spherical_field_of_view(degrees);
-        self.vertical_field_of_view.set(degrees);
+    /// `fov` must be finite and within `30°..=120°`. Otherwise a debug
+    /// build panics; a release build logs it and applies the nearest valid
+    /// field of view, with a non-finite value replaced by 90 degrees.
+    pub fn set_vertical_field_of_view(&self, fov: Angle) {
+        self.vertical_field_of_view
+            .set(checked_spherical_field_of_view(fov));
     }
 
     /// Applies a positive magnification scale to the current field of view.
     ///
-    /// # Panics
+    /// # Contract violation
     ///
-    /// Panics unless `scale` is finite and positive.
+    /// `scale` must be finite and positive. Otherwise a debug build panics; a
+    /// release build logs it and ignores the call.
     pub fn magnify(&self, scale: f32) {
-        assert!(
-            scale.is_finite() && scale > 0.0,
-            "spherical magnification scale must be finite and positive"
-        );
+        if !(scale.is_finite() && scale > 0.0) {
+            contract_violation!(
+                "spherical magnification scale must be finite and positive; the call is ignored"
+            );
+            return;
+        }
         self.vertical_field_of_view
-            .set((self.vertical_field_of_view_degrees() / scale).clamp(30.0, 120.0));
+            .set((self.vertical_field_of_view() / scale).clamp(MIN_FOV, MAX_FOV));
     }
 
     /// Returns a reactive yaw signal for renderer and application observation.
     #[must_use]
-    pub fn yaw_signal(&self) -> Computed<f32> {
+    pub fn yaw_signal(&self) -> Computed<Angle> {
         self.yaw.clone().computed()
     }
 
     /// Returns a reactive pitch signal for renderer and application observation.
     #[must_use]
-    pub fn pitch_signal(&self) -> Computed<f32> {
+    pub fn pitch_signal(&self) -> Computed<Angle> {
         self.pitch.clone().computed()
     }
 
     /// Returns a reactive vertical-field-of-view signal.
     #[must_use]
-    pub fn vertical_field_of_view_signal(&self) -> Computed<f32> {
+    pub fn vertical_field_of_view_signal(&self) -> Computed<Angle> {
         self.vertical_field_of_view.clone().computed()
     }
 }
@@ -263,26 +279,55 @@ impl VideoProjection {
     }
 }
 
-fn validate_spherical_orientation(yaw_degrees: f32, pitch_degrees: f32) {
-    assert!(
-        yaw_degrees.is_finite() && pitch_degrees.is_finite(),
-        "spherical camera orientation must be finite"
-    );
-    assert!(
-        (-90.0..=90.0).contains(&pitch_degrees),
-        "spherical camera pitch must be within -90..=90 degrees"
-    );
+const MIN_FOV: Angle = Angle::degrees(30.0);
+const MAX_FOV: Angle = Angle::degrees(120.0);
+
+/// The orientation to apply for a requested one: the request when valid,
+/// otherwise the nearest valid orientation (a non-finite value becomes `Angle::ZERO`).
+fn checked_spherical_orientation(yaw: Angle, pitch: Angle) -> (Angle, Angle) {
+    if !(yaw.is_finite() && pitch.is_finite()) {
+        contract_violation!(
+            "spherical camera orientation must be finite; a non-finite value becomes 0.0"
+        );
+        let finite_or_zero = |angle: Angle| {
+            if angle.is_finite() {
+                angle
+            } else {
+                Angle::ZERO
+            }
+        };
+        return (
+            finite_or_zero(yaw),
+            finite_or_zero(pitch).clamp(-Angle::QUARTER, Angle::QUARTER),
+        );
+    }
+    if pitch < -Angle::QUARTER || pitch > Angle::QUARTER {
+        contract_violation!(
+            "spherical camera pitch must be within -90..=90 degrees; the pitch is clamped"
+        );
+        return (yaw, pitch.clamp(-Angle::QUARTER, Angle::QUARTER));
+    }
+    (yaw, pitch)
 }
 
-fn validate_spherical_field_of_view(degrees: f32) {
-    assert!(
-        degrees.is_finite() && (30.0..=120.0).contains(&degrees),
-        "spherical vertical field of view must be within 30..=120 degrees"
+/// The field of view to apply for a requested one: the request when valid,
+/// otherwise the nearest valid one (a non-finite value becomes 90 degrees).
+fn checked_spherical_field_of_view(fov: Angle) -> Angle {
+    if fov.is_finite() && fov >= MIN_FOV && fov <= MAX_FOV {
+        return fov;
+    }
+    contract_violation!(
+        "spherical vertical field of view must be within 30..=120 degrees; the nearest valid field of view is used (90 for a non-finite value)"
     );
+    if fov.is_finite() {
+        fov.clamp(MIN_FOV, MAX_FOV)
+    } else {
+        Angle::QUARTER
+    }
 }
 
-fn normalize_yaw(yaw_degrees: f32) -> f32 {
-    (yaw_degrees + 180.0).rem_euclid(360.0) - 180.0
+fn normalize_yaw(yaw: Angle) -> Angle {
+    (yaw + Angle::HALF).rem_euclid(Angle::FULL) - Angle::HALF
 }
 
 /// A finite linear playback-volume level in the inclusive `0.0..=1.0` range.
@@ -301,16 +346,24 @@ impl Volume {
 
     /// Creates a validated linear playback-volume level.
     ///
-    /// # Panics
+    /// # Contract violation
     ///
-    /// Panics when `level` is not finite or is outside `0.0..=1.0`.
+    /// `level` must be finite and within `0.0..=1.0`. Otherwise a debug build
+    /// panics; a release build logs it and clamps the level into the range,
+    /// with `NaN` becoming silence.
     #[must_use]
-    pub const fn new(level: f32) -> Self {
-        assert!(
-            level >= 0.0 && level <= 1.0,
-            "video volume must be finite and within 0.0..=1.0"
+    pub fn new(level: f32) -> Self {
+        if (0.0..=1.0).contains(&level) {
+            return Self(level);
+        }
+        contract_violation!(
+            "video volume must be finite and within 0.0..=1.0; the level is clamped into the range (NaN becomes silence)"
         );
-        Self(level)
+        if level.is_nan() {
+            Self::SILENT
+        } else {
+            Self(level.clamp(0.0, 1.0))
+        }
     }
 
     /// Returns the validated linear level.
@@ -382,28 +435,38 @@ pub struct LiveWindow {
 impl LiveWindow {
     /// Creates a validated live-window snapshot.
     ///
-    /// # Panics
+    /// # Contract violation
     ///
-    /// Panics unless `seekable_start <= target_position <= seekable_end <= live_edge`.
+    /// `seekable_start <= target_position <= seekable_end <= live_edge` must
+    /// hold. Otherwise a debug build panics; a release build logs it and
+    /// widens the window: the target position is raised to the window start,
+    /// the window end to the target position, and the live edge to the window
+    /// end.
     #[must_use]
     pub fn new(
         seekable_start: Duration,
-        seekable_end: Duration,
-        live_edge: Duration,
-        target_position: Duration,
+        mut seekable_end: Duration,
+        mut live_edge: Duration,
+        mut target_position: Duration,
     ) -> Self {
-        assert!(
-            seekable_start <= target_position,
-            "live target position must not precede the seekable window"
-        );
-        assert!(
-            target_position <= seekable_end,
-            "live target position must not exceed the seekable window"
-        );
-        assert!(
-            seekable_end <= live_edge,
-            "live edge must not precede the seekable window"
-        );
+        if target_position < seekable_start {
+            contract_violation!(
+                "live target position must not precede the seekable window; the target position is raised to the window start"
+            );
+            target_position = seekable_start;
+        }
+        if target_position > seekable_end {
+            contract_violation!(
+                "live target position must not exceed the seekable window; the window end is raised to the target position"
+            );
+            seekable_end = target_position;
+        }
+        if seekable_end > live_edge {
+            contract_violation!(
+                "live edge must not precede the seekable window; the live edge is raised to the window end"
+            );
+            live_edge = seekable_end;
+        }
         Self {
             seekable_start,
             seekable_end,
@@ -460,16 +523,19 @@ pub struct AudioTrackInfo {
 impl AudioTrackInfo {
     /// Creates an audio-track descriptor.
     ///
-    /// # Panics
+    /// # Contract violation
     ///
-    /// Panics when `label` is empty or whitespace-only.
+    /// `label` must not be empty or whitespace-only. Otherwise a debug build
+    /// panics; a release build logs it and creates the descriptor with the
+    /// label as given.
     #[must_use]
     pub fn new(label: impl Into<String>, language: Option<String>, roles: Vec<String>) -> Self {
         let label = label.into();
-        assert!(
-            !label.trim().is_empty(),
-            "audio-track label must not be empty"
-        );
+        if label.trim().is_empty() {
+            contract_violation!(
+                "audio-track label must not be empty; the track is created with the label as given"
+            );
+        }
         Self {
             label,
             language,
@@ -510,9 +576,11 @@ pub struct VideoTrackInfo {
 impl VideoTrackInfo {
     /// Creates a video-track descriptor.
     ///
-    /// # Panics
+    /// # Contract violation
     ///
-    /// Panics when `id` or `label` is empty or whitespace-only.
+    /// `id` and `label` must not be empty or whitespace-only. Otherwise a
+    /// debug build panics; a release build logs it and creates the descriptor
+    /// with the values as given.
     #[must_use]
     pub fn new(
         id: impl Into<String>,
@@ -524,14 +592,16 @@ impl VideoTrackInfo {
     ) -> Self {
         let id = id.into();
         let label = label.into();
-        assert!(
-            !id.trim().is_empty(),
-            "video-track identity must not be empty"
-        );
-        assert!(
-            !label.trim().is_empty(),
-            "video-track label must not be empty"
-        );
+        if id.trim().is_empty() {
+            contract_violation!(
+                "video-track identity must not be empty; the track is created with the identity as given"
+            );
+        }
+        if label.trim().is_empty() {
+            contract_violation!(
+                "video-track label must not be empty; the track is created with the label as given"
+            );
+        }
         Self {
             id,
             label,
@@ -606,9 +676,11 @@ pub struct SubtitleTrackInfo {
 impl SubtitleTrackInfo {
     /// Creates a subtitle-track descriptor.
     ///
-    /// # Panics
+    /// # Contract violation
     ///
-    /// Panics when `label` is empty or whitespace-only.
+    /// `label` must not be empty or whitespace-only. Otherwise a debug build
+    /// panics; a release build logs it and creates the descriptor with the
+    /// label as given.
     #[must_use]
     pub fn new(
         label: impl Into<String>,
@@ -618,10 +690,11 @@ impl SubtitleTrackInfo {
         origin: SubtitleTrackOrigin,
     ) -> Self {
         let label = label.into();
-        assert!(
-            !label.trim().is_empty(),
-            "subtitle-track label must not be empty"
-        );
+        if label.trim().is_empty() {
+            contract_violation!(
+                "subtitle-track label must not be empty; the track is created with the label as given"
+            );
+        }
         Self {
             label,
             language,
@@ -842,25 +915,33 @@ impl NetworkPlaybackPolicy {
     /// therefore cannot panic.
     #[must_use]
     pub const fn standard() -> Self {
-        Self::new(
-            NonZeroUsize::new(4 * 1_024 * 1_024).expect("manifest limit must be non-zero"),
-            NonZeroUsize::new(64 * 1_024 * 1_024).expect("segment limit must be non-zero"),
-            NonZeroU64::new(5_000_000).expect("initial bandwidth must be non-zero"),
-            750,
-            Duration::from_secs(10),
-            Duration::from_secs(2),
-            Duration::from_secs(30),
-        )
+        Self {
+            maximum_manifest_bytes: NonZeroUsize::new(4 * 1_024 * 1_024)
+                .expect("manifest limit must be non-zero"),
+            maximum_segment_bytes: NonZeroUsize::new(64 * 1_024 * 1_024)
+                .expect("segment limit must be non-zero"),
+            initial_bandwidth: NonZeroU64::new(5_000_000)
+                .expect("initial bandwidth must be non-zero"),
+            bandwidth_fraction_per_mille: 750,
+            minimum_buffer_for_upgrade: Duration::from_secs(10),
+            emergency_buffer: Duration::from_secs(2),
+            maximum_prefetch_buffer: Duration::from_secs(30),
+            live_catch_up_tolerance: Duration::from_millis(500),
+            live_minimum_rate_per_mille: 970,
+            live_maximum_rate_per_mille: 1_030,
+        }
     }
 
     /// Creates a validated segmented-network policy.
     ///
-    /// # Panics
+    /// # Contract violation
     ///
-    /// Panics unless the bandwidth fraction is in `1..=1000`, the emergency
-    /// buffer is below the upgrade buffer, and the prefetch bound is non-zero.
+    /// The bandwidth fraction must be in `1..=1000`, the emergency buffer
+    /// below the upgrade buffer, and the prefetch bound non-zero. Otherwise a
+    /// debug build panics; a release build logs it and returns
+    /// [`Self::standard`].
     #[must_use]
-    pub const fn new(
+    pub fn new(
         maximum_manifest_bytes: NonZeroUsize,
         maximum_segment_bytes: NonZeroUsize,
         initial_bandwidth: NonZeroU64,
@@ -869,20 +950,24 @@ impl NetworkPlaybackPolicy {
         emergency_buffer: Duration,
         maximum_prefetch_buffer: Duration,
     ) -> Self {
-        assert!(
-            bandwidth_fraction_per_mille > 0 && bandwidth_fraction_per_mille <= 1_000,
-            "adaptive bandwidth fraction must be in 1..=1000"
-        );
-        assert!(
-            emergency_buffer.as_secs() < minimum_buffer_for_upgrade.as_secs()
-                || (emergency_buffer.as_secs() == minimum_buffer_for_upgrade.as_secs()
-                    && emergency_buffer.subsec_nanos() < minimum_buffer_for_upgrade.subsec_nanos()),
-            "adaptive emergency buffer must be below the upgrade buffer"
-        );
-        assert!(
-            !maximum_prefetch_buffer.is_zero(),
-            "maximum segmented prefetch buffer must be non-zero"
-        );
+        if !(bandwidth_fraction_per_mille > 0 && bandwidth_fraction_per_mille <= 1_000) {
+            contract_violation!(
+                "adaptive bandwidth fraction must be in 1..=1000; the standard network playback policy is used"
+            );
+            return Self::standard();
+        }
+        if emergency_buffer >= minimum_buffer_for_upgrade {
+            contract_violation!(
+                "adaptive emergency buffer must be below the upgrade buffer; the standard network playback policy is used"
+            );
+            return Self::standard();
+        }
+        if maximum_prefetch_buffer.is_zero() {
+            contract_violation!(
+                "maximum segmented prefetch buffer must be non-zero; the standard network playback policy is used"
+            );
+            return Self::standard();
+        }
         Self {
             maximum_manifest_bytes,
             maximum_segment_bytes,
@@ -903,29 +988,33 @@ impl NetworkPlaybackPolicy {
     /// and `1030` is `1.03x`. DASH service-description bounds further restrict
     /// this application policy when present.
     ///
-    /// # Panics
+    /// # Contract violation
     ///
-    /// Panics when the tolerance is zero or the rates do not form a positive,
-    /// ordered interval containing `1000`.
+    /// The tolerance must be non-zero and the rates must form a positive,
+    /// ordered interval containing `1000`. Otherwise a debug build panics; a
+    /// release build logs it and returns the policy unchanged.
     #[must_use]
-    pub const fn live_catch_up(
+    pub fn live_catch_up(
         mut self,
         tolerance: Duration,
         minimum_rate_per_mille: u16,
         maximum_rate_per_mille: u16,
     ) -> Self {
-        assert!(
-            !tolerance.is_zero(),
-            "live catch-up tolerance must be non-zero"
-        );
-        assert!(
-            minimum_rate_per_mille >= 250
-                && minimum_rate_per_mille <= 1_000
-                && maximum_rate_per_mille >= 1_000
-                && maximum_rate_per_mille <= 4_000
-                && minimum_rate_per_mille <= maximum_rate_per_mille,
-            "live catch-up rates must be within 250..=4000, ordered, and contain 1000 per mille"
-        );
+        if tolerance.is_zero() {
+            contract_violation!(
+                "live catch-up tolerance must be non-zero; the live catch-up settings are unchanged"
+            );
+            return self;
+        }
+        if !((250..=1_000).contains(&minimum_rate_per_mille)
+            && (1_000..=4_000).contains(&maximum_rate_per_mille)
+            && minimum_rate_per_mille <= maximum_rate_per_mille)
+        {
+            contract_violation!(
+                "live catch-up rates must be within 250..=4000, ordered, and contain 1000 per mille; the live catch-up settings are unchanged"
+            );
+            return self;
+        }
         self.live_catch_up_tolerance = tolerance;
         self.live_minimum_rate_per_mille = minimum_rate_per_mille;
         self.live_maximum_rate_per_mille = maximum_rate_per_mille;
@@ -1148,13 +1237,17 @@ impl PlaybackMetrics {
 
     /// Records an observed audio-minus-video clock drift.
     ///
-    /// # Panics
+    /// # Contract violation
     ///
-    /// Panics when `drift_ms` is not finite.
+    /// `drift_ms` must be finite. Otherwise a debug build panics; a release
+    /// build logs it and records no drift.
     #[must_use]
     pub fn av_drift_ms(mut self, drift_ms: f32) -> Self {
-        assert!(drift_ms.is_finite(), "audio-video drift must be finite");
-        self.av_drift_ms = Some(drift_ms);
+        if drift_ms.is_finite() {
+            self.av_drift_ms = Some(drift_ms);
+        } else {
+            contract_violation!("audio-video drift must be finite; no drift is recorded");
+        }
         self
     }
 
@@ -1232,7 +1325,7 @@ impl PlaybackMetrics {
 /// Events emitted by video components.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
-pub enum Event {
+pub enum VideoEvent {
     /// The video is ready to play.
     ReadyToPlay,
     /// The video has finished playing.
@@ -1294,33 +1387,35 @@ pub enum Event {
 
 /// Event-handler slot for the video components.
 ///
-/// Carries the user's [`Event`] callback as a [`BoxedEventAction`], the
+/// Carries the user's [`VideoEvent`] callback as a [`BoxedEventAction`], the
 /// `Handler`-style sibling that pairs an event payload with the same
 /// `State<T>` / `Environment` extractor machinery used by [`Button::action`].
-type OnEvent = waterui_core::handler::BoxedEventAction<Event>;
+type OnEvent = BoxedEventAction<VideoEvent>;
 
 /// Serializes event delivery to the user handler: an event emitted while the
 /// handler still runs — typically because it wrote a playback signal the video
 /// watches — is queued and delivered after it returns, in order, rather than
 /// re-entering the handler.
 struct QueuedVideoEvents {
-    handler: core::cell::RefCell<OnEvent>,
-    events: SerialDispatch<Event>,
+    handler: RefCell<OnEvent>,
+    events: SerialDispatch<VideoEvent>,
     env: Environment,
 }
 
 impl QueuedVideoEvents {
     fn new(handler: OnEvent, env: Environment) -> Self {
         Self {
-            handler: core::cell::RefCell::new(handler),
+            handler: RefCell::new(handler),
             events: SerialDispatch::new(),
             env,
         }
     }
 
-    fn emit(&self, event: Event) {
+    fn emit(&self, event: VideoEvent) {
         self.events.deliver(event, |event| {
-            (self.handler.borrow_mut())(event, &self.env);
+            // An event handler whose extractors fail does not run; the event
+            // is dropped and the failure reported.
+            (self.handler.borrow_mut())(event, &self.env).report_extraction();
         });
     }
 }
@@ -1347,9 +1442,9 @@ impl VideoEventHandler {
     /// surface used by backend realization crates.
     #[doc(hidden)]
     #[must_use]
-    pub fn bind_callback(self, env: Environment) -> std::rc::Rc<dyn Fn(Event)> {
-        let events = std::rc::Rc::new(QueuedVideoEvents::new(self.0, env));
-        std::rc::Rc::new(move |event| events.emit(event))
+    pub fn bind_callback(self, env: Environment) -> Rc<dyn Fn(VideoEvent)> {
+        let events = Rc::new(QueuedVideoEvents::new(self.0, env));
+        Rc::new(move |event| events.emit(event))
     }
 
     fn bind(self, env: &Environment) -> BoundVideoEventHandler {
@@ -1375,7 +1470,7 @@ impl fmt::Debug for BoundVideoEventHandler {
 impl BoundVideoEventHandler {
     /// Dispatches an event using the rendering environment captured during
     /// native view resolution.
-    pub fn call(&self, event: Event) {
+    pub fn call(&self, event: VideoEvent) {
         self.handler.emit(event);
     }
 }
@@ -1549,12 +1644,10 @@ impl<H> PlaybackConfiguration<H> {
 pub struct VideoConfig<H = Option<VideoEventHandler>> {
     /// Shared session state and controls.
     pub playback: PlaybackConfiguration<H>,
-    /// How the picture fills the bounds it is given.
-    pub content_mode: ContentMode,
+    /// How the picture fills the bounds it is given; `None` stretches per axis.
+    pub content_mode: Option<ContentMode>,
     /// Projection used to present decoded frames.
     pub projection: VideoProjection,
-    /// Whether the video should loop when it ends.
-    pub loops: bool,
 }
 
 impl<H> fmt::Debug for VideoConfig<H> {
@@ -1562,7 +1655,6 @@ impl<H> fmt::Debug for VideoConfig<H> {
         f.debug_struct("VideoConfig")
             .field("content_mode", &self.content_mode)
             .field("projection", &self.projection)
-            .field("loops", &self.loops)
             .field("playback_policy", &self.playback.playback_policy)
             .finish_non_exhaustive()
     }
@@ -1574,18 +1666,29 @@ impl<H> fmt::Debug for VideoConfig<H> {
 pub type NativeVideoConfig = VideoConfig<Option<BoundVideoEventHandler>>;
 
 impl<H> VideoConfig<H> {
+    /// Unpacks the video configuration into its playback, content mode, and projection.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn into_parts(
+        self,
+    ) -> (
+        PlaybackConfiguration<H>,
+        Option<ContentMode>,
+        VideoProjection,
+    ) {
+        (self.playback, self.content_mode, self.projection)
+    }
+
     fn map_event_handler<T>(self, map: impl FnOnce(H) -> T) -> VideoConfig<T> {
         let Self {
             playback,
             content_mode,
             projection,
-            loops,
         } = self;
         VideoConfig {
             playback: playback.map_event_handler(map),
             content_mode,
             projection,
-            loops,
         }
     }
 }
@@ -1602,67 +1705,153 @@ impl NativeView for NativeVideoConfig {
             return StretchAxis::Both;
         }
         match self.content_mode {
-            ContentMode::Fit => StretchAxis::Horizontal,
-            ContentMode::Fill | ContentMode::Stretch => StretchAxis::Both,
+            Some(ContentMode::Fit) => StretchAxis::Horizontal,
+            Some(ContentMode::Fill) | None => StretchAxis::Both,
         }
     }
 }
 
-configurable!(
-    /// A raw video view that displays video without controls.
-    ///
-    /// Use this component when you want to display video content and build
-    /// your own custom UI controls. For a full-featured player with interactive
-    /// controls, use [`VideoPlayer`] instead.
-    ///
-    /// # Platform Implementation
-    ///
-    /// - **iOS/macOS**: native-backed raw surface by default
-    /// - **Android**: runtime-managed raw surface
-    Video,
-    VideoConfig,
-    |config| if config.projection.is_spherical() {
-        StretchAxis::Both
-    } else {
-        match config.content_mode {
-            ContentMode::Fit => StretchAxis::Horizontal,
-            ContentMode::Fill | ContentMode::Stretch => StretchAxis::Both,
+/// Source accepted by [`video`] and [`video_player`]: an immediate
+/// [`MediaItem`] or an environment-resolved handle (such as a `VideoAsset`).
+pub struct VideoSource(VideoSourceInner);
+
+type VideoSourceResolver = Box<dyn FnOnce(&Environment) -> Option<MediaItem>>;
+
+enum VideoSourceInner {
+    Item(Box<MediaItem>),
+    Resolve(VideoSourceResolver),
+}
+
+impl fmt::Debug for VideoSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            VideoSourceInner::Item(item) => f.debug_tuple("Item").field(item).finish(),
+            VideoSourceInner::Resolve(_) => f.write_str("Resolve(..)"),
         }
-    },
-    resolve | config,
-    env | config.bind_event_environment(env)
-);
+    }
+}
+
+impl VideoSource {
+    /// Creates a video source from an immediate media item.
+    #[must_use]
+    pub fn item(item: impl Into<MediaItem>) -> Self {
+        Self(VideoSourceInner::Item(Box::new(item.into())))
+    }
+
+    /// Creates a video source resolved from the view's [`Environment`] when
+    /// the video view mounts.
+    #[must_use]
+    pub fn from_env(resolver: impl FnOnce(&Environment) -> Option<MediaItem> + 'static) -> Self {
+        Self(VideoSourceInner::Resolve(Box::new(resolver)))
+    }
+
+    /// Resolves this video source against `env`.
+    #[must_use]
+    pub fn resolve(self, env: &Environment) -> Option<MediaItem> {
+        match self.0 {
+            VideoSourceInner::Item(item) => Some(*item),
+            VideoSourceInner::Resolve(resolver) => resolver(env),
+        }
+    }
+}
+
+/// Input accepted by [`video`] and [`video_player`]: a [`MediaItem`], URL,
+/// static URL string, [`VideoSource`], or an asset handle resolved against the
+/// view's [`Environment`] at render time.
+pub trait IntoVideoSource {
+    /// Converts this input into a [`VideoSource`].
+    fn into_video_source(self) -> VideoSource;
+}
+
+impl IntoVideoSource for VideoSource {
+    fn into_video_source(self) -> VideoSource {
+        self
+    }
+}
+
+impl IntoVideoSource for MediaItem {
+    fn into_video_source(self) -> VideoSource {
+        VideoSource::item(self)
+    }
+}
+
+impl IntoVideoSource for Url {
+    fn into_video_source(self) -> VideoSource {
+        VideoSource::item(self)
+    }
+}
+
+impl IntoVideoSource for &'static str {
+    fn into_video_source(self) -> VideoSource {
+        VideoSource::item(self)
+    }
+}
+
+enum VideoSessionSource {
+    Session(PlaybackSession),
+    Deferred(VideoSourceResolver),
+}
+
+impl fmt::Debug for VideoSessionSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Session(_) => f.write_str("Session(..)"),
+            Self::Deferred(_) => f.write_str("Deferred(..)"),
+        }
+    }
+}
+
+/// A raw video view that displays video without controls.
+///
+/// Use this component when you want to display video content and build
+/// your own custom UI controls. For a full-featured player with interactive
+/// controls, use [`VideoPlayer`] instead.
+///
+/// # Platform Implementation
+///
+/// - **iOS/macOS**: native-backed raw surface by default
+/// - **Android**: runtime-managed raw surface
+#[derive(Debug)]
+pub struct Video {
+    source: VideoSessionSource,
+    resizable: bool,
+    content_mode: Option<ContentMode>,
+    projection: VideoProjection,
+    on_event: Option<VideoEventHandler>,
+}
 
 impl Video {
     /// Creates a new raw video view.
     #[must_use]
     pub fn new(session: PlaybackSession) -> Self {
-        Self(VideoConfig {
-            playback: PlaybackConfiguration::from_session(session, None),
-            content_mode: ContentMode::default(),
+        Self {
+            source: VideoSessionSource::Session(session),
+            resizable: false,
+            content_mode: None,
             projection: VideoProjection::default(),
-            loops: true,
-        })
+            on_event: None,
+        }
     }
 
-    /// Sets how the picture fills the video's bounds.
+    /// Allows the video to stretch to fill the bounds proposed by its parent
+    /// without preserving aspect ratio, unless paired with [`Self::content_mode`].
+    #[must_use]
+    pub const fn resizable(mut self) -> Self {
+        self.resizable = true;
+        self
+    }
+
+    /// Sets how the picture fills the video's bounds while preserving aspect ratio.
     #[must_use]
     pub const fn content_mode(mut self, content_mode: ContentMode) -> Self {
-        self.0.content_mode = content_mode;
+        self.content_mode = Some(content_mode);
         self
     }
 
     /// Selects planar or equirectangular spherical presentation.
     #[must_use]
     pub fn projection(mut self, projection: VideoProjection) -> Self {
-        self.0.projection = projection;
-        self
-    }
-
-    /// Sets whether the video should loop when it ends.
-    #[must_use]
-    pub const fn loops(mut self, loops: bool) -> Self {
-        self.0.loops = loops;
+        self.projection = projection;
         self
     }
 
@@ -1670,39 +1859,74 @@ impl Video {
     ///
     /// The handler may extract dependencies from the environment using the
     /// same `Handler`-style extractor pattern as `Button::action`; the
-    /// leading argument is always the [`Event`] payload, and any additional
+    /// leading argument is always the [`VideoEvent`] payload, and any additional
     /// arguments after it implement [`Extractor`](waterui_core::extract::Extractor).
     ///
     /// # Examples
     ///
     /// ```no_run
     /// use waterui_core::binding;
-    /// use waterui_video::video;
-    /// use waterui_video::video::Event;
+    /// use waterui_video::{VideoEvent, video};
     ///
     /// let last_event = binding(String::new());
     /// let last_event_for_handler = last_event.clone();
     /// video("https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4")
-    ///     .on_event(move |event: Event| {
+    ///     .on_event(move |event: VideoEvent| {
     ///         last_event_for_handler.set(format!("{event:?}"));
     ///     });
     /// ```
     #[must_use]
     pub fn on_event<H, A>(mut self, handler: H) -> Self
     where
-        H: waterui_core::handler::EventHandler<Event, A, ()> + 'static,
+        H: EventHandler<VideoEvent, A, ()> + 'static,
     {
-        self.0.playback.on_event = Some(VideoEventHandler::new(
-            waterui_core::handler::boxed_event_handler(handler),
-        ));
+        self.on_event = Some(VideoEventHandler::new(boxed_event_handler(handler)));
         self
+    }
+
+    fn resolve_native(self, env: &Environment) -> Option<NativeVideoConfig> {
+        let session = match self.source {
+            VideoSessionSource::Session(session) => session,
+            VideoSessionSource::Deferred(resolver) => {
+                let item = resolver(env)?;
+                let session = PlaybackSession::new(Playlist::single(item)).autoplay();
+                session.controller().set_repeat(RepeatMode::One);
+                session
+            }
+        };
+        let config = VideoConfig {
+            playback: PlaybackConfiguration::from_session(session, self.on_event),
+            content_mode: resolve_content_mode(self.resizable, self.content_mode),
+            projection: self.projection,
+        };
+        Some(config.bind_event_environment(env))
     }
 }
 
-/// Creates an autoplaying raw video session for one media item.
+impl View for Video {
+    fn body(self, env: &Environment) -> impl View {
+        self.resolve_native(env).map(Native::new)
+    }
+}
+
+/// Creates an autoplaying, looping raw video session for one media item or
+/// bundled video asset.
 #[must_use]
-pub fn video(item: impl Into<MediaItem>) -> Video {
-    Video::new(PlaybackSession::new(Playlist::single(item)).autoplay())
+pub fn video(source: impl IntoVideoSource) -> Video {
+    match source.into_video_source().0 {
+        VideoSourceInner::Item(item) => {
+            let session = PlaybackSession::new(Playlist::single(*item)).autoplay();
+            session.controller().set_repeat(RepeatMode::One);
+            Video::new(session)
+        }
+        VideoSourceInner::Resolve(resolver) => Video {
+            source: VideoSessionSource::Deferred(resolver),
+            resizable: false,
+            content_mode: None,
+            projection: VideoProjection::default(),
+            on_event: None,
+        },
+    }
 }
 
 // =============================================================================
@@ -1715,8 +1939,8 @@ pub fn video(item: impl Into<MediaItem>) -> Video {
 pub struct VideoPlayerConfig<H = Option<VideoEventHandler>> {
     /// Shared session state and controls.
     pub playback: PlaybackConfiguration<H>,
-    /// How the picture fills the bounds it is given.
-    pub content_mode: ContentMode,
+    /// How the picture fills the bounds it is given; `None` stretches per axis.
+    pub content_mode: Option<ContentMode>,
     /// Projection used to present decoded frames.
     pub projection: VideoProjection,
     /// Whether to show interactive playback controls.
@@ -1740,6 +1964,25 @@ impl<H> fmt::Debug for VideoPlayerConfig<H> {
 pub type NativeVideoPlayerConfig = VideoPlayerConfig<Option<BoundVideoEventHandler>>;
 
 impl<H> VideoPlayerConfig<H> {
+    /// Unpacks the video player configuration into its playback, content mode, projection, and controls flag.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn into_parts(
+        self,
+    ) -> (
+        PlaybackConfiguration<H>,
+        Option<ContentMode>,
+        VideoProjection,
+        bool,
+    ) {
+        (
+            self.playback,
+            self.content_mode,
+            self.projection,
+            self.show_controls,
+        )
+    }
+
     fn map_event_handler<T>(self, map: impl FnOnce(H) -> T) -> VideoPlayerConfig<T> {
         let Self {
             playback,
@@ -1768,68 +2011,73 @@ impl NativeView for NativeVideoPlayerConfig {
             return StretchAxis::Both;
         }
         match self.content_mode {
-            ContentMode::Fit => StretchAxis::Horizontal,
-            ContentMode::Fill | ContentMode::Stretch => StretchAxis::Both,
+            Some(ContentMode::Fit) => StretchAxis::Horizontal,
+            Some(ContentMode::Fill) | None => StretchAxis::Both,
         }
     }
 }
 
-configurable!(
-    /// A full-featured video player component.
-    ///
-    /// Use this component when you want a complete video playback experience
-    /// with a platform-appropriate control experience (play/pause, seek,
-    /// fullscreen, etc.).
-    /// For a raw video view without controls, use [`Video`] instead.
-    ///
-    /// # Platform Implementation
-    ///
-    /// - **Apple platforms**: native player controls by default
-    /// - **Android**: WaterUI/Rust player controls
-    VideoPlayer,
-    VideoPlayerConfig,
-    |config| if config.projection.is_spherical() {
-        StretchAxis::Both
-    } else {
-        match config.content_mode {
-            ContentMode::Fit => StretchAxis::Horizontal,
-            ContentMode::Fill | ContentMode::Stretch => StretchAxis::Both,
-        }
-    },
-    resolve | config,
-    env | config.bind_event_environment(env)
-);
+/// A full-featured video player component.
+///
+/// Use this component when you want a complete video playback experience
+/// with a platform-appropriate control experience (play/pause, seek,
+/// fullscreen, etc.).
+/// For a raw video view without controls, use [`Video`] instead.
+///
+/// # Platform Implementation
+///
+/// - **Apple platforms**: native player controls by default
+/// - **Android**: WaterUI/Rust player controls
+#[derive(Debug)]
+pub struct VideoPlayer {
+    source: VideoSessionSource,
+    resizable: bool,
+    content_mode: Option<ContentMode>,
+    projection: VideoProjection,
+    show_controls: bool,
+    on_event: Option<VideoEventHandler>,
+}
 
 impl VideoPlayer {
     /// Creates a new interactive video player.
     #[must_use]
     pub fn new(session: PlaybackSession) -> Self {
-        Self(VideoPlayerConfig {
-            playback: PlaybackConfiguration::from_session(session, None),
-            content_mode: ContentMode::default(),
+        Self {
+            source: VideoSessionSource::Session(session),
+            resizable: false,
+            content_mode: None,
             projection: VideoProjection::default(),
             show_controls: true,
-        })
+            on_event: None,
+        }
     }
 
-    /// Sets how the picture fills the player's bounds.
+    /// Allows the video player to stretch to fill the bounds proposed by its parent
+    /// without preserving aspect ratio, unless paired with [`Self::content_mode`].
+    #[must_use]
+    pub const fn resizable(mut self) -> Self {
+        self.resizable = true;
+        self
+    }
+
+    /// Sets how the picture fills the player's bounds while preserving aspect ratio.
     #[must_use]
     pub const fn content_mode(mut self, content_mode: ContentMode) -> Self {
-        self.0.content_mode = content_mode;
+        self.content_mode = Some(content_mode);
         self
     }
 
     /// Selects planar or interactive equirectangular spherical presentation.
     #[must_use]
     pub fn projection(mut self, projection: VideoProjection) -> Self {
-        self.0.projection = projection;
+        self.projection = projection;
         self
     }
 
     /// Sets whether to show interactive playback controls.
     #[must_use]
     pub const fn show_controls(mut self, show_controls: bool) -> Self {
-        self.0.show_controls = show_controls;
+        self.show_controls = show_controls;
         self
     }
 
@@ -1839,19 +2087,53 @@ impl VideoPlayer {
     #[must_use]
     pub fn on_event<H, A>(mut self, handler: H) -> Self
     where
-        H: waterui_core::handler::EventHandler<Event, A, ()> + 'static,
+        H: EventHandler<VideoEvent, A, ()> + 'static,
     {
-        self.0.playback.on_event = Some(VideoEventHandler::new(
-            waterui_core::handler::boxed_event_handler(handler),
-        ));
+        self.on_event = Some(VideoEventHandler::new(boxed_event_handler(handler)));
         self
+    }
+
+    fn resolve_native(self, env: &Environment) -> Option<NativeVideoPlayerConfig> {
+        let session = match self.source {
+            VideoSessionSource::Session(session) => session,
+            VideoSessionSource::Deferred(resolver) => {
+                let item = resolver(env)?;
+                PlaybackSession::new(Playlist::single(item))
+            }
+        };
+        let config = VideoPlayerConfig {
+            playback: PlaybackConfiguration::from_session(session, self.on_event),
+            content_mode: resolve_content_mode(self.resizable, self.content_mode),
+            projection: self.projection,
+            show_controls: self.show_controls,
+        };
+        Some(config.bind_event_environment(env))
     }
 }
 
-/// Creates a paused interactive player session for one media item.
+impl View for VideoPlayer {
+    fn body(self, env: &Environment) -> impl View {
+        self.resolve_native(env).map(Native::new)
+    }
+}
+
+/// Creates a paused interactive player session for one media item or bundled
+/// video asset.
 #[must_use]
-pub fn video_player(item: impl Into<MediaItem>) -> VideoPlayer {
-    VideoPlayer::new(PlaybackSession::new(Playlist::single(item)))
+pub fn video_player(source: impl IntoVideoSource) -> VideoPlayer {
+    match source.into_video_source().0 {
+        VideoSourceInner::Item(item) => {
+            VideoPlayer::new(PlaybackSession::new(Playlist::single(*item)))
+        }
+        VideoSourceInner::Resolve(resolver) => VideoPlayer {
+            source: VideoSessionSource::Deferred(resolver),
+            resizable: false,
+            content_mode: None,
+            projection: VideoProjection::default(),
+            show_controls: true,
+            on_event: None,
+        },
+    }
 }
 
 #[cfg(test)]
@@ -1865,7 +2147,7 @@ mod tests {
         use core::cell::{Cell, RefCell};
         use std::rc::Rc;
 
-        let callback_slot = Rc::new(RefCell::new(None::<Rc<dyn Fn(Event)>>));
+        let callback_slot = Rc::new(RefCell::new(None::<Rc<dyn Fn(VideoEvent)>>));
         let delivered = Rc::new(RefCell::new(Vec::<String>::new()));
         let inside = Cell::new(false);
         let once = Cell::new(false);
@@ -1879,15 +2161,16 @@ mod tests {
                 );
                 delivered.borrow_mut().push(format!("{event:?}"));
                 if !once.replace(true) {
-                    callback_slot.borrow().as_ref().expect("callback installed")(Event::Ended);
+                    callback_slot.borrow().as_ref().expect("callback installed")(VideoEvent::Ended);
                 }
                 inside.set(false);
+                Ok(())
             }
         });
         let callback = VideoEventHandler::new(handler).bind_callback(Environment::new());
         *callback_slot.borrow_mut() = Some(callback.clone());
 
-        callback(Event::ReadyToPlay);
+        callback(VideoEvent::ReadyToPlay);
 
         assert_eq!(&*delivered.borrow(), &["ReadyToPlay", "Ended"]);
     }
@@ -1917,9 +2200,10 @@ mod tests {
                         .borrow()
                         .as_ref()
                         .expect("handler installed")
-                        .call(Event::Ended);
+                        .call(VideoEvent::Ended);
                 }
                 inside.set(false);
+                Ok(())
             }
         });
         let bound = VideoEventHandler::new(handler).bind(&Environment::new());
@@ -1929,7 +2213,7 @@ mod tests {
             .borrow()
             .as_ref()
             .expect("handler installed")
-            .call(Event::ReadyToPlay);
+            .call(VideoEvent::ReadyToPlay);
 
         assert_eq!(&*delivered.borrow(), &["ReadyToPlay", "Ended"]);
     }
@@ -1940,15 +2224,95 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "video volume must be finite and within 0.0..=1.0")]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "video volume must be finite and within 0.0..=1.0")
+    )]
     fn volume_rejects_negative_level() {
-        let _ = Volume::new(-0.1);
+        // Release outcome: the level is clamped into the range.
+        assert_eq!(Volume::new(-0.1), Volume::SILENT);
+        assert_eq!(Volume::new(1.5), Volume::FULL);
     }
 
     #[test]
-    #[should_panic(expected = "video volume must be finite and within 0.0..=1.0")]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "video volume must be finite and within 0.0..=1.0")
+    )]
     fn volume_rejects_nan() {
-        let _ = Volume::new(f32::NAN);
+        assert_eq!(Volume::new(f32::NAN), Volume::SILENT);
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "live target position must not exceed the seekable window")
+    )]
+    fn live_window_widens_to_hold_its_target() {
+        let window = LiveWindow::new(
+            Duration::from_secs(30),
+            Duration::from_secs(90),
+            Duration::from_secs(92),
+            Duration::from_secs(95),
+        );
+
+        assert_eq!(window.target_position(), Duration::from_secs(95));
+        assert_eq!(window.seekable_end(), Duration::from_secs(95));
+        assert_eq!(window.live_edge(), Duration::from_secs(95));
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "adaptive emergency buffer must be below the upgrade buffer")
+    )]
+    fn network_policy_falls_back_to_the_standard_policy() {
+        let standard = NetworkPlaybackPolicy::standard();
+        let policy = NetworkPlaybackPolicy::new(
+            standard.maximum_manifest_bytes(),
+            standard.maximum_segment_bytes(),
+            standard.initial_bandwidth(),
+            standard.bandwidth_fraction_per_mille(),
+            Duration::from_secs(2),
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+        );
+
+        assert_eq!(policy, standard);
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "live catch-up tolerance must be non-zero")
+    )]
+    fn invalid_live_catch_up_leaves_the_policy_unchanged() {
+        let standard = NetworkPlaybackPolicy::standard();
+
+        assert_eq!(standard.live_catch_up(Duration::ZERO, 970, 1_030), standard);
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "audio-video drift must be finite")
+    )]
+    fn non_finite_drift_is_not_recorded() {
+        let metrics = PlaybackMetrics::new(Duration::ZERO, Duration::ZERO, Duration::ZERO)
+            .av_drift_ms(f32::NAN);
+
+        assert_eq!(metrics.observed_av_drift_ms(), None);
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "audio-track label must not be empty")
+    )]
+    fn empty_track_label_is_kept_as_given() {
+        let track = AudioTrackInfo::new("  ", None, Vec::new());
+
+        assert_eq!(track.label(), "  ");
     }
 
     #[test]
@@ -2009,22 +2373,103 @@ mod tests {
 
     #[test]
     fn spherical_viewport_normalizes_pan_and_magnification() {
-        let viewport = SphericalViewport::new(540.0, 80.0, 90.0);
-        assert!((viewport.yaw_degrees() + 180.0).abs() < f32::EPSILON);
+        let viewport = SphericalViewport::new(
+            Angle::degrees(540.0),
+            Angle::degrees(80.0),
+            Angle::degrees(90.0),
+        );
+        assert!((viewport.yaw().to_degrees() + 180.0).abs() < 1e-4);
 
-        viewport.pan_by(45.0, 20.0);
-        assert!((viewport.yaw_degrees() + 135.0).abs() < f32::EPSILON);
-        assert!((viewport.pitch_degrees() - 90.0).abs() < f32::EPSILON);
+        viewport.pan_by(Angle::degrees(45.0), Angle::degrees(20.0));
+        assert!((viewport.yaw().to_degrees() + 135.0).abs() < 1e-4);
+        assert!((viewport.pitch().to_degrees() - 90.0).abs() < 1e-4);
 
         viewport.magnify(2.0);
-        assert!((viewport.vertical_field_of_view_degrees() - 45.0).abs() < f32::EPSILON);
+        assert!((viewport.vertical_field_of_view().to_degrees() - 45.0).abs() < 1e-4);
         viewport.magnify(10.0);
-        assert!((viewport.vertical_field_of_view_degrees() - 30.0).abs() < f32::EPSILON);
+        assert!((viewport.vertical_field_of_view().to_degrees() - 30.0).abs() < 1e-4);
     }
 
     #[test]
-    #[should_panic(expected = "spherical vertical field of view must be within 30..=120 degrees")]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(
+            expected = "spherical vertical field of view must be within 30..=120 degrees"
+        )
+    )]
     fn spherical_viewport_rejects_invalid_field_of_view() {
-        let _ = SphericalViewport::new(0.0, 0.0, 121.0);
+        // Release outcome: the nearest valid field of view is used.
+        let viewport = SphericalViewport::new(Angle::ZERO, Angle::ZERO, Angle::degrees(121.0));
+        assert!((viewport.vertical_field_of_view().to_degrees() - 120.0).abs() < 1e-4);
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "spherical camera deltas must be finite")
+    )]
+    fn spherical_viewport_ignores_non_finite_pan() {
+        let viewport = SphericalViewport::centered();
+        viewport.pan_by(Angle::degrees(f32::NAN), Angle::degrees(1.0));
+        assert!(viewport.yaw().to_degrees().abs() < f32::EPSILON);
+        assert!(viewport.pitch().to_degrees().abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn video_new_honors_playlist_repeat_mode_off() {
+        let session = PlaybackSession::new(Playlist::new(
+            "https://example.com/intro.mp4",
+            [MediaItem::from("https://example.com/chapter1.mp4")],
+        ));
+        let controller = session.controller();
+        controller.set_repeat(RepeatMode::Off);
+        let config = Video::new(session)
+            .resolve_native(&Environment::new())
+            .expect("session-backed video resolves");
+
+        assert_eq!(config.playback.repeat.snapshot(), RepeatMode::Off);
+        assert_eq!(controller.repeat_mode().snapshot(), RepeatMode::Off);
+        assert!(config.playback.has_next.snapshot());
+    }
+
+    #[test]
+    fn single_item_video_helper_loops_via_repeat_mode_one() {
+        let config = video("https://example.com/ambient.mp4")
+            .resolve_native(&Environment::new())
+            .expect("item-backed video resolves");
+
+        assert_eq!(config.playback.repeat.snapshot(), RepeatMode::One);
+        assert!(config.playback.desired_playing.snapshot());
+    }
+
+    #[test]
+    fn content_mode_and_resizable_resolve_order_independently() {
+        let env = Environment::new();
+        let default_video = video("https://example.com/a.mp4")
+            .resolve_native(&env)
+            .expect("default video resolves");
+        assert_eq!(default_video.content_mode, Some(ContentMode::Fit));
+        assert_eq!(default_video.stretch_axis(), StretchAxis::Horizontal);
+
+        let stretched = video("https://example.com/a.mp4")
+            .resizable()
+            .resolve_native(&env)
+            .expect("resizable video resolves");
+        assert_eq!(stretched.content_mode, None);
+        assert_eq!(stretched.stretch_axis(), StretchAxis::Both);
+
+        let fill_then_resizable = video_player("https://example.com/a.mp4")
+            .content_mode(ContentMode::Fill)
+            .resizable()
+            .resolve_native(&env)
+            .expect("fill then resizable player resolves");
+        let resizable_then_fill = video_player("https://example.com/a.mp4")
+            .resizable()
+            .content_mode(ContentMode::Fill)
+            .resolve_native(&env)
+            .expect("resizable then fill player resolves");
+        assert_eq!(fill_then_resizable.content_mode, Some(ContentMode::Fill));
+        assert_eq!(resizable_then_fill.content_mode, Some(ContentMode::Fill));
+        assert_eq!(fill_then_resizable.stretch_axis(), StretchAxis::Both);
     }
 }

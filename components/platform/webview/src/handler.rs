@@ -6,13 +6,14 @@ use std::{any::Any, rc::Rc};
 use cookie::Cookie;
 #[cfg(not(target_arch = "wasm32"))]
 use suiteki::Str;
-use waterui_core::impl_debug;
 #[cfg(not(target_arch = "wasm32"))]
-use waterui_core::reactive::signal::IntoComputed;
+use waterui_core::reactive::signal::IntoSignal;
 #[cfg(not(target_arch = "wasm32"))]
 use waterui_core::{Computed, Signal};
+use waterui_core::{contract_violation, impl_debug};
 
-use crate::{BackendEvent, WatcherGuard, WebViewConfig};
+use crate::unavailable::UnavailableWebViewHandle;
+use crate::{BackendEvent, WatcherGuard, WebViewConfig, WebViewOpenError};
 use waterui_url::Url;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -70,12 +71,17 @@ pub struct AnyWebViewHandle {
 }
 
 /// A backend's handle, with what the facade keeps of how it was opened.
-struct Opened<H: ?Sized> {
+pub struct Opened<H: ?Sized> {
     #[cfg(not(target_arch = "wasm32"))]
     /// The keys of [`WebViewConfig::user_scripts`] — the scripts fixed for
     /// the view's life, which `inject_script` may not name.
     creation_keys: Box<[Str]>,
     handle: H,
+}
+
+#[must_use]
+pub const fn opened_handle<H: WebViewHandle>(opened: &Opened<H>) -> &H {
+    &opened.handle
 }
 
 webview_handle! {
@@ -351,20 +357,23 @@ webview_handle! {
         /// used here replaces that script rather than adding a second copy.
         /// See [`WebViewHandle::inject_script`].
         ///
-        /// # Panics
+        /// # Contract violation
         ///
-        /// Panics when `key` names a script the view was opened with —
+        /// When `key` names a script the view was opened with —
         /// [`WebViewOpen::inject`](crate::WebViewOpen::inject), or any other
         /// script in [`WebViewConfig::user_scripts`](crate::WebViewConfig::user_scripts).
         /// Those are fixed for the view's life, so the call is rejected here,
-        /// before any backend sees it.
+        /// before any backend sees it: a debug build panics, a release build
+        /// logs it and ignores the call.
         pub fn inject_script(&self, key: &str, script: &str, time: ScriptInjectionTime) {
-            assert!(
-                !self.inner.creation_keys.iter().any(|created| created == key),
-                "inject_script: the script `{key}` is one this web view was opened with \
-                 (`WebViewOpen::inject`), and those are fixed for its life; inject \
-                 under a key of its own instead"
-            );
+            if self.inner.creation_keys.iter().any(|created| created == key) {
+                contract_violation!(
+                    "inject_script: the script `{key}` is one this web view was opened with \
+                     (`WebViewOpen::inject`), and those are fixed for its life; inject \
+                     under a key of its own instead; the call is ignored"
+                );
+                return;
+            }
             self.inner.handle.inject_script(key, script, time);
         }
 
@@ -373,7 +382,7 @@ webview_handle! {
         ///
         /// Takes anything that becomes a `Computed`, so a plain `bool` reads as
         /// naturally here as a binding does.
-        pub fn set_redirects_enabled(&self, enabled: impl IntoComputed<bool>) {
+        pub fn set_redirects_enabled(&self, enabled: impl IntoSignal<bool>) {
             self.inner.handle.set_redirects_enabled(enabled.into_computed());
         }
 
@@ -445,23 +454,86 @@ webview_handle! {
             }
         }
 
+        /// Opens a web view through `open` and returns both the type-erased
+        /// handle and the concrete `Rc<Opened<H>>` sharing the same
+        /// allocation.
+        ///
+        /// # Errors
+        ///
+        /// When the engine fails to open the view: emits a
+        /// `contract_violation!` and returns an unavailable `AnyWebViewHandle`
+        /// that ignores every call.
+        pub(crate) fn open_typed<H: WebViewHandle>(
+            config: WebViewConfig,
+            open: impl FnOnce(WebViewConfig) -> Result<H, WebViewOpenError>,
+        ) -> Result<(Self, Rc<Opened<H>>), Self> {
+            #[cfg(not(target_arch = "wasm32"))]
+            let creation_keys: Box<[Str]> = config.script_keys().collect();
+            match open(config) {
+                Ok(handle) => {
+                    let typed = Rc::new(Opened {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        creation_keys,
+                        handle,
+                    });
+                    let inner: Rc<Opened<dyn WebViewHandleImpl>> = Rc::clone(&typed) as Rc<Opened<dyn WebViewHandleImpl>>;
+                    Ok((Self { inner }, typed))
+                }
+                Err(error) => {
+                    contract_violation!(
+                        "the web engine could not open a web view: {error}; the view is \
+                         drawn as an unavailable placeholder and ignores every call"
+                    );
+                    let inner: Rc<Opened<dyn WebViewHandleImpl>> = Rc::new(Opened {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        creation_keys,
+                        handle: UnavailableWebViewHandle::default(),
+                    });
+                    Err(Self { inner })
+                }
+            }
+        }
+
         /// Opens a web view through `open` and erases its handle, recording
         /// the keys of the scripts `config` creates it with.
         ///
         /// The only way to obtain a handle, so every handle knows which keys
         /// [`inject_script`](Self::inject_script) must refuse.
+        ///
+        /// # Contract violation
+        ///
+        /// When the engine fails to open the view: a debug build panics, a
+        /// release build logs the failure and returns an unavailable handle
+        /// ([`is_unavailable`](Self::is_unavailable)) that ignores every call.
         pub(crate) fn open<H: WebViewHandle>(
             config: WebViewConfig,
-            open: impl FnOnce(WebViewConfig) -> H,
+            open: impl FnOnce(WebViewConfig) -> Result<H, WebViewOpenError>,
         ) -> Self {
-            #[cfg(not(target_arch = "wasm32"))]
-            let creation_keys = config.script_keys().collect();
-            let inner: Rc<Opened<dyn WebViewHandleImpl>> = Rc::new(Opened {
-                #[cfg(not(target_arch = "wasm32"))]
-                creation_keys,
-                handle: open(config),
-            });
-            Self { inner }
+            match Self::open_typed(config, open) {
+                Ok((handle, _)) | Err(handle) => handle,
+            }
+        }
+
+        /// Returns a handle whose page could not be opened before the engine was
+        /// called (for example, an invalid asset-origin configuration).
+        #[cfg(not(target_arch = "wasm32"))]
+        pub(crate) fn unavailable() -> Self {
+            Self {
+                inner: Rc::new(Opened {
+                    creation_keys: Box::default(),
+                    handle: UnavailableWebViewHandle::default(),
+                }),
+            }
+        }
+
+        /// Whether the engine failed to open this view, so no page exists
+        /// behind it.
+        ///
+        /// A backend that mounts the component checks this before downcasting
+        /// to its own handle type, and draws a placeholder instead of a page.
+        #[must_use]
+        pub fn is_unavailable(&self) -> bool {
+            (&self.inner.handle as &dyn Any).is::<UnavailableWebViewHandle>()
         }
     }
 }

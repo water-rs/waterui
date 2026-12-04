@@ -46,17 +46,55 @@ use objc2_ui_kit::{
     UIContextualActionStyle, UIEdgeInsets, UIListContentConfiguration, UIScrollView,
     UIScrollViewDelegate, UISwipeActionsConfiguration, UITableView, UITableViewAutomaticDimension,
     UITableViewCell, UITableViewCellAccessoryType, UITableViewCellEditingStyle,
-    UITableViewCellSelectionStyle, UITableViewCellStyle, UITableViewDataSource,
-    UITableViewDelegate, UITableViewHeaderFooterView, UITableViewRowAnimation,
-    UITableViewScrollPosition, UITableViewSeparatorInsetReference, UITableViewStyle, UIView,
+    UITableViewCellSelectionStyle, UITableViewCellSeparatorStyle, UITableViewCellStyle,
+    UITableViewDataSource, UITableViewDelegate, UITableViewHeaderFooterView,
+    UITableViewRowAnimation, UITableViewScrollPosition, UITableViewSeparatorInsetReference,
+    UITableViewStyle, UIView,
 };
 
 use crate::EdgeInsets;
+use crate::action::ActionTarget;
 use crate::callback::guarded;
 use crate::geometry::{IndexPath, Point};
 use crate::response::{ReportsResponse, ResponseGeometry};
 use crate::scroll_flight::{FlightPlan, ScrollFlight};
+use crate::uikit::disclosure::{DisclosureButton, attach_label_click};
+use crate::uikit::gesture::GestureAttachment;
 use crate::uikit::keyboard::KeyboardTracking;
+
+/// Visual presentation style for a `UIKit` [`TableView`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TableStyle {
+    /// Edge-to-edge rows (`UITableViewStyle::Plain`).
+    Plain,
+    /// Horizontally inset rows (`UITableViewStyle::Plain` with inset margins).
+    Inset,
+    /// Rounded inset cards per section (`UITableViewStyle::InsetGrouped`).
+    #[default]
+    InsetGrouped,
+    /// Full-width grouped bands (`UITableViewStyle::Grouped`).
+    Grouped,
+    /// Sidebar presentation (`UITableViewStyle::InsetGrouped` with clear
+    /// background, sidebar headers, no separators, and rounded pill selection).
+    Sidebar,
+}
+
+impl TableStyle {
+    const fn uikit_style(self) -> UITableViewStyle {
+        match self {
+            Self::Plain | Self::Inset => UITableViewStyle::Plain,
+            Self::InsetGrouped | Self::Sidebar => UITableViewStyle::InsetGrouped,
+            Self::Grouped => UITableViewStyle::Grouped,
+        }
+    }
+
+    /// Whether this style uses grouped section layout (`InsetGrouped`,
+    /// `Grouped`, or `Sidebar`).
+    #[must_use]
+    pub const fn is_grouped(self) -> bool {
+        !matches!(self, Self::Plain | Self::Inset)
+    }
+}
 
 /// Whether a header-footer view presents a section's header or footer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +167,18 @@ pub trait TableSource: 'static {
         false
     }
 
+    /// Clamps a proposed reorder destination to the range the row at `from`
+    /// is allowed to move within. The default accepts `proposed`.
+    fn target_move_index_path(
+        &self,
+        table: &TableView,
+        from: IndexPath,
+        proposed: IndexPath,
+    ) -> IndexPath {
+        let _ = (table, from);
+        proposed
+    }
+
     /// `UIKit` moved the row at `from` to `to`.
     fn move_row(&self, table: &TableView, from: IndexPath, to: IndexPath) {
         let _ = (table, from, to);
@@ -161,6 +211,8 @@ type TableHandler = RefCell<Option<Rc<dyn Fn(&TableView)>>>;
 /// The per-instance state [`TableView`] stores.
 pub struct TableViewIvars {
     source: RefCell<Option<Rc<dyn TableSource>>>,
+    /// The presentation style the table was initialized with.
+    style: TableStyle,
     /// The scroll animation state: at most one flight per surface.
     flight: Rc<ScrollFlight>,
     /// The keyboard tracking (§7.1 scroll surfaces): the covered band's
@@ -181,9 +233,10 @@ pub struct TableViewIvars {
 impl TableViewIvars {
     /// The state for one instance; `mtm` binds the frame clock to the
     /// main thread.
-    fn new(mtm: MainThreadMarker) -> Self {
+    fn new(mtm: MainThreadMarker, style: TableStyle) -> Self {
         Self {
             source: RefCell::new(None),
+            style,
             flight: ScrollFlight::new(mtm),
             keyboard: Rc::new(KeyboardTracking::new()),
             scroll: RefCell::new(None),
@@ -465,6 +518,23 @@ define_class!(
             }
         }
 
+        #[unsafe(method_id(tableView:targetIndexPathForMoveFromRowAtIndexPath:toProposedIndexPath:))]
+        fn target_index_path_for_move(
+            &self,
+            _table_view: &UITableView,
+            source_index_path: &NSIndexPath,
+            proposed_destination_index_path: &NSIndexPath,
+        ) -> Retained<NSIndexPath> {
+            let target = guarded("uikit::table::source.target_move_index_path", || {
+                let from = table_index(source_index_path);
+                let proposed = table_index(proposed_destination_index_path);
+                self.ivars().source().map_or(proposed, |source| {
+                    source.target_move_index_path(self, from, proposed)
+                })
+            });
+            index_path(target)
+        }
+
         #[unsafe(method_id(tableView:willSelectRowAtIndexPath:))]
         fn will_select_row(
             &self,
@@ -621,16 +691,48 @@ impl TableView {
     /// Creates a table styled `.insetGrouped` with fixed 16-point horizontal
     /// directional margins, `fromCellEdges` separator references, and the
     /// estimated heights a plain grouped row takes.
+    #[must_use]
     pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(TableViewIvars::new(mtm));
+        Self::with_style(mtm, TableStyle::InsetGrouped)
+    }
+
+    /// Creates a table with the given presentation [`TableStyle`].
+    #[must_use]
+    pub fn with_style(mtm: MainThreadMarker, style: TableStyle) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(TableViewIvars::new(mtm, style));
         // SAFETY: `initWithFrame:style:` is the designated initializer.
         let this: Retained<Self> = unsafe {
-            msg_send![super(this), initWithFrame: CGRect::ZERO, style: UITableViewStyle::InsetGrouped]
+            msg_send![super(this), initWithFrame: CGRect::ZERO, style: style.uikit_style()]
         };
         this.setCellLayoutMarginsFollowReadableWidth(false);
         let mut margins = this.directionalLayoutMargins();
-        margins.leading = 16.0;
-        margins.trailing = 16.0;
+        match style {
+            TableStyle::Plain => {
+                margins.leading = 16.0;
+                margins.trailing = 16.0;
+                this.setBackgroundColor(Some(&UIColor::systemBackgroundColor()));
+                this.setSeparatorStyle(UITableViewCellSeparatorStyle::SingleLine);
+                this.setSectionHeaderTopPadding(0.0);
+            }
+            TableStyle::Inset => {
+                margins.leading = 20.0;
+                margins.trailing = 20.0;
+                this.setBackgroundColor(Some(&UIColor::systemBackgroundColor()));
+                this.setSeparatorStyle(UITableViewCellSeparatorStyle::SingleLine);
+                this.setSectionHeaderTopPadding(0.0);
+            }
+            TableStyle::InsetGrouped | TableStyle::Grouped => {
+                margins.leading = 16.0;
+                margins.trailing = 16.0;
+                this.setSeparatorStyle(UITableViewCellSeparatorStyle::SingleLine);
+            }
+            TableStyle::Sidebar => {
+                margins.leading = 12.0;
+                margins.trailing = 12.0;
+                this.setBackgroundColor(Some(&UIColor::clearColor()));
+                this.setSeparatorStyle(UITableViewCellSeparatorStyle::None);
+            }
+        }
         this.setDirectionalLayoutMargins(margins);
         this.setSeparatorInsetReference(UITableViewSeparatorInsetReference::FromCellEdges);
         // SAFETY: `TableCell` and `TableHeaderFooterView` are the classes the
@@ -656,6 +758,12 @@ impl TableView {
         // SAFETY: `TableView` implements `UITableViewDelegate`.
         unsafe { this.setDelegate(Some(ProtocolObject::from_ref(&*this))) };
         this
+    }
+
+    /// The presentation style this table was created with.
+    #[must_use]
+    pub fn table_style(&self) -> TableStyle {
+        self.ivars().style
     }
 
     /// Installs the data source and delegate handler.
@@ -954,8 +1062,11 @@ impl TableView {
             &NSString::from_str(CELL_REUSE_IDENTIFIER),
             index_path,
         );
-        cell.downcast::<TableCell>()
-            .expect("registered cell class is TableCell")
+        let cell = cell
+            .downcast::<TableCell>()
+            .expect("registered cell class is TableCell");
+        cell.set_table_style(self.ivars().style);
+        cell
     }
 
     fn header_footer(
@@ -1043,6 +1154,7 @@ pub struct TableCellIvars {
     on_layout: RefCell<Option<TableCellHandler>>,
     on_activate: RefCell<Option<TableCellHandler>>,
     payload: RefCell<Option<Box<dyn Any>>>,
+    table_style: std::cell::Cell<TableStyle>,
 }
 
 impl fmt::Debug for TableCellIvars {
@@ -1215,11 +1327,37 @@ impl TableCell {
         self.layoutIfNeeded();
     }
 
-    fn apply_selected(&self, selected: bool) {
-        let background = if selected {
-            UIColor::systemGray4Color()
+    /// Sets the enclosing table's presentation style and refreshes the cell's
+    /// chrome accordingly.
+    pub fn set_table_style(&self, style: TableStyle) {
+        self.cell_ivars().table_style.set(style);
+        let layer = self.layer();
+        if style == TableStyle::Sidebar {
+            layer.setCornerRadius(10.0);
+            layer.setMasksToBounds(true);
         } else {
-            UIColor::secondarySystemGroupedBackgroundColor()
+            layer.setCornerRadius(0.0);
+            layer.setMasksToBounds(false);
+        }
+        self.apply_selected(self.isSelected());
+    }
+
+    fn apply_selected(&self, selected: bool) {
+        let style = self.cell_ivars().table_style.get();
+        let background = match (style, selected) {
+            (TableStyle::Sidebar, true) => UIColor::secondarySystemFillColor(),
+            (TableStyle::Sidebar, false) => UIColor::clearColor(),
+            (
+                TableStyle::Plain
+                | TableStyle::Inset
+                | TableStyle::InsetGrouped
+                | TableStyle::Grouped,
+                true,
+            ) => UIColor::systemGray4Color(),
+            (TableStyle::Plain | TableStyle::Inset, false) => UIColor::systemBackgroundColor(),
+            (TableStyle::InsetGrouped | TableStyle::Grouped, false) => {
+                UIColor::secondarySystemGroupedBackgroundColor()
+            }
         };
         self.setBackgroundColor(Some(&background));
         // SAFETY: the extern statics hold Apple's fixed trait bitmasks.
@@ -1238,12 +1376,26 @@ impl TableCell {
 #[derive(Default)]
 pub struct TableHeaderFooterViewIvars {
     payload: RefCell<Option<Box<dyn Any>>>,
+    disclosure: RefCell<Option<Retained<DisclosureButton>>>,
+    disclosure_constraints: RefCell<Vec<Retained<NSLayoutConstraint>>>,
+    disclosure_target: RefCell<Option<ActionTarget>>,
+    label_click: RefCell<Option<GestureAttachment>>,
 }
 
 impl fmt::Debug for TableHeaderFooterViewIvars {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TableHeaderFooterViewIvars")
             .field("payload", &self.payload.borrow().is_some())
+            .field("disclosure", &self.disclosure.borrow().is_some())
+            .field(
+                "disclosure_constraints",
+                &self.disclosure_constraints.borrow().len(),
+            )
+            .field(
+                "disclosure_target",
+                &self.disclosure_target.borrow().is_some(),
+            )
+            .field("label_click", &self.label_click.borrow().is_some())
             .finish()
     }
 }
@@ -1267,6 +1419,7 @@ define_class!(
         fn prepare_for_reuse(&self) {
             // SAFETY: the super implementation restores default state.
             let _: () = unsafe { msg_send![super(self), prepareForReuse] };
+            self.clear_collapsible();
             self.view_ivars().payload.take();
         }
     }
@@ -1290,8 +1443,7 @@ impl TableHeaderFooterView {
         unsafe { msg_send![super(this), initWithReuseIdentifier: Option::<&NSString>::None] }
     }
 
-    /// Applies `text` as the header- or footer-styled content
-    /// configuration.
+    /// Applies `text` as the header- or footer-styled content configuration.
     pub fn set_text(&self, text: &NSString, kind: SectionKind) {
         let mtm = self.mtm();
         let configuration = match kind {
@@ -1300,6 +1452,75 @@ impl TableHeaderFooterView {
         };
         configuration.setText(Some(text));
         self.setContentConfiguration(Some(ProtocolObject::from_ref(&*configuration)));
+        if let Some(disclosure) = self.view_ivars().disclosure.borrow().as_ref() {
+            disclosure.set_accessibility_label(&text.to_string());
+        }
+    }
+
+    /// Removes any mounted disclosure affordance (used on reuse or for
+    /// non-collapsible headers/footers).
+    pub fn clear_collapsible(&self) {
+        let ivars = self.view_ivars();
+        if let Some(old) = ivars.disclosure.borrow_mut().take() {
+            old.removeFromSuperview();
+        }
+        NSLayoutConstraint::deactivateConstraints(
+            &NSArray::from_retained_slice(&ivars.disclosure_constraints.replace(Vec::new())),
+            self.mtm(),
+        );
+        ivars.disclosure_target.replace(None);
+        ivars.label_click.replace(None);
+    }
+
+    /// Mounts a native `UIKit` disclosure chevron button on this header and
+    /// wires tapping the header or button to `on_toggle`.
+    pub fn set_collapsible(&self, expanded: bool, label: &str, on_toggle: impl Fn(bool) + 'static) {
+        self.clear_collapsible();
+        let mtm = self.mtm();
+        let button = DisclosureButton::new(mtm, expanded);
+        button.set_tint(&UIColor::secondaryLabelColor());
+        button.set_accessibility_label(label);
+        button.setTranslatesAutoresizingMaskIntoConstraints(false);
+        let content_view = self.contentView();
+        content_view.addSubview(&button);
+        let constraints = vec![
+            button
+                .trailingAnchor()
+                .constraintEqualToAnchor_constant(&content_view.trailingAnchor(), -12.0),
+            button
+                .centerYAnchor()
+                .constraintEqualToAnchor(&content_view.centerYAnchor()),
+        ];
+        NSLayoutConstraint::activateConstraints(&NSArray::from_retained_slice(&constraints), mtm);
+        let target = button.on_change({
+            let weak = Weak::from_retained(&button);
+            move |_| {
+                if let Some(btn) = weak.load() {
+                    let next = btn.is_expanded();
+                    btn.set_expanded(next);
+                    on_toggle(next);
+                }
+            }
+        });
+        let label_click = attach_label_click(&content_view, button.clone());
+        let ivars = self.view_ivars();
+        ivars.disclosure_constraints.replace(constraints);
+        ivars.disclosure_target.replace(Some(target));
+        ivars.label_click.replace(Some(label_click));
+        ivars.disclosure.replace(Some(button));
+    }
+
+    /// Updates the mounted disclosure chevron's visual and accessibility state.
+    pub fn set_expanded(&self, expanded: bool) {
+        if let Some(disclosure) = self.view_ivars().disclosure.borrow().as_ref() {
+            disclosure.set_expanded(expanded);
+        }
+    }
+
+    /// The mounted disclosure button on a collapsible header, if any.
+    #[must_use]
+    pub fn disclosure_button(&self) -> Option<Retained<DisclosureButton>> {
+        self.view_ivars().disclosure.borrow().clone()
     }
 
     /// Stores `value` in the view; the previous payload is dropped — and

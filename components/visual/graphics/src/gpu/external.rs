@@ -20,7 +20,7 @@
 //!
 //! An interactive source — a web view — takes input, answers a caret and
 //! pumps its UI-thread work through the same hooks a
-//! [`GpuContentView`](super::GpuContentView) carries, and keeps its own
+//! [`GpuView`](super::GpuView) carries, and keeps its own
 //! viewport at the layer's [`PresentedSize`].
 
 use alloc::boxed::Box;
@@ -29,11 +29,16 @@ use alloc::string::String;
 use core::cell::RefCell;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use cherenkov_gpu::interop::{ExternalFrame, SharedDevice};
+use nami::{Computed, Signal};
 use waterui_core::layout::{ProposalSize, Size, StretchAxis, ViewDimensions};
-use waterui_core::{Environment, Native, NativeView, View};
+use waterui_core::reactive::signal::IntoSignal;
+use waterui_frame_rate::FrameRate;
+
+use super::SourceRateUpdate;
+use waterui_core::{Environment, Native, NativeView, Str, View};
 use wgpu::{Device, Queue};
 
 use super::{RedrawHandle, Shared, SurfaceHooks, measure_by_intrinsic_size};
@@ -166,6 +171,30 @@ impl FrameOutput {
         self.mailbox.redraw.request_redraw();
     }
 
+    /// Declares or clears this source's natural cadence (e.g. a video stream's
+    /// frame rate via `Some(FrameRate::fixed(24.0))`, or `None` when paused).
+    /// Unlike [`Self::request_redraw`] and [`Self::present`], this does not
+    /// continuously schedule frame passes on its own; when the rate changes, it
+    /// wakes the host once so the new vote reaches the window's scheduler.
+    pub fn set_source_rate(&self, rate: Option<waterui_frame_rate::FrameRate>) {
+        if self.is_retired() {
+            return;
+        }
+        let changed = {
+            let mut slot = self.mailbox.source_rate();
+            if *slot == rate {
+                false
+            } else {
+                *slot = rate;
+                true
+            }
+        };
+        if changed {
+            self.mailbox.rate_dirty.store(true, Ordering::Release);
+            self.mailbox.redraw.request_redraw();
+        }
+    }
+
     /// The size the host layer presents frames at, as of its latest pass;
     /// `None` until the host has run its first pass.
     #[must_use]
@@ -209,6 +238,10 @@ struct Mailbox {
     frame: Mutex<Option<ExternalFrame>>,
     /// The host's latest presented size, written every pass.
     presented: Mutex<Option<PresentedSize>>,
+    /// Latched source cadence vote and whether the receiver needs to observe
+    /// the latest change.
+    source_rate: Mutex<Option<waterui_frame_rate::FrameRate>>,
+    rate_dirty: AtomicBool,
     retired: AtomicBool,
     redraw: RedrawHandle,
 }
@@ -224,6 +257,12 @@ impl Mailbox {
         self.presented
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn source_rate(&self) -> MutexGuard<'_, Option<FrameRate>> {
+        self.source_rate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -247,6 +286,26 @@ impl FrameReceiver {
     #[must_use]
     pub fn take(&self) -> Option<ExternalFrame> {
         self.mailbox.slot().take()
+    }
+
+    /// The source's current non-redrawing cadence vote, if set.
+    #[must_use]
+    pub fn source_rate(&self) -> Option<FrameRate> {
+        *self.mailbox.source_rate()
+    }
+
+    /// Consumes a pending source-rate change published by
+    /// [`FrameOutput::set_source_rate`], returning `Some(new_rate)` only when
+    /// it changed since the previous call.
+    #[must_use]
+    pub fn take_source_rate(&self) -> Option<SourceRateUpdate> {
+        self.mailbox
+            .rate_dirty
+            .swap(false, Ordering::AcqRel)
+            .then(|| {
+                let value = *self.mailbox.source_rate();
+                value.map_or(SourceRateUpdate::Clear, SourceRateUpdate::Set)
+            })
     }
 
     /// Records the size the host layer presents frames at this pass, which
@@ -293,6 +352,8 @@ impl ExternalFrameStream {
         let mailbox = Shared::new(Mailbox {
             frame: Mutex::new(None),
             presented: Mutex::new(None),
+            source_rate: Mutex::new(None),
+            rate_dirty: AtomicBool::new(false),
             retired: AtomicBool::new(false),
             redraw,
         });
@@ -331,8 +392,8 @@ pub struct ExternalFrameView {
     opaque: bool,
     surface_prefers_hdr: Option<bool>,
     hooks: SurfaceHooks,
-    label: Option<String>,
-    value: Option<String>,
+    label: Computed<Option<Str>>,
+    value: Computed<Option<Str>>,
 }
 
 impl fmt::Debug for ExternalFrameView {
@@ -340,7 +401,6 @@ impl fmt::Debug for ExternalFrameView {
         f.debug_struct("ExternalFrameView")
             .field("intrinsic_size", &self.intrinsic_size)
             .field("opaque", &self.opaque)
-            .field("label", &self.label)
             .finish_non_exhaustive()
     }
 }
@@ -355,8 +415,8 @@ impl ExternalFrameView {
             stream: ExternalFrameStream(Rc::new(RefCell::new(Box::new(source)))),
             surface_prefers_hdr: None,
             hooks: SurfaceHooks::default(),
-            label: None,
-            value: None,
+            label: Computed::constant(None),
+            value: Computed::constant(None),
         }
     }
 
@@ -400,23 +460,51 @@ impl ExternalFrameView {
         self.hooks.ime_caret()
     }
 
-    /// Runs the per-frame UI hook, if any.
+    /// Reports whether the host can currently present this view.
+    ///
+    /// While hidden, [`frame`](Self::frame) does not invoke the view's
+    /// `on_frame` hook.
+    pub fn set_visible(&self, visible: bool) {
+        self.hooks.set_visible(visible);
+    }
+
+    /// Whether the host last reported this view visible.
+    #[must_use]
+    pub const fn is_visible(&self) -> bool {
+        self.hooks.is_visible()
+    }
+
+    /// Runs the per-frame UI hook, if any, while the view is visible.
     pub fn frame(&self) {
         self.hooks.frame();
     }
 
-    /// The accessibility name of the frames.
+    /// The accessible name the frames offer. An app's own `.a11y_label(…)`
+    /// overrides it.
     #[must_use]
-    pub fn labeled(mut self, label: impl Into<String>) -> Self {
-        self.label = Some(label.into());
+    pub fn offered_label(mut self, label: impl IntoSignal<Option<Str>>) -> Self {
+        self.label = label.into_computed();
         self
     }
 
-    /// The accessibility value of the frames.
+    /// The accessible value the frames offer. An app's own `.a11y_value(…)`
+    /// overrides it.
     #[must_use]
-    pub fn described(mut self, value: impl Into<String>) -> Self {
-        self.value = Some(value.into());
+    pub fn offered_value(mut self, value: impl IntoSignal<Option<Str>>) -> Self {
+        self.value = value.into_computed();
         self
+    }
+
+    /// The reactive accessibility label signal.
+    #[must_use]
+    pub const fn label(&self) -> &Computed<Option<Str>> {
+        &self.label
+    }
+
+    /// The reactive accessibility value signal.
+    #[must_use]
+    pub const fn value(&self) -> &Computed<Option<Str>> {
+        &self.value
     }
 
     /// Prefer an HDR presentation target for this view even when the
@@ -464,14 +552,14 @@ impl ExternalFrameView {
 
     /// The accessibility name.
     #[must_use]
-    pub fn accessibility_label(&self) -> Option<&str> {
-        self.label.as_deref()
+    pub fn accessibility_label(&self) -> Option<String> {
+        self.label.snapshot().map(|label| label.as_str().to_owned())
     }
 
     /// The accessibility value.
     #[must_use]
-    pub fn accessibility_value(&self) -> Option<&str> {
-        self.value.as_deref()
+    pub fn accessibility_value(&self) -> Option<String> {
+        self.value.snapshot().map(|value| value.as_str().to_owned())
     }
 
     /// The host's handle to the source.
@@ -495,8 +583,68 @@ impl View for ExternalFrameView {
     fn body(self, _env: &Environment) -> impl View {
         Native::new(self)
     }
+}
 
-    fn stretch_axis(&self) -> StretchAxis {
-        NativeView::stretch_axis(self)
+#[cfg(test)]
+mod tests {
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::gpu::SourceRateUpdate;
+
+    #[test]
+    fn mailbox_source_rate_latches_clears_and_wakes_only_on_change() {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let redraw = RedrawHandle::new({
+            let wakes = Arc::clone(&wakes);
+            move || {
+                wakes.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let mailbox = Shared::new(Mailbox {
+            frame: Mutex::new(None),
+            presented: Mutex::new(None),
+            source_rate: Mutex::new(None),
+            rate_dirty: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
+            redraw,
+        });
+        let receiver = FrameReceiver {
+            mailbox: Shared::clone(&mailbox),
+        };
+        assert_eq!(receiver.source_rate(), None);
+        assert_eq!(receiver.take_source_rate(), None);
+
+        let update = |rate| {
+            let mut slot = mailbox.source_rate();
+            if *slot != rate {
+                *slot = rate;
+                drop(slot);
+                mailbox.rate_dirty.store(true, Ordering::Release);
+                mailbox.redraw.request_redraw();
+            }
+        };
+
+        let cinema = FrameRate::fixed(24.0);
+        update(Some(cinema));
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert_eq!(receiver.source_rate(), Some(cinema));
+        assert_eq!(
+            receiver.take_source_rate(),
+            Some(SourceRateUpdate::Set(cinema))
+        );
+        assert_eq!(receiver.take_source_rate(), None);
+
+        // Re-reporting the same cadence wakes nothing.
+        update(Some(cinema));
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert_eq!(receiver.take_source_rate(), None);
+
+        // Clearing (e.g. pause) wakes once and yields `Clear`.
+        update(None);
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+        assert_eq!(receiver.source_rate(), None);
+        assert_eq!(receiver.take_source_rate(), Some(SourceRateUpdate::Clear));
     }
 }

@@ -4,22 +4,19 @@ use crate::renderer::AccessibilityActionTarget;
 use accesskit::{
     Action as AccessibilityAction, Node as AccessibilityNode, Role as AccessibilityNodeRole,
 };
+use cherenkov_record::Draw as _;
 use kurbo::Rect;
 use nami::Signal;
 use std::cell::RefCell;
 use std::rc::Rc;
+use waterui_core::Environment;
 use waterui_core::layout::{HorizontalAlignment, ProposalSize, Size as LayoutSize, ViewDimensions};
-use waterui_core::{AnyView, Environment, Native};
 use waterui_form::picker::color::ColorPickerConfig;
 use waterui_graphics::color::Color;
-use waterui_graphics::draw::Draw as _;
 use waterui_text::styled::StyledStr;
 
-use crate::renderer::RetainedSubview;
-use crate::renderer::local_interaction_state;
-use crate::renderer::{
-    HydroNativeView, HydroState, RenderContext, WidgetRenderContext, measure_label_intrinsic,
-};
+use crate::renderer::{HeldChild, HydroState, RenderContext, RetainedSubview, WidgetRenderContext};
+use crate::widgets::controls::field_look::FieldChrome;
 use crate::widgets::util::inset_rect;
 #[cfg(feature = "accessibility")]
 use crate::widgets::util::widget_disabled;
@@ -33,15 +30,29 @@ const COLOR_PICKER_MIN_WIDTH: f32 = 160.0;
 /// [`RetainedSubview`] built once and re-flushed each frame so reactive label
 /// content stays live.
 pub struct ColorPickerRenderState<E: crate::text::TextEngine> {
-    config: ColorPickerConfig,
+    config: ColorPickerConfig<HeldChild<E>>,
     label_view: RetainedSubview<E>,
+    /// The field container the picker wears: its look and live chrome.
+    field: FieldChrome,
 }
 
 impl<E: crate::text::TextEngine> ColorPickerRenderState<E> {
-    pub(crate) fn from_config(config: ColorPickerConfig) -> Self {
+    /// The label this control contributes to a node naming itself from its
+    /// content: its own label.
+    #[cfg(feature = "accessibility")]
+    pub(crate) fn contributed_label(
+        &self,
+        renderer: &mut crate::renderer::SemanticCore<E>,
+        env: &Environment,
+    ) -> Option<String> {
+        renderer.accessibility_label_from_label(self.config.label(), env)
+    }
+
+    pub(crate) fn from_config(config: ColorPickerConfig<HeldChild<E>>) -> Self {
         Self {
-            label_view: RetainedSubview::new(AnyView::new(config.label().clone())),
+            label_view: RetainedSubview::held(config.label().build()),
             config,
+            field: FieldChrome::new(),
         }
     }
 
@@ -63,26 +74,15 @@ impl<E: crate::text::TextEngine> ColorPickerRenderState<E> {
     }
 }
 
-impl<E: crate::text::TextEngine> HydroNativeView<E> for Native<ColorPickerConfig> {
-    fn intrinsic(
-        state: &mut HydroState<E>,
-        view: &Self,
-        env: &Environment,
-        theme: &Rc<dyn crate::theme::WidgetTheme>,
-    ) -> LayoutSize {
-        measure_color_picker_intrinsic(view.as_inner(), state, env, theme)
-    }
-}
-
 /// Emits a color picker's accessibility node from its config. Shared by the
 /// dispatch path ([`Native<ColorPickerConfig>::accessibility`]) and the retained
 /// `Widget`-node path so both produce the same a11y tree.
 // empty when the accessibility feature is off
 #[cfg_attr(not(feature = "accessibility"), allow(clippy::missing_const_for_fn))]
-pub fn color_picker_accessibility<E: crate::text::TextEngine>(
+pub fn color_picker_accessibility<E: crate::text::TextEngine, S>(
     renderer: &mut crate::renderer::SemanticCore<E>,
     ctx: Option<RenderContext>,
-    color_picker: &ColorPickerConfig,
+    color_picker: &ColorPickerConfig<S>,
     env: &Environment,
     focus_keys: &[crate::renderer::InteractionKey],
 ) {
@@ -187,16 +187,19 @@ pub fn measure_color_picker_node<E: crate::text::TextEngine>(
     env: &Environment,
     theme: &Rc<dyn crate::theme::WidgetTheme>,
 ) -> ViewDimensions {
-    let input_metrics = theme.input_field_metrics();
+    let input_metrics = render_state
+        .field
+        .peek(theme, waterui_controls::ControlSize::Small, env)
+        .metrics();
     let label_size = render_state.label_view.measure_built(state, env, theme);
     let label_height = if label_size.width > 0.0 || label_size.height > 0.0 {
-        f64::from(label_size.height).max(input_metrics.label_height)
+        label_size.height.max(input_metrics.label_height())
     } else {
         0.0
     };
     ViewDimensions::new(LayoutSize::new(
         COLOR_PICKER_MIN_WIDTH,
-        crate::num_cast::f64_as_f32(label_height + input_metrics.min_height),
+        label_height + input_metrics.min_height(),
     ))
 }
 
@@ -208,9 +211,7 @@ pub fn render_color_picker_node<E: crate::text::TextEngine>(
     state: &Rc<RefCell<ColorPickerRenderState<E>>>,
     env: &Environment,
 ) {
-    let hidden = env
-        .get::<waterui::accessibility::AccessibilityHidden>()
-        .is_some_and(waterui::accessibility::AccessibilityHidden::is_hidden);
+    let hidden = ctx.renderer_mut().is_accessibility_hidden(env);
     if !hidden {
         let render_ctx = ctx.render_context();
         color_picker_accessibility(
@@ -224,25 +225,6 @@ pub fn render_color_picker_node<E: crate::text::TextEngine>(
     render_color_picker_parts(ctx, state, env);
 }
 
-fn measure_color_picker_intrinsic<E: crate::text::TextEngine>(
-    color_picker: &ColorPickerConfig,
-    state: &mut HydroState<E>,
-    env: &Environment,
-    theme: &Rc<dyn crate::theme::WidgetTheme>,
-) -> LayoutSize {
-    let input_metrics = theme.input_field_metrics();
-    let label_size = measure_label_intrinsic(color_picker.label(), state, env, theme);
-    let label_height = if label_size.width > 0.0 || label_size.height > 0.0 {
-        f64::from(label_size.height).max(input_metrics.label_height)
-    } else {
-        0.0
-    };
-    LayoutSize::new(
-        COLOR_PICKER_MIN_WIDTH,
-        crate::num_cast::f64_as_f32(label_height + input_metrics.min_height),
-    )
-}
-
 #[expect(
     clippy::too_many_lines,
     reason = "the function drives one continuous scenario through the renderer; splitting it would obscure the sequence"
@@ -254,8 +236,11 @@ pub fn render_color_picker_parts<E: crate::text::TextEngine>(
 ) {
     let interaction_key = crate::renderer::InteractionKey::for_rc(state, 0);
     let theme = ctx.theme();
-    let input_metrics = theme.input_field_metrics();
     let mut state = state.borrow_mut();
+    let input_metrics = state
+        .field
+        .look(&theme, waterui_controls::ControlSize::Small, env)
+        .metrics();
     // The value/options are read from the retained config; the label is a retained
     // node sub-view re-flushed at its rect (reactive content stays live).
     let (value_binding, support_alpha, support_hdr) = {
@@ -269,7 +254,7 @@ pub fn render_color_picker_parts<E: crate::text::TextEngine>(
     let label_size = state.label_view.measure_intrinsic(ctx.renderer_mut(), env);
     let has_label = label_size.width > 0.0 || label_size.height > 0.0;
     let label_height = if has_label {
-        f64::from(label_size.height).max(input_metrics.label_height)
+        f64::from(label_size.height.max(input_metrics.label_height()))
     } else {
         0.0
     };
@@ -309,21 +294,13 @@ pub fn render_color_picker_parts<E: crate::text::TextEngine>(
     }
 
     let hit_bounds = field_bounds;
-    let (interaction, press_slot, _) =
-        ctx.renderer_mut()
-            .bind_interaction_target(interaction_key, hit_bounds, env);
-    {
-        let interaction =
-            local_interaction_state(interaction, ctx.renderer_mut().current_hit_transform());
-        ctx.draw_context(|draw| {
-            theme.draw_input_field(&mut *draw, field_bounds, interaction);
-            theme.draw_input_field_state_layer(&mut *draw, field_bounds, interaction);
-        });
-    }
+    let (_, press_slot, _) = state
+        .field
+        .bind(ctx, &interaction_key, hit_bounds, env, false, false);
     let content_bounds = inset_rect(
         field_bounds,
-        input_metrics.horizontal_inset,
-        input_metrics.vertical_inset,
+        f64::from(input_metrics.horizontal_inset()),
+        f64::from(input_metrics.vertical_inset()),
     );
     let swatch_size = COLOR_SWATCH_SIZE.min(content_bounds.height()).max(0.0);
     let swatch_rect = Rect::new(
@@ -353,7 +330,7 @@ pub fn render_color_picker_parts<E: crate::text::TextEngine>(
     }
 
     let text_bounds = Rect::new(
-        swatch_rect.x1 + input_metrics.horizontal_inset,
+        swatch_rect.x1 + f64::from(input_metrics.horizontal_inset()),
         content_bounds.y0,
         content_bounds.x1,
         content_bounds.y1,
@@ -399,11 +376,15 @@ pub fn render_color_picker_parts<E: crate::text::TextEngine>(
 /// the same node `color_picker_accessibility` registers, with no bounds. The
 /// label sub-view flushes visual-only, so there is nothing else to emit.
 #[cfg(feature = "accessibility")]
+#[cfg(hydrolysis_cherenkov)]
 pub fn emit_color_picker_accessibility<E: crate::text::TextEngine>(
     renderer: &mut crate::renderer::SemanticCore<E>,
     state: &Rc<RefCell<ColorPickerRenderState<E>>>,
     env: &Environment,
 ) {
+    if renderer.is_accessibility_hidden(env) {
+        return;
+    }
     color_picker_accessibility(
         renderer,
         None,

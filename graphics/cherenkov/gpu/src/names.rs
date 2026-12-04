@@ -20,6 +20,9 @@ pub const BACKDROP_ANCHOR_AT_ROOT: &str = "backdrop-anchor-at-root";
 /// A backdrop group anchored at a projective layer: the layer is a
 /// flattening boundary, so the anchor's canvas is not the member's.
 pub const BACKDROP_ANCHOR_PROJECTIVE: &str = "backdrop-anchor-projective";
+/// A projective layer with a blend space other than linear: its local
+/// image is reconstructed in the linear working space.
+pub const PROJECTIVE_BLEND_SPACE: &str = "projective-blend-space";
 /// A backdrop group anchored at a `Layer::id` no layer in the scene
 /// carries.
 pub const BACKDROP_UNKNOWN_ANCHOR: &str = "backdrop-unknown-anchor";
@@ -32,6 +35,8 @@ pub const GLYPH_STROKE: &str = "glyph-stroke";
 /// The unsupported feature: a refraction or shader backdrop effect on a
 /// member whose clip has no analytic shape (a path/mask clip).
 pub const BACKDROP_EFFECT_SDF_PATH: &str = "backdrop-effect-sdf-path";
+/// A content effect shader on a layer without an analytic clip shape.
+pub const CONTENT_EFFECT_SDF_PATH: &str = "content-effect-sdf-path";
 /// A colour font (COLR, CBDT or sbix).
 pub const COLOR_FONT: &str = "color-font";
 /// A backdrop union group with more members than the fragment-side fold

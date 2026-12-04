@@ -20,6 +20,7 @@ use crate::{
         cmake::Cmake,
         doctor::{CheckStatus, doctor, ids},
         dxc::Dxc,
+        linux::LinuxSystemToolchain,
         msvc::MsvcBuildTools,
         rust::SelectedToolchainTargets,
         web::web_toolchain,
@@ -152,16 +153,18 @@ pub async fn check_apple(host: &Host, sdk: AppleSdk) -> Result<()> {
 /// Verify the toolchain the in-process Apple preview binary for `platform`
 /// needs on this Mac.
 ///
-/// The binary is built and exec'd here whatever its target, so Xcode and
-/// the macOS SDK are required — Mac Catalyst links the iOS frameworks the
-/// macOS SDK ships under `System/iOSSupport`. A target other than the
-/// host's (`aarch64-apple-ios-macabi`) also needs its rustup target, which
-/// the doctor's Apple Rust targets item installs.
+/// Xcode and the macOS SDK are always required (`water preview --platform ios`
+/// compiles its macOS helper host alongside the simulator shims), and
+/// `TargetPlatform::IOSSimulator` additionally requires the iOS Simulator SDK
+/// and the `aarch64-apple-ios-sim` rustup target.
 ///
 /// # Errors
 /// Returns an error describing any missing toolchain component and the `water doctor --fix` remedy.
 pub async fn check_apple_preview(host: &Host, platform: TargetPlatform) -> Result<()> {
     check_apple(host, AppleSdk::Macos).await?;
+    if platform == TargetPlatform::IOSSimulator {
+        check_apple(host, AppleSdk::IosSimulator).await?;
+    }
     let triple = platform.triple();
     if triple == Triple::host() {
         return Ok(());
@@ -298,11 +301,41 @@ pub async fn check_android_run(host: &Host) -> Result<KotlinToolchain> {
     Ok(kotlin)
 }
 
+/// Verify the Linux system packages and native modules the project at
+/// `project_root` builds against — the check `water doctor` runs. Always
+/// passes off Linux.
+///
+/// The project's dependency graph selects the optional native bindings, so it
+/// is resolved at `project_root`, never at the process's working directory.
+///
+/// # Errors
+/// Returns an error naming the missing packages and the command that installs
+/// them, or why the check could not run.
+pub async fn check_linux_system_packages(host: &Host, project_root: &Path) -> Result<()> {
+    let host = host.clone().with_cwd(project_root);
+    match LinuxSystemToolchain.check(&host).await {
+        Ok(()) => Ok(()),
+        Err(ToolchainError::Fixable(installation)) => bail!(
+            "Linux system packages toolchain check failed: missing packages for {}: {}. Install command: {}. `water doctor --fix` installs them.",
+            installation.package_manager_name(),
+            installation.missing_packages().join(", "),
+            installation.install_command_hint(),
+        ),
+        Err(error @ ToolchainError::Unfixable(_)) => {
+            bail!(
+                "{}",
+                toolchain_check_message("Linux system packages", &error)
+            )
+        }
+    }
+}
+
 /// Verify the GTK4 toolchain is installed.
 ///
 /// # Errors
 /// Returns an error describing any missing toolchain component and the `water doctor --fix` remedy.
-pub async fn check_gtk4(host: &Host) -> Result<()> {
+pub async fn check_gtk4(host: &Host, project_root: &Path) -> Result<()> {
+    check_linux_system_packages(host, project_root).await?;
     let toolchain = Gtk4Toolchain;
     if let Err(e) = toolchain.check(host).await {
         bail!("{}", toolchain_check_message("GTK4", &e));
@@ -326,7 +359,8 @@ pub async fn check_winui(host: &Host) -> Result<()> {
 ///
 /// # Errors
 /// Returns an error describing any missing toolchain component and the `water doctor --fix` remedy.
-pub async fn check_hydrolysis(host: &Host) -> Result<()> {
+pub async fn check_hydrolysis(host: &Host, project_root: &Path) -> Result<()> {
+    check_linux_system_packages(host, project_root).await?;
     let llvm = WindowsArm64LlvmToolchain;
     if let Err(e) = llvm.check(host).await {
         bail!(
@@ -384,22 +418,85 @@ mod tests {
         machine
     }
 
-    /// `water preview --platform ios` builds for Mac Catalyst: a missing
-    /// `aarch64-apple-ios-macabi` target fails before the build and names
-    /// the `water doctor --fix` remedy.
+    /// An apt host with none of the Linux system packages installed.
+    #[cfg(target_os = "linux")]
+    fn bare_apt_machine() -> TestMachine {
+        let machine = TestMachine::new();
+        machine.install("apt-get");
+        machine.install("dpkg-query");
+        machine
+    }
+
+    /// The desktop Hydrolysis gate `build`, `run` and `package` share runs
+    /// the Linux system package check `water doctor` runs, and fails before
+    /// the build with the missing packages and the install command.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn catalyst_preview_requires_the_macabi_target() {
+    fn hydrolysis_gate_reports_missing_linux_system_packages() {
+        let machine = bare_apt_machine();
+        let host = machine.host(Vec::<(String, String)>::new());
+        let error = smol::block_on(super::check_hydrolysis(&host, machine.root()))
+            .expect_err("missing system packages must fail the Hydrolysis gate");
+        let message = error.to_string();
+        assert!(message.contains("apt-get"), "{message}");
+        assert!(message.contains("libclang-dev"), "{message}");
+        assert!(message.contains("Install command"), "{message}");
+    }
+
+    /// The GTK4 gate runs the same package check before its own probe.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gtk4_gate_reports_missing_linux_system_packages() {
+        let machine = bare_apt_machine();
+        let host = machine.host(Vec::<(String, String)>::new());
+        let error = smol::block_on(super::check_gtk4(&host, machine.root()))
+            .expect_err("missing system packages must fail the GTK4 gate");
+        assert!(error.to_string().contains("libclang-dev"), "{error}");
+    }
+
+    /// The dependency graph resolves at the project root the command was
+    /// given, not at the process's working directory: the host's directory
+    /// holds no project, while `project/` holds a `Water.toml` whose graph
+    /// cannot resolve on a host without `cargo`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_system_check_resolves_the_graph_at_the_project_root() {
+        let machine = bare_apt_machine();
+        machine.file("project/Water.toml", "");
+        let host = machine.host(Vec::<(String, String)>::new());
+
+        let outside = smol::block_on(super::check_linux_system_packages(&host, machine.root()))
+            .expect_err("the bare host lacks packages")
+            .to_string();
+        assert!(outside.contains("Install command"), "{outside}");
+
+        let project = smol::block_on(super::check_linux_system_packages(
+            &host,
+            &machine.root().join("project"),
+        ))
+        .expect_err("the project's graph cannot resolve without cargo")
+        .to_string();
+        assert!(project.contains("dependency graph"), "{project}");
+    }
+
+    /// `water preview --platform ios` builds for `aarch64-apple-ios-sim`: a
+    /// missing simulator target fails before the build and names the
+    /// `water doctor --fix` remedy.
+    #[test]
+    fn ios_sim_preview_requires_the_ios_sim_target() {
+        use smol::block_on;
+
         let machine = apple_machine(&["aarch64-apple-darwin", "aarch64-apple-ios"]);
         let host = machine.host(Vec::<(String, String)>::new());
-        let error = smol::block_on(check_apple_preview(&host, TargetPlatform::MacCatalyst))
-            .expect_err("a missing macabi target must fail the check");
+        let error = block_on(check_apple_preview(&host, TargetPlatform::IOSSimulator))
+            .expect_err("a missing ios-sim target must fail the check");
         let message = error.to_string();
-        assert!(message.contains("aarch64-apple-ios-macabi"), "{message}");
+        assert!(message.contains("aarch64-apple-ios-sim"), "{message}");
         assert!(message.contains("water doctor --fix"), "{message}");
 
-        let machine = apple_machine(&["aarch64-apple-darwin", "aarch64-apple-ios-macabi"]);
+        let machine = apple_machine(&["aarch64-apple-darwin", "aarch64-apple-ios-sim"]);
         let host = machine.host(Vec::<(String, String)>::new());
-        smol::block_on(check_apple_preview(&host, TargetPlatform::MacCatalyst))
-            .expect("an installed macabi target satisfies the check");
+        block_on(check_apple_preview(&host, TargetPlatform::IOSSimulator))
+            .expect("an installed ios-sim target satisfies the check");
     }
 }

@@ -4,11 +4,7 @@ use core::str::FromStr;
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-#[cfg(not(target_arch = "wasm32"))]
-use std::thread;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use nami::{Binding, Signal};
 use waterui_core::Environment;
@@ -20,7 +16,6 @@ type Listener = Arc<dyn Fn(RegionalContext) + Send + Sync + 'static>;
 
 struct Runtime {
     state: Mutex<State>,
-    auto_refresh_started: AtomicBool,
 }
 
 struct State {
@@ -39,18 +34,22 @@ impl Runtime {
                 listeners: HashMap::new(),
                 next_listener_id: 1,
             }),
-            auto_refresh_started: AtomicBool::new(false),
         }
     }
 
+    /// Locks the shared state.
+    ///
+    /// Every critical section is a field read or a map insert/remove, and no
+    /// listener runs while the lock is held, so nothing can panic under the
+    /// lock and poison it.
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .expect("the regional runtime lock is never held across code that can panic")
+    }
+
     fn remove_listener(&self, id: u64) {
-        let removed = {
-            let mut state = self
-                .state
-                .lock()
-                .expect("waterui-locale regional runtime mutex poisoned");
-            state.listeners.remove(&id)
-        };
+        let removed = self.lock().listeners.remove(&id);
         drop(removed);
     }
 }
@@ -202,18 +201,9 @@ impl fmt::Display for InvalidLocaleTag {
 impl Error for InvalidLocaleTag {}
 
 /// Returns the current shared runtime locale settings.
-///
-/// # Panics
-///
-/// Panics if the regional runtime mutex is poisoned.
 #[must_use]
 pub fn current_settings() -> RegionalContext {
-    runtime()
-        .state
-        .lock()
-        .expect("waterui-locale regional runtime mutex poisoned")
-        .current
-        .clone()
+    runtime().lock().current.clone()
 }
 
 /// Sets the shared runtime locale using a BCP 47 tag.
@@ -239,7 +229,8 @@ pub fn set_locale_tag(tag: impl AsRef<str>) -> Result<(), InvalidLocaleTag> {
 ///
 /// # Panics
 ///
-/// Panics if the regional runtime mutex is poisoned.
+/// Never in practice: the only panic is the overflow of a `u64` listener id
+/// counter that starts at 1.
 #[must_use]
 pub fn register_listener(
     listener: impl Fn(&RegionalContext) + Send + Sync + 'static,
@@ -247,15 +238,12 @@ pub fn register_listener(
     let listener: Listener = Arc::new(move |context| listener(&context));
 
     let id = {
-        let mut state = runtime()
-            .state
-            .lock()
-            .expect("waterui-locale regional runtime mutex poisoned");
+        let mut state = runtime().lock();
         let id = state.next_listener_id;
         state.next_listener_id = state
             .next_listener_id
             .checked_add(1)
-            .expect("waterui-locale regional listener id overflow");
+            .expect("a u64 listener id counter that starts at 1 cannot overflow");
         state.listeners.insert(id, listener);
         id
     };
@@ -263,80 +251,52 @@ pub fn register_listener(
     ListenerHandle { id: Some(id) }
 }
 
-/// Initializes automatic locale refresh from host defaults.
-pub fn start_auto_refresh_default() {
-    start_auto_refresh(Duration::from_secs(2));
-}
-
-fn start_auto_refresh(interval: Duration) {
-    if runtime().auto_refresh_started.swap(true, Ordering::SeqCst) {
-        return;
-    }
-
-    let interval = if interval.is_zero() {
-        Duration::from_secs(2)
-    } else {
-        interval
-    };
-
-    schedule_auto_refresh(interval);
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn schedule_auto_refresh(interval: Duration) {
-    let _handle = thread::Builder::new()
-        .name("waterui-locale-regional-refresh".to_string())
-        .spawn(move || {
-            loop {
-                thread::sleep(interval);
-                let _ = refresh();
-            }
-        })
-        .expect("failed to spawn waterui-locale regional refresh thread");
-}
-
-#[cfg(target_arch = "wasm32")]
-fn schedule_auto_refresh(interval: Duration) {
-    use wasm_bindgen::{JsCast, closure::Closure};
-
-    let window = web_sys::window().expect("browser locale refresh requires a Window");
-    let callback = Closure::<dyn FnMut()>::new(|| {
-        let _ = refresh();
-    });
-    window
-        .add_event_listener_with_callback("languagechange", callback.as_ref().unchecked_ref())
-        .expect("failed to subscribe to browser locale changes");
-    window
-        .set_interval_with_callback_and_timeout_and_arguments_0(
-            callback.as_ref().unchecked_ref(),
-            i32::try_from(interval.as_millis())
-                .expect("browser locale refresh interval exceeds i32"),
-        )
-        .expect("failed to schedule browser locale refresh");
-    callback.forget();
-}
-
-fn refresh() -> RegionalContext {
-    let next = {
-        let state = runtime()
-            .state
-            .lock()
-            .expect("waterui-locale regional runtime mutex poisoned");
-        state
-            .override_context
-            .clone()
-            .unwrap_or_else(detect_system_context)
-    };
+/// Re-reads the host system locale and timezone and notifies registered
+/// listeners when the effective regional context changed.
+///
+/// Platform backends call this from their OS locale-change notification hooks
+/// (such as Apple's `NSCurrentLocaleDidChangeNotification`, Windows'
+/// `WM_SETTINGCHANGE`, Linux's settings portal, or the browser's
+/// `languagechange` event). An explicit override installed through
+/// [`set_locale_tag`] stays authoritative.
+#[must_use]
+pub fn refresh_system_locale() -> RegionalContext {
+    let override_context = runtime().lock().override_context.clone();
+    let next = override_context.unwrap_or_else(detect_system_context);
 
     publish_if_changed(next)
 }
 
+/// Publishes a system-reported BCP 47 locale tag from a platform backend.
+///
+/// Used by configuration-change hooks (such as Android
+/// `onConfigurationChanged` or a Linux desktop portal setting) without
+/// installing an application override. An explicit override installed through
+/// [`set_locale_tag`] stays authoritative.
+///
+/// # Errors
+///
+/// Returns [`InvalidLocaleTag`] when `tag` cannot be parsed as a valid BCP 47
+/// locale identifier.
+pub fn update_system_locale_tag(tag: impl AsRef<str>) -> Result<(), InvalidLocaleTag> {
+    let locale_tag = tag.as_ref();
+    let locale = Locale::from_str(locale_tag).map_err(|_| InvalidLocaleTag {
+        tag: locale_tag.to_string(),
+    })?;
+    let next = {
+        let state = runtime().lock();
+        if state.override_context.is_some() {
+            return Ok(());
+        }
+        state.current.with_locale(&locale)
+    };
+    let _ = publish_if_changed(next);
+    Ok(())
+}
+
 fn set_settings(context: RegionalContext) -> RegionalContext {
     let listeners = {
-        let mut state = runtime()
-            .state
-            .lock()
-            .expect("waterui-locale regional runtime mutex poisoned");
+        let mut state = runtime().lock();
         state.override_context = Some(context.clone());
         if state.current == context {
             return context;
@@ -354,10 +314,7 @@ fn set_settings(context: RegionalContext) -> RegionalContext {
 
 fn publish_if_changed(next: RegionalContext) -> RegionalContext {
     let listeners = {
-        let mut state = runtime()
-            .state
-            .lock()
-            .expect("waterui-locale regional runtime mutex poisoned");
+        let mut state = runtime().lock();
 
         if state.current == next {
             return next;
@@ -430,10 +387,7 @@ fn normalize_locale_tag(raw: &str) -> String {
             part.to_ascii_lowercase()
         } else if part.len() == 4 && part.chars().all(|c| c.is_ascii_alphabetic()) {
             let mut chars = part.chars();
-            let first = chars
-                .next()
-                .map(|c| c.to_ascii_uppercase())
-                .unwrap_or_default();
+            let first = chars.next().map_or_default(|c| c.to_ascii_uppercase());
             let rest = chars.as_str().to_ascii_lowercase();
             format!("{first}{rest}")
         } else if (part.len() == 2 && part.chars().all(|c| c.is_ascii_alphabetic()))
@@ -487,9 +441,12 @@ impl Extractor for RegionalContext {
 
 #[cfg(test)]
 mod tests {
-    use super::{current_settings, extract_region, normalize_locale_tag, register_listener};
+    use super::{
+        current_settings, extract_region, normalize_locale_tag, register_listener,
+        update_system_locale_tag,
+    };
     use std::sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     };
 
@@ -555,5 +512,31 @@ mod tests {
         handle.unregister();
 
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn update_system_locale_tag_notifies_listeners_and_rejects_invalid_tags() {
+        assert!(update_system_locale_tag("not a locale!").is_err());
+
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&observed);
+        let _listener = register_listener(move |ctx| {
+            sink.lock()
+                .expect("test mutex cannot poison")
+                .push(ctx.locale_tag().to_string());
+        });
+
+        let target = if current_settings().locale_tag() == "ja-JP" {
+            "de-DE"
+        } else {
+            "ja-JP"
+        };
+        update_system_locale_tag(target).expect("valid BCP 47 tag must succeed");
+
+        let seen = observed.lock().expect("test mutex cannot poison").clone();
+        assert!(
+            seen.iter().any(|tag| tag == target),
+            "expected listener to observe {target}, saw {seen:?}"
+        );
     }
 }

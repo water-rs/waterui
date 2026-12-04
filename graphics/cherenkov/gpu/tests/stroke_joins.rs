@@ -8,18 +8,11 @@ use cherenkov::{__engine_fn as split_fn, __engine_test as split_test, __engine_w
 use cherenkov::{ContinuousRect, Draw, WorkingColor};
 use cherenkov::{Engine, EngineError, Offscreen, OffscreenFormat};
 use cherenkov_gpu::{Gpu, GpuConfig};
+use cherenkov_oracle::F32Image;
 use cherenkov_oracle::metrics::assert_images_match;
 
-#[path = "support/visual.rs"]
-mod visual;
-use visual::crop;
-
-fn image(readback: &cherenkov::Readback) -> cherenkov_oracle::F32Image {
-    crop(
-        readback,
-        0..readback.width as usize,
-        0..readback.height as usize,
-    )
+fn image(readback: &cherenkov::Readback) -> F32Image {
+    F32Image::from(readback)
 }
 
 const CLEAR: WorkingColor = WorkingColor::new([0.0, 0.0, 0.0, 1.0]);

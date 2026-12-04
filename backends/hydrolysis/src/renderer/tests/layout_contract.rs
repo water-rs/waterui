@@ -3,8 +3,10 @@ use crate::renderer::{HydrolysisRenderer, tree::RenderNode};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use waterui::{AnyView, Color, Environment, View, ViewExt};
-use waterui_graphics::FilteredView;
-use waterui_graphics::filtrate::{
+#[cfg(hydrolysis_gpu)]
+use waterui_graphics::backend::FilteredView;
+#[cfg(hydrolysis_gpu)]
+use waterui_graphics::backend::filtrate::{
     Effect, EffectContext, EffectInput, EffectOutput, EffectRenderResult, EffectSetupResult,
     RetainedMemory,
 };
@@ -326,7 +328,7 @@ fn retained_subview_relayouts_when_a_layout_signal_invalidates() {
 ///
 /// Both styles run on every platform: `Automatic` resolves per target, and the
 /// two place the label differently — a checkbox at its fitted width, a switch
-/// across the row up to the control.
+/// at the width it takes when offered the row up to the control.
 #[test]
 fn retained_subview_relayouts_when_a_widget_leaf_label_invalidates() {
     use crate::renderer::{RenderContext, tree::RetainedSubview};
@@ -395,30 +397,6 @@ fn retained_subview_relayouts_when_a_widget_leaf_label_invalidates() {
     }
 }
 
-/// Scene content whose natural width is driven by a cell — the drift a
-/// retained sub-view must notice (water-rs/waterui#1957).
-struct Drifting {
-    natural: Rc<Cell<f32>>,
-}
-
-impl waterui_graphics::SceneContent for Drifting {
-    fn build_scene(
-        &mut self,
-        _recorder: &mut waterui_graphics::draw::Recorder,
-        _resources: &mut waterui_graphics::RecordingResources<'_>,
-        _width: f32,
-        _height: f32,
-    ) -> bool {
-        false
-    }
-
-    fn intrinsic_size(&self) -> Option<Size> {
-        Some(Size::new(self.natural.get(), 50.0))
-    }
-
-    fn rebuild_for_engine(&mut self) {}
-}
-
 /// A two-child row that places each child at the size it measures under an
 /// open proposal and records every placement — the scene's own frame is the
 /// observable a stale box would freeze.
@@ -475,9 +453,9 @@ impl Layout for RecordingRow {
     }
 }
 
-/// `[scene | color]` — the row's first frame is the scene's laid-out box.
+/// `[canvas | color]` — the row's first frame is the canvas's laid-out box.
 struct DriftingRow {
-    scene: waterui_graphics::SceneView,
+    scene: waterui_graphics::canvas::Canvas,
     trace: Trace,
 }
 
@@ -490,26 +468,25 @@ impl View for DriftingRow {
     }
 }
 
-/// A `SceneView` leaf's measured box comes from `intrinsic_size()` — a value,
-/// not a consumable mark — so a natural-size change after mount (a reloaded
-/// image's viewBox) leaves no flag behind. The leaf's `take_layout_dirty` arm
-/// must re-probe the last proposal and report the drift, or the enclosing
-/// retained sub-view keeps the scene at its first box forever
-/// (water-rs/waterui#1957).
+/// A `Canvas` leaf's measured box comes from `intrinsic_size()` — a signal
+/// value, not a consumable mark — so a natural-size change after mount (a
+/// reloaded image's viewBox) leaves no flag behind. The leaf's
+/// `take_layout_dirty` arm must re-probe the last proposal and report the
+/// drift, or the enclosing retained sub-view keeps the canvas at its first box
+/// forever (water-rs/waterui#1957).
 #[test]
 fn retained_subview_relayouts_when_a_scene_leaves_natural_size_moves() {
     use crate::renderer::{RenderContext, tree::RetainedSubview};
     use kurbo::{Affine, Rect as SceneRect};
-    use waterui_graphics::SceneView;
+    use waterui_core::Binding;
+    use waterui_graphics::canvas::Canvas;
 
     let env = test_environment();
     let mut renderer = test_renderer();
-    let natural = Rc::new(Cell::new(100.0f32));
+    let natural = Binding::container(Some(Size::new(100.0, 50.0)));
     let trace = Rc::new(RefCell::new(Vec::new()));
     let mut retained = RetainedSubview::new(AnyView::new(DriftingRow {
-        scene: SceneView::new(Drifting {
-            natural: Rc::clone(&natural),
-        }),
+        scene: Canvas::new(|_cx| {}).intrinsic_size(natural.clone()),
         trace: Rc::clone(&trace),
     }));
     let rect = SceneRect::new(0.0, 0.0, 800.0, 600.0);
@@ -532,7 +509,7 @@ fn retained_subview_relayouts_when_a_scene_leaves_natural_size_moves() {
         100.0,
         "the scene mounts at its natural width"
     );
-    natural.set(200.0);
+    natural.set(Some(Size::new(200.0, 50.0)));
     assert!(
         retained.take_layout_dirty(),
         "a changed natural size must surface as layout drift through the leaf"
@@ -712,8 +689,10 @@ fn spacer_min_length_is_the_stack_compression_floor() {
     );
 }
 
+#[cfg(hydrolysis_gpu)]
 struct LayoutOnlyEffect;
 
+#[cfg(hydrolysis_gpu)]
 impl Effect for LayoutOnlyEffect {
     fn setup(
         &mut self,
@@ -738,6 +717,7 @@ impl Effect for LayoutOnlyEffect {
     fn trim(&mut self) {}
 }
 
+#[cfg(hydrolysis_gpu)]
 #[test]
 fn view_effect_relayouts_equal_bounds_with_a_new_proposal() {
     let env = test_environment();
@@ -793,4 +773,39 @@ fn nested_collections_preserve_intrinsic_cross_axes() {
             .size;
         assert_eq!(size, Size::new(316.0, 348.0));
     }
+}
+
+/// §4.1: a stack's cross envelope is `max(g) + max(e - g)` over its
+/// children's guides, so a realized child's explicit guide reaches the stack —
+/// a 20-wide child guided at 10 beside a 100-wide one needs 110.
+#[test]
+fn a_child_guide_widens_the_stack_envelope() {
+    use waterui::Computed;
+    use waterui_layout::stack::VStackLayout;
+    use waterui_layout::{HorizontalAlignment, ViewDimensions};
+    let env = test_environment();
+    let mut renderer = test_renderer();
+    let theme = renderer.theme();
+    let node = RenderNode::build(
+        AnyView::new(FixedContainer::new(
+            VStackLayout {
+                alignment: HorizontalAlignment::Leading,
+                spacing: Computed::constant(0.0),
+            },
+            vec![
+                AnyView::new(().size(20.0, 10.0).horizontal_alignment_guide(
+                    HorizontalAlignment::Leading,
+                    |dimensions: &ViewDimensions| dimensions.size.width * 0.5,
+                )),
+                AnyView::new(().size(100.0, 10.0)),
+            ],
+        )),
+        &env,
+        &mut renderer,
+    );
+    assert_eq!(
+        node.measure(&mut renderer.state, &env, &theme, ProposalSize::UNSPECIFIED)
+            .size,
+        Size::new(110.0, 20.0)
+    );
 }

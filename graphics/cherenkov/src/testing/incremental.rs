@@ -7,22 +7,87 @@ use std::time::Duration;
 
 use crate::kurbo::{Affine, BezPath, Circle, Rect, Stroke, Vec2};
 use crate::{
-    Animation, Command, ContentOp, Curve, Display, Draw, FontData, FontId, Frame, FrameId,
-    FrameStats, FrameTime, Glyph, GlyphRun, GlyphStyle, Group, LayerId, LinearGradient, Offscreen,
-    OffscreenFormat, Operand, Paint, Picture, Pressure, Prop, Renderer, Shadow, ShapeData,
-    SlotUpdate, SurfaceFrame, SurfaceId, SurfaceTree, WorkingColor,
+    Animation, Command, ContentOp, Curve, Display, DisplayList, Draw, Edit, FontData, FontId,
+    Frame, FrameId, FrameStats, FrameTime, Glyph, GlyphRun, GlyphStyle, Group, LayerId,
+    LinearGradient, Offscreen, OffscreenFormat, Operand, Paint, Picture, Pressure, Prop, Renderer,
+    Retarget, Shadow, ShapeData, SlotUpdate, Splice, SurfaceFrame, SurfaceId, SurfaceTree,
+    WorkingColor,
 };
-use cherenkov_oracle::image::F32Image;
-use cherenkov_oracle::metrics::assert_images_match;
 use cherenkov_record::LayerOp;
 
-/// A readback as an image for the visual-equivalence comparison.
-fn image(readback: &crate::Readback) -> F32Image {
-    F32Image {
-        width: readback.width,
-        height: readback.height,
-        pixels: readback.pixels.clone(),
+/// The structural edits the equivalence run applies between its slot
+/// updates, as a region edit sends them: an inserted scope, a move of it
+/// to the end, a slot update riding with an edit, and its removal.
+fn structural_edit(list: &DisplayList, step: u32) -> Option<Edit> {
+    let inserted = || {
+        Picture::record(|c| {
+            c.transform(Affine::translate((3., 2.)), |c| {
+                c.fill(
+                    Rect::new(40., 40., 70., 60.),
+                    WorkingColor::new([0.9, 0.3, 0.1, 0.8]),
+                );
+            });
+        })
+        .display_list()
+        .clone()
+    };
+    let len = u32::try_from(list.len()).expect("the fixture fits u32");
+    let splices = match step {
+        41 => vec![Splice {
+            at: 0,
+            remove: 0,
+            insert: inserted(),
+        }],
+        // Moved: out from the front, back in at the end.
+        77 => vec![
+            Splice {
+                at: 0,
+                remove: 3,
+                insert: DisplayList::default(),
+            },
+            Splice {
+                at: len - 3,
+                remove: 0,
+                insert: inserted(),
+            },
+        ],
+        123 => vec![Splice {
+            at: len - 3,
+            remove: 3,
+            insert: DisplayList::default(),
+        }],
+        _ => return None,
+    };
+    let updates = if step == 77 {
+        vec![SlotUpdate {
+            command: len - 3,
+            value: Operand::Transform(Affine::translate((-4., 6.))),
+        }]
+    } else {
+        Vec::new()
+    };
+    Some(Edit { splices, updates })
+}
+
+/// Applies `step`'s structural edit, if any, to `list` and to the
+/// incremental surface's layer; returns the commands it dirtied — one, so
+/// the run expects the layer lowered again.
+fn apply_structural_edit<R: Renderer>(
+    renderer: &mut R,
+    surface: SurfaceId,
+    layer: LayerId,
+    list: &mut DisplayList,
+    step: u32,
+) -> u32 {
+    let Some(edit) = structural_edit(list, step) else {
+        return 0;
+    };
+    for splice in &edit.splices {
+        list.splice(splice);
     }
+    let _ = list.apply(edit.updates.clone());
+    let _ = renderer.set_content(surface, layer, Some(ContentOp::Edit(Box::new(edit))));
+    1
 }
 
 /// Runs deterministic randomized slot changes against fresh full lowering.
@@ -32,11 +97,17 @@ fn image(readback: &crate::Readback) -> F32Image {
 /// to 43). The caller loads it, so the harness reads no file and runs the
 /// same wherever the caller can obtain the bytes.
 ///
+/// `assert_match` compares each full-lowering reference readback against the
+/// incremental readback.
+///
 /// # Panics
 /// If a backend fails, output differs, or unrelated commands are re-lowered.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn equivalence<R: Renderer>(renderer: &mut R, font: FontData)
-where
+pub fn equivalence<R: Renderer>(
+    renderer: &mut R,
+    font: FontData,
+    mut assert_match: impl FnMut(&crate::Readback, &crate::Readback),
+) where
     R::Target: From<Offscreen>,
 {
     let font = register_font(renderer, font);
@@ -85,6 +156,7 @@ where
                 let _ = renderer.set_content(ids[0], layer, Some(ContentOp::Update(updates)));
             }
         }
+        dirty_count += apply_structural_edit(renderer, ids[0], layer, &mut list, step);
         update_properties(&mut tree, layer, step);
         if step == 71 {
             size = (104, 100);
@@ -116,7 +188,7 @@ where
         }
         let a = renderer.readback(ids[0]).expect("incremental readback");
         let b = renderer.readback(ids[1]).expect("full readback");
-        assert_images_match(&image(&b), &image(&a));
+        assert_match(&b, &a);
     }
     assert_patch_counts(
         renderer,
@@ -138,10 +210,16 @@ where
 /// `font` is the outline face the fixture's glyph runs draw (glyph ids 36
 /// to 43); a page has no filesystem, so the caller embeds it.
 ///
+/// `assert_match` compares each full-lowering reference readback against the
+/// incremental readback.
+///
 /// # Panics
 /// If rendering fails, pixels differ, or unchanged commands are rebuilt.
-pub async fn equivalence<R: Renderer>(renderer: &mut R, font: FontData)
-where
+pub async fn equivalence<R: Renderer>(
+    renderer: &mut R,
+    font: FontData,
+    mut assert_match: impl FnMut(&crate::Readback, &crate::Readback),
+) where
     R::Target: From<Offscreen>,
 {
     let font = register_font(renderer, font);
@@ -190,6 +268,7 @@ where
                 let _ = renderer.set_content(ids[0], layer, Some(ContentOp::Update(updates)));
             }
         }
+        dirty_count += apply_structural_edit(renderer, ids[0], layer, &mut list, step);
         update_properties(&mut tree, layer, step);
         if step == 71 {
             size = (104, 100);
@@ -224,7 +303,7 @@ where
             .await
             .expect("incremental readback");
         let b = renderer.readback(ids[1]).await.expect("full readback");
-        assert_images_match(&image(&b), &image(&a));
+        assert_match(&b, &a);
     }
     assert_patch_counts(
         renderer,
@@ -288,12 +367,13 @@ fn render<R: Renderer>(
         .render(
             &Frame {
                 id: frames.next(),
-                time: FrameTime::at(time),
+                time: FrameTime::unpresented_at(time),
                 surfaces: &[SurfaceFrame {
                     id,
                     size,
                     display: Display::default(),
                     clear: WorkingColor::new([0.1, 0.2, 0.3, 1.]),
+                    storage_space: crate::BlendSpace::Linear,
                     changed: true,
                     plane_frames: None,
                     present_pending: false,
@@ -321,12 +401,13 @@ async fn render<R: Renderer>(
         .render(
             &Frame {
                 id: frames.next(),
-                time: FrameTime::at(time),
+                time: FrameTime::unpresented_at(time),
                 surfaces: &[SurfaceFrame {
                     id,
                     size,
                     display: Display::default(),
                     clear: WorkingColor::new([0.1, 0.2, 0.3, 1.]),
+                    storage_space: crate::BlendSpace::Linear,
                     changed: true,
                     plane_frames: None,
                     present_pending: false,
@@ -514,7 +595,11 @@ fn update_properties(tree: &mut SurfaceTree, layer: LayerId, step: u32) {
     if step % 19 == 7 {
         tree.apply(LayerOp::Clip(
             layer,
-            Some(ShapeData::Rect(Rect::new(3.25, 2.5, 88., 90.))),
+            Some(Retarget {
+                target: ShapeData::Rect(Rect::new(3.25, 2.5, 88., 90.)),
+                animation: None,
+                start: None,
+            }),
         ));
         tree.apply(LayerOp::ScrollOffset(
             layer,

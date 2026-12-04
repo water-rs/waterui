@@ -5,9 +5,10 @@ description: Build cross-platform native apps with the WaterUI Rust framework. U
 
 # Building apps with WaterUI
 
-WaterUI is a Rust UI framework that renders to real native widgets (UIKit/AppKit,
-GTK4) or to its own GPU renderer — Hydrolysis, which is also the Android
-backend — from one view tree. It is
+WaterUI is a Rust UI framework that renders to real native widgets (UIKit/AppKit) or
+to its own GPU renderer — Hydrolysis, which is also the Android backend — from one
+view tree. The GTK4, WinUI and TUI backends are experimental and live in their own
+repositories. It is
 **fine-grained reactive**: a value change updates exactly the widget that reads it,
 without rebuilding the surrounding tree.
 
@@ -45,7 +46,7 @@ depend on before copying from it.
 
 ### 1. Pass the signal, never a snapshot of it
 
-Reactive APIs take `impl IntoComputed<T>`, `impl IntoSignalF32`, or `&Binding<T>`.
+Reactive APIs take `impl IntoSignal<T>`, `impl IntoSignalF32`, or `&Binding<T>`.
 Handing them `.snapshot()` reads the value once and freezes it — the UI then never updates,
 and nothing fails at compile time, so this bug is silent.
 
@@ -67,7 +68,7 @@ any state living inside that subtree is destroyed. Three things replace nearly e
 ```rust
 text!("{status}")                               // reactive text — not watch + format!
 Photo::new(url).blur(blur.clone())              // reactive value — pass the signal
-Lazy::for_each(rows.clone(), row_view)          // dynamic set of views — a collection
+VStack::for_each(rows.clone(), row_view)        // dynamic set of views — a collection
 ```
 
 Reach for `watch` only for a genuinely one-off structural swap where no signal-aware API
@@ -110,7 +111,7 @@ This is the idiomatic shape for a real screen:
 #[state]
 #[derive(Clone)]
 struct Editor {
-    rows: ReactiveList<Row>,
+    rows: BindingList<Row>,
     editing: Binding<bool>,
 }
 
@@ -127,7 +128,7 @@ fn content(state: Editor) -> impl View {
 }
 ```
 
-Async is the same shape: `.action_async(|State(x): State<Binding<Str>>| async move { … })`.
+Async is the same shape: `.action_async(|State(x): State<Binding<Str>>| async move { … })` — single-flight (disables the button and reports busy until the future completes or drops; chain `.pending(&saving)` in either order to observe it).
 
 ### 4. A changing set of views is a collection, not a `watch`
 
@@ -137,27 +138,25 @@ The list's mutators take `&mut self`; a clone shares the same list, so a handler
 its own clone (`mut state: Editor`).
 
 ```rust
-use waterui::Identifiable;                             // the derive is NOT in the prelude
-use waterui::component::lazy::Lazy;
-use waterui::reactive::collection::List as ReactiveList;
-
 #[derive(Clone, Identifiable)]
 struct Row { #[id] id: u64, title: Str }
 
-let rows = ReactiveList::from(seed_rows);              // bulk-seed; .push/.insert/.remove (&mut self) diff by id
+let rows = BindingList::from(seed_rows);                 // bulk-seed; .push/.insert/.remove (&mut self) diff by id
 
-Lazy::for_each(rows.clone(), |row| text(row.title))        // reactive sequence in a stack
-List::for_each(rows.clone(), |row| ListItem::new(...))     // platform list: lazy, editable
+scroll(VStack::for_each(rows.clone(), |row| text(row.title))) // virtualized inside scroll
+List::for_each(rows.clone(), |row| text(row.title))           // platform list: lazy, editable; .style(ListStyle::...) or .list_style(...); Section::expanded(&binding)
 ```
 
 Note the shape: **`ForEach` is a *collection of views*, not a view.** A container consumes
-it — `Lazy::for_each(data, f)` is the shorthand for `Lazy::vstack(ForEach::new(data, f))`,
-and `List::for_each` is the list-control equivalent. Writing `ForEach::new(..)` where a
+it — `VStack::for_each(data, f)` / `HStack::for_each(data, f)` (virtualized when enclosed
+by a co-axial `scroll` / `scroll_horizontal`, or opt out with `.eager()`), and
+`List::for_each` for the list-control equivalent. Writing `ForEach::new(..)` where a
 view is expected is a trait-bound error, not a runtime surprise.
 
 `List` realizes only the visible window — it handles 100,000 rows, including after a
-programmatic jump. Use it whenever the data is a list of rows; use the `Lazy` stacks when
-you just need a reactive sequence inside your own layout. A **derived** row set (filtered
+programmatic jump. Use it whenever the data is a list of rows; use `VStack::for_each` /
+`HStack::for_each` (inside `scroll` / `scroll_horizontal` when you want viewport
+virtualization) when you need a reactive sequence inside your own layout. A **derived** row set (filtered
 or sorted from other state) is still a collection: wrap the derived signal in
 `SignalCollection` rather than watching a `Vec`.
 
@@ -175,7 +174,7 @@ adding them is an architectural error.
 ## Quick start
 
 ```rust
-use waterui::app::App;
+use waterui::app::{App, Windows};
 use waterui::prelude::*;
 
 fn counter() -> impl View {
@@ -191,22 +190,21 @@ fn counter() -> impl View {
     .padding()
 }
 
-pub fn app(env: Environment) -> App {
-    App::new(counter, env)
+pub fn app(env: Environment) -> App<impl Windows> {
+    App::new(env).window(Window::new("Counter", counter))
 }
 ```
 
-`use waterui::prelude::*;` brings in views, layout, colors, text, controls, navigation,
-menus, `State`, `Str`, `AnyView`, `SignalExt`, and `AnimationExt`. Several everyday names
-live outside it:
+`use waterui::prelude::*;` brings in views, layout, colors, text (`IntoText`), controls,
+navigation, menus, `App`, `AppPhase`, `Window`, `Binding`, `Computed`, `binding` (the general constructor), `BindingList`,
+`SignalCollection`, `State`, `Str`, `AnyView`, `Identifiable` (derive and trait),
+`IntoSignal`, `IntoSignalF32`, `SignalExt`, `Animation`, `AnimationExt`,
+built-in shapes (`Circle`, `Capsule`, `Rectangle`, `RoundedRectangle`, `ShapeExt`), keyboard
+types (`Key`, `KeyHandling`, `KeyPress`, `Modifiers`, `NamedKey`), and, with their features,
+`Dialog` and `Snackbar`. Several everyday names live outside it:
 
 ```rust
-use waterui::Identifiable;                             // the derive macro
-use waterui::reactive::binding;                        // the general Binding constructor
-use waterui::reactive::collection::List as ReactiveList;
 use waterui::widget::condition::when;                  // conditionals
-use waterui::animation::Animation;                     // animation curves
-use waterui::component::lazy::Lazy;                    // reactive stacks over a collection
 use waterui::views::ForEach;                           // the collection itself
 use waterui::gesture::{DragGesture, LongPressGesture, TapGesture};
 use waterui::cursor::CursorStyle;
@@ -216,20 +214,35 @@ use waterui::task::{sleep, spawn_local};               // async utilities
 ```
 
 Components behind cargo features are also absent until you enable them. `waterui`'s
-defaults are `gpu`, `assets`, `media`, `inspector`, `snackbar`; `webview` and
-`flow-markdown` are opt-in in `Cargo.toml`. Canvas, charts, barcodes and particles have
-opt-in facade features `canvas`, `chart`, `barcode` and `particle`, exposing the
-independent crates as `waterui::canvas`, `waterui::chart`, `waterui::barcode` and
-`waterui::particle`. Direct dependencies such as `waterui-chart` remain valid and expose
-the same types as the facade, including with dynamic linking. Maps and Mermaid diagrams
-use direct dependencies on `waterui-map` and `waterui-mermaid`; `waterui-mermaid` lives
+defaults are `canvas`, `gpu`, `assets`, `dialog`, `snackbar`, `highlight` (the `Code` widget),
+`avatar`, `cpu-time`, `link`, `list`, `table`, `navigation`, `menu`, the standard form/control
+features, and the `locale-datetime` / `locale-list` formatters. Everything else is opt-in in
+`Cargo.toml`: `image` (`Photo`, `MediaPicker`), `video` (`Video`, `VideoPlayer`; the
+generated project's own `video` feature forwards to it), `video-gpu`, `map`, `map-gpu`
+(Hydrolysis GPU vector maps), `remote` (web URLs for `Photo`,
+`Url::fetch`), `webview`, `capture`, `flow-markdown`, `math` (`waterui::math`), `markdown-math`, `inspector`,
+`inspector-signals`, `widgets` (home-screen widgets, `#[waterui::widget]`), `ts` / `ts-ota`
+(TypeScript views and their over-the-air update client `waterui::ts::Ota`),
+`navigation-restoration`, `haptics` (`Feedback`, `Haptic`, `Intensity`,
+`ViewExt::sensory_feedback`), and `std`. The `all` feature enables every one of these except `ts`,
+`ts-ota`, `widgets`, `math`, `markdown-math`, and `erased-dispatch`. Charts,
+barcodes, particles, and math formulas have facade features `chart`, `barcode`, `particle`, and `math`, exposing the
+independent crates as `waterui::chart`, `waterui::barcode`, `waterui::particle`, and `waterui::math` (while
+`canvas` is enabled by default and exposes `waterui::canvas`, also at
+`waterui::graphics::canvas`). Direct dependencies such as `waterui-chart` remain valid and expose
+the same types as the facade, including with dynamic linking. Maps have the facade
+features `map` (`waterui::map`, the same types as a direct `waterui-map` dependency) and `map-gpu` (forwarded by the `water` CLI to enable Hydrolysis's GPU vector map at compile time).
+Mermaid diagrams use a direct dependency on `waterui-mermaid`, which lives
 in its own repository (water-rs/mermaid) and is a git dependency until it can be
-published. Mermaid additionally needs one call at the root of the app: a
-```` ```mermaid ```` fence in Markdown stays plain code until the environment has
-`waterui_mermaid::install(&mut env)` (do it inside `use_env` at the root view, as the
-component repository's `examples/markdown` shows, so `water preview` gets it too). Keep
-the generated `dev = ["waterui/dynamic_linking"]` feature — it is what makes `water preview`
-and the fast dev loop link dynamically ([references/project.md](references/project.md)).
+published. Mermaid additionally needs one modifier at the root of the app: a
+```` ```mermaid ```` fence in Markdown stays plain code until its hook is scoped over it with
+`.hooks(waterui_mermaid::MermaidFences)` (on the root view, as the component repository's
+`examples/markdown` shows, so `water preview` gets it too). A hook
+(`waterui::view::hook::Hook`) realizes one payload type — `CodeConfig` here — or declines
+it; `.hooks(..)` takes one hook or a tuple, and the nearest scope is asked first. Non-Windows
+host crates generated by `water run` and `water preview` link `waterui-dylib` automatically for
+fast dev rebuilds; application manifests need no `dev` feature
+([references/project.md](references/project.md)).
 
 ## Core building blocks
 
@@ -264,13 +277,15 @@ struct ColorSwatch { color: Binding<Color> }
 
 impl View for ColorSwatch {
     fn body(self, _env: &Environment) -> impl View {
-        signal_color(self.color).size(64.0, 32.0)   // a Color is itself a view
+        ().size(64.0, 32.0).background(self.color)
     }
 }
 ```
 
-`AnyView` is the erased view type — `.anyview()` or `AnyView::new(v)` — for match arms,
-struct fields, and heterogeneous `collect()`s.
+Branches that return different view types return `OneOf2`..`OneOf8` (in the prelude):
+`if wide { OneOf2::A(sidebar()) } else { OneOf2::B(tabs()) }`. Each branch keeps its own
+type and dispatches statically. `AnyView::new(v)` is the erased view type, for a set of
+view types that is genuinely open at run time.
 
 ### State
 
@@ -278,7 +293,7 @@ struct fields, and heterogeneous `collect()`s.
 let count = Binding::i32(0);                    // bool f32 f64 i32 i64 isize u32 u64 usize
 let flag  = Binding::bool(false);
 let name  = Binding::container(String::new());  // any Clone type
-let sel: Binding<Option<Selected>> = Binding::default();   // empty optional
+let sel: Binding<Option<Media>> = Binding::default();   // empty optional
 
 let pane: Binding<Pane> = binding(Pane::Inbox); // general form, needs an inferable type
 let settings = Settings::binding();             // #[form] types: inference-free
@@ -302,19 +317,27 @@ bare identifiers aliased with `name = expr` when the local has a different name
 ([references/i18n.md](references/i18n.md)).
 
 ```rust
-text("Settings").title()                        // title/headline/sub_headline/body/caption/footnote
+text("Settings").title()                        // title/headline/subheadline/body/caption/footnote
 text!("Count: {count}")                         // updates automatically
 text!("{unread} unread", unread = mail.count()) // aliasing an expression into a slot
 text!("Blur: {blur:.1}")                        // format specs work
-text("0x1F60").monospaced()                     // the platform's fixed-pitch face, same size
+text("0x1F60").monospaced(true)                 // the platform's fixed-pitch face, same size
 ```
 
 Import the macro and write bare `text!` — never `waterui::text!`. The same goes for every
 name, inside macro bodies too: bring it into scope with `use` and write `ForEach`, not
-`::waterui_core::views::ForEach`. On a `Text`, `.size(..)`
-is the *font* size (and shadows the two-argument frame `.size(w, h)`). `.monospaced()` is a
+`::waterui_core::views::ForEach`. The prelude's attribute macros follow the same rule
+(`#[state]`, `#[form]`, `#[preview]`), with one forced exception: the UI-test attribute is
+written `#[waterui::test]`, because the prelude names it `ui_test` so that its glob import
+cannot shadow the built-in `#[test]`, and a bare `#[test]` is the standard one. By
+convention `#[waterui::bench]`, `#[waterui::widget]`, `#[waterui::widget_intent]` and
+`#[waterui::view_builder]` are written qualified too. On a `Text`, `.font_size(..)`
+sets the font size (leaving the two-argument frame `.size(w, h)` unshadowed). `.monospaced(bool)` is a
 design, not a family: it keeps the slot and size and each backend picks its own monospaced
-face, so never spell a font name for code.
+face, so never spell a font name for code. A reactive string that is not catalog
+content (a derived id, a debug label) is `s!("{name}-{count}")` from
+`waterui::reactive::s`: it captures signals like `format!` and yields a `String` signal;
+displayed text stays `text!`.
 
 ### Layout
 
@@ -326,7 +349,7 @@ scroll(content)
 spacer()                    // flexible gap
 spacer().height(16.0)       // fixed gap
 
-let buttons: HStack<_> = items.iter().map(|i| button(i.label)).collect();
+let buttons: HStack<_> = items.iter().map(|i| button(i.label).action(|| {})).collect();
 ```
 
 A fixed, known set of children is a tuple — `vstack((a, b, c))`. Reach for `vec!` only
@@ -349,34 +372,77 @@ when(state.equal_to(0), || loading())
     .otherwise(|| error())
 
 new_marker().visible(is_new.clone())        // keep the view, drive its visibility
+
+// Real payloads capture state: the closure is an `Fn` builder, so clone inside it
+when(loaded.clone(), move || summary(items.clone()))
+    .otherwise(|| empty())
+
+// Static branches of different view types: #[view_builder] (or a view! { .. } block)
+#[waterui::view_builder]
+fn gate(logged_in: bool) -> impl View {
+    if logged_in { dashboard() } else { login() }
+}
+
+#[waterui::view_builder]
+fn page(tab: i32) -> impl View {
+    match tab {
+        0 => loading(),
+        1 => ready(),
+        _ => error(),
+    }
+}
 ```
+
+The payloads of `when`, `.or` and `.otherwise` are `Fn() -> impl View` builders that run
+again each time their branch becomes active. Capture a whole local and clone inside the
+body; a closure that moves a captured value, or a field of a captured struct, out of
+itself stops being `Fn`, and the E0525/E0507 points at the `when` call, far from the
+capture. A branch is built when it becomes active, so a `.snapshot()` read inside it
+stays frozen while the condition holds: pass signals (rule 1).
 
 The distinction matters: `Option<impl View>` is a view, but a *signal* of
 `Option<impl View>` is not, so `flag.map(|b| b.then(|| view))` on a `Binding` does not
 compile. Reach for `when` or `.visible` there.
 
-For many branches over a plain (non-reactive) value, a `match` returning `.anyview()` is
-clearer than a long `when` chain.
+For many branches over a plain (non-reactive) value, a `match` whose arms return the
+variants of one `OneOfN` is clearer than a long `when` chain.
+
+`#[view_builder]` (a non-async function or method returning `-> impl View`) and
+`view! { .. }` (a block expression) let static branches return different view types
+without naming a `OneOfN`. They rewrite only tail-position `if`, `if let` and `match`
+expressions (and `return` values), keeping the condition or scrutinee as plain Rust
+control flow and wrapping each arm in `OneOfN`/`Option` so the types unify (an `if`
+without `else` renders nothing when false). Neither emits `watch` or `Dynamic`, so
+branches work on plain `bool`s, non-`Signal` enums and `if let` chains without cloning
+or capturing into closures; for reactive branching on a `Binding` or `Computed`, use
+`when(..)`, `.visible(..)` or `watch(..)`.
 
 ### Modifiers
 
 ```rust
-.padding() / .padding_with(16.0) / .padding_with((8.0, 16.0)) / .padding_horizontal(16.0)
-.background(color) / .foreground(color) / .overlay(view)
+.padding() / .padding_with(16.0) / .padding_with(EdgeInsets::vertical(8.0).with_horizontal(16.0)) / .padding_horizontal(16.0) / .padding_on(EdgeSet::TOP, 8.0)
+.background(color) / .foreground(color) / .tint(color) / .control_size(size) / .overlay(view)
 .size(w, h) / .width(w) / .height(h) / .min_width(w) / .max_width(w) / .min_size(..) / .max_size(..)
-.scale(x, y) / .rotation(degrees) / .offset(x, y)     // two arguments, not one
+.scale(factor) / .scale_xy(x, y) / .rotation(angle) / .offset(x, y)
 .border(color, width) / .shadow(shadow) / .clip(shape)
 .opacity(signal) / .visible(signal) / .disabled(signal)
 .blur(signal) / .brightness(..) / .contrast(..) / .saturation(..) / .grayscale(..) / .hue_rotation(..)
-.a11y_label(..) / .a11y_value(..) / .a11y_id("settings.wifi") / .a11y_role(..)
+.a11y_label(..) / .a11y_value(..) / .a11y_hint(..) / .a11y_id("settings.wifi") / .a11y_role(..)
+.a11y_live(LiveRegion::Polite) / .a11y_action("Archive", handler) / .a11y_adjustable(increment, decrement)
 .on_appear(..) / .on_change(&signal, ..) / .on_tap(..) / .gesture(g, handler) / .context_menu(items)
-.cursor(style) / .ignore_safe_area(EdgeSet::ALL) / .floating()
+.cursor(style) / .ignore_safe_area(EdgeSet::ALL) / .floating() / .secure()   // .secure(): no screenshots
 .ignore_safe_area(SafeAreaRegions::KEYBOARD.on(EdgeSet::BOTTOM))   // regions × edges
 ```
 
 Visual modifiers take signals — pass bindings straight in; the filter row works on *any*
-view, not just images. Plain-size frame modifiers (`.size`, `.width`, `.min_width`) take
-`f32`; the `max_*` pair also accepts signals.
+view, not just images (it needs the default `gpu` feature or `effects`). About sixty more
+named filters live on `FilterViewExt` (`.sepia`, `.vignette`, `.bloom`, `.pixellate`,
+`.gaussian_blur`, `.sharpen`, `.invert`, `.exposure`, `.tone_curve`, `.color_matrix`,
+`.motion_blur`, …); `.filter(F)` takes any filtrate filter and `.effect(E)` (`gpu` only)
+a custom effect, and [references/media.md](references/media.md) covers shader effects. The first frame
+modifier on a view (`.size`, `.width`, `.min_width`, `.max_width`, …) takes `f32`;
+chained onto the `Frame` it returns, `.width`, `.height`, `.min_*` and `.max_*` take
+signals.
 
 ### The Environment
 
@@ -387,16 +453,15 @@ shared configuration without every intermediate function taking it as a paramete
 
 ```rust
 use waterui::env::{use_env, with};
-use waterui::impl_extractor;
 
+#[state]
 #[derive(Clone)]
 struct ApiClient { base_url: Str }
-impl_extractor!(ApiClient);                   // makes it a handler/`use_env` parameter
 
-// Seeding, usually in `app(env)`:
-env.insert(client);                            // in place
-env.with(client);                              // in place, chains
-let scoped = env.extending(client);            // non-mutating overlay
+// Seeding, usually in `app(env)` or `.state(&client)` on a container:
+env.insert(State(client));                     // in place
+let env = env.with(State(client));             // consuming builder, chains
+let scoped = env.extending(State(client));     // non-mutating overlay
 with(subtree_view, LayoutDirection::RightToLeft)   // free fn: scope a value to one subtree
 
 // Reading, from a view:
@@ -415,10 +480,11 @@ value to a subtree rather than the whole app.
 
 Extraction is fast-fail: a missing type panics with a message naming it. That is
 deliberate — wrap the parameter in `Option<T>` (or use `env.get`) where absence is
-legitimate. Theme tokens are the one absence that cannot happen: the runtimes install
-the framework's default colour and font set themselves, and a style's `install_tokens`
-layers over them at mount, so a hand-built `Environment::new()` resolves every `Font`
-and colour slot without an install step.
+legitimate. Theme tokens and platform appearance are the one absence that cannot happen:
+the runtimes install platform signals (`SystemColorScheme`, `ColorScheme`, `ReduceMotion`),
+the framework's default colour and font set, and the style's `install_tokens` before calling
+`app(env)`, so `current_color_scheme(&env)`, `system_color_scheme(&env)`, and every `Font`
+and colour slot resolve from inside `app(env)` onward.
 
 `.state(&value)` from rule 3 is the same machinery with a narrower scope: it installs into
 the environment of one view, and a `State<T>` or `#[state]`-marked parameter reads it back.
@@ -432,7 +498,14 @@ optional decoration — it drives screen readers *and* it is what `waterui-testi
 queries. To hide a label visually while keeping it in the tree, use the display-mode API,
 never drop the label: `.hide_label()` on any labeled control, `.label_style(
 LabelDisplayMode::IconOnly)` for icon buttons, `.install(LabelDisplayMode::IconOnly)` for
-a whole toolbar.
+a whole toolbar. Beyond label, value, hint, role and id, `.a11y_action(name, handler)`
+(chainable in declaration order for swipe/drag/long-press actions), `.a11y_adjustable(
+increment, decrement)` (custom VoiceOver/TalkBack adjustable controls), `.a11y_geometry(AccessibilityGeometry)`
+(the rectangle the element reports: the view's own response rectangle by default,
+`Allocation` for the whole assigned frame, or `Region(rect)`), `.a11y_children(
+AccessibilityChildren)` (`Automatic`, `ExcludeDescendants`, or `Combine` to merge descendants'
+labels in reading order and keep their actions on this element), `.a11y_hidden(hidden)` (static `bool` or reactive signal) and
+`.a11y_state(state)` (static `AccessibilityState` or reactive signal) set the rest; the types are in `waterui::accessibility`.
 
 ## Component index
 
@@ -443,17 +516,18 @@ web, graphics, and data rows live in [references/media.md](references/media.md).
 |---|---|
 | Layout | `hstack` `vstack` `zstack` `scroll` `spacer` `grid` `absolute` `overlay` `Divider` |
 | Controls | `button` `toggle` `slider` `stepper` `field`/`TextField` `progress` `Picker` |
-| Menus | `Menu` `Command` `.context_menu` `Shortcut` |
-| Interaction | `.on_tap` `.gesture` `TapGesture` `LongPressGesture` `DragGesture` `.draggable` `.drop_destination` `.on_hover_enter` `.cursor` |
-| Text | `text` `text!` `styled` `Code` `RichText` `include_markdown!` `FlowMarkdown` |
-| Collections | `List` `ListItem` `ForEach` `SignalCollection` `ScrollController` |
+| Menus | `Menu` `Command` `.context_menu` `Shortcut` `GlobalShortcut` |
+| Interaction | `.on_tap` `.gesture` `TapGesture` `LongPressGesture` `DragGesture` `.draggable` `.drop_destination` `.on_hover` `.on_hover_enter` `.on_hover_exit` `.on_hover_move` `.cursor` |
+| Text | `text` `text!` `StyledStr` `Code` `RichText` `include_markdown!` `FlowMarkdown` |
+| Collections | `List` `ForEach` `Lazy` `BindingList` `SignalCollection` `ScrollController` `Table` `TableColumn` `TableSort` `SortDirection` `table` `col` |
+| Content | `Avatar` `Link` `Disclosure` `.badge(n)` `loading()` |
 | Navigation | `Tabs` `Tab` `NavigationStack` `NavigationLink` `NavigationSplitView` `Window` |
 | Forms | `#[form]` `form()` `DatePicker` `Calendar` `ColorPicker` `FilePicker` |
-| Overlays | `Snackbar` `SnackbarManager` `FullScreenOverlayManager` `Card` `suspense` `.anchored_overlay` `AnchoredOverlay` `.dialog` `Dialog` `DialogAction` |
+| Overlays | `.snackbar_host` `.snackbar_host_with_icons` `Snackbar` `SnackbarManager` `.sheet` `Sheet` `SheetDetent` `Dismiss` `Card` `suspense` `.anchored_overlay` `AnchoredOverlay` `.dialog` `Dialog` `DialogAction` |
 | Media | `Photo` `Image` `VideoPlayer` `PlaybackSession` `MediaPicker` |
-| Data | `Chart` (12 kinds) `Map` |
-| Graphics | `Canvas` `Barcode::qr()` `Svg` `shader!` `ParticleSystem` `GpuContentView` `ExternalFrameView` icon sets |
-| Platform | `WebView` `#[js_api]` `waterui-chromium` |
+| Data | `waterui::chart` (13 kinds: `line_chart` `bar_chart` `pie_chart` …) `Map` |
+| Graphics | `Canvas` `Barcode` `Svg` `shader!` `ParticleSystem` `GpuView` `ExternalFrameView` icon sets |
+| Platform | `WebView` `#[js_api]` `waterui-chromium` `waterui_apple::AppleView` `hydrolysis::AndroidView` |
 
 ## Verify before declaring done
 
@@ -482,7 +556,13 @@ including the Hydrolysis requirement for Linux previews.
 it builds the app headless, then exposes the live accessibility tree, actions, and
 screenshots as tools. The server answers `initialize` and `tools/list` immediately, so
 a cold first build does not stall the client handshake — tool calls simply wait for the
-build.
+build. The app renders through Hydrolysis on a wgpu adapter: a hardware GPU when there
+is one, otherwise a software adapter such as Mesa lavapipe, with a warning in the log.
+Only a host with neither fails — the app panics at startup naming the missing driver,
+the panic appears on `water mcp`'s stderr, and tool calls return the launch failure as
+a tool error. `WATER_HYDROLYSIS_FORCE_FALLBACK_ADAPTER=1` makes a software adapter win
+over a real GPU, to reproduce a software-adapter run. When the client closes stdio the
+server stops the app and exits, so the client owns the session's lifetime.
 
 `water create` writes a project-level `.mcp.json` that points MCP clients at it:
 
@@ -526,19 +606,26 @@ whole app.
 A view can be authored in TypeScript — JSX over the same component catalog — and mounted
 from Rust with `tsx!`, which returns an ordinary `View` that slots anywhere a view goes.
 The application crate needs `waterui`'s opt-in `ts` feature. The authoring guide is
-[docs/jsx.md](../../docs/jsx.md); the rules that differ from ordinary Rust views:
+[docs/jsx.md](https://github.com/water-rs/waterui/blob/dev/docs/jsx.md); the rules that
+differ from ordinary Rust views:
 
 - The path is relative to the Rust file that mounts the module, and the module id the
   bundle publishes is that file's path relative to the crate root, extension kept —
   `tsx!("./promo.tsx", …)` in `src/lib.rs` mounts `"src/promo.tsx"`. The macro stats the
-  file at compile time but never parses it; the `water` CLI bundles the modules the
-  binary mounts.
+  file at compile time but never parses it, and records the mount in a
+  `waterui_meta_tsx_*` static for tooling. The current `water` CLI does not read those
+  records or bundle `.tsx` modules.
 - Props are a struct literal naming a `#[derive(TsProps)]` type; the Rust struct and the
   TypeScript interface are checked against each other by contract hash, so a bundle from
   another build is refused rather than mis-mounted. `String` ⇄ `string`,
-  `Binding<T>` ⇄ `Signal<T>`, `Box<dyn Fn()>` ⇄ `() => void`, and
-  `#[ts(rename = "onDismiss")]` maps a snake_case field to its camelCase prop. A module
-  that takes no props is `tsx!("./about.tsx")`, typed against `NoProps`.
+  `Binding<T>` ⇄ `Signal<T>`, `Box<dyn Fn()>` ⇄ `() => void`, and snake_case fields
+  and unit-enum variants project to `camelCase` by default (overridable with
+  `#[ts(rename_all = "...")]` or `#[ts(rename = "...")]`). A module
+  that takes no props is `tsx!("./about.tsx")`, typed against `NoProps`. A data type
+  nested inside props (a struct, or an enum that becomes a string-literal union or tagged
+  object) derives `TsType` from the same `waterui::ts::schema` module; it converts both
+  ways across the bridge, and a type that only travels outwards (it carries a callback)
+  adds `#[ts(one_way)]`.
 
 ```rust
 use waterui::ts::schema::TsProps;
@@ -549,7 +636,6 @@ use waterui::Binding;
 struct PromoProps {
     headline: String,
     unread: Binding<u32>,
-    #[ts(rename = "onDismiss")]
     on_dismiss: Box<dyn Fn()>,
 }
 ```
@@ -570,13 +656,15 @@ let view = tsx!(
   another view, and a modifier attribute may never arrive through a spread.
 - Component tags import from `"waterui"` and resolve against the catalog
   (`<VStack>` `<HStack>` `<Text>` `<Button>` `<Toggle>` `<Slider>` `<List>` `<Tabs>` …),
-  with `<Show>` `<For by>` `<Suspense>` `<Box>` for control flow and `createSignal`,
-  `createMemo`, `createContext`/`useContext`, `useTheme`, `useLocale` from the same
-  module. `<Text>` children localize through the same `TranslationCatalog` as `text(…)`.
-- Tests are ordinary `#[waterui::test]`s over the mounted tree, run through `water test`:
-  it builds the bundle and hands its path to the test host in `WATERUI_TS_BUNDLE`, and
-  `water preview` does the same for a `#[preview]`. Under bare `cargo nextest run`
-  nothing sets it, so a `tsx!` mount fails naming the variable and `water test`.
+  with `<Show>` `<For by>` `<Box>` for control flow and `createSignal`,
+  `createMemo`, `createContext`/`useContext`, `useTheme`, `useLocale`, `t` from the same
+  module. Runtime JS strings and `<Avatar name>` are verbatim; only JSX literal/interpolated
+  text (`{ key }` / `{ key, args }`) and `t` calls look up `TranslationCatalog`.
+- Tests are ordinary `#[waterui::test]`s over the mounted tree. The test host loads its
+  bundle from the path in the `WATERUI_TS_BUNDLE` environment variable; `water` has no
+  `test` subcommand and `water preview` does not set it, so a `tsx!` mount fails naming
+  the variable unless the run is given a built bundle. A test that mounts no TypeScript
+  needs none.
 - The engine differs by platform: JavaScriptCore on iOS, macOS, tvOS and visionOS;
   QuickJS-NG on Android, Linux and Windows; **unsupported on watchOS** — the platform
   has no JavaScriptCore and embedding QuickJS-NG there is not supported.
@@ -586,17 +674,17 @@ let view = tsx!(
 | Symptom | Cause | Fix |
 |---|---|---|
 | UI never updates | `.snapshot()` in a view body | pass the binding |
-| State resets on every keystroke | `watch` rebuilding the subtree | `text!` / signal-taking API / `Lazy::for_each` |
+| State resets on every keystroke | `watch` rebuilding the subtree | `text!` / signal-taking API / `VStack::for_each` |
 | `no function or associated item named 'new'` on `Binding` | `Binding::new` does not exist | `Binding::i32(v)` / `Binding::container(v)` / `Binding::default()` |
-| `cannot find function 'when'` / derive `Identifiable` | not in the prelude | `use waterui::widget::condition::when;` / `use waterui::Identifiable;` |
-| Rounded corners come out fully round | `RoundedRectangle::new(r)` takes a *fraction* of the shorter side, not points | `new(0.1)`-scale values, or `Capsule` |
+| `cannot find function 'when'` | not in the prelude | `use waterui::widget::condition::when;` |
+| Rounded corners look wrong on non-square sizes | `CornerRadius::fraction(r)` scales with the shorter side | `RoundedRectangle::new(points)` for points, or `Capsule` |
 | A background task dies instantly | the `spawn_local` handle cancels on drop | `.detach()` it |
-| `LongPressGesture::new(Duration…)` rejected | duration is a `u32` in backend time units | `LongPressGesture::new(500)` |
+| `LongPressGesture` constructor mismatch | `new()` takes no args; timeout via `.minimum_duration(Duration)` | `LongPressGesture::new().minimum_duration(Duration::from_millis(500))` |
 | `.is_empty()` missing on a string signal | different name | `.str_is_empty()`, `.str_len()`, `.str_contains(..)` |
 | Wrong binding arrives in a handler | positional `.state()` extraction | first `.state()` → first parameter of that type |
-| Scrolling or list updates are janky | `watch` over a `Vec` | `List::for_each` / `Lazy::for_each` / `SignalCollection` |
-| `ForEach<..>: View is not satisfied` | `ForEach` is a collection, not a view | `Lazy::for_each(..)`, or hand it to a container |
-| `.title("Inbox")` rejects its argument | `Text::title()` (font size) shadows the navigation title | title the container, or `NavigationView::new(title, content)` |
+| Scrolling or list updates are janky | `watch` over a `Vec` | `List::for_each` / `VStack::for_each` / `SignalCollection` |
+| `ForEach<..>: View is not satisfied` | `ForEach` is a collection, not a view | `VStack::for_each(..)`, or hand it to a container |
+| `.title("Inbox")` rejected | navigation titles use `.navigation_title(..)`, `.title()` on `Text` is font style | `.navigation_title("Inbox")` or `NavigationView::new(title, content)` |
 | A test's wait can never fail | query `.wait_for_existence(..)` returns `bool` | wrap it in `assert!` |
 | `use of undeclared crate 'tracing'` | logging is re-exported | `use waterui::log::debug;` then `debug!(..)` |
 | `borrowed data escapes outside of function` | views are `'static` | `&'static str` / `Str` / `impl IntoText`, or `impl View + use<>` |

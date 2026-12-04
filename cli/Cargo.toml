@@ -7,7 +7,6 @@ rust-version.workspace = true
 license.workspace = true
 readme = "README.md"
 repository.workspace = true
-homepage = "https://github.com/water-rs/waterui"
 description = "Cross-platform tooling for WaterUI applications"
 keywords = ["ui", "framework", "rust", "gui", "water"]
 categories = ["gui"]
@@ -77,7 +76,7 @@ schemars = { version = "1.2", features = ["derive"] }
 smol = "2.0.2"
 target-lexicon = "0.13.5"
 thiserror = "2.0.21"
-jiff = { version = "0.2", features = ["serde"] }
+jiff.workspace = true
 toml = "1.1.8"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -120,7 +119,6 @@ zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 # `.tar.gz` (sccache on Linux and macOS).
 flate2 = "1"
 tar = "0.4"
-roxmltree = "0.21"            # Android SDK repository XML parsing
 fs_extra = "1.3"
 askama = "0.16"
 resvg = { version = "0.48.1", optional = true }
@@ -139,6 +137,15 @@ waterui-meta.workspace = true
 # `waterui_meta_widget_*` records carry.
 waterui-widgets.workspace = true
 waterui-preview-protocol.workspace = true
+# Hardware video encoding and MP4 muxing for `water preview --video` and
+# `water preview test --video`. `default-features = false` omits `wgpu` and
+# software codecs so encoding uses only the host's hardware encoder and fails
+# fast where none exists.
+half = { version = "2.7", default-features = false }
+waterkit-codec = { version = "0.3", default-features = false }
+waterkit-video-container = { version = "0.3", default-features = false }
+waterkit-video-core = { workspace = true, default-features = false }
+yuv = { version = "0.8.20", default-features = false, features = ["avx", "sse", "rdm"] }
 waterui-inspector-protocol.workspace = true
 waterui-mcp-protocol.workspace = true
 aither-core = "0.10"
@@ -178,7 +185,7 @@ default = ["svg-icons"]
 svg-icons = ["dep:resvg"]
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
-zenwave = { version = "0.7.1", default-features = false, features = ["hyper-backend", "native-tls"] }
+zenwave = { workspace = true, features = ["native-tls"] }
 core-graphics = "0.25"
 core-foundation = "0.10"
 # `confstr(_CS_DARWIN_USER_TEMP_DIR)`: the per-user temp directory `std` falls
@@ -230,16 +237,14 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [target.'cfg(not(target_vendor = "apple"))'.dependencies]
-zenwave = { version = "0.7.1", default-features = false, features = ["hyper-backend", "rustls"] }
+zenwave = { workspace = true, features = ["rustls"] }
 
 [build-dependencies]
 toml = "1.1.8"
+waterui-git-head.workspace = true
 
 [lints]
 workspace = true
 
 [dev-dependencies]
 syn = { version = "3.0.9", default-features = false, features = ["parsing", "full"] }
-
-[package.metadata.cargo-machete]
-ignored = ["roxmltree"]

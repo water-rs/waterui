@@ -10,10 +10,13 @@ use super::*;
 use crate::theme::WidgetTheme;
 use std::rc::Rc;
 
+use nami::Signal as _;
 use nami::collection::CollectionChange;
+use waterui_core::backend::ChildSlot;
+use waterui_core::contract_violation;
 use waterui_core::layout::{LayoutError, PlacementInput, ResolvedExtent, resolve_layout_extent};
-use waterui_core::transition::{Ghost, GhostSlot, TransitionSpec};
-use waterui_core::views::ViewSnapshot;
+use waterui_layout::stack::{Axis as StackAxis, lazy_stack_cross_stretch};
+use waterui_structural_transition::{Ghost, GhostSlot, ReduceMotion, TransitionSpec};
 
 use super::transition::{
     TransitionPaint, TransitionRun, TransitionRuntime, claim_transition, flush_transitioned,
@@ -26,17 +29,49 @@ use super::transition::{
 /// notification. Insertions, removals and moves are membership changes the
 /// id reconciliation applies; an empty change means nothing needs
 /// re-materializing.
-pub fn collect_replaced_ids<S>(
-    snapshot: &S,
+pub fn collect_replaced_ids<V>(
+    snapshot: &AnyViewsSnapshot<V>,
     change: &CollectionChange,
-    out: &mut std::collections::HashSet<S::Id>,
-) where
-    S: ViewSnapshot,
-    S::Id: std::hash::Hash,
-{
+    out: &mut std::collections::HashSet<RawId>,
+) {
     for range in change.updates() {
         out.extend(range.filter_map(|index| snapshot.get_id(index)));
     }
+}
+
+/// The id of item `index`, which `snapshot` must report for every index in its
+/// range. `None` after a contract violation when it does not: the caller skips
+/// the item.
+pub(super) fn item_id<V>(snapshot: &AnyViewsSnapshot<V>, index: usize) -> Option<RawId> {
+    let id = snapshot.get_id(index);
+    if id.is_none() {
+        contract_violation!(
+            "hydrolysis collection: item {index} has no id although it is in the snapshot's range; the item is skipped"
+        );
+    }
+    id
+}
+
+/// The view of item `index`, which `snapshot` must materialize for every index
+/// in its range. `None` after a contract violation when it does not: the
+/// caller skips the item, or draws [`item_view_or_empty`]'s empty view.
+fn item_view<V>(snapshot: &AnyViewsSnapshot<V>, index: usize) -> Option<V> {
+    let view = snapshot.get_view(index);
+    if view.is_none() {
+        contract_violation!(
+            "hydrolysis collection: item {index} failed to materialize although it is in the snapshot's range; the item draws nothing"
+        );
+    }
+    view
+}
+
+/// [`item_view`], with an empty view standing in for the item that failed to
+/// materialize, for callers that must place a view at `index`.
+pub(super) fn item_view_or_empty<E: crate::text::TextEngine>(
+    snapshot: &AnyViewsSnapshot<HeldChild<E>>,
+    index: usize,
+) -> HeldChild<E> {
+    item_view(snapshot, index).unwrap_or_else(|| HeldChild::from_view(()))
 }
 
 /// The dimensions a live entry freezes at for its removal ghost: measured at
@@ -122,7 +157,10 @@ pub struct CollectionNode<E: crate::text::TextEngine> {
     /// in the snapshot each event carries, so reconcile, measure, and flush
     /// all read exactly the membership the last applied event reported —
     /// never the live source mid-notification. Shared with the watcher.
-    pub(super) snapshot: Rc<RefCell<AnyViewsSnapshot<AnyView>>>,
+    pub(super) snapshot: Rc<RefCell<AnyViewsSnapshot<HeldChild<E>>>>,
+    /// Scroll-collection id binding this collection to an enclosing
+    /// identity-controlled `ScrollView`, if one matched its item identity type.
+    pub(super) scroll_collection: Option<ScrollCollectionId>,
     /// Environment captured at build, used to materialize items. Already shielded
     /// when this collection carries accessibility naming metadata — the name
     /// belongs to the collection, not to every item in it.
@@ -148,10 +186,9 @@ pub struct CollectionNode<E: crate::text::TextEngine> {
     pub(super) placed: Vec<Rect>,
     /// The geometry this collection was committed with at its last layout,
     /// its response resolved by `place_layout` — kept beside `placed` so a
-    /// naming-scope owner reports its response rectangle when the parent
-    /// assigned more than it answered (water-rs/hydrolysis#51). `None` until
-    /// the first layout.
-    #[cfg(feature = "accessibility")]
+    /// naming-scope owner or `report_size` modifier reads its response
+    /// rectangle when the parent assigned more than it answered
+    /// (water-rs/hydrolysis#51). `None` until the first layout.
     pub(super) geometry: Option<PlacedGeometry>,
     /// Detached removals still animating out, each anchored after the live id
     /// it followed (`None` = before the first live entry). A ghost's node is
@@ -160,9 +197,9 @@ pub struct CollectionNode<E: crate::text::TextEngine> {
     pub(super) ghosts: Vec<CollectionGhost<E>>,
     /// Ghost slot frames in `ghosts` order, filled by `layout` beside `placed`.
     pub(super) ghost_placed: Vec<Rect>,
-    /// Reduce Motion resolved once at build from the item environment: every
-    /// clock started here maps through `Transition::reduced` when set.
-    pub(super) reduce_motion: bool,
+    /// Reduce Motion signal captured from the item environment: every
+    /// clock started here samples it so mid-session setting changes apply.
+    pub(super) reduce_motion: ReduceMotion,
     /// Logical-edge resolution for sampled transition properties.
     pub(super) direction: waterui_core::layout::LayoutDirection,
     /// Set by the membership watcher; consumed by `patch` to trigger a reconcile.
@@ -195,7 +232,10 @@ pub struct LazyStackNode<E: crate::text::TextEngine> {
     /// carries its own snapshot, which the watcher swaps in so the virtual
     /// window, id keys, and materialization all read one coherent membership
     /// — never the live source mid-notification. Shared with the watcher.
-    pub(super) snapshot: Rc<RefCell<AnyViewsSnapshot<AnyView>>>,
+    pub(super) snapshot: Rc<RefCell<AnyViewsSnapshot<HeldChild<E>>>>,
+    /// Scroll-collection id binding this stack to an enclosing
+    /// identity-controlled `ScrollView`, if one matched its item identity type.
+    pub(super) scroll_collection: Option<ScrollCollectionId>,
     /// Environment captured at build, used to materialize and style items. Already
     /// shielded when this stack carries accessibility naming metadata — the name
     /// belongs to the stack, not to every row in it.
@@ -263,7 +303,7 @@ pub struct LazyStackNode<E: crate::text::TextEngine> {
     /// extent index and item rects.
     pub(super) _layout_guards: Vec<BoxWatcherGuard>,
     /// The structural transitions of the realized rows.
-    pub(super) transitions: LazyTransitions<E>,
+    pub(super) transitions: LazyTransitions<E, HeldChild<E>>,
 }
 
 /// A detached outgoing item: its retained node (semantically dead, painted
@@ -409,15 +449,12 @@ impl<E: crate::text::TextEngine> CollectionNode<E> {
             }
             (placement, frozen, priorities)
         };
-        #[cfg(feature = "accessibility")]
-        {
-            self.geometry = Some(PlacedGeometry {
-                proposal,
-                answer: placement.answer,
-                allocation: Rect::from_size(*bounds.size()),
-                response_rect: placement.response_rect,
-            });
-        }
+        self.geometry = Some(PlacedGeometry {
+            proposal,
+            answer: placement.answer,
+            allocation: Rect::from_size(*bounds.size()),
+            response_rect: placement.response_rect,
+        });
         let mut entry_frames = vec![None; self.entries.len()];
         let mut ghost_frames = vec![None; self.ghosts.len()];
         for (slot, child) in order.iter().zip(&placement.children) {
@@ -523,6 +560,7 @@ impl<E: crate::text::TextEngine> CollectionNode<E> {
     /// ghosts are not entries, so a removed item leaves the tree the moment
     /// the membership change lands, exactly as §4.5 requires.
     #[cfg(feature = "accessibility")]
+    #[cfg(hydrolysis_cherenkov)]
     pub(super) fn emit_accessibility(&self, renderer: &mut SemanticCore<E>) {
         let container_scope = self.accessibility_container_env.as_ref().map(|env| {
             renderer.push_accessibility_owner(&self.accessibility_identity);
@@ -558,16 +596,12 @@ impl<E: crate::text::TextEngine> CollectionNode<E> {
         let snapshot = self.snapshot.borrow().clone();
         let len = snapshot.len();
 
-        let indices: Vec<usize> = snapshot.range().collect();
-        let ids: Vec<CollectionItemId> = indices
-            .iter()
-            .map(|&index| {
-                snapshot
-                    .get_id(index)
-                    .unwrap_or_else(|| panic!("hydrolysis collection: item {index} has no id"))
-            })
+        let items: Vec<(usize, CollectionItemId)> = snapshot
+            .range()
+            .filter_map(|index| Some((index, item_id(&snapshot, index)?)))
             .collect();
-        let live: std::collections::HashSet<CollectionItemId> = ids.iter().copied().collect();
+        let live: std::collections::HashSet<CollectionItemId> =
+            items.iter().map(|&(_, id)| id).collect();
 
         // Partition the previous display order into entries still live
         // (reusable, keyed by id) and departed ones, which become ghosts when
@@ -589,7 +623,7 @@ impl<E: crate::text::TextEngine> CollectionNode<E> {
                             entry.node,
                             GhostSlot::new(dimensions, priority),
                             &spec,
-                            self.reduce_motion,
+                            self.reduce_motion.snapshot(),
                         ),
                         runtime: TransitionRuntime::new(renderer.frame_instant),
                     });
@@ -600,32 +634,27 @@ impl<E: crate::text::TextEngine> CollectionNode<E> {
 
         let mut next = Vec::with_capacity(len);
         let replaced = core::mem::take(&mut *self.replaced_ids.borrow_mut());
-        for (index, id) in indices.into_iter().zip(ids) {
+        for (index, id) in items {
             let entry = if let Some(mut previous) = reuse_by_id.remove(&id) {
                 if replaced.contains(&id) {
                     // Same id, changed content: re-materialize this row's
                     // node and spec from the current item. The entry keeps
                     // its identity; an in-flight insertion clock keeps running.
-                    let view = snapshot
-                        .get_view(index)
-                        .unwrap_or_else(|| panic!("hydrolysis collection: item {index} missing"));
-                    previous.replace_node(RenderNode::build(
-                        normalize_layout_view(view, &env),
+                    previous.replace_node(RenderNode::build_held(
+                        item_view_or_empty(&snapshot, index),
                         &env,
                         renderer,
                     ));
                 }
                 previous
             } else {
-                let view = snapshot
-                    .get_view(index)
-                    .unwrap_or_else(|| panic!("hydrolysis collection: item {index} missing"));
+                let view = item_view_or_empty(&snapshot, index);
                 let core = renderer.new_core();
                 core.cell.set_parent(&self.core.cell);
-                let node = RenderNode::build(normalize_layout_view(view, &env), &env, renderer);
+                let node = RenderNode::build_held(view, &env, renderer);
                 node.core().cell.set_parent(&core.cell);
                 let mut entry = CollectionEntry::new(id, node, core);
-                entry.begin_insertion(self.reduce_motion, renderer.frame_instant);
+                entry.begin_insertion(self.reduce_motion.snapshot(), renderer.frame_instant);
                 entry
             };
             next.push(entry);
@@ -671,7 +700,7 @@ impl<E: crate::text::TextEngine> CollectionNode<E> {
 /// ghost holding its main-axis slot in the stack's flow until its removal
 /// completes. A removed row that was never realized has no pixels to animate
 /// and leaves at once.
-pub struct LazyTransitions<E: crate::text::TextEngine, T: View = AnyView> {
+pub struct LazyTransitions<E: crate::text::TextEngine, T: 'static> {
     /// Set by the membership watcher; consumed when the container applies
     /// the change.
     pub(crate) membership: Rc<Cell<bool>>,
@@ -686,15 +715,15 @@ pub struct LazyTransitions<E: crate::text::TextEngine, T: View = AnyView> {
     /// Removed rows still animating out, ordered by the row position they
     /// sit before.
     ghosts: RefCell<Vec<LazyGhost<E>>>,
-    /// Reduce Motion resolved once at build from the item environment.
-    reduce_motion: bool,
+    /// Reduce Motion signal captured from the item environment.
+    reduce_motion: ReduceMotion,
     /// Logical-edge resolution for sampled transition properties.
     pub(crate) direction: waterui_core::layout::LayoutDirection,
 }
 
 /// The row set a membership change replaced, the frame that applied it and,
 /// once a transitioned row asked, the ids it held.
-struct ReplacedSet<T: View> {
+struct ReplacedSet<T> {
     snapshot: AnyViewsSnapshot<T>,
     at: Instant,
     ids: Option<std::collections::HashSet<CollectionItemId>>,
@@ -757,7 +786,7 @@ pub enum LazySlot {
     Ghost(usize),
 }
 
-impl<T: View, E: crate::text::TextEngine> LazyTransitions<E, T> {
+impl<T: 'static, E: crate::text::TextEngine> LazyTransitions<E, T> {
     pub(crate) fn new(
         env: &Environment,
         snapshot: AnyViewsSnapshot<T>,
@@ -769,9 +798,7 @@ impl<T: View, E: crate::text::TextEngine> LazyTransitions<E, T> {
             replaced_set: RefCell::new(None),
             rows: RefCell::new(std::collections::HashMap::new()),
             ghosts: RefCell::new(Vec::new()),
-            reduce_motion: env
-                .get::<waterui_core::transition::ReduceMotion>()
-                .is_some_and(|flag| flag.0),
+            reduce_motion: env.get::<ReduceMotion>().cloned().unwrap_or_default(),
             direction: waterui_layout::layout_direction(env).snapshot(),
         }
     }
@@ -894,7 +921,13 @@ impl<T: View, E: crate::text::TextEngine> LazyTransitions<E, T> {
         let insertion = spec
             .as_ref()
             .filter(|_| self.was_inserted(id, renderer.frame_instant))
-            .map(|spec| TransitionRun::insertion(spec, self.reduce_motion, renderer.frame_instant));
+            .map(|spec| {
+                TransitionRun::insertion(
+                    spec,
+                    self.reduce_motion.snapshot(),
+                    renderer.frame_instant,
+                )
+            });
         if insertion.is_some() {
             renderer.context_mark_layout();
         }
@@ -959,9 +992,7 @@ impl<T: View, E: crate::text::TextEngine> LazyTransitions<E, T> {
         let anchor_before = |index: Option<usize>| -> Option<CollectionItemId> {
             let mut index = index?;
             loop {
-                let id = previous
-                    .get_id(index)
-                    .expect("hydrolysis LazyStack: a previous row has an id");
+                let id = item_id(&previous, index)?;
                 if live.contains_key(&id) {
                     return Some(id);
                 }
@@ -999,7 +1030,7 @@ impl<T: View, E: crate::text::TextEngine> LazyTransitions<E, T> {
                     subview,
                     GhostSlot::new(ViewDimensions::new(kurbo_size(placement.content)), 0),
                     &spec,
-                    self.reduce_motion,
+                    self.reduce_motion.snapshot(),
                 ),
                 placement,
                 runtime: TransitionRuntime::new(now),
@@ -1067,7 +1098,101 @@ fn lazy_main_extent(axis: &LazyStackAxisConfig, size: Size) -> f64 {
     }
 }
 
+impl<E: crate::text::TextEngine> CollectionNode<E> {
+    /// Resolves `item` to its laid-out origin inside this collection if this
+    /// collection is bound to `item`'s controller and currently contains it.
+    pub(super) fn resolve_scroll_item(
+        &self,
+        item: &ScrollItemTarget,
+    ) -> Option<ResolvedScrollItem> {
+        let collection = self.scroll_collection?;
+        let target_id = item.id_in(collection)?;
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| entry.id == target_id)?;
+        let rect = self.placed.get(index)?;
+        Some(ResolvedScrollItem {
+            offset: Point::new(rect.x(), rect.y()),
+            lazy: None,
+        })
+    }
+}
+
 impl<E: crate::text::TextEngine> LazyStackNode<E> {
+    /// Resolves `item` to its main-axis offset inside this virtualized stack
+    /// via the Fenwick `extent_index` without materializing preceding rows.
+    pub(super) fn resolve_scroll_item(
+        &self,
+        item: &ScrollItemTarget,
+        cached_index: Option<usize>,
+        handle: &ScrollHandle,
+    ) -> Option<ResolvedScrollItem> {
+        use crate::num_cast::f64_as_f32;
+
+        let collection = self.scroll_collection?;
+        let target_id = item.id_in(collection)?;
+        let snapshot = self.snapshot.borrow();
+        let index = if let Some(cached) = cached_index
+            && item_id(&snapshot, cached) == Some(target_id)
+        {
+            cached
+        } else {
+            snapshot
+                .range()
+                .find(|&idx| item_id(&snapshot, idx) == Some(target_id))?
+        };
+        let display = self.transitions.row_display(index);
+        let extent_index = self.extent_index.borrow();
+        let main_offset = extent_index.offset_of(display);
+        let measured_extent = extent_index.measured(display);
+        let total = extent_index.total_extent();
+        let estimate = self.estimate.get().max(1.0);
+        let is_vertical = matches!(self.axis, LazyStackAxisConfig::Vertical { .. });
+        let is_rtl = self.axis.direction().snapshot().is_right_to_left();
+        let to_point = |main: f64, item_extent: f64| -> Point {
+            if is_vertical {
+                Point::new(0.0, f64_as_f32(main))
+            } else if is_rtl {
+                Point::new(f64_as_f32((total - main - item_extent).max(0.0)), 0.0)
+            } else {
+                Point::new(f64_as_f32(main), 0.0)
+            }
+        };
+        let metrics = handle.metrics();
+        let (viewport_start, viewport_end) = if is_vertical {
+            (metrics.offset_y, metrics.offset_y + metrics.viewport_height)
+        } else if is_rtl {
+            let start = (total - (metrics.offset_x + metrics.viewport_width)).max(0.0);
+            let end = (total - metrics.offset_x).max(start);
+            (start, end)
+        } else {
+            (metrics.offset_x, metrics.offset_x + metrics.viewport_width)
+        };
+        let current_row = self.transitions.row_at(
+            extent_index
+                .visible_window(viewport_start, viewport_end)
+                .start,
+        );
+        let approach_offset =
+            animated_row_scroll_approach(current_row, index).map(|approach_idx| {
+                let approach_display = self.transitions.row_display(approach_idx);
+                let approach_main = extent_index.offset_of(approach_display);
+                let approach_extent = extent_index.measured(approach_display).unwrap_or(estimate);
+                to_point(approach_main, approach_extent)
+            });
+        let offset = to_point(main_offset, measured_extent.unwrap_or(estimate));
+        Some(ResolvedScrollItem {
+            offset,
+            lazy: Some(ResolvedLazyItem {
+                index,
+                measured_extent,
+                approach_offset,
+                is_vertical,
+            }),
+        })
+    }
+
     /// Applies structural updates owned by the currently visible retained items
     /// before the parent scroll view measures this stack. Items whose ids the
     /// stored viewport window covers but that were never materialized — e.g.
@@ -1080,10 +1205,11 @@ impl<E: crate::text::TextEngine> LazyStackNode<E> {
     /// realized rows that left become ghosts holding their slot, and rows it
     /// inserted start their insertion when they are first built this frame.
     /// Every row and ghost clock then advances.
-    pub(super) fn patch_visible(&self, renderer: &mut SemanticCore<E>) -> bool {
+    pub(super) fn patch_visible(&self, renderer: &mut SemanticCore<E>) -> PatchOutcome {
         let transitions = &self.transitions;
         let replaced = core::mem::take(&mut *self.replaced_ids.borrow_mut());
-        if !replaced.is_empty() {
+        let had_replaced = !replaced.is_empty();
+        if had_replaced {
             // A same-id content change drops exactly those rows' retained
             // sub-views; they re-materialize from the collection's current
             // data when the visible window next fills them.
@@ -1092,7 +1218,8 @@ impl<E: crate::text::TextEngine> LazyStackNode<E> {
             renderer.state.counters.structural_patches += 1;
         }
         let snapshot = self.snapshot.borrow().clone();
-        let ghosted = transitions.membership.replace(false)
+        let membership_changed = transitions.membership.replace(false);
+        let ghosted = membership_changed
             && transitions.apply_membership(
                 &snapshot,
                 &mut self.item_cache.borrow_mut(),
@@ -1133,41 +1260,114 @@ impl<E: crate::text::TextEngine> LazyStackNode<E> {
                 if index >= count {
                     break;
                 }
-                let id = views
-                    .get_id(index)
-                    .unwrap_or_else(|| panic!("hydrolysis LazyStack item {index} has no id"));
+                let Some(id) = item_id(views, index) else {
+                    continue;
+                };
                 if cache.get(&id).is_none() {
-                    let view = views.get_view(index).unwrap_or_else(|| {
-                        panic!("hydrolysis LazyStack failed to materialize item {index}")
-                    });
+                    let view = item_view_or_empty(views, index);
                     // Build now, not at flush: a cached-but-unbuilt entry
                     // measures as zero and is skipped by `patch_for_parent`,
                     // so the row would place at a collapsed rect this frame.
-                    let subview = cache.materialize(id, || normalize_layout_view(view, env));
+                    let subview = cache.materialize(id, || RetainedSubview::held(view));
                     subview.ensure_built(renderer, env);
                     transitions.track(id, subview, renderer);
                     materialized = true;
                 }
             }
         }
+        let first_rebuilt = self.realize_first_item(&snapshot, renderer);
         let changed = self.item_cache.borrow_mut().patch_for_parent(renderer);
-        if changed || materialized {
+        if had_replaced || changed.layout || first_rebuilt {
             self.estimate_sample.set(None);
             self.floor_sample.set(None);
+        }
+        if changed.structural || materialized || first_rebuilt {
             renderer.state.counters.structural_patches += 1;
         }
         let (dropped, animating) = transitions.advance(renderer.frame_instant);
         if animating {
             renderer.context_mark_layout();
         }
-        changed | materialized | ghosted | dropped | animating
+        let layout = had_replaced
+            | changed.layout
+            | ghosted
+            | dropped
+            | animating
+            | first_rebuilt
+            | membership_changed;
+        PatchOutcome {
+            structural: layout | changed.structural | materialized,
+            layout,
+        }
+    }
+
+    /// Keeps the collection's first item realized in the item cache and
+    /// pinned there, so the estimate and floor samples measure its retained
+    /// node even while it is scrolled away; the visible window reuses the same
+    /// node when it reaches the item. Returns whether this built it.
+    pub(super) fn realize_first_item(
+        &self,
+        snapshot: &AnyViewsSnapshot<HeldChild<E>>,
+        renderer: &mut SemanticCore<E>,
+    ) -> bool {
+        let mut cache = self.item_cache.borrow_mut();
+        let id = if snapshot.is_empty() {
+            None
+        } else {
+            item_id(snapshot, 0)
+        };
+        cache.pin(id);
+        let Some(id) = id else {
+            return false;
+        };
+        if cache.get(&id).is_some_and(RetainedSubview::is_built) {
+            return false;
+        }
+        let subview = cache.materialize(id, || {
+            RetainedSubview::held(item_view_or_empty(snapshot, 0))
+        });
+        subview.ensure_built(renderer, &self.env);
+        self.transitions.track(id, subview, renderer);
+        true
+    }
+
+    /// Projects the pinned sample item's stretch claim onto this stack's cross
+    /// axis so an enclosing `ScrollView` preserves cross-axis filling.
+    pub(super) fn stretch_axis(&self) -> StretchAxis {
+        let snapshot = self.snapshot.borrow();
+        let Some(first_id) = (!snapshot.is_empty())
+            .then(|| item_id(&snapshot, 0))
+            .flatten()
+        else {
+            return StretchAxis::None;
+        };
+        let cache = self.item_cache.borrow();
+        let Some(subview) = cache.get(&first_id) else {
+            return StretchAxis::None;
+        };
+        if !subview.is_built() {
+            return StretchAxis::None;
+        }
+        let stack_axis = match self.axis {
+            LazyStackAxisConfig::Vertical { .. } => StackAxis::Vertical,
+            LazyStackAxisConfig::Horizontal { .. } => StackAxis::Horizontal,
+        };
+        lazy_stack_cross_stretch(stack_axis, subview.stretch_axis())
     }
 
     fn spacing(&self, state: &mut HydroState<E>) -> f64 {
         match &self.axis {
             LazyStackAxisConfig::Vertical { spacing, .. }
             | LazyStackAxisConfig::Horizontal { spacing, .. } => {
-                f64::from(state.measure_signal(spacing))
+                let spacing = f64::from(state.measure_signal(spacing));
+                if spacing.is_finite() && spacing >= 0.0 {
+                    spacing
+                } else {
+                    contract_violation!(
+                        "virtualized item spacing {spacing} must be finite and non-negative; the items are laid out without spacing"
+                    );
+                    0.0
+                }
             }
         }
     }
@@ -1188,41 +1388,25 @@ impl<E: crate::text::TextEngine> LazyStackNode<E> {
         }
     }
 
-    /// Measures item `index` under the given proposal against `snapshot` —
-    /// the retained row set the current pass is reconciling — returning its
-    /// measured size and stretch axis (both needed to place it).
-    fn measure_item(
+    /// Measures the first item under `proposal`, returning its measured size
+    /// and stretch axis, through the node [`Self::realize_first_item`] keeps.
+    fn measure_first_item(
         &self,
-        snapshot: &AnyViewsSnapshot<AnyView>,
         state: &mut HydroState<E>,
         theme: &Rc<dyn crate::theme::WidgetTheme>,
-        index: usize,
         proposal: ProposalSize,
     ) -> (Size, StretchAxis) {
-        let id = snapshot
-            .get_id(index)
-            .unwrap_or_else(|| panic!("hydrolysis LazyStack item {index} has no id"));
-        if let Some(item) = self.item_cache.borrow().get(&id)
-            && item.is_built()
-        {
-            return (
-                item.measure_built_with_proposal(state, &self.env, theme, proposal),
-                item.stretch_axis(),
+        let cache = self.item_cache.borrow();
+        let Some(item) = cache.pinned().and_then(|id| cache.get(id)) else {
+            contract_violation!(
+                "a lazy stack measured its first item before realizing it; the item measures as empty"
             );
-        }
-
-        let view = snapshot
-            .get_view(index)
-            .unwrap_or_else(|| panic!("hydrolysis LazyStack failed to materialize item {index}"));
-        let view = normalize_layout_view(view, &self.env);
-        state.measurement.begin_transient_measurement();
-        let result = {
-            let bound = RefCell::new(&mut *state);
-            let subview = HydroSubview::from_view(&view, &bound, &self.env, theme);
-            (subview.measure(proposal).size, subview.stretch_axis())
+            return (Size::new(0.0, 0.0), StretchAxis::None);
         };
-        state.measurement.end_transient_measurement();
-        result
+        (
+            item.measure_built_with_proposal(state, &self.env, theme, proposal),
+            item.stretch_axis(),
+        )
     }
 
     fn main_extent(&self, size: Size) -> f64 {
@@ -1238,7 +1422,6 @@ impl<E: crate::text::TextEngine> LazyStackNode<E> {
     /// extent here, so the stack overflows instead of collapsing.
     fn ensure_floor(
         &self,
-        snapshot: &AnyViewsSnapshot<AnyView>,
         state: &mut HydroState<E>,
         theme: &Rc<dyn crate::theme::WidgetTheme>,
         cross: Option<f32>,
@@ -1248,7 +1431,7 @@ impl<E: crate::text::TextEngine> LazyStackNode<E> {
         {
             return floor;
         }
-        let (size, _) = self.measure_item(snapshot, state, theme, 0, self.item_min_proposal(cross));
+        let (size, _) = self.measure_first_item(state, theme, self.item_min_proposal(cross));
         let floor = self.main_extent(size);
         self.floor_sample.set(Some((cross, floor)));
         floor
@@ -1257,7 +1440,7 @@ impl<E: crate::text::TextEngine> LazyStackNode<E> {
     /// Keeps estimates scoped to the cross-axis query and collection lifetime.
     fn ensure_estimate(
         &self,
-        snapshot: &AnyViewsSnapshot<AnyView>,
+        snapshot: &AnyViewsSnapshot<HeldChild<E>>,
         state: &mut HydroState<E>,
         theme: &Rc<dyn crate::theme::WidgetTheme>,
         cross: Option<f32>,
@@ -1268,7 +1451,7 @@ impl<E: crate::text::TextEngine> LazyStackNode<E> {
         {
             return size;
         }
-        let (size, _) = self.measure_item(snapshot, state, theme, 0, self.item_proposal(cross));
+        let (size, _) = self.measure_first_item(state, theme, self.item_proposal(cross));
         let extent = self.main_extent(size);
         self.estimate.set(extent.max(1.0));
         self.estimate_sample.set(Some((cross, size)));
@@ -1312,7 +1495,7 @@ impl<E: crate::text::TextEngine> LazyStackNode<E> {
     /// layout pass instead of discovering it later during flush.
     fn refresh_visible_extents(
         &self,
-        snapshot: &AnyViewsSnapshot<AnyView>,
+        snapshot: &AnyViewsSnapshot<HeldChild<E>>,
         state: &mut HydroState<E>,
         theme: &Rc<dyn crate::theme::WidgetTheme>,
         count: usize,
@@ -1325,10 +1508,7 @@ impl<E: crate::text::TextEngine> LazyStackNode<E> {
             let LazySlot::Row(index) = self.transitions.slot_at(position) else {
                 continue;
             };
-            let id = snapshot
-                .get_id(index)
-                .unwrap_or_else(|| panic!("hydrolysis LazyStack item {index} has no id"));
-            let Some(item) = cache.get(&id) else {
+            let Some(item) = item_id(snapshot, index).and_then(|id| cache.get(&id)) else {
                 continue;
             };
             let proposal = self.item_proposal(cross);
@@ -1365,7 +1545,7 @@ impl<E: crate::text::TextEngine> LazyStackNode<E> {
         let (ghost_main, ghost_cross) = self.transitions.ghost_extents(&self.axis);
         let (sample, row_floor) = if count > 0 {
             let sample = self.ensure_estimate(&snapshot, state, theme, cross);
-            let floor = self.ensure_floor(&snapshot, state, theme, cross);
+            let floor = self.ensure_floor(state, theme, cross);
             (sample, floor * crate::num_cast::usize_as_f64(count))
         } else {
             (Size::zero(), 0.0)
@@ -1545,23 +1725,18 @@ impl<E: crate::text::TextEngine> LazyStackNode<E> {
         &self,
         renderer: &mut HydrolysisRenderer<E>,
         ctx: RenderContext,
-        snapshot: &AnyViewsSnapshot<AnyView>,
+        snapshot: &AnyViewsSnapshot<HeldChild<E>>,
         index: usize,
         cross: Option<f32>,
         cursor: f64,
         stack_area: Option<&safe_area::SafeAreaLayout>,
     ) -> f64 {
-        let id = snapshot
-            .get_id(index)
-            .unwrap_or_else(|| panic!("hydrolysis LazyStack item {index} has no id"));
+        let Some(id) = item_id(snapshot, index) else {
+            return 0.0;
+        };
         let proposal = self.item_proposal(cross);
         let env = &self.env;
-        let materialize = || {
-            let view = snapshot.get_view(index).unwrap_or_else(|| {
-                panic!("hydrolysis LazyStack failed to materialize item {index}")
-            });
-            normalize_layout_view(view, env)
-        };
+        let materialize = || RetainedSubview::held(item_view_or_empty(snapshot, index));
         let (size, stretch) = {
             let mut cache = self.item_cache.borrow_mut();
             let subview = cache.entry(id, materialize);
@@ -1677,6 +1852,7 @@ impl<E: crate::text::TextEngine> LazyStackNode<E> {
     /// whole collection, so every item materializes its node rather than only
     /// the visible window. Removal ghosts left the tree with their rows.
     #[cfg(feature = "accessibility")]
+    #[cfg(hydrolysis_cherenkov)]
     pub(super) fn emit_accessibility(&self, renderer: &mut SemanticCore<E>) {
         let snapshot = self.snapshot.borrow().clone();
         let count = snapshot.len();
@@ -1691,17 +1867,14 @@ impl<E: crate::text::TextEngine> LazyStackNode<E> {
         });
         self.item_cache.borrow_mut().begin_frame();
         for index in snapshot.range() {
-            let id = snapshot
-                .get_id(index)
-                .unwrap_or_else(|| panic!("hydrolysis LazyStack item {index} has no id"));
+            let Some(id) = item_id(&snapshot, index) else {
+                continue;
+            };
             let env = &self.env;
             let views = &snapshot;
             let mut cache = self.item_cache.borrow_mut();
             let subview = cache.entry(id, || {
-                let view = views.get_view(index).unwrap_or_else(|| {
-                    panic!("hydrolysis LazyStack failed to materialize item {index}")
-                });
-                normalize_layout_view(view, env)
+                RetainedSubview::held(item_view_or_empty(views, index))
             });
             // The row's declaration is claimed before its first walk.
             subview.ensure_built(renderer, env);

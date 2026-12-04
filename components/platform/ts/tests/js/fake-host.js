@@ -2,17 +2,20 @@
 //
 // It implements the HOST.md contract in plain JS over the real signal
 // library: `show` and `each` do the same branch/identity bookkeeping the Rust
-// host table must do, `suspense` presents the children branch the way the Rust
-// table does, and every entry point records its calls so tests can assert on
-// order, reuse, and disposal. `modifiers` is the fake's own catalog subset —
-// the real set comes from the generated component catalog.
+// host table must do, and every entry point records its calls so tests can
+// assert on order, reuse, and disposal. `modifiers` is the fake's own catalog
+// subset — the real set comes from the generated component catalog.
 //
 // It is a reference host, so where it differs from the Rust table it is wrong:
 // a test that passes here and fails against the real one has proved nothing.
-// That is why `each` demands a `by` for a non-primitive item and `suspense`
-// has no pending state — see both below.
+// That is why `each` demands a `by` for a non-primitive item — see below.
 
-import { createEffect, createRoot, createSignal } from "../../src/js/signals.js";
+import {
+  bridgeEquals,
+  createEffect,
+  createRoot,
+  createSignal,
+} from "../../src/js/signals.js";
 import { toSignal } from "../../src/js/host.js";
 
 // 2^63: a whole number strictly inside ±2^63 is exactly an i64, and one
@@ -83,7 +86,7 @@ function itemKey(value, keyed) {
       throw new TypeError(
         keyed
           ? `<For by={…}> answered ${kindOf(value)}, which cannot be a key: return a string, ` +
-            "a number or a boolean"
+            "a number, a bigint or a boolean"
           : `<For each={…}> was given items of ${kindOf(value)}, whose identity cannot cross ` +
             "into the native side: an object crosses as data, so two references Rust sees are " +
             "two values. Give <For> a `by` that answers a stable key",
@@ -184,22 +187,31 @@ export function createFakeHost(environment = {}) {
             if (kept !== undefined && !kept.used) {
               kept.used = true;
               kept.index.set(index);
+              if (!bridgeEquals(kept.item, item)) {
+                kept.disposeBranch();
+                const inner = render(item, kept.index);
+                kept.item = item;
+                kept.handle = inner.handle;
+                kept.disposeBranch = inner.dispose;
+              }
               return kept;
             }
             const position = createSignal(index);
             const inner = render(item, position);
-            return {
+            const entry = {
               key,
               item,
               index: position,
               handle: inner.handle,
+              disposeBranch: inner.dispose,
               dispose: () => {
-                inner.dispose();
+                entry.disposeBranch();
                 // The key as the author wrote it, not as it is normalized:
                 // what a test asserts on is the value it put in the list.
                 calls.push(["dispose-item", answered]);
               },
             };
+            return entry;
           });
           for (const entry of previous) {
             if (!entry.used) {
@@ -211,20 +223,6 @@ export function createFakeHost(environment = {}) {
           }
           slot.entries = next;
         });
-        return dispose;
-      });
-      return slot;
-    },
-
-    // The boundary presents its children. There is no resource primitive in
-    // the JavaScript runtime, so nothing a `children()` branch builds out of
-    // JSX alone can be pending and the fallback is never built — which is
-    // exactly what the Rust table does.
-    suspense(children, _fallback) {
-      const slot = { id: nextId, type: "suspense", branch: null };
-      nextId += 1;
-      slot.dispose = createRoot((dispose) => {
-        slot.branch = children();
         return dispose;
       });
       return slot;

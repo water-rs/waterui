@@ -127,6 +127,7 @@ impl<T: FilterParam> Filter for GaussianBlur<T> {
         let (horizontal, vertical) = match self.space {
             OperatingSpace::Working => (&HORIZONTAL, &VERTICAL),
             OperatingSpace::Srgb => (&HORIZONTAL_SRGB, &VERTICAL_SRGB),
+            other => unreachable!("unsupported OperatingSpace variant: {other:?}"),
         };
         c.spatial(Placed::new(horizontal));
         c.spatial(Placed::new(vertical));

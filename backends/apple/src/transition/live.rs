@@ -7,9 +7,10 @@ use alloc::rc::Rc;
 use core::cell::RefCell;
 
 use cocoa_ui::{PlatformView, view};
+use nami::Signal as _;
 use waterui_backend_core::Environment;
 use waterui_core::layout::{Size, SubView};
-use waterui_core::transition::{GhostSlot, TransitionGeometry, TransitionPhase};
+use waterui_structural_transition::{GhostSlot, TransitionGeometry, TransitionPhase};
 
 use crate::contract::{Mounted, NativeLeaf};
 use crate::transition::TransitionClaim;
@@ -205,13 +206,13 @@ impl LiveChild {
         );
         let state = claim
             .spec
-            .start(TransitionPhase::Removal, claim.reduce_motion);
+            .start(TransitionPhase::Removal, claim.reduce_motion.snapshot());
         // Without the filtered pipeline a `captures_content` transition
         // has no realization — a user-triggerable failure, reported and
         // ended at once: the site's `None` answer releases the slot.
         #[cfg(not(any(feature = "applied_filter", feature = "view_effect")))]
         if state.captures_content() {
-            crate::transition::transition_violation!(
+            waterui_core::contract_violation!(
                 "waterui-apple: a pixel transition needs the filtered pipeline \
                  (the view_effect or applied_filter feature)"
             );

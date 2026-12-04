@@ -116,6 +116,13 @@ fn embedding_trials() -> Vec<Trial> {
             },
         ),
         Trial::test(
+            "embedding::an_app_without_a_root_window_mounts_nothing_and_every_entry_ignores_it",
+            || {
+                embedding::an_app_without_a_root_window_mounts_nothing_and_every_entry_ignores_it();
+                Ok(())
+            },
+        ),
+        Trial::test(
             "embedding::the_embedded_root_follows_the_host_bounds_and_detaches_on_drop",
             || {
                 embedding::the_embedded_root_follows_the_host_bounds_and_detaches_on_drop();
@@ -160,6 +167,13 @@ fn navigation_trials() -> Vec<Trial> {
             },
         ),
         Trial::test(
+            "navigation::a_searchable_page_submits_tracks_active_and_dismisses",
+            || {
+                navigation::a_searchable_page_submits_tracks_active_and_dismisses();
+                Ok(())
+            },
+        ),
+        Trial::test(
             "navigation::a_hidden_tab_split_releases_the_toolbar_sidebar_space",
             || {
                 navigation::a_hidden_tab_split_releases_the_toolbar_sidebar_space();
@@ -177,6 +191,13 @@ fn navigation_trials() -> Vec<Trial> {
             "navigation::toolbar_labels_default_to_icons_and_preserve_explicit_titles",
             || {
                 navigation::toolbar_labels_default_to_icons_and_preserve_explicit_titles();
+                Ok(())
+            },
+        ),
+        Trial::test(
+            "navigation::semantic_toolbar_item_respects_disabled_and_visible",
+            || {
+                navigation::semantic_toolbar_item_respects_disabled_and_visible();
                 Ok(())
             },
         ),
@@ -276,6 +297,13 @@ fn chrome_trials() -> Vec<Trial> {
                 Ok(())
             },
         ),
+        Trial::test(
+            "menus::a_menu_command_with_a_pack_icon_renders_a_nonempty_nsmenu_image",
+            || {
+                menus::a_menu_command_with_a_pack_icon_renders_a_nonempty_nsmenu_image();
+                Ok(())
+            },
+        ),
         #[cfg(feature = "text_field")]
         Trial::test(
             "text_selection::a_selection_menu_command_edits_the_live_selection",
@@ -292,6 +320,27 @@ fn chrome_trials() -> Vec<Trial> {
             split::a_plain_list_keeps_the_regular_chrome();
             Ok(())
         }),
+        Trial::test(
+            "split::explicit_and_ambient_list_styles_map_to_appkit_table_styles",
+            || {
+                split::explicit_and_ambient_list_styles_map_to_appkit_table_styles();
+                Ok(())
+            },
+        ),
+        Trial::test(
+            "split::sidebar_explicit_style_overrides_automatic_sidebar_default",
+            || {
+                split::sidebar_explicit_style_overrides_automatic_sidebar_default();
+                Ok(())
+            },
+        ),
+        Trial::test(
+            "split::collapsible_section_toggles_rows_disclosure_and_preserves_selection",
+            || {
+                split::collapsible_section_toggles_rows_disclosure_and_preserves_selection();
+                Ok(())
+            },
+        ),
         Trial::test(
             "material_vibrancy::a_window_material_hosts_its_content_and_releases_it",
             || {
@@ -316,13 +365,14 @@ fn chrome_trials() -> Vec<Trial> {
     ]
 }
 
-fn trials() -> Vec<Trial> {
-    let mut tests = base_trials();
-    #[cfg(all(target_os = "macos", feature = "native-test"))]
+#[cfg(target_os = "macos")]
+fn macos_trials() -> Vec<Trial> {
+    let mut tests = Vec::new();
+    #[cfg(feature = "native-test")]
     {
         tests.extend([
-            Trial::test("window::manager_installs_into_the_environment", || {
-                window::manager_installs_into_the_environment(mtm());
+            Trial::test("window::channel_connects_typed_declarations", || {
+                window::channel_connects_typed_declarations(mtm());
                 Ok(())
             }),
             Trial::test("window::a_declared_window_realizes_its_declaration", || {
@@ -333,14 +383,14 @@ fn trials() -> Vec<Trial> {
         tests.extend(embedding_trials());
         tests.extend(navigation_trials());
         tests.extend(chrome_trials());
-        #[cfg(target_os = "macos")]
         tests.extend(material_reduce_transparency::trials());
         tests.extend(list_ax::trials());
         tests.extend(gesture_ax::trials());
         tests.extend(a11y_frame::trials());
         tests.extend(gesture_events::trials());
-        #[cfg(all(feature = "scale", feature = "rotation"))]
         tests.extend(transform_modifiers::trials());
+        tests.extend(border_modifier::trials());
+        tests.extend(shadow_modifier::trials());
         #[cfg(feature = "gpu_surface")]
         {
             tests.extend(gpu_surface::trials());
@@ -348,36 +398,104 @@ fn trials() -> Vec<Trial> {
             tests.extend(capture_order::trials());
         }
     }
-    #[cfg(target_os = "ios")]
-    {
-        tests.push(Trial::test(
+    tests.push(Trial::test(
+        "resolve::a_wheel_picker_on_macos_renders_and_syncs_selection",
+        || {
+            resolve::a_wheel_picker_on_macos_renders_and_syncs_selection();
+            Ok(())
+        },
+    ));
+    tests.extend(row_major_table::trials());
+    #[cfg(all(
+        feature = "menu",
+        feature = "slider",
+        feature = "toggle",
+        feature = "picker",
+        feature = "stepper",
+        feature = "text_field",
+        feature = "date_picker"
+    ))]
+    tests.extend(control_size::trials());
+    tests
+}
+
+#[cfg(target_os = "ios")]
+fn ios_trials() -> Vec<Trial> {
+    let mut tests = vec![
+        Trial::test(
             "resolve::a_wheel_picker_spaces_rows_at_the_swiftui_pitch",
             || {
                 resolve::a_wheel_picker_spaces_rows_at_the_swiftui_pitch();
                 Ok(())
             },
-        ));
-        tests.extend(tabs::trials());
-        tests.extend(navigation::trials());
-        tests.extend(controller_bounds::trials());
-        // A Catalyst window carries no container bands, so the suite's
-        // mount precondition cannot hold there (#3556). Its own Catalyst
-        // title-bar case runs instead.
-        #[cfg(not(catalyst))]
-        tests.extend(safe_area::trials());
-        #[cfg(catalyst)]
-        tests.extend(safe_area::catalyst_trials());
-        tests.extend(offset::trials());
-    }
+        ),
+        Trial::test(
+            "resolve::a_radio_picker_on_ios_renders_a_radio_group",
+            || {
+                resolve::a_radio_picker_on_ios_renders_a_radio_group();
+                Ok(())
+            },
+        ),
+    ];
+    tests.extend(tabs::trials());
+    tests.extend(menus_ios::trials());
+    tests.extend(navigation::trials());
+    tests.extend(controller_bounds::trials());
+    // A Catalyst window carries no container bands, so the suite's
+    // mount precondition cannot hold there (#3556). Its own Catalyst
+    // title-bar case runs instead.
+    #[cfg(not(catalyst))]
+    tests.extend(safe_area::trials());
+    #[cfg(catalyst)]
+    tests.extend(safe_area::catalyst_trials());
+    tests.extend(offset::trials());
+    tests
+}
+
+fn trials() -> Vec<Trial> {
+    let mut tests = base_trials();
+    #[cfg(target_os = "macos")]
+    tests.extend(macos_trials());
+    #[cfg(target_os = "ios")]
+    tests.extend(ios_trials());
     tests.extend(migration::trials());
     tests.extend(transition::trials());
+    tests.extend(dismiss::trials());
     tests.extend(owner_lifetimes::trials());
     tests.extend(scroll::trials());
+    tests.extend(pager::trials());
+    tests.extend(resizable_split::trials());
+    tests.extend(report_size::trials());
     tests.extend(list_scroll::trials());
+    tests.extend(apple_content::trials());
+    tests.extend(disclosure::trials());
+    #[cfg(feature = "avatar")]
+    tests.extend(avatar::trials());
+    tests.extend(canvas_accessibility_children::trials());
+    #[cfg(feature = "link")]
+    tests.extend(link::trials());
+    tests.extend(async_button_pending::trials());
+    tests.extend(button_keyboard_shortcut::trials());
+    tests.extend(a11y_trials());
+    #[cfg(feature = "highlight")]
+    tests.extend(code::trials());
+    tests.extend(resolve::text_selectable_trials());
     #[cfg(all(feature = "native-test", feature = "gpu_surface"))]
     tests.extend(capture_colour::trials());
+    #[cfg(all(catalyst, feature = "native-test", feature = "gpu_surface"))]
+    tests.extend(catalyst_view_renderer::trials());
     #[cfg(feature = "webview")]
     tests.extend(webview::trials());
+    tests
+}
+
+fn a11y_trials() -> Vec<Trial> {
+    let mut tests = markdown_a11y::trials();
+    tests.extend(icon_a11y::trials());
+    tests.extend(a11y_actions_modifiers::trials());
+    tests.extend(a11y_live_and_announcer::trials());
+    tests.extend(a11y_combine::trials());
+    tests.extend(a11y_invalid::trials());
     tests
 }
 
@@ -423,14 +541,6 @@ fn base_trials() -> Vec<Trial> {
             resolve::an_unclaimed_metadata_view_panics();
             Ok(())
         }),
-        Trial::test("resolve::ignorable_metadata_renders_its_content", || {
-            resolve::ignorable_metadata_renders_its_content();
-            Ok(())
-        }),
-        Trial::test("resolve::a_native_with_fallback_resolves_to_it", || {
-            resolve::a_native_with_fallback_resolves_to_it();
-            Ok(())
-        }),
         Trial::test(
             "resolve::unclaimed_wrappers_panic_while_claimed_render",
             || {
@@ -461,14 +571,21 @@ fn base_trials() -> Vec<Trial> {
             resolve::toggle_rows_place_the_control_by_kind();
             Ok(())
         }),
+        Trial::test(
+            "resolve::mixed_checkbox_renders_mixed_and_activates_to_on",
+            || {
+                resolve::mixed_checkbox_renders_mixed_and_activates_to_on();
+                Ok(())
+            },
+        ),
         Trial::test("resolve::a_label_leaves_8pt_between_icon_and_title", || {
             resolve::a_label_leaves_8pt_between_icon_and_title();
             Ok(())
         }),
         Trial::test(
-            "picture::a_laid_out_picture_rasterizes_at_its_bounds",
+            "resolve::a_prepopulated_navigation_path_mounts_the_root_and_pushed_pages",
             || {
-                picture::a_laid_out_picture_rasterizes_at_its_bounds();
+                resolve::a_prepopulated_navigation_path_mounts_the_root_and_pushed_pages();
                 Ok(())
             },
         ),
@@ -567,24 +684,12 @@ fn animation_cases() -> Vec<(&'static str, waterui::animation::Animation)> {
     let mut cases = vec![
         (
             "bezier",
-            Animation::Bezier {
-                duration: Duration::from_millis(500),
-                x1: 0.25,
-                y1: 0.1,
-                x2: 0.25,
-                y2: 1.0,
-            },
+            Animation::bezier(Duration::from_millis(500), 0.25, 0.1, 0.25, 1.0),
         ),
-        (
-            "spring",
-            Animation::Spring {
-                stiffness: 300.0,
-                damping: 30.0,
-            },
-        ),
+        ("spring", Animation::spring(300.0, 30.0)),
     ];
     #[cfg(target_os = "macos")]
-    cases.insert(0, ("default", Animation::Default));
+    cases.insert(0, ("default", Animation::default()));
     cases
 }
 
@@ -1018,17 +1123,17 @@ mod resolve {
     use waterui::component::slider::slider;
     use waterui::component::stepper::stepper;
     use waterui::component::text_field::TextField;
-    use waterui::component::toggle::Toggle;
+    use waterui::component::toggle::{Toggle, ToggleStyle};
     use waterui::filter::Opacity;
-    use waterui::icon::SystemIcon;
     use waterui::layout::Spacer;
     use waterui::reactive::binding;
+    use waterui_apple::SfSymbol;
     use waterui_apple::contract::NativeLeaf;
     use waterui_apple::native_test_support::transition::ManualTransitionClock;
     use waterui_backend_core::{AnyView, View};
     use waterui_core::layout::{ProposalSize, Size, StretchAxis};
     use waterui_core::metadata::MetadataKey;
-    use waterui_core::{IgnorableMetadata, Metadata, Native, NativeView};
+    use waterui_core::{Metadata, Native, NativeView};
 
     use super::{HostView, Label, PlatformView, Retained, mtm};
 
@@ -1062,7 +1167,7 @@ mod resolve {
         let _mtm = mtm();
         let mut env = env();
         configure(&mut env);
-        waterui_apple::dispatch::render(AnyView::new(view), &env)
+        waterui_apple::dispatch::render(AnyView::new(view), &env, mtm())
     }
 
     /// [`render`] under a [`ManualTransitionClock`]: every transition the
@@ -1115,6 +1220,122 @@ mod resolve {
         assert!(measured.size.height > 0.0);
     }
 
+    /// Registers the selectable-text trials in the native harness.
+    pub fn text_selectable_trials() -> Vec<super::Trial> {
+        vec![super::Trial::test(
+            "resolve::text_selectable_defaults_false_and_supports_leaf_scope_override_and_reactive_toggle",
+            || {
+                text_selectable_defaults_false_and_supports_leaf_scope_override_and_reactive_toggle(
+                );
+                Ok(())
+            },
+        )]
+    }
+
+    /// Recursively collects every kit `Label` mounted under `root` in view order.
+    fn collect_labels(root: &Retained<PlatformView>, out: &mut Vec<Retained<Label>>) {
+        if let Ok(label) = root.clone().downcast::<Label>() {
+            out.push(label);
+        }
+        for subview in cocoa_ui::view::subviews(root) {
+            collect_labels(&subview, out);
+        }
+    }
+
+    /// Verifies read-only selectability on a mounted kit `Label`:
+    /// - default is non-selectable,
+    /// - `Text::selectable(true)` makes it selectable without making it editable
+    ///   and preserves exact layout measurement,
+    /// - `.text_selectable(true)` propagates to descendant `Text` and bare `Str`
+    ///   while leaf `.selectable(false)` overrides to non-selectable,
+    /// - a reactive `Binding<bool>` toggles selectability in place.
+    pub fn text_selectable_defaults_false_and_supports_leaf_scope_override_and_reactive_toggle() {
+        use waterui::Binding;
+        use waterui::component::text;
+        use waterui_layout::stack::vstack;
+
+        // Default text and bare string are non-selectable.
+        let default_leaf = render(text("error_404"));
+        let default_view = cocoa_ui::view::retain_base(default_leaf.view());
+        let default_label_view = text_leaf_label(&default_view);
+        let default_label = default_label_view
+            .downcast_ref::<Label>()
+            .expect("default text mounts a kit label");
+        assert!(!default_label.is_selectable());
+        #[cfg(target_os = "macos")]
+        assert!(!default_label.isEditable());
+
+        // Leaf `.selectable(true)` enables read-only selection and keeps identical sizing.
+        let selectable_leaf = render(text("error_404").selectable(true));
+        let selectable_view = cocoa_ui::view::retain_base(selectable_leaf.view());
+        let selectable_label_view = text_leaf_label(&selectable_view);
+        let selectable_label = selectable_label_view
+            .downcast_ref::<Label>()
+            .expect("selectable text mounts a kit label");
+        assert!(selectable_label.is_selectable());
+        #[cfg(target_os = "macos")]
+        assert!(!selectable_label.isEditable());
+        #[cfg(target_os = "ios")]
+        {
+            let tv = selectable_label
+                .selectable_text_view()
+                .expect("selectable UIKit label mounts a read-only UITextView");
+            assert!(!tv.isEditable());
+            assert!(tv.isSelectable());
+        }
+        assert_eq!(
+            default_leaf
+                .layout()
+                .measure(ProposalSize::UNSPECIFIED)
+                .size,
+            selectable_leaf
+                .layout()
+                .measure(ProposalSize::UNSPECIFIED)
+                .size,
+            "selectable text must preserve identical layout measurement"
+        );
+
+        // Subtree `.text_selectable(true)` propagates to `Text` and bare `Str`,
+        // while leaf `.selectable(false)` opts out.
+        let scoped_leaf = render(
+            vstack((
+                text("inherited_text"),
+                "inherited_str",
+                text("opt_out_text").selectable(false),
+            ))
+            .text_selectable(true),
+        );
+        let scoped_view = cocoa_ui::view::retain_base(scoped_leaf.view());
+        let mut labels = Vec::new();
+        collect_labels(&scoped_view, &mut labels);
+        assert_eq!(labels.len(), 3, "expected 3 labels in scoped vstack");
+        assert!(labels[0].is_selectable());
+        assert!(labels[1].is_selectable());
+        assert!(!labels[2].is_selectable());
+
+        // Reactive `Binding<bool>` toggles selectability dynamically.
+        let flag = Binding::bool(false);
+        let reactive_leaf = render(text("trace_id").selectable(flag.clone()));
+        let reactive_view = cocoa_ui::view::retain_base(reactive_leaf.view());
+        let reactive_label_view = text_leaf_label(&reactive_view);
+        let reactive_label = reactive_label_view
+            .downcast_ref::<Label>()
+            .expect("reactive text mounts a kit label");
+        assert!(!reactive_label.is_selectable());
+
+        flag.set(true);
+        assert!(reactive_label.is_selectable());
+        #[cfg(target_os = "macos")]
+        assert!(!reactive_label.isEditable());
+
+        flag.set(false);
+        assert!(!reactive_label.is_selectable());
+        #[cfg(target_os = "macos")]
+        assert!(!reactive_label.isEditable());
+        #[cfg(target_os = "ios")]
+        assert!(reactive_label.selectable_text_view().is_none());
+    }
+
     /// The label view of a string's rich-text leaf: a `HostView` wrapping
     /// exactly one kit label.
     #[cfg(not(feature = "plain"))]
@@ -1162,26 +1383,6 @@ mod resolve {
         assert!(render_or_panic(Metadata::new((), Unregistered)).is_none());
     }
 
-    /// `IgnorableMetadata` is transparent: its `body()` returns the
-    /// content, so an unregistered key renders through to the content's
-    /// leaf.
-    pub fn ignorable_metadata_renders_its_content() {
-        let leaf = render(IgnorableMetadata::new((), Unregistered));
-        let view = cocoa_ui::view::retain_base(leaf.view());
-        assert!(view.downcast_ref::<HostView>().is_some());
-        assert!(cocoa_ui::view::is_hidden(&view));
-    }
-
-    /// `Native::with_fallback` is the honest port of "not claimed here":
-    /// the dispatcher expands to the embedded fallback and resolves it —
-    /// here, to the spacer host — inside the one `render` call.
-    pub fn a_native_with_fallback_resolves_to_it() {
-        let leaf = render(Native::new(UnclaimedNative).with_fallback(Spacer::new(8.0)));
-        let view = cocoa_ui::view::retain_base(leaf.view());
-        assert!(view.downcast_ref::<HostView>().is_some());
-        assert_eq!(leaf.layout().stretch_axis(), StretchAxis::MainAxis);
-    }
-
     /// The typed unclaimed-view contract: a view whose `body()` panics —
     /// `Metadata`/`Native` wrappers nobody claims — propagates the panic
     /// out of `render`; composable views resolve.
@@ -1190,7 +1391,6 @@ mod resolve {
         assert!(render_or_panic(Native::new(UnclaimedNative)).is_none());
         render(());
         render(Spacer::new(8.0));
-        render(IgnorableMetadata::new((), Unregistered));
     }
 
     /// §6's control contract: a finite height offer is advice, not an
@@ -1199,9 +1399,9 @@ mod resolve {
     /// cannot starve a trailing `ScrollView` by handing out space that
     /// only exists because the control claimed it.
     pub fn control_leaves_answer_their_intrinsic_height() {
-        let volume = binding(0.5_f64);
+        let volume = binding::<f64>(0.5);
         let selection = binding("Alpha");
-        let text_value = binding(Str::from(""));
+        let text_value = binding::<Str>(Str::from(""));
         let secret = binding(Secure::new(String::new()));
         let items: Vec<PickerItem<&'static str>> = vec![
             waterui::text!("Alpha").tag("Alpha"),
@@ -1252,28 +1452,42 @@ mod resolve {
         let cases = [
             (
                 "switch",
-                Toggle::new("Wi-Fi", &on).switch(),
+                AnyView::new(Toggle::new("Wi-Fi", &on).switch()),
                 StretchAxis::Horizontal,
             ),
             (
                 "hidden-label switch",
-                Toggle::new("Wi-Fi", &on).switch().hide_label(),
+                AnyView::new(Toggle::new("Wi-Fi", &on).switch().hide_label()),
                 StretchAxis::None,
             ),
             (
                 "checkbox",
-                Toggle::new("Wi-Fi", &on).checkbox(),
+                AnyView::new(Toggle::new("Wi-Fi", &on).checkbox()),
                 StretchAxis::None,
             ),
             (
                 "hidden-label checkbox",
-                Toggle::new("Wi-Fi", &on).checkbox().hide_label(),
+                AnyView::new(Toggle::new("Wi-Fi", &on).checkbox().hide_label()),
                 StretchAxis::None,
             ),
-            ("automatic", Toggle::new("Wi-Fi", &on), automatic),
+            (
+                "automatic",
+                AnyView::new(Toggle::new("Wi-Fi", &on)),
+                automatic,
+            ),
             (
                 "hidden-label automatic",
-                Toggle::new("Wi-Fi", &on).hide_label(),
+                AnyView::new(Toggle::new("Wi-Fi", &on).hide_label()),
+                StretchAxis::None,
+            ),
+            (
+                "environment switch",
+                AnyView::new(Toggle::new("Wi-Fi", &on).with(ToggleStyle::Switch)),
+                StretchAxis::Horizontal,
+            ),
+            (
+                "environment checkbox",
+                AnyView::new(Toggle::new("Wi-Fi", &on).with(ToggleStyle::Checkbox)),
                 StretchAxis::None,
             ),
         ];
@@ -1313,7 +1527,7 @@ mod resolve {
     /// visible; a hidden label answers the buttons' intrinsic size
     /// (water-rs/waterui#2364).
     pub fn stepper_leaves_follow_the_stretch_rule() {
-        let quantity = binding(3_i32);
+        let quantity = binding::<i32>(3);
         let cases = [
             (
                 "visible label",
@@ -1488,7 +1702,122 @@ mod resolve {
         }
     }
 
-    /// water-rs/waterui#3596: the radio style's `UIPickerView` wheel asks
+    /// water-rs/waterui#4336: a mixed checkbox renders its mixed state
+    /// (`NSControlStateValueMixed` on `AppKit`, `"Mixed"` accessibility value on
+    /// `UIKit`), follows reactive changes to `mixed`, resolves activation while
+    /// mixed to `true`, and never cycles `Off -> Mixed -> On` once unmixed.
+    pub fn mixed_checkbox_renders_mixed_and_activates_to_on() {
+        use nami::{Binding, Signal as _, SignalExt as _};
+
+        let items = Binding::container([true, false, false]);
+        let all = Binding::mapping(
+            &items,
+            |list| list.iter().all(|&done| done),
+            |source, on| source.set([on, on, on]),
+        );
+        let some_but_not_all = items
+            .map(|list| list.iter().any(|&done| done) && !list.iter().all(|&done| done))
+            .computed();
+
+        let leaf = render(
+            Toggle::new("Select all", &all)
+                .checkbox()
+                .mixed(some_but_not_all.clone()),
+        );
+        let subviews = cocoa_ui::view::subviews(leaf.view());
+        assert_eq!(subviews.len(), 2, "checkbox row holds label and control");
+        let control = &subviews[1];
+
+        #[cfg(target_os = "macos")]
+        {
+            use cocoa_ui::objc2_app_kit::{
+                NSButton, NSControlStateValueMixed, NSControlStateValueOff, NSControlStateValueOn,
+            };
+
+            let button = control
+                .downcast_ref::<NSButton>()
+                .expect("AppKit checkbox control is an NSButton");
+            assert!(
+                button.allowsMixedState(),
+                "mixed checkbox enables allowsMixedState"
+            );
+            assert_eq!(
+                button.state(),
+                NSControlStateValueMixed,
+                "mixed checkbox starts in NSControlStateValueMixed (-1)"
+            );
+
+            // Clicking while mixed resolves the binding to `true` (all selected),
+            // leaving mixed state and disabling `allowsMixedState`.
+            // SAFETY: `performClick:` is a main-thread `NSControl` action trigger with nil sender.
+            unsafe { button.performClick(None) };
+            assert!(
+                all.snapshot(),
+                "clicking a mixed checkbox must resolve binding to true"
+            );
+            assert!(!some_but_not_all.snapshot());
+            assert_eq!(items.snapshot(), [true, true, true]);
+            assert_eq!(button.state(), NSControlStateValueOn);
+            assert!(!button.allowsMixedState());
+
+            // Clicking again turns all items off.
+            // SAFETY: `performClick:` is a main-thread `NSControl` action trigger with nil sender.
+            unsafe { button.performClick(None) };
+            assert!(!all.snapshot());
+            assert_eq!(items.snapshot(), [false, false, false]);
+            assert_eq!(button.state(), NSControlStateValueOff);
+            assert!(!button.allowsMixedState());
+
+            // Clicking while off and unmixed goes straight Off -> On (never Mixed).
+            // SAFETY: `performClick:` is a main-thread `NSControl` action trigger with nil sender.
+            unsafe { button.performClick(None) };
+            assert!(all.snapshot());
+            assert_eq!(button.state(), NSControlStateValueOn);
+            assert!(!button.allowsMixedState());
+
+            // Partial selection reactively restores NSControlStateValueMixed.
+            items.set([false, true, false]);
+            assert!(button.allowsMixedState());
+            assert_eq!(button.state(), NSControlStateValueMixed);
+        }
+
+        #[cfg(target_os = "ios")]
+        {
+            use cocoa_ui::objc2_ui_kit::{NSObjectUIAccessibility, UIButton, UIControlEvents};
+
+            let mtm = mtm();
+            let button = control
+                .downcast_ref::<UIButton>()
+                .expect("UIKit checkbox control is a UIButton");
+            assert!(!button.isSelected(), "mixed checkbox is not selected");
+            assert_eq!(
+                button.accessibilityValue(mtm).map(|v| v.to_string()),
+                Some("Mixed".to_owned()),
+                "mixed checkbox announces accessibilityValue Mixed"
+            );
+
+            // Tapping while mixed resolves the binding to `true` (all selected)
+            // and clears the `"Mixed"` accessibility value.
+            button.sendActionsForControlEvents(UIControlEvents::PrimaryActionTriggered);
+            assert!(
+                all.snapshot(),
+                "tapping a mixed checkbox must resolve binding to true"
+            );
+            assert!(!some_but_not_all.snapshot());
+            assert!(button.isSelected());
+            assert_eq!(button.accessibilityValue(mtm), None);
+
+            // Partial selection reactively restores mixed accessibility state.
+            items.set([false, true, false]);
+            assert!(!button.isSelected());
+            assert_eq!(
+                button.accessibilityValue(mtm).map(|v| v.to_string()),
+                Some("Mixed".to_owned())
+            );
+        }
+    }
+
+    /// water-rs/waterui#3596: the wheel style's `UIPickerView` asks
     /// its delegate for the row height and gets `SwiftUI`'s wheel pitch,
     /// not `UIKit`'s 32 pt style default for a wheel this tall.
     #[cfg(target_os = "ios")]
@@ -1502,7 +1831,7 @@ mod resolve {
             waterui::text!("Two").tag(1),
             waterui::text!("Three").tag(2),
         ];
-        let leaf = render(picker("Mode", items, &selection).style(PickerStyle::Radio));
+        let leaf = render(picker("Mode", items, &selection).wheel());
         let size = leaf
             .layout()
             .measure(ProposalSize::new(Some(300.0), None))
@@ -1517,7 +1846,7 @@ mod resolve {
             .into_iter()
             .filter(|view| view.downcast_ref::<UIPickerView>().is_some())
             .collect();
-        assert_eq!(wheels.len(), 1, "the radio picker hosts one wheel");
+        assert_eq!(wheels.len(), 1, "the wheel picker hosts one UIPickerView");
         let wheel = wheels[0]
             .downcast_ref::<UIPickerView>()
             .expect("filtered to wheels above");
@@ -1528,11 +1857,120 @@ mod resolve {
         );
     }
 
+    /// water-rs/waterui#4432: on iOS, `PickerStyle::Radio` renders a native
+    /// `UIKit` radio-button group (not a `UIPickerView` wheel) with one row per
+    /// option and reactive selection state.
+    #[cfg(target_os = "ios")]
+    pub fn a_radio_picker_on_ios_renders_a_radio_group() {
+        use cocoa_ui::objc2_ui_kit::{UIControl, UIPickerView};
+
+        let selection = binding(1_i32);
+        let items = vec![
+            waterui::text!("Low").tag(0),
+            waterui::text!("Medium").tag(1),
+            waterui::text!("High").tag(2),
+        ];
+        let leaf = render(picker("Priority", items, &selection).radio());
+        let size = leaf.layout().measure(ProposalSize::UNSPECIFIED).size;
+        assert!(size.width > 0.0 && size.height > 0.0);
+        let host = leaf.view();
+        cocoa_ui::view::set_frame(
+            host,
+            cocoa_ui::Rect::new(0.0, 0.0, f64::from(size.width), f64::from(size.height)),
+        );
+        cocoa_ui::view::layout_immediately(host);
+        let subviews = cocoa_ui::view::subviews(host);
+        assert!(
+            subviews
+                .iter()
+                .all(|v| v.downcast_ref::<UIPickerView>().is_none()),
+            "Radio must not mount a UIPickerView on iOS"
+        );
+        let group = &subviews[0];
+        let rows = cocoa_ui::view::subviews(group);
+        assert_eq!(rows.len(), 3, "radio group mounts one row per item");
+        let row_controls: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                r.downcast_ref::<UIControl>()
+                    .expect("radio row is a UIControl")
+            })
+            .collect();
+        assert!(!row_controls[0].isSelected());
+        assert!(row_controls[1].isSelected());
+        assert!(!row_controls[2].isSelected());
+
+        selection.set(2);
+        assert!(!row_controls[1].isSelected());
+        assert!(row_controls[2].isSelected());
+    }
+
+    /// water-rs/waterui#4432: on macOS, `PickerStyle::Wheel` (direct or via
+    /// ambient `ViewExt::picker_style`) renders a clipped native wheel drum
+    /// view with intrinsic height for its visible rows and syncs selection.
+    #[cfg(target_os = "macos")]
+    pub fn a_wheel_picker_on_macos_renders_and_syncs_selection() {
+        use cocoa_ui::objc2_app_kit::NSAccessibility;
+        use cocoa_ui::objc2_foundation::NSString;
+
+        let selection = binding(1_i32);
+        let items = || {
+            vec![
+                waterui::text!("Small").tag(0),
+                waterui::text!("Medium").tag(1),
+                waterui::text!("Large").tag(2),
+            ]
+        };
+        let leaf = render(picker("Unit", items(), &selection).wheel());
+        let size = leaf.layout().measure(ProposalSize::UNSPECIFIED).size;
+        assert!(
+            size.width >= 128.0 && size.height >= 100.0,
+            "wheel drum must measure a multi-row intrinsic size, got {size:?}"
+        );
+        let host = leaf.view();
+        cocoa_ui::view::set_frame(
+            host,
+            cocoa_ui::Rect::new(0.0, 0.0, f64::from(size.width), f64::from(size.height)),
+        );
+        cocoa_ui::view::layout_immediately(host);
+        let subviews = cocoa_ui::view::subviews(host);
+        // Subviews on macOS: the wheel drum control and the leading label.
+        assert_eq!(subviews.len(), 2, "wheel picker mounts drum and label");
+        let wheel = &subviews[0];
+        // The wheel drum holds its highlight band plus one label per item.
+        assert_eq!(cocoa_ui::view::subviews(wheel).len(), 4);
+        assert_eq!(
+            wheel
+                .accessibilityValue()
+                .and_then(|v| v.downcast::<NSString>().ok())
+                .map(|s| s.to_string()),
+            Some(String::from("Medium"))
+        );
+
+        selection.set(2);
+        assert_eq!(
+            wheel
+                .accessibilityValue()
+                .and_then(|v| v.downcast::<NSString>().ok())
+                .map(|s| s.to_string()),
+            Some(String::from("Large"))
+        );
+
+        // Ambient `.picker_style(PickerStyle::Wheel)` produces the same drum.
+        let ambient_leaf =
+            render(picker("Unit", items(), &selection).picker_style(PickerStyle::Wheel));
+        let ambient_size = ambient_leaf
+            .layout()
+            .measure(ProposalSize::UNSPECIFIED)
+            .size;
+        assert_eq!(ambient_size.height.to_bits(), size.height.to_bits());
+    }
+
     /// water-rs/waterui#1101: a semantic label leaves 8 pt between its
     /// icon and its title — the `SwiftUI` `Label` and Material 3 default
     /// the composition reproduces on every backend.
     pub fn a_label_leaves_8pt_between_icon_and_title() {
-        let leaf = render(label("Play").icon(SystemIcon::new("play.fill")));
+        let leaf = render(label("Play").icon(SfSymbol::PLAY_FILL));
         let size = leaf.layout().measure(ProposalSize::UNSPECIFIED).size;
         let row = leaf.view();
         cocoa_ui::view::set_frame(
@@ -1558,6 +1996,75 @@ mod resolve {
             (gap - 8.0).abs() < 0.5,
             "icon-to-title gap — expected 8 pt, got {gap}"
         );
+    }
+
+    /// water-rs/waterui#4889: resolving a `NavigationStack::with_path` whose
+    /// `NavigationPath` already holds pushed routes mounts the root page at
+    /// index 0 followed by the pre-populated destinations in order.
+    pub fn a_prepopulated_navigation_path_mounts_the_root_and_pushed_pages() {
+        use cocoa_ui::view;
+        use waterui::navigation::{NavigationPath, NavigationStack, NavigationView};
+        use waterui::prelude::text;
+
+        let path = NavigationPath::<i32>::new();
+        path.push(1_i32);
+        path.push(2_i32);
+
+        #[cfg(target_os = "macos")]
+        let stack_path = path.clone();
+        #[cfg(target_os = "ios")]
+        let stack_path = path;
+
+        let stack =
+            NavigationStack::with_path(stack_path, NavigationView::new("Root", text("Root")))
+                .destination(|route: i32| {
+                    NavigationView::new(format!("Page {route}"), text(format!("Page {route}")))
+                });
+
+        let leaf = render(stack);
+
+        #[cfg(target_os = "macos")]
+        {
+            let pages = view::subviews(leaf.view());
+            assert_eq!(pages.len(), 3, "root and two pre-populated pages mount");
+            assert!(pages[0].isHidden(), "root is hidden beneath pushed pages");
+            assert!(
+                pages[1].isHidden(),
+                "first pushed page is hidden beneath top"
+            );
+            assert!(!pages[2].isHidden(), "top pushed page is visible");
+
+            let _ = path.pop();
+            let pages = view::subviews(leaf.view());
+            assert_eq!(pages.len(), 2, "popping removes the top page");
+            assert!(pages[0].isHidden(), "root stays hidden beneath Page 1");
+            assert!(!pages[1].isHidden(), "Page 1 becomes the visible top page");
+
+            let _ = path.pop();
+            let pages = view::subviews(leaf.view());
+            assert_eq!(pages.len(), 1, "popping again returns to root");
+            assert!(!pages[0].isHidden(), "root is now the visible top page");
+        }
+
+        #[cfg(target_os = "ios")]
+        {
+            use cocoa_ui::objc2_ui_kit::UINavigationController;
+            use cocoa_ui::uikit::view_controller::owning_controller;
+
+            let nav_view = view::subviews(leaf.view())
+                .into_iter()
+                .next()
+                .expect("the stack host mounts the navigation controller view");
+            let nav: Retained<UINavigationController> = owning_controller(&nav_view)
+                .expect("the navigation view is owned by a view controller")
+                .downcast()
+                .expect("the owning controller is a UINavigationController");
+            assert_eq!(
+                nav.viewControllers().count(),
+                3,
+                "root and two pre-populated pages mount on UINavigationController"
+            );
+        }
     }
 }
 
@@ -1661,116 +2168,6 @@ mod offset {
         // autoresizing mask pin its frame — the pinned frame is the channel
         // the absorption came through.
         assert!(!content.translatesAutoresizingMaskIntoConstraints());
-    }
-}
-
-/// `Native<Picture>` rasterization: the bitmap is sized to the laid-out
-/// bounds times the backing scale, and a relayout re-rasterizes — a picture
-/// stretched past its declared size shows pixels rasterized for that size,
-/// not an upscale of the declared-size bitmap.
-mod picture {
-    use std::cell::Cell;
-    use std::rc::Rc;
-
-    #[cfg(target_os = "macos")]
-    use cocoa_ui::appkit::ImageView;
-    #[cfg(target_os = "ios")]
-    use cocoa_ui::uikit::ImageView;
-    use kurbo::Shape;
-    use waterui::graphics::color::WorkingColor;
-    use waterui::graphics::draw::Draw;
-    use waterui::graphics::picture::Picture;
-    use waterui::reactive::constant;
-    use waterui_core::layout::Size;
-
-    use super::{HostView, PlatformView, mtm};
-
-    /// The pixel dimensions of the bitmap the leaf's image view shows.
-    #[cfg(target_os = "macos")]
-    fn image_pixels(view: &PlatformView) -> (usize, usize) {
-        let view = view
-            .downcast_ref::<ImageView>()
-            .expect("the picture leaf mounts the kit image view");
-        let image = view.image().expect("the picture leaf paints an image");
-        let rep = image
-            .representations()
-            .firstObject()
-            .expect("the raster image carries one rep");
-        (
-            usize::try_from(rep.pixelsWide()).expect("a bitmap has nonnegative pixels"),
-            usize::try_from(rep.pixelsHigh()).expect("a bitmap has nonnegative pixels"),
-        )
-    }
-
-    /// The pixel dimensions of the bitmap the leaf's image view shows.
-    #[cfg(target_os = "ios")]
-    fn image_pixels(view: &PlatformView) -> (usize, usize) {
-        let view = view
-            .downcast_ref::<ImageView>()
-            .expect("the picture leaf mounts the kit image view");
-        let image = view.image().expect("the picture leaf paints an image");
-        // SAFETY: `CGImage` is a plain property read on the main thread.
-        let cg = unsafe { image.CGImage() }.expect("the raster image is a CGImage");
-        (
-            cocoa_ui::objc2_core_graphics::CGImage::width(Some(&cg)),
-            cocoa_ui::objc2_core_graphics::CGImage::height(Some(&cg)),
-        )
-    }
-
-    /// A `Picture` laid out at twice its declared size rasterizes at twice
-    /// the pixel size: the leaf re-rasterizes when its bounds change rather
-    /// than upscaling the bitmap painted for the declared size (#1565).
-    pub fn a_laid_out_picture_rasterizes_at_its_bounds() {
-        let mtm = mtm();
-        let declared = Size::new(100.0, 50.0);
-        let picture = Picture::new(
-            declared,
-            constant(Picture::record(|scene| {
-                scene.fill(
-                    kurbo::Rect::new(0.0, 0.0, 100.0, 50.0).to_path(0.1),
-                    WorkingColor::BLACK,
-                );
-            })),
-        );
-        let leaf = crate::resolve::render(picture);
-
-        let host = HostView::new(mtm, cocoa_ui::Rect::new(0.0, 0.0, 400.0, 300.0));
-        let mounted = leaf.mount(&host);
-        let child = cocoa_ui::view::retain_base(mounted.view());
-        let child_size = Rc::new(Cell::new(declared));
-        host.set_layout_handler({
-            let child_size = Rc::clone(&child_size);
-            move |_host| {
-                let size = child_size.get();
-                cocoa_ui::view::set_frame(
-                    &child,
-                    cocoa_ui::Rect::new(0.0, 0.0, f64::from(size.width), f64::from(size.height)),
-                );
-            }
-        });
-
-        let _window = crate::leaf::attach(mtm, &host);
-        // Two flushes: the parent's pass frames the child, the second runs
-        // the child's own layout hook on its new bounds.
-        host.set_needs_layout();
-        host.layout_if_needed();
-        host.layout_if_needed();
-        let pixels_at_declared = image_pixels(mounted.view());
-        assert!(
-            pixels_at_declared.0 > 0 && pixels_at_declared.1 > 0,
-            "the declared-size bitmap exists"
-        );
-
-        child_size.set(Size::new(declared.width * 2.0, declared.height * 2.0));
-        host.set_needs_layout();
-        host.layout_if_needed();
-        host.layout_if_needed();
-
-        assert_eq!(
-            image_pixels(mounted.view()),
-            (pixels_at_declared.0 * 2, pixels_at_declared.1 * 2),
-            "laid out at twice its declared size, the rasterized bitmap must double"
-        );
     }
 }
 
@@ -1928,10 +2325,10 @@ mod tabs {
         let leaf = resolve::render(
             Tabs::new(
                 &pane,
-                vec![
-                    Tab::container(label("One"), || text("pane one")),
-                    Tab::container(label("Two"), || text("pane two")),
-                ],
+                (
+                    Tab::new(label("One"), || text("pane one")),
+                    Tab::new(label("Two"), || text("pane two")),
+                ),
             )
             .bottom_accessory(accessory),
         );
@@ -1952,7 +2349,7 @@ mod tabs {
     /// A `Binding` inside the accessory updates the mounted text in place
     /// — the same `UITabAccessory` keeps serving the capsule.
     pub fn binding_updates_preserve_the_accessory_mount() {
-        let track = binding(String::from("first"));
+        let track = nami::Binding::container(String::from("first"));
         let (_pane, leaf) = tabs(text!("{track}"));
         let controller = tab_bar_controller(&leaf);
         let accessory = installed_accessory(&controller);
@@ -2001,7 +2398,7 @@ mod tabs {
     /// not by the leaf, so a retained handle stays valid but must report
     /// no accessory, and no later write may reach the old label.
     pub fn dropping_the_leaf_releases_accessory_watchers() {
-        let track = binding(String::from("first"));
+        let track = nami::Binding::container(String::from("first"));
         let (label, controller) = {
             let (_pane, leaf) = tabs(text!("{track}"));
             let controller = tab_bar_controller(&leaf);
@@ -2046,7 +2443,7 @@ mod tabs {
         ] {
             let pane = binding(0usize);
             let leaf = resolve::render(
-                Tabs::new(&pane, vec![Tab::container(label("One"), || text("one"))])
+                Tabs::new(&pane, vec![Tab::new(label("One"), || text("one"))])
                     .minimize_behavior(shared),
             );
             assert_eq!(tab_bar_controller(&leaf).tabBarMinimizeBehavior(), native);
@@ -2075,14 +2472,14 @@ mod tabs {
         let pane = binding(0usize);
         let leaf = resolve::render(Tabs::new(
             &pane,
-            vec![
-                Tab::container(label("One"), || {
+            (
+                Tab::new(label("One"), || {
                     scroll(vstack((text("one"), text("two"), text("three"))))
                 }),
-                Tab::container(label("Two"), || {
+                Tab::new(label("Two"), || {
                     vstack((text("aside"), scroll(text("nested"))))
                 }),
-            ],
+            ),
         ));
         let controllers = tab_bar_controller(&leaf)
             .viewControllers()
@@ -2109,10 +2506,10 @@ mod tabs {
         let pane = binding(0usize);
         let leaf = resolve::render(Tabs::new(
             &pane,
-            vec![
-                Tab::container(label("One"), || scroll(text("scrollable"))),
-                Tab::container(label("Two"), || text("static")),
-            ],
+            (
+                Tab::new(label("One"), || scroll(text("scrollable"))),
+                Tab::new(label("Two"), || text("static")),
+            ),
         ));
         let controllers = tab_bar_controller(&leaf)
             .viewControllers()
@@ -2163,7 +2560,7 @@ mod tabs {
         let leaf = autoreleasepool(|_| {
             resolve::render(Tabs::new(
                 &pane,
-                vec![Tab::container(label("One"), move || {
+                vec![Tab::new(label("One"), move || {
                     Dynamic::watch(content.clone(), |scrolled| {
                         if scrolled {
                             AnyView::new(scroll(text("surface")))
@@ -2261,7 +2658,7 @@ mod tabs {
         let pane = binding(0usize);
         let leaf = resolve::render(Tabs::new(
             &pane,
-            vec![Tab::container(label("One"), || {
+            vec![Tab::new(label("One"), || {
                 NavigationStack::new(NavigationView::new("Root", scroll(text("root"))))
             })],
         ));
@@ -2387,7 +2784,7 @@ mod tabs {
 #[cfg(all(target_os = "macos", feature = "native-test"))]
 mod window {
     pub use waterui_apple::native_test_support::{
-        a_declared_window_realizes_its_declaration, manager_installs_into_the_environment,
+        a_declared_window_realizes_its_declaration, channel_connects_typed_declarations,
     };
 }
 
@@ -2480,6 +2877,144 @@ mod menus {
             .collect();
         assert_eq!(enabled, [true, false, false, false]);
     }
+
+    pub fn a_menu_command_with_a_pack_icon_renders_a_nonempty_nsmenu_image() {
+        use core::ptr::null_mut;
+
+        use cocoa_ui::objc2::Message;
+        use cocoa_ui::objc2_app_kit::NSPopUpButton;
+        use cocoa_ui::objc2_foundation::NSString;
+        use cocoa_ui::view::subviews;
+        use waterui::component::label::label;
+        use waterui::component::menu::{Command as MenuCommand, Menu as MenuView};
+        use waterui::prelude::button;
+        use waterui_icons_lucide as lucide;
+
+        fn find_popup(view: &crate::PlatformView) -> Option<crate::Retained<NSPopUpButton>> {
+            if let Some(button) = view.downcast_ref::<NSPopUpButton>() {
+                return Some(Message::retain(button));
+            }
+            subviews(view).into_iter().find_map(|sub| find_popup(&sub))
+        }
+
+        let leaf = crate::resolve::render(MenuView::new(
+            "Actions",
+            (
+                MenuCommand::builder(label("Delete").icon(lucide::trash())).action(|| {}),
+                button(label("Star").icon(lucide::star())).action(|| {}),
+            ),
+        ));
+        let popup = find_popup(leaf.view()).expect("Menu mounts an NSPopUpButton");
+        let native_menu = popup.menu().expect("Menu attaches an NSMenu");
+        for title in ["Delete", "Star"] {
+            let item = native_menu
+                .itemWithTitle(&NSString::from_str(title))
+                .expect("menu item exists");
+            let image = item
+                .image()
+                .expect("pack icon renders onto AppKit NSMenuItem");
+            assert!(image.isTemplate());
+            let size = image.size();
+            assert!(size.width > 0.0 && size.height > 0.0);
+            // SAFETY: null proposed rect retrieves the image's CGImage.
+            let cg = unsafe { image.CGImageForProposedRect_context_hints(null_mut(), None, None) }
+                .expect("NSImage yields a CGImage");
+            super::assert_menu_cgimage_nonempty(&cg);
+        }
+    }
+}
+
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "native-test"))]
+fn assert_menu_cgimage_nonempty(cg: &cocoa_ui::objc2_core_graphics::CGImage) {
+    use cocoa_ui::Rect;
+    use cocoa_ui::bitmap::{bitmap_context, draw_image};
+    use cocoa_ui::objc2_core_graphics::CGImage;
+
+    let width = CGImage::width(Some(cg));
+    let height = CGImage::height(Some(cg));
+    assert!(
+        width > 0 && height > 0,
+        "nonzero menu icon {width}x{height}"
+    );
+    let mut pixels = vec![0_u8; width * height * 4];
+    let ctx =
+        bitmap_context(&mut pixels, width, height).expect("bitmap context creates for menu icon");
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "icon bitmap dimensions are small integer pixel counts"
+    )]
+    let rect = Rect::new(0.0, 0.0, width as f64, height as f64);
+    draw_image(&ctx, cg, rect);
+    assert!(
+        pixels.as_chunks::<4>().0.iter().any(|px| px[3] > 0),
+        "menu icon bitmap must draw at least one visible pixel"
+    );
+}
+
+#[cfg(all(target_os = "ios", feature = "native-test"))]
+mod menus_ios {
+    use cocoa_ui::objc2::Message;
+    use cocoa_ui::objc2_ui_kit::{UIAction, UIButton, UIImageRenderingMode};
+    use cocoa_ui::view::subviews;
+    use libtest_mimic::Trial;
+    use waterui::component::label::label;
+    use waterui::component::menu::{Command as MenuCommand, Menu as MenuView};
+    use waterui::prelude::button;
+    use waterui_icons_lucide as lucide;
+
+    pub fn trials() -> Vec<Trial> {
+        vec![Trial::test(
+            "menus::a_menu_command_with_a_pack_icon_renders_a_nonempty_uiaction_image",
+            || {
+                a_menu_command_with_a_pack_icon_renders_a_nonempty_uiaction_image();
+                Ok(())
+            },
+        )]
+    }
+
+    fn find_button(view: &crate::PlatformView) -> Option<crate::Retained<UIButton>> {
+        if let Some(button) = view.downcast_ref::<UIButton>() {
+            return Some(Message::retain(button));
+        }
+        subviews(view).into_iter().find_map(|sub| find_button(&sub))
+    }
+
+    fn a_menu_command_with_a_pack_icon_renders_a_nonempty_uiaction_image() {
+        let leaf = crate::resolve::render(MenuView::new(
+            "Actions",
+            (
+                MenuCommand::builder(label("Delete").icon(lucide::trash())).action(|| {}),
+                button(label("Star").icon(lucide::star())).action(|| {}),
+            ),
+        ));
+        let button = find_button(leaf.view()).expect("Menu mounts a UIButton");
+        let native_menu = button.menu().expect("UIButton attaches a UIMenu");
+        let actions: Vec<_> = native_menu
+            .children()
+            .iter()
+            .filter_map(|elem| elem.downcast::<UIAction>().ok())
+            .collect();
+        for title in ["Delete", "Star"] {
+            let action = actions
+                .iter()
+                .find(|a| a.title().to_string() == title)
+                .expect("UIAction item exists");
+            let image = action
+                .image()
+                .expect("pack icon renders onto UIKit UIAction");
+            // SAFETY: `renderingMode`, `size`, and `CGImage` are plain main-thread getters on UIImage.
+            let (rendering_mode, size, cg) = unsafe {
+                (
+                    image.renderingMode(),
+                    image.size(),
+                    image.CGImage().expect("UIImage yields a CGImage"),
+                )
+            };
+            assert_eq!(rendering_mode, UIImageRenderingMode::AlwaysTemplate);
+            assert!(size.width > 0.0 && size.height > 0.0);
+            super::assert_menu_cgimage_nonempty(&cg);
+        }
+    }
 }
 
 /// Navigation-chrome trials on `AppKit` against a real titled `NSWindow`: a
@@ -2490,14 +3025,20 @@ mod menus {
 /// namespace the `UIKit` cases own on iOS.
 #[cfg(all(target_os = "macos", feature = "native-test"))]
 mod navigation {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
     use cocoa_ui::appkit::{Segment, SegmentedControl};
+    use cocoa_ui::objc2::sel;
     use cocoa_ui::objc2_app_kit::{
         NSControlSize, NSLayoutAttribute, NSSearchField, NSSegmentDistribution, NSSegmentStyle,
-        NSSegmentedControl, NSSplitView, NSSplitViewController, NSTrackingSeparatorToolbarItem,
+        NSSegmentedControl, NSSplitView, NSSplitViewController,
+        NSStandardKeyBindingResponding as _, NSTrackingSeparatorToolbarItem,
     };
     use cocoa_ui::{PlatformView, Retained, view};
     use objc2::ClassType as _;
     use objc2::runtime::NSObjectProtocol as _;
+    use waterui::Signal as _;
     use waterui::Str;
     use waterui::navigation::{
         NavigationSplitView, NavigationToolbar, NavigationToolbarItem, NavigationToolbarPlacement,
@@ -2519,7 +3060,9 @@ mod navigation {
         let mtm = mtm();
         let query = binding(Str::from(""));
         let page = resolve::render(
-            NavigationView::new("Title", text("body")).searchable(&query, "Search mail"),
+            NavigationView::new("Title", text("body"))
+                .searchable(&query)
+                .search_prompt("Search mail"),
         );
         let window = leaf::attach(mtm, page.view());
         // The platform's reference window: the metrics were measured at an
@@ -2580,6 +3123,105 @@ mod navigation {
         assert!(
             (field_center_x - window_center_x).abs() <= 1.0,
             "the platform centres the field in the window: field at {field_center_x}, window at {window_center_x}"
+        );
+    }
+
+    /// `.searchable` wires `search_active`, `on_search_submit`, optional prompt,
+    /// and `search_suggestions` on `AppKit`'s `NSSearchField`.
+    pub fn a_searchable_page_submits_tracks_active_and_dismisses() {
+        let mtm = mtm();
+        let query = binding(Str::from("inbox"));
+        let active = binding(false);
+        let submits = Rc::new(Cell::new(0usize));
+        let suggestion_builds = Rc::new(Cell::new(0usize));
+        let page = resolve::render(
+            NavigationView::new("Title", text("body"))
+                .searchable(&query)
+                .search_active(&active)
+                .on_search_submit({
+                    let submits = Rc::clone(&submits);
+                    move || submits.set(submits.get() + 1)
+                })
+                .search_suggestions({
+                    let suggestion_builds = Rc::clone(&suggestion_builds);
+                    move || {
+                        suggestion_builds.set(suggestion_builds.get() + 1);
+                        text("Suggestion row")
+                    }
+                }),
+        );
+        let window = leaf::attach(mtm, page.view());
+        window.set_content_rect(cocoa_ui::Rect::new(0.0, 0.0, 800.0, 600.0), false);
+        window.order_front();
+        let native = window.native();
+        assert!(
+            pump_main_until(MAIN_QUEUE_DEADLINE, || {
+                native.titlebarAccessoryViewControllers().count() == 1
+            }),
+            "the searchable page must install a titlebar accessory"
+        );
+        assert_eq!(
+            suggestion_builds.get(),
+            0,
+            "search suggestions must build lazily only when active"
+        );
+        let accessory = native.titlebarAccessoryViewControllers().objectAtIndex(0);
+        let field = accessory
+            .view()
+            .subviews()
+            .iter()
+            .find_map(|sub| sub.downcast::<NSSearchField>().ok())
+            .expect("the accessory row hosts an NSSearchField");
+
+        // Programmatic activation focuses the field, updates `active`, and opens the suggestions panel.
+        active.set(true);
+        assert!(
+            pump_main_until(MAIN_QUEUE_DEADLINE, || {
+                field.currentEditor().is_some()
+                    && native.childWindows().is_some_and(|w| !w.is_empty())
+            }),
+            "setting search_active(true) must focus the field and show suggestions"
+        );
+        assert!(active.snapshot());
+        assert_eq!(
+            suggestion_builds.get(),
+            1,
+            "activating search must build suggestions lazily once"
+        );
+        let panel_window = native
+            .childWindows()
+            .and_then(|children| children.iter().next())
+            .expect("suggestions panel attached");
+        let panel_content = panel_window
+            .contentView()
+            .expect("suggestions panel has contentView");
+        let mounted_suggestions = panel_content
+            .subviews()
+            .into_iter()
+            .next()
+            .expect("suggestions panel mounts live view");
+        assert!(
+            mounted_suggestions.frame().size.width >= field.frame().size.width,
+            "suggestions panel child must receive full proposal width: {:?}",
+            mounted_suggestions.frame()
+        );
+
+        // Sending `insertNewline:` fires `on_search_submit` once.
+        let responder = native
+            .firstResponder()
+            .expect("focused search field editor is first responder");
+        // SAFETY: `insertNewline:` is the standard `NSResponder` newline command.
+        unsafe { responder.doCommandBySelector(sel!(insertNewline:)) };
+        assert_eq!(submits.get(), 1);
+
+        // Setting `search_active` back to `false` ends editing and closes suggestions.
+        active.set(false);
+        assert!(
+            pump_main_until(MAIN_QUEUE_DEADLINE, || {
+                field.currentEditor().is_none()
+                    && native.childWindows().is_none_or(|w| w.is_empty())
+            }),
+            "setting search_active(false) must dismiss the field and hide suggestions"
         );
     }
 
@@ -2654,7 +3296,7 @@ mod navigation {
         let detail = binding(Some(1_i32));
         let leaf = resolve::render(Tabs::new(
             &tab,
-            vec![
+            (
                 Tab::new("Inbox", move || {
                     NavigationView::new("Inbox", text("inbox")).navigation_toolbar(
                         NavigationToolbar::new(vec![NavigationToolbarItem::action(
@@ -2664,12 +3306,12 @@ mod navigation {
                         )]),
                     )
                 }),
-                Tab::container("Split", move || {
+                Tab::new("Split", move || {
                     NavigationSplitView::new(&detail, text("Sidebar"), |id: i32| {
                         NavigationView::new(format!("Detail {id}"), text("detail"))
                     })
                 }),
-            ],
+            ),
         ));
         let window = super::mount_and_order_front(leaf.view());
         assert!(
@@ -2843,24 +3485,28 @@ mod navigation {
     pub fn toolbar_labels_default_to_icons_and_preserve_explicit_titles() {
         use cocoa_ui::appkit::first_symbol_view;
         use waterui::component::{ButtonStyle, button, label};
-        use waterui::icon::SystemIcon;
         use waterui::navigation::NavigationStack;
+        use waterui_apple::SfSymbol;
 
         const LEADING: &str = "dev.cocoaui.navigation.leading";
         const TRAILING: &str = "dev.cocoaui.navigation.trailing";
 
-        let icon = || SystemIcon::new("plus");
+        let icon = || SfSymbol::PLUS;
+        let noop: fn() = || {};
         let leaf = resolve::render(NavigationStack::new(
             NavigationView::new("Inbox", text("root")).navigation_toolbar(NavigationToolbar::new(
                 vec![
                     NavigationToolbarItem::new(
                         NavigationToolbarPlacement::TopBarLeading,
-                        button(label("").icon(icon())).style(ButtonStyle::Borderless),
+                        button(label("").icon(icon()))
+                            .style(ButtonStyle::Borderless)
+                            .action(noop),
                     ),
                     NavigationToolbarItem::new(
                         NavigationToolbarPlacement::TopBarTrailing,
                         button(label("Keep title").icon(icon()).title_and_icon())
-                            .style(ButtonStyle::Borderless),
+                            .style(ButtonStyle::Borderless)
+                            .action(noop),
                     ),
                 ],
             )),
@@ -2900,6 +3546,83 @@ mod navigation {
         );
     }
 
+    /// A semantic `NavigationToolbarItem::action` with `.disabled(...)` and
+    /// `.visible(...)` promotes to a real `NSToolbarItem` with its symbol and
+    /// label, tracks enabled state reactively, and is excluded from the toolbar
+    /// while hidden.
+    pub fn semantic_toolbar_item_respects_disabled_and_visible() {
+        use waterui::component::label;
+        use waterui::navigation::NavigationStack;
+        use waterui_apple::SfSymbol;
+
+        const TRAILING: &str = "dev.cocoaui.navigation.trailing";
+
+        let disabled = binding(true);
+        let visible = binding(true);
+        let leaf = resolve::render(NavigationStack::new(
+            NavigationView::new("Compose", text("body")).navigation_toolbar(
+                NavigationToolbar::default().item(
+                    NavigationToolbarItem::action(
+                        NavigationToolbarPlacement::Confirmation,
+                        label("Send").icon(SfSymbol::PAPERPLANE),
+                        || {},
+                    )
+                    .disabled(disabled.clone())
+                    .visible(visible.clone()),
+                ),
+            ),
+        ));
+        let window = leaf::attach(mtm(), leaf.view());
+        let trailing_item = || {
+            window.native().toolbar().and_then(|toolbar| {
+                toolbar
+                    .items()
+                    .iter()
+                    .find(|item| item.itemIdentifier().to_string() == TRAILING)
+            })
+        };
+        assert!(
+            pump_main_until(MAIN_QUEUE_DEADLINE, || trailing_item().is_some()),
+            "the semantic action is promoted into the window toolbar"
+        );
+        let item = trailing_item().expect("trailing toolbar item exists");
+        assert!(
+            item.image().is_some(),
+            "the semantic action keeps its icon image on the NSToolbarItem"
+        );
+        assert_eq!(
+            item.label().to_string(),
+            "Send",
+            "the semantic action keeps its label on the NSToolbarItem"
+        );
+        assert!(
+            !item.isEnabled(),
+            "the toolbar item starts disabled with the signal"
+        );
+
+        disabled.set(false);
+        assert!(
+            pump_main_until(MAIN_QUEUE_DEADLINE, || {
+                trailing_item().is_some_and(|item| item.isEnabled())
+            }),
+            "the toolbar item re-enables when the disabled signal clears"
+        );
+
+        visible.set(false);
+        assert!(
+            pump_main_until(MAIN_QUEUE_DEADLINE, || trailing_item().is_none()),
+            "hiding the toolbar item removes it from the window toolbar"
+        );
+
+        visible.set(true);
+        assert!(
+            pump_main_until(MAIN_QUEUE_DEADLINE, || {
+                trailing_item().is_some_and(|item| item.isEnabled() && item.image().is_some())
+            }),
+            "showing the toolbar item restores it with its icon and enabled state"
+        );
+    }
+
     /// The segmented control the window toolbar is hosting, when it has one.
     fn toolbar_segmented(
         window: &cocoa_ui::appkit::Window,
@@ -2913,16 +3636,19 @@ mod navigation {
     }
 }
 
-/// A `NavigationSplitView` sidebar column is marked `SidebarContent`: the
-/// lists inside take the source-list chrome — clear background over the
-/// split's material and the unemphasised selection pill — while a list
-/// outside the sidebar keeps the regular fill (water-rs/waterui#1495).
+/// A `NavigationSplitView` sidebar column resolves `ListStyle::Automatic` to
+/// `ListStyle::Sidebar`: the lists inside take the source-list chrome — clear
+/// background over the split's material and the unemphasised selection pill —
+/// while a list outside the sidebar keeps the regular fill (`water-rs/waterui#1495`,
+/// `water-rs/waterui#4421`).
 #[cfg(target_os = "macos")]
 mod split {
-    use cocoa_ui::appkit::ListTableView;
+    use cocoa_ui::appkit::{ListTableView, TableStyle};
     use cocoa_ui::objc2_app_kit::NSTableViewStyle;
     use cocoa_ui::{PlatformView, view};
-    use waterui::component::list::{List, ListItem};
+    use waterui::ViewExt as _;
+    use waterui::component::list::{List, ListStyle, Section};
+    use waterui::layout::stack::vstack;
     use waterui::navigation::{NavigationSplitView, NavigationView};
     use waterui::prelude::text;
     use waterui::reactive::binding;
@@ -2941,14 +3667,14 @@ mod split {
         None
     }
 
-    /// The split's sidebar list is the one `set_sidebar` marks — the
-    /// source-list style is what draws the grey selection pill.
+    /// The split's sidebar list resolves `ListStyle::Automatic` to `Sidebar` —
+    /// the source-list style draws the unemphasised selection pill.
     pub fn a_sidebar_list_takes_the_source_list_chrome() {
         let selection = binding(Some(0_i32));
         let leaf = resolve::render(NavigationSplitView::new(
             &selection,
             move || {
-                List::content((|| ListItem::new(text("row")),)).selection(&binding(Some(0_usize)))
+                List::content(((|| text("row")).tag(0_usize),)).selection(&binding(Some(0_usize)))
             },
             |_id: i32| NavigationView::new("Detail", text("detail")),
         ));
@@ -2957,6 +3683,7 @@ mod split {
             table.is_sidebar(),
             "the sidebar list draws source-list chrome"
         );
+        assert_eq!(table.style(), TableStyle::Sidebar);
         assert_eq!(
             table.table_view().style(),
             NSTableViewStyle::SourceList,
@@ -2968,11 +3695,210 @@ mod split {
     pub fn a_plain_list_keeps_the_regular_chrome() {
         let selection = binding(Some(0_usize));
         let leaf =
-            resolve::render(List::content((|| ListItem::new(text("row")),)).selection(&selection));
+            resolve::render(List::content(((|| text("row")).tag(0_usize),)).selection(&selection));
         let table = sidebar_table(leaf.view()).expect("the list mounts a table");
         assert!(
             !table.is_sidebar(),
             "a list outside a sidebar keeps the regular fill"
+        );
+        assert_eq!(table.style(), TableStyle::Automatic);
+    }
+
+    /// Every `ListStyle` variant maps to its `AppKit` `TableStyle` / `NSTableViewStyle`,
+    /// and subtree `.list_style(...)` applies to descendants unless overridden.
+    pub fn explicit_and_ambient_list_styles_map_to_appkit_table_styles() {
+        let cases = [
+            (
+                ListStyle::Automatic,
+                TableStyle::Automatic,
+                NSTableViewStyle::FullWidth,
+            ),
+            (ListStyle::Plain, TableStyle::Plain, NSTableViewStyle::Plain),
+            (ListStyle::Inset, TableStyle::Inset, NSTableViewStyle::Inset),
+            (
+                ListStyle::InsetGrouped,
+                TableStyle::InsetGrouped,
+                NSTableViewStyle::Inset,
+            ),
+            (
+                ListStyle::Grouped,
+                TableStyle::Grouped,
+                NSTableViewStyle::FullWidth,
+            ),
+            (
+                ListStyle::Sidebar,
+                TableStyle::Sidebar,
+                NSTableViewStyle::SourceList,
+            ),
+        ];
+        for (style, expected_kit, expected_ns) in cases {
+            let leaf = resolve::render(
+                List::content((
+                    Section::new("Group A").content((|| text("One"), || text("Two"))),
+                    Section::new("Group B").content((|| text("Three"),)),
+                ))
+                .style(style),
+            );
+            let table = sidebar_table(leaf.view()).expect("the list mounts a table");
+            assert_eq!(table.style(), expected_kit, "explicit {style:?}");
+            assert_eq!(
+                table.table_view().style(),
+                expected_ns,
+                "explicit NSTableViewStyle for {style:?}"
+            );
+        }
+
+        // Subtree `.list_style(...)` propagates to descendants.
+        let ambient_leaf = resolve::render(
+            vstack((List::content((|| text("Row"),)),)).list_style(ListStyle::InsetGrouped),
+        );
+        let ambient_table = sidebar_table(ambient_leaf.view()).expect("ambient list mounts");
+        assert_eq!(ambient_table.style(), TableStyle::InsetGrouped);
+
+        // Explicit `.style(...)` overrides subtree `.list_style(...)`.
+        let overridden_leaf = resolve::render(
+            vstack((List::content((|| text("Row"),)).style(ListStyle::Plain),))
+                .list_style(ListStyle::InsetGrouped),
+        );
+        let overridden_table =
+            sidebar_table(overridden_leaf.view()).expect("overridden list mounts");
+        assert_eq!(overridden_table.style(), TableStyle::Plain);
+    }
+
+    /// Explicit `.style(ListStyle::Plain)` inside `NavigationSplitView`'s sidebar
+    /// overrides the automatic `Sidebar` default.
+    pub fn sidebar_explicit_style_overrides_automatic_sidebar_default() {
+        let selection = binding(Some(0_i32));
+        let leaf = resolve::render(NavigationSplitView::new(
+            &selection,
+            move || List::content(((|| text("row")).tag(0_usize),)).style(ListStyle::Plain),
+            |_id: i32| NavigationView::new("Detail", text("detail")),
+        ));
+        let table = sidebar_table(leaf.view()).expect("the sidebar mounts a list");
+        assert_eq!(table.style(), TableStyle::Plain);
+        assert_eq!(table.table_view().style(), NSTableViewStyle::Plain);
+        assert!(!table.is_sidebar());
+    }
+
+    fn mounted_section_disclosures(
+        root: &PlatformView,
+    ) -> Vec<cocoa_ui::Retained<cocoa_ui::appkit::disclosure::DisclosureButton>> {
+        use cocoa_ui::appkit::SectionHeader;
+        let mut found = Vec::new();
+        let mut stack = vec![view::retain_base(root)];
+        while let Some(v) = stack.pop() {
+            if let Ok(header) = v.clone().downcast::<SectionHeader>()
+                && let Some(button) = header.disclosure_button()
+            {
+                found.push(button);
+            }
+            stack.extend(view::subviews(&v));
+        }
+        found
+    }
+
+    /// A collapsible `Section::expanded(&binding)` mounts a native `AppKit`
+    /// disclosure control on its section header, collapses/expands rows on
+    /// user activation and external binding writes, updates accessibility
+    /// expanded state, and preserves selection on hidden rows.
+    pub fn collapsible_section_toggles_rows_disclosure_and_preserves_selection() {
+        use cocoa_ui::objc2_app_kit::NSAccessibility as _;
+        use cocoa_ui::objc2_core_foundation::{CGPoint, CGRect, CGSize};
+        use waterui::reactive::{Signal as _, SignalExt as _};
+        use waterui::text::font::{FontSlot as _, Footnote};
+
+        let first_open = binding(true);
+        let second_open = binding(false);
+        let selection = binding(Some(1_usize));
+
+        let leaf = resolve::render_with(
+            List::content((
+                Section::new("Pinned")
+                    .footer("Pinned footer")
+                    .expanded(&first_open)
+                    .content((
+                        (|| text("Alpha")).tag(1_usize),
+                        (|| text("Beta")).tag(2_usize),
+                    )),
+                Section::new("Archive")
+                    .expanded(&second_open)
+                    .content(((|| text("Gamma")).tag(3_usize),)),
+            ))
+            .selection(&selection),
+            |env| {
+                waterui::theme::install_font_signal::<Footnote>(
+                    env,
+                    binding(Footnote::DEFAULT).computed(),
+                );
+            },
+        );
+        let table = sidebar_table(leaf.view()).expect("list mounts a ListTableView");
+        // Size and lay out the table so `NSTableView` realizes its visible header/row views.
+        let frame = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(320.0, 480.0));
+        leaf.view().setFrame(frame);
+        table.setFrame(frame);
+        table.layoutSubtreeIfNeeded();
+        let ns_table = table.table_view();
+        // Flat rows initially on non-sidebar AppKit:
+        // Pinned header + spacer + Alpha + Beta + Pinned footer + Archive header = 6.
+        assert_eq!(
+            ns_table.numberOfRows(),
+            6,
+            "expanded Pinned (header+spacer+2+footer) + collapsed Archive (header) = 6 flat rows"
+        );
+
+        let disclosures = mounted_section_disclosures(leaf.view());
+        assert_eq!(
+            disclosures.len(),
+            2,
+            "both collapsible sections must mount native DisclosureButton controls"
+        );
+        let pinned_button = disclosures
+            .iter()
+            .find(|btn| {
+                btn.accessibilityLabel()
+                    .is_some_and(|l| l.to_string() == "Pinned")
+            })
+            .expect("Pinned disclosure button exists");
+        assert!(pinned_button.is_expanded());
+        assert!(pinned_button.isAccessibilityExpanded());
+
+        // Activating the Pinned disclosure button collapses Pinned and preserves selection on Alpha (1).
+        pinned_button.activate();
+        assert!(
+            !first_open.snapshot(),
+            "activating the disclosure button must flip the expanded binding to false"
+        );
+        assert_eq!(
+            ns_table.numberOfRows(),
+            2,
+            "both sections collapsed leaves only their 2 section headers"
+        );
+        assert_eq!(
+            selection.snapshot(),
+            Some(1_usize),
+            "collapsing a section must not clear selection on hidden rows"
+        );
+
+        // External write `second_open.set(true)` expands Archive (adds Gamma -> 3 flat rows).
+        second_open.set(true);
+        assert_eq!(
+            ns_table.numberOfRows(),
+            3,
+            "expanding Archive externally must reveal its row"
+        );
+
+        // External write `first_open.set(true)` restores Pinned's spacer + 2 rows + footer -> 7 flat rows,
+        // and restores visual selection on Alpha (flat row 2: Header(0)=0, Spacer=1, Alpha=2).
+        first_open.set(true);
+        assert_eq!(
+            ns_table.numberOfRows(),
+            7,
+            "re-expanding Pinned must restore its spacer, rows, and footer"
+        );
+        assert!(
+            ns_table.selectedRowIndexes().containsIndex(2),
+            "re-expanding Pinned must restore table visual selection on Alpha (row 2)"
         );
     }
 }
@@ -3054,7 +3980,7 @@ mod material_vibrancy {
             text("default"),
             text("explicit").foreground(Color::srgb(200, 30, 30)),
         ));
-        let leaf = waterui_apple::dispatch::render(AnyView::new(content), &env);
+        let leaf = waterui_apple::dispatch::render(AnyView::new(content), &env, mtm);
         container.add_subview(leaf.view());
         let leaf_view = view::retain_base(leaf.view());
 
@@ -3148,7 +4074,7 @@ mod material_vibrancy {
             text("label-valued").foreground(Working(light_label)),
         ))
         .background(Material::Regular);
-        let leaf = waterui_apple::dispatch::render(AnyView::new(content), &env);
+        let leaf = waterui_apple::dispatch::render(AnyView::new(content), &env, mtm());
 
         let mut found = Vec::new();
         labels(leaf.view(), &mut found, false);
@@ -3205,13 +4131,13 @@ mod material_vibrancy {
         let (env, theme) = window_environment(mtm());
         refresh_theme(&theme, cocoa_ui::ColorScheme::Light);
         let content = vstack((
-            text("Now Playing").bold(),
+            text("Now Playing").bold(true),
             text("muted").muted(),
             text("explicit").foreground(Color::srgb(200, 30, 30)),
         ))
         .padding()
         .background(Glass::regular());
-        let leaf = waterui_apple::dispatch::render(AnyView::new(content), &env);
+        let leaf = waterui_apple::dispatch::render(AnyView::new(content), &env, mtm());
 
         let mut found = Vec::new();
         glass_labels(leaf.view(), &mut found, false);
@@ -3418,6 +4344,7 @@ mod material_reduce_transparency {
         let leaf = waterui_apple::dispatch::render(
             AnyView::new(vstack((text("default"),)).padding()),
             &env,
+            mtm,
         );
         container.add_subview(leaf.view());
         let leaf_view = view::retain_base(leaf.view());
@@ -3453,8 +4380,8 @@ mod material_reduce_transparency {
 }
 
 /// GPU-surface ownership regression coverage (#1725): a real mounted
-/// `SceneView` — production `build_surface`, `SurfaceState`,
-/// `SceneRenderer`/`SceneEngine` — driven through the capturable
+/// `GpuView` — production `build_surface_parts`, `SurfaceState`,
+/// `GpuContentRenderer` — driven through the capturable
 /// sequence, the publication wait and the readiness contract. Event
 /// orderings the GPU's own timing cannot pin down are delivered by
 /// calling the production settle bodies directly in the order under
@@ -3465,14 +4392,14 @@ mod gpu_surface {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    use libtest_mimic::Trial;
+    use libtest_mimic::{Failed, Trial};
     use waterui_apple::native_test_support::ErrorLog;
-    use waterui_apple::native_test_support::gpu_surface::MountedSceneSurface;
+    use waterui_apple::native_test_support::gpu_surface::MountedGpuSurface;
 
     use super::mtm;
 
     fn an_owed_first_frame_pauses_when_hidden() -> Result<(), libtest_mimic::Failed> {
-        let mounted = pollster::block_on(MountedSceneSurface::mount(mtm()))
+        let mounted = pollster::block_on(MountedGpuSurface::mount(mtm()))
             .map_err(|error| format!("mount: {error}"))?;
         mounted.ensure_attached();
         let _ready = mounted.readiness_probe();
@@ -3535,28 +4462,35 @@ mod gpu_surface {
                 a_scope_end_beyond_the_orphaned_count_still_panics,
             ),
             Trial::test(
+                "gpu_surface::a_failure_inside_a_capture_scope_wakes_the_capture",
+                a_failure_inside_a_capture_scope_wakes_the_capture,
+            ),
+            Trial::test(
                 "gpu_surface::a_failed_child_answers_the_terminal_capture_outcome_once",
                 a_failed_child_answers_the_terminal_capture_outcome_once,
             ),
             Trial::test(
-                "gpu_surface::a_failed_batch_settles_its_requester_once",
-                a_failed_batch_settles_its_requester_once,
+                "gpu_surface::a_repeated_failure_on_the_same_generation_settles_once",
+                a_repeated_failure_on_the_same_generation_settles_once,
             ),
             Trial::test(
                 "gpu_surface::subpixel_extents_round_up_and_empty_bounds_detach",
                 subpixel_extents_round_up_and_empty_bounds_detach,
             ),
             Trial::test(
-                "gpu_surface::an_unwritten_production_drops_the_frame_unpresented",
-                an_unwritten_production_drops_the_frame_unpresented,
-            ),
-            Trial::test(
-                "gpu_surface::an_animating_scene_presents_its_frame",
-                an_animating_scene_presents_its_frame,
+                "gpu_surface::an_animating_gpu_surface_presents_its_frame",
+                an_animating_gpu_surface_presents_its_frame,
             ),
             Trial::test(
                 "gpu_surface::a_deferred_external_frame_requests_a_redraw",
                 a_deferred_external_frame_requests_a_redraw,
+            ),
+            Trial::test(
+                "gpu_surface::a_gpu_view_mounts_empty_without_a_runtime",
+                || {
+                    a_gpu_view_mounts_empty_without_a_runtime();
+                    Ok(())
+                },
             ),
             Trial::test(
                 "gpu_surface::view_render_answers_gpu_failure_over_a_failed_child",
@@ -3566,7 +4500,100 @@ mod gpu_surface {
                 "gpu_surface::view_render_succeeds_over_a_healthy_gpu_child",
                 view_render_succeeds_over_a_healthy_gpu_child,
             ),
+            Trial::test(
+                "gpu_surface::view_render_draws_controls_with_active_key_appearance",
+                view_render_draws_controls_with_active_key_appearance,
+            ),
+            Trial::test(
+                "gpu_surface::an_input_surface_is_told_its_size_once_before_its_first_frame_and_once_per_change",
+                an_input_surface_is_told_its_size_once_before_its_first_frame_and_once_per_change,
+            ),
         ]
+        .into_iter()
+        .chain(paint_mask_trials())
+        .collect()
+    }
+
+    fn paint_mask_trials() -> Vec<Trial> {
+        vec![
+            Trial::test(
+                "gpu_surface::gradient_filled_circle_renders_gradient_inside_circle",
+                gradient_filled_circle_renders_gradient_inside_circle,
+            ),
+            Trial::test(
+                "gpu_surface::gradient_masked_by_text_renders_gradient_glyphs_over_backdrop",
+                gradient_masked_by_text_renders_gradient_glyphs_over_backdrop,
+            ),
+            Trial::test(
+                "gpu_surface::solid_color_masked_by_circle_renders_red_circle_over_backdrop",
+                solid_color_masked_by_circle_renders_red_circle_over_backdrop,
+            ),
+            Trial::test(
+                "gpu_surface::gradient_stroked_circle_renders_gradient_ring_over_backdrop",
+                gradient_stroked_circle_renders_gradient_ring_over_backdrop,
+            ),
+            Trial::test(
+                "gpu_surface::border_shape_strokes_capsule_without_clipping_content",
+                border_shape_strokes_capsule_without_clipping_content,
+            ),
+        ]
+    }
+
+    /// A surface whose content takes input hears `Resize` once the surface
+    /// learns its bounds and scale — before any frame renders — and then
+    /// once per change of logical size, never again for a repeated layout.
+    pub fn an_input_surface_is_told_its_size_once_before_its_first_frame_and_once_per_change()
+    -> Result<(), libtest_mimic::Failed> {
+        use waterui_graphics::input::SurfaceInputEvent;
+
+        let mtm = mtm();
+        let (mounted, events) = pollster::block_on(MountedGpuSurface::mount_recording_input(mtm))
+            .map_err(|error| format!("a mounted input surface: {error}"))?;
+        mounted.ensure_fixture_window();
+        let scale = mounted
+            .backing_scale()
+            .expect("a windowed surface has a backing scale");
+
+        // The window placed the surface and the surface learned its scale:
+        // the content has been told, and nothing but a resize happened.
+        {
+            let events = events.borrow();
+            let Some(SurfaceInputEvent::Resize { scale: told, .. }) = events.first() else {
+                panic!("the content was not told its size before its first frame: {events:?}");
+            };
+            assert!((f64::from(*told) - scale).abs() < f64::EPSILON);
+            assert!(
+                events
+                    .iter()
+                    .all(|event| matches!(event, SurfaceInputEvent::Resize { .. })),
+                "only resizes are delivered without input: {events:?}"
+            );
+        }
+
+        let resizes = || {
+            events
+                .borrow()
+                .iter()
+                .filter_map(|event| match event {
+                    SurfaceInputEvent::Resize { size, .. } => Some((size.width, size.height)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = resizes().len();
+        mounted.set_view_frame(200.0, 100.0);
+        mounted.initialize_gpu();
+        mounted.initialize_gpu();
+        assert_eq!(
+            resizes()[before..],
+            [(200.0, 100.0)],
+            "a new size is told once, however often the surface is laid out"
+        );
+
+        mounted.set_view_frame(300.0, 100.0);
+        mounted.initialize_gpu();
+        assert_eq!(resizes()[before..], [(200.0, 100.0), (300.0, 100.0)]);
+        Ok(())
     }
 
     /// A typed frame-path failure settling on the owner resolves its
@@ -3580,8 +4607,8 @@ mod gpu_surface {
     /// rejection bound).
     pub fn failed_render_settles_readiness_once() -> Result<(), libtest_mimic::Failed> {
         let mtm = mtm();
-        let mounted = pollster::block_on(MountedSceneSurface::mount(mtm))
-            .map_err(|error| format!("a mounted SceneView surface: {error}"))?;
+        let mounted = pollster::block_on(MountedGpuSurface::mount(mtm))
+            .map_err(|error| format!("a mounted GpuView surface: {error}"))?;
         mounted.ensure_fixture_window();
         let probe = mounted.readiness_probe();
         mounted.settle_failure(mounted.current_generation());
@@ -3617,11 +4644,8 @@ mod gpu_surface {
     /// physical-device runs, where the link delivers.
     pub fn external_capture_submission_completes_ok() -> Result<(), libtest_mimic::Failed> {
         let mtm = mtm();
-        let mounted = pollster::block_on(MountedSceneSurface::mount(mtm))
-            .map_err(|error| format!("a mounted SceneView surface: {error}"))?;
-        mounted
-            .install_scene_renderer()
-            .map_err(|error| format!("the production renderer install: {error}"))?;
+        let mounted = pollster::block_on(MountedGpuSurface::mount(mtm))
+            .map_err(|error| format!("a mounted GpuView surface: {error}"))?;
         assert!(
             mounted.capture_external_once().is_ok(),
             "the live submission answers Ok through the shared validity contract"
@@ -3649,7 +4673,7 @@ mod gpu_surface {
             SubmissionFailed, submit_with_completion,
         };
         use waterui_apple::native_test_support::view_renderer::GpuRuntime;
-        use waterui_graphics::wgpu;
+        use waterui_graphics::gpu::wgpu;
 
         const THREADS: u32 = 1024 * 64;
         const SECONDS: f64 = 120.0;
@@ -3735,12 +4759,12 @@ mod gpu_surface {
     /// keeps refusing a first frame after it.
     pub fn failure_inside_a_capture_scope_still_balances() -> Result<(), libtest_mimic::Failed> {
         let mtm = mtm();
-        let mounted = pollster::block_on(MountedSceneSurface::mount(mtm))
-            .map_err(|error| format!("a mounted SceneView surface: {error}"))?;
+        let mounted = pollster::block_on(MountedGpuSurface::mount(mtm))
+            .map_err(|error| format!("a mounted GpuView surface: {error}"))?;
         mounted.ensure_attached();
         let probe = mounted.readiness_probe();
         mounted.begin_capture(Rc::new(|| {}));
-        mounted.route_failure(mounted.current_generation());
+        mounted.settle_failure(mounted.current_generation());
         assert!(
             mounted.pump_main(5.0, || !mounted.first_paint_participation()),
             "the routed settle lands inside the open scope"
@@ -3767,8 +4791,8 @@ mod gpu_surface {
     pub fn publication_park_inside_a_capture_scope_stays_balanced()
     -> Result<(), libtest_mimic::Failed> {
         let mtm = mtm();
-        let mounted = pollster::block_on(MountedSceneSurface::mount(mtm))
-            .map_err(|error| format!("a mounted SceneView surface: {error}"))?;
+        let mounted = pollster::block_on(MountedGpuSurface::mount(mtm))
+            .map_err(|error| format!("a mounted GpuView surface: {error}"))?;
         mounted.ensure_attached();
         mounted.begin_capture(Rc::new(|| {}));
         mounted.park_on(mounted.current_generation());
@@ -3794,8 +4818,8 @@ mod gpu_surface {
     pub fn capture_opening_over_a_parked_wait_stays_balanced() -> Result<(), libtest_mimic::Failed>
     {
         let mtm = mtm();
-        let mounted = pollster::block_on(MountedSceneSurface::mount(mtm))
-            .map_err(|error| format!("a mounted SceneView surface: {error}"))?;
+        let mounted = pollster::block_on(MountedGpuSurface::mount(mtm))
+            .map_err(|error| format!("a mounted GpuView surface: {error}"))?;
         mounted.ensure_attached();
         mounted.park_on(mounted.current_generation());
         mounted.begin_capture(Rc::new(|| {}));
@@ -3821,8 +4845,8 @@ mod gpu_surface {
     /// hold is untouched by the scope's open and close.
     pub fn capture_opening_over_a_failed_hold_balances() -> Result<(), libtest_mimic::Failed> {
         let mtm = mtm();
-        let mounted = pollster::block_on(MountedSceneSurface::mount(mtm))
-            .map_err(|error| format!("a mounted SceneView surface: {error}"))?;
+        let mounted = pollster::block_on(MountedGpuSurface::mount(mtm))
+            .map_err(|error| format!("a mounted GpuView surface: {error}"))?;
         mounted.ensure_fixture_window();
         mounted.settle_failure(mounted.current_generation());
         mounted.begin_capture(Rc::new(|| {}));
@@ -3849,8 +4873,8 @@ mod gpu_surface {
     /// the balance assert a live surface answers.
     pub fn a_scope_end_after_teardown_settles_quietly() -> Result<(), libtest_mimic::Failed> {
         let mtm = mtm();
-        let mounted = pollster::block_on(MountedSceneSurface::mount(mtm))
-            .map_err(|error| format!("a mounted SceneView surface: {error}"))?;
+        let mounted = pollster::block_on(MountedGpuSurface::mount(mtm))
+            .map_err(|error| format!("a mounted GpuView surface: {error}"))?;
         mounted.ensure_attached();
         mounted.begin_capture(Rc::new(|| {}));
         mounted.begin_capture(Rc::new(|| {}));
@@ -3867,8 +4891,8 @@ mod gpu_surface {
     pub fn a_teardown_inside_a_capture_scope_wakes_the_capture() -> Result<(), libtest_mimic::Failed>
     {
         let mtm = mtm();
-        let mounted = pollster::block_on(MountedSceneSurface::mount(mtm))
-            .map_err(|error| format!("a mounted SceneView surface: {error}"))?;
+        let mounted = pollster::block_on(MountedGpuSurface::mount(mtm))
+            .map_err(|error| format!("a mounted GpuView surface: {error}"))?;
         mounted.ensure_attached();
         let wakes = Rc::new(Cell::new(0_u32));
         mounted.begin_capture(Rc::new({
@@ -3885,14 +4909,46 @@ mod gpu_surface {
         Ok(())
     }
 
+    /// A failure settling inside an open capture scope wakes the
+    /// capture's redraw hook: a capture parked on a deferral this surface
+    /// answered earlier retries on it and reads the terminal outcome,
+    /// since the failed generation never issues another redraw.
+    pub fn a_failure_inside_a_capture_scope_wakes_the_capture() -> Result<(), libtest_mimic::Failed>
+    {
+        let mtm = mtm();
+        let mounted = pollster::block_on(MountedGpuSurface::mount(mtm))
+            .map_err(|error| format!("a mounted GpuView surface: {error}"))?;
+        mounted.ensure_attached();
+        let wakes = Rc::new(Cell::new(0_u32));
+        mounted.begin_capture(Rc::new({
+            let wakes = Rc::clone(&wakes);
+            move || wakes.set(wakes.get() + 1)
+        }));
+        let before = wakes.get();
+        mounted.settle_failure(mounted.current_generation());
+        assert!(
+            mounted.pump_main(5.0, || wakes.get() > before),
+            "the settled failure wakes the capture holding the scope"
+        );
+        assert!(
+            matches!(
+                mounted.render_capture_frame(64, 64),
+                Err(cocoa_ui::capture::CaptureError::Failed(_))
+            ),
+            "the woken capture's retry reads the terminal outcome"
+        );
+        mounted.end_capture(true);
+        Ok(())
+    }
+
     /// The orphaned count keeps the balance honest: an end beyond what
     /// teardown recorded is still the unbalanced scope the assert
     /// names, not a quiet drop.
     pub fn a_scope_end_beyond_the_orphaned_count_still_panics() -> Result<(), libtest_mimic::Failed>
     {
         let mtm = mtm();
-        let mounted = pollster::block_on(MountedSceneSurface::mount(mtm))
-            .map_err(|error| format!("a mounted SceneView surface: {error}"))?;
+        let mounted = pollster::block_on(MountedGpuSurface::mount(mtm))
+            .map_err(|error| format!("a mounted GpuView surface: {error}"))?;
         mounted.ensure_attached();
         mounted.begin_capture(Rc::new(|| {}));
         // One scope was open at teardown; the second late end is owed
@@ -3915,8 +4971,8 @@ mod gpu_surface {
     pub fn a_failed_child_answers_the_terminal_capture_outcome_once()
     -> Result<(), libtest_mimic::Failed> {
         let mtm = mtm();
-        let mounted = pollster::block_on(MountedSceneSurface::mount(mtm))
-            .map_err(|error| format!("a mounted SceneView surface: {error}"))?;
+        let mounted = pollster::block_on(MountedGpuSurface::mount(mtm))
+            .map_err(|error| format!("a mounted GpuView surface: {error}"))?;
         mounted.ensure_attached();
         mounted.begin_capture(Rc::new(|| {}));
         mounted.settle_failure(mounted.current_generation());
@@ -3931,7 +4987,7 @@ mod gpu_surface {
             matches!(
                 error.downcast_ref::<waterui_graphics::gpu::runtime::HostedLayerError>(),
                 Some(waterui_graphics::gpu::runtime::HostedLayerError::Surface(
-                    waterui_graphics::cherenkov::SurfaceError::TooLarge { .. }
+                    waterui_graphics::backend::cherenkov::SurfaceError::TooLarge { .. }
                 ))
             ),
             "the terminal outcome carries the settled typed failure: {error}"
@@ -3947,46 +5003,32 @@ mod gpu_surface {
     /// the requester's sink; it never runs `produce`. The routed settle
     /// is a no-op on the same generation — one failure log, one
     /// readiness resolution, and the `Failed` hold stands.
-    pub fn a_failed_batch_settles_its_requester_once() -> Result<(), libtest_mimic::Failed> {
+    pub fn a_repeated_failure_on_the_same_generation_settles_once()
+    -> Result<(), libtest_mimic::Failed> {
         let mtm = mtm();
-        let mounted = pollster::block_on(MountedSceneSurface::mount(mtm))
-            .map_err(|error| format!("a mounted SceneView surface: {error}"))?;
+        let mounted = pollster::block_on(MountedGpuSurface::mount(mtm))
+            .map_err(|error| format!("a mounted GpuView surface: {error}"))?;
         mounted.ensure_attached();
         let probe = mounted.readiness_probe();
         let (log, errors) = ErrorLog::new("waterui_apple::components::gpu_surface");
         let generation = mounted.current_generation();
-        let drained = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         tracing::subscriber::with_default(log, || {
-            // The requester's own `Err` arm — `produce`'s synchronous settle.
             mounted.settle_failure(generation);
-            // The routed copy the batch delivered back through the
-            // requester's own sink — must land as a no-op. A marker block
-            // queued behind it proves the drain: the main queue is FIFO.
-            mounted.route_failure(generation);
-            {
-                let drained = drained.clone();
-                cocoa_ui::main_queue::enqueue(move |_| {
-                    drained.store(true, std::sync::atomic::Ordering::SeqCst);
-                });
-            }
-            assert!(
-                mounted.pump_main(5.0, || drained.load(std::sync::atomic::Ordering::SeqCst)),
-                "the routed settle drains off the main queue"
-            );
+            mounted.settle_failure(generation);
         });
         assert_eq!(
             errors.load(std::sync::atomic::Ordering::SeqCst),
             1,
-            "the requester of a failed batch logs its settle exactly once"
+            "a repeated failure on the same generation logs once"
         );
         assert_eq!(
             probe.wakes(),
             1,
-            "the requester of a failed batch resolves readiness exactly once"
+            "a repeated failure on the same generation resolves readiness once"
         );
         assert!(
             !mounted.first_paint_participation(),
-            "the failed hold survives the routed copy"
+            "the failed hold survives a repeated settle"
         );
         Ok(())
     }
@@ -4000,8 +5042,8 @@ mod gpu_surface {
     pub fn subpixel_extents_round_up_and_empty_bounds_detach() -> Result<(), libtest_mimic::Failed>
     {
         let mtm = mtm();
-        let mounted = pollster::block_on(MountedSceneSurface::mount(mtm))
-            .map_err(|error| format!("a mounted SceneView surface: {error}"))?;
+        let mounted = pollster::block_on(MountedGpuSurface::mount(mtm))
+            .map_err(|error| format!("a mounted GpuView surface: {error}"))?;
         mounted.ensure_fixture_window();
         // 0.25 pt truncates to 0 device pixels at 1x, 2x and 3x alike —
         // only ceil-rounding produces a nonzero drawable.
@@ -4042,84 +5084,36 @@ mod gpu_surface {
     }
 
     /// An onscreen frame whose scene was invalidated after the batch —
-    /// `present` answers `Next::At` and the drawable target is never
-    /// written — is dropped unpresented and the frame re-owed, so the
-    /// recycled drawable never reaches the screen. The trial produces
-    /// the shared batch at the delivered timestamp from a sibling
-    /// surface on the same environment, invalidates the sibling's scene,
-    /// then issues a real drawable checked out of a standalone
-    /// `CAMetalLayer` (a link-bound layer forbids `nextDrawable`):
-    /// `render_drawable` itself runs the guard, and the bound
-    /// renderer's `wrote_target` report proves the guard saw the
-    /// unwritten frame.
+    /// the produced frame carries no content for it and the drawable
+    /// target is never written — is dropped unpresented and the frame
+    /// re-owed, so the recycled drawable never reaches the screen. The
+    /// trial produces the shared batch at the delivered timestamp from a
+    /// sibling surface on the same environment, invalidates the
+    /// sibling's scene, then issues a real drawable checked out of a
+    /// standalone `CAMetalLayer` (a link-bound layer forbids
+    /// `nextDrawable`): `render_drawable` itself runs the guard and
+    /// reports the drawable dropped unwritten.
     ///
-    /// The invalidation is what makes the order deterministic: the
-    /// sibling's link may or may not deliver a first-paint frame during
-    /// the window spin, but between `invalidate_scene` and
-    /// `deliver_frame` there is no run-loop turn for any queued work —
-    /// link delivery or redraw — to re-prepare the scene before the
-    /// guard reads it.
-    pub fn an_unwritten_production_drops_the_frame_unpresented() -> Result<(), libtest_mimic::Failed>
-    {
+    /// The order is deterministic: the attached surface first settles —
+    /// its renderer live and holding no frame, its link paused — so no
+    /// link delivery runs during the producer's frame, and between
+    /// `invalidate_scene` and the delivery there is no run-loop turn for
+    /// any queued work — link delivery or redraw — to re-prepare the
+    /// scene. The delivery's frame joins the batch already produced at
+    /// its timestamp, so it settles within the delivery itself.
+    pub fn an_animating_gpu_surface_presents_its_frame() -> Result<(), libtest_mimic::Failed> {
         let mtm = mtm();
-        let (producer, surface) = pollster::block_on(MountedSceneSurface::mount_pair(mtm))
-            .map_err(|error| format!("two mounted SceneView surfaces: {error}"))?;
-        producer
-            .install_scene_renderer()
-            .map_err(|error| format!("the producing surface's renderer: {error}"))?;
-        surface.set_view_frame(64.0, 64.0);
-        surface.ensure_attached();
-        assert_eq!(
-            surface.presenter_pixel_format(),
-            Some(surface.capture_pixel_format()),
-            "the presenter's layer carries the surface's declared presentation format"
-        );
-        let media_time = cocoa_ui::objc2_quartz_core::CACurrentMediaTime();
-        let target_time = surface.map_frame_time(media_time);
-        producer
-            .render_scene_frame_at(target_time)
-            .map_err(|error| format!("the producing surface's frame: {error}"))?;
-        surface.invalidate_scene();
-        assert!(
-            surface.deliver_frame(media_time),
-            "the standalone layer issued a drawable frame"
-        );
-        assert_eq!(
-            surface.wrote_target(target_time),
-            Some(false),
-            "the bound renderer reported the target unwritten"
-        );
-        assert!(
-            surface.frame_owed(),
-            "the unwritten frame stays owed for the next production"
-        );
-        Ok(())
-    }
-
-    /// A scene whose `build_scene` always answers `true` —
-    /// self-animating content — still produces the delivered
-    /// timestamp: the batch's `again` only schedules the next frame, so
-    /// the bound renderer reports the target written and the frame takes
-    /// the submit path instead of dropping unwritten and owed. The
-    /// drawable checked out of the standalone layer can mint no
-    /// receipt — the bound renderer's `wrote_target` report and the
-    /// cleared owed flag prove the frame was submitted for presentation.
-    pub fn an_animating_scene_presents_its_frame() -> Result<(), libtest_mimic::Failed> {
-        let mtm = mtm();
-        let surface = pollster::block_on(MountedSceneSurface::mount_animating(mtm))
-            .map_err(|error| format!("a mounted animating SceneView surface: {error}"))?;
+        let surface = pollster::block_on(MountedGpuSurface::mount_animating(mtm))
+            .map_err(|error| format!("a mounted animating GpuView surface: {error}"))?;
         surface.set_view_frame(64.0, 64.0);
         surface.ensure_attached();
         let media_time = cocoa_ui::objc2_quartz_core::CACurrentMediaTime();
-        let target_time = surface.map_frame_time(media_time);
+        let wrote = surface
+            .deliver_produced_frame(media_time)
+            .map_err(|error| format!("the delivered frame: {error}"))?;
         assert!(
-            surface.deliver_frame(media_time),
-            "the standalone layer issued a drawable frame"
-        );
-        assert_eq!(
-            surface.wrote_target(target_time),
-            Some(true),
-            "the animating scene's delivered frame wrote its target"
+            wrote,
+            "the animating GPU surface's delivered frame wrote its target"
         );
         assert!(
             !surface.frame_owed(),
@@ -4128,55 +5122,60 @@ mod gpu_surface {
         Ok(())
     }
 
-    /// `ViewRenderer::render` over a GPU child on a sealed-failure
-    /// generation resolves `Err(RenderError::Gpu(_))` — the Arc'd
-    /// `HostedLayerError` stays in `source()` — instead of hanging or
-    /// panicking: the central capture's terminal `Failed` arm answers
-    /// the typed outcome for a surface that can never produce a frame
-    /// on the failed context generation.
+    /// A GPU-backed view under an environment with no GPU runtime — the
+    /// device refused it at launch — mounts as an empty view of its
+    /// proposed size instead of panicking.
+    pub fn a_gpu_view_mounts_empty_without_a_runtime() {
+        use waterui_apple::dispatch;
+        use waterui_apple::native_test_support::gpu_surface::fixture_gpu_view;
+        use waterui_backend_core::{AnyView, Environment};
+        use waterui_core::layout::{ProposalSize, Size};
+
+        let mut env = Environment::new();
+        dispatch::install(&mut env);
+        let leaf = dispatch::render(AnyView::new(fixture_gpu_view()), &env, mtm());
+        let size = leaf
+            .layout()
+            .measure(ProposalSize::new(Some(120.0), Some(80.0)))
+            .size;
+        assert_eq!(
+            size,
+            Size::new(120.0, 80.0),
+            "the unavailable view takes the proposed size"
+        );
+        let unspecified = leaf.layout().measure(ProposalSize::UNSPECIFIED).size;
+        assert_eq!(
+            unspecified,
+            Size::zero(),
+            "an unspecified proposal measures zero"
+        );
+    }
+
     pub fn view_render_answers_gpu_failure_over_a_failed_child() -> Result<(), libtest_mimic::Failed>
     {
         use waterui_apple::dispatch;
-        use waterui_apple::native_test_support::gpu_surface::{fixture_env, fixture_scene_view};
-        use waterui_apple::native_test_support::view_renderer::{
-            GpuRuntime, HostedLayerError, install_service, scene_engine,
+        use waterui_apple::native_test_support::gpu_surface::{
+            fixture_env, fixture_failed_gpu_view,
         };
-        use waterui_backend_core::AnyView;
-        use waterui_core::view_renderer::{RenderError, RenderRequest, ViewRenderer};
-        use waterui_graphics::cherenkov::SurfaceError;
+        use waterui_apple::native_test_support::view_renderer::{
+            AppleBackend, GpuRuntime, HostedLayerError,
+        };
+        use waterui_backend_core::NativeBackend as _;
+        use waterui_capture::view_renderer::{RenderError, RenderRequest, ViewRenderer as _};
 
-        let (runtime, mut env) = pollster::block_on(async {
+        let mut env = pollster::block_on(async {
             let runtime = GpuRuntime::new().await.map_err(|error| error.to_string())?;
-            let env = fixture_env(runtime.clone());
-            Ok::<_, String>((runtime, env))
+            Ok::<_, String>(fixture_env(runtime))
         })
         .map_err(|error| format!("the fixture environment: {error}"))?;
         dispatch::install(&mut env);
-        install_service(&mut env);
 
-        // Seal the shared generation the rendered leaf's `SceneView`
-        // mounts on — the same typed carrier a real surface rejection
-        // produces.
-        let generation = scene_engine(&env)
-            .generation(&runtime, &runtime.context())
-            .map_err(|error| format!("the shared engine generation: {error}"))?;
-        let max = runtime.context().device().limits().max_texture_dimension_2d;
-        generation.seal_failure_for_test(HostedLayerError::Surface(SurfaceError::TooLarge {
-            width: u32::MAX,
-            height: u32::MAX,
-            max,
-        }));
-
-        let renderer = env
-            .get::<ViewRenderer>()
-            .ok_or("the installed ViewRenderer service")?;
-        // `block_on_main`, not `pollster`: the capture's completions
-        // land on `DispatchQueue::main()`, which only a turning run
-        // loop services.
+        let renderer = AppleBackend::new(super::mtm()).offscreen(&env);
         let Err(RenderError::Gpu(cause)) = waterui_apple::native_test_support::block_on_main(
             30.0,
-            renderer.render(
-                AnyView::new(fixture_scene_view()),
+            renderer.render_to_rgba(
+                fixture_failed_gpu_view(),
+                &env,
                 RenderRequest::new(
                     waterui_core::layout::Size::new(64.0, 64.0),
                     std::time::Duration::from_secs(10),
@@ -4187,8 +5186,6 @@ mod gpu_surface {
                 "a capture over the failed GPU child resolves Err(RenderError::Gpu)".into(),
             );
         };
-        // The Arc'd `HostedLayerError` must stay reachable down the
-        // `source()` chain through the `GpuSurfaceFailed` wrapper.
         let mut link: &dyn std::error::Error = &*cause;
         let reachable = loop {
             if let Some(HostedLayerError::Surface(..)) = link.downcast_ref::<HostedLayerError>() {
@@ -4206,17 +5203,12 @@ mod gpu_surface {
         Ok(())
     }
 
-    /// A windowless `ViewRenderer::render` over a healthy `SceneView`
-    /// resolves `Ok` with real pixels: the offscreen capture window
-    /// declares `DynamicRange::Standard` for the hosted subtree (the
-    /// render target is RGBA8), so the leaf's GPU surface resolves a
-    /// concrete range instead of panicking on the missing display.
     pub fn view_render_succeeds_over_a_healthy_gpu_child() -> Result<(), libtest_mimic::Failed> {
         use waterui_apple::dispatch;
-        use waterui_apple::native_test_support::gpu_surface::{fixture_env, fixture_scene_view};
-        use waterui_apple::native_test_support::view_renderer::{GpuRuntime, install_service};
-        use waterui_backend_core::AnyView;
-        use waterui_core::view_renderer::{RenderRequest, ViewRenderer};
+        use waterui_apple::native_test_support::gpu_surface::{fixture_env, fixture_gpu_view};
+        use waterui_apple::native_test_support::view_renderer::{AppleBackend, GpuRuntime};
+        use waterui_backend_core::NativeBackend as _;
+        use waterui_capture::view_renderer::{RenderRequest, ViewRenderer as _};
 
         let (_runtime, mut env) = pollster::block_on(async {
             let runtime = GpuRuntime::new().await.map_err(|error| error.to_string())?;
@@ -4225,15 +5217,13 @@ mod gpu_surface {
         })
         .map_err(|error| format!("the fixture environment: {error}"))?;
         dispatch::install(&mut env);
-        install_service(&mut env);
 
-        let renderer = env
-            .get::<ViewRenderer>()
-            .ok_or("the installed ViewRenderer service")?;
+        let renderer = AppleBackend::new(super::mtm()).offscreen(&env);
         let result = waterui_apple::native_test_support::block_on_main(
             30.0,
-            renderer.render(
-                AnyView::new(fixture_scene_view()),
+            renderer.render_to_rgba(
+                fixture_gpu_view(),
+                &env,
                 RenderRequest::new(
                     waterui_core::layout::Size::new(64.0, 64.0),
                     std::time::Duration::from_secs(10),
@@ -4272,6 +5262,442 @@ mod gpu_surface {
         Ok(())
     }
 
+    /// Offscreen `ViewRenderer::render_to_rgba` renders `AppKit` controls with
+    /// their active key-window appearance (accent blue) rather than inactive
+    /// gray even though the capture window is never ordered on screen.
+    pub fn view_render_draws_controls_with_active_key_appearance() -> Result<(), Failed> {
+        use std::time::Duration;
+
+        use cocoa_ui::ColorScheme;
+        use waterui::component::button::{ButtonStyle, button};
+        use waterui::component::progress::progress;
+        use waterui::component::toggle::{ToggleStyle, toggle};
+        use waterui::reactive::binding;
+        use waterui_apple::native_test_support::view_renderer::{AppleBackend, GpuRuntime};
+        use waterui_apple::native_test_support::{
+            block_on_main, install_gpu, refresh_theme, window_environment,
+        };
+        use waterui_backend_core::{AnyView, NativeBackend as _};
+        use waterui_capture::view_renderer::{RenderRequest, ViewRenderer as _};
+        use waterui_core::layout::Size;
+
+        let runtime = pollster::block_on(GpuRuntime::new())
+            .map_err(|error| format!("the GPU runtime: {error}"))?;
+        let (mut env, theme) = window_environment(mtm());
+        install_gpu(&mut env, runtime);
+        refresh_theme(&theme, ColorScheme::Light);
+
+        let renderer = AppleBackend::new(mtm()).offscreen(&env);
+        let request = RenderRequest::new(Size::new(160.0, 48.0), Duration::from_secs(10));
+
+        for (name, view) in [
+            (
+                "prominent_button",
+                AnyView::new(
+                    button("Action")
+                        .style(ButtonStyle::BorderedProminent)
+                        .action(|| {}),
+                ),
+            ),
+            (
+                "active_switch",
+                AnyView::new(toggle("", &binding(true)).style(ToggleStyle::Switch)),
+            ),
+            ("linear_progress", AnyView::new(progress(0.65_f64).linear())),
+        ] {
+            let result = block_on_main(30.0, renderer.render_to_rgba(view, &env, request))
+                .map_err(|error| format!("{name} render_to_rgba failed: {error}"))?;
+            let (texels, _) = result.rgba_data().as_chunks::<4>();
+            let active_blue = texels
+                .iter()
+                .filter(|&&[r, g, b, a]| a >= 200 && b >= 180 && g >= 80 && r <= 100)
+                .count();
+            assert!(
+                active_blue > 20,
+                "{name} must render with active accent blue texels in offscreen capture, got {active_blue}"
+            );
+        }
+        Ok(())
+    }
+
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    pub fn gradient_filled_circle_renders_gradient_inside_circle() -> Result<(), Failed> {
+        use std::time::Duration;
+
+        use cocoa_ui::ColorScheme;
+        use waterui::ViewExt as _;
+        use waterui::graphics::{Color, Gradient};
+        use waterui::layout::{Size, UnitPoint};
+        use waterui::shape::{Circle, ShapeExt as _};
+        use waterui_apple::native_test_support::view_renderer::{AppleBackend, GpuRuntime};
+        use waterui_apple::native_test_support::{
+            block_on_main, install_gpu, refresh_theme, window_environment,
+        };
+        use waterui_backend_core::NativeBackend as _;
+        use waterui_capture::view_renderer::{RenderRequest, ViewRenderer as _};
+        use waterui_layout::stack::zstack;
+
+        let runtime = pollster::block_on(GpuRuntime::new())
+            .map_err(|error| format!("the GPU runtime: {error}"))?;
+        let (mut env, theme) = window_environment(mtm());
+        install_gpu(&mut env, runtime);
+        refresh_theme(&theme, ColorScheme::Light);
+
+        let renderer = AppleBackend::new(mtm()).offscreen(&env);
+        let request = RenderRequest::new(Size::new(100.0, 100.0), Duration::from_secs(10));
+        let view = zstack((
+            Color::srgb(0, 180, 0),
+            Circle
+                .fill(Gradient::linear(
+                    [Color::srgb(255, 0, 0), Color::srgb(0, 0, 255)],
+                    UnitPoint::LEADING,
+                    UnitPoint::TRAILING,
+                ))
+                .size(100.0, 100.0),
+        ));
+
+        let result = block_on_main(30.0, renderer.render_to_rgba(view, &env, request))
+            .map_err(|error| format!("gradient circle render_to_rgba failed: {error}"))?;
+        let width = result.width() as usize;
+        let height = result.height() as usize;
+        let pixel = |fx: f64, fy: f64| -> [u8; 4] {
+            let x = ((width as f64) * fx).clamp(0.0, (width - 1) as f64) as usize;
+            let y = ((height as f64) * fy).clamp(0.0, (height - 1) as f64) as usize;
+            let offset = (y * width + x) * 4;
+            result.rgba_data()[offset..offset + 4].try_into().unwrap()
+        };
+
+        let corner = pixel(0.04, 0.04);
+        assert!(
+            corner[1] > 140
+                && corner[1] > corner[0].saturating_add(60)
+                && corner[1] > corner[2].saturating_add(60),
+            "corner outside circle must keep green backdrop, got {corner:?}"
+        );
+        let left = pixel(0.20, 0.50);
+        assert!(
+            left[0] > 150 && left[0] > left[2].saturating_add(60),
+            "left interior of gradient-filled circle must be red-dominant, got {left:?}"
+        );
+        let right = pixel(0.80, 0.50);
+        assert!(
+            right[2] > 150 && right[2] > right[0].saturating_add(60),
+            "right interior of gradient-filled circle must be blue-dominant, got {right:?}"
+        );
+        Ok(())
+    }
+
+    pub fn gradient_masked_by_text_renders_gradient_glyphs_over_backdrop() -> Result<(), Failed> {
+        use std::time::Duration;
+
+        use cocoa_ui::ColorScheme;
+        use waterui::ViewExt as _;
+        use waterui::component::text;
+        use waterui::graphics::{Color, Gradient};
+        use waterui::layout::{Size, UnitPoint};
+        use waterui_apple::native_test_support::view_renderer::{AppleBackend, GpuRuntime};
+        use waterui_apple::native_test_support::{
+            block_on_main, install_gpu, refresh_theme, window_environment,
+        };
+        use waterui_backend_core::NativeBackend as _;
+        use waterui_capture::view_renderer::{RenderRequest, ViewRenderer as _};
+        use waterui_layout::stack::zstack;
+
+        let runtime = pollster::block_on(GpuRuntime::new())
+            .map_err(|error| format!("the GPU runtime: {error}"))?;
+        let (mut env, theme) = window_environment(mtm());
+        install_gpu(&mut env, runtime);
+        refresh_theme(&theme, ColorScheme::Light);
+
+        let renderer = AppleBackend::new(mtm()).offscreen(&env);
+        let request = RenderRequest::new(Size::new(200.0, 80.0), Duration::from_secs(10));
+        let view = zstack((
+            Color::srgb(0, 180, 0),
+            Gradient::linear(
+                [Color::srgb(255, 0, 0), Color::srgb(0, 0, 255)],
+                UnitPoint::LEADING,
+                UnitPoint::TRAILING,
+            )
+            .size(200.0, 80.0)
+            .mask(text("MMMMMM").font_size(32.0).bold(true)),
+        ));
+
+        let result = block_on_main(30.0, renderer.render_to_rgba(view, &env, request))
+            .map_err(|error| format!("gradient masked text render_to_rgba failed: {error}"))?;
+        let w = result.width() as usize;
+        let h = result.height() as usize;
+        let pixel = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * w + x) * 4;
+            result.rgba_data()[i..i + 4].try_into().unwrap()
+        };
+
+        let corner = pixel((w / 25).max(1), (h / 20).max(1));
+        assert!(
+            corner[1] > 140
+                && corner[1] > corner[0].saturating_add(60)
+                && corner[1] > corner[2].saturating_add(60),
+            "corner outside masked text must keep green backdrop, got {corner:?}"
+        );
+
+        let mut left_red = 0_usize;
+        let mut right_blue = 0_usize;
+        for y in (h / 8)..(h * 7 / 8) {
+            for x in (w / 20)..(w / 2) {
+                let px = pixel(x, y);
+                if px[0] > 130
+                    && px[0] > px[1].saturating_add(30)
+                    && px[0] > px[2].saturating_add(30)
+                {
+                    left_red += 1;
+                }
+            }
+            for x in (w / 2)..(w * 19 / 20) {
+                let px = pixel(x, y);
+                if px[2] > 130
+                    && px[2] > px[1].saturating_add(30)
+                    && px[2] > px[0].saturating_add(30)
+                {
+                    right_blue += 1;
+                }
+            }
+        }
+
+        assert!(
+            left_red > 25,
+            "left half of gradient-masked text must contain red gradient glyph pixels, got {left_red}"
+        );
+        assert!(
+            right_blue > 25,
+            "right half of gradient-masked text must contain blue gradient glyph pixels, got {right_blue}"
+        );
+        Ok(())
+    }
+
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    pub fn solid_color_masked_by_circle_renders_red_circle_over_backdrop() -> Result<(), Failed> {
+        use std::time::Duration;
+
+        use cocoa_ui::ColorScheme;
+        use waterui::ViewExt as _;
+        use waterui::graphics::Color;
+        use waterui::layout::Size;
+        use waterui::shape::{Circle, ShapeExt as _};
+        use waterui_apple::native_test_support::view_renderer::{AppleBackend, GpuRuntime};
+        use waterui_apple::native_test_support::{
+            block_on_main, install_gpu, refresh_theme, window_environment,
+        };
+        use waterui_backend_core::NativeBackend as _;
+        use waterui_capture::view_renderer::{RenderRequest, ViewRenderer as _};
+        use waterui_layout::stack::zstack;
+
+        let runtime = pollster::block_on(GpuRuntime::new())
+            .map_err(|error| format!("the GPU runtime: {error}"))?;
+        let (mut env, theme) = window_environment(mtm());
+        install_gpu(&mut env, runtime);
+        refresh_theme(&theme, ColorScheme::Light);
+
+        let renderer = AppleBackend::new(mtm()).offscreen(&env);
+        let request = RenderRequest::new(Size::new(100.0, 100.0), Duration::from_secs(10));
+        let view = zstack((
+            Color::srgb(0, 180, 0),
+            Color::srgb(255, 0, 0)
+                .size(100.0, 100.0)
+                .mask(Circle.fill(Color::srgb(255, 255, 255))),
+        ));
+
+        let result = block_on_main(30.0, renderer.render_to_rgba(view, &env, request))
+            .map_err(|error| format!("circle mask render_to_rgba failed: {error}"))?;
+        let width = result.width() as usize;
+        let height = result.height() as usize;
+        let pixel = |fx: f64, fy: f64| -> [u8; 4] {
+            let x = ((width as f64) * fx).clamp(0.0, (width - 1) as f64) as usize;
+            let y = ((height as f64) * fy).clamp(0.0, (height - 1) as f64) as usize;
+            let offset = (y * width + x) * 4;
+            result.rgba_data()[offset..offset + 4].try_into().unwrap()
+        };
+
+        let corner = pixel(0.04, 0.04);
+        assert!(
+            corner[1] > 140
+                && corner[1] > corner[0].saturating_add(60)
+                && corner[1] > corner[2].saturating_add(60),
+            "corner outside circle mask must keep green backdrop, got {corner:?}"
+        );
+        let center = pixel(0.50, 0.50);
+        assert!(
+            center[0] > 180
+                && center[0] > center[1].saturating_add(80)
+                && center[0] > center[2].saturating_add(80),
+            "center inside circle mask must be red, got {center:?}"
+        );
+        Ok(())
+    }
+
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    pub fn gradient_stroked_circle_renders_gradient_ring_over_backdrop() -> Result<(), Failed> {
+        use std::time::Duration;
+
+        use cocoa_ui::ColorScheme;
+        use waterui::ViewExt as _;
+        use waterui::graphics::{Color, Gradient};
+        use waterui::layout::{Size, UnitPoint};
+        use waterui::shape::{Circle, ShapeExt as _};
+        use waterui_apple::native_test_support::view_renderer::{AppleBackend, GpuRuntime};
+        use waterui_apple::native_test_support::{
+            block_on_main, install_gpu, refresh_theme, window_environment,
+        };
+        use waterui_backend_core::NativeBackend as _;
+        use waterui_capture::view_renderer::{RenderRequest, ViewRenderer as _};
+        use waterui_layout::stack::zstack;
+
+        let runtime = pollster::block_on(GpuRuntime::new())
+            .map_err(|error| format!("the GPU runtime: {error}"))?;
+        let (mut env, theme) = window_environment(mtm());
+        install_gpu(&mut env, runtime);
+        refresh_theme(&theme, ColorScheme::Light);
+
+        let renderer = AppleBackend::new(mtm()).offscreen(&env);
+        let request = RenderRequest::new(Size::new(100.0, 100.0), Duration::from_secs(10));
+        let view = zstack((
+            Color::srgb(0, 180, 0),
+            Circle
+                .stroke(
+                    Gradient::linear(
+                        [Color::srgb(255, 0, 0), Color::srgb(0, 0, 255)],
+                        UnitPoint::LEADING,
+                        UnitPoint::TRAILING,
+                    ),
+                    10.0,
+                )
+                .size(100.0, 100.0),
+        ));
+
+        let result = block_on_main(30.0, renderer.render_to_rgba(view, &env, request))
+            .map_err(|error| format!("gradient stroked circle render_to_rgba failed: {error}"))?;
+        let width = result.width() as usize;
+        let height = result.height() as usize;
+        let pixel = |fx: f64, fy: f64| -> [u8; 4] {
+            let x = ((width as f64) * fx).clamp(0.0, (width - 1) as f64) as usize;
+            let y = ((height as f64) * fy).clamp(0.0, (height - 1) as f64) as usize;
+            let offset = (y * width + x) * 4;
+            result.rgba_data()[offset..offset + 4].try_into().unwrap()
+        };
+
+        let corner = pixel(0.04, 0.04);
+        assert!(
+            corner[1] > 140
+                && corner[1] > corner[0].saturating_add(60)
+                && corner[1] > corner[2].saturating_add(60),
+            "corner outside stroked circle must keep green backdrop, got {corner:?}"
+        );
+        let center = pixel(0.50, 0.50);
+        assert!(
+            center[1] > 140
+                && center[1] > center[0].saturating_add(60)
+                && center[1] > center[2].saturating_add(60),
+            "center inside stroked circle must keep green backdrop, got {center:?}"
+        );
+        let left_ring = pixel(0.05, 0.50);
+        assert!(
+            left_ring[0] > 140 && left_ring[0] > left_ring[2].saturating_add(50),
+            "left ring of gradient stroked circle must be red-dominant, got {left_ring:?}"
+        );
+        let right_ring = pixel(0.95, 0.50);
+        assert!(
+            right_ring[2] > 140 && right_ring[2] > right_ring[0].saturating_add(50),
+            "right ring of gradient stroked circle must be blue-dominant, got {right_ring:?}"
+        );
+        Ok(())
+    }
+
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    pub fn border_shape_strokes_capsule_without_clipping_content() -> Result<(), Failed> {
+        use std::time::Duration;
+
+        use cocoa_ui::ColorScheme;
+        use waterui::ViewExt as _;
+        use waterui::graphics::Color;
+        use waterui::layout::Size;
+        use waterui::shape::Capsule;
+        use waterui_apple::native_test_support::view_renderer::{AppleBackend, GpuRuntime};
+        use waterui_apple::native_test_support::{
+            block_on_main, install_gpu, refresh_theme, window_environment,
+        };
+        use waterui_backend_core::NativeBackend as _;
+        use waterui_capture::view_renderer::{RenderRequest, ViewRenderer as _};
+        use waterui_layout::stack::zstack;
+
+        let runtime = pollster::block_on(GpuRuntime::new())
+            .map_err(|error| format!("the GPU runtime: {error}"))?;
+        let (mut env, theme) = window_environment(mtm());
+        install_gpu(&mut env, runtime);
+        refresh_theme(&theme, ColorScheme::Light);
+
+        let renderer = AppleBackend::new(mtm()).offscreen(&env);
+        let request = RenderRequest::new(Size::new(160.0, 80.0), Duration::from_secs(10));
+        let view = zstack((
+            Color::srgb(0, 180, 0),
+            Color::srgb(240, 240, 240).size(160.0, 80.0).border_shape(
+                Capsule,
+                Color::srgb(220, 20, 20),
+                8.0,
+            ),
+        ));
+
+        let result = block_on_main(30.0, renderer.render_to_rgba(view, &env, request))
+            .map_err(|error| format!("capsule border render_to_rgba failed: {error}"))?;
+        let width = result.width() as usize;
+        let height = result.height() as usize;
+        let pixel = |fx: f64, fy: f64| -> [u8; 4] {
+            let x = ((width as f64) * fx).clamp(0.0, (width - 1) as f64) as usize;
+            let y = ((height as f64) * fy).clamp(0.0, (height - 1) as f64) as usize;
+            let offset = (y * width + x) * 4;
+            result.rgba_data()[offset..offset + 4].try_into().unwrap()
+        };
+
+        let top_rim = pixel(0.50, 0.05);
+        assert!(
+            top_rim[0] > 160
+                && top_rim[0] > top_rim[1].saturating_add(80)
+                && top_rim[0] > top_rim[2].saturating_add(80),
+            "top rim of capsule border must be red, got {top_rim:?}"
+        );
+        let left_rim = pixel(0.025, 0.50);
+        assert!(
+            left_rim[0] > 160
+                && left_rim[0] > left_rim[1].saturating_add(80)
+                && left_rim[0] > left_rim[2].saturating_add(80),
+            "left arc of capsule border must be red, got {left_rim:?}"
+        );
+        let center = pixel(0.50, 0.50);
+        assert!(
+            center[0] > 210 && center[1] > 210 && center[2] > 210,
+            "center must keep white content, got {center:?}"
+        );
+        let corner = pixel(0.025, 0.05);
+        assert!(
+            corner[0] > 210 && corner[1] > 210 && corner[2] > 210,
+            "capsule border must not clip rectangular content at corners, got {corner:?}"
+        );
+        Ok(())
+    }
+
     /// A deferred external frame replays through the open capture
     /// scope's own redraw notification: the production
     /// `defer_unwritten_external_frame` owes the frame and requests the
@@ -4280,8 +5706,8 @@ mod gpu_surface {
     /// unrelated invalidation.
     pub fn a_deferred_external_frame_requests_a_redraw() -> Result<(), libtest_mimic::Failed> {
         let mtm = mtm();
-        let mounted = pollster::block_on(MountedSceneSurface::mount(mtm))
-            .map_err(|error| format!("a mounted SceneView surface: {error}"))?;
+        let mounted = pollster::block_on(MountedGpuSurface::mount(mtm))
+            .map_err(|error| format!("a mounted GpuView surface: {error}"))?;
         mounted.ensure_attached();
         let redraws = Rc::new(std::cell::Cell::new(0_u32));
         mounted.begin_capture({
@@ -4306,7 +5732,7 @@ mod gpu_surface {
 
 /// Filtered-view settlement over a failed GPU-surface child: a real
 /// filtered leaf mounted through the production `build_filtered_parts`
-/// over a real `SceneView` child — the same `FilteredState`, capturable
+/// over a real `GpuView` child — the same `FilteredState`, capturable
 /// registration and link wiring a mount installs. After the child
 /// settles a typed failure, the carrier its own capturable answers a
 /// parent capture with — `CaptureError::Failed` — is fed through the
@@ -4317,7 +5743,7 @@ mod gpu_surface {
 /// generation publishes instead of retrying the failed one forever.
 #[cfg(all(target_os = "macos", feature = "native-test", feature = "gpu_surface"))]
 mod filtered {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
@@ -4326,17 +5752,14 @@ mod filtered {
     use cocoa_ui::objc2::rc::autoreleasepool;
     use libtest_mimic::Trial;
     use waterui_apple::native_test_support::ErrorLog;
-    use waterui_apple::native_test_support::filtered::MountedFilteredSurface;
+    use waterui_apple::native_test_support::filtered::{MountedFilteredSurface, ParentCapture};
     use waterui_apple::native_test_support::{MAIN_QUEUE_DEADLINE, pump_main_until};
     use waterui_graphics::gpu::runtime::HostedLayerError;
 
     use super::mtm;
 
     fn an_owed_first_frame_pauses_when_hidden() -> Result<(), libtest_mimic::Failed> {
-        // The gated setup keeps the link paused while the window orders in,
-        // so the real display link cannot take the owed first frame before
-        // the trial samples it.
-        let (mounted, gate) = pollster::block_on(MountedFilteredSurface::mount_gated(mtm()))
+        let mounted = pollster::block_on(MountedFilteredSurface::mount(mtm()))
             .map_err(|error| format!("mount: {error}"))?;
         mounted.ensure_attached();
         let _ready = mounted.readiness_probe();
@@ -4344,7 +5767,6 @@ mod filtered {
             mounted.link_paused(),
             "the pending effect setup holds the link"
         );
-        gate.release();
         // The setup's main-queue landing opens the link; the link's first
         // update is a later run-loop source, so the pump samples the open
         // link before any delivery.
@@ -4453,6 +5875,46 @@ mod filtered {
         Ok(())
     }
 
+    /// Runs parent captures to the first outcome that is not `Deferred`,
+    /// following the deferral protocol a production owner follows: a
+    /// deferred capture stays owed until the redraw contract wakes
+    /// `woken` — a wake that arrived before the answer counts, as the
+    /// filtered leaf's own `finish_captured_frame` treats it — and the
+    /// retry starts then. One deadline bounds the whole exchange, so a
+    /// deferral that is never woken, or that recurs forever, answers
+    /// `None`.
+    fn capture_through_deferrals(
+        parent: &ParentCapture,
+        woken: &Cell<bool>,
+    ) -> Option<Result<(), CaptureError>> {
+        woken.set(false);
+        let attempt = RefCell::new(parent.start());
+        let deferred = Cell::new(false);
+        let settled = RefCell::new(None);
+        pump_main_until(MAIN_QUEUE_DEADLINE, || {
+            if settled.borrow().is_some() {
+                return true;
+            }
+            if !deferred.get() {
+                let outcome = attempt.borrow().take();
+                match outcome {
+                    None => return false,
+                    Some(Err(CaptureError::Deferred)) => deferred.set(true),
+                    Some(outcome) => {
+                        *settled.borrow_mut() = Some(outcome);
+                        return true;
+                    }
+                }
+            }
+            if woken.replace(false) {
+                deferred.set(false);
+                *attempt.borrow_mut() = parent.start();
+            }
+            false
+        });
+        settled.into_inner()
+    }
+
     /// A parent capture that snapshots a filtered view while it has area,
     /// then submits after a layout pass collapsed it, completes with the
     /// view's region transparent — what the screen shows for a collapsed
@@ -4466,14 +5928,17 @@ mod filtered {
             pump_main_until(MAIN_QUEUE_DEADLINE, || filtered.frame_presented()),
             "the filtered view presents its first frame"
         );
-        let parent = filtered.parent_capture(|| {});
+        let woken = Rc::new(Cell::new(false));
+        let parent = filtered.parent_capture({
+            let woken = Rc::clone(&woken);
+            move || woken.set(true)
+        });
 
-        let control = parent.start();
-        assert!(
-            pump_main_until(MAIN_QUEUE_DEADLINE, || control.landed()),
-            "the control capture completes"
-        );
-        let outcome = control.take();
+        // The leaf renders its hidden GPU child afresh for each external
+        // render, so the control capture may legitimately defer until the
+        // child's frame lands; the collapsed capture below answers
+        // without the child and must land on its first attempt.
+        let outcome = capture_through_deferrals(&parent, &woken);
         assert!(
             matches!(outcome, Some(Ok(()))),
             "the control capture lands, got {outcome:?}"
@@ -4711,7 +6176,7 @@ mod filtered {
     /// read through the real `begin_capture` → `render_capture_frame` →
     /// `end_capture` scope.
     fn failed_child_carrier(
-        child: &waterui_apple::native_test_support::gpu_surface::MountedSceneSurface,
+        child: &waterui_apple::native_test_support::gpu_surface::MountedGpuSurface,
     ) -> Arc<dyn std::error::Error + Send + Sync> {
         child.begin_capture(Rc::new(|| {}));
         let outcome = child.render_capture_frame(64, 64);
@@ -4949,10 +6414,9 @@ mod capture_colour {
     /// `capture_view_rgba` — the `capture_rgba` path the issue's numbers
     /// came from — and must match under the oracle's same-pixels limits.
     pub fn a_capture_realized_identity_filter_preserves_colour() {
-        use waterui::graphics::filtrate::filters::Brightness;
-        use waterui::graphics::{AnyEffect, FilteredView, OutputSize, ParamGuards};
         use waterui::layout::{PinConstraints, PositionExt, absolute};
-        use waterui_backend_core::AnyView;
+        use waterui_graphics::backend::filtrate::filters::Brightness;
+        use waterui_graphics::backend::{AnyEffect, FilteredView, OutputSize, ParamGuards};
 
         let _mtm = mtm();
         let column_pin = |leading: f64| {
@@ -4963,7 +6427,7 @@ mod capture_colour {
                 .height(COLUMN_EDGE)
         };
         let filtered = FilteredView {
-            content: AnyView::new(column_subtree()),
+            content: column_subtree(),
             effect: AnyEffect::filter(Brightness(0.0_f32)),
             guards: ParamGuards::default(),
         }
@@ -5099,7 +6563,11 @@ mod capture_order {
     fn gpu_child() -> AnyView {
         use waterui::graphics::gradient::MeshGradient;
         use waterui::reactive::constant;
-        AnyView::new(MeshGradient::new(2, 2, constant(vec![CHILD; 4])))
+        AnyView::new(MeshGradient::new(
+            2,
+            2,
+            constant(vec![Color::new(Working(CHILD)); 4]),
+        ))
     }
 
     /// The GPU child's native stand-in: a [`CHILD`] colour view.
@@ -5200,12 +6668,12 @@ mod capture_order {
     /// (4,-12)–(196,148), so the column's top edge and rounded top-left
     /// corner cut it.
     pub fn a_clipped_scaled_gpu_child_keeps_its_place() {
-        use waterui::shape::RoundedRectangle;
+        use waterui::shape::{CornerRadius, RoundedRectangle};
         let column = |child| {
             layered(child)
                 .background(orange())
-                .scale(1.6, 1.6)
-                .clip(RoundedRectangle::new(0.2))
+                .scale(1.6)
+                .clip(RoundedRectangle::new(CornerRadius::fraction(0.2)))
         };
         assert_gpu_column_matches_native(column(native_child()), column(gpu_child()), 1);
     }
@@ -5217,14 +6685,14 @@ mod capture_order {
     /// outer capture composites the filter's output. The reference column
     /// is the same native column unfiltered.
     pub fn a_nested_filter_keeps_its_gpu_child_in_order() {
-        use waterui::graphics::filtrate::filters::Brightness;
-        use waterui::graphics::{AnyEffect, FilteredView, OutputSize, ParamGuards};
+        use waterui_graphics::backend::filtrate::filters::Brightness;
+        use waterui_graphics::backend::{AnyEffect, FilteredView, OutputSize, ParamGuards};
         let content = |child| layered(child).background(orange()).opacity(0.8);
         // The reference column is unfiltered: the identity chain
         // reproduces it (#3528), so only the GPU column runs the nested
         // capture — the filtered output is its one resolved surface.
         let filtered = FilteredView {
-            content: AnyView::new(content(gpu_child())),
+            content: content(gpu_child()),
             effect: AnyEffect::filter(Brightness(0.0_f32)),
             guards: ParamGuards::default(),
         }
@@ -5419,7 +6887,7 @@ mod safe_area {
     use cocoa_ui::{PlatformView, Retained, view};
     use objc2::runtime::AnyObject;
     use objc2::{MainThreadOnly, msg_send};
-    use waterui::component::list::{List, ListItem};
+    use waterui::component::list::List;
     use waterui::graphics::color::Srgb;
     use waterui::id::SelfId;
     use waterui::layout::safe_area::{EdgeSet, SafeAreaRegions};
@@ -6051,7 +7519,7 @@ mod safe_area {
     /// in two. (The `d6171eed2` bug shape: the field answered its own
     /// open offer, so the `hstack` claimed the whole band.)
     fn a_composer_hstack_keeps_its_intrinsic_height_under_the_keyboard() {
-        let draft = binding(Str::from(""));
+        let draft = binding::<Str>(Str::from(""));
         let mount = mount(conversation_panel(&draft));
 
         let field = find_view::<cocoa_ui::uikit::TextField>(&mount.host)
@@ -6250,7 +7718,7 @@ mod safe_area {
     /// keyboard contribution and stays zero, and the delta-write never
     /// rewrites another `contentInset.bottom` term.
     fn a_scroll_above_a_composer_keeps_a_zero_keyboard_inset() {
-        let draft = binding(Str::from(""));
+        let draft = binding::<Str>(Str::from(""));
         let mount = mount(conversation_panel(&draft));
         let surface = find_view::<ScrollView>(&mount.host).expect("scroll mounts a UIScrollView");
         let scroll_view = surface
@@ -6276,10 +7744,10 @@ mod safe_area {
     /// enclosing-surface role: the inner surface still computes its own
     /// keyboard inset and still clears a focused field.
     fn a_text_view_inside_the_tree_is_not_a_scroll_surface() {
-        let value = binding(Str::from(""));
+        let value = binding::<Str>(Str::from(""));
         let mount = mount(scroll(vstack((
             spacer().size(390.0, 560.0),
-            field("Message", &value).size(350.0, 44.0),
+            field("Message", &value).width(350.0).height(44.0),
             spacer().size(390.0, 380.0),
         ))));
         let surface = find_view::<ScrollView>(&mount.host).expect("scroll mounts a UIScrollView");
@@ -6368,10 +7836,10 @@ mod safe_area {
     /// only when the keyboard contribution itself changes — never
     /// because a content-offset change re-ran it.
     fn a_user_scroll_under_the_keyboard_is_not_undone_by_the_layout_pass() {
-        let value = binding(Str::from(""));
+        let value = binding::<Str>(Str::from(""));
         let mount = mount(scroll(vstack((
             spacer().size(390.0, 560.0),
-            field("Message", &value).size(350.0, 44.0),
+            field("Message", &value).width(350.0).height(44.0),
             spacer().size(390.0, 380.0),
         ))));
         show_keyboard(&mount);
@@ -6404,7 +7872,7 @@ mod safe_area {
     /// inset.
     fn nested_hosts_and_a_scroll_share_the_windows_keyboard_region() {
         for content_first in [true, false] {
-            let value = binding(Str::from(""));
+            let value = binding::<Str>(Str::from(""));
             let env = render_environment();
             let mount = mount_uikit_embedded(
                 mtm(),
@@ -6412,7 +7880,7 @@ mod safe_area {
                     "Form",
                     scroll(vstack((
                         spacer().size(390.0, 560.0),
-                        field("Message", &value).size(350.0, 44.0),
+                        field("Message", &value).width(350.0).height(44.0),
                         spacer().size(390.0, 380.0),
                     ))),
                 ))),
@@ -6717,7 +8185,7 @@ mod safe_area {
     /// unresolved contract on the real reads and feeds the resolved
     /// frame through the same function the read applies.
     fn a_stacks_only_window_seeds_its_region_and_replaces_above_the_band() {
-        let draft = binding(Str::from(""));
+        let draft = binding::<Str>(Str::from(""));
         // Stacks only — a spacer over a composer row; no scroll
         // surface anywhere in the tree.
         let mount = mount(vstack((
@@ -6785,12 +8253,12 @@ mod safe_area {
     /// — the window's one region object marked every reader and the
     /// re-entering views re-read it.
     fn a_page_pushed_over_the_keyboard_returns_keyboard_free() {
-        let value = binding(Str::from(""));
+        let value = binding::<Str>(Str::from(""));
         let mount = mount(NavigationStack::new(NavigationView::new(
             "Form",
             scroll(vstack((
                 spacer().size(390.0, 560.0),
-                field("Message", &value).size(350.0, 44.0),
+                field("Message", &value).width(350.0).height(44.0),
                 spacer().size(390.0, 380.0),
             )))
             .background(Color::new(Srgb::new(0.2, 0.4, 0.8))),
@@ -7203,10 +8671,10 @@ mod safe_area {
     /// content by the band; focusing a covered field scrolls the minimum
     /// distance that brings its frame clear of the keyboard region.
     fn a_scroll_surface_scrolls_the_focused_field_clear_of_the_keyboard() {
-        let value = binding(Str::from(""));
+        let value = binding::<Str>(Str::from(""));
         let mount = mount(scroll(vstack((
             spacer().size(390.0, 560.0),
-            field("Message", &value).size(350.0, 44.0),
+            field("Message", &value).width(350.0).height(44.0),
             spacer().size(390.0, 380.0),
         ))));
         show_keyboard(&mount);
@@ -7242,10 +8710,10 @@ mod safe_area {
     /// same minimum-scroll clearance against the deeper boundary — the
     /// field's frame lands on the new keyboard top on that frame.
     fn a_keyboard_inset_change_clears_the_field_on_that_frame() {
-        let value = binding(Str::from(""));
+        let value = binding::<Str>(Str::from(""));
         let mount = mount(scroll(vstack((
             spacer().size(390.0, 560.0),
-            field("Message", &value).size(350.0, 44.0),
+            field("Message", &value).width(350.0).height(44.0),
             spacer().size(390.0, 380.0),
         ))));
         show_keyboard(&mount);
@@ -7261,12 +8729,12 @@ mod safe_area {
     /// innermost surface that can, which is the outermost one here because
     /// the keyboard band sits below the inner surface's own frame.
     fn a_field_in_a_nested_scroll_is_cleared_once() {
-        let value = binding(Str::from(""));
+        let value = binding::<Str>(Str::from(""));
         let mount = mount(scroll(vstack((
             spacer().size(390.0, 430.0),
             scroll(vstack((
                 spacer().size(350.0, 120.0),
-                field("Nested", &value).size(350.0, 44.0),
+                field("Nested", &value).width(350.0).height(44.0),
                 spacer().size(350.0, 300.0),
             )))
             .size(350.0, 200.0),
@@ -7311,11 +8779,11 @@ mod safe_area {
     /// surface's own frame: a toolbar card under the scroll keeps the
     /// field clearing to the surface's bottom edge, not the keyboard's.
     fn a_focused_field_clears_to_the_surface_frame_above_a_toolbar() {
-        let value = binding(Str::from(""));
+        let value = binding::<Str>(Str::from(""));
         let mount = mount(vstack((
             scroll(vstack((
                 spacer().size(390.0, 560.0),
-                field("Message", &value).size(350.0, 44.0),
+                field("Message", &value).width(350.0).height(44.0),
                 spacer().size(390.0, 380.0),
             ))),
             card("toolbar").size(390.0, 56.0),
@@ -7334,15 +8802,15 @@ mod safe_area {
     /// A `List` is a scroll surface too: a focused row field scrolls
     /// clear of the keyboard and the `UITableView` carries the inset.
     fn a_list_row_field_scrolls_clear_of_the_keyboard() {
-        let value = binding(Str::from(""));
+        let value = binding::<Str>(Str::from(""));
         let field_row = 10usize;
         let mount = mount(List::for_each(
             (0..40).map(SelfId::new).collect::<Vec<_>>(),
             move |item| {
                 if *item == field_row {
-                    ListItem::new(AnyView::new(field("Notes", &value).size(350.0, 44.0)))
+                    waterui::OneOf2::A(field("Notes", &value).width(350.0).height(44.0))
                 } else {
-                    ListItem::new(text(format!("row-{}", *item)))
+                    waterui::OneOf2::B(text(format!("row-{}", *item)))
                 }
             },
         ));
@@ -7597,7 +9065,7 @@ mod safe_area {
         let selection = binding(0usize);
         let mount = mount(Tabs::new(
             &selection,
-            vec![Tab::container("Home", move || {
+            vec![Tab::new("Home", move || {
                 NavigationStack::new(
                     NavigationView::new(
                         "Home",
@@ -7657,21 +9125,21 @@ mod safe_area {
         let inner_selection = binding(0usize);
         let mount = mount(Tabs::new(
             &selection,
-            vec![
+            (
                 Tab::new("Outer", move || {
                     NavigationView::new(
                         "Outer",
                         vstack((
                             Tabs::new(
                                 &inner_selection,
-                                vec![
+                                (
                                     Tab::new("Inner A", move || {
                                         NavigationView::new("A", text("a"))
                                     }),
                                     Tab::new("Inner B", move || {
                                         NavigationView::new("B", text("b"))
                                     }),
-                                ],
+                                ),
                             )
                             .size(390.0, 200.0),
                             card("below").a11y_id("below-inner"),
@@ -7680,7 +9148,7 @@ mod safe_area {
                     )
                 }),
                 Tab::new("Other", move || NavigationView::new("Other", text("other"))),
-            ],
+            ),
         ));
         // Two bars: the inner controller's inside its 200pt host and the
         // outer one docked at the window bottom — order them by where
@@ -7728,12 +9196,12 @@ mod safe_area {
     /// to the deeper boundary under the keyboard — chrome hosting does not
     /// change the scroll surface's contract.
     fn a_form_inside_navigation_content_clears_the_focused_field() {
-        let value = binding(Str::from(""));
+        let value = binding::<Str>(Str::from(""));
         let mount = mount(NavigationView::new(
             "Form",
             scroll(vstack((
                 spacer().size(390.0, 560.0),
-                field("Message", &value).size(350.0, 44.0),
+                field("Message", &value).width(350.0).height(44.0),
                 spacer().size(390.0, 380.0),
             ))),
         ));
@@ -7756,11 +9224,8 @@ mod owner_lifetimes {
     use std::rc::Rc;
 
     use waterui::Identifiable;
-    use waterui::component::lazy::Lazy;
     use waterui::prelude::*;
     use waterui::reactive::binding;
-    use waterui::reactive::collection::List as ReactiveList;
-    use waterui::views::ForEach;
     use waterui_core::layout::ProposalSize;
 
     use super::{HostView, Label, MainThreadMarker, PlatformView, Retained, leaf, mtm, resolve};
@@ -7811,7 +9276,7 @@ mod owner_lifetimes {
     /// tree holding every repaired owner class.
     fn hierarchy(
         track: &waterui::reactive::Binding<String>,
-        items: &ReactiveList<Row>,
+        items: &BindingList<Row>,
     ) -> impl View {
         let track = track.clone();
         let items = items.clone();
@@ -7819,7 +9284,7 @@ mod owner_lifetimes {
             hstack((text!("{track}"), spacer()))
                 .padding()
                 .size(320.0, 60.0),
-            Lazy::vstack(ForEach::new(items, |row: Row| {
+            scroll(VStack::for_each(items, |row: Row| {
                 text(format!("row {}", row.id))
             })),
         ))
@@ -7928,7 +9393,7 @@ mod owner_lifetimes {
         // afterwards names a real retainer, not a pooled autorelease.
         let mut env = resolve::env();
         let track = binding(String::from("first"));
-        let mut items = ReactiveList::from(vec![Row { id: 1 }, Row { id: 2 }]);
+        let mut items = BindingList::from(vec![Row { id: 1 }, Row { id: 2 }]);
         // The theme `Foreground` slot backs every unstyled chunk — the
         // `label_leaf` default watcher this fix touches. Reinstall it
         // from a binding the test keeps, so a live update is reachable.
@@ -7942,6 +9407,7 @@ mod owner_lifetimes {
             let leaf_inst = waterui_apple::dispatch::render(
                 waterui_backend_core::AnyView::new(hierarchy(&track, &items)),
                 &env,
+                mtm,
             );
             let (parent, mounted) = mount_hosted(mtm, leaf_inst);
             let _window = leaf::attach(mtm, &parent);
@@ -8004,6 +9470,7 @@ mod owner_lifetimes {
             let leaf_inst = waterui_apple::dispatch::render(
                 waterui_backend_core::AnyView::new(hierarchy(&track, &items)),
                 &env,
+                mtm,
             );
             assert!(
                 leaf_inst
@@ -8049,8 +9516,7 @@ mod owner_lifetimes {
         scroll
             .downcast_ref::<cocoa_ui::appkit::ScrollView>()
             .and_then(cocoa_ui::appkit::ScrollView::document_view)
-            .map(|document| cocoa_ui::view::subviews(&document))
-            .unwrap_or_default()
+            .map_or_default(|document| cocoa_ui::view::subviews(&document))
     }
 
     /// The `UIKit` scroll surface mounts the child on the scroll view
@@ -8125,6 +9591,7 @@ mod owner_lifetimes {
             let leaf_inst = waterui_apple::dispatch::render(
                 waterui_backend_core::AnyView::new(scroll(vstack((text!("top"), text!("bottom"))))),
                 &env,
+                mtm,
             );
             let (parent, mounted) = mount_hosted(mtm, leaf_inst);
             let _window = leaf::attach(mtm, &parent);
@@ -8180,6 +9647,7 @@ mod owner_lifetimes {
             let leaf_inst = waterui_apple::dispatch::render(
                 waterui_backend_core::AnyView::new(scroll(text!("body"))),
                 &env,
+                mtm,
             );
             let (parent, mounted) = mount_hosted(mtm, leaf_inst);
             let _window = leaf::attach(mtm, &parent);
@@ -8218,7 +9686,7 @@ mod owner_lifetimes {
 
 /// `ScrollController` requests against the kit's real scroll surfaces —
 /// the water-rs/waterui#1901 contract: a bare request jumps to its
-/// target, `Animation::Default` plays the platform's smooth scroll, an
+/// target, `Animation::DEFAULT` plays the platform's smooth scroll, an
 /// explicit animation moves the offset along its timing, and every
 /// flight lands where the jump would have. A request issued mid-flight
 /// takes over.
@@ -8363,7 +9831,7 @@ mod scroll {
     /// wall-clock animation: it does not jump, and it takes time to land.
     fn an_animation_scrolls_to_the_target(name: &'static str, animation: Animation) {
         let fixture = mounted();
-        let native = matches!(animation, Animation::Default);
+        let native = animation.is_default();
         let request = || {
             fixture
                 .controller
@@ -8729,7 +10197,7 @@ mod scroll {
 
         vstack((
             text("Interactive glass answers touch and hover with the platform's own effects.")
-                .size(15.0),
+                .font_size(15.0),
             spacer().size(100.0, 2000.0),
         ))
         .padding()
@@ -8841,13 +10309,126 @@ mod scroll {
         );
     }
 
+    /// An identity-keyed `ScrollController<Id>` drives a `ScrollView` over a
+    /// virtualized `VStack::for_each`: jumping to an unrealized deep item,
+    /// animating to another item, and scrolling immediately to a newly pushed
+    /// item all resolve by item identity.
+    fn an_identity_controller_scrolls_virtualized_vstack_by_id() {
+        #[cfg(target_os = "macos")]
+        use super::{appkit_input::present_first_frame, mtm};
+        use objc2::Message as _;
+        use waterui::id::Identifiable;
+        use waterui::layout::scroll::scroll;
+        use waterui::layout::stack::VStack;
+        use waterui::prelude::*;
+        use waterui_apple::native_test_support::render;
+
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+        struct EntryId(u64);
+
+        #[derive(Clone, PartialEq, Eq)]
+        struct Entry {
+            id: EntryId,
+            label: String,
+        }
+
+        impl Identifiable for Entry {
+            type Id = EntryId;
+
+            fn id(&self) -> Self::Id {
+                self.id
+            }
+        }
+
+        let mut items = BindingList::<Entry>::new();
+        let _ = items.replace(
+            (0..60_u64)
+                .map(|index| Entry {
+                    id: EntryId(1_000 + index * 7),
+                    label: format!("Item {index}"),
+                })
+                .collect(),
+        );
+        let controller = ScrollController::new(EntryId(0));
+        let offset = binding(Point::zero());
+        let leaf = render(
+            scroll(
+                VStack::for_each(items.clone(), |entry: Entry| {
+                    text(entry.label).size(240.0, 40.0)
+                })
+                .spacing(4.0),
+            )
+            .scroll_controller(&controller)
+            .report_offset(&offset),
+        );
+        let surface = leaf
+            .view()
+            .downcast_ref::<ScrollSurface>()
+            .expect("scroll renders the kit's scroll surface")
+            .retain();
+        let _window = mount_and_order_front(leaf.view());
+        surface.set_needs_layout();
+        surface.layout_if_needed();
+        #[cfg(target_os = "macos")]
+        present_first_frame(mtm(), leaf.view());
+
+        // Jump to item 25 (25 * (40 + 4) = 1100 pt).
+        controller.scroll_to(EntryId(1_000 + 25 * 7));
+        assert!(
+            (f64::from(offset.snapshot().y) - 1_100.0).abs() < 2.0,
+            "identity jump to item 25 must land near 1100.0, got {}",
+            offset.snapshot().y
+        );
+
+        // Animate back up to item 5 (5 * 44 = 220 pt).
+        controller.animate_to(
+            EntryId(1_000 + 5 * 7),
+            Animation::linear(Duration::from_millis(200)),
+        );
+        assert!(
+            surface.scroll_animation_in_flight(),
+            "identity animate_to must start a scroll flight"
+        );
+        let _ = pump_flight(
+            || surface.scroll_animation_in_flight(),
+            || f64::from(offset.snapshot().y),
+        );
+        assert!(
+            (f64::from(offset.snapshot().y) - 220.0).abs() < 2.0,
+            "identity animate_to item 5 must land near 220.0, got {}",
+            offset.snapshot().y
+        );
+
+        // Push a new item and immediately jump to its identity.
+        let appended = EntryId(99_999);
+        items.push(Entry {
+            id: appended,
+            label: String::from("Tail item"),
+        });
+        controller.scroll_to(appended);
+        let tail_position = controller
+            .position()
+            .snapshot()
+            .expect("position reported after tail jump");
+        assert!(
+            tail_position.at_end(),
+            "jumping to the appended tail item must land at_end: {tail_position:?}"
+        );
+    }
+
     /// The `scroll::` trials — one per animation case plus the takeover
     /// and clamp cases.
     pub fn trials() -> Vec<libtest_mimic::Trial> {
-        let mut named: Vec<(String, Box<dyn FnOnce() + Send>)> = vec![(
-            "scroll::a_bare_request_jumps_to_the_target".to_owned(),
-            Box::new(a_bare_request_jumps_to_the_target),
-        )];
+        let mut named: Vec<(String, Box<dyn FnOnce() + Send>)> = vec![
+            (
+                "scroll::a_bare_request_jumps_to_the_target".to_owned(),
+                Box::new(a_bare_request_jumps_to_the_target),
+            ),
+            (
+                "scroll::an_identity_controller_scrolls_virtualized_vstack_by_id".to_owned(),
+                Box::new(an_identity_controller_scrolls_virtualized_vstack_by_id),
+            ),
+        ];
         named.extend(animation_cases().into_iter().map(|(name, animation)| {
             let case: Box<dyn FnOnce() + Send> =
                 Box::new(move || an_animation_scrolls_to_the_target(name, animation));
@@ -8910,16 +10491,18 @@ mod scroll {
 
 /// `ScrollController<usize>` drives a row target into a mounted list:
 /// a bare request puts the row's top at the clip's top at once, an
-/// animated request lands on the same position — `Animation::Default`
+/// animated request lands on the same position — `Animation::DEFAULT`
 /// through the platform's animated row scroll, an explicit animation
 /// written to the model each frame-clock tick — and a request issued
 /// mid-flight takes over.
 mod list_scroll {
     use std::time::Duration;
 
+    use waterui::OneOf2;
     use waterui::ViewExt;
     use waterui::animation::Animation;
-    use waterui::component::list::ListItem;
+    use waterui::component::text::Text;
+    use waterui::layout::padding::Padding;
     use waterui::layout::scroll::ScrollController;
     use waterui::prelude::text;
     use waterui_apple::contract::NativeLeaf;
@@ -9006,14 +10589,17 @@ mod list_scroll {
         }
     }
 
+    /// A row of a list mixing plain and tall rows.
+    type MixedRow = OneOf2<Text, Padding<Text>>;
+
     /// A row taller than the rest — mixed heights keep the last row's
     /// offset an honest measure instead of a multiple of the first.
-    fn tall_row_item() -> ListItem {
-        ListItem::new(text("row").padding_with(24.0))
+    fn tall_row_item() -> Padding<Text> {
+        text("row").padding_with(24.0)
     }
 
     /// Mounts `rows` in a list driven by a fresh `usize` controller.
-    fn mounted_with(rows: Vec<fn() -> ListItem>) -> Fixture {
+    fn mounted_with<V: waterui::View>(rows: Vec<fn() -> V>) -> Fixture {
         let controller = ScrollController::new(0usize);
         let (leaf, table) = row_list(rows, &controller);
         let window = mount_and_order_front(leaf.view());
@@ -9035,7 +10621,7 @@ mod list_scroll {
 
     /// Mounts a uniform list.
     fn mounted() -> Fixture {
-        mounted_with(vec![row_item as fn() -> ListItem; ROWS])
+        mounted_with(vec![row_item as fn() -> Text; ROWS])
     }
 
     /// Mounts a list whose rows differ in height — every fourth row
@@ -9045,9 +10631,9 @@ mod list_scroll {
             (0..ROWS)
                 .map(|index| {
                     if index % 4 == 0 {
-                        tall_row_item as fn() -> ListItem
+                        (|| OneOf2::B(tall_row_item())) as fn() -> MixedRow
                     } else {
-                        row_item as fn() -> ListItem
+                        (|| OneOf2::A(row_item())) as fn() -> MixedRow
                     }
                 })
                 .collect(),
@@ -9073,7 +10659,7 @@ mod list_scroll {
     /// animation: it does not jump, and it takes time to land.
     fn an_animation_scrolls_the_row_to_the_top(name: &'static str, animation: Animation) {
         let fixture = mounted();
-        let native = matches!(animation, Animation::Default);
+        let native = animation.is_default();
         let request = || {
             fixture.controller.animate_to(TARGET, animation);
             assert!(
@@ -9117,8 +10703,8 @@ mod list_scroll {
     /// through intermediate offsets from there; `Default` is the
     /// platform's wall-clock animation from the approach row.
     fn a_far_animation_jumps_to_the_approach_row_first(name: &'static str, animation: Animation) {
-        let fixture = mounted_with(vec![row_item as fn() -> ListItem; APPROACH_LIST_ROWS]);
-        let native = matches!(animation, Animation::Default);
+        let fixture = mounted_with(vec![row_item as fn() -> Text; APPROACH_LIST_ROWS]);
+        let native = animation.is_default();
         let request = || {
             fixture
                 .controller
@@ -9174,10 +10760,7 @@ mod list_scroll {
     /// frame's write is clamped, so no sample passes the end as it
     /// stands at that frame, and the flight lands on it.
     fn an_overshooting_spring_toward_the_last_rows_never_passes_the_end() {
-        let spring = Animation::Spring {
-            stiffness: 300.0,
-            damping: 6.0,
-        };
+        let spring = Animation::spring(300.0, 6.0);
         let fixture = mounted_mixed_heights();
         fixture.controller.animate_to(ROWS - 1, spring.clone());
         let from = offset_y(&fixture);
@@ -9192,9 +10775,9 @@ mod list_scroll {
                     u64::try_from(ms).expect("the spring's duration fits u64 milliseconds"),
                 ))
             })
-            .fold(f32::MIN, f32::max);
+            .fold(f64::MIN, f64::max);
         assert!(
-            (f64::from(peak) - 1.0) * (end - from) > 1.0,
+            (peak - 1.0) * (end - from) > 1.0,
             "the spring must overshoot the end by more than a point unclamped: peak progress {peak} from {from} to {end}"
         );
         assert!(
@@ -9445,13 +11028,145 @@ mod list_scroll {
         );
     }
 
+    use waterui::id::Identifiable;
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+    struct MsgId(u64);
+
+    #[derive(Clone, PartialEq, Eq)]
+    struct Msg {
+        id: MsgId,
+        label: String,
+    }
+
+    impl Identifiable for Msg {
+        type Id = MsgId;
+
+        fn id(&self) -> Self::Id {
+            self.id
+        }
+    }
+
+    /// A `List::for_each` with a custom non-`usize` identity tracks items by
+    /// identity across earlier deletions and defers a scroll request issued
+    /// synchronously after appending a new item until the coalesced membership
+    /// flush lands.
+    fn custom_identity_scrolls_across_deletions_and_appends() {
+        #[cfg(target_os = "macos")]
+        use super::appkit_input::present_first_frame;
+        use super::mtm;
+        use objc2::Message as _;
+        use waterui::component::list::List;
+        use waterui::prelude::*;
+        use waterui_apple::native_test_support::{
+            MAIN_QUEUE_DEADLINE, drain_main_queue, pump_main_until, render,
+        };
+
+        let mut items = BindingList::<Msg>::new();
+        let _ = items.replace(
+            (0..80_u64)
+                .map(|index| Msg {
+                    id: MsgId(5_000 + index * 10),
+                    label: format!("Row {index}"),
+                })
+                .collect(),
+        );
+        let controller = ScrollController::new(MsgId(0));
+        let leaf = render(
+            List::for_each(items.clone(), |msg: Msg| text(msg.label))
+                .scroll_controller(&controller),
+        );
+        let table = leaf
+            .view()
+            .downcast_ref::<TableSurface>()
+            .expect("List renders the kit's table surface")
+            .retain();
+        let _window = mount_and_order_front(leaf.view());
+        table.layout_if_needed();
+        #[cfg(target_os = "macos")]
+        present_first_frame(mtm(), leaf.view());
+
+        let current_offset = || -> f64 {
+            #[cfg(target_os = "macos")]
+            {
+                table
+                    .table_view()
+                    .enclosingScrollView()
+                    .expect("the list table lives in its scroll view")
+                    .contentView()
+                    .bounds()
+                    .origin
+                    .y
+            }
+            #[cfg(target_os = "ios")]
+            {
+                table.contentOffset().y
+            }
+        };
+
+        let target = MsgId(5_000 + 40 * 10);
+        controller.scroll_to(target);
+        assert_offset_eq(
+            current_offset(),
+            list_row_top(&table, 40).y,
+            "identity jump to row 40 lands on row 40's top",
+        );
+
+        // Remove the first 10 items so `target` moves to row index 30.
+        let _ = items.replace(
+            (10..80_u64)
+                .map(|index| Msg {
+                    id: MsgId(5_000 + index * 10),
+                    label: format!("Row {index}"),
+                })
+                .collect(),
+        );
+        assert!(
+            drain_main_queue(mtm()),
+            "main queue must drain coalesced list membership update"
+        );
+        table.layout_if_needed();
+        controller.scroll_to(target);
+        assert_offset_eq(
+            current_offset(),
+            list_row_top(&table, 30).y,
+            "scrolling by the same identity after deleting 10 earlier rows lands on row 30",
+        );
+
+        // Append a new row and immediately scroll to its identity before the
+        // coalesced main-queue membership flush runs.
+        let pushed = MsgId(99_999);
+        items.push(Msg {
+            id: pushed,
+            label: String::from("Newly pushed row"),
+        });
+        controller.scroll_to(pushed);
+        assert!(
+            pump_main_until(MAIN_QUEUE_DEADLINE, || {
+                table.layout_if_needed();
+                controller
+                    .position()
+                    .snapshot()
+                    .is_some_and(|position| position.at_end())
+            }),
+            "deferred identity scroll to newly pushed row must land at_end: {:?}",
+            controller.position().snapshot()
+        );
+    }
+
     /// The `list_scroll::` trials — one per animation case plus the
     /// takeover and last-row cases.
     pub fn trials() -> Vec<libtest_mimic::Trial> {
-        let mut named: Vec<(String, Box<dyn FnOnce() + Send>)> = vec![(
-            "list_scroll::a_bare_request_scrolls_the_row_to_the_top".to_owned(),
-            Box::new(a_bare_request_scrolls_the_row_to_the_top),
-        )];
+        let mut named: Vec<(String, Box<dyn FnOnce() + Send>)> = vec![
+            (
+                "list_scroll::a_bare_request_scrolls_the_row_to_the_top".to_owned(),
+                Box::new(a_bare_request_scrolls_the_row_to_the_top),
+            ),
+            (
+                "list_scroll::custom_identity_scrolls_across_deletions_and_appends".to_owned(),
+                Box::new(custom_identity_scrolls_across_deletions_and_appends),
+            ),
+        ];
         named.extend(animation_cases().into_iter().map(|(name, animation)| {
             let case: Box<dyn FnOnce() + Send> =
                 Box::new(move || an_animation_scrolls_the_row_to_the_top(name, animation));
@@ -9541,15 +11256,15 @@ mod navigation {
     use waterui::component::toggle::toggle;
     use waterui::component::{ButtonStyle, button};
     use waterui::graphics::color::WorkingColor;
-    use waterui::icon::SystemIcon;
     use waterui::navigation::{
         NavigationStack, NavigationToolbar, NavigationToolbarItem, NavigationToolbarPlacement,
-        NavigationView, ToolbarItemIcon,
+        NavigationView,
     };
     use waterui::prelude::text;
     use waterui::reactive::{Signal as _, SignalExt as _, binding};
     use waterui::resolve::Resolvable as _;
     use waterui::theme::color::{Accent, Foreground};
+    use waterui_apple::SfSymbol;
     use waterui_apple::native_test_support::{MAIN_QUEUE_DEADLINE, pump_main_until};
 
     use super::{mtm, resolve};
@@ -9657,14 +11372,19 @@ mod navigation {
                     Ok(())
                 },
             ),
+            libtest_mimic::Trial::test(
+                "navigation::semantic_toolbar_item_respects_disabled_and_visible",
+                || {
+                    semantic_toolbar_item_respects_disabled_and_visible();
+                    Ok(())
+                },
+            ),
         ]
     }
 
     /// The bar item's title as a plain string.
     fn bar_item_title(item: &UIBarButtonItem) -> String {
-        item.title()
-            .map(|text| text.to_string())
-            .unwrap_or_default()
+        item.title().map_or_default(|text| text.to_string())
     }
 
     /// Toolbar context hides automatic titles without overriding explicit label style.
@@ -9672,7 +11392,8 @@ mod navigation {
         use waterui::component::label;
         use waterui_core::layout::ProposalSize;
 
-        let icon = || SystemIcon::new("plus");
+        let icon = || SfSymbol::PLUS;
+        let noop: fn() = || {};
         let icon_leaf = resolve::render(icon());
         let icon_width = f64::from(
             icon_leaf
@@ -9686,12 +11407,15 @@ mod navigation {
                 vec![
                     NavigationToolbarItem::new(
                         NavigationToolbarPlacement::TopBarLeading,
-                        button(label("").icon(icon())).style(ButtonStyle::Borderless),
+                        button(label("").icon(icon()))
+                            .style(ButtonStyle::Borderless)
+                            .action(noop),
                     ),
                     NavigationToolbarItem::new(
                         NavigationToolbarPlacement::TopBarTrailing,
                         button(label("Keep title").icon(icon()).title_and_icon())
-                            .style(ButtonStyle::Borderless),
+                            .style(ButtonStyle::Borderless)
+                            .action(noop),
                     ),
                 ],
             )),
@@ -9756,11 +11480,13 @@ mod navigation {
                             let drawn = drawn.clone();
                             move || ForegroundProbe(drawn.clone())
                         }))
-                        .style(ButtonStyle::Borderless),
+                        .style(ButtonStyle::Borderless)
+                        .action(|| {}),
                     )]),
                 ),
             )),
             &env,
+            mtm(),
         );
         let foreground = Foreground.resolve(&env).snapshot();
         assert_ne!(
@@ -9780,20 +11506,21 @@ mod navigation {
     /// whose configuration carries no title, which the bar draws as an empty
     /// capsule. Plain text beside it stays a hosted view.
     fn a_text_toolbar_button_draws_its_title() {
-        let title = binding(Str::from("Edit"));
+        let title = nami::Binding::container(Str::from("Edit"));
         let leaf = resolve::render(NavigationStack::new(
-            NavigationView::new("Inbox", text("root")).navigation_toolbar(NavigationToolbar::new(
-                vec![
-                    NavigationToolbarItem::new(
+            NavigationView::new("Inbox", text("root")).navigation_toolbar(
+                NavigationToolbar::default()
+                    .item(NavigationToolbarItem::new(
                         NavigationToolbarPlacement::TopBarLeading,
-                        button(waterui::text!("{title}")).style(ButtonStyle::Plain),
-                    ),
-                    NavigationToolbarItem::new(
+                        button(waterui::text!("{title}"))
+                            .style(ButtonStyle::Plain)
+                            .action(|| {}),
+                    ))
+                    .item(NavigationToolbarItem::new(
                         NavigationToolbarPlacement::TopBarTrailing,
                         text("12 unread"),
-                    ),
-                ],
-            )),
+                    )),
+            ),
         ));
         let nav =
             nav_controller_in(leaf.view()).expect("the stack mounts a UINavigationController");
@@ -9831,7 +11558,7 @@ mod navigation {
         use cocoa_ui::{Point, Rect};
         use waterui_core::layout::ProposalSize;
 
-        let leaf = resolve::render(SystemIcon::new("plus"));
+        let leaf = resolve::render(SfSymbol::PLUS);
         let measured = leaf.layout().measure(ProposalSize::UNSPECIFIED).size;
         let (width, height) = (f64::from(measured.width), f64::from(measured.height));
         view::set_frame(leaf.view(), Rect::new(0.0, 0.0, width, height));
@@ -9886,6 +11613,7 @@ mod navigation {
                     NavigationToolbarPlacement::TopBarLeading,
                     button("Save")
                         .style(ButtonStyle::Plain)
+                        .action(|| {})
                         .disabled(disabled.clone()),
                 )],
             )),
@@ -9913,13 +11641,14 @@ mod navigation {
     /// tracks the content button's `disabled` state.
     fn a_symbol_toolbar_item_follows_its_button_disabled_state() {
         let disabled = binding(true);
-        let mut item = NavigationToolbarItem::new(
+        let item = NavigationToolbarItem::new(
             NavigationToolbarPlacement::TopBarTrailing,
             button("Save")
                 .style(ButtonStyle::Plain)
+                .action(|| {})
                 .disabled(disabled.clone()),
-        );
-        item.set_icon(Some(ToolbarItemIcon::System(SystemIcon::new("checkmark"))));
+        )
+        .icon(SfSymbol::CHECKMARK);
         let leaf = resolve::render(NavigationStack::new(
             NavigationView::new("Inbox", text("root"))
                 .navigation_toolbar(NavigationToolbar::new(vec![item])),
@@ -9949,13 +11678,13 @@ mod navigation {
     fn a_checkbox_toolbar_item_follows_its_disabled_state() {
         let disabled = binding(true);
         let checked = binding(false);
-        let mut item = NavigationToolbarItem::new(
+        let item = NavigationToolbarItem::new(
             NavigationToolbarPlacement::TopBarTrailing,
             toggle("Done", &checked)
                 .checkbox()
                 .disabled(disabled.clone()),
-        );
-        item.set_icon(Some(ToolbarItemIcon::System(SystemIcon::new("checkmark"))));
+        )
+        .icon(SfSymbol::CHECKMARK);
         let leaf = resolve::render(NavigationStack::new(
             NavigationView::new("Inbox", text("root"))
                 .navigation_toolbar(NavigationToolbar::new(vec![item])),
@@ -9977,6 +11706,64 @@ mod navigation {
             trailing.isEnabled(),
             "the bar item follows the checkbox back to enabled"
         );
+    }
+
+    /// A semantic `NavigationToolbarItem::action` with `.disabled(...)` and
+    /// `.visible(...)` preserves its symbol image and accessibility label,
+    /// mirrors disabled state onto `UIBarButtonItem.enabled`, and removes the
+    /// item from the bar while hidden.
+    fn semantic_toolbar_item_respects_disabled_and_visible() {
+        use waterui::component::label;
+
+        let disabled = binding(true);
+        let visible = binding(true);
+        let item = NavigationToolbarItem::action(
+            NavigationToolbarPlacement::Confirmation,
+            label("Send").icon(SfSymbol::PAPERPLANE),
+            || {},
+        )
+        .disabled(disabled.clone())
+        .visible(visible.clone());
+        let leaf = resolve::render(NavigationStack::new(
+            NavigationView::new("Compose", text("root"))
+                .navigation_toolbar(NavigationToolbar::new(vec![item])),
+        ));
+        let nav =
+            nav_controller_in(leaf.view()).expect("the stack mounts a UINavigationController");
+        let top = nav.topViewController().expect("the stack has a root page");
+        let trailing = top
+            .navigationItem()
+            .rightBarButtonItems()
+            .expect("the visible semantic action is present")
+            .objectAtIndex(0);
+        assert!(
+            trailing.image().is_some(),
+            "the semantic action keeps its symbol image"
+        );
+        assert!(
+            !trailing.isEnabled(),
+            "the bar item starts disabled with the semantic disabled signal"
+        );
+        disabled.set(false);
+        assert!(
+            trailing.isEnabled(),
+            "the bar item re-enables when the disabled signal clears"
+        );
+        visible.set(false);
+        assert!(
+            top.navigationItem()
+                .rightBarButtonItems()
+                .is_none_or(|items| items.is_empty()),
+            "hiding the semantic item removes it from rightBarButtonItems"
+        );
+        visible.set(true);
+        let restored = top
+            .navigationItem()
+            .rightBarButtonItems()
+            .expect("showing the semantic item restores it")
+            .objectAtIndex(0);
+        assert!(restored.image().is_some());
+        assert!(restored.isEnabled());
     }
 
     /// The root page's intent is recorded in `set_page` while
@@ -10348,7 +12135,8 @@ mod webview {
     /// and the record of its loads.
     fn probed_view(origins: BridgeOrigins) -> (AnyWebViewHandle, Loads) {
         let initial: Url = "https://waterui.dev".parse().expect("parses");
-        let webview = waterui_apple::native_test_support::webview::controller(mtm()).open_with(
+        let webview = waterui_webview::open_webview_with(
+            &waterui_apple::native_test_support::webview::controller(mtm()),
             WebViewConfig::default()
                 .with_bridge_origins(OriginPolicy::new(origins, &initial))
                 .with_scripts(vec![UserScript::new(
@@ -10451,13 +12239,17 @@ mod webview {
 /// through the generic tree must stay bounded to the realized ones.
 #[cfg(target_os = "macos")]
 mod list_ax {
+    use cocoa_ui::appkit::ListTableView;
+    use cocoa_ui::objc2_app_kit::{NSButton, NSTableViewDataSource};
+    use cocoa_ui::{PlatformView, view};
     use objc2::msg_send;
     use objc2::runtime::AnyObject;
     use objc2_app_kit::{NSAccessibilityChildrenAttribute, NSTableView};
     use objc2_foundation::{NSArray, NSIndexSet};
-    use waterui::component::list::ListItem;
+    use waterui::component::text::Text;
+    use waterui::id::Identifiable;
     use waterui::layout::scroll::ScrollController;
-    use waterui_apple::native_test_support::{row_item, row_list};
+    use waterui_apple::native_test_support::{row_item, row_list, sectioned_row_list};
 
     use super::{AttachedWindow, Retained, leaf, mtm, trial_each};
 
@@ -10510,7 +12302,7 @@ mod list_ax {
 
     fn mounted() -> Fixture {
         let controller = ScrollController::new(0usize);
-        let (leaf, surface) = row_list(vec![row_item as fn() -> ListItem; ROWS], &controller);
+        let (leaf, surface) = row_list(vec![row_item as fn() -> Text; ROWS], &controller);
         let window = leaf::attach(mtm(), leaf.view());
         leaf.view().setNeedsLayout(true);
         leaf.view().layoutSubtreeIfNeeded();
@@ -10593,9 +12385,191 @@ mod list_ax {
         );
     }
 
+    /// A sectioned list's accessibility rows are its section bands and
+    /// content rows: the spacer row that carries the list's top gap below
+    /// a leading header reserves space and is no element.
+    fn a_sectioned_list_exposes_no_spacer_row() {
+        let (leaf, surface) = sectioned_row_list();
+        let _window = leaf::attach(mtm(), leaf.view());
+        leaf.view().setNeedsLayout(true);
+        leaf.view().layoutSubtreeIfNeeded();
+        let table = surface.table_view();
+        // Header, spacer, two rows, header, one row.
+        assert_eq!(table.numberOfRows(), 6);
+        // A window that never draws does not tile its table, so the rows
+        // are realized explicitly: the accessibility answers expose only
+        // realized rows, and the spacer must be left out even once it is.
+        for row in 0..table.numberOfRows() {
+            let _ = table.rowViewAtRow_makeIfNecessary(row, true);
+        }
+        assert_eq!(realized_rows(&table), 6, "every row is realized");
+        assert_eq!(
+            ax_rows(&table).count(),
+            5,
+            "accessibilityRows must hold the two bands and three rows, not the spacer"
+        );
+        assert!(
+            ax_children(&table).count() <= 5 + NON_ROW_CHILDREN,
+            "accessibilityChildren must not gain the spacer row"
+        );
+    }
+
+    #[derive(Clone, PartialEq, Eq)]
+    struct FilteredListEntry {
+        id: u64,
+        label: &'static str,
+        visible: bool,
+    }
+
+    impl Identifiable for FilteredListEntry {
+        type Id = u64;
+
+        fn id(&self) -> Self::Id {
+            self.id
+        }
+    }
+
+    fn find_list_table(root: &PlatformView) -> Option<Retained<ListTableView>> {
+        let mut stack = vec![view::retain_base(root)];
+        while let Some(current) = stack.pop() {
+            stack.extend(view::subviews(&current));
+            if let Ok(table) = current.downcast::<ListTableView>() {
+                return Some(table);
+            }
+        }
+        None
+    }
+
+    fn find_delete_button(root: &PlatformView) -> Option<Retained<NSButton>> {
+        let mut stack = vec![view::retain_base(root)];
+        while let Some(current) = stack.pop() {
+            stack.extend(view::subviews(&current));
+            if let Ok(button) = current.downcast::<NSButton>()
+                && button.title().to_string() == "Delete"
+            {
+                return Some(button);
+            }
+        }
+        None
+    }
+
+    /// `water-rs/waterui#4295`: a sectioned, mixed, filtered list on `AppKit`
+    /// renders no inline delete control or drag payload for static rows, and
+    /// deletes the intended item by identity from a filtered `ForEach` without
+    /// re-running the filter or tripping a re-entrant borrow.
+    fn sectioned_mixed_and_filtered_list_edits_by_identity() {
+        use waterui::component::list::{ForEachExt as _, List, ListDelete, ListMove, Section, row};
+        use waterui::prelude::text;
+        use waterui::reactive::collection::SignalCollection;
+        use waterui::reactive::{Binding, Signal as _, SignalExt as _};
+        use waterui::views::ForEach;
+
+        let entry = |id, label, visible| FilteredListEntry { id, label, visible };
+        let backing = Binding::container(vec![
+            entry(10, "Alpha", true),
+            entry(15, "Hidden-1", false),
+            entry(20, "Beta", true),
+            entry(25, "Hidden-2", false),
+            entry(30, "Gamma", true),
+        ]);
+        let filtered = SignalCollection::new(
+            backing
+                .map(|items| {
+                    items
+                        .into_iter()
+                        .filter(|item| item.visible)
+                        .collect::<Vec<_>>()
+                })
+                .computed(),
+        );
+        let delete_backing = backing.clone();
+        let move_backing = backing.clone();
+        let leaf = super::resolve::render(
+            List::content((
+                Section::new("Account").content(row("Plan", "Pro")),
+                Section::new("Items").content(
+                    ForEach::new(filtered, |entry: FilteredListEntry| text(entry.label))
+                        .on_delete(move |ListDelete(id): ListDelete<u64>| {
+                            delete_backing
+                                .get_mut()
+                                .retain(|candidate| candidate.id != id);
+                        })
+                        .on_move(move |ListMove(movement): ListMove<u64>| {
+                            let mut items = move_backing.get_mut();
+                            if let (Some(from), Some(to)) = (
+                                items.iter().position(|item| item.id == *movement.id()),
+                                items.iter().position(|item| item.id == *movement.target()),
+                            ) {
+                                let moved = items.remove(from);
+                                items.insert(to, moved);
+                            }
+                        }),
+                ),
+            ))
+            .editing(true),
+        );
+        let _window = leaf::attach(mtm(), leaf.view());
+        leaf.view().setNeedsLayout(true);
+        leaf.view().layoutSubtreeIfNeeded();
+
+        let surface = find_list_table(leaf.view()).expect("list mounts ListTableView");
+        let table = surface.table_view();
+        // Flat rows: 0 Header("Account"), 1 Spacer, 2 Row("Plan"),
+        //            3 Header("Items"), 4 Row("Alpha"), 5 Row("Beta"), 6 Row("Gamma").
+        assert_eq!(table.numberOfRows(), 7);
+        for row_idx in 0..table.numberOfRows() {
+            let _ = table.rowViewAtRow_makeIfNecessary(row_idx, true);
+        }
+
+        let static_row = table
+            .rowViewAtRow_makeIfNecessary(2, false)
+            .expect("static row realized");
+        assert!(
+            find_delete_button(&static_row).is_none(),
+            "static row must not show a Delete button unless asked for"
+        );
+        // SAFETY: `dataSource` is installed on the table and stays alive with `surface`.
+        let data_source = unsafe { table.dataSource() }.expect("table has data source");
+        assert!(
+            data_source
+                .tableView_pasteboardWriterForRow(&table, 2)
+                .is_none(),
+            "static row must not offer a drag payload"
+        );
+        assert!(
+            data_source
+                .tableView_pasteboardWriterForRow(&table, 4)
+                .is_some(),
+            "editable ForEach row must offer a drag payload"
+        );
+
+        let beta_row = table
+            .rowViewAtRow_makeIfNecessary(5, false)
+            .expect("Beta row realized");
+        let delete_button =
+            find_delete_button(&beta_row).expect("Beta row shows inline Delete button");
+        // SAFETY: `performClick:` runs the button's target-action on the main thread.
+        unsafe { delete_button.performClick(None) };
+
+        let remaining: Vec<u64> = backing.snapshot().iter().map(|entry| entry.id).collect();
+        assert_eq!(
+            remaining,
+            vec![10, 15, 25, 30],
+            "clicking Beta's Delete button must delete id 20 from the unfiltered backing Vec"
+        );
+    }
+
     /// The `list_ax::` trials.
     pub fn trials() -> Vec<libtest_mimic::Trial> {
         trial_each(vec![
+            (
+                "list_ax::a_sectioned_list_exposes_no_spacer_row".to_owned(),
+                Box::new(a_sectioned_list_exposes_no_spacer_row),
+            ),
+            (
+                "list_ax::sectioned_mixed_and_filtered_list_edits_by_identity".to_owned(),
+                Box::new(sectioned_mixed_and_filtered_list_edits_by_identity),
+            ),
             (
                 "list_ax::a_large_list_walk_materializes_no_rows".to_owned(),
                 Box::new(a_large_list_walk_materializes_no_rows),
@@ -10666,7 +12640,7 @@ mod gesture_ax {
         let pressed = Rc::new(Cell::new(0u32));
         let leaf = resolve::render({
             let pressed = Rc::clone(&pressed);
-            text("hold").on_long_press_gesture(500, move || {
+            text("hold").on_long_press(move || {
                 pressed.set(pressed.get() + 1);
             })
         });
@@ -10704,6 +12678,7 @@ mod gesture_ax {
 /// a union of its descendants.
 #[cfg(target_os = "macos")]
 mod a11y_frame {
+    use cocoa_ui::accessibility as a11y;
     use cocoa_ui::appkit::{ColorView, ImageView, ScrollView};
     use cocoa_ui::geometry::{EdgeInsets as KitInsets, MeasureProposal};
     use cocoa_ui::objc2::runtime::ProtocolObject;
@@ -10716,18 +12691,19 @@ mod a11y_frame {
     use waterui::Color;
     use waterui::ViewExt as _;
     use waterui::accessibility::AccessibilityGeometry;
-    use waterui::component::list::{List, ListItem};
+    use waterui::component::list::List;
     use waterui::component::toggle::Toggle;
     use waterui::graphics::color::Srgb;
-    use waterui::icon::SystemIcon;
     use waterui::layout::container::LazyContainer;
     use waterui::layout::padding::EdgeInsets;
     use waterui::layout::stack::HStackLayout;
     use waterui::prelude::{scroll, text};
     use waterui::reactive::binding;
     use waterui::views::ForEach;
+    use waterui_apple::SfSymbol;
     use waterui_apple::contract::NativeLeaf;
     use waterui_apple::dispatch;
+    use waterui_apple::native_test_support::pump_main_until;
     use waterui_backend_core::{AnyView, View};
     use waterui_core::layout::{LayoutDirection, Point, ProposalSize, Rect, Size};
 
@@ -10943,7 +12919,7 @@ mod a11y_frame {
     /// the symbol unscaled at the centre of that frame — its response — and
     /// announces that rectangle.
     fn an_image_draws_and_reports_its_response() {
-        let (leaf, _window) = attached(SystemIcon::new("star.fill").a11y_label("Favourite"));
+        let (leaf, _window) = attached(SfSymbol::STAR_FILL.a11y_label("Favourite"));
         let view = leaf.view();
         let image = view
             .downcast_ref::<ImageView>()
@@ -11073,7 +13049,7 @@ mod a11y_frame {
     /// width frame its field assigned.
     #[cfg(feature = "text_field")]
     fn a_text_field_label_sits_at_the_leading_edge() {
-        let value = binding(waterui::Str::from("typed"));
+        let value = binding::<waterui::Str>(waterui::Str::from("typed"));
         let (leaf, _window) = attached(waterui::component::text_field::TextField::new(
             "Name", &value,
         ));
@@ -11116,11 +13092,10 @@ mod a11y_frame {
     #[cfg(feature = "webview")]
     fn a_region_on_a_web_view_reports_the_named_region() {
         use cocoa_ui::web_kit::LeafWebView;
-        use waterui_apple::native_test_support::webview::controller;
-        use waterui_webview::WebViewConfig;
+        use waterui_webview::WebView;
 
         let region = Rect::new(Point::new(8.0, 12.0), Size::new(40.0, 24.0));
-        let page = controller(mtm()).open_with(WebViewConfig::default());
+        let page = WebView::open("about:blank");
         let (leaf, _window) = attached(
             page.a11y_label("Page")
                 .a11y_geometry(AccessibilityGeometry::Region(region)),
@@ -11158,7 +13133,7 @@ mod a11y_frame {
             "the region-named scroll surface",
         );
         let (list, _list_window) = attached(
-            AnyView::new(List::content((|| ListItem::new(text("Row")),)))
+            AnyView::new(List::content((|| text("Row"),)))
                 .a11y_geometry(AccessibilityGeometry::Region(region)),
         );
         assert_frame(
@@ -11220,7 +13195,7 @@ mod a11y_frame {
     /// and presents its first frame, so the table realizes its visible
     /// rows.
     fn mounted_list(list: AnyView, direction: LayoutDirection) -> (NativeLeaf, impl Sized) {
-        let leaf = dispatch::render(list, &resolve::env().extending(direction));
+        let leaf = dispatch::render(list, &resolve::env().extending(direction), mtm());
         let window = mount_and_order_front(leaf.view());
         present_first_frame(mtm(), leaf.view());
         view::layout_immediately(leaf.view());
@@ -11231,10 +13206,8 @@ mod a11y_frame {
     /// the leading edge of the row's content rect — the trailing edge in
     /// right-to-left — centred vertically, and the text draws there.
     fn assert_row_content_anchored(direction: LayoutDirection) {
-        let (leaf, _window) = mounted_list(
-            AnyView::new(List::content((|| ListItem::new(text("Row")),))),
-            direction,
-        );
+        let (leaf, _window) =
+            mounted_list(AnyView::new(List::content((|| text("Row"),))), direction);
         let (host, label) = text_host(leaf.view()).expect("the row mounts its text");
         let own = own_frame(&host);
         let reported = ax_frame(&host);
@@ -11298,12 +13271,12 @@ mod a11y_frame {
                     text(label).padding_with(EdgeInsets::new(4.0, INSET, 4.0, INSET))
                 };
                 if lazy {
-                    ListItem::new(AnyView::new(LazyContainer::new(
+                    AnyView::new(LazyContainer::new(
                         HStackLayout::default(),
                         ForEach::new(["Row"], padded),
-                    )))
+                    ))
                 } else {
-                    ListItem::new(AnyView::new(padded("Row")))
+                    AnyView::new(padded("Row"))
                 }
             },))),
             direction,
@@ -11395,26 +13368,28 @@ mod a11y_frame {
     fn a_gpu_surface_draws_in_its_response() {
         use cocoa_ui::appkit::surface_view::SurfaceView;
         use waterui_apple::native_test_support::{block_on_main, install_gpu, pump_main_until};
-        use waterui_graphics::gpu::{Context, Frame, GpuContent, GpuContentView, GpuRuntime};
-        use waterui_graphics::wgpu;
+        use waterui_graphics::gpu::wgpu;
+        use waterui_graphics::{Context, Frame, GpuContent, GpuRuntime, GpuView};
 
         /// A content of a fixed natural size that clears its frame.
         struct Clear;
 
         impl GpuContent for Clear {
+            type Params = ();
+
             fn setup(&mut self, _gpu: &Context<'_>) {}
 
             fn render(&mut self, frame: &mut Frame<'_>) {
                 let mut encoder =
                     frame
-                        .device
+                        .device()
                         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                             label: Some("a11y_frame gpu surface"),
                         });
                 drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("a11y_frame gpu surface"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: frame.view,
+                        view: frame.view(),
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
@@ -11427,7 +13402,7 @@ mod a11y_frame {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 }));
-                frame.queue.submit([encoder.finish()]);
+                frame.queue().submit([encoder.finish()]);
             }
 
             fn intrinsic_size(&self) -> Option<Size> {
@@ -11438,7 +13413,7 @@ mod a11y_frame {
         let mut env = resolve::env();
         let runtime = block_on_main(30.0, GpuRuntime::new()).expect("the harness has a GPU");
         install_gpu(&mut env, runtime);
-        let leaf = dispatch::render(AnyView::new(GpuContentView::new(Clear)), &env);
+        let leaf = dispatch::render(AnyView::new(GpuView::new(Clear)), &env, mtm());
         let _window = mount_and_order_front(leaf.view());
         view::layout_immediately(leaf.view());
         let view = leaf.view();
@@ -11500,6 +13475,37 @@ mod a11y_frame {
         );
     }
 
+    /// `.a11y_hidden` tracks a reactive boolean signal without rebuilding.
+    fn reactive_a11y_hidden_updates_accessibility_element() {
+        let hidden = binding(true);
+        let (leaf, _window) = attached(
+            text("Greeting")
+                .a11y_label("Greeting")
+                .a11y_hidden(hidden.clone()),
+        );
+        let view = leaf.view();
+        let is_ax_element = || {
+            let ax: &ProtocolObject<dyn NSAccessibility> = ProtocolObject::from_ref(view);
+            a11y::is_element(ax)
+        };
+        assert!(
+            !is_ax_element(),
+            "a view starting a11y_hidden(true) must not be an accessibility element"
+        );
+
+        hidden.set(false);
+        assert!(
+            pump_main_until(5.0, is_ax_element),
+            "a11y_hidden flipping false must restore the accessibility element"
+        );
+
+        hidden.set(true);
+        assert!(
+            pump_main_until(5.0, || !is_ax_element()),
+            "a11y_hidden flipping true must hide the accessibility element again"
+        );
+    }
+
     /// One `a11y_frame::` trial: its name inside the module and its body.
     fn case(name: &str, body: fn()) -> (String, Box<dyn FnOnce() + Send>) {
         (format!("a11y_frame::{name}"), Box::new(body))
@@ -11543,6 +13549,7 @@ mod a11y_frame {
             case!(a_list_row_places_its_content_at_the_leading_edge),
             case!(a_right_to_left_list_row_places_its_content_at_the_trailing_edge),
             case!(a_host_view_reports_its_committed_response),
+            case!(reactive_a11y_hidden_updates_accessibility_element),
         ];
         #[cfg(feature = "plain")]
         cases.push(case!(a_plain_label_draws_and_reports_its_response));
@@ -11580,15 +13587,16 @@ mod embedding {
     };
     use cocoa_ui::objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
     use cocoa_ui::{MainThreadMarker, Retained, view};
-    use waterui::app::App;
+    use waterui::app::{App, AppMenuBar, Windows};
     use waterui::component::menu::{Command, Menu, MenuItem};
     use waterui::component::text::Text;
     use waterui::graphics::color::ColorScheme;
+    use waterui::handler::ViewBuilder;
     use waterui::layout::container::FixedContainer;
-    use waterui::reactive::{Computed, binding};
+    use waterui::reactive::Computed;
     use waterui::regional;
     use waterui::text::font::ResolvedFont;
-    use waterui::window::WindowState;
+    use waterui::window::{Window, WindowContent};
     use waterui::{Environment, Signal};
 
     use crate::mtm;
@@ -11601,16 +13609,19 @@ mod embedding {
     }
 
     impl Embed {
-        fn new(host: &NSView, app: impl FnOnce(Environment) -> App) -> Self {
+        fn new<W: Windows, M: AppMenuBar>(
+            host: &NSView,
+            app: impl FnOnce(Environment) -> App<W, M>,
+        ) -> Self {
             Self::new_with_environment(host, None, app)
         }
 
         /// `environment` is the scoped host snapshot a `SwiftUI` host would
         /// declare; `None` mounts under the ambient platform.
-        fn new_with_environment(
+        fn new_with_environment<W: Windows, M: AppMenuBar>(
             host: &NSView,
             environment: Option<waterui_apple::embedding::HostEnvironment>,
-            app: impl FnOnce(Environment) -> App,
+            app: impl FnOnce(Environment) -> App<W, M>,
         ) -> Self {
             let runtime = Box::new(waterui_apple::embedding::Runtime::for_test());
             // SAFETY: `_runtime` keeps the runtime box alive past the mount's
@@ -11698,20 +13709,16 @@ mod embedding {
         let host_mask = native.styleMask();
 
         let embed = Embed::new(&host, |env| {
-            App::new_with_windows(
-                vec![waterui::window::Window::new(
-                    "Declared Title",
-                    binding(WindowState::Normal),
-                    || Text::new("embedded"),
-                )],
-                env,
-            )
-            .menu_bar(Menu::new(
-                "Embed",
-                vec![MenuItem::Command(
-                    Command::builder("DeclaredItem").action(|| {}),
-                )],
-            ))
+            use waterui::window::Window;
+
+            App::new(env)
+                .window(Window::new("Declared Title", || Text::new("embedded")))
+                .menu_bar(Menu::new(
+                    "Embed",
+                    vec![MenuItem::Command(
+                        Command::builder("DeclaredItem").action(|| {}),
+                    )],
+                ))
         });
 
         assert_eq!(native.title().to_string(), "Host Title");
@@ -11734,7 +13741,11 @@ mod embedding {
         // Detach and remount on the same host.
         drop(embed);
         assert_eq!(view::subviews(&host).len(), 0, "drop detaches the root");
-        let _remounted = Embed::new(&host, |env| App::new(|| Text::new("again"), env));
+        let _remounted = Embed::new(&host, |env| {
+            use waterui::window::Window;
+
+            App::new(env).window(Window::new("", || Text::new("again")))
+        });
         assert_eq!(view::subviews(&host).len(), 1);
         application.setMainMenu(saved_menu.as_deref());
     }
@@ -11755,12 +13766,14 @@ mod embedding {
         let capture = |slot: &Rc<RefCell<Option<Computed<ColorScheme>>>>| {
             let slot = Rc::clone(slot);
             move |env: Environment| {
+                use waterui::window::Window;
+
                 *slot.borrow_mut() = Some(
                     env.query::<ColorScheme, Computed<ColorScheme>>()
                         .cloned()
                         .expect("the mount installs a color scheme"),
                 );
-                App::new(|| Text::new("x"), env)
+                App::new(env).window(Window::new("", || Text::new("x")))
             }
         };
         let embed_a = Embed::new(&host_a, capture(&scheme_a));
@@ -11800,7 +13813,11 @@ mod embedding {
     pub fn the_embedded_root_follows_the_host_bounds_and_detaches_on_drop() {
         let mtm = mtm();
         let host = plain_view(mtm);
-        let embed = Embed::new(&host, |env| App::new(|| Text::new("x"), env));
+        let embed = Embed::new(&host, |env| {
+            use waterui::window::Window;
+
+            App::new(env).window(Window::new("", || Text::new("x")))
+        });
 
         let root = view::subviews(&host)
             .into_iter()
@@ -11818,6 +13835,66 @@ mod embedding {
         drop(embed);
         assert_eq!(view::subviews(&host).len(), 0);
         assert_eq!(host.frame().size, NSSize::new(300.0, 200.0));
+    }
+
+    /// An app that declares no root window is a contract violation: a debug
+    /// build panics, a release build mounts nothing and returns a null
+    /// handle that `drop`, `measure`, `update_visibility` and
+    /// `update_environment` all accept as a mount with no content.
+    pub fn an_app_without_a_root_window_mounts_nothing_and_every_entry_ignores_it() {
+        let mtm = mtm();
+        let host = plain_view(mtm);
+        let runtime = Box::new(waterui_apple::embedding::Runtime::for_test());
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: `runtime` outlives the call; `host` is a live view and the
+            // paths are NUL-terminated.
+            unsafe {
+                waterui_apple::embedding::mount(
+                    (&raw const *runtime).cast::<c_void>(),
+                    std::ptr::from_ref(&*host).cast_mut().cast(),
+                    c"/tmp/waterui-embed-test-assets".as_ptr(),
+                    c"/tmp/waterui-embed-test-fonts".as_ptr(),
+                    None,
+                    App::new,
+                )
+            }
+        }));
+        if cfg!(debug_assertions) {
+            let payload = outcome.expect_err("a debug build panics on the contract violation");
+            let message = payload.downcast_ref::<String>().map_or_else(
+                || {
+                    payload
+                        .downcast_ref::<&'static str>()
+                        .copied()
+                        .unwrap_or_default()
+                },
+                String::as_str,
+            );
+            assert!(
+                message.contains("must declare a root window"),
+                "the panic names the violation, got: {message}"
+            );
+            return;
+        }
+        let mount = outcome.expect("a release build reports the violation and continues");
+        assert!(mount.is_null(), "no root window mounts nothing");
+        assert_eq!(view::subviews(&host).len(), 0, "the host gains no content");
+        let mut out = [1.0f64; 2];
+        // SAFETY: a null mount is the documented no-content handle; `out` is a
+        // two-element f64.
+        unsafe {
+            waterui_apple::embedding::waterui_apple_measure(
+                mount,
+                10.0,
+                10.0,
+                true,
+                true,
+                out.as_mut_ptr(),
+            );
+            waterui_apple::embedding::waterui_apple_update_visibility(mount);
+            waterui_apple::embedding::waterui_apple_mount_drop(mount);
+        }
+        assert_eq!(out, [0.0, 0.0], "a null mount measures as zero");
     }
 
     /// TEST ONLY: synthetic host metrics — every style differs, so a
@@ -11860,6 +13937,25 @@ mod embedding {
     #[derive(Debug)]
     struct ProbeLayout {
         seen: Rc<RefCell<Vec<ProposalSize>>>,
+    }
+
+    /// The probe mount's window content: a container laid out by
+    /// [`ProbeLayout`].
+    struct ProbeContent {
+        seen: Rc<RefCell<Vec<ProposalSize>>>,
+    }
+
+    impl ViewBuilder for ProbeContent {
+        type Output = FixedContainer<(Text,)>;
+
+        fn build(&self) -> Self::Output {
+            FixedContainer::new(
+                ProbeLayout {
+                    seen: Rc::clone(&self.seen),
+                },
+                (Text::new("probe"),),
+            )
+        }
     }
     impl Layout for ProbeLayout {
         fn size_that_fits(&self, proposal: ProposalSize, _children: &[&dyn SubView]) -> Size {
@@ -11917,7 +14013,8 @@ mod embedding {
         fn app(
             &self,
             seen: Rc<RefCell<Vec<ProposalSize>>>,
-        ) -> impl FnOnce(Environment) -> App + use<> {
+        ) -> impl FnOnce(Environment) -> App<((), Window<WindowContent<ProbeContent>>)> + use<>
+        {
             let (bodies, scheme, fonts, direction, locale) = (
                 Rc::clone(&self.bodies),
                 Rc::clone(&self.scheme),
@@ -11947,17 +14044,7 @@ mod embedding {
                     &binding.snapshot()
                 );
                 *locale.borrow_mut() = Some(binding);
-                App::new(
-                    move || {
-                        FixedContainer::new(
-                            ProbeLayout {
-                                seen: Rc::clone(&seen),
-                            },
-                            (Text::new("probe"),),
-                        )
-                    },
-                    env,
-                )
+                App::new(env).window(Window::new("", ProbeContent { seen }))
             }
         }
         fn scheme_now(&self) -> ColorScheme {
@@ -12177,7 +14264,7 @@ mod embedding {
 /// The shared gesture contract end to end on `AppKit`: a completed
 /// gesture inserts the observed `Gesture` and its typed event —
 /// `TapEvent`, `RotationEvent`, `MagnificationEvent` — into the action's
-/// environment, so a `Use<T>` handler extracts the same value Hydrolysis
+/// environment, so a handler extracts the same value Hydrolysis
 /// reports for the same input. These cases cover the observer's
 /// state/getter mapping, not the OS's gesture recognition: they drive
 /// the installed `CocoaUiGestureTarget` with seeded recognizer subclasses
@@ -12196,14 +14283,13 @@ mod gesture_events {
         NSRotationGestureRecognizer,
     };
     use cocoa_ui::objc2_foundation::NSPoint;
-    use waterui::ViewExt as _;
-    use waterui::extract::Use;
-    use waterui::gesture::{Gesture, GesturePhase};
     use waterui::gesture::{
-        MagnificationEvent, MagnificationGesture, PointerButton, RotationEvent, RotationGesture,
-        TapEvent, TapGesture,
+        Gesture, GestureEvent, GesturePhase, MagnificationEvent, MagnificationGesture,
+        PointerButton, RotationEvent, RotationGesture, TapEvent, TapGesture,
     };
+    use waterui::layout::Point;
     use waterui::prelude::text;
+    use waterui::{State, ViewExt as _};
 
     use super::{resolve, trial_each};
 
@@ -12221,7 +14307,7 @@ mod gesture_events {
             let gestures = Rc::clone(&gestures);
             text("tap").gesture(
                 TapGesture::new(),
-                move |Use(event): Use<TapEvent>, Use(gesture): Use<Gesture>| {
+                move |event: TapEvent, State(gesture): State<Gesture>| {
                     taps.borrow_mut().push(event);
                     gestures.borrow_mut().push(gesture);
                 },
@@ -12251,7 +14337,7 @@ mod gesture_events {
                 assert_eq!(tap.button(), PointerButton::Primary);
                 assert_eq!(
                     tap.location(),
-                    waterui::gesture::GesturePoint::new(expected.0, expected.1),
+                    Point::new(expected.0, expected.1),
                     "the event names the activation point — the bounds-space center"
                 );
             }
@@ -12472,12 +14558,14 @@ mod gesture_events {
     /// second conversion (#2757, #3706).
     #[cfg(target_os = "macos")]
     fn a_rotation_gesture_reports_native_radians() {
+        use waterui::Angle;
+
         let rotations = Rc::new(RefCell::new(Vec::new()));
         let leaf = resolve::render({
             let rotations = Rc::clone(&rotations);
             text("rotate").gesture(
-                RotationGesture::new(0.0),
-                move |Use(e): Use<RotationEvent>| {
+                RotationGesture::new(Angle::ZERO),
+                move |e: RotationEvent| {
                     rotations.borrow_mut().push(e);
                 },
             )
@@ -12498,12 +14586,12 @@ mod gesture_events {
         let e = fire(NSGestureRecognizerState::Began, 0.0);
         assert_eq!(
             (e.phase(), e.angle(), e.velocity()),
-            (GesturePhase::Started, 0.0, 0.0)
+            (GesturePhase::Started, Angle::ZERO, 0.0)
         );
         let e = fire(NSGestureRecognizerState::Changed, 0.75);
         assert_eq!(e.phase(), GesturePhase::Updated);
         assert!(
-            (e.angle() + 0.75).abs() < 1e-6,
+            (e.angle().to_radians() + 0.75).abs() < 1e-6,
             "AppKit's counter-clockwise getter negates into the contract's clockwise angle, saw {}",
             e.angle()
         );
@@ -12513,20 +14601,20 @@ mod gesture_events {
             e.velocity()
         );
         let e = fire(NSGestureRecognizerState::Changed, 1.25);
-        assert!((e.angle() + 1.25).abs() < 1e-6);
+        assert!((e.angle().to_radians() + 1.25).abs() < 1e-6);
         let e = fire(NSGestureRecognizerState::Ended, 1.25);
         assert_eq!((e.phase(), e.velocity()), (GesturePhase::Ended, 0.0));
-        assert!((e.angle() + 1.25).abs() < 1e-6);
+        assert!((e.angle().to_radians() + 1.25).abs() < 1e-6);
 
         // A second gesture reseeds at zero; a negative update and a
         // cancel keep the last angle with zero velocity.
         let e = fire(NSGestureRecognizerState::Began, 0.0);
         assert_eq!(e.phase(), GesturePhase::Started);
         let e = fire(NSGestureRecognizerState::Changed, -0.5);
-        assert!((e.angle() - 0.5).abs() < 1e-6);
+        assert!((e.angle().to_radians() - 0.5).abs() < 1e-6);
         let e = fire(NSGestureRecognizerState::Cancelled, -0.5);
         assert_eq!((e.phase(), e.velocity()), (GesturePhase::Cancelled, 0.0));
-        assert!((e.angle() - 0.5).abs() < 1e-6);
+        assert!((e.angle().to_radians() - 0.5).abs() < 1e-6);
     }
 
     /// `AppKit`: `NSMagnificationGestureRecognizer.magnification` is the
@@ -12540,7 +14628,7 @@ mod gesture_events {
             let events = Rc::clone(&events);
             text("pinch").gesture(
                 MagnificationGesture::new(2.0),
-                move |Use(e): Use<MagnificationEvent>| {
+                move |e: MagnificationEvent| {
                     events.borrow_mut().push(e);
                 },
             )
@@ -12609,14 +14697,19 @@ mod gesture_events {
     /// recognizer targets (#2757).
     #[cfg(target_os = "macos")]
     fn a_then_gesture_forwards_after_the_first_completes() {
+        use waterui::Angle;
+
         let events = Rc::new(RefCell::new(Vec::new()));
         let gestures = Rc::new(RefCell::new(Vec::new()));
         let leaf = resolve::render({
             let events = Rc::clone(&events);
             let gestures = Rc::clone(&gestures);
             text("then").gesture(
-                Gesture::Tap(TapGesture::new()).then(RotationGesture::new(0.0)),
-                move |Use(event): Use<RotationEvent>, Use(gesture): Use<Gesture>| {
+                Gesture::Tap(TapGesture::new()).then(RotationGesture::new(Angle::ZERO)),
+                move |event: GestureEvent, State(gesture): State<Gesture>| {
+                    let GestureEvent::Rotation(event) = event else {
+                        panic!("expected RotationEvent from Then(Tap, Rotation), got {event:?}");
+                    };
                     events.borrow_mut().push(event);
                     gestures.borrow_mut().push(gesture);
                 },
@@ -12656,7 +14749,7 @@ mod gesture_events {
             };
             assert_eq!(event.phase(), GesturePhase::Started);
             assert!(
-                (event.angle() + 0.5).abs() < 1e-6,
+                (event.angle().to_radians() + 0.5).abs() < 1e-6,
                 "the Then forwards the rotation's clockwise angle, saw {}",
                 event.angle()
             );
@@ -12823,7 +14916,7 @@ mod text_selection {
 
     pub fn a_selection_menu_command_edits_the_live_selection() {
         let mtm = mtm();
-        let value = binding(Str::from("hé😀b"));
+        let value = binding::<Str>(Str::from("hé😀b"));
         let observed = Rc::new(RefCell::new((String::new(), 0usize, 0usize)));
         let optional_seen = Rc::new(RefCell::new(false));
 
@@ -12963,17 +15056,14 @@ mod transition {
     use waterui::animation::Animation;
     use waterui::component::Dynamic;
     use waterui::component::label::label;
-    use waterui::component::lazy::Lazy;
-    use waterui::prelude::{VStack, hstack, spacer, text, vstack};
-    use waterui::reactive::collection::List as ReactiveList;
-    use waterui::views::ForEach;
+    use waterui::prelude::{BindingList, VStack, hstack, scroll, spacer, text, vstack};
     use waterui_apple::contract::Mounted;
-    use waterui_apple::native_test_support::pump_main_until;
     use waterui_apple::native_test_support::transition::ManualTransitionClock;
+    use waterui_apple::native_test_support::{MAIN_QUEUE_DEADLINE, pump_main_until};
     use waterui_backend_core::AnyView;
     use waterui_core::Metadata;
     use waterui_core::metadata::Retain;
-    use waterui_core::transition::{PropertyTransition, Transition, TransitionSpec};
+    use waterui_structural_transition::{PropertyTransition, Transition, TransitionSpec};
 
     use cocoa_ui::objc2::rc::{Weak, autoreleasepool};
     use cocoa_ui::view;
@@ -13864,11 +15954,11 @@ mod transition {
         // tree in the caller's pool — without these pools the weak probe
         // could never see the release.
         autoreleasepool(|_| {
-            handler.set(Metadata::new(
+            handler.set(AnyView::new(Metadata::new(
                 Metadata::new(label("gone"), Retain::new(Died(Rc::clone(&died)))),
                 TransitionSpec::new(PropertyTransition::opacity())
                     .with_animation(Animation::linear(Duration::from_millis(60))),
-            ));
+            )));
         });
         let ghost_ptr: Cell<*const PlatformView> = Cell::new(std::ptr::null());
         let live_ptr: Cell<*const PlatformView> = Cell::new(std::ptr::null());
@@ -13879,7 +15969,7 @@ mod transition {
             Weak::new(&*subviews[0])
         });
 
-        autoreleasepool(|_| handler.set(label("here")));
+        autoreleasepool(|_| handler.set(AnyView::new(label("here"))));
         // The semantic boundary: the old leaf — its watchers, guards and
         // retained values — is dead immediately.
         assert!(died.get(), "the removed leaf's keepalive ended at removal");
@@ -14168,11 +16258,11 @@ mod transition {
             nested_view,
         ));
         let (handler, view) = Dynamic::new();
-        handler.set(Metadata::new(
+        handler.set(AnyView::new(Metadata::new(
             child,
             TransitionSpec::new(PropertyTransition::opacity())
                 .with_animation(Animation::linear(Duration::from_millis(60))),
-        ));
+        )));
         // Every kit call below runs in its own pool: the update path
         // autoreleases `subviews` arrays that retain the tree, and the weak
         // probe sees the release only once they drain.
@@ -14183,7 +16273,7 @@ mod transition {
             (mounted, window)
         });
         assert!(!d1.get() && !d2.get(), "the mounted child's Retains live");
-        autoreleasepool(|_| handler.set(label("after")));
+        autoreleasepool(|_| handler.set(AnyView::new(label("after"))));
         assert!(d1.get(), "the removed child's Retain dies at the swap");
         assert!(d2.get(), "the nested Dynamic's Retain dies at the swap");
         let weak: Weak<PlatformView> = autoreleasepool(|_| {
@@ -14215,15 +16305,15 @@ mod transition {
     pub fn opacity_composes_with_the_contents_own_opacity() {
         let _mtm = mtm();
         let (handler, view) = Dynamic::new();
-        handler.set(label("before"));
+        handler.set(AnyView::new(label("before")));
         let (leaf, clock) = super::resolve::render_on_manual_clock(view);
         let mounted = leaf.mount(&HostView::new(mtm(), cocoa_ui::Rect::ZERO));
         let window = super::mount_and_order_front(mounted.view());
-        handler.set(Metadata::new(
+        handler.set(AnyView::new(Metadata::new(
             label("coming").opacity(0.5),
             TransitionSpec::new(PropertyTransition::opacity())
                 .with_animation(Animation::linear(Duration::from_millis(60))),
-        ));
+        )));
         clock.advance(Duration::from_millis(30));
         autoreleasepool(|_| {
             let host = transition_host(&mounted);
@@ -14250,15 +16340,15 @@ mod transition {
     pub fn scale_composes_with_the_contents_own_scale() {
         let _mtm = mtm();
         let (handler, view) = Dynamic::new();
-        handler.set(label("before"));
+        handler.set(AnyView::new(label("before")));
         let (leaf, clock) = super::resolve::render_on_manual_clock(view);
         let mounted = leaf.mount(&HostView::new(mtm(), cocoa_ui::Rect::ZERO));
         let window = super::mount_and_order_front(mounted.view());
-        handler.set(Metadata::new(
-            label("coming").scale(0.5, 0.5),
+        handler.set(AnyView::new(Metadata::new(
+            label("coming").scale(0.5),
             TransitionSpec::new(PropertyTransition::scale(0.5))
                 .with_animation(Animation::linear(Duration::from_millis(60))),
-        ));
+        )));
         clock.advance(Duration::from_millis(30));
         autoreleasepool(|_| {
             let host = transition_host(&mounted);
@@ -14299,17 +16389,17 @@ mod transition {
     pub fn combined_transition_samples_every_frame() {
         let _mtm = mtm();
         let (handler, view) = Dynamic::new();
-        handler.set(label("before"));
+        handler.set(AnyView::new(label("before")));
         let (leaf, clock) = super::resolve::render_on_manual_clock(view);
         let mounted = leaf.mount(&HostView::new(mtm(), cocoa_ui::Rect::ZERO));
         let window = super::mount_and_order_front(mounted.view());
-        handler.set(Metadata::new(
+        handler.set(AnyView::new(Metadata::new(
             label("coming"),
             TransitionSpec::new(
                 PropertyTransition::opacity().combined(PropertyTransition::scale(0.5)),
             )
             .with_animation(Animation::linear(Duration::from_millis(120))),
-        ));
+        )));
         clock.advance(Duration::from_millis(60));
         autoreleasepool(|_| {
             let host = transition_host(&mounted);
@@ -14391,12 +16481,12 @@ mod transition {
         let (leaf, clock) = super::resolve::render_on_manual_clock(leaf_view);
         let mounted = leaf.mount(&HostView::new(mtm(), cocoa_ui::Rect::ZERO));
         let window = super::mount_and_order_front(mounted.view());
-        handler.set(Metadata::new(
+        handler.set(AnyView::new(Metadata::new(
             label("a"),
             TransitionSpec::new(PropertyTransition::scale(0.5))
                 .with_animation(Animation::linear(Duration::from_millis(60))),
-        ));
-        handler.set(label("b"));
+        )));
+        handler.set(AnyView::new(label("b")));
         clock.advance(Duration::from_millis(30));
         autoreleasepool(|_| {
             let host = transition_host(&mounted);
@@ -14443,15 +16533,15 @@ mod transition {
     pub fn zero_duration_removal_detaches_at_once() {
         let _mtm = mtm();
         let (handler, view) = Dynamic::new();
-        handler.set(Metadata::new(
+        handler.set(AnyView::new(Metadata::new(
             label("a"),
             TransitionSpec::new(PropertyTransition::opacity())
                 .with_animation(Animation::linear(Duration::ZERO)),
-        ));
+        )));
         let leaf = super::resolve::render(view);
         let mounted = leaf.mount(&HostView::new(mtm(), cocoa_ui::Rect::ZERO));
         let window = super::mount_and_order_front(mounted.view());
-        handler.set(label("b"));
+        handler.set(AnyView::new(label("b")));
         autoreleasepool(|_| {
             assert_eq!(
                 view::subviews(mounted.view()).len(),
@@ -14469,11 +16559,11 @@ mod transition {
     pub fn ghost_completion_does_not_need_the_site() {
         let _mtm = mtm();
         let (handler, view) = Dynamic::new();
-        handler.set(Metadata::new(
+        handler.set(AnyView::new(Metadata::new(
             label("a"),
             TransitionSpec::new(PropertyTransition::opacity())
                 .with_animation(Animation::linear(Duration::from_millis(60))),
-        ));
+        )));
         // Every kit call below runs in its own pool: the update path
         // autoreleases `subviews` arrays that retain the tree, and the weak
         // probe sees the release only once they drain.
@@ -14483,7 +16573,7 @@ mod transition {
             let window = super::mount_and_order_front(mounted.view());
             (mounted, window)
         });
-        autoreleasepool(|_| handler.set(label("b")));
+        autoreleasepool(|_| handler.set(AnyView::new(label("b"))));
         let weak: Weak<PlatformView> = autoreleasepool(|_| {
             let ghost = transition_host(&mounted);
             Weak::from(&ghost)
@@ -14497,15 +16587,15 @@ mod transition {
 
         // With the site live, the ghost completes through `on_complete`.
         let (handler2, view2) = Dynamic::new();
-        handler2.set(Metadata::new(
+        handler2.set(AnyView::new(Metadata::new(
             label("a"),
             TransitionSpec::new(PropertyTransition::opacity())
                 .with_animation(Animation::linear(Duration::from_millis(30))),
-        ));
+        )));
         let leaf2 = super::resolve::render(view2);
         let mounted2 = leaf2.mount(&HostView::new(mtm(), cocoa_ui::Rect::ZERO));
         let window2 = super::mount_and_order_front(mounted2.view());
-        handler2.set(label("b"));
+        handler2.set(AnyView::new(label("b")));
         autoreleasepool(|_| {
             let completed = pump_main_until(2.0, || view::subviews(mounted2.view()).len() == 1);
             assert!(completed, "the ghost completes through on_complete");
@@ -14574,7 +16664,7 @@ mod transition {
     }
 
     /// The host that directly owns the member views: `VStack::for_each`
-    /// wraps its container in an environment host and `Lazy::vstack`
+    /// wraps its container in an environment host and `scroll(VStack::for_each(..))`
     /// nests it in scroll chrome, so in both cases the container is the
     /// first descendant with more than two direct subviews.
     fn member_container(view: &PlatformView) -> Option<Retained<PlatformView>> {
@@ -14594,7 +16684,7 @@ mod transition {
     /// re-measures live members but never the ghost.
     pub fn collection_ghost_keeps_its_last_placement() {
         let _mtm = mtm();
-        let mut items = ReactiveList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
+        let mut items = BindingList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
         let leaf = super::resolve::render(VStack::for_each(items.clone(), |row: Row| {
             let height = match row.id % 3 {
                 0 => 20.0,
@@ -14669,7 +16759,7 @@ mod transition {
     /// ghost stays ahead of an insertion at the head, as in Hydrolysis.
     pub fn ghosts_rebase_across_later_edits() {
         let _mtm = mtm();
-        let mut items = ReactiveList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
+        let mut items = BindingList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
         // Only row 2 claims a transition — an anchor that ghosts would
         // make "first" ambiguous.
         let leaf = super::resolve::render(VStack::for_each(items.clone(), |row: Row| {
@@ -14736,7 +16826,7 @@ mod transition {
     /// completes on its own clock.
     pub fn reinsertion_creates_a_fresh_instance_beside_the_ghost() {
         let _mtm = mtm();
-        let mut items = ReactiveList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
+        let mut items = BindingList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
         let flags: DiedFlags = Rc::new(RefCell::new(Vec::new()));
         let leaf = super::resolve::render(VStack::for_each(items.clone(), {
             let flags = Rc::clone(&flags);
@@ -14808,8 +16898,8 @@ mod transition {
     pub fn unplaced_lazy_row_releases_immediately() {
         let _mtm = mtm();
         let rows: Vec<Row> = (0..40).map(|id| Row { id }).collect();
-        let mut items = ReactiveList::from(rows);
-        let leaf = super::resolve::render(Lazy::vstack(ForEach::new(items.clone(), |row: Row| {
+        let mut items = BindingList::from(rows);
+        let leaf = super::resolve::render(scroll(VStack::for_each(items.clone(), |row: Row| {
             Metadata::new(
                 hstack((text(format!("row {}", row.id)), spacer())).size(300.0, 30.0),
                 row_spec(),
@@ -14849,7 +16939,7 @@ mod transition {
         /// How far pixel alignment may move one member against another.
         const PIXEL: f64 = 0.5;
         let _mtm = mtm();
-        let mut items = ReactiveList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
+        let mut items = BindingList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
         // Only the middle row claims a transition.
         let leaf = super::resolve::render(VStack::for_each(items.clone(), |row: Row| {
             let height = match row.id {
@@ -14899,7 +16989,7 @@ mod transition {
     /// order, as the fixed path's `reconcile_subviews` keeps it.
     pub fn an_insert_before_existing_members_paints_in_item_order() {
         let _mtm = mtm();
-        let mut items = ReactiveList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
+        let mut items = BindingList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
         let leaf = super::resolve::render(VStack::for_each(items.clone(), |row: Row| {
             hstack((text(format!("row {}", row.id)), spacer())).size(200.0, 20.0)
         }));
@@ -15122,13 +17212,13 @@ mod transition {
 
     /// A single-selection list whose every row claims the row transition
     /// — fixed-height rows, so the frozen height is a real contract.
-    fn row_list(items: &ReactiveList<Row>) -> AnyView {
-        use waterui::component::list::{List, ListItem};
+    fn row_list(items: &BindingList<Row>) -> AnyView {
+        use waterui::component::list::List;
         use waterui::reactive::binding;
         AnyView::new(
             List::for_each(items.clone(), |row: Row| {
                 let content = hstack((text(format!("row {}", row.id)), spacer())).size(200.0, 44.0);
-                ListItem::new(Metadata::new(content, row_spec()))
+                Metadata::new(content, row_spec())
             })
             .selection(&binding(Option::<u64>::None)),
         )
@@ -15140,7 +17230,7 @@ mod transition {
     /// row's last measurement, and completion deletes the row.
     pub fn list_ghost_row_keeps_its_frozen_height() {
         let _mtm = mtm();
-        let mut items = ReactiveList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
+        let mut items = BindingList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
         let leaf = super::resolve::render(row_list(&items));
         let _window = super::mount_and_order_front(leaf.view());
         autoreleasepool(|_| view::layout_immediately(leaf.view()));
@@ -15171,7 +17261,7 @@ mod transition {
     /// accessibility tree.
     pub fn list_ghost_row_is_not_selectable_or_accessible() {
         let _mtm = mtm();
-        let mut items = ReactiveList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
+        let mut items = BindingList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
         let leaf = super::resolve::render(row_list(&items));
         let _window = super::mount_and_order_front(leaf.view());
         autoreleasepool(|_| view::layout_immediately(leaf.view()));
@@ -15203,7 +17293,7 @@ mod transition {
     /// own transition ramps the host alpha from the absent sample.
     pub fn list_claimed_insertion_plays_without_row_animation() {
         let _mtm = mtm();
-        let mut items = ReactiveList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
+        let mut items = BindingList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
         let leaf = super::resolve::render(row_list(&items));
         let _window = super::mount_and_order_front(leaf.view());
         autoreleasepool(|_| view::layout_immediately(leaf.view()));
@@ -15421,28 +17511,17 @@ mod transition {
         .expect("the harness provides a GPU runtime");
         waterui_apple::native_test_support::install_gpu(&mut env, runtime);
         configure(&mut env);
-        waterui_apple::dispatch::render(waterui_backend_core::AnyView::new(view), &env)
+        waterui_apple::dispatch::render(waterui_backend_core::AnyView::new(view), &env, mtm())
     }
 
-    /// A `MeshGradient` mounts the `SceneView` GPU surface leaf the
+    /// A static `ShaderPaintView` mounts the `gpu_surface` leaf the
     /// frozen-frame trials arm.
     #[cfg(feature = "gpu_surface")]
     pub fn gpu_picture() -> impl waterui_backend_core::View {
-        use waterui::graphics::color::WorkingColor;
-        use waterui::graphics::gradient::MeshGradient;
-        use waterui::reactive::constant;
-        // Four distinct corners, so a review PNG tells the frozen frame
-        // from a blank or cleared one.
-        MeshGradient::new(
-            2,
-            2,
-            constant(vec![
-                WorkingColor::new([1.0, 0.0, 0.0, 1.0]),
-                WorkingColor::new([0.0, 1.0, 0.0, 1.0]),
-                WorkingColor::new([0.0, 0.0, 1.0, 1.0]),
-                WorkingColor::new([1.0, 1.0, 0.0, 1.0]),
-            ]),
-        )
+        waterui::graphics::ShaderPaintView::new(include_str!(
+            "../../../components/visual/graphics/src/gradient/flowing.wgsl"
+        ))
+        .expect("flowing.wgsl validates")
     }
 
     /// A blurred label mounts the `FilteredView` GPU filter chain.
@@ -15512,7 +17591,7 @@ mod transition {
         let leaf = gpu_leaf(dynamic);
         let _window = super::mount_and_order_front(leaf.view());
         autoreleasepool(|_| {
-            handler.set(Metadata::new(gpu_picture(), frozen_spec()));
+            handler.set(AnyView::new(Metadata::new(gpu_picture(), frozen_spec())));
         });
         assert!(
             pump_main_until(5.0, || autoreleasepool(|_| {
@@ -15527,7 +17606,7 @@ mod transition {
             assert_eq!(entries.len(), 1, "one capturable surface in the subtree");
             Rc::downgrade(&entries[0].1)
         });
-        autoreleasepool(|_| handler.set(label("gone")));
+        autoreleasepool(|_| handler.set(AnyView::new(label("gone"))));
         assert!(
             live.upgrade().is_none(),
             "the removal dropped the live capturable with the leaf"
@@ -15568,7 +17647,7 @@ mod transition {
         let leaf = gpu_leaf(dynamic);
         let _window = super::mount_and_order_front(leaf.view());
         autoreleasepool(|_| {
-            handler.set(Metadata::new(filtered_label(), frozen_spec()));
+            handler.set(AnyView::new(Metadata::new(filtered_label(), frozen_spec())));
         });
         assert!(
             pump_main_until(5.0, || autoreleasepool(|_| {
@@ -15587,7 +17666,7 @@ mod transition {
             );
             Rc::downgrade(&entries[0].1)
         });
-        autoreleasepool(|_| handler.set(label("gone")));
+        autoreleasepool(|_| handler.set(AnyView::new(label("gone"))));
         assert!(
             live.upgrade().is_none(),
             "the removal dropped the live capturable with the leaf"
@@ -15632,7 +17711,7 @@ mod transition {
         let _window = super::mount_and_order_front(leaf.view());
         autoreleasepool(|_| {
             outer.set(dynamic.blur(2.0));
-            handler.set(Metadata::new(gpu_picture(), frozen_spec()));
+            handler.set(AnyView::new(Metadata::new(gpu_picture(), frozen_spec())));
         });
         assert!(
             pump_main_until(5.0, || autoreleasepool(|_| {
@@ -15642,7 +17721,13 @@ mod transition {
             })),
             "the surface inside the filter presents before removal"
         );
-        autoreleasepool(|_| handler.set(label("gone")));
+        let before_removal: Vec<_> = autoreleasepool(|_| {
+            capturables_deep(leaf.view())
+                .iter()
+                .map(|(_, surface)| Rc::downgrade(surface))
+                .collect()
+        });
+        autoreleasepool(|_| handler.set(AnyView::new(label("gone"))));
         autoreleasepool(|_| {
             let entries = capturables_deep(leaf.view());
             assert_eq!(
@@ -15679,6 +17764,22 @@ mod transition {
             leaf.view(),
             "/tmp/1472-stage7",
             "ghost_inside_a_live_filter_still_resolves",
+        );
+        // The capture renders the ghost's frozen stand-in, not a registration
+        // left over from the torn-down live surface in the same view, so
+        // nothing keeps that surface alive once the export settles.
+        assert!(
+            pump_main_until(MAIN_QUEUE_DEADLINE, || autoreleasepool(|_| {
+                let current = capturables_deep(leaf.view());
+                before_removal.iter().all(|surface| {
+                    surface.upgrade().is_none_or(|surface| {
+                        current
+                            .iter()
+                            .any(|(_, resolved)| Rc::ptr_eq(resolved, &surface))
+                    })
+                })
+            })),
+            "the torn-down live surface is released after the capture"
         );
         assert!(
             pump_main_until(5.0, || autoreleasepool(|_| {
@@ -15751,7 +17852,7 @@ mod transition {
     #[cfg(feature = "gpu_surface")]
     fn blur_picture() -> impl waterui_backend_core::View {
         use waterui::prelude::{text, vstack};
-        vstack((text("BLUR").size(96.0), gpu_picture()))
+        vstack((text("BLUR").font_size(96.0), gpu_picture()))
     }
 
     /// The blur transition's animation length — on a
@@ -15778,7 +17879,7 @@ mod transition {
         let (handler, dynamic) = Dynamic::new();
         let (leaf, clock) = gpu_leaf_on_manual_clock(dynamic);
         let _window = super::mount_and_order_front(leaf.view());
-        autoreleasepool(|_| handler.set(label("before")));
+        autoreleasepool(|_| handler.set(AnyView::new(label("before"))));
         assert!(
             pump_main_until(3.0, || {
                 autoreleasepool(|_| !view::subviews(leaf.view()).is_empty())
@@ -15786,7 +17887,7 @@ mod transition {
             "the first child mounts"
         );
         autoreleasepool(|_| {
-            handler.set(Metadata::new(blur_picture(), blur_spec()));
+            handler.set(AnyView::new(Metadata::new(blur_picture(), blur_spec())));
         });
         let host_ptr: Cell<*const PlatformView> = Cell::new(std::ptr::null());
         let content_ptr: Cell<*const PlatformView> = Cell::new(std::ptr::null());
@@ -15842,7 +17943,7 @@ mod transition {
         let (leaf, clock) = gpu_leaf_on_manual_clock(dynamic);
         let _window = super::mount_and_order_front(leaf.view());
         autoreleasepool(|_| {
-            handler.set(Metadata::new(blur_picture(), blur_spec()));
+            handler.set(AnyView::new(Metadata::new(blur_picture(), blur_spec())));
         });
         assert!(
             pump_main_until(5.0, || autoreleasepool(|_| {
@@ -15877,7 +17978,7 @@ mod transition {
                 &*view::subviews(&host).into_iter().next().expect("content"),
             ));
         });
-        autoreleasepool(|_| handler.set(label("gone")));
+        autoreleasepool(|_| handler.set(AnyView::new(label("gone"))));
         // The root is still visible right at removal — it hides only
         // when the effect's first frame lands.
         let root_view = autoreleasepool(|_| {
@@ -15934,7 +18035,7 @@ mod transition {
     /// sample, and keeps it until the instance ends (§8.2).
     #[cfg(feature = "gpu_surface")]
     pub fn blur_returning_to_zero_keeps_one_effect() {
-        use waterui_core::transition::{
+        use waterui_structural_transition::{
             Transition, TransitionGeometry, TransitionPhase, TransitionProperties,
         };
         /// Blur `0 → 8 → 0` across the middle of the progress ramp —
@@ -15948,16 +18049,17 @@ mod transition {
                 progress: f32,
                 _geometry: TransitionGeometry,
             ) -> TransitionProperties {
-                let mut properties = TransitionProperties::IDENTITY;
-                properties.set_blur(8.0 * (1.0 - 3.0f32.mul_add(progress, -1.5).abs()).max(0.0));
-                properties
+                TransitionProperties {
+                    blur: 8.0 * (1.0 - 3.0f32.mul_add(progress, -1.5).abs()).max(0.0),
+                    ..TransitionProperties::IDENTITY
+                }
             }
         }
         let _mtm = mtm();
         let (handler, dynamic) = Dynamic::new();
         let leaf = gpu_leaf(dynamic);
         let _window = super::mount_and_order_front(leaf.view());
-        autoreleasepool(|_| handler.set(label("before")));
+        autoreleasepool(|_| handler.set(AnyView::new(label("before"))));
         assert!(
             pump_main_until(3.0, || {
                 autoreleasepool(|_| !view::subviews(leaf.view()).is_empty())
@@ -15965,11 +18067,11 @@ mod transition {
             "the first child mounts"
         );
         autoreleasepool(|_| {
-            handler.set(Metadata::new(
+            handler.set(AnyView::new(Metadata::new(
                 label("pulse"),
                 TransitionSpec::new(PulseBlur)
                     .with_animation(Animation::linear(Duration::from_millis(400))),
-            ));
+            )));
         });
         let first_effect: Cell<*const PlatformView> = Cell::new(std::ptr::null());
         let saw_effect = Cell::new(false);
@@ -16026,24 +18128,26 @@ mod transition {
     struct PixelProbe {
         /// The frame signal the body's `TransitionContext` published.
         frame: Rc<
-            RefCell<Option<waterui::reactive::Computed<waterui_core::transition::TransitionFrame>>>,
+            RefCell<
+                Option<waterui::reactive::Computed<waterui_structural_transition::TransitionFrame>>,
+            >,
         >,
     }
 
     #[cfg(feature = "gpu_surface")]
     impl Transition for PixelProbe {
-        fn captures_content(&self, _phase: waterui_core::transition::TransitionPhase) -> bool {
+        fn captures_content(&self, _phase: waterui_structural_transition::TransitionPhase) -> bool {
             true
         }
 
-        fn body(
+        fn body<V: waterui_backend_core::View>(
             &self,
-            content: AnyView,
-            transition_context: waterui_core::transition::TransitionContext,
+            content: V,
+            transition_context: waterui_structural_transition::TransitionContext,
         ) -> impl waterui_backend_core::View {
             *self.frame.borrow_mut() = Some(transition_context.frame().clone());
             let shader =
-                waterui::graphics::filtrate::ShaderEffect::new(include_str!("pixel_probe.wgsl"))
+                waterui::graphics::filter_view::ShaderEffect::new(include_str!("pixel_probe.wgsl"))
                     .expect("the probe shader is valid WGSL");
             waterui::graphics::WithEffect::new(content, shader)
         }
@@ -16058,7 +18162,11 @@ mod transition {
     /// [`PIXEL_PROBE_DURATION`].
     #[cfg(feature = "gpu_surface")]
     fn pixel_probe() -> (
-        Rc<RefCell<Option<waterui::reactive::Computed<waterui_core::transition::TransitionFrame>>>>,
+        Rc<
+            RefCell<
+                Option<waterui::reactive::Computed<waterui_structural_transition::TransitionFrame>>,
+            >,
+        >,
         TransitionSpec,
     ) {
         let frame = Rc::new(RefCell::new(None));
@@ -16178,7 +18286,7 @@ mod transition {
     #[cfg(feature = "gpu_surface")]
     fn published_source(
         frame: &RefCell<
-            Option<waterui::reactive::Computed<waterui_core::transition::TransitionFrame>>,
+            Option<waterui::reactive::Computed<waterui_structural_transition::TransitionFrame>>,
         >,
     ) -> waterui_core::layout::Rect {
         use waterui::reactive::Signal as _;
@@ -16203,11 +18311,11 @@ mod transition {
         let (leaf, clock) = gpu_leaf_on_manual_clock(dynamic);
         let window = super::mount_and_order_front(leaf.view());
         autoreleasepool(|_| {
-            handler.set(Metadata::new(blur_picture(), spec));
+            handler.set(AnyView::new(Metadata::new(blur_picture(), spec)));
         });
         await_gpu_presented(leaf.view());
         finish_pixel_run(&window, &clock);
-        autoreleasepool(|_| handler.set(label("gone")));
+        autoreleasepool(|_| handler.set(AnyView::new(label("gone"))));
         // The frozen capture lands and the effect mounts in the window
         // overlay — the ghost stays beneath the live child.
         assert!(
@@ -16287,7 +18395,7 @@ mod transition {
         let (handler, dynamic) = Dynamic::new();
         let (leaf, clock) = gpu_leaf_on_manual_clock(dynamic);
         let window = super::mount_and_order_front(leaf.view());
-        autoreleasepool(|_| handler.set(label("before")));
+        autoreleasepool(|_| handler.set(AnyView::new(label("before"))));
         assert!(
             pump_main_until(3.0, || {
                 autoreleasepool(|_| !view::subviews(leaf.view()).is_empty())
@@ -16296,10 +18404,10 @@ mod transition {
         );
         let died = Rc::new(Cell::new(false));
         autoreleasepool(|_| {
-            handler.set(Metadata::new(
+            handler.set(AnyView::new(Metadata::new(
                 Metadata::new(blur_picture(), Retain::new(Died(Rc::clone(&died)))),
                 spec,
-            ));
+            )));
         });
         // The claimed child mounts inside the transition host — its
         // content view keeps that parent while the effect lives in the
@@ -16416,11 +18524,11 @@ mod transition {
             window
         };
         autoreleasepool(|_| {
-            handler.set(Metadata::new(blur_picture(), spec));
+            handler.set(AnyView::new(Metadata::new(blur_picture(), spec)));
         });
         await_gpu_presented(leaf.view());
         finish_pixel_run(&window, &clock);
-        autoreleasepool(|_| handler.set(label("gone")));
+        autoreleasepool(|_| handler.set(AnyView::new(label("gone"))));
         assert!(
             pump_main_until(5.0, || autoreleasepool(
                 |_| retired_overlay(&window).is_some()
@@ -16476,7 +18584,7 @@ mod transition {
 /// `AppKit`'s display-time geometry sync does not rewrite (#3504). After
 /// `displayIfNeeded` the anchored matrix must still be there, and a
 /// wrapper resize must recompute it for the new bounds size.
-#[cfg(all(target_os = "macos", feature = "scale", feature = "rotation"))]
+#[cfg(target_os = "macos")]
 mod transform_modifiers {
     use cocoa_ui::objc2::msg_send;
     use cocoa_ui::objc2::rc::autoreleasepool;
@@ -16608,11 +18716,11 @@ mod transform_modifiers {
         );
     }
 
-    /// `.scale(0.5, 0.5)` at the default centre anchor (#3504's own
+    /// `.scale(0.5)` at the default centre anchor (#3504's own
     /// reproduction): `m11`/`m22` stay `0.5` after display, and the
     /// anchor's translation term tracks the wrapper's new size.
     fn scale_survives_display_and_resize() {
-        let (_leaf, wrapper, _window) = mount(label("coming").scale(0.5, 0.5));
+        let (_leaf, wrapper, _window) = mount(label("coming").scale(0.5));
         assert_survives_display_and_resize(
             &wrapper,
             CATransform3D::new_scale(0.5, 0.5, 1.0),
@@ -16625,13 +18733,4341 @@ mod transform_modifiers {
     /// and its anchor translation both survive display, and a quarter-x
     /// three-quarter-y anchor recomputes for the new size.
     fn rotation_survives_display_and_resize() {
+        use waterui::Angle;
+
         let (_leaf, wrapper, _window) =
-            mount(label("coming").rotation_from(30.0, Anchor::new(0.25, 0.75)));
+            mount(label("coming").rotation_from(Angle::degrees(30.0), Anchor::new(0.25, 0.75)));
         assert_survives_display_and_resize(
             &wrapper,
             CATransform3D::new_rotation(30f64.to_radians(), 0.0, 0.0, 1.0),
             Point::new(0.25, 0.75),
             Rect::new(0.0, 0.0, 400.0, 300.0),
         );
+    }
+}
+
+/// A `Border` strokes its edge and never clips what it wraps: a rounded
+/// border leaves its host layer unmasked, as Hydrolysis does, so content
+/// that extends past the rounded outline stays visible (#4277).
+#[cfg(target_os = "macos")]
+mod border_modifier {
+    use cocoa_ui::Rect;
+    use cocoa_ui::objc2::rc::autoreleasepool;
+    use cocoa_ui::{layer, view};
+    use libtest_mimic::Trial;
+    use waterui::border::Border;
+    use waterui::component::label::label;
+    use waterui::graphics::color::Color;
+    use waterui::{Binding, ViewExt as _};
+    use waterui_apple::native_test_support::{MAIN_QUEUE_DEADLINE, pump_main_until};
+
+    pub fn trials() -> Vec<Trial> {
+        vec![
+            Trial::test(
+                "border_modifier::a_rounded_border_does_not_clip_its_content",
+                || {
+                    a_rounded_border_does_not_clip_its_content();
+                    Ok(())
+                },
+            ),
+            Trial::test(
+                "border_modifier::a_reactive_border_updates_layer_without_rebuilding",
+                || {
+                    a_reactive_border_updates_layer_without_rebuilding();
+                    Ok(())
+                },
+            ),
+        ]
+    }
+
+    fn a_rounded_border_does_not_clip_its_content() {
+        let leaf = autoreleasepool(|_| {
+            super::resolve::render(
+                label("content").border_with(Border::new(Color::red(), 2.0).corner_radius(8.0)),
+            )
+        });
+        let wrapper = autoreleasepool(|_| view::retain_base(leaf.view()));
+        let _window = autoreleasepool(|_| super::mount_and_order_front(&wrapper));
+        autoreleasepool(|_| {
+            let host_layer = layer::layer_of(&wrapper).expect("a border's host is layer-backed");
+            assert_eq!(host_layer.borderWidth(), 2.0, "the border strokes its edge");
+            assert_eq!(
+                host_layer.cornerRadius(),
+                8.0,
+                "the stroke follows the corner radius"
+            );
+            assert!(
+                !host_layer.masksToBounds(),
+                "a border strokes only and never clips its content"
+            );
+        });
+    }
+
+    fn a_reactive_border_updates_layer_without_rebuilding() {
+        let width = Binding::f32(2.0);
+        let corner_radius = Binding::f32(4.0);
+        let leaf = autoreleasepool(|_| {
+            super::resolve::render(label("content").border_with(
+                Border::new(Color::red(), width.clone()).corner_radius(corner_radius.clone()),
+            ))
+        });
+        let wrapper = autoreleasepool(|_| view::retain_base(leaf.view()));
+        let _window = autoreleasepool(|_| {
+            let window = super::leaf::attach(super::mtm(), &wrapper);
+            view::set_frame(&wrapper, Rect::new(0.0, 0.0, 80.0, 80.0));
+            wrapper.layoutSubtreeIfNeeded();
+            window
+        });
+        autoreleasepool(|_| {
+            let host_layer = layer::layer_of(&wrapper).expect("a border's host is layer-backed");
+            assert_eq!(host_layer.borderWidth(), 2.0);
+            assert_eq!(host_layer.cornerRadius(), 4.0);
+        });
+
+        width.set(5.0);
+        corner_radius.set(12.0);
+        let updated = pump_main_until(MAIN_QUEUE_DEADLINE, || {
+            autoreleasepool(|_| {
+                let host_layer =
+                    layer::layer_of(&wrapper).expect("a border's host is layer-backed");
+                (host_layer.borderWidth() - 5.0).abs() < 1e-4
+                    && (host_layer.cornerRadius() - 12.0).abs() < 1e-4
+            })
+        });
+        assert!(
+            updated,
+            "reactive border signals update host layer width and cornerRadius in place"
+        );
+    }
+}
+
+/// A `Shadow` inherits its caster's `.clip(...)` silhouette automatically
+/// unless `.silhouette(...)` overrides it, and updates layer shadow metrics
+/// reactively without rebuilding the view (#4418).
+#[cfg(target_os = "macos")]
+mod shadow_modifier {
+    use core::ptr::null;
+
+    use cocoa_ui::Rect;
+    use cocoa_ui::objc2::rc::autoreleasepool;
+    use cocoa_ui::objc2_core_foundation::CGPoint;
+    use cocoa_ui::objc2_core_graphics::CGPath;
+    use cocoa_ui::{layer, view};
+    use libtest_mimic::Trial;
+    use waterui::component::label::label;
+    use waterui::graphics::color::Color;
+    use waterui::shape::{Circle, Rectangle};
+    use waterui::style::Shadow;
+    use waterui::{Binding, SignalExt as _, ViewExt as _};
+    use waterui_apple::native_test_support::{MAIN_QUEUE_DEADLINE, pump_main_until};
+
+    fn attach_offscreen(wrapper: &super::PlatformView) -> super::AttachedWindow {
+        let window = super::leaf::attach(super::mtm(), wrapper);
+        view::set_frame(wrapper, Rect::new(0.0, 0.0, 80.0, 80.0));
+        wrapper.layoutSubtreeIfNeeded();
+        window
+    }
+
+    pub fn trials() -> Vec<Trial> {
+        vec![
+            Trial::test(
+                "shadow_modifier::a_clipped_caster_shadow_inherits_circular_silhouette",
+                || {
+                    a_clipped_caster_shadow_inherits_circular_silhouette();
+                    Ok(())
+                },
+            ),
+            Trial::test(
+                "shadow_modifier::explicit_silhouette_overrides_inherited_clip_shape",
+                || {
+                    explicit_silhouette_overrides_inherited_clip_shape();
+                    Ok(())
+                },
+            ),
+            Trial::test(
+                "shadow_modifier::a_reactive_shadow_updates_layer_without_rebuilding",
+                || {
+                    a_reactive_shadow_updates_layer_without_rebuilding();
+                    Ok(())
+                },
+            ),
+        ]
+    }
+
+    fn a_clipped_caster_shadow_inherits_circular_silhouette() {
+        let leaf = autoreleasepool(|_| {
+            super::resolve::render(
+                label("avatar")
+                    .size(80.0, 80.0)
+                    .clip(Circle)
+                    .shadow(Shadow::new(4.0)),
+            )
+        });
+        let wrapper = autoreleasepool(|_| view::retain_base(leaf.view()));
+        let _window = autoreleasepool(|_| attach_offscreen(&wrapper));
+        autoreleasepool(|_| {
+            let host_layer = layer::layer_of(&wrapper).expect("a shadow's host is layer-backed");
+            let path = host_layer
+                .shadowPath()
+                .expect("clipped shadow must materialize shadowPath");
+            // SAFETY: CoreGraphics `CGPathContainsPoint` on a valid retained `CGPath`.
+            let center_inside = unsafe {
+                CGPath::contains_point(Some(&path), null(), CGPoint::new(40.0, 40.0), false)
+            };
+            // SAFETY: CoreGraphics `CGPathContainsPoint` on a valid retained `CGPath`.
+            let corner_inside = unsafe {
+                CGPath::contains_point(Some(&path), null(), CGPoint::new(2.0, 2.0), false)
+            };
+            assert!(center_inside, "circular shadowPath covers caster center");
+            assert!(
+                !corner_inside,
+                "circular shadowPath inherited from `.clip(Circle)` excludes outer corner"
+            );
+        });
+    }
+
+    fn explicit_silhouette_overrides_inherited_clip_shape() {
+        let leaf = autoreleasepool(|_| {
+            super::resolve::render(
+                label("avatar")
+                    .size(80.0, 80.0)
+                    .clip(Circle)
+                    .shadow(Shadow::splat(4.0).silhouette(Rectangle)),
+            )
+        });
+        let wrapper = autoreleasepool(|_| view::retain_base(leaf.view()));
+        let _window = autoreleasepool(|_| attach_offscreen(&wrapper));
+        autoreleasepool(|_| {
+            let host_layer = layer::layer_of(&wrapper).expect("a shadow's host is layer-backed");
+            let path = host_layer
+                .shadowPath()
+                .expect("explicit silhouette shadow must materialize shadowPath");
+            // SAFETY: CoreGraphics `CGPathContainsPoint` on a valid retained `CGPath`.
+            let corner_inside = unsafe {
+                CGPath::contains_point(Some(&path), null(), CGPoint::new(2.0, 2.0), false)
+            };
+            assert!(
+                corner_inside,
+                "explicit `.silhouette(Rectangle)` overrides inherited `.clip(Circle)`"
+            );
+        });
+    }
+
+    fn a_reactive_shadow_updates_layer_without_rebuilding() {
+        let phase = Binding::bool(false);
+        let radius = phase.map(|on| if on { 9.0_f32 } else { 2.0 });
+        let offset_x = phase.map(|on| if on { 6.0_f32 } else { 1.0 });
+        let color = phase.map(|on| Color::srgb(0, 0, 0).with_opacity(if on { 0.8 } else { 0.2 }));
+        let leaf = autoreleasepool(|_| {
+            super::resolve::render(
+                label("card")
+                    .size(80.0, 80.0)
+                    .shadow(Shadow::splat(radius).offset(offset_x, 3.0).color(color)),
+            )
+        });
+        let wrapper = autoreleasepool(|_| view::retain_base(leaf.view()));
+        let _window = autoreleasepool(|_| attach_offscreen(&wrapper));
+        autoreleasepool(|_| {
+            let host_layer = layer::layer_of(&wrapper).expect("a shadow's host is layer-backed");
+            assert!((host_layer.shadowRadius() - 2.0).abs() < 1e-4);
+            assert!((host_layer.shadowOffset().width - 1.0).abs() < 1e-4);
+            assert!((host_layer.shadowOpacity() - 0.2).abs() < 1e-3);
+        });
+
+        phase.set(true);
+        let updated = pump_main_until(MAIN_QUEUE_DEADLINE, || {
+            autoreleasepool(|_| {
+                let host_layer =
+                    layer::layer_of(&wrapper).expect("a shadow's host is layer-backed");
+                (host_layer.shadowRadius() - 9.0).abs() < 1e-4
+                    && (host_layer.shadowOffset().width - 6.0).abs() < 1e-4
+                    && (host_layer.shadowOpacity() - 0.8).abs() < 1e-3
+            })
+        });
+        assert!(
+            updated,
+            "reactive shadow signals update radius, offset, and opacity on host layer in place"
+        );
+    }
+}
+
+/// Embedding `AppKit` (`NSView`) and `UIKit` (`UIView`) views through
+/// `AppleContent` and `AppleView` (#4659): static and erased dispatch, subview
+/// mounting, leaf-rule measurement and placement, and signal-guard lifetime.
+mod apple_content {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use cocoa_ui::objc2_foundation::NSString;
+    use cocoa_ui::view;
+    use libtest_mimic::Trial;
+    use waterui::Str;
+    use waterui::reactive::{Binding, Signal, binding};
+    use waterui_apple::{
+        AppleContent, AppleMount, AppleView, MainThreadMarker, PlatformView, Retained,
+    };
+    use waterui_backend_core::{AnyView, View};
+    use waterui_core::layout::{ProposalSize, Size, StretchAxis, ViewDimensions};
+
+    use super::{HostView, mtm};
+
+    pub fn trials() -> Vec<Trial> {
+        vec![
+            Trial::test(
+                "apple_content::static_and_erased_dispatch_mount_the_platform_view_as_a_subview",
+                || {
+                    static_and_erased_dispatch_mount_the_platform_view_as_a_subview();
+                    Ok(())
+                },
+            ),
+            Trial::test(
+                "apple_content::signal_guards_live_with_the_mounted_view_and_stop_on_drop",
+                || {
+                    signal_guards_live_with_the_mounted_view_and_stop_on_drop();
+                    Ok(())
+                },
+            ),
+            Trial::test(
+                "apple_content::horizontal_stretcher_expands_width_and_centres_fitting_height",
+                || {
+                    horizontal_stretcher_expands_width_and_centres_fitting_height();
+                    Ok(())
+                },
+            ),
+            Trial::test(
+                "apple_content::custom_measure_override_drives_layout",
+                || {
+                    custom_measure_override_drives_layout();
+                    Ok(())
+                },
+            ),
+        ]
+    }
+
+    #[cfg(target_os = "macos")]
+    type ControlView = waterui_apple::objc2_app_kit::NSButton;
+    #[cfg(target_os = "ios")]
+    type ControlView = waterui_apple::objc2_ui_kit::UILabel;
+
+    #[cfg(target_os = "macos")]
+    fn make_control(title: &str, mtm: MainThreadMarker) -> Retained<ControlView> {
+        // SAFETY: `target` and `action` are `None`, so the button stores no
+        // pointer that could dangle.
+        unsafe {
+            waterui_apple::objc2_app_kit::NSButton::buttonWithTitle_target_action(
+                &NSString::from_str(title),
+                None,
+                None,
+                mtm,
+            )
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    fn make_control(title: &str, mtm: MainThreadMarker) -> Retained<ControlView> {
+        let label = waterui_apple::objc2_ui_kit::UILabel::new(mtm);
+        label.setText(Some(&NSString::from_str(title)));
+        label
+    }
+
+    #[cfg(target_os = "macos")]
+    fn set_control_title(control: &ControlView, title: &str) {
+        control.setTitle(&NSString::from_str(title));
+    }
+
+    #[cfg(target_os = "ios")]
+    fn set_control_title(control: &ControlView, title: &str) {
+        control.setText(Some(&NSString::from_str(title)));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn control_title(control: &ControlView) -> String {
+        control.title().to_string()
+    }
+
+    #[cfg(target_os = "ios")]
+    fn control_title(control: &ControlView) -> String {
+        control.text().map_or_default(|text| text.to_string())
+    }
+
+    struct DropCounter(Rc<Cell<usize>>);
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    struct ReactiveControl {
+        title: Binding<Str>,
+        stretch: StretchAxis,
+        updates: Rc<Cell<usize>>,
+        dropped: Rc<Cell<usize>>,
+        created: Rc<Cell<Option<usize>>>,
+    }
+
+    impl AppleContent for ReactiveControl {
+        type View = ControlView;
+
+        fn make_view(&mut self, mount: &mut AppleMount<'_>) -> Retained<Self::View> {
+            let control = make_control(self.title.snapshot().as_str(), mount.mtm());
+            let base: &PlatformView = control.as_ref();
+            self.created
+                .set(Some(core::ptr::from_ref(base).cast::<u8>() as usize));
+            let invalidator = mount.invalidator();
+            let updates = Rc::clone(&self.updates);
+            let target = control.clone();
+            mount.watch(&self.title, move |change| {
+                updates.set(updates.get() + 1);
+                set_control_title(&target, change.value().as_str());
+                invalidator.invalidate_layout();
+            });
+            mount.keep(DropCounter(Rc::clone(&self.dropped)));
+            control
+        }
+
+        fn stretch_axis(&self) -> StretchAxis {
+            self.stretch
+        }
+    }
+
+    fn render_static(view: impl View) -> waterui_apple::contract::NativeLeaf {
+        let env = super::resolve::env();
+        waterui_apple::dispatch::render(view, &env, mtm())
+    }
+
+    fn static_and_erased_dispatch_mount_the_platform_view_as_a_subview() {
+        for erased in [false, true] {
+            let title = binding(Str::from_static("Buy"));
+            let updates = Rc::new(Cell::new(0));
+            let dropped = Rc::new(Cell::new(0));
+            let created = Rc::new(Cell::new(None));
+            let apple_view = AppleView::new(ReactiveControl {
+                title,
+                stretch: StretchAxis::None,
+                updates,
+                dropped,
+                created: Rc::clone(&created),
+            });
+            let leaf = if erased {
+                render_static(AnyView::new(apple_view))
+            } else {
+                render_static(apple_view)
+            };
+
+            let subviews = view::subviews(leaf.view());
+            assert_eq!(
+                subviews.len(),
+                1,
+                "AppleView mounts its platform view as a subview"
+            );
+            let subview_ptr = core::ptr::from_ref(&*subviews[0]).cast::<u8>() as usize;
+            assert_eq!(
+                Some(subview_ptr),
+                created.get(),
+                "the subview is the exact object `AppleContent::make_view` returned"
+            );
+
+            let parent = HostView::new(mtm(), cocoa_ui::Rect::new(0.0, 0.0, 300.0, 120.0));
+            let _window = super::leaf::attach(mtm(), &parent);
+            let mounted = leaf.mount(&parent);
+            let host_view = view::retain_base(mounted.view());
+            parent.set_layout_handler(move |parent| {
+                view::set_frame(&host_view, view::bounds(parent));
+            });
+            parent.set_needs_layout();
+            parent.layout_if_needed();
+            mounted
+                .view()
+                .downcast_ref::<HostView>()
+                .expect("AppleView mounts inside HostView")
+                .layout_if_needed();
+
+            let fit = view::fitting_size(&subviews[0]);
+            assert!(fit.width > 0.0 && fit.height > 0.0);
+            let placed = view::to_layout_space(mounted.view(), view::frame(&subviews[0]));
+            let parent_bounds = view::bounds(mounted.view());
+            assert!((placed.size.width - fit.width).abs() < 1.0);
+            assert!((placed.size.height - fit.height).abs() < 1.0);
+            assert!(
+                (placed.origin.x - (parent_bounds.size.width - fit.width) / 2.0).abs() < 1.0,
+                "leaf rule centres a non-stretching AppleView horizontally in its allocation"
+            );
+            assert!(
+                (placed.origin.y - (parent_bounds.size.height - fit.height) / 2.0).abs() < 1.0,
+                "leaf rule centres a non-stretching AppleView vertically in its allocation"
+            );
+        }
+    }
+
+    fn signal_guards_live_with_the_mounted_view_and_stop_on_drop() {
+        let title = binding(Str::from_static("Pay"));
+        let updates = Rc::new(Cell::new(0));
+        let dropped = Rc::new(Cell::new(0));
+        let created = Rc::new(Cell::new(None));
+        let leaf = render_static(AppleView::new(ReactiveControl {
+            title: title.clone(),
+            stretch: StretchAxis::None,
+            updates: Rc::clone(&updates),
+            dropped: Rc::clone(&dropped),
+            created,
+        }));
+
+        let initial_width = leaf.layout().measure(ProposalSize::UNSPECIFIED).size.width;
+        let subview = view::subviews(leaf.view())
+            .into_iter()
+            .next()
+            .expect("subview mounted");
+        let control: &ControlView = subview
+            .downcast_ref::<ControlView>()
+            .expect("subview is ControlView");
+        assert_eq!(control_title(control), "Pay");
+
+        title.set(Str::from_static("Subscribe with Apple Pay — Annual Plan"));
+        assert_eq!(updates.get(), 1);
+        assert_eq!(
+            control_title(control),
+            "Subscribe with Apple Pay — Annual Plan"
+        );
+        let expanded_width = leaf.layout().measure(ProposalSize::UNSPECIFIED).size.width;
+        assert!(
+            expanded_width > initial_width,
+            "invalidator.invalidate_layout() refreshes memoized fitting-size measurement ({expanded_width} <= {initial_width})"
+        );
+        assert_eq!(dropped.get(), 0);
+
+        drop(leaf);
+        assert_eq!(dropped.get(), 1, "kept guards drop with the leaf");
+        title.set(Str::from_static("After drop"));
+        assert_eq!(
+            updates.get(),
+            1,
+            "signal watcher stops firing once the mounted view's leaf drops"
+        );
+    }
+
+    fn horizontal_stretcher_expands_width_and_centres_fitting_height() {
+        let leaf = render_static(AppleView::new(ReactiveControl {
+            title: binding(Str::from_static("Buy")),
+            stretch: StretchAxis::Horizontal,
+            updates: Rc::new(Cell::new(0)),
+            dropped: Rc::new(Cell::new(0)),
+            created: Rc::new(Cell::new(None)),
+        }));
+
+        let ideal = leaf.layout().measure(ProposalSize::UNSPECIFIED).size;
+        let stretched = leaf
+            .layout()
+            .measure(ProposalSize::new(Some(360.0), Some(120.0)))
+            .size;
+        assert!(ideal.width > 0.0 && ideal.width < 360.0);
+        assert!((stretched.width - 360.0).abs() < 0.01);
+        assert!((stretched.height - ideal.height).abs() < 0.01);
+
+        let parent = HostView::new(mtm(), cocoa_ui::Rect::new(0.0, 0.0, 360.0, 120.0));
+        let _window = super::leaf::attach(mtm(), &parent);
+        let subview = view::subviews(leaf.view())
+            .into_iter()
+            .next()
+            .expect("subview mounted");
+        let mounted = leaf.mount(&parent);
+        let host_view = view::retain_base(mounted.view());
+        parent.set_layout_handler(move |parent| {
+            let bounds = cocoa_ui::Rect::new(0.0, 0.0, 360.0, 120.0);
+            view::set_frame(parent, bounds);
+            view::set_frame(&host_view, view::bounds(parent));
+        });
+        parent.set_needs_layout();
+        parent.layout_if_needed();
+        mounted
+            .view()
+            .downcast_ref::<HostView>()
+            .expect("AppleView mounts inside HostView")
+            .layout_if_needed();
+
+        let placed = view::to_layout_space(mounted.view(), view::frame(&subview));
+        let host_width = view::bounds(mounted.view()).size.width;
+        let host_height = view::bounds(mounted.view()).size.height;
+        assert!((placed.size.width - host_width).abs() < 1.0);
+        assert!((placed.size.height - f64::from(ideal.height)).abs() < 1.0);
+        assert!((placed.origin.y - (host_height - f64::from(ideal.height)) / 2.0).abs() < 1.0);
+    }
+
+    struct CustomSizedBox;
+
+    impl AppleContent for CustomSizedBox {
+        type View = PlatformView;
+
+        fn make_view(&mut self, mount: &mut AppleMount<'_>) -> Retained<Self::View> {
+            let host = HostView::new(mount.mtm(), cocoa_ui::Rect::ZERO);
+            view::retain_base(&*host)
+        }
+
+        fn measure(&self, _view: &Self::View, _proposal: ProposalSize) -> ViewDimensions {
+            ViewDimensions::new(Size::new(96.0, 44.0))
+        }
+    }
+
+    fn custom_measure_override_drives_layout() {
+        let leaf = render_static(AppleView::new(CustomSizedBox));
+        assert_eq!(
+            leaf.layout().measure(ProposalSize::UNSPECIFIED).size,
+            Size::new(96.0, 44.0)
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod row_major_table {
+    use cocoa_ui::PlatformView;
+    use cocoa_ui::appkit::TableView;
+    use cocoa_ui::objc2::rc::Retained;
+    use cocoa_ui::view;
+    use libtest_mimic::Trial;
+    use waterui::Color;
+    use waterui::ViewExt as _;
+    use waterui::component::table::{SortDirection, Table, TableColumn, TableSort};
+    use waterui::component::text;
+    use waterui::id::Identifiable;
+    use waterui::reactive::collection::BindingList;
+    use waterui::reactive::{Binding, Signal as _};
+    use waterui_core::layout::ProposalSize;
+
+    #[derive(Clone)]
+    struct Person {
+        id: u64,
+        name: &'static str,
+    }
+
+    impl Identifiable for Person {
+        type Id = u64;
+
+        fn id(&self) -> Self::Id {
+            self.id
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PersonSort {
+        Name,
+    }
+
+    fn find_appkit_table(root: &PlatformView) -> Option<Retained<TableView>> {
+        if let Ok(table) = view::retain_base(root).downcast::<TableView>() {
+            return Some(table);
+        }
+        view::subviews(root)
+            .iter()
+            .find_map(|sub| find_appkit_table(sub))
+    }
+
+    pub fn trials() -> Vec<Trial> {
+        vec![Trial::test(
+            "table::selectable_sortable_table_with_non_text_cell",
+            || {
+                selectable_sortable_table_with_non_text_cell();
+                Ok(())
+            },
+        )]
+    }
+
+    fn selectable_sortable_table_with_non_text_cell() {
+        let people = BindingList::from(vec![
+            Person { id: 1, name: "Ada" },
+            Person {
+                id: 2,
+                name: "Grace",
+            },
+        ]);
+        let selection = Binding::container(Some(1_u64));
+        let sort_order = Binding::container(Some(TableSort::ascending(PersonSort::Name)));
+        let view = Table::new(
+            people,
+            (
+                TableColumn::new("Name", |p: &Person| text(p.name)).sortable(PersonSort::Name),
+                TableColumn::new("Swatch", |p: &Person| {
+                    let swatch = if p.id == 1 {
+                        Color::srgb(0, 128, 255)
+                    } else {
+                        Color::srgb(255, 128, 0)
+                    };
+                    swatch.size(24.0, 24.0)
+                }),
+            ),
+        )
+        .selection(&selection)
+        .sort_order(&sort_order);
+
+        let leaf = super::resolve::render(view);
+        let measured = leaf.layout().measure(ProposalSize::UNSPECIFIED).size;
+        assert!(measured.width > 0.0 && measured.height > 0.0);
+
+        let table = find_appkit_table(leaf.view()).expect("table mounts an AppKit TableView");
+        assert_eq!(table.numberOfRows(), 2);
+        let columns = table.tableColumns();
+        assert_eq!(columns.count(), 2);
+        let name_col = columns.objectAtIndex(0);
+        let avatar_col = columns.objectAtIndex(1);
+
+        // Initial selection syncs from binding to NSTableView.
+        assert_eq!(table.selected_rows(), vec![0]);
+
+        // Selecting row 1 in NSTableView writes identity 2 back to the binding.
+        table.set_selected_rows(&[1]);
+        assert_eq!(selection.snapshot(), Some(2));
+
+        // Updating the binding pushes selection back onto NSTableView.
+        selection.set(Some(1));
+        assert_eq!(table.selected_rows(), vec![0]);
+
+        // Initial sort indicator is installed on the active sortable column only.
+        assert!(table.indicator_image(&name_col).is_some());
+        assert!(table.indicator_image(&avatar_col).is_none());
+
+        // Clicking the sortable column header toggles direction to Descending.
+        table.click_column(&name_col);
+        assert_eq!(
+            sort_order.snapshot(),
+            Some(TableSort::new(PersonSort::Name, SortDirection::Descending))
+        );
+        assert!(table.indicator_image(&name_col).is_some());
+
+        // Clicking the non-sortable Avatar column leaves sort order unchanged.
+        table.click_column(&avatar_col);
+        assert_eq!(
+            sort_order.snapshot(),
+            Some(TableSort::new(PersonSort::Name, SortDirection::Descending))
+        );
+    }
+}
+
+/// Headless Mac Catalyst `ViewRenderer` capture through the in-process
+/// `Core Animation` render server without any `UIWindowScene` or `NSWindow`.
+#[cfg(all(catalyst, feature = "native-test", feature = "gpu_surface"))]
+mod catalyst_view_renderer {
+    use std::time::Duration;
+
+    use cocoa_ui::ColorScheme;
+    use cocoa_ui::objc2::msg_send;
+    use cocoa_ui::objc2::rc::Retained;
+    use cocoa_ui::objc2::runtime::{AnyClass, AnyObject};
+    use cocoa_ui::objc2_foundation::NSArray;
+    use libtest_mimic::{Failed, Trial};
+    use waterui::component::button::{ButtonStyle, button};
+    use waterui_apple::native_test_support::view_renderer::{AppleBackend, initialize_process};
+    use waterui_apple::native_test_support::{block_on_main, refresh_theme, window_environment};
+    use waterui_backend_core::{AnyView, NativeBackend as _};
+    use waterui_capture::view_renderer::{RenderRequest, ViewRenderer as _};
+    use waterui_core::layout::Size;
+
+    use super::mtm;
+
+    pub fn trials() -> Vec<Trial> {
+        vec![Trial::test(
+            "view_renderer::catalyst_captures_prominent_button_without_windows",
+            catalyst_captures_prominent_button_without_windows,
+        )]
+    }
+
+    fn catalyst_captures_prominent_button_without_windows() -> Result<(), Failed> {
+        initialize_process();
+        let (env, theme) = window_environment(mtm());
+        refresh_theme(&theme, ColorScheme::Light);
+
+        let renderer = AppleBackend::new(mtm()).offscreen(&env);
+        let request = RenderRequest::new(Size::new(160.0, 48.0), Duration::from_secs(10));
+        let view = AnyView::new(
+            button("Action")
+                .style(ButtonStyle::BorderedProminent)
+                .action(|| {}),
+        );
+        let result = block_on_main(30.0, renderer.render_to_rgba(view, &env, request))
+            .map_err(|error| format!("Catalyst prominent button render_to_rgba failed: {error}"))?;
+
+        let ns_app_class = AnyClass::get(c"NSApplication").expect("Catalyst loads NSApplication");
+        // SAFETY: main-thread `NSApplication.sharedApplication.windows.count`.
+        let ns_window_count: usize = unsafe {
+            let ns_app: Retained<AnyObject> = msg_send![ns_app_class, sharedApplication];
+            let windows: Retained<NSArray<AnyObject>> = msg_send![&*ns_app, windows];
+            windows.count()
+        };
+        assert_eq!(
+            ns_window_count, 0,
+            "headless Catalyst ViewRenderer must create 0 NSWindows"
+        );
+
+        let (texels, _) = result.rgba_data().as_chunks::<4>();
+        let active_blue = texels
+            .iter()
+            .filter(|&&[r, g, b, a]| a >= 200 && b >= 180 && g >= 70 && r <= 100)
+            .count();
+        assert!(
+            active_blue > 500,
+            "Catalyst prominent glass button must render active blue pixels, got {active_blue}"
+        );
+        Ok(())
+    }
+}
+
+/// Native `AppKit` / `UIKit` realization tests for `Disclosure`: focusability,
+/// indicator presence, accessibility `expanded` state, lazy body construction,
+/// and click/activation toggling.
+mod disclosure {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use cocoa_ui::objc2::Message;
+    #[cfg(target_os = "macos")]
+    use cocoa_ui::objc2_app_kit::NSAccessibility as _;
+    #[cfg(target_os = "ios")]
+    use cocoa_ui::objc2_ui_kit::NSObjectUIAccessibility as _;
+    use cocoa_ui::view::subviews;
+    use cocoa_ui::{PlatformView, Retained};
+    use libtest_mimic::Trial;
+    use waterui::Signal;
+    use waterui::component::text;
+    use waterui::reactive::binding;
+    use waterui::widget::disclosure::Disclosure;
+    use waterui_core::layout::ProposalSize;
+
+    #[cfg(target_os = "macos")]
+    use cocoa_ui::appkit::disclosure::DisclosureButton;
+    #[cfg(target_os = "ios")]
+    use cocoa_ui::uikit::disclosure::DisclosureButton;
+
+    #[cfg(target_os = "ios")]
+    use super::mtm;
+    use super::resolve;
+
+    pub fn trials() -> Vec<Trial> {
+        vec![Trial::test(
+            "disclosure::focusable_header_indicator_a11y_and_lazy_body",
+            || {
+                focusable_header_indicator_a11y_and_lazy_body();
+                Ok(())
+            },
+        )]
+    }
+
+    fn find_disclosure_button(root: &PlatformView) -> Option<Retained<DisclosureButton>> {
+        for sub in subviews(root) {
+            if let Some(button) = sub.downcast_ref::<DisclosureButton>() {
+                return Some(Message::retain(button));
+            }
+            if let Some(found) = find_disclosure_button(&sub) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn focusable_header_indicator_a11y_and_lazy_body() {
+        let expanded = binding(false);
+        let builds = Rc::new(Cell::new(0_usize));
+        let leaf = resolve::render(
+            Disclosure::new("Advanced", {
+                let builds = Rc::clone(&builds);
+                move || {
+                    builds.set(builds.get() + 1);
+                    text("Details")
+                }
+            })
+            .expanded(&expanded),
+        );
+
+        assert_eq!(
+            builds.get(),
+            0,
+            "collapsed disclosure must build body lazily"
+        );
+        let button = find_disclosure_button(leaf.view())
+            .expect("disclosure leaf must mount a native DisclosureButton");
+
+        let size = button.intrinsic_size();
+        assert!(
+            size.width > 0.0 && size.height > 0.0,
+            "disclosure indicator button must have visible non-zero size: {size:?}"
+        );
+        assert!(!button.is_expanded());
+        assert_eq!(subviews(leaf.view()).len(), 2);
+
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                button.acceptsFirstResponder(),
+                "AppKit DisclosureButton must accept keyboard focus"
+            );
+            assert!(
+                !button.isAccessibilityExpanded(),
+                "AppKit DisclosureButton must report expanded=false initially"
+            );
+            assert_eq!(
+                button.accessibilityLabel().map(|label| label.to_string()),
+                Some(String::from("Advanced"))
+            );
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let mtm = mtm();
+            assert!(
+                button.canBecomeFocused(),
+                "UIKit DisclosureButton must accept keyboard focus"
+            );
+            assert!(
+                button.currentImage().is_some(),
+                "UIKit DisclosureButton must display chevron indicator image"
+            );
+            assert_eq!(
+                button.accessibilityValue(mtm).map(|v| v.to_string()),
+                Some(String::from("Collapsed"))
+            );
+        }
+
+        // Activating the button expands the disclosure and lazily builds its body.
+        button.activate();
+        assert!(expanded.snapshot());
+        assert!(button.is_expanded());
+        assert_eq!(builds.get(), 1);
+        assert_eq!(subviews(leaf.view()).len(), 3);
+        let expanded_dims = leaf.layout().measure(ProposalSize::UNSPECIFIED).size;
+
+        #[cfg(target_os = "macos")]
+        {
+            assert!(button.isAccessibilityExpanded());
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let mtm = mtm();
+            assert_eq!(
+                button.accessibilityValue(mtm).map(|v| v.to_string()),
+                Some(String::from("Expanded"))
+            );
+        }
+
+        // Activating again collapses and drops the body view.
+        button.activate();
+        assert!(!expanded.snapshot());
+        assert!(!button.is_expanded());
+        assert_eq!(subviews(leaf.view()).len(), 2);
+        let collapsed_dims = leaf.layout().measure(ProposalSize::UNSPECIFIED).size;
+        assert!(
+            expanded_dims.height > collapsed_dims.height,
+            "expanded height ({}) must exceed collapsed height ({})",
+            expanded_dims.height,
+            collapsed_dims.height
+        );
+    }
+}
+
+#[cfg(feature = "avatar")]
+mod avatar {
+    use libtest_mimic::Trial;
+    #[cfg(target_os = "macos")]
+    use objc2_foundation::NSString;
+    use waterui::Str;
+    use waterui::component::text;
+    use waterui::reactive::binding;
+    use waterui::shape::{CornerRadius, RoundedRectangle};
+    use waterui::widget::{Avatar, avatar};
+    use waterui_core::layout::ProposalSize;
+    use waterui_graphics::color::Color;
+
+    #[cfg(target_os = "ios")]
+    use cocoa_ui::accessibility::{Role, traits};
+    #[cfg(target_os = "macos")]
+    use cocoa_ui::objc2_app_kit::NSAccessibility;
+    #[cfg(target_os = "ios")]
+    use cocoa_ui::objc2_ui_kit::NSObjectUIAccessibility as _;
+
+    #[cfg(target_os = "ios")]
+    use super::mtm;
+    use super::resolve;
+
+    pub fn trials() -> Vec<Trial> {
+        vec![Trial::test(
+            "avatar::realizes_silhouette_a11y_role_and_reactive_label",
+            || {
+                realizes_silhouette_a11y_role_and_reactive_label();
+                Ok(())
+            },
+        )]
+    }
+
+    fn realizes_silhouette_a11y_role_and_reactive_label() {
+        let name = binding(Str::from("Ada Lovelace"));
+        let default_leaf = resolve::render(avatar(name.clone()));
+        let default_size = default_leaf
+            .layout()
+            .measure(ProposalSize::UNSPECIFIED)
+            .size;
+        assert!((default_size.width - 40.0).abs() < f32::EPSILON);
+        assert!((default_size.height - 40.0).abs() < f32::EPSILON);
+
+        // DynamicRangeMetadata wraps the realized Avatar HostView in one container layer.
+        let children = cocoa_ui::view::subviews(default_leaf.view());
+        assert_eq!(children.len(), 1);
+        let avatar_view = &children[0];
+
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                avatar_view.accessibilityLabel().map(|s| s.to_string()),
+                Some(String::from("Ada Lovelace"))
+            );
+            assert_eq!(
+                avatar_view
+                    .accessibilityRole()
+                    .as_deref()
+                    .map(NSString::to_string),
+                Some(String::from("AXImage"))
+            );
+            assert_eq!(
+                avatar_view
+                    .accessibilityChildren()
+                    .map_or(0, |items| items.len()),
+                0
+            );
+            name.set(Str::from("Grace Hopper"));
+            assert_eq!(
+                avatar_view.accessibilityLabel().map(|s| s.to_string()),
+                Some(String::from("Grace Hopper"))
+            );
+        }
+
+        #[cfg(target_os = "ios")]
+        {
+            let mtm = mtm();
+            let image_trait = traits(Role::Image).expect("UIKit defines image accessibility trait");
+            assert!(avatar_view.isAccessibilityElement(mtm));
+            assert!(avatar_view.accessibilityElementsHidden(mtm));
+            assert_eq!(
+                avatar_view.accessibilityTraits(mtm) & image_trait,
+                image_trait
+            );
+            assert_eq!(
+                avatar_view.accessibilityLabel(mtm).map(|s| s.to_string()),
+                Some(String::from("Ada Lovelace"))
+            );
+            name.set(Str::from("Grace Hopper"));
+            assert_eq!(
+                avatar_view.accessibilityLabel(mtm).map(|s| s.to_string()),
+                Some(String::from("Grace Hopper"))
+            );
+        }
+
+        let custom_leaf = resolve::render(
+            Avatar::new("Katherine Johnson", || text("KJ"))
+                .shape(RoundedRectangle::new(CornerRadius::fraction(0.25)))
+                .side(64.0)
+                .ring(Color::srgb(255, 0, 0), 2.0),
+        );
+        let custom_size = custom_leaf.layout().measure(ProposalSize::UNSPECIFIED).size;
+        assert!((custom_size.width - 64.0).abs() < f32::EPSILON);
+        assert!((custom_size.height - 64.0).abs() < f32::EPSILON);
+    }
+}
+
+#[cfg(feature = "link")]
+mod link {
+    use cocoa_ui::accessibility::Role;
+    #[cfg(target_os = "macos")]
+    use cocoa_ui::accessibility::role;
+    #[cfg(target_os = "ios")]
+    use cocoa_ui::accessibility::traits;
+    use cocoa_ui::objc2::Message;
+    #[cfg(target_os = "macos")]
+    use cocoa_ui::objc2_app_kit::NSAccessibility as _;
+    #[cfg(target_os = "ios")]
+    use cocoa_ui::objc2_ui_kit::NSObjectUIAccessibility as _;
+    use cocoa_ui::view::subviews;
+    use cocoa_ui::{PlatformView, Retained};
+    use libtest_mimic::Trial;
+    use waterui::ViewExt as _;
+    use waterui::component::link::link;
+    use waterui_core::layout::{ProposalSize, StretchAxis};
+
+    #[cfg(target_os = "macos")]
+    use cocoa_ui::appkit::Button as PlatformButton;
+    #[cfg(target_os = "ios")]
+    use cocoa_ui::uikit::button::CocoaUiButton as PlatformButton;
+
+    #[cfg(target_os = "ios")]
+    use super::mtm;
+    use super::resolve;
+
+    pub fn trials() -> Vec<Trial> {
+        vec![Trial::test(
+            "link::native_role_label_cursor_sizing_and_disabled",
+            || {
+                native_role_label_cursor_sizing_and_disabled();
+                Ok(())
+            },
+        )]
+    }
+
+    fn find_button(root: &PlatformView) -> Option<Retained<PlatformButton>> {
+        for sub in subviews(root) {
+            if let Some(button) = sub.downcast_ref::<PlatformButton>() {
+                return Some(Message::retain(button));
+            }
+            if let Some(found) = find_button(&sub) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn native_role_label_cursor_sizing_and_disabled() {
+        let leaf = resolve::render(link("Visit Docs", "https://waterui.dev"));
+        assert_eq!(leaf.layout().stretch_axis(), StretchAxis::None);
+
+        let size = leaf
+            .layout()
+            .measure(ProposalSize::new(Some(400.0), Some(200.0)))
+            .size;
+        assert!(size.width > 0.0 && size.height > 0.0);
+        assert!(
+            size.width < 400.0,
+            "link must size to its label rather than stretching: {size:?}"
+        );
+
+        let button = find_button(leaf.view()).expect("link leaf must mount a native button");
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                button.has_link_cursor(),
+                "AppKit link must enable pointing-hand cursor"
+            );
+            assert_eq!(
+                button.accessibilityRole().as_deref(),
+                role(Role::Link),
+                "AppKit link must expose AXLink accessibility role"
+            );
+            assert_eq!(
+                button.accessibilityLabel().map(|label| label.to_string()),
+                Some(String::from("Visit Docs"))
+            );
+            assert!(button.is_enabled());
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let mtm = mtm();
+            let current_traits = button.accessibilityTraits(mtm);
+            let link_trait = traits(Role::Link).expect("UIKit defines link accessibility trait");
+            let button_trait =
+                traits(Role::Button).expect("UIKit defines button accessibility trait");
+            assert_ne!(
+                current_traits & link_trait,
+                0,
+                "UIKit link must expose UIAccessibilityTraitLink"
+            );
+            assert_eq!(
+                current_traits & button_trait,
+                0,
+                "UIKit link must not remain a plain button trait"
+            );
+            assert_eq!(
+                button
+                    .accessibilityLabel(mtm)
+                    .map(|label| label.to_string()),
+                Some(String::from("Visit Docs"))
+            );
+            assert!(button.isEnabled());
+        }
+
+        let disabled_leaf =
+            resolve::render(link("Disabled Link", "https://waterui.dev").disabled(true));
+        let disabled_button =
+            find_button(disabled_leaf.view()).expect("disabled link must mount a native button");
+        #[cfg(target_os = "macos")]
+        assert!(!disabled_button.is_enabled());
+        #[cfg(target_os = "ios")]
+        assert!(!disabled_button.isEnabled());
+    }
+}
+
+mod async_button_pending {
+    use core::cell::{Cell, RefCell};
+    use core::future::Future;
+    use core::pin::Pin;
+    use core::task::{Context, Poll, Waker};
+    use std::rc::Rc;
+
+    use cocoa_ui::objc2::Message;
+    #[cfg(target_os = "macos")]
+    use cocoa_ui::objc2_app_kit::NSAccessibility as _;
+    #[cfg(target_os = "ios")]
+    use cocoa_ui::objc2_ui_kit::NSObjectUIAccessibility as _;
+    use cocoa_ui::view::subviews;
+    use cocoa_ui::{PlatformView, Retained};
+    use libtest_mimic::Trial;
+    use nami::{Signal as _, binding};
+    use waterui::component::button::button;
+
+    #[cfg(target_os = "macos")]
+    use cocoa_ui::appkit::Button as PlatformButton;
+    #[cfg(target_os = "ios")]
+    use cocoa_ui::uikit::button::CocoaUiButton as PlatformButton;
+
+    use super::{mtm, resolve};
+
+    pub fn trials() -> Vec<Trial> {
+        vec![Trial::test(
+            "async_button_pending::disables_button_and_reports_busy_while_in_flight",
+            || {
+                disables_button_and_reports_busy_while_in_flight();
+                Ok(())
+            },
+        )]
+    }
+
+    fn find_button(root: &PlatformView) -> Option<Retained<PlatformButton>> {
+        for sub in subviews(root) {
+            if let Some(button) = sub.downcast_ref::<PlatformButton>() {
+                return Some(Message::retain(button));
+            }
+            if let Some(found) = find_button(&sub) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    struct Gate {
+        ready: Cell<bool>,
+        waker: RefCell<Option<Waker>>,
+    }
+
+    impl Gate {
+        fn new() -> Rc<Self> {
+            Rc::new(Self {
+                ready: Cell::new(false),
+                waker: RefCell::new(None),
+            })
+        }
+
+        fn complete(&self) {
+            self.ready.set(true);
+            if let Some(waker) = self.waker.borrow_mut().take() {
+                waker.wake();
+            }
+        }
+    }
+
+    struct Wait(Rc<Gate>);
+
+    impl Future for Wait {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            if self.0.ready.get() {
+                Poll::Ready(())
+            } else {
+                *self.0.waker.borrow_mut() = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+
+    fn disables_button_and_reports_busy_while_in_flight() {
+        let saving = binding(false);
+        let calls = Rc::new(Cell::new(0u32));
+        let gate = Gate::new();
+
+        let calls_action = Rc::clone(&calls);
+        let gate_action = Rc::clone(&gate);
+        let leaf = resolve::render(
+            button("Save")
+                .action_async(move || {
+                    calls_action.set(calls_action.get() + 1);
+                    let g = Rc::clone(&gate_action);
+                    async move {
+                        Wait(g).await;
+                    }
+                })
+                .pending(&saving),
+        );
+        let native_button =
+            find_button(leaf.view()).expect("button leaf must mount a native button");
+
+        #[cfg(target_os = "macos")]
+        {
+            assert!(native_button.is_enabled());
+            assert_eq!(native_button.accessibilityHelp(), None);
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let mtm = mtm();
+            assert!(native_button.isEnabled());
+            assert_eq!(native_button.accessibilityHint(mtm), None);
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            use cocoa_ui::objc2_app_kit::NSControl;
+            // SAFETY: `performClick:` runs the button's target-action on the main thread.
+            unsafe {
+                NSControl::performClick(&native_button, None);
+                NSControl::performClick(&native_button, None);
+            }
+        }
+        #[cfg(target_os = "ios")]
+        {
+            use cocoa_ui::objc2_ui_kit::UIControlEvents;
+            native_button.sendActionsForControlEvents(UIControlEvents::TouchUpInside);
+            native_button.sendActionsForControlEvents(UIControlEvents::TouchUpInside);
+        }
+        assert!(
+            waterui_apple::native_test_support::drain_main_queue(mtm()),
+            "main queue must drain pending state watchers"
+        );
+        assert_eq!(calls.get(), 1, "rapid double-tap must run once");
+        assert!(saving.snapshot());
+
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                !native_button.is_enabled(),
+                "AppKit button must disable while async action is pending"
+            );
+            assert_eq!(
+                native_button.accessibilityHelp().map(|s| s.to_string()),
+                Some(String::from("Busy")),
+                "AppKit button must report Busy help while pending"
+            );
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let mtm = mtm();
+            assert!(
+                !native_button.isEnabled(),
+                "UIKit button must disable while async action is pending"
+            );
+            assert_eq!(
+                native_button.accessibilityHint(mtm).map(|s| s.to_string()),
+                Some(String::from("Busy")),
+                "UIKit button must report Busy hint while pending"
+            );
+        }
+
+        gate.complete();
+        assert!(
+            waterui_apple::native_test_support::drain_main_queue(mtm()),
+            "main queue must drain completion and watcher updates"
+        );
+        assert!(!saving.snapshot());
+
+        #[cfg(target_os = "macos")]
+        {
+            assert!(native_button.is_enabled());
+            assert_eq!(native_button.accessibilityHelp(), None);
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let mtm = mtm();
+            assert!(native_button.isEnabled());
+            assert_eq!(native_button.accessibilityHint(mtm), None);
+        }
+    }
+}
+
+mod button_keyboard_shortcut {
+    use core::cell::Cell;
+    use std::rc::Rc;
+
+    use cocoa_ui::objc2::Message;
+    use cocoa_ui::view::subviews;
+    use cocoa_ui::{PlatformView, Retained};
+    use libtest_mimic::Trial;
+    use nami::binding;
+    use waterui::ViewExt as _;
+    use waterui::component::button::button;
+    use waterui::component::shortcut::Shortcut;
+
+    #[cfg(target_os = "macos")]
+    use cocoa_ui::appkit::Button as PlatformButton;
+    #[cfg(target_os = "ios")]
+    use cocoa_ui::uikit::button::CocoaUiButton as PlatformButton;
+
+    use super::{mtm, resolve};
+
+    pub fn trials() -> Vec<Trial> {
+        vec![Trial::test(
+            "button_keyboard_shortcut::arms_shortcut_while_enabled_and_respects_disabled",
+            || {
+                arms_shortcut_while_enabled_and_respects_disabled();
+                Ok(())
+            },
+        )]
+    }
+
+    fn find_button(root: &PlatformView) -> Option<Retained<PlatformButton>> {
+        for sub in subviews(root) {
+            if let Some(button) = sub.downcast_ref::<PlatformButton>() {
+                return Some(Message::retain(button));
+            }
+            if let Some(found) = find_button(&sub) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn arms_shortcut_while_enabled_and_respects_disabled() {
+        let disabled = binding(false);
+        let calls = Rc::new(Cell::new(0u32));
+        let calls_action = Rc::clone(&calls);
+
+        let leaf = resolve::render(
+            button("Save")
+                .keyboard_shortcut(Shortcut::new('s').command())
+                .action(move || calls_action.set(calls_action.get() + 1))
+                .disabled(disabled.clone()),
+        );
+        let native_button =
+            find_button(leaf.view()).expect("button leaf must mount a native button");
+
+        #[cfg(target_os = "macos")]
+        {
+            use cocoa_ui::objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+            use cocoa_ui::objc2_foundation::{NSPoint, NSString};
+
+            assert_eq!(native_button.keyEquivalent().to_string(), "s");
+            assert_eq!(
+                native_button.keyEquivalentModifierMask(),
+                NSEventModifierFlags::Command
+            );
+
+            let cmd_s = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                NSEventType::KeyDown,
+                NSPoint::ZERO,
+                NSEventModifierFlags::Command,
+                0.0,
+                0,
+                None,
+                &NSString::from_str("s"),
+                &NSString::from_str("s"),
+                false,
+                1,
+            )
+            .expect("synthetic Cmd+S key event constructs");
+
+            assert!(
+                native_button.performKeyEquivalent(&cmd_s),
+                "enabled NSButton must claim its key equivalent"
+            );
+            assert_eq!(calls.get(), 1);
+
+            disabled.set(true);
+            assert!(
+                waterui_apple::native_test_support::drain_main_queue(mtm()),
+                "main queue must drain disabled watcher"
+            );
+            assert!(!native_button.is_enabled());
+            assert!(
+                !native_button.performKeyEquivalent(&cmd_s),
+                "disabled NSButton must not perform its key equivalent"
+            );
+            assert_eq!(calls.get(), 1);
+
+            disabled.set(false);
+            assert!(
+                waterui_apple::native_test_support::drain_main_queue(mtm()),
+                "main queue must drain re-enabled watcher"
+            );
+            assert!(native_button.is_enabled());
+            assert!(native_button.performKeyEquivalent(&cmd_s));
+            assert_eq!(calls.get(), 2);
+        }
+
+        #[cfg(target_os = "ios")]
+        {
+            use cocoa_ui::objc2::runtime::AnyObject;
+            use cocoa_ui::objc2::sel;
+            use cocoa_ui::objc2_ui_kit::UIKeyModifierFlags;
+
+            let mtm = mtm();
+            let commands = native_button
+                .keyCommands()
+                .expect("UIButton with keyboard_shortcut must expose keyCommands");
+            assert_eq!(commands.len(), 1);
+            let cmd = commands.objectAtIndex(0);
+            let sender: &AnyObject = AsRef::<AnyObject>::as_ref(&*cmd);
+            assert_eq!(cmd.input().map(|s| s.to_string()), Some(String::from("s")));
+            assert_eq!(cmd.modifierFlags(), UIKeyModifierFlags::Command);
+            assert!(
+                // SAFETY: `canPerformAction:withSender:` queries the responder chain on the main thread.
+                unsafe {
+                    native_button.canPerformAction_withSender(
+                        sel!(cocoaUiButtonMenuCommandFired:),
+                        Some(sender),
+                    )
+                },
+                "enabled UIButton must accept its armed key command"
+            );
+
+            disabled.set(true);
+            assert!(
+                waterui_apple::native_test_support::drain_main_queue(mtm),
+                "main queue must drain disabled watcher"
+            );
+            assert!(!native_button.isEnabled());
+            assert!(
+                // SAFETY: `canPerformAction:withSender:` queries the responder chain on the main thread.
+                !unsafe {
+                    native_button.canPerformAction_withSender(
+                        sel!(cocoaUiButtonMenuCommandFired:),
+                        Some(sender),
+                    )
+                },
+                "disabled UIButton must refuse its armed key command"
+            );
+            assert_eq!(calls.get(), 0);
+        }
+    }
+}
+
+mod markdown_a11y {
+    use cocoa_ui::{PlatformView, Retained, view};
+    use libtest_mimic::Trial;
+    use waterui::widget::RichText;
+
+    #[cfg(target_os = "ios")]
+    use super::mtm;
+    use super::resolve;
+
+    pub fn trials() -> Vec<Trial> {
+        vec![
+            Trial::test(
+                "markdown_a11y::rich_text_headings_publish_heading_role_and_level",
+                || {
+                    rich_text_headings_publish_heading_role_and_level();
+                    Ok(())
+                },
+            ),
+            Trial::test(
+                "markdown_a11y::rich_text_images_publish_alt_label_and_hide_decorative",
+                || {
+                    rich_text_images_publish_alt_label_and_hide_decorative();
+                    Ok(())
+                },
+            ),
+        ]
+    }
+
+    fn collect_views(root: &PlatformView, out: &mut Vec<Retained<PlatformView>>) {
+        out.push(view::retain_base(root));
+        for sub in view::subviews(root) {
+            collect_views(&sub, out);
+        }
+    }
+
+    fn rich_text_headings_publish_heading_role_and_level() {
+        use waterui::reactive::{SignalExt, binding};
+        use waterui::text::font::{FontSlot, Footnote, Headline, Title};
+
+        let leaf = resolve::render_with(
+            RichText::from_markdown("# Setup\n\n## Pipeline\n\nBody text."),
+            |env| {
+                waterui::theme::install_font_signal::<Title>(
+                    env,
+                    binding(Title::DEFAULT).computed(),
+                );
+                waterui::theme::install_font_signal::<Headline>(
+                    env,
+                    binding(Headline::DEFAULT).computed(),
+                );
+                waterui::theme::install_font_signal::<Footnote>(
+                    env,
+                    binding(Footnote::DEFAULT).computed(),
+                );
+            },
+        );
+        let mut views = Vec::new();
+        collect_views(leaf.view(), &mut views);
+
+        #[cfg(target_os = "macos")]
+        {
+            use cocoa_ui::objc2::runtime::{AnyObject, ProtocolObject};
+            use cocoa_ui::objc2_app_kit::{NSAccessibility, NSAccessibilityHeadingRole};
+            use cocoa_ui::objc2_foundation::NSNumber;
+
+            let mut headings: Vec<(String, i32)> = Vec::new();
+            for candidate in &views {
+                let element = ProtocolObject::<dyn NSAccessibility>::from_ref(&**candidate);
+                // SAFETY: `NSAccessibilityHeadingRole` is an immutable AppKit constant.
+                let heading_role = unsafe { NSAccessibilityHeadingRole };
+                if element.accessibilityRole().as_deref() == Some(heading_role) {
+                    let title = element
+                        .accessibilityTitle()
+                        .map_or_default(|t| t.to_string());
+                    let level = element
+                        .accessibilityValue()
+                        .and_then(|val: Retained<AnyObject>| {
+                            val.downcast_ref::<NSNumber>().map(NSNumber::intValue)
+                        })
+                        .unwrap_or(0);
+                    headings.push((title, level));
+                }
+            }
+            assert_eq!(
+                headings,
+                vec![(String::from("Setup"), 1), (String::from("Pipeline"), 2)],
+                "expected AppKit AXHeading elements with levels 1 and 2"
+            );
+        }
+
+        #[cfg(target_os = "ios")]
+        {
+            use cocoa_ui::accessibility::{Role, traits};
+            use cocoa_ui::objc2_ui_kit::NSObjectUIAccessibility;
+
+            let mtm = mtm();
+            let header_trait =
+                traits(Role::Heading(1)).expect("UIKit defines heading accessibility trait");
+            let mut headings: Vec<String> = Vec::new();
+            for candidate in &views {
+                if candidate.accessibilityTraits(mtm) & header_trait != 0 {
+                    let label = candidate
+                        .accessibilityLabel(mtm)
+                        .map_or_default(|s| s.to_string());
+                    headings.push(label);
+                }
+            }
+            assert_eq!(
+                headings,
+                vec![String::from("Setup"), String::from("Pipeline")],
+                "expected UIKit heading elements with labels Setup and Pipeline"
+            );
+        }
+    }
+
+    fn rich_text_images_publish_alt_label_and_hide_decorative() {
+        let leaf = resolve::render(RichText::from_markdown(
+            "![Pipeline diagram](https://example.com/a.png)\n\n![](https://example.com/b.png)",
+        ));
+        let mut views = Vec::new();
+        collect_views(leaf.view(), &mut views);
+
+        #[cfg(target_os = "macos")]
+        {
+            use cocoa_ui::objc2::runtime::ProtocolObject;
+            use cocoa_ui::objc2_app_kit::{NSAccessibility, NSAccessibilityImageRole};
+
+            let mut image_labels: Vec<String> = Vec::new();
+            let mut has_hidden = false;
+            for candidate in &views {
+                let element = ProtocolObject::<dyn NSAccessibility>::from_ref(&**candidate);
+                // SAFETY: `NSAccessibilityImageRole` is an immutable AppKit constant.
+                let image_role = unsafe { NSAccessibilityImageRole };
+                if element.isAccessibilityElement()
+                    && element.accessibilityRole().as_deref() == Some(image_role)
+                {
+                    if let Some(label) = element.accessibilityLabel() {
+                        image_labels.push(label.to_string());
+                    }
+                } else if !element.isAccessibilityElement() {
+                    has_hidden = true;
+                }
+            }
+            assert_eq!(
+                image_labels,
+                vec![String::from("Pipeline diagram")],
+                "expected only the non-empty alt image to publish an accessible image node"
+            );
+            assert!(
+                has_hidden,
+                "expected decorative empty-alt image to be hidden from accessibility"
+            );
+        }
+
+        #[cfg(target_os = "ios")]
+        {
+            use cocoa_ui::accessibility::{Role, traits};
+            use cocoa_ui::objc2_ui_kit::NSObjectUIAccessibility;
+
+            let mtm = mtm();
+            let image_trait = traits(Role::Image).expect("UIKit defines image accessibility trait");
+            let mut image_labels: Vec<String> = Vec::new();
+            let mut has_hidden = false;
+            for candidate in &views {
+                if candidate.accessibilityElementsHidden(mtm) {
+                    has_hidden = true;
+                } else if candidate.isAccessibilityElement(mtm)
+                    && candidate.accessibilityTraits(mtm) & image_trait != 0
+                    && let Some(label) = candidate.accessibilityLabel(mtm)
+                {
+                    image_labels.push(label.to_string());
+                }
+            }
+            assert_eq!(
+                image_labels,
+                vec![String::from("Pipeline diagram")],
+                "expected only the non-empty alt image to publish an accessible image node"
+            );
+            assert!(
+                has_hidden,
+                "expected decorative empty-alt image to be hidden from accessibility"
+            );
+        }
+    }
+}
+
+mod icon_a11y {
+    use cocoa_ui::{PlatformView, Retained, view};
+    use libtest_mimic::Trial;
+    use waterui::ViewExt as _;
+    use waterui::component::{button, label};
+    use waterui::icon::{Icon, IconGlyph};
+
+    #[cfg(target_os = "ios")]
+    use super::mtm;
+    use super::resolve;
+
+    const PUA_CODEPOINT: char = '\u{e5c4}';
+
+    pub fn trials() -> Vec<Trial> {
+        vec![
+            Trial::test("icon_a11y::unnamed_icons_hide_pua_and_svg_geometry", || {
+                unnamed_icons_hide_pua_and_svg_geometry();
+                Ok(())
+            }),
+            Trial::test(
+                "icon_a11y::named_icons_publish_image_role_without_pua",
+                || {
+                    named_icons_publish_image_role_without_pua();
+                    Ok(())
+                },
+            ),
+            Trial::test("icon_a11y::hidden_named_icons_stay_out_of_tree", || {
+                hidden_named_icons_stay_out_of_tree();
+                Ok(())
+            }),
+            Trial::test("icon_a11y::button_with_icon_announces_only_label", || {
+                button_with_icon_announces_only_label();
+                Ok(())
+            }),
+            #[cfg(feature = "canvas")]
+            Trial::test(
+                "icon_a11y::photo_publishes_image_role_and_decorative_opt_out",
+                || {
+                    photo_publishes_image_role_and_decorative_opt_out();
+                    Ok(())
+                },
+            ),
+        ]
+    }
+
+    fn collect_views(root: &PlatformView, out: &mut Vec<Retained<PlatformView>>) {
+        out.push(view::retain_base(root));
+        for sub in view::subviews(root) {
+            collect_views(&sub, out);
+        }
+    }
+
+    const fn glyph_icon() -> Icon {
+        Icon::from_glyph(IconGlyph::new(PUA_CODEPOINT, "Helvetica"))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn visible_ax_elements(root: &PlatformView) -> Vec<(String, String)> {
+        use cocoa_ui::objc2::runtime::ProtocolObject;
+        use cocoa_ui::objc2_app_kit::NSAccessibility;
+
+        fn walk(view: &PlatformView, out: &mut Vec<(String, String)>) {
+            let element = ProtocolObject::<dyn NSAccessibility>::from_ref(view);
+            if element.isAccessibilityElement() {
+                let role = element
+                    .accessibilityRole()
+                    .map_or_default(|r| r.to_string());
+                let text = element
+                    .accessibilityLabel()
+                    .or_else(|| element.accessibilityTitle())
+                    .map_or_default(|l| l.to_string());
+                out.push((role, text));
+            }
+            let children = element.accessibilityChildren();
+            if let Some(children) = children {
+                for child in &children {
+                    if let Some(child_view) = child.downcast_ref::<PlatformView>() {
+                        walk(child_view, out);
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        walk(root, &mut out);
+        out
+    }
+
+    #[cfg(target_os = "ios")]
+    fn visible_ax_elements(root: &PlatformView) -> Vec<(bool, String)> {
+        use cocoa_ui::accessibility::{Role, traits};
+        use cocoa_ui::objc2_ui_kit::NSObjectUIAccessibility;
+
+        let mtm = mtm();
+        let image_trait = traits(Role::Image).expect("UIKit defines image accessibility trait");
+        let mut views = Vec::new();
+        collect_views(root, &mut views);
+        let mut out = Vec::new();
+        for candidate in &views {
+            if !candidate.accessibilityElementsHidden(mtm) && candidate.isAccessibilityElement(mtm)
+            {
+                let is_image = candidate.accessibilityTraits(mtm) & image_trait != 0;
+                let label = candidate
+                    .accessibilityLabel(mtm)
+                    .map_or_default(|s| s.to_string());
+                out.push((is_image, label));
+            }
+        }
+        out
+    }
+
+    fn unnamed_icons_hide_pua_and_svg_geometry() {
+        let pua = PUA_CODEPOINT.to_string();
+        for view in [
+            resolve::render(glyph_icon()),
+            resolve::render(IconGlyph::new(PUA_CODEPOINT, "Helvetica")),
+            resolve::render(waterui_icons_lucide::trash()),
+        ] {
+            let elements = visible_ax_elements(view.view());
+            assert!(
+                elements.is_empty(),
+                "unnamed icon must expose no visible accessibility elements, got {elements:?}"
+            );
+            assert!(
+                !elements.iter().any(|(_, label)| label.contains(&pua)),
+                "PUA codepoint must never appear in accessibility elements"
+            );
+        }
+    }
+
+    fn named_icons_publish_image_role_without_pua() {
+        let pua = PUA_CODEPOINT.to_string();
+        for view in [
+            resolve::render(glyph_icon().a11y_label("Remove draft")),
+            resolve::render(IconGlyph::new(PUA_CODEPOINT, "Helvetica").a11y_label("Remove draft")),
+            resolve::render(waterui_icons_lucide::trash().a11y_label("Remove draft")),
+        ] {
+            let elements = visible_ax_elements(view.view());
+            #[cfg(target_os = "macos")]
+            assert_eq!(
+                elements,
+                vec![(String::from("AXImage"), String::from("Remove draft"))],
+                "named icon must expose one AXImage element without PUA child"
+            );
+            #[cfg(target_os = "ios")]
+            assert_eq!(
+                elements,
+                vec![(true, String::from("Remove draft"))],
+                "named icon must expose one Image-traited element without PUA child"
+            );
+            assert!(
+                !elements.iter().any(|(_, label)| label.contains(&pua)),
+                "PUA codepoint must never appear in named icon elements"
+            );
+        }
+    }
+
+    fn hidden_named_icons_stay_out_of_tree() {
+        for view in [
+            resolve::render(glyph_icon().a11y_label("Remove draft").a11y_hidden(true)),
+            resolve::render(
+                waterui_icons_lucide::trash()
+                    .a11y_label("Remove draft")
+                    .a11y_hidden(true),
+            ),
+        ] {
+            let elements = visible_ax_elements(view.view());
+            assert!(
+                elements.is_empty(),
+                "a11y_hidden(true) icon must expose no accessibility elements, got {elements:?}"
+            );
+        }
+    }
+
+    fn button_with_icon_announces_only_label() {
+        let pua = PUA_CODEPOINT.to_string();
+        for view in [
+            resolve::render(button(label("Delete").icon(glyph_icon())).action(|| {})),
+            resolve::render(
+                button(label("Delete").icon(waterui_icons_lucide::trash())).action(|| {}),
+            ),
+        ] {
+            let mut views = Vec::new();
+            collect_views(view.view(), &mut views);
+            #[cfg(target_os = "macos")]
+            {
+                use cocoa_ui::objc2::runtime::ProtocolObject;
+                use cocoa_ui::objc2_app_kit::NSAccessibility;
+
+                let labels: Vec<String> = views
+                    .iter()
+                    .filter_map(|candidate| {
+                        let element = ProtocolObject::<dyn NSAccessibility>::from_ref(&**candidate);
+                        element
+                            .isAccessibilityElement()
+                            .then(|| element.accessibilityLabel().map(|l| l.to_string()))
+                            .flatten()
+                    })
+                    .collect();
+                assert_eq!(labels, vec![String::from("Delete")]);
+            }
+            #[cfg(target_os = "ios")]
+            {
+                let elements = visible_ax_elements(view.view());
+                assert_eq!(elements.len(), 1);
+                assert_eq!(elements[0].1, "Delete");
+            }
+            let elements = visible_ax_elements(view.view());
+            assert!(!elements.iter().any(|(_, label)| label.contains(&pua)));
+        }
+    }
+
+    #[cfg(feature = "canvas")]
+    fn photo_publishes_image_role_and_decorative_opt_out() {
+        use waterui::media::Photo;
+
+        let named = resolve::render(
+            Photo::new("https://waterui.dev/logo.png").a11y_label("Profile picture of Ana"),
+        );
+        let named_elements = visible_ax_elements(named.view());
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            named_elements,
+            vec![(
+                String::from("AXImage"),
+                String::from("Profile picture of Ana"),
+            )],
+            "labelled Photo must expose one AXImage element on macOS"
+        );
+        #[cfg(target_os = "ios")]
+        assert_eq!(
+            named_elements,
+            vec![(true, String::from("Profile picture of Ana"))],
+            "labelled Photo must expose one Image-traited element on iOS"
+        );
+
+        let decorative = resolve::render(Photo::new("https://waterui.dev/logo.png").decorative());
+        let decorative_elements = visible_ax_elements(decorative.view());
+        assert!(
+            decorative_elements.is_empty(),
+            "decorative Photo must expose no accessibility elements, got {decorative_elements:?}"
+        );
+    }
+}
+
+#[cfg(feature = "highlight")]
+mod code {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use cocoa_ui::objc2::Message;
+    use cocoa_ui::view::subviews;
+    use cocoa_ui::{PlatformView, Retained};
+    use libtest_mimic::Trial;
+    use waterui::reactive::{SignalExt as _, binding};
+    use waterui::text::font::{Body, FontWeight, ResolvedFont};
+    use waterui::theme::install_font_signal;
+    use waterui::widget::code::code;
+    use waterui_core::layout::{ProposalSize, StretchAxis};
+
+    #[cfg(target_os = "macos")]
+    use cocoa_ui::appkit::Button as PlatformButton;
+    #[cfg(target_os = "ios")]
+    use cocoa_ui::uikit::button::CocoaUiButton as PlatformButton;
+
+    use super::resolve;
+
+    pub fn trials() -> Vec<Trial> {
+        vec![
+            Trial::test("code::body_scales_with_installed_body_font_slot", || {
+                body_scales_with_installed_body_font_slot();
+                Ok(())
+            }),
+            Trial::test("code::native_copy_button_invokes_on_copied", || {
+                native_copy_button_invokes_on_copied();
+                Ok(())
+            }),
+        ]
+    }
+
+    fn find_button(root: &PlatformView) -> Option<Retained<PlatformButton>> {
+        for sub in subviews(root) {
+            if let Some(button) = sub.downcast_ref::<PlatformButton>() {
+                return Some(Message::retain(button));
+            }
+            if let Some(found) = find_button(&sub) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn install_code_tokens(env: &mut waterui_backend_core::Environment) {
+        use waterui::graphics::color::WorkingColor;
+        waterui::theme::install_color_signal::<waterui::theme::color::Border>(
+            env,
+            binding(WorkingColor::BLACK).computed(),
+        );
+    }
+
+    fn measure_code_height(body_size: f32) -> f32 {
+        const SAMPLE: &str = "fn main() {\n    let value = 42;\n    let doubled = value * 2;\n}";
+        let font = ResolvedFont::new(body_size, FontWeight::Normal);
+        let leaf = resolve::render_with(code("rust", SAMPLE), |env| {
+            install_code_tokens(env);
+            install_font_signal::<Body>(env, binding(font).computed());
+        });
+        assert_eq!(leaf.layout().stretch_axis(), StretchAxis::Horizontal);
+        leaf.layout()
+            .measure(ProposalSize::new(Some(500.0), None))
+            .size
+            .height
+    }
+
+    fn body_scales_with_installed_body_font_slot() {
+        let compact = measure_code_height(14.0);
+        let large = measure_code_height(28.0);
+        assert!(
+            large > compact * 1.4,
+            "Apple code block must scale with Body font slot: compact={compact}, large={large}"
+        );
+    }
+
+    fn native_copy_button_invokes_on_copied() {
+        let copied = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&copied);
+        let leaf = resolve::render_with(
+            code("rust", "let x = 1;").on_copied(move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }),
+            install_code_tokens,
+        );
+        let button = find_button(leaf.view()).expect("code block must mount a native Copy button");
+        #[cfg(target_os = "macos")]
+        {
+            use cocoa_ui::objc2_app_kit::NSControl;
+            // SAFETY: `performClick:` runs the button's target-action on the main thread.
+            unsafe { NSControl::performClick(&button, None) };
+        }
+        #[cfg(target_os = "ios")]
+        {
+            use cocoa_ui::objc2_ui_kit::UIControlEvents;
+            button.sendActionsForControlEvents(UIControlEvents::TouchUpInside);
+        }
+        assert_eq!(
+            copied.load(Ordering::SeqCst),
+            1,
+            "activating native Copy button must invoke OnCopied"
+        );
+    }
+}
+
+mod a11y_actions_modifiers {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use libtest_mimic::Trial;
+    use nami::{Binding, Signal as _, SignalExt as _};
+    use waterui::accessibility::{AccessibilityRole, AccessibilityState};
+    use waterui::component::text;
+    use waterui::layout::stack::vstack;
+    use waterui::{Str, ViewExt as _};
+
+    #[cfg(target_os = "ios")]
+    use super::mtm;
+    use super::resolve;
+
+    pub fn trials() -> Vec<Trial> {
+        vec![
+            Trial::test(
+                "a11y_actions_modifiers::hint_and_busy_compose_reactively",
+                || {
+                    hint_and_busy_compose_reactively();
+                    Ok(())
+                },
+            ),
+            Trial::test(
+                "a11y_actions_modifiers::custom_actions_preserve_order_and_invoke",
+                || {
+                    custom_actions_preserve_order_and_invoke();
+                    Ok(())
+                },
+            ),
+            Trial::test(
+                "a11y_actions_modifiers::adjustable_advertises_and_dispatches_on_host_and_leaf",
+                || {
+                    adjustable_advertises_and_dispatches_on_host_and_leaf();
+                    Ok(())
+                },
+            ),
+        ]
+    }
+
+    fn hint_and_busy_compose_reactively() {
+        let hint = Binding::container(Str::from_static("Opens the thread"));
+        let busy = Binding::bool(false);
+        let state = busy.map(|b| AccessibilityState::new().busy(b));
+
+        // Hint inner, state outer.
+        let leaf_a = resolve::render(
+            text("Item")
+                .a11y_hint(hint.clone())
+                .a11y_state(state.clone()),
+        );
+        // State inner, hint outer.
+        let leaf_b = resolve::render(text("Item").a11y_state(state).a11y_hint(hint.clone()));
+
+        let read_hint = |view: &cocoa_ui::PlatformView| -> Option<String> {
+            #[cfg(target_os = "macos")]
+            {
+                use cocoa_ui::objc2::runtime::ProtocolObject;
+                use cocoa_ui::objc2_app_kit::NSAccessibility;
+                ProtocolObject::<dyn NSAccessibility>::from_ref(view)
+                    .accessibilityHelp()
+                    .map(|s| s.to_string())
+            }
+            #[cfg(target_os = "ios")]
+            {
+                use cocoa_ui::objc2_ui_kit::NSObjectUIAccessibility as _;
+                view.accessibilityHint(mtm()).map(|s| s.to_string())
+            }
+        };
+
+        assert_eq!(
+            read_hint(leaf_a.view()).as_deref(),
+            Some("Opens the thread")
+        );
+        assert_eq!(
+            read_hint(leaf_b.view()).as_deref(),
+            Some("Opens the thread")
+        );
+
+        busy.set(true);
+        assert_eq!(
+            read_hint(leaf_a.view()).as_deref(),
+            Some("Busy, Opens the thread")
+        );
+        assert_eq!(
+            read_hint(leaf_b.view()).as_deref(),
+            Some("Busy, Opens the thread")
+        );
+
+        hint.set(Str::from_static("Opens archive"));
+        assert_eq!(
+            read_hint(leaf_a.view()).as_deref(),
+            Some("Busy, Opens archive")
+        );
+        assert_eq!(
+            read_hint(leaf_b.view()).as_deref(),
+            Some("Busy, Opens archive")
+        );
+
+        busy.set(false);
+        assert_eq!(read_hint(leaf_a.view()).as_deref(), Some("Opens archive"));
+        assert_eq!(read_hint(leaf_b.view()).as_deref(), Some("Opens archive"));
+    }
+
+    fn custom_actions_preserve_order_and_invoke() {
+        let log = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+        let archive_log = Rc::clone(&log);
+        let pin_log = Rc::clone(&log);
+        let pin_name = Binding::container(Str::from_static("Pin"));
+
+        let leaf = resolve::render(
+            vstack((text("Thread"),))
+                .a11y_label("Thread row")
+                .a11y_action("Archive", move || archive_log.borrow_mut().push("archive"))
+                .a11y_action(pin_name.clone(), move || pin_log.borrow_mut().push("pin")),
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            use cocoa_ui::objc2::runtime::ProtocolObject;
+            use cocoa_ui::objc2_app_kit::NSAccessibility;
+
+            let element = ProtocolObject::<dyn NSAccessibility>::from_ref(leaf.view());
+            let actions = element
+                .accessibilityCustomActions()
+                .expect("custom actions must be installed");
+            let names: Vec<String> = actions.iter().map(|a| a.name().to_string()).collect();
+            assert_eq!(names, ["Archive", "Pin"]);
+
+            for action in actions.to_vec().into_iter().rev() {
+                let block = action.handler();
+                assert!(!block.is_null(), "custom action must carry a handler block");
+                // SAFETY: `NSAccessibilityCustomAction::handler` returns a valid
+                // `BOOL (^)(void)` block installed by `cocoa-ui`.
+                let handled = unsafe { (*block).call(()) };
+                assert!(handled.as_bool());
+            }
+            assert_eq!(*log.borrow(), ["pin", "archive"]);
+
+            pin_name.set(Str::from_static("Unpin"));
+            let refreshed = element
+                .accessibilityCustomActions()
+                .expect("custom actions must stay installed after rename");
+            let refreshed_names: Vec<String> =
+                refreshed.iter().map(|a| a.name().to_string()).collect();
+            assert_eq!(refreshed_names, ["Archive", "Unpin"]);
+        }
+
+        #[cfg(target_os = "ios")]
+        {
+            use cocoa_ui::objc2_ui_kit::NSObjectUIAccessibilityAction as _;
+            use core::ptr::NonNull;
+
+            let actions = leaf
+                .view()
+                .accessibilityCustomActions(mtm())
+                .expect("custom actions must be installed");
+            let names: Vec<String> = actions.iter().map(|a| a.name().to_string()).collect();
+            assert_eq!(names, ["Archive", "Pin"]);
+
+            for action in actions.to_vec().into_iter().rev() {
+                // SAFETY: `UIAccessibilityCustomAction::actionHandler` returns the
+                // block installed by `cocoa-ui`.
+                let block = unsafe { action.actionHandler() };
+                assert!(!block.is_null(), "custom action must carry a handler block");
+                // SAFETY: valid block pointer taking the action itself.
+                let handled = unsafe { (*block).call((NonNull::from(&*action),)) };
+                assert!(handled.as_bool());
+            }
+            assert_eq!(*log.borrow(), ["pin", "archive"]);
+
+            pin_name.set(Str::from_static("Unpin"));
+            let refreshed = leaf
+                .view()
+                .accessibilityCustomActions(mtm())
+                .expect("custom actions must stay installed after rename");
+            let refreshed_names: Vec<String> =
+                refreshed.iter().map(|a| a.name().to_string()).collect();
+            assert_eq!(refreshed_names, ["Archive", "Unpin"]);
+        }
+    }
+
+    fn adjustable_advertises_and_dispatches_on_host_and_leaf() {
+        let container_rating = Binding::i32(2);
+        let inc_c = container_rating.clone();
+        let dec_c = container_rating.clone();
+        let host_leaf = resolve::render(
+            vstack((text("Stars"),))
+                .a11y_label("Container rating")
+                .a11y_adjustable(
+                    move || inc_c.set(inc_c.snapshot() + 1),
+                    move || dec_c.set(dec_c.snapshot() - 1),
+                )
+                .a11y_role(AccessibilityRole::Group),
+        );
+
+        let text_rating = Binding::i32(4);
+        let inc_t = text_rating.clone();
+        let dec_t = text_rating.clone();
+        let text_leaf = resolve::render(
+            text("4 stars")
+                .a11y_label("Text rating")
+                .a11y_value("4 of 5")
+                .a11y_adjustable(
+                    move || inc_t.set(inc_t.snapshot() + 1),
+                    move || dec_t.set(dec_t.snapshot() - 1),
+                ),
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            use cocoa_ui::objc2::runtime::ProtocolObject;
+            use cocoa_ui::objc2::sel;
+            use cocoa_ui::objc2_app_kit::NSAccessibility;
+
+            for (leaf, rating, expected_label) in [
+                (&host_leaf, &container_rating, "Container rating"),
+                (&text_leaf, &text_rating, "Text rating"),
+            ] {
+                let element = ProtocolObject::<dyn NSAccessibility>::from_ref(leaf.view());
+                assert!(element.isAccessibilityElement());
+                assert_eq!(
+                    element
+                        .accessibilityLabel()
+                        .map(|l| l.to_string())
+                        .as_deref(),
+                    Some(expected_label)
+                );
+                // SAFETY: querying standard `NSAccessibility` selectors on a main-thread view.
+                unsafe {
+                    assert!(
+                        element.isAccessibilitySelectorAllowed(sel!(accessibilityPerformIncrement))
+                    );
+                    assert!(
+                        element.isAccessibilitySelectorAllowed(sel!(accessibilityPerformDecrement))
+                    );
+                }
+                let start = rating.snapshot();
+                assert!(element.accessibilityPerformIncrement());
+                assert_eq!(rating.snapshot(), start + 1);
+                assert!(element.accessibilityPerformDecrement());
+                assert_eq!(rating.snapshot(), start);
+            }
+        }
+
+        #[cfg(target_os = "ios")]
+        {
+            use cocoa_ui::objc2_ui_kit::{
+                NSObjectUIAccessibility as _, NSObjectUIAccessibilityAction as _,
+                UIAccessibilityTraitAdjustable,
+            };
+
+            // SAFETY: immutable UIKit trait constant.
+            let adjustable_trait = unsafe { UIAccessibilityTraitAdjustable };
+            for (leaf, rating, expected_label) in [
+                (&host_leaf, &container_rating, "Container rating"),
+                (&text_leaf, &text_rating, "Text rating"),
+            ] {
+                assert!(leaf.view().isAccessibilityElement(mtm()));
+                assert_ne!(
+                    leaf.view().accessibilityTraits(mtm()) & adjustable_trait,
+                    0,
+                    "adjustable trait must remain set even with explicit role"
+                );
+                assert_eq!(
+                    leaf.view()
+                        .accessibilityLabel(mtm())
+                        .map(|l| l.to_string())
+                        .as_deref(),
+                    Some(expected_label)
+                );
+                let start = rating.snapshot();
+                leaf.view().accessibilityIncrement(mtm());
+                assert_eq!(rating.snapshot(), start + 1);
+                leaf.view().accessibilityDecrement(mtm());
+                assert_eq!(rating.snapshot(), start);
+            }
+        }
+    }
+}
+
+/// `AccessibilityChildren::Combine` merges descendant labels in reading order
+/// and forwards descendant actions on any role, independent of tap gestures
+/// (water-rs/waterui#4385).
+mod a11y_combine {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use libtest_mimic::Trial;
+    use waterui::ViewExt as _;
+    use waterui::accessibility::{AccessibilityChildren, AccessibilityRole};
+    use waterui::component::{button, hstack, text};
+
+    use super::resolve;
+
+    pub fn trials() -> Vec<Trial> {
+        vec![
+            Trial::test(
+                "a11y_combine::merges_labels_and_hides_children_for_any_role",
+                || {
+                    merges_labels_and_hides_children_for_any_role();
+                    Ok(())
+                },
+            ),
+            Trial::test("a11y_combine::explicit_label_wins_over_descendants", || {
+                explicit_label_wins_over_descendants();
+                Ok(())
+            }),
+            Trial::test(
+                "a11y_combine::forwards_single_and_multiple_descendant_actions",
+                || {
+                    forwards_single_and_multiple_descendant_actions();
+                    Ok(())
+                },
+            ),
+        ]
+    }
+
+    fn merges_labels_and_hides_children_for_any_role() {
+        let leaf = resolve::render(
+            hstack((
+                text("Alice"),
+                text("Secret").a11y_hidden(true),
+                text("Hey there"),
+                text("2m"),
+            ))
+            .a11y_role(AccessibilityRole::ListItem)
+            .a11y_children(AccessibilityChildren::Combine),
+        );
+        let view = leaf.view();
+
+        #[cfg(target_os = "macos")]
+        {
+            use cocoa_ui::objc2::runtime::ProtocolObject;
+            use cocoa_ui::objc2_app_kit::NSAccessibility;
+
+            let element = ProtocolObject::<dyn NSAccessibility>::from_ref(view);
+            assert!(element.isAccessibilityElement());
+            assert_eq!(
+                element.accessibilityLabel().map(|s| s.to_string()),
+                Some(String::from("Alice, Hey there, 2m"))
+            );
+            assert_eq!(
+                element
+                    .accessibilityChildren()
+                    .map_or(0, |items| items.len()),
+                0,
+                "combined host must not expose merged descendants as standalone children"
+            );
+        }
+
+        #[cfg(target_os = "ios")]
+        {
+            use cocoa_ui::objc2_ui_kit::NSObjectUIAccessibility as _;
+
+            let mtm = super::mtm();
+            assert!(view.isAccessibilityElement(mtm));
+            assert_eq!(
+                view.accessibilityLabel(mtm).map(|s| s.to_string()),
+                Some(String::from("Alice, Hey there, 2m"))
+            );
+        }
+    }
+
+    fn explicit_label_wins_over_descendants() {
+        let leaf = resolve::render(
+            hstack((text("Part A"), text("Part B")))
+                .a11y_label("Custom Summary")
+                .a11y_children(AccessibilityChildren::Combine),
+        );
+        let view = leaf.view();
+
+        #[cfg(target_os = "macos")]
+        {
+            use cocoa_ui::objc2::runtime::ProtocolObject;
+            use cocoa_ui::objc2_app_kit::NSAccessibility;
+
+            let element = ProtocolObject::<dyn NSAccessibility>::from_ref(view);
+            assert_eq!(
+                element.accessibilityLabel().map(|s| s.to_string()),
+                Some(String::from("Custom Summary"))
+            );
+            assert_eq!(
+                element
+                    .accessibilityChildren()
+                    .map_or(0, |items| items.len()),
+                0
+            );
+        }
+
+        #[cfg(target_os = "ios")]
+        {
+            use cocoa_ui::objc2_ui_kit::NSObjectUIAccessibility as _;
+
+            let mtm = super::mtm();
+            assert!(view.isAccessibilityElement(mtm));
+            assert_eq!(
+                view.accessibilityLabel(mtm).map(|s| s.to_string()),
+                Some(String::from("Custom Summary"))
+            );
+        }
+    }
+
+    fn forwards_single_and_multiple_descendant_actions() {
+        let single_pressed = Rc::new(Cell::new(0u32));
+        let single_leaf = resolve::render({
+            let single_pressed = Rc::clone(&single_pressed);
+            hstack((
+                text("Notifications"),
+                button("Enable").action(move || single_pressed.set(single_pressed.get() + 1)),
+            ))
+            .a11y_children(AccessibilityChildren::Combine)
+        });
+
+        let replied = Rc::new(Cell::new(0u32));
+        let archived = Rc::new(Cell::new(0u32));
+        let multi_leaf = resolve::render({
+            let replied = Rc::clone(&replied);
+            let archived = Rc::clone(&archived);
+            hstack((
+                text("Alice"),
+                button("Reply").action(move || replied.set(replied.get() + 1)),
+                button("Archive").action(move || archived.set(archived.get() + 1)),
+            ))
+            .a11y_children(AccessibilityChildren::Combine)
+        });
+
+        #[cfg(target_os = "macos")]
+        {
+            use cocoa_ui::objc2::runtime::{Bool, ProtocolObject};
+            use cocoa_ui::objc2::{msg_send, sel};
+            use cocoa_ui::objc2_app_kit::NSAccessibility;
+
+            let single_view = single_leaf.view();
+            let single_el = ProtocolObject::<dyn NSAccessibility>::from_ref(single_view);
+            assert_eq!(
+                single_el.accessibilityLabel().map(|s| s.to_string()),
+                Some(String::from("Notifications, Enable"))
+            );
+            // SAFETY: `isAccessibilitySelectorAllowed:` and
+            // `accessibilityPerformPress` are standard `NSAccessibility` selectors.
+            let allowed: bool = unsafe {
+                msg_send![single_view, isAccessibilitySelectorAllowed: sel!(accessibilityPerformPress)]
+            };
+            assert!(allowed, "single-button combined host must allow AXPress");
+            // SAFETY: `accessibilityPerformPress` is a standard `NSAccessibility` selector returning `BOOL`.
+            let pressed: bool = unsafe { msg_send![single_view, accessibilityPerformPress] };
+            assert!(pressed);
+            assert_eq!(single_pressed.get(), 1);
+
+            let multi_view = multi_leaf.view();
+            let multi_el = ProtocolObject::<dyn NSAccessibility>::from_ref(multi_view);
+            assert_eq!(
+                multi_el.accessibilityLabel().map(|s| s.to_string()),
+                Some(String::from("Alice, Reply, Archive"))
+            );
+            let actions = multi_el
+                .accessibilityCustomActions()
+                .expect("multi-button combined host must expose custom actions");
+            let names: Vec<String> = actions.iter().map(|a| a.name().to_string()).collect();
+            assert_eq!(names, vec![String::from("Reply"), String::from("Archive")]);
+            for action in &actions {
+                let handler = action.handler();
+                assert!(
+                    !handler.is_null(),
+                    "custom action must carry a handler block"
+                );
+                // SAFETY: `handler` is a valid non-null `block2::DynBlock<dyn Fn() -> Bool>`
+                // owned by `action`.
+                let result: Bool = unsafe { (*handler).call(()) };
+                assert!(result.as_bool());
+            }
+            assert_eq!(replied.get(), 1);
+            assert_eq!(archived.get(), 1);
+        }
+
+        #[cfg(target_os = "ios")]
+        {
+            use cocoa_ui::objc2_ui_kit::{
+                NSObjectUIAccessibility as _, NSObjectUIAccessibilityAction as _,
+            };
+
+            let mtm = super::mtm();
+            let single_view = single_leaf.view();
+            assert_eq!(
+                single_view.accessibilityLabel(mtm).map(|s| s.to_string()),
+                Some(String::from("Notifications, Enable"))
+            );
+            assert!(single_view.accessibilityActivate(mtm));
+            assert_eq!(single_pressed.get(), 1);
+
+            let multi_view = multi_leaf.view();
+            assert_eq!(
+                multi_view.accessibilityLabel(mtm).map(|s| s.to_string()),
+                Some(String::from("Alice, Reply, Archive"))
+            );
+            let actions = multi_view
+                .accessibilityCustomActions(mtm)
+                .expect("multi-button combined host must expose custom actions");
+            let names: Vec<String> = actions.iter().map(|a| a.name().to_string()).collect();
+            assert_eq!(names, vec![String::from("Reply"), String::from("Archive")]);
+            for action in &actions {
+                // SAFETY: `actionHandler` returns the action's handler block pointer.
+                let handler = unsafe { action.actionHandler() };
+                assert!(
+                    !handler.is_null(),
+                    "custom action must carry a handler block"
+                );
+                // SAFETY: `handler` is a valid non-null block owned by `action`.
+                let result = unsafe { (*handler).call((core::ptr::NonNull::from(&*action),)) };
+                assert!(result.as_bool());
+            }
+            assert_eq!(replied.get(), 1);
+            assert_eq!(archived.get(), 1);
+        }
+    }
+}
+
+/// Live regions, `AccessibilityAnnouncer`, `Status`/`Alert` roles, and
+/// accessible snackbar (water-rs/waterui#4374).
+mod a11y_live_and_announcer {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use libtest_mimic::Trial;
+    use waterui::accessibility::{AccessibilityAnnouncer, AccessibilityRole, LiveRegion};
+    use waterui::layout::stack::vstack;
+    use waterui::prelude::*;
+    use waterui_core::Environment;
+
+    use super::resolve;
+
+    pub fn trials() -> Vec<Trial> {
+        vec![
+            Trial::test("a11y_live_and_announcer::status_and_alert_roles", || {
+                status_and_alert_roles();
+                Ok(())
+            }),
+            Trial::test(
+                "a11y_live_and_announcer::live_region_announces_reactive_updates",
+                || {
+                    live_region_announces_reactive_updates();
+                    Ok(())
+                },
+            ),
+            Trial::test(
+                "a11y_live_and_announcer::announcer_extracts_and_localizes",
+                || {
+                    announcer_extracts_and_localizes();
+                    Ok(())
+                },
+            ),
+            Trial::test(
+                "a11y_live_and_announcer::snackbar_announces_and_localizes_close_button",
+                || {
+                    snackbar_announces_and_localizes_close_button();
+                    Ok(())
+                },
+            ),
+        ]
+    }
+
+    fn status_and_alert_roles() {
+        let status_leaf =
+            resolve::render(vstack((text("Saved"),)).a11y_role(AccessibilityRole::Status));
+        let alert_leaf =
+            resolve::render(vstack((text("Failed"),)).a11y_role(AccessibilityRole::Alert));
+
+        #[cfg(target_os = "macos")]
+        {
+            use cocoa_ui::objc2::runtime::ProtocolObject;
+            use cocoa_ui::objc2_app_kit::{NSAccessibility, NSAccessibilityGroupRole};
+
+            let status = ProtocolObject::<dyn NSAccessibility>::from_ref(status_leaf.view());
+            let alert = ProtocolObject::<dyn NSAccessibility>::from_ref(alert_leaf.view());
+            // SAFETY: immutable AppKit role constant.
+            let group_role = unsafe { NSAccessibilityGroupRole };
+            assert_eq!(status.accessibilityRole().as_deref(), Some(group_role));
+            assert_eq!(
+                status
+                    .accessibilitySubrole()
+                    .map(|s| s.to_string())
+                    .as_deref(),
+                Some("AXApplicationStatus")
+            );
+            assert_eq!(alert.accessibilityRole().as_deref(), Some(group_role));
+            assert_eq!(
+                alert
+                    .accessibilitySubrole()
+                    .map(|s| s.to_string())
+                    .as_deref(),
+                Some("AXApplicationAlert")
+            );
+        }
+
+        #[cfg(target_os = "ios")]
+        {
+            use super::mtm;
+            use cocoa_ui::objc2_ui_kit::NSObjectUIAccessibility as _;
+
+            // Container roles must not mark the wrapper an opaque accessibility
+            // leaf on UIKit, or interactive buttons inside a snackbar disappear.
+            assert!(!status_leaf.view().isAccessibilityElement(mtm()));
+            assert!(!alert_leaf.view().isAccessibilityElement(mtm()));
+        }
+    }
+
+    fn live_region_announces_reactive_updates() {
+        let spoken = Rc::new(RefCell::new(Vec::<(String, LiveRegion)>::new()));
+        let spoken_log = Rc::clone(&spoken);
+        let announcer = AccessibilityAnnouncer::new(move |msg, priority| {
+            spoken_log.borrow_mut().push((String::from(msg), priority));
+        });
+
+        let status = Binding::container(Str::from_static("Idle"));
+        let region = Binding::container(LiveRegion::Polite);
+        let label_text = Binding::container(Str::from_static("Initial"));
+
+        let _text_leaf =
+            resolve::render_with(text(status.clone()).a11y_live(region.clone()), |env| {
+                env.install(announcer.clone());
+            });
+        let _label_leaf = resolve::render_with(
+            vstack((text("Banner"),))
+                .a11y_label(label_text.clone())
+                .a11y_live(LiveRegion::Assertive),
+            |env| {
+                env.install(announcer);
+            },
+        );
+
+        // Initial render does not spam announcements.
+        assert_eq!(*spoken.borrow(), []);
+
+        status.set(Str::from_static("Saving"));
+        region.set(LiveRegion::Off);
+        status.set(Str::from_static("Quiet update"));
+        region.set(LiveRegion::Assertive);
+        status.set(Str::from_static("Save failed"));
+        label_text.set(Str::from_static("Network offline"));
+
+        assert_eq!(
+            *spoken.borrow(),
+            [
+                (String::from("Saving"), LiveRegion::Polite),
+                (String::from("Save failed"), LiveRegion::Assertive),
+                (String::from("Network offline"), LiveRegion::Assertive),
+            ]
+        );
+    }
+
+    fn announcer_extracts_and_localizes() {
+        use waterui_core::extract::Extractor as _;
+        use waterui_locale::{TranslationCatalog, locales};
+
+        let spoken = Rc::new(RefCell::new(Vec::<(String, LiveRegion)>::new()));
+        let spoken_log = Rc::clone(&spoken);
+        let mut env = Environment::new();
+        env.insert(Binding::container(locales::FR));
+        env.insert(
+            TranslationCatalog::new()
+                .add_toml(
+                    locales::FR,
+                    "\"Upload complete\" = \"Téléversement terminé\"",
+                )
+                .expect("test catalog must parse"),
+        );
+        env.install(AccessibilityAnnouncer::new(move |msg, priority| {
+            spoken_log.borrow_mut().push((String::from(msg), priority));
+        }));
+
+        let announcer =
+            AccessibilityAnnouncer::extract(&env).expect("announcer extracts from environment");
+        announcer.announce("Upload complete");
+
+        assert_eq!(
+            *spoken.borrow(),
+            [(String::from("Téléversement terminé"), LiveRegion::Polite)]
+        );
+    }
+
+    fn snackbar_announces_and_localizes_close_button() {
+        use core::time::Duration;
+        use waterui::graphics::color::WorkingColor;
+        use waterui::snackbar::{Snackbar, SnackbarManager};
+        use waterui::theme::color::{Accent, Border, Foreground, Surface};
+        use waterui_locale::{TranslationCatalog, locales};
+
+        let spoken = Rc::new(RefCell::new(Vec::<(String, LiveRegion)>::new()));
+        let spoken_log = Rc::clone(&spoken);
+
+        let _leaf = resolve::render_with(
+            SnackbarManager::host(|manager: SnackbarManager| {
+                manager.show(
+                    Snackbar::new("Draft saved")
+                        .closeable()
+                        .duration(Duration::ZERO),
+                );
+                text("Body")
+            }),
+            |env| {
+                let black = binding(WorkingColor::BLACK).computed();
+                waterui::theme::install_color_signal::<Foreground>(env, black.clone());
+                waterui::theme::install_color_signal::<Accent>(env, black.clone());
+                waterui::theme::install_color_signal::<Surface>(env, black.clone());
+                waterui::theme::install_color_signal::<Border>(env, black);
+                env.insert(Binding::container(locales::FR));
+                env.insert(
+                    TranslationCatalog::new()
+                        .add_toml(locales::FR, "\"waterui.snackbar.close\" = \"Fermer\"")
+                        .expect("test catalog must parse"),
+                );
+                env.install(AccessibilityAnnouncer::new(move |msg, priority| {
+                    spoken_log.borrow_mut().push((String::from(msg), priority));
+                }));
+            },
+        );
+
+        assert_eq!(
+            *spoken.borrow(),
+            [(String::from("Draft saved"), LiveRegion::Polite)]
+        );
+    }
+}
+
+/// `ViewExt::report_size` (water-rs/waterui#4298): committed placed sizes write
+/// into the bound `Binding<Size>` after commit, stay silent on unchanged
+/// relayouts, and drive adaptive `when(size.map(...), ...)` across resize
+/// without triggering a synchronous layout cycle.
+mod report_size {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use cocoa_ui::{PlatformView, Rect as KitRect, view};
+    use libtest_mimic::Trial;
+    use waterui::Color;
+    use waterui::graphics::color::Srgb;
+    use waterui::layout::Size;
+    use waterui::prelude::{
+        Binding, Signal as _, SignalExt as _, ViewExt as _, binding, text, when,
+    };
+    use waterui_apple::native_test_support::{MAIN_QUEUE_DEADLINE, pump_main_until};
+
+    use super::{Label, leaf, mtm, resolve};
+
+    pub fn trials() -> Vec<Trial> {
+        vec![
+            Trial::test(
+                "report_size::initial_placement_and_dedup_on_unchanged_relayout",
+                || {
+                    initial_placement_and_dedup_on_unchanged_relayout();
+                    Ok(())
+                },
+            ),
+            Trial::test(
+                "report_size::resize_updates_binding_and_drives_adaptive_when",
+                || {
+                    resize_updates_binding_and_drives_adaptive_when();
+                    Ok(())
+                },
+            ),
+        ]
+    }
+
+    fn counting_size() -> (Binding<Size>, Rc<Cell<usize>>) {
+        let writes = Rc::new(Cell::new(0usize));
+        let counted = binding(Size::zero()).filter({
+            let writes = Rc::clone(&writes);
+            move |_| {
+                writes.set(writes.get() + 1);
+                true
+            }
+        });
+        (counted, writes)
+    }
+
+    fn layout_and_wait_commit(view: &PlatformView) {
+        view::invalidate_layout(view);
+        #[cfg(target_os = "macos")]
+        view.layoutSubtreeIfNeeded();
+        #[cfg(target_os = "ios")]
+        view.layoutIfNeeded();
+
+        let committed = Rc::new(Cell::new(false));
+        cocoa_ui::core_animation::on_commit(mtm(), {
+            let committed = Rc::clone(&committed);
+            move || committed.set(true)
+        });
+        assert!(
+            pump_main_until(MAIN_QUEUE_DEADLINE, || committed.get()),
+            "on_commit turn must run to deliver post-commit size reports"
+        );
+    }
+
+    fn collect_label_texts(root: &PlatformView, out: &mut Vec<String>) {
+        if let Some(label) = root.downcast_ref::<Label>()
+            && let Some(attributed) = label.source_text()
+        {
+            out.push(attributed.string().to_string());
+        }
+        for child in view::subviews(root) {
+            collect_label_texts(&child, out);
+        }
+    }
+
+    fn initial_placement_and_dedup_on_unchanged_relayout() {
+        let (size, writes) = counting_size();
+        let rendered = resolve::render(
+            Color::new(Srgb::new(0.2, 0.4, 0.7))
+                .size(120.0, 80.0)
+                .report_size(&size),
+        );
+        let _window = leaf::attach(mtm(), rendered.view());
+        layout_and_wait_commit(rendered.view());
+
+        assert_eq!(
+            size.snapshot(),
+            Size::new(120.0, 80.0),
+            "initial placement must report the view's committed response size"
+        );
+        assert_eq!(
+            writes.get(),
+            1,
+            "initial placement must write the binding exactly once"
+        );
+
+        // Relayout with identical frame must not re-write or re-notify watchers.
+        layout_and_wait_commit(rendered.view());
+        assert_eq!(
+            writes.get(),
+            1,
+            "unchanged relayout must not re-notify size watchers"
+        );
+    }
+
+    fn resize_updates_binding_and_drives_adaptive_when() {
+        // 1. Direct frame resize on a stretching view updates the reported size.
+        let stretch_size = binding(Size::zero());
+        let stretched =
+            resolve::render(Color::new(Srgb::new(0.1, 0.6, 0.3)).report_size(&stretch_size));
+        let _stretch_window = leaf::attach(mtm(), stretched.view());
+        layout_and_wait_commit(stretched.view());
+        let initial_bounds = view::bounds(stretched.view());
+        assert!(
+            (f64::from(stretch_size.snapshot().width) - initial_bounds.size.width).abs() < 0.5
+                && (f64::from(stretch_size.snapshot().height) - initial_bounds.size.height).abs()
+                    < 0.5,
+            "stretching view must report its initial placed bounds ({initial_bounds:?}), got {:?}",
+            stretch_size.snapshot()
+        );
+
+        view::set_frame(stretched.view(), KitRect::new(0.0, 0.0, 720.0, 360.0));
+        layout_and_wait_commit(stretched.view());
+        assert_eq!(
+            stretch_size.snapshot(),
+            Size::new(720.0, 360.0),
+            "resizing the view frame must update the reported size"
+        );
+
+        // 2. Container width resize drives `when(size.map(...), ...)` cleanly.
+        let pane_width = binding(320.0_f32);
+        let (reported, writes) = counting_size();
+        let adaptive = resolve::render(
+            when(reported.map(|s| s.width > 500.0), || text("two-column"))
+                .otherwise(|| text("one-column"))
+                .max_width(f32::INFINITY)
+                .report_size(&reported)
+                .width(pane_width.clone()),
+        );
+        let _adaptive_window = leaf::attach(mtm(), adaptive.view());
+        layout_and_wait_commit(adaptive.view());
+
+        assert!(
+            (reported.snapshot().width - 320.0).abs() < 0.5,
+            "initial adaptive width must report 320, got {:?}",
+            reported.snapshot()
+        );
+        let mut labels = Vec::new();
+        collect_label_texts(adaptive.view(), &mut labels);
+        assert!(
+            labels.iter().any(|text| text == "one-column"),
+            "narrow width must display one-column, got {labels:?}"
+        );
+
+        pane_width.set(580.0);
+        layout_and_wait_commit(adaptive.view());
+        layout_and_wait_commit(adaptive.view());
+        assert!(
+            (reported.snapshot().width - 580.0).abs() < 0.5,
+            "resized adaptive width must report 580, got {:?}",
+            reported.snapshot()
+        );
+        labels.clear();
+        collect_label_texts(adaptive.view(), &mut labels);
+        assert!(
+            labels.iter().any(|text| text == "two-column"),
+            "widening past 500 pt must adapt to two-column, got {labels:?}"
+        );
+        let writes_settled = writes.get();
+        layout_and_wait_commit(adaptive.view());
+        assert_eq!(
+            writes.get(),
+            writes_settled,
+            "settled adapted layout must not re-write or cycle"
+        );
+    }
+}
+
+/// `Dismiss` extractor trials across `NavigationStack` and `AnchoredOverlay`.
+mod dismiss {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use cocoa_ui::objc2::Message;
+    use cocoa_ui::objc2::rc::{Retained, autoreleasepool};
+    use cocoa_ui::{PlatformView, view};
+    use waterui::ViewExt as _;
+    use waterui::component::{button, text, vstack};
+    use waterui::metadata::anchored_overlay::{AnchoredOverlay, Dismissal};
+    use waterui::navigation::{NavigationLink, NavigationPath, NavigationStack, NavigationView};
+    use waterui::reactive::{Signal as _, binding};
+    use waterui::{Dismiss, State};
+    use waterui_apple::native_test_support::pump_main_until;
+
+    #[cfg(target_os = "macos")]
+    use cocoa_ui::appkit::Button as PlatformButton;
+    #[cfg(target_os = "ios")]
+    use cocoa_ui::uikit::button::CocoaUiButton as PlatformButton;
+
+    use super::{leaf, mtm, resolve};
+
+    pub fn trials() -> Vec<libtest_mimic::Trial> {
+        vec![
+            libtest_mimic::Trial::test(
+                "dismiss::navigation_root_has_no_dismiss_and_pushed_pages_pop_on_dismiss",
+                || {
+                    navigation_root_has_no_dismiss_and_pushed_pages_pop_on_dismiss();
+                    Ok(())
+                },
+            ),
+            libtest_mimic::Trial::test(
+                "dismiss::navigation_closure_link_pushed_page_pops_on_dismiss",
+                || {
+                    navigation_closure_link_pushed_page_pops_on_dismiss();
+                    Ok(())
+                },
+            ),
+            libtest_mimic::Trial::test(
+                "dismiss::navigation_root_preserves_enclosing_dismiss_while_pushed_page_pops",
+                || {
+                    navigation_root_preserves_enclosing_dismiss_while_pushed_page_pops();
+                    Ok(())
+                },
+            ),
+            libtest_mimic::Trial::test(
+                "dismiss::anchored_overlay_dismiss_closes_overlay_and_shadows_pushed_page",
+                || {
+                    anchored_overlay_dismiss_closes_overlay_and_shadows_pushed_page();
+                    Ok(())
+                },
+            ),
+        ]
+    }
+
+    fn collect_buttons(root: &PlatformView, out: &mut Vec<Retained<PlatformButton>>) {
+        for sub in view::subviews(root) {
+            if let Some(button) = sub.downcast_ref::<PlatformButton>() {
+                out.push(Message::retain(button));
+            }
+            collect_buttons(&sub, out);
+        }
+    }
+
+    fn click_button(button: &PlatformButton) {
+        #[cfg(target_os = "macos")]
+        {
+            use cocoa_ui::objc2_app_kit::NSControl;
+            // SAFETY: `performClick:` dispatches the button's target-action on the main thread.
+            unsafe { NSControl::performClick(button, None) };
+        }
+        #[cfg(target_os = "ios")]
+        {
+            use cocoa_ui::objc2_ui_kit::UIControlEvents;
+            button.sendActionsForControlEvents(UIControlEvents::TouchUpInside);
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    fn find_nav_controller(
+        root: &PlatformView,
+    ) -> Retained<cocoa_ui::objc2_ui_kit::UINavigationController> {
+        use cocoa_ui::objc2_ui_kit::UINavigationController;
+        use cocoa_ui::uikit::view_controller::owning_controller;
+
+        fn search(view: &PlatformView) -> Option<Retained<UINavigationController>> {
+            if let Some(controller) = owning_controller(view) {
+                if let Ok(nav) = controller.clone().downcast() {
+                    return Some(nav);
+                }
+                if let Some(nav) = controller.navigationController() {
+                    return Some(nav);
+                }
+            }
+            view::subviews(view)
+                .into_iter()
+                .find_map(|sub| search(&sub))
+        }
+
+        search(root).expect("NavigationStack mounts a UINavigationController")
+    }
+
+    fn navigation_root_has_no_dismiss_and_pushed_pages_pop_on_dismiss() {
+        let root_had_dismiss = Rc::new(Cell::new(None::<bool>));
+        let root_probe = Rc::clone(&root_had_dismiss);
+        let path = NavigationPath::<i32>::new();
+        let stack_path = path.clone();
+
+        let rendered = resolve::render(
+            NavigationStack::with_path(
+                stack_path,
+                NavigationView::new(
+                    "Root",
+                    button("Probe Root").action(move |dismiss: Option<Dismiss>| {
+                        root_probe.set(Some(dismiss.is_some()));
+                    }),
+                ),
+            )
+            .destination(|_route: i32| {
+                NavigationView::new(
+                    "Detail",
+                    button("Dismiss Detail").action(|dismiss: Dismiss| dismiss.dismiss()),
+                )
+            }),
+        );
+
+        let mut root_buttons = Vec::new();
+        collect_buttons(rendered.view(), &mut root_buttons);
+        assert_eq!(root_buttons.len(), 1);
+        click_button(&root_buttons[0]);
+        assert_eq!(
+            root_had_dismiss.get(),
+            Some(false),
+            "root NavigationStack page must not receive a stack Dismiss"
+        );
+
+        autoreleasepool(|_| path.push(1));
+
+        #[cfg(target_os = "macos")]
+        let detail_button = {
+            assert!(
+                pump_main_until(2.0, || view::subviews(rendered.view()).len() == 2),
+                "pushing onto NavigationPath must mount the pushed page"
+            );
+            let pages = view::subviews(rendered.view());
+            let mut buttons = Vec::new();
+            collect_buttons(&pages[1], &mut buttons);
+            assert_eq!(buttons.len(), 1);
+            buttons.into_iter().next().unwrap()
+        };
+
+        #[cfg(target_os = "ios")]
+        let (nav, detail_button) = {
+            let nav = find_nav_controller(rendered.view());
+            assert!(
+                pump_main_until(2.0, || nav.viewControllers().count() == 2),
+                "pushing onto NavigationPath must push a UIViewController"
+            );
+            let top = nav.topViewController().expect("top pushed controller");
+            let top_view = top.view().expect("pushed controller view");
+            let mut buttons = Vec::new();
+            collect_buttons(&top_view, &mut buttons);
+            assert_eq!(buttons.len(), 1);
+            (nav, buttons.into_iter().next().unwrap())
+        };
+
+        autoreleasepool(|_| click_button(&detail_button));
+        assert!(
+            pump_main_until(2.0, || path.is_empty()),
+            "Dismiss on path-pushed page must pop NavigationPath"
+        );
+        #[cfg(target_os = "macos")]
+        assert!(
+            pump_main_until(2.0, || view::subviews(rendered.view()).len() == 1),
+            "macOS stack must return to root page"
+        );
+        #[cfg(target_os = "ios")]
+        assert!(
+            pump_main_until(2.0, || nav.viewControllers().count() == 1),
+            "iOS UINavigationController must return to root controller"
+        );
+    }
+
+    fn navigation_closure_link_pushed_page_pops_on_dismiss() {
+        let rendered = resolve::render(NavigationStack::new(NavigationView::new(
+            "Root",
+            NavigationLink::new("Push Closure Page", || {
+                NavigationView::new(
+                    "Closure Page",
+                    button("Dismiss Closure Page").action(|dismiss: Dismiss| dismiss.dismiss()),
+                )
+            }),
+        )));
+
+        let mut root_buttons = Vec::new();
+        collect_buttons(rendered.view(), &mut root_buttons);
+        assert_eq!(root_buttons.len(), 1);
+        autoreleasepool(|_| click_button(&root_buttons[0]));
+
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                pump_main_until(2.0, || view::subviews(rendered.view()).len() == 2),
+                "NavigationLink must push closure page onto stack"
+            );
+            let pages = view::subviews(rendered.view());
+            let mut detail_buttons = Vec::new();
+            collect_buttons(&pages[1], &mut detail_buttons);
+            assert_eq!(detail_buttons.len(), 1);
+            autoreleasepool(|_| click_button(&detail_buttons[0]));
+            assert!(
+                pump_main_until(2.0, || view::subviews(rendered.view()).len() == 1),
+                "Dismiss on closure-pushed page must pop back to root"
+            );
+        }
+
+        #[cfg(target_os = "ios")]
+        {
+            let nav = find_nav_controller(rendered.view());
+            assert!(
+                pump_main_until(2.0, || nav.viewControllers().count() == 2),
+                "NavigationLink must push closure controller"
+            );
+            let top_view = nav
+                .topViewController()
+                .and_then(|c| c.view())
+                .expect("top controller view");
+            let mut detail_buttons = Vec::new();
+            collect_buttons(&top_view, &mut detail_buttons);
+            assert_eq!(detail_buttons.len(), 1);
+            autoreleasepool(|_| click_button(&detail_buttons[0]));
+            assert!(
+                pump_main_until(2.0, || nav.viewControllers().count() == 1),
+                "Dismiss on closure-pushed page must pop back to root"
+            );
+        }
+    }
+
+    fn navigation_root_preserves_enclosing_dismiss_while_pushed_page_pops() {
+        let outer_dismissed = Rc::new(Cell::new(0usize));
+        let outer_counter = Rc::clone(&outer_dismissed);
+        let path = NavigationPath::from(vec![1_i32]);
+        let stack_path = path.clone();
+
+        let rendered = resolve::render_with(
+            NavigationStack::with_path(
+                stack_path,
+                NavigationView::new(
+                    "Root",
+                    button("Dismiss Outer").action(|dismiss: Dismiss| dismiss.dismiss()),
+                ),
+            )
+            .destination(|_route: i32| {
+                NavigationView::new(
+                    "Detail",
+                    button("Pop Pushed").action(|dismiss: Dismiss| dismiss.dismiss()),
+                )
+            }),
+            |env| {
+                env.insert(State(Dismiss::new(move || {
+                    outer_counter.set(outer_counter.get() + 1);
+                })));
+            },
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            let pages = view::subviews(rendered.view());
+            assert_eq!(pages.len(), 2);
+            let mut pushed_buttons = Vec::new();
+            collect_buttons(&pages[1], &mut pushed_buttons);
+            assert_eq!(pushed_buttons.len(), 1);
+            autoreleasepool(|_| click_button(&pushed_buttons[0]));
+            assert!(
+                pump_main_until(2.0, || path.is_empty()
+                    && view::subviews(rendered.view()).len() == 1),
+                "Dismiss on pushed page must pop without invoking outer Dismiss"
+            );
+            assert_eq!(outer_dismissed.get(), 0);
+
+            let pages = view::subviews(rendered.view());
+            let mut root_buttons = Vec::new();
+            collect_buttons(&pages[0], &mut root_buttons);
+            assert_eq!(root_buttons.len(), 1);
+            autoreleasepool(|_| click_button(&root_buttons[0]));
+            assert_eq!(
+                outer_dismissed.get(),
+                1,
+                "Dismiss on root page must invoke enclosing Dismiss"
+            );
+        }
+
+        #[cfg(target_os = "ios")]
+        {
+            let nav = find_nav_controller(rendered.view());
+            let controllers = nav.viewControllers();
+            assert_eq!(controllers.count(), 2);
+            let top_view = controllers
+                .objectAtIndex(1)
+                .view()
+                .expect("pushed controller view");
+            let mut pushed_buttons = Vec::new();
+            collect_buttons(&top_view, &mut pushed_buttons);
+            assert_eq!(pushed_buttons.len(), 1);
+            autoreleasepool(|_| click_button(&pushed_buttons[0]));
+            assert!(
+                pump_main_until(2.0, || path.is_empty()
+                    && nav.viewControllers().count() == 1),
+                "Dismiss on pushed page must pop without invoking outer Dismiss"
+            );
+            assert_eq!(outer_dismissed.get(), 0);
+
+            let root_view = nav
+                .viewControllers()
+                .objectAtIndex(0)
+                .view()
+                .expect("root controller view");
+            let mut root_buttons = Vec::new();
+            collect_buttons(&root_view, &mut root_buttons);
+            assert_eq!(root_buttons.len(), 1);
+            autoreleasepool(|_| click_button(&root_buttons[0]));
+            assert_eq!(
+                outer_dismissed.get(),
+                1,
+                "Dismiss on root page must invoke enclosing Dismiss"
+            );
+        }
+    }
+
+    fn anchored_overlay_dismiss_closes_overlay_and_shadows_pushed_page() {
+        let overlay_open = binding(true);
+        let overlay_for_view = overlay_open.clone();
+        let path = NavigationPath::from(vec![1_i32]);
+        let stack_path = path.clone();
+
+        let rendered = resolve::render(
+            NavigationStack::with_path(stack_path, NavigationView::new("Root", text("Root")))
+                .destination(move |_| {
+                    let overlay_open = overlay_for_view.clone();
+                    NavigationView::new(
+                        "Detail",
+                        vstack((
+                            button("Pop Page").action(|dismiss: Dismiss| dismiss.dismiss()),
+                            text("Anchor").anchored_overlay(
+                                AnchoredOverlay::new(&overlay_open, || {
+                                    button("Close Overlay")
+                                        .action(|dismiss: Dismiss| dismiss.dismiss())
+                                })
+                                .dismissal(Dismissal::Manual),
+                            ),
+                        )),
+                    )
+                }),
+        );
+
+        let window = leaf::attach(mtm(), rendered.view());
+        verify_overlay_dismiss(rendered.view(), &window, &overlay_open, &path);
+        drop(window);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn verify_overlay_dismiss(
+        rendered_view: &PlatformView,
+        _window: &cocoa_ui::appkit::Window,
+        overlay_open: &waterui::Binding<bool>,
+        path: &NavigationPath<i32>,
+    ) {
+        let parent = cocoa_ui::appkit::window_of(rendered_view).expect("parent NSWindow");
+        assert!(
+            pump_main_until(2.0, || autoreleasepool(|_| {
+                parent
+                    .childWindows()
+                    .is_some_and(|children| !children.is_empty())
+            })),
+            "AnchoredOverlay must present its NSPanel"
+        );
+        let panel = autoreleasepool(|_| parent.childWindows().unwrap().objectAtIndex(0));
+        let panel_content = panel.contentView().expect("overlay panel contentView");
+        let mut overlay_buttons = Vec::new();
+        collect_buttons(&panel_content, &mut overlay_buttons);
+        assert_eq!(overlay_buttons.len(), 1);
+        autoreleasepool(|_| click_button(&overlay_buttons[0]));
+        assert!(
+            pump_main_until(2.0, || !overlay_open.snapshot()),
+            "Dismiss inside AnchoredOverlay must close it"
+        );
+        assert_eq!(
+            path.len(),
+            1,
+            "closing AnchoredOverlay must not pop enclosing NavigationStack page"
+        );
+
+        let pages = view::subviews(rendered_view);
+        let mut pushed_buttons = Vec::new();
+        collect_buttons(&pages[1], &mut pushed_buttons);
+        assert_eq!(pushed_buttons.len(), 1);
+        autoreleasepool(|_| click_button(&pushed_buttons[0]));
+        assert!(
+            pump_main_until(2.0, || path.is_empty()),
+            "Dismiss on pushed page must pop the stack after overlay closes"
+        );
+    }
+
+    #[cfg(target_os = "ios")]
+    fn verify_overlay_dismiss(
+        rendered_view: &PlatformView,
+        window: &cocoa_ui::objc2_ui_kit::UIWindow,
+        overlay_open: &waterui::Binding<bool>,
+        path: &NavigationPath<i32>,
+    ) {
+        let window_view: &PlatformView = window;
+        let find_overlay_button = || {
+            view::subviews(window_view).into_iter().find_map(|sub| {
+                if std::ptr::eq(&raw const *sub, std::ptr::from_ref(rendered_view)) {
+                    return None;
+                }
+                let mut buttons = Vec::new();
+                collect_buttons(&sub, &mut buttons);
+                buttons.into_iter().next()
+            })
+        };
+        assert!(
+            pump_main_until(2.0, || autoreleasepool(|_| find_overlay_button().is_some())),
+            "AnchoredOverlay must present its button in passthrough host"
+        );
+        let overlay_btn = autoreleasepool(|_| find_overlay_button().unwrap());
+        autoreleasepool(|_| click_button(&overlay_btn));
+        assert!(
+            pump_main_until(2.0, || !overlay_open.snapshot()),
+            "Dismiss inside AnchoredOverlay must close it"
+        );
+        assert_eq!(
+            path.len(),
+            1,
+            "closing AnchoredOverlay must not pop enclosing NavigationStack page"
+        );
+
+        let nav = find_nav_controller(rendered_view);
+        let top_view = nav
+            .topViewController()
+            .and_then(|c| c.view())
+            .expect("pushed controller view");
+        let mut pushed_buttons = Vec::new();
+        collect_buttons(&top_view, &mut pushed_buttons);
+        assert_eq!(pushed_buttons.len(), 1);
+        autoreleasepool(|_| click_button(&pushed_buttons[0]));
+        assert!(
+            pump_main_until(2.0, || path.is_empty()),
+            "Dismiss on pushed page must pop the stack after overlay closes"
+        );
+    }
+}
+
+/// `AccessibilityState::invalid` and `ValidatableView` expose validation errors
+/// on the validated control and omit the error row while valid
+/// (water-rs/waterui#4377).
+mod a11y_invalid {
+    use cocoa_ui::{PlatformView, Retained, view};
+    use libtest_mimic::Trial;
+    use waterui::Binding;
+    use waterui::Str;
+    use waterui::component::text_field::TextField;
+    use waterui::form::valid::{Plain, Required, ValidatableView};
+
+    use super::resolve;
+
+    #[cfg(target_os = "macos")]
+    type PlatformField = cocoa_ui::appkit::TextField;
+    #[cfg(target_os = "ios")]
+    type PlatformField = cocoa_ui::uikit::TextField;
+
+    pub fn trials() -> Vec<Trial> {
+        vec![Trial::test(
+            "a11y_invalid::validatable_field_exposes_invalid_error_and_omits_row_when_valid",
+            || {
+                validatable_field_exposes_invalid_error_and_omits_row_when_valid();
+                Ok(())
+            },
+        )]
+    }
+
+    fn find_text_field(root: &PlatformView) -> Option<Retained<PlatformView>> {
+        if root.downcast_ref::<PlatformField>().is_some() {
+            return Some(view::retain_base(root));
+        }
+        for sub in view::subviews(root) {
+            if let Some(found) = find_text_field(&sub) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn collect_labels(root: &PlatformView, out: &mut Vec<String>) {
+        if let Some(label) = root.downcast_ref::<super::Label>()
+            && let Some(text) = label.source_text()
+        {
+            out.push(text.string().to_string());
+        }
+        for sub in view::subviews(root) {
+            collect_labels(&sub, out);
+        }
+    }
+
+    fn validatable_field_exposes_invalid_error_and_omits_row_when_valid() {
+        let value = Binding::container(Str::from("a@b.c"));
+        let leaf = resolve::render(ValidatableView::new(
+            TextField::new("Email", &value),
+            Plain(Required),
+        ));
+        let field =
+            find_text_field(leaf.view()).expect("ValidatableView must mount its TextField control");
+
+        let mut initial_labels = Vec::new();
+        collect_labels(leaf.view(), &mut initial_labels);
+        assert_eq!(
+            initial_labels,
+            vec![String::from("Email")],
+            "valid field must carry no empty error label"
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            use cocoa_ui::objc2::runtime::ProtocolObject;
+            use cocoa_ui::objc2_app_kit::NSAccessibility;
+
+            let element = ProtocolObject::<dyn NSAccessibility>::from_ref(&*field);
+            let initial_help = element.accessibilityHelp().map(|s| s.to_string());
+            assert_ne!(
+                initial_help.as_deref(),
+                Some("Invalid: Value is required."),
+                "valid field must not report an invalid error"
+            );
+
+            value.set(Str::from(""));
+            assert_eq!(
+                element.accessibilityHelp().map(|s| s.to_string()),
+                Some(String::from("Invalid: Value is required."))
+            );
+
+            value.set(Str::from("ok@example.com"));
+            assert_eq!(
+                element.accessibilityHelp().map(|s| s.to_string()),
+                initial_help
+            );
+        }
+
+        #[cfg(target_os = "ios")]
+        {
+            use cocoa_ui::objc2_ui_kit::NSObjectUIAccessibility as _;
+
+            let mtm = super::mtm();
+            assert_eq!(field.accessibilityHint(mtm), None);
+
+            value.set(Str::from(""));
+            assert_eq!(
+                field.accessibilityHint(mtm).map(|s| s.to_string()),
+                Some(String::from("Invalid: Value is required."))
+            );
+
+            value.set(Str::from("ok@example.com"));
+            assert_eq!(field.accessibilityHint(mtm), None);
+        }
+    }
+}
+
+#[cfg(all(
+    target_os = "macos",
+    feature = "menu",
+    feature = "slider",
+    feature = "toggle",
+    feature = "picker",
+    feature = "stepper",
+    feature = "text_field",
+    feature = "date_picker"
+))]
+mod control_size {
+    use std::num::NonZeroI32;
+
+    use cocoa_ui::objc2::Message;
+    use cocoa_ui::objc2_app_kit::{
+        NSButton, NSControl, NSControlSize, NSDatePicker, NSPopUpButton, NSSegmentedControl,
+        NSSlider, NSStepper, NSSwitch, NSTextField,
+    };
+    use cocoa_ui::view::subviews;
+    use cocoa_ui::{PlatformView, Retained};
+    use libtest_mimic::Trial;
+    use waterui::ViewExt as _;
+    use waterui::component::form::picker::date::{Date, DatePicker};
+    use waterui::component::form::picker::{Picker, PickerItem, PickerStyle};
+    use waterui::component::menu::Menu;
+    use waterui::prelude::{ControlSize, Str, button, field, slider, stepper, toggle};
+    use waterui::reactive::binding;
+    use waterui_core::id::Id;
+
+    use super::resolve;
+
+    pub fn trials() -> Vec<Trial> {
+        vec![
+            Trial::test(
+                "control_size::ambient_control_size_propagates_to_all_eight_controls",
+                || {
+                    ambient_control_size_propagates_to_all_eight_controls();
+                    Ok(())
+                },
+            ),
+            Trial::test(
+                "control_size::explicit_size_overrides_ambient_control_size_on_all_eight_controls",
+                || {
+                    explicit_size_overrides_ambient_control_size_on_all_eight_controls();
+                    Ok(())
+                },
+            ),
+        ]
+    }
+
+    fn id(raw: i32) -> Id {
+        Id::from(NonZeroI32::new(raw).expect("non-zero test id"))
+    }
+
+    fn find_control<T: Message + cocoa_ui::objc2::DowncastTarget + 'static>(
+        root: &PlatformView,
+    ) -> Option<Retained<T>> {
+        if let Some(found) = root.downcast_ref::<T>() {
+            return Some(Message::retain(found));
+        }
+        for sub in subviews(root) {
+            if let Some(found) = find_control::<T>(&sub) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn find_editable_text_field(root: &PlatformView) -> Option<Retained<NSTextField>> {
+        if let Some(field) = root.downcast_ref::<NSTextField>()
+            && field.isEditable()
+        {
+            return Some(Message::retain(field));
+        }
+        for sub in subviews(root) {
+            if let Some(found) = find_editable_text_field(&sub) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn picker_items() -> Vec<PickerItem<Id>> {
+        vec![
+            PickerItem::new(id(1), "One".into()),
+            PickerItem::new(id(2), "Two".into()),
+        ]
+    }
+
+    fn ambient_control_size_propagates_to_all_eight_controls() {
+        let on = binding(false);
+        let slider_val = nami::Binding::f64(0.5);
+        let choice = binding(id(1));
+        let step = nami::Binding::i32(1);
+        let text_val = nami::Binding::container(Str::from_static("hello"));
+        let date = nami::Binding::container(Date::new(2025, 6, 15).expect("valid test date"));
+
+        // Small-default controls under ambient ExtraSmall map to AppKit Small.
+        let btn_leaf = resolve::render(
+            button("Save")
+                .action(|| {})
+                .control_size(ControlSize::ExtraSmall),
+        );
+        let btn = find_control::<NSButton>(btn_leaf.view()).expect("Button mounts NSButton");
+        assert_eq!(NSControl::controlSize(&btn), NSControlSize::Small);
+
+        let toggle_leaf = resolve::render(
+            toggle("Enable", &on)
+                .switch()
+                .control_size(ControlSize::ExtraSmall),
+        );
+        let sw =
+            find_control::<NSSwitch>(toggle_leaf.view()).expect("Switch Toggle mounts NSSwitch");
+        assert_eq!(NSControl::controlSize(&sw), NSControlSize::Small);
+
+        let checkbox_leaf = resolve::render(
+            toggle("Agree", &on)
+                .checkbox()
+                .control_size(ControlSize::ExtraSmall),
+        );
+        let cb = find_control::<NSButton>(checkbox_leaf.view())
+            .expect("Checkbox Toggle mounts NSButton");
+        assert_eq!(NSControl::controlSize(&cb), NSControlSize::Small);
+
+        let menu_leaf = resolve::render(
+            Menu::new("Actions", (button("Ping").action(|| {}),))
+                .control_size(ControlSize::ExtraSmall),
+        );
+        let menu_btn =
+            find_control::<NSPopUpButton>(menu_leaf.view()).expect("Menu mounts NSPopUpButton");
+        assert_eq!(NSControl::controlSize(&menu_btn), NSControlSize::Small);
+
+        let picker_menu_leaf = resolve::render(
+            Picker::new("Choice", picker_items(), &choice)
+                .style(PickerStyle::Menu)
+                .control_size(ControlSize::ExtraSmall),
+        );
+        let popup = find_control::<NSPopUpButton>(picker_menu_leaf.view())
+            .expect("Menu Picker mounts NSPopUpButton");
+        assert_eq!(NSControl::controlSize(&popup), NSControlSize::Small);
+
+        let picker_seg_leaf = resolve::render(
+            Picker::new("Mode", picker_items(), &choice)
+                .style(PickerStyle::Segmented)
+                .control_size(ControlSize::ExtraSmall),
+        );
+        let seg = find_control::<NSSegmentedControl>(picker_seg_leaf.view())
+            .expect("Segmented Picker mounts NSSegmentedControl");
+        assert_eq!(NSControl::controlSize(&seg), NSControlSize::Small);
+
+        let stepper_leaf =
+            resolve::render(stepper("Count", &step).control_size(ControlSize::ExtraSmall));
+        let st = find_control::<NSStepper>(stepper_leaf.view()).expect("Stepper mounts NSStepper");
+        assert_eq!(NSControl::controlSize(&st), NSControlSize::Small);
+
+        let tf_leaf =
+            resolve::render(field("Email", &text_val).control_size(ControlSize::ExtraSmall));
+        let tf = find_editable_text_field(tf_leaf.view())
+            .expect("TextField mounts editable NSTextField");
+        assert_eq!(NSControl::controlSize(&tf), NSControlSize::Small);
+
+        let dp_leaf =
+            resolve::render(DatePicker::new("Date", &date).control_size(ControlSize::ExtraSmall));
+        let dp =
+            find_control::<NSDatePicker>(dp_leaf.view()).expect("DatePicker mounts NSDatePicker");
+        assert_eq!(NSControl::controlSize(&dp), NSControlSize::Small);
+
+        // Slider's default is ExtraSmall, so ambient Large maps to AppKit Large.
+        let slider_leaf =
+            resolve::render(slider("Volume", &slider_val).control_size(ControlSize::Large));
+        let sl = find_control::<NSSlider>(slider_leaf.view()).expect("Slider mounts NSSlider");
+        assert_eq!(NSControl::controlSize(&sl), NSControlSize::Large);
+    }
+
+    fn explicit_size_overrides_ambient_control_size_on_all_eight_controls() {
+        let on = binding(false);
+        let slider_val = nami::Binding::f64(0.5);
+        let choice = binding(id(1));
+        let step = nami::Binding::i32(1);
+        let text_val = nami::Binding::container(Str::from_static("hello"));
+        let date = nami::Binding::container(Date::new(2025, 6, 15).expect("valid test date"));
+
+        // Explicit Large overrides ambient ExtraSmall on all Small-default controls.
+        let btn_leaf = resolve::render(
+            button("Save")
+                .size(ControlSize::Large)
+                .action(|| {})
+                .control_size(ControlSize::ExtraSmall),
+        );
+        let btn = find_control::<NSButton>(btn_leaf.view()).expect("Button mounts NSButton");
+        assert_eq!(NSControl::controlSize(&btn), NSControlSize::Large);
+
+        let toggle_leaf = resolve::render(
+            toggle("Enable", &on)
+                .switch()
+                .size(ControlSize::Large)
+                .control_size(ControlSize::ExtraSmall),
+        );
+        let sw =
+            find_control::<NSSwitch>(toggle_leaf.view()).expect("Switch Toggle mounts NSSwitch");
+        assert_eq!(NSControl::controlSize(&sw), NSControlSize::Large);
+
+        let checkbox_leaf = resolve::render(
+            toggle("Agree", &on)
+                .checkbox()
+                .size(ControlSize::Large)
+                .control_size(ControlSize::ExtraSmall),
+        );
+        let cb = find_control::<NSButton>(checkbox_leaf.view())
+            .expect("Checkbox Toggle mounts NSButton");
+        assert_eq!(NSControl::controlSize(&cb), NSControlSize::Large);
+
+        let menu_leaf = resolve::render(
+            Menu::new("Actions", (button("Ping").action(|| {}),))
+                .size(ControlSize::Large)
+                .control_size(ControlSize::ExtraSmall),
+        );
+        let menu_btn =
+            find_control::<NSPopUpButton>(menu_leaf.view()).expect("Menu mounts NSPopUpButton");
+        assert_eq!(NSControl::controlSize(&menu_btn), NSControlSize::Large);
+
+        let picker_menu_leaf = resolve::render(
+            Picker::new("Choice", picker_items(), &choice)
+                .style(PickerStyle::Menu)
+                .size(ControlSize::Large)
+                .control_size(ControlSize::ExtraSmall),
+        );
+        let popup = find_control::<NSPopUpButton>(picker_menu_leaf.view())
+            .expect("Menu Picker mounts NSPopUpButton");
+        assert_eq!(NSControl::controlSize(&popup), NSControlSize::Large);
+
+        let picker_seg_leaf = resolve::render(
+            Picker::new("Mode", picker_items(), &choice)
+                .style(PickerStyle::Segmented)
+                .size(ControlSize::Large)
+                .control_size(ControlSize::ExtraSmall),
+        );
+        let seg = find_control::<NSSegmentedControl>(picker_seg_leaf.view())
+            .expect("Segmented Picker mounts NSSegmentedControl");
+        assert_eq!(NSControl::controlSize(&seg), NSControlSize::Large);
+
+        let stepper_leaf = resolve::render(
+            stepper("Count", &step)
+                .size(ControlSize::Large)
+                .control_size(ControlSize::ExtraSmall),
+        );
+        let st = find_control::<NSStepper>(stepper_leaf.view()).expect("Stepper mounts NSStepper");
+        assert_eq!(NSControl::controlSize(&st), NSControlSize::Large);
+
+        let tf_leaf = resolve::render(
+            field("Email", &text_val)
+                .size(ControlSize::Large)
+                .control_size(ControlSize::ExtraSmall),
+        );
+        let tf = find_editable_text_field(tf_leaf.view())
+            .expect("TextField mounts editable NSTextField");
+        assert_eq!(NSControl::controlSize(&tf), NSControlSize::Large);
+
+        let dp_leaf = resolve::render(
+            DatePicker::new("Date", &date)
+                .size(ControlSize::Large)
+                .control_size(ControlSize::ExtraSmall),
+        );
+        let dp =
+            find_control::<NSDatePicker>(dp_leaf.view()).expect("DatePicker mounts NSDatePicker");
+        assert_eq!(NSControl::controlSize(&dp), NSControlSize::Large);
+
+        // Explicit ExtraSmall overrides ambient Large on Slider -> Regular.
+        let slider_leaf = resolve::render(
+            slider("Volume", &slider_val)
+                .size(ControlSize::ExtraSmall)
+                .control_size(ControlSize::Large),
+        );
+        let sl = find_control::<NSSlider>(slider_leaf.view()).expect("Slider mounts NSSlider");
+        assert_eq!(NSControl::controlSize(&sl), NSControlSize::Regular);
+    }
+}
+
+/// Native `Pager` trials covering identity-keyed selection, page snapping,
+/// dynamic insertions/removals, `.hide_page_indicator()`, and accessibility.
+mod pager {
+    use libtest_mimic::Trial;
+    use waterui::ViewExt as _;
+    use waterui::component::text;
+    use waterui::id::SelfId;
+    use waterui::layout::Pager;
+    use waterui::reactive::{binding, collection::BindingList};
+    use waterui_core::Signal as _;
+
+    use super::resolve;
+
+    #[cfg(target_os = "macos")]
+    use cocoa_ui::appkit::PagerView;
+    #[cfg(target_os = "ios")]
+    use cocoa_ui::uikit::PagerView;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Step {
+        Welcome,
+        Sync,
+        Done,
+    }
+
+    pub fn trials() -> Vec<Trial> {
+        vec![
+            Trial::test("pager::tagged_selection_snapping_and_accessibility", || {
+                assert_tagged_selection_snapping_and_accessibility();
+                Ok(())
+            }),
+            Trial::test("pager::for_each_insertions_and_removals", || {
+                assert_for_each_insertions_and_removals();
+                Ok(())
+            }),
+            Trial::test("pager::hide_page_indicator_hides_indicator", || {
+                assert_hide_page_indicator();
+                Ok(())
+            }),
+        ]
+    }
+
+    fn assert_tagged_selection_snapping_and_accessibility() {
+        let selected = binding(Step::Welcome);
+        let leaf = resolve::render(Pager::new(
+            &selected,
+            (
+                text("Welcome").tag(Step::Welcome),
+                text("Sync").tag(Step::Sync),
+                text("Done").tag(Step::Done),
+            ),
+        ));
+        let pager = leaf
+            .view()
+            .downcast_ref::<PagerView>()
+            .expect("Pager renders cocoa-ui PagerView");
+        assert_eq!(pager.page_count(), 3);
+        assert_eq!(pager.current_page(), 0);
+
+        // Programmatic binding update moves the native pager.
+        selected.set(Step::Done);
+        assert_eq!(pager.current_page(), 2);
+
+        #[cfg(target_os = "macos")]
+        {
+            use cocoa_ui::objc2::msg_send;
+            use cocoa_ui::objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+
+            pager.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(300.0, 200.0)));
+            let indicator = pager.indicator_view();
+            assert!(!indicator.isHidden());
+            let value: Option<cocoa_ui::Retained<NSString>> =
+                // SAFETY: `CocoaUiPageIndicatorView` implements `accessibilityValue`.
+                unsafe { msg_send![&*indicator, accessibilityValue] };
+            assert_eq!(
+                value.map(|s| s.to_string()),
+                Some(String::from("Page 3 of 3"))
+            );
+
+            // Accessibility decrement moves back to Sync and updates the binding.
+            // SAFETY: `CocoaUiPageIndicatorView` implements `accessibilityPerformDecrement`.
+            let decremented: bool =
+                unsafe { msg_send![&*indicator, accessibilityPerformDecrement] };
+            assert!(decremented);
+            assert_eq!(selected.snapshot(), Step::Sync);
+            assert_eq!(pager.current_page(), 1);
+
+            // Snapping from a scrolled offset past half a page advances to Done.
+            pager.snap_to_scroll_offset(560.0);
+            assert_eq!(selected.snapshot(), Step::Done);
+            assert_eq!(pager.current_page(), 2);
+        }
+
+        #[cfg(target_os = "ios")]
+        {
+            let indicator = pager.indicator_view();
+            assert!(!indicator.isHidden());
+        }
+    }
+
+    fn assert_for_each_insertions_and_removals() {
+        let selected = binding(2_i32);
+        let mut cards = BindingList::from(vec![
+            SelfId::new(1_i32),
+            SelfId::new(2_i32),
+            SelfId::new(3_i32),
+        ]);
+        let leaf = resolve::render(Pager::for_each(
+            &selected,
+            cards.clone(),
+            |card: SelfId<i32>| text(format!("Card {}", *card)),
+        ));
+        let pager = leaf
+            .view()
+            .downcast_ref::<PagerView>()
+            .expect("Pager::for_each renders PagerView");
+        assert_eq!(pager.page_count(), 3);
+        assert_eq!(pager.current_page(), 1);
+
+        // Prepending shifts index 1 -> 2 while preserving card 2 identity.
+        cards.insert(0, SelfId::new(0_i32));
+        assert_eq!(pager.page_count(), 4);
+        assert_eq!(pager.current_page(), 2);
+        assert_eq!(selected.snapshot(), 2);
+
+        // Removing the selected card relocates to the surviving neighbor (card 3).
+        let _ = cards.remove(2);
+        assert_eq!(pager.page_count(), 3);
+        assert_eq!(selected.snapshot(), 3);
+        assert_eq!(pager.current_page(), 2);
+    }
+
+    fn assert_hide_page_indicator() {
+        let selected = binding(Step::Welcome);
+        let leaf = resolve::render(
+            Pager::new(
+                &selected,
+                (text("One").tag(Step::Welcome), text("Two").tag(Step::Sync)),
+            )
+            .hide_page_indicator(),
+        );
+        let pager = leaf
+            .view()
+            .downcast_ref::<PagerView>()
+            .expect("Pager renders PagerView");
+        assert!(pager.indicator_view().isHidden());
+    }
+}
+
+/// Native `ResizableSplit` trials covering orientation, divider styles,
+/// two-way fraction binding, and per-pane minimum size constraints.
+mod resizable_split {
+    use libtest_mimic::Trial;
+    use waterui::component::text;
+    use waterui::layout::{ResizableSplit, SplitDividerStyle, SplitOrientation, SplitPane};
+    use waterui::reactive::binding;
+    use waterui_core::Signal as _;
+
+    use super::resolve;
+
+    #[cfg(target_os = "macos")]
+    use cocoa_ui::appkit::ResizableSplitView;
+    #[cfg(target_os = "ios")]
+    use cocoa_ui::uikit::ResizableSplitView;
+
+    pub fn trials() -> Vec<Trial> {
+        vec![
+            Trial::test(
+                "resizable_split::horizontal_two_pane_sync_and_min_sizes",
+                || {
+                    assert_horizontal_two_pane();
+                    Ok(())
+                },
+            ),
+            Trial::test(
+                "resizable_split::vertical_three_pane_and_thick_divider",
+                || {
+                    assert_vertical_three_pane();
+                    Ok(())
+                },
+            ),
+        ]
+    }
+
+    fn assert_horizontal_two_pane() {
+        let split = binding(0.35_f32);
+        let leaf = resolve::render(
+            ResizableSplit::horizontal(
+                &split,
+                (
+                    SplitPane::new(text("Sidebar")).min_size(100.0),
+                    SplitPane::new(text("Editor")).min_size(120.0),
+                ),
+            )
+            .divider_style(SplitDividerStyle::Thin),
+        );
+        let view = leaf
+            .view()
+            .downcast_ref::<ResizableSplitView>()
+            .expect("ResizableSplit renders ResizableSplitView");
+        assert_eq!(view.pane_count(), 2);
+        assert!(view.is_vertical_dividers());
+
+        #[cfg(target_os = "macos")]
+        {
+            use cocoa_ui::objc2_foundation::{NSPoint, NSRect, NSSize};
+            view.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(401.0, 240.0)));
+        }
+        #[cfg(target_os = "ios")]
+        {
+            use cocoa_ui::objc2_core_foundation::{CGPoint, CGRect, CGSize};
+            view.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(401.0, 240.0)));
+            view.layoutIfNeeded();
+        }
+
+        // Programmatic binding change updates the native split view.
+        split.set(0.6);
+        let fractions = view.fractions();
+        assert_eq!(fractions.len(), 1);
+        assert!(
+            (fractions[0] - 0.6).abs() < 0.03,
+            "expected ~0.6 after binding set, got {}",
+            fractions[0]
+        );
+
+        // Moving divider past the leading pane's 100pt minimum clamps to ~0.25.
+        view.set_divider_position(0, 20.0);
+        assert!(
+            split.snapshot() >= 0.24 && split.snapshot() <= 0.27,
+            "expected clamp at ~0.25, got {}",
+            split.snapshot()
+        );
+    }
+
+    fn assert_vertical_three_pane() {
+        let dividers = binding(vec![0.25_f32, 0.75_f32]);
+        let leaf = resolve::render(
+            ResizableSplit::panes(
+                SplitOrientation::Vertical,
+                &dividers,
+                (text("Top"), text("Middle"), text("Bottom")),
+            )
+            .divider_style(SplitDividerStyle::Thick),
+        );
+        let view = leaf
+            .view()
+            .downcast_ref::<ResizableSplitView>()
+            .expect("ResizableSplit::panes renders ResizableSplitView");
+        assert_eq!(view.pane_count(), 3);
+        assert!(!view.is_vertical_dividers());
+        assert!(
+            view.divider_thickness() > 1.0,
+            "thick divider should be wider than 1pt, got {}",
+            view.divider_thickness()
+        );
+    }
+}
+
+/// Child accessibility elements declared on [`Canvas`] project into `AppKit`
+/// `accessibilityChildren` / `UIKit` `accessibilityElements`, preserve element
+/// identity across updates, report logical bounds, invoke activation callbacks,
+/// and keep single-leaf behavior when no children are declared.
+mod canvas_accessibility_children {
+    use core::cell::Cell;
+    use std::rc::Rc;
+
+    use libtest_mimic::Trial;
+    use objc2_foundation::NSString;
+    use waterui::accessibility::{AccessibilityChildren, AccessibilityRole, AccessibilityState};
+    use waterui::reactive::{SignalExt as _, binding};
+    use waterui::{Str, ViewExt as _};
+    use waterui_core::layout::{Point, Rect, Size};
+    use waterui_graphics::canvas::{AccessibilityElement, Canvas};
+
+    #[cfg(target_os = "macos")]
+    use cocoa_ui::objc2_app_kit::NSAccessibility;
+    #[cfg(target_os = "ios")]
+    use cocoa_ui::objc2_ui_kit::NSObjectUIAccessibility as _;
+
+    #[cfg(target_os = "ios")]
+    use super::mtm;
+    use super::resolve;
+
+    pub fn trials() -> Vec<Trial> {
+        vec![Trial::test(
+            "canvas_accessibility_children::projects_updates_activates_and_preserves_leaf",
+            || {
+                assert_single_leaf_preserved();
+                assert_children_project_update_and_activate();
+                assert_excluded_descendants_hidden();
+                Ok(())
+            },
+        )]
+    }
+
+    fn assert_single_leaf_preserved() {
+        let single_leaf =
+            resolve::render(Canvas::new(|_cx| {}).offered_label(Str::from("Plain canvas")));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(single_leaf.view().isAccessibilityElement());
+            assert_eq!(
+                single_leaf
+                    .view()
+                    .accessibilityLabel()
+                    .map(|s| s.to_string()),
+                Some(String::from("Plain canvas"))
+            );
+            assert_eq!(
+                single_leaf
+                    .view()
+                    .accessibilityChildren()
+                    .map_or(0, |items| items.len()),
+                0
+            );
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let mtm = mtm();
+            assert!(single_leaf.view().isAccessibilityElement(mtm));
+            assert_eq!(
+                single_leaf
+                    .view()
+                    .accessibilityLabel(mtm)
+                    .map(|s| s.to_string()),
+                Some(String::from("Plain canvas"))
+            );
+        }
+    }
+
+    fn assert_children_project_update_and_activate() {
+        let value = binding(Str::from("$120"));
+        let selected = binding(false);
+        let activated = Rc::new(Cell::new(0_usize));
+        let leaf = resolve::render({
+            let value = value.clone();
+            let selected = selected.clone();
+            let activated = Rc::clone(&activated);
+            Canvas::new(move |cx| {
+                cx.accessibility(
+                    AccessibilityElement::new(
+                        101,
+                        Rect::new(Point::new(12.0, 20.0), Size::new(40.0, 60.0)),
+                        AccessibilityRole::Button,
+                    )
+                    .label("Jan")
+                    .value(value)
+                    .state(selected.map(|s| AccessibilityState::new().selected(s)))
+                    .on_activate(move || activated.set(activated.get() + 1)),
+                );
+                cx.accessibility(
+                    AccessibilityElement::new(
+                        202,
+                        Rect::new(Point::new(60.0, 10.0), Size::new(40.0, 70.0)),
+                        AccessibilityRole::Text,
+                    )
+                    .label("Feb")
+                    .value("$180"),
+                );
+            })
+            .offered_label(Str::from("Revenue"))
+        });
+
+        #[cfg(target_os = "macos")]
+        assert_macos_children_projection(&leaf, &value, &selected, &activated);
+
+        #[cfg(target_os = "ios")]
+        assert_ios_children_projection(&leaf, &value, &selected, &activated);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn assert_macos_children_projection(
+        leaf: &waterui_apple::contract::NativeLeaf,
+        value: &waterui::Binding<Str>,
+        selected: &waterui::Binding<bool>,
+        activated: &Cell<usize>,
+    ) {
+        use cocoa_ui::objc2::msg_send;
+        use cocoa_ui::objc2::runtime::AnyObject;
+        use cocoa_ui::objc2_foundation::NSRect;
+
+        assert_eq!(
+            leaf.view()
+                .accessibilityRole()
+                .as_deref()
+                .map(NSString::to_string),
+            Some(String::from("AXGroup"))
+        );
+        assert_eq!(
+            leaf.view().accessibilityLabel().map(|s| s.to_string()),
+            Some(String::from("Revenue"))
+        );
+        let children = leaf
+            .view()
+            .accessibilityChildren()
+            .expect("canvas with children exposes accessibilityChildren");
+        assert_eq!(children.len(), 2);
+
+        let first = children.objectAtIndex(0);
+        let first_ptr: *const AnyObject = &raw const *first;
+        // SAFETY: child element implements standard `NSAccessibility` getters and `accessibilityPerformPress`.
+        let (first_label, first_value, first_frame, first_selected): (
+            Option<cocoa_ui::objc2::rc::Retained<NSString>>,
+            Option<cocoa_ui::objc2::rc::Retained<NSString>>,
+            NSRect,
+            bool,
+        ) = unsafe {
+            (
+                msg_send![&*first, accessibilityLabel],
+                msg_send![&*first, accessibilityValue],
+                msg_send![&*first, accessibilityFrameInParentSpace],
+                msg_send![&*first, isAccessibilitySelected],
+            )
+        };
+        assert_eq!(
+            first_label.map(|s| s.to_string()),
+            Some(String::from("Jan"))
+        );
+        assert_eq!(
+            first_value.map(|s| s.to_string()),
+            Some(String::from("$120"))
+        );
+        assert!((first_frame.origin.x - 12.0).abs() < 1e-3);
+        assert!((first_frame.origin.y - 20.0).abs() < 1e-3);
+        assert!((first_frame.size.width - 40.0).abs() < 1e-3);
+        assert!((first_frame.size.height - 60.0).abs() < 1e-3);
+        assert!(!first_selected);
+
+        // SAFETY: `accessibilityPerformPress` is implemented on `CocoaUiAccessibleChildElement`.
+        let pressed: bool = unsafe { msg_send![&*first, accessibilityPerformPress] };
+        assert!(pressed);
+        assert_eq!(activated.get(), 1);
+
+        value.set(Str::from("$250"));
+        selected.set(true);
+        let updated_children = leaf
+            .view()
+            .accessibilityChildren()
+            .expect("children remain exposed after update");
+        let updated_first = updated_children.objectAtIndex(0);
+        let updated_ptr: *const AnyObject = &raw const *updated_first;
+        assert_eq!(
+            first_ptr, updated_ptr,
+            "child accessibility element identity must survive reactive updates"
+        );
+        // SAFETY: standard `NSAccessibility` getters on `CocoaUiAccessibleChildElement`.
+        let (updated_value, updated_selected): (
+            Option<cocoa_ui::objc2::rc::Retained<NSString>>,
+            bool,
+        ) = unsafe {
+            (
+                msg_send![&*updated_first, accessibilityValue],
+                msg_send![&*updated_first, isAccessibilitySelected],
+            )
+        };
+        assert_eq!(
+            updated_value.map(|s| s.to_string()),
+            Some(String::from("$250"))
+        );
+        assert!(updated_selected);
+    }
+
+    #[cfg(target_os = "ios")]
+    fn assert_ios_children_projection(
+        leaf: &waterui_apple::contract::NativeLeaf,
+        value: &waterui::Binding<Str>,
+        selected: &waterui::Binding<bool>,
+        activated: &Cell<usize>,
+    ) {
+        use cocoa_ui::objc2::msg_send;
+        use cocoa_ui::objc2::runtime::AnyObject;
+
+        let mtm = mtm();
+        assert!(
+            !leaf.view().isAccessibilityElement(mtm),
+            "UIKit container with accessibilityElements must not be an accessibility element itself"
+        );
+        // SAFETY: `accessibilityElements` is a standard `UIAccessibilityContainer` selector on `UIView`.
+        let elements: Option<
+            cocoa_ui::objc2::rc::Retained<cocoa_ui::objc2_foundation::NSArray<AnyObject>>,
+        > = unsafe { msg_send![leaf.view(), accessibilityElements] };
+        let elements = elements.expect("canvas with children exposes accessibilityElements");
+        assert_eq!(elements.len(), 2);
+
+        let first = elements.objectAtIndex(0);
+        let first_ptr: *const AnyObject = &raw const *first;
+        // SAFETY: `UIAccessibilityElement` exposes `accessibilityLabel`, `accessibilityValue`, `accessibilityActivate`.
+        let (first_label, first_value, activated_ok): (
+            Option<cocoa_ui::objc2::rc::Retained<NSString>>,
+            Option<cocoa_ui::objc2::rc::Retained<NSString>>,
+            bool,
+        ) = unsafe {
+            (
+                msg_send![&*first, accessibilityLabel],
+                msg_send![&*first, accessibilityValue],
+                msg_send![&*first, accessibilityActivate],
+            )
+        };
+        assert_eq!(
+            first_label.map(|s| s.to_string()),
+            Some(String::from("Jan"))
+        );
+        assert_eq!(
+            first_value.map(|s| s.to_string()),
+            Some(String::from("$120"))
+        );
+        assert!(activated_ok);
+        assert_eq!(activated.get(), 1);
+
+        value.set(Str::from("$250"));
+        selected.set(true);
+        // SAFETY: standard `UIAccessibilityContainer` selector.
+        let updated: Option<
+            cocoa_ui::objc2::rc::Retained<cocoa_ui::objc2_foundation::NSArray<AnyObject>>,
+        > = unsafe { msg_send![leaf.view(), accessibilityElements] };
+        let updated_first = updated.expect("elements after update").objectAtIndex(0);
+        let updated_ptr: *const AnyObject = &raw const *updated_first;
+        assert_eq!(first_ptr, updated_ptr);
+    }
+
+    fn assert_excluded_descendants_hidden() {
+        let excluded = resolve::render(
+            Canvas::new(|cx| {
+                cx.accessibility(
+                    AccessibilityElement::new(
+                        1,
+                        Rect::from_size(Size::new(20.0, 20.0)),
+                        AccessibilityRole::Button,
+                    )
+                    .label("Hidden"),
+                );
+            })
+            .offered_label(Str::from("Opaque"))
+            .a11y_children(AccessibilityChildren::ExcludeDescendants),
+        );
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                excluded
+                    .view()
+                    .accessibilityChildren()
+                    .map_or(0, |items| items.len()),
+                0
+            );
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let mtm = mtm();
+            assert!(excluded.view().accessibilityElementsHidden(mtm));
+        }
     }
 }

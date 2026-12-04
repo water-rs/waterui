@@ -6,6 +6,7 @@
 //! overrides — and resolve them through the functions here, so the two can
 //! never drift apart.
 
+use std::path::Path;
 use std::time::Duration;
 
 use clap::ValueEnum;
@@ -18,7 +19,9 @@ use crate::preview::protocol::function_path_to_symbol;
 use crate::preview::{HydrolysisPreviewTheme, PreviewSource};
 use crate::project::{Manifest, resolve_backend};
 use crate::toolchain_checks;
-pub use waterui_preview_protocol::run::DEFAULT_CONTENT_DEADLINE;
+pub use waterui_preview_protocol::run::{
+    DEFAULT_CONTENT_DEADLINE, DEFAULT_PREVIEW_SCALE, PreviewColorScheme,
+};
 
 /// Default frame size shared by `water preview --frame` and the MCP `preview`
 /// tool's `frame` argument.
@@ -29,8 +32,9 @@ pub const DEFAULT_FRAME: &str = "375x667";
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum CliPreviewPlatform {
-    /// iOS — with the Apple backend, the `UIKit` realization rendered on
-    /// this Mac through Mac Catalyst.
+    /// iOS — with the Apple backend, the `UIKit` realization rendered
+    /// headlessly on `aarch64-apple-ios-sim` using the installed Xcode iOS
+    /// Simulator runtime.
     Ios,
     /// macOS.
     Macos,
@@ -60,8 +64,8 @@ impl CliPreviewPlatform {
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum CliPreviewBackend {
-    /// Apple native backend — `AppKit` on macOS, `UIKit` through Mac
-    /// Catalyst on iOS.
+    /// Apple native backend — `AppKit` on macOS, headless `UIKit` on
+    /// `aarch64-apple-ios-sim` for iOS.
     Apple,
     /// Hydrolysis direct renderer — the desktop binary for desktop
     /// platforms, the preview host instrumentation for Android.
@@ -85,9 +89,10 @@ pub enum ResolvedPreviewBackend {
     /// Android preview host's instrumentation for `TargetPlatform::Android`.
     Hydrolysis(TargetPlatform),
     /// The in-process Apple preview binary, built for the given target and
-    /// exec'd on this Mac: `TargetPlatform::MacOS` renders the `AppKit`
-    /// realization, `TargetPlatform::MacCatalyst` the `UIKit` one under the
-    /// iPad idiom — `water preview --platform ios`, with no simulator.
+    /// run on this Mac: `TargetPlatform::MacOS` renders the `AppKit`
+    /// realization, `TargetPlatform::IOSSimulator` renders the `UIKit` one
+    /// headlessly against the installed iOS Simulator runtime without booting
+    /// `CoreSimulator` or opening any macOS window.
     Apple(TargetPlatform),
 }
 
@@ -98,12 +103,35 @@ pub enum ResolvedPreviewBackend {
 pub enum CliHydrolysisPreviewTheme {
     /// Material Design 3 theme package.
     Material3,
+    /// Translucent glass theme package.
+    Glass,
 }
 
 impl From<CliHydrolysisPreviewTheme> for HydrolysisPreviewTheme {
     fn from(value: CliHydrolysisPreviewTheme) -> Self {
         match value {
             CliHydrolysisPreviewTheme::Material3 => Self::Material3,
+            CliHydrolysisPreviewTheme::Glass => Self::Glass,
+        }
+    }
+}
+
+/// Appearance override for preview rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum CliPreviewColorScheme {
+    /// Light appearance.
+    Light,
+    /// Dark appearance.
+    Dark,
+}
+
+impl From<CliPreviewColorScheme> for PreviewColorScheme {
+    fn from(value: CliPreviewColorScheme) -> Self {
+        match value {
+            CliPreviewColorScheme::Light => Self::Light,
+            CliPreviewColorScheme::Dark => Self::Dark,
         }
     }
 }
@@ -164,13 +192,26 @@ pub struct PreviewRequest {
     width: f32,
     /// Frame height in logical units.
     height: f32,
+    /// Whether the caller explicitly provided `--frame` / `frame` (overriding
+    /// any `#[preview(width = ..., height = ...)]` declaration).
+    explicit_frame: bool,
     /// How long a capture waits for the content its views owe — a decoding
     /// image, a `Suspense` future — before the preview fails naming them.
     content_deadline: Duration,
+    /// Optional color scheme override (`None` follows the host default).
+    color_scheme: Option<PreviewColorScheme>,
+    /// Display scale factor applied to the preview render.
+    scale: f32,
+    /// Whether extended-dynamic-range HDR capture is requested (`--hdr`).
+    hdr: bool,
 }
 impl PreviewRequest {
     /// A `PreviewRequest` carrying each of its fields.
     #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "constructs the resolved preview request from every validated field"
+    )]
     pub const fn new(
         platform: CliPreviewPlatform,
         backend: ResolvedPreviewBackend,
@@ -179,6 +220,8 @@ impl PreviewRequest {
         width: f32,
         height: f32,
         content_deadline: Duration,
+        color_scheme: Option<PreviewColorScheme>,
+        scale: f32,
     ) -> Self {
         Self {
             platform,
@@ -187,8 +230,26 @@ impl PreviewRequest {
             target,
             width,
             height,
+            explicit_frame: false,
             content_deadline,
+            color_scheme,
+            scale,
+            hdr: false,
         }
+    }
+
+    /// Marks whether the caller explicitly supplied a frame override.
+    #[must_use]
+    pub const fn with_explicit_frame(mut self, explicit_frame: bool) -> Self {
+        self.explicit_frame = explicit_frame;
+        self
+    }
+
+    /// Enables or disables extended-dynamic-range HDR capture (`--hdr`).
+    #[must_use]
+    pub const fn with_hdr(mut self, hdr: bool) -> Self {
+        self.hdr = hdr;
+        self
     }
 
     /// Resolved target platform.
@@ -228,12 +289,51 @@ impl PreviewRequest {
         self.height
     }
 
+    /// Whether the caller explicitly provided a frame override.
+    #[must_use]
+    pub const fn explicit_frame(&self) -> bool {
+        self.explicit_frame
+    }
+
     /// How long a capture waits for the content its views owe — a decoding
     /// image, a `Suspense` future — before the preview fails naming them.
     #[must_use]
     pub const fn content_deadline(&self) -> Duration {
         self.content_deadline
     }
+
+    /// Optional color scheme override (`None` follows the host default).
+    #[must_use]
+    pub const fn color_scheme(&self) -> Option<PreviewColorScheme> {
+        self.color_scheme
+    }
+
+    /// Display scale factor applied to the preview render.
+    #[must_use]
+    pub const fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// Whether extended-dynamic-range HDR capture is requested (`--hdr`).
+    #[must_use]
+    pub const fn hdr(&self) -> bool {
+        self.hdr
+    }
+}
+
+/// Parse a display scale factor for preview captures (`DEFAULT_PREVIEW_SCALE`
+/// when `None`).
+///
+/// # Errors
+/// Returns an error if the scale is not a positive finite number.
+pub fn parse_scale(scale: Option<f32>) -> Result<f32> {
+    let Some(scale) = scale else {
+        return Ok(DEFAULT_PREVIEW_SCALE);
+    };
+    if !scale.is_finite() || scale <= 0.0 {
+        bail!("Invalid scale: must be a positive finite number");
+    }
+    Ok(scale)
 }
 
 /// Parse a content timeout given in seconds — how long a capture waits for
@@ -353,7 +453,7 @@ pub fn resolve_preview_backend(
 
     Ok(match (platform, backend) {
         (CliPreviewPlatform::Ios, TargetBackend::Apple) => {
-            ResolvedPreviewBackend::Apple(TargetPlatform::MacCatalyst)
+            ResolvedPreviewBackend::Apple(TargetPlatform::IOSSimulator)
         }
         (CliPreviewPlatform::Macos, TargetBackend::Apple) => {
             ResolvedPreviewBackend::Apple(TargetPlatform::MacOS)
@@ -465,17 +565,19 @@ pub fn resolve_hydrolysis_preview_theme(
 /// Returns an error if a required toolchain component is missing.
 pub async fn check_toolchain_for_backend(
     host: &crate::toolchain::Host,
+    project_root: &Path,
     backend: ResolvedPreviewBackend,
 ) -> Result<Option<crate::android::KotlinToolchain>> {
     match backend {
-        ResolvedPreviewBackend::Apple(platform) => {
-            toolchain_checks::check_apple_preview(host, platform).await?;
-        }
+        // Cargo validates the Apple SDK and target while building. Diagnose
+        // missing tools if that build fails, rather than launch SDK probes
+        // before every successful no-op preview.
+        ResolvedPreviewBackend::Apple(_) => {}
         ResolvedPreviewBackend::Hydrolysis(TargetPlatform::Android) => {
             return toolchain_checks::check_android_run(host).await.map(Some);
         }
         ResolvedPreviewBackend::Hydrolysis(_) => {
-            toolchain_checks::check_hydrolysis(host).await?;
+            toolchain_checks::check_hydrolysis(host, project_root).await?;
         }
     }
     Ok(None)
@@ -574,13 +676,13 @@ mod tests {
             resolve_preview_backend(&project_manifest(), CliPreviewPlatform::Macos, None).unwrap(),
             ResolvedPreviewBackend::Apple(TargetPlatform::MacOS)
         );
-        // `--platform ios` renders the UIKit realization on this Mac through
-        // Mac Catalyst — the default backend, an explicit `apple`, and an
-        // `[platforms.ios]` declaration all resolve there.
-        let catalyst = ResolvedPreviewBackend::Apple(TargetPlatform::MacCatalyst);
+        // `--platform ios` renders the UIKit realization headlessly on
+        // `aarch64-apple-ios-sim` — the default backend, an explicit `apple`,
+        // and an `[platforms.ios]` declaration all resolve there.
+        let ios_sim = ResolvedPreviewBackend::Apple(TargetPlatform::IOSSimulator);
         assert_eq!(
             resolve_preview_backend(&project_manifest(), CliPreviewPlatform::Ios, None).unwrap(),
-            catalyst
+            ios_sim
         );
         assert_eq!(
             resolve_preview_backend(
@@ -589,7 +691,7 @@ mod tests {
                 Some(CliPreviewBackend::Apple)
             )
             .unwrap(),
-            catalyst
+            ios_sim
         );
         let declared = Manifest::parse(
             "[package]\nname = 'Demo'\nbundle_identifier = 'dev.example.demo'\n[platforms.ios]\nbackend = 'apple'",
@@ -597,7 +699,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             resolve_preview_backend(&declared, CliPreviewPlatform::Ios, None).unwrap(),
-            catalyst
+            ios_sim
         );
         assert!(
             resolve_preview_backend(
@@ -685,7 +787,6 @@ mod tests {
         use crate::android::platform::{AndroidAbi, resolve_android_build_context};
         use crate::toolchain::testing::TestMachine;
         use std::ffi::OsString;
-        use std::path::Path;
 
         // The NDK host tag the build context resolves on the unix hosts the
         // CLI supports (Apple support is ARM64-only).
@@ -745,6 +846,7 @@ mod tests {
             // resolution the launcher's cargo build performs.
             let kotlin = check_toolchain_for_backend(
                 &host,
+                machine.root(),
                 ResolvedPreviewBackend::Hydrolysis(TargetPlatform::Android),
             )
             .await
@@ -785,12 +887,29 @@ mod tests {
             .unwrap(),
             Some(HydrolysisPreviewTheme::Material3)
         );
+        assert_eq!(
+            resolve_hydrolysis_preview_theme(
+                ResolvedPreviewBackend::Hydrolysis(TargetPlatform::Android),
+                Some(CliHydrolysisPreviewTheme::Glass)
+            )
+            .unwrap(),
+            Some(HydrolysisPreviewTheme::Glass)
+        );
         assert!(
             resolve_hydrolysis_preview_theme(
-                ResolvedPreviewBackend::Apple(TargetPlatform::MacCatalyst),
+                ResolvedPreviewBackend::Apple(TargetPlatform::IOSSimulator),
                 Some(CliHydrolysisPreviewTheme::Material3)
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn parse_scale_defaults_and_rejects_invalid_values() {
+        assert!((parse_scale(None).unwrap() - DEFAULT_PREVIEW_SCALE).abs() < f32::EPSILON);
+        assert!((parse_scale(Some(3.0)).unwrap() - 3.0).abs() < f32::EPSILON);
+        assert!(parse_scale(Some(0.0)).is_err());
+        assert!(parse_scale(Some(-1.0)).is_err());
+        assert!(parse_scale(Some(f32::NAN)).is_err());
     }
 }

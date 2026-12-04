@@ -9,13 +9,15 @@
 //! ideal width) or read rendered ink (the ellipsis run detector) went to
 //! hydrolysis-m3 (water-rs/hydrolysis-m3#113).
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use waterui::View;
 use waterui::graphics::color::Srgb;
 use waterui::prelude::*;
-use waterui::snackbar::{Snackbar, SnackbarManager, SnackbarTheme};
-use waterui_testing::{OffscreenApp, Role, Styled, TestStyle, UiBuilder, ui as test_ui};
+use waterui::snackbar::{Snackbar, SnackbarManager};
+use waterui_testing::{NodeBounds, OffscreenApp, Role, TestStyle, UiBuilder, ui as test_ui};
 
 fn visual_shell<V: View>(content: V) -> impl View {
     content.padding_with(20.0).background(Srgb::BLACK)
@@ -156,13 +158,9 @@ fn a_list_under_a_header_renders_its_rows() {
     let mut app = test_ui().viewport(600, 400).mount(move || {
         vstack((
             text("Task").caption(),
-            vstack(
-                rows.iter()
-                    .map(|row| text(*row).anyview())
-                    .collect::<Vec<_>>(),
-            )
-            .alignment(HorizontalAlignment::Leading)
-            .spacing(8.0),
+            vstack(rows.iter().map(|row| text(*row)).collect::<Vec<_>>())
+                .alignment(HorizontalAlignment::Leading)
+                .spacing(8.0),
         ))
         .alignment(HorizontalAlignment::Leading)
         .spacing(12.0)
@@ -177,25 +175,25 @@ fn a_list_under_a_header_renders_its_rows() {
 // Snackbar container width bounds — origin: waterui `tests/snackbar_layout.rs`
 // ============================================================================
 
-/// The width bounds these tests pin the bar to, distinctive on purpose so an
-/// ambient theme silently overriding them shows up as a failed assertion.
-const MIN_WIDTH: f32 = 300.0;
-const MAX_WIDTH: f32 = 600.0;
+/// Baseline snackbar width bounds supplied by `TestStyle` (default `SnackbarLook`).
+const MIN_WIDTH: f32 = 288.0;
+const MAX_WIDTH: f32 = 568.0;
 
 /// Mounts an app whose window shows `snackbar`, and returns it settled.
-fn show(ui: UiBuilder<Styled<TestStyle>>, snackbar: Snackbar) -> (OffscreenApp, SnackbarManager) {
-    let (manager, overlay) = SnackbarManager::new();
-    let theme = SnackbarTheme {
-        min_width: MIN_WIDTH,
-        max_width: MAX_WIDTH,
-        ..SnackbarTheme::default()
-    };
-    let mut env = Environment::new();
-    env.insert(manager.clone());
-    env.insert(theme);
-    let mut app = ui
-        .environment(env)
-        .mount_offscreen(move || zstack((text("app content"), overlay.clone())));
+fn show(ui: UiBuilder, snackbar: Snackbar) -> (OffscreenApp, SnackbarManager) {
+    let captured = Rc::new(RefCell::new(None));
+    let captured_mount = Rc::clone(&captured);
+    let mut app = ui.mount_offscreen(move || {
+        let captured = Rc::clone(&captured_mount);
+        SnackbarManager::host(move |manager: SnackbarManager| {
+            *captured.borrow_mut() = Some(manager);
+            text("app content")
+        })
+    });
+    let manager = captured
+        .borrow_mut()
+        .take()
+        .expect("SnackbarManager::host installs the manager on mount");
     manager.show(snackbar);
     app.settle();
     (app, manager)
@@ -207,7 +205,7 @@ fn show(ui: UiBuilder<Styled<TestStyle>>, snackbar: Snackbar) -> (OffscreenApp, 
 ///
 /// Origin: waterui `tests/snackbar_layout.rs`.
 #[waterui::test(theme = TestStyle::new(), viewport = (900, 600))]
-fn a_short_closeable_snackbar_hugs_the_min_width_floor(ui: UiBuilder<Styled<TestStyle>>) {
+fn a_short_closeable_snackbar_hugs_the_min_width_floor(ui: UiBuilder) {
     let (mut app, _manager) = show(
         ui,
         Snackbar::new("Saved").duration(Duration::ZERO).closeable(),
@@ -233,7 +231,7 @@ fn a_short_closeable_snackbar_hugs_the_min_width_floor(ui: UiBuilder<Styled<Test
 ///
 /// Origin: waterui `tests/snackbar_layout.rs`.
 #[waterui::test(theme = TestStyle::new(), viewport = (900, 600))]
-fn a_plain_snackbar_hugs_its_message(ui: UiBuilder<Styled<TestStyle>>) {
+fn a_plain_snackbar_hugs_its_message(ui: UiBuilder) {
     let (mut app, _manager) = show(
         ui,
         Snackbar::new("Copied to clipboard").duration(Duration::ZERO),
@@ -256,7 +254,7 @@ const LONG: &str = "A label long enough to wrap into several lines at this width
 ///
 /// Origin: waterui `tests/text_line_limit.rs`.
 #[waterui::test(theme = TestStyle::new(), viewport = (600, 600))]
-fn a_line_limit_caps_the_reserved_height(ui: UiBuilder<Styled<TestStyle>>) {
+fn a_line_limit_caps_the_reserved_height(ui: UiBuilder) {
     let mut app = ui.mount_offscreen(|| {
         vstack((
             text(LONG).a11y_label("unlimited").width(150.0),
@@ -277,6 +275,42 @@ fn a_line_limit_caps_the_reserved_height(ui: UiBuilder<Styled<TestStyle>>) {
     );
 }
 
+/// Toggling a reactive `line_limit` signal re-limits the same `Text` leaf in
+/// place without rebuilding it.
+#[waterui::test(theme = TestStyle::new(), viewport = (600, 600))]
+fn a_reactive_line_limit_resizes_text_in_place(ui: UiBuilder) {
+    use core::num::NonZeroUsize;
+    use waterui::SignalExt as _;
+
+    let expanded = Binding::bool(false);
+    let expanded_for_view = expanded.clone();
+    let mut app = ui.mount_offscreen(move || {
+        text(LONG)
+            .line_limit(expanded_for_view.select(None, NonZeroUsize::new(1)))
+            .a11y_label("target")
+            .width(150.0)
+    });
+
+    let collapsed = app.query().label("target").single().bounds();
+    expanded.set(true);
+    let expanded_bounds = app.query().label("target").single().bounds();
+    assert!(
+        expanded_bounds.height() > collapsed.height() * 2.0,
+        "expanding line_limit from Some(1) to None must re-measure to full height ({} vs {})",
+        expanded_bounds.height(),
+        collapsed.height(),
+    );
+
+    expanded.set(false);
+    let recollapsed = app.query().label("target").single().bounds();
+    assert!(
+        (recollapsed.height() - collapsed.height()).abs() < 1.0,
+        "collapsing line_limit back to Some(1) must return to single-line height ({} vs {})",
+        recollapsed.height(),
+        collapsed.height(),
+    );
+}
+
 /// A text whose string changes after mount is measured again inside a
 /// retained sub-view, so the box layout gives it, and the place of the view
 /// beside it, follow the new string. Before waterui#1872 the sub-view kept the
@@ -286,11 +320,11 @@ fn a_line_limit_caps_the_reserved_height(ui: UiBuilder<Styled<TestStyle>>) {
 /// page, which its own flush places after the page's layout at a rect the new
 /// string does not change.
 #[waterui::test(theme = TestStyle::new(), viewport = (900, 600))]
-fn a_changed_text_is_measured_again_inside_a_retained_sub_view(ui: UiBuilder<Styled<TestStyle>>) {
+fn a_changed_text_is_measured_again_inside_a_retained_sub_view(ui: UiBuilder) {
     use waterui::id::SelfId;
     use waterui::navigation::{NavigationSplitView, NavigationStack, NavigationView};
 
-    fn status_column(status: &Binding<String>) -> impl View {
+    fn status_column(status: &Binding<String>) -> impl View + use<> {
         vstack((
             text(status.clone()).a11y_label("status").width(150.0),
             text("next").a11y_label("next"),
@@ -374,7 +408,7 @@ fn a_changed_text_is_measured_again_inside_a_retained_sub_view(ui: UiBuilder<Sty
 ///
 /// Origin: waterui `tests/text_line_limit.rs`.
 #[waterui::test(theme = TestStyle::new(), viewport = (600, 600))]
-fn compressed_button_labels_stay_on_one_line(ui: UiBuilder<Styled<TestStyle>>) {
+fn compressed_button_labels_stay_on_one_line(ui: UiBuilder) {
     let mut app = ui.mount_offscreen(|| {
         hstack((
             button("Back").action(|| {}),
@@ -438,7 +472,7 @@ fn text_fields_share_a_340_row(app: &mut OffscreenApp) {
 /// In a 600-wide container the field answers the proposal and fills it.
 fn text_field_in_container_view() -> impl View {
     let value = Binding::container(Str::from(""));
-    field("Field", &value).size(600.0, 60.0)
+    field("Field", &value).width(600.0).height(60.0)
 }
 
 #[waterui::test(text_field_in_container_view, theme = TestStyle::new(), offscreen, viewport = (640, 120))]
@@ -536,7 +570,7 @@ fn compressed_row_view() -> impl View {
         .leading(),
     ))
     .spacing(10.0)
-    .padding_with((6.0, 10.0))
+    .padding_with(EdgeInsets::vertical(6.0).with_horizontal(10.0))
 }
 
 #[waterui::test(compressed_row_view, theme = TestStyle::new(), offscreen, viewport = (340, 200))]
@@ -553,5 +587,47 @@ fn a_compressed_limited_text_leaves_its_spacer_nothing(app: &mut OffscreenApp) {
     assert!(
         (badge.x() + badge.width() - trailing).abs() <= 1.0,
         "the badge should end on the row's trailing edge: {badge:?}"
+    );
+}
+
+fn grid_with_short_middle_row_view() -> impl View {
+    let cell = |label| labeled_card(label, 30.0, 20.0, Srgb::BLACK);
+    waterui::layout::grid::grid(
+        3,
+        (
+            grid_row((cell("a"), cell("b"), cell("c"))),
+            grid_row((cell("d"),)),
+            grid_row((cell("e"), cell("f"), cell("g"))),
+        ),
+    )
+}
+
+// docs/layout-spec.md §5: each `GridRow`'s children fill that row's cells, so
+// a short row leaves its trailing cells empty instead of pulling cells up from
+// the next row.
+#[waterui::test(grid_with_short_middle_row_view, theme = TestStyle::new(), offscreen, viewport = (300, 200))]
+fn a_short_grid_row_leaves_its_trailing_cells_empty(app: &mut OffscreenApp) {
+    let bounds = |app: &mut OffscreenApp, label: &str| app.query().label(label).single().bounds();
+    let [a, b, c, d, e, f, g] = ["a", "b", "c", "d", "e", "f", "g"].map(|label| bounds(app, label));
+    // Labels are centred in their cells, so a cell is identified by the
+    // label's centre: rows by the vertical one, columns by the horizontal.
+    let same_row = |x: NodeBounds, y: NodeBounds| {
+        (x.y() + x.height() / 2.0 - y.y() - y.height() / 2.0).abs() <= 0.5
+    };
+    let same_column = |x: NodeBounds, y: NodeBounds| {
+        (x.x() + x.width() / 2.0 - y.x() - y.width() / 2.0).abs() <= 0.5
+    };
+    assert!(
+        same_row(a, b) && same_row(b, c),
+        "row 0 holds a, b, c: {a:?} {b:?} {c:?}"
+    );
+    assert!(d.y() > a.y(), "row 1 starts below row 0: a={a:?} d={d:?}");
+    assert!(
+        e.y() > d.y() && same_row(e, f) && same_row(f, g),
+        "row 2 holds e, f, g below row 1: d={d:?} e={e:?} f={f:?} g={g:?}"
+    );
+    assert!(
+        same_column(d, a) && same_column(e, a) && same_column(f, b) && same_column(g, c),
+        "cells keep their columns: a={a:?} b={b:?} c={c:?} d={d:?} e={e:?} f={f:?} g={g:?}"
     );
 }

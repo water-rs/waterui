@@ -1,4 +1,4 @@
-//! Window-space placement for [`AnchoredOverlay`], shared by every backend.
+//! Window-space placement for [`waterui_controls::anchored_overlay::AnchoredOverlay`], shared by every backend.
 //!
 //! An overlay floats above all other content, so only the backend — which
 //! sees the anchor's resolved frame and the window's bounds — can place it.
@@ -9,7 +9,7 @@
 //! All geometry is in the window's coordinate space: origin at the window's
 //! top-left corner, `x` growing right and `y` growing down.
 
-use waterui::metadata::anchored_overlay::{AnchorEdge, AnchorPlacement, Clamp, EdgeAlignment};
+use waterui_controls::anchored_overlay::{AnchorEdge, AnchorPlacement, Clamp, EdgeAlignment};
 use waterui_core::layout::{LayoutDirection, Point, Rect, Size};
 
 /// The physical side of the anchor an overlay is placed against.
@@ -85,7 +85,7 @@ impl AnchoredOverlayPlacement {
 }
 
 /// Places an overlay measured at `overlay` against `anchor` inside `window`,
-/// implementing the [`AnchoredOverlay`](waterui::metadata::anchored_overlay::AnchoredOverlay)
+/// implementing the [`AnchoredOverlay`](waterui_controls::anchored_overlay::AnchoredOverlay)
 /// placement contract:
 ///
 /// 1. The overlay sits against `placement.edge` of `anchor`, `placement.gap`
@@ -147,7 +147,7 @@ const fn physical_edge(edge: AnchorEdge, direction: LayoutDirection) -> Physical
     }
 }
 
-/// The inverse of [`physical_edge`]: the logical `AnchorEdge` for a resolved
+/// The inverse of `physical_edge`: the logical `AnchorEdge` for a resolved
 /// `PhysicalEdge`.
 ///
 /// What a backend writes to `AnchoredOverlay::placed_edge` after `placed.edge`

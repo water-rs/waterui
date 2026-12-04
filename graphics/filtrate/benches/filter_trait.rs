@@ -14,13 +14,13 @@
 
 use divan::Bencher;
 use filtrate::filters::{
-    Bloom, Blur, Brightness, ColorMatrix, Contrast, Convolution3x3, Convolution5x5, Median3x3,
-    MorphologyGradient, MorphologyMax, MorphologyMin, PhotoEffectChrome, PhotoEffectMono,
-    PhotoEffectNoir, Prewitt, Saturation, Sepia, Sobel,
+    Bloom, Blur, Brightness, ColorMatrix, Contrast, Convolution3x3, Convolution5x5, GaussianBlur,
+    Median3x3, MorphologyGradient, MorphologyMax, MorphologyMin, PhotoEffectChrome,
+    PhotoEffectMono, PhotoEffectNoir, Prewitt, Saturation, Sepia, Sobel,
 };
 use filtrate::{
-    ColorStage, CpuKernel, Filter, FilterExt, ParamArray, Placed, SignalVisitor, SpatialStage,
-    StageCollector, WorkingSpace,
+    ColorStage, CpuFilter, CpuImage, CpuKernel, Filter, FilterExt, ParamArray, Placed,
+    SignalVisitor, SpatialStage, StageCollector, WorkingSpace,
 };
 
 fn main() {
@@ -264,5 +264,45 @@ fn cpu_kernel_chain_256x256(b: Bencher) {
         let mut pixels = pixels.clone();
         chain.apply_cpu_now(&WorkingSpace::LINEAR_DISPLAY_P3, &mut pixels);
         divan::black_box(pixels);
+    });
+}
+
+#[divan::bench(args = [2.0, 4.0, 8.0])]
+fn cpu_gaussian_blur_512x512(b: Bencher, sigma: f32) {
+    let filter = GaussianBlur::new(sigma);
+    let params = filter.params();
+    let input = vec![[0.4_f32, 0.3, 0.2, 1.0]; 512 * 512];
+    let mut pixels = input.clone();
+    b.bench_local(|| {
+        pixels.copy_from_slice(&input);
+        let mut image = CpuImage {
+            pixels: &mut pixels,
+            top: 0,
+            size: (512, 512),
+        };
+        filter
+            .apply_cpu_image(&params, &WorkingSpace::LINEAR_DISPLAY_P3, &mut image)
+            .expect("gaussian blur CPU kernel should succeed");
+        divan::black_box(&pixels);
+    });
+}
+
+#[divan::bench(args = [2.0, 4.0, 8.0, 16.0])]
+fn cpu_box_blur_512x512(b: Bencher, radius: f32) {
+    let filter = Blur(radius);
+    let params = filter.params();
+    let input = vec![[0.4_f32, 0.3, 0.2, 1.0]; 512 * 512];
+    let mut pixels = input.clone();
+    b.bench_local(|| {
+        pixels.copy_from_slice(&input);
+        let mut image = CpuImage {
+            pixels: &mut pixels,
+            top: 0,
+            size: (512, 512),
+        };
+        filter
+            .apply_cpu_image(&params, &WorkingSpace::LINEAR_DISPLAY_P3, &mut image)
+            .expect("box blur CPU kernel should succeed");
+        divan::black_box(&pixels);
     });
 }

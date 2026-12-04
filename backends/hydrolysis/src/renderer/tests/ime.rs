@@ -15,6 +15,7 @@
 //! pre-edit caret (#25) and that keys/text the platform already consumed for
 //! the composition never reach ordinary key handling or the surface.
 
+use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::cell::RefCell;
 use std::path::Path;
@@ -30,12 +31,12 @@ use waterui_controls::text_field::field;
 use waterui_core::handler::AnyViewBuilder;
 use waterui_core::{AnyView, Binding, Str};
 use waterui_form::secure::{Secure, secure};
-use waterui_graphics::draw::Recorder;
+use waterui_graphics::canvas::Canvas;
 use waterui_graphics::gpu::{
     Context as GpuContext, ExternalFrameSource, ExternalFrameView, Frame as GpuFrame, FrameOutput,
 };
 use waterui_graphics::input::{Code, Key, NamedKey, SurfaceInputEvent};
-use waterui_graphics::{GpuContent, GpuContentView, RecordingResources, SceneContent, SceneView};
+use waterui_graphics::{GpuContent, GpuView};
 use waterui_layout::stack::vstack;
 
 use super::{MinimalTestTheme, test_environment};
@@ -206,7 +207,7 @@ fn key_event(key: Key, code: Code, state: KeyState, modifiers: Modifiers) -> Inp
 /// Mounts a single-line field plus a Submit button — the form proves which
 /// keys reached ordinary handling.
 fn form_runtime() -> (HeadlessRuntime, Binding<Str>, Binding<bool>) {
-    form_runtime_on(crate::platform::OffscreenGpuContext::new_for_tests_blocking())
+    form_runtime_on(crate::platform::OffscreenGpuContext::for_tests())
 }
 
 fn form_runtime_on(
@@ -222,7 +223,9 @@ fn form_runtime_on(
         let value_for_view = value.clone();
         let submitted_for_action = submitted.clone();
         AnyView::new(vstack((
-            field("Name", &value_for_view).size(FIELD_WIDTH, FIELD_HEIGHT),
+            field("Name", &value_for_view)
+                .width(FIELD_WIDTH)
+                .height(FIELD_HEIGHT),
             button("Submit").action(move || submitted_for_action.set(true)),
         )))
     };
@@ -240,7 +243,7 @@ fn form_runtime_on(
 
 #[test]
 fn caret_blink_reuses_recording_without_layout() {
-    let (gpu, diagnostics, _state) = super::diagnostic_gpu();
+    let (gpu, diagnostics) = super::diagnostic_gpu();
     let (mut runtime, _value, _submitted) = form_runtime_on(gpu);
     let start = runtime.renderer().frame_instant() + Duration::from_millis(16);
     let initial = runtime
@@ -292,10 +295,7 @@ fn caret_blink_reuses_recording_without_layout() {
 }
 
 fn runtime_with(view: AnyView) -> HeadlessRuntime {
-    runtime_with_on(
-        view,
-        crate::platform::OffscreenGpuContext::new_for_tests_blocking(),
-    )
+    runtime_with_on(view, crate::platform::OffscreenGpuContext::for_tests())
 }
 
 fn runtime_with_on(view: AnyView, gpu: crate::platform::OffscreenGpuContext) -> HeadlessRuntime {
@@ -505,19 +505,16 @@ fn replay_against_text_field(loaded: &LoadedFixture, multiline: bool) {
         let submitted_for_action = submitted.clone();
         let field_view = field("Name", &value_for_view);
         let field_view = if multiline {
-            field_view.disable_line_limit()
+            field_view.line_limit(None::<NonZeroUsize>)
         } else {
             field_view
         };
         AnyView::new(vstack((
-            field_view.size(
-                FIELD_WIDTH,
-                if multiline {
-                    EDITOR_HEIGHT
-                } else {
-                    FIELD_HEIGHT
-                },
-            ),
+            field_view.width(FIELD_WIDTH).height(if multiline {
+                EDITOR_HEIGHT
+            } else {
+                FIELD_HEIGHT
+            }),
             button("Submit").action(move || submitted_for_action.set(true)),
         )))
     };
@@ -644,39 +641,11 @@ fn probe_caret() -> Option<kurbo::Rect> {
 struct InputProbe;
 
 impl GpuContent for InputProbe {
+    type Params = ();
+
     fn setup(&mut self, _gpu: &GpuContext<'_>) {}
 
     fn render(&mut self, _frame: &mut GpuFrame<'_>) {}
-}
-
-struct SceneProbe {
-    log: ProbeLog,
-}
-
-impl SceneContent for SceneProbe {
-    fn build_scene(
-        &mut self,
-        _recorder: &mut Recorder,
-        _resources: &mut RecordingResources<'_>,
-        _width: f32,
-        _height: f32,
-    ) -> bool {
-        false
-    }
-
-    fn wants_input_events(&self) -> bool {
-        true
-    }
-
-    fn input(&mut self, event: &SurfaceInputEvent) {
-        self.log.0.borrow_mut().push(event.clone());
-    }
-
-    fn ime_caret(&self) -> Option<kurbo::Rect> {
-        probe_caret()
-    }
-
-    fn rebuild_for_engine(&mut self) {}
 }
 
 /// A source that publishes nothing: the view's own hooks are under test.
@@ -690,19 +659,28 @@ impl ExternalFrameSource for SourceProbe {
 /// surface-input path.
 #[derive(Clone, Copy, Debug)]
 enum Surface {
-    /// A `GpuContentView` with an input handler.
+    /// A `GpuView` with an input handler.
     Gpu,
     /// An `ExternalFrameView` with an input handler.
     External,
-    /// A `SceneView` whose content wants input.
+    /// A `Canvas` whose drawing asks for input.
     Scene,
 }
 
 fn surface_view(surface: Surface, log: ProbeLog) -> AnyView {
     let surface = match surface {
-        Surface::Scene => AnyView::new(SceneView::new(SceneProbe { log })),
+        Surface::Scene => AnyView::new(
+            Canvas::new(|_cx| {})
+                .on_input(move |event| log.0.borrow_mut().push(event.clone()))
+                .on_ime_caret(|| {
+                    Some(waterui_core::layout::Rect::new(
+                        waterui_core::layout::Point::new(10.0, 20.0),
+                        waterui_core::layout::Size::new(2.0, 18.0),
+                    ))
+                }),
+        ),
         Surface::Gpu => AnyView::new(
-            GpuContentView::new(InputProbe)
+            GpuView::new(InputProbe)
                 .on_input(move |event| log.0.borrow_mut().push(event.clone()))
                 .on_ime_caret(probe_caret),
         ),
@@ -902,8 +880,12 @@ fn focus_move_or_window_unfocus_cancels_the_composition() {
         )]
         let second_for_view = second.clone();
         AnyView::new(vstack((
-            field("First", &first_for_view).size(FIELD_WIDTH, FIELD_HEIGHT),
-            field("Second", &second_for_view).size(FIELD_WIDTH, FIELD_HEIGHT),
+            field("First", &first_for_view)
+                .width(FIELD_WIDTH)
+                .height(FIELD_HEIGHT),
+            field("Second", &second_for_view)
+                .width(FIELD_WIDTH)
+                .height(FIELD_HEIGHT),
         )))
     };
     let mut runtime = runtime_with(view);
@@ -1132,15 +1114,13 @@ fn keys_after_a_composition_commit_in_one_batch_are_ordinary_input() {
     for multiline in [false, true] {
         let value = Binding::container(Str::default());
         let view = {
-            let value_for_view = value.clone();
-            let field_view = field("Name", &value_for_view);
+            let field_view = field("Name", &value);
             let field_view = if multiline {
-                field_view.disable_line_limit()
+                field_view.line_limit(None::<NonZeroUsize>)
             } else {
                 field_view
             };
-            AnyView::new(vstack((field_view.size(
-                FIELD_WIDTH,
+            AnyView::new(vstack((field_view.width(FIELD_WIDTH).height(
                 if multiline {
                     EDITOR_HEIGHT
                 } else {
@@ -1211,15 +1191,13 @@ fn a_key_between_direct_commits_stays_ordinary_input() {
     for multiline in [false, true] {
         let value = Binding::container(Str::default());
         let view = {
-            let value_for_view = value.clone();
-            let field_view = field("Name", &value_for_view);
+            let field_view = field("Name", &value);
             let field_view = if multiline {
-                field_view.disable_line_limit()
+                field_view.line_limit(None::<NonZeroUsize>)
             } else {
                 field_view
             };
-            AnyView::new(vstack((field_view.size(
-                FIELD_WIDTH,
+            AnyView::new(vstack((field_view.width(FIELD_WIDTH).height(
                 if multiline {
                     EDITOR_HEIGHT
                 } else {

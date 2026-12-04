@@ -13,18 +13,24 @@ use crate::{header, note, success};
 use waterui_cli::build::BuildProgress;
 use waterui_cli::mcp::preview::PreviewArgs;
 use waterui_cli::preview::request::{
-    self, CliHydrolysisPreviewTheme, CliPreviewBackend, CliPreviewPlatform, PreviewTarget,
-    ResolvedPreviewBackend,
+    self, CliHydrolysisPreviewTheme, CliPreviewBackend, CliPreviewColorScheme, CliPreviewPlatform,
+    PreviewTarget, ResolvedPreviewBackend,
 };
 use waterui_cli::preview::{
-    ApplePreviewRequest, HydrolysisPreviewEventKind, HydrolysisPreviewPointerButton,
-    HydrolysisPreviewRequest, HydrolysisPreviewScenario, HydrolysisPreviewScenarioEvent,
-    HydrolysisPreviewTheme, discover_hydrolysis_preview_exports, render_preview_with_apple,
+    ApplePreviewRequest, DEFAULT_VIDEO_FPS, HydrolysisPreviewRequest, HydrolysisPreviewTheme,
+    PreviewEventKind, PreviewPointerButton, PreviewScenario, PreviewScenarioEvent,
+    PreviewVideoOptions, discover_hydrolysis_previews, render_preview_with_apple,
     render_preview_with_hydrolysis, test_preview_with_hydrolysis,
 };
 use waterui_cli::project::{Manifest, read_project_crate_name};
 
 async fn run_preview_test(shell: &Shell, args: PreviewTestArgs) -> Result<()> {
+    let video = resolve_video_options(args.video.clone(), args.fps)?;
+    if video.is_some() && args.all {
+        bail!(
+            "`--video` cannot be combined with `--all` because each preview test needs its own output path."
+        );
+    }
     let host = waterui_cli::toolchain::Host::current().with_offline(args.offline);
     let project_path = crate::project_path::canonicalize(&args.path)?;
     let manifest = Manifest::open(project_path.join("Water.toml")).await?;
@@ -32,10 +38,15 @@ async fn run_preview_test(shell: &Shell, args: PreviewTestArgs) -> Result<()> {
     let target_platform = request::resolve_hydrolysis_test_platform(&manifest, platform)?;
     request::check_toolchain_for_backend(
         &host,
+        &project_path,
         ResolvedPreviewBackend::Hydrolysis(target_platform),
     )
     .await?;
-    let (width, height) = request::parse_frame(&args.frame)?;
+    let explicit_frame = args.frame.is_some();
+    let (default_width, default_height) =
+        request::parse_frame(args.frame.as_deref().unwrap_or(request::DEFAULT_FRAME))?;
+    let scale = request::parse_scale(args.scale)?;
+    let color_scheme = args.color_scheme.map(Into::into);
     let crate_name = read_project_crate_name(&project_path).await?;
     let sccache_path = super::detect_sccache_path(shell, &host).await;
     let targets = resolve_test_targets(
@@ -55,7 +66,12 @@ async fn run_preview_test(shell: &Shell, args: PreviewTestArgs) -> Result<()> {
         "`water preview test`",
     )
     .await?;
-    for target in targets {
+    for (target, declared_frame) in targets {
+        let (width, height) = if explicit_frame {
+            (default_width, default_height)
+        } else {
+            declared_frame.unwrap_or((default_width, default_height))
+        };
         header!(shell, "Preview test: {}", target.display_name());
         let spinner = shell.spinner("Building and testing with hydrolysis...");
         let output = Box::pin(test_preview_with_hydrolysis(
@@ -67,17 +83,29 @@ async fn run_preview_test(shell: &Shell, args: PreviewTestArgs) -> Result<()> {
                 platform: target_platform,
                 width,
                 height,
+                explicit_frame,
                 content_deadline: request::DEFAULT_CONTENT_DEADLINE,
+                color_scheme,
+                scale,
+                hdr: args.hdr,
                 sccache_path: sccache_path.clone(),
                 progress: Some(shell.build_progress()),
             },
             &automation_body,
+            video.as_ref(),
         ))
         .await?;
         if let Some(s) = spinner {
             s.finish_and_clear();
         }
         emit_child_output(shell, &output);
+        if let Some(video) = &video {
+            success!(
+                shell,
+                "Preview test video saved to {}",
+                video.output_path().display()
+            );
+        }
         success!(
             shell,
             "Preview semantic test passed: {}",
@@ -115,9 +143,17 @@ pub struct Args {
     #[arg(long, value_enum)]
     theme: Option<CliHydrolysisPreviewTheme>,
 
-    /// Frame size `WIDTHxHEIGHT` (default: `375x667`).
-    #[arg(short, long, default_value = request::DEFAULT_FRAME)]
-    frame: String,
+    /// Color scheme override (`light` or `dark`).
+    #[arg(long, value_enum)]
+    color_scheme: Option<CliPreviewColorScheme>,
+
+    /// Display scale factor applied to the captured image (default: `2.0`).
+    #[arg(long)]
+    scale: Option<f32>,
+
+    /// Frame size `WIDTHxHEIGHT` (default: `#[preview]` frame or `375x667`).
+    #[arg(short, long)]
+    frame: Option<String>,
 
     /// Output file (default: preview.png).
     #[arg(short, long, default_value = "preview.png")]
@@ -133,13 +169,26 @@ pub struct Args {
     )]
     content_timeout: f64,
 
-    /// Hydrolysis scenario TOML for interaction/timeline capture.
+    /// Scenario TOML for interaction/timeline capture.
     #[arg(long)]
     scenario: Option<PathBuf>,
 
-    /// Output directory for Hydrolysis scenario frames.
+    /// Output directory for scenario PNG frames.
     #[arg(long)]
     output_dir: Option<PathBuf>,
+
+    /// Hardware-encoded MP4 video output path (requires `--scenario`).
+    #[arg(long, value_name = "PATH")]
+    video: Option<PathBuf>,
+
+    /// Fixed video frame rate in frames per second (default: 60; requires `--video`).
+    #[arg(long, value_name = "FPS")]
+    fps: Option<u32>,
+
+    /// Capture extended-dynamic-range HDR output (16-bit Display P3 PQ PNGs
+    /// and 10-bit PQ HEVC video when `--video` is set).
+    #[arg(long)]
+    hdr: bool,
 
     /// Android device serial or AVD name (only with `--platform android`).
     /// Without it the remembered last-used device wins, then an unambiguous
@@ -175,12 +224,15 @@ impl Args {
         PreviewArgs {
             target: target.to_string(),
             expr: self.expr,
-            frame: Some(self.frame.clone()),
+            frame: self.frame.clone(),
             backend: self.backend,
             theme: self.theme,
+            color_scheme: self.color_scheme,
+            scale: self.scale,
             platform: self.platform,
             device: self.device.clone(),
             content_timeout: Some(self.content_timeout),
+            hdr: self.hdr,
         }
     }
 }
@@ -192,6 +244,10 @@ enum PreviewCommand {
 }
 
 #[derive(ClapArgs, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "clap CLI flags map directly to independent boolean options"
+)]
 struct PreviewTestArgs {
     /// Preview target: a `#[preview]` function path or a `WaterUI` expression.
     target: Option<String>,
@@ -212,9 +268,17 @@ struct PreviewTestArgs {
     #[arg(long, value_enum, default_value = "material3")]
     theme: CliHydrolysisPreviewTheme,
 
-    /// Frame size `WIDTHxHEIGHT` (default: `375x667`).
-    #[arg(short, long, default_value = "375x667")]
-    frame: String,
+    /// Color scheme override (`light` or `dark`).
+    #[arg(long, value_enum)]
+    color_scheme: Option<CliPreviewColorScheme>,
+
+    /// Display scale factor applied to the preview test runtime (default: `2.0`).
+    #[arg(long)]
+    scale: Option<f32>,
+
+    /// Frame size `WIDTHxHEIGHT` (default: `#[preview]` frame or `375x667`).
+    #[arg(short, long)]
+    frame: Option<String>,
 
     /// Rust automation body. Receives `app: &mut waterui_testing::SemanticApp`.
     #[arg(long)]
@@ -223,6 +287,19 @@ struct PreviewTestArgs {
     /// File containing a Rust automation body.
     #[arg(long)]
     code_file: Option<PathBuf>,
+
+    /// Hardware-encoded MP4 video output path recorded across the test timeline.
+    #[arg(long, value_name = "PATH")]
+    video: Option<PathBuf>,
+
+    /// Fixed video frame rate in frames per second (default: 60; requires `--video`).
+    #[arg(long, value_name = "FPS")]
+    fps: Option<u32>,
+
+    /// Capture extended-dynamic-range HDR output (16-bit Display P3 PQ PNGs
+    /// and 10-bit PQ HEVC video when `--video` is set).
+    #[arg(long)]
+    hdr: bool,
 
     /// Test without accessing the network — the same switch as
     /// `cargo build --offline`, and `CARGO_NET_OFFLINE` is honoured the same
@@ -276,10 +353,19 @@ pub async fn run(shell: &Shell, args: Args) -> Result<()> {
     }
     header!(shell, "Preview: {}", request.target().display_name());
 
-    let kotlin_toolchain = request::check_toolchain_for_backend(&host, request.backend()).await?;
+    let kotlin_toolchain =
+        request::check_toolchain_for_backend(&host, &project_path, request.backend()).await?;
 
     // Detect sccache for compilation caching
     let sccache_path = super::detect_sccache_path(shell, &host).await;
+
+    let scenario = load_preview_scenario(
+        args.scenario.as_deref(),
+        args.output_dir,
+        args.video,
+        args.fps,
+    )
+    .await?;
 
     if let ResolvedPreviewBackend::Hydrolysis(platform) = request.backend() {
         let android = if platform == waterui_cli::platform::TargetPlatform::Android {
@@ -302,7 +388,6 @@ pub async fn run(shell: &Shell, args: Args) -> Result<()> {
         } else {
             None
         };
-        let scenario = load_hydrolysis_scenario(args.scenario.as_deref(), args.output_dir).await?;
         let spinner = shell.spinner("Building and rendering with hydrolysis...");
         Box::pin(render_preview_with_hydrolysis(
             HydrolysisPreviewRequest {
@@ -315,7 +400,11 @@ pub async fn run(shell: &Shell, args: Args) -> Result<()> {
                 platform,
                 width: request.width(),
                 height: request.height(),
+                explicit_frame: request.explicit_frame(),
                 content_deadline: request.content_deadline(),
+                color_scheme: request.color_scheme(),
+                scale: request.scale(),
+                hdr: request.hdr(),
                 sccache_path,
                 progress: Some(shell.build_progress()),
             },
@@ -328,20 +417,8 @@ pub async fn run(shell: &Shell, args: Args) -> Result<()> {
         if let Some(s) = spinner {
             s.finish_and_clear();
         }
-        if let Some(scenario) = scenario {
-            success!(
-                shell,
-                "Preview frames saved to {}",
-                scenario.output_dir().display()
-            );
-        } else {
-            success!(shell, "Preview saved to {}", args.output.display());
-        }
+        report_preview_outputs(shell, &args.output, scenario.as_ref());
         return Ok(());
-    }
-
-    if args.scenario.is_some() || args.output_dir.is_some() {
-        bail!("`--scenario` and `--output-dir` are supported only with `--backend hydrolysis`.");
     }
 
     if let ResolvedPreviewBackend::Apple(platform) = request.backend() {
@@ -354,26 +431,64 @@ pub async fn run(shell: &Shell, args: Args) -> Result<()> {
                 source: request.target().source(),
                 width: request.width(),
                 height: request.height(),
+                explicit_frame: request.explicit_frame(),
                 content_deadline: request.content_deadline(),
+                color_scheme: request.color_scheme(),
+                scale: request.scale(),
+                hdr: request.hdr(),
                 sccache_path,
                 progress: Some(shell.build_progress()),
             },
             &args.output,
+            scenario.as_ref(),
         )
         .await?;
         if let Some(s) = spinner {
             s.finish_and_clear();
         }
-        success!(shell, "Preview saved to {}", args.output.display());
+        report_preview_outputs(shell, &args.output, scenario.as_ref());
         return Ok(());
     }
 
     Ok(())
 }
 
+fn report_preview_outputs(shell: &Shell, output: &Path, scenario: Option<&PreviewScenario>) {
+    if let Some(scenario) = scenario {
+        if let Some(output_dir) = scenario.output_dir() {
+            success!(shell, "Preview frames saved to {}", output_dir.display());
+        }
+        if let Some(video) = scenario.video() {
+            success!(
+                shell,
+                "Preview video saved to {}",
+                video.output_path().display()
+            );
+        }
+    } else {
+        success!(shell, "Preview saved to {}", output.display());
+    }
+}
+
+fn resolve_video_options(
+    video: Option<PathBuf>,
+    fps: Option<u32>,
+) -> Result<Option<PreviewVideoOptions>> {
+    match (video, fps) {
+        (None, Some(_)) => bail!("`--fps` requires `--video`."),
+        (None, None) => Ok(None),
+        (Some(path), fps) => {
+            PreviewVideoOptions::new(path, fps.unwrap_or(DEFAULT_VIDEO_FPS)).map(Some)
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct ScenarioFile {
+    #[serde(default)]
     captures_ms: Vec<u64>,
+    #[serde(default)]
+    duration_ms: Option<u64>,
     #[serde(default)]
     events: Vec<ScenarioEventFile>,
 }
@@ -390,91 +505,116 @@ struct ScenarioEventFile {
     is_line_delta: Option<bool>,
 }
 
-async fn load_hydrolysis_scenario(
-    scenario_path: Option<&std::path::Path>,
+async fn load_preview_scenario(
+    scenario_path: Option<&Path>,
     output_dir: Option<PathBuf>,
-) -> Result<Option<HydrolysisPreviewScenario>> {
+    video: Option<PathBuf>,
+    fps: Option<u32>,
+) -> Result<Option<PreviewScenario>> {
+    let video = resolve_video_options(video, fps)?;
     let Some(scenario_path) = scenario_path else {
         if output_dir.is_some() {
             bail!("`--output-dir` requires `--scenario`.");
         }
+        if video.is_some() {
+            bail!("`--video` requires `--scenario`.");
+        }
         return Ok(None);
     };
-    let Some(output_dir) = output_dir else {
-        bail!("`--scenario` requires `--output-dir`.");
-    };
+    if output_dir.is_none() && video.is_none() {
+        bail!("`--scenario` requires `--output-dir` and/or `--video`.");
+    }
     let source = smol::fs::read_to_string(scenario_path).await?;
-    let mut scenario: ScenarioFile = toml::from_str(&source)?;
-    if scenario.captures_ms.is_empty() {
-        bail!("Hydrolysis preview scenario must contain at least one capture timestamp.");
+    parse_preview_scenario_toml(&source, output_dir, video).map(Some)
+}
+
+fn parse_preview_scenario_toml(
+    source: &str,
+    output_dir: Option<PathBuf>,
+    video: Option<PreviewVideoOptions>,
+) -> Result<PreviewScenario> {
+    let mut scenario: ScenarioFile = toml::from_str(source)?;
+    if output_dir.is_some() && scenario.captures_ms.is_empty() {
+        bail!("Preview scenario with `--output-dir` must contain at least one capture timestamp.");
     }
     scenario.captures_ms.sort_unstable();
     let capture_count = scenario.captures_ms.len();
     scenario.captures_ms.dedup();
     if scenario.captures_ms.len() != capture_count {
-        bail!("Hydrolysis preview scenario capture timestamps must be unique.");
+        bail!("Preview scenario capture timestamps must be unique.");
     }
     let mut events = scenario
         .events
         .iter()
         .map(parse_scenario_event)
         .collect::<Result<Vec<_>>>()?;
-    events.sort_by_key(HydrolysisPreviewScenarioEvent::at_ms);
-    Ok(Some(HydrolysisPreviewScenario::new(
+    events.sort_by_key(PreviewScenarioEvent::at_ms);
+    if output_dir.is_none()
+        && scenario.duration_ms.is_none()
+        && scenario.captures_ms.is_empty()
+        && events.is_empty()
+    {
+        bail!(
+            "Preview video scenario must specify `duration_ms`, `captures_ms`, or at least one event."
+        );
+    }
+    Ok(PreviewScenario::new(
         scenario.captures_ms,
         events,
         output_dir,
-    )))
+        scenario.duration_ms,
+        video,
+    ))
 }
 
-fn parse_scenario_event(event: &ScenarioEventFile) -> Result<HydrolysisPreviewScenarioEvent> {
+fn parse_scenario_event(event: &ScenarioEventFile) -> Result<PreviewScenarioEvent> {
     let kind = match event.kind.as_str() {
-        "pointer_move" | "hover" => HydrolysisPreviewEventKind::PointerMove,
-        "pointer_down" => HydrolysisPreviewEventKind::PointerDown,
-        "pointer_up" => HydrolysisPreviewEventKind::PointerUp,
-        "pointer_cancel" => HydrolysisPreviewEventKind::PointerCancel,
-        "scroll" | "wheel" => HydrolysisPreviewEventKind::Scroll,
+        "pointer_move" | "hover" => PreviewEventKind::PointerMove,
+        "pointer_down" => PreviewEventKind::PointerDown,
+        "pointer_up" => PreviewEventKind::PointerUp,
+        "pointer_cancel" => PreviewEventKind::PointerCancel,
+        "scroll" | "wheel" => PreviewEventKind::Scroll,
         other => {
-            bail!("unsupported Hydrolysis preview scenario event kind `{other}`");
+            bail!("unsupported preview scenario event kind `{other}`");
         }
     };
     let button = event
         .button
         .as_deref()
         .map(|button| match button {
-            "primary" => Ok(HydrolysisPreviewPointerButton::Primary),
-            "secondary" => Ok(HydrolysisPreviewPointerButton::Secondary),
-            "middle" => Ok(HydrolysisPreviewPointerButton::Middle),
+            "primary" => Ok(PreviewPointerButton::Primary),
+            "secondary" => Ok(PreviewPointerButton::Secondary),
+            "middle" => Ok(PreviewPointerButton::Middle),
             other => {
-                bail!("unsupported Hydrolysis preview pointer button `{other}`");
+                bail!("unsupported preview pointer button `{other}`");
             }
         })
         .transpose()?
         .unwrap_or_default();
-    let needs_point = !matches!(kind, HydrolysisPreviewEventKind::PointerCancel);
+    let needs_point = !matches!(kind, PreviewEventKind::PointerCancel);
     let x = match event.x {
         Some(x) => x,
         None if needs_point => {
-            bail!("Hydrolysis preview scenario event requires x coordinate");
+            bail!("preview scenario event requires x coordinate");
         }
         None => 0.0,
     };
     let y = match event.y {
         Some(y) => y,
         None if needs_point => {
-            bail!("Hydrolysis preview scenario event requires y coordinate");
+            bail!("preview scenario event requires y coordinate");
         }
         None => 0.0,
     };
     let dx = event.dx.unwrap_or(0.0);
     let dy = event.dy.unwrap_or(0.0);
-    if matches!(kind, HydrolysisPreviewEventKind::Scroll)
+    if matches!(kind, PreviewEventKind::Scroll)
         && dx.abs() <= f32::EPSILON
         && dy.abs() <= f32::EPSILON
     {
-        bail!("Hydrolysis preview scroll event requires non-zero dx or dy");
+        bail!("preview scroll event requires non-zero dx or dy");
     }
-    Ok(HydrolysisPreviewScenarioEvent::new(event.at_ms, kind, x, y)
+    Ok(PreviewScenarioEvent::new(event.at_ms, kind, x, y)
         .with_button(button)
         .with_scroll_delta(dx, dy, event.is_line_delta.unwrap_or(false)))
 }
@@ -487,7 +627,7 @@ async fn resolve_test_targets(
     target_platform: waterui_cli::platform::TargetPlatform,
     sccache_path: Option<&Path>,
     progress: Option<&BuildProgress>,
-) -> Result<Vec<PreviewTarget>> {
+) -> Result<Vec<(PreviewTarget, Option<(f32, f32)>)>> {
     match (args.all, args.target.as_deref()) {
         (true, Some(_)) => {
             bail!("`--all` cannot be combined with an explicit preview target.");
@@ -509,12 +649,16 @@ async fn resolve_test_targets(
         }
         (false, Some(target)) => {
             if args.expr {
-                Ok(vec![PreviewTarget::Expression {
-                    expression: target.to_string(),
-                }])
+                Ok(vec![(
+                    PreviewTarget::Expression {
+                        expression: target.to_string(),
+                    },
+                    None,
+                )])
             } else {
-                Ok(vec![request::resolve_preview_target(
-                    crate_name, target, false,
+                Ok(vec![(
+                    request::resolve_preview_target(crate_name, target, false),
+                    None,
                 )])
             }
         }
@@ -525,9 +669,9 @@ async fn resolve_test_targets(
 }
 
 /// Probe-build the project through its hydrolysis backend and read the
-/// `waterui_preview_*` exports off the app library the build produced. The
-/// probe shares its Cargo profile with the per-target builds `run_preview_test`
-/// then performs, so discovery costs one warm build.
+/// `waterui_meta_preview_*` `.wmeta` records off the app library the build
+/// produced. The probe shares its Cargo profile with the per-target builds
+/// `run_preview_test` then performs, so discovery costs one warm build.
 async fn discover_preview_targets(
     host: &waterui_cli::toolchain::Host,
     project_path: &Path,
@@ -536,8 +680,8 @@ async fn discover_preview_targets(
     target_platform: waterui_cli::platform::TargetPlatform,
     sccache_path: Option<&Path>,
     progress: Option<&BuildProgress>,
-) -> Result<Vec<PreviewTarget>> {
-    let exports = discover_hydrolysis_preview_exports(
+) -> Result<Vec<(PreviewTarget, Option<(f32, f32)>)>> {
+    let records = discover_hydrolysis_previews(
         host,
         project_path,
         theme,
@@ -546,22 +690,25 @@ async fn discover_preview_targets(
         progress.cloned(),
     )
     .await?;
-    // `#[preview]` exports `waterui_preview_<crate>_<fn>`; crate names are
-    // normalized like `function_path_to_symbol` does (dashes become
-    // underscores).
-    let prefix = format!("waterui_preview_{}_", crate_name.replace('-', "_"));
-    let found: Vec<String> = exports
+    let normalized_crate = crate_name.replace('-', "_");
+    let found: Vec<_> = records
         .into_iter()
-        .filter(|symbol| symbol.starts_with(&prefix))
+        .filter(|record| record.crate_name() == normalized_crate)
         .collect();
     if found.is_empty() {
-        bail!("no `waterui_preview_*` exports found in {project_path:?}");
+        bail!("no `#[preview]` `.wmeta` records found in {project_path:?}");
     }
     Ok(found
         .into_iter()
-        .map(|symbol| PreviewTarget::Function {
-            function_path: symbol[prefix.len()..].to_string(),
-            symbol,
+        .map(|record| {
+            let frame_size = record.frame_size();
+            (
+                PreviewTarget::Function {
+                    function_path: record.crate_relative_path(),
+                    symbol: record.symbol().to_string(),
+                },
+                frame_size,
+            )
         })
         .collect())
 }
@@ -706,7 +853,7 @@ mod tests {
             panic!("expected function target");
         };
         assert_eq!(function_path, "dashboard::card");
-        assert_eq!(symbol, "waterui_preview_my_crate_card");
+        assert_eq!(symbol, "waterui_preview_my_crate::dashboard::card");
     }
 
     #[test]
@@ -743,5 +890,156 @@ mod tests {
             Some(CliHydrolysisPreviewTheme::Material3),
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn cli_and_mcp_glass_dark_args_resolve_to_the_same_request() {
+        use waterui_cli::preview::PreviewColorScheme;
+
+        let platform = host_platform_name();
+        let cli_args = parse(&[
+            "preview",
+            "views::button_glass",
+            "--frame",
+            "220x80",
+            "--backend",
+            "hydrolysis",
+            "--theme",
+            "glass",
+            "--color-scheme",
+            "dark",
+            "--scale",
+            "2.0",
+            "--platform",
+            platform,
+        ]);
+        let cli_request = cli_args
+            .preview_args(cli_args.target.as_deref().expect("target"))
+            .resolve(&project_manifest(), "demo_app")
+            .expect("cli resolve");
+
+        let mcp_args: PreviewArgs = serde_json::from_value(serde_json::json!({
+            "target": "views::button_glass",
+            "frame": "220x80",
+            "backend": "hydrolysis",
+            "theme": "glass",
+            "color_scheme": "dark",
+            "scale": 2.0,
+            "platform": platform,
+        }))
+        .expect("mcp args parse");
+        let mcp_request = mcp_args
+            .resolve(&project_manifest(), "demo_app")
+            .expect("mcp resolve");
+
+        assert_eq!(cli_request, mcp_request);
+        assert_eq!(
+            cli_request.hydrolysis_theme(),
+            Some(HydrolysisPreviewTheme::Glass)
+        );
+        assert_eq!(cli_request.color_scheme(), Some(PreviewColorScheme::Dark));
+        assert!((cli_request.scale() - 2.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn parses_video_and_fps_flags_for_preview_and_preview_test() {
+        let args = parse(&[
+            "preview",
+            "views::home",
+            "--scenario",
+            "scenario.toml",
+            "--video",
+            "out.mp4",
+            "--fps",
+            "30",
+            "--hdr",
+        ]);
+        assert_eq!(args.scenario, Some(PathBuf::from("scenario.toml")));
+        assert_eq!(args.video, Some(PathBuf::from("out.mp4")));
+        assert_eq!(args.fps, Some(30));
+        assert!(args.hdr);
+
+        let test_args = parse(&[
+            "preview",
+            "test",
+            "views::home",
+            "--video",
+            "test.mp4",
+            "--fps",
+            "60",
+            "--hdr",
+        ]);
+        let Some(PreviewCommand::Test(test)) = test_args.command else {
+            panic!("expected test subcommand");
+        };
+        assert_eq!(test.video, Some(PathBuf::from("test.mp4")));
+        assert_eq!(test.fps, Some(60));
+        assert!(test.hdr);
+    }
+
+    #[test]
+    fn cli_and_mcp_hdr_args_resolve_to_the_same_request() {
+        let platform = host_platform_name();
+        let cli_args = parse(&[
+            "preview",
+            "views::hdr_glass",
+            "--backend",
+            "hydrolysis",
+            "--platform",
+            platform,
+            "--hdr",
+        ]);
+        let cli_request = cli_args
+            .preview_args(cli_args.target.as_deref().expect("target"))
+            .resolve(&project_manifest(), "demo_app")
+            .expect("cli hdr resolve");
+        let mcp_args: PreviewArgs = serde_json::from_value(serde_json::json!({
+            "target": "views::hdr_glass",
+            "backend": "hydrolysis",
+            "platform": platform,
+            "hdr": true,
+        }))
+        .expect("mcp hdr args parse");
+        let mcp_request = mcp_args
+            .resolve(&project_manifest(), "demo_app")
+            .expect("mcp hdr resolve");
+        assert_eq!(cli_request, mcp_request);
+        assert!(cli_request.hdr());
+    }
+
+    #[test]
+    fn resolves_and_validates_video_options() {
+        let defaulted = resolve_video_options(Some(PathBuf::from("a.mp4")), None)
+            .expect("default fps")
+            .expect("some video");
+        assert_eq!(defaulted.fps(), DEFAULT_VIDEO_FPS);
+        assert!(resolve_video_options(None, Some(60)).is_err());
+        assert!(resolve_video_options(Some(PathBuf::from("a.mp4")), Some(0)).is_err());
+    }
+
+    #[test]
+    fn parses_video_only_scenario_toml_with_duration_ms() {
+        let video = PreviewVideoOptions::new(PathBuf::from("clip.mp4"), 60).expect("valid video");
+        let scenario = parse_preview_scenario_toml(
+            "duration_ms = 500\n[[events]]\nat_ms = 100\nkind = 'pointer_down'\nx = 50.0\ny = 50.0\n",
+            None,
+            Some(video),
+        )
+        .expect("video-only scenario parses");
+        assert_eq!(scenario.duration_ms(), Some(500));
+        assert_eq!(scenario.captures_ms(), [0_u64; 0]);
+        assert_eq!(scenario.events().len(), 1);
+        assert!(scenario.output_dir().is_none());
+        assert!(scenario.video().is_some());
+
+        assert!(
+            parse_preview_scenario_toml(
+                "",
+                None,
+                Some(PreviewVideoOptions::new("a.mp4".into(), 60).unwrap())
+            )
+            .is_err(),
+            "empty video scenario without duration_ms/captures_ms/events must fail"
+        );
     }
 }

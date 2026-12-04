@@ -15,16 +15,17 @@
 use std::time::Duration;
 
 use waterui::accessibility::AccessibilityGeometry;
-use waterui::component::list::{List, ListItem};
+use waterui::component::list::List;
 use waterui::graphics::color::Srgb;
 use waterui::id::SelfId;
 use waterui::layout::LayoutDirection;
 use waterui::layout::frame::Frame;
 use waterui::layout::padding::EdgeInsets;
 use waterui::layout::safe_area::{EdgeSet, IgnoreSafeArea, SafeAreaRegions};
-use waterui::layout::scroll::ScrollView;
+use waterui::layout::scroll::{Axis, ScrollView};
 use waterui::navigation::NavigationView;
 use waterui::prelude::*;
+use waterui::text::IntoText;
 use waterui::{AnyView, Binding, Color, View};
 mod support;
 
@@ -59,7 +60,7 @@ fn card(label: &'static str) -> impl View {
 /// release moves, not the answer-sized response inside it.
 fn edge_probe(
     view: impl View,
-    label: impl signal::IntoComputed<Str>,
+    label: impl IntoText,
     ignore: impl Into<IgnoreSafeArea>,
 ) -> impl View {
     view.ignore_safe_area(ignore)
@@ -393,12 +394,15 @@ fn a_second_field_in_a_navigation_stack_still_clears_the_keyboard() {
         move || {
             NavigationStack::new(NavigationView::new(
                 "Compose",
-                ScrollView::vertical(vstack((
-                    field("First", &first).size(350.0, 44.0),
-                    spacer().size(390.0, 400.0),
-                    field("Second", &second).size(350.0, 44.0),
-                    spacer().size(390.0, 300.0),
-                ))),
+                ScrollView::new(
+                    Axis::Vertical,
+                    vstack((
+                        field("First", &first).width(350.0).height(44.0),
+                        spacer().size(390.0, 400.0),
+                        field("Second", &second).width(350.0).height(44.0),
+                        spacer().size(390.0, 300.0),
+                    )),
+                ),
             ))
         },
         390,
@@ -706,11 +710,14 @@ fn a_scroll_surface_scrolls_the_focused_field_clear_of_the_keyboard() {
     let mut app = mount_rendered(
         env_with_keyboard(&container, &keyboard),
         move || {
-            ScrollView::vertical(vstack((
-                spacer().size(390.0, 560.0),
-                field("Message", &value).size(350.0, 44.0),
-                spacer().size(390.0, 380.0),
-            )))
+            ScrollView::new(
+                Axis::Vertical,
+                vstack((
+                    spacer().size(390.0, 560.0),
+                    field("Message", &value).width(350.0).height(44.0),
+                    spacer().size(390.0, 380.0),
+                )),
+            )
         },
         390,
         844,
@@ -758,11 +765,14 @@ fn a_focused_field_clears_to_the_surface_frame_above_a_toolbar() {
         env_with_keyboard(&container, &keyboard),
         move || {
             vstack((
-                ScrollView::vertical(vstack((
-                    spacer().size(390.0, 560.0),
-                    field("Message", &value).size(350.0, 44.0),
-                    spacer().size(390.0, 380.0),
-                ))),
+                ScrollView::new(
+                    Axis::Vertical,
+                    vstack((
+                        spacer().size(390.0, 560.0),
+                        field("Message", &value).width(350.0).height(44.0),
+                        spacer().size(390.0, 380.0),
+                    )),
+                ),
                 card("toolbar").size(390.0, 56.0),
             ))
         },
@@ -806,9 +816,9 @@ fn a_list_row_field_scrolls_clear_of_the_keyboard() {
                 let value = value.clone();
                 move |item| {
                     if *item == field_row {
-                        ListItem::new(AnyView::new(field("Message", &value)))
+                        AnyView::new(field("Message", &value))
                     } else {
-                        ListItem::new(AnyView::new(text(format!("row-{}", *item))))
+                        AnyView::new(text(format!("row-{}", *item)))
                     }
                 }
             })
@@ -847,10 +857,12 @@ fn a_lazy_stack_in_a_scroll_builds_rows_under_the_keyboard_band() {
     let mut app = mount_rendered(
         env_with_keyboard(&container, &keyboard),
         move || {
-            ScrollView::vertical(VStack::for_each(
-                (0..40).map(SelfId::new).collect::<Vec<_>>(),
-                |item| Frame::new(text(format!("row-{}", *item))).size(390.0, 30.0),
-            ))
+            ScrollView::new(
+                Axis::Vertical,
+                VStack::for_each((0..40).map(SelfId::new).collect::<Vec<_>>(), |item| {
+                    Frame::new(text(format!("row-{}", *item))).size(390.0, 30.0)
+                }),
+            )
         },
         390,
         844,
@@ -877,11 +889,14 @@ fn a_touch_drag_over_several_frames_keeps_scrolling_under_nonzero_insets() {
     let mut app = mount_rendered(
         env_with_keyboard(&container, &keyboard),
         move || {
-            ScrollView::vertical(vstack(
-                (0..30)
-                    .map(|i| Frame::new(text(format!("row-{i}"))).size(390.0, 30.0))
-                    .collect::<Vec<_>>(),
-            ))
+            ScrollView::new(
+                Axis::Vertical,
+                vstack(
+                    (0..30)
+                        .map(|i| Frame::new(text(format!("row-{i}"))).size(390.0, 30.0))
+                        .collect::<Vec<_>>(),
+                ),
+            )
         },
         390,
         844,
@@ -1045,11 +1060,14 @@ fn navigation_hosted_form_clears_the_focused_field(scale: f64) {
             move || {
                 NavigationView::new(
                     "Compose",
-                    ScrollView::vertical(vstack((
-                        spacer().size(390.0, 560.0),
-                        field("Message", &value).size(350.0, 44.0),
-                        spacer().size(390.0, 380.0),
-                    ))),
+                    ScrollView::new(
+                        Axis::Vertical,
+                        vstack((
+                            spacer().size(390.0, 560.0),
+                            field("Message", &value).width(350.0).height(44.0),
+                            spacer().size(390.0, 380.0),
+                        )),
+                    ),
                 )
             },
             390,
@@ -1108,12 +1126,15 @@ fn a_navigation_page_background_stays_below_the_bar() {
             move || {
                 NavigationView::new(
                     "Home",
-                    ScrollView::vertical(vstack((
-                        card("row one"),
-                        card("row two"),
-                        card("row three"),
-                        spacer().size(390.0, 1400.0),
-                    )))
+                    ScrollView::new(
+                        Axis::Vertical,
+                        vstack((
+                            card("row one"),
+                            card("row two"),
+                            card("row three"),
+                            spacer().size(390.0, 1400.0),
+                        )),
+                    )
                     .report_offset(&offset)
                     .background(Color::new(Srgb::new(0.85, 0.2, 0.3)))
                     .a11y_label("page-scroll"),
@@ -1292,7 +1313,7 @@ fn a_split_detail_background_does_not_cross_the_sidebar() {
                 &selection,
                 || {
                     List::for_each((0..8).map(SelfId::new).collect::<Vec<_>>(), |item| {
-                        ListItem::new(text(format!("side {}", *item)))
+                        text(format!("side {}", *item))
                     })
                 },
                 |id| {
@@ -1390,11 +1411,14 @@ fn a_keyboard_inset_change_clears_the_field_on_that_frame() {
     let mut app = mount_rendered(
         env_with_keyboard(&container, &keyboard),
         move || {
-            ScrollView::vertical(vstack((
-                spacer().size(390.0, 560.0),
-                field("Message", &value).size(350.0, 44.0),
-                spacer().size(390.0, 380.0),
-            )))
+            ScrollView::new(
+                Axis::Vertical,
+                vstack((
+                    spacer().size(390.0, 560.0),
+                    field("Message", &value).width(350.0).height(44.0),
+                    spacer().size(390.0, 380.0),
+                )),
+            )
         },
         390,
         844,
@@ -1431,16 +1455,22 @@ fn a_field_in_a_nested_scroll_is_cleared_once() {
     let mut app = mount_rendered(
         env_with_keyboard(&container, &keyboard),
         move || {
-            ScrollView::vertical(vstack((
-                spacer().size(390.0, 430.0),
-                ScrollView::vertical(vstack((
-                    spacer().size(350.0, 80.0),
-                    field("Message", &value).size(350.0, 44.0),
-                    spacer().size(350.0, 300.0),
-                )))
-                .size(350.0, 200.0),
-                spacer().size(390.0, 380.0),
-            )))
+            ScrollView::new(
+                Axis::Vertical,
+                vstack((
+                    spacer().size(390.0, 430.0),
+                    ScrollView::new(
+                        Axis::Vertical,
+                        vstack((
+                            spacer().size(350.0, 80.0),
+                            field("Message", &value).width(350.0).height(44.0),
+                            spacer().size(350.0, 300.0),
+                        )),
+                    )
+                    .size(350.0, 200.0),
+                    spacer().size(390.0, 380.0),
+                )),
+            )
         },
         390,
         844,
@@ -1485,7 +1515,7 @@ fn a_tab_page_background_stops_at_the_tab_bar() {
         move || {
             Tabs::new(
                 &selection,
-                vec![
+                (
                     Tab::new("Messages", move || {
                         NavigationView::new(
                             "Messages",
@@ -1497,7 +1527,7 @@ fn a_tab_page_background_stops_at_the_tab_bar() {
                     Tab::new("Settings", move || {
                         NavigationView::new("Settings", text("settings"))
                     }),
-                ],
+                ),
             )
         },
         390,
@@ -1536,16 +1566,16 @@ fn a_tab_bar_stays_docked_under_the_keyboard() {
         move || {
             Tabs::new(
                 &selection,
-                vec![
+                (
                     Tab::new("Messages", {
                         let value = value.clone();
                         move || {
                             NavigationView::new(
                                 "Messages",
                                 zstack((
-                                    ScrollView::vertical(vstack((
+                                    scroll(vstack((
                                         spacer().size(390.0, 560.0),
-                                        field("Message", &value).size(350.0, 44.0),
+                                        field("Message", &value).width(350.0).height(44.0),
                                         spacer().size(390.0, 380.0),
                                     )))
                                     .a11y_label("tab-page"),
@@ -1564,7 +1594,7 @@ fn a_tab_bar_stays_docked_under_the_keyboard() {
                     Tab::new("Settings", move || {
                         NavigationView::new("Settings", text("settings"))
                     }),
-                ],
+                ),
             )
         },
         390,
@@ -1678,12 +1708,11 @@ fn a_navigation_bottom_toolbar_stays_docked_under_the_keyboard() {
     );
 }
 
-/// The canonical `Tab::container` shape — hidden-bar `NavigationView` →
-/// `NavigationStack` → page `NavigationView` carrying a bottom toolbar:
-/// the dock the tab bar establishes has to reach the page's chrome
-/// through every hosted/`content_area_for` hop, so the page toolbar
-/// stacks on the docked tab bar with the keyboard down and up, never
-/// riding onto the keyboard while the tab bar sits under it.
+/// `Tab::new` wrapping a `NavigationStack` → page `NavigationView`
+/// carrying a bottom toolbar: the dock the tab bar establishes has to reach
+/// the page's chrome through every hosted/`content_area_for` hop, so the
+/// page toolbar stacks on the docked tab bar with the keyboard down and up,
+/// never riding onto the keyboard while the tab bar sits under it.
 #[test]
 fn a_stack_page_toolbar_inside_a_tab_stacks_on_the_docked_tab_bar() {
     use waterui::navigation::{
@@ -1699,8 +1728,8 @@ fn a_stack_page_toolbar_inside_a_tab_stacks_on_the_docked_tab_bar() {
         move || {
             Tabs::new(
                 &selection,
-                vec![
-                    Tab::container("Messages", move || {
+                (
+                    Tab::new("Messages", move || {
                         NavigationStack::new(
                             NavigationView::new("Root", vstack((card("content"), spacer())))
                                 .navigation_toolbar(NavigationToolbar::new(vec![
@@ -1712,10 +1741,10 @@ fn a_stack_page_toolbar_inside_a_tab_stacks_on_the_docked_tab_bar() {
                                 ])),
                         )
                     }),
-                    Tab::container("Settings", move || {
+                    Tab::new("Settings", move || {
                         NavigationStack::new(NavigationView::new("Settings", text("settings")))
                     }),
-                ],
+                ),
             )
         },
         390,
@@ -1767,7 +1796,7 @@ fn a_fixed_height_tabs_inside_tab_content_docks_its_own_bar() {
         move || {
             Tabs::new(
                 &selection,
-                vec![
+                (
                     Tab::new("Outer", {
                         let inner = inner.clone();
                         move || {
@@ -1776,14 +1805,14 @@ fn a_fixed_height_tabs_inside_tab_content_docks_its_own_bar() {
                                 vstack((
                                     Tabs::new(
                                         &inner,
-                                        vec![
+                                        (
                                             Tab::new("Inner A", move || {
                                                 NavigationView::new("A", text("a"))
                                             }),
                                             Tab::new("Inner B", move || {
                                                 NavigationView::new("B", text("b"))
                                             }),
-                                        ],
+                                        ),
                                     )
                                     .size(370.0, 200.0),
                                     card("below").a11y_label("below-inner"),
@@ -1804,7 +1833,7 @@ fn a_fixed_height_tabs_inside_tab_content_docks_its_own_bar() {
                         }
                     }),
                     Tab::new("Other", move || NavigationView::new("Other", text("other"))),
-                ],
+                ),
             )
         },
         390,
@@ -2062,7 +2091,8 @@ fn chrome_surface_extension_captures() {
                             button("Mark All").action(|| {}),
                         )),
                 )
-                .searchable(&query, "Search mail"),
+                .searchable(&query)
+                .search_prompt("Search mail"),
             )
         },
         390,
@@ -2086,7 +2116,7 @@ fn chrome_surface_extension_captures() {
         move || {
             Tabs::new(
                 &selection,
-                vec![
+                (
                     Tab::new("Messages", move || {
                         NavigationView::new(
                             "Messages",
@@ -2098,7 +2128,7 @@ fn chrome_surface_extension_captures() {
                     Tab::new("Settings", move || {
                         NavigationView::new("Settings", text("settings"))
                     }),
-                ],
+                ),
             )
         },
         390,

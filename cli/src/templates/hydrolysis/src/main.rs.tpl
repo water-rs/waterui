@@ -8,6 +8,9 @@
 // mains below share this crate root and need only stdio pipes.
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+#[cfg(all(feature = "dev", not(target_os = "windows"), not(target_arch = "wasm32")))]
+use waterui_dylib as _;
+
 #[cfg(all(feature = "waterui-preview-mode", feature = "waterui-preview-test-mode"))]
 compile_error!("enable only one Hydrolysis run feature at a time");
 
@@ -16,6 +19,8 @@ compile_error!("enable only one Hydrolysis run feature at a time");
 
 #[cfg(all(feature = "waterui-preview-test-mode", feature = "waterui-mcp-mode"))]
 compile_error!("enable only one Hydrolysis run feature at a time");
+
+const _: () = hydrolysis::assert_host_capabilities();
 
 #[cfg(feature = "waterui-mcp-mode")]
 mod run_config;
@@ -94,9 +99,10 @@ fn main() {
     initialize_cef_runtime();
     {% endif %}
     let env = waterui::configure_environment!(waterui::env::Environment::new());
-    hydrolysis::run(
-        {{ ctx.crate_name_ident() }}::app,
-        env,
-        hydrolysis_m3::Material3::defaults(),
-    );
+    {% if ctx.hydrolysis_theme_is_glass() %}
+    let style = hydrolysis_glass::Glass::from_environment(&env);
+    {% else %}
+    let style = hydrolysis_m3::Material3::defaults();
+    {% endif %}
+    hydrolysis::run({{ ctx.crate_name_ident() }}::app, env, style);
 }

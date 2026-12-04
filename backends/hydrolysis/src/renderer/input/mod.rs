@@ -3,25 +3,38 @@
 use super::*;
 
 mod anchored_overlay;
+#[cfg(feature = "menu")]
 mod context_menu;
+#[cfg(waterui_feature = "dialog")]
 mod dialog;
 mod edge_stretch;
 mod hit_test;
 mod interaction;
+mod keyboard;
 mod menu_shortcuts;
+mod multi_click;
 mod popup_menu;
 mod scroll_physics;
+mod sheet;
 mod surface;
 pub mod text_editing;
 mod touch_scroll;
 
 pub use anchored_overlay::*;
+#[cfg(feature = "menu")]
 pub use context_menu::*;
+#[cfg(waterui_feature = "dialog")]
 pub use dialog::*;
 pub use hit_test::*;
 pub use interaction::*;
+pub use keyboard::*;
 pub use menu_shortcuts::*;
+pub use multi_click::*;
 pub use popup_menu::*;
+pub use sheet::*;
 pub use surface::*;
 pub use text_editing::*;
 pub use touch_scroll::*;
+
+mod window_identity;
+pub use window_identity::*;

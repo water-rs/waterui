@@ -8,6 +8,7 @@ use std::{
     collections::VecDeque,
     future::Future,
     rc::Rc,
+    time::Duration,
 };
 
 use accesskit::ActionRequest as AccessibilityActionRequest;
@@ -22,20 +23,28 @@ use nami::Signal;
 use serde::Deserialize;
 use wasm_bindgen::{JsCast, closure::Closure};
 use wasm_bindgen_futures::JsFuture;
-use waterui::app::{App, AppParts};
-use waterui::window::{Window, WindowState};
-use waterui_core::Environment;
+use waterui_backend_core::app::{App, AppMenuBar, AppPhase, Phase, PhaseHandle, Windows};
+use waterui_backend_core::window::WindowState;
+use waterui_core::{Environment, Retain, contract_violation};
+use waterui_structural_transition::ReduceMotion;
 use web_sys::Response;
 
 use crate::text::fonts::WebFonts;
 
+use crate::platform::web_appearance::SystemAppearance;
+use crate::platform::web_locale::SystemLocale;
 use crate::platform::{BrowserWindow, PlatformWindow};
-use crate::renderer::{
-    FontFamilyResolution, HydrolysisRenderer, HydrolysisTextContextMenuMode, MenuShortcutRegistry,
-};
+#[cfg(feature = "menu")]
+use crate::renderer::HydrolysisTextContextMenuMode;
+use crate::renderer::MenuShortcutRegistry;
+use crate::renderer::{FontFamilyResolution, HydrolysisRenderer, Next};
 use crate::runner::web_accessibility::WebAccessibilityBridge;
+use crate::runner::window::{
+    FrameMode, RootWindow, RootWindows, self_pace_interval, split_open_and_watch_dormant,
+};
 use crate::runner::{
-    RenderDiagnosticsConfig, RuntimeWindow, advance_runtime, handle_input_events, render_window,
+    RenderDiagnosticsConfig, RuntimeWindow, WindowFrame, advance_runtime, handle_input_events,
+    render_window,
 };
 use crate::text::ParleyEngine;
 use crate::time::Instant;
@@ -64,48 +73,49 @@ impl WebFontManifestEntry {
     clippy::future_not_send,
     reason = "the future runs on the browser main thread via spawn_local; wasm32 is single-threaded so !Send state never crosses a thread"
 )]
-async fn fetch_response(path: &str) -> Response {
-    let window = web_sys::window().expect("hydrolysis web font loader requires browser window");
+async fn fetch_response(path: &str) -> Result<Response, String> {
+    let window = web_sys::window()
+        .ok_or_else(|| "hydrolysis web font loader requires a browser window".to_owned())?;
     let response = JsFuture::from(window.fetch_with_str(path))
         .await
-        .unwrap_or_else(|error| panic!("hydrolysis web font fetch failed for `{path}`: {error:?}"));
+        .map_err(|error| format!("hydrolysis web font fetch failed for `{path}`: {error:?}"))?;
     let response: Response = response
         .dyn_into()
-        .unwrap_or_else(|_| panic!("hydrolysis web font fetch returned non-Response for `{path}`"));
-    assert!(
-        response.ok(),
-        "hydrolysis web font fetch failed for `{path}` with HTTP status {}",
-        response.status()
-    );
-    response
+        .map_err(|_| format!("hydrolysis web font fetch returned non-Response for `{path}`"))?;
+    if !response.ok() {
+        return Err(format!(
+            "hydrolysis web font fetch failed for `{path}` with HTTP status {}",
+            response.status()
+        ));
+    }
+    Ok(response)
 }
 
 #[expect(
     clippy::future_not_send,
     reason = "the future runs on the browser main thread via spawn_local; wasm32 is single-threaded so !Send state never crosses a thread"
 )]
-async fn fetch_bytes(path: &str) -> Vec<u8> {
-    let response = fetch_response(path).await;
-    let array_buffer = JsFuture::from(response.array_buffer().unwrap_or_else(|error| {
-        panic!("hydrolysis web font response array_buffer failed for `{path}`: {error:?}")
-    }))
-    .await
-    .unwrap_or_else(|error| {
-        panic!("hydrolysis web font array_buffer await failed for `{path}`: {error:?}")
-    });
+async fn fetch_bytes(path: &str) -> Result<Vec<u8>, String> {
+    let response = fetch_response(path).await?;
+    let buffer = response.array_buffer().map_err(|error| {
+        format!("hydrolysis web font response array_buffer failed for `{path}`: {error:?}")
+    })?;
+    let array_buffer = JsFuture::from(buffer).await.map_err(|error| {
+        format!("hydrolysis web font array_buffer await failed for `{path}`: {error:?}")
+    })?;
     let bytes = Uint8Array::new(&array_buffer);
     let mut data = vec![0_u8; bytes.length() as usize];
     bytes.copy_to(&mut data);
-    data
+    Ok(data)
 }
 
 #[expect(
     clippy::future_not_send,
     reason = "the future runs on the browser main thread via spawn_local; wasm32 is single-threaded so !Send state never crosses a thread"
 )]
-async fn fetch_text(path: &str) -> String {
-    String::from_utf8(fetch_bytes(path).await).unwrap_or_else(|error| {
-        panic!("hydrolysis web font manifest `{path}` is not valid UTF-8: {error}")
+async fn fetch_text(path: &str) -> Result<String, String> {
+    String::from_utf8(fetch_bytes(path).await?).map_err(|error| {
+        format!("hydrolysis web font manifest `{path}` is not valid UTF-8: {error}")
     })
 }
 
@@ -122,11 +132,16 @@ async fn fetch_text(path: &str) -> String {
     clippy::future_not_send,
     reason = "the future runs on the browser main thread via spawn_local; wasm32 is single-threaded so !Send state never crosses a thread"
 )]
-async fn load_web_fonts() -> (WebFonts, Vec<WebFontManifestEntry>) {
-    let manifest_text = fetch_text(WEB_FONT_MANIFEST_PATH).await;
-    let manifest: WebFontManifest = serde_json::from_str(&manifest_text).unwrap_or_else(|error| {
-        panic!("hydrolysis web font manifest parse failed for `{WEB_FONT_MANIFEST_PATH}`: {error}")
-    });
+///
+/// # Errors
+///
+/// What went wrong when the manifest or a first-frame face cannot be
+/// fetched or parsed.
+async fn load_web_fonts() -> Result<(WebFonts, Vec<WebFontManifestEntry>), String> {
+    let manifest_text = fetch_text(WEB_FONT_MANIFEST_PATH).await?;
+    let manifest: WebFontManifest = serde_json::from_str(&manifest_text).map_err(|error| {
+        format!("hydrolysis web font manifest parse failed for `{WEB_FONT_MANIFEST_PATH}`: {error}")
+    })?;
     let languages = waterui_locale::regional::current_settings()
         .preferred_languages()
         .to_vec();
@@ -145,7 +160,9 @@ async fn load_web_fonts() -> (WebFonts, Vec<WebFontManifestEntry>) {
             .iter()
             .map(|font| async move { fetch_bytes(&font.path()).await }),
     )
-    .await;
+    .await
+    .into_iter()
+    .collect::<Result<Vec<_>, _>>()?;
 
     let fonts = WebFonts::new(
         &manifest.default_family,
@@ -154,7 +171,7 @@ async fn load_web_fonts() -> (WebFonts, Vec<WebFontManifestEntry>) {
             .zip(font_files)
             .map(|(font, font_data)| (font.name.as_str(), font_data)),
     );
-    (fonts, deferred)
+    Ok((fonts, deferred))
 }
 
 /// Fetches the faces the first frame did not wait for, all at once, and
@@ -171,7 +188,13 @@ fn load_deferred_web_fonts(
         let arrived = Rc::clone(arrived);
         let wake = Rc::clone(wake);
         wasm_bindgen_futures::spawn_local(async move {
-            let font_data = fetch_bytes(&font.path()).await;
+            let font_data = match fetch_bytes(&font.path()).await {
+                Ok(font_data) => font_data,
+                Err(error) => {
+                    tracing::error!("{error}; the face `{}` is not registered", font.name);
+                    return;
+                }
+            };
             fonts.borrow_mut().register(&font.name, font_data);
             arrived.set(true);
             wake();
@@ -212,10 +235,15 @@ struct BrowserRunner {
     runtime: RuntimeWindow<BrowserWindow, crate::text::ParleyEngine>,
     runnable_queue: Rc<RefCell<VecDeque<Runnable>>>,
     accessibility_actions: Rc<RefCell<VecDeque<AccessibilityActionRequest>>>,
-    accessibility_bridge: WebAccessibilityBridge,
+    /// `None` when the browser refused the mirror's root; the page then has
+    /// no accessibility mirror.
+    accessibility_bridge: Option<WebAccessibilityBridge>,
     /// Whether the page has been told its first frame is up, which ends the
     /// launch screen the page shows until then.
     first_frame_announced: bool,
+    /// Set once the page's surface failed for good and the page reported
+    /// it: the pump runs no further frame, whatever wakes it.
+    stopped: bool,
     /// The page's fonts; the faces the first frame did not wait for register
     /// into it as they arrive.
     fonts: Rc<RefCell<WebFonts>>,
@@ -227,9 +255,138 @@ struct BrowserRunner {
     fonts_arrived: Rc<Cell<bool>>,
     /// Schedules a frame — what an arriving face wakes the page with.
     wake: Rc<dyn Fn()>,
+    /// Keeps state watchers on dormant `Closed` secondary windows alive so
+    /// opening one at run time reports the unsupported secondary-window error.
+    _dormant_window_watches: Vec<Retain>,
     /// Held for its lifetime: the media-query listener keeps writing the
     /// colour-scheme binding only while the runner holds the observation.
     _appearance: crate::platform::web_appearance::SystemAppearance,
+    /// Held for its lifetime: the `languagechange` listener pushes browser
+    /// locale changes into `waterui_locale::regional`.
+    _system_locale: SystemLocale,
+    /// Held for its lifetime: `visibilitychange`, `focus`, and `blur`
+    /// listeners drive `AppPhase` and `App::on_phase_change`.
+    _phase_observer: WebPhaseObserver,
+    /// Earliest `Instant` for the next self-paced continuous
+    /// frame when an active vote caps below 60Hz.
+    next_paced_due: Option<Instant>,
+}
+
+struct WebPhaseListener {
+    target: web_sys::EventTarget,
+    event_name: &'static str,
+    listener: Closure<dyn FnMut(web_sys::Event)>,
+}
+
+/// Observes `document` `visibilitychange` and `window` `focus`/`blur` events
+/// to keep [`AppPhase`] current and run `on_phase_change` hooks on the browser
+/// microtask queue (even when a hidden tab pauses `requestAnimationFrame`).
+struct WebPhaseObserver {
+    listeners: Vec<WebPhaseListener>,
+}
+
+impl WebPhaseObserver {
+    fn current_phase(document: &web_sys::Document) -> AppPhase {
+        if document.hidden() {
+            AppPhase::Background
+        } else if document.has_focus().unwrap_or(true) {
+            AppPhase::Active
+        } else {
+            AppPhase::Inactive
+        }
+    }
+
+    fn dispatch(handle: &PhaseHandle, next: AppPhase) {
+        if let Some(work) = handle.transition_future(next) {
+            // Spawn directly on the JS microtask/Promise queue rather than the
+            // rAF-driven local executor: hidden tabs throttle or pause rAF, so
+            // `AppPhase::Background` persistence hooks must not wait for a frame.
+            wasm_bindgen_futures::spawn_local(work);
+        }
+    }
+
+    fn observe(phase: Phase, env: &Environment) -> Self {
+        let Some(window) = web_sys::window() else {
+            let _ = phase.start(env);
+            return Self {
+                listeners: Vec::new(),
+            };
+        };
+        let Some(document) = window.document() else {
+            let _ = phase.start(env);
+            return Self {
+                listeners: Vec::new(),
+            };
+        };
+
+        let initial = Self::current_phase(&document);
+        let handle = phase.start_with(env, initial);
+        let mut listeners = Vec::with_capacity(3);
+
+        let visibility_listener =
+            crate::platform::web_impl::add_event_listener(document.as_ref(), "visibilitychange", {
+                let document = document.clone();
+                let handle = handle.clone();
+                move |_event| {
+                    let next = Self::current_phase(&document);
+                    Self::dispatch(&handle, next);
+                }
+            });
+        listeners.push(WebPhaseListener {
+            target: document.clone().into(),
+            event_name: "visibilitychange",
+            listener: visibility_listener,
+        });
+
+        let focus_listener =
+            crate::platform::web_impl::add_event_listener(window.as_ref(), "focus", {
+                let document = document.clone();
+                let handle = handle.clone();
+                move |_event| {
+                    let next = if document.hidden() {
+                        AppPhase::Background
+                    } else {
+                        AppPhase::Active
+                    };
+                    Self::dispatch(&handle, next);
+                }
+            });
+        listeners.push(WebPhaseListener {
+            target: window.clone().into(),
+            event_name: "focus",
+            listener: focus_listener,
+        });
+
+        let blur_listener =
+            crate::platform::web_impl::add_event_listener(window.as_ref(), "blur", {
+                move |_event| {
+                    let next = if document.hidden() {
+                        AppPhase::Background
+                    } else {
+                        AppPhase::Inactive
+                    };
+                    Self::dispatch(&handle, next);
+                }
+            });
+        listeners.push(WebPhaseListener {
+            target: window.into(),
+            event_name: "blur",
+            listener: blur_listener,
+        });
+
+        Self { listeners }
+    }
+}
+
+impl Drop for WebPhaseObserver {
+    fn drop(&mut self) {
+        for entry in &self.listeners {
+            let _ = entry.target.remove_event_listener_with_callback(
+                entry.event_name,
+                entry.listener.as_ref().unchecked_ref(),
+            );
+        }
+    }
 }
 
 impl BrowserRunner {
@@ -266,6 +423,9 @@ impl BrowserRunner {
         reason = "the future runs on the browser main thread via spawn_local; wasm32 is single-threaded so !Send state never crosses a thread"
     )]
     async fn frame(&mut self) -> bool {
+        if self.stopped {
+            return false;
+        }
         let _ = self.drain_local_executor_queue();
         if self.fonts_arrived.take() {
             self.runtime.renderer.fonts_changed();
@@ -288,22 +448,52 @@ impl BrowserRunner {
             }
         }
         let should_close = handle_input_events(&mut self.runtime, &self.env);
-        if should_close || self.runtime.window.state.snapshot() == WindowState::Closed {
+        if should_close || self.runtime.window.state().snapshot() == WindowState::Closed {
             return false;
         }
         let _ = advance_runtime(&mut self.runtime, &self.env, Instant::now());
         // A hidden window produces no frame — a tick already posted when
         // the occluding listener landed must not present either — and a
         // wake that carried no armed work answers without one. Only armed
-        // work on a visible window encodes a frame.
-        if !self.runtime.is_hidden()
-            && (self.runtime.mode.is_pending() || self.runtime.renderer.take_redraw_request())
+        // work on a visible window encodes a frame; continuous votes below
+        // 60Hz self-pace across rAF callbacks while keeping reactive refreshes
+        // immediate.
+        let redraw_requested = self.runtime.renderer.take_redraw_request()
+            || self.runtime.platform.take_redraw_request();
+        let vote = self.runtime.effective_frame_rate_vote();
+        let self_paced = self_pace_interval(vote, 60.0);
+        let should_render = if self.runtime.is_hidden() {
+            false
+        } else if matches!(self.runtime.mode, FrameMode::Refresh) || redraw_requested {
+            true
+        } else if self.runtime.mode.is_pending()
+            || matches!(self.runtime.engine_next, Next::At { .. })
         {
-            let presented = render_window(&mut self.runtime, &self.env, &mut || {
+            self_paced.is_none()
+                || self
+                    .next_paced_due
+                    .is_none_or(|due| Instant::now() + Duration::from_micros(500) >= due)
+        } else {
+            false
+        };
+        if should_render {
+            let frame = render_window(&mut self.runtime, &self.env, &mut || {
                 Self::drain_runnable_queue(&self.runnable_queue)
             })
             .await;
-            if presented && !self.first_frame_announced {
+            if let WindowFrame::Failed(error) = frame {
+                // The page's surface cannot render again: the page shows
+                // why in place of the app, and the pump stops.
+                let error = waterui_core::Error::from(error);
+                tracing::error!("hydrolysis web runner: {error:#}; the app stops rendering");
+                crate::platform::report_fatal_error(&format!("{error:#}"));
+                self.stopped = true;
+                return false;
+            }
+            let next_vote = self.runtime.effective_frame_rate_vote();
+            self.next_paced_due =
+                self_pace_interval(next_vote, 60.0).map(|interval| Instant::now() + interval);
+            if frame.presented() && !self.first_frame_announced {
                 self.first_frame_announced = true;
                 self.runtime.platform.announce_first_frame();
                 load_deferred_web_fonts(
@@ -313,9 +503,13 @@ impl BrowserRunner {
                     &self.wake,
                 );
             }
+        } else if self.runtime.is_hidden() || self_paced.is_none() {
+            self.next_paced_due = None;
         }
-        if let Some(update) = self.runtime.renderer.take_accessibility_tree_update() {
-            self.accessibility_bridge.update(update);
+        if let Some(update) = self.runtime.renderer.take_accessibility_tree_update()
+            && let Some(bridge) = self.accessibility_bridge.as_mut()
+        {
+            bridge.update(update);
         }
         true
     }
@@ -325,7 +519,10 @@ impl BrowserRunner {
         // redraws survive for the restore frame, but no rAF is posted
         // into a parked pump.
         !self.runtime.is_hidden()
-            && (self.runtime.platform.take_redraw_request()
+            && (self.runtime.platform.has_redraw_request()
+                || self.runtime.renderer.has_pending_frame_request()
+                || self.runtime.mode.is_pending()
+                || matches!(self.runtime.engine_next, Next::At { .. })
                 || !self.runnable_queue.borrow().is_empty())
     }
 }
@@ -355,15 +552,29 @@ impl BrowserRunnerHandle {
             return;
         }
 
-        let browser_window = web_sys::window()
-            .expect("hydrolysis web runner: browser window unavailable for animation frame");
+        let Some(browser_window) = web_sys::window() else {
+            tracing::error!(
+                "hydrolysis web runner: browser window unavailable for animation frame; no frame is scheduled"
+            );
+            self.raf_pending.set(false);
+            return;
+        };
         let callback = self.raf_callback.borrow();
-        let callback = callback
-            .as_ref()
-            .expect("hydrolysis web runner: animation frame callback not initialized");
-        browser_window
-            .request_animation_frame(callback.as_ref().unchecked_ref())
-            .expect("hydrolysis web runner: failed to schedule animation frame");
+        let Some(callback) = callback.as_ref() else {
+            contract_violation!(
+                "hydrolysis web runner: animation frame callback not initialized; no frame is scheduled"
+            );
+            self.raf_pending.set(false);
+            return;
+        };
+        if let Err(error) =
+            browser_window.request_animation_frame(callback.as_ref().unchecked_ref())
+        {
+            tracing::error!(
+                "hydrolysis web runner: failed to schedule animation frame: {error:?}; no frame is scheduled"
+            );
+            self.raf_pending.set(false);
+        }
     }
 
     // The runner borrow spans the engine's await by design: `frame_in_flight`
@@ -394,91 +605,134 @@ impl BrowserRunnerHandle {
     clippy::too_many_lines,
     reason = "the runner wires every browser subsystem once at startup; the length is the enumeration, not logic"
 )]
-pub fn run(app: App, style: impl crate::Style) {
-    wasm_bindgen_futures::spawn_local(async move {
-        let schedule_frame_ref: ScheduleFrameSlot = Rc::new(RefCell::new(None));
-        let browser_schedule = {
-            let schedule_frame_ref = schedule_frame_ref.clone();
-            Rc::new(move || {
-                // Setup observers — the IntersectionObserver's initial
-                // delivery, `visibilitychange`, a queued runnable — can
-                // request a frame before the runner installs the
-                // scheduler below. The `handle.schedule_frame()` after
-                // installation starts the pump unconditionally, so an
-                // early request needs no reply.
-                if let Some(schedule) = schedule_frame_ref.borrow().as_ref().cloned() {
-                    schedule();
-                }
-            }) as Rc<dyn Fn()>
-        };
-        // `visibilitychange` and the IntersectionObserver cannot report
-        // through the frame loop: a hidden tab's rAF callback never fires,
-        // so the pump would never learn it became hidden. This wake pulls
-        // the occlusion report into the pump synchronously — logging the
-        // transition and suppressing wake requests while hidden — then
-        // posts the frame that presents the restore.
-        let occlusion_wake_ref: ScheduleFrameSlot = Rc::new(RefCell::new(None));
-        let browser_occlusion_wake = {
-            let occlusion_wake_ref = occlusion_wake_ref.clone();
-            Rc::new(move || {
-                if let Some(wake) = occlusion_wake_ref.borrow().as_ref().cloned() {
-                    wake();
-                }
-            }) as Rc<dyn Fn()>
-        };
-        let runnable_queue = Rc::new(RefCell::new(VecDeque::new()));
-        let local_executor = BrowserMainThreadExecutor {
-            runnable_queue: runnable_queue.clone(),
-            schedule_frame: browser_schedule.clone(),
-        };
-        // Nothing probes the browser executor: the inspector endpoint is a TCP
-        // server the page cannot host, so no probe exists to hand it. The
-        // browser's rAF rate is not queryable up front, so the executor budgets
-        // at the headless rate.
-        let _ = try_init_local_executor(waterui::task::monitored_local_executor_with_probes(
+pub fn run<W: Windows, M: AppMenuBar>(
+    app: impl FnOnce(Environment) -> App<W, M>,
+    caller_env: &Environment,
+    style: impl crate::Style,
+) {
+    let schedule_frame_ref: ScheduleFrameSlot = Rc::new(RefCell::new(None));
+    let browser_schedule = {
+        let schedule_frame_ref = schedule_frame_ref.clone();
+        Rc::new(move || {
+            // Setup observers — the IntersectionObserver's initial
+            // delivery, `visibilitychange`, a queued runnable — can
+            // request a frame before the runner installs the
+            // scheduler below. The `handle.schedule_frame()` after
+            // installation starts the pump unconditionally, so an
+            // early request needs no reply.
+            if let Some(schedule) = schedule_frame_ref.borrow().as_ref().cloned() {
+                schedule();
+            }
+        }) as Rc<dyn Fn()>
+    };
+    // `visibilitychange` and the IntersectionObserver cannot report
+    // through the frame loop: a hidden tab's rAF callback never fires,
+    // so the pump would never learn it became hidden. This wake pulls
+    // the occlusion report into the pump synchronously — logging the
+    // transition and suppressing wake requests while hidden — then
+    // posts the frame that presents the restore.
+    let occlusion_wake_ref: ScheduleFrameSlot = Rc::new(RefCell::new(None));
+    let browser_occlusion_wake = {
+        let occlusion_wake_ref = occlusion_wake_ref.clone();
+        Rc::new(move || {
+            if let Some(wake) = occlusion_wake_ref.borrow().as_ref().cloned() {
+                wake();
+            }
+        }) as Rc<dyn Fn()>
+    };
+    let runnable_queue = Rc::new(RefCell::new(VecDeque::new()));
+    let local_executor = BrowserMainThreadExecutor {
+        runnable_queue: runnable_queue.clone(),
+        schedule_frame: browser_schedule.clone(),
+    };
+    // Nothing probes the browser executor: the inspector endpoint is a TCP
+    // server the page cannot host, so no probe exists to hand it. The
+    // browser's rAF rate is not queryable up front, so the executor budgets
+    // at the headless rate.
+    let _ = try_init_local_executor(
+        waterui_backend_core::task::monitored_local_executor_with_probes(
             local_executor,
-            waterui::task::RefreshRate::HEADLESS,
+            waterui_backend_core::task::RefreshRate::HEADLESS,
             None,
-        ));
+        ),
+    );
 
+    let mut host_env = Environment::new();
+    #[cfg(any(test, hydrolysis_platform_services))]
+    super::install_platform_services(&mut host_env);
+    // Every runner seeds the chord table so mounted menus resolve
+    // shortcuts through the same path (water-rs/hydrolysis#247).
+    let _ = host_env.get_or_insert_with::<crate::renderer::WindowIdentities, _>(
+        crate::renderer::WindowIdentities::default,
+    );
+    let _ = host_env.get_or_insert_with::<MenuShortcutRegistry<crate::text::ParleyEngine>, _>(
+        MenuShortcutRegistry::default,
+    );
+    #[cfg(feature = "menu")]
+    host_env.insert(HydrolysisTextContextMenuMode::Overlay);
+    // The page's `prefers-color-scheme` media query is the host's
+    // appearance: `matches` seeds the scheme so the first frame already
+    // draws in it, and the query's `change` event writes each later
+    // one. The runner holds the observation for its lifetime.
+    let system_appearance = SystemAppearance::observe();
+    let system_locale = SystemLocale::observe();
+    host_env.insert(ReduceMotion::new(system_appearance.reduce_motion()));
+    let env = crate::theme::assemble_app_environment(
+        host_env,
+        caller_env,
+        Some(&style),
+        system_appearance.scheme(),
+    );
+    let app = app(env);
+
+    wasm_bindgen_futures::spawn_local(async move {
         // The page is the application's one window: it has no windowless
         // state to stay resident in, and closing the tab ends the application
         // whatever its policy says. The browser kills the page without
         // notice, so the termination hooks are never called and the machine
         // is never started.
-        let AppParts {
-            windows,
-            menu_bar,
-            env,
-            last_window: _,
-            termination: _,
-        } = app.into_parts();
+        let (windows, mut parts) = app.into_parts().take_windows();
+        let mut env = parts.take_env();
+        let phase = parts.take_phase();
+        #[cfg(feature = "menu")]
+        let menu_bar = parts.into_menu_bar();
+        let RootWindows {
+            initial: windows,
+            channels,
+        } = RootWindows::<crate::text::ParleyEngine>::collect(windows, &env);
+        let unsupported_opener: Rc<dyn Fn(RootWindow<crate::text::ParleyEngine>)> = Rc::new(|_| {
+            contract_violation!(
+                "hydrolysis web runner: secondary windows are unsupported — a browser \
+                 page is the application's only window; the window is not shown"
+            );
+        });
+        RootWindows::connect_channels(channels, &unsupported_opener);
+        let (windows, dormant_window_watches) = split_open_and_watch_dormant(windows, || {
+            contract_violation!(
+                "hydrolysis web runner: secondary windows are unsupported — a browser \
+                 page is the application's only window; the window is not shown"
+            );
+        });
         let window_count = windows.len();
-        let Ok([window]) = <[Window; 1]>::try_from(windows) else {
-            panic!(
+        let Ok([window]) = <[RootWindow<crate::text::ParleyEngine>; 1]>::try_from(windows) else {
+            let message = format!(
                 "hydrolysis web runner requires exactly one window, got {window_count}: a browser \
                  page is the application's only window and has no windowless state"
             );
+            contract_violation!("{message}; the page shows the error and the app does not start");
+            crate::platform::report_fatal_error(&message);
+            return;
         };
 
-        let mut env = env.extending(waterui_graphics::SceneViewMergeToParent);
         let render_diagnostics_config = RenderDiagnosticsConfig::from_env();
-        super::install_native_component_hooks(&mut env);
-        // Every runner seeds the chord table so mounted menus resolve
-        // shortcuts through the same path (water-rs/hydrolysis#247).
-        let _ = env.get_or_insert_with::<MenuShortcutRegistry<crate::text::ParleyEngine>, _>(
-            MenuShortcutRegistry::default,
-        );
         // A browser page cannot own the browser's menu bar, so the app menus
         // contribute their chords only — nothing renders.
-        super::menu_bar::register_menu_bar::<crate::text::ParleyEngine>(&menu_bar, &env);
-        env.insert(HydrolysisTextContextMenuMode::Overlay);
-        // The page's `prefers-color-scheme` media query is the host's
-        // appearance: `matches` seeds the scheme so the first frame already
-        // draws in it, and the query's `change` event writes each later
-        // one. The runner holds the observation for its lifetime.
-        let system_appearance = crate::platform::web_appearance::SystemAppearance::observe();
-        crate::theme::install_theme_tokens(&mut env, Some(&style), system_appearance.scheme());
+        #[cfg(feature = "menu")]
+        if M::HAS_DECLARED
+            && let Some(menu_bar) = menu_bar.declared()
+        {
+            super::menu_bar::register_menu_bar::<crate::text::ParleyEngine>(menu_bar, &env);
+        }
         let theme: Rc<dyn crate::theme::WidgetTheme> = Rc::new(style);
 
         // The application's fonts are fetched while the GPU adapter and device
@@ -486,13 +740,23 @@ pub fn run(app: App, style: impl crate::Style) {
         // seeded from the collection, and a self-drawn component that typesets
         // text itself reads it out of the environment instead of building a
         // collection of its own.
-        let (platform, (fonts, deferred_fonts)) = futures::join!(
+        let (platform, fonts) = futures::join!(
             BrowserWindow::new(
                 Rc::clone(&browser_schedule),
                 Rc::clone(&browser_occlusion_wake),
             ),
             load_web_fonts()
         );
+        // The same ending as a browser without WebGPU: the page shows why in
+        // place of the app.
+        let (fonts, deferred_fonts) = match fonts {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                tracing::error!("{error}; the app does not start");
+                crate::platform::report_fatal_error(&error);
+                return;
+            }
+        };
         // A browser without WebGPU cannot host the window. The page shows why
         // in place of the app, and the runner ends here rather than panicking:
         // a panic traps the wasm instance inside the executor's poll, which
@@ -502,7 +766,7 @@ pub fn run(app: App, style: impl crate::Style) {
             Err(error) => {
                 tracing::error!(
                     cause = %std::error::Error::source(&error)
-                        .expect("every BrowserGpuUnavailable carries the browser's error"),
+                        .map_or_else(String::new, ToString::to_string),
                     "hydrolysis web runner: {error}"
                 );
                 crate::platform::report_fatal_error(&error.to_string());
@@ -514,29 +778,20 @@ pub fn run(app: App, style: impl crate::Style) {
         // backgrounds reach under the browser and system chrome around it.
         env.insert(crate::platform::WindowSafeArea(platform.safe_area()));
         fonts.collection().clone().install(&mut env);
-        // The capture service mounts its subtree under a snapshot of the
-        // assembled environment — the theme tokens, hooks and font
-        // collection a window's subtree resolves — so it must be installed
-        // last (water-rs/waterui#2703).
-        env.insert(waterui_core::ViewRenderer::new(
-            crate::view_renderer::HydrolysisViewRenderer::new(
-                Rc::clone(&theme),
-                env.clone(),
-                FontFamilyResolution::Lenient,
-            ),
-        ));
         let mut renderer = HydrolysisRenderer::with_engine(
             theme,
             ParleyEngine::from_collection(fonts.collection(), FontFamilyResolution::Lenient),
         );
         renderer.set_window_id(
-            env.get::<MenuShortcutRegistry<crate::text::ParleyEngine>>()
-                .expect("the web runner seeds MenuShortcutRegistry")
+            env.get::<crate::renderer::WindowIdentities>()
+                .expect("the web runner seeds WindowIdentities")
                 .mint_window_id(),
         );
-        renderer.set_window_closable(window.closable);
+        renderer.set_window_closable(window.is_closable());
+        super::install_core_window_openers(&mut renderer, unsupported_opener);
         let runtime =
-            RuntimeWindow::new_gpu(window, platform, renderer, render_diagnostics_config, &env);
+            RuntimeWindow::new_painted(window, platform, renderer, render_diagnostics_config, &env);
+        let phase_observer = WebPhaseObserver::observe(phase, &env);
         let accessibility_actions = Rc::new(RefCell::new(VecDeque::new()));
         let accessibility_bridge = WebAccessibilityBridge::new(
             Rc::clone(&accessibility_actions),
@@ -549,11 +804,16 @@ pub fn run(app: App, style: impl crate::Style) {
             accessibility_actions,
             accessibility_bridge,
             first_frame_announced: false,
+            stopped: false,
             fonts: Rc::new(RefCell::new(fonts)),
             deferred_fonts,
             fonts_arrived: Rc::new(Cell::new(false)),
             wake: browser_schedule,
+            _dormant_window_watches: dormant_window_watches,
             _appearance: system_appearance,
+            _system_locale: system_locale,
+            _phase_observer: phase_observer,
+            next_paced_due: None,
         };
 
         let handle = Rc::new(BrowserRunnerHandle {

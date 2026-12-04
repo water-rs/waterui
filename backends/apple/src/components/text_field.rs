@@ -1,4 +1,4 @@
-//! The `text_field` leaf: `Native<ResolvedTextFieldConfig>` rendered
+//! The `text_field` leaf: `Native<TextFieldConfig>` rendered
 //! through the kit's editable text field inside a container that also
 //! holds the label child.
 //!
@@ -16,325 +16,116 @@
 //! it in Swift. `WuiSecureField` and the selection menu stay in the
 //! Swift fallback until their own ports land.
 
-use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
-use core::any::Any;
 use core::cell::RefCell;
+#[cfg(target_os = "macos")]
+use core::num::NonZeroUsize;
 use core::ops::Range;
 
 use cocoa_ui::{PlatformView, Rect, Retained, focus, view};
+use nami::Computed;
+use nami::{Binding, Signal};
 use objc2::rc::Weak;
 use objc2_foundation::{NSRange, NSString};
-use waterui::Str;
-use waterui::component::menu::ResolvedMenuItem;
-#[cfg(target_os = "ios")]
-use waterui::component::text_field::KeyboardType;
-use waterui::component::text_field::{ContentType, ResolvedTextFieldConfig};
-use waterui::component::text_selection::{CustomTextSelection, TextSelection};
-use waterui::graphics::color::WorkingColor;
-use waterui::reactive::Computed;
-use waterui::reactive::{Binding, Signal};
-use waterui::resolve::Resolvable;
-use waterui::text::StyledStr;
-#[cfg(target_os = "macos")]
-use waterui::text::font::Body;
-use waterui::text::font::ResolvedFont;
-use waterui::theme::color::Foreground;
 use waterui_backend_core::Environment;
-use waterui_core::interaction::Disabled;
+use waterui_controls::ControlSize;
+#[cfg(target_os = "ios")]
+use waterui_controls::input::{Capitalization, KeyboardType};
+use waterui_controls::menu::ResolvedMenuItem;
+use waterui_controls::text_field::TextFieldConfig;
+use waterui_controls::text_selection::{CustomTextSelection, TextSelection};
+use waterui_controls::theme::color::Foreground;
+use waterui_core::State;
+use waterui_core::Str;
 use waterui_core::layout::{
-    HorizontalAlignment, LayoutError, ProposalSize, Rect as LayoutRect, ResolvedExtent, Size,
-    StretchAxis, SubView, ViewDimensions,
+    LayoutError, ProposalSize, Rect as LayoutRect, ResolvedExtent, Size, StretchAxis, SubView,
+    ViewDimensions,
 };
+use waterui_core::resolve::Resolvable;
+use waterui_interaction::interaction::Disabled;
+use waterui_text::StyledStr;
+#[cfg(target_os = "macos")]
+use waterui_text::font::Body;
 
+use super::field_input::{
+    self, StyledPush, apply_styled, platform_color, push, render_attributed, resolve_alignment,
+    styled_push,
+};
+#[cfg(target_os = "macos")]
 use super::font::platform_font;
-use crate::contract::{Mounted, NativeLeaf};
-use crate::dispatch::Dispatcher;
+#[cfg(target_os = "macos")]
+use crate::components::control_size::control_font;
+use crate::components::control_size::platform_control_size;
+use crate::contract::{Held, Mounted, NativeLeaf};
 use crate::proposal;
 
 #[cfg(target_os = "macos")]
 mod platform {
-    pub(super) use cocoa_ui::appkit::colors;
     pub(super) use cocoa_ui::appkit::{HostView, TextField};
-    pub(super) use cocoa_ui::objc2_app_kit::{NSColor, NSTextAlignment};
 }
 
 #[cfg(target_os = "ios")]
 mod platform {
-    pub(super) use cocoa_ui::objc2_ui_kit::{NSTextAlignment, UIColor};
-    pub(super) use cocoa_ui::uikit::colors;
+    pub(super) use cocoa_ui::text_input::{Autocapitalization, Autocorrection};
     pub(super) use cocoa_ui::uikit::text_field::Keyboard;
     pub(super) use cocoa_ui::uikit::{HostView, TextField};
 }
 
+use crate::contract::RenderContext;
 use platform::{HostView, TextField};
-
-/// The platform color a [`StyledPush`]'s default foreground draws in.
-#[cfg(target_os = "macos")]
-type PlatformColor = platform::NSColor;
-/// The platform color a [`StyledPush`]'s default foreground draws in.
-#[cfg(target_os = "ios")]
-type PlatformColor = platform::UIColor;
 
 /// The gap between the label and the field — `WuiTextField.verticalSpacing`.
 const VERTICAL_SPACING: f64 = 4.0;
 /// The narrowest width the leaf reports — `WuiTextField`'s 100pt floor.
 const MIN_WIDTH: f64 = 100.0;
 
-/// A styled chunk resolved into its current values, as in `text`.
-struct Chunk {
-    /// The chunk's characters.
-    text: Str,
-    /// Its latest resolved font.
-    font: ResolvedFont,
-    /// Its latest foreground — `None` draws the state's default.
-    foreground: Option<WorkingColor>,
-    /// Its latest background.
-    background: Option<WorkingColor>,
-    /// Whether the chunk is italicized.
-    italic: bool,
-    /// Whether the chunk is underlined.
-    underline: bool,
-    /// Whether the chunk is struck through.
-    strikethrough: bool,
-}
-
-/// A `StyledStr` the leaf renders into an attributed string and pushes to a
-/// kit setter: the field's `value` (theme `Foreground` default) or its
-/// `prompt` (placeholder-color default). Same model as `text`'s `TextState`
-/// — per-chunk signal watches re-push the rebuilt string.
-struct StyledPush {
-    /// Proof of the main thread for font construction inside watchers.
-    mtm: cocoa_ui::MainThreadMarker,
-    /// The environment chunks resolve through.
-    env: Environment,
-    /// The color chunks without their own foreground draw in.
-    default_foreground: Retained<PlatformColor>,
-    /// The resolved chunks of the current `StyledStr`.
-    chunks: Vec<Chunk>,
-    /// Watcher guards of the current `StyledStr`'s per-chunk signals,
-    /// replaced wholesale when the value changes.
-    signal_guards: Vec<Box<dyn Any>>,
-    /// Where the rebuilt attributed string goes.
-    push: Box<dyn Fn(&Self)>,
-}
-
-impl core::fmt::Debug for StyledPush {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("StyledPush").finish_non_exhaustive()
-    }
-}
-
-/// A `WorkingColor` as the platform's extended linear Display-P3 color object.
-#[cfg(target_os = "ios")]
-fn platform_color(color: &WorkingColor) -> Retained<PlatformColor> {
-    {
-        let [red, green, blue, alpha] = color.components;
-        platform::colors::extended_linear_display_p3(
-            f64::from(red),
-            f64::from(green),
-            f64::from(blue),
-            f64::from(alpha),
-        )
-    }
-}
-
-/// A `WorkingColor` as the platform's extended linear Display-P3 color object, with HDR
-/// headroom applied as a content-headroom multiplier — the `AppKit` variant.
-#[cfg(target_os = "macos")]
-fn platform_color(color: &WorkingColor) -> Retained<PlatformColor> {
-    {
-        let [red, green, blue, alpha] = color.components;
-        platform::colors::extended_linear_display_p3(
-            f64::from(red),
-            f64::from(green),
-            f64::from(blue),
-            f64::from(alpha),
-        )
-    }
-}
-
-/// The attributed string the current chunks render into — `text`'s builder
-/// run against this state's default foreground.
-fn render_attributed(state: &StyledPush) -> Retained<objc2_foundation::NSAttributedString> {
-    let fonts: Vec<Retained<cocoa_ui::Font>> = state
-        .chunks
-        .iter()
-        .map(|chunk| platform_font(state.mtm, &chunk.font, chunk.italic))
-        .collect();
-    let foregrounds: Vec<Option<Retained<PlatformColor>>> = state
-        .chunks
-        .iter()
-        .map(|chunk| {
-            Some(
-                chunk
-                    .foreground
-                    .as_ref()
-                    .map_or_else(|| state.default_foreground.clone(), platform_color),
-            )
-        })
-        .collect();
-    let backgrounds: Vec<Option<Retained<PlatformColor>>> = state
-        .chunks
-        .iter()
-        .map(|chunk| chunk.background.as_ref().map(platform_color))
-        .collect();
-    let runs: Vec<cocoa_ui::text::TextRun<'_>> = state
-        .chunks
-        .iter()
-        .enumerate()
-        .map(|(i, chunk)| cocoa_ui::text::TextRun {
-            text: chunk.text.as_str(),
-            font: &fonts[i],
-            foreground: foregrounds[i].as_deref(),
-            background: backgrounds[i].as_deref(),
-            underline: chunk.underline,
-            strikethrough: chunk.strikethrough,
-            letter_spacing: f64::from(chunk.font.letter_spacing()),
-            line_height: chunk.font.line_height().map_or(0.0, f64::from),
-        })
-        .collect();
-    cocoa_ui::text::build(state.mtm, &runs).into_super()
-}
-
-/// Rebuilds the attributed string and pushes it through the state's setter.
-fn push(state: &StyledPush) {
-    (state.push)(state);
-}
-
-/// A live `StyledPush` holding `styled`'s resolved chunks and signal
-/// watches, already pushed once — the leaf then watches the value signal
-/// and re-runs [`apply_styled`] on it.
-fn styled_push(
-    mtm: cocoa_ui::MainThreadMarker,
-    env: &Environment,
-    default_foreground: Retained<PlatformColor>,
-    styled: &StyledStr,
-    push: impl Fn(&StyledPush) + 'static,
-) -> Rc<RefCell<StyledPush>> {
-    let state = Rc::new(RefCell::new(StyledPush {
-        mtm,
-        env: env.clone(),
-        default_foreground,
-        chunks: Vec::new(),
-        signal_guards: Vec::new(),
-        push: Box::new(push),
-    }));
-    apply_styled(&state, styled);
-    self::push(&state.borrow());
-    state
-}
-
-/// Resolves `styled` into chunk state plus the per-chunk signal watches
-/// that re-push a rebuild — the work `text`'s `apply_styled` performs.
-fn apply_styled(state: &Rc<RefCell<StyledPush>>, styled: &StyledStr) {
-    let env = state.borrow().env.clone();
-    let mut chunks = Vec::with_capacity(styled.chunks().len());
-    let mut guards: Vec<Box<dyn Any>> = Vec::new();
-    for (index, (text, style)) in styled.chunks().iter().enumerate() {
-        let font = style.get_font().resolve(&env);
-        let foreground = style
-            .get_foreground()
-            .as_ref()
-            .map(|color| color.resolve(&env));
-        let background = style
-            .get_background()
-            .as_ref()
-            .map(|color| color.resolve(&env));
-        chunks.push(Chunk {
-            text: text.clone(),
-            font: font.snapshot(),
-            foreground: foreground.as_ref().map(Signal::snapshot),
-            background: background.as_ref().map(Signal::snapshot),
-            italic: style.get_italic(),
-            underline: style.get_underline(),
-            strikethrough: style.get_strikethrough(),
-        });
-
-        guards.push(Box::new(font.watch({
-            let state = Rc::clone(state);
-            move |ctx| {
-                let mut state = state.borrow_mut();
-                state.chunks[index].font = ctx.into_value();
-                push(&state);
-            }
-        })));
-        if let Some(signal) = foreground {
-            guards.push(Box::new(signal.watch({
-                let state = Rc::clone(state);
-                move |ctx| {
-                    let mut state = state.borrow_mut();
-                    state.chunks[index].foreground = Some(ctx.into_value());
-                    push(&state);
-                }
-            })));
-        }
-        if let Some(signal) = background {
-            guards.push(Box::new(signal.watch({
-                let state = Rc::clone(state);
-                move |ctx| {
-                    let mut state = state.borrow_mut();
-                    state.chunks[index].background = Some(ctx.into_value());
-                    push(&state);
-                }
-            })));
-        }
-    }
-    let mut state = state.borrow_mut();
-    state.chunks = chunks;
-    state.signal_guards = guards;
-}
-
-/// The `HorizontalAlignment` mapping `WuiTextField.applyPromptAlignment`
-/// applies: `Center` centers, `Trailing` flips with the reading direction,
-/// anything else stays natural.
-fn apply_alignment(field: &TextField, alignment: HorizontalAlignment) {
-    use platform::NSTextAlignment;
-    let field_view: &PlatformView = field;
-    let alignment = if alignment == HorizontalAlignment::Center {
-        NSTextAlignment::Center
-    } else if alignment == HorizontalAlignment::Trailing {
-        if view::is_right_to_left(field_view) {
-            NSTextAlignment::Left
-        } else {
-            NSTextAlignment::Right
-        }
-    } else {
-        NSTextAlignment::Natural
-    };
-    field.set_text_alignment(alignment);
-}
-
 /// The `Keyboard` a `KeyboardType` asks for — `WuiKeyboardType.uiKeyboardType`'s
 /// table. `AppKit` has no on-screen keyboard; there the hint is unused.
 #[cfg(target_os = "ios")]
-const fn keyboard(kind: &KeyboardType) -> platform::Keyboard {
+/// A kind the backend does not know is a contract violation of the
+/// framework above; the plain text keyboard is used.
+fn keyboard(kind: KeyboardType) -> platform::Keyboard {
     match kind {
         KeyboardType::Text => platform::Keyboard::Text,
         KeyboardType::Email => platform::Keyboard::Email,
         KeyboardType::URL => platform::Keyboard::Url,
         KeyboardType::Number => platform::Keyboard::Number,
+        KeyboardType::Decimal => platform::Keyboard::Decimal,
         KeyboardType::PhoneNumber => platform::Keyboard::PhoneNumber,
-        _ => panic!("unsupported WaterUI keyboard type"),
+        _ => {
+            waterui_core::contract_violation!(
+                "unsupported WaterUI keyboard type; the text keyboard is used"
+            );
+            platform::Keyboard::Text
+        }
     }
 }
 
-/// The kit `ContentType` a `WaterUI` `ContentType` asks for —
-/// `UITextContentType`/`NSTextContentType` share the vocabulary, so one
-/// table covers both platforms.
-const fn content_type(kind: ContentType) -> cocoa_ui::ContentType {
+/// The `UIKit` autocapitalization mode a `Capitalization` asks for.
+#[cfg(target_os = "ios")]
+fn autocapitalization(kind: Capitalization) -> platform::Autocapitalization {
     match kind {
-        ContentType::Username => cocoa_ui::ContentType::Username,
-        ContentType::Password => cocoa_ui::ContentType::Password,
-        ContentType::NewPassword => cocoa_ui::ContentType::NewPassword,
-        ContentType::EmailAddress => cocoa_ui::ContentType::EmailAddress,
-        ContentType::PhoneNumber => cocoa_ui::ContentType::PhoneNumber,
-        ContentType::OneTimeCode => cocoa_ui::ContentType::OneTimeCode,
-        ContentType::PersonName => cocoa_ui::ContentType::PersonName,
-        ContentType::PostalAddress => cocoa_ui::ContentType::PostalAddress,
-        ContentType::PostalCode => cocoa_ui::ContentType::PostalCode,
-        ContentType::CreditCardNumber => cocoa_ui::ContentType::CreditCardNumber,
+        Capitalization::None => platform::Autocapitalization::None,
+        Capitalization::Words => platform::Autocapitalization::Words,
+        Capitalization::Sentences => platform::Autocapitalization::Sentences,
+        Capitalization::Characters => platform::Autocapitalization::AllCharacters,
+        _ => {
+            waterui_core::contract_violation!(
+                "unsupported WaterUI capitalization mode; sentences is used"
+            );
+            platform::Autocapitalization::Sentences
+        }
+    }
+}
+
+/// The `UIKit` autocorrection setting for a resolved `autocorrect` boolean.
+#[cfg(target_os = "ios")]
+const fn autocorrection(enabled: bool) -> platform::Autocorrection {
+    if enabled {
+        platform::Autocorrection::Enabled
+    } else {
+        platform::Autocorrection::Disabled
     }
 }
 
@@ -350,18 +141,6 @@ fn field_height(field: &TextField, _width: f64) -> f64 {
 #[cfg(target_os = "ios")]
 fn field_height(field: &TextField, width: f64) -> f64 {
     field.measured_height(width)
-}
-
-/// The watcher a new `StyledStr` value installs on its push state:
-/// re-resolve every chunk signal, then push the rebuild.
-fn restyle(
-    state: &Rc<RefCell<StyledPush>>,
-) -> impl Fn(waterui::reactive::watcher::Context<StyledStr>) + 'static + use<> {
-    let state = Rc::clone(state);
-    move |ctx| {
-        apply_styled(&state, ctx.value());
-        push(&state.borrow());
-    }
 }
 
 /// The value side of the leaf: binding watches pushing the resolved text
@@ -435,27 +214,21 @@ fn wire_prompt(
     leaf: &mut NativeLeaf,
     ctx: &crate::contract::RenderContext<'_>,
     field: &Retained<TextField>,
-    prompt: &waterui::component::text::TextConfig,
+    prompt: &waterui_text::TextConfig,
 ) {
-    let state = styled_push(
+    let placeholder_field = field.clone();
+    let alignment_field = field.clone();
+    field_input::wire_prompt(
         mtm,
-        ctx.env(),
-        platform::colors::placeholder_text(),
-        &prompt.content().snapshot(),
-        {
-            let field = field.clone();
-            move |state| {
-                crate::measure_memo::invalidate();
-                field.set_placeholder(&render_attributed(state));
-            }
+        leaf,
+        ctx,
+        prompt,
+        move |attributed| placeholder_field.set_placeholder(attributed),
+        move |alignment| {
+            let view: &PlatformView = &alignment_field;
+            alignment_field.set_text_alignment(resolve_alignment(view, alignment));
         },
     );
-    leaf.watch(prompt.content(), restyle(&state));
-    leaf.bind(prompt.paragraph_alignment(), {
-        let field = field.clone();
-        move |alignment| apply_alignment(&field, alignment)
-    });
-    leaf.keep(state);
 }
 
 /// The leaf's live state: the platform field and the mounted label child.
@@ -578,160 +351,200 @@ impl SubView for TextFieldSubView {
     }
 }
 
-/// Installs the `text_field` handler on the dispatcher:
-/// `Native<ResolvedTextFieldConfig>` maps to a container with the platform
+/// Applies the field's resolved input-trait configuration (`keyboard`,
+/// `autocapitalization`, `autocorrect`, `submit_label`, `content_type`) onto
+/// the platform text field.
+fn configure_input_traits(field: &TextField, config: &TextFieldConfig<Held>) {
+    #[cfg(target_os = "ios")]
+    {
+        field.set_keyboard(keyboard(config.keyboard()));
+        field.set_autocapitalization(autocapitalization(config.autocapitalization()));
+        field.set_autocorrection(autocorrection(config.autocorrect()));
+        field.set_return_key(field_input::return_key(config.submit_label()));
+    }
+    #[cfg(target_os = "macos")]
+    field.set_autocorrect(config.autocorrect());
+
+    // The declared content type is the whole one-time-code feature on
+    // both kits — `UITextContentType`/`NSTextContentType` is what the
+    // system offers an SMS code for.
+    if let Some(declared) = config.content_type() {
+        field.set_content_type(field_input::content_type(declared));
+    }
+}
+
+/// The `text_field` realization:
+/// `Native<TextFieldConfig>` maps to a container with the platform
 /// field and the mounted label child; binding, prompt, disabled state and
 /// accessibility stay live through watchers.
-pub fn install(dispatcher: &mut Dispatcher) {
-    dispatcher.register_native::<ResolvedTextFieldConfig>(|config, ctx| {
-        let mtm = ctx.mtm();
-        let host = HostView::new(mtm, Rect::ZERO);
+pub fn realize_text_field_config(
+    config: TextFieldConfig<Held>,
+    ctx: &RenderContext<'_>,
+) -> NativeLeaf {
+    let mtm = ctx.mtm();
+    let host = HostView::new(mtm, Rect::ZERO);
 
-        #[cfg(target_os = "ios")]
-        let field = {
-            let field = TextField::new(mtm);
-            field.set_keyboard(keyboard(config.keyboard()));
-            field
-        };
-        #[cfg(target_os = "macos")]
-        let field = TextField::new(mtm, config.line_limit().map(core::num::NonZero::get));
+    #[cfg(target_os = "ios")]
+    let field = TextField::new(mtm);
+    #[cfg(target_os = "macos")]
+    let field = TextField::new(mtm, config.line_limit().snapshot().map(NonZeroUsize::get));
 
-        // The declared content type is the whole one-time-code feature on
-        // both kits — `UITextContentType`/`NSTextContentType` is what the
-        // system offers an SMS code for.
-        if let Some(declared) = config.content_type() {
-            field.set_content_type(content_type(declared));
-        }
+    let control_size = platform_control_size(config.size(), ControlSize::Small);
+    field.set_control_size(control_size);
+    configure_input_traits(&field, &config);
 
-        let field_view: &PlatformView = &field;
-        host.add_subview(field_view);
+    let field_view: &PlatformView = &field;
+    host.add_subview(field_view);
 
-        // The label renders above the field; its semantic text names the
-        // control while the visual label leaves the accessibility tree —
-        // `WuiControlAccessibility`'s split.
-        let (label, value, prompt, _, _, selection_menu, _, on_submit) = config.into_parts();
-        let accessibility_label = label.accessibility_label();
-        let host_view: &PlatformView = &host;
-        let mounted = ctx
-            .render(waterui_backend_core::AnyView::new(label))
-            .mount(host_view);
-        view::hide_from_accessibility(mounted.view());
+    // The label renders above the field; its semantic text names the
+    // control while the visual label leaves the accessibility tree —
+    // `WuiControlAccessibility`'s split.
+    let (label, value, prompt, _, _, _, _, _, selection_menu, line_limit, on_submit) =
+        config.into_parts();
+    #[cfg(not(target_os = "macos"))]
+    let _ = line_limit;
+    let accessibility_label = label.accessibility_label();
+    let host_view: &PlatformView = &host;
+    let mounted = ctx.realize(label.build()).mount(host_view);
+    view::hide_from_accessibility(mounted.view());
 
-        let state = Rc::new(FieldState {
-            field: field.clone(),
-            label: mounted,
-        });
-        host.set_layout_handler({
-            let state = Rc::clone(&state);
-            move |view| layout_children(view, proposal::response(view), &state)
-        });
-
-        let control = view::retain_base(field_view);
-        let mut leaf = NativeLeaf::new(
-            host_view,
-            TextFieldSubView {
-                state: Rc::clone(&state),
-            },
-        );
-
-        // Signal → field: the resolved attributed string for the current
-        // binding value, re-pushed by every per-chunk style signal too.
-        let value_state = styled_push(
-            mtm,
-            ctx.env(),
-            platform_color(&Foreground.resolve(ctx.env()).snapshot()),
-            &value.snapshot(),
-            {
-                let field = field.clone();
-                move |state| {
-                    crate::measure_memo::invalidate();
-                    let attributed = render_attributed(state);
-                    #[cfg(target_os = "ios")]
-                    field.set_attributed_text(&attributed);
-                    #[cfg(target_os = "macos")]
-                    field.set_attributed_string(&attributed);
-                }
-            },
-        );
-
-        wire_value(&mut leaf, &value, ctx, &field, &value_state);
-
-        // Return submits through the configured action.
-        if let Some(on_submit) = on_submit {
-            let env = ctx.env().clone();
-            #[cfg(target_os = "ios")]
-            leaf.keep(field.install_submit_handler(move |_| on_submit.call(&env)));
-            #[cfg(target_os = "macos")]
-            field.on_submit(move |_| on_submit.call(&env));
-        }
-
-        // The prompt renders into the placeholder under the placeholder
-        // color — `WuiStyledStrRenderer`'s `defaultForegroundColor`.
-        wire_prompt(mtm, &mut leaf, ctx, &field, &prompt);
-
-        // The theme `Body` font is the field's own font, as in the secure
-        // field: a single-line `NSTextField` cell positions its line by that
-        // font, not by the attributed value or placeholder, and typing into
-        // an empty field starts in it.
-        #[cfg(target_os = "macos")]
-        leaf.bind(&Body.resolve(ctx.env()), {
-            let field = field.clone();
-            move |font| {
-                crate::measure_memo::invalidate();
-                field.set_font(&platform_font(mtm, &font, false));
-            }
-        });
-
-        // Announce the label's semantic text on the field.
-        leaf.bind(&accessibility_label, {
-            move |styled| {
-                let plain = cocoa_ui::text::strip_bidi_controls(&styled.to_plain());
-                view::set_accessibility_label(&control, &plain);
-            }
-        });
-
-        // A disabled subtree must not respond to input.
-        let disabled = Disabled::resolve(ctx.env(), false);
-        leaf.bind(&disabled, {
-            let field = field.clone();
-            move |is_disabled| field.set_enabled(!is_disabled)
-        });
-
-        // The field is this subtree's focus anchor: `Metadata<Focused>`
-        // resolves it by walking the view hierarchy, as
-        // `installWuiFocusTarget` marked it in Swift.
-        leaf.keep(focus::install(mtm, field_view));
-
-        // `selection_menu` rows ride the platform edit menu, on an
-        // environment carrying the field's live `TextSelection`.
-        install_selection_menu(mtm, ctx.env(), &selection_menu, &field, &value);
-
-        leaf.keep(state);
-        leaf.keep(value_state);
-        leaf
+    let state = Rc::new(FieldState {
+        field: field.clone(),
+        label: mounted,
     });
+    host.set_layout_handler({
+        let state = Rc::clone(&state);
+        move |view| layout_children(view, proposal::response(view), &state)
+    });
+
+    let control = view::retain_base(field_view);
+    let mut leaf = NativeLeaf::new(
+        host_view,
+        TextFieldSubView {
+            state: Rc::clone(&state),
+        },
+    );
+    leaf.set_accessibility_target(&control);
+
+    // Signal → field: the resolved attributed string for the current
+    // binding value, re-pushed by every per-chunk style signal too.
+    let value_state = styled_push(
+        mtm,
+        ctx.env(),
+        platform_color(&Foreground.resolve(ctx.env()).snapshot()),
+        &value.snapshot(),
+        {
+            let field = field.clone();
+            move |state| {
+                crate::measure_memo::invalidate();
+                let attributed = render_attributed(state);
+                #[cfg(target_os = "ios")]
+                field.set_attributed_text(&attributed);
+                #[cfg(target_os = "macos")]
+                field.set_attributed_string(&attributed);
+            }
+        },
+    );
+
+    wire_value(&mut leaf, &value, ctx, &field, &value_state);
+
+    #[cfg(target_os = "macos")]
+    leaf.watch(&line_limit, {
+        let field = field.clone();
+        move |ctx| {
+            field.set_line_limit(ctx.value().map(NonZeroUsize::get));
+            crate::measure_memo::invalidate();
+        }
+    });
+
+    // Return submits through the configured action.
+    if let Some(on_submit) = on_submit {
+        let env = ctx.env().clone();
+        #[cfg(target_os = "ios")]
+        leaf.keep(field.install_submit_handler(move |_| on_submit.run(&env)));
+        #[cfg(target_os = "macos")]
+        field.on_submit(move |_| on_submit.run(&env));
+    }
+
+    // The prompt renders into the placeholder under the placeholder
+    // color — `WuiStyledStrRenderer`'s `defaultForegroundColor`.
+    wire_prompt(mtm, &mut leaf, ctx, &field, &prompt);
+
+    // The theme `Body` font is the field's own font, as in the secure
+    // field: a single-line `NSTextField` cell positions its line by that
+    // font, not by the attributed value or placeholder, and typing into
+    // an empty field starts in it.
+    #[cfg(target_os = "macos")]
+    leaf.bind(&Body.resolve(ctx.env()), {
+        let field = field.clone();
+        move |font| {
+            crate::measure_memo::invalidate();
+            let font = control_font(font, control_size);
+            field.set_font(&platform_font(mtm, &font, false));
+        }
+    });
+
+    // Announce the label's semantic text on the field.
+    leaf.bind(&accessibility_label, {
+        move |styled| {
+            let plain = cocoa_ui::text::strip_bidi_controls(&styled.to_plain());
+            view::set_accessibility_label(&control, &plain);
+        }
+    });
+
+    // A disabled subtree must not respond to input.
+    let disabled = Disabled::resolve(ctx.env(), false);
+    leaf.bind(&disabled, {
+        let field = field.clone();
+        move |is_disabled| field.set_enabled(!is_disabled)
+    });
+
+    // The field is this subtree's focus anchor: `Metadata<Focused>`
+    // resolves it by walking the view hierarchy, as
+    // `installWuiFocusTarget` marked it in Swift.
+    leaf.keep(focus::install(mtm, field_view));
+
+    // `selection_menu` rows ride the platform edit menu, on an
+    // environment carrying the field's live `TextSelection`.
+    install_selection_menu(mtm, ctx.env(), &selection_menu, &field, &value);
+
+    leaf.keep(state);
+    leaf.keep(value_state);
+    leaf
 }
 
 /// A `TextSelection`'s byte range as the UTF-16 units the kit's selection
-/// APIs count. An edge off a char boundary is a contract violation.
-fn utf16_range(text: &str, range: &Range<usize>) -> NSRange {
+/// APIs count. An edge off a char boundary is a contract violation of the
+/// caller; there is no range (`None`) and the command is ignored.
+fn utf16_range(text: &str, range: &Range<usize>) -> Option<NSRange> {
     let edge = |byte: usize| {
-        cocoa_ui::text::utf16_offset_at_byte(text, byte).unwrap_or_else(|| {
-            panic!("selection edge {byte} is not a UTF-8 boundary of the field's text")
-        })
+        let edge = cocoa_ui::text::utf16_offset_at_byte(text, byte);
+        if edge.is_none() {
+            waterui_core::contract_violation!(
+                "selection edge {byte} is not a UTF-8 boundary of the field's text; \
+                 the selection command is ignored"
+            );
+        }
+        edge
     };
-    let location = edge(range.start);
-    NSRange::new(location, edge(range.end) - location)
+    let location = edge(range.start)?;
+    Some(NSRange::new(location, edge(range.end)? - location))
 }
 
-/// The field editor's UTF-16 range as `TextSelection`'s byte range.
-fn utf16_byte_range(text: &str, range: NSRange) -> Range<usize> {
+/// The field editor's UTF-16 range as `TextSelection`'s byte range. A
+/// platform edge inside a surrogate pair or past the text is logged and
+/// answers `None`.
+fn utf16_byte_range(text: &str, range: NSRange) -> Option<Range<usize>> {
     let edge = |unit: usize| {
-        cocoa_ui::text::byte_offset_at_utf16(text, unit).expect(
-            "the platform reported a selection edge inside a surrogate pair or past the text",
-        )
+        let edge = cocoa_ui::text::byte_offset_at_utf16(text, unit);
+        if edge.is_none() {
+            tracing::error!(
+                "the platform reported a selection edge {unit} inside a surrogate pair or past the text"
+            );
+        }
+        edge
     };
-    edge(range.location)..edge(range.location + range.length)
+    Some(edge(range.location)?..edge(range.location + range.length)?)
 }
 
 /// The [`CustomTextSelection`] a `selection_menu` command's `TextSelection`
@@ -755,52 +568,72 @@ impl Clone for FieldSelection {
 impl FieldSelection {
     /// The field with a live editing session, beginning one through the
     /// platform's own first-responder path when the selection is written
-    /// outside an open session.
-    fn editable_field(&self) -> Retained<TextField> {
-        let field = self
-            .field
-            .load()
-            .expect("a selection command fired after its field was released");
-        assert!(
-            field.selected_range().is_some() || field.begin_editing(),
-            "the field cannot begin an editing session for the selection command"
-        );
+    /// outside an open session. `None` when the field is gone or cannot begin
+    /// a session: the command is ignored.
+    fn editable_field(&self) -> Option<Retained<TextField>> {
+        let field = self.live_field()?;
+        if field.selected_range().is_none() && !field.begin_editing() {
+            tracing::error!(
+                "the field cannot begin an editing session for the selection command; \
+                 the command is ignored"
+            );
+            return None;
+        }
+        Some(field)
+    }
+
+    /// The field, or `None` after it was released: a selection command that
+    /// outlives its field is a contract violation of the app holding the
+    /// `TextSelection`, and answers as an empty selection.
+    fn live_field(&self) -> Option<Retained<TextField>> {
+        let field = self.field.load();
+        if field.is_none() {
+            waterui_core::contract_violation!(
+                "a selection command fired after its field was released; \
+                 the command answers as an empty selection"
+            );
+        }
         field
     }
 }
 
 impl CustomTextSelection for FieldSelection {
     fn text(&self) -> Str {
-        Str::from(
-            self.field
-                .load()
-                .expect("a selection command fired after its field was released")
-                .string(),
-        )
+        self.live_field()
+            .map_or_else(Str::default, |field| Str::from(field.string()))
     }
 
     fn range(&self) -> Range<usize> {
-        let field = self
-            .field
-            .load()
-            .expect("a selection command fired after its field was released");
+        let Some(field) = self.live_field() else {
+            return 0..0;
+        };
         let text = field.string();
-        let utf16 = field
-            .selected_range()
-            .expect("a selection command fired on a field with no editing session");
-        utf16_byte_range(&text, utf16)
+        let Some(utf16) = field.selected_range() else {
+            waterui_core::contract_violation!(
+                "a selection command fired on a field with no editing session; \
+                 the selection reads as empty"
+            );
+            return 0..0;
+        };
+        utf16_byte_range(&text, utf16).unwrap_or(0..0)
     }
 
     fn replace_range(&self, range: Range<usize>, inserted: &str) {
-        let field = self.editable_field();
-        let utf16 = utf16_range(&field.string(), &range);
-        field.replace_range(utf16, &NSString::from_str(inserted));
+        let Some(field) = self.editable_field() else {
+            return;
+        };
+        if let Some(utf16) = utf16_range(&field.string(), &range) {
+            field.replace_range(utf16, &NSString::from_str(inserted));
+        }
     }
 
     fn select(&self, range: Range<usize>) {
-        let field = self.editable_field();
-        let utf16 = utf16_range(&field.string(), &range);
-        field.set_selected_range(utf16);
+        let Some(field) = self.editable_field() else {
+            return;
+        };
+        if let Some(utf16) = utf16_range(&field.string(), &range) {
+            field.set_selected_range(utf16);
+        }
     }
 
     fn styled_value(&self) -> Option<Binding<StyledStr>> {
@@ -819,7 +652,7 @@ fn install_selection_menu(
     )]
     mtm: cocoa_ui::MainThreadMarker,
     env: &Environment,
-    selection_menu: &Computed<Vec<ResolvedMenuItem>>,
+    selection_menu: &Computed<Vec<ResolvedMenuItem<Held>>>,
     field: &TextField,
     value: &Binding<StyledStr>,
 ) {
@@ -837,7 +670,7 @@ fn install_selection_menu(
 /// plus the live `TextSelection`, so `Command` extraction and validation
 /// see the selection.
 fn menu_env(env: &Environment, driver: &FieldSelection) -> Environment {
-    env.extending(TextSelection::new(driver.clone()))
+    env.extending(State(TextSelection::new(driver.clone())))
 }
 
 /// `AppKit`: the handler appends the resolved rows to the field editor's
@@ -847,7 +680,7 @@ fn appkit_edit_menu(
     field: &TextField,
     driver: FieldSelection,
     env: Environment,
-    items: Computed<Vec<ResolvedMenuItem>>,
+    items: Computed<Vec<ResolvedMenuItem<Held>>>,
 ) {
     field.install_edit_menu_handler(move |_, _, menu| {
         let nodes =
@@ -865,7 +698,7 @@ fn uikit_edit_menu(
     field: &TextField,
     driver: FieldSelection,
     env: Environment,
-    items: Computed<Vec<ResolvedMenuItem>>,
+    items: Computed<Vec<ResolvedMenuItem<Held>>>,
 ) {
     // The scope arming the current menu's shortcut commands, retired with
     // the next presentation — the lifespan `KeyCommands` documents.
@@ -906,10 +739,73 @@ mod tests {
             (KeyboardType::Email, platform::Keyboard::Email),
             (KeyboardType::URL, platform::Keyboard::Url),
             (KeyboardType::Number, platform::Keyboard::Number),
+            (KeyboardType::Decimal, platform::Keyboard::Decimal),
             (KeyboardType::PhoneNumber, platform::Keyboard::PhoneNumber),
         ];
         for (source, expected) in table {
-            assert_eq!(keyboard(&source), expected);
+            assert_eq!(keyboard(source), expected);
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    #[test]
+    fn capitalization_autocorrection_and_return_key_map_every_variant() {
+        assert_eq!(
+            autocapitalization(Capitalization::None),
+            platform::Autocapitalization::None
+        );
+        assert_eq!(
+            autocapitalization(Capitalization::Words),
+            platform::Autocapitalization::Words
+        );
+        assert_eq!(
+            autocapitalization(Capitalization::Sentences),
+            platform::Autocapitalization::Sentences
+        );
+        assert_eq!(
+            autocapitalization(Capitalization::Characters),
+            platform::Autocapitalization::AllCharacters
+        );
+
+        assert_eq!(autocorrection(true), platform::Autocorrection::Enabled);
+        assert_eq!(autocorrection(false), platform::Autocorrection::Disabled);
+
+        let labels = [
+            (
+                waterui_controls::input::SubmitLabel::Return,
+                cocoa_ui::text_input::ReturnKey::Default,
+            ),
+            (
+                waterui_controls::input::SubmitLabel::Done,
+                cocoa_ui::text_input::ReturnKey::Done,
+            ),
+            (
+                waterui_controls::input::SubmitLabel::Go,
+                cocoa_ui::text_input::ReturnKey::Go,
+            ),
+            (
+                waterui_controls::input::SubmitLabel::Next,
+                cocoa_ui::text_input::ReturnKey::Next,
+            ),
+            (
+                waterui_controls::input::SubmitLabel::Search,
+                cocoa_ui::text_input::ReturnKey::Search,
+            ),
+            (
+                waterui_controls::input::SubmitLabel::Send,
+                cocoa_ui::text_input::ReturnKey::Send,
+            ),
+            (
+                waterui_controls::input::SubmitLabel::Join,
+                cocoa_ui::text_input::ReturnKey::Join,
+            ),
+            (
+                waterui_controls::input::SubmitLabel::Continue,
+                cocoa_ui::text_input::ReturnKey::Continue,
+            ),
+        ];
+        for (source, expected) in labels {
+            assert_eq!(field_input::return_key(source), expected);
         }
     }
 

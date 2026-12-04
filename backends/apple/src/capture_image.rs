@@ -9,23 +9,44 @@
 //! through their `CapturableSurface` contract, so a GPU surface or a
 //! nested filter contributes real pixels rather than a blank.
 
-use std::cell::{Cell, RefCell};
+#[cfg(any(
+    waterui_feature = "capture",
+    all(preview_entry, target_os = "macos"),
+    feature = "native-test"
+))]
+use std::cell::Cell;
+use std::cell::RefCell;
+#[cfg(all(preview_entry, target_os = "macos"))]
+use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
-#[cfg(all(target_os = "macos", feature = "draggable"))]
+#[cfg(all(preview_entry, target_os = "macos"))]
+use cocoa_ui::bitmap::HdrRaster;
+#[cfg(all(preview_entry, target_os = "macos"))]
+use cocoa_ui::dynamic_range::{DynamicRange, apply_to_view};
+#[cfg(target_os = "macos")]
 use cocoa_ui::objc2::AnyThread;
 use cocoa_ui::objc2::MainThreadOnly;
 use cocoa_ui::objc2::rc::Retained;
 use cocoa_ui::objc2::runtime::ProtocolObject;
-#[cfg(all(target_os = "macos", feature = "draggable"))]
+#[cfg(target_os = "macos")]
 use cocoa_ui::objc2_core_foundation::CGSize;
 use cocoa_ui::objc2_metal::{
     MTLDevice, MTLOrigin, MTLPixelFormat, MTLRegion, MTLSize, MTLStorageMode, MTLTexture,
     MTLTextureDescriptor, MTLTextureUsage,
 };
+#[cfg(all(preview_entry, target_os = "macos"))]
+use cocoa_ui::view::bounds as view_bounds;
+#[cfg(all(preview_entry, target_os = "macos"))]
+use half::f16;
 use waterui_backend_core::Environment;
+#[cfg(all(preview_entry, target_os = "macos"))]
+use waterui_core::contract_violation;
+
+#[cfg(render_server_capture)]
+use crate::capture::CaptureError as NativeCaptureError;
 
 /// The platform's native image object — `NSImage` on macOS, `UIImage` on
 /// iOS — the type icon and drag endpoints publish.
@@ -51,9 +72,16 @@ pub struct CapturedRgba {
 #[derive(Debug)]
 pub enum CaptureFailure {
     /// A GPU surface inside the captured subtree reported a terminal
-    /// failure — no recapture on its context generation can produce the
-    /// frame. Carries the surface's own `Arc`'d cause.
+    /// failure: no recapture on its context generation can produce the
+    /// frame. Carries the surface's cause, `Arc`'d.
     GpuSurfaceFailed(Arc<dyn std::error::Error + Send + Sync>),
+    /// The capture needs a GPU runtime and the process has none: the
+    /// device refused to create it at launch.
+    GpuRuntimeUnavailable,
+    /// The shared GPU device is unrecoverable — every rebuilt device was
+    /// lost before presenting a frame — so no capture can ever produce
+    /// pixels.
+    GpuUnrecoverable(waterui_graphics::gpu::Unrecoverable),
     /// The native-view composition command buffer ended in a status other
     /// than `Completed`, so the composited frame never landed.
     CompositionFailed {
@@ -73,14 +101,20 @@ pub enum CaptureFailure {
         /// The requested target height in pixels.
         height: u32,
     },
+    /// The pure-native offscreen capture path (`capture::capture_presented`)
+    /// failed to produce a bitmap.
+    #[cfg(render_server_capture)]
+    NativeCapture(NativeCaptureError),
 }
 
 impl core::fmt::Display for CaptureFailure {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::GpuSurfaceFailed(_) => {
-                f.write_str("a GPU surface in the captured subtree failed")
+                f.write_str("a GPU surface in the captured view failed for good")
             }
+            Self::GpuRuntimeUnavailable => f.write_str("the process has no GPU runtime"),
+            Self::GpuUnrecoverable(unrecoverable) => write!(f, "{unrecoverable}"),
             Self::CompositionFailed { status, error } => {
                 write!(
                     f,
@@ -99,6 +133,8 @@ impl core::fmt::Display for CaptureFailure {
                 f,
                 "the device could not allocate a {width}x{height} capture target"
             ),
+            #[cfg(render_server_capture)]
+            Self::NativeCapture(error) => write!(f, "{error}"),
         }
     }
 }
@@ -107,10 +143,13 @@ impl std::error::Error for CaptureFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::GpuSurfaceFailed(cause) => Some(&**cause),
-            Self::CompositionFailed { .. } => None,
+            Self::GpuUnrecoverable(cause) => Some(cause),
+            Self::GpuRuntimeUnavailable | Self::CompositionFailed { .. } => None,
             #[cfg(target_os = "ios")]
             Self::NoWindowScene => None,
             Self::TargetAllocation { .. } => None,
+            #[cfg(render_server_capture)]
+            Self::NativeCapture(cause) => Some(cause),
         }
     }
 }
@@ -199,10 +238,10 @@ impl WindowHost {
     /// [`CaptureFailure::NoWindowScene`] on iOS when no connected
     /// `UIWindowScene` can host the offscreen window.
     #[cfg_attr(
-        target_os = "macos",
+        any(target_os = "macos", all(render_server_capture, catalyst)),
         expect(
             clippy::unnecessary_wraps,
-            reason = "only UIKit's window-scene lookup can fail; AppKit's offscreen window always attaches"
+            reason = "non-Catalyst UIKit can fail with NoWindowScene; AppKit and render-server Catalyst always attach"
         )
     )]
     pub fn attach_if_windowless(
@@ -248,13 +287,29 @@ impl WindowHost {
         };
         #[cfg(target_os = "ios")]
         let window = {
-            let scene =
-                cocoa_ui::bitmap::any_window_scene().ok_or(CaptureFailure::NoWindowScene)?;
-            let window = cocoa_ui::bitmap::make_offscreen_window(mtm, &scene, size);
+            #[cfg(all(render_server_capture, catalyst))]
+            use cocoa_ui::bitmap::scene_less_capture_window;
+            use cocoa_ui::bitmap::{any_window_scene, make_offscreen_window, show_capture_window};
+            #[cfg(all(render_server_capture, catalyst))]
+            use cocoa_ui::uikit::catalyst::BackgroundApplication;
+
+            #[cfg(all(render_server_capture, catalyst))]
+            let window = any_window_scene().map_or_else(
+                || {
+                    let application = BackgroundApplication::bring_up(mtm);
+                    scene_less_capture_window(mtm, &application, size)
+                },
+                |scene| make_offscreen_window(mtm, &scene, size),
+            );
+            #[cfg(not(all(render_server_capture, catalyst)))]
+            let window = {
+                let scene = any_window_scene().ok_or(CaptureFailure::NoWindowScene)?;
+                make_offscreen_window(mtm, &scene, size)
+            };
             // The `UIViewController` containment + unhide + layout is the
             // only correct UIKit mount — a bare `addSubview` leaves the
             // window without a root controller.
-            cocoa_ui::bitmap::show_capture_window(&window, view, size);
+            show_capture_window(&window, view, size);
             window
         };
         Ok(Some(Self {
@@ -330,21 +385,22 @@ impl Drop for CaptureGuard {
     }
 }
 
-/// The shared `RGBA8Unorm` readback target — `.shared` storage so the one
-/// `getBytes` the API permits can run without a blit.
+/// The shared readback target — `.shared` storage so the one `getBytes` the
+/// API permits can run without a blit.
 ///
 /// # Errors
 ///
 /// [`CaptureFailure::TargetAllocation`] when the device refuses the texture.
-fn rgba_target(
+fn capture_target(
     device: &ProtocolObject<dyn MTLDevice>,
     width: u32,
     height: u32,
+    format: MTLPixelFormat,
 ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, CaptureFailure> {
     // SAFETY: a 2D descriptor is always valid to construct.
     let descriptor = unsafe {
         MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-            MTLPixelFormat::RGBA8Unorm,
+            format,
             width as usize,
             height as usize,
             false,
@@ -385,8 +441,8 @@ fn rgba_target(
 /// [`CaptureFailure::NoWindowScene`] when a detached view has no window
 /// scene to host it, and [`CaptureFailure::TargetAllocation`] when the
 /// readback target cannot be allocated. `render_to_rgba` maps them onto
-/// its `RenderError`; [`template_image`] and [`drag_image`] fail fast
-/// through [`terminal_capture_failure`].
+/// its `RenderError`; [`template_image`] and [`drag_image`] log them
+/// through [`report_capture_failure`] and answer an empty image.
 #[expect(
     clippy::future_not_send,
     reason = "capture runs on the main thread; the future holds the main-thread capture and window host"
@@ -433,8 +489,17 @@ pub async fn capture_rgba(
     // Context, device and destination resolve per attempt: a context
     // replacement mid-wait makes the old-generation target obsolete, and
     // the readback must come from the successfully fenced current one.
-    let runtime = crate::gpu_runtime::runtime(env);
-    let target = capture_attempts(&runtime, guard.capture(), &redraw, width, height, mtm).await?;
+    let runtime = crate::gpu_runtime::runtime(env).ok_or(CaptureFailure::GpuRuntimeUnavailable)?;
+    let target = capture_attempts(
+        &runtime,
+        guard.capture(),
+        &redraw,
+        width,
+        height,
+        MTLPixelFormat::RGBA8Unorm,
+        mtm,
+    )
+    .await?;
     drop(guard);
     drop(host);
 
@@ -464,7 +529,7 @@ fn read_target(target: &ProtocolObject<dyn MTLTexture>, width: u32, height: u32)
     unsafe {
         target.getBytes_bytesPerRow_fromRegion_mipmapLevel(
             std::ptr::NonNull::new(pixels.as_mut_ptr().cast())
-                .expect("the texel buffer is non-null"),
+                .expect("a `Vec`'s buffer pointer is never null"),
             width as usize * 4,
             MTLRegion {
                 origin: MTLOrigin { x: 0, y: 0, z: 0 },
@@ -478,6 +543,43 @@ fn read_target(target: &ProtocolObject<dyn MTLTexture>, width: u32, height: u32)
         );
     }
     CapturedRgba {
+        pixels,
+        width,
+        height,
+    }
+}
+
+/// Reads `width` × `height` premultiplied extended linear Display P3 half-float
+/// texels out of a `.shared` `MTLPixelFormat::RGBA16Float` capture target and
+/// decodes them to unclamped `f32` channels.
+#[cfg(all(preview_entry, target_os = "macos"))]
+fn read_hdr_target(target: &ProtocolObject<dyn MTLTexture>, width: u32, height: u32) -> HdrRaster {
+    let row_bytes = width as usize * 8;
+    let mut raw = vec![0u8; row_bytes * height as usize];
+    // SAFETY: `raw` holds `width * 8` bytes per row for `height` rows and
+    // `target` is `.shared` `RGBA16Float` — the region read stays in bounds.
+    unsafe {
+        target.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+            NonNull::new(raw.as_mut_ptr().cast()).expect("a `Vec`'s buffer pointer is never null"),
+            row_bytes,
+            MTLRegion {
+                origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                size: MTLSize {
+                    width: width as usize,
+                    height: height as usize,
+                    depth: 1,
+                },
+            },
+            0,
+        );
+    }
+    let pixels = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|bytes| f16::from_le_bytes(*bytes).to_f32())
+        .collect();
+    HdrRaster {
         pixels,
         width,
         height,
@@ -506,13 +608,20 @@ fn read_target(target: &ProtocolObject<dyn MTLTexture>, width: u32, height: u32)
 /// replacing it: a surface binds the hook when it joins, so a replacement
 /// would leave every surface the pump already joined waking the pump
 /// while the retry loop waits on a redraw that never comes.
+#[cfg(any(
+    waterui_feature = "capture",
+    all(preview_entry, target_os = "macos"),
+    feature = "native-test"
+))]
 pub struct CaptureDrive {
     /// The open capture the pump passes and the terminal capture share.
     capture: Rc<cocoa_ui::capture::ViewCapture>,
     /// The mounted root every pass lays out and captures.
     root: Retained<cocoa_ui::PlatformView>,
     /// The environment's GPU runtime — the context resolves per pass.
-    runtime: waterui_graphics::gpu::GpuRuntime,
+    /// `None` when the process has none: no pass can run and the terminal
+    /// capture fails with [`CaptureFailure::GpuRuntimeUnavailable`].
+    runtime: Option<waterui_graphics::gpu::GpuRuntime>,
     /// The capture window's backing scale — the scratch and readback
     /// targets' point-to-pixel factor.
     scale: f64,
@@ -527,6 +636,11 @@ pub struct CaptureDrive {
     terminal: RefCell<Option<Rc<RefCell<Signal>>>>,
 }
 
+#[cfg(any(
+    waterui_feature = "capture",
+    all(preview_entry, target_os = "macos"),
+    feature = "native-test"
+))]
 impl CaptureDrive {
     /// Opens the capture over `root` — already inside its windowless
     /// capture host — and starts the pump: the first pass runs on the
@@ -538,10 +652,13 @@ impl CaptureDrive {
         env: &Environment,
         mtm: cocoa_ui::MainThreadMarker,
     ) -> Rc<Self> {
+        use cocoa_ui::capture::ViewCapture;
+
         let root = cocoa_ui::view::retain_base(root);
         let scale = cocoa_ui::view::backing_scale_factor(root.as_ref());
+        let capture = Rc::new(ViewCapture::new(mtm, root.clone()));
         let drive = Rc::new(Self {
-            capture: Rc::new(cocoa_ui::capture::ViewCapture::new(mtm, root.clone())),
+            capture,
             root,
             runtime: crate::gpu_runtime::runtime(env),
             scale,
@@ -597,18 +714,31 @@ impl CaptureDrive {
     /// owed content changed are the bounds the collection sees.
     fn pump(self: &Rc<Self>) {
         self.queued.set(false);
-        let context = self.runtime.context();
+        // Without a runtime no GPU surface exists to join: nothing to pump.
+        let Some(runtime) = &self.runtime else {
+            return;
+        };
+        let context = runtime.context();
         if context.device_lost_reason().is_some() {
             // A dead context produces no frame: the pass re-requests on
             // the rebuilt context's publication — the same wake the
             // parked surfaces take.
             let generation = context.generation();
-            let runtime = self.runtime.clone();
+            let runtime = runtime.clone();
             let drive = Rc::downgrade(self);
             executor_core::spawn_local(async move {
-                runtime.context_after(generation).await;
-                if let Some(drive) = drive.upgrade() {
-                    drive.request_pump();
+                match runtime.context_after(generation).await {
+                    Ok(_published) => {
+                        if let Some(drive) = drive.upgrade() {
+                            drive.request_pump();
+                        }
+                    }
+                    // No context will ever publish: the drive stops
+                    // pumping, and the terminal capture reports the
+                    // failure to its caller.
+                    Err(unrecoverable) => {
+                        tracing::error!("windowless capture drive stopped: {unrecoverable}");
+                    }
                 }
             })
             .detach();
@@ -620,7 +750,13 @@ impl CaptureDrive {
         }
         let (width, height) = pixel_extent(bounds.size, self.scale);
         let device = crate::gpu_runtime::raw_metal_device(&context);
-        let target = scratch_target(&device, width, height);
+        let Some(target) = scratch_target(&device, width, height) else {
+            tracing::error!(
+                "the device could not allocate a {width}x{height} capture scratch target; \
+                 the pass is skipped"
+            );
+            return;
+        };
         self.capture
             .capture(&target, context.generation(), |outcome| {
                 if let Err(cocoa_ui::capture::CaptureError::Failed(error)) = &outcome {
@@ -637,9 +773,12 @@ impl CaptureDrive {
     /// # Errors
     ///
     /// [`CaptureFailure::GpuSurfaceFailed`] with the `Arc`'d cause a
-    /// surface's terminal `CaptureError::Failed` reported, or
+    /// surface's terminal `CaptureError::Failed` reported —
+    /// [`CaptureFailure::GpuRuntimeUnavailable`] when the process has no GPU
+    /// runtime — or
     /// [`CaptureFailure::CompositionFailed`] when the native-view
     /// composition command buffer did not complete.
+    #[cfg(any(waterui_feature = "capture", feature = "native-test"))]
     #[expect(
         clippy::future_not_send,
         reason = "the terminal capture awaits main-thread signals shared through `Rc`"
@@ -653,28 +792,133 @@ impl CaptureDrive {
                 height: 0,
             });
         }
+        let Some(runtime) = &self.runtime else {
+            return Err(CaptureFailure::GpuRuntimeUnavailable);
+        };
+        // Only the terminal readback pass needs render-server compositing:
+        // earlier scratch `pump` passes exist solely to advance GPU scenes
+        // and discard their pixels.
+        #[cfg(render_server_capture)]
+        self.capture.set_use_render_server(true);
         let (width, height) = pixel_extent(bounds.size, self.scale);
         // The redraw contract the retry loop waits on — surface requests
         // now wake a recapture instead of queueing a pump pass.
         let redraw = Rc::new(RefCell::new(Signal::default()));
         let previous = self.terminal.borrow_mut().replace(redraw.clone());
-        assert!(
-            previous.is_none(),
-            "a capture drive performs one terminal capture"
-        );
+        if previous.is_some() {
+            waterui_core::contract_violation!(
+                "a capture drive performs one terminal capture; \
+                 the later capture takes over the redraw signal"
+            );
+        }
         let target = capture_attempts(
-            &self.runtime,
+            runtime,
             &self.capture,
             &redraw,
             width,
             height,
+            MTLPixelFormat::RGBA8Unorm,
             self.mtm,
         )
         .await?;
         Ok(read_target(&target, width, height))
     }
+
+    /// Captures the drive's mounted view tree into an unclamped extended linear
+    /// Display P3 `f32` RGBA raster (`MTLPixelFormat::RGBA16Float`) under the
+    /// requested `dynamic_range`, routing native layers through the opt-in
+    /// half-float `Core Animation` render-server surface when enabled.
+    #[cfg(all(preview_entry, target_os = "macos"))]
+    #[expect(
+        clippy::future_not_send,
+        reason = "the terminal capture awaits main-thread signals shared through `Rc`"
+    )]
+    async fn capture_rgba16f(
+        self: &Rc<Self>,
+        dynamic_range: DynamicRange,
+    ) -> Result<HdrRaster, CaptureFailure> {
+        let bounds = view_bounds(&self.root);
+        if bounds.size.width <= 0.0 || bounds.size.height <= 0.0 {
+            return Ok(HdrRaster {
+                pixels: Vec::new(),
+                width: 0,
+                height: 0,
+            });
+        }
+        let Some(runtime) = &self.runtime else {
+            return Err(CaptureFailure::GpuRuntimeUnavailable);
+        };
+        apply_to_view(dynamic_range, &self.root);
+        #[cfg(render_server_capture)]
+        self.capture.set_use_render_server(true);
+        let (width, height) = pixel_extent(bounds.size, self.scale);
+        let redraw = Rc::new(RefCell::new(Signal::default()));
+        let previous = self.terminal.borrow_mut().replace(redraw.clone());
+        if previous.is_some() {
+            contract_violation!(
+                "a capture drive performs one terminal capture; \
+                 the later capture takes over the redraw signal"
+            );
+        }
+        let target = capture_attempts(
+            runtime,
+            &self.capture,
+            &redraw,
+            width,
+            height,
+            MTLPixelFormat::RGBA16Float,
+            self.mtm,
+        )
+        .await?;
+        Ok(read_hdr_target(&target, width, height))
+    }
+
+    /// Captures the drive's mounted view tree into a premultiplied Display P3
+    /// RGBA8 raster (`DynamicRange::Standard`), compositing through
+    /// `MTLPixelFormat::RGBA16Float` (`ExtendedLinearDisplayP3`) so wide-gamut
+    /// Display P3 colors survive without sRGB clipping before encoding to 8-bit
+    /// Display P3 for preview output.
+    ///
+    /// # Errors
+    ///
+    /// Same failure modes as [`Self::capture_rgba`].
+    #[cfg(all(preview_entry, target_os = "macos"))]
+    #[expect(
+        clippy::future_not_send,
+        reason = "the terminal capture awaits main-thread signals shared through `Rc`"
+    )]
+    pub async fn capture_display_p3_rgba(self: &Rc<Self>) -> Result<CapturedRgba, CaptureFailure> {
+        let raster = self.capture_rgba16f(DynamicRange::Standard).await?;
+        Ok(CapturedRgba {
+            pixels: raster.to_display_p3_rgba8(),
+            width: raster.width,
+            height: raster.height,
+        })
+    }
+
+    /// Captures the drive's mounted view tree into an unclamped extended linear
+    /// Display P3 `f32` RGBA raster (`MTLPixelFormat::RGBA16Float`), enabling
+    /// `DynamicRange::High` on the capture root and routing native layers
+    /// through the opt-in half-float `Core Animation` render-server surface.
+    ///
+    /// # Errors
+    ///
+    /// Same failure modes as [`Self::capture_rgba`].
+    #[cfg(all(preview_entry, target_os = "macos"))]
+    #[expect(
+        clippy::future_not_send,
+        reason = "the terminal capture awaits main-thread signals shared through `Rc`"
+    )]
+    pub async fn capture_hdr(self: &Rc<Self>) -> Result<HdrRaster, CaptureFailure> {
+        self.capture_rgba16f(DynamicRange::High).await
+    }
 }
 
+#[cfg(any(
+    waterui_feature = "capture",
+    all(preview_entry, target_os = "macos"),
+    feature = "native-test"
+))]
 impl Drop for CaptureDrive {
     /// The capture's own `shutdown` ends every external-rendering scope —
     /// the same contract `CaptureGuard` keeps for `capture_rgba`'s own
@@ -687,11 +931,16 @@ impl Drop for CaptureDrive {
 /// A pump pass's render destination: `RenderTarget` usage in private
 /// storage — the pass exists to record scenes and settle registrations,
 /// so its pixels are never sampled or read back.
+#[cfg(any(
+    waterui_feature = "capture",
+    all(preview_entry, target_os = "macos"),
+    feature = "native-test"
+))]
 fn scratch_target(
     device: &ProtocolObject<dyn MTLDevice>,
     width: u32,
     height: u32,
-) -> Retained<ProtocolObject<dyn MTLTexture>> {
+) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
     // SAFETY: a 2D descriptor is always valid to construct.
     let descriptor = unsafe {
         MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
@@ -703,9 +952,7 @@ fn scratch_target(
     };
     descriptor.setUsage(MTLTextureUsage::RenderTarget);
     descriptor.setStorageMode(MTLStorageMode::Private);
-    device
-        .newTextureWithDescriptor(&descriptor)
-        .expect("the device allocates the capture drive's scratch target")
+    device.newTextureWithDescriptor(&descriptor)
 }
 
 /// The recapture loop behind [`capture_rgba`]: context, device and
@@ -734,6 +981,7 @@ async fn capture_attempts(
     redraw: &Rc<RefCell<Signal>>,
     width: u32,
     height: u32,
+    format: MTLPixelFormat,
     mtm: cocoa_ui::MainThreadMarker,
 ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, CaptureFailure> {
     let target = loop {
@@ -742,11 +990,14 @@ async fn capture_attempts(
         // publication before allocating anything against it — the
         // destination must never be allocated on a dead device.
         if context.device_lost_reason().is_some() {
-            runtime.context_after(context.generation()).await;
+            runtime
+                .context_after(context.generation())
+                .await
+                .map_err(CaptureFailure::GpuUnrecoverable)?;
             continue;
         }
         let device = crate::gpu_runtime::raw_metal_device(&context);
-        let target = rgba_target(&device, width, height)?;
+        let target = capture_target(&device, width, height, format)?;
 
         let completion = Rc::new(RefCell::new(Signal::default()));
         let outcome = Rc::new(RefCell::new(None));
@@ -795,7 +1046,10 @@ async fn capture_attempts(
         let forward = redraw.clone();
         let forward_runtime = runtime.clone();
         let _watch = executor_core::spawn_local(async move {
-            forward_runtime.context_after(generation).await;
+            // Either outcome wakes the retry loop: a publication retries
+            // the capture, and a spent rebuild budget is reported by the
+            // loop's own top, which parks on `context_after` again.
+            let _settled = forward_runtime.context_after(generation).await;
             Signal::fire(&forward);
         });
         Signal::wait(redraw).await;
@@ -805,14 +1059,13 @@ async fn capture_attempts(
 
 /// Where a capture failure meets a caller with no error channel.
 ///
-/// `render_to_rgba` returns its typed [`RenderError`](waterui_core::view_renderer::RenderError)
+/// `render_to_rgba` returns its typed [`RenderError`](waterui_capture::view_renderer::RenderError)
 /// instead; [`template_image`] and [`drag_image`] remain here because
 /// `AppKit` and `UIKit` give their icon/drag paths no error channel at all —
-/// so they fail fast with the cause rather than ship an empty image.
-/// Never produces an empty raster: the typed failure aborts here, its
-/// whole `source()` chain in the message.
+/// so the failure is logged with its whole `source()` chain and the caller
+/// answers an empty image, the same one a genuinely empty view yields.
 #[cold]
-pub fn terminal_capture_failure(error: &dyn std::error::Error) -> ! {
+pub fn report_capture_failure(error: &dyn std::error::Error) {
     let mut message = error.to_string();
     let mut source = error.source();
     while let Some(cause) = source {
@@ -820,7 +1073,7 @@ pub fn terminal_capture_failure(error: &dyn std::error::Error) -> ! {
         message.push_str(&cause.to_string());
         source = cause.source();
     }
-    panic!("view capture failed: {message}")
+    tracing::error!("view capture failed: {message}; the image is empty");
 }
 
 /// `view` rasterized as a template image, capped at `max_side` points —
@@ -838,20 +1091,24 @@ pub async fn template_image(
     max_side: f64,
 ) -> Retained<PlatformImage> {
     let bounds = cocoa_ui::view::bounds(view);
-    let captured = capture_rgba(view, env, view.mtm())
-        .await
-        .unwrap_or_else(|error| terminal_capture_failure(&error));
+    let captured = match capture_rgba(view, env, view.mtm()).await {
+        Ok(captured) => captured,
+        Err(error) => {
+            report_capture_failure(&error);
+            return PlatformImage::new();
+        }
+    };
     if captured.width == 0 || captured.height == 0 {
-        // A genuinely empty view bounds is the only empty-image contract —
-        // never a masked conversion failure.
         return PlatformImage::new();
     }
-    let image = cocoa_ui::bitmap::image_from_rgba(
+    let Some(image) = cocoa_ui::bitmap::image_from_rgba(
         &captured.pixels,
         captured.width as usize,
         captured.height as usize,
-    )
-    .expect("CGImage creation from captured pixels failed");
+    ) else {
+        tracing::error!("CGImage creation from captured pixels failed; the image is empty");
+        return PlatformImage::new();
+    };
     let shrink = (max_side / f64::max(bounds.size.width, bounds.size.height)).min(1.0);
     cocoa_ui::bitmap::template_image(
         &image,
@@ -865,7 +1122,7 @@ pub async fn template_image(
 /// Reuses [`capture_rgba`] at the window's backing scale; the `CGImage`
 /// wraps the top-down raster unflipped, preserving the capture
 /// orientation.
-#[cfg(all(target_os = "macos", feature = "draggable"))]
+#[cfg(target_os = "macos")]
 #[expect(
     clippy::future_not_send,
     reason = "the drag capture awaits the main-thread capture of a main-thread view"
@@ -875,18 +1132,24 @@ pub async fn drag_image(
     env: &Environment,
 ) -> Retained<cocoa_ui::objc2_app_kit::NSImage> {
     let bounds = cocoa_ui::view::bounds(view);
-    let captured = capture_rgba(view, env, view.mtm())
-        .await
-        .unwrap_or_else(|error| terminal_capture_failure(&error));
+    let captured = match capture_rgba(view, env, view.mtm()).await {
+        Ok(captured) => captured,
+        Err(error) => {
+            report_capture_failure(&error);
+            return cocoa_ui::objc2_app_kit::NSImage::new();
+        }
+    };
     if captured.width == 0 || captured.height == 0 {
         return cocoa_ui::objc2_app_kit::NSImage::new();
     }
-    let image = cocoa_ui::bitmap::image_from_rgba(
+    let Some(image) = cocoa_ui::bitmap::image_from_rgba(
         &captured.pixels,
         captured.width as usize,
         captured.height as usize,
-    )
-    .expect("CGImage creation from captured pixels failed");
+    ) else {
+        tracing::error!("CGImage creation from captured pixels failed; the image is empty");
+        return cocoa_ui::objc2_app_kit::NSImage::new();
+    };
     cocoa_ui::objc2_app_kit::NSImage::initWithCGImage_size(
         cocoa_ui::objc2_app_kit::NSImage::alloc(),
         &image,

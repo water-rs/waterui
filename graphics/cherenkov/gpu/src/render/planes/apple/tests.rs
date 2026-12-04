@@ -10,6 +10,37 @@ fn rect() -> Rect {
     Rect::new(10.0, 20.0, 110.0, 70.0)
 }
 
+/// A window whose handle is never available.
+struct NoWindow;
+
+impl wgpu::rwh::HasWindowHandle for NoWindow {
+    fn window_handle(&self) -> Result<wgpu::rwh::WindowHandle<'_>, wgpu::rwh::HandleError> {
+        Err(wgpu::rwh::HandleError::Unavailable)
+    }
+}
+
+impl wgpu::rwh::HasDisplayHandle for NoWindow {
+    fn display_handle(&self) -> Result<wgpu::rwh::DisplayHandle<'_>, wgpu::rwh::HandleError> {
+        Err(wgpu::rwh::HandleError::Unavailable)
+    }
+}
+
+/// A window target made off the main thread captures no view: its surface
+/// fails with `UnsupportedTarget` instead of presenting.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "a window target's view is captured on the main thread")
+)]
+fn a_window_target_off_the_main_thread_fails_its_surface() {
+    // A test body never runs on the main thread.
+    let target = crate::WindowTarget::new(NoWindow, (64, 64));
+    assert!(matches!(
+        target.parent,
+        Err(cherenkov::SurfaceError::UnsupportedTarget(_))
+    ));
+}
+
 #[test]
 fn motionless_placement_needs_no_animation_transaction() {
     let mut state = super::MotionState::default();
@@ -116,6 +147,57 @@ fn paths_are_not_layer_clips() {
     assert!(!LayerPlanes::expresses_clip(&path));
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_hosted_clips_accept_every_finite_shape() {
+    let two_radii = ShapeData::RoundedRect(RoundedRect::from_rect(
+        rect(),
+        RoundedRectRadii::new(8.0, 4.0, 0.0, 12.0),
+    ));
+    let oval = ShapeData::Ellipse(Ellipse::new((50.0, 50.0), (14.0, 6.0), 0.3));
+    let custom_continuous = ShapeData::Continuous(ContinuousRect {
+        rect: rect(),
+        radii: RoundedRectRadii::from_single_radius(10.0),
+        smoothing: 0.3,
+    });
+    let path = ShapeData::Path {
+        elements: vec![
+            kurbo::PathEl::MoveTo((0.0, 0.0).into()),
+            kurbo::PathEl::LineTo((20.0, 0.0).into()),
+            kurbo::PathEl::LineTo((20.0, 10.0).into()),
+            kurbo::PathEl::ClosePath,
+        ]
+        .into(),
+        rule: cherenkov::FillRule::EvenOdd,
+    };
+    for shape in [&two_radii, &oval, &custom_continuous, &path] {
+        assert!(
+            !LayerPlanes::expresses_clip(shape),
+            "opportunistic planes keep the LayerClip fast path"
+        );
+        assert!(
+            LayerPlanes::hosts_clip(shape),
+            "macOS hosted planes accept any finite shape"
+        );
+    }
+    let bad_path = ShapeData::Path {
+        elements: vec![kurbo::PathEl::MoveTo((f64::NAN, 0.0).into())].into(),
+        rule: cherenkov::FillRule::NonZero,
+    };
+    let bad_rounded = ShapeData::RoundedRect(RoundedRect::from_rect(
+        Rect::new(f64::INFINITY, 0.0, 10.0, 10.0),
+        RoundedRectRadii::new(4.0, 0.0, 0.0, 0.0),
+    ));
+    let bad_continuous = ShapeData::Continuous(ContinuousRect {
+        rect: rect(),
+        radii: RoundedRectRadii::from_single_radius(4.0),
+        smoothing: f64::NAN,
+    });
+    assert!(!LayerPlanes::hosts_clip(&bad_path));
+    assert!(!LayerPlanes::hosts_clip(&bad_rounded));
+    assert!(!LayerPlanes::hosts_clip(&bad_continuous));
+}
+
 #[test]
 fn every_finite_affine_is_expressible() {
     assert!(LayerPlanes::expresses_transform(
@@ -179,6 +261,7 @@ mod hosted {
             rasters: FxHashMap::default(),
             retired_rasters: Vec::new(),
             hosted: FxHashMap::default(),
+            sentinel_sample: None,
         }
     }
 
@@ -409,10 +492,8 @@ mod ordering {
             reconcile_view_order(previous, &desired, |a, b| a == b, |_| false, |_, _| {});
         };
         reconcile(&mut previous);
-        crate::render::planes::tests::start_tracking();
-        reconcile(&mut previous);
-        let allocations = crate::render::planes::tests::stop_tracking();
-        assert_eq!(allocations, (0, 0));
+        let ((), counts) = cherenkov::testing::allocations::count(|| reconcile(&mut previous));
+        assert_eq!((counts.allocations, counts.reallocations), (0, 0));
     }
 
     #[test]

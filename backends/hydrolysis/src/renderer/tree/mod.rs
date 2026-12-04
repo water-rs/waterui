@@ -23,7 +23,7 @@
 //! re-dispatching the same screen from the `View` tree costs ~15ms.
 
 macro_rules! impl_widget_behavior {
-    ($state:ty, $render:path, $measure:expr $(, $priority:expr)? $(; prepare: $prepare:ident)? $(; dirty: $dirty:ident)? $(; a11y: $a11y:path)? $(; renders_nothing: $renders_nothing:literal)? $(; surface: $surface:ident)? $(; page: $page:path)?) => {
+    ($state:ty, $render:path, $measure:expr $(, $priority:expr)? $(; prepare: $prepare:ident)? $(; dirty: $dirty:ident)? $(; a11y: $a11y:path)? $(; renders_nothing: $renders_nothing:literal)? $(; surface: $surface:ident)? $(; page: $page:path)? $(; label: $label:ident)?) => {
         impl<E: crate::text::TextEngine> WidgetBehavior<E> for RefCell<$state> {
             $(fn priority(&self) -> i32 { $priority })?
 
@@ -61,8 +61,19 @@ macro_rules! impl_widget_behavior {
             $(
                 fn claim_page_transition(
                     &self,
-                ) -> Option<waterui_core::transition::TransitionSpec> {
+                ) -> Option<waterui_structural_transition::TransitionSpec> {
                     $page(&self.borrow())
+                }
+            )?
+
+            $(
+                #[cfg(feature = "accessibility")]
+                fn accessibility_label(
+                    &self,
+                    renderer: &mut SemanticCore<E>,
+                    env: &Environment,
+                ) -> Option<String> {
+                    self.borrow().$label(renderer, env)
                 }
             )?
 
@@ -74,6 +85,7 @@ macro_rules! impl_widget_behavior {
 
             $(
                 #[cfg(feature = "accessibility")]
+                #[cfg(hydrolysis_cherenkov)]
                 fn emit_accessibility(
                     self: Rc<Self>,
                     renderer: &mut SemanticCore<E>,
@@ -91,18 +103,33 @@ mod build_controls;
 mod build_views;
 mod collection;
 mod flush;
-#[cfg(all(hydrolysis_hosted, hydrolysis_gpu))]
-mod hosted;
+#[cfg(feature = "accessibility")]
+mod label;
 mod layout;
 mod nodes;
+mod provided;
 pub(super) mod safe_area;
 mod subview;
 pub(super) mod transition;
 mod window;
 
+pub use build::backend::held_with_foreground;
 pub use collection::*;
+#[cfg(all(
+    feature = "accessibility",
+    hydrolysis_cherenkov,
+    hydrolysis_hosted,
+    hydrolysis_gpu
+))]
+pub use provided::HydroProvidedA11yHost;
+pub use provided::{HydroProvidedBehavior, HydroProvidedRenderHost, HydroProvidedSlot};
+
+/// A child view held for Hydrolysis to build later: a payload's child in
+/// Hydrolysis's child slot.
+pub type HeldChild<E> = waterui_backend_core::Child<build::backend::HydroFamily<E>>;
 pub use nodes::*;
 use subview::NodeSubView;
+pub use window::{PatchOutcome, WindowLayoutState};
 
 // glob import of the module vocabulary — the renderer internals are designed to be used wholesale
 #[allow(clippy::wildcard_imports)]
@@ -111,17 +138,21 @@ use crate::renderer::lazy::{
     LazyStackAxisConfig, VirtualExtentIndex, lazy_stack_axis_config, place_lazy_stack_item,
 };
 use crate::renderer::render::{MemoGate, NodeMeasureEntry};
-use crate::scroll::ScrollHandle;
+use crate::scroll::{ScrollHandle, ScrollRun, ScrollRunOutcome};
 use core::cell::Cell;
 use core::ops::Range;
 use nami::watcher::BoxWatcherGuard;
 use nami::{Binding, Computed};
 use std::rc::{Rc, Weak};
-use waterui_core::MainThreadBound;
+use waterui_animation::animation::Animation;
+use waterui_backend_core::scroll::animated_row_scroll_approach;
 use waterui_core::id::Id as RawId;
 use waterui_core::layout::{LayoutPriority, PlacedGeometry, Point, Rect, Size, UnitPoint};
-use waterui_core::views::{AnyViews, AnyViewsSnapshot, ViewSnapshot, Views};
-use waterui_layout::scroll::{Axis as ScrollAxis, ScrollController, ScrollView};
+use waterui_core::views::{AnyViews, AnyViewsSnapshot};
+use waterui_layout::scroll::{
+    Axis as ScrollAxis, ScrollCollectionId, ScrollDriver, ScrollItemTarget, ScrollTarget,
+};
+use waterui_signal::MainThreadBound;
 
 /// The type-erased item identity used by [`CollectionNode`]'s reconcile.
 type CollectionItemId = RawId;
@@ -146,7 +177,7 @@ pub enum RenderNode<E: crate::text::TextEngine> {
     Offset(Box<OffsetNode<E>>),
     /// Holds a retained guard (e.g. a signal-watcher subscription) alive for its
     /// subtree's lifetime; layout-transparent. Recursing through it (instead of
-    /// capturing) lets reactive/effect descendants like `SceneView` reach their
+    /// capturing) lets reactive/effect descendants like `CanvasView` reach their
     /// dedicated nodes.
     Retain(Box<RetainNode<E>>),
     /// A scoped-environment wrapper: carries the environment a subtree was built
@@ -171,11 +202,13 @@ pub enum RenderNode<E: crate::text::TextEngine> {
     /// total count. Re-resolves the window each flush from the enclosing scroll's
     /// pushed viewport, so scrolling reveals new rows without re-dispatch.
     LazyStack(Box<LazyStackNode<E>>),
-    /// A self-drawn scene (`Canvas`/SVG/chart): owns its `SceneContent` directly
-    /// rather than through a frame-ordered effect slot, so a `Dynamic` swap to a
-    /// different scene renders the new content instead of the previous scene's.
-    SceneView(Box<SceneViewNode<E>>),
-    /// An embedded `GpuContentView` leaf owning its `GpuContentRuntime`
+    /// A self-drawn `Canvas` leaf owning its concrete [`CanvasRuntime`].
+    #[cfg(hydrolysis_canvas)]
+    Canvas(Box<CanvasNode<E>>),
+    /// A `ShaderPaintView` leaf owning its concrete [`ShaderPaintRuntime`].
+    #[cfg(hydrolysis_shader_paint)]
+    ShaderPaint(Box<ShaderPaintNode<E>>),
+    /// An embedded `GpuView` leaf owning its `GpuContentRuntime`
     /// directly (no cursor-bound slot), composited through an `Rc`-carrying layer.
     #[cfg(hydrolysis_gpu)]
     GpuContent(Box<GpuContentNode<E>>),
@@ -187,6 +220,7 @@ pub enum RenderNode<E: crate::text::TextEngine> {
     /// A `FilteredView` wrapper owning its `FilteredRuntime` (the engine
     /// `Filter`) and recursing into its child node — the child mounts inside
     /// the filtered group so the filter covers the whole subtree.
+    #[cfg(waterui_feature = "effects")]
     Filtered(Box<FilteredNode<E>>),
     /// A reactive `Dynamic` host: holds the live `Dynamic` and rebuilds only its
     /// own child subtree when the content changes (incremental patch + relayout).
@@ -208,7 +242,7 @@ pub enum RenderNode<E: crate::text::TextEngine> {
     /// marker, not a frame.
     Fill(Box<FillNode<E>>),
     /// A native widget leaf (button, toggle, slider, picker, text field, …) rendered
-    /// by its `HydroNativeView` handler **every flush** from a retained,
+    /// by its widget behavior **every flush** from a retained,
     /// signal-holding config — never baked. Its `builder` reconstructs the leaf view
     /// (actions retained as `Rc`, label/value signals kept) and the flush re-dispatches
     /// it, so the handler re-reads its live signals and reactive content (a `text!`
@@ -237,16 +271,38 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
             Self::Scroll(node) => &node.core,
             Self::Collection(node) => &node.core,
             Self::LazyStack(node) => &node.core,
-            Self::SceneView(node) => &node.core,
+            #[cfg(hydrolysis_canvas)]
+            Self::Canvas(node) => &node.core,
+            #[cfg(hydrolysis_shader_paint)]
+            Self::ShaderPaint(node) => &node.core,
             #[cfg(hydrolysis_gpu)]
             Self::GpuContent(node) => &node.core,
             #[cfg(hydrolysis_gpu)]
             Self::ExternalFrame(node) => &node.core,
+            #[cfg(waterui_feature = "effects")]
             Self::Filtered(node) => &node.core,
             Self::Dynamic(node) => &node.core,
             Self::Wrapper(node) => &node.core,
             Self::Fill(node) => &node.core,
             Self::Widget(node) => &node.core,
+        }
+    }
+
+    /// Whether this subtree contains a [`WrapperEffect::PopupMenuSurface`]
+    /// node that owns drawing its morphing menu panel and content reveal.
+    #[cfg(feature = "menu")]
+    pub(crate) fn has_popup_menu_surface(&self) -> bool {
+        match self {
+            Self::Wrapper(wrapper) => {
+                matches!(wrapper.effect, WrapperEffect::PopupMenuSurface(_))
+                    || wrapper.child.has_popup_menu_surface()
+            }
+            Self::Env(env) => env.child.has_popup_menu_surface(),
+            Self::Retain(retain) => retain.child.has_popup_menu_surface(),
+            Self::Container(container) => {
+                container.children.iter().any(Self::has_popup_menu_surface)
+            }
+            _ => false,
         }
     }
 
@@ -259,7 +315,11 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
     fn for_each_child(&self, f: &mut impl FnMut(&NodeCore<E>, &Self)) {
         let own = self.core();
         match self {
-            Self::Color(_) | Self::Text(_) | Self::Widget(_) | Self::SceneView(_) => {}
+            Self::Color(_) | Self::Text(_) | Self::Widget(_) => {}
+            #[cfg(hydrolysis_canvas)]
+            Self::Canvas(_) => {}
+            #[cfg(hydrolysis_shader_paint)]
+            Self::ShaderPaint(_) => {}
             #[cfg(hydrolysis_gpu)]
             Self::GpuContent(_) | Self::ExternalFrame(_) => {}
             Self::Container(node) => {
@@ -294,12 +354,18 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
             Self::Retain(node) => f(own, &node.child),
             Self::Env(node) => f(own, &node.child),
             Self::Scroll(node) => f(own, &node.child),
+            #[cfg(waterui_feature = "effects")]
             Self::Filtered(node) => f(own, &node.child),
             Self::Dynamic(node) => {
                 let child = node.child.borrow();
                 f(own, &child);
             }
-            Self::Wrapper(node) => f(own, &node.child),
+            Self::Wrapper(node) => {
+                f(own, &node.child);
+                if let WrapperEffect::Mask(mask) = &node.effect {
+                    f(own, &mask.mask);
+                }
+            }
             Self::Fill(node) => f(own, &node.child),
         }
     }
@@ -357,7 +423,10 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
             Self::Text(node) => Some(node.accessibility_identity.clone()),
             Self::Container(node) => Some(node.accessibility_identity.clone()),
             Self::Scroll(node) => Some(node.accessibility_identity.clone()),
-            Self::SceneView(node) => Some(node.accessibility_identity.clone()),
+            #[cfg(hydrolysis_canvas)]
+            Self::Canvas(node) => Some(node.accessibility_identity.clone()),
+            #[cfg(hydrolysis_shader_paint)]
+            Self::ShaderPaint(node) => Some(node.accessibility_identity.clone()),
             #[cfg(hydrolysis_gpu)]
             Self::GpuContent(node) => Some(node.accessibility_identity.clone()),
             #[cfg(hydrolysis_gpu)]
@@ -370,10 +439,39 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
             Self::Scale(node) => node.child.accessibility_identity(),
             Self::Rotation(node) => node.child.accessibility_identity(),
             Self::Offset(node) => node.child.accessibility_identity(),
+            #[cfg(waterui_feature = "effects")]
             Self::Filtered(node) => node.child.accessibility_identity(),
             Self::Dynamic(node) => node.child.borrow().accessibility_identity(),
             Self::Fill(node) => node.child.accessibility_identity(),
             Self::Color(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_lazy_stack(&self) -> bool {
+        match self {
+            Self::LazyStack(_) => true,
+            Self::Scroll(node) => node.child.has_lazy_stack(),
+            Self::Env(node) => node.child.has_lazy_stack(),
+            Self::Container(node) => node.children.iter().any(Self::has_lazy_stack),
+            Self::Retain(node) => node.child.has_lazy_stack(),
+            Self::Wrapper(node) => node.child.has_lazy_stack(),
+            Self::Fill(node) => node.child.has_lazy_stack(),
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_collection(&self) -> bool {
+        match self {
+            Self::Collection(_) => true,
+            Self::Scroll(node) => node.child.has_collection(),
+            Self::Env(node) => node.child.has_collection(),
+            Self::Container(node) => node.children.iter().any(Self::has_collection),
+            Self::Retain(node) => node.child.has_collection(),
+            Self::Wrapper(node) => node.child.has_collection(),
+            Self::Fill(node) => node.child.has_collection(),
+            _ => false,
         }
     }
 }

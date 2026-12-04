@@ -60,7 +60,6 @@ Everything the runtime hands the host is one of four shapes:
  * @property {(content: unknown) => Handle} text
  * @property {(when: unknown, render: (item: () => unknown) => Branch, fallback?: () => Branch) => Handle} show
  * @property {(each: unknown, render: (item: unknown, index: () => number) => Branch, by?: (item: unknown) => unknown) => Handle} each
- * @property {(children: () => Branch, fallback?: () => Branch) => Handle} suspense
  * @property {() => HostEnvironment} environment
  * @property {(id: number, ...args: unknown[]) => unknown} invoke
  * @property {ReadonlySet<string> | readonly string[]} modifiers
@@ -149,23 +148,14 @@ input reading the item list. Identity is `by(item)` when given. Without it an
 item identifies itself, which only a primitive can do: an object crosses the
 engine seam as a copy, so its referential identity is gone by the time the host
 sees it, and a list of objects without `by` is a typed error naming the fix
-rather than a list that silently rebuilds every row. On every change the host
-reconciles: a retained key keeps
-its branch (the branch's `index` accessor updates if its position moved), a
-new key calls `render(item, index)` once, and a removed key's branch is
-disposed. `render` receives the item and an accessor of its current index.
-
-## `suspense(children, fallback?) -> Handle`
-
-Maps to WaterUI's `Suspense`. The host presents `fallback?.()` while the
-`children()` branch's resources are pending and the children branch once
-resolved, disposing whichever branch leaves.
-
-The JavaScript runtime has no resource primitive, so nothing a `children()`
-branch builds out of JSX alone can be pending: that branch renders
-synchronously and is what the host presents. A Rust-composed subtree placed
-under the boundary suspends through its own `Suspense`, which the backend
-presents as it always has.
+rather than a list that silently rebuilds every row. On every change the host reconciles: a new key calls `render(item, index)` once
+and presents the returned branch; a retained key updates its `index` accessor
+if its position moved, keeps its existing branch when the item value is
+unchanged (structurally equal for data payloads, identical by reference for
+retained handles and functions), and otherwise disposes its previous branch
+and calls `render(item, index)` again to replace that row's branch without
+disturbing sibling rows; and a removed key's branch is disposed. `render`
+receives the item and an accessor of its current index.
 
 ## `environment() -> HostEnvironment`
 

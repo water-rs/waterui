@@ -2,52 +2,125 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 #[cfg(hydrolysis_gpu_painter)]
+use cherenkov_gpu::interop::OutputColor;
+#[cfg(hydrolysis_cherenkov)]
 use nami::Signal;
-use waterui::cursor::CursorStyle;
-use waterui::window::Window as WuiWindow;
-#[cfg(hydrolysis_gpu_painter)]
-use waterui::window::WindowState;
-#[cfg(hydrolysis_gpu_painter)]
-use waterui_graphics::gpu::RedrawHandle;
+use waterui_backend_core::window::WindowParts as WuiWindow;
+#[cfg(hydrolysis_cherenkov)]
+use waterui_backend_core::window::WindowState;
+#[cfg(any(hydrolysis_apple, hydrolysis_linux, hydrolysis_win32))]
+use waterui_backend_core::window::{PresentMode, WindowColorRange, WindowColorSpace};
+use waterui_core::contract_violation;
+use waterui_frame_rate::FrameRate;
+use waterui_interaction::cursor::CursorStyle;
 
-/// The output request every Hydrolysis host surface is negotiated by:
-/// the engine selects compact SDR storage and upgrades for HDR content
-/// where the display chain carries it, paced FIFO, with a transparency-capable composite
-/// alpha mode iff the window is transparent (#2445).
-#[cfg(hydrolysis_winit)]
 #[cfg(hydrolysis_gpu_painter)]
-pub const fn hydrolysis_output_request(transparent: bool) -> cherenkov_gpu::interop::OutputRequest {
+use crate::engine::format_output_color;
+
+/// Creation-time window presentation policy forwarded from [`WuiWindow`].
+#[cfg(any(hydrolysis_apple, hydrolysis_linux, hydrolysis_win32))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowPresentation {
+    pub present_mode: PresentMode,
+    pub color_space: Option<WindowColorSpace>,
+}
+
+#[cfg(any(hydrolysis_apple, hydrolysis_linux, hydrolysis_win32))]
+impl WindowPresentation {
+    #[must_use]
+    pub const fn from_parts<C, T>(window: &WuiWindow<C, T>) -> Self {
+        Self {
+            present_mode: window.present_mode(),
+            color_space: window.color_space(),
+        }
+    }
+
+    #[cfg(all(hydrolysis_win32, hydrolysis_gpu_painter))]
+    #[must_use]
+    pub const fn has_explicit_request(self) -> bool {
+        !matches!(self.present_mode, PresentMode::DisplaySynchronized) || self.color_space.is_some()
+    }
+}
+
+#[cfg(all(
+    any(hydrolysis_apple, hydrolysis_linux, hydrolysis_win32),
+    hydrolysis_gpu_painter
+))]
+const fn map_window_color_range(range: WindowColorRange) -> cherenkov_gpu::interop::ColorRange {
+    match range {
+        WindowColorRange::Standard => cherenkov_gpu::interop::ColorRange::Standard,
+        WindowColorRange::WideGamut => cherenkov_gpu::interop::ColorRange::WideGamut,
+        WindowColorRange::HighDynamicRange => cherenkov_gpu::interop::ColorRange::HighDynamicRange,
+    }
+}
+
+#[cfg(all(
+    any(hydrolysis_apple, hydrolysis_linux, hydrolysis_win32),
+    hydrolysis_gpu_painter
+))]
+const fn window_color_space_request(
+    color_space: Option<WindowColorSpace>,
+) -> cherenkov_gpu::interop::ColorSpaceRequest {
+    match color_space {
+        None => cherenkov_gpu::interop::ColorSpaceRequest::Content,
+        Some(WindowColorSpace::Preferred(range)) => {
+            cherenkov_gpu::interop::ColorSpaceRequest::Range(
+                cherenkov_gpu::interop::ColorRangeInterval::new(
+                    cherenkov_gpu::interop::ColorRange::Standard,
+                    map_window_color_range(range),
+                ),
+            )
+        }
+        Some(WindowColorSpace::Required(range)) => {
+            let bound = map_window_color_range(range);
+            cherenkov_gpu::interop::ColorSpaceRequest::Range(
+                cherenkov_gpu::interop::ColorRangeInterval::new(bound, bound),
+            )
+        }
+    }
+}
+
+#[cfg(any(hydrolysis_apple, hydrolysis_linux, hydrolysis_win32))]
+#[cfg(hydrolysis_gpu_painter)]
+pub const fn hydrolysis_output_request_for(
+    transparent: bool,
+    presentation: WindowPresentation,
+) -> cherenkov_gpu::interop::OutputRequest {
     cherenkov_gpu::interop::OutputRequest {
         transparent,
-        color_space: cherenkov_gpu::interop::ColorSpaceRequest::Content,
-        sync: cherenkov_gpu::DisplaySync::Synchronized,
+        color_space: window_color_space_request(presentation.color_space),
+        sync: match presentation.present_mode {
+            PresentMode::DisplaySynchronized => cherenkov_gpu::DisplaySync::Synchronized,
+            PresentMode::Unsynchronized => cherenkov_gpu::DisplaySync::Unsynchronized,
+        },
     }
 }
 
 /// Negotiates the output of a host-configured window surface — the
 /// engine's `select_content_output` over the surface's advertised capabilities
-/// with [`hydrolysis_output_request`], the display's reported headroom
-/// sampled alongside (#2445). The winit Linux and Windows hosts
-/// configure their swapchains from the result; the macOS host
-/// hands the same request to the engine's `WindowTarget` instead.
+/// with [`hydrolysis_output_request_for`], the display's reported headroom
+/// sampled alongside (#2445, #2446). The Linux and Windows hosts
+/// configure their swapchains from the result; the Apple hosts
+/// hand the same request to the engine's `WindowTarget` instead.
 ///
 /// # Errors
 /// [`cherenkov::SurfaceError::UnsupportedTarget`] when the surface
 /// advertises nothing the request admits; the error names the request
 /// and the offer.
-#[cfg(all(hydrolysis_winit, not(target_os = "macos")))]
+#[cfg(any(hydrolysis_linux, hydrolysis_win32))]
 #[cfg(hydrolysis_gpu_painter)]
 pub fn negotiate_host_output(
     surface: &wgpu::Surface<'_>,
     adapter: &wgpu::Adapter,
     transparent: bool,
+    presentation: WindowPresentation,
     content_range: cherenkov_gpu::interop::ColorRange,
 ) -> Result<cherenkov_gpu::interop::OutputSelection, cherenkov::SurfaceError> {
     let caps = surface.get_capabilities(adapter);
     let mut selection = cherenkov_gpu::interop::select_content_output(
         &caps,
         adapter.get_info().backend,
-        hydrolysis_output_request(transparent),
+        hydrolysis_output_request_for(transparent, presentation),
         content_range,
     )?;
     selection.reported_headroom = surface.display_hdr_info(adapter).tone_map_headroom();
@@ -138,18 +211,22 @@ fn poll_device(
 /// same hard `Engine::new` failure the engine documents. Normalized 16-bit
 /// textures feed HDR media paths wherever the adapter provides them.
 /// Indirect first instances enable the engine's optional GPU path coverage.
-#[must_use]
+///
+/// # Errors
+/// [`GpuUnavailable::MissingFeatures`] on Apple platforms when `adapter`
+/// lacks normalized 16-bit textures or shader passthrough, which the Apple
+/// GPU backend requires: such an adapter is an unsupported device.
 #[cfg(hydrolysis_gpu_painter)]
-pub fn required_media_features(adapter_features: wgpu::Features) -> wgpu::Features {
+pub fn required_media_features(adapter: &wgpu::Adapter) -> Result<wgpu::Features, GpuUnavailable> {
+    let adapter_features = adapter.features();
     if cfg!(target_vendor = "apple") {
-        assert!(
-            adapter_features.contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM),
-            "the Apple GPU backend requires normalized 16-bit textures for HDR media"
-        );
-        assert!(
-            adapter_features.contains(wgpu::Features::PASSTHROUGH_SHADERS),
-            "the Apple GPU backend requires native shader passthrough for the engine's precompiled shaders"
-        );
+        let missing = APPLE_REQUIRED_FEATURES - adapter_features;
+        if !missing.is_empty() {
+            return Err(GpuUnavailable::MissingFeatures {
+                adapter: adapter.get_info().name,
+                missing,
+            });
+        }
     }
 
     let mut required = adapter_features
@@ -160,15 +237,168 @@ pub fn required_media_features(adapter_features: wgpu::Features) -> wgpu::Featur
     if adapter_features.contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM) {
         required |= wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
     }
-    required
+    Ok(required)
+}
+
+/// The adapter features the Apple GPU backend cannot run without: normalized
+/// 16-bit textures for HDR media and native shader passthrough for the
+/// engine's precompiled shaders.
+#[cfg(hydrolysis_gpu_painter)]
+const APPLE_REQUIRED_FEATURES: wgpu::Features =
+    wgpu::Features::TEXTURE_FORMAT_16BIT_NORM.union(wgpu::Features::PASSTHROUGH_SHADERS);
+
+/// This host has no GPU Hydrolysis can render on.
+///
+/// Hydrolysis renders through one GPU backend per platform
+/// ([`cherenkov_gpu::REQUIRED_BACKEND`], WebGPU in a browser); a host
+/// without a usable adapter of it, or whose adapter refuses the device the
+/// engine needs, is an unsupported device. The application cannot show
+/// anything on it: every runner logs this error and does not start.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+#[cfg(hydrolysis_gpu_painter)]
+pub enum GpuUnavailable {
+    /// No adapter of the platform's GPU backend can drive the engine.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[error("{}", no_adapter_message(context, inspected_adapters, *backends))]
+    NoAdapter {
+        /// The host step that asked for the adapter.
+        context: &'static str,
+        /// The surface-compatible adapters that were inspected, described
+        /// as `'name' (backend, device type)`.
+        inspected_adapters: Vec<String>,
+        /// The backends probed.
+        backends: wgpu::Backends,
+    },
+    /// The browser provides neither a usable WebGPU nor WebGL2 adapter.
+    #[cfg(target_arch = "wasm32")]
+    #[error("This browser does not provide WebGPU or WebGL2, which this app needs to render.")]
+    NoWebGpu(#[source] wgpu::RequestAdapterError),
+    /// The adapter lacks features the platform's GPU backend requires.
+    #[error(
+        "the GPU adapter '{adapter}' lacks {missing:?}, which the Apple GPU backend requires \
+         (normalized 16-bit textures for HDR media, native shader passthrough for the \
+         engine's precompiled shaders)"
+    )]
+    MissingFeatures {
+        /// The adapter's name.
+        adapter: String,
+        /// The required features the adapter lacks.
+        missing: wgpu::Features,
+    },
+    /// The adapter refused to open the device the engine needs.
+    #[error(
+        "{context}: the GPU adapter '{adapter}' refused to open the device this app needs to render"
+    )]
+    Device {
+        /// The host step that opened the device.
+        context: &'static str,
+        /// The adapter's name.
+        adapter: String,
+        /// Why the device could not be opened.
+        #[source]
+        source: OpenDeviceError,
+    },
+    /// The Cherenkov engine could not be created on the adapter's device.
+    #[error("the Cherenkov engine could not be created on the GPU adapter '{adapter}'")]
+    Engine {
+        /// The adapter's name.
+        adapter: String,
+        /// Why the engine could not be created.
+        #[source]
+        source: cherenkov::EngineError,
+    },
+    /// The Cherenkov engine could not create a render surface.
+    #[error("the Cherenkov engine could not create a render surface")]
+    EngineSurface(#[source] cherenkov::SurfaceError),
+    /// The device cannot take the shaders the engine delivers on its backend.
+    #[error("the GPU device on the {backend:?} backend cannot take the engine's shaders")]
+    ShaderDelivery {
+        /// The backend the device runs on.
+        backend: wgpu::Backend,
+        /// Why the device cannot take them.
+        #[source]
+        source: cherenkov::EngineError,
+    },
+    /// The window's presentation surface could not be created.
+    #[cfg(any(hydrolysis_linux, hydrolysis_win32))]
+    #[error("{context}: failed to create the window's GPU surface")]
+    Surface {
+        /// The host step that created the surface.
+        context: &'static str,
+        /// Why the surface could not be created.
+        #[source]
+        source: wgpu::CreateSurfaceError,
+    },
+    /// The window's surface offers no output configuration the engine can
+    /// present through on this adapter.
+    #[cfg(any(hydrolysis_linux, hydrolysis_win32))]
+    #[error(
+        "{context}: the window's surface cannot present on the GPU adapter '{adapter}': {reason}"
+    )]
+    Output {
+        /// The host step that negotiated the output.
+        context: &'static str,
+        /// The adapter's name.
+        adapter: String,
+        /// What the surface lacks.
+        reason: String,
+    },
+}
+
+/// The [`GpuUnavailable::NoAdapter`] message: what was probed, what was
+/// found, and what the user installs to fix it.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg(hydrolysis_gpu_painter)]
+fn no_adapter_message(
+    context: &str,
+    inspected_adapters: &[String],
+    backends: wgpu::Backends,
+) -> String {
+    match (
+        cherenkov_gpu::REQUIRED_BACKEND,
+        inspected_adapters.is_empty(),
+    ) {
+        (Some(required), true) => {
+            format!("{context}: no surface-compatible adapter was found. {required}")
+        }
+        (None, true) => format!(
+            "{context}: failed to find a surface-compatible wgpu adapter on the backends \
+             {backends:?}. Install or update the platform GPU driver."
+        ),
+        (_, false) => format!(
+            "{context}: this host has no GPU Hydrolysis can use. \
+             Surface-compatible adapters inspected: {}. {GPU_REQUIRED_GUIDANCE}",
+            inspected_adapters.join("; ")
+        ),
+    }
+}
+
+/// The GPU device a surface rendered on was lost and could not be
+/// recreated, so the surface has no frame to hand out.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("the GPU device was lost: {reason}")]
+#[cfg(hydrolysis_gpu_painter)]
+pub struct DeviceLostError {
+    reason: String,
+}
+
+#[cfg(hydrolysis_gpu_painter)]
+impl DeviceLostError {
+    /// The reason the driver gave for the loss.
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
 }
 
 /// The GPU context a [`DeviceLoss`] handle was taken on: the device-creation
-/// chain and its engine-pool identity.
+/// chain and its identity.
 #[derive(Clone, Debug)]
 #[cfg(hydrolysis_gpu_painter)]
 pub struct GpuContextHandle {
-    /// Identity of this device creation chain for the engine pool.
+    /// Identity of this device creation chain: a window's engine surface
+    /// renders on the chain it was created on until this changes.
     pub(crate) context_id: u64,
     /// The instance/adapter/device/queue of that chain, which the shared
     /// Cherenkov engine requires of its `SharedDevice`.
@@ -189,20 +419,20 @@ pub struct GpuContextHandle {
 ///
 /// The handle also carries the context it was created on, so a caller that
 /// only sees surface handles — adapter, device, queue and this handle —
-/// still reaches the device's full creation chain.
-#[derive(Clone, Debug, Default)]
+/// still reaches the device's full creation chain. It exists only for an
+/// observed device: `DeviceLoss::observe` is its one constructor.
+#[derive(Clone, Debug)]
 #[cfg(hydrolysis_gpu_painter)]
 pub struct DeviceLoss {
     reason: std::sync::Arc<std::sync::Mutex<Option<String>>>,
-    gpu_context: Option<GpuContextHandle>,
+    gpu_context: GpuContextHandle,
 }
 
 #[cfg(hydrolysis_gpu_painter)]
 impl DeviceLoss {
     /// Starts observing a device: installs its device-lost callback so the
     /// returned handle reports the loss the moment the driver announces it.
-    /// `context_id` identifies the creation chain `shared_device` names for
-    /// the engine pool.
+    /// `context_id` identifies the creation chain `shared_device` names.
     ///
     /// wgpu keeps one lost callback per device, so this belongs to whoever
     /// owns the device and is called once, right after the device is created.
@@ -217,11 +447,11 @@ impl DeviceLoss {
     ) -> Self {
         let handle = Self {
             reason: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            gpu_context: Some(GpuContextHandle {
+            gpu_context: GpuContextHandle {
                 context_id,
                 shared_device: shared_device.clone(),
                 presented: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            }),
+            },
         };
         // The callback must be `Send` — a `DeviceLoss` clone is not, since it
         // carries the device's `SharedDevice` — so capture only the reason
@@ -240,17 +470,13 @@ impl DeviceLoss {
     }
 
     /// The GPU context this handle was taken on.
-    ///
-    /// # Panics
-    /// When the handle was built without a context (`DeviceLoss::default`) —
-    /// only [`SurfaceProvider`] device-loss handles can drive the engine pool.
-    pub(crate) fn gpu_context(&self) -> &GpuContextHandle {
-        self.gpu_context.as_ref().unwrap_or_else(|| {
-            panic!(
-                "hydrolysis: a DeviceLoss outside a hydrolysis surface carries no GPU context; \
-                 take the handle from the surface's device_loss()"
-            )
-        })
+    pub(crate) const fn gpu_context(&self) -> &GpuContextHandle {
+        &self.gpu_context
+    }
+
+    /// The loss as an error, once the driver reported one.
+    pub(crate) fn lost_error(&self) -> Option<DeviceLostError> {
+        self.reason().map(|reason| DeviceLostError { reason })
     }
 
     /// The driver-reported loss line, once a loss was reported; a
@@ -291,11 +517,22 @@ impl DeviceLoss {
     /// dying device.
     #[cfg(test)]
     pub(crate) fn simulate_loss(&self, message: &str) {
-        *self
-            .reason
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(format!("simulated: {message}"));
+        self.loss_reporter(message)();
+    }
+
+    /// Test-only: [`Self::simulate_loss`] as a `Send` callback, so a test
+    /// can deliver the loss from a wgpu callback — the way a driver
+    /// reports a device that hung mid-frame, from inside a queue poll.
+    #[cfg(test)]
+    pub(crate) fn loss_reporter(&self, message: &str) -> impl FnOnce() + Send + 'static {
+        let reason = std::sync::Arc::clone(&self.reason);
+        let message = message.to_owned();
+        move || {
+            *reason
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(format!("simulated: {message}"));
+        }
     }
 
     /// The reason the driver gave for the loss, once it reported one.
@@ -315,18 +552,99 @@ impl DeviceLoss {
 #[cfg(hydrolysis_gpu_painter)]
 pub const MAX_UNPRODUCTIVE_LOSSES: usize = 3;
 
-/// Ends a recovery streak: panics naming every recorded loss once the
-/// consecutive-unproductive budget ran out. `losses` counts generations
-/// that died before ever presenting and rebuild attempts that failed.
+/// The terminal error of a recovery streak that ran out of budget: `losses`
+/// counts generations that died before ever presenting and rebuild attempts
+/// that failed. `None` while the budget holds.
 #[cfg(hydrolysis_gpu_painter)]
-pub fn assert_within_recovery_budget(losses: &[String]) {
-    assert!(
-        losses.len() <= MAX_UNPRODUCTIVE_LOSSES,
-        "hydrolysis: GPU device is unrecoverable — {} consecutive generations \
-         died before presenting a frame: {}",
-        losses.len(),
-        losses.join("; ")
-    );
+fn recovery_budget_exhausted(losses: &[String]) -> Option<DeviceLostError> {
+    (losses.len() > MAX_UNPRODUCTIVE_LOSSES).then(|| DeviceLostError {
+        reason: format!(
+            "the device is unrecoverable — {} consecutive generations died before \
+             presenting a frame: {}",
+            losses.len(),
+            losses.join("; ")
+        ),
+    })
+}
+
+/// One GPU device generation: its device-creation chain, observed for loss,
+/// and the Cherenkov engine created on it when it opened.
+///
+/// The engine belongs to the generation: creating it can only fail the same
+/// way on every retry against one device, so a generation that opens has a
+/// working engine, and every surface on it renders through that engine. The
+/// generation that replaces a lost one opens a fresh engine.
+#[derive(Clone)]
+#[cfg(hydrolysis_gpu_painter)]
+pub struct GpuGeneration {
+    loss: DeviceLoss,
+    engine: std::rc::Rc<crate::engine::SharedEngineState>,
+}
+
+#[cfg(hydrolysis_gpu_painter)]
+impl core::fmt::Debug for GpuGeneration {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("GpuGeneration")
+            .field("loss", &self.loss)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(hydrolysis_gpu_painter)]
+crate::engine::cfg_async_fn! {
+    impl GpuGeneration {
+        /// Opens the generation `loss` observes: creates its engine,
+        /// configured by `config`.
+        ///
+        /// Async on wasm32, where `Engine::new` awaits the browser's GPU
+        /// device.
+        ///
+        /// # Errors
+        /// [`GpuUnavailable::ShaderDelivery`] or [`GpuUnavailable::Engine`]
+        /// when the engine cannot run on the device.
+        pub(crate) fn open(
+            loss: DeviceLoss,
+            config: cherenkov_gpu::GpuConfig,
+        ) -> Result<Self, GpuUnavailable> {
+            let engine = crate::engine::engine_await!(crate::engine::SharedEngineState::new(
+                loss.gpu_context().shared_device.clone(),
+                config,
+            ))?;
+            Ok(Self { loss, engine })
+        }
+    }
+}
+
+#[cfg(hydrolysis_gpu_painter)]
+impl GpuGeneration {
+    /// Opens a device generation without blocking its host on engine startup.
+    #[cfg(target_os = "android")]
+    pub(crate) async fn open_async(
+        loss: DeviceLoss,
+        config: cherenkov_gpu::GpuConfig,
+    ) -> Result<Self, GpuUnavailable> {
+        let engine = crate::engine::SharedEngineState::new_async(
+            loss.gpu_context().shared_device.clone(),
+            config,
+        )
+        .await?;
+        Ok(Self { loss, engine })
+    }
+
+    /// The generation's device-loss observation and creation chain.
+    pub(crate) const fn loss(&self) -> &DeviceLoss {
+        &self.loss
+    }
+
+    /// The engine every surface on this generation renders through.
+    pub(crate) const fn engine(&self) -> &std::rc::Rc<crate::engine::SharedEngineState> {
+        &self.engine
+    }
+
+    /// The generation's device-creation chain.
+    pub(crate) const fn gpu_context(&self) -> &GpuContextHandle {
+        self.loss.gpu_context()
+    }
 }
 
 /// The swappable core of a recoverable GPU context: the live device
@@ -335,13 +653,13 @@ pub fn assert_within_recovery_budget(losses: &[String]) {
 ///
 /// A surface renders on a *clone* of the generation, so a live frame keeps
 /// naming the device it was taken on while the context's live generation
-/// moves on through a rebuild. Rebuilds run on the frame thread under the
-/// lock; the driver-side loss callback only writes the generation's own
-/// reason cell, which needs no lock.
+/// moves on through a rebuild. Rebuilds run on the frame thread, which owns
+/// the context — the generation's engine is main-thread state; the
+/// driver-side loss callback only writes the generation's own reason cell.
 #[derive(Debug)]
 #[cfg(hydrolysis_gpu_painter)]
 pub struct RecoverableGpu {
-    inner: std::sync::Mutex<RecoverableGpuInner>,
+    inner: std::cell::RefCell<RecoverableGpuInner>,
 }
 
 #[derive(Debug)]
@@ -349,56 +667,62 @@ pub struct RecoverableGpu {
 struct RecoverableGpuInner {
     /// The live generation; [`RecoverableGpu::ensure_live`] replaces it
     /// wholesale when the driver reported its device lost.
-    generation: DeviceLoss,
+    generation: GpuGeneration,
     /// Losses and failed rebuilds since the last generation that
-    /// presented — the record the exhaustion panic reports.
+    /// presented — the record the exhaustion error reports.
     unproductive_losses: Vec<String>,
+    /// Whether the live generation's loss is already recorded in
+    /// `unproductive_losses`: a failed rebuild leaves the dead generation
+    /// live, and each retry of it counts only its own rebuild failure.
+    loss_recorded: bool,
 }
 
 #[cfg(hydrolysis_gpu_painter)]
 impl RecoverableGpu {
-    /// A recoverable context holding `generation` — taken right after the
-    /// first device is opened.
-    pub(crate) const fn new(generation: DeviceLoss) -> Self {
+    /// A recoverable context holding `generation` — opened right after the
+    /// first device is.
+    pub(crate) const fn new(generation: GpuGeneration) -> Self {
         Self {
-            inner: std::sync::Mutex::new(RecoverableGpuInner {
+            inner: std::cell::RefCell::new(RecoverableGpuInner {
                 generation,
                 unproductive_losses: Vec::new(),
+                loss_recorded: false,
             }),
         }
     }
 
     /// The generation currently live in the context.
-    pub(crate) fn generation(&self) -> DeviceLoss {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .generation
-            .clone()
+    pub(crate) fn generation(&self) -> GpuGeneration {
+        self.inner.borrow().generation.clone()
     }
 
     /// Restores the context to a live device generation.
     ///
     /// No-op while the live generation is. When the driver reported it
     /// lost, the dead generation is recorded against the recovery budget
-    /// — cleared when it had presented, counted otherwise — `rebuild`
-    /// re-runs the host's adapter pick and device open on the context's
-    /// instance, and its result becomes the live generation. A failed
-    /// rebuild joins the budget and leaves the dead generation in place,
-    /// so the frame still reports the surface lost and the next one
-    /// retries; once [`MAX_UNPRODUCTIVE_LOSSES`] consecutive losses run
-    /// out, this panics naming every recorded loss.
+    /// once — cleared when it had presented, counted otherwise — `rebuild`
+    /// re-runs the host's adapter pick, device open and engine creation on
+    /// the context's instance, and its result becomes the live generation.
+    /// A failed rebuild joins the budget and leaves the dead generation in
+    /// place, so the frame still reports the surface lost and the next one
+    /// retries.
     ///
     /// Returns the context's live generation; the caller adopts it when
     /// its context id differs from the one it holds — another surface on
     /// this context may already have rebuilt.
+    ///
+    /// # Errors
+    /// [`DeviceLostError`] naming every recorded loss once
+    /// [`MAX_UNPRODUCTIVE_LOSSES`] consecutive losses ran out the budget:
+    /// the device is never rebuilt again, and every later call reports the
+    /// same terminal failure.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn ensure_live(
         &self,
-        rebuild: impl FnOnce(&wgpu::Instance) -> Result<DeviceLoss, String>,
-    ) -> DeviceLoss {
-        let Some(dead) = self.take_lost() else {
-            return self.generation();
+        rebuild: impl FnOnce(&wgpu::Instance) -> Result<GpuGeneration, String>,
+    ) -> Result<GpuGeneration, DeviceLostError> {
+        let Some(dead) = self.take_lost()? else {
+            return Ok(self.generation());
         };
         let new_generation = rebuild(&dead.gpu_context().shared_device.instance);
         self.finish_recovery(&dead, new_generation)
@@ -406,53 +730,75 @@ impl RecoverableGpu {
 
     /// The live generation when the driver reported it lost — the first
     /// half of a recovery whose rebuild must `await` (WebGPU's device
-    /// request cannot block). [`Self::finish_recovery`] completes it; the
-    /// lock is never held across the rebuild.
-    pub(crate) fn take_lost(&self) -> Option<DeviceLoss> {
-        let generation = self.generation();
-        generation.is_lost().then_some(generation)
+    /// request cannot block). [`Self::finish_recovery`] completes it; no
+    /// borrow is held across the rebuild.
+    ///
+    /// # Errors
+    /// The terminal [`DeviceLostError`] once the recovery budget ran out.
+    pub(crate) fn take_lost(&self) -> Result<Option<GpuGeneration>, DeviceLostError> {
+        let inner = self.inner.borrow();
+        if let Some(unrecoverable) = recovery_budget_exhausted(&inner.unproductive_losses) {
+            return Err(unrecoverable);
+        }
+        Ok(inner
+            .generation
+            .loss
+            .is_lost()
+            .then(|| inner.generation.clone()))
     }
 
     /// Completes the recovery `take_lost` started: records `dead` against
-    /// the budget — cleared when it had presented, counted otherwise —
+    /// the budget once — cleared when it had presented, counted otherwise —
     /// installs `rebuilt` as the live generation, and returns whatever is
     /// live (another surface may already have rebuilt past `dead`). A
     /// failed rebuild joins the budget and leaves the dead generation in
-    /// place; once [`MAX_UNPRODUCTIVE_LOSSES`] consecutive losses run out,
-    /// this panics naming every recorded loss.
+    /// place; the retries that follow count only their own rebuilds, so a
+    /// generation that presented before it died still runs the budget out.
+    ///
+    /// # Errors
+    /// The terminal [`DeviceLostError`] naming every recorded loss once
+    /// [`MAX_UNPRODUCTIVE_LOSSES`] consecutive losses ran out the budget;
+    /// the dead generation stays, never rebuilt again.
     pub(crate) fn finish_recovery(
         &self,
-        dead: &DeviceLoss,
-        rebuilt: Result<DeviceLoss, String>,
-    ) -> DeviceLoss {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        dead: &GpuGeneration,
+        rebuilt: Result<GpuGeneration, String>,
+    ) -> Result<GpuGeneration, DeviceLostError> {
+        let mut inner = self.inner.borrow_mut();
         if inner.generation.gpu_context().context_id != dead.gpu_context().context_id {
             // Another surface already recovered past this generation.
-            return inner.generation.clone();
+            return Ok(inner.generation.clone());
         }
-        if dead
-            .gpu_context()
-            .presented
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            inner.unproductive_losses.clear();
-        } else {
-            inner.unproductive_losses.push(dead.describe_loss());
+        if !inner.loss_recorded {
+            inner.loss_recorded = true;
+            if dead
+                .gpu_context()
+                .presented
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                inner.unproductive_losses.clear();
+            } else {
+                inner.unproductive_losses.push(dead.loss.describe_loss());
+            }
+            if let Some(unrecoverable) = recovery_budget_exhausted(&inner.unproductive_losses) {
+                return Err(unrecoverable);
+            }
         }
-        assert_within_recovery_budget(&inner.unproductive_losses);
         match rebuilt {
-            Ok(generation) => inner.generation = generation,
+            Ok(generation) => {
+                inner.generation = generation;
+                inner.loss_recorded = false;
+            }
             Err(error) => {
                 inner
                     .unproductive_losses
                     .push(format!("device recreation failed: {error}"));
-                assert_within_recovery_budget(&inner.unproductive_losses);
+                if let Some(unrecoverable) = recovery_budget_exhausted(&inner.unproductive_losses) {
+                    return Err(unrecoverable);
+                }
             }
         }
-        inner.generation.clone()
+        Ok(inner.generation.clone())
     }
 }
 
@@ -588,6 +934,9 @@ pub enum TextInputPurpose {
 }
 
 pub use waterui_backend_core::input::TouchPhase;
+
+mod input_conventions;
+pub use input_conventions::{InputConventions, MultiClickConfig};
 
 /// The touch-drag scroll gesture's parameters for one window, supplied by
 /// the platform host.
@@ -1513,6 +1862,14 @@ pub enum InputEvent {
     /// come down without firing an action, so a real release arriving later
     /// finds nothing stale left to activate.
     KeyboardCancel,
+    /// The platform's paste command targeted the focused content, carrying
+    /// the pasteboard's text: what a host whose text system turns the paste
+    /// shortcut into a command (`UIKit`'s `paste:`) delivers in place of the
+    /// shortcut's key press and release.
+    Paste {
+        /// The pasteboard's text.
+        text: String,
+    },
     /// The modifier set changed; carries the new [`Modifiers`].
     ModifiersChanged(Modifiers),
     /// An IME composition is in progress; carries the pre-edit text.
@@ -1660,9 +2017,10 @@ pub enum SurfaceFrame {
         /// A view of `texture` to render into or read from.
         view: wgpu::TextureView,
     },
-    /// A platform surface frame presented through winit. The macOS winit
-    /// window is engine-presented and acquires no frame.
-    #[cfg(all(hydrolysis_winit, not(target_os = "macos")))]
+    /// A host-configured platform surface frame (Linux Wayland/X11 and Windows
+    /// `DirectComposition`). The Apple hosts are engine-presented and acquire no
+    /// frame.
+    #[cfg(any(hydrolysis_linux, hydrolysis_win32))]
     Window {
         /// The surface texture this frame was acquired into; presenting it
         /// queues the frame for display.
@@ -1679,7 +2037,7 @@ impl SurfaceFrame {
     pub const fn texture(&self) -> &wgpu::Texture {
         match self {
             Self::Offscreen { texture, .. } => texture,
-            #[cfg(all(hydrolysis_winit, not(target_os = "macos")))]
+            #[cfg(any(hydrolysis_linux, hydrolysis_win32))]
             Self::Window { output, .. } => &output.texture,
         }
     }
@@ -1689,13 +2047,13 @@ impl SurfaceFrame {
     pub const fn view(&self) -> &wgpu::TextureView {
         match self {
             Self::Offscreen { view, .. } => view,
-            #[cfg(all(hydrolysis_winit, not(target_os = "macos")))]
+            #[cfg(any(hydrolysis_linux, hydrolysis_win32))]
             Self::Window { view, .. } => view,
         }
     }
 }
 
-#[cfg(all(hydrolysis_winit, not(target_os = "macos")))]
+#[cfg(any(hydrolysis_linux, hydrolysis_win32))]
 #[cfg(hydrolysis_gpu_painter)]
 pub fn acquire_surface_texture(
     surface: &wgpu::Surface<'_>,
@@ -1715,18 +2073,21 @@ pub fn acquire_surface_texture(
 ///
 /// Whichever way a surface's frame reaches the display — a host-acquired
 /// [`SurfaceProvider`] or the macOS winit engine target — the pump, the
-/// resize path and the engine pool consume only this; acquire, copy and
+/// resize path and the frame's engine consume only this; acquire, copy and
 /// present exist only on the host-acquired kind.
 #[cfg(hydrolysis_gpu_painter)]
 pub trait PresentationSurface {
-    /// The wgpu adapter this surface renders through.
-    fn adapter(&self) -> &wgpu::Adapter;
     /// The wgpu device this surface renders through.
     fn device(&self) -> &wgpu::Device;
     /// The submission queue this surface renders through.
     fn queue(&self) -> &wgpu::Queue;
+    /// The device generation this surface renders on: its device-creation
+    /// chain and the engine created on it.
+    fn generation(&self) -> &GpuGeneration;
     /// Reports this surface's device lost; taken when the device was opened.
-    fn device_loss(&self) -> &DeviceLoss;
+    fn device_loss(&self) -> &DeviceLoss {
+        self.generation().loss()
+    }
     /// The surface's current pixel size `(width, height)`.
     fn size(&self) -> (u32, u32);
     /// Reconfigures the surface for a new pixel size.
@@ -1739,12 +2100,14 @@ pub trait PresentationSurface {
     /// whose recreation cannot run synchronously — the browser surface
     /// recovers inside its async render path instead.
     ///
-    /// # Panics
-    /// Implementations panic naming every recorded loss once
-    /// [`MAX_UNPRODUCTIVE_LOSSES`] consecutive generations die before
-    /// presenting: a permanently failing device is an explicit error,
-    /// never an infinite retry.
-    fn ensure_live(&mut self) {}
+    /// # Errors
+    /// [`DeviceLostError`] once [`MAX_UNPRODUCTIVE_LOSSES`] consecutive
+    /// generations died before presenting: the error names every recorded
+    /// loss and the dead generation is kept — a permanently failing device
+    /// is a terminal failure of the surface, never an infinite retry.
+    fn ensure_live(&mut self) -> Result<(), DeviceLostError> {
+        Ok(())
+    }
 }
 
 /// Rendering surface abstraction consumed by hydrolysis runner/renderer:
@@ -1788,15 +2151,26 @@ pub trait SurfaceProvider: PresentationSurface {
     }
 }
 
-/// What an engine-presented frame of the macOS winit window renders
-/// through: the window the engine's `cherenkov_gpu::WindowTarget` presents
-/// on, and the window's engine-surface slot, created on the first frame and
-/// replaced when its device chain or transparency no longer matches.
-#[cfg(all(hydrolysis_winit, target_os = "macos"))]
+/// The window object the engine presents an Apple window on: it builds the
+/// `cherenkov_gpu::WindowTarget` over the window's view, which captures the
+/// view's layer on the main thread.
+#[cfg(hydrolysis_apple_engine_window)]
+#[cfg(hydrolysis_gpu_painter)]
+pub trait EngineWindowHandle {
+    /// The engine target presenting on this window at `size` (physical
+    /// pixels), before the host's output request is applied.
+    fn window_target(&self, size: (u32, u32)) -> cherenkov_gpu::WindowTarget;
+}
+
+/// What an engine-presented frame of an Apple window renders through: the
+/// window the engine's `cherenkov_gpu::WindowTarget` presents on, and the
+/// window's engine-surface slot, created on the first frame and replaced
+/// when its device chain or transparency no longer matches.
+#[cfg(hydrolysis_apple_engine_window)]
 #[cfg(hydrolysis_gpu_painter)]
 pub struct EngineWindowTarget<'a> {
     /// The window the engine presents on.
-    pub(crate) window: &'a std::sync::Arc<winit::window::Window>,
+    pub(crate) window: &'a dyn EngineWindowHandle,
     /// The window's engine surface and mount, owned by the window's surface.
     pub(crate) window_slot: &'a mut Option<
         crate::renderer::CherenkovWindow<
@@ -1806,15 +2180,46 @@ pub struct EngineWindowTarget<'a> {
     >,
     /// Whether the window composites with what lies behind it.
     pub(crate) transparent: bool,
+    /// Creation-time presentation policy (`present_mode` + `color_space`).
+    pub(crate) presentation: WindowPresentation,
     /// Whether the window crossed displays since the previous frame.
     pub(crate) display_moved: bool,
+}
+
+/// A surface the engine presents on an Apple window itself: it hands the
+/// frame its render inputs and the engine window target, and the engine
+/// acquires the drawable and presents inside the render.
+#[cfg(hydrolysis_apple_engine_window)]
+#[cfg(hydrolysis_gpu_painter)]
+pub trait EnginePresented: PresentationSurface {
+    /// The frame's render inputs and the engine target it presents
+    /// through. Taking the target consumes a pending display move, so the
+    /// engine hears of each move exactly once.
+    fn render_targets(
+        &mut self,
+        display_scale: f64,
+        base_color: cherenkov_record::WorkingColor,
+    ) -> (
+        crate::renderer::FrameRenderTarget<'_>,
+        EngineWindowTarget<'_>,
+    );
+}
+
+#[cfg(all(target_os = "android", hydrolysis_gpu_painter))]
+pub struct PendingAndroidWindow {
+    pub task: executor_core::async_task::AsyncTask<
+        Result<crate::engine::AndroidCherenkovSurface, crate::renderer::FrameError>,
+    >,
+    pub display_scale: f64,
+    pub base_color: cherenkov_record::WorkingColor,
 }
 
 /// Android's engine-presented window, owned by its `SurfaceView` attachment.
 #[cfg(target_os = "android")]
 #[cfg(hydrolysis_gpu_painter)]
 pub struct EngineAndroidTarget<'a> {
-    pub state: &'a std::rc::Rc<crate::engine::SharedEngineState>,
+    pub(crate) pending: &'a mut Option<PendingAndroidWindow>,
+    pub(crate) executor: &'a crate::runner::host_executor::AndroidExecutor,
     pub window: &'a ndk::native_window::NativeWindow,
     pub window_slot: &'a mut Option<
         crate::renderer::CherenkovWindow<
@@ -1861,35 +2266,29 @@ pub struct WindowSafeArea(pub nami::Binding<waterui_layout::padding::EdgeInsets>
 #[derive(Debug, Clone)]
 pub struct WindowKeyboardArea(pub nami::Binding<waterui_layout::padding::EdgeInsets>);
 
-/// Asserts the app's `Window::frame` binding carries finite components on
+/// Checks the app's `Window::frame` binding carries finite components on
 /// all four fields. The binding is a trust boundary — a NaN or infinite
-/// frame is a programming error, not something the runner silently repairs
-/// deeper in the geometry path.
+/// frame is a contract violation by the app, reported at the read rather than
+/// quietly repaired deeper in the geometry path; each non-finite component
+/// then reads as `0.0`.
 pub fn validated_window_frame(frame: waterui_core::layout::Rect) -> waterui_core::layout::Rect {
-    for (field, value) in [
-        ("x", frame.x()),
-        ("y", frame.y()),
-        ("width", frame.width()),
-        ("height", frame.height()),
-    ] {
-        assert!(
-            value.is_finite(),
-            "hydrolysis runner: Window::frame.{field} must be finite, got {value}"
-        );
-    }
-    frame
-}
-
-/// Resolves the title-bar buttons `Window::closable` leaves enabled.
-///
-/// Only the close button toggles: minimize and maximize are always enabled.
-#[cfg(hydrolysis_winit)]
-pub fn enabled_window_buttons(closable: bool) -> winit::window::WindowButtons {
-    if closable {
-        winit::window::WindowButtons::all()
-    } else {
-        winit::window::WindowButtons::MINIMIZE | winit::window::WindowButtons::MAXIMIZE
-    }
+    let finite = |field: &str, value: f32| {
+        if value.is_finite() {
+            value
+        } else {
+            contract_violation!(
+                "hydrolysis runner: Window::frame.{field} must be finite, got {value}; it reads as 0"
+            );
+            0.0
+        }
+    };
+    waterui_core::layout::Rect::new(
+        waterui_core::layout::Point::new(finite("x", frame.x()), finite("y", frame.y())),
+        waterui_core::layout::Size::new(
+            finite("width", frame.width()),
+            finite("height", frame.height()),
+        ),
+    )
 }
 
 /// Window host-services contract consumed by hydrolysis runner: window
@@ -1897,11 +2296,11 @@ pub fn enabled_window_buttons(closable: bool) -> winit::window::WindowButtons {
 /// sync and cursor chrome.
 ///
 /// This contract carries no GPU objects — a host satisfies it without a
-/// wgpu device, a presentation surface or a render thread. The GPU
+/// wgpu device, a presentation surface or a render thread. A Cherenkov
 /// painter's presentation attachment is the separate, crate-internal
-/// `GpuSurfaceWindow` boundary: only window types that implement it can
-/// drive the GPU frame pump, so a host that stays `PlatformWindow`-only
-/// can never hand the runner a wgpu surface.
+/// `PaintedWindow` boundary: only window types that implement it can drive the frame pump,
+/// so a host that stays `PlatformWindow`-only can never hand the runner a
+/// surface.
 pub trait PlatformWindow: 'static {
     /// The drawable content area in physical pixels.
     ///
@@ -1911,7 +2310,7 @@ pub trait PlatformWindow: 'static {
     /// between surface generations.
     fn content_size(&self) -> (u32, u32);
     /// Applies the window's declarative properties to the platform window.
-    fn apply_properties(&mut self, window: &WuiWindow);
+    fn apply_properties<C, T>(&mut self, window: &WuiWindow<C, T>);
     /// Applies the window's effective content-size limits (logical units).
     ///
     /// The minimum is the content's layout minimum, overridden by an explicit
@@ -1954,6 +2353,10 @@ pub trait PlatformWindow: 'static {
     fn drain_events(&mut self) -> Vec<InputEvent>;
     /// Requests that the window be repainted.
     fn request_redraw(&self);
+    /// Updates the window's active refresh-rate vote (`None` when idle or hidden).
+    fn set_frame_rate_vote(&self, vote: Option<FrameRate>) {
+        let _ = vote;
+    }
     /// The wake the window's frame signals fire when a frame request lands
     /// on an idle handle — the mechanism that schedules a frame for a
     /// state change made outside one (an executor drain, a platform-view
@@ -2021,39 +2424,50 @@ pub trait PlatformWindow: 'static {
     /// first metrics push — and a `PointerKind::Touch` press arriving
     /// while it holds is a host bug the renderer panics on.
     fn touch_scroll_config(&self) -> Option<TouchScrollConfig>;
+    /// The pointer and keyboard conventions the platform defines and its
+    /// user can change — the double-click interval and distance, the paste
+    /// shortcut. Read afresh with every input batch, so a setting changed
+    /// while the app runs applies to the next press.
+    ///
+    /// A host with no platform settings of its own reports its system
+    /// family's data defaults.
+    fn input_conventions(&self) -> InputConventions;
     /// Pushes the focused text input's state to the platform IME.
     fn sync_text_input_state(&mut self, state: Option<TextInputState>);
     /// Sets the cursor image the window displays.
     fn set_cursor_style(&mut self, style: CursorStyle);
 }
 
-/// The GPU painter's presentation attachment: a [`PlatformWindow`] whose
-/// content is presented through a wgpu surface.
+/// A Cherenkov painter's presentation attachment: a [`PlatformWindow`] whose
+/// content one of the Cherenkov backends draws into its presentation.
 ///
 /// This is the compile-time painter boundary — the windowed frame pump is
-/// generic over this trait, so a GPU surface exists only where a painter
+/// generic over this trait, so a presentation exists only where a painter
 /// attached one. A host implementing only [`PlatformWindow`] has no surface
-/// to give the pump, and the GPU render path is unreachable for it.
+/// to give the pump, and the Cherenkov render path is unreachable for it.
 ///
-/// How the frame reaches the display is the associated
-/// [`PresentationSurface`] type: a [`SurfaceProvider`] — the pump acquires,
-/// renders into and presents each frame — for every surface except the
-/// macOS winit window, whose `cherenkov_gpu::WindowTarget` presents inside
-/// `Engine::render`. The acquire and present calls that kind lacks are
-/// missing from its type, not asserted away at run time.
-#[cfg(hydrolysis_gpu_painter)]
-pub trait GpuSurfaceWindow: PlatformWindow {
-    /// How this window's GPU surface presents — host-acquired, or
-    /// engine-presented on the macOS winit window.
-    type Presentation: PresentationSurface + crate::runner::window::GpuSurfaceFrame;
-    /// The GPU surface this window presents into.
+/// How the frame reaches the display is the associated `Presentation`
+/// type. On the GPU painter it is a `PresentationSurface`: a
+/// `SurfaceProvider` — the pump acquires, renders into and presents each
+/// frame — for every surface except the macOS winit window, whose
+/// `cherenkov_gpu::WindowTarget` presents inside `Engine::render`. The
+/// acquire and present calls that kind lacks are missing from its type, not
+/// asserted away at run time. On the CPU painter it is the framebuffer
+/// target (`RasterOffscreen`). The headless window's presentation is
+/// whichever of the two its runtime's `OffscreenPainter` selected.
+#[cfg(hydrolysis_cherenkov)]
+pub trait PaintedWindow: PlatformWindow {
+    /// How this window's frames are presented.
+    type Presentation: crate::runner::window::PaintedFrame;
+    /// The presentation this window renders into.
     fn surface(&mut self) -> &mut Self::Presentation;
-    /// Returns a thread-safe wake bridge for nested GPU surfaces.
+    /// Returns a thread-safe wake bridge for content the engine runs between
+    /// the renderer's own frames.
     ///
     /// Windowed platforms override this when their native window can be woken
-    /// from a `RedrawHandle`. Offscreen and single-threaded hosts may keep the
+    /// from another thread. Offscreen and single-threaded hosts may keep the
     /// default and rely on their explicit render pump.
-    fn gpu_surface_redraw_handle(&self) -> Option<RedrawHandle> {
+    fn host_redraw_handle(&self) -> Option<crate::renderer::HostRedraw> {
         None
     }
 
@@ -2073,7 +2487,7 @@ pub trait GpuSurfaceWindow: PlatformWindow {
     /// The colour the presented frame shows along the window's top edge
     /// ([`HydrolysisRenderer::top_edge_color`](crate::renderer::HydrolysisRenderer::top_edge_color)),
     /// reported when [`Self::SAMPLES_TOP_EDGE`] is set.
-    fn set_top_edge_color(&mut self, color: waterui_graphics::draw::WorkingColor) {
+    fn set_top_edge_color(&mut self, color: cherenkov_record::WorkingColor) {
         let _ = color;
     }
 }
@@ -2094,6 +2508,9 @@ pub trait GpuSurfaceWindow: PlatformWindow {
 /// This owns the device to the end of the last clone's life, so it drains it on
 /// the way out — see `drain_device_before_teardown`. Every headless test builds
 /// one of these, and on a runner without a GPU they were the ones dying on drop.
+///
+/// Each device generation owns its Cherenkov engine, created when the
+/// generation opens, so the context is main-thread state.
 #[derive(Clone, Debug)]
 #[cfg(hydrolysis_gpu_painter)]
 pub struct OffscreenGpuContext {
@@ -2101,30 +2518,28 @@ pub struct OffscreenGpuContext {
     /// goes away. `drain_device_before_teardown` blocks until the device is
     /// idle with no timeout, so running it per clone would make every surface's
     /// drop wait out the work of every *other* surface still on that device.
-    inner: std::sync::Arc<OffscreenGpuContextInner>,
+    inner: Rc<OffscreenGpuContextInner>,
 }
 
 #[derive(Debug)]
 #[cfg(hydrolysis_gpu_painter)]
 struct OffscreenGpuContextInner {
     /// The live device generation and its recovery budget; surfaces adopt
-    /// a clone of its `DeviceLoss` and this swaps it after a loss.
+    /// a clone of it and this swaps it after a loss.
     gpu: RecoverableGpu,
-    /// How the context picks an adapter — recorded at request time so a
-    /// lost device's recreation re-runs the same contract
-    /// (water-rs/waterui#2742). WebGPU cannot rebuild synchronously, so
-    /// the record exists only where recreation runs.
-    #[cfg(not(target_arch = "wasm32"))]
-    selection: AdapterSelection,
     /// The backend mask the context's instance was created on — the tier
     /// its probe found an adapter in, so recreation probes the same
     /// instance, never a new one.
     #[cfg(not(target_arch = "wasm32"))]
     backends: wgpu::Backends,
+    /// The engine configuration every generation of this context opens its
+    /// engine with; the generation fills in the device and pipeline cache.
+    #[cfg(not(target_arch = "wasm32"))]
+    engine_config: cherenkov_gpu::GpuConfig,
 }
 
 /// One id per device creation chain — instances, adapters, devices and
-/// queues are only shared inside one, so it is also the Cherenkov engine key.
+/// queues are only shared inside one.
 #[cfg(hydrolysis_gpu_painter)]
 static NEXT_GPU_CONTEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -2137,11 +2552,21 @@ pub fn next_gpu_context_id() -> u64 {
 impl Drop for OffscreenGpuContextInner {
     fn drop(&mut self) {
         let generation = self.gpu.generation();
+        // Join the offscreen engine's render thread before draining the device
+        // so no detached worker outlives `HeadlessRuntime` into process exit
+        // and races graphics-driver teardown (water-rs/waterui#4882).
+        #[cfg(not(target_arch = "wasm32"))]
+        generation.engine().engine.shutdown_and_join();
         crate::platform::drain_device_before_teardown(
             &generation.gpu_context().shared_device.device,
         );
     }
 }
+
+/// The host step an offscreen context's adapter and device requests are
+/// reported under.
+#[cfg(hydrolysis_gpu_painter)]
+const OFFSCREEN_CONTEXT: &str = "hydrolysis offscreen surface";
 
 #[cfg(hydrolysis_gpu_painter)]
 impl OffscreenGpuContext {
@@ -2158,41 +2583,14 @@ impl OffscreenGpuContext {
     }
 
     /// Requests a context on the adapter `WaterUI` would render an application on.
-    #[cfg_attr(
-        target_arch = "wasm32",
-        allow(
-            clippy::future_not_send,
-            reason = "the browser uses the page event loop; wgpu handles' Send bound varies with Cargo feature unification"
-        )
-    )]
-    pub async fn new() -> Self {
-        Self::new_with_adapter_selection(AdapterSelection::PRODUCTION).await
-    }
-
-    /// Requests a context for `WaterUI` test hosts.
     ///
-    /// Unlike a production context, this allows software adapters so CI can
-    /// run Hydrolysis accessibility tests on llvmpipe without opting the
-    /// runtime path into fallback adapters.
-    #[cfg(any(test, feature = "testing"))]
-    pub async fn new_for_tests() -> Self {
-        Self::new_with_adapter_selection(AdapterSelection::TEST).await
-    }
-
-    /// Blocking [`Self::new_for_tests`], for synchronous test harnesses.
-    #[cfg(any(test, feature = "testing"))]
-    #[must_use]
-    pub fn new_for_tests_blocking() -> Self {
-        pollster::block_on(Self::new_for_tests())
-    }
-
-    #[cfg_attr(
-        target_arch = "wasm32",
-        allow(
-            clippy::arc_with_non_send_sync,
-            reason = "the context is shared by reference count on every target; on wasm the page's single-threaded event loop never crosses it with a thread, and the handles' Send/Sync bound varies with Cargo feature unification"
-        )
-    )]
+    /// Every non-`Noop` adapter is eligible and hardware ranks first, so a
+    /// software adapter is used only when the host has no hardware GPU (or
+    /// `WATER_HYDROLYSIS_FORCE_FALLBACK_ADAPTER` is set).
+    ///
+    /// # Errors
+    /// [`GpuUnavailable`] when the host has no eligible adapter at all, the
+    /// adapter refuses the device, or the engine cannot be created on it.
     #[cfg_attr(
         target_arch = "wasm32",
         allow(
@@ -2200,32 +2598,133 @@ impl OffscreenGpuContext {
             reason = "the browser uses the page event loop; wgpu handles' Send bound varies with Cargo feature unification"
         )
     )]
-    async fn new_with_adapter_selection(selection: AdapterSelection) -> Self {
-        let (instance, adapter, backends) =
-            request_instance_and_adapter("hydrolysis offscreen surface", selection).await;
-        #[cfg(target_arch = "wasm32")]
-        let _ = backends;
-        let generation = Self::open_device(&instance, &adapter)
-            .await
-            .expect("hydrolysis offscreen surface: failed to request wgpu device");
-
-        Self {
-            inner: std::sync::Arc::new(OffscreenGpuContextInner {
-                gpu: RecoverableGpu::new(generation),
-                #[cfg(not(target_arch = "wasm32"))]
-                selection,
-                #[cfg(not(target_arch = "wasm32"))]
-                backends,
-            }),
-        }
+    pub async fn new() -> Result<Self, GpuUnavailable> {
+        Self::with_engine_config(cherenkov_gpu::GpuConfig::default()).await
     }
 
-    /// Opens the context's device generation on `adapter`: the shared
-    /// tail of the first request and of a lost device's recreation.
-    async fn open_device(
+    /// [`Self::new`] whose generations create their engines with `config`
+    /// (device and pipeline cache filled in per generation).
+    #[cfg_attr(
+        target_arch = "wasm32",
+        allow(
+            clippy::future_not_send,
+            reason = "the browser uses the page event loop; wgpu handles' Send bound varies with Cargo feature unification"
+        )
+    )]
+    async fn with_engine_config(
+        engine_config: cherenkov_gpu::GpuConfig,
+    ) -> Result<Self, GpuUnavailable> {
+        let (instance, adapter, backends) = request_instance_and_adapter(OFFSCREEN_CONTEXT).await?;
+        Self::on_adapter(
+            OFFSCREEN_CONTEXT,
+            &instance,
+            &adapter,
+            backends,
+            engine_config,
+        )
+        .await
+    }
+
+    /// Opens the context, its first generation and that generation's engine
+    /// on an adapter `instance` produced over `backends`, for the host step
+    /// `context` — the tail of [`Self::with_engine_config`], and of the
+    /// offscreen painter selection that probed the adapter itself.
+    ///
+    /// # Errors
+    /// [`GpuUnavailable`] when the adapter refuses the device or the engine
+    /// cannot be created on it.
+    #[cfg_attr(
+        target_arch = "wasm32",
+        allow(
+            clippy::future_not_send,
+            reason = "the browser uses the page event loop; wgpu handles' Send bound varies with Cargo feature unification"
+        )
+    )]
+    async fn on_adapter(
+        context: &'static str,
         instance: &wgpu::Instance,
         adapter: &wgpu::Adapter,
-    ) -> Result<DeviceLoss, OpenDeviceError> {
+        backends: wgpu::Backends,
+        engine_config: cherenkov_gpu::GpuConfig,
+    ) -> Result<Self, GpuUnavailable> {
+        // A native context keeps the configuration for the generations a
+        // lost device's recreation opens; wasm cannot rebuild one.
+        #[cfg(target_arch = "wasm32")]
+        let _ = backends;
+        #[cfg(target_arch = "wasm32")]
+        let generation = Self::open_device(context, instance, adapter, engine_config).await?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let generation =
+            Self::open_device(context, instance, adapter, engine_config.clone()).await?;
+
+        Ok(Self {
+            inner: Rc::new(OffscreenGpuContextInner {
+                gpu: RecoverableGpu::new(generation),
+                #[cfg(not(target_arch = "wasm32"))]
+                backends,
+                #[cfg(not(target_arch = "wasm32"))]
+                engine_config,
+            }),
+        })
+    }
+
+    /// Blocking [`Self::new`], for synchronous hosts and test harnesses.
+    ///
+    /// # Errors
+    /// [`GpuUnavailable`], as [`Self::new`].
+    #[cfg(any(test, feature = "testing"))]
+    pub fn new_blocking() -> Result<Self, GpuUnavailable> {
+        pollster::block_on(Self::new())
+    }
+
+    /// [`Self::new_blocking`] for a test host, which cannot run without a
+    /// GPU.
+    ///
+    /// # Panics
+    /// Panics naming the [`GpuUnavailable`] when the host has no GPU
+    /// Hydrolysis can render on.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn for_tests() -> Self {
+        Self::new_blocking().expect("hydrolysis test host: no GPU Hydrolysis can render on")
+    }
+
+    /// [`Self::for_tests`] whose generations create their engines with
+    /// `engine_config` — a test that reads the engine's diagnostics sinks
+    /// configures them here.
+    ///
+    /// # Panics
+    /// As [`Self::for_tests`].
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn for_tests_with_engine_config(engine_config: cherenkov_gpu::GpuConfig) -> Self {
+        pollster::block_on(Self::with_engine_config(engine_config))
+            .expect("hydrolysis test host: no GPU Hydrolysis can render on")
+    }
+
+    /// The context's live generation and its recovery budget, for tests
+    /// that drive a recovery streak directly.
+    #[cfg(test)]
+    pub(crate) fn recoverable(&self) -> &RecoverableGpu {
+        &self.inner.gpu
+    }
+
+    /// Opens the context's device generation on `adapter`, with its engine:
+    /// the shared tail of the first request and of a lost device's
+    /// recreation.
+    #[cfg_attr(
+        target_arch = "wasm32",
+        allow(
+            clippy::future_not_send,
+            reason = "the browser uses the page event loop; the engine's Rc handles never cross a thread"
+        )
+    )]
+    async fn open_device(
+        context: &'static str,
+        instance: &wgpu::Instance,
+        adapter: &wgpu::Adapter,
+        engine_config: cherenkov_gpu::GpuConfig,
+    ) -> Result<GpuGeneration, GpuUnavailable> {
         let required_limits = required_device_limits(adapter);
         // PIPELINE_CACHE is requested wherever the adapter has it: without the
         // feature `create_pipeline_cache` errors, so the persistent store in
@@ -2234,7 +2733,7 @@ impl OffscreenGpuContext {
         // Metal and Vulkan (water-rs/cherenkov#57); adapters that lack it get
         // the same hard Engine::new failure the engine documents.
         #[cfg(not(feature = "frame-profile"))]
-        let required_features = crate::platform::required_media_features(adapter.features())
+        let required_features = required_media_features(adapter)?
             | (adapter.features()
                 & (wgpu::Features::PIPELINE_CACHE | wgpu::Features::PASSTHROUGH_SHADERS));
         // The frame profiler timestamps GPU work through timestamp queries
@@ -2242,7 +2741,7 @@ impl OffscreenGpuContext {
         // request them where the adapter has them and report absent where it
         // does not — the feature never fails a device request over this.
         #[cfg(feature = "frame-profile")]
-        let required_features = crate::platform::required_media_features(adapter.features())
+        let required_features = required_media_features(adapter)?
             | (adapter.features()
                 & (wgpu::Features::TIMESTAMP_QUERY
                     | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
@@ -2259,7 +2758,12 @@ impl OffscreenGpuContext {
                 trace: wgpu::Trace::default(),
             },
         )
-        .await?;
+        .await
+        .map_err(|source| GpuUnavailable::Device {
+            context,
+            adapter: adapter.get_info().name,
+            source,
+        })?;
         let context_id = next_gpu_context_id();
         let shared_device = cherenkov_gpu::interop::SharedDevice {
             instance: instance.clone(),
@@ -2267,23 +2771,25 @@ impl OffscreenGpuContext {
             device,
             queue,
         };
-        Ok(DeviceLoss::observe(shared_device, context_id))
+        crate::engine::engine_await!(GpuGeneration::open(
+            DeviceLoss::observe(shared_device, context_id),
+            engine_config,
+        ))
     }
 
-    /// Re-runs the context's adapter pick and device open on `instance` —
-    /// the lost generation's own — so a recreated device keeps the surface
-    /// objects and resources the chain already holds
+    /// Re-runs the context's adapter pick, device open and engine creation
+    /// on `instance` — the lost generation's own — so a recreated device
+    /// keeps the surface objects and resources the chain already holds
     /// (water-rs/waterui#2742).
     #[cfg(not(target_arch = "wasm32"))]
-    async fn recreate(&self, instance: &wgpu::Instance) -> Result<DeviceLoss, String> {
-        let (adapter, inspected) = probe_adapters(
-            instance,
-            None,
-            "hydrolysis offscreen surface",
-            self.inner.selection,
-            self.inner.backends,
-        )
-        .await;
+    #[expect(
+        clippy::future_not_send,
+        reason = "the generation's engine is main-thread Rc state; the caller drives this future with pollster::block_on on its own thread"
+    )]
+    async fn recreate(&self, instance: &wgpu::Instance) -> Result<GpuGeneration, String> {
+        const CONTEXT: &str = "hydrolysis offscreen surface";
+        let (adapter, inspected) =
+            probe_adapters(instance, None, CONTEXT, self.inner.backends).await;
         let adapter = adapter.ok_or_else(|| {
             format!(
                 "no surface-compatible adapter on the live instance \
@@ -2291,10 +2797,38 @@ impl OffscreenGpuContext {
                 inspected.join("; ")
             )
         })?;
-        Self::open_device(instance, &adapter)
-            .await
-            .map_err(|error| error.to_string())
+        Self::open_device(
+            CONTEXT,
+            instance,
+            &adapter,
+            self.inner.engine_config.clone(),
+        )
+        .await
+        .map_err(|error| format!("{:#}", waterui_core::Error::from(error)))
     }
+}
+
+/// Default HDR headroom ceiling for floating-point offscreen captures
+/// (`Rgba16Float` / `Rgba32Float`).
+///
+/// Computed as `10_000.0 / 203.0` (10,000 nits divided by the ITU-R BT.2408
+/// 203-nit SDR reference white), matching Cherenkov's PQ ceiling.
+#[cfg(hydrolysis_cherenkov)]
+pub const DEFAULT_HDR_CAPTURE_HEADROOM: f32 = 10_000.0 / 203.0;
+
+/// Color encoding and dynamic range captured by a [`crate::HeadlessRuntime`].
+#[cfg(hydrolysis_cherenkov)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HeadlessColorFormat {
+    /// Standard dynamic range 8-bit sRGB (`Rgba8Unorm`).
+    #[default]
+    SdrSrgb,
+    /// Standard dynamic range 8-bit Display P3 (`Rgba8Unorm` with Display P3 output color).
+    SdrDisplayP3,
+    /// Extended dynamic range 16-bit float linear Display P3 (`Rgba16Float` with
+    /// [`DEFAULT_HDR_CAPTURE_HEADROOM`]), preserving unclamped `> 1.0` highlights.
+    HdrLinearDisplayP3,
 }
 
 /// Headless offscreen rendering surface.
@@ -2310,12 +2844,14 @@ pub struct OffscreenSurface {
     gpu: OffscreenGpuContext,
     /// The device generation this surface renders on — a clone of the
     /// context's live generation, adopted in [`PresentationSurface::ensure_live`].
-    handles: DeviceLoss,
+    generation: GpuGeneration,
     /// New logical width, in pixels.
     width: u32,
     /// New logical height, in pixels.
     height: u32,
     format: wgpu::TextureFormat,
+    headroom: f32,
+    output_color: Option<OutputColor>,
     last_presented: Option<wgpu::Texture>,
 }
 
@@ -2324,38 +2860,14 @@ fn should_force_fallback_adapter() -> bool {
     std::env::var_os("WATER_HYDROLYSIS_FORCE_FALLBACK_ADAPTER").is_some()
 }
 
-#[derive(Clone, Copy, Debug)]
-#[cfg(hydrolysis_gpu_painter)]
-struct AdapterSelection {
-    #[cfg_attr(
-        target_arch = "wasm32",
-        expect(
-            dead_code,
-            reason = "WebGPU adapter selection cannot enumerate software adapters"
-        )
-    )]
-    allow_software_adapter: bool,
-}
-
-#[cfg(hydrolysis_gpu_painter)]
-impl AdapterSelection {
-    const PRODUCTION: Self = Self {
-        allow_software_adapter: false,
-    };
-
-    #[cfg(any(test, feature = "testing"))]
-    const TEST: Self = Self {
-        allow_software_adapter: true,
-    };
-
-    fn force_fallback_adapter() -> bool {
-        should_force_fallback_adapter()
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn allow_software_adapter(self) -> bool {
-        self.allow_software_adapter || Self::force_fallback_adapter()
-    }
+/// Verification and driver-conformance hosts sometimes need the GPU backend
+/// even when its only adapter is a software rasterizer such as D3D12 WARP.
+/// Production keeps the deliberate CPU-painter choice there; this explicit
+/// opt-in is the test/verification seam.
+#[cfg(hydrolysis_both_painters)]
+#[cfg(not(target_arch = "wasm32"))]
+fn should_force_software_gpu_adapter() -> bool {
+    std::env::var_os("WATER_HYDROLYSIS_FORCE_SOFTWARE_GPU_ADAPTER").is_some()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -2368,10 +2880,12 @@ struct AdapterPreference {
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg(hydrolysis_gpu_painter)]
 impl AdapterPreference {
-    /// `prefer_software` is the diagnostics escape hatch: the flag is named
-    /// `FORCE_FALLBACK_ADAPTER`, so with it set a software adapter must win
-    /// over the real GPU beside it, which is the whole point of reproducing a
-    /// software-adapter run on a machine that has a GPU.
+    /// By default hardware outranks a software adapter, so a software adapter
+    /// is chosen only when no hardware adapter qualifies. `prefer_software`
+    /// is `WATER_HYDROLYSIS_FORCE_FALLBACK_ADAPTER`: the flag is named
+    /// `FORCE_FALLBACK_ADAPTER`, so with it set a software adapter wins over
+    /// the real GPU beside it, which reproduces a software-adapter run on a
+    /// machine that has a GPU.
     const fn for_info(info: &wgpu::AdapterInfo, prefer_software: bool) -> Self {
         Self {
             device_type_rank: if prefer_software {
@@ -2395,27 +2909,45 @@ const fn device_type_rank(device_type: wgpu::DeviceType) -> u8 {
     }
 }
 
-/// What a user on a host without a usable GPU is told, wherever the renderer
-/// refuses to start.
+/// What a user is told when the renderer refuses to start because the host
+/// offers no adapter at all.
 ///
-/// Hydrolysis is GPU-required by design, so the honest answer is another host
-/// or another renderer. The escape hatch is named as diagnostics and nothing
-/// more: a software adapter can still abort the process inside shader
-/// compilation (Microsoft Basic Render Driver on Windows Server does exactly
-/// that), so recommending it as the remedy sends the user somewhere worse
-/// than the refusal.
+/// Every non-`Noop` adapter is eligible, software adapters included, so this
+/// fires only when neither a GPU nor a software adapter of the backend exists.
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg(hydrolysis_gpu_painter)]
-const GPU_REQUIRED_GUIDANCE: &str = "Hydrolysis renders through GPU pipelines and has no CPU path: \
-run on a machine with a GPU, or on a virtual machine enable hardware 3D acceleration and install the vendor driver. \
-For targets without a GPU, waterui-dew is the CPU renderer. \
-WATER_HYDROLYSIS_FORCE_FALLBACK_ADAPTER=1 widens adapter selection to software adapters for diagnostics only; \
-a software adapter that cannot run the renderer's pipelines fails or aborts the process instead of drawing.";
+const GPU_REQUIRED_GUIDANCE: &str = "No GPU and no software adapter of the backend was found. \
+Install a GPU driver, or a software driver for the backend (for Vulkan, Mesa lavapipe). \
+On a virtual machine, enable hardware 3D acceleration and install the vendor driver.";
+
+/// Whether `info` may be selected at all: every adapter but the `Noop`
+/// backend's, software adapters included.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg(hydrolysis_gpu_painter)]
+fn is_eligible_adapter(info: &wgpu::AdapterInfo) -> bool {
+    info.backend != wgpu::Backend::Noop
+}
+
+/// The index of the adapter Hydrolysis selects among `infos`: the lowest
+/// [`AdapterPreference`] of the eligible ones, the first of equals.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg(hydrolysis_gpu_painter)]
+fn best_adapter_index<'a>(
+    infos: impl IntoIterator<Item = &'a wgpu::AdapterInfo>,
+    prefer_software: bool,
+) -> Option<usize> {
+    infos
+        .into_iter()
+        .enumerate()
+        .filter(|(_, info)| is_eligible_adapter(info))
+        .min_by_key(|(index, info)| (AdapterPreference::for_info(info, prefer_software), *index))
+        .map(|(index, _)| index)
+}
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[cfg(hydrolysis_gpu_painter)]
 mod adapter_selection_tests {
-    use super::{AdapterPreference, GPU_REQUIRED_GUIDANCE};
+    use super::{AdapterPreference, GPU_REQUIRED_GUIDANCE, best_adapter_index};
 
     const fn info(device_type: wgpu::DeviceType) -> wgpu::AdapterInfo {
         wgpu::AdapterInfo {
@@ -2451,13 +2983,92 @@ mod adapter_selection_tests {
         );
     }
 
+    fn info_on(device_type: wgpu::DeviceType, backend: wgpu::Backend) -> wgpu::AdapterInfo {
+        wgpu::AdapterInfo {
+            backend,
+            ..info(device_type)
+        }
+    }
+
     #[test]
-    fn the_refusal_does_not_recommend_the_escape_hatch_as_a_remedy() {
-        // A software adapter can still abort the process in shader
-        // compilation, so the guidance must offer another host or Dew and
-        // name the flag as diagnostics only.
-        assert!(GPU_REQUIRED_GUIDANCE.contains("waterui-dew"));
-        assert!(GPU_REQUIRED_GUIDANCE.contains("diagnostics only"));
+    fn a_software_adapter_is_chosen_when_it_is_the_only_candidate() {
+        let candidates = [info(wgpu::DeviceType::Cpu)];
+        assert_eq!(best_adapter_index(&candidates, false), Some(0));
+    }
+
+    #[test]
+    fn a_hardware_adapter_outranks_a_software_adapter_in_any_order() {
+        let software_first = [
+            info(wgpu::DeviceType::Cpu),
+            info(wgpu::DeviceType::IntegratedGpu),
+        ];
+        assert_eq!(best_adapter_index(&software_first, false), Some(1));
+        let software_last = [
+            info(wgpu::DeviceType::DiscreteGpu),
+            info(wgpu::DeviceType::Cpu),
+        ];
+        assert_eq!(best_adapter_index(&software_last, false), Some(0));
+        assert_eq!(best_adapter_index(&software_last, true), Some(1));
+    }
+
+    #[test]
+    fn a_noop_adapter_is_never_eligible() {
+        let candidates = [info_on(wgpu::DeviceType::Cpu, wgpu::Backend::Noop)];
+        assert_eq!(best_adapter_index(&candidates, false), None);
+        assert_eq!(best_adapter_index(&candidates, true), None);
+    }
+
+    #[cfg(hydrolysis_both_painters)]
+    #[test]
+    fn both_painters_take_the_gpu_only_on_a_hardware_adapter() {
+        use super::hardware_adapter_index_with;
+        let mixed = [
+            info(wgpu::DeviceType::Cpu),
+            info(wgpu::DeviceType::IntegratedGpu),
+        ];
+        assert_eq!(hardware_adapter_index_with(&mixed, false), Some(1));
+        // A host whose only adapter is a software rasterizer renders on
+        // the CPU painter, not through the software adapter.
+        assert_eq!(
+            hardware_adapter_index_with(&[info(wgpu::DeviceType::Cpu)], false),
+            None
+        );
+        assert_eq!(hardware_adapter_index_with(&[], false), None);
+    }
+
+    #[test]
+    fn the_refusal_names_the_missing_driver_and_no_escape_hatch() {
+        assert!(GPU_REQUIRED_GUIDANCE.contains("software"));
+        assert!(GPU_REQUIRED_GUIDANCE.contains("lavapipe"));
+        assert!(!GPU_REQUIRED_GUIDANCE.contains("FORCE_FALLBACK_ADAPTER"));
+    }
+
+    #[test]
+    fn a_host_without_an_adapter_is_an_unsupported_device_error() {
+        let none_found = super::GpuUnavailable::NoAdapter {
+            context: "probe",
+            inspected_adapters: Vec::new(),
+            backends: wgpu::Backends::all(),
+        }
+        .to_string();
+        assert!(none_found.starts_with("probe: "), "{none_found}");
+        match cherenkov_gpu::REQUIRED_BACKEND {
+            Some(required) => assert!(none_found.contains(&required.to_string())),
+            None => assert!(none_found.contains("Install or update the platform GPU driver")),
+        }
+
+        let none_usable = super::GpuUnavailable::NoAdapter {
+            context: "probe",
+            inspected_adapters: vec!["'noop' (Noop, Cpu)".to_owned()],
+            backends: wgpu::Backends::all(),
+        }
+        .to_string();
+        assert!(
+            none_usable.contains("this host has no GPU Hydrolysis can use"),
+            "{none_usable}"
+        );
+        assert!(none_usable.contains("'noop' (Noop, Cpu)"));
+        assert!(none_usable.contains(GPU_REQUIRED_GUIDANCE));
     }
 
     /// The compute fields of a `wgpu::Limits` with every other field at its
@@ -2492,6 +3103,9 @@ mod adapter_selection_tests {
         assert_eq!(requested.max_compute_workgroup_size_z, 0);
         assert_eq!(requested.max_compute_workgroups_per_dimension, 0);
         assert!(compute_only(&requested).check_limits(&compute_only(&adapter_limits)));
+        assert!(requested.check_limits(&adapter_limits));
+        assert_eq!(requested.max_storage_buffers_per_shader_stage, 0);
+        assert_eq!(requested.max_storage_buffer_binding_size, 0);
     }
 
     #[test]
@@ -2556,100 +3170,109 @@ fn hydrolysis_instance_descriptor(backends: wgpu::Backends) -> wgpu::InstanceDes
 }
 
 /// Probe `instance` over `backends` for the best adapter that is
-/// surface-compatible, not `Noop`, and software only when `selection`
-/// allows it. `None` means no adapter qualified; the
-/// inspected list comes back either way for the no-adapter panic.
+/// surface-compatible and not `Noop`. Software adapters are eligible and
+/// rank last, so one is returned only when no hardware adapter qualifies.
+/// `None` means no adapter qualified; the inspected list comes back either
+/// way for the no-adapter error.
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg(hydrolysis_gpu_painter)]
 async fn probe_adapters(
     instance: &wgpu::Instance,
     compatible_surface: Option<&wgpu::Surface<'_>>,
     context: &str,
-    selection: AdapterSelection,
     backends: wgpu::Backends,
 ) -> (Option<wgpu::Adapter>, Vec<String>) {
-    {
-        // The diagnostics escape hatch widens which adapters are eligible
-        // (`AdapterSelection::allow_software_adapter`); it does not hand the
-        // renderer whatever `request_adapter` returns. Asking wgpu for a
-        // fallback adapter directly skipped the ranking below, which is how
-        // an adapter the engine cannot drive reached the engine's shader
-        // init.
-        let mut best_candidate: Option<(AdapterPreference, wgpu::Adapter)> = None;
-        let mut inspected_adapters: Vec<String> = Vec::new();
-
-        for adapter in instance.enumerate_adapters(backends).await {
-            let info = adapter.get_info();
-            let surface_supported = compatible_surface
-                .as_ref()
-                .is_none_or(|surface| adapter.is_surface_supported(surface));
-
-            tracing::info!(
-                target: "hydrolysis::gpu",
-                context,
-                adapter = ?info,
-                surface_supported,
-                "hydrolysis adapter candidate"
-            );
-
-            if !surface_supported {
-                continue;
-            }
-
-            inspected_adapters.push(format!(
-                "'{}' ({:?}, {:?})",
-                info.name, info.backend, info.device_type
-            ));
-
-            if info.backend == wgpu::Backend::Noop
-                || (info.device_type == wgpu::DeviceType::Cpu
-                    && !selection.allow_software_adapter())
-            {
-                tracing::info!(
-                    target: "hydrolysis::gpu",
-                    context,
-                    adapter = ?info,
-                    "skipping software/noop adapter because fallback adapter was not requested"
-                );
-                continue;
-            }
-
-            let preference =
-                AdapterPreference::for_info(&info, AdapterSelection::force_fallback_adapter());
-            match &best_candidate {
-                Some((best_preference, _)) if *best_preference <= preference => {}
-                _ => best_candidate = Some((preference, adapter)),
-            }
-        }
-
-        (
-            best_candidate.map(|(_, adapter)| adapter),
-            inspected_adapters,
-        )
-    }
+    let (mut candidates, inspected_adapters) =
+        adapter_candidates(instance, compatible_surface, context, backends).await;
+    let best = best_adapter_index(
+        candidates.iter().map(|(info, _)| info),
+        should_force_fallback_adapter(),
+    );
+    (
+        best.map(|index| candidates.swap_remove(index).1),
+        inspected_adapters,
+    )
 }
 
+/// The best hardware adapter on `instance` over `backends`, for a build
+/// with both painters: a software adapter is never returned, because the
+/// CPU painter renders where no hardware adapter qualifies. The inspected
+/// list comes back for the selection's log.
+#[cfg(hydrolysis_both_painters)]
+#[cfg(not(target_arch = "wasm32"))]
+async fn probe_hardware_adapter(
+    instance: &wgpu::Instance,
+    context: &str,
+    backends: wgpu::Backends,
+) -> (Option<wgpu::Adapter>, Vec<String>) {
+    let (mut candidates, inspected_adapters) =
+        adapter_candidates(instance, None, context, backends).await;
+    let infos: Vec<wgpu::AdapterInfo> = candidates.iter().map(|(info, _)| info.clone()).collect();
+    (
+        hardware_adapter_index(&infos).map(|index| candidates.swap_remove(index).1),
+        inspected_adapters,
+    )
+}
+
+/// The index of the adapter a build with both painters renders on the GPU
+/// with: the one [`best_adapter_index`] ranks first, when it is hardware.
+/// Hardware outranks software there, so a software best means no hardware
+/// adapter qualified.
+#[cfg(hydrolysis_both_painters)]
+#[cfg(not(target_arch = "wasm32"))]
+fn hardware_adapter_index(infos: &[wgpu::AdapterInfo]) -> Option<usize> {
+    hardware_adapter_index_with(infos, should_force_software_gpu_adapter())
+}
+
+#[cfg(hydrolysis_both_painters)]
+#[cfg(not(target_arch = "wasm32"))]
+fn hardware_adapter_index_with(infos: &[wgpu::AdapterInfo], software_gpu: bool) -> Option<usize> {
+    best_adapter_index(infos, software_gpu)
+        .filter(|&index| software_gpu || infos[index].device_type != wgpu::DeviceType::Cpu)
+}
+
+/// Every adapter `instance` offers over `backends` that is compatible with
+/// `compatible_surface` (any adapter, without one), each logged under
+/// `context`; and the inspected list a no-adapter refusal names.
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg(hydrolysis_gpu_painter)]
-fn fail_no_adapter(context: &str, inspected_adapters: &[String], backends: wgpu::Backends) -> ! {
-    if let Some(required) = cherenkov_gpu::REQUIRED_BACKEND {
-        assert!(
-            !inspected_adapters.is_empty(),
-            "{context}: no surface-compatible adapter was found. {required}"
-        );
-    }
-    assert!(
-        !inspected_adapters.is_empty(),
-        "{context}: failed to find a surface-compatible wgpu adapter on the backends {backends:?}. \
-Install or update the platform GPU driver."
-    );
+async fn adapter_candidates(
+    instance: &wgpu::Instance,
+    compatible_surface: Option<&wgpu::Surface<'_>>,
+    context: &str,
+    backends: wgpu::Backends,
+) -> (Vec<(wgpu::AdapterInfo, wgpu::Adapter)>, Vec<String>) {
+    // The ranking decides the pick; the renderer is never handed whatever
+    // `request_adapter` returns, which skipped it and let an adapter the
+    // engine cannot drive reach the engine's shader init.
+    let mut candidates: Vec<(wgpu::AdapterInfo, wgpu::Adapter)> = Vec::new();
+    let mut inspected_adapters: Vec<String> = Vec::new();
 
-    panic!(
-        "{context}: this host has no GPU Hydrolysis can use. \
-Surface-compatible adapters inspected: {}. \
-{GPU_REQUIRED_GUIDANCE}",
-        inspected_adapters.join("; ")
-    );
+    for adapter in instance.enumerate_adapters(backends).await {
+        let info = adapter.get_info();
+        let surface_supported = compatible_surface
+            .as_ref()
+            .is_none_or(|surface| adapter.is_surface_supported(surface));
+
+        tracing::info!(
+            target: "hydrolysis::gpu",
+            context,
+            adapter = ?info,
+            surface_supported,
+            "hydrolysis adapter candidate"
+        );
+
+        if !surface_supported {
+            continue;
+        }
+
+        inspected_adapters.push(format!(
+            "'{}' ({:?}, {:?})",
+            info.name, info.backend, info.device_type
+        ));
+        candidates.push((info, adapter));
+    }
+    (candidates, inspected_adapters)
 }
 
 /// Probe the target's backend on a fresh instance for an adapter Hydrolysis
@@ -2665,29 +3288,25 @@ Surface-compatible adapters inspected: {}. \
 )]
 #[cfg(hydrolysis_gpu_painter)]
 async fn request_instance_and_adapter(
-    context: &str,
-    selection: AdapterSelection,
-) -> (wgpu::Instance, wgpu::Adapter, wgpu::Backends) {
+    context: &'static str,
+) -> Result<(wgpu::Instance, wgpu::Adapter, wgpu::Backends), GpuUnavailable> {
     // WebGPU is the only wgpu backend wasm can reach, so the adapter is
     // requested rather than enumerated on every wasm build shape.
     #[cfg(target_arch = "wasm32")]
     {
-        // The caller's selection preference only matters where backends can
-        // be enumerated; on wasm every request goes to the one adapter source.
-        let _ = selection;
         let backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::BROWSER_WEBGPU);
         let instance = wgpu::Instance::new(hydrolysis_instance_descriptor(backends));
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: None,
-                force_fallback_adapter: AdapterSelection::force_fallback_adapter(),
+                force_fallback_adapter: should_force_fallback_adapter(),
                 apply_limit_buckets: false,
             })
             .await
-            .expect("hydrolysis adapter selection: failed to find web adapter");
+            .map_err(GpuUnavailable::NoWebGpu)?;
         log_selected_adapter(context, &adapter);
-        (instance, adapter, backends)
+        Ok((instance, adapter, backends))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2695,55 +3314,75 @@ async fn request_instance_and_adapter(
         let backends = hydrolysis_backends();
         let instance = wgpu::Instance::new(hydrolysis_instance_descriptor(backends));
         let (adapter, inspected_adapters) =
-            probe_adapters(&instance, None, context, selection, backends).await;
+            probe_adapters(&instance, None, context, backends).await;
         let Some(adapter) = adapter else {
-            fail_no_adapter(context, &inspected_adapters, backends);
+            return Err(GpuUnavailable::NoAdapter {
+                context,
+                inspected_adapters,
+                backends,
+            });
         };
         log_selected_adapter(context, &adapter);
         // The mask records which backend the instance was created on — a
         // lost device's recreation probes this instance under the same mask.
-        (instance, adapter, backends)
+        Ok((instance, adapter, backends))
     }
 }
 
-/// The winit side of [`request_instance_and_adapter`]: the surface has to be
-/// created on the instance that produced the adapter, so each tier creates its
-/// own surface before probing and the winning tier returns both.
-#[cfg(hydrolysis_winit)]
-#[cfg(not(target_os = "macos"))]
+/// The surface-coupled side of [`request_instance_and_adapter`] for Linux:
+/// the surface has to be created on the instance that produced the adapter,
+/// so each tier creates its own surface before probing and returns both.
+#[cfg(hydrolysis_linux)]
 #[cfg(hydrolysis_gpu_painter)]
-async fn request_instance_surface_adapter(
-    context: &str,
-    selection: AdapterSelection,
-    make_surface: impl Fn(&wgpu::Instance) -> wgpu::Surface<'static>,
-) -> (
-    wgpu::Instance,
-    wgpu::Surface<'static>,
-    wgpu::Adapter,
-    wgpu::Backends,
-) {
+pub async fn request_instance_surface_adapter(
+    context: &'static str,
+    make_surface: impl Fn(&wgpu::Instance) -> Result<wgpu::Surface<'static>, wgpu::CreateSurfaceError>,
+) -> Result<
+    (
+        wgpu::Instance,
+        wgpu::Surface<'static>,
+        wgpu::Adapter,
+        wgpu::Backends,
+    ),
+    GpuUnavailable,
+> {
     let backends = hydrolysis_backends();
     let instance = wgpu::Instance::new(hydrolysis_instance_descriptor(backends));
-    let surface = make_surface(&instance);
+    let surface =
+        make_surface(&instance).map_err(|source| GpuUnavailable::Surface { context, source })?;
     let (adapter, inspected_adapters) =
-        probe_adapters(&instance, Some(&surface), context, selection, backends).await;
+        probe_adapters(&instance, Some(&surface), context, backends).await;
     let Some(adapter) = adapter else {
-        fail_no_adapter(context, &inspected_adapters, backends);
+        return Err(GpuUnavailable::NoAdapter {
+            context,
+            inspected_adapters,
+            backends,
+        });
     };
     log_selected_adapter(context, &adapter);
-    (instance, surface, adapter, backends)
+    Ok((instance, surface, adapter, backends))
 }
 
 #[cfg(hydrolysis_gpu_painter)]
 fn log_selected_adapter(context: &str, adapter: &wgpu::Adapter) {
     let info = adapter.get_info();
+    let force_fallback_adapter = should_force_fallback_adapter();
     tracing::info!(
         target: "hydrolysis::gpu",
         context,
-        force_fallback_adapter = should_force_fallback_adapter(),
+        force_fallback_adapter,
         adapter = ?info,
         "selected wgpu adapter"
     );
+    if info.device_type == wgpu::DeviceType::Cpu && !force_fallback_adapter {
+        tracing::warn!(
+            target: "hydrolysis::gpu",
+            context,
+            adapter = %info.name,
+            backend = ?info.backend,
+            "hydrolysis renders through a software adapter because no hardware GPU was found"
+        );
+    }
 }
 
 #[cfg(hydrolysis_gpu_painter)]
@@ -2775,36 +3414,41 @@ impl OffscreenSurface {
 
     /// The wgpu adapter this surface renders through.
     #[must_use]
-    pub fn adapter(&self) -> &wgpu::Adapter {
-        &self.handles.gpu_context().shared_device.adapter
+    pub const fn adapter(&self) -> &wgpu::Adapter {
+        &self.generation.gpu_context().shared_device.adapter
     }
 
     /// The wgpu device this surface renders through.
     #[must_use]
-    pub fn device(&self) -> &wgpu::Device {
-        &self.handles.gpu_context().shared_device.device
+    pub const fn device(&self) -> &wgpu::Device {
+        &self.generation.gpu_context().shared_device.device
     }
 
     /// The submission queue this surface renders through.
     #[must_use]
-    pub fn queue(&self) -> &wgpu::Queue {
-        &self.handles.gpu_context().shared_device.queue
+    pub const fn queue(&self) -> &wgpu::Queue {
+        &self.generation.gpu_context().shared_device.queue
     }
 
     /// Reports this surface's device lost; taken when the device was opened.
     #[must_use]
     pub const fn device_loss(&self) -> &DeviceLoss {
-        &self.handles
+        self.generation.loss()
+    }
+
+    /// The device generation this surface renders on, with its engine.
+    pub(crate) const fn generation(&self) -> &GpuGeneration {
+        &self.generation
     }
 
     /// Swaps the surface to `generation` when the context handed down a
     /// new device creation chain, dropping the frame texture the lost
     /// device owned (water-rs/waterui#2742).
-    fn adopt_generation(&mut self, generation: DeviceLoss) {
-        if generation.gpu_context().context_id == self.handles.gpu_context().context_id {
+    fn adopt_generation(&mut self, generation: GpuGeneration) {
+        if generation.gpu_context().context_id == self.generation.gpu_context().context_id {
             return;
         }
-        self.handles = generation;
+        self.generation = generation;
         // The retained frame texture was allocated on the dead device;
         // the next acquire builds a fresh one on the live device.
         self.last_presented = None;
@@ -2819,20 +3463,23 @@ impl OffscreenSurface {
     /// The next frame to render into: the texture the last [`Self::present`]
     /// returned, or a fresh one at the surface's current size.
     ///
-    /// # Panics
-    /// Panics when the surface's device is lost and the recreation
-    /// `PresentationSurface::ensure_live` runs could not restore it —
-    /// a caller reaching this inherent `acquire` has no `SurfaceError`
-    /// channel to report the loss through (water-rs/waterui#2742).
-    pub fn acquire(&mut self) -> SurfaceFrame {
-        PresentationSurface::ensure_live(self);
-        assert!(
-            !self.handles.is_lost(),
-            "hydrolysis offscreen surface: {}",
-            self.handles.describe_loss()
-        );
+    /// # Errors
+    /// [`DeviceLostError`] when the surface's device is lost and the
+    /// recreation `PresentationSurface::ensure_live` runs could not restore
+    /// it (water-rs/waterui#2742).
+    pub fn acquire(&mut self) -> Result<SurfaceFrame, DeviceLostError> {
+        PresentationSurface::ensure_live(self)?;
+        if let Some(lost) = self.generation.loss().lost_error() {
+            return Err(lost);
+        }
+        Ok(self.frame())
+    }
+
+    /// The frame texture on the live generation: the last presented one,
+    /// or a fresh one at the surface's current size.
+    fn frame(&mut self) -> SurfaceFrame {
         let texture = self.last_presented.take().unwrap_or_else(|| {
-            self.handles
+            self.generation
                 .gpu_context()
                 .shared_device
                 .device
@@ -2873,11 +3520,13 @@ impl OffscreenSurface {
                 // against the recovery budget (water-rs/waterui#2742). The
                 // pump path marks it again on `SurfaceProvider` — the flag
                 // is idempotent.
-                self.handles.note_frame_presented();
+                self.generation.loss().note_frame_presented();
             }
-            #[cfg(all(hydrolysis_winit, not(target_os = "macos")))]
+            #[cfg(any(hydrolysis_linux, hydrolysis_win32))]
             SurfaceFrame::Window { .. } => {
-                panic!("hydrolysis offscreen surface received a window frame");
+                contract_violation!(
+                    "hydrolysis offscreen surface received a window frame; the frame is dropped"
+                );
             }
         }
     }
@@ -2889,30 +3538,30 @@ impl OffscreenSurface {
             reason = "the browser uses the page event loop; wgpu handles' Send bound varies with Cargo feature unification"
         )
     )]
-    /// Creates an offscreen surface synchronously.
-    pub async fn new(width: u32, height: u32, format: wgpu::TextureFormat) -> Self {
-        Self::on_context(OffscreenGpuContext::new().await, width, height, format)
-    }
-
-    /// Creates an offscreen surface for `WaterUI` test hosts.
+    /// Creates an offscreen surface on a GPU context of its own.
     ///
-    /// Unlike production surfaces, this constructor allows software adapters
-    /// so CI can run Hydrolysis accessibility tests on llvmpipe without
-    /// opting the runtime path into fallback adapters.
-    #[cfg(any(test, feature = "testing"))]
-    pub async fn new_for_tests(width: u32, height: u32, format: wgpu::TextureFormat) -> Self {
-        Self::on_context(
-            OffscreenGpuContext::new_for_tests().await,
+    /// # Errors
+    /// [`GpuUnavailable`], as [`OffscreenGpuContext::new`].
+    pub async fn new(
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> Result<Self, GpuUnavailable> {
+        Ok(Self::on_context(
+            OffscreenGpuContext::new().await?,
             width,
             height,
             format,
-        )
+        ))
     }
 
     /// Creates a surface on an already-requested [`OffscreenGpuContext`].
     ///
     /// Every surface built on one context shares its device, so a process that
     /// needs many surfaces requests a device once instead of once per surface.
+    /// Floating-point targets (`Rgba16Float` / `Rgba32Float`) default to
+    /// [`DEFAULT_HDR_CAPTURE_HEADROOM`] so extended linear Display P3 captures
+    /// preserve HDR highlights above `1.0`; integer targets default to `1.0`.
     #[must_use]
     pub fn on_context(
         gpu: OffscreenGpuContext,
@@ -2920,20 +3569,77 @@ impl OffscreenSurface {
         height: u32,
         format: wgpu::TextureFormat,
     ) -> Self {
-        let handles = gpu.inner.gpu.generation();
+        let generation = gpu.inner.gpu.generation();
+        let headroom = if matches!(
+            format,
+            wgpu::TextureFormat::Rgba16Float | wgpu::TextureFormat::Rgba32Float
+        ) {
+            DEFAULT_HDR_CAPTURE_HEADROOM
+        } else {
+            1.0
+        };
         Self {
             gpu,
-            handles,
+            generation,
             width: width.max(1),
             height: height.max(1),
             format,
+            headroom,
+            output_color: None,
             last_presented: None,
         }
     }
 
+    /// Overrides the display headroom ceiling (`>= 1.0`) reported by this
+    /// offscreen surface during Cherenkov presentation.
     #[must_use]
+    pub const fn with_headroom(mut self, headroom: f32) -> Self {
+        self.headroom = if headroom.is_finite() && headroom > 1.0 {
+            headroom
+        } else {
+            1.0
+        };
+        self
+    }
+
+    /// Overrides the display headroom ceiling (`>= 1.0`) in place.
+    pub const fn set_headroom(&mut self, headroom: f32) {
+        self.headroom = if headroom.is_finite() && headroom > 1.0 {
+            headroom
+        } else {
+            1.0
+        };
+    }
+
+    /// The configured display headroom ceiling for this offscreen surface.
+    #[must_use]
+    pub const fn headroom(&self) -> f32 {
+        self.headroom
+    }
+
+    /// Overrides the colour encoding written by Cherenkov's presentation pass
+    /// (for example `OutputColor::DisplayP3` on an `Rgba8Unorm` capture target).
+    #[must_use]
+    pub const fn with_output_color(mut self, color: OutputColor) -> Self {
+        self.output_color = Some(color);
+        self
+    }
+
+    /// Overrides the colour encoding written by Cherenkov's presentation pass
+    /// in place.
+    pub const fn set_output_color(&mut self, color: OutputColor) {
+        self.output_color = Some(color);
+    }
+
     /// Creates an offscreen surface synchronously, polling the async setup to completion.
-    pub fn new_blocking(width: u32, height: u32, format: wgpu::TextureFormat) -> Self {
+    ///
+    /// # Errors
+    /// [`GpuUnavailable`], as [`OffscreenGpuContext::new`].
+    pub fn new_blocking(
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> Result<Self, GpuUnavailable> {
         pollster::block_on(Self::new(width, height, format))
     }
 
@@ -2944,42 +3650,16 @@ impl OffscreenSurface {
     }
 }
 
-/// The limits a host requests of its wgpu device: the WebGPU defaults with
-/// resolution and alignment taken from the adapter. The engine's raster
-/// pipeline is written against the defaults, so an adapter below them fails
-/// the device request — there is no downlevel limits fallback.
-///
-/// Compute is a device capability, not part of the floor
-/// (`cherenkov_gpu::interop::SharedDevice::has_compute` reports it for the
-/// strategies that can use it), so the compute fields ask for
-/// `min(default, adapter)` — the defaults' nonzero values would fail the
-/// request on an adapter that reports zero compute the pipeline never uses.
+/// The limits a host requests of its wgpu device: the WebGPU defaults clamped
+/// to what the adapter actually supports (including zero compute and zero
+/// storage limits on WebGL2 downlevel adapters), with resolution and alignment
+/// taken from the adapter.
 #[cfg(hydrolysis_gpu_painter)]
 fn device_limits_for(adapter_limits: &wgpu::Limits) -> wgpu::Limits {
-    let defaults = wgpu::Limits::default();
-    wgpu::Limits {
-        max_compute_workgroup_storage_size: defaults
-            .max_compute_workgroup_storage_size
-            .min(adapter_limits.max_compute_workgroup_storage_size),
-        max_compute_invocations_per_workgroup: defaults
-            .max_compute_invocations_per_workgroup
-            .min(adapter_limits.max_compute_invocations_per_workgroup),
-        max_compute_workgroup_size_x: defaults
-            .max_compute_workgroup_size_x
-            .min(adapter_limits.max_compute_workgroup_size_x),
-        max_compute_workgroup_size_y: defaults
-            .max_compute_workgroup_size_y
-            .min(adapter_limits.max_compute_workgroup_size_y),
-        max_compute_workgroup_size_z: defaults
-            .max_compute_workgroup_size_z
-            .min(adapter_limits.max_compute_workgroup_size_z),
-        max_compute_workgroups_per_dimension: defaults
-            .max_compute_workgroups_per_dimension
-            .min(adapter_limits.max_compute_workgroups_per_dimension),
-        ..defaults
-    }
-    .using_resolution(adapter_limits.clone())
-    .using_alignment(adapter_limits.clone())
+    wgpu::Limits::default()
+        .or_worse_values_from(adapter_limits)
+        .using_resolution(adapter_limits.clone())
+        .using_alignment(adapter_limits.clone())
 }
 
 /// The limits a host-provided adapter is asked for.
@@ -3018,24 +3698,22 @@ pub async fn open_engine_device(
     Ok(adapter.request_device(descriptor).await?)
 }
 
-/// Why [`open_engine_device`] could not open the shared device.
+/// Why opening the engine's shared device failed — the
+/// source of [`GpuUnavailable::Device`].
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 #[cfg(hydrolysis_gpu_painter)]
 pub enum OpenDeviceError {
     /// The backend refused the request.
-    #[error("{0}")]
+    #[error(transparent)]
     Request(#[from] wgpu::RequestDeviceError),
     /// The engine's Vulkan creation path failed.
-    #[error("{0}")]
+    #[error(transparent)]
     Engine(#[from] cherenkov::EngineError),
 }
 
 #[cfg(hydrolysis_gpu_painter)]
 impl PresentationSurface for OffscreenSurface {
-    fn adapter(&self) -> &wgpu::Adapter {
-        Self::adapter(self)
-    }
-
     fn device(&self) -> &wgpu::Device {
         Self::device(self)
     }
@@ -3044,8 +3722,8 @@ impl PresentationSurface for OffscreenSurface {
         Self::queue(self)
     }
 
-    fn device_loss(&self) -> &DeviceLoss {
-        Self::device_loss(self)
+    fn generation(&self) -> &GpuGeneration {
+        Self::generation(self)
     }
 
     fn size(&self) -> (u32, u32) {
@@ -3068,39 +3746,40 @@ impl PresentationSurface for OffscreenSurface {
     /// a lost generation is still counted against the recovery budget —
     /// the dead device ends in the explicit unrecoverable error rather
     /// than livelocking the pump.
-    fn ensure_live(&mut self) {
+    fn ensure_live(&mut self) -> Result<(), DeviceLostError> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let gpu = self.gpu.clone();
             let generation = gpu
                 .inner
                 .gpu
-                .ensure_live(|instance| pollster::block_on(gpu.recreate(instance)));
+                .ensure_live(|instance| pollster::block_on(gpu.recreate(instance)))?;
             self.adopt_generation(generation);
         }
         #[cfg(target_arch = "wasm32")]
-        if let Some(dead) = self.gpu.inner.gpu.take_lost() {
+        if let Some(dead) = self.gpu.inner.gpu.take_lost()? {
             let generation = self.gpu.inner.gpu.finish_recovery(
                 &dead,
                 Err("WebGPU device requests are async-only; the offscreen pump \
                      cannot rebuild a lost device"
                     .to_owned()),
-            );
+            )?;
             self.adopt_generation(generation);
         }
+        Ok(())
     }
 }
 
 #[cfg(hydrolysis_gpu_painter)]
 impl SurfaceProvider for OffscreenSurface {
     fn acquire(&mut self) -> Result<SurfaceFrame, SurfaceError> {
-        if self.handles.is_lost() {
+        if self.generation.loss().is_lost() {
             // A dead generation a failed recreation left in place: the
             // surface reports lost so the pump reschedules and the next
             // frame retries the recovery under its budget.
             return Err(SurfaceError::Lost);
         }
-        Ok(Self::acquire(self))
+        Self::acquire(self).map_err(|_| SurfaceError::Lost)
     }
 
     fn present(&mut self, frame: SurfaceFrame) {
@@ -3110,10 +3789,19 @@ impl SurfaceProvider for OffscreenSurface {
     fn format(&self) -> wgpu::TextureFormat {
         Self::format(self)
     }
+
+    fn display_headroom(&self) -> f32 {
+        self.headroom
+    }
+
+    fn output_color(&self) -> OutputColor {
+        self.output_color
+            .unwrap_or_else(|| format_output_color(self.format))
+    }
 }
 
 /// An offscreen Cherenkov surface on the shared engine, for scene-level tests
-/// and exports that mount [`waterui_graphics::draw::Content`] directly instead of driving
+/// and exports that mount [`cherenkov_record::Content`] directly instead of driving
 /// the full view pipeline.
 ///
 /// One `OffscreenSceneSurface` owns a GPU context, the engine shared on that
@@ -3143,32 +3831,15 @@ impl OffscreenSceneSurface {
         /// Creates the host on the adapter `WaterUI` would render an
         /// application on, at `width × height` sRGB pixels.
         ///
-        /// # Panics
-        /// Panics when no usable adapter exists or the engine cannot
-        /// be created — same failure contract as [`OffscreenGpuContext::new`].
         /// Async on wasm32, where the engine surface creation inside awaits
         /// the browser's GPU device.
-        #[must_use]
-        pub fn new(width: u32, height: u32) -> Self {
-            crate::engine::engine_await!(Self::on_context(
-                pollster::block_on(OffscreenGpuContext::new()),
-                width,
-                height,
-            ))
-        }
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    crate::engine::cfg_async_fn! {
-        /// Creates the host on a test context, allowing software
-        /// adapters so CI can run on llvmpipe.
-        #[must_use]
-        pub fn new_for_tests(width: u32, height: u32) -> Self {
-            crate::engine::engine_await!(Self::on_context(
-                OffscreenGpuContext::new_for_tests_blocking(),
-                width,
-                height
-            ))
+        ///
+        /// # Errors
+        /// [`GpuUnavailable`], as [`OffscreenGpuContext::new`], and as
+        /// [`Self::on_context`] when the engine cannot create the surface.
+        pub fn new(width: u32, height: u32) -> Result<Self, GpuUnavailable> {
+            let gpu = pollster::block_on(OffscreenGpuContext::new())?;
+            crate::engine::engine_await!(Self::on_context(gpu, width, height))
         }
     }
 
@@ -3176,35 +3847,38 @@ impl OffscreenSceneSurface {
         /// Creates the host on an already-requested [`OffscreenGpuContext`],
         /// so every surface built on one context shares its device and engine.
         ///
-        /// Async on wasm32, where `shared_engine` and the texture surface
-        /// await the browser's GPU device.
-        #[must_use]
-        pub fn on_context(gpu: OffscreenGpuContext, width: u32, height: u32) -> Self {
+        /// Async on wasm32, where the texture surface awaits the browser's
+        /// GPU device.
+        ///
+        /// # Errors
+        /// [`GpuUnavailable::EngineSurface`] when the context's engine
+        /// cannot create the surface.
+        pub fn on_context(
+            gpu: OffscreenGpuContext,
+            width: u32,
+            height: u32,
+        ) -> Result<Self, GpuUnavailable> {
             let target = OffscreenSurface::on_context(
                 gpu,
                 width,
                 height,
                 wgpu::TextureFormat::Rgba8UnormSrgb,
             );
-            let state = crate::engine::engine_await!(crate::engine::shared_engine_state(
-                target.device_loss().gpu_context().context_id,
-                target.adapter(),
-                target.device_loss().gpu_context().shared_device.clone(),
-            ));
+            let state = Rc::clone(target.generation().engine());
             // The caller drives `engine.render` itself: no host loop exists
             // for the surface to wake.
             let cherenkov = crate::engine::engine_await!(crate::engine::TextureCherenkovSurface::new(
-                std::rc::Rc::clone(&state.engine),
+                &state,
                 target.device(),
-                target.adapter().get_info().backend,
                 (width.max(1), height.max(1)),
                 || {},
-            ));
-            Self {
+            ))
+            .map_err(GpuUnavailable::EngineSurface)?;
+            Ok(Self {
                 target,
                 cherenkov,
                 state,
-            }
+            })
         }
     }
 
@@ -3227,24 +3901,22 @@ impl OffscreenSceneSurface {
     /// row).
     ///
     /// Call after `engine.render(..)`; a call before the engine produces its
-    /// first texture panics through the surface's presentation contract.
+    /// first texture is a contract violation that presents nothing.
     ///
-    /// # Panics
-    /// Panics when the readback fails, and when the GPU device was lost:
-    /// `ensure_live` can rebuild the presentation target but not the
-    /// engine surface and mounts the caller holds through
-    /// [`Self::surface`], so this host reports the loss explicitly instead
-    /// of mixing device generations (water-rs/waterui#2742).
-    #[must_use]
-    pub fn readback_rgba8(&mut self) -> Vec<u8> {
-        assert!(
-            !self.target.device_loss().is_lost(),
-            "hydrolysis offscreen scene surface: the GPU device was lost; the \
-             caller-held engine surface cannot be rebuilt — recreate the \
-             OffscreenSceneSurface on a fresh context"
-        );
+    /// # Errors
+    /// [`ReadbackError`](crate::ReadbackError) when the readback fails, and
+    /// [`ReadbackError::DeviceLost`](crate::ReadbackError::DeviceLost) when
+    /// the GPU device was lost: `ensure_live` can rebuild the presentation
+    /// target but not the engine surface and mounts the caller holds through
+    /// [`Self::surface`], so this host reports the loss instead of mixing
+    /// device generations (water-rs/waterui#2742) — recreate the
+    /// `OffscreenSceneSurface` on a fresh context.
+    pub fn readback_rgba8(&mut self) -> Result<Vec<u8>, crate::readback::ReadbackError> {
+        if let Some(lost) = self.target.device_loss().lost_error() {
+            return Err(lost.into());
+        }
         let (width, height) = self.target.size();
-        let frame = self.target.acquire();
+        let frame = self.target.acquire()?;
         let texture = frame.texture().clone();
         self.cherenkov.present_into(
             self.target.device(),
@@ -3255,20 +3927,363 @@ impl OffscreenSceneSurface {
             1.0,
         );
         crate::readback::readback_texture_rgba8(&self.target, &texture, width, height)
-            .unwrap_or_else(|error| {
-                panic!(
-                    "hydrolysis offscreen scene surface: readback failed: {:#}",
-                    waterui_core::Error::from(error)
-                )
-            })
     }
 }
 
-/// Headless platform window backed by an offscreen texture.
-#[derive(Debug)]
+/// A render target an [`OffscreenWindow`] allocates in physical pixels: the
+/// GPU painter's `OffscreenSurface` texture, or the CPU painter's
+/// framebuffer.
+#[cfg(hydrolysis_cherenkov)]
+pub trait OffscreenTarget: 'static {
+    /// The target's pixel size `(width, height)`.
+    fn size(&self) -> (u32, u32);
+    /// Reallocates the target at a new pixel size.
+    fn resize(&mut self, width: u32, height: u32);
+}
+
 #[cfg(hydrolysis_gpu_painter)]
-pub struct OffscreenWindow {
-    surface: OffscreenSurface,
+impl OffscreenTarget for OffscreenSurface {
+    fn size(&self) -> (u32, u32) {
+        PresentationSurface::size(self)
+    }
+
+    fn resize(&mut self, width: u32, height: u32) {
+        PresentationSurface::resize(self, width, height);
+    }
+}
+
+/// The CPU painter's offscreen target: the engine its frames render on and
+/// the framebuffer size.
+///
+/// The framebuffer surface itself is the renderer's, retained across frames
+/// like the GPU painter's engine texture; each frame resizes it to this size.
+#[cfg(hydrolysis_cpu_painter)]
+#[derive(Debug)]
+pub struct RasterOffscreen {
+    pub(crate) state: Rc<crate::engine::RasterEngineState>,
+    width: u32,
+    height: u32,
+    color_format: HeadlessColorFormat,
+}
+
+#[cfg(hydrolysis_cpu_painter)]
+impl RasterOffscreen {
+    /// A `width` x `height` target on `state`'s engine.
+    pub(crate) fn with_color_format(
+        state: Rc<crate::engine::RasterEngineState>,
+        width: u32,
+        height: u32,
+        color_format: HeadlessColorFormat,
+    ) -> Self {
+        Self {
+            state,
+            width: width.max(1),
+            height: height.max(1),
+            color_format,
+        }
+    }
+
+    pub(crate) const fn color_format(&self) -> HeadlessColorFormat {
+        self.color_format
+    }
+}
+
+#[cfg(hydrolysis_cpu_painter)]
+impl OffscreenTarget for RasterOffscreen {
+    fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    fn resize(&mut self, width: u32, height: u32) {
+        self.width = width.max(1);
+        self.height = height.max(1);
+    }
+}
+
+/// The painter an offscreen host renders with, chosen once per host and
+/// shared by every window it opens.
+///
+/// A build with one painter has one variant. A build with both chooses at
+/// run time, which is why this is a value and not a type parameter: the GPU
+/// when adapter selection finds a usable hardware adapter, the CPU
+/// otherwise ([`Self::select`]).
+#[cfg(all(hydrolysis_cherenkov, not(target_arch = "wasm32")))]
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum OffscreenPainter {
+    /// The GPU painter, on a device every window of the host shares.
+    #[cfg(hydrolysis_gpu_painter)]
+    Gpu(OffscreenGpuContext),
+    /// The CPU painter, on an engine every window of the host shares.
+    #[cfg(hydrolysis_cpu_painter)]
+    Cpu(Rc<crate::engine::RasterEngineState>),
+}
+
+/// The painter [`OffscreenPainter::select`] chose cannot render on this
+/// host. The host cannot show anything: an offscreen runtime does not start.
+#[cfg(all(hydrolysis_cherenkov, not(target_arch = "wasm32")))]
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum PainterUnavailable {
+    /// The GPU painter was chosen and the host has no GPU it can render on.
+    #[cfg(hydrolysis_gpu_painter)]
+    #[error(transparent)]
+    Gpu(#[from] GpuUnavailable),
+    /// The CPU painter was chosen and its engine could not start its render
+    /// thread or worker pool.
+    #[cfg(hydrolysis_cpu_painter)]
+    #[error("the Cherenkov CPU engine could not start")]
+    Cpu(#[source] cherenkov::EngineError),
+    /// The window's software presentation surface could not be created.
+    #[cfg(hydrolysis_software_surface)]
+    #[error("failed to create the window's software presentation surface: {0}")]
+    SoftwareSurface(String),
+}
+
+/// Desktop software presentation surface backed by `softbuffer`, presenting
+/// `cherenkov-cpu` frames to any window implementing
+/// `raw-window-handle`'s display and window handle traits.
+#[cfg(hydrolysis_software_surface)]
+pub struct SoftwareWindowSurface<
+    D: raw_window_handle::HasDisplayHandle,
+    W: raw_window_handle::HasWindowHandle,
+> {
+    pub(crate) state: std::rc::Rc<crate::engine::RasterEngineState>,
+    surface: softbuffer::Surface<D, W>,
+    _context: softbuffer::Context<D>,
+    size: (u32, u32),
+}
+
+#[cfg(hydrolysis_software_surface)]
+impl<D: raw_window_handle::HasDisplayHandle, W: raw_window_handle::HasWindowHandle> core::fmt::Debug
+    for SoftwareWindowSurface<D, W>
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SoftwareWindowSurface")
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(hydrolysis_software_surface)]
+impl<D: raw_window_handle::HasDisplayHandle, W: raw_window_handle::HasWindowHandle>
+    SoftwareWindowSurface<D, W>
+{
+    /// Opens a `softbuffer` presentation surface for `(display, window)` on
+    /// `state`'s `cherenkov-cpu` engine.
+    ///
+    /// # Errors
+    /// [`PainterUnavailable::SoftwareSurface`] when the platform software
+    /// context or window surface cannot be created.
+    pub fn new(
+        display: D,
+        window: W,
+        state: std::rc::Rc<crate::engine::RasterEngineState>,
+        initial_size: (u32, u32),
+    ) -> Result<Self, PainterUnavailable> {
+        let context = softbuffer::Context::new(display)
+            .map_err(|error| PainterUnavailable::SoftwareSurface(error.to_string()))?;
+        let surface = softbuffer::Surface::new(&context, window)
+            .map_err(|error| PainterUnavailable::SoftwareSurface(error.to_string()))?;
+        Ok(Self {
+            state,
+            surface,
+            _context: context,
+            size: (initial_size.0.max(1), initial_size.1.max(1)),
+        })
+    }
+
+    /// Updates the physical pixel size `(width, height)` for the next
+    /// presented frame.
+    pub const fn resize(&mut self, width: u32, height: u32) {
+        self.size = (
+            if width == 0 { 1 } else { width },
+            if height == 0 { 1 } else { height },
+        );
+    }
+
+    /// Renders the current `renderer` scene on `cherenkov-cpu` and presents
+    /// the resulting `0x00RRGGBB` sRGB buffer, invoking `before_present`
+    /// right before presenting to the window system.
+    ///
+    /// # Errors
+    /// Returns [`crate::runner::window::FrameFailure`] when buffer resize,
+    /// acquisition, rendering, or presentation fails.
+    pub(crate) fn present_frame(
+        &mut self,
+        renderer: &mut crate::renderer::HydrolysisRenderer<crate::text::ParleyEngine>,
+        clear_color: peniko::Color,
+        display_scale: f64,
+        before_present: impl FnOnce(),
+    ) -> Result<crate::runner::window::SurfaceRenderResult, crate::runner::window::FrameFailure>
+    {
+        let (width, height) = self.size;
+        let nz_width = std::num::NonZeroU32::new(width.max(1)).expect("clamped width is non-zero");
+        let nz_height =
+            std::num::NonZeroU32::new(height.max(1)).expect("clamped height is non-zero");
+        let acquire_started_at = std::time::Instant::now();
+        self.surface.resize(nz_width, nz_height).map_err(|error| {
+            tracing::warn!(%error, "hydrolysis software window surface resize failed");
+            crate::runner::window::FrameFailure::Skipped(SurfaceError::Outdated)
+        })?;
+        let mut buffer = self.surface.buffer_mut().map_err(|error| {
+            tracing::warn!(%error, "hydrolysis software window buffer acquire failed");
+            crate::runner::window::FrameFailure::Skipped(SurfaceError::Outdated)
+        })?;
+        let acquire = acquire_started_at.elapsed();
+
+        let render_started_at = std::time::Instant::now();
+        renderer.render_raster_0rgb_into(
+            &self.state,
+            crate::renderer::FrameGeometry {
+                display_scale,
+                width: nz_width.get(),
+                height: nz_height.get(),
+                base_color: crate::renderer::working_color(clear_color),
+            },
+            &mut buffer,
+        )?;
+        let render = render_started_at.elapsed();
+
+        let present_started_at = std::time::Instant::now();
+        before_present();
+        buffer.present().map_err(|error| {
+            tracing::warn!(%error, "hydrolysis software window buffer present failed");
+            crate::runner::window::FrameFailure::Skipped(SurfaceError::Outdated)
+        })?;
+        let present = present_started_at.elapsed();
+
+        Ok(crate::runner::window::SurfaceRenderResult::window_presented(acquire, render, present))
+    }
+}
+
+#[cfg(all(hydrolysis_cherenkov, not(target_arch = "wasm32")))]
+impl OffscreenPainter {
+    /// Selects the painter for this host, opens its engine and logs the
+    /// choice. Like a GPU generation's engine, the CPU engine is created
+    /// here, when the painter is chosen, and owned by the painter.
+    ///
+    /// A GPU-only build opens the adapter `WaterUI` would render an
+    /// application on; a CPU-only build starts the CPU engine. A build with
+    /// both renders on the GPU when a hardware adapter qualifies and on the
+    /// CPU otherwise — a software wgpu adapter is never chosen over the CPU
+    /// painter. Setting `WATER_HYDROLYSIS_FORCE_FALLBACK_ADAPTER` renders as
+    /// a host without a hardware GPU does: a GPU-only build takes a software
+    /// adapter, a build with both takes the CPU painter.
+    ///
+    /// # Errors
+    /// `PainterUnavailable::Gpu` when the GPU painter was chosen and the
+    /// host has no eligible adapter, the adapter refuses the device, or the
+    /// engine cannot be created on it; `PainterUnavailable::Cpu` when the
+    /// CPU painter was chosen and its engine cannot start. Each variant
+    /// exists only in builds with its painter.
+    pub fn select() -> Result<Self, PainterUnavailable> {
+        #[cfg(hydrolysis_gpu_painter)]
+        let without_hardware_gpu = should_force_fallback_adapter();
+        #[cfg(not(hydrolysis_gpu_painter))]
+        let without_hardware_gpu = true;
+        Self::select_with(without_hardware_gpu)
+    }
+
+    /// [`Self::select`] for a test host, which cannot run without a painter.
+    ///
+    /// # Panics
+    /// Panics naming the [`PainterUnavailable`] when the chosen painter
+    /// cannot open.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn for_tests() -> Self {
+        Self::select().unwrap_or_else(|error| panic!("hydrolysis test host: {error}"))
+    }
+
+    /// [`Self::select`] on a host that reports `without_hardware_gpu`: the
+    /// selection seam the environment flag drives, and tests drive directly.
+    pub(crate) fn select_with(without_hardware_gpu: bool) -> Result<Self, PainterUnavailable> {
+        #[cfg(hydrolysis_both_painters)]
+        {
+            let backends = hydrolysis_backends();
+            let instance = wgpu::Instance::new(hydrolysis_instance_descriptor(backends));
+            let context = "hydrolysis offscreen painter";
+            let (adapter, inspected) =
+                pollster::block_on(probe_hardware_adapter(&instance, context, backends));
+            if let Some(adapter) = adapter.filter(|_| !without_hardware_gpu) {
+                log_selected_adapter(context, &adapter);
+                tracing::info!(target: "hydrolysis::gpu", "offscreen painter: GPU");
+                return Ok(Self::Gpu(pollster::block_on(
+                    OffscreenGpuContext::on_adapter(
+                        context,
+                        &instance,
+                        &adapter,
+                        backends,
+                        cherenkov_gpu::GpuConfig::default(),
+                    ),
+                )?));
+            }
+            tracing::info!(
+                target: "hydrolysis::gpu",
+                without_hardware_gpu,
+                inspected = %inspected.join("; "),
+                "offscreen painter: CPU, no hardware adapter selected"
+            );
+            Self::open_cpu()
+        }
+        #[cfg(all(hydrolysis_gpu_painter, not(hydrolysis_both_painters)))]
+        {
+            let _ = without_hardware_gpu;
+            tracing::info!(target: "hydrolysis::gpu", "offscreen painter: GPU");
+            Ok(Self::Gpu(pollster::block_on(OffscreenGpuContext::new())?))
+        }
+        #[cfg(all(hydrolysis_cpu_painter, not(hydrolysis_both_painters)))]
+        {
+            let _ = without_hardware_gpu;
+            tracing::info!(target: "hydrolysis::gpu", "offscreen painter: CPU");
+            Self::open_cpu()
+        }
+    }
+
+    /// The CPU painter on an engine of its own.
+    ///
+    /// # Errors
+    /// [`PainterUnavailable::Cpu`] when the engine cannot start.
+    #[cfg(hydrolysis_cpu_painter)]
+    pub(crate) fn open_cpu() -> Result<Self, PainterUnavailable> {
+        crate::engine::RasterEngineState::new()
+            .map(Self::Cpu)
+            .map_err(PainterUnavailable::Cpu)
+    }
+
+    /// Lets the painter release everything dropped since the last call —
+    /// the GPU device's destruction queue (`OffscreenGpuContext::reclaim`);
+    /// the CPU engine frees as it drops.
+    #[cfg_attr(
+        not(hydrolysis_gpu_painter),
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "the GPU variant's reclaim is not const; a CPU-only build has only the no-op arm"
+        )
+    )]
+    pub fn reclaim(&self) {
+        match self {
+            #[cfg(hydrolysis_gpu_painter)]
+            Self::Gpu(gpu) => gpu.reclaim(),
+            #[cfg(hydrolysis_cpu_painter)]
+            Self::Cpu(_) => {}
+        }
+    }
+}
+
+#[cfg(all(hydrolysis_gpu_painter, not(target_arch = "wasm32")))]
+impl From<OffscreenGpuContext> for OffscreenPainter {
+    fn from(gpu: OffscreenGpuContext) -> Self {
+        Self::Gpu(gpu)
+    }
+}
+
+/// Headless platform window backed by an offscreen render target `S`.
+#[derive(Debug)]
+#[cfg(hydrolysis_cherenkov)]
+pub struct OffscreenWindow<S> {
+    surface: S,
     scale_factor: f64,
     /// Last applied (min, max) content-size limits, recorded so tests can
     /// assert what the runner derived; offscreen surfaces have no real window
@@ -3280,34 +4295,7 @@ pub struct OffscreenWindow {
 }
 
 #[cfg(hydrolysis_gpu_painter)]
-impl OffscreenWindow {
-    #[must_use]
-    /// Creates an offscreen surface synchronously.
-    pub fn new(width: u32, height: u32, format: wgpu::TextureFormat) -> Self {
-        Self {
-            surface: OffscreenSurface::new_blocking(width, height, format),
-            scale_factor: 1.0,
-            size_limits: None,
-        }
-    }
-
-    /// Creates an offscreen window for `WaterUI` test hosts.
-    ///
-    /// This keeps production adapter selection strict while allowing
-    /// `waterui-testing` to run on software adapters in CI.
-    /// Requests a device of its own; a caller that builds several windows
-    /// should request one [`OffscreenGpuContext`] and use [`Self::on_context`].
-    #[cfg(any(test, feature = "testing"))]
-    #[must_use]
-    pub fn new_for_tests(width: u32, height: u32, format: wgpu::TextureFormat) -> Self {
-        Self::on_context(
-            OffscreenGpuContext::new_for_tests_blocking(),
-            width,
-            height,
-            format,
-        )
-    }
-
+impl OffscreenWindow<OffscreenSurface> {
     /// Creates a window on an already-requested [`OffscreenGpuContext`], so
     /// every window built on that context shares its device.
     #[must_use]
@@ -3317,8 +4305,17 @@ impl OffscreenWindow {
         height: u32,
         format: wgpu::TextureFormat,
     ) -> Self {
+        Self::new(OffscreenSurface::on_context(gpu, width, height, format))
+    }
+}
+
+#[cfg(hydrolysis_cherenkov)]
+impl<S: OffscreenTarget> OffscreenWindow<S> {
+    /// Creates a window over `surface` at scale factor 1.
+    #[must_use]
+    pub const fn new(surface: S) -> Self {
         Self {
-            surface: OffscreenSurface::on_context(gpu, width, height, format),
+            surface,
             scale_factor: 1.0,
             size_limits: None,
         }
@@ -3332,13 +4329,16 @@ impl OffscreenWindow {
     /// Sets the physical-pixels-per-logical-pixel ratio, reallocating the
     /// surface to match. See [`Self::with_scale_factor`].
     ///
-    /// # Panics
-    /// Panics when `scale_factor` is not finite and positive.
+    /// A `scale_factor` that is not finite and positive is a contract
+    /// violation by the caller: it is reported and the window keeps its
+    /// previous scale factor.
     pub fn set_scale_factor(&mut self, scale_factor: f64) {
-        assert!(
-            scale_factor.is_finite() && scale_factor > 0.0,
-            "offscreen scale factor must be finite and positive, got {scale_factor}"
-        );
+        if !(scale_factor.is_finite() && scale_factor > 0.0) {
+            contract_violation!(
+                "offscreen scale factor must be finite and positive, got {scale_factor}; the window keeps its scale factor"
+            );
+            return;
+        }
         let logical_width = f64::from(self.surface.size().0) / self.scale_factor;
         let logical_height = f64::from(self.surface.size().1) / self.scale_factor;
         self.scale_factor = scale_factor;
@@ -3348,14 +4348,10 @@ impl OffscreenWindow {
     /// Sets the scale factor, consuming and returning the window. See
     /// [`Self::set_scale_factor`].
     ///
-    /// # Panics
-    /// Panics when `scale_factor` is not finite and positive.
+    /// A `scale_factor` that is not finite and positive is reported and
+    /// ignored, as in [`Self::set_scale_factor`].
     #[must_use]
     pub fn with_scale_factor(mut self, scale_factor: f64) -> Self {
-        assert!(
-            scale_factor.is_finite() && scale_factor > 0.0,
-            "offscreen scale factor must be finite and positive, got {scale_factor}"
-        );
         self.set_scale_factor(scale_factor);
         self
     }
@@ -3367,13 +4363,13 @@ impl OffscreenWindow {
     }
 
     #[must_use]
-    /// The underlying [`OffscreenSurface`].
-    pub const fn surface_ref(&self) -> &OffscreenSurface {
+    /// The underlying render target.
+    pub const fn surface_ref(&self) -> &S {
         &self.surface
     }
 
-    /// The offscreen presentation attachment the window renders into.
-    pub const fn surface(&mut self) -> &mut OffscreenSurface {
+    /// The offscreen render target the window renders into.
+    pub const fn surface(&mut self) -> &mut S {
         &mut self.surface
     }
 
@@ -3389,19 +4385,19 @@ impl OffscreenWindow {
     }
 }
 
-#[cfg(hydrolysis_gpu_painter)]
-impl PlatformWindow for OffscreenWindow {
+#[cfg(hydrolysis_cherenkov)]
+impl<S: OffscreenTarget> PlatformWindow for OffscreenWindow<S> {
     fn content_size(&self) -> (u32, u32) {
         // An offscreen window is exactly its render target.
         self.surface.size()
     }
 
     /// Applies the window's declarative properties to the platform window.
-    fn apply_properties(&mut self, window: &WuiWindow) {
-        if window.state.snapshot() == WindowState::Closed {
+    fn apply_properties<C, T>(&mut self, window: &WuiWindow<C, T>) {
+        if window.state().snapshot() == WindowState::Closed {
             return;
         }
-        let frame = validated_window_frame(window.frame.snapshot());
+        let frame = validated_window_frame(window.frame().snapshot());
         // `frame` is in logical units; the surface is allocated in physical
         // pixels, so the scale factor has to be applied here or a HiDPI window
         // would rasterize at one physical pixel per logical pixel.
@@ -3450,6 +4446,12 @@ impl PlatformWindow for OffscreenWindow {
         Some(TouchScrollConfig::for_platform(ScrollPlatform::native()))
     }
 
+    /// An offscreen surface has no pointer device or user settings, so it
+    /// reports the data defaults of the system it is compiled for.
+    fn input_conventions(&self) -> InputConventions {
+        InputConventions::for_platform(ScrollPlatform::native())
+    }
+
     /// Pushes the focused text input's state to the platform IME.
     fn sync_text_input_state(&mut self, _state: Option<TextInputState>) {}
 
@@ -3457,140 +4459,141 @@ impl PlatformWindow for OffscreenWindow {
     fn set_cursor_style(&mut self, _style: CursorStyle) {}
 }
 
-#[cfg(hydrolysis_gpu_painter)]
-impl GpuSurfaceWindow for OffscreenWindow {
-    /// The GPU surface this window presents into.
-    type Presentation = OffscreenSurface;
-    fn surface(&mut self) -> &mut OffscreenSurface {
+#[cfg(hydrolysis_cherenkov)]
+impl<S> PaintedWindow for OffscreenWindow<S>
+where
+    S: OffscreenTarget + crate::runner::window::PaintedFrame,
+{
+    /// The offscreen target this window renders into.
+    type Presentation = S;
+    fn surface(&mut self) -> &mut S {
         &mut self.surface
     }
 }
 
 #[cfg(all(target_arch = "wasm32", feature = "web"))]
-mod web_impl;
+pub mod web_impl;
 
 #[cfg(all(target_arch = "wasm32", feature = "web"))]
 pub mod web_appearance;
 
-#[cfg(hydrolysis_wayland_platform)]
-mod wayland_blur;
+#[cfg(all(target_arch = "wasm32", feature = "web"))]
+pub mod web_locale;
 
-#[cfg(all(hydrolysis_winit, target_os = "macos"))]
-mod macos_display_link;
+#[cfg(hydrolysis_appkit)]
+pub mod macos_blur_behind;
 
-#[cfg(all(hydrolysis_winit, target_os = "macos"))]
-mod macos_display_moves;
-
-#[cfg(all(hydrolysis_winit, target_os = "macos"))]
-mod macos_blur_behind;
-
-#[cfg(all(hydrolysis_winit, target_os = "macos"))]
-pub mod macos_appearance;
+#[cfg(hydrolysis_linux)]
+mod linux_surface;
+#[cfg(hydrolysis_linux)]
+pub use linux_surface::{LinuxPainter, LinuxPresentation, LinuxSurfaceHandle};
 
 // Compiled under `test` on every host: the module's pure mapping seam is
 // covered off-device, while the zbus client inside stays Linux-gated.
-#[cfg(any(all(hydrolysis_winit, target_os = "linux"), test))]
+#[cfg(any(all(hydrolysis_linux, target_os = "linux"), test))]
 pub mod linux_appearance;
 
-#[cfg(all(hydrolysis_winit, any(target_os = "macos", target_os = "windows")))]
+// Compiled under `test` on every host: the portal locale parser is covered
+// off-device, while the zbus client inside stays Linux-gated.
+#[cfg(any(all(hydrolysis_linux, target_os = "linux"), test))]
+pub mod linux_locale;
+
+#[cfg(hydrolysis_win32)]
+#[cfg(feature = "menu")]
 pub mod native_menu_bar;
 
-#[cfg(hydrolysis_winit)]
-mod winit_impl {
-    use std::rc::Rc;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+/// The GPU device chain a windowed host renders on, shared by
+/// every window of the process: the desktop hosts and iOS.
+#[cfg(any(hydrolysis_apple, hydrolysis_linux, hydrolysis_win32))]
+#[cfg(hydrolysis_gpu_painter)]
+#[derive(Clone, Debug)]
+pub struct EngineGpuContext {
+    /// The live device generation and its loss budget; every surface
+    /// on the context adopts a clone of the generation, and this
+    /// swaps it after a loss (water-rs/waterui#2742). The generation
+    /// owns the engine, so the context lives on the main thread.
+    pub(crate) gpu: std::rc::Rc<RecoverableGpu>,
+    /// The backend tier the context was created on — a lost device's
+    /// recreation re-runs the adapter pick on the live instance.
+    backends: wgpu::Backends,
+    /// The host step every error of this context names.
+    context: &'static str,
+}
 
-    use nami::Signal;
-    use waterui::window::{UserAttention, WindowLevel, WindowState};
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use winit::{
-        dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize},
-        event::{
-            ElementState, Ime, MouseButton, MouseScrollDelta, TouchPhase as WinitTouchPhase,
-            WindowEvent,
-        },
-        keyboard::{Key, ModifiersState, PhysicalKey},
-        window::{
-            Cursor as WinitCursor, CursorIcon, Fullscreen, ImePurpose, Window as NativeWindow,
-            WindowId,
-        },
-    };
-
-    use super::{
-        CursorStyle, DeviceLoss, GpuSurfaceWindow, InputEvent, KeyCode, KeyState, Modifiers,
-        PlatformWindow, PointerButton, PointerKind, RedrawHandle, TextInputPurpose, TextInputState,
-        TouchPhase, TouchScrollConfig, enabled_window_buttons, validated_window_frame,
-    };
-    #[cfg(not(target_os = "macos"))]
-    use super::{SurfaceError, SurfaceFrame, SurfaceProvider, reclaim_device};
-
-    #[derive(Clone, Debug)]
-    pub struct WinitGpuContext {
-        /// The live device generation and its loss budget; every surface
-        /// on the context adopts a clone of its `DeviceLoss`, and this
-        /// swaps it after a loss (water-rs/waterui#2742).
-        gpu: Arc<super::RecoverableGpu>,
-        /// The adapter-selection contract and backend tier the context
-        /// was created on — a lost device's recreation re-runs them on
-        /// the live instance.
-        selection: super::AdapterSelection,
+#[cfg(any(hydrolysis_apple, hydrolysis_linux, hydrolysis_win32))]
+#[cfg(hydrolysis_gpu_painter)]
+impl EngineGpuContext {
+    /// Opens the GPU device behind `instance`/`adapter` on the engine's
+    /// required limits and features and gives it a context identity —
+    /// the shared tail of every window's construction, whether a
+    /// `wgpu::Surface` was created alongside (host-acquired) or the
+    /// engine presents instead (Apple). `backends` records the tier for
+    /// the recreation a later device loss runs; `context` names the host
+    /// step in every error.
+    ///
+    /// # Errors
+    /// [`GpuUnavailable`] when the adapter refuses the device or the
+    /// engine cannot start on it.
+    pub(crate) async fn open(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
         backends: wgpu::Backends,
+        context: &'static str,
+    ) -> Result<Self, GpuUnavailable> {
+        let generation = Self::open_on(&instance, &adapter, context).await?;
+        Ok(Self {
+            gpu: std::rc::Rc::new(RecoverableGpu::new(generation)),
+            backends,
+            context,
+        })
     }
 
-    impl WinitGpuContext {
-        /// Opens the GPU device behind `instance`/`adapter` on the engine's
-        /// required limits and features and gives it a context identity —
-        /// the shared tail of every `WinitSurface` construction, whether a
-        /// `wgpu::Surface` was created alongside (host-acquired) or the
-        /// engine presents instead (macOS). `selection`/`backends` record
-        /// the request's own contract for the recreation a later device
-        /// loss runs.
-        ///
-        /// # Panics
-        /// Panics when the device request fails — the same failure contract
-        /// as the windowed surface that constructs it.
-        async fn open(
-            instance: wgpu::Instance,
-            adapter: wgpu::Adapter,
-            selection: super::AdapterSelection,
-            backends: wgpu::Backends,
-        ) -> Self {
-            let generation = Self::open_on(&instance, &adapter)
-                .await
-                .expect("hydrolysis winit surface: failed to request device");
-            Self {
-                gpu: Arc::new(super::RecoverableGpu::new(generation)),
-                selection,
-                backends,
-            }
-        }
+    /// Requests the production adapter with no compatible surface — the
+    /// engine presents Apple windows itself, so no `wgpu::Surface` exists to
+    /// pick the adapter by — and opens the device on it. `context` names the
+    /// requester in the adapter log and in every error.
+    ///
+    /// # Errors
+    /// [`GpuUnavailable`] when the host has no usable adapter or the
+    /// adapter refuses the device.
+    #[cfg(any(target_vendor = "apple", target_os = "windows"))]
+    pub(crate) async fn request(context: &'static str) -> Result<Self, GpuUnavailable> {
+        let (instance, adapter, backends) = request_instance_and_adapter(context).await?;
+        Self::open(instance, adapter, backends, context).await
+    }
 
-        /// Opens a device generation on `adapter` over `instance` — the
-        /// shared tail of the first request and of a lost device's
-        /// recreation.
-        async fn open_on(
-            instance: &wgpu::Instance,
-            adapter: &wgpu::Adapter,
-        ) -> Result<DeviceLoss, super::OpenDeviceError> {
-            let required_limits = super::required_device_limits(adapter);
-            let required_features = crate::platform::required_media_features(adapter.features())
-                | (adapter.features()
-                    & (wgpu::Features::PIPELINE_CACHE | wgpu::Features::PASSTHROUGH_SHADERS));
-            let (device, queue) = super::open_engine_device(
-                adapter,
-                &wgpu::DeviceDescriptor {
-                    label: Some("hydrolysis-winit-device"),
-                    required_features,
-                    required_limits,
-                    memory_hints: cherenkov_gpu::interop::memory_hints(adapter.get_info().backend),
-                    experimental_features: wgpu::ExperimentalFeatures::default(),
-                    trace: wgpu::Trace::default(),
-                },
-            )
-            .await?;
-            let context_id = super::next_gpu_context_id();
-            Ok(DeviceLoss::observe(
+    /// Opens a device generation on `adapter` over `instance`, with its
+    /// engine — the shared tail of the first request and of a lost
+    /// device's recreation.
+    async fn open_on(
+        instance: &wgpu::Instance,
+        adapter: &wgpu::Adapter,
+        context: &'static str,
+    ) -> Result<GpuGeneration, GpuUnavailable> {
+        let required_limits = required_device_limits(adapter);
+        let required_features = required_media_features(adapter)?
+            | (adapter.features()
+                & (wgpu::Features::PIPELINE_CACHE | wgpu::Features::PASSTHROUGH_SHADERS));
+        let (device, queue) = open_engine_device(
+            adapter,
+            &wgpu::DeviceDescriptor {
+                label: Some("hydrolysis-engine-device"),
+                required_features,
+                required_limits,
+                memory_hints: cherenkov_gpu::interop::memory_hints(adapter.get_info().backend),
+                experimental_features: wgpu::ExperimentalFeatures::default(),
+                trace: wgpu::Trace::default(),
+            },
+        )
+        .await
+        .map_err(|source| GpuUnavailable::Device {
+            context,
+            adapter: adapter.get_info().name,
+            source,
+        })?;
+        let context_id = next_gpu_context_id();
+        GpuGeneration::open(
+            DeviceLoss::observe(
                 cherenkov_gpu::interop::SharedDevice {
                     instance: instance.clone(),
                     adapter: adapter.clone(),
@@ -3598,3366 +4601,41 @@ mod winit_impl {
                     queue,
                 },
                 context_id,
-            ))
-        }
-
-        /// Re-runs the context's adapter pick and device open on
-        /// `instance` — the lost generation's own — so a recreated device
-        /// keeps the surfaces and engine resources the chain already
-        /// holds (water-rs/waterui#2742).
-        async fn recreate(
-            &self,
-            instance: &wgpu::Instance,
-            compatible_surface: Option<&wgpu::Surface<'_>>,
-        ) -> Result<DeviceLoss, String> {
-            let (adapter, inspected) = super::probe_adapters(
-                instance,
-                compatible_surface,
-                "hydrolysis winit surface",
-                self.selection,
-                self.backends,
-            )
-            .await;
-            let adapter = adapter.ok_or_else(|| {
-                format!(
-                    "no surface-compatible adapter on the live instance \
-                     (inspected: {})",
-                    inspected.join("; ")
-                )
-            })?;
-            Self::open_on(instance, &adapter)
-                .await
-                .map_err(|error| error.to_string())
-        }
-    }
-
-    /// The window's presentation state. On macOS the window is
-    /// engine-presented (water-rs/waterui#2223): no `wgpu::Surface` exists
-    /// on the winit view, and the struct owns the lazy typed engine window.
-    pub struct WinitSurface {
-        /// The host's swapchain: absent on macOS, where the engine's
-        /// `cherenkov_gpu::WindowTarget` presents the frame itself.
-        #[cfg(not(target_os = "macos"))]
-        surface: wgpu::Surface<'static>,
-        gpu: WinitGpuContext,
-        /// The device generation this surface renders on — a clone of the
-        /// context's live generation, adopted in `ensure_live`
-        /// (water-rs/waterui#2742).
-        handles: DeviceLoss,
-        /// Whether the window composites with what lies behind it —
-        /// kept on host-acquired platforms so a rebuilt generation's
-        /// output renegotiation keeps the same answer.
-        #[cfg(not(target_os = "macos"))]
-        transparent: bool,
-        #[cfg(not(target_os = "macos"))]
-        config: wgpu::SurfaceConfiguration,
-        /// The negotiated output the swapchain was configured by — the
-        /// engine's `select_output` result, with the reported headroom
-        /// sampled at negotiation (#2445).
-        #[cfg(not(target_os = "macos"))]
-        selection: cherenkov_gpu::interop::OutputSelection,
-        #[cfg(not(target_os = "macos"))]
-        content_range: cherenkov_gpu::interop::ColorRange,
-        /// The window this surface presents into. A host-presented surface
-        /// asks it for the platform's next-frame pacing
-        /// (`pre_present_notify`), which on Wayland requests the frame
-        /// callback a compositor withholds from a hidden surface; on macOS
-        /// the engine's `WindowTarget` presents on it.
-        window: Arc<NativeWindow>,
-        /// The pixel size reported to the pump; the engine surface resizes
-        /// to it through `cherenkov::Surface::resize`.
-        #[cfg(target_os = "macos")]
-        size: (u32, u32),
-        /// Whether the window composites with what lies behind it: the
-        /// engine target is created transparent or opaque to match, and is
-        /// recreated when the window's background switches.
-        #[cfg(target_os = "macos")]
-        transparent: bool,
-        /// Set by the `NSWindowDidChangeScreenNotification` observer when
-        /// the window crosses displays; the next render frame announces it
-        /// through `cherenkov::Surface::display_moved` exactly once.
-        #[cfg(target_os = "macos")]
-        display_moved: std::rc::Rc<std::cell::Cell<bool>>,
-        /// The typed Cherenkov engine target, created on the first render.
-        #[cfg(target_os = "macos")]
-        engine_window: Option<
-            crate::renderer::CherenkovWindow<
-                crate::engine::WindowCherenkovSurface,
-                crate::text::ParleyEngine,
-            >,
-        >,
-        /// The screen-change observer that sets `display_moved`;
-        /// unregisters itself on drop.
-        #[cfg(target_os = "macos")]
-        _screen_observer: super::macos_display_moves::DisplayMoves,
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    impl core::fmt::Debug for WinitSurface {
-        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            f.debug_struct("WinitSurface")
-                .field("config", &self.config)
-                .finish_non_exhaustive()
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    impl core::fmt::Debug for WinitSurface {
-        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            f.debug_struct("WinitSurface")
-                .field("size", &self.size)
-                .finish_non_exhaustive()
-        }
-    }
-
-    impl WinitSurface {
-        /// The frame's render inputs and the engine target it presents
-        /// through. Taking the target consumes a pending display move, so
-        /// the engine hears of each move exactly once.
-        #[cfg(target_os = "macos")]
-        pub(crate) fn render_targets(
-            &mut self,
-            display_scale: f64,
-            base_color: waterui_graphics::draw::WorkingColor,
-        ) -> (
-            crate::renderer::FrameRenderTarget<'_>,
-            super::EngineWindowTarget<'_>,
-        ) {
-            let context = self.handles.gpu_context();
-            (
-                crate::renderer::FrameRenderTarget {
-                    adapter: &context.shared_device.adapter,
-                    device: &context.shared_device.device,
-                    device_loss: self.handles.clone(),
-                    gpu_context_id: context.context_id,
-                    shared_device: context.shared_device.clone(),
-                    display_scale,
-                    width: self.size.0,
-                    height: self.size.1,
-                    base_color,
-                },
-                super::EngineWindowTarget {
-                    window: &self.window,
-                    window_slot: &mut self.engine_window,
-                    transparent: self.transparent,
-                    display_moved: self.display_moved.replace(false),
-                },
-            )
-        }
-
-        /// The X11 presentation defect a transparent window hits on an old
-        /// Mesa software rasterizer: the WSI's `x11_present_to_x11_sw` sent
-        /// its `xcb_put_image` at a hardcoded depth of 24, which the X
-        /// server rejects with `BadMatch` for a depth-32 window — and the
-        /// driver discards the reply, so `present` reports success while
-        /// the window never updates. Fixed by Mesa commit 1e849b12
-        /// ("vk/wsi/x11/sw: use swapchain depth for putimage"), released in
-        /// Mesa 24.1. Returns the failure message naming the cause when
-        /// `adapter_info` is that stack; `None` otherwise.
-        ///
-        /// The gate is the version alone: only a software rasterizer
-        /// (`DeviceType::Cpu`, which is how Vulkan reports llvmpipe and
-        /// lavapipe) presents through the software X11 WSI path at all, and
-        /// it takes it on every X11 server it drives — with DRI3 it would
-        /// take the shared-pixmap path instead, but a hardware Mesa driver
-        /// already answers `DeviceType` differently, so a version check on
-        /// the software adapter cannot misfire against hardware.
-        #[cfg(any(test, not(target_os = "macos")))]
-        fn mesa_x11_transparency_blocker(adapter_info: &wgpu::AdapterInfo) -> Option<String> {
-            if adapter_info.device_type != wgpu::DeviceType::Cpu {
-                return None;
-            }
-            let (major, minor, patch) = Self::mesa_driver_version(&adapter_info.driver_info)?;
-            ((major, minor) < (24, 1)).then(|| {
-                format!(
-                    "Mesa {major}.{minor}.{patch} software WSI presents \
-                     depth-32 X11 windows at depth 24 and the server rejects \
-                     every frame (fixed in Mesa 24.1, commit 1e849b12); \
-                     upgrade Mesa"
-                )
-            })
-        }
-
-        /// The Mesa version `driver_info` announces, e.g. "Mesa
-        /// 23.2.1-1ubuntu2". `None` for a non-Mesa driver or an
-        /// unrecognizable string — an unversioned Mesa build is not proven
-        /// broken, so it is not blocked.
-        #[cfg(any(test, not(target_os = "macos")))]
-        fn mesa_driver_version(driver_info: &str) -> Option<(u32, u32, u32)> {
-            let version = &driver_info[driver_info.find("Mesa ")? + "Mesa ".len()..];
-            let mut parts = version
-                .split(|c: char| c != '.' && !c.is_ascii_digit())
-                .next()?
-                .split('.');
-            let major = parts.next()?.parse().ok()?;
-            let minor = parts.next().map_or(0, |p| p.parse().unwrap_or(0));
-            let patch = parts.next().map_or(0, |p| p.parse().unwrap_or(0));
-            Some((major, minor, patch))
-        }
-
-        /// Whether the realized winit window lives on an X11 connection —
-        /// the only display path the Mesa software-WSI defect can hit. A
-        /// window whose handle is not `Xcb`/`Xlib` (Wayland, `AppKit`,
-        /// Windows, an unrecognized or missing handle) is not blocked.
-        #[cfg(not(target_os = "macos"))]
-        fn window_is_x11(window: &NativeWindow) -> bool {
-            matches!(
-                window.window_handle().map(|handle| handle.as_raw()),
-                Ok(RawWindowHandle::Xcb(_) | RawWindowHandle::Xlib(_))
-            )
-        }
-
-        /// The surface's negotiated output configuration
-        /// ([`super::negotiate_host_output`]). An unmet request is a
-        /// window-creation failure naming the request, what the surface
-        /// offers, and the adapter, never a silently substituted pair.
-        #[cfg(not(target_os = "macos"))]
-        fn negotiate_surface_output(
-            surface: &wgpu::Surface<'static>,
-            adapter: &wgpu::Adapter,
-            transparent: bool,
-            content_range: cherenkov_gpu::interop::ColorRange,
-        ) -> cherenkov_gpu::interop::OutputSelection {
-            super::negotiate_host_output(surface, adapter, transparent, content_range)
-                .unwrap_or_else(|error| {
-                    let info = adapter.get_info();
-                    panic!(
-                        "hydrolysis winit surface: {error} (adapter {:?}, {:?})",
-                        info.name, info.backend
-                    )
-                })
-        }
-
-        #[cfg(not(target_os = "macos"))]
-        fn from_surface(
-            surface: wgpu::Surface<'static>,
-            gpu: WinitGpuContext,
-            width: u32,
-            height: u32,
-            requires_transparency: bool,
-            on_x11: bool,
-            window: Arc<NativeWindow>,
-        ) -> Self {
-            let handles = gpu.gpu.generation();
-            let adapter_info = handles.gpu_context().shared_device.adapter.get_info();
-            if requires_transparency
-                && on_x11
-                && let Some(cause) = Self::mesa_x11_transparency_blocker(&adapter_info)
-            {
-                panic!("hydrolysis winit surface: {cause}");
-            }
-            let selection = Self::negotiate_surface_output(
-                &surface,
-                &handles.gpu_context().shared_device.adapter,
-                requires_transparency,
-                cherenkov_gpu::interop::ColorRange::WideGamut,
-            );
-            let config = wgpu::SurfaceConfiguration {
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                format: selection.format,
-                color_space: selection.color_space,
-                width: width.max(1),
-                height: height.max(1),
-                present_mode: selection.present_mode,
-                alpha_mode: selection.alpha_mode,
-                view_formats: vec![],
-                desired_maximum_frame_latency: 2,
-            };
-            surface.configure(&handles.gpu_context().shared_device.device, &config);
-            Self {
-                surface,
-                gpu,
-                handles,
-                transparent: requires_transparency,
-                config,
-                selection,
-                content_range: cherenkov_gpu::interop::ColorRange::WideGamut,
-                window,
-            }
-        }
-
-        /// Creates an offscreen surface synchronously.
-        #[cfg(not(target_os = "macos"))]
-        pub async fn new(
-            window: Arc<NativeWindow>,
-            shared_gpu: Option<&WinitGpuContext>,
-            requires_transparency: bool,
-        ) -> (Self, WinitGpuContext) {
-            let (gpu, surface) = if let Some(gpu) = shared_gpu {
-                // The instance lives inside the context's live generation —
-                // a surface must be created on the instance that produced
-                // its adapter.
-                let surface = gpu
-                    .gpu
-                    .generation()
-                    .gpu_context()
-                    .shared_device
-                    .instance
-                    .create_surface(window.clone())
-                    .expect("hydrolysis winit surface: failed to create shared surface");
-                (gpu.clone(), surface)
-            } else {
-                let selection = super::AdapterSelection::PRODUCTION;
-                let (instance, surface, adapter, backends) =
-                    super::request_instance_surface_adapter(
-                        "hydrolysis winit surface",
-                        selection,
-                        |instance| {
-                            instance
-                                .create_surface(window.clone())
-                                .expect("hydrolysis winit surface: failed to create surface")
-                        },
-                    )
-                    .await;
-
-                (
-                    WinitGpuContext::open(instance, adapter, selection, backends).await,
-                    surface,
-                )
-            };
-
-            let size = window.inner_size();
-            (
-                Self::from_surface(
-                    surface,
-                    gpu.clone(),
-                    size.width,
-                    size.height,
-                    requires_transparency,
-                    Self::window_is_x11(&window),
-                    window,
-                ),
-                gpu,
-            )
-        }
-
-        /// The macOS variant: no `wgpu::Surface` exists on the winit view —
-        /// the engine presents through `cherenkov_gpu::WindowTarget`, so the
-        /// surface is the GPU context plus the `WindowTarget` inputs the next
-        /// frame's engine surface is built from. Adapter selection uses no
-        /// compatible surface.
-        #[cfg(target_os = "macos")]
-        pub async fn new(
-            window: Arc<NativeWindow>,
-            shared_gpu: Option<&WinitGpuContext>,
-            requires_transparency: bool,
-        ) -> (Self, WinitGpuContext) {
-            let gpu = if let Some(gpu) = shared_gpu {
-                gpu.clone()
-            } else {
-                let selection = super::AdapterSelection::PRODUCTION;
-                let (instance, adapter, backends) =
-                    super::request_instance_and_adapter("hydrolysis winit surface", selection)
-                        .await;
-                WinitGpuContext::open(instance, adapter, selection, backends).await
-            };
-            let size = window.inner_size();
-            let display_moved = std::rc::Rc::new(std::cell::Cell::new(false));
-            let screen_observer = super::macos_display_moves::DisplayMoves::attach(
-                Arc::clone(&window),
-                std::rc::Rc::clone(&display_moved),
-            );
-            (
-                Self {
-                    handles: gpu.gpu.generation(),
-                    gpu: gpu.clone(),
-                    window,
-                    size: (size.width.max(1), size.height.max(1)),
-                    transparent: requires_transparency,
-                    display_moved,
-                    engine_window: None,
-                    _screen_observer: screen_observer,
-                },
-                gpu,
-            )
-        }
-
-        /// Adopts the context's live device generation — rebuilding it
-        /// when the adopted one was lost — and reconfigures the swapchain
-        /// on the new device (water-rs/waterui#2742). The `wgpu::Surface`
-        /// belongs to the instance, which recreation keeps, so a
-        /// reconfigure, not a re-attach, is enough.
-        #[cfg(not(target_os = "macos"))]
-        fn ensure_live(&mut self) {
-            let gpu = self.gpu.clone();
-            let generation = gpu.gpu.ensure_live(|instance| {
-                pollster::block_on(gpu.recreate(instance, Some(&self.surface)))
-            });
-            if generation.gpu_context().context_id == self.handles.gpu_context().context_id {
-                return;
-            }
-            self.handles = generation;
-            let shared = &self.handles.gpu_context().shared_device;
-            let selection = Self::negotiate_surface_output(
-                &self.surface,
-                &shared.adapter,
-                self.transparent,
-                self.content_range,
-            );
-            self.config.alpha_mode = selection.alpha_mode;
-            self.config.format = selection.format;
-            self.config.color_space = selection.color_space;
-            self.config.present_mode = selection.present_mode;
-            self.surface.configure(&shared.device, &self.config);
-            self.selection = selection;
-        }
-
-        /// Adopts the context's live device generation — rebuilding it
-        /// when the adopted one was lost. The engine's `WindowTarget` is
-        /// rebuilt on the new context id, so nothing here reconfigures.
-        #[cfg(target_os = "macos")]
-        fn ensure_live(&mut self) {
-            let gpu = self.gpu.clone();
-            let generation = gpu
-                .gpu
-                .ensure_live(|instance| pollster::block_on(gpu.recreate(instance, None)));
-            if generation.gpu_context().context_id != self.handles.gpu_context().context_id {
-                self.handles = generation;
-            }
-        }
-
-        /// Re-runs output negotiation for a window whose background switched
-        /// between opaque and translucent, reconfiguring only when the
-        /// selection actually changes. The negotiation is the one creation
-        /// uses, so a surface that offers no transparency-capable mode fails
-        /// the same way — on X11 that is a window created opaque, whose
-        /// visual cannot gain an alpha channel afterwards.
-        #[cfg(not(target_os = "macos"))]
-        fn set_transparent(&mut self, transparent: bool) {
-            let selection = Self::negotiate_surface_output(
-                &self.surface,
-                &self.handles.gpu_context().shared_device.adapter,
-                transparent,
-                self.content_range,
-            );
-            if selection.alpha_mode != self.selection.alpha_mode
-                || selection.format != self.selection.format
-                || selection.color_space != self.selection.color_space
-                || selection.present_mode != self.selection.present_mode
-            {
-                self.config.alpha_mode = selection.alpha_mode;
-                self.config.format = selection.format;
-                self.config.color_space = selection.color_space;
-                self.config.present_mode = selection.present_mode;
-                self.surface.configure(
-                    &self.handles.gpu_context().shared_device.device,
-                    &self.config,
-                );
-            }
-            self.selection = selection;
-            self.transparent = transparent;
-        }
-
-        /// Records the window's new transparency; the next frame recreates
-        /// the engine target with it (the target's composite alpha is fixed
-        /// when it is created).
-        #[cfg(target_os = "macos")]
-        const fn set_transparent(&mut self, transparent: bool) {
-            self.transparent = transparent;
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    impl super::PresentationSurface for WinitSurface {
-        fn adapter(&self) -> &wgpu::Adapter {
-            &self.handles.gpu_context().shared_device.adapter
-        }
-
-        fn device(&self) -> &wgpu::Device {
-            &self.handles.gpu_context().shared_device.device
-        }
-
-        fn queue(&self) -> &wgpu::Queue {
-            &self.handles.gpu_context().shared_device.queue
-        }
-
-        fn device_loss(&self) -> &DeviceLoss {
-            &self.handles
-        }
-
-        fn size(&self) -> (u32, u32) {
-            self.size
-        }
-
-        fn resize(&mut self, width: u32, height: u32) {
-            self.size = (width.max(1), height.max(1));
-        }
-
-        fn ensure_live(&mut self) {
-            Self::ensure_live(self);
-        }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    impl super::PresentationSurface for WinitSurface {
-        /// The wgpu adapter this surface renders through.
-        fn adapter(&self) -> &wgpu::Adapter {
-            &self.handles.gpu_context().shared_device.adapter
-        }
-
-        /// The wgpu device this surface renders through.
-        fn device(&self) -> &wgpu::Device {
-            &self.handles.gpu_context().shared_device.device
-        }
-
-        /// The submission queue this surface renders through.
-        fn queue(&self) -> &wgpu::Queue {
-            &self.handles.gpu_context().shared_device.queue
-        }
-
-        fn device_loss(&self) -> &DeviceLoss {
-            &self.handles
-        }
-
-        /// The surface's current pixel size `(width, height)`.
-        fn size(&self) -> (u32, u32) {
-            (self.config.width, self.config.height)
-        }
-
-        /// Reconfigures the surface for a new pixel size.
-        fn resize(&mut self, width: u32, height: u32) {
-            self.ensure_live();
-            self.config.width = width.max(1);
-            self.config.height = height.max(1);
-            self.surface.configure(
-                &self.handles.gpu_context().shared_device.device,
-                &self.config,
-            );
-        }
-
-        fn ensure_live(&mut self) {
-            Self::ensure_live(self);
-        }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    impl SurfaceProvider for WinitSurface {
-        fn acquire(&mut self) -> Result<SurfaceFrame, SurfaceError> {
-            if self.handles.is_lost() {
-                // A dead generation a failed recreation left in place:
-                // report lost so the pump reschedules and the next frame
-                // retries the recovery under its budget.
-                return Err(SurfaceError::Lost);
-            }
-            let output = super::acquire_surface_texture(&self.surface)?;
-            let view = output
-                .texture
-                .create_view(&wgpu::TextureViewDescriptor::default());
-            Ok(SurfaceFrame::Window { output, view })
-        }
-
-        /// Presents an acquired frame to the surface.
-        fn present(&mut self, frame: SurfaceFrame) {
-            match frame {
-                SurfaceFrame::Window { output, .. } => {
-                    // Ask for the platform's next-frame pacing before
-                    // submitting this frame: on Wayland this requests the
-                    // frame callback that gates `RedrawRequested` — a
-                    // compositor withholds it from a hidden surface, so the
-                    // pump parks there without any explicit signal. The
-                    // call is a no-op on every other platform.
-                    self.window.pre_present_notify();
-                    let shared = &self.handles.gpu_context().shared_device;
-                    shared.queue.present(output);
-                    reclaim_device(&shared.device);
-                }
-                SurfaceFrame::Offscreen { .. } => {
-                    panic!("hydrolysis winit surface received an offscreen frame")
-                }
-            }
-        }
-
-        /// The surface's texture format.
-        fn format(&self) -> wgpu::TextureFormat {
-            self.config.format
-        }
-
-        fn set_content_range(&mut self, range: cherenkov_gpu::interop::ColorRange) {
-            if range > self.content_range {
-                self.content_range = range;
-                self.set_transparent(self.transparent);
-            }
-        }
-
-        fn output_alpha(&self) -> cherenkov_gpu::interop::OutputAlpha {
-            cherenkov_gpu::interop::surface_output_alpha(self.selection.alpha_mode)
-        }
-
-        fn display_headroom(&self) -> f32 {
-            self.selection.reported_headroom.unwrap_or(1.0)
-        }
-
-        fn output_color(&self) -> cherenkov_gpu::interop::OutputColor {
-            self.selection.output_color()
-        }
-    }
-
-    /// The platform IME calls behind [`PlatformWindow::sync_text_input_state`],
-    /// computed without a window: tracks the last state applied so a repeat
-    /// sync is a no-op, `set_ime_allowed` fires only across a focus
-    /// transition, and the cursor area is reported in physical pixels.
-    #[derive(Debug, Default)]
-    pub struct TextInputSync {
-        applied: Option<TextInputState>,
-    }
-
-    /// One winit IME call [`TextInputSync::sync`] asks the window to make.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum TextInputSyncOp {
-        Allowed(bool),
-        Purpose(TextInputPurpose),
-        CursorArea {
-            /// Horizontal position in logical points.
-            x: i32,
-            /// Vertical position in logical points.
-            y: i32,
-            /// New logical width, in pixels.
-            width: u32,
-            /// New logical height, in pixels.
-            height: u32,
-        },
-    }
-
-    impl TextInputSync {
-        /// The winit calls needed to bring the platform IME to `state`, in
-        /// order. An unchanged state returns nothing — including when only
-        /// the caret moved: a moved caret changes the state, so it is never
-        /// swallowed by the equality early-return.
-        pub(crate) fn sync(
-            &mut self,
-            state: Option<TextInputState>,
-            scale_factor: f64,
-        ) -> Vec<TextInputSyncOp> {
-            if self.applied == state {
-                return Vec::new();
-            }
-            let mut ops = Vec::with_capacity(3);
-            if self.applied.is_some() != state.is_some() {
-                ops.push(TextInputSyncOp::Allowed(state.is_some()));
-            }
-            self.applied = state;
-            let Some(state) = state else {
-                return ops;
-            };
-            ops.push(TextInputSyncOp::Purpose(state.purpose));
-            assert!(
-                scale_factor.is_finite() && scale_factor > 0.0,
-                "hydrolysis winit backend received invalid scale factor {scale_factor}"
-            );
-            ops.push(TextInputSyncOp::CursorArea {
-                x: crate::num_cast::f64_as_i32((state.x * scale_factor).round()),
-                y: crate::num_cast::f64_as_i32((state.y * scale_factor).round()),
-                width: crate::num_cast::f64_as_u32((state.width.max(1.0) * scale_factor).ceil()),
-                height: crate::num_cast::f64_as_u32((state.height.max(1.0) * scale_factor).ceil()),
-            });
-            ops
-        }
-    }
-
-    /// The window setup the app requested, held until the window has
-    /// actually mapped.
-    ///
-    /// `apply_properties` pushes the requested frame and state while the
-    /// window is still unmapped (`with_visible(false)`); on X11 a request
-    /// made of an unmapped window is dropped and the window manager's own
-    /// initial state wins the race — its placement for geometry, a normal
-    /// window for `Fullscreen`/`Minimized`/`Closed`. The request is held
-    /// for one re-delivery on the first event that only reaches a mapped
-    /// window. Events that precede the map leave it armed.
-    #[derive(Debug, Default)]
-    struct MappedRequestRetry {
-        pending: Option<PendingMappedRequest>,
-        mapped: bool,
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq)]
-    struct PendingMappedRequest {
-        position: LogicalPosition<f64>,
-        size: LogicalSize<f64>,
-        /// Whether the key went down (`Pressed`) or came up (`Released`).
-        state: WindowState,
-    }
-
-    impl MappedRequestRetry {
-        /// Records the requested frame and state while the window is not
-        /// yet known to be visible, overwriting any earlier pending one —
-        /// the latest request wins. Once a mapped event has been seen this
-        /// never re-arms: `is_visible` can lag the real map transition, and
-        /// re-arming off it would re-deliver a request the live window has
-        /// already overtaken.
-        /// Whether the window is still in its initial placement — not yet
-        /// known visible, and no mapped-signal event has been seen. The same
-        /// window `arm` records requests for, so the initial-placement guard
-        /// and the post-map re-apply cover exactly the same writes.
-        fn is_initial_placement(&self, visible: Option<bool>) -> bool {
-            visible != Some(true) && !self.mapped
-        }
-
-        fn arm(
-            &mut self,
-            visible: Option<bool>,
-            position: LogicalPosition<f64>,
-            size: LogicalSize<f64>,
-            state: WindowState,
-        ) {
-            if self.is_initial_placement(visible) {
-                self.pending = Some(PendingMappedRequest {
-                    position,
-                    size,
-                    state,
-                });
-            }
-        }
-
-        /// Consumes the held request on the first mapped-signal event —
-        /// `Moved`, `Resized`, `Occluded(false)`, or `ScaleFactorChanged`,
-        /// each of which only reaches a mapped window — returning it for
-        /// re-application. Other events leave it armed.
-        const fn take_on_mapped_event(
-            &mut self,
-            event: &WindowEvent,
-        ) -> Option<PendingMappedRequest> {
-            let mapped = matches!(
-                event,
-                WindowEvent::Moved(_)
-                    | WindowEvent::Resized(_)
-                    | WindowEvent::ScaleFactorChanged { .. }
-                    | WindowEvent::Occluded(false)
-            );
-            if mapped {
-                self.mapped = true;
-                self.pending.take()
-            } else {
-                None
-            }
-        }
-    }
-
-    /// One platform call toward a requested `WindowState`. Entering a state
-    /// clears the states it is leaving first — an X11 `set_maximized(true)`
-    /// on a minimized or fullscreen window is dropped or applied on top of
-    /// the stale state, so every transition unwinds the rest.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum WindowStateOp {
-        Maximized(bool),
-        Minimized(bool),
-        Fullscreen,
-        NoFullscreen,
-        Hide,
-    }
-
-    /// The ordered calls realizing `state` from any prior state.
-    const fn window_state_ops(state: WindowState) -> &'static [WindowStateOp] {
-        use WindowStateOp::{Fullscreen, Hide, Maximized, Minimized, NoFullscreen};
-        match state {
-            WindowState::Normal => &[Maximized(false), Minimized(false), NoFullscreen],
-            WindowState::Minimized => &[Maximized(false), NoFullscreen, Minimized(true)],
-            WindowState::Maximized => &[Minimized(false), NoFullscreen, Maximized(true)],
-            WindowState::Fullscreen => &[Maximized(false), Minimized(false), Fullscreen],
-            WindowState::Closed => &[Hide],
-        }
-    }
-
-    /// Snapshot of the window properties `apply_properties` last pushed to the
-    /// native window, so unchanged syncs cost no platform calls.
-    #[derive(Clone, Debug, PartialEq)]
-    struct AppliedWindowProperties {
-        title: waterui::Str,
-        resizable: bool,
-        closable: bool,
-        decorations: bool,
-        /// The window's declared `WindowState` — `Normal`, `Minimized`,
-        /// `Maximized`, `Fullscreen` or `Closed`.
-        state: WindowState,
-        frame: waterui_core::layout::Rect,
-        level: WindowLevel,
-        attention: Option<UserAttention>,
-        resize_increments: Option<waterui_core::layout::Size>,
-        /// The window's own icon, or `None` for the application icon the
-        /// runner staged at creation.
-        icon: Option<waterui::window::WindowIcon>,
-    }
-
-    /// A monitor's logical rect: `(position, extent)` — the shape
-    /// `clamp_frame_to_monitors` judges a frame write against.
-    type MonitorRect = (LogicalPosition<f64>, LogicalSize<f64>);
-
-    /// The `PlatformWindow` realized on a winit window: its surface, input
-    /// queues and visibility signals, and the IME/geometry sync state.
-    #[derive(Debug)]
-    #[expect(
-        clippy::struct_excessive_bools,
-        reason = "each flag mirrors a distinct winit/OS visibility report; folding them would lose which signal delivered the state"
-    )]
-    pub struct WinitWindow {
-        window: Arc<NativeWindow>,
-        /// The host's wake for this window, behind every
-        /// [`gpu_surface_redraw_handle`](GpuSurfaceWindow::gpu_surface_redraw_handle).
-        wake: RedrawHandle,
-        surface: WinitSurface,
-        pending_surface_size: Option<PhysicalSize<u32>>,
-        pending_events: Vec<InputEvent>,
-        pointer_position: (f32, f32),
-        /// The modifier state at the moment of the event.
-        modifiers: Modifiers,
-        text_input_sync: TextInputSync,
-        current_cursor_style: CursorStyle,
-        /// Last applied (min, max) content-size limits, so per-frame application
-        /// only reaches winit when the effective limits actually change.
-        applied_size_limits: Option<(
-            Option<waterui_core::layout::Size>,
-            Option<waterui_core::layout::Size>,
-        )>,
-        /// Last applied window properties. `apply_properties` runs every event
-        /// cycle, and each unconditional winit setter emits X writes whose
-        /// replies wake the loop again — dedupe keeps the loop idle when
-        /// nothing changed. The frame binding in particular is enforced only
-        /// when it changed since the previous pump: a user-driven resize or
-        /// move lands in the window server before its `Resized`/`Moved` event
-        /// updates the binding, and reading the live geometry against the
-        /// stale binding would yank the window straight back to its old frame.
-        applied_properties: Option<AppliedWindowProperties>,
-        /// The application icon the runner staged on the window at creation
-        /// (`with_window_icon`): what `apply_properties` restores when the
-        /// declaration's `icon` binding reads `None`.
-        application_icon: Option<winit::window::Icon>,
-        /// The requested window frame and state held until the window has
-        /// actually mapped (`with_visible(false)`): on X11 a request made
-        /// of an unmapped window is dropped, so the first mapped-signal
-        /// event re-delivers it — the window manager's own initial state
-        /// otherwise wins.
-        pending_mapped_request: MappedRequestRetry,
-        /// Latest `WindowEvent::Occluded` report: macOS's
-        /// `NSWindow.occlusionState` (miniaturize counts there), the iOS
-        /// scene's backgrounded state, X11 `VisibilityFullyObscured`, the
-        /// web's `IntersectionObserver`. Winit emits no `Occluded` on
-        /// Windows, Wayland or Android, so this stays false there.
-        occluded: bool,
-        /// The last `Resized` carried a zero client area — how Windows'
-        /// `SIZE_MINIMIZED` reaches winit, and a 0x0 Wayland configure. A
-        /// later `Resized` with a real extent clears it.
-        zero_sized: bool,
-        /// The window's own minimized query — `IsIconic` on Windows,
-        /// `_NET_WM_STATE_HIDDEN` on X11, `isMiniaturized` on `AppKit` —
-        /// refreshed on the events that can accompany a state change,
-        /// never on a timer. X11 emits no iconify `WindowEvent`, so the
-        /// query on pump wakes is that platform's minimize signal.
-        minimized: bool,
-        /// The DWM's cloaked report (`DWMWA_CLOAKED`), refreshed on the
-        /// same events as `minimized`: how a Windows window hidden by a
-        /// virtual-desktop switch or the shell is detected — cloaking
-        /// likewise arrives as no `WindowEvent`. Always false off
-        /// Windows, which is the only platform that cloaks.
-        cloaked: bool,
-        /// Shared with the GPU-surface redraw waker: a wake posted for a
-        /// window that cannot be seen is dropped before reaching the
-        /// event loop, so external GPU content cannot un-park the pump.
-        occlusion_signal: Arc<AtomicBool>,
-        /// Whether the window currently presents as transparent, so a
-        /// per-frame background push reaches winit and the surface only when
-        /// the background switches between opaque and translucent.
-        transparent: bool,
-        /// Whether the window currently asks the compositor to blur what lies
-        /// behind it, so the request reaches the platform only on a change.
-        /// Only platforms that realize the request keep it; elsewhere the
-        /// trait's default leaves the window as it is.
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "windows",
-            hydrolysis_wayland_platform
-        ))]
-        blur_behind: bool,
-        /// The window's `ext-background-effect-v1` state on Wayland: the
-        /// manager binds on the first blur ask, and a compositor that does
-        /// not advertise it is remembered, so the registry is read once per
-        /// window, not once per ask.
-        #[cfg(hydrolysis_wayland_platform)]
-        wayland_blur: super::wayland_blur::WaylandBlurSupport,
-        /// The behind-window effect view while `blur_behind` holds: the
-        /// platform sublayer under the self-drawn content, removed when the
-        /// window stops asking.
-        #[cfg(target_os = "macos")]
-        blur_effect_view: Option<objc2::rc::Retained<objc2_app_kit::NSVisualEffectView>>,
-        /// Explicit `ProMotion` opt-in: declares the 120Hz frame-rate demand to
-        /// the window server while redraws are being requested. `None` before
-        /// macOS 14.
-        #[cfg(target_os = "macos")]
-        frame_rate_demand: Option<super::macos_display_link::FrameRateDemandLink>,
-    }
-
-    impl WinitWindow {
-        /// Creates the surface for `window` on a GPU context of its own.
-        ///
-        /// `wake` is the host's request for another frame of this window;
-        /// see [`Self::new_with_shared_gpu`] for its contract.
-        pub async fn new(
-            window: Arc<NativeWindow>,
-            wake: RedrawHandle,
-            requires_transparency: bool,
-        ) -> Self {
-            Self::new_with_shared_gpu(window, wake, None, requires_transparency, None)
-                .await
-                .0
-        }
-
-        /// Queues a close request on the same path the OS close button
-        /// takes — a menu's Close Window asks through here, so the window's
-        /// `closable` gate in `handle_input_events` decides it exactly as it
-        /// does a title-bar click.
-        #[cfg(hydrolysis_closable_windows)]
-        pub(crate) fn request_close(&mut self) {
-            self.pending_events.push(InputEvent::CloseRequested);
-        }
-
-        /// Creates the surface for `window`, reusing `shared_gpu`'s device
-        /// chain when given and returning the `WinitGpuContext` in use so
-        /// the caller can hand it to the next surface.
-        ///
-        /// `wake` asks the host's event loop to redraw this window. GPU
-        /// content and the engine's render thread call it from their own
-        /// threads, and the render thread may hold its last clone, so it
-        /// must not own or touch the winit window: on macOS a winit window
-        /// used or dropped off the main thread hops synchronously onto the
-        /// main thread, which deadlocks while the main thread waits on the
-        /// calling thread — as it does when it shuts the engine down after
-        /// the last window closes. Post the request to the event loop and
-        /// redraw the window there.
-        ///
-        /// `application_icon` is the icon the host staged on the window at
-        /// creation: `apply_properties` restores it when the declaration's
-        /// `icon` binding reads `None`.
-        ///
-        /// # Panics
-        /// Propagates panics from surface and device creation.
-        pub async fn new_with_shared_gpu(
-            window: Arc<NativeWindow>,
-            wake: RedrawHandle,
-            shared_gpu: Option<&WinitGpuContext>,
-            requires_transparency: bool,
-            application_icon: Option<winit::window::Icon>,
-        ) -> (Self, WinitGpuContext) {
-            let (surface, gpu) =
-                WinitSurface::new(window.clone(), shared_gpu, requires_transparency).await;
-            let size = window.inner_size();
-            let minimized = window.is_minimized().unwrap_or(false);
-            let zero_sized = size.width == 0 || size.height == 0;
-            #[cfg(target_os = "windows")]
-            let cloaked = window_is_cloaked(&window);
-            #[cfg(not(target_os = "windows"))]
-            let cloaked = false;
-            (
-                Self {
-                    #[cfg(target_os = "macos")]
-                    frame_rate_demand: super::macos_display_link::FrameRateDemandLink::attach(
-                        &window,
-                    ),
-                    window,
-                    wake,
-                    surface,
-                    occluded: false,
-                    zero_sized,
-                    minimized,
-                    cloaked,
-                    occlusion_signal: Arc::new(AtomicBool::new(minimized || zero_sized || cloaked)),
-                    pending_surface_size: None,
-                    pending_events: Vec::new(),
-                    pointer_position: (0.0, 0.0),
-                    modifiers: Modifiers::default(),
-                    text_input_sync: TextInputSync::default(),
-                    current_cursor_style: CursorStyle::Arrow,
-                    applied_size_limits: None,
-                    applied_properties: None,
-                    application_icon,
-                    pending_mapped_request: MappedRequestRetry::default(),
-                    transparent: requires_transparency,
-                    #[cfg(any(
-                        target_os = "macos",
-                        target_os = "windows",
-                        hydrolysis_wayland_platform
-                    ))]
-                    blur_behind: false,
-                    #[cfg(hydrolysis_wayland_platform)]
-                    wayland_blur: super::wayland_blur::WaylandBlurSupport::NotAsked,
-                    #[cfg(target_os = "macos")]
-                    blur_effect_view: None,
-                },
-                gpu,
-            )
-        }
-
-        /// The winit [`WindowId`] identifying this window to the event loop.
-        #[must_use]
-        pub fn id(&self) -> WindowId {
-            self.window.id()
-        }
-
-        /// The underlying winit [`NativeWindow`].
-        #[must_use]
-        pub fn native_window(&self) -> &NativeWindow {
-            self.window.as_ref()
-        }
-
-        /// The occlusion-gated `RedrawWindow` wake both host-wake surfaces
-        /// hand out — [`GpuSurfaceWindow::gpu_surface_redraw_handle`] for
-        /// GPU content and [`PlatformWindow::frame_wake`] for the frame
-        /// signals. GPU content cannot see the window's pump state, so the
-        /// occlusion report is shared as a flag: a frame request raised
-        /// while the window is hidden posts nothing and stays armed for
-        /// the restore frame.
-        fn redraw_wake(&self) -> impl Fn() + Send + Sync + 'static {
-            let wake = self.wake.clone();
-            let occluded = Arc::clone(&self.occlusion_signal);
-            move || {
-                if !occluded.load(Ordering::Relaxed) {
-                    wake.request_redraw();
-                }
-            }
-        }
-
-        /// Pushes the requested `WindowLevel` to the window server. Shared by
-        /// `apply_properties` and the first-mapped-event re-delivery.
-        fn apply_window_level(&self, level: WindowLevel) {
-            self.window.set_window_level(match level {
-                WindowLevel::Normal => winit::window::WindowLevel::Normal,
-                WindowLevel::AlwaysOnTop => winit::window::WindowLevel::AlwaysOnTop,
-            });
-        }
-
-        /// Pushes the requested `UserAttention` to the window server. Shared by
-        /// `apply_properties` and the first-mapped-event re-delivery.
-        fn apply_window_attention(&self, attention: Option<UserAttention>) {
-            self.window
-                .request_user_attention(attention.map(|urgency| match urgency {
-                    UserAttention::Informational => winit::window::UserAttentionType::Informational,
-                    UserAttention::Critical => winit::window::UserAttentionType::Critical,
-                }));
-        }
-
-        /// Pushes the requested window icon to the window server: the
-        /// declaration's own [`WindowIcon`] converted to winit's, or — on
-        /// `None`, the default — the application icon staged at creation.
-        /// X11 and Windows realize it; winit reports Wayland, macOS and the
-        /// remaining targets unsupported, where the call is a no-op. On
-        /// Windows `set_window_icon` covers only the small title-bar icon
-        /// (`ICON_SMALL`), so the same image also goes to the taskbar and
-        /// Alt-Tab icon (`ICON_BIG`).
-        fn apply_window_icon(&self, icon: Option<&waterui::window::WindowIcon>) {
-            let icon = icon.map_or_else(
-                || self.application_icon.clone(),
-                |icon| {
-                    // `Icon::from_rgba` only checks the buffer against the
-                    // size, which `WindowIcon::new` already guarantees.
-                    Some(
-                        winit::window::Icon::from_rgba(
-                            icon.rgba().to_vec(),
-                            icon.width(),
-                            icon.height(),
-                        )
-                        .expect("a WindowIcon's pixels match its size"),
-                    )
-                },
-            );
-            #[cfg(target_os = "windows")]
-            {
-                use winit::platform::windows::WindowExtWindows as _;
-                self.window.set_taskbar_icon(icon.clone());
-            }
-            self.window.set_window_icon(icon);
-        }
-
-        /// The `AppKit` half of `set_blur_behind`: while the window asks, the
-        /// effect view [`macos_blur_behind`](super::macos_blur_behind)
-        /// installs blends behind the window from the bottom of the content
-        /// view; when it stops, the view is removed and dropped.
-        #[cfg(target_os = "macos")]
-        fn macos_apply_blur_behind(&mut self, blur: bool) {
-            use objc2::MainThreadMarker;
-            use objc2_app_kit::NSView;
-
-            if !blur {
-                if let Some(effect_view) = self.blur_effect_view.take() {
-                    effect_view.removeFromSuperview();
-                }
-                return;
-            }
-            if self.blur_effect_view.is_some() {
-                return;
-            }
-            let handle = self
-                .window
-                .window_handle()
-                .expect("Hydrolysis macOS window must expose an AppKit handle");
-            let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
-                panic!("Hydrolysis macOS window returned a non-AppKit handle");
-            };
-            // SAFETY: winit hands out the window's live `NSView` pointer —
-            // the content view — and the borrow does not outlive the window
-            // handle it came from. AppKit calls run on the main thread, as
-            // every window method on this host does.
-            let content_view = unsafe { appkit.ns_view.cast::<NSView>().as_ref() };
-            let mtm = MainThreadMarker::new()
-                .expect("Hydrolysis macOS blur-behind must run on the AppKit main thread");
-            self.blur_effect_view = Some(super::macos_blur_behind::install(content_view, mtm));
-        }
-
-        /// Pushes the requested `WindowState` to the window server. Shared
-        /// by `apply_properties` and the first-mapped-event re-delivery: on
-        /// X11 the same call made of an unmapped window is dropped.
-        fn apply_window_state(&self, state: WindowState) {
-            for op in window_state_ops(state) {
-                match op {
-                    WindowStateOp::Maximized(maximized) => {
-                        self.window.set_maximized(*maximized);
-                    }
-                    WindowStateOp::Minimized(minimized) => {
-                        self.window.set_minimized(*minimized);
-                    }
-                    WindowStateOp::Fullscreen => {
-                        self.window
-                            .set_fullscreen(Some(Fullscreen::Borderless(None)));
-                    }
-                    WindowStateOp::NoFullscreen => {
-                        self.window.set_fullscreen(None);
-                    }
-                    WindowStateOp::Hide => {
-                        self.window.set_visible(false);
-                    }
-                }
-            }
-        }
-
-        /// Every monitor winit reports as a `(position, extent)` pair in
-        /// logical points, plus the index of the window's current monitor
-        /// when winit reports one. Shared by `clamp_frame_to_monitors` for
-        /// the first-map placement and every later frame write.
-        fn monitor_layout(&self) -> (Vec<MonitorRect>, Option<usize>) {
-            let scale_factor = self.window.scale_factor();
-            let monitors = self
-                .window
-                .available_monitors()
-                .map(|monitor| {
-                    (
-                        monitor.position().to_logical::<f64>(scale_factor),
-                        monitor.size().to_logical::<f64>(scale_factor),
-                    )
-                })
-                .collect::<Vec<_>>();
-            let current = self.window.current_monitor().and_then(|monitor| {
-                let position = monitor.position().to_logical::<f64>(scale_factor);
-                let extent = monitor.size().to_logical::<f64>(scale_factor);
-                monitors.iter().position(|m| *m == (position, extent))
-            });
-            (monitors, current)
-        }
-
-        /// A frame write clamped so it can never leave every monitor the
-        /// window can see: the size is capped at the target monitor's
-        /// extent and a frame that ends up entirely outside every monitor
-        /// is pulled onto the target monitor's bounds. The target monitor
-        /// is the window's current one, falling back to the monitor
-        /// containing the requested origin and then the nearest. A frame
-        /// that intersects any monitor — including one a second display
-        /// occupies — keeps its origin, so intentional off-screen
-        /// positions (slide-out animations, water-rs/hydrolysis#270)
-        /// still reach the window server, while an oversized request can
-        /// no longer wrap X11's CARD16 geometry field into a pixel-sized
-        /// window — the screen edge is the ceiling, which is also the
-        /// reference terminal's own bound.
-        ///
-        /// The same rule bounds the first-map placement — a not-yet-mapped
-        /// window simply has no current monitor to start from — and every
-        /// later write, so post-map frames cannot escape the screen either.
-        /// With no monitor information at all the request stands.
-        fn clamp_frame_to_monitors(
-            requested: LogicalPosition<f64>,
-            size: LogicalSize<f64>,
-            monitors: &[MonitorRect],
-            current: Option<usize>,
-        ) -> (LogicalPosition<f64>, LogicalSize<f64>) {
-            let target = current
-                .filter(|index| *index < monitors.len())
-                .or_else(|| {
-                    monitors.iter().position(|(position, extent)| {
-                        requested.x >= position.x
-                            && requested.x < position.x + extent.width
-                            && requested.y >= position.y
-                            && requested.y < position.y + extent.height
-                    })
-                })
-                .or_else(|| {
-                    monitors
-                        .iter()
-                        .enumerate()
-                        .min_by(|(_, a), (_, b)| {
-                            let distance_a = Self::clamp_distance(requested, size, a.0, a.1);
-                            let distance_b = Self::clamp_distance(requested, size, b.0, b.1);
-                            distance_a.total_cmp(&distance_b)
-                        })
-                        .map(|(index, _)| index)
-                });
-            let Some(target) = target else {
-                return (requested, size);
-            };
-            let (position, extent) = monitors[target];
-            // The window server carries geometry in CARD16/INT16 fields;
-            // a request larger than the monitor it lands on used to wrap
-            // modulo 65536 and map as a pixel-sized window.
-            let size = LogicalSize::new(
-                size.width.clamp(1.0, extent.width.max(1.0)),
-                size.height.clamp(1.0, extent.height.max(1.0)),
-            );
-            let intersects = monitors.iter().any(|(p, e)| {
-                requested.x < p.x + e.width
-                    && requested.x + size.width > p.x
-                    && requested.y < p.y + e.height
-                    && requested.y + size.height > p.y
-            });
-            if intersects {
-                return (requested, size);
-            }
-            (Self::pull_inside(requested, size, position, extent), size)
-        }
-
-        /// `requested` clamped so the frame fits inside the monitor rect
-        /// `(position, extent)` — the monitor's bounds, never a constant.
-        fn pull_inside(
-            requested: LogicalPosition<f64>,
-            size: LogicalSize<f64>,
-            position: LogicalPosition<f64>,
-            extent: LogicalSize<f64>,
-        ) -> LogicalPosition<f64> {
-            let max_x = (position.x + extent.width - size.width).max(position.x);
-            let max_y = (position.y + extent.height - size.height).max(position.y);
-            LogicalPosition::new(
-                requested.x.clamp(position.x, max_x),
-                requested.y.clamp(position.y, max_y),
-            )
-        }
-
-        /// Squared distance between `requested` and the point it would be
-        /// pulled to inside `(position, extent)` — picks the nearest
-        /// monitor for a frame outside all of them.
-        fn clamp_distance(
-            requested: LogicalPosition<f64>,
-            size: LogicalSize<f64>,
-            position: LogicalPosition<f64>,
-            extent: LogicalSize<f64>,
-        ) -> f64 {
-            let pulled = Self::pull_inside(requested, size, position, extent);
-            (pulled.x - requested.x)
-                .powi(2)
-                .mul_add(1.0, (pulled.y - requested.y).powi(2))
-        }
-
-        /// The pointer's live position in window-local logical units as the
-        /// host window system reports it right now — `None` where the host
-        /// cannot be asked.
-        ///
-        /// winit's file events carry no coordinates, and no `CursorMoved`
-        /// arrives while an OS drag owns the pointer — `OLE` keeps
-        /// `WM_MOUSEMOVE` out of the queue on Windows, and `AppKit` withholds
-        /// `mouseMoved` for an `NSDraggingSession` — so the event-stream
-        /// position goes stale exactly when a drop needs it. Asking the host
-        /// is the only truthful source there; X11 keeps streaming motion
-        /// during XDND, and the query stays right even if the drag source
-        /// grabs the pointer.
-        #[cfg(hydrolysis_desktop_queries)]
-        fn live_pointer_position(&self) -> Option<(f32, f32)> {
-            #[cfg(target_os = "windows")]
-            {
-                self.windows_live_pointer_position()
-            }
-            #[cfg(target_os = "macos")]
-            {
-                self.macos_live_pointer_position()
-            }
-            #[cfg(hydrolysis_wayland_platform)]
-            {
-                self.x11_live_pointer_position()
-            }
-        }
-
-        /// `GetCursorPos` mapped into this window's client area
-        /// (`ScreenToClient`), physical pixels converted to logical points —
-        /// the same space `CursorMoved` reports in.
-        #[cfg(target_os = "windows")]
-        fn windows_live_pointer_position(&self) -> Option<(f32, f32)> {
-            use windows_sys::Win32::Foundation::{HWND, POINT};
-            use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
-            use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
-            let RawWindowHandle::Win32(win32) = self.window.window_handle().ok()?.as_raw() else {
-                return None;
-            };
-            let mut point = POINT { x: 0, y: 0 };
-            // SAFETY: `point` is a valid, writable `POINT` for the duration
-            // of the call, which is all `lpPoint` requires.
-            if unsafe { GetCursorPos(&raw mut point) } == 0 {
-                return None;
-            }
-            // SAFETY: `hwnd` is the window's live Win32 handle for as long
-            // as the `NativeWindow` lives, and `point` is a valid, writable
-            // `POINT` the call rewrites in client coordinates.
-            if unsafe { ScreenToClient(win32.hwnd.get() as HWND, &raw mut point) } == 0 {
-                return None;
-            }
-            let position = PhysicalPosition::new(f64::from(point.x), f64::from(point.y))
-                .to_logical::<f64>(self.window.scale_factor());
-            Some((
-                crate::num_cast::f64_as_f32(position.x),
-                crate::num_cast::f64_as_f32(position.y),
-            ))
-        }
-
-        /// `-[NSWindow mouseLocationOutsideOfEventStream]` converted into
-        /// the view's flipped logical space — the answer a `mouseMoved`
-        /// would carry, without the event `AppKit` withholds during a drag.
-        #[cfg(target_os = "macos")]
-        fn macos_live_pointer_position(&self) -> Option<(f32, f32)> {
-            use objc2_app_kit::NSView;
-            let RawWindowHandle::AppKit(appkit) = self.window.window_handle().ok()?.as_raw() else {
-                return None;
-            };
-            // SAFETY: winit guarantees `ns_view` is a valid `NSView` for the
-            // window's lifetime — the same borrow `handle_window_event`'s
-            // WebView bridge makes.
-            let view = unsafe { appkit.ns_view.cast::<NSView>().as_ref() };
-            let window = view.window()?;
-            let window_point = window.mouseLocationOutsideOfEventStream();
-            let view_point = view.convertPoint_fromView(window_point, None);
-            // AppKit's window base space grows up from the bottom-left corner;
-            // winit reports logical points down from the top-left. `WinitView`
-            // is flipped, so the two spaces already agree — an unflipped view
-            // needs y mirrored across its height.
-            let y = if view.isFlipped() {
-                view_point.y
-            } else {
-                view.bounds().size.height - view_point.y
-            };
-            Some((
-                crate::num_cast::f64_as_f32(view_point.x),
-                crate::num_cast::f64_as_f32(y),
-            ))
-        }
-
-        /// The window's XID and a borrow of the XCB connection winit already
-        /// holds — borrowed through the raw display handle, never a second
-        /// connection. `None` when the window is not on X11.
-        #[cfg(hydrolysis_wayland_platform)]
-        fn x11_connection_and_window(&self) -> Option<(x11rb::xcb_ffi::XCBConnection, u32)> {
-            use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
-            use x11rb::xcb_ffi::XCBConnection;
-            let window_xid = match self.window.window_handle().ok()?.as_raw() {
-                RawWindowHandle::Xcb(handle) => handle.window.get(),
-                RawWindowHandle::Xlib(handle) => u32::try_from(handle.window).ok()?,
-                _ => return None,
-            };
-            let connection_ptr = match self.window.display_handle().ok()?.as_raw() {
-                RawDisplayHandle::Xcb(handle) => handle.connection?.as_ptr(),
-                RawDisplayHandle::Xlib(handle) => {
-                    let display = handle.display?.as_ptr().cast::<x11_dl::xlib::Display>();
-                    let xlib_xcb = x11_dl::xlib_xcb::Xlib_xcb::open().ok()?;
-                    // SAFETY: `display` is winit's live `Display*` and
-                    // `XGetXCBConnection` borrows its XCB side without
-                    // transferring ownership.
-                    unsafe { (xlib_xcb.XGetXCBConnection)(display) }.cast()
-                }
-                _ => return None,
-            };
-            // `should_drop = false`: the connection is winit's — the wrapper
-            // is a borrow, and dropping it must not disconnect.
-            // SAFETY: `connection_ptr` is the live XCB connection winit owns
-            // for this window; `false` keeps ownership with winit, so the
-            // wrapper only borrows it for this call.
-            unsafe { XCBConnection::from_raw_xcb_connection(connection_ptr, false) }
-                .ok()
-                .map(|connection| (connection, window_xid))
-        }
-
-        /// `XQueryPointer` on this window over the connection winit already
-        /// holds: `win_x`/`win_y` are window-local physical pixels,
-        /// converted to logical points.
-        #[cfg(hydrolysis_wayland_platform)]
-        fn x11_live_pointer_position(&self) -> Option<(f32, f32)> {
-            use x11rb::protocol::xproto::ConnectionExt as _;
-            let (connection, window_xid) = self.x11_connection_and_window()?;
-            let reply = connection.query_pointer(window_xid).ok()?.reply().ok()?;
-            let position = PhysicalPosition::new(f64::from(reply.win_x), f64::from(reply.win_y))
-                .to_logical::<f64>(self.window.scale_factor());
-            Some((
-                crate::num_cast::f64_as_f32(position.x),
-                crate::num_cast::f64_as_f32(position.y),
-            ))
-        }
-
-        /// Sets `_KDE_NET_WM_BLUR_BEHIND_REGION` when blur is asked for and
-        /// deletes it when it stops — `KWin`'s blur-behind contract. An empty
-        /// `CARDINAL` region blurs behind the whole window
-        /// (`BlurEffect::updateBlurRegion` reads a zero-length property as
-        /// "blur background behind whole window"), so resizes need no update.
-        /// A window manager that does not read the atom leaves the
-        /// translucent window unblurred.
-        ///
-        /// # Panics
-        /// Panics when the connection lookup, the `intern_atom` round, the
-        /// property request or the flush fails: the dispatch already matched
-        /// an X11 raw window handle, so each is a bug, not an unsupported
-        /// case.
-        #[cfg(hydrolysis_wayland_platform)]
-        fn x11_set_blur_behind(&self, blur: bool) {
-            use x11rb::connection::Connection as _;
-            use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, PropMode};
-            use x11rb::wrapper::ConnectionExt as _;
-            let (connection, window_xid) = self.x11_connection_and_window().expect(
-                "the dispatch matched an X11 raw window handle but its connection lookup failed",
-            );
-            let atom = connection
-                .intern_atom(false, b"_KDE_NET_WM_BLUR_BEHIND_REGION")
-                .expect("intern_atom(_KDE_NET_WM_BLUR_BEHIND_REGION) failed")
-                .reply()
-                .expect("intern_atom(_KDE_NET_WM_BLUR_BEHIND_REGION) returned no reply")
-                .atom;
-            if blur {
-                connection
-                    .change_property32(PropMode::REPLACE, window_xid, atom, AtomEnum::CARDINAL, &[])
-                    .expect("change_property32(_KDE_NET_WM_BLUR_BEHIND_REGION) failed");
-            } else {
-                connection
-                    .delete_property(window_xid, atom)
-                    .expect("delete_property(_KDE_NET_WM_BLUR_BEHIND_REGION) failed");
-            }
-            connection
-                .flush()
-                .expect("flushing the borrowed XCB connection failed");
-        }
-
-        /// Dispatches the blur-behind ask to the windowing system the window
-        /// lives on: the KDE blur-behind property on X11,
-        /// `ext-background-effect-v1` on Wayland.
-        ///
-        /// # Panics
-        /// Panics when the window carries neither an X11 nor a Wayland raw
-        /// handle — no other backend exists on this target — or when a
-        /// Wayland window's display handle is missing or is not Wayland.
-        #[cfg(hydrolysis_wayland_platform)]
-        fn linux_apply_blur_behind(&mut self, blur: bool) {
-            use super::wayland_blur::{WaylandBlur, WaylandBlurSupport};
-            use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
-            match self
-                .window
-                .window_handle()
-                .expect("a winit window always has a window handle")
-                .as_raw()
-            {
-                RawWindowHandle::Xcb(_) | RawWindowHandle::Xlib(_) => {
-                    self.x11_set_blur_behind(blur);
-                }
-                RawWindowHandle::Wayland(handle) => {
-                    let surface = handle.surface.as_ptr();
-                    let RawDisplayHandle::Wayland(display) = self
-                        .window
-                        .display_handle()
-                        .expect("a winit window on Wayland always has a display handle")
-                        .as_raw()
-                    else {
-                        panic!(
-                            "a winit window with a Wayland window handle carries a non-Wayland display handle"
-                        );
-                    };
-                    if blur && matches!(self.wayland_blur, WaylandBlurSupport::NotAsked) {
-                        self.wayland_blur = WaylandBlur::new(display.display.as_ptr())
-                            .map_or(WaylandBlurSupport::Unsupported, |bound| {
-                                WaylandBlurSupport::Bound(Box::new(bound))
-                            });
-                    }
-                    if let WaylandBlurSupport::Bound(wayland_blur) = &mut self.wayland_blur {
-                        wayland_blur.set_blur(blur, surface);
-                    }
-                }
-                other => panic!(
-                    "a winit window on a free-unix target carries an unexpected raw window handle: {other:?}"
-                ),
-            }
-        }
-
-        /// Applies one winit `WindowEvent`: queues the `InputEvent`s it maps
-        /// to, refreshes the visibility signals, and re-applies deferred
-        /// geometry once the window maps.
-        ///
-        /// # Panics
-        ///
-        /// Panics when winit reports a non-finite or non-positive scale
-        /// factor — a broken platform contract the backend cannot recover
-        /// from.
-        #[expect(
-            clippy::too_many_lines,
-            reason = "the dispatch walks every winit event kind in one ordered sequence; splitting it would obscure the event ordering"
-        )]
-        pub fn handle_window_event(&mut self, event: &WindowEvent) {
-            // The first mapped-signal event re-applies the frame and state
-            // the app asked for: requests made of an unmapped window were
-            // dropped by X11, and the window manager's own state won the
-            // race.
-            if let Some(request) = self.pending_mapped_request.take_on_mapped_event(event) {
-                self.window.set_outer_position(request.position);
-                let _ = self.window.request_inner_size(request.size);
-                self.apply_window_state(request.state);
-                // Level and attention are EWMH client messages too: requests
-                // made of the unmapped window were dropped the same way, so
-                // the last-applied values are re-delivered here.
-                if let Some(properties) = self.applied_properties.clone() {
-                    self.apply_window_level(properties.level);
-                    self.apply_window_attention(properties.attention);
-                }
-            }
-            match event {
-                WindowEvent::Occluded(occluded) => {
-                    self.occluded = *occluded;
-                    self.refresh_visibility_signals();
-                }
-                WindowEvent::RedrawRequested => {
-                    // The pump's own wake: the cheapest place to refresh
-                    // the signals that arrive as no event — X11's minimize
-                    // and Windows' cloaked state.
-                    self.refresh_visibility_signals();
-                }
-                WindowEvent::CloseRequested => {
-                    self.pending_events.push(InputEvent::CloseRequested);
-                }
-                WindowEvent::Resized(size) => {
-                    self.zero_sized = size.width == 0 || size.height == 0;
-                    self.refresh_visibility_signals();
-                    self.pending_surface_size = Some(*size);
-                    self.pending_events.push(InputEvent::Resize {
-                        width: size.width.max(1),
-                        height: size.height.max(1),
-                    });
-                    // A maximize or restore through the window chrome arrives
-                    // as this same `Resized` — the binding write-back rides on
-                    // it so `Window::state` observes the chrome's move.
-                    self.pending_events
-                        .push(InputEvent::Maximized(self.window.is_maximized()));
-                }
-                WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                    assert!(
-                        scale_factor.is_finite() && *scale_factor > 0.0,
-                        "hydrolysis winit backend received invalid scale factor {scale_factor}"
-                    );
-                    let size = self.window.inner_size();
-                    self.pending_surface_size = Some(size);
-                    self.pending_events.push(InputEvent::Resize {
-                        width: size.width.max(1),
-                        height: size.height.max(1),
-                    });
-                }
-                WindowEvent::Moved(position) => {
-                    let logical = position.to_logical::<f64>(self.window.scale_factor());
-                    self.pending_events.push(InputEvent::Moved {
-                        x: crate::num_cast::f64_as_f32(logical.x),
-                        y: crate::num_cast::f64_as_f32(logical.y),
-                    });
-                }
-                WindowEvent::Focused(focused) => {
-                    self.refresh_visibility_signals();
-                    self.pending_events.push(InputEvent::Focused(*focused));
-                }
-                WindowEvent::HoveredFile(path) => {
-                    self.pending_events
-                        .push(InputEvent::FileHovered { path: path.clone() });
-                }
-                WindowEvent::HoveredFileCancelled => {
-                    self.pending_events.push(InputEvent::FileHoverCancelled);
-                }
-                WindowEvent::DroppedFile(path) => {
-                    self.pending_events
-                        .push(InputEvent::FileDropped { path: path.clone() });
-                }
-                WindowEvent::CursorMoved { position, .. } => {
-                    self.pointer_position =
-                        map_cursor_position(position, self.window.scale_factor());
-                    tracing::trace!(
-                        target: "waterui::hydrolysis::input_raw",
-                        event = "cursor_moved",
-                        x = self.pointer_position.0,
-                        y = self.pointer_position.1,
-                        "winit raw input event"
-                    );
-                    self.pending_events.push(InputEvent::PointerMove {
-                        id: 0,
-                        kind: PointerKind::Mouse,
-                        x: self.pointer_position.0,
-                        y: self.pointer_position.1,
-                    });
-                }
-                WindowEvent::CursorLeft { .. } => {
-                    self.pending_events.push(InputEvent::PointerCancel {
-                        id: 0,
-                        kind: PointerKind::Mouse,
-                    });
-                }
-                WindowEvent::MouseInput { state, button, .. } => {
-                    let mapped_button = map_button(*button);
-                    let (x, y) = self.pointer_position;
-                    tracing::trace!(
-                        target: "waterui::hydrolysis::input_raw",
-                        event = "mouse_input",
-                        x,
-                        y,
-                        state = ?state,
-                        button = ?mapped_button,
-                        "winit raw input event"
-                    );
-                    match state {
-                        ElementState::Pressed => {
-                            self.pending_events.push(InputEvent::PointerDown {
-                                id: 0,
-                                kind: PointerKind::Mouse,
-                                x,
-                                y,
-                                button: mapped_button,
-                            });
-                        }
-                        ElementState::Released => {
-                            self.pending_events.push(InputEvent::PointerUp {
-                                id: 0,
-                                kind: PointerKind::Mouse,
-                                x,
-                                y,
-                                button: mapped_button,
-                            });
-                        }
-                    }
-                }
-                WindowEvent::Touch(touch) => {
-                    let position = map_cursor_position(&touch.location, self.window.scale_factor());
-                    self.pointer_position = position;
-                    let (x, y) = position;
-                    let event = match touch.phase {
-                        WinitTouchPhase::Started => InputEvent::PointerDown {
-                            id: touch.id,
-                            kind: PointerKind::Touch,
-                            x,
-                            y,
-                            button: PointerButton::Primary,
-                        },
-                        WinitTouchPhase::Moved => InputEvent::PointerMove {
-                            id: touch.id,
-                            kind: PointerKind::Touch,
-                            x,
-                            y,
-                        },
-                        WinitTouchPhase::Ended => InputEvent::PointerUp {
-                            id: touch.id,
-                            kind: PointerKind::Touch,
-                            x,
-                            y,
-                            button: PointerButton::Primary,
-                        },
-                        WinitTouchPhase::Cancelled => InputEvent::PointerCancel {
-                            id: touch.id,
-                            kind: PointerKind::Touch,
-                        },
-                    };
-                    self.pending_events.push(event);
-                }
-                WindowEvent::MouseWheel { delta, phase, .. } => {
-                    let (dx, dy, is_line_delta) =
-                        map_scroll_delta(delta, self.window.scale_factor());
-                    if is_line_delta {
-                        self.pending_events.push(InputEvent::Scroll {
-                            x: self.pointer_position.0,
-                            y: self.pointer_position.1,
-                            dx,
-                            dy,
-                            is_line_delta,
-                        });
-                    } else {
-                        self.pending_events.push(InputEvent::TrackpadPan {
-                            x: self.pointer_position.0,
-                            y: self.pointer_position.1,
-                            dx,
-                            dy,
-                            phase: map_touch_phase(*phase),
-                        });
-                    }
-                }
-                WindowEvent::PinchGesture { delta, phase, .. } => {
-                    self.pending_events.push(InputEvent::Magnification {
-                        x: self.pointer_position.0,
-                        y: self.pointer_position.1,
-                        delta: crate::num_cast::f64_as_f32(*delta),
-                        phase: map_touch_phase(*phase),
-                    });
-                }
-                WindowEvent::RotationGesture { delta, phase, .. } => {
-                    self.pending_events.push(InputEvent::Rotation {
-                        x: self.pointer_position.0,
-                        y: self.pointer_position.1,
-                        // winit/AppKit report degrees, counter-clockwise positive.
-                        delta: -delta.to_radians(),
-                        phase: map_touch_phase(*phase),
-                    });
-                }
-                WindowEvent::ModifiersChanged(modifiers) => {
-                    self.modifiers = modifiers.state().into();
-                    self.pending_events
-                        .push(InputEvent::ModifiersChanged(self.modifiers));
-                }
-                WindowEvent::KeyboardInput {
-                    event,
-                    is_synthetic,
-                    ..
-                } => queue_keyboard_input(
-                    &mut self.pending_events,
-                    self.modifiers,
-                    WinitKeyInput {
-                        is_synthetic: *is_synthetic,
-                        state: event.state,
-                        repeat: event.repeat,
-                        text: event.text.as_deref(),
-                        logical_key: &event.logical_key,
-                        physical_key: event.physical_key,
-                    },
-                ),
-                WindowEvent::Ime(ime) => match ime {
-                    Ime::Preedit(text, caret) => {
-                        tracing::trace!(
-                            target: "waterui::hydrolysis::input_raw",
-                            event = "ime_preedit",
-                            text = text.as_str(),
-                            "winit raw input event"
-                        );
-                        self.pending_events.push(InputEvent::ImePreedit {
-                            text: text.clone(),
-                            // winit reports the pre-edit selection as a byte
-                            // range; the caret sits at its start.
-                            caret: caret.map(|(start, _)| start),
-                        });
-                    }
-                    Ime::Commit(text) => {
-                        tracing::trace!(
-                            target: "waterui::hydrolysis::input_raw",
-                            event = "ime_commit",
-                            text = text.as_str(),
-                            "winit raw input event"
-                        );
-                        self.pending_events
-                            .push(InputEvent::ImeCommit { text: text.clone() });
-                    }
-                    Ime::Disabled => {
-                        tracing::trace!(
-                            target: "waterui::hydrolysis::input_raw",
-                            event = "ime_disabled",
-                            "winit raw input event"
-                        );
-                        self.pending_events.push(InputEvent::ImeDisabled);
-                    }
-                    Ime::Enabled => {}
-                },
-                _ => {}
-            }
-            // The GPU-content waker reads this before posting a wake: a
-            // signal produced while the window cannot be seen is dropped
-            // rather than waking the loop to render nothing.
-            self.occlusion_signal
-                .store(self.is_occluded(), Ordering::Relaxed);
-        }
-
-        /// Reads the platform's own visibility state into the cached
-        /// signals — `is_minimized` (winit surfaces no event on X11 when
-        /// `_NET_WM_STATE_HIDDEN` flips; the runner's `x11_state_watch`
-        /// turns that property change into a wake) and, on Windows,
-        /// `DWMWA_CLOAKED` (the virtual-desktop or shell cloak, likewise
-        /// delivered as no `WindowEvent`). Called only from the events
-        /// that can accompany a state change, so it is a synchronous
-        /// public-API read on a wake already running, never a timer or a
-        /// poll.
-        pub(crate) fn refresh_visibility_signals(&mut self) {
-            if let Some(minimized) = self.window.is_minimized() {
-                self.minimized = minimized;
-            }
-            #[cfg(target_os = "windows")]
-            {
-                self.cloaked = window_is_cloaked(&self.window);
-            }
-        }
-    }
-
-    /// The DWM's cloaked report for the window's `HWND` — `DWMWA_CLOAKED`
-    /// is nonzero when the shell or a virtual-desktop switch hides the
-    /// window, the only visibility signal Windows gives a process beyond
-    /// minimization. The query itself is the public `DwmGetWindowAttribute`
-    /// API; when it fails the window is reported uncloaked rather than
-    /// guessed.
-    #[cfg(target_os = "windows")]
-    fn window_is_cloaked(native_window: &NativeWindow) -> bool {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
-        let Ok(handle) = native_window.window_handle() else {
-            return false;
-        };
-        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
-            return false;
-        };
-        let mut cloaked = 0i32;
-        // SAFETY: `hwnd` is the window's live handle for as long as the
-        // `NativeWindow` lives, and `pvAttribute` points at writable memory
-        // of exactly `cbAttribute` bytes, as the API requires.
-        unsafe {
-            DwmGetWindowAttribute(
-                win32.hwnd.get() as HWND,
-                DWMWA_CLOAKED as u32,
-                (&raw mut cloaked).cast(),
-                u32::try_from(size_of::<i32>()).expect("an i32's size fits u32"),
-            ) == 0
-                && cloaked != 0
-        }
-    }
-
-    /// The Windows build the DWM's system-backdrop attribute exists on:
-    /// Windows 11 22H2.
-    #[cfg(target_os = "windows")]
-    const SYSTEM_BACKDROP_BUILD: u32 = 22621;
-
-    /// Applies or clears the DWM system backdrop that blurs what the desktop
-    /// shows through the window's transparent surface. A behind-window
-    /// `Material` asks for `DWMSBT_TRANSIENTWINDOW` — acrylic, the backdrop
-    /// that blurs whatever lies behind the window — with the frame extended
-    /// into the whole client area so it shows through the surface; the
-    /// level's tint stays the surface's clear colour. Clearing restores
-    /// `DWMSBT_NONE` and zero margins.
-    ///
-    /// The attribute exists on Windows 11 22H2 ([`SYSTEM_BACKDROP_BUILD`])
-    /// and later, decided from the OS build number rather than by probing
-    /// the call: on an older build the window stays translucent and
-    /// unblurred, the decided unsupported case. On a build that has the
-    /// attribute a failed call is unexpected, so the failure panics with the
-    /// HRESULT and the attribute rather than degrading silently.
-    ///
-    /// # Panics
-    /// Panics when a `DwmSetWindowAttribute` or `DwmExtendFrameIntoClientArea`
-    /// call fails on a build that has the attribute, when the window has no
-    /// handle, or when `RtlGetVersion` fails.
-    #[cfg(target_os = "windows")]
-    fn windows_apply_blur_behind(native_window: &NativeWindow, blur: bool) {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::Graphics::Dwm::{
-            DWM_SYSTEMBACKDROP_TYPE, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
-            DWMWA_SYSTEMBACKDROP_TYPE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
-        };
-        use windows_sys::Win32::UI::Controls::MARGINS;
-
-        if os_build() < SYSTEM_BACKDROP_BUILD {
-            return;
-        }
-        let RawWindowHandle::Win32(win32) = native_window
-            .window_handle()
-            .expect("a winit window on Windows always has a window handle")
-            .as_raw()
-        else {
-            panic!("a winit window on Windows carries a Win32 raw window handle");
-        };
-        let hwnd = win32.hwnd.get() as HWND;
-
-        let backdrop: DWM_SYSTEMBACKDROP_TYPE = if blur {
-            DWMSBT_TRANSIENTWINDOW
-        } else {
-            DWMSBT_NONE
-        };
-        // SAFETY: `hwnd` is the window's live handle for as long as the
-        // `NativeWindow` lives, and `pvAttribute` points at readable memory
-        // of exactly `cbAttribute` bytes, as the API requires.
-        let hr = unsafe {
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_SYSTEMBACKDROP_TYPE as u32,
-                (&raw const backdrop).cast(),
-                u32::try_from(size_of::<DWM_SYSTEMBACKDROP_TYPE>())
-                    .expect("a backdrop's size fits u32"),
-            )
-        };
-        assert_eq!(
-            hr, 0,
-            "DwmSetWindowAttribute(DWMWA_SYSTEMBACKDROP_TYPE) failed: HRESULT {hr:#010x}"
-        );
-
-        // A margin of -1 extends the frame into the whole client area, so the
-        // backdrop shows through the transparent surface; 0 restores the
-        // ordinary frame.
-        let margin = if blur { -1 } else { 0 };
-        let margins = MARGINS {
-            cxLeftWidth: margin,
-            cxRightWidth: margin,
-            cyTopHeight: margin,
-            cyBottomHeight: margin,
-        };
-        // SAFETY: `hwnd` is live as above, and `pmarInset` points at a
-        // readable `MARGINS`, as the API requires.
-        let hr = unsafe { DwmExtendFrameIntoClientArea(hwnd, &raw const margins) };
-        assert_eq!(
-            hr, 0,
-            "DwmExtendFrameIntoClientArea failed: HRESULT {hr:#010x}"
-        );
-    }
-
-    /// The running OS's build number, from `RtlGetVersion` — the version
-    /// source the loader's compatibility lie cannot reach, unlike
-    /// `GetVersionEx`, which reports what the manifest claims.
-    ///
-    /// # Panics
-    /// Panics when `RtlGetVersion` returns a failing `NTSTATUS`.
-    #[cfg(target_os = "windows")]
-    fn os_build() -> u32 {
-        use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
-        use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
-
-        // SAFETY: an all-zeroed `OSVERSIONINFOW` is valid to fill once its
-        // declared size is set, which the line below does.
-        let mut info: OSVERSIONINFOW = unsafe { std::mem::zeroed() };
-        info.dwOSVersionInfoSize =
-            u32::try_from(size_of::<OSVERSIONINFOW>()).expect("a version info's size fits u32");
-        // SAFETY: `info` is a live `OSVERSIONINFOW` of the declared size, as
-        // the API requires.
-        let status = unsafe { RtlGetVersion(&raw mut info) };
-        assert_eq!(status, 0, "RtlGetVersion failed: NTSTATUS {status:#010x}");
-        info.dwBuildNumber
-    }
-
-    fn map_cursor_position(position: &PhysicalPosition<f64>, scale_factor: f64) -> (f32, f32) {
-        assert!(
-            scale_factor.is_finite() && scale_factor > 0.0,
-            "hydrolysis winit backend received invalid scale factor {scale_factor}"
-        );
-        let logical = position.to_logical::<f64>(scale_factor);
-        (
-            crate::num_cast::f64_as_f32(logical.x),
-            crate::num_cast::f64_as_f32(logical.y),
+            ),
+            cherenkov_gpu::GpuConfig::default(),
         )
     }
 
-    fn map_scroll_delta(delta: &MouseScrollDelta, scale_factor: f64) -> (f32, f32, bool) {
-        assert!(
-            scale_factor.is_finite() && scale_factor > 0.0,
-            "hydrolysis winit backend received invalid scale factor {scale_factor}"
-        );
-        match delta {
-            MouseScrollDelta::LineDelta(dx, dy) => (*dx, *dy, true),
-            MouseScrollDelta::PixelDelta(delta) => {
-                let logical = delta.to_logical::<f64>(scale_factor);
-                (
-                    crate::num_cast::f64_as_f32(logical.x),
-                    crate::num_cast::f64_as_f32(logical.y),
-                    false,
-                )
-            }
-        }
-    }
-
-    impl PlatformWindow for WinitWindow {
-        fn content_size(&self) -> (u32, u32) {
-            let size = self.window.inner_size();
-            (size.width, size.height)
-        }
-
-        fn applies_size_limits(&self) -> bool {
-            true
-        }
-
-        fn set_size_limits(
-            &mut self,
-            min: Option<waterui_core::layout::Size>,
-            max: Option<waterui_core::layout::Size>,
-        ) {
-            if self.applied_size_limits == Some((min, max)) {
-                return;
-            }
-            self.window.set_min_inner_size(
-                min.map(|size| LogicalSize::new(f64::from(size.width), f64::from(size.height))),
-            );
-            self.window.set_max_inner_size(
-                max.map(|size| LogicalSize::new(f64::from(size.width), f64::from(size.height))),
-            );
-            self.applied_size_limits = Some((min, max));
-        }
-
-        fn set_transparent(&mut self, transparent: bool) {
-            if self.transparent == transparent {
-                return;
-            }
-            self.window.set_transparent(transparent);
-            self.surface.set_transparent(transparent);
-            self.transparent = transparent;
-        }
-
-        /// Applies the window's declarative properties to the platform window.
-        fn apply_properties(&mut self, window: &waterui::window::Window) {
-            let title = window.display_title().snapshot();
-            let decorations = !matches!(
-                window.style.snapshot(),
-                waterui::window::WindowStyle::Borderless
-            );
-            let state = window.state.snapshot();
-            let frame = validated_window_frame(window.frame.snapshot());
-            let properties = AppliedWindowProperties {
-                title,
-                resizable: window.resizable,
-                closable: window.closable,
-                decorations,
-                state,
-                frame,
-                level: window.level.snapshot(),
-                attention: window.attention.snapshot(),
-                resize_increments: window
-                    .resize_increments
-                    .as_ref()
-                    .map(nami::Signal::snapshot),
-                icon: window.icon.snapshot(),
-            };
-            let previous = self.applied_properties.replace(properties.clone());
-            let applied = previous.as_ref();
-            if applied.is_none_or(|p| p.title != properties.title) {
-                self.window.set_title(properties.title.as_str());
-            }
-            if applied.is_none_or(|p| p.resizable != properties.resizable) {
-                self.window.set_resizable(properties.resizable);
-            }
-            if applied.is_none_or(|p| p.closable != properties.closable) {
-                self.window
-                    .set_enabled_buttons(enabled_window_buttons(properties.closable));
-            }
-            if applied.is_none_or(|p| p.decorations != properties.decorations) {
-                self.window.set_decorations(properties.decorations);
-            }
-            if applied.is_none_or(|p| p.level != properties.level) {
-                self.apply_window_level(properties.level);
-            }
-            if applied.is_none_or(|p| p.attention != properties.attention) {
-                self.apply_window_attention(properties.attention);
-            }
-            if applied.is_none_or(|p| p.resize_increments != properties.resize_increments) {
-                self.window.set_resize_increments(
-                    properties.resize_increments.map(|size| {
-                        LogicalSize::new(f64::from(size.width), f64::from(size.height))
-                    }),
-                );
-            }
-            if applied.is_none_or(|p| p.icon != properties.icon) {
-                self.apply_window_icon(properties.icon.as_ref());
-            }
-            // The frame binding is pushed to the window only when it changed
-            // since the previous pump. A user-driven resize or move lands in
-            // the window server before its `Resized`/`Moved` event reaches the
-            // binding, so the live geometry legitimately disagrees with the
-            // stale binding in that window — enforcing it then would yank the
-            // window straight back and make user resizes impossible.
-            // Arm the post-map re-apply while the window is still hidden:
-            // the frame and state pushed above reach an unmapped X11 window
-            // and are dropped, so the first mapped event must re-deliver
-            // them — a window manager that stretched the window on map is
-            // put back on the requested frame, and a Fullscreen/Minimized/
-            // Closed request is restored after the window exists. Once the
-            // window is visible the app-requested setup was already
-            // enforced and further changes just flow through the ordinary
-            // path.
-            let size_changed = applied.is_none_or(|p| *p.frame.size() != *frame.size());
-            let origin_changed = applied.is_none_or(|p| p.frame.origin() != frame.origin());
-            let mut target_size =
-                LogicalSize::new(f64::from(frame.width()), f64::from(frame.height()));
-            let mut target_position =
-                LogicalPosition::new(f64::from(frame.x()), f64::from(frame.y()));
-            let visible = self.window.is_visible();
-            // Every frame write — the first-map placement and each later
-            // one alike — is clamped to the monitors winit reports: the
-            // size is capped at the window's current monitor (the monitor
-            // containing the requested origin, or the nearest, when there
-            // is no current one) and a frame entirely outside every
-            // monitor is pulled back onto it. Frames that intersect a
-            // display still pass as written, so off-screen slide positions
-            // keep working (water-rs/hydrolysis#270), but an oversized
-            // request no longer wraps X11's CARD16 geometry field into a
-            // pixel-sized window. Monitor enumeration is skipped on pumps
-            // where no frame write can go out.
-            if self.pending_mapped_request.is_initial_placement(visible)
-                || size_changed
-                || origin_changed
-            {
-                let (monitors, current) = self.monitor_layout();
-                (target_position, target_size) =
-                    Self::clamp_frame_to_monitors(target_position, target_size, &monitors, current);
-            }
-            self.pending_mapped_request
-                .arm(visible, target_position, target_size, state);
-            if size_changed || origin_changed {
-                let current_position = self
-                    .window
-                    .outer_position()
-                    .ok()
-                    .map(|value| value.to_logical::<f64>(self.window.scale_factor()));
-                if origin_changed
-                    && current_position.is_none_or(|current| {
-                        (current.x - target_position.x).abs() > 0.5
-                            || (current.y - target_position.y).abs() > 0.5
-                    })
-                {
-                    self.window.set_outer_position(target_position);
-                }
-                let current_size = self
-                    .window
-                    .inner_size()
-                    .to_logical::<f64>(self.window.scale_factor());
-                if size_changed
-                    && ((current_size.width - target_size.width).abs() > 0.5
-                        || (current_size.height - target_size.height).abs() > 0.5)
-                {
-                    let _ = self.window.request_inner_size(target_size);
-                }
-            }
-            if applied.is_none_or(|p| p.state != state) {
-                self.apply_window_state(state);
-            }
-        }
-
-        /// Drains the input events queued since the last drain.
-        fn drain_events(&mut self) -> Vec<InputEvent> {
-            core::mem::take(&mut self.pending_events)
-        }
-
-        /// The window cannot be seen: the window server reported it fully
-        /// occluded (macOS `NSWindow.occlusionState`, iOS scene state, X11
-        /// `VisibilityFullyObscured`), it is minimized by the platform's
-        /// own report (`IsIconic`, `_NET_WM_STATE_HIDDEN`,
-        /// `isMiniaturized`), the DWM cloaked it (Windows `DWMWA_CLOAKED`),
-        /// or its client area is zero (Windows `SIZE_MINIMIZED`, a 0x0
-        /// Wayland configure).
-        ///
-        /// Documented gaps: a Windows window fully covered by other
-        /// windows while neither cloaked nor minimized reports nothing —
-        /// the visibility signals the DWM lets a process query are the
-        /// `DWMWINDOWATTRIBUTE` values of `DwmGetWindowAttribute`
-        /// (<https://learn.microsoft.com/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute>),
-        /// and covered-by-other-windows is not one of them. X11's
-        /// `_NET_WM_STATE_HIDDEN` change reaches `is_minimized`'s query
-        /// through the runner's second-connection state watch
-        /// (`x11_state_watch`) — winit selects `PropertyChangeMask` but
-        /// drops the `PropertyNotify` itself. Wayland's signal is instead
-        /// the withheld frame callback, which `pre_present_notify` in
-        /// `present` arms.
-        fn is_occluded(&self) -> bool {
-            self.occluded || self.minimized || self.zero_sized || self.cloaked
-        }
-
-        /// The pointer's live position: the host's own answer where it can
-        /// be asked, else the last position `CursorMoved`/`Touch` reported —
-        /// the fallback keeps the stream that never went quiet (X11 motion
-        /// during XDND) supplying it.
-        fn pointer_position(&self) -> Option<(f32, f32)> {
-            #[cfg(hydrolysis_desktop_queries)]
-            let live = self.live_pointer_position();
-            #[cfg(not(hydrolysis_desktop_queries))]
-            let live = None;
-            live.or(Some(self.pointer_position))
-        }
-
-        /// Requests that the window be repainted.
-        fn request_redraw(&self) {
-            self.window.request_redraw();
-            // Hold the ProMotion frame-rate demand while frames are being
-            // requested, so animations run at 120Hz on high-refresh panels.
-            #[cfg(target_os = "macos")]
-            if let Some(demand) = &self.frame_rate_demand {
-                demand.hold_demand();
-            }
-        }
-
-        /// The frame-signals wake is the same occlusion-gated
-        /// `RedrawWindow` user-event the GPU surface handle posts — winit
-        /// coalesces the `request_redraw` it lands on, so frame counts are
-        /// unchanged.
-        fn frame_wake(&self) -> Rc<dyn Fn()> {
-            Rc::new(self.redraw_wake())
-        }
-
-        /// The window's logical-points-per-pixel scale factor.
-        fn scale_factor(&self) -> f64 {
-            self.window.scale_factor()
-        }
-
-        fn refresh_rate_hz(&self) -> Option<f64> {
-            self.window
-                .current_monitor()
-                .and_then(|monitor| monitor.refresh_rate_millihertz())
-                .map(|millihertz| f64::from(millihertz) / 1000.0)
-        }
-
-        /// winit publishes no touch-gesture parameters, and its logical
-        /// points are density-1 units, so the window reports the density-1
-        /// model of the system it is compiled for — `UIScrollView`'s on
-        /// Apple targets, Android's `OverScroller` elsewhere.
-        fn touch_scroll_config(&self) -> Option<TouchScrollConfig> {
-            Some(TouchScrollConfig::for_platform(
-                crate::platform::ScrollPlatform::native(),
-            ))
-        }
-
-        /// Pushes the focused text input's state to the platform IME.
-        fn sync_text_input_state(&mut self, state: Option<TextInputState>) {
-            let scale_factor = self.window.scale_factor();
-            for op in self.text_input_sync.sync(state, scale_factor) {
-                match op {
-                    TextInputSyncOp::Allowed(allowed) => {
-                        self.window.set_ime_allowed(allowed);
-                    }
-                    TextInputSyncOp::Purpose(purpose) => {
-                        let purpose = match purpose {
-                            TextInputPurpose::Normal => ImePurpose::Normal,
-                            TextInputPurpose::Password => ImePurpose::Password,
-                        };
-                        self.window.set_ime_purpose(purpose);
-                    }
-                    TextInputSyncOp::CursorArea {
-                        x,
-                        y,
-                        width,
-                        height,
-                    } => {
-                        self.window.set_ime_cursor_area(
-                            PhysicalPosition::new(x, y),
-                            PhysicalSize::new(width, height),
-                        );
-                    }
-                }
-            }
-        }
-
-        /// Sets the cursor image the window displays.
-        fn set_cursor_style(&mut self, style: CursorStyle) {
-            if self.current_cursor_style == style {
-                return;
-            }
-            self.current_cursor_style = style;
-            self.window
-                .set_cursor(WinitCursor::Icon(map_cursor_style(style)));
-        }
-    }
-
-    impl GpuSurfaceWindow for WinitWindow {
-        /// The GPU surface this window presents into, by presentation kind.
-        type Presentation = WinitSurface;
-        fn surface(&mut self) -> &mut WinitSurface {
-            if let Some(size) = self.pending_surface_size.take() {
-                super::PresentationSurface::resize(&mut self.surface, size.width, size.height);
-            }
-            &mut self.surface
-        }
-
-        fn gpu_surface_redraw_handle(&self) -> Option<RedrawHandle> {
-            Some(RedrawHandle::new(self.redraw_wake()))
-        }
-
-        /// Keeps the compositor's blur-behind request in step with the
-        /// resolved background: nothing is pushed while the answer is the
-        /// same, so the per-frame application stays free. A change asks the
-        /// platform's compositor to blur what lies behind the window, or
-        /// stops asking — the platform sublayer under the self-drawn
-        /// content, whose own tint already supplies the level's colour above
-        /// it.
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "windows",
-            hydrolysis_wayland_platform
-        ))]
-        fn set_blur_behind(&mut self, level: Option<crate::renderer::material::BehindWindowLevel>) {
-            let blur = level.is_some();
-            if self.blur_behind == blur {
-                return;
-            }
-            #[cfg(target_os = "macos")]
-            self.macos_apply_blur_behind(blur);
-            #[cfg(target_os = "windows")]
-            windows_apply_blur_behind(&self.window, blur);
-            #[cfg(hydrolysis_wayland_platform)]
-            self.linux_apply_blur_behind(blur);
-            self.blur_behind = blur;
-        }
-    }
-
-    impl From<ModifiersState> for Modifiers {
-        fn from(value: ModifiersState) -> Self {
-            Self {
-                shift: value.shift_key(),
-                control: value.control_key(),
-                alt: value.alt_key(),
-                super_key: value.super_key(),
-            }
-        }
-    }
-
-    const fn map_touch_phase(phase: WinitTouchPhase) -> TouchPhase {
-        match phase {
-            WinitTouchPhase::Started => TouchPhase::Started,
-            WinitTouchPhase::Moved => TouchPhase::Moved,
-            WinitTouchPhase::Ended => TouchPhase::Ended,
-            WinitTouchPhase::Cancelled => TouchPhase::Cancelled,
-        }
-    }
-
-    const fn map_button(button: MouseButton) -> PointerButton {
-        match button {
-            MouseButton::Left => PointerButton::Primary,
-            MouseButton::Right => PointerButton::Secondary,
-            MouseButton::Middle => PointerButton::Middle,
-            MouseButton::Back => PointerButton::Back,
-            MouseButton::Forward => PointerButton::Forward,
-            MouseButton::Other(value) => PointerButton::Other(value),
-        }
-    }
-
-    fn map_key(key: &Key) -> KeyCode {
-        match key {
-            Key::Character(value) => KeyCode::Character(value.to_string()),
-            Key::Named(value) => KeyCode::Named(format!("{value:?}")),
-            _ => KeyCode::Unidentified,
-        }
-    }
-
-    const fn should_emit_keyboard_text(modifiers: Modifiers) -> bool {
-        !(modifiers.control || modifiers.alt || modifiers.super_key)
-    }
-
-    /// The fields of `WindowEvent::KeyboardInput` hydrolysis reads, decomposed
-    /// at the match site: `winit::event::KeyEvent` cannot be constructed
-    /// outside winit (its `platform_specific` field is private), and this
-    /// translation is what the unit tests drive.
-    #[derive(Clone, Copy)]
-    struct WinitKeyInput<'a> {
-        /// winit's focus-change replay (on X11, `XI_FocusIn` resends every
-        /// held key as a synthetic press and `XI_FocusOut` as a synthetic
-        /// release): state synchronisation, not a keystroke the user made.
-        is_synthetic: bool,
-        /// Whether the key went down (`Pressed`) or came up (`Released`).
-        state: ElementState,
-        repeat: bool,
-        /// The inserted, committed, or composed text.
-        text: Option<&'a str>,
-        logical_key: &'a Key,
-        physical_key: PhysicalKey,
-    }
-
-    fn queue_keyboard_input(
-        pending_events: &mut Vec<InputEvent>,
-        modifiers: Modifiers,
-        input: WinitKeyInput<'_>,
-    ) {
-        if input.is_synthetic {
-            // A replayed press carries no user input: no text, key action or
-            // gesture may observe it. The modifier side of the same sync
-            // still arrives through `ModifiersChanged`.
-            if input.state == ElementState::Released {
-                // The focus-out replay of a held key's release aborts the
-                // press it belonged to: nothing downstream may activate on
-                // it, but the armed press state must come down so a real
-                // release later cannot fire a stale target.
-                pending_events.push(InputEvent::KeyboardCancel);
-            }
-            return;
-        }
-        // Press first, then its text: the web platform's `keydown` →
-        // `beforeinput` order. Text-first would deliver the text before the
-        // handler that could have consumed the press, so a bound key echoed
-        // into the focused surface anyway. With the press leading, a handler
-        // that consumes it suppresses the paired `KeyText` at dispatch.
-        tracing::trace!(
-            target: "waterui::hydrolysis::input_raw",
-            event = "keyboard_input",
-            state = ?input.state,
-            logical_key = ?input.logical_key,
-            modifiers = ?modifiers,
-            "winit raw input event"
-        );
-        pending_events.push(InputEvent::Key {
-            key: map_key_event(input.logical_key, input.text, modifiers),
-            logical_key: ui_events_winit::keyboard::from_winit_key(input.logical_key.clone()),
-            physical_code: ui_events_winit::keyboard::from_winit_code(input.physical_key),
-            repeat: input.repeat,
-            state: match input.state {
-                ElementState::Pressed => KeyState::Pressed,
-                ElementState::Released => KeyState::Released,
-            },
-            modifiers,
-        });
-        if input.state == ElementState::Pressed
-            && should_emit_keyboard_text(modifiers)
-            && let Some(text) = keyboard_text_payload(input.text)
-        {
-            tracing::trace!(
-                target: "waterui::hydrolysis::input_raw",
-                event = "keyboard_text",
-                text,
-                "winit raw input event"
-            );
-            pending_events.push(InputEvent::KeyText {
-                text: text.to_string(),
-            });
-        }
-    }
-
-    fn map_key_event(logical_key: &Key, text: Option<&str>, modifiers: Modifiers) -> KeyCode {
-        if should_emit_keyboard_text(modifiers)
-            && keyboard_text_payload(text).is_some()
-            && matches!(logical_key, Key::Character(_))
-        {
-            return KeyCode::Unidentified;
-        }
-        map_key(logical_key)
-    }
-
-    fn keyboard_text_payload(text: Option<&str>) -> Option<&str> {
-        let text = text?;
-        if text.is_empty() || text.chars().all(char::is_control) {
-            return None;
-        }
-        Some(text)
-    }
-
-    fn map_cursor_style(style: CursorStyle) -> CursorIcon {
-        match style {
-            CursorStyle::Arrow => CursorIcon::Default,
-            CursorStyle::PointingHand => CursorIcon::Pointer,
-            CursorStyle::IBeam => CursorIcon::Text,
-            CursorStyle::Crosshair => CursorIcon::Crosshair,
-            CursorStyle::OpenHand => CursorIcon::Grab,
-            CursorStyle::ClosedHand => CursorIcon::Grabbing,
-            CursorStyle::NotAllowed => CursorIcon::NotAllowed,
-            CursorStyle::ResizeLeft => CursorIcon::WResize,
-            CursorStyle::ResizeRight => CursorIcon::EResize,
-            CursorStyle::ResizeUp => CursorIcon::NResize,
-            CursorStyle::ResizeDown => CursorIcon::SResize,
-            CursorStyle::ResizeLeftRight => CursorIcon::EwResize,
-            CursorStyle::ResizeUpDown => CursorIcon::NsResize,
-            CursorStyle::Move => CursorIcon::Move,
-            CursorStyle::Wait => CursorIcon::Wait,
-            CursorStyle::Copy => CursorIcon::Copy,
-            _ => panic!("unsupported CursorStyle variant in hydrolysis winit backend"),
-        }
-    }
-
-    pub use WinitGpuContext as ExportedWinitGpuContext;
-    pub use WinitWindow as ExportedWinitWindow;
-
-    #[cfg(test)]
-    mod tests {
-        use winit::dpi::PhysicalPosition;
-        use winit::event::{ElementState, MouseScrollDelta};
-        use winit::keyboard::{Key, PhysicalKey};
-
-        use super::{
-            TextInputSync, TextInputSyncOp, WinitKeyInput, map_cursor_position, map_scroll_delta,
-            queue_keyboard_input, should_emit_keyboard_text,
-        };
-        use crate::platform::{InputEvent, KeyState, Modifiers, TextInputPurpose, TextInputState};
-
-        fn input_state(x: f64, y: f64, purpose: TextInputPurpose) -> TextInputState {
-            TextInputState {
-                x,
-                y,
-                width: 2.0,
-                height: 14.0,
-                purpose,
-                activation: 0,
-            }
-        }
-
-        /// Every window-state transition must land in the requested state from
-        /// any prior state: entering a state unwinds the ones it leaves, the
-        /// way `Normal` always did.
-        #[test]
-        fn window_state_transitions_land_from_any_prior_state() {
-            use super::{WindowStateOp, window_state_ops};
-            use waterui::window::WindowState;
-
-            // The flags a platform window carries between calls, applied in
-            // the order `window_state_ops` emits them.
-            #[derive(Clone, Copy)]
-            struct Flags {
-                maximized: bool,
-                minimized: bool,
-                fullscreen: bool,
-            }
-            let start = |state: WindowState| match state {
-                WindowState::Normal | WindowState::Closed => Flags {
-                    maximized: false,
-                    minimized: false,
-                    fullscreen: false,
-                },
-                WindowState::Minimized => Flags {
-                    maximized: false,
-                    minimized: true,
-                    fullscreen: false,
-                },
-                WindowState::Maximized => Flags {
-                    maximized: true,
-                    minimized: false,
-                    fullscreen: false,
-                },
-                WindowState::Fullscreen => Flags {
-                    maximized: false,
-                    minimized: false,
-                    fullscreen: true,
-                },
-            };
-            let settle = |mut flags: Flags, ops: &[WindowStateOp]| {
-                for op in ops {
-                    match op {
-                        WindowStateOp::Maximized(v) => flags.maximized = *v,
-                        WindowStateOp::Minimized(v) => flags.minimized = *v,
-                        WindowStateOp::Fullscreen => flags.fullscreen = true,
-                        WindowStateOp::NoFullscreen => flags.fullscreen = false,
-                        WindowStateOp::Hide => {}
-                    }
-                }
-                flags
-            };
-
-            for from in [
-                WindowState::Normal,
-                WindowState::Minimized,
-                WindowState::Maximized,
-                WindowState::Fullscreen,
-            ] {
-                for to in [
-                    WindowState::Normal,
-                    WindowState::Minimized,
-                    WindowState::Maximized,
-                    WindowState::Fullscreen,
-                ] {
-                    let flags = settle(start(from), window_state_ops(to));
-                    let landed = match (flags.maximized, flags.minimized, flags.fullscreen) {
-                        (false, false, false) => WindowState::Normal,
-                        (false, true, false) => WindowState::Minimized,
-                        (true, false, false) => WindowState::Maximized,
-                        (false, false, true) => WindowState::Fullscreen,
-                        _ => panic!("{from:?} -> {to:?} left a mixed state"),
-                    };
-                    assert_eq!(landed, to, "{from:?} -> {to:?} must land in {to:?}");
-                }
-            }
-        }
-
-        #[test]
-        fn sync_reports_allowed_only_across_focus_transitions() {
-            let mut sync = TextInputSync::default();
-            let state = input_state(10.0, 20.0, TextInputPurpose::Normal);
-            assert_eq!(
-                sync.sync(Some(state), 1.0),
-                vec![
-                    TextInputSyncOp::Allowed(true),
-                    TextInputSyncOp::Purpose(TextInputPurpose::Normal),
-                    TextInputSyncOp::CursorArea {
-                        x: 10,
-                        y: 20,
-                        width: 2,
-                        height: 14,
-                    },
-                ]
-            );
-            // Same state again: nothing to do.
-            assert_eq!(sync.sync(Some(state), 1.0), Vec::new());
-            // Losing focus disables the IME once and reports nothing else.
-            assert_eq!(sync.sync(None, 1.0), vec![TextInputSyncOp::Allowed(false)]);
-            assert_eq!(sync.sync(None, 1.0), Vec::new());
-            // Refocusing re-enables it.
-            assert_eq!(
-                sync.sync(Some(state), 1.0),
-                vec![
-                    TextInputSyncOp::Allowed(true),
-                    TextInputSyncOp::Purpose(TextInputPurpose::Normal),
-                    TextInputSyncOp::CursorArea {
-                        x: 10,
-                        y: 20,
-                        width: 2,
-                        height: 14,
-                    },
-                ]
-            );
-        }
-
-        #[test]
-        fn sync_reports_purpose_transitions() {
-            let mut sync = TextInputSync::default();
-            let normal = input_state(10.0, 20.0, TextInputPurpose::Normal);
-            let password = input_state(10.0, 20.0, TextInputPurpose::Password);
-            let _ = sync.sync(Some(normal), 1.0);
-            // Purpose changed while staying allowed: no Allowed op, but the
-            // new purpose and cursor area are reported.
-            assert_eq!(
-                sync.sync(Some(password), 1.0),
-                vec![
-                    TextInputSyncOp::Purpose(TextInputPurpose::Password),
-                    TextInputSyncOp::CursorArea {
-                        x: 10,
-                        y: 20,
-                        width: 2,
-                        height: 14,
-                    },
-                ]
-            );
-        }
-
-        #[test]
-        fn sync_converts_logical_geometry_to_physical_pixels() {
-            let mut sync = TextInputSync::default();
-            let ops = sync.sync(Some(input_state(10.4, 20.5, TextInputPurpose::Normal)), 2.0);
-            assert_eq!(
-                ops.last(),
-                Some(&TextInputSyncOp::CursorArea {
-                    x: 21,      // 10.4 * 2.0 rounded
-                    y: 41,      // 20.5 * 2.0 rounded
-                    width: 4,   // max(2,1) * 2.0 ceiled
-                    height: 28, // max(14,1) * 2.0 ceiled
-                })
-            );
-        }
-
-        #[test]
-        fn sync_never_swallows_a_moving_caret() {
-            let mut sync = TextInputSync::default();
-            let _ = sync.sync(Some(input_state(10.0, 20.0, TextInputPurpose::Normal)), 1.0);
-            // Only the caret x moves: the state differs, so the equality
-            // early-return must not drop the update.
-            let ops = sync.sync(Some(input_state(12.0, 20.0, TextInputPurpose::Normal)), 1.0);
-            assert_eq!(
-                ops,
-                vec![
-                    TextInputSyncOp::Purpose(TextInputPurpose::Normal),
-                    TextInputSyncOp::CursorArea {
-                        x: 12,
-                        y: 20,
-                        width: 2,
-                        height: 14,
-                    },
-                ]
-            );
-        }
-
-        #[test]
-        fn cursor_position_is_converted_to_logical_coordinates() {
-            let (x, y) = map_cursor_position(&PhysicalPosition::new(384.5, 216.25), 2.0);
-            // Halving a dyadic position is exact, and both halves fit f32.
-            assert_eq!(x.to_bits(), 192.25_f32.to_bits());
-            assert_eq!(y.to_bits(), 108.125_f32.to_bits());
-        }
-
-        #[test]
-        fn pixel_scroll_delta_is_converted_to_logical_space() {
-            let (dx, dy, is_line_delta) = map_scroll_delta(
-                &MouseScrollDelta::PixelDelta(PhysicalPosition::new(120.0, -48.5)),
-                2.0,
-            );
-            // Halving a dyadic delta is exact, and both halves fit f32.
-            assert_eq!(dx.to_bits(), 60.0_f32.to_bits());
-            assert_eq!(dy.to_bits(), (-24.25_f32).to_bits());
-            assert!(!is_line_delta);
-        }
-
-        #[test]
-        fn line_scroll_delta_is_preserved() {
-            let (dx, dy, is_line_delta) =
-                map_scroll_delta(&MouseScrollDelta::LineDelta(-2.0, 3.5), 2.0);
-            // A line delta passes through unscaled.
-            assert_eq!(dx.to_bits(), (-2.0_f32).to_bits());
-            assert_eq!(dy.to_bits(), 3.5_f32.to_bits());
-            assert!(is_line_delta);
-        }
-
-        #[test]
-        fn command_modified_characters_are_reserved_for_shortcuts() {
-            assert!(should_emit_keyboard_text(Modifiers {
-                shift: true,
-                ..Modifiers::default()
-            }));
-            assert!(!should_emit_keyboard_text(Modifiers {
-                control: true,
-                ..Modifiers::default()
-            }));
-            assert!(!should_emit_keyboard_text(Modifiers {
-                super_key: true,
-                ..Modifiers::default()
-            }));
-            assert!(!should_emit_keyboard_text(Modifiers {
-                alt: true,
-                ..Modifiers::default()
-            }));
-        }
-
-        /// The space bar is the character `" "` in the W3C vocabulary, not a
-        /// named key: winit's `NamedKey::Space` must reach the renderer as
-        /// that character so a `Shortcut::new(' ')` chord matches it
-        /// (water-rs/waterui#2038).
-        #[test]
-        fn the_space_bar_reports_the_w3c_space_character() {
-            let space = Key::Named(winit::keyboard::NamedKey::Space);
-            let mut events = Vec::new();
-            queue_keyboard_input(
-                &mut events,
-                Modifiers {
-                    control: true,
-                    ..Modifiers::default()
-                },
-                WinitKeyInput {
-                    is_synthetic: false,
-                    state: ElementState::Pressed,
-                    repeat: false,
-                    text: Some(" "),
-                    logical_key: &space,
-                    physical_key: PhysicalKey::Code(winit::keyboard::KeyCode::Space),
-                },
-            );
-            let Some(InputEvent::Key { logical_key, .. }) = events.first() else {
-                panic!("a space-bar press queues a key event first: {events:?}");
-            };
-            assert_eq!(*logical_key, keyboard_types::Key::Character(" ".to_owned()));
-            assert!(
-                waterui_controls::menu::ShortcutKey::from(' ').matches(logical_key),
-                "a space shortcut matches the space bar's logical key"
-            );
-        }
-
-        /// water-rs/hydrolysis#211: on X11, `XI_FocusIn` replays every held
-        /// key as a synthetic `KeyboardInput` press and `XI_FocusOut` as a
-        /// synthetic release — state synchronisation, not keystrokes. The
-        /// replayed press must not produce text or a key event; the replayed
-        /// release surfaces only as the cancellation of the press it paired
-        /// with. The real press that follows is the only one that types.
-        #[test]
-        fn a_synthetic_focus_replay_emits_no_input() {
-            let logical_e = Key::Character("e".into());
-            let held_key = WinitKeyInput {
-                is_synthetic: true,
-                state: ElementState::Pressed,
-                repeat: false,
-                text: Some("e"),
-                logical_key: &logical_e,
-                physical_key: PhysicalKey::Code(winit::keyboard::KeyCode::KeyE),
-            };
-
-            let mut events = Vec::new();
-            // The focus-in replay of the held key, then the real press.
-            queue_keyboard_input(&mut events, Modifiers::default(), held_key);
-            queue_keyboard_input(
-                &mut events,
-                Modifiers::default(),
-                WinitKeyInput {
-                    state: ElementState::Released,
-                    ..held_key
-                },
-            );
-            queue_keyboard_input(
-                &mut events,
-                Modifiers::default(),
-                WinitKeyInput {
-                    is_synthetic: false,
-                    ..held_key
-                },
-            );
-
-            let text_inputs = events
-                .iter()
-                .filter(|event| {
-                    matches!(
-                        event,
-                        InputEvent::TextInput { .. } | InputEvent::KeyText { .. }
-                    )
-                })
-                .count();
-            let presses = events
-                .iter()
-                .filter(|event| {
-                    matches!(
-                        event,
-                        InputEvent::Key {
-                            state: KeyState::Pressed,
-                            ..
-                        }
-                    )
-                })
-                .count();
-            let cancels = events
-                .iter()
-                .filter(|event| matches!(event, InputEvent::KeyboardCancel))
-                .count();
-            assert_eq!(text_inputs, 1, "only the real press may type text");
-            assert_eq!(presses, 1, "only the real press may produce a key event");
-            assert_eq!(
-                cancels, 1,
-                "the synthetic release cancels the press it belonged to"
-            );
-            assert_eq!(events.len(), 3, "the synthetic press emits nothing");
-        }
-
-        /// The web platform's `keydown` → `beforeinput` order: a press leads
-        /// the text it produces, and the text is tagged `KeyText` so the
-        /// dispatch loops can suppress it when a handler consumes the press.
-        /// Text-first delivery let a bound key echo into a focused surface
-        /// before the handler could see it.
-        #[test]
-        fn a_key_press_leads_its_paired_text() {
-            let logical_a = Key::Character("a".into());
-            let press = WinitKeyInput {
-                is_synthetic: false,
-                state: ElementState::Pressed,
-                repeat: false,
-                text: Some("a"),
-                logical_key: &logical_a,
-                physical_key: PhysicalKey::Code(winit::keyboard::KeyCode::KeyA),
-            };
-            let mut events = Vec::new();
-            queue_keyboard_input(&mut events, Modifiers::default(), press);
-            assert!(
-                matches!(
-                    events.first(),
-                    Some(InputEvent::Key {
-                        state: KeyState::Pressed,
-                        ..
-                    })
-                ),
-                "the press does not lead the queue: {events:?}"
-            );
-            assert!(
-                matches!(events.get(1), Some(InputEvent::KeyText { .. })),
-                "the paired text does not follow its press: {events:?}"
-            );
-            assert_eq!(events.len(), 2, "a press plus its text is the whole pair");
-        }
-
-        #[test]
-        fn cursor_position_panics_with_invalid_scale_factor() {
-            let result = std::panic::catch_unwind(|| {
-                let _ = map_cursor_position(&PhysicalPosition::new(120.0, 80.0), 0.0);
-            });
-            assert!(result.is_err());
-        }
-
-        fn caps_with_alpha_modes(
-            alpha_modes: &[wgpu::CompositeAlphaMode],
-        ) -> wgpu::SurfaceCapabilities {
-            wgpu::SurfaceCapabilities {
-                formats: vec![wgpu::TextureFormat::Bgra8UnormSrgb],
-                format_capabilities: vec![wgpu::SurfaceFormatCapabilities {
-                    format: wgpu::TextureFormat::Bgra8UnormSrgb,
-                    color_spaces: wgpu::SurfaceColorSpaces::SRGB,
-                }],
-                present_modes: vec![wgpu::PresentMode::Fifo],
-                alpha_modes: alpha_modes.to_vec(),
-                usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            }
-        }
-
-        /// The composite alpha mode the host's output request resolves to
-        /// on a surface advertising `modes` — the engine's `select_output`
-        /// with `hydrolysis_output_request`, as creation and the
-        /// transparency switch both run it (#2445).
-        fn negotiated_alpha_mode(
-            transparent: bool,
-            modes: &[wgpu::CompositeAlphaMode],
-        ) -> Result<wgpu::CompositeAlphaMode, cherenkov::SurfaceError> {
-            cherenkov_gpu::interop::select_output(
-                &caps_with_alpha_modes(modes),
-                wgpu::Backend::Vulkan,
-                crate::platform::hydrolysis_output_request(transparent),
+    /// Re-runs the context's adapter pick, device open and engine
+    /// creation on `instance` — the lost generation's own — so a
+    /// recreated device keeps the surfaces the chain already holds
+    /// (water-rs/waterui#2742).
+    #[expect(
+        clippy::future_not_send,
+        reason = "the generation's engine is main-thread Rc state; the caller drives this future with pollster::block_on on its own thread"
+    )]
+    pub(crate) async fn recreate(
+        &self,
+        instance: &wgpu::Instance,
+        compatible_surface: Option<&wgpu::Surface<'_>>,
+    ) -> Result<GpuGeneration, String> {
+        let (adapter, inspected) =
+            probe_adapters(instance, compatible_surface, self.context, self.backends).await;
+        let adapter = adapter.ok_or_else(|| {
+            format!(
+                "no surface-compatible adapter on the live instance \
+                 (inspected: {})",
+                inspected.join("; ")
             )
-            .map(|selection| selection.alpha_mode)
-        }
-
-        fn fake_adapter_info() -> wgpu::AdapterInfo {
-            wgpu::AdapterInfo {
-                name: "fake adapter".to_string(),
-                vendor: 0,
-                device: 0,
-                device_type: wgpu::DeviceType::Cpu,
-                device_pci_bus_id: String::new(),
-                driver: String::new(),
-                driver_info: String::new(),
-                backend: wgpu::Backend::Vulkan,
-                subgroup_min_size: 4,
-                subgroup_max_size: 128,
-                transient_saves_memory: Some(false),
-                limit_bucket: None,
-            }
-        }
-
-        #[test]
-        fn a_transparent_window_gets_the_first_transparent_alpha_mode_the_surface_offers() {
-            use wgpu::CompositeAlphaMode as Mode;
-            assert_eq!(
-                negotiated_alpha_mode(true, &[Mode::Opaque, Mode::Inherit, Mode::PreMultiplied],)
-                    .unwrap(),
-                Mode::PreMultiplied
-            );
-            // X11 compositing on a 32-bit visual reports exactly this pair:
-            // with no explicit multiplied mode the inherited mode is the only
-            // one whose alpha reaches the compositor.
-            assert_eq!(
-                negotiated_alpha_mode(true, &[Mode::Opaque, Mode::Inherit]).unwrap(),
-                Mode::Inherit
-            );
-        }
-
-        #[test]
-        fn an_opaque_window_keeps_the_opaque_alpha_mode() {
-            use wgpu::CompositeAlphaMode as Mode;
-            assert_eq!(
-                negotiated_alpha_mode(false, &[Mode::Opaque, Mode::PreMultiplied]).unwrap(),
-                Mode::Opaque
-            );
-        }
-
-        /// A behind-window material window is transparent, so its surface
-        /// takes a multiplied composite alpha mode — premultiplied first, the
-        /// postmultiplied mode Metal offers otherwise — while a within-window
-        /// material window keeps the opaque surface every other window has.
-        #[test]
-        fn a_behind_window_material_window_gets_a_multiplied_alpha_mode() {
-            use waterui::background::Material;
-            use waterui::window::{Window, WindowState};
-            use wgpu::CompositeAlphaMode as Mode;
-
-            let env = waterui_core::Environment::new();
-            let window = |material| {
-                Window::new("", waterui_core::binding(WindowState::Normal), || ())
-                    .background(material)
-            };
-            let select = |material, modes: &[Mode]| {
-                negotiated_alpha_mode(
-                    crate::runner::window_requires_transparency(&window(material), &env),
-                    modes,
-                )
-            };
-            for level in [Material::UltraThin, Material::Thin] {
-                assert_eq!(
-                    select(
-                        level,
-                        &[Mode::Opaque, Mode::PostMultiplied, Mode::PreMultiplied]
-                    )
-                    .unwrap(),
-                    Mode::PreMultiplied
-                );
-                assert_eq!(
-                    select(level, &[Mode::Opaque, Mode::PostMultiplied]).unwrap(),
-                    Mode::PostMultiplied
-                );
-            }
-            for level in [Material::Regular, Material::Thick, Material::UltraThick] {
-                assert_eq!(
-                    select(level, &[Mode::Opaque, Mode::PreMultiplied]).unwrap(),
-                    Mode::Opaque
-                );
-            }
-        }
-
-        /// water-rs/hydrolysis#118: a depth-32 X11 window on a Mesa
-        /// software rasterizer below 24.1 is silently un-presentable — the
-        /// version gate is the only signal presentation never had.
-        #[test]
-        fn a_mesa_software_adapter_below_24_1_is_blocked_for_transparency() {
-            use super::WinitSurface;
-            let adapter = |driver_info: &str, device_type: wgpu::DeviceType| {
-                let mut info = fake_adapter_info();
-                info.name = "llvmpipe (LLVM 15.0.7, 256 bits)".to_string();
-                info.device_type = device_type;
-                info.driver_info = driver_info.to_string();
-                info
-            };
-            let blocked = WinitSurface::mesa_x11_transparency_blocker(&adapter(
-                "Mesa 23.2.1-1ubuntu2",
-                wgpu::DeviceType::Cpu,
-            ));
-            let cause = blocked.expect("Mesa 23.2.1 llvmpipe must be rejected");
-            assert!(
-                cause.contains("23.2.1")
-                    && cause.contains("Mesa 24.1")
-                    && cause.contains("1e849b12")
-                    && cause.contains("upgrade Mesa"),
-                "the failure must name the cause and the fix: {cause}"
-            );
-            for driver_info in [
-                "Mesa 24.1.0",
-                "Mesa 24.1.0-devel (git-c4b20fd)",
-                "Mesa 25.0.7",
-                "Mesa 26.2.3",
-                // Not a Mesa driver — the defect is Mesa-specific.
-                "SwiftShader driver",
-                // No Mesa version to prove the defect against.
-                "",
-            ] {
-                assert!(
-                    WinitSurface::mesa_x11_transparency_blocker(&adapter(
-                        driver_info,
-                        wgpu::DeviceType::Cpu,
-                    ))
-                    .is_none(),
-                    "{driver_info} must pass"
-                );
-            }
-            // A hardware adapter presents through DRI3, never the software
-            // X11 WSI path — even a Mesa one on an old version.
-            for device_type in [
-                wgpu::DeviceType::IntegratedGpu,
-                wgpu::DeviceType::DiscreteGpu,
-                wgpu::DeviceType::VirtualGpu,
-                wgpu::DeviceType::Other,
-            ] {
-                assert!(
-                    WinitSurface::mesa_x11_transparency_blocker(&adapter(
-                        "Mesa 23.2.1",
-                        device_type,
-                    ))
-                    .is_none(),
-                    "{device_type:?} must pass"
-                );
-            }
-        }
-
-        #[test]
-        fn a_transparent_window_on_an_opaque_only_adapter_fails_at_creation() {
-            use wgpu::CompositeAlphaMode as Mode;
-            // The negotiation reports the surface unsupported; surface
-            // creation turns the error into the window-creation panic.
-            assert!(
-                matches!(
-                    negotiated_alpha_mode(true, &[Mode::Opaque]),
-                    Err(cherenkov::SurfaceError::UnsupportedTarget(_))
-                ),
-                "an opaque-only adapter cannot present a transparent window"
-            );
-        }
-
-        #[test]
-        fn the_requested_frame_is_reapplied_on_the_first_mapped_event() {
-            use waterui::window::WindowState;
-            use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
-            use winit::event::WindowEvent;
-
-            let mut retry = super::MappedRequestRetry::default();
-            let position = LogicalPosition::new(12.0, 34.0);
-            let size = LogicalSize::new(800.0, 300.0);
-            let armed = |position, size, state| super::PendingMappedRequest {
-                position,
-                size,
-                state,
-            };
-
-            // Armed while the window is unmapped: a pre-map event leaves the
-            // frame held; the first mapped-signal event returns it once.
-            retry.arm(Some(false), position, size, WindowState::Normal);
-            assert_eq!(
-                retry.take_on_mapped_event(&WindowEvent::Focused(true)),
-                None,
-                "a non-mapped event must not consume the held frame"
-            );
-            assert_eq!(
-                retry.take_on_mapped_event(&WindowEvent::Moved(PhysicalPosition::new(0, 0))),
-                Some(armed(position, size, WindowState::Normal)),
-            );
-            assert_eq!(
-                retry.take_on_mapped_event(&WindowEvent::Resized(PhysicalSize::new(1, 1))),
-                None,
-                "the re-apply fires once only"
-            );
-
-            // A later request while still hidden replaces the earlier one —
-            // frame and state alike.
-            let mut retry = super::MappedRequestRetry::default();
-            retry.arm(Some(false), position, size, WindowState::Normal);
-            let newer = (
-                LogicalPosition::new(56.0, 78.0),
-                LogicalSize::new(1024.0, 640.0),
-            );
-            retry.arm(None, newer.0, newer.1, WindowState::Fullscreen);
-            assert_eq!(
-                retry.take_on_mapped_event(&WindowEvent::Occluded(false)),
-                Some(armed(newer.0, newer.1, WindowState::Fullscreen)),
-            );
-
-            // Once the window is visible nothing is held: the ordinary
-            // frame-binding path applies later frames. `is_visible` may lag
-            // the real map transition — a mapped event latches `mapped`, so
-            // arming must not resurrect a retry the live geometry overtook.
-            let mut retry = super::MappedRequestRetry::default();
-            retry.arm(Some(false), position, size, WindowState::Normal);
-            assert_eq!(
-                retry.take_on_mapped_event(&WindowEvent::Moved(PhysicalPosition::new(0, 0))),
-                Some(armed(position, size, WindowState::Normal)),
-            );
-            retry.arm(None, newer.0, newer.1, WindowState::Normal);
-            assert_eq!(
-                retry.take_on_mapped_event(&WindowEvent::Moved(PhysicalPosition::new(0, 0))),
-                None,
-                "no re-arm is allowed once a mapped event has been seen"
-            );
-            let mut retry = super::MappedRequestRetry::default();
-            retry.arm(Some(true), position, size, WindowState::Normal);
-            assert_eq!(
-                retry.take_on_mapped_event(&WindowEvent::Moved(PhysicalPosition::new(0, 0))),
-                None,
-                "a confirmed-visible window holds nothing"
-            );
-        }
-
-        #[test]
-        fn an_off_screen_frame_origin_passes_initial_placement_as_written() {
-            use winit::dpi::{LogicalPosition, LogicalSize};
-
-            // A window sliding in from above the top edge still intersects
-            // the monitor, so the guard must not touch it
-            // (water-rs/hydrolysis#270).
-            let monitors = [(
-                LogicalPosition::new(0.0, 0.0),
-                LogicalSize::new(1920.0, 1080.0),
-            )];
-            let requested = LogicalPosition::new(120.0, -36.0);
-            let size = LogicalSize::new(800.0, 600.0);
-            assert_eq!(
-                super::WinitWindow::clamp_frame_to_monitors(requested, size, &monitors, None),
-                (requested, size),
-                "a partially off-screen origin must reach the window server as written"
-            );
-        }
-
-        #[test]
-        fn a_frame_on_another_monitor_passes_initial_placement_as_written() {
-            use winit::dpi::{LogicalPosition, LogicalSize};
-
-            // A two-monitor layout: the requested origin sits on the second
-            // display and must not be pulled back onto the first.
-            let monitors = [
-                (
-                    LogicalPosition::new(0.0, 0.0),
-                    LogicalSize::new(1920.0, 1080.0),
-                ),
-                (
-                    LogicalPosition::new(1920.0, 0.0),
-                    LogicalSize::new(2560.0, 1440.0),
-                ),
-            ];
-            let requested = LogicalPosition::new(2200.0, 400.0);
-            let size = LogicalSize::new(800.0, 600.0);
-            assert_eq!(
-                super::WinitWindow::clamp_frame_to_monitors(requested, size, &monitors, None),
-                (requested, size),
-                "a frame on a second display must reach the window server as written"
-            );
-        }
-
-        #[test]
-        fn a_frame_entirely_outside_every_monitor_lands_on_the_nearest_at_placement() {
-            use winit::dpi::{LogicalPosition, LogicalSize};
-
-            let size = LogicalSize::new(800.0, 600.0);
-            let single = [(
-                LogicalPosition::new(0.0, 0.0),
-                LogicalSize::new(1920.0, 1080.0),
-            )];
-            assert_eq!(
-                super::WinitWindow::clamp_frame_to_monitors(
-                    LogicalPosition::new(4000.0, 3000.0),
-                    size,
-                    &single,
-                    None,
-                )
-                .0,
-                LogicalPosition::new(1120.0, 480.0),
-                "a first-mapped window outside every display is pulled back in"
-            );
-
-            // The pull goes to the nearest monitor, not the primary one.
-            let monitors = [
-                (
-                    LogicalPosition::new(0.0, 0.0),
-                    LogicalSize::new(1920.0, 1080.0),
-                ),
-                (
-                    LogicalPosition::new(1920.0, 0.0),
-                    LogicalSize::new(2560.0, 1440.0),
-                ),
-            ];
-            assert_eq!(
-                super::WinitWindow::clamp_frame_to_monitors(
-                    LogicalPosition::new(2400.0, 3000.0),
-                    size,
-                    &monitors,
-                    None,
-                )
-                .0,
-                LogicalPosition::new(2400.0, 840.0),
-                "the nearest display claims a window outside all of them"
-            );
-
-            // With no monitor information the request stands as written.
-            let requested = LogicalPosition::new(-4000.0, -3000.0);
-            assert_eq!(
-                super::WinitWindow::clamp_frame_to_monitors(requested, size, &[], None),
-                (requested, size),
-            );
-        }
-
-        #[test]
-        fn an_oversized_frame_write_is_capped_at_the_monitor_extent() {
-            use winit::dpi::{LogicalPosition, LogicalSize};
-
-            // The CARD16-wrap report: a ~524292px request used to reach
-            // X11 verbatim and map modulo 65536 as a 4-pixel window. The
-            // size is capped at the target monitor while the origin —
-            // which intersects the display — passes as written, so the
-            // window lands exactly at the screen edge.
-            let monitors = [(
-                LogicalPosition::new(0.0, 0.0),
-                LogicalSize::new(1600.0, 1200.0),
-            )];
-            let requested = LogicalPosition::new(0.0, 0.0);
-            let oversized = LogicalSize::new(524_292.0, 524_292.0);
-            assert_eq!(
-                super::WinitWindow::clamp_frame_to_monitors(requested, oversized, &monitors, None,),
-                (requested, LogicalSize::new(1600.0, 1200.0)),
-                "an oversized frame write lands at the monitor's edge"
-            );
-        }
-
-        #[test]
-        fn a_post_map_write_is_measured_against_the_current_monitor() {
-            use winit::dpi::{LogicalPosition, LogicalSize};
-
-            let monitors = [
-                (
-                    LogicalPosition::new(0.0, 0.0),
-                    LogicalSize::new(1920.0, 1080.0),
-                ),
-                (
-                    LogicalPosition::new(1920.0, 0.0),
-                    LogicalSize::new(2560.0, 1440.0),
-                ),
-            ];
-            let size = LogicalSize::new(2000.0, 1500.0);
-            // The current monitor wins the size cap even when the
-            // requested origin sits on a larger second display.
-            assert_eq!(
-                super::WinitWindow::clamp_frame_to_monitors(
-                    LogicalPosition::new(2200.0, 100.0),
-                    size,
-                    &monitors,
-                    Some(0),
-                )
-                .1,
-                LogicalSize::new(1920.0, 1080.0),
-                "the current monitor caps the size, not the requested one"
-            );
-            // With no current monitor the one containing the requested
-            // origin takes over.
-            assert_eq!(
-                super::WinitWindow::clamp_frame_to_monitors(
-                    LogicalPosition::new(2200.0, 100.0),
-                    size,
-                    &monitors,
-                    None,
-                )
-                .1,
-                LogicalSize::new(2000.0, 1440.0),
-                "the origin's monitor caps the size when no monitor claims the window"
-            );
-        }
-
-        #[test]
-        fn a_fully_off_screen_post_map_write_returns_to_the_current_monitor() {
-            use winit::dpi::{LogicalPosition, LogicalSize};
-
-            let monitors = [
-                (
-                    LogicalPosition::new(0.0, 0.0),
-                    LogicalSize::new(1920.0, 1080.0),
-                ),
-                (
-                    LogicalPosition::new(1920.0, 0.0),
-                    LogicalSize::new(2560.0, 1440.0),
-                ),
-            ];
-            let size = LogicalSize::new(800.0, 600.0);
-            let requested = LogicalPosition::new(3000.0, 2000.0);
-            // Nearest would pick the second display; the current monitor
-            // claims a post-map write back.
-            assert_eq!(
-                super::WinitWindow::clamp_frame_to_monitors(requested, size, &monitors, Some(0),).0,
-                LogicalPosition::new(1120.0, 480.0),
-                "the pull lands on the window's current monitor"
-            );
-            assert_eq!(
-                super::WinitWindow::clamp_frame_to_monitors(requested, size, &monitors, None).0,
-                LogicalPosition::new(3000.0, 840.0),
-                "without a current monitor the nearest display claims it"
-            );
-        }
-
-        #[test]
-        fn the_placement_guard_applies_only_until_the_first_mapped_event() {
-            use waterui::window::WindowState;
-            use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
-            use winit::event::WindowEvent;
-
-            let mut retry = super::MappedRequestRetry::default();
-            assert!(retry.is_initial_placement(Some(false)));
-            assert!(retry.is_initial_placement(None));
-            assert!(
-                !retry.is_initial_placement(Some(true)),
-                "a confirmed-visible window takes frame writes as written"
-            );
-
-            retry.arm(
-                Some(false),
-                LogicalPosition::new(12.0, 34.0),
-                LogicalSize::new(800.0, 300.0),
-                WindowState::Normal,
-            );
-            let _ = retry.take_on_mapped_event(&WindowEvent::Moved(PhysicalPosition::new(0, 0)));
-            assert!(
-                !retry.is_initial_placement(None),
-                "once a mapped event has been seen, later writes are never guarded"
-            );
-        }
-
-        #[test]
-        fn a_premap_state_is_reapplied_on_the_first_mapped_event() {
-            use waterui::window::WindowState;
-            use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
-            use winit::event::WindowEvent;
-
-            let position = LogicalPosition::new(12.0, 34.0);
-            let size = LogicalSize::new(800.0, 300.0);
-
-            // A Fullscreen request made while the window was still unmapped
-            // is held and delivered once on the first mapped-signal event.
-            for state in [
-                WindowState::Fullscreen,
-                WindowState::Minimized,
-                WindowState::Closed,
-            ] {
-                let mut retry = super::MappedRequestRetry::default();
-                retry.arm(Some(false), position, size, state);
-                assert_eq!(
-                    retry.take_on_mapped_event(&WindowEvent::Moved(PhysicalPosition::new(0, 0))),
-                    Some(super::PendingMappedRequest {
-                        position,
-                        size,
-                        state,
-                    }),
-                    "a pre-map {state:?} must be re-delivered on the first mapped event"
-                );
-                assert_eq!(
-                    retry.take_on_mapped_event(&WindowEvent::Resized(PhysicalSize::new(1, 1))),
-                    None,
-                    "a pre-map {state:?} is delivered once only"
-                );
-            }
-        }
+        })?;
+        Self::open_on(instance, &adapter, self.context)
+            .await
+            .map_err(|error| format!("{:#}", waterui_core::Error::from(error)))
     }
 }
 
+#[cfg(all(target_arch = "wasm32", feature = "web"))]
+pub use web_impl::BrowserWindowError;
 #[cfg(all(target_arch = "wasm32", feature = "web"))]
 pub use web_impl::ExportedBrowserSurface as BrowserSurface;
 #[cfg(all(target_arch = "wasm32", feature = "web"))]
@@ -6973,20 +4651,12 @@ pub use web_impl::report_fatal_error;
 #[cfg(all(target_arch = "wasm32", feature = "web", feature = "video"))]
 pub use web_impl::yield_wheel;
 
-#[cfg(hydrolysis_winit)]
-pub use winit_impl::ExportedWinitGpuContext as WinitGpuContext;
-#[cfg(hydrolysis_winit)]
-#[cfg(hydrolysis_winit)]
-pub use winit_impl::ExportedWinitWindow as WinitWindow;
-#[cfg(all(hydrolysis_winit, target_os = "macos"))]
-pub use winit_impl::WinitSurface;
-
 /// Device-loss recovery tests: a simulated loss must swap the surface's
 /// generation for a rebuilt device on the same instance, and a streak of
 /// losses that never presented ends in the explicit unrecoverable error
 /// (water-rs/waterui#2742). Offscreen surfaces exercise the shared
 /// `RecoverableGpu` path every host's `ensure_live` runs.
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(target_arch = "wasm32"), hydrolysis_gpu_painter))]
 mod recovery_tests {
     use super::{
         MAX_UNPRODUCTIVE_LOSSES, OffscreenGpuContext, OffscreenSurface, PresentationSurface,
@@ -6995,7 +4665,7 @@ mod recovery_tests {
     const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
     fn test_surface() -> (OffscreenGpuContext, OffscreenSurface) {
-        let context = OffscreenGpuContext::new_for_tests_blocking();
+        let context = OffscreenGpuContext::for_tests();
         let surface = OffscreenSurface::on_context(context.clone(), 4, 4, FORMAT);
         (context, surface)
     }
@@ -7007,7 +4677,7 @@ mod recovery_tests {
         surface
             .device_loss()
             .simulate_loss("driver reported the device gone");
-        PresentationSurface::ensure_live(&mut surface);
+        PresentationSurface::ensure_live(&mut surface).expect("one loss stays within the budget");
         let live = surface.device_loss();
         assert_ne!(
             live.gpu_context().context_id,
@@ -7030,12 +4700,13 @@ mod recovery_tests {
         let live = context
             .inner
             .gpu
-            .ensure_live(|_| Err("no adapter".to_owned()));
+            .ensure_live(|_| Err("no adapter".to_owned()))
+            .expect("one failed rebuild stays within the budget");
         assert!(
-            live.is_lost(),
+            live.loss().is_lost(),
             "a failed rebuild keeps the dead generation in place"
         );
-        PresentationSurface::ensure_live(&mut surface);
+        PresentationSurface::ensure_live(&mut surface).expect("the retry stays within the budget");
         assert!(
             !surface.device_loss().is_lost(),
             "the next frame's rebuild succeeds and is adopted"
@@ -7043,17 +4714,61 @@ mod recovery_tests {
     }
 
     #[test]
-    #[should_panic(expected = "GPU device is unrecoverable")]
     fn unproductive_losses_end_in_the_unrecoverable_error() {
         let (_context, mut surface) = test_surface();
         // Every generation dies before presenting a frame; the budget is
-        // consecutive, so one loss past MAX_UNPRODUCTIVE_LOSSES panics.
-        for _ in 0..=MAX_UNPRODUCTIVE_LOSSES {
+        // consecutive, so one loss past MAX_UNPRODUCTIVE_LOSSES exhausts it.
+        for _ in 0..MAX_UNPRODUCTIVE_LOSSES {
             surface
                 .device_loss()
                 .simulate_loss("gone before presenting");
-            PresentationSurface::ensure_live(&mut surface);
+            PresentationSurface::ensure_live(&mut surface).expect("the budget still holds");
         }
+        surface
+            .device_loss()
+            .simulate_loss("gone before presenting");
+        let exhausted = PresentationSurface::ensure_live(&mut surface)
+            .expect_err("the loss past the budget is terminal");
+        assert!(
+            exhausted.reason().contains("gone before presenting"),
+            "{}",
+            exhausted.reason()
+        );
+        // The dead generation stays live, and later frames do not rebuild it:
+        // each reports the same terminal failure.
+        let dead = surface.device_loss().gpu_context().context_id;
+        assert!(surface.device_loss().is_lost());
+        PresentationSurface::ensure_live(&mut surface)
+            .expect_err("an exhausted budget stays terminal");
+        assert_eq!(surface.device_loss().gpu_context().context_id, dead);
+        assert!(surface.device_loss().is_lost());
+        // A caller asking for a frame gets the loss as an error.
+        let lost = surface
+            .acquire()
+            .expect_err("an unrecoverable surface hands out no frame");
+        assert!(
+            lost.reason().contains("gone before presenting"),
+            "{}",
+            lost.reason()
+        );
+    }
+
+    #[test]
+    fn a_lost_scene_surface_reports_the_loss_from_its_readback() {
+        let context = OffscreenGpuContext::for_tests();
+        let mut scene = super::OffscreenSceneSurface::on_context(context, 4, 4)
+            .expect("a test host creates the engine on its device");
+        scene
+            .target
+            .device_loss()
+            .simulate_loss("gone under the scene");
+        let error = scene
+            .readback_rgba8()
+            .expect_err("a lost device reads back no frame");
+        assert!(
+            matches!(&error, crate::ReadbackError::DeviceLost(lost) if lost.reason().contains("gone under the scene")),
+            "{error}"
+        );
     }
 
     #[test]
@@ -7068,8 +4783,55 @@ mod recovery_tests {
                 .presented
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             surface.device_loss().simulate_loss("gone after presenting");
-            PresentationSurface::ensure_live(&mut surface);
+            PresentationSurface::ensure_live(&mut surface)
+                .expect("a productive generation's loss never exhausts the budget");
             assert!(!surface.device_loss().is_lost());
         }
+    }
+
+    #[test]
+    fn failed_rebuilds_after_a_presented_frame_exhaust_the_budget() {
+        let context = OffscreenGpuContext::for_tests();
+        let recoverable = context.recoverable();
+        // The generation got a frame through, then its device died for good:
+        // its loss starts a fresh streak once, and every failed rebuild that
+        // retries it counts against that streak.
+        let dead = recoverable.generation();
+        dead.gpu_context()
+            .presented
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        dead.loss.simulate_loss("gone after presenting");
+        for _ in 0..MAX_UNPRODUCTIVE_LOSSES {
+            recoverable
+                .ensure_live(|_| Err("no adapter".to_owned()))
+                .expect("the budget still holds");
+        }
+        let exhausted = recoverable
+            .ensure_live(|_| Err("no adapter".to_owned()))
+            .expect_err("the failed rebuild past the budget is terminal");
+        assert!(
+            exhausted.reason().contains("no adapter"),
+            "{}",
+            exhausted.reason()
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn offscreen_gpu_context_drop_joins_render_thread() {
+        use std::rc::Rc;
+
+        use cherenkov::RenderError;
+
+        let context = OffscreenGpuContext::for_tests();
+        let engine = Rc::clone(&context.recoverable().generation().engine().engine);
+        assert!(engine.memory().is_ok());
+
+        drop(context);
+
+        assert!(
+            matches!(engine.memory(), Err(RenderError::Thread)),
+            "offscreen teardown must join the Cherenkov render thread before returning"
+        );
     }
 }

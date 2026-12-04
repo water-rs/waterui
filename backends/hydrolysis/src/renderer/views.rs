@@ -4,15 +4,27 @@
 // glob import of the module vocabulary — the renderer internals are designed to be used wholesale
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::renderer::metadata::EngineAnimated;
 use crate::renderer::recording::transform_paint;
-use waterui::app::Quit;
+use cherenkov_record::{ShapeData, WorkingColor as EngineWorkingColor};
+use nami::{Computed, SignalExt as _};
+#[cfg(feature = "menu")]
+use waterui_backend_core::app::Quit;
+#[cfg(feature = "menu")]
+use waterui_controls::NoopSlot;
 
+#[cfg(feature = "menu")]
+use waterui_core::handler::ReportExtraction as _;
+#[cfg(feature = "slider")]
 pub fn slider_value_epsilon(span: f64, track_width: f64) -> f64 {
     (span / track_width).abs().max(f64::EPSILON)
 }
 
+/// Runs `action` for its effect: a result is discarded, and an action whose
+/// parameters cannot be extracted does not run and is reported.
+#[cfg(feature = "menu")]
 pub fn call_action_discarding_result<T: 'static>(action: &SharedAction<T>, env: &Environment) {
-    let _ = action.call(env);
+    action.call(env).report_extraction();
 }
 
 /// Resolved menu items as popup-menu nodes. A declared `MenuItem::Quit`
@@ -21,104 +33,77 @@ pub fn call_action_discarding_result<T: 'static>(action: &SharedAction<T>, env: 
 /// `MenuItem::CloseWindow` becomes the row [`close_window_command`] builds
 /// — disabled for a non-closable `owner_closable` — and is omitted where
 /// the host's windows cannot be closed.
-pub fn popup_menu_nodes(
-    items: &[ResolvedMenuItem],
+#[cfg(feature = "menu")]
+pub fn popup_menu_nodes<S: 'static>(
+    items: &[ResolvedMenuItem<S>],
     env: &Environment,
     owner_closable: bool,
 ) -> Vec<PopupMenuNode> {
     items
         .iter()
-        .cloned()
         .filter_map(|item| popup_menu_node(item, env, owner_closable))
         .collect()
 }
 
-fn popup_menu_node(
-    item: ResolvedMenuItem,
+#[cfg(feature = "menu")]
+fn popup_menu_node<S: 'static>(
+    item: &ResolvedMenuItem<S>,
     env: &Environment,
     owner_closable: bool,
 ) -> Option<PopupMenuNode> {
     match item {
         ResolvedMenuItem::Command(command) => Some(command_node(command)),
         ResolvedMenuItem::Quit => env
-            .get::<Quit>()
-            .map(|quit| command_node(quit.command(env))),
-        ResolvedMenuItem::CloseWindow => {
-            close_window_command(env, owner_closable).map(command_node)
-        }
+            .extract::<Quit>()
+            .ok()
+            .map(|quit| command_node(&quit.command::<NoopSlot>(env))),
+        ResolvedMenuItem::CloseWindow => close_window_command(env, owner_closable)
+            .as_ref()
+            .map(command_node),
         ResolvedMenuItem::Divider => Some(PopupMenuNode::Divider),
         ResolvedMenuItem::Menu(menu) => {
-            let styled = menu.label.content().snapshot() + StyledStr::plain(" ›");
-            let plain_label = styled.to_plain().to_string();
-            let semantic_text = menu.semantic_label.semantic_text().clone();
-            let label = SemanticLabel::new(semantic_text, move || {
-                AnyView::new(
-                    waterui_layout::frame::Frame::new(Text::new(styled.clone()))
-                        .alignment(waterui_layout::alignment::Leading)
-                        .max_width(f32::INFINITY),
-                )
-            });
+            let styled_label = menu.label().content().snapshot() + StyledStr::plain(" ›");
+            let plain_label = styled_label.to_plain().to_string();
+            let semantic_text = menu.semantic_label().semantic_text().clone();
             Some(PopupMenuNode::Menu {
-                label,
+                semantic_text,
+                styled_label,
                 plain_label,
-                items: popup_menu_nodes(&menu.items.snapshot(), env, owner_closable),
+                items: popup_menu_nodes(&menu.items().snapshot(), env, owner_closable),
             })
         }
     }
 }
 
-#[expect(
-    clippy::option_if_let_else,
-    reason = "the if-let/else mirrors the control flow more clearly than the combinator chain here"
-)]
-fn command_node(command: ResolvedCommand) -> PopupMenuNode {
-    let mut styled = command.label.content().snapshot();
-    if command.selected.snapshot() {
-        styled = StyledStr::plain("✓ ") + styled;
+#[cfg(feature = "menu")]
+fn command_node<S>(command: &ResolvedCommand<S>) -> PopupMenuNode {
+    let mut styled_label = command.label().content().snapshot();
+    if command.is_selected().snapshot() {
+        styled_label = StyledStr::plain("✓ ") + styled_label;
     }
     // The destructive role lives in the styled label itself: an explicit
     // span colour survives the button's environment-level foreground,
     // so the theme's error colour wins (water-rs/hydrolysis#200).
-    if command.role == CommandRole::Destructive {
-        styled = styled.foreground(waterui::Color::new(waterui::theme::color::Error));
+    if command.role() == Some(ButtonRole::Destructive) {
+        styled_label = styled_label.foreground(waterui_graphics::Color::new(
+            waterui_controls::theme::color::Error,
+        ));
     }
-    let plain_label = styled.to_plain().to_string();
-    // `Label::new` keeps the semantic text for accessibility while the
-    // custom content fills the row's label slot and aligns it leading —
-    // plain and subtitled rows share one leading edge.
-    let semantic_text = command.semantic_label.semantic_text().clone();
-    let subtitle = command.subtitle.clone();
-    let shortcut = command.shortcut.clone();
-    let label = SemanticLabel::new(semantic_text, move || {
-        let leading = match subtitle.clone() {
-            Some(subtitle) => AnyView::new(
-                waterui_layout::stack::vstack((
-                    Text::new(styled.clone()),
-                    waterui_text::text(subtitle).caption().muted(),
-                ))
-                .alignment(HorizontalAlignment::Leading)
-                .spacing(0.0),
-            ),
-            None => AnyView::new(Text::new(styled.clone())),
-        };
-        AnyView::new(
-            waterui_layout::frame::Frame::new(leading)
-                .alignment(waterui_layout::alignment::Leading)
-                .max_width(f32::INFINITY),
-        )
-    });
+    let plain_label = styled_label.to_plain().to_string();
+    let semantic_text = command.semantic_label().semantic_text().clone();
     PopupMenuNode::Command {
-        label,
+        semantic_text,
+        styled_label,
         plain_label,
-        action: command.action,
-        disabled: command.disabled,
-        shortcut,
-        subtitle: command.subtitle,
+        action: command.action().clone(),
+        disabled: command.is_disabled().clone(),
+        shortcut: command.shortcut().cloned(),
+        subtitle: command.subtitle().map(Signal::snapshot),
     }
 }
 
 /// Emits the image accessibility node shared by the static graphics leaves
-/// (gradient, shape, morph shape). Their a11y is *not* render-driven: the leaf
+/// (gradient, shape). Their a11y is *not* render-driven: the leaf
 /// emits a single `Image` node from the surrounding environment's label and
 /// value, or the leaf-provided defaults where no override is installed. Shared
 /// by the dispatch path and the retained `Widget`-node path so both produce the
@@ -163,7 +148,7 @@ pub fn graphics_image_accessibility<E: crate::text::TextEngine>(
     }
 }
 
-/// Graphics leaves (gradient/shape/morph/GPU surface/scene) fill the proposal:
+/// Graphics leaves (gradient/shape/GPU surface/scene) fill the proposal:
 /// they stretch to whatever bounds the layout proposes (`StretchAxis::Both`).
 pub fn graphics_dimensions_from_proposal(proposal: ProposalSize) -> ViewDimensions {
     ViewDimensions::new(LayoutSize::new(
@@ -180,9 +165,24 @@ pub fn graphics_dimensions_from_proposal(proposal: ProposalSize) -> ViewDimensio
     ))
 }
 
+/// Retained resolved paint signal for a [`Gradient`] leaf.
+pub struct ResolvedGradient {
+    paint: Computed<Paint>,
+}
+
+impl ResolvedGradient {
+    /// Resolves `gradient` in `env` once for a retained leaf.
+    #[must_use]
+    pub fn resolve(gradient: &waterui_graphics::Gradient, env: &Environment) -> Self {
+        Self {
+            paint: gradient.resolve(env),
+        }
+    }
+}
+
 /// Measures a retained gradient leaf: a gradient fills the proposed bounds.
 pub fn measure_gradient_node<E: crate::text::TextEngine>(
-    _gradient: &waterui_graphics::Gradient,
+    _gradient: &ResolvedGradient,
     proposal: ProposalSize,
     _state: &mut HydroState<E>,
     _env: &Environment,
@@ -191,16 +191,14 @@ pub fn measure_gradient_node<E: crate::text::TextEngine>(
     graphics_dimensions_from_proposal(proposal)
 }
 
-/// Renders a retained gradient leaf every flush: emits a11y (unless hidden) then
-/// fills the gradient. The payload is fully resolved data (no signal), so no watch.
+/// Renders a retained gradient leaf every flush: emits a11y (unless hidden),
+/// tracks the resolved paint signal, then fills the gradient.
 pub fn render_gradient_node<E: crate::text::TextEngine>(
     ctx: &mut WidgetRenderContext<'_, E>,
-    gradient: &Rc<RefCell<waterui_graphics::Gradient>>,
+    gradient: &Rc<RefCell<ResolvedGradient>>,
     env: &Environment,
 ) {
-    let hidden = env
-        .get::<AccessibilityHidden>()
-        .is_some_and(AccessibilityHidden::is_hidden);
+    let hidden = ctx.renderer_mut().is_accessibility_hidden(env);
     if !hidden {
         let render_ctx = ctx.render_context();
         graphics_image_accessibility(ctx.renderer_mut(), Some(render_ctx), env, None, None);
@@ -208,12 +206,17 @@ pub fn render_gradient_node<E: crate::text::TextEngine>(
     render_gradient_parts(ctx, gradient, env);
 }
 
-/// The gradient view's unit-space paint on a `width` × `height` box: points
-/// map through [`Gradient::transform_to`], and a radial gradient's radii scale
-/// by `min(width, height)` so a unit-space radius stays a circle.
-fn gradient_paint_in_bounds(paint: Paint, width: f32, height: f32) -> Paint {
-    let transform = Gradient::transform_to(width, height);
+/// Maps a unit-space [`Paint`] onto `bounds`: solid colours pass through
+/// unchanged, linear/sweep gradients map through `bounds`'s rect transform, and
+/// a radial gradient's radii scale by `min(width, height)` so a unit-space
+/// radius stays a circle.
+fn paint_in_bounds(paint: Paint, bounds: kurbo::Rect) -> Paint {
+    let width = crate::num_cast::f64_as_f32(bounds.width());
+    let height = crate::num_cast::f64_as_f32(bounds.height());
+    let transform =
+        kurbo::Affine::translate((bounds.x0, bounds.y0)) * Gradient::transform_to(width, height);
     match paint {
+        Paint::Solid(color) => Paint::Solid(color),
         Paint::Radial(mut radial) => {
             radial.start_center = transform * radial.start_center;
             radial.end_center = transform * radial.end_center;
@@ -228,16 +231,16 @@ fn gradient_paint_in_bounds(paint: Paint, width: f32, height: f32) -> Paint {
 
 pub fn render_gradient_parts<E: crate::text::TextEngine>(
     ctx: &mut WidgetRenderContext<'_, E>,
-    gradient: &Rc<RefCell<waterui_graphics::Gradient>>,
+    gradient: &Rc<RefCell<ResolvedGradient>>,
     _env: &Environment,
 ) {
     let bounds = ctx.bounds;
+    let paint_signal = gradient.borrow().paint.clone();
+    let unit_paint = ctx.renderer_mut().read_signal(&paint_signal);
     // The view's `Paint` is authored in unit space; map it onto the placed
     // box, scaling radial radii by its shorter side, and fill it under the
     // frame's transform.
-    let width = crate::num_cast::f64_as_f32(bounds.width());
-    let height = crate::num_cast::f64_as_f32(bounds.height());
-    let paint = gradient_paint_in_bounds(gradient.borrow().paint().clone(), width, height);
+    let paint = paint_in_bounds(unit_paint, bounds);
     let transform = ctx.local;
     ctx.renderer_mut()
         .scene_mut()
@@ -262,9 +265,7 @@ pub fn render_shape_node<E: crate::text::TextEngine>(
     shape: &Rc<RefCell<ResolvedShape>>,
     env: &Environment,
 ) {
-    let hidden = env
-        .get::<AccessibilityHidden>()
-        .is_some_and(AccessibilityHidden::is_hidden);
+    let hidden = ctx.renderer_mut().is_accessibility_hidden(env);
     if !hidden {
         let render_ctx = ctx.render_context();
         graphics_image_accessibility(ctx.renderer_mut(), Some(render_ctx), env, None, None);
@@ -285,16 +286,17 @@ pub fn render_shape_parts<E: crate::text::TextEngine>(
             resolved.fill().clone(),
         )
     };
-    let fill = waterui_graphics::draw::Paint::Solid(ctx.renderer_mut().read_signal(&fill_signal));
+    let unit_paint = ctx.renderer_mut().read_signal(&fill_signal);
+    let fill = paint_in_bounds(unit_paint, bounds);
     let transform = ctx.local;
     ctx.renderer_mut()
         .scene_mut()
         .fill_paint(peniko::Fill::NonZero, transform, fill, &path);
 }
 
-/// Measures a retained morph-shape leaf: a morph shape fills the proposed bounds.
-pub fn measure_morph_shape_node<E: crate::text::TextEngine>(
-    _shape: &ResolvedMorphShape,
+/// Measures a retained stroked shape leaf: fills the proposed bounds.
+pub fn measure_stroked_shape_node<E: crate::text::TextEngine>(
+    _shape: &ResolvedStrokedShape,
     proposal: ProposalSize,
     _state: &mut HydroState<E>,
     _env: &Environment,
@@ -303,55 +305,61 @@ pub fn measure_morph_shape_node<E: crate::text::TextEngine>(
     graphics_dimensions_from_proposal(proposal)
 }
 
-/// Renders a retained morph-shape leaf every flush: emits a11y (unless hidden) then
-/// fills the morphed path at the current animation progress. The morph progress is
-/// resolved via the animation controller every frame (explicit `progress` signal
-/// watched through `resolve_owned_scalar`; time-based
-/// animation driven by `sample_morph_progress`), so the morph stays live.
-pub fn render_morph_shape_node<E: crate::text::TextEngine>(
+/// Renders a retained stroked shape leaf every flush: emits a11y (unless hidden),
+/// then records a live stroked path driven by its reactive paint and width signals.
+pub fn render_stroked_shape_node<E: crate::text::TextEngine>(
     ctx: &mut WidgetRenderContext<'_, E>,
-    shape: &Rc<RefCell<ResolvedMorphShape>>,
+    shape: &Rc<RefCell<ResolvedStrokedShape>>,
     env: &Environment,
 ) {
-    let hidden = env
-        .get::<AccessibilityHidden>()
-        .is_some_and(AccessibilityHidden::is_hidden);
+    let hidden = ctx.renderer_mut().is_accessibility_hidden(env);
     if !hidden {
         let render_ctx = ctx.render_context();
         graphics_image_accessibility(ctx.renderer_mut(), Some(render_ctx), env, None, None);
     }
-    render_morph_shape_parts(ctx, shape, env);
+    render_stroked_shape_parts(ctx, shape, env);
 }
 
-pub fn render_morph_shape_parts<E: crate::text::TextEngine>(
+pub fn render_stroked_shape_parts<E: crate::text::TextEngine>(
     ctx: &mut WidgetRenderContext<'_, E>,
-    shape: &Rc<RefCell<ResolvedMorphShape>>,
+    shape: &Rc<RefCell<ResolvedStrokedShape>>,
     _env: &Environment,
 ) {
     let bounds = ctx.bounds;
-    let transform = ctx.local;
-    let renderer = ctx.renderer_mut();
-    let (path, fill) = {
+    let (kind, commands, paint_signal, width_signal) = {
         let resolved = shape.borrow();
-        let progress = if let Some(progress) = resolved.progress() {
-            renderer.resolve_owned_scalar(
-                progress,
-                shape,
-                MORPH_PROGRESS_ANIMATION_KEY,
-                cherenkov_record::tree::RATE_FAST,
-            )
-        } else {
-            renderer.sample_morph_progress(resolved.animation(), shape)
-        };
-        let fill = renderer.read_signal(resolved.fill());
         (
-            resolved_morph_shape_to_path(&resolved, progress, bounds),
-            waterui_graphics::draw::Paint::Solid(fill),
+            resolved.kind(),
+            resolved.commands().to_vec(),
+            resolved.paint().clone(),
+            resolved.width().clone(),
         )
     };
-    renderer
+    let paint = EngineAnimated(
+        paint_signal
+            .zip(&width_signal)
+            .map(move |(unit_paint, width)| {
+                if !width.is_finite() || width <= 0.0 {
+                    Paint::Solid(EngineWorkingColor::TRANSPARENT)
+                } else {
+                    paint_in_bounds(unit_paint, bounds)
+                }
+            }),
+    )
+    .computed();
+    let stroke = EngineAnimated(
+        width_signal.map(move |width| kurbo::Stroke::new(effective_stroke_width(bounds, width))),
+    )
+    .computed();
+    let shape_data = EngineAnimated(width_signal.map(move |width| {
+        let path = stroked_shape_path(kind, &commands, bounds, width);
+        ShapeData::of(&path)
+    }))
+    .computed();
+    let transform = ctx.local;
+    ctx.renderer_mut()
         .scene_mut()
-        .fill_paint(peniko::Fill::NonZero, transform, fill, &path);
+        .live_stroke_paint(stroke, transform, paint, shape_data);
 }
 
 /// Emits a string leaf's accessibility node from its content. Shared by the
@@ -367,10 +375,7 @@ pub fn str_accessibility<E: crate::text::TextEngine>(
 ) {
     #[cfg(feature = "accessibility")]
     {
-        if env
-            .get::<AccessibilityHidden>()
-            .is_some_and(AccessibilityHidden::is_hidden)
-        {
+        if renderer.is_accessibility_hidden(env) {
             return;
         }
         // An empty text leaf names nothing: like a decorative graphics leaf
@@ -405,9 +410,8 @@ pub fn str_accessibility<E: crate::text::TextEngine>(
     }
 }
 
-/// Measures a retained string leaf from its immutable content, mirroring how
-/// [`measure_view_dimensions_with_proposal`] measures a `Str` (plain styled text,
-/// leading alignment, wrapped at the proposal width).
+/// Measures a retained string leaf from its immutable content: plain styled
+/// text, leading alignment, wrapped at the proposal width.
 pub fn measure_str_node<E: crate::text::TextEngine>(
     text: &Str,
     proposal: ProposalSize,
@@ -452,6 +456,7 @@ pub fn render_str_parts<E: crate::text::TextEngine>(
 /// Emits a retained `Str` leaf's accessibility node for the semantic walk —
 /// the same node `str_accessibility` registers, with no bounds.
 #[cfg(feature = "accessibility")]
+#[cfg(hydrolysis_cherenkov)]
 pub fn emit_str_accessibility<E: crate::text::TextEngine>(
     renderer: &mut crate::renderer::SemanticCore<E>,
     text: &Rc<RefCell<Str>>,
@@ -464,6 +469,7 @@ pub fn emit_str_accessibility<E: crate::text::TextEngine>(
 /// walk — the same node `graphics_image_accessibility` registers, with no
 /// bounds.
 #[cfg(feature = "accessibility")]
+#[cfg(hydrolysis_cherenkov)]
 pub fn emit_graphics_leaf_accessibility<T, E: crate::text::TextEngine>(
     renderer: &mut crate::renderer::SemanticCore<E>,
     _state: &Rc<RefCell<T>>,
@@ -475,17 +481,25 @@ pub fn emit_graphics_leaf_accessibility<T, E: crate::text::TextEngine>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use waterui_graphics::draw::WorkingColor;
+    use cherenkov_record::WorkingColor;
+    use waterui_core::layout::UnitPoint;
+    use waterui_graphics::color::{Color, Working};
 
     #[test]
     fn radial_gradient_radii_use_the_shorter_side_of_a_200x100_box() {
         let gradient = Gradient::radial(
-            vec![(0.0, WorkingColor::WHITE), (1.0, WorkingColor::BLACK)],
-            [0.5, 0.5],
+            vec![
+                (0.0, Color::new(Working(WorkingColor::WHITE))),
+                (1.0, Color::new(Working(WorkingColor::BLACK))),
+            ],
+            UnitPoint::CENTER,
             0.25,
             0.5,
         );
-        let paint = gradient_paint_in_bounds(gradient.paint().clone(), 200.0, 100.0);
+        let paint = paint_in_bounds(
+            gradient.resolve(&Environment::new()).snapshot(),
+            kurbo::Rect::new(0.0, 0.0, 200.0, 100.0),
+        );
         let Paint::Radial(radial) = paint else {
             panic!("a radial gradient remains a radial paint");
         };

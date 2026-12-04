@@ -1,6 +1,6 @@
 //! `water build` command implementation.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Args as ClapArgs, ValueEnum};
 use eyre::{Result, bail};
@@ -72,6 +72,9 @@ impl TargetArch {
     reason = "every boolean is a documented --flag, not structural state — the shape follows the CLI surface"
 )]
 pub struct Args {
+    #[command(flatten)]
+    features: super::FeatureArgs,
+
     /// Target platform to build for.
     #[arg(short, long, value_enum)]
     platform: TargetPlatform,
@@ -148,8 +151,14 @@ pub async fn run(shell: &Shell, args: Args) -> Result<()> {
         return Box::pin(run_embedded_build(shell, &args, &context)).await;
     }
 
-    let kotlin_toolchain =
-        check_build_toolchain(shell, args.platform, context.backend, args.arch).await?;
+    let kotlin_toolchain = check_build_toolchain(
+        shell,
+        context.project.root(),
+        args.platform,
+        context.backend,
+        args.arch,
+    )
+    .await?;
     let result = Box::pin(execute_build(
         shell,
         &args,
@@ -362,7 +371,8 @@ async fn build_options(shell: &Shell, args: &Args, backend: TargetBackend) -> Bu
             || BuildOptions::development(profile),
             |output_dir| BuildOptions::development(profile).with_output_dir(output_dir),
         )
-        .with_progress(shell.build_progress());
+        .with_progress(shell.build_progress())
+        .with_features(args.features.values());
 
     // `--release` is the shipped artifact, not a development unit: the shared
     // `waterui-dylib` runtime exists so `water run`/preview/mcp can reuse one
@@ -404,6 +414,7 @@ fn print_build_header(
 
 async fn check_build_toolchain(
     shell: &Shell,
+    project_root: &Path,
     platform: TargetPlatform,
     backend: TargetBackend,
     arch: Option<TargetArch>,
@@ -411,6 +422,7 @@ async fn check_build_toolchain(
     let spinner = shell.spinner("Checking toolchain...");
     let kotlin_toolchain = check_toolchain_for_backend(
         &waterui_cli::toolchain::Host::current(),
+        project_root,
         platform,
         backend,
         arch,
@@ -539,6 +551,7 @@ fn validate_output_dir_args(
 
 async fn check_toolchain_for_backend(
     host: &waterui_cli::toolchain::Host,
+    project_root: &Path,
     platform: TargetPlatform,
     backend: TargetBackend,
     arch: Option<TargetArch>,
@@ -559,7 +572,7 @@ async fn check_toolchain_for_backend(
             if platform != TargetPlatform::Linux {
                 bail!("Internal error: GTK4 backend is not supported on {platform:?}");
             }
-            toolchain_checks::check_gtk4(host).await?;
+            toolchain_checks::check_gtk4(host, project_root).await?;
         }
         TargetBackend::Hydrolysis => {
             if platform == TargetPlatform::Android {
@@ -571,12 +584,18 @@ async fn check_toolchain_for_backend(
                 .await
                 .map(Some);
             }
-            if platform != TargetPlatform::Macos
-                && platform != TargetPlatform::Linux
-                && platform != TargetPlatform::Windows
-            {
-                bail!("Internal error: hydrolysis backend is not supported on {platform:?}");
+            let sdk = match platform {
+                TargetPlatform::Ios => Some(AppleSdk::Ios),
+                TargetPlatform::IosSimulator => Some(AppleSdk::IosSimulator),
+                TargetPlatform::Macos | TargetPlatform::Linux | TargetPlatform::Windows => None,
+                TargetPlatform::Android => {
+                    bail!("Internal error: hydrolysis backend is not supported on {platform:?}");
+                }
+            };
+            if let Some(sdk) = sdk {
+                toolchain_checks::check_apple(host, sdk).await?;
             }
+            toolchain_checks::check_hydrolysis(host, project_root).await?;
         }
         TargetBackend::WinUi => {
             if platform != TargetPlatform::Windows {

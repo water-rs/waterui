@@ -29,6 +29,8 @@
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
+#[cfg(test)]
+use core::time::Duration;
 
 use cocoa_ui::Rect;
 use cocoa_ui::gesture::{ButtonMask, GestureState};
@@ -37,20 +39,23 @@ use cocoa_ui::objc2::MainThreadOnly as _;
 #[cfg(target_os = "macos")]
 use cocoa_ui::objc2_app_kit::{NSApplication, NSEventType};
 use cocoa_ui::view;
-use waterui::gesture::{
-    DragEvent, Gesture, GestureObserver, GesturePhase, GesturePoint, LongPressEvent,
-    MagnificationEvent, PointerButton, RotationEvent, TapEvent,
-};
+use waterui_animation::Angle;
 use waterui_core::Metadata;
+use waterui_core::extract::State;
+use waterui_core::handler::ReportExtraction as _;
 use waterui_core::layout::{
-    LayoutError, ProposalSize, Rect as LayoutRect, ResolvedExtent, StretchAxis, SubView,
+    LayoutError, Point, ProposalSize, Rect as LayoutRect, ResolvedExtent, StretchAxis, SubView,
     ViewDimensions,
 };
+use waterui_interaction::gesture::{
+    DragEvent, Gesture, GestureObserver, GesturePhase, LongPressEvent, MagnificationEvent,
+    PointerButton, RotationEvent, TapEvent,
+};
 
-use crate::contract::{Mounted, NativeLeaf};
-use crate::dispatch::Dispatcher;
+use crate::contract::{Held, Mounted, NativeLeaf};
 use crate::proposal;
 
+use crate::contract::RenderContext;
 use cocoa_ui::accessibility::{self as a11y, Role};
 #[cfg(target_os = "macos")]
 use cocoa_ui::appkit::gesture::GestureAttachment;
@@ -68,7 +73,7 @@ use cocoa_ui::uikit::{HostView, gesture as kit};
 /// The `WATERUI_POINTER_BUTTON_*` mask a gesture's `buttons` field already
 /// is: `PointerButtons` and [`ButtonMask`] both follow the DOM `buttons`
 /// bit order, so the mask applies verbatim.
-const fn button_mask(buttons: waterui::gesture::PointerButtons) -> ButtonMask {
+const fn button_mask(buttons: waterui_interaction::gesture::PointerButtons) -> ButtonMask {
     ButtonMask::from_bits(buttons.bits())
 }
 
@@ -137,13 +142,13 @@ enum GesturePayload {
 type Recognized = Rc<dyn Fn(GesturePayload)>;
 
 /// A point `AppKit`/`UIKit` reports — `NSPoint`/`CGPoint`, both `f64` pairs —
-/// as a [`GesturePoint`].
+/// as a [`Point`].
 #[expect(
     clippy::cast_possible_truncation,
     reason = "the gesture contract is f32; kit geometry is f64"
 )]
-const fn gesture_point(x: f64, y: f64) -> GesturePoint {
-    GesturePoint::new(x as f32, y as f32)
+const fn gesture_point(x: f64, y: f64) -> Point {
+    Point::new(x as f32, y as f32)
 }
 
 /// The [`GesturePhase`] a recognizer's `state` stands for: `Began` opens a
@@ -188,7 +193,7 @@ fn pan_event(
     }
     // A cancelled drag reports no velocity, matching the shared contract.
     let velocity = if phase == GesturePhase::Cancelled {
-        GesturePoint::new(0.0, 0.0)
+        Point::new(0.0, 0.0)
     } else {
         gesture_point(velocity.0, velocity.1)
     };
@@ -283,14 +288,13 @@ fn pressed_button(
 )]
 #[expect(
     clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    reason = "the gesture contract is f32; kit geometry is f64, and a press duration in milliseconds fits an f32 mantissa"
+    reason = "kit geometry is f64 and the gesture contract uses f32"
 )]
 fn attach(host: &HostView, gesture: &Gesture, on_recognized: Recognized) -> Vec<GestureAttachment> {
     match gesture {
         Gesture::Tap(tap) => {
             let buttons = button_mask(tap.get_buttons());
-            let count = tap.count();
+            let count = tap.count().get();
             #[cfg(target_os = "ios")]
             {
                 vec![kit::tap(host, count as usize, buttons, {
@@ -323,18 +327,17 @@ fn attach(host: &HostView, gesture: &Gesture, on_recognized: Recognized) -> Vec<
             }
         }
         Gesture::LongPress(long_press) => {
-            let seconds = f64::from(long_press.duration()) / 1000.0;
-            let duration = long_press.duration() as f32;
+            let seconds = long_press.get_minimum_duration().map(|d| d.as_secs_f64());
             let buttons = button_mask(long_press.get_buttons());
             #[cfg(target_os = "ios")]
             {
                 vec![kit::long_press(host, seconds, buttons, {
-                    move |state, recognizer| {
+                    move |state, recognizer, held| {
                         if state == GestureState::Began {
                             let location = recognizer.locationInView(recognizer.view().as_deref());
                             on_recognized(GesturePayload::LongPress(LongPressEvent::new(
                                 gesture_point(location.x, location.y),
-                                duration,
+                                held,
                                 pressed_button(recognizer),
                             )));
                         }
@@ -344,12 +347,12 @@ fn attach(host: &HostView, gesture: &Gesture, on_recognized: Recognized) -> Vec<
             #[cfg(target_os = "macos")]
             {
                 vec![kit::press(host, seconds, buttons, {
-                    move |state, recognizer| {
+                    move |state, recognizer, held| {
                         if state == GestureState::Began {
                             let location = recognizer.locationInView(recognizer.view().as_deref());
                             on_recognized(GesturePayload::LongPress(LongPressEvent::new(
                                 gesture_point(location.x, location.y),
-                                duration,
+                                held,
                                 pressed_button(recognizer, buttons),
                             )));
                         }
@@ -508,7 +511,7 @@ fn attach(host: &HostView, gesture: &Gesture, on_recognized: Recognized) -> Vec<
                         on_recognized(GesturePayload::Rotation(RotationEvent::new(
                             phase,
                             gesture_point(center.x, center.y),
-                            $angle,
+                            Angle::radians($angle),
                             velocity,
                         )));
                     }
@@ -611,118 +614,119 @@ fn activates_on_press(gesture: &Gesture) -> bool {
     }
 }
 
-/// Installs the `gesture` handler on the dispatcher.
-pub fn install(dispatcher: &mut Dispatcher) {
-    dispatcher.register_view::<Metadata<GestureObserver>>(|metadata, ctx| {
-        let mtm = ctx.mtm();
-        let host = HostView::new(mtm, Rect::ZERO);
-        let mounted = ctx.render(metadata.content).mount(&host);
-        crate::primary_content::forward(&host, mounted.view());
-        view::set_translates_autoresizing(mounted.view(), true);
+/// The `gesture` realization.
+pub fn realize_gesture_observer_metadata(
+    metadata: Metadata<GestureObserver, Held>,
+    ctx: &RenderContext<'_>,
+) -> NativeLeaf {
+    let mtm = ctx.mtm();
+    let host = HostView::new(mtm, Rect::ZERO);
+    let mounted = ctx.realize(metadata.content).mount(&host);
+    crate::primary_content::forward(&host, mounted.view());
+    view::set_translates_autoresizing(mounted.view(), true);
 
-        let state = Rc::new(RefCell::new(GestureLeafState { child: mounted }));
+    let state = Rc::new(RefCell::new(GestureLeafState { child: mounted }));
 
-        // The content always fills the wrapper — `contentView.frame = bounds`.
-        host.set_layout_handler({
-            let state = Rc::clone(&state);
-            move |host| {
-                let state = state.borrow();
-                view::set_frame(state.child.view(), view::bounds(host));
-            }
-        });
-
-        // `setPlacementProposal`: the proposal selected for this wrapper is
-        // the proposal its content was negotiated with.
-        let sink_guard = proposal::register_sink(&host, {
-            let state = Rc::clone(&state);
-            move |selected| {
-                let state = state.borrow();
-                proposal::deliver(state.child.view(), selected);
-            }
-        });
-
-        let env = ctx.env().clone();
-        let (observer_gesture, action) = metadata.value.into_parts();
-        let activates = activates_on_press(&observer_gesture);
-        let attach_gesture = observer_gesture.clone();
-        let action = Rc::new(RefCell::new(action));
-        let on_recognized: Recognized = Rc::new(move |payload| {
-            // The shared gesture contract: the observed `Gesture` and the
-            // completing recognizer's event go into the action's
-            // environment, so a handler extracts the same values on every
-            // backend.
-            let mut action_env = env.clone();
-            action_env.insert(observer_gesture.clone());
-            match payload {
-                GesturePayload::Tap(event) => action_env.insert(event),
-                GesturePayload::LongPress(event) => action_env.insert(event),
-                GesturePayload::Drag(event) => action_env.insert(event),
-                GesturePayload::Magnification(event) => action_env.insert(event),
-                GesturePayload::Rotation(event) => action_env.insert(event),
-            }
-            (action.borrow_mut())(&action_env);
-        });
-
-        // An assistive client's activation — `AXPress` on `AppKit`,
-        // `accessibilityActivate` on `UIKit` — on the wrapper runs the
-        // gesture's action: a `Tap` anywhere in the composition is what
-        // makes the host operable (water-rs/waterui#1490,
-        // water-rs/waterui#2975). The synthesized event is a primary tap
-        // at the host's center, the point an assistive activation stands
-        // for.
-        if activates {
-            let on_recognized = Rc::clone(&on_recognized);
-            let activate = move |activated_host: &HostView| {
-                let bounds = view::bounds(activated_host);
-                on_recognized(GesturePayload::Tap(TapEvent::new(
-                    gesture_point(
-                        bounds.origin.x + bounds.size.width / 2.0,
-                        bounds.origin.y + bounds.size.height / 2.0,
-                    ),
-                    1,
-                    PointerButton::Primary,
-                )));
-                true
-            };
-            #[cfg(target_os = "macos")]
-            {
-                host.set_accessibility_press_handler(activate);
-                let host_view: &NSView = &host;
-                a11y::set_role(
-                    ProtocolObject::<dyn NSAccessibility>::from_ref(host_view),
-                    Role::Group,
-                );
-            }
-            #[cfg(target_os = "ios")]
-            {
-                host.set_accessibility_activate_handler(activate);
-                a11y::set_role(&host, Role::Button);
-                // A `Button` element reads as a leaf to `VoiceOver`, so
-                // the content's labels and nested activatable elements
-                // merge into the host (SwiftUI `children: .combine`).
-                host.set_combines_accessibility_children(true);
-            }
+    // The content always fills the wrapper — `contentView.frame = bounds`.
+    host.set_layout_handler({
+        let state = Rc::clone(&state);
+        move |host| {
+            let state = state.borrow();
+            view::set_frame(state.child.view(), view::bounds(host));
         }
-
-        let attachments = attach(&host, &attach_gesture, on_recognized);
-
-        let mut leaf = NativeLeaf::new(
-            &*host,
-            GestureSubView {
-                state: Rc::clone(&state),
-            },
-        );
-        leaf.keep(sink_guard);
-        leaf.keep(state);
-        leaf.keep(attachments);
-        leaf
     });
+
+    // `setPlacementProposal`: the proposal selected for this wrapper is
+    // the proposal its content was negotiated with.
+    let sink_guard = proposal::register_sink(&host, {
+        let state = Rc::clone(&state);
+        move |selected| {
+            let state = state.borrow();
+            proposal::deliver(state.child.view(), selected);
+        }
+    });
+
+    let env = ctx.env().clone();
+    let (observer_gesture, action) = metadata.value.into_parts();
+    let activates = activates_on_press(&observer_gesture);
+    let attach_gesture = observer_gesture.clone();
+    let action = Rc::new(RefCell::new(action));
+    let on_recognized: Recognized = Rc::new(move |payload| {
+        // The shared gesture contract: the observed `Gesture` and the
+        // completing recognizer's event go into the action's
+        // environment, so a handler extracts the same values on every
+        // backend.
+        let mut action_env = env.clone();
+        action_env.insert(State(observer_gesture.clone()));
+        match payload {
+            GesturePayload::Tap(event) => action_env.insert(State(event)),
+            GesturePayload::LongPress(event) => action_env.insert(State(event)),
+            GesturePayload::Drag(event) => action_env.insert(State(event)),
+            GesturePayload::Magnification(event) => action_env.insert(State(event)),
+            GesturePayload::Rotation(event) => action_env.insert(State(event)),
+        }
+        (action.borrow_mut())(&action_env).report_extraction();
+    });
+
+    // An assistive client's activation — `AXPress` on `AppKit`,
+    // `accessibilityActivate` on `UIKit` — on the wrapper runs the
+    // gesture's action: a `Tap` anywhere in the composition is what
+    // makes the host operable (water-rs/waterui#1490,
+    // water-rs/waterui#2975). The synthesized event is a primary tap
+    // at the host's center, the point an assistive activation stands
+    // for.
+    if activates {
+        let on_recognized = Rc::clone(&on_recognized);
+        let activate = move |activated_host: &HostView| {
+            let bounds = view::bounds(activated_host);
+            on_recognized(GesturePayload::Tap(TapEvent::new(
+                gesture_point(
+                    bounds.origin.x + bounds.size.width / 2.0,
+                    bounds.origin.y + bounds.size.height / 2.0,
+                ),
+                1,
+                PointerButton::Primary,
+            )));
+            true
+        };
+        #[cfg(target_os = "macos")]
+        {
+            host.set_accessibility_press_handler(activate);
+            let host_view: &NSView = &host;
+            a11y::set_role(
+                ProtocolObject::<dyn NSAccessibility>::from_ref(host_view),
+                Role::Group,
+            );
+        }
+        #[cfg(target_os = "ios")]
+        {
+            host.set_accessibility_activate_handler(activate);
+            a11y::set_role(&host, Role::Button);
+            // A `Button` element reads as a leaf to `VoiceOver`, so
+            // the content's labels and nested activatable elements
+            // merge into the host (SwiftUI `children: .combine`).
+            host.set_combines_accessibility_children(true);
+        }
+    }
+
+    let attachments = attach(&host, &attach_gesture, on_recognized);
+
+    let mut leaf = NativeLeaf::new(
+        &*host,
+        GestureSubView {
+            state: Rc::clone(&state),
+        },
+    );
+    leaf.keep(sink_guard);
+    leaf.keep(state);
+    leaf.keep(attachments);
+    leaf
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use waterui::gesture::{DragGesture, LongPressGesture, PointerButtons, TapGesture};
+    use waterui_interaction::gesture::{DragGesture, LongPressGesture, PointerButtons, TapGesture};
 
     #[test]
     fn button_mask_carries_pointer_button_bits_verbatim() {
@@ -795,9 +799,9 @@ mod tests {
         let opened = report(GestureState::Changed, (15.0, 0.0))
             .expect("crossing the threshold opens the drag");
         assert_eq!(opened.phase(), GesturePhase::Started);
-        assert_eq!(opened.location(), GesturePoint::new(20.0, 30.0));
-        assert_eq!(opened.translation(), GesturePoint::new(15.0, 0.0));
-        assert_eq!(opened.velocity(), GesturePoint::new(100.0, -50.0));
+        assert_eq!(opened.location(), Point::new(20.0, 30.0));
+        assert_eq!(opened.translation(), Point::new(15.0, 0.0));
+        assert_eq!(opened.velocity(), Point::new(100.0, -50.0));
         assert_eq!(opened.button(), PointerButton::Primary);
 
         let updated =
@@ -832,7 +836,7 @@ mod tests {
         let cancelled = report(GestureState::Cancelled, (15.0, 0.0), (500.0, 0.0))
             .expect("an open drag reports its cancellation");
         assert_eq!(cancelled.phase(), GesturePhase::Cancelled);
-        assert_eq!(cancelled.velocity(), GesturePoint::new(0.0, 0.0));
+        assert_eq!(cancelled.velocity(), Point::new(0.0, 0.0));
         assert!(
             report(GestureState::Cancelled, (15.0, 0.0), (0.0, 0.0)).is_none(),
             "a cancelled sequence disarms the gate"
@@ -864,7 +868,9 @@ mod tests {
     #[test]
     fn activates_on_press_searches_the_composition_for_a_tap() {
         let tap: Gesture = TapGesture::new().into();
-        let hold: Gesture = LongPressGesture::new(500).into();
+        let hold: Gesture = LongPressGesture::new()
+            .minimum_duration(Duration::from_millis(500))
+            .into();
         let drag: Gesture = DragGesture::new(0.0).into();
         assert!(activates_on_press(&tap));
         assert!(!activates_on_press(&hold));

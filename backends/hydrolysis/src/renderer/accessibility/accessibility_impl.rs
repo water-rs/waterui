@@ -3,16 +3,23 @@
 use super::*;
 use crate::renderer::mount::RetainedScopes;
 use crate::renderer::transformed_rect;
+use std::borrow::Cow;
+use waterui_controls::sheet::SheetContentScope;
+use waterui_core::contract_violation;
+#[cfg(feature = "accessibility")]
+use waterui_core::handler::ReportExtraction as _;
 
+#[cfg(feature = "accessibility")]
+#[cfg(feature = "stepper")]
+use crate::num_cast::f64_as_i64;
 #[cfg(feature = "accessibility")]
 use crate::theme::InteractionFocusBinding;
 #[cfg(feature = "accessibility")]
-use std::borrow::Cow;
+use std::collections::BTreeSet;
 #[cfg(feature = "accessibility")]
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 #[cfg(feature = "accessibility")]
-use std::ops::RangeInclusive;
-#[cfg(feature = "accessibility")]
+#[cfg(feature = "date-picker")]
 use waterui_form::picker::date::{DatePickerType, DateTime};
 
 #[cfg(feature = "accessibility")]
@@ -172,6 +179,7 @@ const fn accessibility_role_names_from_contents(role: &AccessibilityRole) -> boo
             | AccessibilityRole::Option
             | AccessibilityRole::Tab
             | AccessibilityRole::Header
+            | AccessibilityRole::Heading(_)
             | AccessibilityRole::Text
     )
 }
@@ -201,6 +209,135 @@ fn f32_interior_range(lo: f64, hi: f64) -> Option<(f32, f32)> {
 pub const ACCESSIBILITY_ROOT_NODE_ID: AccessibilityNodeId = AccessibilityNodeId(0);
 #[cfg(feature = "accessibility")]
 pub const ACCESSIBILITY_FIRST_NODE_ID: u64 = 1;
+/// Alternating virtual node ids reserved for imperative
+/// [`AccessibilityAnnouncer`](waterui_accessibility::AccessibilityAnnouncer)
+/// announcements. Both stay strictly below `i32::MAX` so Android's virtual
+/// view id contract (`id <= Int.MAX_VALUE`) serves them verbatim, and
+/// alternating ids per announcement guarantees assistive technologies speak
+/// repeated identical messages.
+#[cfg(feature = "accessibility")]
+const ACCESSIBILITY_ANNOUNCEMENT_NODE_ID_EVEN: AccessibilityNodeId =
+    AccessibilityNodeId((i32::MAX as u64) - 2);
+#[cfg(feature = "accessibility")]
+const ACCESSIBILITY_ANNOUNCEMENT_NODE_ID_ODD: AccessibilityNodeId =
+    AccessibilityNodeId((i32::MAX as u64) - 1);
+
+#[cfg(feature = "accessibility")]
+struct AnnouncementChannelState {
+    seq: u64,
+    latest: Option<waterui_accessibility::AccessibilityAnnouncement>,
+    dirty: bool,
+    #[cfg(all(not(target_arch = "wasm32"), hydrolysis_cherenkov))]
+    history: Option<Vec<waterui_accessibility::AccessibilityAnnouncement>>,
+    wakes: Vec<Rc<dyn Fn()>>,
+}
+
+/// Shared channel bridging a runner's installed
+/// [`AccessibilityAnnouncer`](waterui_accessibility::AccessibilityAnnouncer)
+/// with the renderer's AccessKit tree so announcements reach desktop, iOS,
+/// Android, web, and headless observers uniformly.
+#[cfg(feature = "accessibility")]
+#[derive(Clone)]
+pub struct AccessibilityAnnouncementChannel {
+    inner: Rc<RefCell<AnnouncementChannelState>>,
+}
+
+#[cfg(feature = "accessibility")]
+impl AccessibilityAnnouncementChannel {
+    pub(crate) fn new(record_history: bool, on_announce: Option<Rc<dyn Fn()>>) -> Self {
+        #[cfg(not(all(not(target_arch = "wasm32"), hydrolysis_cherenkov)))]
+        let _ = record_history;
+        let mut wakes = Vec::new();
+        if let Some(callback) = on_announce {
+            wakes.push(callback);
+        }
+        Self {
+            inner: Rc::new(RefCell::new(AnnouncementChannelState {
+                seq: 0,
+                latest: None,
+                dirty: false,
+                #[cfg(all(not(target_arch = "wasm32"), hydrolysis_cherenkov))]
+                history: record_history.then(Vec::new),
+                wakes,
+            })),
+        }
+    }
+
+    pub(crate) fn attach_wake(&self, wake: Rc<dyn Fn()>) {
+        self.inner.borrow_mut().wakes.push(wake);
+    }
+
+    pub(crate) fn post(&self, message: &str, priority: LiveRegion) {
+        if priority == LiveRegion::Off || message.is_empty() {
+            return;
+        }
+        let wakes = {
+            let mut state = self.inner.borrow_mut();
+            state.seq = state.seq.wrapping_add(1);
+            let entry = waterui_accessibility::AccessibilityAnnouncement {
+                message: waterui_core::Str::from(String::from(message)),
+                priority,
+            };
+            #[cfg(all(not(target_arch = "wasm32"), hydrolysis_cherenkov))]
+            if let Some(history) = &mut state.history {
+                history.push(entry.clone());
+            }
+            state.latest = Some(entry);
+            state.dirty = true;
+            state.wakes.clone()
+        };
+        for wake in wakes {
+            wake();
+        }
+    }
+
+    pub(crate) fn announcer(
+        &self,
+        is_active: Option<Rc<dyn Fn() -> bool>>,
+    ) -> waterui_accessibility::AccessibilityAnnouncer {
+        let channel = self.clone();
+        match is_active {
+            Some(probe) => {
+                waterui_accessibility::AccessibilityAnnouncer::with_assistive_technology_probe(
+                    move |message, priority| channel.post(message, priority),
+                    move || probe(),
+                )
+            }
+            None => waterui_accessibility::AccessibilityAnnouncer::new(move |message, priority| {
+                channel.post(message, priority);
+            }),
+        }
+    }
+
+    pub(crate) fn take_dirty(&self) -> bool {
+        let mut state = self.inner.borrow_mut();
+        let was_dirty = state.dirty;
+        state.dirty = false;
+        was_dirty
+    }
+
+    pub(crate) fn latest(&self) -> Option<(u64, waterui_accessibility::AccessibilityAnnouncement)> {
+        let state = self.inner.borrow();
+        state
+            .latest
+            .as_ref()
+            .map(|announcement| (state.seq, announcement.clone()))
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), hydrolysis_cherenkov))]
+    pub(crate) fn history(&self) -> Vec<waterui_accessibility::AccessibilityAnnouncement> {
+        self.inner.borrow().history.clone().unwrap_or_default()
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), hydrolysis_cherenkov))]
+    pub(crate) fn take_history(&self) -> Vec<waterui_accessibility::AccessibilityAnnouncement> {
+        self.inner
+            .borrow_mut()
+            .history
+            .as_mut()
+            .map_or_default(core::mem::take)
+    }
+}
 
 /// The id range the merged multi-window tree assigns each popup window:
 /// popup `i`'s node ids shift up by `(i + 1) * WINDOW_ID_STRIDE`, and the
@@ -294,48 +431,69 @@ pub struct DelegatedActivation<E: crate::text::TextEngine> {
 pub enum AccessibilityActionTarget<E: crate::text::TextEngine> {
     /// Direct semantic activation: `Click` invokes the widget's own activation
     /// handler, no pointer and no coordinates.
-    Activate {
-        action: AccessibilityActivation<E>,
-    },
+    Activate { action: AccessibilityActivation<E> },
     Toggle {
         binding: nami::Binding<bool>,
+        mixed: Option<nami::Computed<bool>>,
     },
+    #[cfg(feature = "slider")]
     Slider {
         value: nami::Binding<f64>,
         range: RangeInclusive<f64>,
         step: f64,
     },
+    #[cfg(feature = "stepper")]
     Stepper {
-        value: nami::Binding<i32>,
-        step: nami::Computed<i32>,
-        range: RangeInclusive<i32>,
+        value: nami::Binding<i64>,
+        step: nami::Computed<i64>,
+        range: RangeInclusive<i64>,
     },
+    #[cfg(feature = "date-picker")]
     DatePicker {
         value: nami::Binding<DateTime>,
-        range: RangeInclusive<DateTime>,
+        range: nami::Computed<RangeInclusive<DateTime>>,
         ty: DatePickerType,
-        /// The popup's window anchor when the node was emitted by a rendered
-        /// frame; `None` in the semantic tree, where activation mounts the
-        /// same window with no placement at all.
-        origin: Option<LayoutPoint>,
-        /// The node's own environment — its popup opens inside it
-        /// (water-rs/hydrolysis#140).
-        env: Environment,
+        /// Widget-registered popup opener invoked on `Click`, so
+        /// `date_picker_window_base` (`Calendar`/`Stepper`) is only reachable
+        /// when a `DatePicker` is constructed.
+        open_popup: AccessibilityActivation<E>,
     },
+    #[cfg(feature = "text-field")]
     TextField {
         value: nami::Binding<StyledStr>,
         line_limit: Option<usize>,
     },
-    SecureField {
-        value: nami::Binding<FormSecure>,
+    #[cfg(feature = "secure-field")]
+    SecureField { value: nami::Binding<FormSecure> },
+    /// Read-only selectable static text: supports focus and selection updates
+    /// without allowing mutation.
+    SelectableText {
+        text: Str,
+        selection: Rc<RefCell<crate::renderer::TextSelectionSlot>>,
     },
+    #[cfg(any(feature = "picker", feature = "navigation"))]
     PickerSelect {
         selection: nami::Binding<waterui_core::id::Id>,
         target: waterui_core::id::Id,
     },
+    #[cfg(feature = "picker")]
+    PickerWheel {
+        selection: nami::Binding<waterui_core::id::Id>,
+        tags: Vec<waterui_core::id::Id>,
+    },
+    PagerIndicator {
+        selection: nami::Binding<waterui_core::id::Id>,
+        pages: Vec<waterui_core::id::Id>,
+    },
     Scroll {
         handle: ScrollHandle,
         axis: ScrollAxis,
+    },
+    SplitDivider {
+        dividers: nami::Binding<Vec<f32>>,
+        min_sizes: Vec<f32>,
+        divider_index: usize,
+        available_extent: f32,
     },
     /// A `List` row. `ScrollIntoView` reveals the row's measured span through
     /// the list's scroll handle; `Click` resolves the activation a pointer
@@ -345,6 +503,7 @@ pub enum AccessibilityActionTarget<E: crate::text::TextEngine> {
     /// `Focus` lands on the row like on every focusable node. Arrow-key
     /// navigation between rows is built on these actions
     /// (water-rs/waterui#1223).
+    #[cfg(feature = "list")]
     ListRow {
         /// The row's index in the list's row set.
         index: usize,
@@ -366,8 +525,23 @@ pub enum AccessibilityActionTarget<E: crate::text::TextEngine> {
         /// then writes the binding like a pointer click on the row, and
         /// arrow-key navigation moves the selection along with the focus
         /// (water-rs/waterui#1226).
-        selection: Option<Rc<crate::widgets::layout::list::ListRowSelection>>,
+        selection: Option<Rc<crate::widgets::layout::list::ListRowSelection<E>>>,
     },
+}
+
+#[cfg(feature = "accessibility")]
+struct CombinedDescendantAction<E: crate::text::TextEngine> {
+    label: Option<String>,
+    supported: Vec<AccessibilityAction>,
+    target: AccessibilityActionTarget<E>,
+    toggled: Option<AccessibilityToggled>,
+}
+
+#[cfg(feature = "accessibility")]
+struct CombinedDescendantSemantics<E: crate::text::TextEngine> {
+    labels: Vec<String>,
+    actionable: Vec<CombinedDescendantAction<E>>,
+    inherited_custom: Vec<(String, AccessibilityActionTarget<E>)>,
 }
 
 #[cfg(feature = "accessibility")]
@@ -378,6 +552,16 @@ pub struct AccessibilityBuilder<E: crate::text::TextEngine> {
     node_index: std::collections::BTreeMap<AccessibilityNodeId, usize>,
     pub(crate) root_children: Vec<AccessibilityNodeId>,
     pub(crate) actions: BTreeMap<AccessibilityNodeId, AccessibilityActionTarget<E>>,
+    /// Named custom-action dispatch targets exposed on a node (both scoped
+    /// `.a11y_action(...)` handlers and descendant controls folded into an
+    /// `AccessibilityChildren::Combine` element), keyed by node id and
+    /// `(CustomAction::id, target)`.
+    pub(crate) custom_actions:
+        BTreeMap<AccessibilityNodeId, Vec<(i32, AccessibilityActionTarget<E>)>>,
+    /// Scoped `.a11y_adjustable(...)` increment/decrement handlers attached to
+    /// each node.
+    pub(crate) adjustable_actions:
+        BTreeMap<AccessibilityNodeId, (Environment, AccessibilityAdjustable)>,
     /// The [`InteractionFocusBinding`] a node was emitted under, keyed by node
     /// — the same modifier state the pointer path reads for press slots, so a
     /// keyboard-focused node writes its author binding regardless of whether a
@@ -459,6 +643,51 @@ pub struct AccessibilityBuilder<E: crate::text::TextEngine> {
     /// (water-rs/waterui#1874). Cleared and republished with the tree.
     pub(crate) content_types: AccessibilityContentTypes,
     pub(crate) pending_tree_update: Option<AccessibilityTreeUpdate>,
+    /// The placement clock's epoch the published bounds were resolved at.
+    /// A transform wrapper's motion moves its placement without re-recording,
+    /// so a later epoch means published bounds may be stale.
+    resolved_epoch: u64,
+    /// Whether this core has produced at least one accessibility tree update,
+    /// distinguishing an all-hidden empty window from an unemitted window.
+    has_emitted: bool,
+    /// The numeric values that follow their binding in the published tree
+    /// without their widget re-rendering, by the widget's interaction
+    /// identity. Kept across flushes.
+    live_numeric: BTreeMap<InteractionKey, LiveNumeric>,
+    /// The option selections that follow their binding in the published
+    /// tree without their widget re-rendering, by the widget's interaction
+    /// identity. Kept across flushes.
+    live_selection: BTreeMap<InteractionKey, LiveSelection>,
+    /// Optional runner-installed channel carrying imperative announcements.
+    announcement_channel: Option<AccessibilityAnnouncementChannel>,
+}
+
+/// Formats a live numeric value into the accessibility node's spoken value text.
+#[cfg(feature = "accessibility")]
+type LiveNumericFormatter = Rc<dyn Fn(f64) -> Option<String>>;
+
+/// A widget's numeric accessibility value that follows its binding between
+/// renders: the widget's watcher raises `changed`, and the next publish
+/// writes the binding's value into the node it emitted.
+#[cfg(feature = "accessibility")]
+struct LiveNumeric {
+    changed: Rc<core::cell::Cell<bool>>,
+    value: nami::Binding<f64>,
+    range: core::ops::RangeInclusive<f64>,
+    value_formatter: Option<LiveNumericFormatter>,
+}
+
+/// A widget's option nodes whose selected state follows its selection
+/// binding between renders: the widget's watcher raises `changed`, and the
+/// next publish marks the option the binding names selected and every other
+/// one not, in the nodes the options emitted.
+#[cfg(feature = "accessibility")]
+struct LiveSelection {
+    changed: Rc<core::cell::Cell<bool>>,
+    selection: nami::Binding<waterui_core::id::Id>,
+    /// Each option's interaction identity, which links to the node it
+    /// emitted, and the tag it selects.
+    options: Vec<(InteractionKey, waterui_core::id::Id)>,
 }
 
 #[cfg(feature = "accessibility")]
@@ -469,6 +698,8 @@ impl<E: crate::text::TextEngine> Default for AccessibilityBuilder<E> {
             node_index: std::collections::BTreeMap::new(),
             root_children: Vec::new(),
             actions: BTreeMap::new(),
+            custom_actions: BTreeMap::new(),
+            adjustable_actions: BTreeMap::new(),
             focus_bindings: BTreeMap::new(),
             interaction_nodes: BTreeMap::new(),
             delegated_activations: BTreeMap::new(),
@@ -494,6 +725,11 @@ impl<E: crate::text::TextEngine> Default for AccessibilityBuilder<E> {
             suppressed_leaf_parents: BTreeSet::new(),
             content_types: BTreeMap::new(),
             pending_tree_update: None,
+            resolved_epoch: 0,
+            has_emitted: false,
+            live_numeric: BTreeMap::new(),
+            live_selection: BTreeMap::new(),
+            announcement_channel: None,
         }
     }
 }
@@ -527,6 +763,8 @@ impl<E: crate::text::TextEngine> AccessibilityBuilder<E> {
         self.node_regions.clear();
         self.root_children.clear();
         self.actions.clear();
+        self.custom_actions.clear();
+        self.adjustable_actions.clear();
         self.focus_bindings.clear();
         self.interaction_nodes.clear();
         self.delegated_activations.clear();
@@ -578,6 +816,8 @@ impl<E: crate::text::TextEngine> AccessibilityBuilder<E> {
         self.root_children.retain(|id| !dead.contains(id));
         for id in &dead {
             self.actions.remove(id);
+            self.custom_actions.remove(id);
+            self.adjustable_actions.remove(id);
             self.node_owners.remove(id);
             self.node_regions.remove(id);
             self.node_clips.remove(id);
@@ -617,11 +857,12 @@ impl<E: crate::text::TextEngine> AccessibilityBuilder<E> {
 
     /// The most specific node covering `point`, in window coordinates.
     ///
-    /// Only "inspect this element" asks, and a browser page hosts no inspector
-    /// endpoint to reveal the answer in. The press path's focus lookup goes
-    /// through `node_at_point_where` instead, which compiles everywhere the
-    /// accessibility feature does.
-    #[cfg(any(not(target_arch = "wasm32"), test))]
+    /// Only "inspect this element" asks, which compiles only when the
+    /// inspector endpoint is enabled (or in tests). The press path's focus
+    /// lookup goes through `node_at_point_where` instead, which compiles
+    /// everywhere the accessibility feature does.
+    #[cfg(any(hydrolysis_inspector, test))]
+    #[cfg(feature = "menu")]
     pub(crate) fn node_at_point(&self, point: kurbo::Point) -> Option<AccessibilityNodeId> {
         self.node_at_point_where(point, |_| true)
     }
@@ -681,6 +922,19 @@ impl<E: crate::text::TextEngine> AccessibilityBuilder<E> {
         self.pending_text_input_nodes.pop_front()
     }
 
+    pub(crate) fn set_node_text_selection(
+        &mut self,
+        node_id: AccessibilityNodeId,
+        selection: accesskit::TextSelection,
+    ) {
+        if let Some(&index) = self.node_index.get(&node_id)
+            && let Some((nid, node)) = self.nodes.get_mut(index)
+            && *nid == node_id
+        {
+            node.set_text_selection(selection);
+        }
+    }
+
     pub(crate) const fn push_suppression(&mut self) {
         self.suppression_depth = self
             .suppression_depth
@@ -695,16 +949,13 @@ impl<E: crate::text::TextEngine> AccessibilityBuilder<E> {
             .expect("hydrolysis accessibility suppression underflow");
     }
 
-    pub(crate) fn apply_state(env: &Environment, node: &mut AccessibilityNode) {
+    pub(crate) fn apply_state(env: &Environment, node: &mut AccessibilityNode) -> Option<String> {
         // The tree build stores accessibility state as a live signal (a static
         // state is a constant signal), so a reactive state — e.g. a filter chip's
         // selected binding — is resolved fresh on every emission.
-        let Some(state) = env
+        let state = env
             .get::<AccessibilityStateSignal>()
-            .map(|signal| signal.state().snapshot())
-        else {
-            return;
-        };
+            .map(|signal| signal.state().snapshot())?;
         if state.is_disabled() {
             node.set_disabled();
         }
@@ -713,9 +964,9 @@ impl<E: crate::text::TextEngine> AccessibilityBuilder<E> {
         }
         if let Some(checked) = state.checked_state() {
             node.set_toggled(match checked {
-                waterui::accessibility::AccessibilityChecked::False => AccessibilityToggled::False,
-                waterui::accessibility::AccessibilityChecked::True => AccessibilityToggled::True,
-                waterui::accessibility::AccessibilityChecked::Mixed => AccessibilityToggled::Mixed,
+                waterui_accessibility::AccessibilityChecked::False => AccessibilityToggled::False,
+                waterui_accessibility::AccessibilityChecked::True => AccessibilityToggled::True,
+                waterui_accessibility::AccessibilityChecked::Mixed => AccessibilityToggled::Mixed,
             });
         }
         if let Some(expanded) = state.expanded_state() {
@@ -727,6 +978,14 @@ impl<E: crate::text::TextEngine> AccessibilityBuilder<E> {
         if state.is_hidden() {
             node.set_hidden();
         }
+        if state.is_invalid() {
+            node.set_invalid(accesskit::Invalid::True);
+            return state
+                .error_message()
+                .filter(|msg| !msg.is_empty())
+                .map(|msg| msg.as_str().to_owned());
+        }
+        None
     }
 
     /// Registers `node` and returns its stable id.
@@ -759,9 +1018,16 @@ impl<E: crate::text::TextEngine> AccessibilityBuilder<E> {
         if let Some(scope) = env.get::<ScopedAccessibilitySemantics<E>>() {
             self.consumed_semantics_scopes.insert(scope.key());
         }
-        Self::apply_state(env, &mut node);
+        let error_message = Self::apply_state(env, &mut node);
+        if node.role() == AccessibilityNodeRole::Heading
+            && node.level().is_none()
+            && let Some(AccessibilityRole::Heading(level)) = env.get::<AccessibilityRole>()
+            && *level > 0
+        {
+            node.set_level(usize::from(*level));
+        }
         node.set_text_direction(
-            if waterui_core::layout::layout_direction(env)
+            if waterui_layout::layout_direction(env)
                 .snapshot()
                 .is_right_to_left()
             {
@@ -779,6 +1045,14 @@ impl<E: crate::text::TextEngine> AccessibilityBuilder<E> {
             node.set_author_id(scope.value().as_str().to_string());
         }
         let node_id = self.stable_node_id(semantic_key);
+        let error_node = error_message.map(|message| {
+            let error_id = self.stable_node_id(None);
+            let mut error_node = AccessibilityNode::new(AccessibilityNodeRole::Label);
+            error_node.set_label(message);
+            node.set_error_message(error_id);
+            node.push_child(error_id);
+            (error_id, error_node)
+        });
         if let Some(placement) = placement {
             self.node_regions.insert(node_id, placement.region);
         }
@@ -788,6 +1062,14 @@ impl<E: crate::text::TextEngine> AccessibilityBuilder<E> {
         }
         self.node_index.insert(node_id, self.nodes.len());
         self.nodes.push((node_id, node));
+        if let Some((error_id, error_node)) = error_node {
+            self.node_owners.insert(error_id, self.emit_owner.clone());
+            if let Some(owner) = self.emit_owner.upgrade() {
+                owner.a11y_emitted.borrow_mut().push(error_id);
+            }
+            self.node_index.insert(error_id, self.nodes.len());
+            self.nodes.push((error_id, error_node));
+        }
         if attach_to_root {
             if let Some(parent_id) = self.parent_stack.last().copied() {
                 let parent = self
@@ -885,6 +1167,270 @@ impl<E: crate::text::TextEngine> AccessibilityBuilder<E> {
         }
     }
 
+    /// Walks `initial_children` in pre-order, returning every descendant id to
+    /// retire alongside the non-hidden descendants in reading order.
+    fn collect_descendants_preorder(
+        &self,
+        initial_children: Vec<AccessibilityNodeId>,
+    ) -> (Vec<AccessibilityNodeId>, Vec<AccessibilityNodeId>) {
+        let mut all_descendants = Vec::new();
+        let mut visible_descendants = Vec::new();
+        let mut stack: Vec<(AccessibilityNodeId, bool)> = initial_children
+            .into_iter()
+            .rev()
+            .map(|id| (id, false))
+            .collect();
+        while let Some((id, parent_hidden)) = stack.pop() {
+            all_descendants.push(id);
+            let Some(node) = self.node(id) else {
+                continue;
+            };
+            let hidden = parent_hidden || node.is_hidden();
+            if !hidden {
+                visible_descendants.push(id);
+            }
+            for &child in node.children().iter().rev() {
+                stack.push((child, hidden));
+            }
+        }
+        (all_descendants, visible_descendants)
+    }
+
+    /// Drains existing custom actions from `node_id` as `(description, target)`
+    /// pairs in declaration order.
+    fn take_custom_action_entries(
+        &mut self,
+        node_id: AccessibilityNodeId,
+    ) -> Vec<(String, AccessibilityActionTarget<E>)> {
+        let Some(targets) = self.custom_actions.remove(&node_id) else {
+            return Vec::new();
+        };
+        let descriptors: Vec<(i32, String)> = self.node(node_id).map_or_default(|node| {
+            node.custom_actions()
+                .iter()
+                .map(|action| (action.id, action.description.clone()))
+                .collect()
+        });
+        descriptors
+            .into_iter()
+            .filter_map(|(action_id, description)| {
+                targets
+                    .iter()
+                    .find(|(tid, _)| *tid == action_id)
+                    .map(|(_, target)| (description, target.clone()))
+            })
+            .collect()
+    }
+
+    fn collect_combined_descendant_semantics(
+        &mut self,
+        visible_descendants: &[AccessibilityNodeId],
+    ) -> CombinedDescendantSemantics<E> {
+        const FORWARDED_ACTIONS: &[AccessibilityAction] = &[
+            AccessibilityAction::Click,
+            AccessibilityAction::Focus,
+            AccessibilityAction::Blur,
+            AccessibilityAction::Expand,
+            AccessibilityAction::Collapse,
+            AccessibilityAction::Increment,
+            AccessibilityAction::Decrement,
+            AccessibilityAction::SetValue,
+            AccessibilityAction::ReplaceSelectedText,
+            AccessibilityAction::ScrollUp,
+            AccessibilityAction::ScrollDown,
+            AccessibilityAction::ScrollLeft,
+            AccessibilityAction::ScrollRight,
+            AccessibilityAction::ScrollIntoView,
+            AccessibilityAction::ShowContextMenu,
+        ];
+
+        let mut labels = Vec::new();
+        let mut actionable = Vec::new();
+        let mut inherited_custom = Vec::new();
+
+        for &id in visible_descendants {
+            let Some(node) = self.node(id) else {
+                continue;
+            };
+            let label = node
+                .label()
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
+            if let Some(label) = &label {
+                labels.push(label.clone());
+            }
+            if node.is_disabled() {
+                continue;
+            }
+            let supported = FORWARDED_ACTIONS
+                .iter()
+                .copied()
+                .filter(|action| node.supports_action(*action))
+                .collect();
+            let toggled = node.toggled();
+            if let Some(target) = self.actions.remove(&id) {
+                actionable.push(CombinedDescendantAction {
+                    label,
+                    supported,
+                    target,
+                    toggled,
+                });
+            }
+            inherited_custom.extend(self.take_custom_action_entries(id));
+        }
+        CombinedDescendantSemantics {
+            labels,
+            actionable,
+            inherited_custom,
+        }
+    }
+
+    /// Merges every descendant registered under `container_id` into
+    /// `container_id` itself (`AccessibilityChildren::Combine`,
+    /// water-rs/waterui#4385):
+    ///
+    /// - Non-hidden descendants' labels join in pre-order (reading order) with
+    ///   `", "` whenever `container_id` carries no explicit label of its own.
+    /// - Enabled actionable descendants keep their actions on `container_id`:
+    ///   when `container_id` has no primary action target of its own and
+    ///   exactly one actionable descendant (with no inherited custom actions),
+    ///   that descendant's target is promoted as `container_id`'s primary
+    ///   action; every named activatable descendant (plus any inherited custom
+    ///   actions from nested `Combine` descendants) is also exposed through
+    ///   `CustomAction` entries in reading order.
+    /// - Every merged descendant is detached and retired so it never surfaces
+    ///   as a duplicate standalone sibling or child.
+    fn combine_descendants(&mut self, container_id: AccessibilityNodeId) {
+        let Some(&container_index) = self.node_index.get(&container_id) else {
+            return;
+        };
+        let initial_children = self.nodes[container_index].1.children().to_vec();
+        if initial_children.is_empty() {
+            return;
+        }
+
+        let (all_descendants, visible_descendants) =
+            self.collect_descendants_preorder(initial_children);
+        let CombinedDescendantSemantics {
+            labels,
+            actionable,
+            inherited_custom,
+        } = self.collect_combined_descendant_semantics(&visible_descendants);
+
+        let container_has_own_action = self.actions.contains_key(&container_id);
+        let container_disabled = self.nodes[container_index].1.is_disabled();
+
+        let mut custom_entries = self.take_custom_action_entries(container_id);
+        let mut promoted = None;
+        if !container_disabled {
+            if !container_has_own_action && actionable.len() == 1 && inherited_custom.is_empty() {
+                let single = &actionable[0];
+                promoted = Some((
+                    single.supported.clone(),
+                    single.target.clone(),
+                    single.toggled,
+                ));
+            }
+            for item in actionable {
+                if item.supported.contains(&AccessibilityAction::Click)
+                    && let Some(name) = item.label
+                {
+                    custom_entries.push((name, item.target));
+                }
+            }
+            custom_entries.extend(inherited_custom);
+        }
+
+        let mut custom_descriptors = Vec::with_capacity(custom_entries.len());
+        let mut custom_targets = Vec::with_capacity(custom_entries.len());
+        for (description, target) in custom_entries {
+            if let Ok(next_id) = i32::try_from(custom_descriptors.len()) {
+                custom_descriptors.push(accesskit::CustomAction {
+                    id: next_id,
+                    description,
+                });
+                custom_targets.push((next_id, target));
+            }
+        }
+
+        {
+            let container = &mut self.nodes[container_index].1;
+            container.clear_children();
+            if container.label().is_none_or(str::is_empty) && !labels.is_empty() {
+                container.set_label(labels.join(", "));
+            }
+            if let Some((supported, target, toggled)) = promoted {
+                for action in supported {
+                    container.add_action(action);
+                }
+                if container.toggled().is_none()
+                    && let Some(toggled) = toggled
+                {
+                    container.set_toggled(toggled);
+                }
+                self.actions.insert(container_id, target);
+            }
+            if !custom_descriptors.is_empty() {
+                container.set_custom_actions(custom_descriptors);
+                container.add_action(AccessibilityAction::CustomAction);
+                container.add_action(AccessibilityAction::Focus);
+                self.custom_actions.insert(container_id, custom_targets);
+            }
+        }
+
+        self.retire_nodes(&all_descendants);
+    }
+
+    /// Installs `(description, target)` custom actions on `node_id`, re-indexing
+    /// AccessKit custom-action ids sequentially from `0`.
+    fn set_custom_action_entries(
+        &mut self,
+        node_id: AccessibilityNodeId,
+        entries: Vec<(String, AccessibilityActionTarget<E>)>,
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut descriptors = Vec::with_capacity(entries.len());
+        let mut targets = Vec::with_capacity(entries.len());
+        for (index, (description, target)) in entries.into_iter().enumerate() {
+            let Ok(id) = i32::try_from(index) else {
+                break;
+            };
+            descriptors.push(AccessibilityCustomAction { id, description });
+            targets.push((id, target));
+        }
+        if let Some(index) = self.node_index.get(&node_id).copied() {
+            let node = &mut self.nodes[index].1;
+            node.set_custom_actions(descriptors);
+            node.add_action(AccessibilityAction::CustomAction);
+        }
+        self.custom_actions.insert(node_id, targets);
+    }
+
+    /// Whether `container` is a pure naming wrapper that can dissolve into
+    /// `child_id`. A container carrying semantic state of its own is a distinct
+    /// element, and a visible container must never dissolve into a hidden child
+    /// (which would inherit `hidden` and hide the container itself).
+    fn can_collapse_container_into_child(
+        &self,
+        container: &AccessibilityNode,
+        child_id: AccessibilityNodeId,
+    ) -> bool {
+        let stateful = container.is_expanded().is_some()
+            || container.is_selected().is_some()
+            || container.toggled().is_some()
+            || container.is_disabled()
+            || container.is_busy()
+            || container.invalid().is_some()
+            || container.is_modal();
+        let child_hides_visible_container = !container.is_hidden()
+            && self
+                .node(child_id)
+                .is_some_and(AccessibilityNode::is_hidden);
+        !stateful && !child_hides_visible_container
+    }
+
     /// Collapses a synthesized naming container around exactly one semantic
     /// node into that node.
     ///
@@ -919,23 +1465,25 @@ impl<E: crate::text::TextEngine> AccessibilityBuilder<E> {
         let [child_id] = *container.children() else {
             return None;
         };
-        // A container carrying semantic state of its own is a distinct
-        // element, not a naming wrapper: dissolving it into the child would
-        // drop the state and overwrite the child's own label and role.
-        if container.is_expanded().is_some()
-            || container.is_selected().is_some()
-            || container.toggled().is_some()
-            || container.is_disabled()
-            || container.is_busy()
-        {
+        if !self.can_collapse_container_into_child(container, child_id) {
             return None;
         }
         let label = container.label().map(str::to_owned);
         let value = container.value().map(str::to_owned);
+        let description = container.description().map(str::to_owned);
+        let live = container.live();
         let author_id = container.author_id().map(str::to_owned);
         let role = container.role();
-        let click = container.supports_action(AccessibilityAction::Click);
-        let focus = container.supports_action(AccessibilityAction::Focus);
+        let actions: [AccessibilityAction; 4] = [
+            AccessibilityAction::Click,
+            AccessibilityAction::Focus,
+            AccessibilityAction::Increment,
+            AccessibilityAction::Decrement,
+        ];
+        let supported: [bool; 4] = actions.map(|action| container.supports_action(action));
+        let container_custom = self.take_custom_action_entries(container_id);
+        let child_custom = self.take_custom_action_entries(child_id);
+        let container_adjustable = self.adjustable_actions.remove(&container_id);
         let child = self
             .nodes
             .iter_mut()
@@ -947,24 +1495,16 @@ impl<E: crate::text::TextEngine> AccessibilityBuilder<E> {
         if let Some(value) = value {
             child.set_value(value);
         }
-        // The container's advertised actions and action target — the activation
-        // a silenced tap delegated to it — move to the surviving node; a real
-        // action the child registered itself always wins.
-        if click {
-            child.add_action(AccessibilityAction::Click);
+        if let Some(description) = description {
+            child.set_description(description);
         }
-        if focus {
-            child.add_action(AccessibilityAction::Focus);
+        if let Some(live) = live {
+            child.set_live(live);
         }
-        if let Some(target) = self.actions.remove(&container_id) {
-            self.actions.entry(child_id).or_insert(target);
-        }
-        // A delegated activation rides with its target: the surviving child
-        // dispatches it and projects its point through the donor's region.
-        if let Some(donation) = self.delegated_activations.remove(&container_id) {
-            self.delegated_activations
-                .entry(child_id)
-                .or_insert(donation);
+        for (action, is_supported) in actions.into_iter().zip(supported) {
+            if is_supported {
+                child.add_action(action);
+            }
         }
         // The scope's automation id was claimed by the container, so it would
         // vanish with it. A child that carries its own id keeps it, matching
@@ -977,30 +1517,28 @@ impl<E: crate::text::TextEngine> AccessibilityBuilder<E> {
         if role != AccessibilityNodeRole::Group {
             child.set_role(role);
         }
-        // The child takes the container's place under its parent.
-        if let Some(slot) = self
-            .root_children
-            .iter_mut()
-            .find(|slot| **slot == container_id)
-        {
-            *slot = child_id;
-        } else {
-            let slot = self
-                .nodes
-                .iter_mut()
-                .filter(|(id, _)| *id != container_id)
-                .find_map(|(_, node)| {
-                    node.children()
-                        .iter()
-                        .position(|child| *child == container_id)
-                        .map(|position| (node, position))
-                });
-            let (parent, position) =
-                slot.expect("hydrolysis accessibility container to collapse has no parent");
-            let mut children = parent.children().to_vec();
-            children[position] = child_id;
-            parent.set_children(children);
+        if !child_custom.is_empty() || !container_custom.is_empty() {
+            let mut merged = child_custom;
+            merged.extend(container_custom);
+            self.set_custom_action_entries(child_id, merged);
         }
+        if let Some(adjustable) = container_adjustable {
+            self.adjustable_actions
+                .entry(child_id)
+                .or_insert(adjustable);
+        }
+        if let Some(target) = self.actions.remove(&container_id) {
+            self.actions.entry(child_id).or_insert(target);
+        }
+        // A delegated activation rides with its target: the surviving child
+        // dispatches it and projects its point through the donor's region.
+        if let Some(donation) = self.delegated_activations.remove(&container_id) {
+            self.delegated_activations
+                .entry(child_id)
+                .or_insert(donation);
+        }
+        // The child takes the container's place under its parent.
+        self.replace_child_in_parent(container_id, child_id);
         // `remove` shifts every later node down a slot — rebuild the
         // id-index so the bounds pass at finalize still lands on them.
         self.nodes.remove(container_index);
@@ -1011,6 +1549,38 @@ impl<E: crate::text::TextEngine> AccessibilityBuilder<E> {
         Some(child_id)
     }
 
+    /// Replaces `container_id` with `child_id` in whichever parent list
+    /// (`root_children` or an enclosing node's children) owns it.
+    fn replace_child_in_parent(
+        &mut self,
+        container_id: AccessibilityNodeId,
+        child_id: AccessibilityNodeId,
+    ) {
+        if let Some(slot) = self
+            .root_children
+            .iter_mut()
+            .find(|slot| **slot == container_id)
+        {
+            *slot = child_id;
+            return;
+        }
+        let slot = self
+            .nodes
+            .iter_mut()
+            .filter(|(id, _)| *id != container_id)
+            .find_map(|(_, node)| {
+                node.children()
+                    .iter()
+                    .position(|child| *child == container_id)
+                    .map(|position| (node, position))
+            });
+        let (parent, position) =
+            slot.expect("hydrolysis accessibility container to collapse has no parent");
+        let mut children = parent.children().to_vec();
+        children[position] = child_id;
+        parent.set_children(children);
+    }
+
     /// The update `finalize_tree_update` publishes: the synthesized window
     /// root over the registered nodes, with the current focus. Factored so
     /// the merged multi-window path can re-emit a quiet window's last state
@@ -1019,21 +1589,49 @@ impl<E: crate::text::TextEngine> AccessibilityBuilder<E> {
     /// A modal node — a presented dialog's alert — makes the rest of the
     /// window inert: the root holds that node alone, and only its subtree is
     /// published, with focus kept inside it.
+    fn announcement_node(&self) -> Option<(AccessibilityNodeId, AccessibilityNode)> {
+        let (seq, announcement) = self.announcement_channel.as_ref()?.latest()?;
+        let id = if seq.is_multiple_of(2) {
+            ACCESSIBILITY_ANNOUNCEMENT_NODE_ID_EVEN
+        } else {
+            ACCESSIBILITY_ANNOUNCEMENT_NODE_ID_ODD
+        };
+        let role = match announcement.priority {
+            LiveRegion::Assertive => AccessibilityNodeRole::Alert,
+            LiveRegion::Polite | LiveRegion::Off => AccessibilityNodeRole::Status,
+        };
+        let mut node = AccessibilityNode::new(role);
+        node.set_live(live_region_to_accesskit_live(announcement.priority));
+        node.set_label(announcement.message.as_str().to_owned());
+        node.set_bounds(AccessibilityRect::new(0.0, 0.0, 0.0, 0.0));
+        Some((id, node))
+    }
+
     fn assembled_tree_update(&self) -> AccessibilityTreeUpdate {
         let mut root = AccessibilityNode::new(AccessibilityNodeRole::Window);
         root.set_label(self.root_label.clone());
         if self.root_bounds.width() > 0.0 && self.root_bounds.height() > 0.0 {
             root.set_bounds(kurbo_rect_to_accesskit_rect(self.root_bounds));
         }
+        let announcement = self.announcement_node();
         let modal = self
             .nodes
             .iter()
+            .rev()
             .find_map(|(id, node)| node.is_modal().then_some(*id));
         let Some(modal) = modal else {
-            root.set_children(self.root_children.clone());
-            let mut nodes = Vec::with_capacity(self.nodes.len() + 1);
+            let mut root_children = self.root_children.clone();
+            if let Some((ann_id, _)) = &announcement {
+                root_children.push(*ann_id);
+            }
+            root.set_children(root_children);
+            let mut nodes =
+                Vec::with_capacity(self.nodes.len() + 1 + usize::from(announcement.is_some()));
             nodes.push((ACCESSIBILITY_ROOT_NODE_ID, root));
             nodes.extend(self.nodes.iter().cloned());
+            if let Some(ann) = announcement {
+                nodes.push(ann);
+            }
             return AccessibilityTreeUpdate {
                 nodes,
                 tree: Some(AccessibilityTree::new(ACCESSIBILITY_ROOT_NODE_ID)),
@@ -1041,7 +1639,11 @@ impl<E: crate::text::TextEngine> AccessibilityBuilder<E> {
                 focus: self.focus,
             };
         };
-        root.set_children(vec![modal]);
+        let mut root_children = vec![modal];
+        if let Some((ann_id, _)) = &announcement {
+            root_children.push(*ann_id);
+        }
+        root.set_children(root_children);
         let mut reachable = BTreeSet::new();
         let mut pending = vec![modal];
         while let Some(id) = pending.pop() {
@@ -1051,7 +1653,8 @@ impl<E: crate::text::TextEngine> AccessibilityBuilder<E> {
                 pending.extend_from_slice(node.children());
             }
         }
-        let mut nodes = Vec::with_capacity(reachable.len() + 1);
+        let mut nodes =
+            Vec::with_capacity(reachable.len() + 1 + usize::from(announcement.is_some()));
         nodes.push((ACCESSIBILITY_ROOT_NODE_ID, root));
         nodes.extend(
             self.nodes
@@ -1059,6 +1662,9 @@ impl<E: crate::text::TextEngine> AccessibilityBuilder<E> {
                 .filter(|(id, _)| reachable.contains(id))
                 .cloned(),
         );
+        if let Some(ann) = announcement {
+            nodes.push(ann);
+        }
         let focus = if reachable.contains(&self.focus) {
             self.focus
         } else {
@@ -1072,27 +1678,142 @@ impl<E: crate::text::TextEngine> AccessibilityBuilder<E> {
         }
     }
 
-    pub(crate) fn finalize_tree_update(&mut self) {
-        // §B.4: regions resolve now — a placement moved since the record
-        // re-publishes bounds through the same chain the registrations use.
-        // Bounds are the paint-chain transform of the node's local rect with
-        // no clip fold and no hit gate: `hittable = false` and zero-alpha
-        // scopes still publish their logical rectangle, and the clip stays
-        // out of the reported bounds (water-rs/waterui#1323 §4).
+    /// Writes the current value of every live numeric and live selection
+    /// whose binding changed since it was last described into the nodes the
+    /// widget emitted, and queues those nodes as an incremental tree
+    /// update: no widget re-renders for it.
+    pub(crate) fn apply_live_values(&mut self) {
+        // A widget that left the tree dropped its watcher, which held the
+        // other reference to `changed`.
+        self.live_numeric
+            .retain(|_, live| Rc::strong_count(&live.changed) > 1);
+        self.live_selection
+            .retain(|_, live| Rc::strong_count(&live.changed) > 1);
+        let mut changed = Vec::new();
+        for live in self.live_selection.values() {
+            if !live.changed.replace(false) {
+                continue;
+            }
+            let selected = nami::Signal::snapshot(&live.selection);
+            for (key, tag) in &live.options {
+                let Some(id) = self.interaction_nodes.get(key).copied() else {
+                    continue;
+                };
+                let Some(index) = self.node_index.get(&id).copied() else {
+                    continue;
+                };
+                let node = &mut self.nodes[index].1;
+                let is_selected = *tag == selected;
+                node.set_selected(is_selected);
+                node.set_toggled(accesskit::Toggled::from(is_selected));
+                changed.push((id, node.clone()));
+            }
+        }
+        for (key, live) in &self.live_numeric {
+            if !live.changed.replace(false) {
+                continue;
+            }
+            let Some(id) = self.interaction_nodes.get(key).copied() else {
+                continue;
+            };
+            let Some(index) = self.node_index.get(&id).copied() else {
+                continue;
+            };
+            let node = &mut self.nodes[index].1;
+            let clamped =
+                nami::Signal::snapshot(&live.value).clamp(*live.range.start(), *live.range.end());
+            node.set_numeric_value(clamped);
+            if let Some(formatter) = &live.value_formatter {
+                match formatter(clamped) {
+                    Some(text) => node.set_value(text),
+                    None => node.clear_value(),
+                }
+            }
+            changed.push((id, node.clone()));
+        }
+        self.queue_changed_nodes(changed);
+    }
+
+    /// Re-resolves every emitted node's bounds when a placement moved since
+    /// they were last resolved — a transform wrapper's motion moves its
+    /// placement as a live operand, with no re-record — and queues the
+    /// nodes whose bounds changed as an incremental tree update.
+    pub(crate) fn apply_live_placements(&mut self, epoch: u64) {
+        if self.resolved_epoch == epoch {
+            return;
+        }
+        let mut changed = Vec::new();
+        self.resolve_regions(epoch, |id, node| changed.push((id, node.clone())));
+        self.queue_changed_nodes(changed);
+    }
+
+    /// Resolves each emitted node's region to window space through its
+    /// placement at `epoch`, calling `moved` for each node whose bounds
+    /// changed. Bounds are the paint-chain transform of the node's local
+    /// rect with no clip fold and no hit gate: `hittable = false` and
+    /// zero-alpha scopes still publish their logical rectangle, and the clip
+    /// stays out of the reported bounds (water-rs/waterui#1323 §4).
+    fn resolve_regions(
+        &mut self,
+        epoch: u64,
+        mut moved: impl FnMut(AccessibilityNodeId, &AccessibilityNode),
+    ) {
+        self.resolved_epoch = epoch;
         for (id, region) in &self.node_regions {
             let (transform, clip, _) = region.placement.resolved_chain(false);
-            let bounds = transformed_rect(transform, region.local);
+            let bounds = kurbo_rect_to_accesskit_rect(transformed_rect(transform, region.local));
             if let Some(index) = self.node_index.get(id).copied()
                 && let Some((_, node)) = self.nodes.get_mut(index)
+                && node.bounds() != Some(bounds)
             {
-                node.set_bounds(kurbo_rect_to_accesskit_rect(bounds));
+                node.set_bounds(bounds);
+                moved(*id, node);
             }
             // The clip is the raw chain clip, not folded into `rect`: the
             // activation-point query projects the logical rect through it.
-            if let Some(clip) = clip {
-                self.node_clips.insert(*id, clip);
+            match clip {
+                Some(clip) => {
+                    self.node_clips.insert(*id, clip);
+                }
+                None => {
+                    self.node_clips.remove(id);
+                }
             }
         }
+    }
+
+    /// Queues `changed` nodes as an incremental tree update, merged into
+    /// the pending update when one is held.
+    fn queue_changed_nodes(&mut self, changed: Vec<(AccessibilityNodeId, AccessibilityNode)>) {
+        if changed.is_empty() {
+            return;
+        }
+        match &mut self.pending_tree_update {
+            Some(update) => {
+                for (id, node) in changed {
+                    match update.nodes.iter_mut().find(|(known, _)| *known == id) {
+                        Some(entry) => entry.1 = node,
+                        None => update.nodes.push((id, node)),
+                    }
+                }
+            }
+            None => {
+                self.pending_tree_update = Some(AccessibilityTreeUpdate {
+                    nodes: changed,
+                    tree: None,
+                    tree_id: AccessibilityTreeId::ROOT,
+                    focus: self.focus,
+                });
+            }
+        }
+    }
+
+    /// Publishes the emitted tree, its bounds resolved at the placement
+    /// clock's `epoch`.
+    pub(crate) fn finalize_tree_update(&mut self, epoch: u64) {
+        // §B.4: regions resolve now — a placement moved since the record
+        // re-publishes bounds through the same chain the registrations use.
+        self.resolve_regions(epoch, |_, _| {});
         self.node_ids
             .retain(|key, _| self.active_node_keys.contains(key));
         if !self.nodes.iter().any(|(id, _)| *id == self.focus) {
@@ -1107,6 +1828,7 @@ impl<E: crate::text::TextEngine> AccessibilityBuilder<E> {
         let interaction_nodes = &self.interaction_nodes;
         self.focus_key_handlers
             .retain(|key, _| interaction_nodes.contains_key(key));
+        self.has_emitted = true;
         self.pending_tree_update = Some(self.assembled_tree_update());
     }
 }
@@ -1115,6 +1837,7 @@ impl<E: crate::text::TextEngine> AccessibilityBuilder<E> {
 pub struct AccessibilityContainerScope<E: crate::text::TextEngine> {
     parent_pushed: bool,
     suppression_pushed: bool,
+    combines_descendants: bool,
     /// The node this scope synthesized for the container, when it did.
     container_node: Option<AccessibilityNodeId>,
     /// The naming scope that node's registration claimed — the channel
@@ -1130,9 +1853,33 @@ impl<E: crate::text::TextEngine> AccessibilityContainerScope<E> {
     const INERT: Self = Self {
         parent_pushed: false,
         suppression_pushed: false,
+        combines_descendants: false,
         container_node: None,
         naming_scope: None,
     };
+}
+
+/// Strips control-scoped accessibility metadata from `env` so a control or
+/// claiming container's own modifiers never leak onto its internal label or
+/// sub-views.
+#[cfg(feature = "accessibility")]
+#[must_use]
+pub fn strip_control_accessibility_env(env: &Environment) -> Environment {
+    let mut child_env = env.clone();
+    child_env.remove::<ScopedAccessibilityIdentifier>();
+    child_env.remove::<AccessibilityLabel>();
+    child_env.remove::<AccessibilityValue>();
+    child_env.remove::<AccessibilityHint>();
+    child_env.remove::<AccessibilityCustomActions>();
+    child_env.remove::<AccessibilityAdjustable>();
+    child_env.remove::<AccessibilityLiveRegion>();
+    child_env.remove::<AccessibilityRole>();
+    child_env.remove::<AccessibilityHidden>();
+    child_env.remove::<AccessibilityChildren>();
+    child_env.remove::<AccessibilityGeometry>();
+    child_env.remove::<AccessibilityState>();
+    child_env.remove::<AccessibilityStateSignal>();
+    child_env
 }
 
 /// The environment a container hands its children when the container itself
@@ -1145,33 +1892,36 @@ impl<E: crate::text::TextEngine> AccessibilityContainerScope<E> {
 /// once for the bar.
 #[cfg(feature = "accessibility")]
 pub fn accessibility_container_child_environment(env: &Environment) -> Option<Environment> {
-    // A role, a label, or a value names the container. Identifier/hidden/state
-    // metadata are subtree-scoped and name nothing on their own, so they never
-    // make a bare container into a semantic node.
-    if env.get::<AccessibilityRole>().is_none()
+    // A role, label, value, hint, custom actions, adjustable actions, or
+    // `AccessibilityChildren::Combine` names or arms the container.
+    // Identifier/hidden/state metadata are subtree-scoped and name nothing on
+    // their own, so they never make a bare container into a semantic node.
+    let combines = env
+        .get::<AccessibilityChildren>()
+        .is_some_and(AccessibilityChildren::combines_descendants);
+    if !combines
+        && env.get::<AccessibilityRole>().is_none()
         && env.get::<AccessibilityLabel>().is_none()
         && env.get::<AccessibilityValue>().is_none()
+        && env.get::<AccessibilityHint>().is_none()
+        && env.get::<AccessibilityCustomActions>().is_none()
+        && env.get::<AccessibilityAdjustable>().is_none()
+        && env.get::<AccessibilityLiveRegion>().is_none()
     {
         return None;
     }
 
-    let mut child_env = env.clone();
-    child_env.remove::<ScopedAccessibilityIdentifier>();
-    child_env.remove::<AccessibilityLabel>();
-    child_env.remove::<AccessibilityValue>();
-    child_env.remove::<AccessibilityRole>();
-    child_env.remove::<AccessibilityHidden>();
-    child_env.remove::<AccessibilityChildren>();
-    child_env.remove::<AccessibilityGeometry>();
-    child_env.remove::<AccessibilityState>();
-    child_env.remove::<AccessibilityStateSignal>();
+    let mut child_env = strip_control_accessibility_env(env);
     // Every claim boundary re-derives text consumption: an enclosing
     // consuming claim's marker is dropped here so a nested claim decides for
-    // its own subtree — the nearer claim owns the text.
+    // its own subtree — the nearer claim owns the text. `Combine` merges all
+    // emitted descendants in reading order after the subtree walk instead of
+    // consuming text leaves out-of-band.
     child_env.remove::<AccessibilityNameFromContents>();
-    if env
-        .get::<AccessibilityRole>()
-        .is_some_and(accessibility_role_names_from_contents)
+    if !combines
+        && env
+            .get::<AccessibilityRole>()
+            .is_some_and(accessibility_role_names_from_contents)
     {
         child_env.insert(AccessibilityNameFromContents);
     }
@@ -1183,6 +1933,17 @@ pub fn accessibility_container_child_environment(env: &Environment) -> Option<En
 }
 
 impl<E: crate::text::TextEngine> SemanticCore<E> {
+    /// Whether `env` currently hides accessibility output for this view.
+    ///
+    /// Subscribes the active evaluation to the signal so flipping
+    /// `a11y_hidden` back to `false` schedules an accessibility update even
+    /// when the subtree started suppressed.
+    #[cfg(feature = "accessibility")]
+    pub(crate) fn is_accessibility_hidden(&mut self, env: &Environment) -> bool {
+        env.get::<AccessibilityHidden>()
+            .is_some_and(|hidden| self.read_signal(hidden.signal()))
+    }
+
     #[cfg(feature = "accessibility")]
     pub fn set_accessibility_root_label(&mut self, label: &str) {
         self.accessibility.root_label.clear();
@@ -1190,9 +1951,28 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     }
 
     #[cfg(feature = "accessibility")]
+    pub(crate) fn set_accessibility_announcement_channel(
+        &mut self,
+        channel: AccessibilityAnnouncementChannel,
+    ) {
+        self.accessibility.announcement_channel = Some(channel);
+    }
+
+    #[cfg(feature = "accessibility")]
     #[must_use]
-    pub const fn take_accessibility_tree_update(&mut self) -> Option<AccessibilityTreeUpdate> {
-        self.accessibility.pending_tree_update.take()
+    pub fn take_accessibility_tree_update(&mut self) -> Option<AccessibilityTreeUpdate> {
+        let dirty = self
+            .accessibility
+            .announcement_channel
+            .as_ref()
+            .is_some_and(AccessibilityAnnouncementChannel::take_dirty);
+        if let Some(update) = self.accessibility.pending_tree_update.take() {
+            return Some(update);
+        }
+        if dirty && self.accessibility.has_emitted {
+            return Some(self.accessibility.assembled_tree_update());
+        }
+        None
     }
 
     /// Publishes an accessibility focus move as a focus-only tree update:
@@ -1234,7 +2014,9 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     /// root's children list is republished whole each merge).
     #[cfg(feature = "accessibility")]
     fn current_accessibility_tree_update(&self) -> Option<AccessibilityTreeUpdate> {
-        (!self.accessibility.nodes.is_empty()).then(|| self.accessibility.assembled_tree_update())
+        self.accessibility
+            .has_emitted
+            .then(|| self.accessibility.assembled_tree_update())
     }
 
     /// The accessibility tree of every open window, merged into one update —
@@ -1304,10 +2086,12 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
 
         const ROOT: AccessibilityNodeId = AccessibilityNodeId(0);
 
+        self.apply_live_accessibility();
         let main_pending = pending(self);
         let popups: Vec<(&mut Self, Option<AccessibilityTreeUpdate>)> = popups
             .into_iter()
             .map(|popup| {
+                popup.apply_live_accessibility();
                 let update = pending(popup);
                 (popup, update)
             })
@@ -1327,9 +2111,10 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                 content_types,
             });
         }
-        // A focus-only main update carries no root for the popup graft —
-        // rebuild the main window's full emission and keep the moved focus.
-        if merged.nodes.is_empty()
+        // An incremental main update (a focus move, a changed value) carries
+        // no root for the popup graft — rebuild the main window's full
+        // emission and keep the moved focus.
+        if merged.tree.is_none()
             && let Some(mut full) = self.current_accessibility_tree_update()
         {
             full.focus = merged.focus;
@@ -1395,10 +2180,6 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     }
 
     #[cfg(feature = "accessibility")]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the function drives one continuous scenario through the renderer; splitting it would obscure the sequence"
-    )]
     pub fn handle_accessibility_action(
         &mut self,
         request: AccessibilityActionRequest,
@@ -1415,8 +2196,54 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             return match action {
                 AccessibilityAction::Focus => self.set_keyboard_focus_node(None, false),
                 AccessibilityAction::Click => false,
-                _ => panic!("hydrolysis accessibility root does not support action {action:?}"),
+                _ => declined_action("root", action),
             };
+        }
+        if action == AccessibilityAction::CustomAction {
+            let Some(AccessibilityActionData::CustomAction(action_id)) = action_data else {
+                return declined_action_data("custom action", action, "CustomAction");
+            };
+            let Some(target) = self
+                .accessibility
+                .custom_actions
+                .get(&target_node)
+                .and_then(|entries| {
+                    entries
+                        .iter()
+                        .find_map(|(id, target)| (*id == action_id).then(|| target.clone()))
+                })
+            else {
+                return declined_action("custom action", action);
+            };
+            let changed = self.dispatch_accessibility_action_target(
+                target_node,
+                target,
+                AccessibilityAction::Click,
+                None,
+                env,
+            );
+            if changed {
+                self.set_keyboard_focus_node(Some(target_node), false);
+            }
+            return changed;
+        }
+        if matches!(
+            action,
+            AccessibilityAction::Increment | AccessibilityAction::Decrement
+        ) && let Some((captured_env, adjustable)) = self
+            .accessibility
+            .adjustable_actions
+            .get(&target_node)
+            .cloned()
+        {
+            let action_env = captured_env.layered_on(env);
+            let result = match action {
+                AccessibilityAction::Increment => adjustable.increment(&action_env),
+                AccessibilityAction::Decrement => adjustable.decrement(&action_env),
+                _ => unreachable!(),
+            };
+            result.report_extraction();
+            return true;
         }
         let Some(target) = self.accessibility.actions.get(&target_node).cloned() else {
             // A node may legitimately register no action target: a disabled
@@ -1425,16 +2252,17 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             // had any. Focus still lands when advertised; any action the node
             // does not advertise is rejected as unhandled. An *advertised*
             // action without a registered target is a widget bug.
-            let node = self
+            let Some(node) = self
                 .accessibility
                 .nodes
                 .iter()
                 .find_map(|(id, node)| (*id == target_node).then_some(node))
-                .unwrap_or_else(|| {
-                    panic!(
-                        "hydrolysis accessibility action {action:?} targets unknown node {target_node:?}"
-                    )
-                });
+            else {
+                contract_violation!(
+                    "hydrolysis accessibility action {action:?} targets unknown node {target_node:?}; the action is declined"
+                );
+                return false;
+            };
             if action == AccessibilityAction::Focus
                 && node.supports_action(AccessibilityAction::Focus)
             {
@@ -1446,23 +2274,81 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             );
             return false;
         };
-        let changed = match target {
+        let changed = self.dispatch_accessibility_action_target(
+            target_node,
+            target,
+            action,
+            action_data,
+            env,
+        );
+        if changed && focus_action {
+            self.set_keyboard_focus_node(Some(target_node), false);
+        }
+        changed
+    }
+
+    #[cfg(feature = "accessibility")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one exhaustive match over every accessibility action target"
+    )]
+    #[cfg_attr(
+        not(any(
+            feature = "slider",
+            feature = "stepper",
+            feature = "date-picker",
+            feature = "text-field",
+            feature = "secure-field"
+        )),
+        expect(
+            clippy::needless_pass_by_value,
+            reason = "value-editing capabilities consume request data through the same action interface"
+        )
+    )]
+    fn dispatch_accessibility_action_target(
+        &mut self,
+        target_node: AccessibilityNodeId,
+        target: AccessibilityActionTarget<E>,
+        action: AccessibilityAction,
+        action_data: Option<AccessibilityActionData>,
+        env: &Environment,
+    ) -> bool {
+        #[cfg(not(any(
+            feature = "slider",
+            feature = "stepper",
+            feature = "date-picker",
+            feature = "text-field",
+            feature = "secure-field"
+        )))]
+        let _ = action_data;
+        match target {
             AccessibilityActionTarget::Activate { action: activation } => match action {
                 AccessibilityAction::Click => (activation.borrow_mut())(self, env),
                 AccessibilityAction::Focus => true,
-                _ => {
-                    panic!("hydrolysis accessibility activation does not support action {action:?}")
-                }
+                _ => declined_action("activation", action),
             },
-            AccessibilityActionTarget::Toggle { binding } => match action {
+            AccessibilityActionTarget::Toggle { binding, mixed } => match action {
                 AccessibilityAction::Click => {
-                    let next = !binding.snapshot();
+                    let next = if mixed.as_ref().is_some_and(nami::Signal::snapshot) {
+                        true
+                    } else {
+                        !binding.snapshot()
+                    };
                     binding.set(next);
                     true
                 }
+                AccessibilityAction::Expand => {
+                    binding.set(true);
+                    true
+                }
+                AccessibilityAction::Collapse => {
+                    binding.set(false);
+                    true
+                }
                 AccessibilityAction::Focus => true,
-                _ => panic!("hydrolysis accessibility toggle does not support action {action:?}"),
+                _ => declined_action("toggle", action),
             },
+            #[cfg(feature = "slider")]
             AccessibilityActionTarget::Slider { value, range, step } => {
                 handle_accessibility_slider_action(
                     &value,
@@ -1473,6 +2359,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                     action_data,
                 )
             }
+            #[cfg(feature = "stepper")]
             AccessibilityActionTarget::Stepper { value, step, range } => {
                 handle_accessibility_stepper_action(
                     &value,
@@ -1483,23 +2370,23 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                     action_data,
                 )
             }
+            #[cfg(feature = "date-picker")]
             AccessibilityActionTarget::DatePicker {
                 value,
                 range,
                 ty,
-                origin,
-                env: picker_env,
+                open_popup,
             } => handle_accessibility_date_picker_action(
                 self,
                 &value,
                 &range,
                 ty,
-                origin,
-                &picker_env,
+                &open_popup,
                 action,
                 action_data,
                 env,
             ),
+            #[cfg(feature = "text-field")]
             AccessibilityActionTarget::TextField { value, line_limit } => {
                 handle_accessibility_text_field_action(
                     self,
@@ -1510,6 +2397,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                     action_data,
                 )
             }
+            #[cfg(feature = "secure-field")]
             AccessibilityActionTarget::SecureField { value } => {
                 handle_accessibility_secure_field_action(
                     self,
@@ -1519,12 +2407,205 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                     action_data,
                 )
             }
+            AccessibilityActionTarget::SelectableText { text, selection } => {
+                handle_accessibility_selectable_text_action(
+                    self,
+                    target_node,
+                    &text,
+                    &selection,
+                    action,
+                    action_data.as_ref(),
+                )
+            }
+            #[cfg(any(feature = "picker", feature = "navigation"))]
             AccessibilityActionTarget::PickerSelect { selection, target } => {
                 handle_accessibility_picker_select_action(&selection, target, action)
             }
+            #[cfg(feature = "picker")]
+            AccessibilityActionTarget::PickerWheel { selection, tags } => match action {
+                AccessibilityAction::Increment => {
+                    if tags.is_empty() {
+                        false
+                    } else {
+                        let current = tags
+                            .iter()
+                            .position(|tag| *tag == selection.snapshot())
+                            .unwrap_or(0);
+                        let next = (current + 1).min(tags.len() - 1);
+                        if tags[next] == selection.snapshot() {
+                            false
+                        } else {
+                            selection.set(tags[next]);
+                            true
+                        }
+                    }
+                }
+                AccessibilityAction::Decrement => {
+                    if tags.is_empty() {
+                        false
+                    } else {
+                        let current = tags
+                            .iter()
+                            .position(|tag| *tag == selection.snapshot())
+                            .unwrap_or(0);
+                        let prev = current.saturating_sub(1);
+                        if tags[prev] == selection.snapshot() {
+                            false
+                        } else {
+                            selection.set(tags[prev]);
+                            true
+                        }
+                    }
+                }
+                AccessibilityAction::Focus => true,
+                _ => declined_action("wheel picker", action),
+            },
+            AccessibilityActionTarget::PagerIndicator { selection, pages } => match action {
+                AccessibilityAction::Increment => {
+                    if pages.is_empty() {
+                        false
+                    } else {
+                        let current = pages
+                            .iter()
+                            .position(|id| *id == selection.snapshot())
+                            .unwrap_or(0);
+                        let next = (current + 1).min(pages.len() - 1);
+                        if pages[next] == selection.snapshot() {
+                            false
+                        } else {
+                            selection.set(pages[next]);
+                            true
+                        }
+                    }
+                }
+                AccessibilityAction::Decrement => {
+                    if pages.is_empty() {
+                        false
+                    } else {
+                        let current = pages
+                            .iter()
+                            .position(|id| *id == selection.snapshot())
+                            .unwrap_or(0);
+                        let prev = current.saturating_sub(1);
+                        if pages[prev] == selection.snapshot() {
+                            false
+                        } else {
+                            selection.set(pages[prev]);
+                            true
+                        }
+                    }
+                }
+                AccessibilityAction::SetValue => match action_data {
+                    Some(AccessibilityActionData::NumericValue(target)) if !pages.is_empty() => {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            clippy::cast_sign_loss,
+                            reason = "target is clamped into 1..=pages.len() before converting to index"
+                        )]
+                        let index = (target.round() as i64)
+                            .clamp(1, i64::try_from(pages.len()).unwrap_or(i64::MAX))
+                            as usize
+                            - 1;
+                        if pages[index] == selection.snapshot() {
+                            false
+                        } else {
+                            selection.set(pages[index]);
+                            true
+                        }
+                    }
+                    _ => declined_action_data("pager indicator", action, "NumericValue"),
+                },
+                AccessibilityAction::Focus => true,
+                _ => declined_action("pager indicator", action),
+            },
             AccessibilityActionTarget::Scroll { handle, axis } => {
                 handle_accessibility_scroll_action(self, &handle, axis, action, target_node)
             }
+            AccessibilityActionTarget::SplitDivider {
+                dividers,
+                min_sizes,
+                divider_index,
+                available_extent,
+            } => {
+                const STEP: f32 = 0.05;
+                let current = dividers.snapshot();
+                let resolved = waterui_layout::resizable_split::resolve_split_fractions(
+                    &current,
+                    &min_sizes,
+                    available_extent,
+                );
+                let Some(&cur_fraction) = resolved.get(divider_index) else {
+                    return false;
+                };
+                match action {
+                    AccessibilityAction::Increment => {
+                        let next = waterui_layout::resizable_split::drag_split_divider(
+                            &resolved,
+                            &min_sizes,
+                            divider_index,
+                            cur_fraction + STEP,
+                            available_extent,
+                        );
+                        if next == current {
+                            false
+                        } else {
+                            dividers.set(next);
+                            true
+                        }
+                    }
+                    AccessibilityAction::Decrement => {
+                        let next = waterui_layout::resizable_split::drag_split_divider(
+                            &resolved,
+                            &min_sizes,
+                            divider_index,
+                            cur_fraction - STEP,
+                            available_extent,
+                        );
+                        if next == current {
+                            false
+                        } else {
+                            dividers.set(next);
+                            true
+                        }
+                    }
+                    AccessibilityAction::SetValue => {
+                        let parsed = match action_data {
+                            Some(accesskit::ActionData::NumericValue(value)) =>
+                            {
+                                #[allow(clippy::cast_possible_truncation)]
+                                Some(value as f32)
+                            }
+                            Some(accesskit::ActionData::Value(raw)) => {
+                                let trimmed = raw.trim();
+                                trimmed.strip_suffix('%').map_or_else(
+                                    || trimmed.parse::<f32>().ok(),
+                                    |percent| percent.trim().parse::<f32>().ok().map(|p| p / 100.0),
+                                )
+                            }
+                            _ => None,
+                        };
+                        let Some(target) = parsed else {
+                            return false;
+                        };
+                        let next = waterui_layout::resizable_split::drag_split_divider(
+                            &resolved,
+                            &min_sizes,
+                            divider_index,
+                            target,
+                            available_extent,
+                        );
+                        if next == current {
+                            false
+                        } else {
+                            dividers.set(next);
+                            true
+                        }
+                    }
+                    AccessibilityAction::Focus => true,
+                    _ => declined_action("split divider", action),
+                }
+            }
+            #[cfg(feature = "list")]
             AccessibilityActionTarget::ListRow {
                 index,
                 position,
@@ -1565,13 +2646,9 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                     extension,
                     target_node,
                 ),
-                _ => panic!("hydrolysis accessibility list row does not support action {action:?}"),
+                _ => declined_action("list row", action),
             },
-        };
-        if changed && focus_action {
-            self.set_keyboard_focus_node(Some(target_node), false);
         }
-        changed
     }
 
     /// Links the widget's interaction identity to the accessibility node it
@@ -1581,6 +2658,52 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     /// The map exists only where the semantic tree does — under the
     /// accessibility feature.
     #[cfg(feature = "accessibility")]
+    /// Has the published tree follow `value` between `key`'s renders: when
+    /// `changed` is raised, the node `key` emitted takes the binding's
+    /// current value, clamped to `range`, in an incremental update.
+    #[cfg(feature = "slider")]
+    pub(crate) fn register_live_numeric(
+        &mut self,
+        key: crate::renderer::InteractionKey,
+        changed: Rc<core::cell::Cell<bool>>,
+        value: nami::Binding<f64>,
+        range: core::ops::RangeInclusive<f64>,
+        value_formatter: Option<LiveNumericFormatter>,
+    ) {
+        self.accessibility.live_numeric.insert(
+            key,
+            LiveNumeric {
+                changed,
+                value,
+                range,
+                value_formatter,
+            },
+        );
+    }
+
+    /// Has the published tree follow `selection` between `key`'s renders:
+    /// when `changed` is raised, each of `options` — an option's
+    /// interaction identity and the tag it selects — is marked selected in
+    /// the node it emitted exactly when the binding names its tag, in an
+    /// incremental update.
+    #[cfg(feature = "picker")]
+    pub(crate) fn register_live_selection(
+        &mut self,
+        key: crate::renderer::InteractionKey,
+        changed: Rc<core::cell::Cell<bool>>,
+        selection: nami::Binding<waterui_core::id::Id>,
+        options: Vec<(crate::renderer::InteractionKey, waterui_core::id::Id)>,
+    ) {
+        self.accessibility.live_selection.insert(
+            key,
+            LiveSelection {
+                changed,
+                selection,
+                options,
+            },
+        );
+    }
+
     pub(crate) fn register_accessibility_focus_link(
         &mut self,
         key: &crate::renderer::InteractionKey,
@@ -1609,6 +2732,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     /// the node a pointer at its centre would hit in the accessibility
     /// tree's own terms — the innermost descendant advertising `Click`.
     #[cfg(feature = "accessibility")]
+    #[cfg(feature = "list")]
     pub(crate) fn click_list_row(
         &mut self,
         row_node: AccessibilityNodeId,
@@ -1642,6 +2766,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     /// last matching node emitted is the innermost. `None` on a row with
     /// nothing clickable inside.
     #[cfg(feature = "accessibility")]
+    #[cfg(feature = "list")]
     fn clickable_descendant(&self, row_node: AccessibilityNodeId) -> Option<AccessibilityNodeId> {
         let mut inside: std::collections::BTreeSet<AccessibilityNodeId> =
             std::collections::BTreeSet::new();
@@ -1782,6 +2907,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     /// looked up through the registry — never the root — or, with no
     /// target registered (the semantic runtime), the row node's owner.
     #[cfg(feature = "accessibility")]
+    #[cfg(feature = "list")]
     pub(crate) fn scroll_list_row_into_view(
         &self,
         position: usize,
@@ -1807,7 +2933,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             return true;
         };
         if handle.user_scroll_to(metrics.offset_x, target) {
-            self.mark_scroll_owner_of_node(handle, node, Dirty::LAYOUT);
+            self.mark_scroll_owner_of_node(handle, node, Dirty::PAINT);
         }
         true
     }
@@ -1825,6 +2951,16 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         &mut self,
     ) -> Option<AccessibilityNodeId> {
         self.accessibility.take_pending_text_input_node()
+    }
+
+    #[cfg(feature = "accessibility")]
+    pub(crate) fn set_accessibility_node_text_selection(
+        &mut self,
+        node_id: AccessibilityNodeId,
+        selection: accesskit::TextSelection,
+    ) {
+        self.accessibility
+            .set_node_text_selection(node_id, selection);
     }
 
     #[cfg(feature = "accessibility")]
@@ -1895,6 +3031,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     /// the same scope logic with no rect — a semantic container has no
     /// zero-extent case to suppress, and its node carries no bounds.
     #[cfg(feature = "accessibility")]
+    #[cfg(hydrolysis_cherenkov)]
     pub(crate) fn begin_accessibility_container_semantic(
         &mut self,
         env: &Environment,
@@ -1931,17 +3068,15 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     ) -> AccessibilityContainerScope<E> {
         debug_assert!(
             accessibility_container_child_environment(env).is_some(),
-            "hydrolysis accessibility container scope requires a role, a label, or a value"
+            "hydrolysis accessibility container scope requires a role, a label, a value, or Combine children"
         );
 
-        if env
-            .get::<AccessibilityHidden>()
-            .is_some_and(AccessibilityHidden::is_hidden)
-        {
+        if self.is_accessibility_hidden(env) {
             self.push_accessibility_suppression();
             return AccessibilityContainerScope {
                 parent_pushed: false,
                 suppression_pushed: true,
+                combines_descendants: false,
                 container_node: None,
                 naming_scope: None,
             };
@@ -1959,16 +3094,22 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             env,
             AccessibilityNodeRole::Group,
         ));
-        // A presented dialog's card: the window's modal alert. Publication
-        // keeps a modal node alone under the window, so the content beneath
-        // the modal layer is inert for assistive technology.
-        if node.role() == AccessibilityNodeRole::Dialog
-            && env
-                .get::<crate::renderer::input::DialogLayerScope>()
-                .is_some()
-        {
-            node.set_role(AccessibilityNodeRole::AlertDialog);
-            node.set_modal();
+        // A presented dialog's card or modal sheet's surface: the window's
+        // modal root. Publication keeps the topmost modal node alone under the
+        // window, so content beneath is inert for assistive technology.
+        #[cfg(waterui_feature = "dialog")]
+        let is_dialog_layer = env.get::<DialogLayerScope>().is_some();
+        #[cfg(not(waterui_feature = "dialog"))]
+        let is_dialog_layer = false;
+        if node.role() == AccessibilityNodeRole::Dialog {
+            if is_dialog_layer {
+                node.set_role(AccessibilityNodeRole::AlertDialog);
+                node.set_modal();
+            } else if env.get::<SheetLayerScope>().is_some()
+                && env.get::<SheetContentScope>().is_none()
+            {
+                node.set_modal();
+            }
         }
         if let Some(label) = self.resolve_accessibility_label(env, None) {
             node.set_label(label);
@@ -1978,15 +3119,19 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         }
         let state_hidden = env
             .get::<AccessibilityStateSignal>()
-            .is_some_and(|signal| signal.state().snapshot().is_hidden());
+            .is_some_and(|signal| self.read_signal(signal.state()).is_hidden());
         let excludes_descendants = env
             .get::<AccessibilityChildren>()
             .is_some_and(AccessibilityChildren::excludes_descendants);
+        let combines_descendants = env
+            .get::<AccessibilityChildren>()
+            .is_some_and(AccessibilityChildren::combines_descendants);
         if bounds.is_some_and(|bounds| bounds.width() <= 0.0 || bounds.height() <= 0.0) {
             self.push_accessibility_suppression();
             return AccessibilityContainerScope {
                 parent_pushed: false,
                 suppression_pushed: true,
+                combines_descendants: false,
                 container_node: None,
                 naming_scope: None,
             };
@@ -1998,9 +3143,8 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                 placement: self.current_placement(),
             },
         });
-        let Some(node_id) = self
-            .accessibility
-            .register_node_internal(node, placement, env, None, true, None)
+        let Some(node_id) =
+            self.register_accessibility_node_inner(node, placement, env, None, true, None)
         else {
             // Bounds are positive (or semantic `None`) and the scope is unclaimed,
             // so registration can only have declined because the whole subtree is
@@ -2020,6 +3164,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         AccessibilityContainerScope {
             parent_pushed: true,
             suppression_pushed,
+            combines_descendants,
             container_node: Some(node_id),
             naming_scope: env.get::<ScopedAccessibilitySemantics<E>>().cloned(),
         }
@@ -2031,6 +3176,23 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     #[cfg(feature = "accessibility")]
     pub(crate) fn accessibility_scope_is_claimed(&self, env: &Environment) -> bool {
         self.accessibility.semantics_scope_is_claimed(env)
+    }
+
+    /// The environment an `Env` node's subtree walks in. A scope an ancestor
+    /// already claimed this flush has spoken its naming, so the subtree walks
+    /// under the child environment the claim boundary hands its children,
+    /// as below a naming container: a leaf cannot repeat the claim's role
+    /// and label as a second node.
+    pub(crate) fn accessibility_scope_walk_env<'env>(
+        &self,
+        env: &'env Environment,
+    ) -> Cow<'env, Environment> {
+        if self.accessibility.semantics_scope_is_claimed(env)
+            && let Some(child_env) = accessibility_container_child_environment(env)
+        {
+            return Cow::Owned(child_env);
+        }
+        Cow::Borrowed(env)
     }
 
     /// Consume `text` into the enclosing name-from-contents claim, if `env`
@@ -2126,6 +3288,13 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         self.accessibility.collapse_single_child_container(node_id);
     }
 
+    /// Merges the descendants registered under `node_id` into `node_id`
+    /// (`AccessibilityChildren::Combine`).
+    #[cfg(feature = "accessibility")]
+    pub(crate) fn combine_accessibility_descendants(&mut self, node_id: AccessibilityNodeId) {
+        self.accessibility.combine_descendants(node_id);
+    }
+
     #[cfg(feature = "accessibility")]
     #[expect(
         clippy::option_if_let_else,
@@ -2155,10 +3324,26 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             } else {
                 false
             };
-            // A container that consumed descendant text is a composite — it
-            // holds its own name — so it must not dissolve into a surviving
-            // control child: the close button would answer as the tab.
+            if scope.combines_descendants {
+                self.combine_accessibility_descendants(container_id);
+            }
+            let has_suppressed_leaf = self
+                .accessibility
+                .suppressed_leaf_parents
+                .remove(&container_id);
+            let claims_suppressed_image = has_suppressed_leaf
+                && self
+                    .accessibility
+                    .node(container_id)
+                    .is_some_and(|node| node.role() == AccessibilityNodeRole::Image);
+            // A container that consumed descendant text, combined its
+            // descendants, or claimed `Image` over a suppressed graphics leaf
+            // is a composite — it holds its own identity — so it must not
+            // dissolve into a surviving child (overwriting a close button,
+            // overlay badge, or background label).
             if !consumed_text
+                && !scope.combines_descendants
+                && !claims_suppressed_image
                 && let Some(child_id) = self
                     .accessibility
                     .collapse_single_child_container(container_id)
@@ -2175,10 +3360,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             // `collapse_single_child_container` keeps the child's role when the
             // container names nothing but `Group`, a suppressed graphics leaf
             // (always `Image`-roled) lends its role too.
-            if self
-                .accessibility
-                .suppressed_leaf_parents
-                .remove(&container_id)
+            if has_suppressed_leaf
                 && self
                     .accessibility
                     .nodes
@@ -2198,6 +3380,94 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     }
 
     #[cfg(feature = "accessibility")]
+    fn register_accessibility_node_inner(
+        &mut self,
+        mut node: AccessibilityNode,
+        placement: Option<NodePlacement>,
+        env: &Environment,
+        action_target: Option<AccessibilityActionTarget<E>>,
+        attach_to_root: bool,
+        semantic_key: Option<i64>,
+    ) -> Option<AccessibilityNodeId> {
+        self.watch_accessibility_state(env);
+        if let Some(live_region) = env.get::<AccessibilityLiveRegion>() {
+            let live = self.read_signal(live_region.region());
+            if live != LiveRegion::Off {
+                node.set_live(live_region_to_accesskit_live(live));
+            }
+        }
+        if let Some(hint) = env.get::<AccessibilityHint>() {
+            let signal = hint.resolve(env);
+            let text = self.read_signal(&signal);
+            if !text.is_empty() {
+                node.set_description(text.as_str().to_owned());
+            }
+        }
+        let resolved_custom: Option<Vec<(String, AccessibilityActionTarget<E>)>> = env
+            .get::<AccessibilityCustomActions>()
+            .filter(|actions| !actions.is_empty())
+            .map(|actions| {
+                actions
+                    .actions()
+                    .iter()
+                    .map(|action| {
+                        let signal = action.resolve_name(env);
+                        let name = self.read_signal(&signal);
+                        let custom_action = action.clone();
+                        let captured_env = env.clone();
+                        let target = AccessibilityActionTarget::Activate {
+                            action: Rc::new(RefCell::new(
+                                move |_core: &mut Self, dispatch_env: &Environment| {
+                                    let action_env = captured_env.layered_on(dispatch_env);
+                                    custom_action.invoke(&action_env).report_extraction();
+                                    true
+                                },
+                            )),
+                        };
+                        (name.as_str().to_owned(), target)
+                    })
+                    .collect()
+            });
+        let adjustable = env.get::<AccessibilityAdjustable>().cloned();
+
+        let node_id = self.accessibility.register_node_internal(
+            node,
+            placement,
+            env,
+            action_target,
+            attach_to_root,
+            semantic_key,
+        )?;
+
+        let disabled = self
+            .accessibility
+            .node(node_id)
+            .is_some_and(AccessibilityNode::is_disabled);
+        if !disabled {
+            if let Some(entries) = resolved_custom
+                && !entries.is_empty()
+            {
+                let mut existing = self.accessibility.take_custom_action_entries(node_id);
+                existing.extend(entries);
+                self.accessibility
+                    .set_custom_action_entries(node_id, existing);
+            }
+            if let Some(adjustable) = adjustable {
+                if let Some(index) = self.accessibility.node_index.get(&node_id).copied() {
+                    let registered = &mut self.accessibility.nodes[index].1;
+                    registered.add_action(AccessibilityAction::Focus);
+                    registered.add_action(AccessibilityAction::Increment);
+                    registered.add_action(AccessibilityAction::Decrement);
+                }
+                self.accessibility
+                    .adjustable_actions
+                    .insert(node_id, (env.clone(), adjustable));
+            }
+        }
+        Some(node_id)
+    }
+
+    #[cfg(feature = "accessibility")]
     pub(crate) fn register_accessibility_node(
         &mut self,
         node: AccessibilityNode,
@@ -2205,20 +3475,47 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         env: &Environment,
         action_target: Option<AccessibilityActionTarget<E>>,
     ) -> Option<AccessibilityNodeId> {
-        self.watch_accessibility_state(env);
         let placement = NodePlacement {
             region: crate::renderer::mount::Region {
                 local: bounds,
                 placement: self.current_placement(),
             },
         };
-        self.accessibility.register_node_internal(
+        self.register_accessibility_node_inner(
             node,
             Some(placement),
             env,
             action_target,
             true,
             None,
+        )
+    }
+
+    /// Registers an accessibility node keyed by `semantic_key` under the
+    /// active owner, carrying `bounds` on the rendered walk or `None` on the
+    /// semantic walk.
+    #[cfg(all(feature = "accessibility", waterui_feature = "canvas"))]
+    pub(crate) fn register_accessibility_node_keyed(
+        &mut self,
+        node: AccessibilityNode,
+        bounds: Option<kurbo::Rect>,
+        env: &Environment,
+        action_target: Option<AccessibilityActionTarget<E>>,
+        semantic_key: i64,
+    ) -> Option<AccessibilityNodeId> {
+        let placement = bounds.map(|local| NodePlacement {
+            region: crate::renderer::mount::Region {
+                local,
+                placement: self.current_placement(),
+            },
+        });
+        self.register_accessibility_node_inner(
+            node,
+            placement,
+            env,
+            action_target,
+            true,
+            Some(semantic_key),
         )
     }
 
@@ -2241,28 +3538,29 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
 
     /// Notes that a decorative graphics leaf sat under the innermost container
     /// node. When every child under a naming container is decorative, the
-    /// container's synthesized node is itself the picture and lends its role.
+    /// container's synthesized node is itself the picture and lends its role;
+    /// when an `Image`-roled container also holds a semantic child, the leaf
+    /// keeps the container from collapsing into that child.
     ///
-    /// A no-op on the semantic walk (no `ctx` to tell a placed leaf from an
-    /// empty one), inside a suppressed subtree, and above every container
-    /// node — a leaf outside all of them has nothing to lend a role to.
+    /// A no-op inside a suppressed subtree, for zero-extent rendered bounds,
+    /// and above every container node — a leaf outside all of them has nothing
+    /// to lend a role to.
     #[cfg(feature = "accessibility")]
     pub(crate) fn note_suppressed_graphics_leaf(
         &mut self,
         ctx: Option<crate::renderer::RenderContext>,
     ) {
-        let Some(ctx) = ctx else {
-            return;
-        };
         if self.accessibility.suppression_depth > 0 {
             return;
         }
         let Some(&parent) = self.accessibility.parent_stack.last() else {
             return;
         };
-        let bounds = ctx.bounds();
-        if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
-            return;
+        if let Some(ctx) = ctx {
+            let bounds = ctx.bounds();
+            if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+                return;
+            }
         }
         self.accessibility.suppressed_leaf_parents.insert(parent);
     }
@@ -2272,6 +3570,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     /// [`AccessibilityContentTypes`], the channel for a declaration the
     /// accesskit node has no property for (water-rs/waterui#1874).
     #[cfg(feature = "accessibility")]
+    #[cfg(any(feature = "text-field", feature = "secure-field"))]
     pub(crate) fn register_accessibility_content_type(
         &mut self,
         node_id: AccessibilityNodeId,
@@ -2292,12 +3591,11 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         env: &Environment,
         action_target: Option<AccessibilityActionTarget<E>>,
     ) -> Option<AccessibilityNodeId> {
-        self.watch_accessibility_state(env);
-        self.accessibility
-            .register_node_internal(node, None, env, action_target, true, None)
+        self.register_accessibility_node_inner(node, None, env, action_target, true, None)
     }
 
     #[cfg(feature = "accessibility")]
+    #[cfg(feature = "navigation")]
     pub(crate) fn register_accessibility_child_node(
         &mut self,
         node: AccessibilityNode,
@@ -2305,14 +3603,13 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         env: &Environment,
         action_target: Option<AccessibilityActionTarget<E>>,
     ) -> Option<AccessibilityNodeId> {
-        self.watch_accessibility_state(env);
         let placement = NodePlacement {
             region: crate::renderer::mount::Region {
                 local: bounds,
                 placement: self.current_placement(),
             },
         };
-        self.accessibility.register_node_internal(
+        self.register_accessibility_node_inner(
             node,
             Some(placement),
             env,
@@ -2323,18 +3620,18 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     }
 
     #[cfg(feature = "accessibility")]
+    #[cfg(feature = "navigation")]
     pub(crate) fn register_accessibility_child_node_semantic(
         &mut self,
         node: AccessibilityNode,
         env: &Environment,
         action_target: Option<AccessibilityActionTarget<E>>,
     ) -> Option<AccessibilityNodeId> {
-        self.watch_accessibility_state(env);
-        self.accessibility
-            .register_node_internal(node, None, env, action_target, false, None)
+        self.register_accessibility_node_inner(node, None, env, action_target, false, None)
     }
 
     #[cfg(feature = "accessibility")]
+    #[cfg(any(feature = "list", feature = "picker", feature = "navigation"))]
     pub(crate) fn register_accessibility_child_node_with_key(
         &mut self,
         semantic_key: i64,
@@ -2343,14 +3640,13 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         env: &Environment,
         action_target: Option<AccessibilityActionTarget<E>>,
     ) -> Option<AccessibilityNodeId> {
-        self.watch_accessibility_state(env);
         let placement = NodePlacement {
             region: crate::renderer::mount::Region {
                 local: bounds,
                 placement: self.current_placement(),
             },
         };
-        self.accessibility.register_node_internal(
+        self.register_accessibility_node_inner(
             node,
             Some(placement),
             env,
@@ -2361,6 +3657,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     }
 
     #[cfg(feature = "accessibility")]
+    #[cfg(any(feature = "list", feature = "picker", feature = "navigation"))]
     pub(crate) fn register_accessibility_child_node_with_key_semantic(
         &mut self,
         semantic_key: i64,
@@ -2368,8 +3665,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         env: &Environment,
         action_target: Option<AccessibilityActionTarget<E>>,
     ) -> Option<AccessibilityNodeId> {
-        self.watch_accessibility_state(env);
-        self.accessibility.register_node_internal(
+        self.register_accessibility_node_inner(
             node,
             None,
             env,
@@ -2389,177 +3685,24 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         }
     }
 
-    #[cfg(feature = "accessibility")]
-    pub(crate) fn accessibility_label_from_view(
-        &mut self,
-        view: &AnyView,
-        env: &Environment,
-    ) -> Option<String> {
-        self.accessibility_label_from_view_with_budget(view, env, 32)
-    }
-
     /// Resolves the spoken accessibility text directly from a typed
-    /// [`Label`](waterui_controls::label::Label) without any view-tree
+    /// [`ControlLabel`](waterui_controls::label::ControlLabel) without any view-tree
     /// traversal. Backends should prefer this over `accessibility_label_from_view`
     /// when the source is already a known label, so that `LabelDisplayMode::Hidden`
     /// labels still surface their semantic text in the accessibility tree.
     #[cfg(feature = "accessibility")]
-    pub(crate) fn accessibility_label_from_label(
-        label: &waterui_controls::label::Label,
-        env: &Environment,
+    pub(crate) fn accessibility_label_from_label<S>(
+        &mut self,
+        label: &waterui_controls::label::ControlLabel<S>,
+        _env: &Environment,
     ) -> Option<String> {
-        use waterui_core::Signal;
-        let plain = label
-            .clone()
-            .resolve(env)
-            .accessibility_label()
-            .snapshot()
-            .to_semantic();
+        let plain = self.read_signal(&label.accessibility_label()).to_semantic();
         let trimmed = plain.as_str().trim();
         if trimmed.is_empty() {
             None
         } else {
             Some(String::from(trimmed))
         }
-    }
-
-    #[cfg(feature = "accessibility")]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the function drives one continuous scenario through the renderer; splitting it would obscure the sequence"
-    )]
-    fn accessibility_label_from_view_with_budget(
-        &mut self,
-        view: &AnyView,
-        env: &Environment,
-        remaining: usize,
-    ) -> Option<String> {
-        assert!(
-            (remaining != 0),
-            "hydrolysis accessibility label extraction exceeded recursion budget for {}",
-            view.name()
-        );
-        let (view, scoped_env) = flatten_environment_metadata_ref(view, env);
-        if let Some(content) = passthrough_content(view) {
-            return self.accessibility_label_from_view_with_budget(
-                content,
-                &scoped_env,
-                remaining - 1,
-            );
-        }
-        if let Some(label) = view.downcast_ref::<SemanticLabel>() {
-            let styled = self.read_signal(label.semantic_text().resolve(&scoped_env).content());
-            return Some(styled.to_semantic().to_string());
-        }
-        if let Some(text) = view.downcast_ref::<waterui_text::Text>() {
-            let styled = self.read_signal(text.resolve(&scoped_env).content());
-            return Some(styled.to_semantic().to_string());
-        }
-        if let Some(label) = view.downcast_ref::<Str>() {
-            return Some(label.as_str().to_owned());
-        }
-        if let Some(label) = view.downcast_ref::<&'static str>() {
-            let body = AnyView::new((*label).body(&scoped_env));
-            return self.accessibility_label_from_view_with_budget(
-                &body,
-                &scoped_env,
-                remaining - 1,
-            );
-        }
-        if let Some(label) = view.downcast_ref::<String>() {
-            let body = AnyView::new(label.clone().body(&scoped_env));
-            return self.accessibility_label_from_view_with_budget(
-                &body,
-                &scoped_env,
-                remaining - 1,
-            );
-        }
-        if let Some(label) = view.downcast_ref::<Cow<'static, str>>() {
-            let body = AnyView::new(label.clone().body(&scoped_env));
-            return self.accessibility_label_from_view_with_budget(
-                &body,
-                &scoped_env,
-                remaining - 1,
-            );
-        }
-        if let Some(text) = view.downcast_ref::<Native<TextConfig>>() {
-            let styled = self.read_signal(text.as_inner().content());
-            return Some(styled.to_semantic().to_string());
-        }
-        if let Some(icon) = view.downcast_ref::<Native<SystemIcon>>() {
-            return Some(icon.as_inner().name().as_str().to_owned());
-        }
-        // A control's `label` is the same `Label` a composite button's name
-        // derives from, so a container holding a bare control derives the
-        // control's own name rather than dropping it — e.g. a `List` row of a
-        // single `toggle("Wi-Fi")` announces "Wi-Fi".
-        macro_rules! label_from_native_config {
-            ($($config:ty),+ $(,)?) => {$(
-                if let Some(native) = view.downcast_ref::<Native<$config>>() {
-                    return Self::accessibility_label_from_label(
-                        native.as_inner().label(),
-                        &scoped_env,
-                    );
-                }
-            )+};
-        }
-        label_from_native_config!(
-            waterui_controls::toggle::ToggleConfig,
-            waterui_controls::slider::SliderConfig,
-            waterui_controls::stepper::StepperConfig,
-            waterui_controls::button::ButtonConfig,
-            waterui_controls::text_field::ResolvedTextFieldConfig,
-            waterui_form::secure::SecureFieldConfig,
-            waterui_form::picker::PickerConfig,
-            waterui_form::picker::date::DatePickerConfig,
-            waterui_form::picker::color::ColorPickerConfig,
-        );
-        if let Some(menu) = view.downcast_ref::<Native<waterui_controls::menu::ResolvedMenu>>() {
-            let styled = self.read_signal(&menu.as_inner().accessibility_label);
-            return Some(styled.to_semantic().to_string());
-        }
-        if let Some(progress) =
-            view.downcast_ref::<Native<waterui::component::progress::ProgressConfig>>()
-        {
-            return self
-                .accessibility_label_from_view_with_budget(
-                    progress.as_inner().label(),
-                    &scoped_env,
-                    remaining - 1,
-                )
-                .or_else(|| {
-                    self.accessibility_label_from_view_with_budget(
-                        progress.as_inner().value_label(),
-                        &scoped_env,
-                        remaining - 1,
-                    )
-                });
-        }
-        // Normalization keeps a `FixedContainer` plain (its `body` runs at
-        // build), so both the modifier-time and the body-produced (Native)
-        // forms reach here.
-        if let Some(container) = view.downcast_ref::<FixedContainer>().or_else(|| {
-            view.downcast_ref::<Native<FixedContainer>>()
-                .map(Native::as_inner)
-        }) {
-            let (_, children) = container.as_parts();
-            let labels = children
-                .iter()
-                .filter_map(|child| {
-                    self.accessibility_label_from_view_with_budget(
-                        child,
-                        &scoped_env,
-                        remaining - 1,
-                    )
-                    .map(|label| label.trim().to_owned())
-                    .filter(|label| !label.is_empty())
-                })
-                .collect::<Vec<_>>();
-            if !labels.is_empty() {
-                return Some(labels.join(" "));
-            }
-        }
-        None
     }
 
     #[cfg(feature = "accessibility")]
@@ -2572,7 +3715,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         // label ("3 unread messages") republishes without a subtree rebuild.
         let signal = env
             .get::<AccessibilityLabel>()
-            .map(|label| label.signal().clone());
+            .map(|label| label.resolve(env));
         signal
             .map(|signal| self.read_signal(&signal).as_str().to_owned())
             .or(default_label)
@@ -2593,7 +3736,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     ) -> Option<String> {
         let signal = env
             .get::<AccessibilityValue>()
-            .map(|value| value.signal().clone());
+            .map(|value| value.resolve(env));
         signal
             .map(|signal| self.read_signal(&signal).as_str().to_owned())
             .or(default_value)
@@ -2611,22 +3754,29 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
 
     #[cfg(feature = "accessibility")]
     pub(crate) fn finalize_accessibility_tree_update(&mut self) {
-        self.accessibility.finalize_tree_update();
+        self.accessibility
+            .finalize_tree_update(self.placement_clock.epoch());
+    }
+
+    /// Queues what changed in the published tree without a re-record: live
+    /// numeric and selection values, and the bounds of nodes whose
+    /// placement a transform motion moved.
+    #[cfg(feature = "accessibility")]
+    fn apply_live_accessibility(&mut self) {
+        self.accessibility.apply_live_values();
+        self.accessibility
+            .apply_live_placements(self.placement_clock.epoch());
     }
 }
 
 #[cfg(feature = "accessibility")]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "the parameter is a small Copy value taken by value for a uniform call-site signature"
-)]
-fn accessibility_role_to_accesskit_role(role: AccessibilityRole) -> AccessibilityNodeRole {
+pub fn accessibility_role_to_accesskit_role(role: AccessibilityRole) -> AccessibilityNodeRole {
     match role {
         AccessibilityRole::Button => AccessibilityNodeRole::Button,
         AccessibilityRole::Link => AccessibilityNodeRole::Link,
         AccessibilityRole::Image => AccessibilityNodeRole::Image,
         AccessibilityRole::Text => AccessibilityNodeRole::Label,
-        AccessibilityRole::Header => AccessibilityNodeRole::Header,
+        AccessibilityRole::Header | AccessibilityRole::Heading(_) => AccessibilityNodeRole::Heading,
         AccessibilityRole::Footer => AccessibilityNodeRole::Footer,
         AccessibilityRole::Navigation => AccessibilityNodeRole::Navigation,
         AccessibilityRole::Main => AccessibilityNodeRole::Main,
@@ -2652,8 +3802,42 @@ fn accessibility_role_to_accesskit_role(role: AccessibilityRole) -> Accessibilit
         AccessibilityRole::Option => AccessibilityNodeRole::ListBoxOption,
         AccessibilityRole::Group => AccessibilityNodeRole::Group,
         AccessibilityRole::Dialog => AccessibilityNodeRole::Dialog,
-        _ => panic!("hydrolysis accessibility role variant is not implemented"),
+        AccessibilityRole::Status => AccessibilityNodeRole::Status,
+        AccessibilityRole::Alert => AccessibilityNodeRole::Alert,
+        other => {
+            contract_violation!(
+                "hydrolysis accessibility role variant {other:?} is not implemented; the node reports an unknown role"
+            );
+            AccessibilityNodeRole::Unknown
+        }
     }
+}
+
+#[cfg(feature = "accessibility")]
+pub const fn live_region_to_accesskit_live(region: LiveRegion) -> AccessibilityLive {
+    match region {
+        LiveRegion::Off => AccessibilityLive::Off,
+        LiveRegion::Polite => AccessibilityLive::Polite,
+        LiveRegion::Assertive => AccessibilityLive::Assertive,
+    }
+}
+
+/// Declines an accessibility action the `target` does not support.
+#[cfg(feature = "accessibility")]
+fn declined_action(target: &str, action: AccessibilityAction) -> bool {
+    contract_violation!(
+        "hydrolysis accessibility {target} does not support action {action:?}; the action is declined"
+    );
+    false
+}
+
+/// Declines an accessibility action whose payload is not the `expected` data.
+#[cfg(feature = "accessibility")]
+fn declined_action_data(target: &str, action: AccessibilityAction, expected: &str) -> bool {
+    contract_violation!(
+        "hydrolysis accessibility {target} {action:?} requires {expected} data; the action is declined"
+    );
+    false
 }
 
 /// One accessibility scroll step in logical pixels. Assistive-tech scroll
@@ -2676,9 +3860,9 @@ fn handle_accessibility_scroll_action<E: crate::text::TextEngine>(
     }
     let step = ACCESSIBILITY_SCROLL_STEP;
     // `Axis` is `#[non_exhaustive]`: a variant hydrolysis does not know is a
-    // framework bug and must panic; a direction a known axis does not serve
-    // is a declined action and reports `false`. A supported direction is
-    // handled whether or not the scroll could still move.
+    // contract violation and declines the action; a direction a known axis
+    // does not serve is likewise declined and reports `false`. A supported
+    // direction is handled whether or not the scroll could still move.
     let delta = match axis {
         ScrollAxis::Horizontal => match action {
             AccessibilityAction::ScrollLeft => Some((step, 0.0)),
@@ -2697,12 +3881,17 @@ fn handle_accessibility_scroll_action<E: crate::text::TextEngine>(
             AccessibilityAction::ScrollDown => Some((0.0, -step)),
             _ => None,
         },
-        _ => panic!("scroll axis variant is not supported by hydrolysis"),
+        other => {
+            contract_violation!(
+                "scroll axis variant {other:?} is not supported by hydrolysis; the action is declined"
+            );
+            None
+        }
     };
     match delta {
         Some((dx, dy)) => {
             if handle.apply_scroll_delta(dx, dy, false) {
-                renderer.mark_scroll_owner_of_node(handle, node, Dirty::LAYOUT);
+                renderer.mark_scroll_owner_of_node(handle, node, Dirty::PAINT);
             }
             true
         }
@@ -2711,14 +3900,17 @@ fn handle_accessibility_scroll_action<E: crate::text::TextEngine>(
 }
 
 #[cfg(feature = "accessibility")]
+#[cfg(feature = "slider")]
 pub fn slider_step_for_range(range: RangeInclusive<f64>) -> f64 {
     let start = *range.start();
     let end = *range.end();
     let span = end - start;
-    assert!(
-        span > 0.0,
-        "hydrolysis accessibility slider requires range start < end"
-    );
+    if span.is_nan() || span <= 0.0 {
+        contract_violation!(
+            "hydrolysis accessibility slider requires range start < end; the slider has no accessibility step"
+        );
+        return 0.0;
+    }
     span / 100.0
 }
 
@@ -2727,6 +3919,7 @@ pub fn slider_step_for_range(range: RangeInclusive<f64>) -> f64 {
     clippy::needless_pass_by_value,
     reason = "the parameter is a small Copy value taken by value for a uniform call-site signature"
 )]
+#[cfg(feature = "slider")]
 fn handle_accessibility_slider_action(
     value: &nami::Binding<f64>,
     start: f64,
@@ -2738,21 +3931,21 @@ fn handle_accessibility_slider_action(
     if matches!(action, AccessibilityAction::Focus) {
         return true;
     }
-    assert!(
-        step > 0.0,
-        "hydrolysis accessibility slider requires positive step"
-    );
+    if step.is_nan() || step <= 0.0 {
+        contract_violation!(
+            "hydrolysis accessibility slider requires positive step; the action is declined"
+        );
+        return false;
+    }
     let previous = value.snapshot().clamp(start, end);
     let next = match action {
         AccessibilityAction::Increment => (previous + step).min(end),
         AccessibilityAction::Decrement => (previous - step).max(start),
         AccessibilityAction::SetValue => match data {
             Some(AccessibilityActionData::NumericValue(target)) => target.clamp(start, end),
-            _ => {
-                panic!("hydrolysis accessibility slider SetValue requires NumericValue data")
-            }
+            _ => return declined_action_data("slider", action, "NumericValue"),
         },
-        _ => panic!("hydrolysis accessibility slider does not support action {action:?}"),
+        _ => return declined_action("slider", action),
     };
     if (next - previous).abs() > f64::EPSILON {
         value.set(next);
@@ -2765,11 +3958,12 @@ fn handle_accessibility_slider_action(
     clippy::needless_pass_by_value,
     reason = "the parameter is a small Copy value taken by value for a uniform call-site signature"
 )]
+#[cfg(feature = "stepper")]
 fn handle_accessibility_stepper_action(
-    value: &nami::Binding<i32>,
-    step: &nami::Computed<i32>,
-    start: i32,
-    end: i32,
+    value: &nami::Binding<i64>,
+    step: &nami::Computed<i64>,
+    start: i64,
+    end: i64,
     action: AccessibilityAction,
     data: Option<AccessibilityActionData>,
 ) -> bool {
@@ -2777,28 +3971,33 @@ fn handle_accessibility_stepper_action(
         return true;
     }
     let step_value = step.snapshot();
-    assert!(
-        (step_value > 0),
-        "hydrolysis accessibility stepper requires positive step"
-    );
+    if step_value <= 0 {
+        contract_violation!(
+            "hydrolysis accessibility stepper requires positive step; the action is declined"
+        );
+        return false;
+    }
     let previous = value.snapshot().clamp(start, end);
     let next = match action {
         AccessibilityAction::Increment => previous.saturating_add(step_value).min(end),
         AccessibilityAction::Decrement => previous.saturating_sub(step_value).max(start),
         AccessibilityAction::SetValue => match data {
             Some(AccessibilityActionData::NumericValue(target)) => {
-                let rounded = crate::num_cast::f64_as_i32(target.round());
+                let rounded = f64_as_i64(target.round());
                 rounded.clamp(start, end)
             }
             Some(AccessibilityActionData::Value(ref text)) => {
-                let parsed = text
-                    .parse::<i32>()
-                    .expect("hydrolysis accessibility stepper SetValue text must parse as i32");
+                let Ok(parsed) = text.parse::<i64>() else {
+                    contract_violation!(
+                        "hydrolysis accessibility stepper SetValue text {text:?} must parse as i64; the action is declined"
+                    );
+                    return false;
+                };
                 parsed.clamp(start, end)
             }
-            _ => panic!("hydrolysis accessibility stepper SetValue requires numeric data"),
+            _ => return declined_action_data("stepper", action, "numeric"),
         },
-        _ => panic!("hydrolysis accessibility stepper does not support action {action:?}"),
+        _ => return declined_action("stepper", action),
     };
     if next != previous {
         value.set(next);
@@ -2811,46 +4010,36 @@ fn handle_accessibility_stepper_action(
     clippy::too_many_arguments,
     reason = "threads the full accessibility-action context; grouping into a struct would not improve clarity"
 )]
+#[cfg(feature = "date-picker")]
 fn handle_accessibility_date_picker_action<E: crate::text::TextEngine>(
     renderer: &mut SemanticCore<E>,
     value: &nami::Binding<DateTime>,
-    range: &RangeInclusive<DateTime>,
+    range: &nami::Computed<RangeInclusive<DateTime>>,
     ty: DatePickerType,
-    origin: Option<LayoutPoint>,
-    picker_env: &Environment,
+    open_popup: &AccessibilityActivation<E>,
     action: AccessibilityAction,
     data: Option<AccessibilityActionData>,
     env: &Environment,
 ) -> bool {
     match action {
-        // A rendered node carries its trigger anchor; a semantic node carries
-        // none and mounts the same window with no placement at all.
-        AccessibilityAction::Click => {
-            // The picker's own environment layers over the dispatch's
-            // (water-rs/hydrolysis#140).
-            let env = picker_env.layered_on(env);
-            match origin {
-                Some(origin) => {
-                    renderer.show_date_picker(value.clone(), range.clone(), ty, origin, &env);
-                }
-                None => {
-                    renderer.activate_date_picker(value.clone(), range.clone(), ty, &env);
-                }
-            }
-            true
-        }
+        AccessibilityAction::Click => (open_popup.borrow_mut())(renderer, env),
         AccessibilityAction::Focus => true,
         AccessibilityAction::SetValue => {
             let Some(AccessibilityActionData::Value(text)) = data else {
-                panic!("hydrolysis accessibility date picker SetValue requires Value data");
+                return declined_action_data("date picker", action, "Value");
             };
-            let parsed = ty.parse_value(text.as_ref()).unwrap_or_else(|error| {
-                panic!(
-                    "hydrolysis accessibility date picker could not parse value {:?} with format {}: {error}",
-                    text,
-                    ty.format_string(),
-                )
-            });
+            let parsed = match ty.parse_value(text.as_ref()) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    contract_violation!(
+                        "hydrolysis accessibility date picker could not parse value {:?} with format {}: {error}; the action is declined",
+                        text,
+                        ty.format_string(),
+                    );
+                    return false;
+                }
+            };
+            let range = range.snapshot();
             let previous = value.snapshot().clamp(*range.start(), *range.end());
             let next = parsed.clamp(*range.start(), *range.end());
             if next != previous {
@@ -2858,11 +4047,12 @@ fn handle_accessibility_date_picker_action<E: crate::text::TextEngine>(
             }
             true
         }
-        _ => panic!("hydrolysis accessibility date picker does not support action {action:?}"),
+        _ => declined_action("date picker", action),
     }
 }
 
 #[cfg(feature = "accessibility")]
+#[cfg(feature = "text-field")]
 fn handle_accessibility_text_field_action<E: crate::text::TextEngine>(
     renderer: &mut SemanticCore<E>,
     node_id: AccessibilityNodeId,
@@ -2878,36 +4068,39 @@ fn handle_accessibility_text_field_action<E: crate::text::TextEngine>(
         }
         AccessibilityAction::SetValue => {
             let Some(AccessibilityActionData::Value(text)) = data else {
-                panic!("hydrolysis accessibility text field SetValue requires Value data");
+                return declined_action_data("text field", action, "Value");
             };
             let normalized = normalized_insert_text(text.as_ref(), line_limit);
-            assert!(
-                !(exceeds_line_limit(normalized.as_str(), line_limit)),
-                "hydrolysis accessibility text field SetValue exceeds line_limit {line_limit:?}"
-            );
+            if exceeds_line_limit(normalized.as_str(), line_limit) {
+                contract_violation!(
+                    "hydrolysis accessibility text field SetValue exceeds line_limit {line_limit:?}; the action is declined"
+                );
+                return false;
+            }
             value.set(StyledStr::plain(normalized));
             true
         }
         AccessibilityAction::ReplaceSelectedText => {
             let Some(AccessibilityActionData::Value(text)) = data else {
-                panic!(
-                    "hydrolysis accessibility text field ReplaceSelectedText requires Value data"
-                );
+                return declined_action_data("text field", action, "Value");
             };
             let normalized = normalized_insert_text(text.as_ref(), line_limit);
             let mut plain = value.snapshot().to_plain().to_string();
-            assert!(
-                apply_text_insert(&mut plain, normalized.as_str(), line_limit),
-                "hydrolysis accessibility text field ReplaceSelectedText exceeds line_limit {line_limit:?}"
-            );
+            if !apply_text_insert(&mut plain, normalized.as_str(), line_limit) {
+                contract_violation!(
+                    "hydrolysis accessibility text field ReplaceSelectedText exceeds line_limit {line_limit:?}; the action is declined"
+                );
+                return false;
+            }
             value.set(StyledStr::plain(plain));
             true
         }
-        _ => panic!("hydrolysis accessibility text field does not support action {action:?}"),
+        _ => declined_action("text field", action),
     }
 }
 
 #[cfg(feature = "accessibility")]
+#[cfg(feature = "secure-field")]
 fn handle_accessibility_secure_field_action<E: crate::text::TextEngine>(
     renderer: &mut SemanticCore<E>,
     node_id: AccessibilityNodeId,
@@ -2922,7 +4115,7 @@ fn handle_accessibility_secure_field_action<E: crate::text::TextEngine>(
         }
         AccessibilityAction::SetValue => {
             let Some(AccessibilityActionData::Value(text)) = data else {
-                panic!("hydrolysis accessibility secure field SetValue requires Value data");
+                return declined_action_data("secure field", action, "Value");
             };
             let normalized = normalized_insert_text(text.as_ref(), Some(1));
             let mut next = FormSecure::default();
@@ -2932,25 +4125,65 @@ fn handle_accessibility_secure_field_action<E: crate::text::TextEngine>(
         }
         AccessibilityAction::ReplaceSelectedText => {
             let Some(AccessibilityActionData::Value(text)) = data else {
-                panic!(
-                    "hydrolysis accessibility secure field ReplaceSelectedText requires Value data"
-                );
+                return declined_action_data("secure field", action, "Value");
             };
             let mut plain = value.snapshot().expose().to_owned();
-            assert!(
-                apply_text_insert(&mut plain, text.as_ref(), Some(1)),
-                "hydrolysis accessibility secure field ReplaceSelectedText exceeds line_limit 1"
-            );
+            if !apply_text_insert(&mut plain, text.as_ref(), Some(1)) {
+                contract_violation!(
+                    "hydrolysis accessibility secure field ReplaceSelectedText exceeds line_limit 1; the action is declined"
+                );
+                return false;
+            }
             let mut next = FormSecure::default();
             next.set(plain);
             value.set(next);
             true
         }
-        _ => panic!("hydrolysis accessibility secure field does not support action {action:?}"),
+        _ => declined_action("secure field", action),
     }
 }
 
 #[cfg(feature = "accessibility")]
+fn handle_accessibility_selectable_text_action<E: crate::text::TextEngine>(
+    renderer: &mut SemanticCore<E>,
+    node_id: AccessibilityNodeId,
+    text: &Str,
+    selection: &Rc<RefCell<crate::renderer::TextSelectionSlot>>,
+    action: AccessibilityAction,
+    data: Option<&AccessibilityActionData>,
+) -> bool {
+    match action {
+        AccessibilityAction::Click | AccessibilityAction::Focus => {
+            renderer.focus_text_input_for_accessibility_node(node_id);
+            true
+        }
+        AccessibilityAction::SetTextSelection => {
+            let Some(AccessibilityActionData::SetTextSelection(range)) = data else {
+                return declined_action_data("selectable text", action, "SetTextSelection");
+            };
+            let plain = text.as_str();
+            let char_to_byte = |char_idx: usize| -> usize {
+                plain
+                    .char_indices()
+                    .nth(char_idx)
+                    .map_or(plain.len(), |(byte_idx, _)| byte_idx)
+            };
+            let anchor = char_to_byte(range.anchor.character_index);
+            let focus = char_to_byte(range.focus.character_index);
+            let mut slot = selection.borrow_mut();
+            slot.anchor = anchor;
+            slot.focus = focus;
+            slot.initialized = true;
+            drop(slot);
+            let _ = renderer.focus_text_input_for_accessibility_node(node_id);
+            true
+        }
+        _ => declined_action("selectable text", action),
+    }
+}
+
+#[cfg(feature = "accessibility")]
+#[cfg(any(feature = "picker", feature = "navigation"))]
 fn handle_accessibility_picker_select_action(
     selection: &nami::Binding<waterui_core::id::Id>,
     target: waterui_core::id::Id,
@@ -2963,7 +4196,7 @@ fn handle_accessibility_picker_select_action(
             }
             true
         }
-        _ => panic!("hydrolysis accessibility picker select does not support action {action:?}"),
+        _ => declined_action("picker select", action),
     }
 }
 
@@ -3034,47 +4267,77 @@ impl<E: crate::text::TextEngine> Clone for AccessibilityActionTarget<E> {
             Self::Activate { action } => Self::Activate {
                 action: action.clone(),
             },
-            Self::Toggle { binding } => Self::Toggle {
+            Self::Toggle { binding, mixed } => Self::Toggle {
                 binding: binding.clone(),
+                mixed: mixed.clone(),
             },
+            #[cfg(feature = "slider")]
             Self::Slider { value, range, step } => Self::Slider {
                 value: value.clone(),
                 range: range.clone(),
                 step: *step,
             },
+            #[cfg(feature = "stepper")]
             Self::Stepper { value, step, range } => Self::Stepper {
                 value: value.clone(),
                 step: step.clone(),
                 range: range.clone(),
             },
+            #[cfg(feature = "date-picker")]
             Self::DatePicker {
                 value,
                 range,
                 ty,
-                origin,
-                env,
+                open_popup,
             } => Self::DatePicker {
                 value: value.clone(),
                 range: range.clone(),
                 ty: *ty,
-                origin: *origin,
-                env: env.clone(),
+                open_popup: Rc::clone(open_popup),
             },
+            #[cfg(feature = "text-field")]
             Self::TextField { value, line_limit } => Self::TextField {
                 value: value.clone(),
                 line_limit: *line_limit,
             },
+            #[cfg(feature = "secure-field")]
             Self::SecureField { value } => Self::SecureField {
                 value: value.clone(),
             },
+            Self::SelectableText { text, selection } => Self::SelectableText {
+                text: text.clone(),
+                selection: Rc::clone(selection),
+            },
+            #[cfg(any(feature = "picker", feature = "navigation"))]
             Self::PickerSelect { selection, target } => Self::PickerSelect {
                 selection: selection.clone(),
                 target: *target,
+            },
+            #[cfg(feature = "picker")]
+            Self::PickerWheel { selection, tags } => Self::PickerWheel {
+                selection: selection.clone(),
+                tags: tags.clone(),
+            },
+            Self::PagerIndicator { selection, pages } => Self::PagerIndicator {
+                selection: selection.clone(),
+                pages: pages.clone(),
             },
             Self::Scroll { handle, axis } => Self::Scroll {
                 handle: handle.clone(),
                 axis: *axis,
             },
+            Self::SplitDivider {
+                dividers,
+                min_sizes,
+                divider_index,
+                available_extent,
+            } => Self::SplitDivider {
+                dividers: dividers.clone(),
+                min_sizes: min_sizes.clone(),
+                divider_index: *divider_index,
+                available_extent: *available_extent,
+            },
+            #[cfg(feature = "list")]
             Self::ListRow {
                 index,
                 position,
@@ -3105,3 +4368,9 @@ impl<E: crate::text::TextEngine> Clone for ScopedAccessibilitySemantics<E> {
         }
     }
 }
+
+#[cfg(all(
+    feature = "accessibility",
+    any(feature = "slider", feature = "stepper", feature = "date-picker")
+))]
+use std::ops::RangeInclusive;

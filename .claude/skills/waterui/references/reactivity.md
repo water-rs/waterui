@@ -6,6 +6,7 @@
 - Creating state
 - Transforming signals
 - Combining signals
+- Reactive strings with `s!`
 - Constants as signals
 - Projecting struct fields
 - Feeding signals to views
@@ -30,8 +31,8 @@ APIs take the loosest thing that works, in three flavors:
 
 | Parameter type | Accepts |
 |---|---|
-| `impl IntoComputed<T>` | a plain `T`, a `Binding<T>`, a `Computed<T>`, any signal of `T` |
-| `impl IntoSignalF32` | `f32`, `f64`, and signals of either |
+| `impl IntoSignal<T>` | a plain `T`, a `Binding<T>`, a `Computed<T>`, any signal of `T` |
+| `impl IntoSignalF32` | any primitive number (`f32`, `f64`, integers) and signals of one |
 | `&Binding<T>` | a binding specifically — the API writes back to it |
 
 That third one is the tell for two-way controls: `toggle`, `slider`, `stepper`, `field`,
@@ -49,7 +50,7 @@ let name  = Binding::container(Str::from("Ada"));  // any Clone type
 let items = Binding::container(Vec::<Row>::new());
 let status = Binding::container("Waiting…");    // Binding<&'static str> — fine for status text
 
-let sel: Binding<Option<Selected>> = Binding::default();   // empty optional selection
+let sel: Binding<Option<Media>> = Binding::default();      // empty optional selection
 let pane: Binding<Pane> = binding(Pane::Inbox);            // general form
 let ws = binding::<WindowState>(WindowState::default());   // …or pin T with a turbofish
 ```
@@ -68,15 +69,17 @@ Writing:
 count.set(5);
 *count.get_mut() += 1;          // guard: writes back on drop
 count.with_mut(|v| v.push(x));  // in-place mutation of a container
+items.append(x);                // extend a container (`T: Extend<_>`: Vec, String, …)
+count.add_assign(1);            // also sub_assign, mul_assign, div_assign, …
 flag.toggle();                  // bool convenience
 ```
 
 ## Transforming signals
 
 These are methods on any signal (from `SignalExt`, which the prelude re-exports). They
-take `&self` and do not consume or clone the source — `count.not()` and
+take `&self` and clone the source handle themselves — `count.not()` and
 `hovered.select(..)` read naturally with no `.clone()` first. Clone only when a finished
-signal is *moved* into two places (e.g. passed to `.scale(x, y)` twice).
+signal is *moved* into two places (e.g. passed to `.scale_xy(x, y)` twice).
 
 ```rust
 // core
@@ -134,9 +137,28 @@ let config = a.zip(&b).zip(&c).zip(&d)
 
 Call `.computed()` at the end when you need a nameable `Computed<T>` to store in a struct.
 
+## Reactive strings with `s!`
+
+`s!` formats captured signals into a signal of `String` that recomputes when any of them
+changes. It is nami's macro, reached as `waterui::reactive::s` (not in the prelude); the
+placeholders capture signals by name like `format!`, or take positional and `name = expr`
+arguments.
+
+```rust
+use waterui::reactive::s;
+
+let count = Binding::i32(3);
+let total = Binding::i32(10);
+let progress = s!("{count} of {total}");   // Signal<Output = String>
+```
+
+Displayed text goes through `text!`, which feeds the translation catalog (i18n.md); `s!`
+is for reactive strings that are not catalog content — keys, identifiers, log lines. It is
+what replaces a hand-written `.map(|..| format!(..))` over zipped signals.
+
 ## Constants as signals
 
-`impl IntoComputed<T>` accepts a plain `T`, and nami pre-declares the primitives,
+`impl IntoSignal<T>` accepts a plain `T`, and nami pre-declares the primitives,
 `String`, `Duration`, `Vec<T>`, `BTreeMap`, and `BTreeSet` as constant signals. Two
 pieces close the gaps:
 
@@ -147,7 +169,7 @@ impl_constant!(ChartMode);              // your own Clone type as a constant sig
 let dates = Computed::constant(decorated_dates());   // a nameable, shareable constant Computed<T>
 ```
 
-Without `impl_constant!`, passing a custom enum where `impl IntoComputed<T>` is expected
+Without `impl_constant!`, passing a custom enum where `impl IntoSignal<T>` is expected
 fails to compile; without `Computed::constant`, there is no way to *name* a constant one.
 
 ## Projecting struct fields
@@ -172,6 +194,9 @@ vstack((
 ```
 
 Use `#[derive(Project)]` directly when you want projection without form generation.
+`waterui::Project`, `waterui::prelude::Project`, and `waterui::reactive::Project` all
+refer to the same derive, and each projected field keeps the visibility of its source
+field so private fields stay private outside their module or crate.
 
 ## Feeding signals to views
 
@@ -181,7 +206,7 @@ The whole point of the framework: hand the signal to the API, do not resolve it.
 view.opacity(fade.clone())
 view.visible(has_items.clone())
 view.disabled(is_loading.clone())
-view.scale(zoom.clone(), zoom.clone())
+view.scale(zoom.clone())
 Photo::new(url).blur(radius.clone()).saturation(sat.clone())
 text!("{status}")
 ```
@@ -203,19 +228,38 @@ button("Reset")
 Handler parameters are extractors. Besides `State<T>`:
 
 - `Environment` — the whole environment.
-- `Use<T>` — any `Clone` value installed in the environment (as opposed to `.state()`).
 - `Option<E>` — makes any extractor optional instead of failing.
 - A `Clone` type the app owns, once marked `#[state]`, is itself an extractor — write the
-  parameter bare (`state: Editor`) and it reads what `.state(&value)` injected.
-- `impl_extractor!(ApiClient)` instead marks a `Clone` type installed as an *environment*
-  value (`env.insert`/`env.with`), a different channel from `.state()`.
-- Context extractors supplied by components, e.g. `Navigator<Route>`, `ListDelete`,
-  `ListMove`, `SnackbarManager`, `WebViewProxy`.
+  parameter bare (`state: Editor`) and it reads what `.state(&value)` / `App::state(&value)`
+  injected.
+- Context extractors supplied by components on the same channel, e.g. `Navigator<Route>`,
+  `ListDelete<Id>`, `ListMove<Id>`, `SnackbarManager`, `WebViewProxy`.
+
+Repeated parameters of one state type bind positionally: the first `.state()` call feeds
+the first parameter of that type. A parameter that cannot be extracted means the handler
+does not run and the failure is reported as a contract violation (a panic in a debug
+build, a log line in release) — take `Option<E>` when absence is legitimate.
 
 ```rust
-fn delete_row(ListDelete(index): ListDelete, mut state: Editor) {
-    let _ = state.rows.remove(index);
+fn delete_row(ListDelete(id): ListDelete<u64>, mut state: Editor) {
+    if let Some(index) = state.rows.snapshot().iter().position(|r| r.id == id) {
+        let _ = state.rows.remove(index);
+    }
 }
+```
+
+A handler takes its extractors as parameters. Code that runs while a *view* is built
+reads the same extractors through `waterui::env::use_env` (a tuple takes several). Its
+closure runs once, when the view is built, so a value it extracts (a `SnackbarManager`, a
+client) can shape the view or be moved into a callback that is not a WaterUI handler and
+so cannot take parameters — a self-drawn view's input callback, a closure handed to
+another component. A missing value is reported as for a handler, and the view renders
+nothing.
+
+```rust
+use waterui::env::use_env;
+
+use_env(|State(client): State<ApiClient>| text(client.name()))
 ```
 
 To accept a caller-supplied action in your *own* reusable view function, take the handler
@@ -240,18 +284,19 @@ pass the animated signal wherever the plain one would go.
 
 ```rust
 use core::time::Duration;
-use waterui::animation::Animation;   // not in the prelude
 
 let scale = Binding::f32(1.0);
-let animated = scale.with(Animation::spring(300.0, 15.0));
+let animated = scale.with(Animation::snappy());
 
-view.scale(animated.clone(), animated.clone())
+view.scale(animated)
 ```
 
 Curves: `Animation::linear(d)`, `ease_in(d)`, `ease_out(d)`, `ease_in_out(d)`,
-`spring(stiffness, damping)`, `bezier(d, x1, y1, x2, y2)`, and `Animation::default()`
-(the system default). `.with(animation)` is the one attachment spelling to use.
-`.animated()` is shorthand for `.with(Animation::Default)`; it comes from `AnimationExt`,
+`smooth()`, `snappy()`, `bouncy()`, `spring_response(response, damping_ratio)`,
+`spring(stiffness, damping)` (for physical specification), `bezier(d, x1, y1, x2, y2)`,
+and `Animation::default()`
+(the system default), modified with `.delay(d)`, `.speed(factor)`, and `.repeat(Repeat::Once | Count { count, autoreverse } | Forever { autoreverse })`. `.with(animation)` is the one attachment spelling to use.
+`.animated()` is shorthand for `.with(Animation::default())`; it comes from `AnimationExt`,
 which the prelude re-exports and `waterui::animation` also exports — one trait, one
 meaning, whichever path you import it by.
 
@@ -265,39 +310,43 @@ Because the animation rides on the signal, any signal can be animated — includ
 ones — and independently-animated signals compose:
 
 ```rust
-let hover_scale = hovered.select(1.05_f32, 1.0).with(Animation::spring(400.0, 15.0));
-let drop_bounce = bounce.with(Animation::spring(500.0, 10.0));
+let hover_scale = hovered.select(1.05_f32, 1.0).with(Animation::snappy());
+let drop_bounce = bounce.with(Animation::bouncy());
 let combined = hover_scale.zip(&drop_bounce).map(|(a, b)| a * b);   // still animated
 ```
 
 ## Reactive collections
 
-`nami::collection::List<T>` is a reactive sequence: mutating it emits a membership patch
-rather than a whole-collection invalidation.
+`BindingList<T>` (in the prelude; `waterui::reactive::collection::BindingList`) is a reactive
+sequence: mutating it emits a membership patch rather than a whole-collection invalidation.
 
 ```rust
-use waterui::component::lazy::Lazy;
-use waterui::reactive::collection::List as ReactiveList;
+use waterui::layout::scroll::scroll_horizontal;
 
-let mut rows = ReactiveList::from(seed_vec);   // bulk-seed in one move — not a push loop
+let mut rows = BindingList::from(seed_vec);      // bulk-seed in one move — not a push loop
 rows.push(Row { id: 9, title: "Last".into() });
 rows.insert(0, Row { id: 0, title: "First".into() });   // positional splice, id-diffed
+rows.move_item(0, 1);                // single move patch — no remove + insert pair
+let _ = rows.position(&9);           // O(n) id lookup without snapshotting
 let _ = rows.remove(0);              // #[must_use] — bind the removed value
+let count = rows.len_signal();       // reactive length (CollectionExt in prelude); also is_empty_signal()
 let snapshot = rows.snapshot();      // Vec<Row>, for read-only work
 let _ = rows.replace(new_vec);       // wholesale swap, diffed by id: moves and changed rows
 
-Lazy::for_each(rows.clone(), row_view)          // == Lazy::vstack(ForEach::new(..))
-Lazy::hstack(ForEach::new(rows.clone(), row_view))
+scroll(VStack::for_each(rows.clone(), row_view))
+scroll_horizontal(HStack::for_each(rows.clone(), row_view))
+// Pass `rows.bindings()` to receive a per-element two-way `Binding<Row>` (field writes do not rebuild rows).
 ```
 
 `ForEach` implements `Views` (a collection of views), not `View`, so a container has to
-consume it. `Lazy::for_each` / `Lazy::vstack` / `Lazy::hstack` defer realization;
-`VStack::for_each` / `HStack::for_each` build an ordinary stack over the same collection
-when you want stack modifiers and eager layout (see components.md for the
-per-row `.transition(PropertyTransition::opacity())` membership animation).
+consume it. `VStack::for_each` / `HStack::for_each` virtualize automatically when inside a
+co-axial `ScrollView` (`scroll` / `scroll_horizontal` / `scroll_both`) and materialize
+eagerly outside one (or when `.eager()` is called). They accept any `nami::collection::Collection`
+— a `BindingList` of `Identifiable` items, or an array or static slice identified by index
+(see components.md for per-row `.transition(PropertyTransition::opacity())` membership
+animation).
 
-Items must derive `Identifiable` (`use waterui::Identifiable;` — the derive is not in the
-prelude) with an `#[id]` field that is stable across updates of the same logical row.
+Items must derive `Identifiable` (in the prelude) with an `#[id]` field that is stable across updates of the same logical row.
 The mutators take `&mut self`; clones share one list, so a handler mutates its own clone.
 `replace` additionally needs `PartialEq` items: a surviving id whose item compares
 unequal is reported as an updated row.
@@ -308,8 +357,6 @@ PartialEq` items into a diffable collection. This is the answer to "filter a lis
 user types"; without it the only road is `watch` over a `Vec`, which rule 4 forbids:
 
 ```rust
-use waterui::reactive::collection::SignalCollection;
-
 let visible = SignalCollection::new(
     messages.zip(&query).map(|(all, q)| {
         all.into_iter().filter(|m| m.subject.contains(q.as_str())).collect::<Vec<_>>()
@@ -347,6 +394,23 @@ when(state.equal_to(0), || loading())
 when(!is_loading.clone(), || content())
 ```
 
+The payloads of `when`, `.or` and `.otherwise` are `Fn` builders, not `FnOnce`: each runs
+again every time its branch becomes active. A `move` closure that moves a captured value
+out of itself (or a field of a captured struct) stops being `Fn`, and the E0525/E0507
+points at the `when` call, far from the capture. Bind the clone in the enclosing scope so
+the closure captures a whole local, and clone inside the body:
+
+```rust
+let items = store.items.clone();
+
+// `move || list_of(items)` would move `items` out of the closure — not `Fn`.
+when(has_items.clone(), move || list_of(items.clone())).otherwise(|| empty_state())
+```
+
+A branch is built once when its condition becomes true, so a value read there with
+`.snapshot()` stays frozen while the condition holds (rule 1): anything that must change
+inside a branch goes in as a signal.
+
 `when` reconstructs the branch that becomes active — state inside a branch does not
 survive switching away and back. That is rule 5, and it is intended. When tearing a view
 down is itself costly or lossy (a `ParticleSystem` restarts its simulation, a GPU view
@@ -370,65 +434,79 @@ Before writing one, check all three replacements:
 
 The associated-function spelling `Dynamic::watch(signal, closure)` is the same thing as
 the free `watch(..)`; the closure takes the value by move and must return one uniform
-type, so heterogeneous arms erase with `AnyView::new(..)`:
+type, so heterogeneous arms return the variants of one `OneOfN`:
 
 ```rust
 Dynamic::watch(mode.clone(), |mode| match mode {
-    ChartMode::Bar => AnyView::new(bar_chart()),
-    ChartMode::Line => AnyView::new(line_chart()),
+    ChartMode::Bar => OneOf2::A(bar_chart()),
+    ChartMode::Line => OneOf2::B(line_chart()),
 })
 ```
 
 That usage is legitimate — the arms are genuinely different view types and this is
 structural control flow, not a stand-in for a reactive property. The other legitimate
-form is a handler-driven swap through `Dynamic::new()`:
+form is a handler-driven swap through `Dynamic::<V>::new()`:
 
 ```rust
-let (handler, slot) = Dynamic::new();
+let (handler, slot) = Dynamic::<Photo>::new();
 
 button("Load")
     .action(
         |State(url): State<Binding<Str>>,
          State(blur): State<Binding<f64>>,
-         h: DynamicHandler| {
+         h: DynamicHandler<Photo>| {
             let Ok(parsed) = url.snapshot().as_str().parse::<Url>() else { return };
-            h.set(Photo::new(parsed).blur(blur.clone()));
+            h.set(Photo::new(parsed));
         },
     )
     .state(&url)
-    .state(&blur)
     .state(&handler);
 
-vstack((slot, /* … */))
+vstack((slot.blur(blur.clone()), /* … */))
 ```
 
-`DynamicHandler` is `#[state]`-marked, so `h: DynamicHandler` reads the `.state(&handler)`
-injection bare while the `Binding`s stay wrapped in `State<..>` (they are foreign types).
+`DynamicHandler<V>` is `#[state]`-marked, so `h: DynamicHandler<Photo>` reads the
+`.state(&handler)` injection bare while the `Binding`s stay wrapped in `State<..>` (they are
+foreign types). The handler names the view type it delivers, so the swap dispatches
+statically; when the replacements differ in type, deliver the variants of one `OneOfN`.
 
-Even there, keep the *reactive* properties reactive — the replacement above is built with
-`.blur(blur.clone())`, not `.blur(blur.snapshot())`, so the slider keeps working without
-another swap.
+Even there, keep the *reactive* properties reactive and outside the swap — the blur above
+is applied to the slot with `.blur(blur.clone())`, not baked into each replacement, so the
+slider keeps working without another swap.
 
 ## Async, tasks, and lifecycle
 
 ```rust
+use waterui::event::LifeCycle;
 use waterui::log::debug;
 
 button("Fetch")
     .action_async(|State(out): State<Binding<Str>>| async move {
         out.set(fetch().await);
     })
+    .pending(&fetching)
     .state(&result);
 
-view.task(async { warm_cache().await });   // runs while the view is alive; dropped with it
+view.task(|| async { warm_cache().await }); // starts on appear, cancels on disappear; supports extractors
+view.task_for(&query, |q: Str, State(out): State<Binding<Vec<Str>>>| async move {
+    out.set(search(&q).await);
+})
+.state(&results); // restarts whenever key changes, cancelling the previous future first
 view.on_appear(|| debug!("shown"));
 view.on_disappear(|| ());
+view.lifecycle(LifeCycle::Appear, || ());   // what on_appear/on_disappear call
+view.retain(guard);                         // keep a `.watch(..)` guard alive as long as the view
 view.on_change(&query, |new_value: Str| debug!(?new_value));
 view.on_change(&query, |new_value: Str, State(history): State<Binding<Vec<Str>>>| {
     history.append(new_value);
 })
 .state(&history);
 ```
+
+Lifecycle handlers are one-shot (`HandlerOnce`). `on_disappear` fires when the view leaves
+the hierarchy, not when it is hidden — and leaving the hierarchy is not being destroyed. To
+tie a resource to the view's real lifetime, `.retain(value)` it: the value drops when the
+view is dropped.
 
 `.on_change(&signal, f)` takes the signal by reference and an `EventHandler`: the new value
 arrives first, **by value**, and any state extractors follow it, injected with

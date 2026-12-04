@@ -1,0 +1,10 @@
+[package]
+publish = false
+name = "preview-meta"
+version = "0.0.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+waterui-meta = { path = "../../../../utils/meta" }

@@ -7,7 +7,7 @@ use accesskit::{
     TreeUpdate as AccessibilityTreeUpdate,
 };
 use hydrolysis::AccessibilityContentTypes;
-use waterui::component::text_field::ContentType;
+use waterui::component::input::ContentType;
 use waterui::component::toggle::ToggleStyle;
 
 use crate::selector::{ScopeRelation, Selector};
@@ -51,6 +51,8 @@ impl Role {
     pub const SWITCH: Self = Self(AccessibilityRole::Switch);
     /// Slider role.
     pub const SLIDER: Self = Self(AccessibilityRole::Slider);
+    /// Draggable split divider role.
+    pub const SPLITTER: Self = Self(AccessibilityRole::Splitter);
     /// Image role.
     pub const IMAGE: Self = Self(AccessibilityRole::Image);
     /// Scroll view role.
@@ -125,18 +127,17 @@ impl Role {
     /// The role a toggle of `style` reports: [`Self::SWITCH`] for a switch,
     /// [`Self::CHECKBOX`] for a checkbox.
     ///
-    /// [`ToggleStyle::Automatic`] is the target's default style — a checkbox
-    /// on macOS, a switch elsewhere — so a query for a default-style toggle
-    /// that must hold on every host asks for
-    /// `Role::toggle(ToggleStyle::Automatic)`.
+    /// `waterui-testing` drives the Hydrolysis backend, whose default toggle
+    /// style is [`ToggleStyle::Switch`], so
+    /// `Role::toggle(ToggleStyle::Automatic)` maps to [`Self::SWITCH`].
     ///
     /// # Panics
     ///
     /// When `style` is a variant this testing crate does not know.
     #[must_use]
     pub const fn toggle(style: ToggleStyle) -> Self {
-        match style.resolved() {
-            ToggleStyle::Switch => Self::SWITCH,
+        match style {
+            ToggleStyle::Automatic | ToggleStyle::Switch => Self::SWITCH,
             ToggleStyle::Checkbox => Self::CHECKBOX,
             _ => panic!("waterui-testing has no role for this ToggleStyle"),
         }
@@ -270,6 +271,7 @@ pub struct NodeSnapshot {
     pub(crate) id: NodeId,
     pub(crate) role: Role,
     pub(crate) label: Option<String>,
+    pub(crate) description: Option<String>,
     pub(crate) identifier: Option<String>,
     pub(crate) value: Option<String>,
     pub(crate) placeholder: Option<String>,
@@ -279,6 +281,8 @@ pub struct NodeSnapshot {
     pub(crate) checked: Option<CheckedState>,
     pub(crate) expanded: Option<bool>,
     pub(crate) busy: bool,
+    pub(crate) invalid: bool,
+    pub(crate) error_message: Option<String>,
     pub(crate) hidden: bool,
     pub(crate) children: Vec<NodeId>,
     pub(crate) actions: Vec<AccessibilityAction>,
@@ -304,6 +308,12 @@ impl NodeSnapshot {
     #[must_use]
     pub fn label(&self) -> Option<&str> {
         self.label.as_deref()
+    }
+
+    /// Returns the accessibility description, if any.
+    #[must_use]
+    pub fn description(&self) -> Option<&str> {
+        self.description.as_deref()
     }
 
     /// Returns the stable automation identifier (`a11y_id`), if any.
@@ -369,6 +379,18 @@ impl NodeSnapshot {
         self.busy
     }
 
+    /// Returns whether the node reports an invalid value.
+    #[must_use]
+    pub const fn invalid(&self) -> bool {
+        self.invalid
+    }
+
+    /// Returns the validation error message associated with this node, if any.
+    #[must_use]
+    pub fn error_message(&self) -> Option<&str> {
+        self.error_message.as_deref()
+    }
+
     /// Returns node bounds, if present.
     #[must_use]
     pub const fn bounds(&self) -> Option<NodeBounds> {
@@ -425,6 +447,7 @@ impl NodeSnapshot {
         id: AccessibilityNodeId,
         node: &AccessibilityNode,
         content_type: Option<ContentType>,
+        error_message: Option<String>,
     ) -> Self {
         let checked = match node.toggled() {
             Some(AccessibilityToggled::True) => Some(CheckedState::True),
@@ -443,6 +466,7 @@ impl NodeSnapshot {
             id: NodeId::from(id),
             role: Role(node.role()),
             label: node.label().map(ToOwned::to_owned),
+            description: node.description().map(ToOwned::to_owned),
             identifier: node.author_id().map(ToOwned::to_owned),
             value,
             placeholder: node.placeholder().map(ToOwned::to_owned),
@@ -452,6 +476,8 @@ impl NodeSnapshot {
             checked,
             expanded,
             busy: node.is_busy(),
+            invalid: node.invalid().is_some(),
+            error_message,
             hidden: node.is_hidden(),
             children: node.children().iter().copied().map(NodeId::from).collect(),
             actions: PROBED_ACTIONS
@@ -485,6 +511,51 @@ impl TreeSnapshot {
         }
     }
 
+    /// This snapshot with `update` applied. An update carrying `tree`
+    /// describes the whole tree and replaces it; one without is incremental
+    /// — a focus move, say (water-rs/waterui#2940) — and moves the focus and
+    /// replaces only the nodes it carries.
+    pub(crate) fn apply(
+        &self,
+        revision: u64,
+        update: AccessibilityTreeUpdate,
+        content_types: &AccessibilityContentTypes,
+    ) -> Self {
+        if update.tree.is_some() {
+            return Self::from_update(revision, update, content_types);
+        }
+        let mut nodes = self.nodes.clone();
+        let update_labels: BTreeMap<AccessibilityNodeId, String> = update
+            .nodes
+            .iter()
+            .filter_map(|(id, node)| node.label().map(|label| (*id, label.to_owned())))
+            .collect();
+        for (id, node) in update.nodes {
+            let error_message = node.error_message().and_then(|err_id| {
+                update_labels.get(&err_id).cloned().or_else(|| {
+                    nodes
+                        .get(&NodeId::from(err_id))
+                        .and_then(|n| n.label.clone())
+                })
+            });
+            nodes.insert(
+                NodeId::from(id),
+                NodeSnapshot::from_accesskit(
+                    id,
+                    &node,
+                    content_types.get(&id).copied(),
+                    error_message,
+                ),
+            );
+        }
+        Self {
+            revision,
+            root: self.root,
+            focus: NodeId::from(update.focus),
+            nodes,
+        }
+    }
+
     pub(crate) fn from_update(
         revision: u64,
         update: AccessibilityTreeUpdate,
@@ -495,12 +566,25 @@ impl TreeSnapshot {
             |tree| NodeId::from(tree.root),
         );
         let focus = NodeId::from(update.focus);
+        let update_labels: BTreeMap<AccessibilityNodeId, String> = update
+            .nodes
+            .iter()
+            .filter_map(|(id, node)| node.label().map(|label| (*id, label.to_owned())))
+            .collect();
         let mut nodes = BTreeMap::new();
         for (id, node) in update.nodes {
             let stable_id = NodeId::from(id);
+            let error_message = node
+                .error_message()
+                .and_then(|err_id| update_labels.get(&err_id).cloned());
             nodes.insert(
                 stable_id,
-                NodeSnapshot::from_accesskit(id, &node, content_types.get(&id).copied()),
+                NodeSnapshot::from_accesskit(
+                    id,
+                    &node,
+                    content_types.get(&id).copied(),
+                    error_message,
+                ),
             );
         }
 
@@ -542,6 +626,7 @@ impl TreeSnapshot {
         self.nodes.get(&id)
     }
 
+    #[track_caller]
     pub(crate) fn matching(&self, selector: &Selector) -> Vec<NodeId> {
         self.scoped_ids(selector)
             .into_iter()
@@ -549,6 +634,79 @@ impl TreeSnapshot {
             .collect()
     }
 
+    #[must_use]
+    pub(crate) fn closest_candidates(&self, selector: &Selector, limit: usize) -> String {
+        let candidate_ids = self.scoped_ids_for_diagnostics(selector);
+        let excludes_hidden = selector.excludes_hidden();
+        let mut scored = candidate_ids
+            .into_iter()
+            .filter_map(|id| self.node(id))
+            .filter(|node| !(excludes_hidden && node.hidden()))
+            .map(|node| {
+                let score = selector.candidate_score(node);
+                let has_identity = node.label().is_some_and(|s| !s.is_empty())
+                    || node.identifier().is_some_and(|s| !s.is_empty())
+                    || node.value().is_some_and(|s| !s.is_empty());
+                let non_root = node.id() != self.root;
+                ((score, has_identity, non_root), node)
+            })
+            .collect::<Vec<_>>();
+
+        scored.sort_by(|(a_key, a_node), (b_key, b_node)| {
+            b_key.cmp(a_key).then_with(|| a_node.id().cmp(&b_node.id()))
+        });
+
+        let any_positive = scored.iter().any(|((score, _, _), _)| *score > 0);
+        let chosen = scored
+            .into_iter()
+            .filter(|((score, has_identity, _), _)| {
+                if any_positive {
+                    *score > 0
+                } else {
+                    *has_identity
+                }
+            })
+            .take(limit.max(1))
+            .map(|(_, node)| crate::selector::format_candidate(node))
+            .collect::<Vec<_>>();
+
+        if chosen.is_empty() {
+            String::from("none")
+        } else {
+            chosen.join("; ")
+        }
+    }
+
+    fn scoped_ids_for_diagnostics(&self, selector: &Selector) -> Vec<NodeId> {
+        let Some(scope) = selector.scope() else {
+            return self.nodes.keys().copied().collect();
+        };
+        let parent = scope.handle().id();
+        if self.node(parent).is_none() {
+            return self.nodes.keys().copied().collect();
+        }
+        match scope.relation() {
+            ScopeRelation::Descendants => {
+                let mut descendants = Vec::new();
+                let mut stack = self[parent]
+                    .children()
+                    .iter()
+                    .rev()
+                    .copied()
+                    .collect::<Vec<_>>();
+                while let Some(node_id) = stack.pop() {
+                    if let Some(node) = self.node(node_id) {
+                        descendants.push(node_id);
+                        stack.extend(node.children().iter().rev().copied());
+                    }
+                }
+                descendants
+            }
+            ScopeRelation::Children => self[parent].children().to_vec(),
+        }
+    }
+
+    #[track_caller]
     fn scoped_ids(&self, selector: &Selector) -> Vec<NodeId> {
         let Some(scope) = selector.scope() else {
             return self.nodes.keys().copied().collect();
@@ -559,6 +717,7 @@ impl TreeSnapshot {
         }
     }
 
+    #[track_caller]
     fn descendants_of(&self, parent: NodeId) -> Vec<NodeId> {
         let mut descendants = Vec::new();
         let mut stack = self[parent]
@@ -578,6 +737,7 @@ impl TreeSnapshot {
 impl Index<NodeId> for TreeSnapshot {
     type Output = NodeSnapshot;
 
+    #[track_caller]
     fn index(&self, index: NodeId) -> &Self::Output {
         self.nodes.get(&index).unwrap_or_else(|| {
             panic!(

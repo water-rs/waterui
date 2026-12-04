@@ -1,8 +1,8 @@
 //! The HWUI render target: Hydrolysis's retained layer tree recorded into
 //! Android `RenderNode` display lists (water-rs/waterui#1811).
 //!
-//! [`HwuiTarget`] is a [`cherenkov_record`](waterui_graphics::draw) target.
-//! Its [`Encoder`] mirrors a [`SurfaceTree`](waterui_graphics::draw::SurfaceTree)
+//! [`HwuiTarget`] is a [`cherenkov_record`] target.
+//! Its [`Encoder`] mirrors a [`SurfaceTree`](cherenkov_record::SurfaceTree)
 //! from committed [`ChangeSet`]s and writes each frame into one Rust-owned
 //! command buffer, which the Kotlin `CommandDecoder` (`android/hwui`)
 //! replays onto `RenderNode`s: one per layer, two for a scrolled layer.
@@ -12,29 +12,12 @@
 //! space (see `color`), so blends and alpha composites are encoded-space
 //! operations here.
 
-/// Declares a module of wire codes and, under test, the table the
-/// generated Kotlin mirrors (`hwui::kotlin`).
-macro_rules! codes {
-    (
-        $(#[doc = $doc:literal])*
-        $module:ident: $ty:ty => $object:literal {
-            $( $(#[doc = $code_doc:literal])* $name:ident = $value:expr; )*
-        }
-    ) => {
-        $(#[doc = $doc])*
-        pub mod $module {
-            $( $(#[doc = $code_doc])* pub const $name: $ty = $value; )*
-
-            /// The codes, for the generated Kotlin.
-            #[cfg(test)]
-            pub const CODES: crate::hwui::kotlin::Codes<$ty> = crate::hwui::kotlin::Codes {
-                object: $object,
-                doc: &[$($doc),*],
-                entries: &[$( (stringify!($name), $name, &[$($code_doc),*]) ),*],
-            };
-        }
-    };
+// Runtime builds need the constants; tests also inspect their code tables.
+macro_rules! code_metadata {
+    ($($item:item)*) => { $(#[cfg(test)] $item)* };
 }
+#[macro_use]
+mod codes;
 
 mod buffer;
 mod color;
@@ -53,6 +36,7 @@ mod jni_resources;
 mod kotlin;
 mod lower;
 mod platform;
+mod profile;
 mod protocol;
 mod resources;
 pub mod text;
@@ -60,7 +44,7 @@ pub mod text;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use waterui_graphics::draw::{ChangeSet, ProjectiveError, ProjectiveLayers, Queue, Target};
+use cherenkov_record::{ChangeSet, ProjectiveError, ProjectiveLayers, Queue, Target};
 
 #[cfg(hydrolysis_hwui)]
 mod jni_painter;
@@ -70,6 +54,7 @@ pub use encoder::{Encoder, Frame, HostEntry, PlatformViewBinding, Recycle};
 pub use jni_painter::JniPainter;
 mod surface;
 pub use platform::HwuiResources;
+pub use profile::FrameStats;
 pub use surface::HwuiSurface;
 
 /// The HWUI render target. It samples projective layers

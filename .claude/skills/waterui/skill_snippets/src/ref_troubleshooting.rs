@@ -2,7 +2,8 @@
 //! file order. Transcription conventions are documented in the crate README.
 //!
 //! troubleshooting.md has exactly one rust block; the rest of the file is prose
-//! and markdown tables.
+//! and markdown tables, whose API names are proven by the `(prose)` functions
+//! below (not counted among the file's rust blocks).
 
 use waterui::prelude::*;
 
@@ -39,13 +40,10 @@ pub fn troubleshooting_table_fixes() {
 
     let signal = Binding::bool(true);
 
-    // `when(..)` / `.visible(signal)` / `.anyview()` / `AnyView::new(..)`
-    let _ = Divider.visible(signal.clone());
-    let _ = Divider.anyview();
-    let _ = AnyView::new(Divider);
-
-    // `.select(1.0 as f32, 0.3)` — the suffixed-literal inference fix.
-    let _ = signal.select(1.0_f32, 0.3);
+    // `when(..)` / `.visible(signal)` / `OneOf2::A(..)` / `OneOf2::B(..)`
+    let _ = Divider.visible(signal);
+    let _: OneOf2<Divider, ()> = OneOf2::A(Divider);
+    let _: OneOf2<Divider, ()> = OneOf2::B(());
 
     // `Binding::default()` for `Binding<Option<T>>`.
     let _: Binding<Option<i32>> = Binding::default();
@@ -62,6 +60,66 @@ pub fn troubleshooting_table_fixes() {
     // `.str_is_empty()` / `.str_len()` / `.str_contains(..)`
     let s = Binding::container(Str::from("q"));
     let _ = (s.str_is_empty(), s.str_len(), s.str_contains("q"));
+}
+
+// ---------------------------------------------------------------------------
+// troubleshooting.md § "## Compile errors" (prose, not counted among the file's
+// rust blocks): the `E0525` / `E0507` row's fix, verbatim, with `c` and `fade`
+// as glue.
+// ---------------------------------------------------------------------------
+pub fn troubleshooting_when_fn_builder() -> impl View {
+    use waterui::widget::condition::when;
+
+    let c = Binding::bool(true);
+    let fade = Binding::f32(1.0);
+    when(c, move || text("Saved").opacity(fade.clone()))
+}
+
+// ---------------------------------------------------------------------------
+// troubleshooting.md § "## Compile errors" (prose): the `s!` and
+// `Identifiable` import rows.
+// ---------------------------------------------------------------------------
+pub fn troubleshooting_imports() {
+    use waterui::reactive::s;
+
+    struct Tagged(i32);
+    impl Identifiable for Tagged {
+        type Id = i32;
+        fn id(&self) -> Self::Id {
+            self.0
+        }
+    }
+
+    let count = Binding::i32(3);
+    let _ = s!("{count}");
+    let _ = Tagged(1).id();
+}
+
+// ---------------------------------------------------------------------------
+// troubleshooting.md § "## Compile errors" (prose): the `shader!` import.
+// ---------------------------------------------------------------------------
+pub fn troubleshooting_shader_import() -> impl View {
+    use waterui::graphics::shader;
+
+    shader!("starfield.wgsl")
+}
+
+// ---------------------------------------------------------------------------
+// troubleshooting.md § "Silent bugs" (prose): the resident-window and
+// snackbar-outside-a-handler entries.
+// ---------------------------------------------------------------------------
+pub fn troubleshooting_resident_and_snackbar() -> impl View {
+    use waterui::app::{App, LastWindowPolicy};
+    use waterui::env::use_env;
+    use waterui::snackbar::{Snackbar, SnackbarManager};
+
+    let _ = App::new(Environment::new())
+        .window(Window::new("", || Divider))
+        .on_last_window_closed(LastWindowPolicy::StayResident);
+    use_env(|manager: SnackbarManager| {
+        let _callback = move || manager.show(Snackbar::new("Saved"));
+        Divider
+    })
 }
 
 // ---------------------------------------------------------------------------

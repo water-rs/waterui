@@ -7,6 +7,10 @@
 //! layer whose content, density and layout are unchanged draws only that
 //! quad: no local passes and no mip builds.
 
+mod memory;
+pub(super) mod tiles;
+pub(super) use memory::Memory;
+
 use cherenkov::LayerId;
 use cherenkov::lowering::projective::{Homography, Limits, LocalImage};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -16,24 +20,38 @@ use super::instance::Stop;
 use super::lower::ImageSource;
 
 /// A retained local image: the projective layer and its density bucket,
-/// `log2` of the texels per layer unit.
+/// Half-octave exponent of the texels per layer unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LocalKey {
     /// The projective layer.
     pub layer: LayerId,
-    /// `log2(density)`.
-    pub bucket: u32,
+    /// Retained picture allocation, or the entire projective layer.
+    pub picture: Option<PictureId>,
+    /// `2 * log2(density)`.
+    pub bucket: i32,
 }
 
-/// The density bucket of `density`, a power of two of at least one.
+/// A cell allocation owned by the grid and its retained image snapshots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PictureId(std::num::NonZeroUsize);
+
+impl PictureId {
+    /// A cell keeps its allocation across picture replacements. The prepared
+    /// grid and every image snapshot own the allocation while its key is live.
+    #[must_use]
+    pub fn cell(cell: &std::sync::Arc<[i32; 2]>) -> Self {
+        Self(std::ptr::NonNull::from(cell.as_ref()).addr())
+    }
+}
+
+/// The signed half-octave exponent of the raster density.
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the planner's density is a power of two in 1..=2^20"
+    reason = "a finite positive raster density has an exponent within i32"
 )]
-pub fn bucket(density: f64) -> u32 {
-    density.log2() as u32
+pub fn bucket(density: f64) -> i32 {
+    (density.log2() * 2.0).round() as i32
 }
 
 /// How a planned layer composes into its parent raster this frame.
@@ -49,6 +67,16 @@ pub struct Placement {
     pub bounds: [u32; 4],
     /// Texels per layer unit.
     pub density: f64,
+    /// Picture-texel ownership and texture origin. With a tile, `inverse`
+    /// maps absolute parent pixels to the common picture texel grid.
+    pub tile: Option<TilePlacement>,
+}
+
+/// The interior owns samples; the texture also holds its filtering apron.
+#[derive(Clone, Copy, Debug)]
+pub struct TilePlacement {
+    pub interior: kurbo::Rect,
+    pub origin: kurbo::Point,
 }
 
 impl Placement {
@@ -61,6 +89,7 @@ impl Placement {
             to_parent: image.to_parent,
             bounds: image.bounds,
             density: image.density,
+            tile: None,
         }
     }
 
@@ -76,7 +105,14 @@ impl Placement {
     )]
     pub fn record(&self) -> [Stop; 3] {
         let m = self.inverse.0;
-        let (ox, oy) = (f64::from(self.bounds[0]), f64::from(self.bounds[1]));
+        let (ox, oy) = if self.tile.is_some() {
+            // Every tile evaluates the same rounded coefficients at the
+            // same absolute point, so adjacent half-open cells cannot
+            // disagree on ownership through independent origin rounding.
+            (0.0, 0.0)
+        } else {
+            (f64::from(self.bounds[0]), f64::from(self.bounds[1]))
+        };
         let rows = m.map(|r| [r[0], r[1], r[2] + r[0].mul_add(ox, r[1] * oy)]);
         let max = rows
             .iter()
@@ -87,7 +123,7 @@ impl Placement {
         } else {
             1.0
         };
-        rows.map(|r| Stop {
+        let mut records = rows.map(|r| Stop {
             color: [
                 (r[0] * scale) as f32,
                 (r[1] * scale) as f32,
@@ -96,7 +132,18 @@ impl Placement {
             ],
             offset: 0.0,
             pad: [0.0; 3],
-        })
+        });
+        if let Some(tile) = self.tile {
+            records[0].offset = tile.interior.x0 as f32;
+            records[0].pad = [
+                tile.interior.y0 as f32,
+                tile.interior.x1 as f32,
+                tile.interior.y1 as f32,
+            ];
+            records[1].offset = tile.origin.x as f32;
+            records[1].pad[0] = tile.origin.y as f32;
+        }
+        records
     }
 }
 
@@ -113,18 +160,27 @@ pub struct Key {
     stamp: u64,
     /// The renderer's image-replacement count.
     replacements: u64,
+    /// The space the image stores its pixels in: linear for a projective
+    /// layer's local image, the realizing level's for a retained picture.
+    pub space: cherenkov::BlendSpace,
 }
 
 impl Key {
-    /// The key of `image` at content stamp `stamp` after `replacements`
-    /// image replacements.
+    /// The key of `image`, stored in `space`, at content stamp `stamp`
+    /// after `replacements` image replacements.
     #[must_use]
-    pub const fn new(image: &LocalImage, stamp: u64, replacements: u64) -> Self {
+    pub const fn new(
+        image: &LocalImage,
+        space: cherenkov::BlendSpace,
+        stamp: u64,
+        replacements: u64,
+    ) -> Self {
         Self {
             local_to_texel: image.local_to_texel.as_coeffs(),
             size: image.size,
             stamp,
             replacements,
+            space,
         }
     }
 
@@ -187,6 +243,8 @@ impl Deps {
 /// current once the frame's encode succeeded.
 #[derive(Clone, Debug)]
 pub struct Realize {
+    /// Keeps picture identity alive until its pixels are retired.
+    pub picture: Option<PictureImage>,
     /// Where it is stored.
     pub key: LocalKey,
     /// What it is realized from.
@@ -195,6 +253,58 @@ pub struct Realize {
     pub levels: Vec<(u32, u32)>,
     /// What its rendering read.
     pub deps: Deps,
+    /// The bytes its texture holds: what the driver commits for a picture
+    /// image, which the picture share admits, and texel storage for a
+    /// projective layer, which the core planner admits.
+    pub bytes: u64,
+}
+
+/// Texel storage for an image's complete mip chain.
+pub fn mip_bytes(levels: &[(u32, u32)]) -> u64 {
+    levels
+        .iter()
+        .map(|&(w, h)| super::texel_bytes(super::WORKING_FORMAT) * u64::from(w) * u64::from(h))
+        .sum()
+}
+
+/// The texture a local image with mip `levels` is created as.
+///
+/// Every local image, a retained picture's included, stores the working
+/// format whatever its content's range: a compact 8-bit store moves each
+/// colour by up to half a code, which bands a gradient and shifts a solid
+/// fill visibly away from what the same commands draw unretained
+/// (water-rs/waterui#4235).
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a mip chain has at most 32 levels"
+)]
+pub fn descriptor(levels: &[(u32, u32)]) -> wgpu::TextureDescriptor<'static> {
+    let (width, height) = levels[0];
+    wgpu::TextureDescriptor {
+        label: Some("projective image"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: levels.len() as u32,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: super::WORKING_FORMAT,
+        // A capture inside the local image copies out of it; a
+        // blended composite inside it copies it aside.
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    }
+}
+
+impl Realize {
+    pub const fn bytes(&self) -> u64 {
+        self.bytes
+    }
 }
 
 /// What one surface's lowering needs to plan and reuse local images.
@@ -208,12 +318,31 @@ pub struct Inputs {
     /// Retained images whose renderer-side inputs changed since they were
     /// realized.
     pub stale: FxHashSet<LocalKey>,
+    /// Optional picture storage admitted beside this frame's raster resources.
+    pub picture_bytes: u64,
+}
+
+/// Immutable source and raster bounds of a retained picture.
+#[derive(Clone, Debug)]
+pub struct PictureImage {
+    pub source: cherenkov::Picture,
+    pub grid: tiles::Grid,
+    pub anchor: kurbo::Vec2,
+    pub cell: std::sync::Arc<[i32; 2]>,
+}
+
+impl PictureImage {
+    pub fn identity(&self) -> PictureId {
+        PictureId::cell(&self.cell)
+    }
 }
 
 /// One retained local image and its mip chain.
 pub struct Entry {
+    /// Snapshot and local raster domain for a nested picture.
+    pub picture: Option<PictureImage>,
     /// Its density bucket.
-    pub bucket: u32,
+    pub bucket: i32,
     /// What the texture holds; `None` until a realization completed.
     pub key: Option<Key>,
     /// The inputs its realization read.
@@ -235,23 +364,47 @@ pub struct Entry {
     pub binds_stamp: (u64, u64),
     /// The renderer frame count that last composed it.
     pub last_used: u64,
+    /// The bytes its texture holds, as its [`Realize::bytes`] admitted.
+    bytes: u64,
 }
 
 impl Entry {
-    /// Bytes of the texture: `8 · Σ w·h` over its levels.
+    pub fn matches(&self, key: LocalKey) -> bool {
+        self.bucket == key.bucket
+            && self.picture.as_ref().map(PictureImage::identity) == key.picture
+    }
+
+    pub fn local_key(&self, layer: LayerId) -> LocalKey {
+        LocalKey {
+            layer,
+            picture: self.picture.as_ref().map(PictureImage::identity),
+            bucket: self.bucket,
+        }
+    }
+
+    /// CPU allocations retained by an image, counting shared sources once.
+    pub fn cpu_bytes(&self, shared: &mut Memory) -> u64 {
+        (std::mem::size_of::<Self>()
+            + self.levels.capacity() * std::mem::size_of::<wgpu::TextureView>()
+            + self.mips.capacity() * std::mem::size_of::<wgpu::BindGroup>()
+            + self.binds.capacity()
+                * std::mem::size_of::<((Option<usize>, Option<u64>), wgpu::BindGroup)>())
+            as u64
+            + self.picture.as_ref().map_or(0, |picture| {
+                shared.source(&picture.source) + shared.cell(&picture.cell)
+            })
+    }
+
+    /// The bytes its texture holds, every mip level included.
     #[must_use]
-    pub fn bytes(&self) -> u64 {
-        let size = self.texture.size();
-        cherenkov::lowering::projective::mip_levels((size.width, size.height))
-            .iter()
-            .map(|&(w, h)| 8 * u64::from(w) * u64::from(h))
-            .sum()
+    pub const fn bytes(&self) -> u64 {
+        self.bytes
     }
 }
 
 impl Entry {
     /// A cleared entry for bucket `bucket` holding a new `levels`-level
-    /// RGBA16F texture, its views and its mip bind groups.
+    /// texture of `bytes`, its views and its mip bind groups.
     #[must_use]
     #[expect(
         clippy::cast_possible_truncation,
@@ -260,28 +413,11 @@ impl Entry {
     pub fn new(
         device: &wgpu::Device,
         pipelines: &Pipelines,
-        bucket: u32,
+        bucket: i32,
         levels: &[(u32, u32)],
+        bytes: u64,
     ) -> Self {
-        let (w, h) = levels[0];
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("projective image"),
-            size: wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: levels.len() as u32,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            // A capture inside the local image copies out of it; a
-            // blended composite inside it copies it aside.
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
+        let texture = device.create_texture(&descriptor(levels));
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let views: Vec<wgpu::TextureView> = (0..levels.len() as u32)
             .map(|level| {
@@ -308,6 +444,7 @@ impl Entry {
             .collect();
         Self {
             bucket,
+            picture: None,
             key: None,
             deps: Deps::default(),
             texture,
@@ -317,14 +454,23 @@ impl Entry {
             binds: FxHashMap::default(),
             binds_stamp: (u64::MAX, u64::MAX),
             last_used: 0,
+            bytes,
         }
     }
 
-    /// Whether the texture's base level is `size`.
+    /// Whether the texture has the requested base size and mip chain.
     #[must_use]
-    pub fn fits(&self, size: (u32, u32)) -> bool {
+    pub fn fits(&self, levels: &[(u32, u32)]) -> bool {
         let s = self.texture.size();
-        (s.width, s.height) == size
+        (s.width, s.height) == levels[0] && self.levels.len() == levels.len()
+    }
+
+    /// Release obsolete texture views even while this cached image is undrawn.
+    pub fn retire_binds(&mut self, stamp: (u64, u64)) {
+        if self.binds_stamp != stamp {
+            self.binds.clear();
+            self.binds_stamp = stamp;
+        }
     }
 
     /// The composite bind group reading this image with the blend backdrop
@@ -339,10 +485,7 @@ impl Entry {
         stamp: (u64, u64),
         dummy: &wgpu::TextureView,
     ) -> &wgpu::BindGroup {
-        if self.binds_stamp != stamp {
-            self.binds.clear();
-            self.binds_stamp = stamp;
-        }
+        self.retire_binds(stamp);
         let view = &self.view;
         self.binds.entry((slot, mask_key)).or_insert_with(|| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -390,7 +533,11 @@ impl Entry {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&pipelines.mip);
+            pass.set_pipeline(
+                pipelines.mip[super::format_slot(self.texture.format())]
+                    .as_ref()
+                    .expect("mip format prepared"),
+            );
             pass.set_bind_group(0, bind, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -416,7 +563,9 @@ pub struct Pipelines {
     /// The mip level pipeline's layout.
     pub mip_layout: wgpu::BindGroupLayout,
     /// The mip level pipeline.
-    pub mip: wgpu::RenderPipeline,
+    mip: super::FormatCells<Option<wgpu::RenderPipeline>>,
+    mip_program: super::shaders::RenderProgram,
+    mip_pipeline_layout: wgpu::PipelineLayout,
 }
 
 impl Pipelines {
@@ -459,14 +608,7 @@ impl Pipelines {
             bind_group_layouts: &[Some(&mip_layout)],
             immediate_size: 0,
         });
-        let mip = quad_pipeline(
-            device,
-            &mip_pipeline_layout,
-            &delivery.mip_program(device),
-            wgpu::TextureFormat::Rgba16Float,
-            None,
-            &cache,
-        );
+        let mip_program = delivery.mip_program(device);
         Self {
             cache,
             layout,
@@ -475,7 +617,9 @@ impl Pipelines {
             composite: Default::default(),
             sampler,
             mip_layout,
-            mip,
+            mip: Default::default(),
+            mip_program,
+            mip_pipeline_layout,
         }
     }
 
@@ -487,6 +631,16 @@ impl Pipelines {
     /// Builds the source-over and replace composites into `format`,
     /// unless they exist.
     pub fn prepare(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        self.mip[super::format_slot(format)].get_or_insert_with(|| {
+            quad_pipeline(
+                device,
+                &self.mip_pipeline_layout,
+                &self.mip_program,
+                format,
+                None,
+                &self.cache,
+            )
+        });
         let cell = &mut self.composite[super::format_slot(format)];
         if cell.is_some() {
             return;
@@ -575,17 +729,54 @@ mod tests {
     use cherenkov::kurbo::Affine;
 
     #[test]
+    fn neighboring_tiles_share_ownership_coordinates() {
+        let inverse = Homography::affine(Affine::new([1.1, 0.2, -0.3, 0.9, 0.25, -0.75]));
+        let mut placement = Placement {
+            key: LocalKey {
+                layer: LayerId::new(1),
+                picture: None,
+                bucket: 0,
+            },
+            inverse,
+            to_parent: Homography::affine(Affine::IDENTITY),
+            bounds: [0, 0, 90, 60],
+            density: 1.0,
+            tile: Some(TilePlacement {
+                interior: kurbo::Rect::new(0.0, 0.0, 64.0, 64.0),
+                origin: (-2.0, -2.0).into(),
+            }),
+        };
+        let left = placement.record();
+        placement.bounds = [40, 24, 150, 100];
+        placement.tile = Some(TilePlacement {
+            interior: kurbo::Rect::new(64.0, 0.0, 128.0, 64.0),
+            origin: (62.0, -2.0).into(),
+        });
+        let right = placement.record();
+        // These are classifier coefficients, not rendered pixels: both
+        // draws must evaluate precisely the same point at a shared edge.
+        for (left, right) in left.iter().zip(&right) {
+            assert_eq!(left.color.map(f32::to_bits), right.color.map(f32::to_bits));
+        }
+        assert_eq!(left[0].pad[1].to_bits(), right[0].offset.to_bits());
+        assert_eq!(left[1].offset.to_bits(), (-2.0_f32).to_bits());
+        assert_eq!(right[1].offset.to_bits(), 62.0_f32.to_bits());
+    }
+
+    #[test]
     fn records_evaluate_relative_to_the_region_origin_with_a_positive_scale() {
         let inverse = Homography([[2.0, 0.5, -30.0], [0.25, 3.0, 12.0], [0.001, 0.0, 1.5]]);
         let placement = Placement {
             key: LocalKey {
                 layer: LayerId::new(1),
+                picture: None,
                 bucket: 0,
             },
             inverse,
             to_parent: Homography::affine(Affine::IDENTITY),
             bounds: [40, 24, 90, 60],
             density: 1.0,
+            tile: None,
         };
         let rows = placement.record();
         let (x, y) = (57.5, 31.5);

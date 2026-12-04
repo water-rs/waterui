@@ -66,19 +66,18 @@ use objc2_metal::{
 };
 use objc2_quartz_core::{
     CACurrentMediaTime, CAKeyframeAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction,
-    CATransaction, kCAAnimationLinear, kCAMediaTimingFunctionLinear,
+    CATransaction, kCAAnimationLinear, kCAFillModeBackwards, kCAMediaTimingFunctionLinear,
 };
-use waterui_backend_core::{AnyView, Environment};
+use waterui_backend_core::Environment;
 use waterui_core::layout::{
     LayoutError, ProposalSize, Rect, ResolvedExtent, StretchAxis, SubView, ViewDimensions,
 };
-use waterui_graphics::filter_view::{AnyEffect, ParamGuards};
-use waterui_graphics::filtrate::{FilterLink, Interpolator, WatchGuard, WorkingSpace};
+use waterui_graphics::backend::filtrate::{FilterLink, Interpolator, WatchGuard, WorkingSpace};
+use waterui_graphics::backend::{AnyEffect, ParamGuards};
 
 use crate::contract::{Mounted, NativeLeaf, RenderContext};
 
 type MetalTexture = ProtocolObject<dyn objc2_metal::MTLTexture>;
-type MetalDevice = ProtocolObject<dyn objc2_metal::MTLDevice>;
 type MetalQueue = ProtocolObject<dyn objc2_metal::MTLCommandQueue>;
 type MetalCommandBuffer = ProtocolObject<dyn objc2_metal::MTLCommandBuffer>;
 
@@ -650,49 +649,28 @@ pub struct EffectPlan {
 /// `Convolution*`, halftone variants, distortions, every custom
 /// `Filter`) realize through capture.
 fn map_link(link: &FilterLink<'_>) -> Option<NativeStage> {
+    use waterui_graphics::backend::filtrate::filters;
     use waterui_graphics::filter_view as fv;
-    use waterui_graphics::filtrate::filters;
     let base = link.param_base;
-    if link.downcast_ref::<fv::Brightness>().is_some()
-        || link.downcast_ref::<filters::Brightness<f32>>().is_some()
-    {
-        return Some(brightness(base));
+    macro_rules! param {
+        ($ty:ident, $f:expr) => {
+            if link.downcast_ref::<filters::$ty<fv::Reactive>>().is_some()
+                || link.downcast_ref::<filters::$ty<f32>>().is_some()
+            {
+                return Some($f(base));
+            }
+        };
     }
-    if link.downcast_ref::<fv::Contrast>().is_some()
-        || link.downcast_ref::<filters::Contrast<f32>>().is_some()
-    {
-        return Some(contrast(base));
-    }
-    if link.downcast_ref::<fv::Saturation>().is_some()
-        || link.downcast_ref::<filters::Saturation<f32>>().is_some()
-    {
-        return Some(saturation(base));
-    }
-    if link.downcast_ref::<fv::Grayscale>().is_some()
-        || link.downcast_ref::<filters::Grayscale<f32>>().is_some()
-    {
-        return Some(grayscale(base));
-    }
-    if link.downcast_ref::<fv::Exposure>().is_some()
-        || link.downcast_ref::<filters::Exposure<f32>>().is_some()
-    {
-        return Some(exposure(base));
-    }
-    if link.downcast_ref::<fv::Sepia>().is_some()
-        || link.downcast_ref::<filters::Sepia<f32>>().is_some()
-    {
-        return Some(sepia(base));
-    }
+    param!(Brightness, brightness);
+    param!(Contrast, contrast);
+    param!(Saturation, saturation);
+    param!(Grayscale, grayscale);
+    param!(Exposure, exposure);
+    param!(Sepia, sepia);
     if link.downcast_ref::<fv::Invert>().is_some() {
         return Some(invert());
     }
-    if link.downcast_ref::<fv::ColorMatrix>().is_some()
-        || link
-            .downcast_ref::<filters::ColorMatrix<fv::Reactive>>()
-            .is_some()
-    {
-        return Some(color_matrix(base));
-    }
+    param!(ColorMatrix, color_matrix);
     // The photo effects below are filtrate's own affine WGSL — constant
     // matrices, not Apple's `CIPhotoEffect*` presets.
     if link.downcast_ref::<filters::PhotoEffectMono>().is_some() {
@@ -1103,6 +1081,31 @@ fn write_bound_input_at(
     }
 }
 
+/// Resolves the cycle duration, initial sample offset, and optional `(delay, autoreverse)`
+/// repeat metadata for `live` timelines on a bound filter stream.
+fn bound_stream_timing(
+    animations: &HashMap<AnimKey, ComponentAnim>,
+    effect: usize,
+    live: &[usize],
+    now: f64,
+) -> (Duration, Duration, Option<(Duration, bool)>) {
+    let forever = live.iter().find_map(|flat| {
+        animations[&(effect, *flat)]
+            .interpolator
+            .repeat_forever_cycle()
+    });
+    if let Some((delay, period, autoreverse)) = forever {
+        (period, delay, Some((delay, autoreverse)))
+    } else {
+        let stream = live
+            .iter()
+            .map(|flat| animations[&(effect, *flat)].remaining(now))
+            .max()
+            .unwrap_or_default();
+        (stream, Duration::ZERO, None)
+    }
+}
+
 /// Re-submits one bound input's CA stream so every bound parameter's own
 /// raw timeline stays authoritative: drops settled timelines, then —
 /// when any live curve remains — samples the whole input at `now` plus
@@ -1163,34 +1166,32 @@ fn resample_bound_stream(
     if !force && live.iter().all(|flat| animations[&(effect, *flat)].applied) {
         return;
     }
-    let stream = live
-        .iter()
-        .map(|flat| animations[&(effect, *flat)].remaining(now))
-        .max()
-        .unwrap_or_default();
+    let (stream, cycle_offset, repeat) = bound_stream_timing(animations, effect, &live, now);
     let submitted = match bound {
-        BoundValue::Scalar(bound) => submit_animation(owner, key_path, stream, |elapsed| {
+        BoundValue::Scalar(bound) => submit_animation(owner, key_path, stream, repeat, |elapsed| {
             NSNumber::new_f32(bound.value_at(
                 animations,
                 effect,
                 model,
-                now + elapsed.as_secs_f64(),
+                now + (cycle_offset + elapsed).as_secs_f64(),
                 gamut,
             ))
         }),
-        BoundValue::Vec4(components) => submit_animation(owner, key_path, stream, |elapsed| {
-            let mut value = [0.0f32; 4];
-            for (index, b) in components.iter().enumerate() {
-                value[index] = b.value_at(
-                    animations,
-                    effect,
-                    model,
-                    now + elapsed.as_secs_f64(),
-                    gamut,
-                );
-            }
-            ci_vec4(value)
-        }),
+        BoundValue::Vec4(components) => {
+            submit_animation(owner, key_path, stream, repeat, |elapsed| {
+                let mut value = [0.0f32; 4];
+                for (index, b) in components.iter().enumerate() {
+                    value[index] = b.value_at(
+                        animations,
+                        effect,
+                        model,
+                        now + (cycle_offset + elapsed).as_secs_f64(),
+                        gamut,
+                    );
+                }
+                ci_vec4(value)
+            })
+        }
     };
     if submitted {
         for flat in &live {
@@ -1198,39 +1199,62 @@ fn resample_bound_stream(
                 anim.applied = true;
             }
         }
-        write_bound_input_at(
-            &owner.layer,
-            key_path,
-            bound,
-            animations,
-            effect,
-            model,
-            now + stream.as_secs_f64(),
-            gamut,
-        );
-    } else {
-        write_bound_input_at(
-            &owner.layer,
-            key_path,
-            bound,
-            animations,
-            effect,
-            model,
-            now,
-            gamut,
-        );
     }
+    let write_at = if submitted && repeat.is_none() {
+        now + stream.as_secs_f64()
+    } else {
+        now
+    };
+    write_bound_input_at(
+        &owner.layer,
+        key_path,
+        bound,
+        animations,
+        effect,
+        model,
+        write_at,
+        gamut,
+    );
+}
+
+/// Computes single-cycle sample timestamps for a Core Animation keyframe stream.
+///
+/// For non-autoreversing `Repeat::Forever` streams (`repeat == Some((_, false))`),
+/// the final keyframe is pinned 1 ns before `duration` so `Playback::sample_lanes`
+/// evaluates the cycle's end (`target`) instead of wrapping `rem == 0` back to `from`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "display frame count across a positive finite cycle duration fits in usize/u32"
+)]
+fn keyframe_sample_offsets(
+    duration: Duration,
+    fps: f32,
+    repeat: Option<(Duration, bool)>,
+) -> Vec<Duration> {
+    let count = ((duration.as_secs_f64() * f64::from(fps)).ceil() as usize).max(2);
+    let step = duration / (count - 1) as u32;
+    let non_autoreverse_forever = matches!(repeat, Some((_, false)));
+    (0..count)
+        .map(|i| {
+            if non_autoreverse_forever && i + 1 == count {
+                duration.saturating_sub(Duration::from_nanos(1))
+            } else {
+                step * i as u32
+            }
+        })
+        .collect()
 }
 
 /// Submits a `CAKeyframeAnimation` on `key_path` — one native value per
 /// display frame of `duration` — at the attached screen's cadence, no
 /// synthetic cap. Returns `false` when the view is not on a screen: no
 /// cadence exists to sample at and the pending timeline stands.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn submit_animation<T: Message>(
     owner: &NativeFilterOwner,
     key_path: &str,
     duration: Duration,
+    repeat: Option<(Duration, bool)>,
     frames: impl Fn(Duration) -> Retained<T>,
 ) -> bool {
     let Some(fps) = display_fps(&owner.view) else {
@@ -1241,9 +1265,10 @@ fn submit_animation<T: Message>(
     }
     // Every frame of the attached display gets a sample — the cadence is
     // the screen's, not an invented ceiling.
-    let count = ((duration.as_secs_f64() * f64::from(fps)).ceil() as usize).max(2);
-    let step = duration / (count - 1) as u32;
-    let values: Vec<Retained<T>> = (0..count).map(|i| frames(step * i as u32)).collect();
+    let values: Vec<Retained<T>> = keyframe_sample_offsets(duration, fps, repeat)
+        .into_iter()
+        .map(frames)
+        .collect();
     let path = NSString::from_str(key_path);
     let animation = CAKeyframeAnimation::animationWithKeyPath(Some(&path));
     let array = NSArray::from_retained_slice(&values);
@@ -1253,6 +1278,18 @@ fn submit_animation<T: Message>(
         animation.setValues(Some(&*(std::ptr::from_ref(&*array)).cast::<NSArray>()));
     }
     animation.setDuration(duration.as_secs_f64());
+    if let Some((delay, autoreverse)) = repeat {
+        animation.setRepeatCount(f32::INFINITY);
+        animation.setAutoreverses(autoreverse);
+        if !delay.is_zero() {
+            let now = owner
+                .layer
+                .convertTime_fromLayer(CACurrentMediaTime(), None);
+            animation.setBeginTime(now + delay.as_secs_f64());
+            // SAFETY: `kCAFillModeBackwards` is a Core Animation constant.
+            animation.setFillMode(unsafe { kCAFillModeBackwards });
+        }
+    }
     // Explicit linear calculation and pacing — `values` already carry
     // the interpolator's curve, so CA must not pace them a second time.
     // SAFETY: the `kCA…` externs are immutable well-known constant
@@ -1282,7 +1319,7 @@ fn apply_animated(
     owner: &NativeFilterOwner,
     effect: usize,
     flat: usize,
-    target: waterui_graphics::filtrate::AnimatedTarget,
+    target: waterui_graphics::backend::filtrate::AnimatedTarget,
 ) {
     let now = CACurrentMediaTime();
     let mut target = target;
@@ -1390,7 +1427,12 @@ fn build_capture_filter(owner: &NativeFilterOwner, index: usize, now: f64) -> Re
     // SAFETY: `filterWithName:` on an unattached lookup is a legal
     // constructor — the class comes from the approved mapping table.
     let filter = unsafe { CIFilter::filterWithName(&NSString::from_str(capture.class)) }
-        .unwrap_or_else(|| panic!("CIFilter class {} is unavailable", capture.class));
+        .unwrap_or_else(|| {
+            unreachable!(
+                "CIFilter class {} resolved when the filter host was built",
+                capture.class
+            )
+        });
     for (key, bound) in &capture.inputs {
         let path = key_path(screen, key);
         let name = NSString::from_str(key);
@@ -1498,30 +1540,19 @@ impl std::fmt::Debug for NativeFilterCapturable {
     }
 }
 
-/// A private-storage texture for the owned-content capture, allocated on
-/// `device` at `format`.
-fn new_capture_texture(
-    device: &MetalDevice,
-    format: objc2_metal::MTLPixelFormat,
-    width: u32,
-    height: u32,
-) -> Retained<MetalTexture> {
-    // SAFETY: creates a valid descriptor; Metal validates the arguments.
-    let descriptor = unsafe {
-        objc2_metal::MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-            format,
-            width as usize,
-            height as usize,
-            false,
-        )
-    };
-    descriptor.setUsage(
-        objc2_metal::MTLTextureUsage::ShaderRead | objc2_metal::MTLTextureUsage::RenderTarget,
-    );
-    descriptor.setStorageMode(objc2_metal::MTLStorageMode::Private);
-    device
-        .newTextureWithDescriptor(&descriptor)
-        .expect("Failed to create the native-filter capture texture")
+/// What the owned-content capture's Core Image / Metal calls can refuse —
+/// operational failures the capture answers as `Failed`.
+#[derive(Debug, thiserror::Error)]
+enum CaptureFilterError {
+    /// A configured capture `CIFilter` answered no `outputImage`.
+    #[error("a native capture filter produced no output image")]
+    OutputImage,
+    /// The device refused a command queue for the capture.
+    #[error("the GPU device could not create the capture command queue")]
+    CommandQueue,
+    /// The queue refused a command buffer for the capture.
+    #[error("the capture command queue could not create a command buffer")]
+    CommandBuffer,
 }
 
 impl CapturableSurface for NativeFilterCapturable {
@@ -1557,10 +1588,12 @@ impl CapturableSurface for NativeFilterCapturable {
             return;
         };
         let count = owner.capture_suppression.get();
-        assert!(
-            count > 0,
-            "native filter capture suppression scopes are unbalanced"
-        );
+        if count == 0 {
+            waterui_core::contract_violation!(
+                "native filter capture suppression scopes are unbalanced; the end is ignored"
+            );
+            return;
+        }
         owner.capture_suppression.set(count - 1);
         if count == 1 {
             owner.layer.setHidden(owner.suppressed_hidden.get());
@@ -1595,10 +1628,12 @@ impl CapturableSurface for NativeFilterCapturable {
             return;
         };
         let count = owner.external_count.get();
-        assert!(
-            count > 0,
-            "native filter external rendering scopes are unbalanced"
-        );
+        if count == 0 {
+            waterui_core::contract_violation!(
+                "native filter external rendering scopes are unbalanced; the end is ignored"
+            );
+            return;
+        }
         owner.external_count.set(count - 1);
         if count == 1 {
             *owner.external_redraw.borrow_mut() = None;
@@ -1620,11 +1655,11 @@ impl CapturableSurface for NativeFilterCapturable {
         // this capture; `retain` takes our own reference on it.
         let retained =
             unsafe { Retained::<MetalTexture>::retain(std::ptr::from_ref(texture).cast_mut()) }
-                .expect("native filter external render received a null texture");
+                .expect("`retain` of a pointer made from a reference is non-null");
         // The exact context that issued this frame — its `Arc` is the
         // identity, carried so completion never re-fetches a replacement
         // issue of the same generation.
-        let context = crate::gpu_runtime::runtime(&owner.env).context();
+        let context = capture_runtime(&owner.env).context();
         if !std::ptr::eq(
             &raw const *retained.device(),
             &raw const *crate::gpu_runtime::raw_metal_device(&context),
@@ -1633,9 +1668,22 @@ impl CapturableSurface for NativeFilterCapturable {
             // cannot drive — a stale or foreign target, not a failure.
             return false;
         }
-        let width = u32::try_from(retained.width()).expect("capture width exceeds u32");
-        let height = u32::try_from(retained.height()).expect("capture height exceeds u32");
-        let input = new_capture_texture(&retained.device(), retained.pixelFormat(), width, height);
+        let width = u32::try_from(retained.width())
+            .expect("a Metal texture's width is at most 16384, which fits u32");
+        let height = u32::try_from(retained.height())
+            .expect("a Metal texture's height is at most 16384, which fits u32");
+        let input = match super::filtered::new_capture_texture(
+            &retained.device(),
+            retained.pixelFormat(),
+            width,
+            height,
+        ) {
+            Ok(input) => input,
+            Err(error) => {
+                tracing::error!("native filter: {error}; the frame is deferred");
+                return false;
+            }
+        };
         // Inputs sync at the issue timestamp on the shared CA clock;
         // mapping that into `FrameTime` is the #1725 `PresentationTime`
         // integration edge, recorded in the report — no stub field.
@@ -1700,7 +1748,12 @@ impl CapturableSurface for NativeFilterCapturable {
         );
         let input = Retained::clone(&work.get(mtm).prepared.input);
         let generation = work.get(mtm).prepared.context.generation();
-        owner.capture.capture(&input, generation, move |captured| {
+        // A parent's frame drives this render: the capture joins the
+        // turn's shared pass, one transaction commit for every
+        // display-driven capture of the turn (#4074).
+        let captures = crate::gpu_runtime::capture_pass(&owner.env)
+            .expect("the capture pass is installed with the GPU runtime that drives this capture");
+        captures.capture(&owner.capture, &input, generation, move |captured| {
             let work = Arc::clone(&work);
             cocoa_ui::main_queue::enqueue(move |mtm| {
                 finish_capture(&work, captured.is_ok(), mtm);
@@ -1750,6 +1803,15 @@ impl CapturableSurface for NativeFilterCapturable {
     }
 }
 
+/// The GPU runtime an enclosing capture of this view runs under. The
+/// native filter itself mounts without one, but every capture entry point
+/// (`capture_rgba`, the shared capture pass) requires the runtime, so an
+/// external render only ever arrives where it is installed.
+fn capture_runtime(env: &waterui_backend_core::Environment) -> waterui_graphics::gpu::GpuRuntime {
+    crate::gpu_runtime::runtime(env)
+        .expect("an external render is driven by a capture, which needs the GPU runtime")
+}
+
 /// The main-thread half of the external render: builds the `CIImage`
 /// pipeline, runs the capture chain and submits the `CIContext` encode
 /// on the issued-context-owned queue — `Ok` settles only when Metal reports
@@ -1776,7 +1838,7 @@ fn finish_capture(work: &Shared<CaptureWork>, captured: bool, mtm: MainThreadMar
     // capture publishes under a stale context — deferred, never rebound
     // onto the new one.
     if !Arc::ptr_eq(
-        &crate::gpu_runtime::runtime(&owner.env).context(),
+        &capture_runtime(&owner.env).context(),
         &work_inner.prepared.context,
     ) {
         settle!(Err(CaptureError::Deferred));
@@ -1820,8 +1882,12 @@ fn finish_capture(work: &Shared<CaptureWork>, captured: bool, mtm: MainThreadMar
             );
         }
         // SAFETY: a filter with an `inputImage` produces `outputImage`.
-        image = unsafe { filter.outputImage() }
-            .expect("native capture filter produced no output image");
+        let Some(output) = (unsafe { filter.outputImage() }) else {
+            settle!(Err(CaptureError::Failed(Arc::new(
+                CaptureFilterError::OutputImage
+            ))));
+        };
+        image = output;
     }
     // The exact-issue context — cached per `SharedGpuContext` instance
     // and bound to its device. The work's own context is authoritative;
@@ -1860,9 +1926,12 @@ fn finish_capture(work: &Shared<CaptureWork>, captured: bool, mtm: MainThreadMar
             // SAFETY: `device` is the prepared context's own Metal device.
             let ci_context =
                 unsafe { CIContext::contextWithMTLDevice_options(&device, Some(&options)) };
-            let queue = device
-                .newCommandQueue()
-                .expect("capture command queue creation failed");
+            let Some(queue) = device.newCommandQueue() else {
+                drop(slot);
+                settle!(Err(CaptureError::Failed(Arc::new(
+                    CaptureFilterError::CommandQueue
+                ))));
+            };
             *slot = Some(CaptureGpu {
                 context: Arc::clone(&work_inner.prepared.context),
                 ci_context,
@@ -1872,10 +1941,11 @@ fn finish_capture(work: &Shared<CaptureWork>, captured: bool, mtm: MainThreadMar
     }
     let gpu = owner.capture_gpu.borrow();
     let gpu = gpu.as_ref().expect("capture context just ensured");
-    let command_buffer = gpu
-        .queue
-        .commandBuffer()
-        .expect("capture command buffer creation failed");
+    let Some(command_buffer) = gpu.queue.commandBuffer() else {
+        settle!(Err(CaptureError::Failed(Arc::new(
+            CaptureFilterError::CommandBuffer
+        ))));
+    };
     // The completion settles on the main queue after Metal reports —
     // `Ok` only on `MTLCommandBufferStatus::Completed`, never merely a
     // nil `NSError` (a nil error is legal on non-completed statuses).
@@ -1905,7 +1975,7 @@ fn finish_capture(work: &Shared<CaptureWork>, captured: bool, mtm: MainThreadMar
                 };
                 let completed = status == objc2_metal::MTLCommandBufferStatus::Completed
                     && Arc::ptr_eq(
-                        &crate::gpu_runtime::runtime(&owner.env).context(),
+                        &capture_runtime(&owner.env).context(),
                         &work_inner.prepared.context,
                     )
                     && work_inner.prepared.context.device_lost_reason().is_none();
@@ -1984,13 +2054,13 @@ impl Drop for NativeFilterGuard {
 pub fn mount(
     mtm: MainThreadMarker,
     ctx: &RenderContext<'_>,
-    content: AnyView,
+    content: NativeLeaf,
     chained: Vec<(AnyEffect, ParamGuards)>,
     plan: &[EffectPlan],
 ) -> NativeLeaf {
     let view = cocoa_ui::appkit::HostView::new(mtm, cocoa_ui::Rect::ZERO);
     cocoa_ui::view::ensure_layer_backed(&view);
-    let mounted = ctx.render(content).mount(&view);
+    let mounted = content.mount(&view);
     crate::primary_content::forward(&view, mounted.view());
     let content_view = cocoa_ui::view::retain_base(mounted.view());
     // The visible filtered content — `layerUsesCoreImageFilters` must be
@@ -2008,11 +2078,17 @@ pub fn mount(
     for (index, plan) in plan.iter().enumerate() {
         for stage in &plan.stages {
             // SAFETY: `filterWithName:` returns the named filter or nil —
-            // nil fails loudly, never switches realization.
-            let filter = unsafe { CIFilter::filterWithName(&NSString::from_str(stage.class)) }
-                .unwrap_or_else(|| {
-                    panic!("native filter: CIFilter {} is unavailable", stage.class)
-                });
+            // nil is the OS lacking the class, reported and the stage left
+            // out; the realization never switches.
+            let Some(filter) =
+                (unsafe { CIFilter::filterWithName(&NSString::from_str(stage.class)) })
+            else {
+                tracing::error!(
+                    "native filter: CIFilter {} is unavailable; the stage is not applied",
+                    stage.class
+                );
+                continue;
+            };
             let name = format!("wui-filter-{}", filters.len());
             // SAFETY: `setName:` is a plain property write on a freshly
             // created, not-yet-attached filter.
@@ -2029,7 +2105,7 @@ pub fn mount(
             // mapping table.
             let capture_filter =
                 unsafe { CIFilter::filterWithName(&NSString::from_str(stage.class)) }
-                    .expect("native filter: capture CIFilter must exist");
+                    .expect("the same CIFilter class resolved a few lines above");
             capture_filters.push(BoundFilter {
                 filter: capture_filter,
                 class: stage.class,
@@ -2194,4 +2270,127 @@ pub fn mount(
     leaf.keep(guard);
     leaf.keep(owner);
     leaf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{keyframe_sample_offsets, plan};
+    use core::time::Duration;
+    use waterui_animation::animation::{Animation, AnimationTrack, Repeat};
+    use waterui_graphics::backend::filtrate::filters;
+    use waterui_graphics::backend::{AnyEffect, ParamGuards};
+    use waterui_graphics::filter_view as fv;
+
+    #[test]
+    fn every_supported_concrete_form_plans() {
+        let mut guards = ParamGuards::default();
+        let mut reactive = || guards.bind(nami::binding::<f32>(0.5_f32));
+        let matrix: [fv::Reactive; 12] = std::array::from_fn(|_| reactive());
+        let cases: [(&str, AnyEffect); 22] = [
+            (
+                "brightness f32",
+                AnyEffect::filter(filters::Brightness(0.5_f32)),
+            ),
+            (
+                "brightness reactive",
+                AnyEffect::filter(filters::Brightness(reactive())),
+            ),
+            (
+                "contrast f32",
+                AnyEffect::filter(filters::Contrast(1.1_f32)),
+            ),
+            (
+                "contrast reactive",
+                AnyEffect::filter(filters::Contrast(reactive())),
+            ),
+            (
+                "saturation f32",
+                AnyEffect::filter(filters::Saturation(0.5_f32)),
+            ),
+            (
+                "saturation reactive",
+                AnyEffect::filter(filters::Saturation(reactive())),
+            ),
+            (
+                "grayscale f32",
+                AnyEffect::filter(filters::Grayscale(0.5_f32)),
+            ),
+            (
+                "grayscale reactive",
+                AnyEffect::filter(filters::Grayscale(reactive())),
+            ),
+            (
+                "exposure f32",
+                AnyEffect::filter(filters::Exposure(0.5_f32)),
+            ),
+            (
+                "exposure reactive",
+                AnyEffect::filter(filters::Exposure(reactive())),
+            ),
+            ("sepia f32", AnyEffect::filter(filters::Sepia(0.5_f32))),
+            (
+                "sepia reactive",
+                AnyEffect::filter(filters::Sepia(reactive())),
+            ),
+            ("invert", AnyEffect::filter(filters::Invert)),
+            (
+                "color_matrix f32",
+                AnyEffect::filter(filters::ColorMatrix([1.0_f32; 12])),
+            ),
+            (
+                "color_matrix reactive",
+                AnyEffect::filter(filters::ColorMatrix(matrix)),
+            ),
+            (
+                "photo_effect_mono",
+                AnyEffect::filter(filters::PhotoEffectMono),
+            ),
+            (
+                "photo_effect_noir",
+                AnyEffect::filter(filters::PhotoEffectNoir),
+            ),
+            (
+                "photo_effect_chrome",
+                AnyEffect::filter(filters::PhotoEffectChrome),
+            ),
+            (
+                "photo_effect_instant",
+                AnyEffect::filter(filters::PhotoEffectInstant),
+            ),
+            (
+                "photo_effect_fade",
+                AnyEffect::filter(filters::PhotoEffectFade),
+            ),
+            (
+                "photo_effect_tonal",
+                AnyEffect::filter(filters::PhotoEffectTonal),
+            ),
+            (
+                "photo_effect_transfer",
+                AnyEffect::filter(filters::PhotoEffectTransfer),
+            ),
+        ];
+        for (name, effect) in cases {
+            assert!(
+                plan(&[(effect, ParamGuards::default())]).is_some(),
+                "{name} should lower to a native filter plan"
+            );
+        }
+    }
+
+    #[test]
+    fn non_autoreversing_repeat_forever_keyframes_do_not_wrap_to_start() {
+        let period = Duration::from_millis(600);
+        let offsets = keyframe_sample_offsets(period, 100.0, Some((Duration::ZERO, false)));
+        let anim = Animation::linear(period).repeat(Repeat::Forever { autoreverse: false });
+        let last = offsets.last().copied().expect("at least 2 keyframes");
+        let mut track = AnimationTrack::new(0.0_f64);
+        track.set_target(1.0, Some(anim));
+        let _ = track.advance(last);
+        let end_value = track.value();
+        assert!(
+            end_value > 0.99,
+            "final keyframe of non-autoreversing forever cycle should reach target, got {end_value}"
+        );
+    }
 }

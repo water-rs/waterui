@@ -1,6 +1,6 @@
 //! Row metrics tests for water-rs/hydrolysis#201 (water-rs/waterui#1249).
 //!
-//! `ListItem::insets` replaces the theme's row insets for one row and
+//! `ViewExt::list_row_insets` replaces the theme's row insets for one row and
 //! `ListConfig::min_row_height` (via `.list_min_row_height`) replaces the
 //! theme's one-line floor for every row under it. Both unset keeps the
 //! theme's metrics exactly.
@@ -14,19 +14,18 @@ use nami::Binding;
 use nami::collection::SignalCollection;
 use waterui::ViewExt as _;
 use waterui::accessibility::AccessibilityGeometry;
-use waterui::component::list::{List, ListItem};
+use waterui::component::list::List;
 use waterui::component::text;
-use waterui_core::AnyView;
 use waterui_core::handler::AnyViewBuilder;
 use waterui_core::id::SelfId;
+use waterui_core::{AnyView, OneOf2};
 use waterui_layout::padding::EdgeInsets;
 
-use super::{MinimalTestTheme, test_environment};
+use super::{MinimalTestTheme, Realized, test_environment};
 use crate::HeadlessRuntime;
 use crate::num_cast::f64_as_f32;
 use crate::platform::InputEvent;
-use crate::renderer::{HydroState, measure_view_dimensions_with_proposal, normalize_layout_view};
-use crate::text::{FontFamilyResolution, ParleyEngine};
+
 use crate::theme::WidgetTheme;
 use waterui_core::layout::ProposalSize;
 
@@ -99,14 +98,12 @@ fn metrics_list(
             let index = id.into_inner();
             // These tests pin the content rect the row allots, so the label
             // reports its allocation rather than the text's own box.
-            let item = ListItem::new(
-                text(format!("Row {index}"))
-                    .size(LABEL_SIZE)
-                    .a11y_geometry(AccessibilityGeometry::Allocation),
-            );
+            let item = text(format!("Row {index}"))
+                .font_size(LABEL_SIZE)
+                .a11y_geometry(AccessibilityGeometry::Allocation);
             match insets_of(index) {
-                Some(insets) => item.insets(insets),
-                None => item,
+                Some(insets) => OneOf2::A(item.list_row_insets(insets)),
+                None => OneOf2::B(item),
             }
         });
         match floor {
@@ -254,24 +251,18 @@ fn unset_metrics_keep_the_theme_row_geometry() {
 
 /// A label long enough to wrap onto several lines at any window these tests
 /// open (water-rs/waterui#3939).
-const LONG_LABEL: &str = "This is a deliberately long list row label that must wrap onto several lines at the row width of the window";
+const LONG_LABEL: &str = "This is a deliberately long list row label that must wrap onto several lines at the row width of the window, even with a compact system UI typeface";
 
 /// The height `LONG_LABEL` answers when proposed `width`, measured straight
 /// through the view path — what a row of that content width must hold.
 fn wrapped_label_height(width: f64) -> f64 {
     let env = test_environment();
     let theme: Rc<dyn WidgetTheme> = Rc::new(MinimalTestTheme::default());
-    let mut state = HydroState::new(ParleyEngine::system(FontFamilyResolution::Strict));
-    let view = normalize_layout_view(AnyView::new(text(LONG_LABEL)), &env);
-    let height = measure_view_dimensions_with_proposal(
-        &view,
-        ProposalSize::new(Some(f64_as_f32(width)), None),
-        &mut state,
-        &env,
-        &theme,
-    )
-    .size
-    .height;
+    let view = AnyView::new(text(LONG_LABEL));
+    let height = Realized::with_theme(view, &env, &theme)
+        .measure(ProposalSize::new(Some(f64_as_f32(width)), None))
+        .size
+        .height;
     f64::from(height)
 }
 
@@ -279,7 +270,7 @@ fn wrapping_list() -> AnyViewBuilder<AnyView> {
     let rows = Binding::container(vec![SelfId::new(0_u64)]);
     AnyViewBuilder::<AnyView>::new(move || {
         AnyView::new(List::for_each(SignalCollection::new(rows.clone()), |_| {
-            ListItem::new(text(LONG_LABEL))
+            text(LONG_LABEL)
         }))
     })
 }

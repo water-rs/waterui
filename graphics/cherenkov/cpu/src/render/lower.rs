@@ -2,8 +2,12 @@
 //! of rasterization [`Item`]s in device space.
 
 mod silhouette;
+pub use silhouette::SilhouetteMask;
 
+use cherenkov::lowering::hidden::HiddenLayers;
 use cherenkov::lowering::{Realization, shape_outline};
+#[cfg(feature = "shaders")]
+use std::mem::{replace, take};
 use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -18,6 +22,8 @@ use super::filter::{Erased, Registry};
 use super::geometry::{Frame, GeometryCache, Offers, Resolved, same_linear};
 use super::intersect;
 use super::prepared::Op;
+#[cfg(feature = "shaders")]
+use super::shader::{ContentProgram, PARAM_SLOTS};
 use crate::names;
 use crate::render::paint::PaintData;
 use crate::render::raster::{Edge, coverage_mask};
@@ -202,7 +208,7 @@ pub enum Item {
     /// footprint within the surface, positioned by its `left` and `top`.
     Silhouette {
         /// Completed immutable coverage, retained with its command.
-        slot: crate::render::glyph::GlyphSlot,
+        mask: Arc<silhouette::SilhouetteMask>,
         /// Premultiplied shadow colour.
         paint: PaintData,
         /// Clip applied after convolution.
@@ -247,6 +253,28 @@ pub enum Item {
         /// Group compositing mode and working space.
         blend: (BlendMode, cherenkov::BlendSpace),
         /// The clip in force at the pop.
+        clip: Option<ClipRef>,
+    },
+    /// Start rendering a content-effect scope with a vertical apron.
+    #[cfg(feature = "shaders")]
+    PushContentEffect {
+        /// The index of the paired [`Item::PopContentEffect`].
+        end: u32,
+        /// Rows of apron above and below each band.
+        apron: usize,
+        /// The scope's storage space.
+        space: cherenkov::BlendSpace,
+    },
+    /// Shade and composite the current isolated content window.
+    #[cfg(feature = "shaders")]
+    PopContentEffect {
+        /// The bound content shader program, uniforms and silhouette geometry.
+        effect: Box<ContentEffectRun>,
+        /// The opacity multiplier.
+        opacity: f32,
+        /// Group compositing mode and working space.
+        blend: (BlendMode, cherenkov::BlendSpace),
+        /// The clip in force at the pop (ancestor clip intersected with member clip).
         clip: Option<ClipRef>,
     },
     /// Capture the rows a backdrop group's members can sample: flatten
@@ -310,15 +338,25 @@ impl BoxClip {
     }
 }
 
+/// One union member's clip geometry and optional emission.
+#[derive(Clone, Copy, Debug)]
+pub struct UnionMember {
+    /// Device → box-local geometry for SDF evaluation.
+    pub clip: BoxClip,
+    /// Straight linear Display P3 RGB + scalar emission strength.
+    #[cfg(feature = "shaders")]
+    pub emission: [f32; 4],
+}
+
 /// The union-field data a member's sample composites against: every
-/// member's clip box in paint order, the smoothing distance,
-/// this member's index and its `outer` extent.
+/// member's clip box and emission in paint order, the smoothing
+/// distance, this member's index and its `outer` extent.
 #[derive(Clone, Debug)]
 pub struct UnionSample {
-    /// Each member's clip box, in paint order. A lone `outer`-band
-    /// member of a non-union group is its own one-member list with
-    /// `k == 0`.
-    pub members: Arc<[BoxClip]>,
+    /// Each member's clip box and emission, in paint order. A lone
+    /// `outer`-band member of a non-union group is its own one-member
+    /// list with `k == 0`.
+    pub members: Arc<[UnionMember]>,
     /// The group's smoothing distance `k`; `0` folds to the member's
     /// own distance.
     pub k: f32,
@@ -351,8 +389,17 @@ pub struct CaptureItem {
     /// texel `i` covers the device interval `[i/s, (i+1)/s)`.
     pub scale: cherenkov::CaptureScale,
     /// The pyramid's level count: levels `1..n` reduce the filtered
-    /// level 0 by exact 2×2 boxes.
+    /// level 0 by `pyramid`'s kernel.
     pub levels: u32,
+    /// The kernel a level reduces its parent with: exact 2×2 boxes, or
+    /// the `[1, 5, 10, 10, 5, 1] / 32` binomial kernel centred on the same
+    /// boxes.
+    pub pyramid: cherenkov::CapturePyramid,
+    /// The group's working space (`BackdropSpec::blend_space`): the
+    /// capture's area mean, its chain, its pyramid and every member read
+    /// average premultiplied values in it, and reads return the linear
+    /// working space.
+    pub space: cherenkov::BlendSpace,
     /// The capture rect in capture texels (`union ⊕ apron` on the grid,
     /// clamped to the grid's extent).
     pub region: IRect,
@@ -386,6 +433,52 @@ pub enum SampleEffect {
     Color([f32; 12]),
     /// An effect reading the member clip's signed distance.
     Sdf(SdfEffect),
+    /// A registered backdrop effect shader. Boxed: rare, and `Item` stays
+    /// within its size budget.
+    #[cfg(feature = "shaders")]
+    Shader(Box<ShaderEffect>),
+}
+
+/// A backdrop effect shader bound to one member: the program, its
+/// uniforms, and the member inputs its `BackdropPixel` reads.
+#[cfg(feature = "shaders")]
+#[derive(Clone, Debug)]
+pub struct ShaderEffect {
+    pub program: Arc<super::shader::BackdropProgram>,
+    /// The uniforms packed four per `vec4`, zero-filled.
+    pub params: Arc<[f32; super::shader::PARAM_SLOTS]>,
+    /// The member's own clip, whose distance is `px.own_sdf` (and `px.sdf`
+    /// outside a union).
+    pub clip: Arc<BoxClip>,
+    /// Device → member-local affine in kurbo coefficient order:
+    /// `px.local`.
+    pub local: [f32; 6],
+    /// The member's unclipped device bounds size: `px.size`.
+    pub size: [f32; 2],
+    /// The member's recording scale: `px.scale`.
+    pub scale: f32,
+    /// The registered source's reach in device pixels.
+    pub reach: f32,
+}
+
+/// A content effect shader bound to one layer: its compiled program, uniforms,
+/// and the layer silhouette geometry `ContentPixel` reads.
+#[cfg(feature = "shaders")]
+#[derive(Clone, Debug)]
+pub struct ContentEffectRun {
+    pub program: Arc<ContentProgram>,
+    /// The uniforms packed four per `vec4`, zero-filled.
+    pub params: Arc<[f32; PARAM_SLOTS]>,
+    /// The layer's own analytic clip silhouette.
+    pub clip: Arc<BoxClip>,
+    /// Clamped integer device-pixel bounds of the silhouette (expanded by 1px for AA).
+    pub bounds: IRect,
+    /// Device → layer-local affine in kurbo coefficient order: `px.local`.
+    pub local: [f32; 6],
+    /// The silhouette's unclipped device bounds size: `px.size`.
+    pub size: [f32; 2],
+    /// The layer's recording scale: `px.scale`.
+    pub scale: f32,
 }
 
 /// An SDF-reading member effect and the clip boundary it reads.
@@ -529,8 +622,8 @@ struct BackdropPlan {
     /// The group's union smoothing distance; `0` when the group has no
     /// union field.
     union_k: f32,
-    /// Every member's clip box in `order`, when the group unions.
-    union_members: Arc<[BoxClip]>,
+    /// Every member's clip box and emission in `order`, when the group unions.
+    union_members: Arc<[UnionMember]>,
     /// The innermost filter scope the capture item lands in.
     scope: Option<LayerId>,
 }
@@ -665,10 +758,17 @@ impl BackdropPlan {
             // rows span `[i·B, (i + 2)·B)`. With `i ≥ p / B − 1.5` and
             // `i + 2 ≤ p / B + 1.5`, that is within `1.5·B` capture rows
             // of `p` on either side: the block plus the half-block the
-            // taps sit further out.
+            // taps sit further out. A Gaussian pyramid's level-`k` texel
+            // also reads two more level-`k − 1` texels on each side of its
+            // box, so folding the kept rows down to level 0 adds
+            // `2·Σ 2^(k−1) = 2·(B − 1)` rows.
             let extra = if levels > 1 {
                 let block = 1usize << (levels - 1);
-                block + block.div_ceil(2)
+                let widening = match self.spec.capture_pyramid() {
+                    cherenkov::CapturePyramid::Box => 0,
+                    cherenkov::CapturePyramid::Gaussian => 2 * (block - 1),
+                };
+                block + block.div_ceil(2) + widening
             } else {
                 0
             };
@@ -697,6 +797,9 @@ struct Member {
     field: Option<BoxClip>,
     /// The member's `outer` extent.
     outer: f32,
+    /// The member's emission (`[r, g, b, strength]`, default `[0.0; 4]`).
+    #[cfg(feature = "shaders")]
+    emission: [f32; 4],
     /// The member's index in the group's paint order.
     ord: u32,
     /// The innermost enclosing filter scope.
@@ -730,6 +833,9 @@ pub struct Lowering<'a, 'b> {
     width: usize,
     height: usize,
     transform: Affine,
+    /// Unsnapped world-to-content transform propagated to child layers so
+    /// nested animating transforms compose exactly before snapping at draw/clip.
+    exact_transform: Affine,
     /// Whether an enclosing layer's transform or scroll track is running;
     /// content then snaps its translation to the ¼-pixel grid.
     animating: bool,
@@ -741,6 +847,10 @@ pub struct Lowering<'a, 'b> {
     /// The storage space of each open isolation level, in emission
     /// order, parallel to [`Lowering::iso_kinds`].
     iso_spaces: Vec<cherenkov::BlendSpace>,
+    /// The storage space of the raster the walk lowers onto: the
+    /// surface's storage space, or the linear space of a projective
+    /// layer's local image.
+    root_space: cherenkov::BlendSpace,
     /// Backdrop groups planned before lowering, by group id.
     backdrops: FxHashMap<u64, BackdropPlan>,
     /// The apron rows each filtered layer's scope needs beyond its own
@@ -765,6 +875,14 @@ pub struct Lowering<'a, 'b> {
     /// The renderer's worker pool: the coverage masks and convolutions
     /// below install their parallel work on it, never the global pool.
     pool: &'a rayon::ThreadPool,
+    /// The registered shader paints a draw's shader leaf renders through;
+    /// `None` renders none (a shader leaf is then an error).
+    #[cfg(feature = "shaders")]
+    pub shader_paints: Option<&'a mut super::shader::ShaderPaints>,
+    /// Whether a draw this lowering realized renders an animated shader
+    /// paint: its surface then renders again every frame.
+    #[cfg(feature = "shaders")]
+    pub animated_shaders: bool,
 }
 
 /// Reusable state for anchor planning and capture emission, owned by the
@@ -782,6 +900,8 @@ pub(super) struct AnchorScratch {
     members: Vec<(u64, Option<LayerId>, usize)>,
     /// `(anchor, group)` capture links, sorted for range lookup.
     links: Vec<(LayerId, u64)>,
+    /// The layers that show nothing, and which of them the walk skips.
+    hidden: HiddenLayers,
 }
 
 impl AnchorScratch {
@@ -790,6 +910,7 @@ impl AnchorScratch {
         self.pos.clear();
         self.members.clear();
         self.links.clear();
+        self.hidden.clear();
     }
 
     pub(super) fn heap_bytes(&self) -> u64 {
@@ -798,20 +919,77 @@ impl AnchorScratch {
                 * size_of::<(LayerId, (Option<LayerId>, usize, Option<LayerId>))>()
             + self.members.capacity() * size_of::<(u64, Option<LayerId>, usize)>()
             + self.links.capacity() * size_of::<(LayerId, u64)>()) as u64
+            + self.hidden.heap_bytes()
     }
+}
+
+/// Binds the registered program of a `Shader` backdrop effect to its
+/// member: `reach` is the effect's sampling reach, `clip` the member
+/// clip's box (a path clip has none, the `backdrop-effect-sdf-path`
+/// error), `transform` the member layer's local-to-device transform and
+/// `bounds` its clip's device bounds.
+#[cfg(feature = "shaders")]
+fn shader_effect(
+    sample: &cherenkov::BackdropSample,
+    shader: &cherenkov::BackdropShaderEffect,
+    reach: f32,
+    clip: Option<BoxClip>,
+    registry: &Registry,
+    transform: Affine,
+    bounds: Rect,
+) -> Result<ShaderEffect, RenderError> {
+    let program = registry.backdrop_shader(shader.shader).ok_or_else(|| {
+        RenderError::Render(format!(
+            "backdrop shader {:?} is not registered",
+            shader.shader
+        ))
+    })?;
+    let mut params = [0.0; super::shader::PARAM_SLOTS];
+    params
+        .get_mut(..shader.uniforms.len())
+        .ok_or_else(|| {
+            RenderError::Render(format!(
+                "a backdrop shader takes at most {} uniforms, got {}",
+                super::shader::PARAM_SLOTS,
+                shader.uniforms.len()
+            ))
+        })?
+        .copy_from_slice(&shader.uniforms);
+    let clip = clip.ok_or(RenderError::Unsupported(names::BACKDROP_EFFECT_SDF_PATH))?;
+    if transform.determinant().abs() < 1e-12 || !transform.is_finite() {
+        return Err(RenderError::Render(
+            "a backdrop shader member's transform is not invertible".into(),
+        ));
+    }
+    #[expect(clippy::cast_possible_truncation, reason = "shader inputs are f32")]
+    let local = transform.inverse().as_coeffs().map(|v| v as f32);
+    #[expect(clippy::cast_possible_truncation, reason = "shader inputs are f32")]
+    let size = [bounds.width() as f32, bounds.height() as f32];
+    Ok(ShaderEffect {
+        program: Arc::clone(program),
+        params: Arc::new(params),
+        clip: Arc::new(clip),
+        local,
+        size,
+        scale: sample.recording_scale().get(),
+        reach,
+    })
 }
 
 /// Resolves a member's engine effect into a [`SampleEffect`], also
 /// returning its sampling reach (the member's bounds grow by it).
 /// `clip` is the member clip's box; a path clip has none and gives SDF
 /// effects no analytic boundary — the same `backdrop-effect-sdf-path`
-/// error as the GPU slice. A `Shader` effect is a GPU-only capability on
-/// this backend.
+/// error as the GPU slice. A `Shader` effect binds the registered program
+/// to the member through [`shader_effect`].
 fn member_effect(
-    effect: Option<&cherenkov::BackdropEffect>,
+    sample: &cherenkov::BackdropSample,
     clip: Option<BoxClip>,
+    registry: &Registry,
+    transform: Affine,
+    bounds: Rect,
 ) -> Result<(SampleEffect, f64), RenderError> {
-    let Some(effect) = effect else {
+    let Some(effect) = sample.effect() else {
         return Ok((SampleEffect::None, 0.0));
     };
     let kind = match effect {
@@ -860,7 +1038,23 @@ fn member_effect(
             edge: r.edge(),
             interior: r.interior(),
         },
+        #[cfg(feature = "shaders")]
+        cherenkov::BackdropEffect::Shader(shader) => {
+            let effect = shader_effect(
+                sample,
+                shader,
+                effect.reach(),
+                clip,
+                registry,
+                transform,
+                bounds,
+            )?;
+            let reach = f64::from(effect.reach);
+            return Ok((SampleEffect::Shader(Box::new(effect)), reach));
+        }
+        #[cfg(not(feature = "shaders"))]
         cherenkov::BackdropEffect::Shader(_) => {
+            let _ = (registry, transform, bounds);
             return Err(RenderError::Unsupported(names::BACKDROP_SHADER));
         }
     };
@@ -1084,6 +1278,24 @@ fn intersection_tiles(segments: &[intersect::Segment]) -> EdgeTiles {
     EdgeTiles::from_boundaries(&intersection_boundaries(segments))
 }
 
+/// Fill construction shared by single-threaded and parallel geometry lowering.
+fn compile_fill(
+    geometry: &GeometryCache,
+    scratch: &mut EdgeScratch,
+    shape: &ShapeData,
+    transform: Affine,
+    frame: &Frame,
+) -> Option<Resolved> {
+    geometry.resolve(shape, None, transform, scratch, || {
+        let tol_u = FLATTEN_TOL / transform.spectral_norm().max(1e-12);
+        let (path, rule) = shape_outline(shape, tol_u)?;
+        Some((
+            flatten_edges(frame.map(frame.anchored(path)), FLATTEN_TOL),
+            rule,
+        ))
+    })
+}
+
 /// Stroke construction shared by realization and geometry-change benchmarks.
 fn compile_stroke(
     geometry: &GeometryCache,
@@ -1096,6 +1308,37 @@ fn compile_stroke(
     geometry.resolve(shape, Some(stroke), transform, scratch, || {
         draw_boundary(shape, Some(stroke), transform, frame)
     })
+}
+
+/// Whether a draw leaf still needs geometry compilation or already has its
+/// resolved frame geometry (carried from a prior realization or precompiled in
+/// parallel).
+enum GeometryInput {
+    Compile,
+    Ready(Option<Resolved>),
+}
+
+/// Geometry precompiled in parallel across `Lowering::pool` for one layer's
+/// uncached fill/stroke leaves, consumed in ascending op-index order.
+#[derive(Default)]
+struct Precompiled {
+    entries: Vec<(usize, Option<Resolved>)>,
+    cursor: usize,
+}
+
+impl Precompiled {
+    fn take(&mut self, index: usize) -> GeometryInput {
+        while self.cursor < self.entries.len() && self.entries[self.cursor].0 < index {
+            self.cursor += 1;
+        }
+        if self.cursor < self.entries.len() && self.entries[self.cursor].0 == index {
+            let resolved = self.entries[self.cursor].1.take();
+            self.cursor += 1;
+            GeometryInput::Ready(resolved)
+        } else {
+            GeometryInput::Compile
+        }
+    }
 }
 
 /// One retained stroke whose next realization changes its linear transform.
@@ -1327,10 +1570,12 @@ impl<'a, 'b> Lowering<'a, 'b> {
             width: size.0 as usize,
             height: size.1 as usize,
             transform: Affine::IDENTITY,
+            exact_transform: Affine::IDENTITY,
             animating: false,
             clip: None,
             iso_kinds: Vec::new(),
             iso_spaces: Vec::new(),
+            root_space: cherenkov::BlendSpace::Linear,
             backdrops: FxHashMap::default(),
             scope_aprons: FxHashMap::default(),
             anchor_scratch,
@@ -1341,6 +1586,10 @@ impl<'a, 'b> Lowering<'a, 'b> {
             projected: FxHashMap::default(),
             level,
             pool,
+            #[cfg(feature = "shaders")]
+            shader_paints: None,
+            #[cfg(feature = "shaders")]
+            animated_shaders: false,
         }
     }
 
@@ -1355,6 +1604,18 @@ impl<'a, 'b> Lowering<'a, 'b> {
     ) {
         self.local = local;
         self.projected = projected;
+    }
+
+    /// Lowers the surface onto a raster storing `space` (the surface's
+    /// storage space); a lowering not given one stores the linear space,
+    /// as a projective layer's local image does.
+    pub const fn storage_space(&mut self, space: cherenkov::BlendSpace) {
+        self.root_space = space;
+    }
+
+    /// The storage space of the level currently being lowered into.
+    fn current_space(&self) -> cherenkov::BlendSpace {
+        self.iso_spaces.last().copied().unwrap_or(self.root_space)
     }
 
     /// The layer the walk starts at.
@@ -1394,6 +1655,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
         tree: &SurfaceTree,
         caches: &mut FxHashMap<LayerId, ContentData>,
         images: &FxHashMap<u64, Arc<super::image::CpuImage>>,
+        text: &cherenkov::TextLayouts,
     ) -> Result<(), RenderError> {
         let mut lowerer = super::prepared::Lowerer {
             images,
@@ -1401,7 +1663,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
             bitmap_fonts: self.bitmap_fonts,
         };
         for content in caches.values_mut() {
-            self.commands_lowered += content.prepare(&mut lowerer)?;
+            self.commands_lowered += content.prepare(&mut lowerer, text)?.commands;
         }
         // The registry borrow must leave `self` for the planning walk.
         let mut filters = self.filters.take();
@@ -1410,6 +1672,8 @@ impl<'a, 'b> Lowering<'a, 'b> {
         });
         self.filters = filters;
         planned?;
+        let scratch = &mut *self.anchor_scratch;
+        scratch.hidden.resolve(&scratch.links);
         self.layer(self.start(tree), tree, caches)
     }
 
@@ -1439,19 +1703,31 @@ impl<'a, 'b> Lowering<'a, 'b> {
         surface: SurfaceId,
         parent: Affine,
         scopes: &mut Vec<LayerId>,
-        canvas: Option<LayerId>,
+        (canvas, space): (Option<LayerId>, cherenkov::BlendSpace),
     ) -> Result<(), RenderError> {
         let node = tree.layer(id);
         if self.projects(id, tree) {
-            // Its members plan in its own local lowering.
+            // Its members plan in its own local lowering; its image composes
+            // here, so the layers around it are walked.
+            self.anchor_scratch.hidden.keep();
             return Ok(());
         }
         self.plan_order += 1;
         let order = self.plan_order;
+        // A tree with no layer that shows nothing has none to plan.
+        let hiding = self.anchor_scratch.hidden.is_active();
+        if hiding {
+            // A local root's opacity and blend apply where its image composes.
+            let local_root = self.local.is_some_and(|(root, _)| root == id);
+            self.anchor_scratch
+                .hidden
+                .enter(id, !local_root && node.shows_nothing());
+        }
         if !self.anchor_scratch.refs.is_empty() && self.anchor_scratch.refs.contains(&id) {
             self.anchor_scratch
                 .pos
                 .insert(id, (canvas, order, scopes.last().copied()));
+            self.anchor_scratch.hidden.anchor(id);
         }
         let (transform, children) = self.placement(id, node, parent);
         if let Some(sample) = &node.backdrop {
@@ -1482,29 +1758,45 @@ impl<'a, 'b> Lowering<'a, 'b> {
                 transform,
                 prepared,
                 scopes.last().copied(),
+                filters,
             )?;
-            if prepared.spec.anchor_layer().is_some() {
+            let anchored = prepared.spec.anchor_layer().is_some();
+            if anchored {
                 self.anchor_scratch.members.push((g, canvas, order));
             }
+            let captures_here = !anchored && self.backdrops[&g].first == id;
+            self.anchor_scratch.hidden.member(g, captures_here);
         }
-        // A semantically isolating layer — filtered or blended — is its
-        // children's compositing canvas; other layers share their
-        // parent's.
-        let canvas = if node.filter.is_some() || node.blend != BlendMode::Normal {
-            Some(id)
-        } else {
-            canvas
-        };
+        // A semantically isolating layer — filtered, blended or in a
+        // space unlike its parent level's — is its children's compositing
+        // canvas; other layers share their parent's.
+        let own_space = node.blend_space.unwrap_or(space);
+        let canvas =
+            if node.filter.is_some() || node.blend != BlendMode::Normal || own_space != space {
+                Some(id)
+            } else {
+                canvas
+            };
         if node.filter.is_some() {
             scopes.push(id);
         }
         for child in &node.children {
             self.plan_layer(
-                *child, tree, groups, filters, surface, children, scopes, canvas,
+                *child,
+                tree,
+                groups,
+                filters,
+                surface,
+                children,
+                scopes,
+                (canvas, own_space),
             )?;
         }
         if node.filter.is_some() {
             scopes.pop();
+        }
+        if hiding {
+            self.anchor_scratch.hidden.leave(id);
         }
         Ok(())
     }
@@ -1520,6 +1812,10 @@ impl<'a, 'b> Lowering<'a, 'b> {
     /// `outer` member needs its clip's box as its field and rejects it.
     /// A path clip has no box: only a member that reads no distance may
     /// use one.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the walk threads the member's layer state and the filter registry"
+    )]
     fn plan_member(
         &mut self,
         id: LayerId,
@@ -1528,9 +1824,16 @@ impl<'a, 'b> Lowering<'a, 'b> {
         transform: Affine,
         prepared: &super::filter::PreparedBackdrop,
         scope: Option<LayerId>,
+        registry: &Registry,
     ) -> Result<(), RenderError> {
         let g = sample.group().raw();
         let outer = sample.outer_extent().get();
+        let emission = sample.member_emission();
+        if !emission.into_iter().all(f32::is_finite) {
+            return Err(RenderError::Render(
+                "backdrop emission has a non-finite entry".into(),
+            ));
+        }
         let spec = prepared.spec;
         let field_member = spec.union_field().is_some() || outer > 0.0;
         let (field, effect, reach) = match box_form(clip) {
@@ -1556,7 +1859,13 @@ impl<'a, 'b> Lowering<'a, 'b> {
                         clip_box.ok_or(RenderError::Unsupported(names::BACKDROP_EFFECT_SDF_PATH))
                     })
                     .transpose()?;
-                let (effect, reach) = member_effect(sample.effect(), clip_box)?;
+                let (effect, reach) = member_effect(
+                    sample,
+                    clip_box,
+                    registry,
+                    transform,
+                    clip_device_bounds(transform, clip),
+                )?;
                 (field, Some(effect), reach)
             }
         };
@@ -1579,6 +1888,8 @@ impl<'a, 'b> Lowering<'a, 'b> {
                 reach,
                 field,
                 outer,
+                #[cfg(feature = "shaders")]
+                emission,
                 ord,
                 scope,
                 effect,
@@ -1614,10 +1925,14 @@ impl<'a, 'b> Lowering<'a, 'b> {
         filters: &mut Registry,
     ) -> Result<(), RenderError> {
         let mut groups = FxHashMap::default();
-        self.anchor_scratch.clear();
+        debug_assert!(
+            self.anchor_scratch.refs.is_empty(),
+            "`Lowering::new` clears the scratch"
+        );
         self.anchor_scratch
             .refs
             .extend(filters.backdrop_anchors(surface));
+        self.anchor_scratch.hidden.begin(tree.has_hidden_layers());
         self.backdrops.clear();
         self.scope_aprons.clear();
         self.plan_order = 0;
@@ -1630,7 +1945,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
             surface,
             Affine::IDENTITY,
             &mut Vec::new(),
-            None,
+            (None, self.root_space),
         )?;
         if self.backdrops.is_empty() {
             return Ok(());
@@ -1666,7 +1981,12 @@ impl<'a, 'b> Lowering<'a, 'b> {
                 if let std::collections::hash_map::Entry::Vacant(e) = aprons.entry(scope) {
                     let node = tree.layer(scope);
                     let filter = node.filter.expect("a scope is a filtered layer");
-                    let (_, _, footprint) = filters.prepare(filter, self.frame, (self.width, h))?;
+                    let (_, _, footprint) = filters.prepare(
+                        filter,
+                        self.frame,
+                        (self.width, h),
+                        filtrate_core::IDENTITY_AFFINE,
+                    )?;
                     if !footprint.is_finite() || footprint < 0.0 {
                         return Err(RenderError::Render(format!(
                             "filter {} has invalid CPU footprint {footprint}",
@@ -1833,7 +2153,11 @@ impl<'a, 'b> Lowering<'a, 'b> {
                     .inflate(member.reach + pad, member.reach + pad),
             );
             if union_spec.is_some() {
-                members.push(member.field.expect("union members carry clip boxes"));
+                members.push(UnionMember {
+                    clip: member.field.expect("union members carry clip boxes"),
+                    #[cfg(feature = "shaders")]
+                    emission: member.emission,
+                });
             }
         }
         plan.union = union;
@@ -1908,7 +2232,11 @@ impl<'a, 'b> Lowering<'a, 'b> {
             (
                 ancestors.cloned(),
                 Some(UnionSample {
-                    members: Arc::from([entry.field.expect("outer members carry clip boxes")]),
+                    members: Arc::from([UnionMember {
+                        clip: entry.field.expect("outer members carry clip boxes"),
+                        #[cfg(feature = "shaders")]
+                        emission: entry.emission,
+                    }]),
                     k: 0.0,
                     ord: 0,
                     outer: entry.outer,
@@ -2004,23 +2332,13 @@ impl<'a, 'b> Lowering<'a, 'b> {
     ) -> Result<(), RenderError> {
         let saved = std::mem::replace(&mut self.clip, inner_clip);
         // A backdrop capture looks through a level exactly when it is
-        // `Normal`-blended in the linear space: pass-through and
-        // `opacity < 1` levels alike. A non-linear-space isolate changes
+        // `Normal`-blended in the space it composites into: pass-through
+        // and `opacity < 1` levels alike. A cross-space isolate changes
         // pixels even when fully transparent and normally blended: it
-        // stays semantic.
-        let looked_through =
-            blend.0 == BlendMode::Normal && blend.1 == cherenkov::BlendSpace::Linear;
-        // A level that composites in isolation — semantic or translucent —
-        // keeps its declared space for members to composite in; a
-        // pass-through level shares the space it merges back into.
-        let space = if opacity >= 1.0 && looked_through {
-            self.iso_spaces
-                .last()
-                .copied()
-                .unwrap_or(cherenkov::BlendSpace::Linear)
-        } else {
-            blend.1
-        };
+        // stays semantic. Every level stores the space its members
+        // composite in, `blend.1` — the caller's resolved space.
+        let looked_through = blend.0 == BlendMode::Normal && blend.1 == self.current_space();
+        let space = blend.1;
         self.iso_kinds.push(looked_through);
         self.iso_spaces.push(space);
         self.items.push(Item::PushIsolate { space });
@@ -2036,9 +2354,26 @@ impl<'a, 'b> Lowering<'a, 'b> {
         result
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "filtrate filter transforms are f32"
+    )]
+    fn layer_filter_transform(space: cherenkov::FilterSpace, transform: Affine) -> [f32; 6] {
+        match space {
+            cherenkov::FilterSpace::Device => filtrate_core::IDENTITY_AFFINE,
+            cherenkov::FilterSpace::Local => transform.as_coeffs().map(|c| c as f32),
+            other => unreachable!("unsupported FilterSpace variant: {other:?}"),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the filter isolation carries its id, coordinate frame, style, clip and body"
+    )]
     fn filter_isolate(
         &mut self,
         id: cherenkov::FilterId,
+        transform: [f32; 6],
         opacity: f32,
         blend: (BlendMode, cherenkov::BlendSpace),
         clip: Option<ClipRef>,
@@ -2049,7 +2384,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
             .filters
             .as_deref_mut()
             .ok_or_else(|| RenderError::Render(format!("unregistered filter {}", id.raw())))?
-            .prepare(id, self.frame, (self.width, self.height))?;
+            .prepare(id, self.frame, (self.width, self.height), transform)?;
         if !footprint.is_finite() || footprint < 0.0 {
             return Err(RenderError::Render(format!(
                 "filter {} has invalid CPU footprint {footprint}",
@@ -2106,6 +2441,162 @@ impl<'a, 'b> Lowering<'a, 'b> {
         result
     }
 
+    #[cfg(feature = "shaders")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one content-effect layer's context, matching layer_inner"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one isolated content-effect pass: validate, bound, isolate inner content, push pop"
+    )]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        clippy::cast_precision_loss,
+        reason = "bounded device coordinates and finite non-negative reach fit integer/f32 bounds"
+    )]
+    fn content_effect_isolate(
+        &mut self,
+        id: LayerId,
+        node: &cherenkov::LayerNode,
+        tree: &SurfaceTree,
+        caches: &mut FxHashMap<LayerId, ContentData>,
+        effect: &cherenkov::ContentShaderEffect,
+        transform: Affine,
+        content_space: Affine,
+        backdrop: Option<u64>,
+        outer: Option<&ClipRef>,
+        opacity: f32,
+        blend: (BlendMode, cherenkov::BlendSpace),
+    ) -> Result<(), RenderError> {
+        if effect.uniforms.len() > PARAM_SLOTS
+            || !effect.uniforms.iter().all(|v| v.is_finite())
+            || !(effect.reach().is_finite() && effect.reach() >= 0.0)
+        {
+            return Err(RenderError::Render(
+                "content shader effect needs at most 64 finite uniforms and a finite non-negative reach"
+                    .into(),
+            ));
+        }
+        let program = self
+            .filters
+            .as_deref()
+            .and_then(|f| f.content_shader(effect.shader))
+            .cloned()
+            .ok_or_else(|| {
+                RenderError::Render(format!(
+                    "content shader {:?} is not registered",
+                    effect.shader
+                ))
+            })?;
+        let Some(clip_shape) = node.clip.as_ref() else {
+            return Err(RenderError::Unsupported(names::CONTENT_EFFECT_SDF_PATH));
+        };
+        let box_clip = match box_form(clip_shape) {
+            BoxForm::Empty => return Ok(()),
+            BoxForm::Box { extra, shape } => BoxClip::new(extra, shape, transform),
+            BoxForm::Path => {
+                return Err(RenderError::Unsupported(names::CONTENT_EFFECT_SDF_PATH));
+            }
+        };
+        if transform.determinant().abs() < 1e-12 || !transform.is_finite() {
+            return Err(RenderError::Render(
+                "a content effect layer's transform is not invertible".into(),
+            ));
+        }
+        let member_bounds = clip_device_bounds(transform, clip_shape);
+        let bounds = IRect {
+            x0: (member_bounds.x0.floor() as i32 - 1).clamp(0, self.width as i32),
+            y0: (member_bounds.y0.floor() as i32 - 1).clamp(0, self.height as i32),
+            x1: (member_bounds.x1.ceil() as i32 + 1).clamp(0, self.width as i32),
+            y1: (member_bounds.y1.ceil() as i32 + 1).clamp(0, self.height as i32),
+        };
+        if bounds.is_empty() {
+            return Ok(());
+        }
+        let mut params = [0.0; PARAM_SLOTS];
+        params[..effect.uniforms.len()].copy_from_slice(&effect.uniforms);
+        let local = transform.inverse().as_coeffs().map(|v| v as f32);
+        let size = [member_bounds.width() as f32, member_bounds.height() as f32];
+        let reach_apron = if effect.reach() >= self.height as f32 {
+            self.height
+        } else {
+            effect.reach().ceil() as usize + 1
+        };
+        let apron = self
+            .scope_aprons
+            .get(&id)
+            .copied()
+            .unwrap_or(0)
+            .max(reach_apron);
+        let run = ContentEffectRun {
+            program,
+            params: Arc::new(params),
+            clip: Arc::new(box_clip),
+            bounds,
+            local,
+            size,
+            scale: effect.recording_scale().get(),
+        };
+        self.with_clip(Some(clip_shape), |s| {
+            if let Some(gid) = backdrop {
+                s.emit_backdrop_sample(gid, id, outer);
+            }
+            let composite_clip = s.clip.clone();
+            let push = s.items.len();
+            s.items.push(Item::PushContentEffect {
+                end: 0,
+                apron,
+                space: blend.1,
+            });
+            let saved_kinds = take(&mut s.iso_kinds);
+            let saved_spaces = replace(&mut s.iso_spaces, vec![blend.1]);
+            let saved_clip = s.clip.take();
+            s.transform = transform;
+            let inner_result = s.with_clip(Some(clip_shape), |s| {
+                s.transform = content_space;
+                if let Some(filter) = node.filter {
+                    let inner_clip = s.clip.clone();
+                    s.filter_isolate(
+                        filter,
+                        Self::layer_filter_transform(node.filter_space, transform),
+                        1.0,
+                        (BlendMode::Normal, blend.1),
+                        inner_clip,
+                        |s| s.layer_items(id, node, tree, caches),
+                        Some(id),
+                    )
+                } else {
+                    s.layer_items(id, node, tree, caches)
+                }
+            });
+            s.clip = saved_clip;
+            s.iso_kinds = saved_kinds;
+            s.iso_spaces = saved_spaces;
+            inner_result?;
+            let end = u32::try_from(s.items.len()).map_err(|_| {
+                RenderError::Render(format!(
+                    "content effect {:?} scope is too large",
+                    effect.shader
+                ))
+            })?;
+            s.items[push] = Item::PushContentEffect {
+                end,
+                apron,
+                space: blend.1,
+            };
+            s.items.push(Item::PopContentEffect {
+                effect: Box::new(run),
+                opacity,
+                blend,
+                clip: composite_clip,
+            });
+            Ok(())
+        })
+    }
+
     /// A layer: push its transform, then clip, then isolate for opacity,
     /// then content followed by children. The clip applies in `transform`
     /// space; content and children draw in `content_transform` space,
@@ -2119,7 +2610,13 @@ impl<'a, 'b> Lowering<'a, 'b> {
         let start = self.items.len();
         let start_row = self.damage_rows.len();
         let parent_damage = self.content_damage.replace(start_row..start_row);
-        let result = self.layer_inner(id, tree, caches);
+        // A layer that shows nothing draws nothing beneath it, and no
+        // capture point a drawn member reads lies beneath it.
+        let result = if self.anchor_scratch.hidden.skips(id) {
+            Ok(())
+        } else {
+            self.layer_inner(id, tree, caches)
+        };
         let changed_rows = std::mem::replace(&mut self.content_damage, parent_damage);
         if self.local.is_none() {
             self.damage_layers.push(super::damage::Layer {
@@ -2139,6 +2636,10 @@ impl<'a, 'b> Lowering<'a, 'b> {
         result
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single layer walk dispatching projection, backdrop, content effect, filter, and isolation"
+    )]
     fn layer_inner(
         &mut self,
         id: LayerId,
@@ -2150,24 +2651,36 @@ impl<'a, 'b> Lowering<'a, 'b> {
             return self.projected_layer(id, node);
         }
         let local_root = self.local.is_some_and(|(root, _)| root == id);
+        // The space the layer's subtree composites in: its declared one,
+        // else the enclosing level's.
+        let parent_space = self.current_space();
         let (opacity, blend) = if local_root {
             // Outer opacity and blend apply when the image composes.
-            (1.0, BlendMode::Normal)
+            (1.0, (BlendMode::Normal, parent_space))
         } else {
-            (node.opacity, node.blend)
+            (
+                node.opacity,
+                (node.blend, node.blend_space.unwrap_or(parent_space)),
+            )
         };
         let backdrop = node.backdrop.as_ref().map(|sample| sample.group().raw());
         let saved = self.transform;
+        let saved_exact = self.exact_transform;
         let saved_animating = self.animating;
         if !local_root {
             self.animating |= node.animating();
         }
-        let (transform, mut content_space) = self.placement(id, node, saved);
+        let (exact_transform, exact_content_space) = self.placement(id, node, saved_exact);
+        self.exact_transform = exact_content_space;
+        let (transform, content_space) = if self.animating {
+            (
+                cherenkov::snap_animating(exact_transform),
+                cherenkov::snap_animating(exact_content_space),
+            )
+        } else {
+            (exact_transform, exact_content_space)
+        };
         self.transform = transform;
-        if self.animating {
-            self.transform = cherenkov::snap_animating(self.transform);
-            content_space = cherenkov::snap_animating(content_space);
-        }
         // An anchor's groups capture beneath it, before its own content
         // and children.
         self.emit_anchor_captures(id);
@@ -2175,16 +2688,41 @@ impl<'a, 'b> Lowering<'a, 'b> {
             self.emit_capture(gid, id);
         }
         let outer = self.clip.clone();
+        if let Some(content_effect) = &node.content_effect {
+            #[cfg(feature = "shaders")]
+            let result = self.content_effect_isolate(
+                id,
+                node,
+                tree,
+                caches,
+                content_effect,
+                transform,
+                content_space,
+                backdrop,
+                outer.as_ref(),
+                opacity,
+                blend,
+            );
+            #[cfg(not(feature = "shaders"))]
+            let result = {
+                let _ = content_effect;
+                Err(RenderError::Unsupported(names::CONTENT_SHADER))
+            };
+            self.transform = saved;
+            self.exact_transform = saved_exact;
+            self.animating = saved_animating;
+            return result;
+        }
         // A filtered member composites as a whole — its sample and its
-        // filtered content — with the member's opacity and blend. When
-        // neither is a no-op an outer member scope composites at
-        // (opacity, blend) under `composite_clip` below; the sample draws
-        // into it at full strength under the member clip, outside the
-        // filter, beside a nested filter scope at opacity 1, `Normal`
-        // blend over the items.
-        let member_scope = backdrop
-            .zip(node.filter)
-            .filter(|_| opacity < 1.0 || blend != BlendMode::Normal);
+        // filtered content — with the member's opacity, blend and blend
+        // space. When the composite is not a no-op an outer member scope
+        // composites at (opacity, blend) under `composite_clip` below; the
+        // sample draws into it at full strength under the member clip,
+        // outside the filter, beside a nested filter scope at opacity 1,
+        // `Normal` blend over the items in the member's space.
+        let isolates_composite =
+            opacity < 1.0 || blend.0 != BlendMode::Normal || blend.1 != parent_space;
+        let member_scope = backdrop.zip(node.filter).filter(|_| isolates_composite);
         let result = self.with_clip(node.clip.as_ref(), |s| {
             s.transform = content_space;
             // The composite's clip: for destructive operators the
@@ -2193,30 +2731,27 @@ impl<'a, 'b> Lowering<'a, 'b> {
             // transparent source leaves the destination unchanged, so
             // the clip in force before the layer's own clip suffices —
             // the layer clip's coverage is already on the content.
-            let composite_clip = if crate::render::blend::is_destructive(blend) {
+            let composite_clip = if blend.0.is_destructive() {
                 s.clip.clone()
             } else {
                 outer.clone()
             };
             match member_scope {
-                Some((gid, filter)) => s.isolate(
-                    opacity,
-                    (blend, cherenkov::BlendSpace::Linear),
-                    s.clip.clone(),
-                    composite_clip,
-                    |s| {
+                Some((gid, filter)) => {
+                    s.isolate(opacity, blend, s.clip.clone(), composite_clip, |s| {
                         s.emit_backdrop_sample(gid, id, outer.as_ref());
                         let clip = s.clip.clone();
                         s.filter_isolate(
                             filter,
+                            Self::layer_filter_transform(node.filter_space, transform),
                             1.0,
-                            (BlendMode::Normal, cherenkov::BlendSpace::Linear),
+                            (BlendMode::Normal, blend.1),
                             clip,
                             |s| s.layer_items(id, node, tree, caches),
                             Some(id),
                         )
-                    },
-                ),
+                    })
+                }
                 None => {
                     if let Some(filter) = node.filter {
                         // Opaque `Normal`-blended member (or no member at all):
@@ -2228,14 +2763,14 @@ impl<'a, 'b> Lowering<'a, 'b> {
                         let clip = s.clip.clone();
                         s.filter_isolate(
                             filter,
+                            Self::layer_filter_transform(node.filter_space, transform),
                             opacity,
-                            (blend, cherenkov::BlendSpace::Linear),
+                            blend,
                             clip,
                             |s| s.layer_items(id, node, tree, caches),
                             Some(id),
                         )
-                    } else if opacity < 1.0
-                        || blend != BlendMode::Normal
+                    } else if isolates_composite
                         // The root already renders into the surface target, and a
                         // local root into its image.
                         || (id != s.start(tree) && node.blends_within())
@@ -2243,18 +2778,12 @@ impl<'a, 'b> Lowering<'a, 'b> {
                         // An unfiltered member's sample is its plane's
                         // bottom-most content: the level's opacity and blend
                         // apply to it exactly as to the member's items, once.
-                        s.isolate(
-                            opacity,
-                            (blend, cherenkov::BlendSpace::Linear),
-                            s.clip.clone(),
-                            composite_clip,
-                            |s| {
-                                if let Some(gid) = backdrop {
-                                    s.emit_backdrop_sample(gid, id, outer.as_ref());
-                                }
-                                s.layer_items(id, node, tree, caches)
-                            },
-                        )
+                        s.isolate(opacity, blend, s.clip.clone(), composite_clip, |s| {
+                            if let Some(gid) = backdrop {
+                                s.emit_backdrop_sample(gid, id, outer.as_ref());
+                            }
+                            s.layer_items(id, node, tree, caches)
+                        })
                     } else {
                         if let Some(gid) = backdrop {
                             // Nothing isolates: the member's content plane is
@@ -2267,6 +2796,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
             }
         });
         self.transform = saved;
+        self.exact_transform = saved_exact;
         self.animating = saved_animating;
         result
     }
@@ -2301,6 +2831,10 @@ impl<'a, 'b> Lowering<'a, 'b> {
 
     /// Pushes group `gid`'s capture item at the current position.
     fn push_capture(&mut self, gid: u64) {
+        // A group no drawn member samples is not captured.
+        if !self.anchor_scratch.hidden.captures(gid) {
+            return;
+        }
         if let Some(plan) = self.backdrops.get(&gid)
             && plan.region.x0 < plan.region.x1
             && plan.region.y0 < plan.region.y1
@@ -2317,6 +2851,8 @@ impl<'a, 'b> Lowering<'a, 'b> {
                 group: gid,
                 scale: spec.scale(),
                 levels: spec.levels().get(),
+                pyramid: spec.capture_pyramid(),
+                space: spec.member_blend_space(),
                 region,
                 union: IRect {
                     x0: 0,
@@ -2359,13 +2895,22 @@ impl<'a, 'b> Lowering<'a, 'b> {
         id: LayerId,
         node: &cherenkov::LayerNode,
     ) -> Result<(), RenderError> {
+        // The local image is reconstructed in the linear working space;
+        // a projective layer composites in no other.
+        if node.blend_space == Some(cherenkov::BlendSpace::SrgbEncoded) {
+            return Err(RenderError::Unsupported(names::PROJECTIVE_BLEND_SPACE));
+        }
         let Some(placed) = self.projected.get(&id).cloned() else {
             // No area this frame: behind the viewer, edge-on or off the
             // raster.
             return Ok(());
         };
         let outer = self.clip.clone();
-        if node.blend == BlendMode::Normal {
+        // Over a linear level the image composites straight into it;
+        // over an encoded one it is a linear island, isolated and
+        // composited across the spaces below.
+        if node.blend == BlendMode::Normal && self.current_space() == cherenkov::BlendSpace::Linear
+        {
             self.items.push(Item::Project(Box::new(ProjectItem {
                 placed,
                 opacity: node.opacity,
@@ -2373,7 +2918,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
             })));
             return Ok(());
         }
-        let composite_clip = if crate::render::blend::is_destructive(node.blend) {
+        let composite_clip = if node.blend.is_destructive() {
             let clip = node
                 .clip
                 .as_ref()
@@ -2418,6 +2963,68 @@ impl<'a, 'b> Lowering<'a, 'b> {
         )
     }
 
+    /// Precompiles uncached `Op::Fill` and `Op::Stroke` geometry for one layer
+    /// in parallel across `self.pool`. Returns empty when the pool has one
+    /// worker or fewer than two uncached geometry ops exist, adding zero
+    /// overhead on single-threaded and cache-hit frames.
+    fn precompile_geometry(&self, ops: &[Op], emissions: &[Realization<Emission>]) -> Precompiled {
+        use rayon::prelude::*;
+        if self.pool.current_num_threads() <= 1 || ops.len() < 2 {
+            return Precompiled::default();
+        }
+        let layer_transform = self.transform;
+        let mut jobs: Vec<usize> = Vec::new();
+        for (i, (op, cache)) in ops.iter().zip(emissions).enumerate() {
+            if !matches!(op, Op::Fill { .. } | Op::Stroke { .. }) {
+                continue;
+            }
+            if cache.valid
+                && let Some(Emission::Draw(data)) = &cache.data
+            {
+                if self.placement_matches(data) {
+                    continue;
+                }
+                if matches!(data.output.as_slice(), [Item::Draw { .. }])
+                    && same_linear(data.transform, layer_transform)
+                    && !matches!(data.clip.as_deref(), Some(ClipMask::Geometry { .. }))
+                {
+                    continue;
+                }
+            }
+            jobs.push(i);
+        }
+        if jobs.len() < 2 {
+            return Precompiled::default();
+        }
+        let geometry = &*self.geometry;
+        let entries: Vec<(usize, Option<Resolved>)> = self.pool.install(|| {
+            jobs.par_iter()
+                .map_init(EdgeScratch::default, |scratch, &idx| {
+                    let resolved = match &ops[idx] {
+                        Op::Fill { local, shape, .. } => {
+                            let transform = layer_transform * *local;
+                            let frame = Frame::new(shape, None, transform);
+                            compile_fill(geometry, scratch, shape, transform, &frame)
+                        }
+                        Op::Stroke {
+                            local,
+                            shape,
+                            stroke,
+                            ..
+                        } => {
+                            let transform = layer_transform * *local;
+                            let frame = Frame::new(shape, Some(stroke), transform);
+                            compile_stroke(geometry, scratch, shape, stroke, transform, &frame)
+                        }
+                        _ => unreachable!("precompile_geometry collects only Fill and Stroke ops"),
+                    };
+                    (idx, resolved)
+                })
+                .collect()
+        });
+        Precompiled { entries, cursor: 0 }
+    }
+
     /// Content first, then children — the engine's layer ordering.
     fn layer_items(
         &mut self,
@@ -2428,7 +3035,8 @@ impl<'a, 'b> Lowering<'a, 'b> {
     ) -> Result<(), RenderError> {
         if let Some(content) = caches.get_mut(&id) {
             let (ops, emissions) = content.prepared();
-            let changed = self.ops(ops, emissions, 0, ops.len())?;
+            let mut precompiled = self.precompile_geometry(ops, emissions);
+            let changed = self.ops(ops, emissions, 0, ops.len(), &mut precompiled)?;
             self.layers_composed += u32::from(changed);
         }
         for child in &node.children {
@@ -2444,6 +3052,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
         emissions: &mut [Realization<Emission>],
         mut i: usize,
         end: usize,
+        precompiled: &mut Precompiled,
     ) -> Result<bool, RenderError> {
         let mut changed = false;
         while i < end {
@@ -2460,7 +3069,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
                     self.transform = saved;
                     if let Some(clip) = clip {
                         let outer = self.clip.replace(clip);
-                        changed |= self.ops(ops, emissions, i + 1, *end as usize)?;
+                        changed |= self.ops(ops, emissions, i + 1, *end as usize, precompiled)?;
                         self.clip = outer;
                     }
                     self.transform = saved;
@@ -2478,28 +3087,31 @@ impl<'a, 'b> Lowering<'a, 'b> {
                     }
                     emissions[i].valid = true;
                     let clip = self.clip.clone();
+                    let space = space.unwrap_or(self.current_space());
                     if let Some(filter) = filter {
                         self.filter_isolate(
                             *filter,
+                            filtrate_core::IDENTITY_AFFINE,
                             *opacity,
-                            (*blend, *space),
+                            (*blend, space),
                             clip,
                             |s| {
-                                changed |= s.ops(ops, emissions, i + 1, *end as usize)?;
+                                changed |=
+                                    s.ops(ops, emissions, i + 1, *end as usize, precompiled)?;
                                 Ok(())
                             },
                             None,
                         )?;
                     } else {
-                        self.isolate(*opacity, (*blend, *space), clip.clone(), clip, |s| {
-                            changed |= s.ops(ops, emissions, i + 1, *end as usize)?;
+                        self.isolate(*opacity, (*blend, space), clip.clone(), clip, |s| {
+                            changed |= s.ops(ops, emissions, i + 1, *end as usize, precompiled)?;
                             Ok(())
                         })?;
                     }
                     i = *end as usize;
                 }
                 Op::End => unreachable!("paired scope consumes its end"),
-                op => changed |= self.leaf(op, &mut emissions[i])?,
+                op => changed |= self.leaf(op, &mut emissions[i], precompiled.take(i))?,
             }
             i += 1;
         }
@@ -2540,7 +3152,12 @@ impl<'a, 'b> Lowering<'a, 'b> {
     /// changes. A fill or stroke whose new placement keeps the linear part
     /// — a translation, a new clip or surface size — keeps its frame
     /// geometry and is only placed again.
-    fn leaf(&mut self, op: &Op, cache: &mut Realization<Emission>) -> Result<bool, RenderError> {
+    fn leaf(
+        &mut self,
+        op: &Op,
+        cache: &mut Realization<Emission>,
+        precompiled: GeometryInput,
+    ) -> Result<bool, RenderError> {
         if cache.valid
             && let Some(Emission::Draw(data)) = &cache.data
             && self.placement_matches(data)
@@ -2567,15 +3184,15 @@ impl<'a, 'b> Lowering<'a, 'b> {
                             && same_linear(data.transform, self.transform)
                             && !matches!(data.clip.as_deref(), Some(ClipMask::Geometry { .. })) =>
                     {
-                        Some(Resolved {
+                        GeometryInput::Ready(Some(Resolved {
                             edges: edges.clone(),
-                        })
+                        }))
                     }
-                    _ => None,
+                    _ => precompiled,
                 };
                 (data.output, carried)
             }
-            None => (Vec::new(), None),
+            None => (Vec::new(), precompiled),
             Some(Emission::Clip(_)) => unreachable!("structural changes replace the cache layout"),
         };
         items.clear();
@@ -2599,9 +3216,23 @@ impl<'a, 'b> Lowering<'a, 'b> {
         compose.height = self.height;
         compose.transform = self.transform;
         compose.clip = self.clip.clone();
+        #[cfg(feature = "shaders")]
+        {
+            compose.shader_paints = self.shader_paints.as_deref_mut();
+        }
         compose.realize(op, carried)?;
         self.glyphs.append(&mut compose.glyphs);
         self.glyphs_rasterized += compose.glyphs_rasterized;
+        // An animated shader paint renders again next frame: its emission
+        // is never reused.
+        #[cfg(feature = "shaders")]
+        let reusable = !compose.animated_shaders;
+        #[cfg(not(feature = "shaders"))]
+        let reusable = true;
+        #[cfg(feature = "shaders")]
+        {
+            self.animated_shaders |= compose.animated_shaders;
+        }
         self.items.extend_from_slice(&items);
         super::damage::record_rows(
             &mut self.damage_rows,
@@ -2610,14 +3241,15 @@ impl<'a, 'b> Lowering<'a, 'b> {
             self.height,
         );
         cache.data = Some(Emission::Draw(self.device_data(items)));
-        cache.valid = true;
+        cache.valid = reusable;
         Ok(true)
     }
 
-    /// Realizes `op` under the current placement. `carried` is the frame
-    /// geometry of a fill's or stroke's previous realization under the
-    /// same linear part, placed instead of flattening again.
-    fn realize(&mut self, op: &Op, carried: Option<Resolved>) -> Result<(), RenderError> {
+    /// Realizes `op` under the current placement. `carried` is pre-resolved
+    /// frame geometry (carried from a previous realization under the same
+    /// linear part or precompiled in parallel), placed instead of flattening
+    /// again.
+    fn realize(&mut self, op: &Op, carried: GeometryInput) -> Result<(), RenderError> {
         match op {
             Op::Fill {
                 local,
@@ -2625,6 +3257,10 @@ impl<'a, 'b> Lowering<'a, 'b> {
                 paint,
             } => {
                 self.transform *= *local;
+                #[cfg(feature = "shaders")]
+                let shaded = self.shaded(paint, || shape.bounds())?;
+                #[cfg(feature = "shaders")]
+                let paint = &*shaded;
                 self.fill(shape, paint, carried);
                 Ok(())
             }
@@ -2635,6 +3271,15 @@ impl<'a, 'b> Lowering<'a, 'b> {
                 paint,
             } => {
                 self.transform *= *local;
+                // The GPU backend's stroke bounds: the shape's, grown by
+                // half the stroke width.
+                #[cfg(feature = "shaders")]
+                let shaded = {
+                    let half = stroke.width / 2.0;
+                    self.shaded(paint, || shape.bounds().inflate(half, half))?
+                };
+                #[cfg(feature = "shaders")]
+                let paint = &*shaded;
                 self.stroke(shape, stroke, paint, carried);
                 Ok(())
             }
@@ -2664,22 +3309,67 @@ impl<'a, 'b> Lowering<'a, 'b> {
         }
     }
 
+    /// `paint` with its shader leaf rendered for a draw over shape-local
+    /// `bounds` under the current transform, through the registered
+    /// shader paints ([`PaintData::render_shaders`]). `bounds` runs only
+    /// for a paint with a shader: a path's bounding box costs a pass over
+    /// its segments, which a plain paint never needs.
+    #[cfg(feature = "shaders")]
+    fn shaded<'p>(
+        &mut self,
+        paint: &'p PaintData,
+        bounds: impl FnOnce() -> Rect,
+    ) -> Result<std::borrow::Cow<'p, PaintData>, RenderError> {
+        if !paint.has_shader() {
+            return Ok(std::borrow::Cow::Borrowed(paint));
+        }
+        let bounds = bounds();
+        let paints = self
+            .shader_paints
+            .as_deref_mut()
+            .ok_or(RenderError::Unsupported(names::SHADER))?;
+        let pool = self.pool;
+        let mut any_animated = false;
+        let rendered = paint.render_shaders(bounds, self.transform, &mut |leaf, size| {
+            let (image, animated) = paints.image(leaf.shader, &leaf.uniforms, size, pool)?;
+            any_animated |= animated;
+            Ok(image)
+        })?;
+        self.animated_shaders |= any_animated;
+        Ok(rendered.map_or(std::borrow::Cow::Borrowed(paint), std::borrow::Cow::Owned))
+    }
+
+    /// `paint` for a glyph run: a shader leaf covers the run's ink boxes,
+    /// as on the GPU backend ([`super::glyph::ink_bounds`]).
+    #[cfg(feature = "shaders")]
+    fn shaded_glyphs<'p>(
+        &mut self,
+        run: &GlyphRun,
+        paint: &'p PaintData,
+    ) -> Result<std::borrow::Cow<'p, PaintData>, RenderError> {
+        if !paint.has_shader() {
+            return Ok(std::borrow::Cow::Borrowed(paint));
+        }
+        let font = self
+            .fonts
+            .get(&run.font.raw())
+            .ok_or_else(|| RenderError::Font(format!("unregistered font {:?}", run.font)))?;
+        // A run without ink draws nothing: any bounds do.
+        let bounds = super::glyph::ink_bounds(&font.data, run, self.transform)?.unwrap_or_default();
+        self.shaded(paint, || bounds)
+    }
+
     /// `Fill`: a flattened polygon of edges in the shape's frame, placed in
     /// device space. `carried` replaces flattening and resolving.
-    fn fill(&mut self, shape: &ShapeData, paint: &PaintData, carried: Option<Resolved>) {
+    fn fill(&mut self, shape: &ShapeData, paint: &PaintData, carried: GeometryInput) {
         let transform = self.transform;
         let frame = Frame::new(shape, None, transform);
-        let resolved = carried.or_else(|| {
-            self.geometry
-                .resolve(shape, None, transform, self.edge_scratch, || {
-                    let tol_u = FLATTEN_TOL / transform.spectral_norm().max(1e-12);
-                    let (path, rule) = shape_outline(shape, tol_u)?;
-                    Some((
-                        flatten_edges(frame.map(frame.anchored(path)), FLATTEN_TOL),
-                        rule,
-                    ))
-                })
-        });
+        let resolved = match carried {
+            GeometryInput::Ready(resolved) => resolved,
+            GeometryInput::Compile => {
+                compile_fill(self.geometry, self.edge_scratch, shape, transform, &frame)
+            }
+        };
         self.place(&frame, resolved, paint, true, || {
             draw_boundary(shape, None, transform, &frame)
         });
@@ -2693,20 +3383,21 @@ impl<'a, 'b> Lowering<'a, 'b> {
         shape: &ShapeData,
         stroke: &kurbo::Stroke,
         paint: &PaintData,
-        carried: Option<Resolved>,
+        carried: GeometryInput,
     ) {
         let transform = self.transform;
         let frame = Frame::new(shape, Some(stroke), transform);
-        let resolved = carried.or_else(|| {
-            compile_stroke(
+        let resolved = match carried {
+            GeometryInput::Ready(resolved) => resolved,
+            GeometryInput::Compile => compile_stroke(
                 self.geometry,
                 self.edge_scratch,
                 shape,
                 stroke,
                 transform,
                 &frame,
-            )
-        });
+            ),
+        };
         self.place(&frame, resolved, paint, false, || {
             draw_boundary(shape, Some(stroke), transform, &frame)
         });
@@ -2915,7 +3606,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
                 rect.height() / f64::from(bitmap.image.height),
             );
         let paint = PaintData::bitmap(Arc::clone(&bitmap.image), image_transform);
-        self.fill(&ShapeData::Rect(rect), &paint, None);
+        self.fill(&ShapeData::Rect(rect), &paint, GeometryInput::Compile);
         Ok(())
     }
 
@@ -2931,6 +3622,10 @@ impl<'a, 'b> Lowering<'a, 'b> {
         if matches!(run.style, GlyphStyle::Stroke(_)) {
             return Err(RenderError::Unsupported(names::GLYPH_STROKE));
         }
+        #[cfg(feature = "shaders")]
+        let shaded = self.shaded_glyphs(run, paint)?;
+        #[cfg(feature = "shaders")]
+        let paint = &*shaded;
         let paint = paint.transformed(self.transform.inverse());
         let [a, b, c, d, ..] = self.transform.as_coeffs();
         let matrix = [a as f32, b as f32, c as f32, d as f32];
@@ -2980,12 +3675,10 @@ pub fn silhouette_bytes(content: &ContentData) -> u64 {
             data.output
                 .iter()
                 .filter_map(|item| {
-                    let Item::Silhouette { slot, .. } = item else {
+                    let Item::Silhouette { mask, .. } = item else {
                         return None;
                     };
-                    slot.get().map(|mask| {
-                        u64::try_from(mask.cov.capacity() * size_of::<f32>()).unwrap_or(u64::MAX)
-                    })
+                    Some(u64::try_from(mask.cov.capacity() * size_of::<f32>()).unwrap_or(u64::MAX))
                 })
                 .sum::<u64>()
         })
@@ -3067,7 +3760,9 @@ mod tests {
             &pool,
         );
         lowering.transform = transform;
-        lowering.leaf(op, cache).expect("realize");
+        lowering
+            .leaf(op, cache, super::GeometryInput::Compile)
+            .expect("realize");
         let Some(Emission::Draw(data)) = &cache.data else {
             unreachable!("a stroke realizes a draw");
         };
@@ -3219,10 +3914,9 @@ mod tests {
             items
         };
         let items = lower((512.0, 512.0));
-        let [Item::Silhouette { slot, .. }] = items.as_slice() else {
+        let [Item::Silhouette { mask, .. }] = items.as_slice() else {
             unreachable!("one silhouette");
         };
-        let mask = slot.get().expect("mask is set");
         let (left, top) = (i64::from(mask.left), i64::from(mask.top));
         let (w, h) = (i64::from(mask.w), i64::from(mask.h));
         assert!(left >= 0 && top >= 0 && left + w <= 1024 && top + h <= 1024);
@@ -3231,5 +3925,54 @@ mod tests {
         assert!(w <= 40 + pad && h <= 24 + pad, "{w} x {h}");
         assert_eq!(mask.cov.len(), mask.w as usize * mask.h as usize);
         assert!(lower((-200.0, 512.0)).is_empty());
+    }
+
+    #[test]
+    fn parallel_lowering_matches_single_threaded_output() {
+        let mut ops = Vec::new();
+        for i in 0..16 {
+            let offset = f64::from(i) * 3.25;
+            ops.push(Op::Fill {
+                local: Affine::translate((offset, offset * 0.5)),
+                shape: ShapeData::RoundedRect(kurbo::RoundedRect::new(2.0, 2.0, 24.0, 18.0, 4.0)),
+                paint: PaintData::Solid([0.2, 0.4, 0.8, 1.0]),
+            });
+            ops.push(zigzag(Vec2::new(offset, 10.0)));
+        }
+        let run_with = |threads: usize| -> Vec<Vec<[u64; 5]>> {
+            let (mut items, mut scratch) = (Vec::new(), AnchorScratch::default());
+            let (mut fonts, bitmap_fonts) = (FxHashMap::default(), FxHashMap::default());
+            let (mut bitmaps, mut geometry) = (BitmapCache::new(0), GeometryCache::default());
+            let mut edge_scratch = crate::render::tiles::EdgeScratch::default();
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("lowering test pool");
+            let mut emissions: Vec<Realization<Emission>> =
+                (0..ops.len()).map(|_| Realization::default()).collect();
+            let mut lowering = Lowering::new(
+                (&mut items, &mut scratch),
+                (256, 256),
+                None,
+                FrameId::new(0),
+                &mut fonts,
+                &bitmap_fonts,
+                (&mut bitmaps, &mut geometry, &mut edge_scratch),
+                cherenkov_simd::detect(),
+                &pool,
+            );
+            let mut precompiled = lowering.precompile_geometry(&ops, &emissions);
+            lowering
+                .ops(&ops, &mut emissions, 0, ops.len(), &mut precompiled)
+                .expect("ops");
+            items
+                .iter()
+                .map(|item| match item {
+                    Item::Draw { edges, .. } => bits(edges),
+                    _ => unreachable!("only fill/stroke draws emitted"),
+                })
+                .collect()
+        };
+        assert_eq!(run_with(1), run_with(4));
     }
 }

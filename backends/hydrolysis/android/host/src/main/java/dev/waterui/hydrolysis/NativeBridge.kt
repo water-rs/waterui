@@ -68,9 +68,32 @@ object NativeBridge {
      * [nativeBandAttached] / [nativeBandDetached] carry each band View's
      * `ImageReader` surface, and `onNativeBandLatch` shows a band's newest
      * image (water-rs/waterui#2225). 26 = the HWUI `DefineEffect` wire
-     * carries the overscroll stretch stage kind.
+     * carries the overscroll stretch stage kind. 27 = [nativeSetMetrics]
+     * carries the `ViewConfiguration` double-tap timeout and slop, and
+     * [nativeOnFrame] carries the vsync callback's expected presentation
+     * time in place of the advisory vsync timestamp. 28 = the HWUI
+     * painter's hosted GPU-content edge: [nativeHostedSurfaceAttached] /
+     * [nativeHostedSurfaceResized] / [nativeHostedSurfaceDestroyed] carry
+     * the `Surface` of each GPU content view's `TextureView`
+     * (water-rs/waterui#1812). 29 = the GPU video player's decoder-plane
+     * edge: [nativeVideoPlaneAttached] / [nativeVideoPlaneSurfaceDestroyed].
+     * 30 = asynchronous GPU initialization and frame-completion delivery.
+     * 31 = [nativeSetResumed] forwards `onResume`/`onPause` for mounted
+     * `AndroidContent` views, and `onNativeBandShow` carries the band's
+     * painted device-pixel rectangles (`[x, y, w, h, ...]`) so viewability
+     * tracks only painted regions.
+     * 32 = [nativeOnFrame] carries the active Choreographer frame timeline
+     * vsync ID (`hasVsyncId`, `vsyncId`) alongside `presentationNanos`.
+     * 33 = [nativeSetLocale] forwards the primary BCP 47 locale tag from
+     * `Configuration` at bind and on every `onConfigurationChanged`.
+     * 34 = [nativeSetMetrics] carries `ViewConfiguration.getLongPressTimeout()`.
+     * 35 = [nativeCreateSession] carries `reduceMotion` and [nativeSetReduceMotion]
+     * forwards live `Settings.Global.ANIMATOR_DURATION_SCALE` changes.
      */
-    private const val SCHEMA: Int = 26
+    private const val SCHEMA: Int = 36
+
+    /** Applies the pending GPU result on the UI thread. */
+    @JvmStatic external fun nativeCompleteFrame(session: Long)
 
     /** [nativeBackEvent] phase: a predictive gesture began. */
     const val BACK_STARTED: Int = 0
@@ -157,6 +180,7 @@ object NativeBridge {
         painter: SessionPainter?,
         uiThreadServices: Long,
         nightMode: Boolean,
+        reduceMotion: Boolean,
     ): Long
 
     @JvmStatic external fun nativeDestroySession(sessionPtr: Long)
@@ -167,6 +191,19 @@ object NativeBridge {
      * the colour-scheme signal only when the value moved.
      */
     @JvmStatic external fun nativeSetColorScheme(sessionPtr: Long, nightMode: Boolean)
+
+    /**
+     * The system `ANIMATOR_DURATION_SCALE == 0` preference — pushed on bind
+     * and whenever the global animator duration scale setting changes.
+     */
+    @JvmStatic external fun nativeSetReduceMotion(sessionPtr: Long, reduceMotion: Boolean)
+
+    /**
+     * The configuration's primary BCP 47 locale tag — pushed when a host view
+     * binds and on every `onConfigurationChanged`; the native side updates
+     * `waterui_locale::regional` only when the locale moved.
+     */
+    @JvmStatic external fun nativeSetLocale(sessionPtr: Long, localeTag: String)
 
     /**
      * The host bound (`true`) or unbound (`false`) its view — the session's
@@ -202,14 +239,29 @@ object NativeBridge {
         minFlingVelocityPx: Float,
         maxFlingVelocityPx: Float,
         scrollFriction: Float,
+        doubleTapTimeoutMs: Int,
+        doubleTapSlopPx: Float,
+        longPressTimeoutMs: Int,
     )
 
     /**
      * The frame transaction. Returns a bitmask: 1 = wants another vsync frame,
      * 2 = window requested close, 4 = a fallback deadline is available through
-     * [nativeFrameDeadlineInNanos].
+     * [nativeFrameDeadlineInNanos]. `hasPresentation` is set for a frame a
+     * vsync callback started, and `presentationNanos` is then its expected
+     * presentation time on the `System.nanoTime` clock; `hasVsyncId` and
+     * `vsyncId` carry the preferred frame timeline's `AVsyncId` for
+     * `ASurfaceTransaction_setFrameTimeline`. A delayed deadline frame has
+     * neither.
      */
-    @JvmStatic external fun nativeOnFrame(sessionPtr: Long, vsyncNanos: Long): Long
+    @JvmStatic
+    external fun nativeOnFrame(
+        sessionPtr: Long,
+        hasPresentation: Boolean,
+        presentationNanos: Long,
+        hasVsyncId: Boolean,
+        vsyncId: Long,
+    ): Long
 
     @JvmStatic external fun nativeFrameDeadlineInNanos(sessionPtr: Long): Long
 
@@ -266,6 +318,12 @@ object NativeBridge {
      * pump's hidden flag together with the surface's attach/detach.
      */
     @JvmStatic external fun nativeSetVisible(sessionPtr: Long, visible: Boolean)
+
+    /**
+     * The Activity's resumed state (`onResume`/`onPause`) — forwarded to
+     * mounted `AndroidContent` views.
+     */
+    @JvmStatic external fun nativeSetResumed(sessionPtr: Long, resumed: Boolean)
 
     /**
      * Continuous work and touch demand, combined with the engine's content
@@ -368,5 +426,36 @@ object NativeBridge {
 
     /** Platform-view placement frame set, or null when unchanged. */
     @JvmStatic external fun nativePlatformViewFrames(sessionPtr: Long): String?
+
+    /**
+     * The `TextureView` mounted for GPU content placement [view] has a
+     * [surface] of `width` by `height` pixels the session presents frames
+     * into (HWUI painter with GPU content, water-rs/waterui#1812).
+     */
+    @JvmStatic
+    external fun nativeHostedSurfaceAttached(
+        sessionPtr: Long,
+        view: Long,
+        surface: Surface,
+        width: Int,
+        height: Int,
+    )
+
+    /** The hosted [view]'s surface changed size. */
+    @JvmStatic
+    external fun nativeHostedSurfaceResized(sessionPtr: Long, view: Long, width: Int, height: Int)
+
+    /** The hosted [view]'s surface is being released; the swapchain drops before this returns. */
+    @JvmStatic external fun nativeHostedSurfaceDestroyed(sessionPtr: Long, view: Long)
+
+    /**
+     * The [host] object of the GPU video player's decoder plane [plane]
+     * exists: the session hands it to the player, which calls
+     * `acquireVideoSurface` / `deactivateVideoSurface` on it.
+     */
+    @JvmStatic external fun nativeVideoPlaneAttached(sessionPtr: Long, plane: Long, host: Any)
+
+    /** The decoder plane [plane]'s `Surface` was destroyed by the platform. */
+    @JvmStatic external fun nativeVideoPlaneSurfaceDestroyed(sessionPtr: Long, plane: Long)
 
 }

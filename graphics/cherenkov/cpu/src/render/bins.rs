@@ -54,7 +54,10 @@ pub(super) fn item_rows(item: &Item, h: usize) -> (usize, usize) {
         Item::Draw { bbox, .. } => (bbox.y0 as usize, (bbox.y1 as usize).min(h)),
         Item::Shadow { bbox, .. } => (clamp(i64::from(bbox.y0)), clamp(i64::from(bbox.y1))),
         Item::Glyph { slot, y, .. } => mask_rows(slot, i64::from(*y)),
-        Item::Silhouette { slot, .. } => mask_rows(slot, 0),
+        Item::Silhouette { mask, .. } => {
+            let top = i64::from(mask.top);
+            (clamp(top), clamp(top + i64::from(mask.h)))
+        }
         Item::Project(item) => {
             let rows = item.placed.bounds.map(|v| v as usize);
             (rows[1].min(h), rows[3].min(h))

@@ -3,11 +3,11 @@
 //! whole edge, composited over the window's clear colour, and the clear
 //! colour when nothing spans it.
 
+use cherenkov_record::WorkingColor;
 use kurbo::{Affine, Rect};
 use waterui::ViewExt as _;
 use waterui::prelude::*;
 use waterui_core::AnyView;
-use waterui_graphics::draw::WorkingColor;
 use waterui_layout::spacer::spacer;
 use waterui_layout::stack::vstack;
 
@@ -78,7 +78,7 @@ fn live_colour_changes_the_committed_top_edge_without_recording() {
     renderer.reset_scene();
     renderer.begin_rebuild_frame();
     renderer.capture_window_tree(
-        AnyView::new(waterui_graphics::color::signal_color(color.clone())),
+        AnyView::new(Color::from_signal(color.clone())),
         &env,
         WINDOW,
         Affine::IDENTITY,

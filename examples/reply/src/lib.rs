@@ -1,4 +1,4 @@
-//! Reply — a list-detail mail client built only from standard WaterUI
+//! Reply — a list-detail mail client built only from standard `WaterUI`
 //! components.
 //!
 //! `Tabs` carries the destinations, a `NavigationSplitView` pairs the inbox
@@ -9,14 +9,15 @@
 
 use core::num::NonZeroUsize;
 
-use waterui::Identifiable;
-use waterui::app::App;
-use waterui::component::list::{List, ListItem};
+use waterui::Url;
+use waterui::app::{App, Windows};
+use waterui::component::list::List;
 use waterui::layout::ContentMode;
 use waterui::media::Photo;
-use waterui::navigation::{NavigationSplitView, NavigationStack, NavigationView};
+use waterui::navigation::{
+    NavigationSplitView, NavigationStack, NavigationToolbarItems, NavigationView, TabStyle,
+};
 use waterui::prelude::*;
-use waterui::reactive::collection::SignalCollection;
 use waterui::widget::avatar;
 use waterui::widget::card;
 use waterui_icons_material_icon as mdi;
@@ -35,7 +36,7 @@ const TOOLBAR_AVATAR: f32 = 32.0;
 /// The tallest a thread photo grows inside its list row.
 const PHOTO_HEIGHT: f32 = 160.0;
 /// Unread mail shown on the Mail destination's badge.
-const UNREAD: i32 = 4;
+const UNREAD: u32 = 4;
 
 const ASSETS: &str = "https://raw.githubusercontent.com/android/compose-samples/main/Reply/app/src/main/res/drawable";
 
@@ -55,7 +56,7 @@ struct Message {
     avatar_asset: &'static str,
 }
 
-#[derive(Clone, PartialEq, Identifiable)]
+#[derive(Clone, Copy, PartialEq, Identifiable)]
 struct Thread {
     #[id]
     id: u64,
@@ -156,7 +157,7 @@ fn matching_threads(query: &str) -> Vec<Thread> {
                 .iter()
                 .any(|field| field.to_lowercase().contains(&query))
         })
-        .cloned()
+        .copied()
         .collect()
 }
 
@@ -171,17 +172,18 @@ fn star() -> impl View {
     button(label("Star").icon(star_outline()))
         .borderless()
         .label_style(LabelDisplayMode::IconOnly)
+        .action(|| {})
 }
 
-fn thread_row(thread: Thread) -> ListItem {
-    ListItem::new(Label::new(thread.subject, move || {
+fn thread_row(thread: Thread) -> impl View {
+    Label::new(thread.subject, move || {
         vstack((
             hstack((
                 avatar(thread.sender)
                     .image(asset(thread.avatar_asset))
-                    .size(AVATAR),
+                    .side(AVATAR),
                 vstack((
-                    text(thread.sender).sub_headline(),
+                    text(thread.sender).subheadline(),
                     text(thread.time).caption().muted(),
                 ))
                 .leading(),
@@ -191,7 +193,7 @@ fn thread_row(thread: Thread) -> ListItem {
             text(thread.subject).body(),
             text(thread.snippet)
                 .caption()
-                .line_limit(NonZeroUsize::new(2).expect("2 is non-zero"))
+                .line_limit(NonZeroUsize::new(2))
                 .muted(),
             thread.photo_asset.map(|name| {
                 Photo::new(asset(name))
@@ -201,12 +203,15 @@ fn thread_row(thread: Thread) -> ListItem {
             }),
         ))
         .leading()
-    }))
+    })
 }
 
 /// The inbox column: the thread list under a titled bar that carries the
 /// search field, the compose action and the account avatar.
-fn inbox(selected: &Binding<Option<u64>>, query: &Binding<Str>) -> NavigationView {
+fn inbox(
+    selected: &Binding<Option<u64>>,
+    query: &Binding<Str>,
+) -> NavigationView<impl View + use<>, impl NavigationToolbarItems + use<>> {
     let visible = SignalCollection::new(
         query
             .clone()
@@ -215,8 +220,9 @@ fn inbox(selected: &Binding<Option<u64>>, query: &Binding<Str>) -> NavigationVie
     );
     List::for_each(visible, thread_row)
         .selection(selected)
-        .title("Inbox")
-        .searchable(query, "Search replies")
+        .navigation_title("Inbox")
+        .searchable(query)
+        .search_prompt("Search replies")
         .navigation_toolbar(
             NavigationToolbar::default()
                 .item(NavigationToolbarItem::action(
@@ -228,7 +234,7 @@ fn inbox(selected: &Binding<Option<u64>>, query: &Binding<Str>) -> NavigationVie
                     NavigationToolbarPlacement::TopBarTrailing,
                     avatar("Me")
                         .image(asset("avatar_10.jpg"))
-                        .size(TOOLBAR_AVATAR),
+                        .side(TOOLBAR_AVATAR),
                 )),
         )
 }
@@ -239,9 +245,9 @@ fn message_card(message: &'static Message) -> impl View {
             hstack((
                 avatar(message.sender)
                     .image(asset(message.avatar_asset))
-                    .size(AVATAR),
+                    .side(AVATAR),
                 vstack((
-                    text(message.sender).sub_headline(),
+                    text(message.sender).subheadline(),
                     text(message.time).caption().muted(),
                 ))
                 .leading(),
@@ -262,9 +268,9 @@ fn message_card(message: &'static Message) -> impl View {
 
 /// The reading pane: the subject as the navigation title, the message count
 /// as its subtitle, and the thread's overflow actions in the bar.
-fn detail(thread: &'static Thread) -> NavigationView {
+fn detail(thread: &'static Thread) -> NavigationView<impl View, impl NavigationToolbarItems> {
     scroll(vstack(thread.messages.iter().map(message_card).collect::<Vec<_>>()).leading())
-        .title(thread.subject)
+        .navigation_title(thread.subject)
         .navigation_subtitle(text!("{#count} Messages", count = thread.messages.len()))
         .navigation_toolbar(
             NavigationToolbar::default()
@@ -298,36 +304,40 @@ fn empty_destination(name: &'static str) -> impl View {
     text(name).title()
 }
 
-fn reply(selected: Binding<Option<u64>>, destination: Binding<usize>) -> impl View {
+fn reply(selected: Binding<Option<u64>>, destination: &Binding<usize>) -> impl View + use<> {
     Tabs::new(
-        &destination,
-        vec![
-            Tab::container(label("Mail").icon(email_outline()), move || {
+        destination,
+        (
+            Tab::new(label("Mail").icon(email_outline()), move || {
                 mail(selected.clone())
             })
             .badge(UNREAD),
-            Tab::container(label("Notes").icon(note_outline()), || {
+            Tab::new(label("Notes").icon(note_outline()), || {
                 empty_destination("Notes")
             }),
-            Tab::container(label("Chat").icon(message_outline()), || {
+            Tab::new(label("Chat").icon(message_outline()), || {
                 empty_destination("Chat")
             }),
-            Tab::container(label("Meet").icon(video_outline()), || {
+            Tab::new(label("Meet").icon(video_outline()), || {
                 empty_destination("Meet")
             }),
-        ],
+        ),
     )
-    .style(tab_style::automatic())
+    .style(TabStyle::Automatic)
 }
 
 /// Self-contained entry for previews and embedding.
 #[preview]
 pub fn demo() -> impl View {
-    reply(binding(Some(2u64)), binding(0usize))
+    reply(binding(Some(2u64)), &binding(0usize))
 }
 
-pub fn app(env: Environment) -> App {
+/// Builds the Reply example app around the inbox and the tab container.
+#[must_use]
+pub fn app(env: Environment) -> App<impl Windows> {
     let selected = binding(Some(2u64));
     let destination = binding(0usize);
-    App::new(move || reply(selected.clone(), destination.clone()), env)
+    App::new(env).window(Window::new("", move || {
+        reply(selected.clone(), &destination)
+    }))
 }

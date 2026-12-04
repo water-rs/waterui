@@ -11,10 +11,12 @@ keywords = ["ui", "framework", "example", "i18n", "locale"]
 categories = ["gui", "internationalization"]
 publish = false
 
-[features]
-dev = ["waterui/dynamic_linking"]
+
+[lints]
+workspace = true
 
 [dependencies]
-waterui = { workspace = true, features = ["gpu", "assets", "snackbar", "highlight", "locale-datetime", "locale-list"] }
-# The example formats dates and unit quantities.
-waterui-locale = { workspace = true, features = ["datetime", "number"] }
+jiff.workspace = true
+waterui = { workspace = true, features = ["gpu", "assets", "snackbar", "highlight", "locale-datetime", "locale-list", "locale-relative-time", "picker"] }
+# The example formats dates, relative times, and unit quantities.
+waterui-locale = { workspace = true, features = ["datetime", "number", "relative-time"] }

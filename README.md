@@ -43,24 +43,25 @@ newest release without installing it.
 A `WaterUI` project is a plain Rust crate; the CLI keeps native projects out of your source tree and manages them on demand. `src/lib.rs` looks like this:
 
 ```rust,ignore
-use waterui::app::App;
+use waterui::app::{App, Windows};
 use waterui::prelude::*;
 use waterui::preview;
+use waterui::window::Window;
 
 #[preview]
 fn main() -> impl View {
     let count = Binding::i32(0);
 
     vstack((
-        text("Hello, WaterUI!").size(28),
+        text("Hello, WaterUI!").font_size(28),
         text!("Count: {count}"),
         stepper("Count", &count),
     ))
     .padding()
 }
 
-pub fn app(env: Environment) -> App {
-    App::new(main, env)
+pub fn app(env: Environment) -> App<impl Windows> {
+    App::new(env).window(Window::new("Counter", main))
 }
 ```
 
@@ -139,7 +140,7 @@ fn contacts() -> impl View {
         Contact { id: 2, name: "Bob Smith" },
     ];
 
-    List::for_each(contacts, |contact| ListItem::new(text(contact.name)))
+    List::for_each(contacts, |contact| text(contact.name))
 }
 ```
 
@@ -194,7 +195,7 @@ water run --platform macos
 
 ## Contributing
 
-Target the `dev` branch; `main` is for releases. For anything substantial, open an issue first so the design can be discussed before you sink time into it. AI-assisted contributions are welcome as long as a human understands and reviews the result; fully autonomous pull requests are not accepted.
+Target the `main` branch. For anything substantial, open an issue first so the design can be discussed before you sink time into it. AI-assisted contributions are welcome as long as a human understands and reviews the result; fully autonomous pull requests are not accepted.
 
 ## License
 

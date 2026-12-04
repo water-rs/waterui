@@ -66,15 +66,15 @@ See [`waterui-text::font`](../components/text/src/font.rs) for the full
 discussion. In short:
 
 - Prefer **semantic categories**: `.title()`, `.headline()`,
-  `.sub_headline()`, `.body()`, `.caption()`. These cascade through `Theme`
+  `.subheadline()`, `.body()`, `.caption()`. These cascade through `Theme`
   and respect accessibility text-size scaling.
 - Use **font slots** when you need to pass the choice around as a value:
   `.font(Title)`, `.font(font::Caption)`.
-- Use **direct overrides** (`.size(f32)`, `.weight(..)`, `.italic()`,
+- Use **direct overrides** (`.font_size(f32)`, `.weight(..)`, `.italic(bool)`,
   explicit `Font` construction) for fixed-layout cases that should NOT
   follow Theme scaling: posters, splash screens, examples that demonstrate
   a specific visual.
-- `.bold()` is not a weight: it asks for the platform's bold face of the
+- `.bold(bool)` is not a weight: it asks for the platform's bold face of the
   font, which each backend resolves (Semibold for Apple body text). Use
   `.weight(FontWeight::Bold)` for an exact weight of 700.
 
@@ -157,7 +157,7 @@ Three different trigger semantics. Pick the one whose verb fits.
 | Method | When the handler runs | Use for |
 |---|---|---|
 | `.action(...)` | A user gesture lands on the view (tap, click). Synchronous handler. | Button presses; one-shot UI commands. |
-| `.action_async(...)` | A user gesture lands; handler is awaited. Spawned as a task. | Async work triggered by tap (file picker, network call). |
+| `.action_async(...)` | A user gesture lands; handler is awaited. Spawned single-flight on the local executor (ignores presses, disables interaction, and reports busy until completion or drop; chain `.pending(&binding)` in either order to observe it). | Async work triggered by tap (file picker, network call). |
 | `.on_change(&binding, ...)` | A reactive value the handler observes changes. The handler is an `EventHandler`: the new value first, then `State<T>` extractors injected with `.state(..)`. | Side effects driven by state, not by gesture (writing locale tag when a picker selection changes; persisting settings; firing analytics). |
 
 `.on_change` is **not** a button-handler alternative — it fires on data flow,
@@ -196,7 +196,7 @@ workaround for this constraint.
 For all reactive modifier inputs, prefer the generic `impl IntoSignal<T>`
 bound. The one exception is **`f32`-typed inputs**, which use the
 monomorphic `IntoSignalF32` trait (defined in
-[`waterui-core::computed_f32`](../core/src/computed_f32.rs)).
+[`waterui-signal::IntoSignalF32`](../utils/signal/src/computed_f32.rs)).
 
 Why: numeric literals default to `f64` in Rust, so a generic
 `impl IntoSignal<f32>` would force callers to write `.opacity(0.5_f32)`
@@ -214,8 +214,8 @@ for the list of currently-registered value types.
 ## 8. `impl_constant!` over manual wrappers
 
 If you find yourself writing `Computed::constant(value)` or
-`Binding::container(static_value)` to satisfy an `impl IntoSignal<T>` /
-`impl IntoComputed<T>` parameter, the type probably wants
+`Binding::container(static_value)` to satisfy an `impl IntoSignal<T>`
+parameter, the type probably wants
 `impl_constant!`. Add it to the type's defining module instead of forcing
 every call site to wrap.
 
@@ -252,43 +252,37 @@ Builder methods come in three flavors; use the one whose semantics fit:
 
 ---
 
-## 10. Window state is not optional
+## 10. Window state is opt-in
 
-`Window::new(title, state, body)` requires the state binding positionally.
-Every example calls it; making it optional was a misleading affordance.
+`Window::new(title, body)` owns a `WindowState::Normal` binding by default, so
+a single-window app declares and titles its window in one expression:
+`App::new(env).window(Window::new("Notes", notes))`.
 
-`WindowState::default()` returns `Closed` so `binding::<WindowState>(default())`
-is the idiomatic "not-yet-shown" initialization. Flip to
-`WindowState::Normal` to open.
-
-For app-internal one-shot windows (the implicit `App::new` window, popups in
-hydrolysis), pass `binding(WindowState::Normal)` explicitly.
-
-`conditional_window(&state, creator)` takes a reference to the state binding;
-the closure receives an owned clone for use inside the rendered Window.
-
----
-
-## 11. Color space → `.color_space(ColorSpace)`
-
-For HDR/SDR control on a subtree, prefer the new
-`ViewExt::color_space(ColorSpace)` modifier over the underlying
-`metadata(HighDynamicRange::new())` / `metadata(StandardDynamicRange::new())`
-calls. The `ColorSpace { Sdr, Hdr }` enum is `impl_constant!`-registered
-and is a more direct surface than the metadata-key types.
-
-The metadata types remain public for code that needs the lower-level
-mechanism, but new code should use `.color_space(...)`.
+Chain `.state(&state)` when external code reads or drives the window's
+lifecycle. `WindowState::default()` remains `Closed`, so
+`binding::<WindowState>(default())` is the idiomatic initialization for a
+secondary window declared on `App`: writing `WindowState::Normal` while
+`Closed` (re)creates it, writing `WindowState::Normal` while open restores and
+focuses it, and writing `WindowState::Closed` tears down the platform window
+while keeping the declaration armed.
 
 ---
 
-## 12. Icon packs: function form everywhere
+## 11. Dynamic range → `.dynamic_range(DynamicRange)`
 
-Every icon pack — `lucide`, `material-icon`, `sf-symbol`, `native`, plus
-`waterui_icon::system_icon` — exposes its icons as **functions**, not
-constants. `lucide::house()`, `mdi::home()`, `sf::house_fill()`,
-`system_icon::checkmark()`. Don't add `pub const FOO: SystemIcon = …`
-constants alongside; new code converges on functions.
+For HDR/SDR control on a subtree, use `ViewExt::dynamic_range(impl IntoSignal<DynamicRange>)`
+(or `Avatar::dynamic_range` on an avatar), attaching `DynamicRangeMetadata`.
+`DynamicRange { Standard, High }` is `impl_constant!`-registered and accepts both
+plain constants and reactive signals.
 
-The `SystemIcon::FOO` constants on the `SystemIcon` type itself were
-removed. Use `waterui_icon::system_icon::*` functions.
+---
+
+## 12. Icon packs: one `Icon` type, function form everywhere
+
+Portable icon packs — `lucide`, `material-icon`, and `fontawesome7` — expose
+their icons as snake_case **functions** returning `waterui_icon::Icon`
+(`lucide::house()`, `mdi::home()`, `fa::solid::house()`), regardless of whether
+the pack feature selects SVG paths or webfont glyphs. Colour uses `.foreground(..)`
+and size flows through the shared `IconSize` channel (`.icon_size(..)`). Apple
+SF Symbols live in `waterui_apple::SfSymbol` as typed constants (`SfSymbol::HOUSE`,
+`SfSymbol::HOUSE_FILL`).

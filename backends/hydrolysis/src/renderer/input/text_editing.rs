@@ -2,32 +2,114 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 use crate::text::{TextLayout as _, TextPosition, TextSelection};
+#[cfg(feature = "menu")]
+use crate::theme::MenuLayout;
+#[cfg(hydrolysis_cherenkov)]
+use cherenkov_record::Draw as _;
+#[cfg(any(feature = "text-field", feature = "secure-field"))]
 use unicode_segmentation::UnicodeSegmentation;
-use waterui_graphics::draw::Draw as _;
+use waterui_controls::input::{Capitalization, ContentType, KeyboardType, SubmitLabel};
+use waterui_core::contract_violation;
 
-/// What became of a key press once the framework finished with it.
-///
-/// The distinction that matters is `Consumed` vs `ForwardedToSurface`:
-/// only a consumed press suppresses the paired `TextInput` that follows it
-/// in the event queue (the web platform's `keydown` → `beforeinput` rule —
-/// `preventDefault` on the press cancels the text). A press forwarded to an
-/// embedded surface was *delivered*, not consumed: the surface owns its
-/// key+text pair, exactly as `SurfaceInputEvent` documents, and decides
-/// internally what the press meant.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum KeyPressOutcome {
-    /// No handler, editor, or surface accepted the press.
-    Ignored,
-    /// A handler consumed the press — editing action, focus traversal, or
-    /// an `OnKeyPress` ancestor reporting `KeyHandling::Handled`.
-    Consumed,
-    /// The press was forwarded to an embedded surface; its paired text is
-    /// delivered too, as the surface contract.
-    ForwardedToSurface,
+/// Where text copy/cut operations write text to the clipboard. Defaults to the
+/// system clipboard through [`write_clipboard_text`]; a test replaces it via
+/// [`SemanticCore::set_clipboard_write`] so clipboard verification stays
+/// isolated from the host OS pasteboard.
+pub type ClipboardWrite = Rc<dyn Fn(&str) -> bool>;
+
+/// The system clipboard writer every window starts with.
+pub fn system_clipboard_write() -> ClipboardWrite {
+    Rc::new(write_clipboard_text)
+}
+
+/// Resolved software-keyboard and input-method options carried from a text
+/// field into platform editing sessions (`UIKit` `UITextInputTraits`, Android
+/// `EditorInfo`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextInputOptions {
+    pub(crate) keyboard: KeyboardType,
+    pub(crate) content_type: Option<ContentType>,
+    pub(crate) autocapitalization: Capitalization,
+    pub(crate) autocorrect: bool,
+    pub(crate) submit_label: SubmitLabel,
+}
+
+impl Default for TextInputOptions {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl TextInputOptions {
+    const DEFAULT: Self = Self {
+        keyboard: KeyboardType::Text,
+        content_type: None,
+        autocapitalization: Capitalization::Sentences,
+        autocorrect: true,
+        submit_label: SubmitLabel::Return,
+    };
+
+    /// Resolved input options for a password secure field in unit tests.
+    #[cfg(all(feature = "secure-field", test))]
+    pub(crate) const fn password_default() -> Self {
+        Self {
+            keyboard: KeyboardType::Text,
+            content_type: Some(ContentType::Password),
+            autocapitalization: Capitalization::None,
+            autocorrect: false,
+            submit_label: SubmitLabel::Return,
+        }
+    }
+}
+
+/// The paints a field's look gives the caret and the selection, evaluated
+/// each frame the overlay draws so a token they follow shows in place.
+#[derive(Clone)]
+pub struct CaretPaints {
+    #[cfg(any(feature = "text-field", feature = "secure-field"))]
+    caret: Option<crate::theme::Driven<cherenkov_record::Paint>>,
+    #[cfg(hydrolysis_cherenkov)]
+    selection: crate::theme::Driven<cherenkov_record::Paint>,
+}
+
+impl CaretPaints {
+    /// The caret and selection paints of `look`.
+    #[cfg(any(feature = "text-field", feature = "secure-field"))]
+    pub fn of(look: &crate::theme::TextFieldLook) -> Self {
+        Self {
+            caret: Some(look.caret().paint().clone()),
+            #[cfg(hydrolysis_cherenkov)]
+            selection: look.selection().clone(),
+        }
+    }
+
+    /// Selection-only paint for read-only selectable text (no blinking caret).
+    #[cfg(hydrolysis_cherenkov)]
+    pub fn selection_only(selection: cherenkov_record::Paint) -> Self {
+        Self {
+            #[cfg(any(feature = "text-field", feature = "secure-field"))]
+            caret: None,
+            selection: crate::theme::Driven::from(selection),
+        }
+    }
+
+    /// The paint `paint` gives a focused field over `frame`.
+    #[cfg(any(hydrolysis_cherenkov, feature = "text-field", feature = "secure-field"))]
+    fn resolve(
+        paint: &crate::theme::Driven<cherenkov_record::Paint>,
+        frame: kurbo::Rect,
+    ) -> cherenkov_record::Paint {
+        paint.target(&crate::theme::Inputs::at_rest(
+            frame,
+            waterui_interaction::interaction::InteractionState::FOCUSED,
+            &(),
+        ))
+    }
 }
 
 #[derive(Clone)]
 pub enum TextInputModel {
+    #[cfg(feature = "text-field")]
     TextField {
         value: nami::Binding<StyledStr>,
         line_limit: Option<usize>,
@@ -35,10 +117,17 @@ pub enum TextInputModel {
         /// `TextField::on_submit` — run on Return in a line-limited field; a
         /// field without one leaves the key unconsumed so it bubbles.
         on_submit: Option<SharedAction>,
+        /// Resolved keyboard, capitalization, autocorrection, submit-key, and autofill options.
+        input: TextInputOptions,
     },
+    #[cfg(feature = "secure-field")]
     SecureField {
         value: nami::Binding<FormSecure>,
+        on_submit: Option<SharedAction>,
+        input: TextInputOptions,
     },
+    /// Read-only selectable static text (`Text::selectable(true)` / `.text_selectable(true)`).
+    SelectableText { value: Str },
 }
 
 /// Text editing state that outlives a frame.
@@ -54,6 +143,7 @@ pub enum TextInputModel {
 /// changes (a row inserted above a focused field, a `when(...)` revealing an
 /// earlier one).
 /// A scroll surface registered for the post-record focus clearance.
+#[cfg(any(feature = "text-field", feature = "secure-field"))]
 pub struct ClearanceSurface<E: crate::text::TextEngine> {
     pub(crate) cell: std::rc::Weak<crate::renderer::mount::cell::NodeCell<E>>,
     pub(crate) area: std::rc::Weak<crate::renderer::ScrollSurfaceArea>,
@@ -62,11 +152,12 @@ pub struct ClearanceSurface<E: crate::text::TextEngine> {
 
 pub struct TextEditingState<E: crate::text::TextEngine> {
     /// The scroll surfaces the post-record focus clearance runs over.
+    #[cfg(any(feature = "text-field", feature = "secure-field"))]
     pub(crate) clearance_surfaces: RefCell<Vec<ClearanceSurface<E>>>,
     pub(crate) text_input_targets: Vec<TextInputTarget<E>>,
     pub(crate) active_text_selection_drag: Option<ActiveTextSelectionDrag>,
-    pub(crate) last_text_selection_click: Option<TextSelectionClickState>,
-    pub(crate) active_text_context_menu: Option<ActiveTextContextMenu>,
+    #[cfg(feature = "menu")]
+    pub(crate) active_text_context_menu: Option<ActiveTextContextMenu<E>>,
     focused_text_input: RefCell<Option<InteractionKey>>,
     /// The `.focused()` binding of the field holding text focus, captured
     /// while the target is emitted so unfocus writes still reach it after
@@ -81,26 +172,11 @@ pub struct TextEditingState<E: crate::text::TextEngine> {
     pub(crate) text_caret_fade_started_at: Option<Instant>,
     pub(crate) text_caret_next_frame_at: Option<Instant>,
     pub(crate) text_caret_motion: Option<TextCaretMotion>,
-    /// How many primary presses have landed on an editable target. A
-    /// platform with a soft keyboard shows it again when this changes, so a
-    /// tap on the field already holding focus brings back a keyboard the
-    /// user dismissed.
-    activations: u64,
+    /// Clipboard sink for copy/cut commands; defaults to the system clipboard.
+    pub(crate) clipboard_write: ClipboardWrite,
 }
 
 impl<E: crate::text::TextEngine> TextEditingState<E> {
-    /// Records a primary press on an editable target.
-    pub(crate) const fn note_activation(&mut self) {
-        self.activations = self
-            .activations
-            .checked_add(1)
-            .expect("text input activation count overflow");
-    }
-
-    /// The press count [`Self::note_activation`] maintains.
-    pub(crate) const fn activations(&self) -> u64 {
-        self.activations
-    }
     /// This frame's position for a stable target identity, if that target is
     /// still emitted.
     pub(crate) fn index_of(&self, key: &InteractionKey) -> Option<usize> {
@@ -166,14 +242,6 @@ pub struct TextSelectionSlot {
     pub initialized: bool,
 }
 
-#[derive(Debug, Clone)]
-pub struct TextSelectionClickState {
-    pub(crate) target: InteractionKey,
-    pub(crate) point: kurbo::Point,
-    pub(crate) at: Instant,
-    pub(crate) count: u8,
-}
-
 /// An in-flight text-selection drag: which field it belongs to, the click
 /// streak granularity that armed it, and the plain-text range that gesture
 /// selected at pointer-down. The range is the drag's anchor side — for a
@@ -207,6 +275,10 @@ pub struct TextInputTarget<E: crate::text::TextEngine> {
     pub(crate) text_bounds: kurbo::Rect,
     pub(crate) text_clip_bounds: kurbo::Rect,
     pub(crate) content_alpha: f32,
+    /// The paints the focused field's caret and selection draw with. A
+    /// target the semantic walk emits has none: it has no theme and draws
+    /// nothing.
+    pub(crate) paints: Option<CaretPaints>,
     pub(crate) layout: E::Layout,
     /// The string the IME-visible layout was typeset from — the committed
     /// text with the live pre-edit spliced in (a text field) or the mask
@@ -237,6 +309,11 @@ pub struct TextInputTarget<E: crate::text::TextEngine> {
     /// The environment of the view the target was registered from — the
     /// context menu it opens runs inside it (water-rs/hydrolysis#140).
     pub(crate) env: Environment,
+    /// Context-menu opener attached by the registering text/secure field or
+    /// selectable text, keeping `show_text_context_menu` / `popup_menu_window`
+    /// unreachable when `menu` is disabled.
+    #[cfg(feature = "menu")]
+    pub(crate) show_context_menu: TextContextMenuOpener<E>,
     /// The `OnKeyPress` scopes enclosing the view this target was registered
     /// from — the chain a key the field did not consume bubbles through,
     /// innermost first at dispatch time.
@@ -244,76 +321,6 @@ pub struct TextInputTarget<E: crate::text::TextEngine> {
     pub(crate) focus_binding: Option<Binding<bool>>,
     #[cfg(feature = "accessibility")]
     pub(crate) accessibility_node_id: Option<AccessibilityNodeId>,
-}
-
-/// One `OnKeyPress` ancestor scope a focused input's unconsumed keys bubble
-/// into. The scope stack is pushed while the retained tree flushes the
-/// `OnKeyPress` wrapper (outermost first), and a target snapshotting it keeps
-/// the whole chain even after the frame that produced it is gone.
-pub struct KeyHandlerScope {
-    /// The environment the `.on_key_press` view was built under — the handler
-    /// resolves `State`/`Use` extractors against it, extended with the press.
-    pub(crate) env: Environment,
-    pub(crate) handler: Rc<RefCell<OnKeyPress>>,
-}
-
-/// One link of the `OnKeyPress` scope chain: the innermost scope at a
-/// registration point plus the rest of its ancestors. Pushing a scope
-/// allocates a single node, and a target's snapshot of the chain is a single
-/// `Rc` clone, so neither the walk nor the snapshot allocates per frame.
-pub struct KeyHandlerNode {
-    pub scope: KeyHandlerScope,
-    pub(crate) parent: Option<Rc<Self>>,
-}
-
-/// The innermost chain node shared by `a` and `b` — the scopes enclosing
-/// every registration the two chains were snapped from.
-pub fn common_key_handler_scope(
-    a: Option<Rc<KeyHandlerNode>>,
-    b: Option<Rc<KeyHandlerNode>>,
-) -> Option<Rc<KeyHandlerNode>> {
-    fn depth(mut node: Option<Rc<KeyHandlerNode>>) -> usize {
-        let mut depth = 0;
-        // The while-let moves `node` into the pattern each pass, so a fresh
-        // clone is the only way to rebind it — `clone_from` needs a live
-        // target binding, which this loop does not have.
-        #[allow(clippy::assigning_clones)]
-        while let Some(link) = node {
-            depth += 1;
-            node = link.parent.clone();
-        }
-        depth
-    }
-    let mut a = a;
-    let mut b = b;
-    let mut a_depth = depth(a.clone());
-    let mut b_depth = depth(b.clone());
-    while a_depth > b_depth {
-        a = a.and_then(|link| link.parent.clone());
-        a_depth -= 1;
-    }
-    while b_depth > a_depth {
-        b = b.and_then(|link| link.parent.clone());
-        b_depth -= 1;
-    }
-    loop {
-        match (a, b) {
-            (Some(x), Some(y)) => {
-                if Rc::ptr_eq(&x, &y) {
-                    return Some(x);
-                }
-                // `a`/`b` are moved into the match pattern, so rebinding
-                // them takes fresh clones — `clone_from` cannot run on a
-                // moved binding.
-                #[allow(clippy::assigning_clones)]
-                {
-                    a = x.parent.clone();
-                    b = y.parent.clone();
-                }
-            }
-            _ => return None,
-        }
-    }
 }
 
 /// The focused text input's authoritative editing state, projected for a
@@ -349,6 +356,8 @@ pub struct FocusedEditorSnapshot<E: crate::text::TextEngine> {
     /// Whether the field declares `on_submit` — the editor action an IME's
     /// Done key fires.
     pub(crate) has_submit: bool,
+    /// Resolved keyboard, capitalization, autocorrection, submit-key, and autofill options.
+    pub(crate) input: TextInputOptions,
     /// The field's hit bounds in window logical coordinates — the editor
     /// bounds an IME sizes candidate windows against.
     pub(crate) bounds: kurbo::Rect,
@@ -370,6 +379,8 @@ pub struct TextInputTargetRegistration<E: crate::text::TextEngine> {
     pub(crate) text_bounds: kurbo::Rect,
     pub(crate) text_clip_bounds: kurbo::Rect,
     pub(crate) content_alpha: f32,
+    /// See [`TextInputTarget::paints`].
+    pub(crate) paints: Option<CaretPaints>,
     pub(crate) layout: E::Layout,
     /// See [`TextInputTarget::display_text`].
     #[cfg_attr(
@@ -394,7 +405,18 @@ pub struct TextInputTargetRegistration<E: crate::text::TextEngine> {
     /// The environment of the registering view; the context menu opens inside
     /// it (water-rs/hydrolysis#140).
     pub(crate) env: Environment,
+    /// Context-menu opener attached by the registering text/secure field or selectable text.
+    #[cfg(feature = "menu")]
+    pub(crate) show_context_menu: TextContextMenuOpener<E>,
 }
+
+#[cfg(feature = "menu")]
+pub type TextContextMenuOpener<E> =
+    fn(&mut HydrolysisRenderer<E>, usize, kurbo::Point, &Environment) -> bool;
+
+#[cfg(feature = "menu")]
+pub type TextContextMenuSubmenuOpener<E> =
+    fn(&mut SemanticCore<E>, &TextContextMenuOverlay<E>, kurbo::Rect, Vec<PopupMenuNode>);
 
 pub struct TextInputTargetData<E: crate::text::TextEngine> {
     pub target: TextInputTargetRegistration<E>,
@@ -416,27 +438,30 @@ pub enum TextContextMenuAction {
 /// `action` against `model`/`selection` in the row's dispatch environment —
 /// the environment the menu opened in, which `popup_menu_window` and the
 /// drawn overlay both hand the press.
+#[cfg(feature = "menu")]
 fn text_context_menu_builtin_node(
     label: String,
     action: TextContextMenuAction,
     model: &TextInputModel,
     selection: &Rc<RefCell<TextSelectionSlot>>,
+    clipboard_write: &ClipboardWrite,
 ) -> PopupMenuNode {
     let model = model.clone();
     let selection = Rc::clone(selection);
-    let semantic_text = label.clone();
-    let content = label.clone();
+    let clipboard_write = Rc::clone(clipboard_write);
+    let styled_label = StyledStr::plain(label.clone());
     PopupMenuNode::Command {
-        label: waterui_controls::label::Label::new(semantic_text, move || {
-            AnyView::new(
-                waterui_layout::frame::Frame::new(Text::new(StyledStr::plain(content.clone())))
-                    .alignment(waterui_layout::alignment::Leading)
-                    .max_width(f32::INFINITY),
-            )
-        }),
+        semantic_text: Text::new(styled_label.clone()),
+        styled_label,
         plain_label: label,
         action: SharedAction::new(move |env: Environment| {
-            let _ = execute_text_context_menu_action(action, &model, &selection, &env);
+            let _ = execute_text_context_menu_action_with_clipboard(
+                action,
+                &model,
+                &selection,
+                &env,
+                &clipboard_write,
+            );
         }),
         disabled: nami::Computed::constant(false),
         shortcut: None,
@@ -444,14 +469,15 @@ fn text_context_menu_builtin_node(
     }
 }
 
+#[cfg(feature = "menu")]
 #[derive(Clone)]
 pub struct TextContextMenuOverlayRow {
     pub(crate) bounds: kurbo::Rect,
     pub node: PopupMenuNode,
 }
 
-#[derive(Clone)]
-pub struct TextContextMenuOverlay {
+#[cfg(feature = "menu")]
+pub struct TextContextMenuOverlay<E: crate::text::TextEngine> {
     pub(crate) bounds: kurbo::Rect,
     pub rows: Vec<TextContextMenuOverlayRow>,
     /// Open/closed handles for the submenu popup windows this overlay opens.
@@ -467,13 +493,32 @@ pub struct TextContextMenuOverlay {
     /// with the same menu metrics and surface treatment.
     pub(crate) theme: Rc<dyn crate::theme::WidgetTheme>,
     pub(crate) env: Environment,
+    /// Submenu opener attached when the overlay is opened, keeping
+    /// `open_text_context_menu_submenu` / `popup_menu_window` unreachable
+    /// unless a text context menu is opened.
+    pub(crate) open_submenu: TextContextMenuSubmenuOpener<E>,
 }
 
-#[derive(Clone)]
-pub enum ActiveTextContextMenu {
+#[cfg(feature = "menu")]
+impl<E: crate::text::TextEngine> Clone for TextContextMenuOverlay<E> {
+    fn clone(&self) -> Self {
+        Self {
+            bounds: self.bounds,
+            rows: self.rows.clone(),
+            menu_group: self.menu_group.clone(),
+            dismiss_state: self.dismiss_state.clone(),
+            theme: Rc::clone(&self.theme),
+            env: self.env.clone(),
+            open_submenu: self.open_submenu,
+        }
+    }
+}
+
+#[cfg(feature = "menu")]
+pub enum ActiveTextContextMenu<E: crate::text::TextEngine> {
     Overlay {
         target: InteractionKey,
-        overlay: TextContextMenuOverlay,
+        overlay: TextContextMenuOverlay<E>,
     },
     NativeWindow {
         target: InteractionKey,
@@ -481,73 +526,163 @@ pub enum ActiveTextContextMenu {
     },
 }
 
+#[cfg(feature = "menu")]
+impl<E: crate::text::TextEngine> Clone for ActiveTextContextMenu<E> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Overlay { target, overlay } => Self::Overlay {
+                target: target.clone(),
+                overlay: overlay.clone(),
+            },
+            Self::NativeWindow { target, group } => Self::NativeWindow {
+                target: target.clone(),
+                group: group.clone(),
+            },
+        }
+    }
+}
+
 impl TextInputModel {
+    pub(crate) const fn is_editable(&self) -> bool {
+        match self {
+            #[cfg(feature = "text-field")]
+            Self::TextField { .. } => true,
+            #[cfg(feature = "secure-field")]
+            Self::SecureField { .. } => true,
+            Self::SelectableText { .. } => false,
+        }
+    }
+
+    const fn submit_action(&self) -> Option<&SharedAction> {
+        match self {
+            #[cfg(feature = "text-field")]
+            Self::TextField { on_submit, .. } => on_submit.as_ref(),
+            #[cfg(feature = "secure-field")]
+            Self::SecureField { on_submit, .. } => on_submit.as_ref(),
+            Self::SelectableText { .. } => None,
+        }
+    }
+
     pub(crate) fn plain_text(&self) -> String {
         match self {
+            #[cfg(feature = "text-field")]
             Self::TextField { value, .. } => value.snapshot().to_plain().to_string(),
-            Self::SecureField { value } => value.snapshot().expose().to_owned(),
+            #[cfg(feature = "secure-field")]
+            Self::SecureField { value, .. } => value.snapshot().expose().to_owned(),
+            Self::SelectableText { value } => value.to_string(),
         }
     }
 
     pub(crate) fn set_plain_text(&self, text: String) {
         match self {
+            #[cfg(feature = "text-field")]
             Self::TextField { value, .. } => value.set(StyledStr::plain(text)),
-            Self::SecureField { value } => {
+            #[cfg(feature = "secure-field")]
+            Self::SecureField { value, .. } => {
                 let mut next = FormSecure::default();
                 next.set(text);
                 value.set(next);
+            }
+            Self::SelectableText { .. } => {
+                let _ = text;
             }
         }
     }
 
     pub(crate) const fn line_limit(&self) -> Option<usize> {
         match self {
+            #[cfg(feature = "text-field")]
             Self::TextField { line_limit, .. } => *line_limit,
+            #[cfg(feature = "secure-field")]
             Self::SecureField { .. } => Some(1),
+            Self::SelectableText { .. } => None,
         }
     }
 
     pub(crate) const fn is_secure(&self) -> bool {
-        matches!(self, Self::SecureField { .. })
+        match self {
+            #[cfg(feature = "text-field")]
+            Self::TextField { .. } => false,
+            #[cfg(feature = "secure-field")]
+            Self::SecureField { .. } => true,
+            Self::SelectableText { .. } => false,
+        }
     }
 
+    pub(crate) const fn input_options(&self) -> TextInputOptions {
+        match self {
+            #[cfg(feature = "text-field")]
+            Self::TextField { input, .. } => *input,
+            #[cfg(feature = "secure-field")]
+            Self::SecureField { input, .. } => *input,
+            Self::SelectableText { .. } => TextInputOptions::DEFAULT,
+        }
+    }
+
+    #[cfg(feature = "menu")]
+    #[cfg_attr(
+        not(feature = "text-field"),
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "only text fields expose custom selection items through the shared editing model"
+        )
+    )]
     pub(crate) fn custom_selection_menu_items(&self) -> Vec<ResolvedMenuItem> {
         match self {
+            #[cfg(feature = "text-field")]
             Self::TextField { selection_menu, .. } => selection_menu.snapshot(),
+            #[cfg(feature = "secure-field")]
             Self::SecureField { .. } => Vec::new(),
+            Self::SelectableText { .. } => Vec::new(),
         }
     }
 
     pub(crate) fn layout_index_from_plain_index(&self, plain_index: usize) -> usize {
         match self {
+            #[cfg(feature = "text-field")]
             Self::TextField { .. } => {
                 let text = self.plain_text();
                 clamp_to_char_boundary(text.as_str(), plain_index)
             }
+            #[cfg(feature = "secure-field")]
             Self::SecureField { .. } => {
                 let text = self.plain_text();
                 byte_index_to_char_offset(text.as_str(), plain_index)
             }
+            Self::SelectableText { value } => clamp_to_char_boundary(value.as_str(), plain_index),
         }
     }
 
     pub(crate) fn plain_index_from_layout_index(&self, layout_index: usize) -> usize {
         match self {
+            #[cfg(feature = "text-field")]
             Self::TextField { .. } => {
                 let text = self.plain_text();
                 clamp_to_char_boundary(text.as_str(), layout_index)
             }
+            #[cfg(feature = "secure-field")]
             Self::SecureField { .. } => {
                 let text = self.plain_text();
                 char_offset_to_byte_index(text.as_str(), layout_index)
             }
+            Self::SelectableText { value } => clamp_to_char_boundary(value.as_str(), layout_index),
         }
     }
 
+    #[cfg_attr(
+        not(feature = "secure-field"),
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "secure inputs count Unicode scalar values through the same model interface"
+        )
+    )]
     pub(crate) fn layout_len_for_plain_text(&self, text: &str) -> usize {
         match self {
+            #[cfg(feature = "text-field")]
             Self::TextField { .. } => text.len(),
+            #[cfg(feature = "secure-field")]
             Self::SecureField { .. } => text.chars().count(),
+            Self::SelectableText { .. } => text.len(),
         }
     }
 }
@@ -598,6 +733,7 @@ pub const fn clamp_to_char_boundary(text: &str, mut index: usize) -> usize {
     index
 }
 
+#[cfg(any(feature = "text-field", feature = "secure-field"))]
 pub fn previous_grapheme_boundary(text: &str, index: usize) -> usize {
     let clamped = clamp_to_char_boundary(text, index);
     if clamped == 0 {
@@ -609,6 +745,7 @@ pub fn previous_grapheme_boundary(text: &str, index: usize) -> usize {
         .map_or(0, |(value, _)| value)
 }
 
+#[cfg(any(feature = "text-field", feature = "secure-field"))]
 pub fn next_grapheme_boundary(text: &str, index: usize) -> usize {
     let clamped = clamp_to_char_boundary(text, index);
     if clamped >= text.len() {
@@ -620,11 +757,13 @@ pub fn next_grapheme_boundary(text: &str, index: usize) -> usize {
     clamped + grapheme.len()
 }
 
+#[cfg(feature = "secure-field")]
 pub fn byte_index_to_char_offset(text: &str, index: usize) -> usize {
     let clamped = clamp_to_char_boundary(text, index);
     text[..clamped].chars().count()
 }
 
+#[cfg(feature = "secure-field")]
 pub fn char_offset_to_byte_index(text: &str, char_offset: usize) -> usize {
     if char_offset == 0 {
         return 0;
@@ -670,6 +809,7 @@ pub fn replace_text_selection(
     true
 }
 
+#[cfg(any(feature = "text-field", feature = "secure-field"))]
 pub fn delete_backward_in_selection(
     text: &mut String,
     anchor: &mut usize,
@@ -693,6 +833,7 @@ pub fn delete_backward_in_selection(
     true
 }
 
+#[cfg(any(feature = "text-field", feature = "secure-field"))]
 pub fn delete_forward_in_selection(
     text: &mut String,
     anchor: &mut usize,
@@ -739,6 +880,9 @@ pub fn replace_model_selection(
     slot: &mut TextSelectionSlot,
     inserted: &str,
 ) -> bool {
+    if !model.is_editable() {
+        return false;
+    }
     let mut text = model.plain_text();
     let mut anchor = clamp_to_char_boundary(text.as_str(), slot.anchor);
     let mut focus = clamp_to_char_boundary(text.as_str(), slot.focus);
@@ -762,6 +906,9 @@ pub fn replace_model_selection(
 }
 
 pub fn delete_model_selection(model: &TextInputModel, slot: &mut TextSelectionSlot) -> bool {
+    if !model.is_editable() {
+        return false;
+    }
     let mut text = model.plain_text();
     let anchor = clamp_to_char_boundary(text.as_str(), slot.anchor);
     let focus = clamp_to_char_boundary(text.as_str(), slot.focus);
@@ -777,7 +924,11 @@ pub fn delete_model_selection(model: &TextInputModel, slot: &mut TextSelectionSl
     true
 }
 
+#[cfg(any(feature = "text-field", feature = "secure-field"))]
 pub fn delete_model_backward(model: &TextInputModel, slot: &mut TextSelectionSlot) -> bool {
+    if !model.is_editable() {
+        return false;
+    }
     let mut text = model.plain_text();
     let mut anchor = clamp_to_char_boundary(text.as_str(), slot.anchor);
     let mut focus = clamp_to_char_boundary(text.as_str(), slot.focus);
@@ -791,7 +942,11 @@ pub fn delete_model_backward(model: &TextInputModel, slot: &mut TextSelectionSlo
     true
 }
 
+#[cfg(any(feature = "text-field", feature = "secure-field"))]
 pub fn delete_model_forward(model: &TextInputModel, slot: &mut TextSelectionSlot) -> bool {
+    if !model.is_editable() {
+        return false;
+    }
     let mut text = model.plain_text();
     let mut anchor = clamp_to_char_boundary(text.as_str(), slot.anchor);
     let mut focus = clamp_to_char_boundary(text.as_str(), slot.focus);
@@ -817,38 +972,6 @@ pub fn set_model_caret_position(
     slot.focus = index;
     slot.initialized = true;
     changed
-}
-
-#[cfg_attr(
-    target_arch = "wasm32",
-    expect(
-        clippy::future_not_send,
-        reason = "wasm32 is single-threaded; the browser Clipboard handle is a JS object and `!Send` by design"
-    )
-)]
-pub async fn read_clipboard_text_async() -> Option<String> {
-    let clipboard = match Clipboard::new() {
-        Ok(value) => value,
-        Err(error) => {
-            tracing::warn!(
-                target: "waterui::hydrolysis::input",
-                error = %error,
-                "failed to initialize clipboard for paste"
-            );
-            return None;
-        }
-    };
-    match clipboard.text().await {
-        Ok(value) => value,
-        Err(error) => {
-            tracing::warn!(
-                target: "waterui::hydrolysis::input",
-                error = %error,
-                "failed to read clipboard text"
-            );
-            None
-        }
-    }
 }
 
 pub fn spawn_clipboard_paste_task(
@@ -917,10 +1040,8 @@ pub fn selection_range_contains_index(
     !range.is_empty() && range.contains(&index)
 }
 
-pub fn text_context_menu_size(
-    nodes: &[PopupMenuNode],
-    metrics: TextContextMenuMetrics,
-) -> (f64, f64) {
+#[cfg(feature = "menu")]
+pub fn text_context_menu_size(nodes: &[PopupMenuNode], metrics: MenuLayout) -> (f64, f64) {
     let max_label_chars = crate::num_cast::usize_as_f64(
         nodes
             .iter()
@@ -933,18 +1054,22 @@ pub fn text_context_menu_size(
             .unwrap_or(0),
     );
     let width = max_label_chars
-        .mul_add(metrics.width_per_char, metrics.horizontal_padding * 2.0)
-        .clamp(metrics.min_width, metrics.max_width);
-    let height =
-        (crate::num_cast::usize_as_f64(nodes.len()) * metrics.row_height).max(metrics.row_height);
+        .mul_add(
+            f64::from(metrics.width_per_char),
+            f64::from(metrics.horizontal_padding) * 2.0,
+        )
+        .clamp(f64::from(metrics.min_width), f64::from(metrics.max_width));
+    let row_height = f64::from(metrics.row_height);
+    let height = (crate::num_cast::usize_as_f64(nodes.len()) * row_height).max(row_height);
     (width, height)
 }
 
+#[cfg(feature = "menu")]
 pub fn text_context_menu_overlay_bounds(
     anchor: kurbo::Point,
     nodes: &[PopupMenuNode],
     window_bounds: kurbo::Rect,
-    metrics: TextContextMenuMetrics,
+    metrics: MenuLayout,
 ) -> kurbo::Rect {
     let (width, height) = text_context_menu_size(nodes, metrics);
     let preferred_x = anchor.x;
@@ -978,28 +1103,38 @@ pub fn text_context_menu_overlay_bounds(
     kurbo::Rect::new(x0, y0, x0 + width, y0 + height)
 }
 
-pub fn execute_text_context_menu_action(
+pub fn execute_text_context_menu_action_with_clipboard(
     action: TextContextMenuAction,
     model: &TextInputModel,
     selection: &Rc<RefCell<TextSelectionSlot>>,
     _env: &Environment,
+    clipboard_write: &ClipboardWrite,
 ) -> bool {
     match action {
         TextContextMenuAction::Copy => {
+            if model.is_secure() {
+                return false;
+            }
             let slot = selection.borrow();
             let Some(value) = selected_text_for_model(model, &slot) else {
                 return false;
             };
-            write_clipboard_text(value.as_str())
+            clipboard_write(value.as_str())
         }
         TextContextMenuAction::Cut => {
+            if !model.is_editable() || model.is_secure() {
+                return false;
+            }
             let mut slot = selection.borrow_mut();
             let Some(value) = selected_text_for_model(model, &slot) else {
                 return false;
             };
-            write_clipboard_text(value.as_str()) && delete_model_selection(model, &mut slot)
+            clipboard_write(value.as_str()) && delete_model_selection(model, &mut slot)
         }
         TextContextMenuAction::Paste => {
+            if !model.is_editable() {
+                return false;
+            }
             spawn_clipboard_paste_task(model.clone(), Rc::clone(selection));
             true
         }
@@ -1043,6 +1178,13 @@ fn refreshed_target_selection<E: crate::text::TextEngine>(
 }
 
 impl<E: crate::text::TextEngine> SemanticCore<E> {
+    /// Replaces where text copy/cut operations write clipboard text, so tests
+    /// verify clipboard output without mutating the host pasteboard.
+    #[cfg(test)]
+    pub(crate) fn set_clipboard_write(&mut self, clipboard: ClipboardWrite) {
+        self.text_editing.clipboard_write = clipboard;
+    }
+
     pub(crate) const fn set_text_caret_motion(&mut self, motion: TextCaretMotion) {
         self.text_editing.text_caret_motion = Some(motion);
     }
@@ -1055,17 +1197,19 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
 
     pub(crate) fn reset_text_caret_animation(&mut self, now: Instant) {
         // A semantic core never installs a caret motion — the blink is
-        // presentation — so focusing a text field there clears the animation
-        // state instead of scheduling frames. `advance_text_caret_animation`
-        // and `text_caret_opacity` keep their strict contract: they only run
-        // on the rendered pump.
-        let Some(motion) = self.text_editing.text_caret_motion else {
+        // presentation — and read-only selectable text draws no caret, so
+        // focusing either clears the animation state instead of scheduling frames.
+        let editable = self
+            .text_editing
+            .focused_target()
+            .is_none_or(|target| target.model.is_editable());
+        let Some(motion) = self.text_editing.text_caret_motion.filter(|_| editable) else {
             self.clear_text_caret_animation();
             return;
         };
         self.text_editing.text_caret_fade_started_at = Some(now);
         self.text_editing.text_caret_next_frame_at = Some(
-            now.checked_add(motion.frame_interval)
+            now.checked_add(motion.frame_interval())
                 .expect("hydrolysis text caret frame timestamp overflow"),
         );
     }
@@ -1083,63 +1227,77 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         transform: kurbo::Affine,
     ) {
         let focused = self.text_editing.focused_index();
+        #[cfg(feature = "menu")]
         let menu_target = self.active_text_context_menu_target();
-        let theme = self.theme();
+        #[cfg(not(feature = "menu"))]
+        let menu_target: Option<usize> = None;
         for index in 0..self.text_editing.text_input_targets.len() {
             let target = &self.text_editing.text_input_targets[index];
             if target.content_alpha <= 0.0 || (focused != Some(index) && menu_target != Some(index))
             {
                 continue;
             }
+            // A target the semantic walk emitted has no look and is never
+            // drawn.
+            let Some(paints) = &target.paints else {
+                continue;
+            };
             let selection = refreshed_target_selection(target);
             if selection.is_collapsed() {
-                if focused != Some(index) {
-                    continue;
-                }
-                let opacity = self.text_caret_opacity(self.frame_instant());
-                let paint = theme.input_caret_paint(opacity);
-                // Preserve the theme's paint semantics, including paints whose
-                // alpha is not the requested opacity. Zero still hides the caret.
-                let alpha = if opacity > 0.0 {
-                    target.content_alpha
-                } else {
-                    0.0
-                };
-                let rect = target.cursor_area;
-                let clip = target.text_clip_bounds;
-                let caret = self.live_caret.get_or_insert_with(|| {
-                    Rc::new(crate::renderer::chrome::LiveCaret::new(
-                        rect,
-                        clip,
-                        paint.clone(),
-                        alpha,
-                    ))
-                });
-                caret.update(rect, clip, paint, alpha);
-                let source: Rc<dyn crate::renderer::chrome::LiveSource> = caret.clone();
-                self.program().push_live(source, transform);
-            } else {
-                let selection_paint = theme.input_selection_paint();
-                let mut scene = Recording::new();
-                scene.record_picture(transform, |draw| {
-                    draw.clip(target.text_clip_bounds, |draw| {
-                        draw.group(
-                            waterui_graphics::draw::Group::new().opacity(target.content_alpha),
-                            |draw| {
-                                target.layout.selection_rects(selection, |rect| {
-                                    let highlight = kurbo::Rect::new(
-                                        target.text_bounds.x0 + rect.x0,
-                                        target.text_bounds.y0 + rect.y0,
-                                        target.text_bounds.x0 + rect.x1,
-                                        target.text_bounds.y0 + rect.y1,
-                                    );
-                                    draw.fill(highlight, selection_paint.clone());
-                                });
-                            },
-                        );
+                #[cfg(any(feature = "text-field", feature = "secure-field"))]
+                {
+                    if focused != Some(index) {
+                        continue;
+                    }
+                    let Some(caret_paint) = &paints.caret else {
+                        continue;
+                    };
+                    let opacity = self.text_caret_opacity(self.frame_instant());
+                    let paint = CaretPaints::resolve(caret_paint, target.bounds);
+                    // The look's paint blinks as a group: the blink's opacity
+                    // over the text's own, so zero hides the caret.
+                    let alpha = target.content_alpha * opacity;
+                    let rect = target.cursor_area;
+                    let clip = target.text_clip_bounds;
+                    let caret = self.live_caret.get_or_insert_with(|| {
+                        Rc::new(crate::renderer::chrome::LiveCaret::new(
+                            rect,
+                            clip,
+                            paint.clone(),
+                            alpha,
+                        ))
                     });
-                });
-                self.scene_mut().append(&scene, kurbo::Affine::IDENTITY);
+                    caret.update(rect, clip, paint, alpha);
+                    let source: Rc<dyn crate::renderer::chrome::LiveSource> = caret.clone();
+                    self.program().push_live(source, transform);
+                }
+            } else {
+                #[cfg(hydrolysis_cherenkov)]
+                {
+                    let selection_paint = CaretPaints::resolve(&paints.selection, target.bounds);
+                    let mut scene = Recording::new();
+                    scene.record_picture(transform, |draw| {
+                        draw.clip(target.text_clip_bounds, |draw| {
+                            draw.group(
+                                cherenkov_record::Group::new().opacity(target.content_alpha),
+                                |draw| {
+                                    target.layout.selection_rects(selection, |rect| {
+                                        let highlight = kurbo::Rect::new(
+                                            target.text_bounds.x0 + rect.x0,
+                                            target.text_bounds.y0 + rect.y0,
+                                            target.text_bounds.x0 + rect.x1,
+                                            target.text_bounds.y0 + rect.y1,
+                                        );
+                                        draw.fill(highlight, selection_paint.clone());
+                                    });
+                                },
+                            );
+                        });
+                    });
+                    self.scene_mut().append(&scene, kurbo::Affine::IDENTITY);
+                }
+                #[cfg(not(hydrolysis_cherenkov))]
+                let _ = (paints, transform);
             }
         }
     }
@@ -1147,10 +1305,17 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
 
 impl<E: crate::text::TextEngine> SemanticCore<E> {
     pub(crate) fn advance_text_caret_animation(&mut self, now: Instant) -> bool {
-        if !self.text_editing.has_focus() {
+        if !self.text_editing.has_focus()
+            || self
+                .text_editing
+                .focused_target()
+                .is_some_and(|target| !target.model.is_editable())
+        {
             return false;
         }
-        let motion = self.text_caret_motion();
+        let Some(motion) = self.text_editing.text_caret_motion else {
+            return false;
+        };
         let mut next = self
             .text_editing
             .text_caret_next_frame_at
@@ -1165,7 +1330,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         }
         while now >= next {
             next = next
-                .checked_add(motion.frame_interval)
+                .checked_add(motion.frame_interval())
                 .expect("hydrolysis text caret frame timestamp overflow");
         }
         self.text_editing.text_caret_next_frame_at = Some(next);
@@ -1179,14 +1344,16 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         let motion = self.text_caret_motion();
         let started = self.text_editing.text_caret_fade_started_at.unwrap_or(now);
         let elapsed = now.saturating_duration_since(started);
-        let cycle_secs = motion.fade_cycle_duration.as_secs_f32();
-        assert!(
-            cycle_secs > 0.0,
-            "hydrolysis text caret fade cycle duration must be > 0"
-        );
+        let cycle_secs = motion.fade_cycle_duration().as_secs_f32();
+        if cycle_secs <= 0.0 {
+            contract_violation!(
+                "hydrolysis text caret fade cycle duration must be > 0; the caret does not blink"
+            );
+            return 1.0;
+        }
         let phase = (elapsed.as_secs_f32() / cycle_secs).fract();
         let wave = f32::midpoint((core::f32::consts::TAU * phase).cos(), 1.0);
-        (1.0 - motion.min_opacity).mul_add(wave, motion.min_opacity)
+        (1.0 - motion.min_opacity()).mul_add(wave, motion.min_opacity())
     }
 
     /// Move focus to this frame's text input at `focused`, or clear it with
@@ -1213,109 +1380,6 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     /// Move focus to the text input with this stable identity, or clear it with
     /// `None`. The target need not be emitted this frame; focus simply resolves
     /// to nothing until it is.
-    /// Wires a `.focused(binding)` modifier to the single focusable target —
-    /// a text field or an input surface — registered inside `scope`'s subtree:
-    /// writes the binding onto that target, then applies the binding's value
-    /// to the focused-input key. The retained equivalent of the flat lists'
-    /// `[start..]` span: entries owned by cells inside `scope`'s subtree,
-    /// hittable or not — a `.focused()` inside an unhittable subtree still saw
-    /// the target on dev (the outer truncation ran after the wiring), and the
-    /// post-flush validation releases whatever focus a dead chain took.
-    /// Shared by the rendered flush and the semantic accessibility walk.
-    pub(crate) fn wire_focused_target(
-        &mut self,
-        value: &waterui::component::focus::Focused,
-        should_focus: bool,
-        scope: &Rc<NodeCell<E>>,
-    ) {
-        // Whether the entry's owning cell is `scope` or a descendant of it.
-        let in_scope = |owner: &std::rc::Weak<NodeCell<E>>| -> bool {
-            let mut cell = owner.upgrade();
-            while let Some(current) = cell {
-                if Rc::ptr_eq(&current, scope) {
-                    return true;
-                }
-                cell = current.parent();
-            }
-            false
-        };
-        // The retained registries own entries per recording cell — the
-        // scan walks every live owner's bucket and keeps the cell it
-        // found, so the write-back lands in the same bucket.
-        let mut text_hit = None;
-        let mut embedded_hit = None;
-        let mut count = 0usize;
-        for cell in self.retained.owners() {
-            let slot = cell.registrations.borrow();
-            let Some(regs) = slot.as_ref() else {
-                continue;
-            };
-            for (index, entry) in regs.text_input_targets.iter().enumerate() {
-                if in_scope(&entry.owner) {
-                    count += 1;
-                    text_hit = Some((Rc::clone(&cell), index));
-                }
-            }
-            for (index, entry) in regs.embedded_input_targets.iter().enumerate() {
-                if in_scope(&entry.owner) {
-                    count += 1;
-                    embedded_hit = Some((Rc::clone(&cell), index));
-                }
-            }
-        }
-        assert!(
-            count == 1,
-            "hydrolysis .focused() requires exactly one TextField or SecureField or input surface in the wrapped subtree, found {count}"
-        );
-        if let Some((cell, index)) = embedded_hit {
-            // The bucket borrow ends before the focus setters run: they
-            // materialize the registries, which borrow the same `RefCell`.
-            let target_key = {
-                let mut slot = cell.registrations.borrow_mut();
-                let target = &mut slot
-                    .as_mut()
-                    .expect("hydrolysis focused metadata missing embedded input bucket")
-                    .embedded_input_targets[index]
-                    .payload;
-                assert!(
-                    target.focus_binding.is_none(),
-                    "hydrolysis does not allow multiple .focused() modifiers to target the same control"
-                );
-                target.focus_binding = Some(value.0.clone());
-                target.interaction_key.clone()
-            };
-
-            if should_focus {
-                self.set_focused_embedded_key(Some(target_key));
-            } else if self.is_focused_embedded(&target_key) {
-                self.set_focused_embedded_key(None);
-            }
-            return;
-        }
-        let (cell, index) =
-            text_hit.expect("hydrolysis focused metadata missing registered text input target");
-        let target_key = {
-            let mut slot = cell.registrations.borrow_mut();
-            let target = &mut slot
-                .as_mut()
-                .expect("hydrolysis focused metadata missing text input bucket")
-                .text_input_targets[index]
-                .payload;
-            assert!(
-                target.focus_binding.is_none(),
-                "hydrolysis does not allow multiple .focused() modifiers to target the same control"
-            );
-            target.focus_binding = Some(value.0.clone());
-            target.interaction_key.clone()
-        };
-
-        if should_focus {
-            self.set_focused_text_input_key(Some(target_key));
-        } else if self.text_editing.is_focused(&target_key) {
-            self.set_focused_text_input_key(None);
-        }
-    }
-
     pub(crate) fn set_focused_text_input_key(&mut self, focused: Option<InteractionKey>) -> bool {
         // Mid-flush callers (`wire_focused_target`) run before this frame's
         // materialization — resolve the key against what is registered so
@@ -1410,8 +1474,11 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             self.reset_text_caret_animation(self.frame_instant());
         } else {
             self.clear_text_caret_animation();
-            self.dismiss_active_text_context_menu();
-            self.dismiss_active_popup_menu();
+            #[cfg(feature = "menu")]
+            {
+                self.dismiss_active_text_context_menu();
+                self.dismiss_active_popup_menu();
+            }
         }
         if let Some(key) = self.text_editing.focused_key() {
             self.mark_key_owner(&key, crate::renderer::mount::Dirty::LAYOUT);
@@ -1424,6 +1491,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         true
     }
 
+    #[cfg(feature = "menu")]
     pub(crate) fn dismiss_active_text_context_menu(&mut self) {
         if let Some(menu) = self.text_editing.active_text_context_menu.take() {
             match menu {
@@ -1433,7 +1501,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                         .popup_menu
                         .active_popup_menu_group
                         .as_ref()
-                        .is_some_and(|group| Rc::ptr_eq(&group.0, &overlay.menu_group.0))
+                        .is_some_and(|group| group.ptr_eq(&overlay.menu_group))
                     {
                         self.popup_menu.active_popup_menu_group = None;
                     }
@@ -1445,7 +1513,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                         .popup_menu
                         .active_popup_menu_group
                         .as_ref()
-                        .is_some_and(|active| Rc::ptr_eq(&active.0, &group.0))
+                        .is_some_and(|active| active.ptr_eq(&group))
                     {
                         self.popup_menu.active_popup_menu_group = None;
                     }
@@ -1456,6 +1524,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
 
     /// This frame's position of the input whose context menu is open, if that
     /// input is still emitted.
+    #[cfg(feature = "menu")]
     pub(crate) fn active_text_context_menu_target(&self) -> Option<usize> {
         let key = match self.text_editing.active_text_context_menu.as_ref()? {
             ActiveTextContextMenu::Overlay { target, .. }
@@ -1465,6 +1534,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     }
 }
 
+#[cfg(feature = "menu")]
 impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
     pub(crate) fn render_active_text_context_menu_overlay(
         &mut self,
@@ -1481,11 +1551,15 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
             return;
         }
 
-        let theme = self.theme();
-        let metrics = theme.text_context_menu_metrics();
+        let menu = menu_look(&self.theme(), &overlay.env);
+        let metrics = menu.layout();
         {
             self.scene_mut().record_picture(transform, |draw| {
-                theme.draw_text_context_menu_panel(&mut *draw, overlay.bounds);
+                crate::renderer::chrome::record_surface_at_rest(
+                    menu.panel(),
+                    &mut *draw,
+                    overlay.bounds,
+                );
             });
         }
         for (index, row) in overlay.rows.iter().enumerate() {
@@ -1499,13 +1573,13 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
                 && !next_is_divider
             {
                 let separator = kurbo::Rect::new(
-                    row.bounds.x0 + metrics.separator_horizontal_inset,
-                    row.bounds.y1 - metrics.separator_thickness,
-                    row.bounds.x1 - metrics.separator_horizontal_inset,
+                    row.bounds.x0 + f64::from(metrics.separator_horizontal_inset),
+                    row.bounds.y1 - f64::from(metrics.separator_thickness),
+                    row.bounds.x1 - f64::from(metrics.separator_horizontal_inset),
                     row.bounds.y1,
                 );
                 self.scene_mut().record_picture(transform, |draw| {
-                    theme.draw_text_context_menu_separator(&mut *draw, separator);
+                    menu.record_separator(&mut *draw, separator);
                 });
             }
 
@@ -1514,8 +1588,8 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
                 | PopupMenuNode::Menu { plain_label, .. } => {
                     let text_rect = inset_rect(
                         row.bounds,
-                        metrics.horizontal_padding,
-                        metrics.vertical_padding,
+                        f64::from(metrics.horizontal_padding),
+                        f64::from(metrics.vertical_padding),
                     );
                     let ctx = RenderContext::new(transform, overlay.bounds).child(
                         kurbo::Affine::translate((text_rect.x0, text_rect.y0)),
@@ -1529,18 +1603,9 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
                     );
                 }
                 PopupMenuNode::Divider => {
-                    let separator = kurbo::Rect::new(
-                        row.bounds.x0 + metrics.separator_horizontal_inset,
-                        metrics
-                            .separator_thickness
-                            .mul_add(-0.5, f64::mul_add(row.bounds.height(), 0.5, row.bounds.y0)),
-                        row.bounds.x1 - metrics.separator_horizontal_inset,
-                        metrics
-                            .separator_thickness
-                            .mul_add(0.5, f64::mul_add(row.bounds.height(), 0.5, row.bounds.y0)),
-                    );
+                    let separator = menu.separator_rect(row.bounds);
                     self.scene_mut().record_picture(transform, |draw| {
-                        theme.draw_text_context_menu_separator(&mut *draw, separator);
+                        menu.record_separator(&mut *draw, separator);
                     });
                 }
             }
@@ -1549,6 +1614,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
 }
 
 impl<E: crate::text::TextEngine> SemanticCore<E> {
+    #[cfg(feature = "menu")]
     pub(crate) fn handle_text_context_menu_overlay_pointer_down(
         &mut self,
         point: kurbo::Point,
@@ -1586,7 +1652,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                     if items.is_empty() {
                         return false;
                     }
-                    self.open_text_context_menu_submenu(&overlay, row.bounds, items.clone());
+                    (overlay.open_submenu)(self, &overlay, row.bounds, items.clone());
                     return true;
                 }
             }
@@ -1599,31 +1665,46 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     /// [`popup_menu_window`] path a `.context_menu` submenu takes. The window
     /// joins the overlay's menu group at depth 1: the overlay's dismiss
     /// sentinel holds depth 0, standing in for the root window.
+    #[cfg(all(
+        feature = "menu",
+        any(feature = "text-field", feature = "secure-field")
+    ))]
     fn open_text_context_menu_submenu(
         &mut self,
-        overlay: &TextContextMenuOverlay,
+        overlay: &TextContextMenuOverlay<E>,
         row_bounds: kurbo::Rect,
         items: Vec<PopupMenuNode>,
     ) {
         let env = &overlay.env;
         let theme = Rc::clone(&overlay.theme);
-        let metrics = theme.text_context_menu_metrics();
-        let text = self.popup_menu_text_metrics(&items, metrics, env, &theme);
-        let origin = popup_window_origin(
+        let look = menu_look(&theme, env);
+        let text = self.popup_menu_text_metrics(&items, look.layout(), env, &theme);
+        let Some(origin) = popup_window_origin(
             LayoutPoint::new(
                 crate::num_cast::f64_as_f32(row_bounds.x1),
                 crate::num_cast::f64_as_f32(row_bounds.y0),
             ),
             env,
-        );
+        ) else {
+            return;
+        };
+        let Some(manager) = self.popup_window_manager("text selection menus") else {
+            return;
+        };
         let group = overlay.menu_group.clone();
         group.truncate(1);
-        let (window, state) =
-            popup_menu_window(items, origin, group.clone(), 1, metrics, text, &theme);
+        let (window, state) = popup_menu_window::<E>(
+            items,
+            origin,
+            group.clone(),
+            1,
+            &look,
+            text,
+            &theme,
+            manager.clone(),
+        );
         group.push(state);
-        env.get::<PopupWindowManager>()
-            .expect("hydrolysis text selection menus require PopupWindowManager in environment")
-            .show(window, env);
+        manager.show(window, env);
         self.popup_menu.active_popup_menu_group = Some(group);
         self.context_mark_layout();
     }
@@ -1655,6 +1736,9 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     pub(crate) fn focused_editor_snapshot(&self) -> Option<FocusedEditorSnapshot<E>> {
         let index = self.text_editing.focused_index()?;
         let target = &self.text_editing.text_input_targets[index];
+        if !target.model.is_editable() {
+            return None;
+        }
         let text = target.model.plain_text();
         let slot = target.selection.borrow();
         Some(FocusedEditorSnapshot {
@@ -1670,13 +1754,8 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             preedit_caret: self.text_editing.ime_preedit_caret,
             password: target.model.is_secure(),
             line_limit: target.model.line_limit(),
-            has_submit: matches!(
-                &target.model,
-                TextInputModel::TextField {
-                    on_submit: Some(_),
-                    ..
-                }
-            ),
+            has_submit: target.model.submit_action().is_some(),
+            input: target.model.input_options(),
             bounds: target.bounds,
             cursor_area: target.cursor_area,
             text_bounds: target.text_bounds,
@@ -1708,6 +1787,9 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         let Some((_index, model, selection)) = self.focused_text_target_data() else {
             return false;
         };
+        if !model.is_editable() {
+            return false;
+        }
         // The projection goes through the same normalization the text-insert
         // path applies — carriage returns never reach a model, and a
         // single-line field never grows a newline — and the same line-limit
@@ -1746,18 +1828,17 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         let submit = self
             .text_editing
             .focused_target()
-            .and_then(|target| match &target.model {
-                TextInputModel::TextField {
-                    line_limit: Some(_),
-                    on_submit: Some(action),
-                    ..
-                } => Some((action.clone(), target.env.clone())),
-                _ => None,
+            .filter(|target| target.model.line_limit().is_some())
+            .and_then(|target| {
+                target
+                    .model
+                    .submit_action()
+                    .map(|action| (action.clone(), target.env.clone()))
             });
         let Some((action, env)) = submit else {
             return false;
         };
-        action.call(&env);
+        action.run(&env);
         true
     }
 
@@ -1772,6 +1853,14 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         )
     )]
     pub(crate) fn perform_focused_context_action(&mut self, action: TextContextMenuAction) -> bool {
+        // A platform paste command aimed at a focused embedded surface is
+        // that surface's paste, the same one its paste shortcut starts.
+        if matches!(action, TextContextMenuAction::Paste)
+            && let Some(sink) = self.hit_test.focused_embedded_sink.clone()
+        {
+            sink.paste(&self.hit_test.clipboard_read);
+            return true;
+        }
         let Some((index, model, selection)) = self.focused_text_target_data() else {
             return false;
         };
@@ -1787,7 +1876,14 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             return false;
         }
         let env = self.text_editing.text_input_targets[index].env.clone();
-        execute_text_context_menu_action(action, &model, &selection, &env)
+        let clipboard_write = Rc::clone(&self.text_editing.clipboard_write);
+        execute_text_context_menu_action_with_clipboard(
+            action,
+            &model,
+            &selection,
+            &env,
+            &clipboard_write,
+        )
     }
 
     pub(crate) fn text_selection_index_from_point(
@@ -1823,9 +1919,9 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     }
 
     /// Advance the double/triple-click streak for this frame's target at
-    /// `target_index`. The streak is remembered by stable identity, so it
-    /// continues across a reflow and never carries over to a different field
-    /// that happens to land at the same position.
+    /// `target_index`, counted by the shared multi-click tracker and capped
+    /// where selection stops growing: a double click selects a word, a
+    /// triple click a line, and further clicks stay on the line.
     pub(crate) fn next_text_selection_click_count(
         &mut self,
         target_index: usize,
@@ -1837,24 +1933,9 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             .key_at(target_index)
             .expect("hydrolysis text selection click target must be emitted this frame")
             .clone();
-        let count = match self.text_editing.last_text_selection_click.as_ref() {
-            Some(previous)
-                if previous.target == target
-                    && at.saturating_duration_since(previous.at)
-                        <= TEXT_SELECTION_MULTI_CLICK_INTERVAL
-                    && previous.point.distance(point) <= TEXT_SELECTION_MULTI_CLICK_DISTANCE =>
-            {
-                previous.count.saturating_add(1).min(3)
-            }
-            _ => 1,
-        };
-        self.text_editing.last_text_selection_click = Some(TextSelectionClickState {
-            target,
-            point,
-            at,
-            count,
-        });
-        count
+        let count = self.next_click_count(&target, PointerButton::Primary, point, at);
+        u8::try_from(count.get().min(MAX_TEXT_SELECTION_CLICKS))
+            .expect("the capped click count fits a byte")
     }
 
     /// Apply the selection for a click of `click_count` at `point`. Returns the
@@ -1964,6 +2045,9 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         let Some((_index, model, selection)) = self.focused_text_target_data() else {
             return false;
         };
+        if !model.is_editable() {
+            return false;
+        }
         let mut slot = selection.borrow_mut();
         replace_model_selection(&model, &mut slot, text)
     }
@@ -1972,16 +2056,38 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         let Some((_index, model, selection)) = self.focused_text_target_data() else {
             return false;
         };
-        let mut slot = selection.borrow_mut();
-        delete_model_backward(&model, &mut slot)
+        if !model.is_editable() {
+            return false;
+        }
+        #[cfg(any(feature = "text-field", feature = "secure-field"))]
+        {
+            let mut slot = selection.borrow_mut();
+            delete_model_backward(&model, &mut slot)
+        }
+        #[cfg(not(any(feature = "text-field", feature = "secure-field")))]
+        {
+            let _ = selection;
+            false
+        }
     }
 
     pub(crate) fn delete_forward_in_focused_target(&mut self) -> bool {
         let Some((_index, model, selection)) = self.focused_text_target_data() else {
             return false;
         };
-        let mut slot = selection.borrow_mut();
-        delete_model_forward(&model, &mut slot)
+        if !model.is_editable() {
+            return false;
+        }
+        #[cfg(any(feature = "text-field", feature = "secure-field"))]
+        {
+            let mut slot = selection.borrow_mut();
+            delete_model_forward(&model, &mut slot)
+        }
+        #[cfg(not(any(feature = "text-field", feature = "secure-field")))]
+        {
+            let _ = selection;
+            false
+        }
     }
 
     pub(crate) fn select_all_in_focused_target(&mut self) -> bool {
@@ -2003,30 +2109,49 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         let Some(selected) = selected_text_for_model(&model, &slot) else {
             return false;
         };
-        write_clipboard_text(selected.as_str())
+        (self.text_editing.clipboard_write)(selected.as_str())
     }
 
     pub(crate) fn cut_selection_in_focused_target(&mut self) -> bool {
         let Some((_index, model, selection)) = self.focused_text_target_data() else {
             return false;
         };
-        if model.is_secure() {
+        if !model.is_editable() || model.is_secure() {
             return false;
         }
         let mut slot = selection.borrow_mut();
         let Some(selected) = selected_text_for_model(&model, &slot) else {
             return false;
         };
-        if !write_clipboard_text(selected.as_str()) {
+        if !(self.text_editing.clipboard_write)(selected.as_str()) {
             return false;
         }
         delete_model_selection(&model, &mut slot)
+    }
+
+    /// Replaces the focused text input's selection with `text`, the text a
+    /// platform paste command carried; whether a text input had focus.
+    pub(crate) fn paste_text_into_focused_target(&mut self, text: &str) -> bool {
+        let Some((_index, model, selection)) = self.focused_text_target_data() else {
+            return false;
+        };
+        if !model.is_editable() {
+            return false;
+        }
+        if !text.is_empty() {
+            let mut slot = selection.borrow_mut();
+            let _ = replace_model_selection(&model, &mut slot, text);
+        }
+        true
     }
 
     pub(crate) fn paste_clipboard_into_focused_target(&mut self) -> bool {
         let Some((_index, model, selection)) = self.focused_text_target_data() else {
             return false;
         };
+        if !model.is_editable() {
+            return false;
+        }
         spawn_clipboard_paste_task(model, selection);
         true
     }
@@ -2076,10 +2201,14 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     /// structure and opens as a submenu rather than flattening or panicking.
     /// `owner_closable` is the owning window's `closable`, the enabled state
     /// a Close Window row carries.
-    pub(crate) fn build_text_context_menu_nodes(
+    /// Builds the flat read-only context menu for selectable static text (`Copy`
+    /// when a selection is non-empty, `Select All` when text is non-empty)
+    /// without pulling in custom `selection_menu` / popup-window machinery.
+    #[cfg(feature = "menu")]
+    pub(crate) fn build_selectable_text_context_menu_nodes(
         target: &TextInputTarget<E>,
         env: &Environment,
-        owner_closable: bool,
+        clipboard_write: &ClipboardWrite,
     ) -> Vec<PopupMenuNode> {
         let has_selection = {
             let slot = target.selection.borrow();
@@ -2093,13 +2222,52 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                 action,
                 &target.model,
                 &target.selection,
+                clipboard_write,
+            )
+        };
+        if has_selection {
+            nodes.push(builtin("copy", TextContextMenuAction::Copy));
+        }
+        if has_text {
+            nodes.push(builtin("select_all", TextContextMenuAction::SelectAll));
+        }
+        nodes
+    }
+
+    #[cfg(all(
+        feature = "menu",
+        any(feature = "text-field", feature = "secure-field")
+    ))]
+    pub(crate) fn build_text_context_menu_nodes(
+        target: &TextInputTarget<E>,
+        env: &Environment,
+        owner_closable: bool,
+        clipboard_write: &ClipboardWrite,
+    ) -> Vec<PopupMenuNode> {
+        let has_selection = {
+            let slot = target.selection.borrow();
+            selected_text_for_model(&target.model, &slot).is_some()
+        };
+        let has_text = !target.model.plain_text().is_empty();
+        let mut nodes = Vec::new();
+        let builtin = |key: &str, action| {
+            text_context_menu_builtin_node(
+                crate::localization::text(env, key),
+                action,
+                &target.model,
+                &target.selection,
+                clipboard_write,
             )
         };
         if has_selection && !target.model.is_secure() {
             nodes.push(builtin("copy", TextContextMenuAction::Copy));
-            nodes.push(builtin("cut", TextContextMenuAction::Cut));
+            if target.model.is_editable() {
+                nodes.push(builtin("cut", TextContextMenuAction::Cut));
+            }
         }
-        nodes.push(builtin("paste", TextContextMenuAction::Paste));
+        if target.model.is_editable() {
+            nodes.push(builtin("paste", TextContextMenuAction::Paste));
+        }
         if has_text {
             nodes.push(builtin("select_all", TextContextMenuAction::SelectAll));
         }
@@ -2118,11 +2286,13 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
 /// delegates to: the field's model plus its selection slot, so the handle
 /// answers and splices the live selection at fire time
 /// (water-rs/waterui#1260).
+#[cfg(feature = "text-field")]
 struct FieldSelectionDriver {
     model: TextInputModel,
     selection: Rc<RefCell<TextSelectionSlot>>,
 }
 
+#[cfg(feature = "text-field")]
 impl waterui_controls::CustomTextSelection for FieldSelectionDriver {
     fn text(&self) -> Str {
         Str::from(self.model.plain_text())
@@ -2161,8 +2331,11 @@ impl waterui_controls::CustomTextSelection for FieldSelectionDriver {
 
     fn styled_value(&self) -> Option<nami::Binding<StyledStr>> {
         match &self.model {
+            #[cfg(feature = "text-field")]
             TextInputModel::TextField { value, .. } => Some(value.clone()),
+            #[cfg(feature = "secure-field")]
             TextInputModel::SecureField { .. } => None,
+            TextInputModel::SelectableText { .. } => None,
         }
     }
 }
@@ -2172,6 +2345,7 @@ impl waterui_controls::CustomTextSelection for FieldSelectionDriver {
 /// action resolves it as any other environment value. Only a `TextField`
 /// declares `selection_menu` items — a secure field's selection never
 /// reaches a command.
+#[cfg(feature = "text-field")]
 fn text_selection_for_env<E: crate::text::TextEngine>(
     target: &TextInputTarget<E>,
 ) -> Option<waterui_controls::TextSelection> {
@@ -2184,7 +2358,83 @@ fn text_selection_for_env<E: crate::text::TextEngine>(
     }))
 }
 
+#[cfg(feature = "menu")]
 impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
+    fn install_text_context_menu_overlay(
+        &mut self,
+        target_key: InteractionKey,
+        point: kurbo::Point,
+        nodes: Vec<PopupMenuNode>,
+        menu_env: Environment,
+        open_submenu: TextContextMenuSubmenuOpener<E>,
+    ) {
+        let metrics = menu_look(&self.theme(), &menu_env).layout();
+        let bounds = text_context_menu_overlay_bounds(point, &nodes, self.window_bounds, metrics);
+        let mut rows = Vec::with_capacity(nodes.len());
+        let row_height = f64::from(metrics.row_height);
+        for (index, node) in nodes.into_iter().enumerate() {
+            let y0 = row_height.mul_add(crate::num_cast::usize_as_f64(index), bounds.y0);
+            let row_bounds = kurbo::Rect::new(bounds.x0, y0, bounds.x1, y0 + row_height);
+            rows.push(TextContextMenuOverlayRow {
+                bounds: row_bounds,
+                node,
+            });
+        }
+        let menu_group = PopupMenuStateGroup::new();
+        let dismiss_state = nami::Binding::container(WindowState::Normal);
+        menu_group.push(dismiss_state.clone());
+        self.text_editing.active_text_context_menu = Some(ActiveTextContextMenu::Overlay {
+            target: target_key,
+            overlay: TextContextMenuOverlay {
+                bounds,
+                rows,
+                menu_group,
+                dismiss_state,
+                theme: self.theme(),
+                env: menu_env,
+                open_submenu,
+            },
+        });
+        self.context_mark_layout();
+    }
+
+    /// Context menu for read-only selectable static text (`Copy` / `Select All`).
+    ///
+    /// Presents through the drawn overlay directly with a no-op submenu opener
+    /// so `Text` leaves never make `popup_menu_window` / `popup_menu_surface`
+    /// reachable in applications that do not use menus or text fields.
+    pub(crate) fn show_selectable_text_context_menu(
+        &mut self,
+        index: usize,
+        point: kurbo::Point,
+        env: &Environment,
+    ) -> bool {
+        let Some(target) = self
+            .text_editing
+            .text_input_targets
+            .as_slice()
+            .get(index)
+            .cloned()
+        else {
+            return false;
+        };
+        let target_key = target.interaction_key.clone();
+        let menu_env = target.env.layered_on(env).extending(State(self.window_id));
+        let nodes = SemanticCore::build_selectable_text_context_menu_nodes(
+            &target,
+            &menu_env,
+            &self.text_editing.clipboard_write,
+        );
+        if nodes.is_empty() {
+            self.dismiss_active_text_context_menu();
+            return false;
+        }
+        self.dismiss_active_text_context_menu();
+        self.install_text_context_menu_overlay(target_key, point, nodes, menu_env, |_, _, _, _| {});
+        true
+    }
+
+    #[cfg(any(feature = "text-field", feature = "secure-field"))]
     pub(crate) fn show_text_context_menu(
         &mut self,
         index: usize,
@@ -2207,16 +2457,21 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         let menu_env = target.env.layered_on(env);
         // The menu's rows carry this window's identity, so a Close Window
         // row they fire targets the window the menu belongs to.
-        let menu_env = menu_env.extending(self.window_id);
+        let menu_env = menu_env.extending(State(self.window_id));
         // The field's live selection rides the menu's environment, so a
         // custom `selection_menu` command extracts it as a `TextSelection`
         // (water-rs/waterui#1260).
+        #[cfg(feature = "text-field")]
         let menu_env = match text_selection_for_env(&target) {
-            Some(selection) => menu_env.extending(selection),
+            Some(selection) => menu_env.extending(State(selection)),
             None => menu_env,
         };
-        let nodes =
-            SemanticCore::build_text_context_menu_nodes(&target, &menu_env, self.window_closable);
+        let nodes = SemanticCore::build_text_context_menu_nodes(
+            &target,
+            &menu_env,
+            self.window_closable,
+            &self.text_editing.clipboard_write,
+        );
         if nodes.is_empty() {
             self.dismiss_active_text_context_menu();
             return false;
@@ -2229,36 +2484,13 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
             .unwrap_or(HydrolysisTextContextMenuMode::NativeWindow);
 
         if mode == HydrolysisTextContextMenuMode::Overlay {
-            let metrics = self.theme().text_context_menu_metrics();
-            let bounds =
-                text_context_menu_overlay_bounds(point, &nodes, self.window_bounds, metrics);
-            let mut rows = Vec::with_capacity(nodes.len());
-            for (index, node) in nodes.into_iter().enumerate() {
-                let y0 = metrics
-                    .row_height
-                    .mul_add(crate::num_cast::usize_as_f64(index), bounds.y0);
-                let row_bounds =
-                    kurbo::Rect::new(bounds.x0, y0, bounds.x1, y0 + metrics.row_height);
-                rows.push(TextContextMenuOverlayRow {
-                    bounds: row_bounds,
-                    node,
-                });
-            }
-            let menu_group = PopupMenuStateGroup::new();
-            let dismiss_state = nami::Binding::container(WindowState::Normal);
-            menu_group.push(dismiss_state.clone());
-            self.text_editing.active_text_context_menu = Some(ActiveTextContextMenu::Overlay {
-                target: target_key,
-                overlay: TextContextMenuOverlay {
-                    bounds,
-                    rows,
-                    menu_group,
-                    dismiss_state,
-                    theme: self.theme(),
-                    env: menu_env,
-                },
-            });
-            self.context_mark_layout();
+            self.install_text_context_menu_overlay(
+                target_key,
+                point,
+                nodes,
+                menu_env,
+                SemanticCore::<E>::open_text_context_menu_submenu,
+            );
             return true;
         }
 
@@ -2266,7 +2498,6 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         // path a `.context_menu` takes: `show_popup_menu_nodes` sizes the
         // panel, builds the borderless window, and leaves submenu rows
         // wired to open deeper popups (water-rs/hydrolysis#317).
-        let metrics = self.theme().text_context_menu_metrics();
         let theme = self.theme();
         self.show_popup_menu_nodes(
             nodes,
@@ -2274,7 +2505,6 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
                 crate::num_cast::f64_as_f32(point.x),
                 crate::num_cast::f64_as_f32(point.y),
             ),
-            metrics,
             &menu_env,
             &theme,
         );
@@ -2318,13 +2548,11 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     }
 
     pub fn handle_ime_preedit(&mut self, text: &str, caret: Option<usize>) -> bool {
-        // A password-purpose field is not IME-allowed: the platform should
-        // never mark one up, and a stray preedit must not draw extra mask
-        // glyphs that leak the composition's length.
-        let ime_allowed = self
-            .text_editing
-            .focused_target()
-            .is_some_and(|target| target.purpose != TextInputPurpose::Password);
+        // Password fields and read-only selectable text are never IME-allowed:
+        // a stray preedit must not draw mask glyphs or mutate static text.
+        let ime_allowed = self.text_editing.focused_target().is_some_and(|target| {
+            target.model.is_editable() && target.purpose != TextInputPurpose::Password
+        });
         if !ime_allowed {
             tracing::trace!(
                 target: "waterui::hydrolysis::input",
@@ -2370,145 +2598,20 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         changed
     }
 
-    pub fn handle_key_with_env(
-        &mut self,
-        key: &KeyCode,
-        modifiers: Modifiers,
-        env: &Environment,
-    ) -> bool {
-        // Callers without platform key data (tests, synthetic input) get a
-        // `KeyPress` rebuilt from the `KeyCode` — the winit/semantic paths
-        // carry real `logical_key`/`physical_code` and call
-        // `handle_key_press` instead.
-        let press = KeyPress::new(
-            key.to_w3c_key(),
-            keyboard_types::Code::Unidentified,
-            modifiers.into(),
-            false,
-        );
-        self.handle_key_press(key, modifiers, env, &press) != KeyPressOutcome::Ignored
-    }
-
-    /// A key press with its full platform identity: the focused target's
-    /// editing first, then the `OnKeyPress` bubble chain, then an enclosing
-    /// embedded surface.
-    ///
-    /// The [`KeyPressOutcome`] distinguishes a press a handler consumed
-    /// (whose paired `KeyText` is then suppressed at dispatch) from one
-    /// forwarded to an embedded surface — delivery is not consumption: the
-    /// surface owns its key+text pair, exactly as `SurfaceInputEvent`
-    /// documents.
-    pub(crate) fn handle_key_press(
-        &mut self,
-        key: &KeyCode,
-        modifiers: Modifiers,
-        env: &Environment,
-        press: &KeyPress,
-    ) -> KeyPressOutcome {
-        if self.handle_keyboard_key_down(key, press.key(), modifiers, env) {
-            return KeyPressOutcome::Consumed;
-        }
-        if self.handle_key(key, modifiers) {
-            return KeyPressOutcome::Consumed;
-        }
-        self.bubble_key_press(press)
-    }
-
-    /// Offers an unconsumed key to the focused node's `OnKeyPress`
-    /// ancestors, nearest first, then to the topmost embedded surface
-    /// enclosing it. [`KeyPressOutcome::Consumed`] once some scope reports
-    /// [`KeyHandling::Handled`]; [`KeyPressOutcome::ForwardedToSurface`] when
-    /// a surface takes the key.
-    ///
-    /// The focused node is whatever `hit_test.keyboard_focus` names — a text
-    /// input, a focusable control's press slot, or an embedded surface; with
-    /// no focus at all the key still bubbles through the scopes enclosing
-    /// every registration of the frame.
-    fn bubble_key_press(&mut self, press: &KeyPress) -> KeyPressOutcome {
-        let focused_key = self.hit_test.keyboard_focus.clone();
-        let mut scopes: Option<Option<Rc<KeyHandlerNode>>> = None;
-        let mut bubble_center: Option<kurbo::Point> = None;
-        if let Some(target) = self.text_editing.focused_target() {
-            scopes = Some(target.key_handlers.clone());
-            bubble_center = Some(target.bounds.center());
-        } else if let Some(key) = focused_key.as_ref() {
-            if let Some(target) = self.hit_test.pointer_targets.iter().find(|target| {
-                target
-                    .press_slot
-                    .as_ref()
-                    .is_some_and(|slot| &slot.key == key)
-            }) {
-                scopes = Some(target.key_handlers.clone());
-                bubble_center = Some(target.bounds.center());
-            } else if let Some(target) = self
-                .hit_test
-                .embedded_input_targets
-                .iter()
-                .find(|target| &target.interaction_key == key)
-            {
-                scopes = Some(target.key_handlers.clone());
-                bubble_center = Some(target.to_window_rect(target.local_bounds).center());
-            } else {
-                // The semantic walk emits no targets for the key to resolve
-                // against — the chain recorded at the focus link stands in.
-                #[cfg(feature = "accessibility")]
-                {
-                    scopes = self.accessibility.focus_key_handlers.get(key).cloned();
-                }
-            }
-        }
-        // `scopes` wraps a chain head: a target with no scopes is
-        // `Some(None)`; no resolved target at all falls back to the
-        // every-registration chain.
-        let mut node = scopes.unwrap_or_else(|| self.hit_test.root_key_handlers.clone());
-        // `node` is moved into the while-let pattern each pass, so a fresh
-        // clone rebinds it — `clone_from` needs a live target binding.
-        #[allow(clippy::assigning_clones)]
-        while let Some(link) = node {
-            let handler = Rc::clone(&link.scope.handler);
-            let env = link.scope.env.extending(press.clone());
-            let result = handler.borrow_mut().handle(&env);
-            if result == KeyHandling::Handled {
-                tracing::trace!(
-                    target: "waterui::hydrolysis::input",
-                    key = ?press.key(),
-                    "key consumed by an on_key_press ancestor"
-                );
-                return KeyPressOutcome::Consumed;
-            }
-            node = link.parent.clone();
-        }
-        // Nothing above the focused node consumed it: the embedding surface
-        // under it (e.g. a terminal under a search overlay) gets the key next.
-        if let Some(center) = bubble_center
-            && let Some((index, _)) = self.topmost_embedded_target_at(center)
+    fn dismiss_text_menus(&mut self) -> bool {
+        #[cfg(feature = "menu")]
         {
-            let embedded = self.hit_test.embedded_input_targets[index].clone();
-            embedded.sink.key(&KeyDelivery {
-                pressed: true,
-                logical: press.key(),
-                code: press.code(),
-                repeat: press.repeat(),
-                modifiers: Modifiers::from(press.modifiers()),
-            });
-            // The release belongs to the sink that saw the press, not to
-            // whichever surface holds focus when it arrives.
-            self.hit_test.bubbled_key_sinks.push(BubbledKeySink {
-                logical: press.key().clone(),
-                code: press.code(),
-                modifiers: Modifiers::from(press.modifiers()),
-                sink: embedded.sink,
-            });
-            // Forwarded, not consumed: the surface owns the key+text pair
-            // and decides internally what the press meant, so its paired
-            // `TextInput` is still delivered.
-            return KeyPressOutcome::ForwardedToSurface;
+            let changed = self.text_editing.active_text_context_menu.is_some()
+                || self.active_popup_menu_visible();
+            self.dismiss_active_text_context_menu();
+            self.dismiss_active_popup_menu();
+            changed
         }
-        KeyPressOutcome::Ignored
-    }
-
-    pub fn handle_key_release_with_env(&mut self, key: &KeyCode, env: &Environment) -> bool {
-        self.handle_keyboard_key_up(key, env)
+        #[cfg(not(feature = "menu"))]
+        {
+            let _ = self;
+            false
+        }
     }
 
     pub fn handle_key(&mut self, key: &KeyCode, modifiers: Modifiers) -> bool {
@@ -2536,13 +2639,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                     "v" => self.paste_clipboard_into_focused_target(),
                     _ => false,
                 },
-                KeyCode::Named(value) if value == "Escape" => {
-                    let changed = self.text_editing.active_text_context_menu.is_some()
-                        || self.active_popup_menu_visible();
-                    self.dismiss_active_text_context_menu();
-                    self.dismiss_active_popup_menu();
-                    changed
-                }
+                KeyCode::Named(value) if value == "Escape" => self.dismiss_text_menus(),
                 _ => false,
             }
         } else {
@@ -2573,13 +2670,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                 KeyCode::Named(value) if value == "End" => {
                     self.move_focused_caret_to_boundary(true, modifiers.shift)
                 }
-                KeyCode::Named(value) if value == "Escape" => {
-                    let changed = self.text_editing.active_text_context_menu.is_some()
-                        || self.active_popup_menu_visible();
-                    self.dismiss_active_text_context_menu();
-                    self.dismiss_active_popup_menu();
-                    changed
-                }
+                KeyCode::Named(value) if value == "Escape" => self.dismiss_text_menus(),
                 KeyCode::Named(value) if value == "Enter" => {
                     if self.text_editing.ime_preedit.is_some() {
                         false
@@ -2632,6 +2723,7 @@ impl<E: crate::text::TextEngine> Clone for TextInputTarget<E> {
             text_bounds: self.text_bounds,
             text_clip_bounds: self.text_clip_bounds,
             content_alpha: self.content_alpha,
+            paints: self.paints.clone(),
             layout: self.layout.clone(),
             #[cfg_attr(
                 not(any(target_os = "android", test)),
@@ -2655,6 +2747,8 @@ impl<E: crate::text::TextEngine> Clone for TextInputTarget<E> {
             model: self.model.clone(),
             selection: self.selection.clone(),
             env: self.env.clone(),
+            #[cfg(feature = "menu")]
+            show_context_menu: self.show_context_menu,
             key_handlers: self.key_handlers.clone(),
             focus_binding: self.focus_binding.clone(),
             #[cfg(feature = "accessibility")]
@@ -2666,10 +2760,11 @@ impl<E: crate::text::TextEngine> Clone for TextInputTarget<E> {
 impl<E: crate::text::TextEngine> Default for TextEditingState<E> {
     fn default() -> Self {
         Self {
+            #[cfg(any(feature = "text-field", feature = "secure-field"))]
             clearance_surfaces: RefCell::default(),
             text_input_targets: Vec::default(),
             active_text_selection_drag: Option::default(),
-            last_text_selection_click: Option::default(),
+            #[cfg(feature = "menu")]
             active_text_context_menu: Option::default(),
             focused_text_input: RefCell::default(),
             focused_binding: Option::default(),
@@ -2678,7 +2773,7 @@ impl<E: crate::text::TextEngine> Default for TextEditingState<E> {
             text_caret_fade_started_at: Option::default(),
             text_caret_next_frame_at: Option::default(),
             text_caret_motion: Option::default(),
-            activations: Default::default(),
+            clipboard_write: system_clipboard_write(),
         }
     }
 }
@@ -2698,6 +2793,7 @@ mod tests {
             line_limit,
             on_submit: None,
             selection_menu: empty_selection_menu(),
+            input: TextInputOptions::default(),
         }
     }
 
@@ -2706,6 +2802,8 @@ mod tests {
         secure.set(value.to_owned());
         TextInputModel::SecureField {
             value: Binding::container(secure),
+            on_submit: None,
+            input: TextInputOptions::password_default(),
         }
     }
 

@@ -11,20 +11,25 @@ use quote::quote;
 #[cfg(feature = "widgets")]
 use sha2::Digest as _;
 use std::collections::HashMap;
-use syn::{Data, DeriveInput, Fields, ItemFn, Meta, parse_macro_input};
+use syn::{DeriveInput, ItemFn, parse_macro_input};
 mod apple_available;
+mod form;
 mod identifiable;
 mod locale;
 mod state;
+mod transferable;
 mod view_builder;
 
+/// `::waterui`, or the name the crate renamed it to. Both `waterui` packages
+/// (the facade and `waterui-internal`) declare `extern crate self as waterui`,
+/// so inside them the same path resolves, as it does in their doctests.
 fn waterui_crate_path() -> syn::Result<TokenStream2> {
     if std::env::var("CARGO_PKG_NAME").as_deref() == Ok("waterui-internal") {
-        return Ok(quote!(crate));
+        return Ok(quote!(::waterui));
     }
 
     match crate_name("waterui") {
-        Ok(FoundCrate::Itself) => Ok(quote!(crate)),
+        Ok(FoundCrate::Itself) => Ok(quote!(::waterui)),
         Ok(FoundCrate::Name(name)) => {
             let ident = syn::Ident::new(&name, Span::call_site());
             Ok(quote!(::#ident))
@@ -39,12 +44,48 @@ fn waterui_crate_path() -> syn::Result<TokenStream2> {
     }
 }
 
+/// The crate a macro expansion names its framework items through: `waterui-core`
+/// when the crate depends on it, else the `waterui` facade. Both expose the
+/// items such expansions use at the same paths; core is tried first because a
+/// component crate may list the facade only as a dev-dependency, which
+/// `proc_macro_crate` also reports but the library build cannot link.
+fn core_or_facade_path(macro_name: &str) -> syn::Result<TokenStream2> {
+    view_builder::dependency_path("waterui-core")
+        .or_else(|| view_builder::dependency_path("waterui"))
+        .ok_or_else(|| {
+            syn::Error::new(
+                Span::call_site(),
+                format!(
+                    "{macro_name} requires the `waterui` or `waterui-core` crate as a dependency"
+                ),
+            )
+        })
+}
+
+/// The crate a macro expansion names `drag_drop::Transferable` through:
+/// `waterui-interaction` when the crate depends on it, else `waterui` (and
+/// `::waterui` inside `waterui-internal`).
+fn drag_drop_root_path() -> syn::Result<TokenStream2> {
+    if std::env::var("CARGO_PKG_NAME").as_deref() == Ok("waterui-internal") {
+        return Ok(quote!(::waterui));
+    }
+
+    view_builder::dependency_path("waterui-interaction")
+        .or_else(|| view_builder::dependency_path("waterui"))
+        .ok_or_else(|| {
+            syn::Error::new(
+                Span::call_site(),
+                "#[derive(Transferable)] requires the `waterui` or `waterui-interaction` crate as a dependency",
+            )
+        })
+}
+
 /// Selects between two realizations of a component by Apple OS version.
 ///
 /// `apple_available!(27.0)` is `objc2::available!` with that one version for
 /// iOS, macOS, tvOS, watchOS and visionOS: Apple OS versions are unified across
 /// them since 26, so one number covers every platform and none can be left
-/// out. The version must be one the framework gates (`waterui-apple-os` lists
+/// out. The version must be one the framework gates (`apple-availability` lists
 /// them); an unknown version does not compile.
 ///
 /// When the build's Apple deployment target already meets the version the
@@ -52,7 +93,7 @@ fn waterui_crate_path() -> syn::Result<TokenStream2> {
 /// warning: the older realization is dead and is deleted when the framework
 /// floor reaches the version.
 ///
-/// The crate using it depends on `waterui-apple-os`, and only builds for Apple
+/// The crate using it depends on `apple-availability`, and only builds for Apple
 /// targets.
 #[proc_macro]
 pub fn apple_available(input: TokenStream) -> TokenStream {
@@ -61,16 +102,19 @@ pub fn apple_available(input: TokenStream) -> TokenStream {
 
 mod javascript;
 mod js_api;
+#[cfg(feature = "shader")]
+mod shader;
 mod ts;
 mod tsx;
 
 /// Exposes an `impl` block to the page.
 ///
 /// ```rust
-/// # use waterui::webview::{Json, WebView, serde};
+/// # use waterui::__private::serde;
+/// # use waterui::webview::{Json, TsType, WebView};
 /// # use waterui::{Binding, Str, Url, View, js_api};
-/// # #[derive(serde::Serialize)]
-/// # #[serde(crate = "waterui::webview::serde")]
+/// # #[derive(serde::Serialize, TsType)]
+/// # #[serde(crate = "waterui::__private::serde")]
 /// # struct Greeting {
 /// #     text: String,
 /// # }
@@ -256,15 +300,20 @@ pub fn catalog(input: TokenStream) -> TokenStream {
 }
 
 #[proc_macro]
-/// Expands a builder block that unifies `if`/`match` branch view types while
-/// preserving normal Rust block and semicolon semantics.
+/// Expands a builder block that statically unifies `if`/`match` branch view types.
+///
+/// Tail-position branches unify through `Option`/`OneOfN` while preserving
+/// normal Rust control flow, block, and semicolon semantics without emitting
+/// `watch` or `Dynamic`.
 pub fn view(input: TokenStream) -> TokenStream {
     view_builder::expand_macro(input)
 }
 
 #[proc_macro_attribute]
-/// Rewrites a function or method body so tail-position `if`/`match` branches
-/// can return different concrete `View` types under a shared `impl View`.
+/// Rewrites a function or method body to unify branch view types statically.
+///
+/// Tail-position `if`/`match` branches unify through `Option`/`OneOfN` under a
+/// shared `impl View` without introducing `watch` or `Dynamic`.
 pub fn view_builder(args: TokenStream, input: TokenStream) -> TokenStream {
     view_builder::expand_attribute(args, &input)
 }
@@ -304,9 +353,7 @@ pub fn view_builder(args: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// The type must be `Clone + 'static`; the requirement is enforced at the
 /// attribute so a missing `Clone` reports here rather than inside the
-/// expansion. For an owned type that should read a value installed directly in
-/// the environment instead of through `.state()`, use
-/// `waterui::impl_extractor!`.
+/// expansion.
 #[proc_macro_attribute]
 pub fn state(args: TokenStream, input: TokenStream) -> TokenStream {
     state::expand(args, input)
@@ -347,6 +394,28 @@ pub fn derive_identifiable(input: TokenStream) -> TokenStream {
         .into()
 }
 
+/// Derives `Transferable` for an in-process drag payload type.
+///
+/// The type must also implement `Clone + 'static`.
+///
+/// # Example
+///
+/// ```rust
+/// use waterui::prelude::*;
+///
+/// #[derive(Debug, Clone, Transferable)]
+/// struct TabId(u64);
+///
+/// let tab = text!("Tab 1").draggable(TabId(1));
+/// ```
+#[proc_macro_derive(Transferable)]
+pub fn derive_transferable(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    transferable::expand(&input)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
 /// Derives the `FormBuilder` trait for structs, enabling automatic form generation.
 ///
 /// This macro generates a complete `FormBuilder` implementation that creates a vertical
@@ -360,152 +429,38 @@ pub fn derive_identifiable(input: TokenStream) -> TokenStream {
 /// | Rust Type | Form Component | Description |
 /// |-----------|----------------|-------------|
 /// | `Str`, `alloc::string::String` | `TextField` | Single-line text input |
+/// | `Secure` | `SecureField` | Masked password input with memory zeroing |
 /// | `bool` | `Toggle` | Switch/checkbox for boolean values |
 /// | `i32` | `Stepper` | Numeric input with +/- buttons |
 /// | `f32`, `f64` | `Slider` | Slider with 0.0-1.0 range |
 /// | `Color` | `ColorPicker` | Color selection widget |
+/// | `Date`, `Time`, `DateTime` | `DatePicker` | Civil date/time picker (`jiff::civil`) |
 ///
 /// Other widths (`i8`/`u32`/`usize`/…) have no `FormBuilder` implementation:
 /// convert the field to one of the types above, or implement `FormBuilder`
 /// yourself for a newtype around it.
 ///
-/// # Panics
+/// # Field Attributes (`#[form(...)]`)
 ///
-/// This function will panic if the struct contains fields without identifiers,
-/// which should not happen with named fields in normal Rust structs.
-#[proc_macro_derive(FormBuilder)]
+/// Rust doc comments (`///`) are ignored and never injected as UI placeholder text.
+/// Configure field presentation explicitly with `#[form(...)]`:
+///
+/// - `#[form(label = "...")]` — custom field label (localized via `Text`)
+/// - `#[form(prompt = "...")]` — explicit input placeholder/prompt
+/// - `#[form(secure)]` — render `Str`, `String`, or `Secure` with `SecureField`
+/// - `#[form(range = min..=max)]` — set inclusive bounds on `Stepper`, `Slider`, or `DatePicker`
+/// - `#[form(step = s)]` — set increment step on `Stepper` or `Slider`
+/// - `#[form(skip)]` — omit non-UI state from the generated form view while keeping it in `Project`
+#[proc_macro_derive(FormBuilder, attributes(form))]
 pub fn derive_form_builder(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     let waterui = match waterui_crate_path() {
         Ok(path) => path,
         Err(error) => return error.into_compile_error().into(),
     };
-    let name = &input.ident;
-
-    let fields = match &input.data {
-        Data::Struct(data_struct) => match &data_struct.fields {
-            Fields::Named(fields) => &fields.named,
-            _ => {
-                return syn::Error::new_spanned(
-                    input,
-                    "FormBuilder can only be derived for structs with named fields",
-                )
-                .to_compile_error()
-                .into();
-            }
-        },
-        _ => {
-            return syn::Error::new_spanned(input, "FormBuilder can only be derived for structs")
-                .to_compile_error()
-                .into();
-        }
-    };
-
-    // Collect field information
-    let field_views = fields.iter().map(|field| {
-        let field_name = field
-            .ident
-            .as_ref()
-            .expect("field should have an identifier");
-        let field_type = &field.ty;
-
-        // Convert field name from snake_case to "Title Case" for label
-        let field_name_str = field_name.to_string();
-        let label_text = snake_to_title_case(&field_name_str);
-
-        // Extract doc comments as placeholder text
-        let placeholder = field
-            .attrs
-            .iter()
-            .filter_map(|attr| {
-                if attr.path().is_ident("doc")
-                    && let Meta::NameValue(meta) = &attr.meta
-                    && let syn::Expr::Lit(expr_lit) = &meta.value
-                    && let syn::Lit::Str(lit_str) = &expr_lit.lit
-                {
-                    let doc = lit_str.value();
-                    // Clean up the doc comment (remove leading/trailing whitespace)
-                    let cleaned = doc.trim();
-                    if !cleaned.is_empty() {
-                        return Some(cleaned.to_string());
-                    }
-                }
-                None
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-
-        // Use FormBuilder trait for all types
-        // The FormBuilder::view method will handle whether to use the placeholder or not
-        quote! {
-            <#field_type as #waterui::FormBuilder>::view(
-                &projected.#field_name,
-                #label_text,
-                #waterui::Str::from(#placeholder)
-            )
-        }
-    });
-
-    // Check if we need to require Project trait
-    let requires_project = !fields.is_empty();
-
-    let view_body = if requires_project {
-        quote! {
-            // Use the Project trait to get individual field bindings
-            let projected = <Self as #waterui::reactive::project::Project>::project(binding);
-
-            // Create a vstack with all form fields
-            #waterui::component::stack::vstack((
-                #(#field_views,)*
-            ))
-        }
-    } else {
-        // Empty struct case
-        quote! {
-            #waterui::component::stack::vstack(())
-        }
-    };
-
-    let field_types = fields.iter().map(|field| &field.ty);
-
-    // Generate the implementation.
-    //
-    // The trailing comma inside the inner repetition matters: `#(T),*` over a
-    // single field emits `(V)`, which is a parenthesized type rather than a
-    // one-element tuple, so a single-field form declared `VStack<(V,)>` while
-    // `#view_body` built `VStack<((V,),)>`. Spelling the repetition the same
-    // way the body does keeps the two in step at every arity, including zero.
-    let expanded = quote! {
-        impl #waterui::FormBuilder for #name {
-            type View = #waterui::component::stack::VStack<((#(<#field_types as #waterui::FormBuilder>::View,)*),)>;
-
-            fn view<L: #waterui::component::IntoLabel>(
-                binding: &#waterui::Binding<Self>,
-                _label: L,
-                _placeholder: #waterui::Str,
-            ) -> Self::View {
-                #view_body
-            }
-        }
-    };
-
-    TokenStream::from(expanded)
-}
-
-/// Converts `snake_case` to "Title Case"
-fn snake_to_title_case(s: &str) -> String {
-    s.split('_')
-        .map(|word| {
-            let mut chars = word.chars();
-            chars.next().map_or_else(String::new, |first| {
-                first
-                    .to_uppercase()
-                    .chain(chars.as_str().to_lowercase().chars())
-                    .collect()
-            })
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    form::expand_derive(&input, &waterui)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
 }
 
 /// The `#[form]` attribute macro that automatically derives multiple traits commonly used for forms.
@@ -525,12 +480,13 @@ fn snake_to_title_case(s: &str) -> String {
 ///
 /// #[form]
 /// pub struct UserForm {
-///     /// User's full name
+///     #[form(label = "Full Name", prompt = "Enter your full name")]
 ///     pub name: String,
-///     /// User's age
+///     #[form(range = 0..=120, step = 1)]
 ///     pub age: i32,
-///     /// Email notifications enabled
 ///     pub notifications: bool,
+///     #[form(skip)]
+///     pub revision: u64,
 /// }
 ///
 /// fn create_form() -> impl View {
@@ -552,288 +508,29 @@ fn snake_to_title_case(s: &str) -> String {
 /// }
 /// ```
 #[proc_macro_attribute]
-pub fn form(_args: TokenStream, input: TokenStream) -> TokenStream {
+pub fn form(args: TokenStream, input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     let waterui = match waterui_crate_path() {
         Ok(path) => path,
         Err(error) => return error.into_compile_error().into(),
     };
-    let _name = &input.ident;
-    let (_impl_generics, _ty_generics, _where_clause) = input.generics.split_for_impl();
-
-    // Check if it's a struct with named fields
-    let _fields = match &input.data {
-        Data::Struct(data_struct) => match &data_struct.fields {
-            Fields::Named(fields) => fields,
-            _ => {
-                return syn::Error::new_spanned(
-                    input,
-                    "The #[form] macro can only be applied to structs with named fields",
-                )
-                .to_compile_error()
-                .into();
-            }
-        },
-        _ => {
-            return syn::Error::new_spanned(
-                input,
-                "The #[form] macro can only be applied to structs",
-            )
-            .to_compile_error()
-            .into();
-        }
-    };
-
-    let expanded = quote! {
-        #[derive(Default, Clone, Debug, #waterui::FormBuilder, #waterui::Project)]
-        #input
-    };
-
-    TokenStream::from(expanded)
+    let args = TokenStream2::from(args);
+    form::expand_attr(&args, &input, &waterui)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
 }
 
-use syn::{Expr, Token, Type, parse::Parse, punctuated::Punctuated};
-
-/// Derive macro for implementing the `Project` trait on structs.
-///
-/// This macro automatically generates a `Project` implementation that allows
-/// decomposing a struct binding into separate bindings for each field.
-///
-/// # Examples
-///
-/// ```rust
-/// use waterui::Signal;
-/// use waterui::reactive::{Binding, binding, project::Project};
-/// use waterui_macros::Project;
-///
-/// #[derive(Project, Clone)]
-/// struct Person {
-///     name: String,
-///     age: u32,
-/// }
-///
-/// let person_binding: Binding<Person> = binding(Person {
-///     name: "Alice".to_string(),
-///     age: 30,
-/// });
-///
-/// let projected = person_binding.project();
-/// projected.name.set("Bob".to_string());
-/// projected.age.set(25u32);
-///
-/// let person = person_binding.snapshot();
-/// assert_eq!(person.name, "Bob");
-/// assert_eq!(person.age, 25);
-/// ```
-#[proc_macro_derive(Project)]
-pub fn derive_project(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    let waterui = match waterui_crate_path() {
-        Ok(path) => path,
-        Err(error) => return error.into_compile_error().into(),
-    };
-
-    match &input.data {
-        Data::Struct(data_struct) => match &data_struct.fields {
-            Fields::Named(fields_named) => derive_project_struct(&input, fields_named, &waterui),
-            Fields::Unnamed(fields_unnamed) => {
-                derive_project_tuple_struct(&input, fields_unnamed, &waterui)
-            }
-            Fields::Unit => derive_project_unit_struct(&input, &waterui),
-        },
-        Data::Enum(_) => {
-            syn::Error::new_spanned(input, "Project derive macro does not support enums")
-                .to_compile_error()
-                .into()
-        }
-        Data::Union(_) => {
-            syn::Error::new_spanned(input, "Project derive macro does not support unions")
-                .to_compile_error()
-                .into()
-        }
-    }
-}
-
-fn derive_project_struct(
-    input: &DeriveInput,
-    fields: &syn::FieldsNamed,
-    waterui: &TokenStream2,
-) -> TokenStream {
-    let struct_name = &input.ident;
-    let (_impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-
-    // Create the projected struct type
-    let projected_struct_name =
-        syn::Ident::new(&format!("{struct_name}Projected"), struct_name.span());
-
-    // Generate fields for the projected struct
-    let projected_fields = fields.named.iter().map(|field| {
-        let field_name = &field.ident;
-        let field_type = &field.ty;
-        let doc = format!(
-            "Projected binding for the `{}` field.",
-            field_name
-                .as_ref()
-                .map_or_else(String::new, ToString::to_string)
-        );
-        quote! {
-            #[doc = #doc]
-            pub #field_name: #waterui::reactive::Binding<#field_type>
-        }
-    });
-
-    // Generate the projection logic
-    let field_projections = fields.named.iter().map(|field| {
-        let field_name = &field.ident;
-        quote! {
-            #field_name: {
-                let source = source.clone();
-                #waterui::reactive::Binding::mapping(
-                    &source,
-                    |value| value.#field_name.clone(),
-                    move |binding, value| {
-                        binding.get_mut().#field_name = value;
-                    },
-                )
-            }
-        }
-    });
-
-    // Add lifetime bounds to generic parameters
-    let mut generics_with_static = input.generics.clone();
-    for param in &mut generics_with_static.params {
-        if let syn::GenericParam::Type(type_param) = param {
-            type_param.bounds.push(syn::parse_quote!('static));
-        }
-    }
-    let (impl_generics_with_static, _, _) = generics_with_static.split_for_impl();
-
-    // The projection mirrors its source field for field, so it is exactly as
-    // visible and as exhaustive as the struct it projects.
-    let visibility = &input.vis;
-    let exhaustiveness = if input
-        .attrs
-        .iter()
-        .any(|attr| attr.path().is_ident("non_exhaustive"))
-    {
-        quote! { #[non_exhaustive] }
-    } else {
-        quote! {}
-    };
-
-    let expanded = quote! {
-        /// Projected version of #struct_name with each field wrapped in a Binding.
-        #[derive(Debug)]
-        #exhaustiveness
-        #visibility struct #projected_struct_name #ty_generics #where_clause {
-            #(#projected_fields,)*
-        }
-
-        impl #impl_generics_with_static #waterui::reactive::project::Project for #struct_name #ty_generics #where_clause {
-            type Projected = #projected_struct_name #ty_generics;
-
-            fn project(source: &#waterui::reactive::Binding<Self>) -> Self::Projected {
-                #projected_struct_name {
-                    #(#field_projections,)*
-                }
-            }
-        }
-    };
-
-    TokenStream::from(expanded)
-}
-
-fn derive_project_tuple_struct(
-    input: &DeriveInput,
-    fields: &syn::FieldsUnnamed,
-    waterui: &TokenStream2,
-) -> TokenStream {
-    let struct_name = &input.ident;
-    let (_impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-
-    // Generate tuple type for projection
-    let field_types: Vec<&Type> = fields.unnamed.iter().map(|field| &field.ty).collect();
-    let projected_tuple = if field_types.len() == 1 {
-        quote! { (#waterui::reactive::Binding<#(#field_types)*>,) }
-    } else {
-        quote! { (#(#waterui::reactive::Binding<#field_types>),*) }
-    };
-
-    // Generate field projections using index access
-    let field_projections = fields.unnamed.iter().enumerate().map(|(index, _)| {
-        let idx = syn::Index::from(index);
-        quote! {
-            {
-                let source = source.clone();
-                #waterui::reactive::Binding::mapping(
-                    &source,
-                    |value| value.#idx.clone(),
-                    move |binding, value| {
-                        binding.get_mut().#idx = value;
-                    },
-                )
-            }
-        }
-    });
-
-    // Add lifetime bounds to generic parameters
-    let mut generics_with_static = input.generics.clone();
-    for param in &mut generics_with_static.params {
-        if let syn::GenericParam::Type(type_param) = param {
-            type_param.bounds.push(syn::parse_quote!('static));
-        }
-    }
-    let (impl_generics_with_static, _, _) = generics_with_static.split_for_impl();
-
-    let projection_tuple = if field_projections.len() == 1 {
-        quote! { (#(#field_projections)*,) }
-    } else {
-        quote! { (#(#field_projections),*) }
-    };
-
-    let expanded = quote! {
-        impl #impl_generics_with_static #waterui::reactive::project::Project for #struct_name #ty_generics #where_clause {
-            type Projected = #projected_tuple;
-
-            fn project(source: &#waterui::reactive::Binding<Self>) -> Self::Projected {
-                #projection_tuple
-            }
-        }
-    };
-
-    TokenStream::from(expanded)
-}
-
-fn derive_project_unit_struct(input: &DeriveInput, waterui: &TokenStream2) -> TokenStream {
-    let struct_name = &input.ident;
-    let (_impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-
-    // Add lifetime bounds to generic parameters
-    let mut generics_with_static = input.generics.clone();
-    for param in &mut generics_with_static.params {
-        if let syn::GenericParam::Type(type_param) = param {
-            type_param.bounds.push(syn::parse_quote!('static));
-        }
-    }
-    let (impl_generics_with_static, _, _) = generics_with_static.split_for_impl();
-
-    let expanded = quote! {
-        impl #impl_generics_with_static #waterui::reactive::project::Project for #struct_name #ty_generics #where_clause {
-            type Projected = ();
-
-            fn project(_source: &#waterui::reactive::Binding<Self>) -> Self::Projected {
-                ()
-            }
-        }
-    };
-
-    TokenStream::from(expanded)
-}
+#[cfg(feature = "widgets")]
+use syn::Type;
+use syn::{Expr, Token, parse::Parse, punctuated::Punctuated};
 
 /// Attribute macro for enabling view preview functionality.
 ///
-/// This macro marks a function as previewable, generating a C-exported symbol that
-/// the preview system can load to render the view without running the full app.
+/// This macro marks a function as previewable, generating a module-unique C-exported
+/// entry symbol and a `.wmeta` directory record so `water preview` can discover and
+/// render the view without running the full app. Both the export and the `.wmeta`
+/// record are gated on `cfg(debug_assertions)`, so release builds carry zero preview
+/// symbols, metadata, or view code.
 ///
 /// # Example
 ///
@@ -850,6 +547,12 @@ fn derive_project_unit_struct(input: &DeriveInput, waterui: &TokenStream2) -> To
 ///     ))
 /// }
 ///
+/// // Explicit default preview frame size
+/// #[preview(width = 320, height = 240)]
+/// fn compact_card() -> impl View {
+///     text("Card")
+/// }
+///
 /// // Function with arguments - provide defaults in the macro
 /// #[preview(count = 5, name = "John")]
 /// fn user_card(count: i32, name: &str) -> impl View {
@@ -859,19 +562,14 @@ fn derive_project_unit_struct(input: &DeriveInput, waterui: &TokenStream2) -> To
 ///
 /// # How It Works
 ///
-/// The macro generates a C-exported symbol with the naming pattern:
-/// `waterui_preview_<crate_name>_<function_name>`
-///
-/// For example, `card` in `my-crate` becomes `waterui_preview_my_crate_card`.
-///
-/// This symbol is what a generated preview binary resolves to render the view.
-///
-/// # Symbol Naming
-///
-/// Preview function names must be unique within a crate because Rust procedural macros do not
-/// receive the surrounding module path. The CLI reports duplicate names during `--all` discovery.
-///
-/// This allows even private functions to be previewable since the symbol is always public.
+/// The macro emits:
+/// - a C-exported entry point named `waterui_preview_<module_path>::<function_name>`
+///   (disambiguated with `module_path!()`, so sibling modules may both define
+///   `#[preview] fn card()` without link collisions, including private functions);
+/// - a `waterui_meta_preview_<module_path>::<function_name>` record in `.wmeta`
+///   (`__DATA,__wmeta` on Apple debug builds) carrying the symbol name, function
+///   name, `module_path!()`, `file!()`, `line!()`, and optional `(width, height)`
+///   frame size.
 ///
 /// # Panics
 ///
@@ -919,49 +617,17 @@ pub fn preview(args: TokenStream, input: TokenStream) -> TokenStream {
         Err(error) => return error.to_compile_error().into(),
     };
 
-    // Build a map of parameter defaults from the macro arguments
-    let mut defaults = HashMap::<String, Expr>::with_capacity(args.len());
-    for arg in args {
-        let name = arg.name.to_string();
-        if !params.iter().any(|param| param == &arg.name) {
-            return syn::Error::new_spanned(
-                arg.name,
-                format!("unknown `#[preview]` parameter default `{name}`"),
-            )
-            .to_compile_error()
-            .into();
-        }
-        if defaults.insert(name.clone(), arg.value).is_some() {
-            return syn::Error::new_spanned(
-                arg.name,
-                format!("duplicate `#[preview]` parameter default `{name}`"),
-            )
-            .to_compile_error()
-            .into();
-        }
-    }
-
-    // Check that all parameters have defaults if the function has arguments
-    if !params.is_empty() {
-        for param_name in &params {
-            if !defaults.contains_key(&param_name.to_string()) {
-                return syn::Error::new_spanned(
-                    param_name,
-                    format!(
-                        "Function parameter `{param_name}` needs a default value in #[preview({param_name} = ...)]"
-                    ),
-                )
-                .to_compile_error()
-                .into();
-            }
-        }
-    }
+    let parsed = match parse_preview_args(&args, &params) {
+        Ok(parsed) => parsed,
+        Err(error) => return error.to_compile_error().into(),
+    };
 
     // Generate the call expression with defaults
     let call_args: Vec<_> = params
         .iter()
         .map(|name| {
-            defaults
+            parsed
+                .defaults
                 .get(&name.to_string())
                 .cloned()
                 .expect("checked above")
@@ -974,26 +640,147 @@ pub fn preview(args: TokenStream, input: TokenStream) -> TokenStream {
         quote! { #fn_name(#(#call_args),*) }
     };
 
-    // Generate the export function - we use a helper macro to construct the symbol name
-    // at compile time using CARGO_PKG_NAME
+    let fn_span = fn_name.span();
+    let file_expr = quote::quote_spanned!(fn_span => ::core::file!());
+    let line_expr = quote::quote_spanned!(fn_span => ::core::line!());
+    let frame_size_expr = if let Some((width, height)) = parsed.frame_size {
+        quote! { ::core::option::Option::Some((#width, #height)) }
+    } else {
+        quote! { ::core::option::Option::None }
+    };
+
     let expanded = quote! {
         #(#fn_attrs)*
-        // The preview export is gated on `debug_assertions` (the gate the
-        // `waterui_meta_*` records use); a release build has no preview host,
-        // so without the export the function is dead code there.
+        // The preview export and `.wmeta` record are gated on `debug_assertions`;
+        // a release build has no preview host, so without the export the function
+        // is dead code there.
         #[cfg_attr(not(debug_assertions), allow(dead_code))]
         #fn_vis #fn_sig #fn_block
 
-        // Generate C export symbol for preview
-        // Symbol name: waterui_preview_<crate_name>_<fn_name>
-        // Uses a helper that expands CARGO_PKG_NAME at compile time
-        #waterui::__export_preview!(#fn_name_str, {
+        #waterui::__export_preview!(#fn_name_str, #file_expr, #line_expr, #frame_size_expr, {
             let view = #call_expr;
-            Box::into_raw(Box::new(#waterui::AnyView::new(view))).cast()
+            #waterui::__private::box_preview_view(view)
         });
     };
 
     TokenStream::from(expanded)
+}
+
+struct ParsedPreviewArgs {
+    defaults: HashMap<String, Expr>,
+    frame_size: Option<(f32, f32)>,
+}
+
+fn parse_preview_dimension(name: &syn::Ident, expr: &Expr) -> syn::Result<f32> {
+    let value = match expr {
+        Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Int(lit),
+            ..
+        }) => lit
+            .base10_digits()
+            .parse::<f32>()
+            .map_err(|err| syn::Error::new_spanned(lit, err))?,
+        Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Float(lit),
+            ..
+        }) => lit.base10_parse::<f32>()?,
+        _ => {
+            return Err(syn::Error::new_spanned(
+                expr,
+                format!("`#[preview]` `{name}` must be a positive numeric literal"),
+            ));
+        }
+    };
+    if !value.is_finite() || value <= 0.0 {
+        return Err(syn::Error::new_spanned(
+            expr,
+            format!("`#[preview]` `{name}` must be a positive finite number"),
+        ));
+    }
+    Ok(value)
+}
+
+fn parse_preview_args(
+    args: &Punctuated<PreviewArg, Token![,]>,
+    params: &[syn::Ident],
+) -> syn::Result<ParsedPreviewArgs> {
+    let mut defaults = HashMap::<String, Expr>::with_capacity(args.len());
+    let mut width: Option<(syn::Ident, f32)> = None;
+    let mut height: Option<(syn::Ident, f32)> = None;
+
+    for arg in args {
+        let name = arg.name.to_string();
+        if params.iter().any(|param| param == &arg.name) {
+            if defaults.insert(name.clone(), arg.value.clone()).is_some() {
+                return Err(syn::Error::new_spanned(
+                    &arg.name,
+                    format!("duplicate `#[preview]` parameter default `{name}`"),
+                ));
+            }
+            continue;
+        }
+        match name.as_str() {
+            "width" => {
+                if width.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        &arg.name,
+                        "duplicate `#[preview]` argument `width`",
+                    ));
+                }
+                width = Some((
+                    arg.name.clone(),
+                    parse_preview_dimension(&arg.name, &arg.value)?,
+                ));
+            }
+            "height" => {
+                if height.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        &arg.name,
+                        "duplicate `#[preview]` argument `height`",
+                    ));
+                }
+                height = Some((
+                    arg.name.clone(),
+                    parse_preview_dimension(&arg.name, &arg.value)?,
+                ));
+            }
+            _ => {
+                return Err(syn::Error::new_spanned(
+                    &arg.name,
+                    format!(
+                        "unknown `#[preview]` argument `{name}` (expected `width`, `height`, or a function parameter name)"
+                    ),
+                ));
+            }
+        }
+    }
+
+    let frame_size = match (width, height) {
+        (Some((_, w)), Some((_, h))) => Some((w, h)),
+        (Some((ident, _)), None) | (None, Some((ident, _))) => {
+            return Err(syn::Error::new_spanned(
+                ident,
+                "`#[preview]` frame size requires both `width` and `height`",
+            ));
+        }
+        (None, None) => None,
+    };
+
+    for param_name in params {
+        if !defaults.contains_key(&param_name.to_string()) {
+            return Err(syn::Error::new_spanned(
+                param_name,
+                format!(
+                    "Function parameter `{param_name}` needs a default value in #[preview({param_name} = ...)]"
+                ),
+            ));
+        }
+    }
+
+    Ok(ParsedPreviewArgs {
+        defaults,
+        frame_size,
+    })
 }
 
 /// A single argument in the preview macro like `name = "value"`
@@ -1074,7 +861,8 @@ fn widget_arg_string(arg: &WidgetArg) -> syn::Result<String> {
 ///
 /// #[waterui::widget(name = "Steps", description = "Today's step count")]
 /// fn steps(context: WidgetContext) -> impl WidgetContent {
-///     vstack((text("Steps"), text("6,241")))
+///     use waterui::widgets::prelude::*;
+///     vstack((text("Steps").headline(), spacer(), text("6,241"))).padding()
 /// }
 /// ```
 ///
@@ -1584,17 +1372,27 @@ pub fn widget_intent(args: TokenStream, input: TokenStream) -> TokenStream {
         #waterui::widgets::__export_intent!(
             #hash_lit,
             #record_lit,
-            [__wui_intent_ptr, __wui_intent_len] => {
-                let __wui_action: #type_ident = #waterui::widgets::serde_json::from_slice(
+            [__wui_intent_ptr, __wui_intent_len, __wui_store_ptr, __wui_store_len] => {
+                let __wui_action: #type_ident = match #waterui::widgets::serde_json::from_slice(
                     unsafe {
                         ::core::slice::from_raw_parts(
                             __wui_intent_ptr,
                             __wui_intent_len,
                         )
                     },
-                )
-                .expect("a widget intent's payload always decodes");
-                <#type_ident as #waterui::widgets::WidgetIntent>::perform(__wui_action);
+                ) {
+                    ::core::result::Result::Ok(action) => action,
+                    ::core::result::Result::Err(error) => {
+                        #waterui::log::error!(
+                            "a widget intent's payload failed to decode: {error}; the intent is not performed"
+                        );
+                        return;
+                    }
+                };
+                let __wui_store = unsafe {
+                    #waterui::widgets::ffi::decode_store(__wui_store_ptr, __wui_store_len)
+                };
+                <#type_ident as #waterui::widgets::WidgetIntent>::perform(__wui_action, &__wui_store);
             }
         );
 
@@ -1853,14 +1651,6 @@ fn validate_harness_fn_shape(input_fn: &ItemFn, macro_label: &str) -> Result<(),
 fn validate_test_fn(input_fn: &ItemFn, mounts_view: bool) -> Result<&syn::PatType, TokenStream> {
     const LABEL: &str = "#[waterui::test(...)]";
     validate_harness_fn_shape(input_fn, LABEL)?;
-    if !is_unit_output(&input_fn.sig.output) {
-        return Err(syn::Error::new_spanned(
-            &input_fn.sig.output,
-            "`#[waterui::test(...)]` test functions must not return a value",
-        )
-        .to_compile_error()
-        .into());
-    }
 
     if mounts_view {
         validate_mounted_parameter(input_fn, LABEL, "a `&mut` app session")
@@ -1913,7 +1703,7 @@ fn validate_test_fn(input_fn: &ItemFn, mounts_view: bool) -> Result<&syn::PatTyp
 /// Without a view path the test function receives the configured
 /// [`UiBuilder`](https://docs.rs/waterui-testing) by value and mounts in its
 /// own body — the form for tests that own `Binding`s the view closes over.
-/// A styled manual mount names the style in the parameter type.
+/// Styled tests also take a plain `UiBuilder`.
 ///
 /// ```rust
 /// # use waterui::prelude::*;
@@ -1954,6 +1744,7 @@ pub fn ui_test(args: TokenStream, input: TokenStream) -> TokenStream {
     let attrs = &input_fn.attrs;
     let visibility = &input_fn.vis;
     let fn_name = &input_fn.sig.ident;
+    let output = &input_fn.sig.output;
     let fn_body = &input_fn.block;
     let arg_pattern = &typed_arg.pat;
     let arg_type = &typed_arg.ty;
@@ -1964,9 +1755,8 @@ pub fn ui_test(args: TokenStream, input: TokenStream) -> TokenStream {
     // rather than from inside `waterui-testing`.
     let mut builder = quote! {
         #testing_path::ui()
-            .environment(
-                #waterui_path::configure_environment!(#waterui_path::env::Environment::new())
-            )
+            .install(#waterui_path::ApplicationResources)
+            .install(#waterui_path::catalog!())
     };
     if let Some((width, height)) = &test_args.viewport {
         builder = quote! { #builder.viewport(#width, #height) };
@@ -1996,7 +1786,7 @@ pub fn ui_test(args: TokenStream, input: TokenStream) -> TokenStream {
             #testing_path::block_on(async {
                 #bind_arg
                 #fn_body
-            });
+            })
         }
     } else {
         quote! {
@@ -2005,10 +1795,25 @@ pub fn ui_test(args: TokenStream, input: TokenStream) -> TokenStream {
         }
     };
 
+    let termination_assert = match output {
+        syn::ReturnType::Default => quote! {},
+        syn::ReturnType::Type(_, ty) => {
+            let cfg_attrs = attrs.iter().filter(|attr| attr.path().is_ident("cfg"));
+            quote! {
+                #(#cfg_attrs)*
+                const _: fn() = || {
+                    fn assert_termination<T: ::std::process::Termination>() {}
+                    assert_termination::<#ty>();
+                };
+            }
+        }
+    };
+
     let expanded = quote! {
+        #termination_assert
         #(#attrs)*
         #[test]
-        #visibility fn #fn_name() {
+        #visibility fn #fn_name() #output {
             #run_body
         }
     };
@@ -2188,9 +1993,8 @@ fn validate_bench_fn(input_fn: &ItemFn, mounts_view: bool) -> Result<&syn::PatTy
 /// # Manual form
 ///
 /// Without a view path the bench function receives the configured `UiBuilder`
-/// — typed `UiBuilder<Styled<S>>` by the `theme =` argument — by value, drives
-/// `perf_with` itself, and returns the `PerfReport` — the form for benches
-/// that own `Binding`s the view closes over.
+/// by value, drives `perf_with` itself, and returns the `PerfReport` — the
+/// form for benches that own `Binding`s the view closes over.
 ///
 /// ```ignore
 /// # use waterui::prelude::*;
@@ -2199,14 +2003,12 @@ fn validate_bench_fn(input_fn: &ItemFn, mounts_view: bool) -> Result<&syn::PatTy
 /// #     button("Increment").action(move || *value.get_mut() += 1)
 /// # }
 /// #[waterui::bench(theme = hydrolysis_m3::Material3::defaults(), max_rebuild_ratio = 0.2)]
-/// fn counter_updates(
-///     ui: waterui_testing::UiBuilder<waterui_testing::Styled<hydrolysis_m3::Material3>>,
-/// ) -> waterui_testing::PerfReport {
+/// fn counter_updates(ui: waterui_testing::UiBuilder) -> waterui_testing::PerfReport {
 ///     let value = Binding::i32(0);
 ///     let value_for_view = value.clone();
 ///     ui.perf_with(move || counter(&value_for_view), |perf| {
 ///         perf.measure("increment", |run| {
-///             run.app().query().label("Increment").tap();
+///             run.query().label("Increment").tap();
 ///             let _ = run;
 ///         });
 ///     })
@@ -2255,9 +2057,8 @@ pub fn bench(args: TokenStream, input: TokenStream) -> TokenStream {
 
     let mut builder = quote! {
         #testing_path::ui()
-            .environment(
-                #waterui_path::configure_environment!(#waterui_path::env::Environment::new())
-            )
+            .install(#waterui_path::ApplicationResources)
+            .install(#waterui_path::catalog!())
     };
     if let Some((width, height)) = &bench_args.viewport {
         builder = quote! { #builder.viewport(#width, #height) };
@@ -2279,10 +2080,15 @@ pub fn bench(args: TokenStream, input: TokenStream) -> TokenStream {
 
     let run_closure = bench_args.view.as_ref().map_or_else(
         || {
+            // The manual form's declared return type is the report's type, so
+            // the import the author's signature names is the one in use.
+            let syn::ReturnType::Type(_, report_type) = &input_fn.sig.output else {
+                unreachable!("validate_bench_fn rejects a manual bench that returns nothing");
+            };
             quote! {
                 |__waterui_bench_config| {
                     let #arg_pattern: #arg_type = #builder;
-                    let __waterui_bench_report: #testing_path::PerfReport = #fn_body;
+                    let __waterui_bench_report: #report_type = #fn_body;
                     __waterui_bench_report
                 }
             }
@@ -2336,11 +2142,14 @@ pub fn bench(args: TokenStream, input: TokenStream) -> TokenStream {
 /// declares `#[ts(one_way)]` and gets `IntoJs` alone. A crate that depends on
 /// `waterui-ts-schema` alone gets the schema and nothing else.
 ///
-/// A field whose TypeScript property is spelled differently from its Rust name
-/// says so with `#[ts(rename = "onTap")]`. The rename travels through the
-/// schema and both conversions at once, so a JSX attribute in the case
-/// TypeScript writes — `onTap`, `minLength`, `a11yLabel` — still comes from
-/// one declaration in one place.
+/// Struct fields and unit-only enum variants project as `camelCase` by default
+/// (`on_tap` → `onTap`, `BottomTrailing` → `"bottomTrailing"`). Container-level
+/// `#[ts(rename_all = "…")]` selects another convention (`"camelCase"`,
+/// `"PascalCase"`, `"snake_case"`, `"SCREAMING_SNAKE_CASE"`, `"kebab-case"`,
+/// `"SCREAMING-KEBAB-CASE"`, `"lowercase"`, `"UPPERCASE"`, `"verbatim"`), and
+/// `#[ts(rename = "…")]` overrides an individual field or variant. The
+/// projected name travels through the schema and both conversions at once, so
+/// one declaration describes one shape.
 #[proc_macro_derive(TsType, attributes(ts))]
 pub fn derive_ts_type(input: TokenStream) -> TokenStream {
     ts::derive_ts_type(input)
@@ -2438,4 +2247,65 @@ pub fn derive_ts_props(input: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn tsx(input: TokenStream) -> TokenStream {
     tsx::tsx(input)
+}
+
+/// A [`ShaderPaintView`](waterui_graphics::ShaderPaintView) from a `.wgsl` file beside the calling source file, validated at compile time.
+#[cfg(feature = "shader")]
+#[proc_macro]
+pub fn shader(input: TokenStream) -> TokenStream {
+    shader::shader(input)
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    use syn::parse::Parser as _;
+
+    fn parse_args(source: &str) -> Punctuated<PreviewArg, Token![,]> {
+        Punctuated::<PreviewArg, Token![,]>::parse_terminated
+            .parse_str(source)
+            .expect("preview args parse")
+    }
+
+    #[test]
+    fn parses_optional_frame_size_ints_and_floats() {
+        let parsed = parse_preview_args(&parse_args("width = 320, height = 240"), &[])
+            .expect("integer dimensions parse");
+        assert_eq!(parsed.frame_size, Some((320.0, 240.0)));
+
+        let parsed = parse_preview_args(&parse_args("width = 390.5, height = 844.25"), &[])
+            .expect("float dimensions parse");
+        assert_eq!(parsed.frame_size, Some((390.5, 844.25)));
+    }
+
+    #[test]
+    fn rejects_partial_or_invalid_frame_size() {
+        assert!(parse_preview_args(&parse_args("width = 320"), &[]).is_err());
+        assert!(parse_preview_args(&parse_args("height = 240"), &[]).is_err());
+        assert!(parse_preview_args(&parse_args("width = 0, height = 240"), &[]).is_err());
+        assert!(parse_preview_args(&parse_args("width = -10, height = 240"), &[]).is_err());
+        assert!(parse_preview_args(&parse_args("width = \"320\", height = 240"), &[]).is_err());
+        assert!(
+            parse_preview_args(&parse_args("width = 100, width = 200, height = 240"), &[]).is_err()
+        );
+    }
+
+    #[test]
+    fn combines_frame_size_with_parameter_defaults() {
+        let params = vec![syn::Ident::new("count", Span::call_site())];
+        let parsed =
+            parse_preview_args(&parse_args("width = 320, height = 240, count = 5"), &params)
+                .expect("frame size and param default combine");
+        assert_eq!(parsed.frame_size, Some((320.0, 240.0)));
+        assert!(parsed.defaults.contains_key("count"));
+    }
+
+    #[test]
+    fn binds_function_param_named_width_as_default() {
+        let params = vec![syn::Ident::new("width", Span::call_site())];
+        let parsed = parse_preview_args(&parse_args("width = 42"), &params)
+            .expect("parameter named width binds to default");
+        assert_eq!(parsed.frame_size, None);
+        assert!(parsed.defaults.contains_key("width"));
+    }
 }

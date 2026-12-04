@@ -3,10 +3,11 @@
 pub use super::platforms::{PlatformConfig, PlatformName, resolve_backend};
 
 use std::fmt::Write as _;
+use std::slice;
 
 use cargo_toml::Manifest as CargoManifest;
 use eyre::WrapErr as _;
-use futures_util::future::{BoxFuture, Shared};
+use futures_util::future::{BoxFuture, Shared, try_join3};
 use futures_util::stream::{self, StreamExt as _};
 use futures_util::{FutureExt as _, TryFutureExt as _};
 use target_lexicon::Triple;
@@ -55,6 +56,21 @@ impl ManagedBackends {
     pub const fn for_platform(platform: TargetPlatform) -> Self {
         Self {
             apple: crate::apple::platform::is_apple_platform(platform),
+        }
+    }
+
+    /// The managed backend a command acting on `platform` with `backend`
+    /// opens. Hydrolysis on Android and iOS builds from its own generated
+    /// launcher crate, so it opens no managed native backend; every other
+    /// pair opens what `platform` builds with.
+    #[must_use]
+    pub const fn for_target(platform: TargetPlatform, backend: TargetBackend) -> Self {
+        match (platform, backend) {
+            (
+                TargetPlatform::Android | TargetPlatform::IOS | TargetPlatform::IOSSimulator,
+                TargetBackend::Hydrolysis,
+            ) => Self::NONE,
+            _ => Self::for_platform(platform),
         }
     }
 
@@ -612,6 +628,17 @@ impl Project {
         &self.manifest
     }
 
+    /// Return a copy whose in-memory manifest carries `theme` as its Hydrolysis
+    /// widget-theme selection, without writing `Water.toml`.
+    ///
+    /// Command-line overrides apply before the managed backend is generated;
+    /// the project's manifest on disk remains the persistent default.
+    #[must_use]
+    pub fn with_hydrolysis_theme(mut self, theme: crate::backend::HydrolysisTheme) -> Self {
+        self.manifest.set_hydrolysis_theme(theme);
+        self
+    }
+
     /// The framework this project resolves generated code against — the
     /// channel selection `Water.toml` records, or the checkout `waterui_path`
     /// names.
@@ -731,7 +758,7 @@ impl Project {
     /// The feature names the application's `cargo tree --edges features
     /// --target <triple>` evaluation reports.
     async fn enabled_features(&self, target: &Triple) -> eyre::Result<BTreeSet<String>> {
-        self.cached_tree_answer("features", std::slice::from_ref(target), |tree| {
+        self.cached_tree_answer("features", slice::from_ref(target), |tree| {
             Ok(enabled_features_from_tree(tree))
         })
         .await
@@ -752,11 +779,13 @@ impl Project {
         &self,
         build_manifest: &Path,
         target: &Triple,
-    ) -> eyre::Result<Arc<BTreeMap<String, BTreeSet<String>>>> {
+        features: &[String],
+    ) -> eyre::Result<Arc<ResolvedManifestFeatures>> {
         self.facts
             .answer(&ManifestFeatures {
                 manifest: build_manifest.to_path_buf(),
                 target: target.to_string(),
+                features: features.to_vec(),
                 permits: Arc::clone(&self.cargo_resolve_permits),
             })
             .await
@@ -937,6 +966,47 @@ impl Project {
         .await
     }
 
+    /// Whether the application's graph links the GPU video player for
+    /// `target`: a `video-gpu` feature enabled inside the application's own
+    /// subtree, resolved the way [`Self::uses_standard_webview`] resolves
+    /// `webview`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when Cargo cannot resolve the application graph or
+    /// omits a package referenced by that graph.
+    pub async fn uses_video_gpu(&self, target: &Triple) -> eyre::Result<bool> {
+        Ok(self.enabled_features(target).await?.contains("video-gpu"))
+    }
+
+    /// Whether the application's graph selects the GPU map (`waterui`'s
+    /// `map-gpu` feature or a direct `waterui-map-gpu` dependency) for
+    /// `target`, which Hydrolysis then realizes `Map` with.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when Cargo metadata cannot be resolved.
+    pub async fn uses_map_gpu(&self, target: &Triple) -> eyre::Result<bool> {
+        if self.enabled_features(target).await?.contains("map-gpu") {
+            return Ok(true);
+        }
+        self.links_runtime_package(target, "waterui-map-gpu").await
+    }
+
+    /// Whether the application's graph enables `waterui`'s `map` feature for
+    /// `target`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when Cargo cannot resolve the application graph or
+    /// omits a package referenced by that graph.
+    pub async fn uses_map(&self, target: &Triple) -> eyre::Result<bool> {
+        self.cached_tree_answer("features", slice::from_ref(target), |tree| {
+            Ok(package_enables_feature_in_tree(tree, "waterui", "map"))
+        })
+        .await
+    }
+
     /// Whether the application's graph turns on the `video` component for
     /// `target`: a `video` feature enabled inside the application's own
     /// subtree, resolved the way [`Self::uses_standard_webview`] resolves
@@ -962,7 +1032,7 @@ impl Project {
         section: GraphSection,
     ) -> eyre::Result<crate::templates::WebAnswers> {
         let targets = crate::platform::wasm_target_triples();
-        let (video, webview) = futures_util::future::try_join(
+        let (video, webview, map_gpu) = futures_util::future::try_join3(
             self.unanimous_graph_answer(
                 &targets,
                 "the video usage",
@@ -977,9 +1047,20 @@ impl Project {
                 |enabled: &bool| enabled.to_string(),
                 |project, target| async move { project.uses_standard_webview(&target).await },
             ),
+            self.unanimous_graph_answer(
+                &targets,
+                "the GPU map usage",
+                section,
+                |enabled: &bool| enabled.to_string(),
+                |project, target| async move { project.uses_map_gpu(&target).await },
+            ),
         )
         .await?;
-        Ok(crate::templates::WebAnswers { video, webview })
+        Ok(crate::templates::WebAnswers {
+            video,
+            webview,
+            map_gpu,
+        })
     }
 
     /// The two `WebView` answers `os`'s generated-manifest table gets from
@@ -1014,14 +1095,30 @@ impl Project {
         targets: &[Triple],
         section: GraphSection,
     ) -> eyre::Result<crate::templates::BrowserAnswers> {
-        let (webview_enabled, engine) = futures_util::future::try_join(
+        let (webview_enabled, engine, video_gpu, map_gpu) = futures_util::future::try_join4(
             self.uses_standard_webview_for(targets, section),
             self.linked_browser_engine_for(targets, section),
+            self.unanimous_graph_answer(
+                targets,
+                "the GPU video player usage",
+                section,
+                |enabled: &bool| enabled.to_string(),
+                |project, target| async move { project.uses_video_gpu(&target).await },
+            ),
+            self.unanimous_graph_answer(
+                targets,
+                "the GPU map usage",
+                section,
+                |enabled: &bool| enabled.to_string(),
+                |project, target| async move { project.uses_map_gpu(&target).await },
+            ),
         )
         .await?;
         Ok(crate::templates::BrowserAnswers {
             webview_enabled,
             engine,
+            video_gpu,
+            map_gpu,
         })
     }
 
@@ -1169,6 +1266,30 @@ impl Project {
             cef_webview: matches!(webview, Some(ResolvedWebViewBackend::Cef)),
             chromium,
         })
+    }
+
+    /// Validates that every optional component enabled in the application's
+    /// `waterui` graph has a supported Hydrolysis engine realization for
+    /// `platform` and `target`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `waterui`'s `map` feature is enabled without
+    /// linking `waterui-map-gpu`, or when `waterui`'s `webview` feature is
+    /// enabled without a web engine supported for `(platform, Hydrolysis)`.
+    pub async fn validate_hydrolysis_capabilities(
+        &self,
+        platform: TargetPlatform,
+        target: &Triple,
+    ) -> eyre::Result<()> {
+        let (map_enabled, map_gpu, _browser_plan) = try_join3(
+            self.uses_map(target),
+            self.uses_map_gpu(target),
+            self.browser_runtime_plan(platform, TargetBackend::Hydrolysis, target),
+        )
+        .await?;
+        validate_hydrolysis_map_engine(map_enabled, map_gpu, platform)?;
+        Ok(())
     }
 
     /// The `waterui-browser-wpe` package the application's resolved graph for
@@ -1817,7 +1938,9 @@ impl CreateOptions {
             return ResolvedFramework::resolve_manifest(host, path).await;
         }
         if let Some(framework) = &self.framework {
-            return Ok((framework.clone(), self.framework_lock.take()));
+            let framework = framework.clone().validated()?;
+            framework.validate_cli(host)?;
+            return Ok((framework, self.framework_lock.take()));
         }
         ResolvedFramework::resolve(host, self.channel.unwrap_or_default(), None).await
     }
@@ -1970,7 +2093,7 @@ impl Project {
                 self.apple_preview_crate_path(),
                 &[
                     TargetPlatform::MacOS.triple(),
-                    TargetPlatform::MacCatalyst.triple(),
+                    TargetPlatform::IOSSimulator.triple(),
                 ],
             )
             .await?;
@@ -2775,7 +2898,7 @@ fn cargo_layout_from(
     metadata: &cargo_metadata::Metadata,
     water_lock: Option<&[u8]>,
 ) -> eyre::Result<CargoLayout> {
-    validate_resolved_cli(host, metadata)?;
+    validate_resolved_cli(host, metadata, framework)?;
     if let Some(framework) = framework {
         framework.validate_public_api_dependencies(metadata)?;
         if let Some(lockfile) = water_lock {
@@ -3131,19 +3254,30 @@ fn select_wpe_package<'m>(
 /// Every package's enabled features in a manifest's resolved graph for
 /// one target — the answer `Project::generated_manifest_features` replays
 /// instead of the whole `cargo metadata --filter-platform` document.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ResolvedManifestFeatures {
+    pub(crate) enabled: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) declared: BTreeMap<String, BTreeSet<String>>,
+}
+
 struct ManifestFeatures {
     manifest: PathBuf,
     target: String,
+    features: Vec<String>,
     permits: Arc<async_lock::Semaphore>,
 }
 
 impl Fact for ManifestFeatures {
     const KIND: &'static str = "manifest-features";
-    type Question = (PathBuf, String);
-    type Value = BTreeMap<String, BTreeSet<String>>;
+    type Question = (PathBuf, String, Vec<String>);
+    type Value = ResolvedManifestFeatures;
 
     fn question(&self) -> Self::Question {
-        (self.manifest.clone(), self.target.clone())
+        (
+            self.manifest.clone(),
+            self.target.clone(),
+            self.features.clone(),
+        )
     }
 
     async fn resolve(&self, scope: &Scope<'_>) -> eyre::Result<Self::Value> {
@@ -3153,27 +3287,52 @@ impl Fact for ManifestFeatures {
             command
                 .manifest_path(&self.manifest)
                 .other_options(vec!["--filter-platform".to_string(), self.target.clone()]);
+            command.features(cargo_metadata::CargoOpt::SomeFeatures(
+                self.features.clone(),
+            ));
             scope.cargo_metadata(&command).await?
         };
-        let packages: BTreeMap<_, _> = metadata
-            .packages
-            .iter()
-            .map(|package| (&package.id, package.name.as_str()))
-            .collect();
-        let mut features: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        if let Some(resolve) = &metadata.resolve {
-            for node in &resolve.nodes {
-                let Some(name) = packages.get(&node.id) else {
-                    continue;
-                };
-                features
-                    .entry((*name).to_owned())
-                    .or_default()
-                    .extend(node.features.iter().map(ToString::to_string));
-            }
-        }
-        Ok(features)
+        resolved_manifest_features(&metadata)
     }
+}
+
+fn resolved_manifest_features(
+    metadata: &cargo_metadata::Metadata,
+) -> eyre::Result<ResolvedManifestFeatures> {
+    let resolve = metadata
+        .resolve
+        .as_ref()
+        .ok_or_else(|| eyre::eyre!("cargo metadata returned no resolve graph"))?;
+    let root = metadata
+        .root_package()
+        .ok_or_else(|| eyre::eyre!("the generated build manifest has no root package"))?;
+    let packages: BTreeMap<_, _> = normal_dependency_packages(metadata, root.id.repr.as_str())?
+        .into_iter()
+        .chain(std::iter::once(root))
+        .map(|package| (&package.id, package.name.as_str()))
+        .collect();
+    let mut features: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for node in &resolve.nodes {
+        if let Some(name) = packages.get(&node.id) {
+            features
+                .entry((*name).to_owned())
+                .or_default()
+                .extend(node.features.iter().map(ToString::to_string));
+        }
+    }
+    let mut declared: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for package in &metadata.packages {
+        if packages.contains_key(&package.id) {
+            declared
+                .entry(package.name.to_string())
+                .or_default()
+                .extend(package.features.keys().map(ToString::to_string));
+        }
+    }
+    Ok(ResolvedManifestFeatures {
+        enabled: features,
+        declared,
+    })
 }
 
 /// The framework's local source roots — directories whose packages are the
@@ -3346,6 +3505,12 @@ fn enabled_features_from_tree(tree: &str) -> BTreeSet<String> {
         }
     }
     features
+}
+
+fn package_enables_feature_in_tree(tree: &str, package: &str, feature: &str) -> bool {
+    let expected = format!("{package} feature \"{feature}\"");
+    tree.lines()
+        .any(|line| line == expected || line.strip_suffix(" (*)") == Some(expected.as_str()))
 }
 
 /// The package directory a `cargo tree --format {p}` line's annotation
@@ -3846,6 +4011,13 @@ impl Manifest {
     #[must_use]
     pub const fn hydrolysis(&self) -> Option<&crate::backend::HydrolysisConfig> {
         self.hydrolysis.as_ref()
+    }
+
+    /// Set the Hydrolysis widget theme selection (`[hydrolysis] theme`).
+    pub fn set_hydrolysis_theme(&mut self, theme: crate::backend::HydrolysisTheme) {
+        self.hydrolysis
+            .get_or_insert_with(crate::backend::HydrolysisConfig::default)
+            .set_theme(theme);
     }
 
     /// Path to local `WaterUI` repository for dev mode.
@@ -4386,6 +4558,37 @@ pub struct UnsupportedWebViewBackend {
     backend: TargetBackend,
 }
 
+/// Validates that Hydrolysis has a map engine whenever `waterui/map` is enabled.
+///
+/// # Errors
+///
+/// Returns [`MissingHydrolysisMapEngine`] when `map_enabled` is `true` and
+/// `map_gpu` is `false`.
+pub(crate) const fn validate_hydrolysis_map_engine(
+    map_enabled: bool,
+    map_gpu: bool,
+    platform: TargetPlatform,
+) -> Result<(), MissingHydrolysisMapEngine> {
+    if map_enabled && !map_gpu {
+        return Err(MissingHydrolysisMapEngine { platform });
+    }
+    Ok(())
+}
+
+/// Error returned when a Hydrolysis build enables `waterui/map` without
+/// selecting `waterui/map-gpu` or linking `waterui-map-gpu`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "this application enables `waterui`'s `map` feature for {platform:?} with the \
+     Hydrolysis backend, but does not enable `waterui/map-gpu` or link `waterui-map-gpu` \
+     (which enables `hydrolysis/map-gpu`). Hydrolysis bridges no platform map; enable \
+     `waterui`'s `map-gpu` feature (or add `waterui-map-gpu`), or disable `waterui`'s \
+     `map` feature."
+)]
+pub struct MissingHydrolysisMapEngine {
+    platform: TargetPlatform,
+}
+
 /// `[assets]` section in `Water.toml`: assets the project bundles beyond what
 /// dependency crates declare through `[package.metadata.waterui.assets]`.
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
@@ -4818,6 +5021,7 @@ mod channel_tests {
             let mut metadata = toml::toml! {
                 [package.metadata.waterui]
                 minimum-cli-version = "0.1.4"
+                backend-contract = 2
                 android-min-api-level = 33
                 android-gradle-version = "9.7.1"
             };
@@ -4875,6 +5079,82 @@ mod channel_tests {
     }
 
     #[test]
+    fn backend_contract_gate_rejects_old_frameworks_before_generating() {
+        use crate::framework::BACKEND_CONTRACT;
+        use crate::toolchain::testing::TestMachine;
+
+        smol::block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let framework_root = directory.path().join("framework");
+            let project_root = directory.path().join("consumer");
+            smol::fs::create_dir(&framework_root).await.unwrap();
+            let checkout = toml::toml! {
+                [package]
+                name = "waterui"
+                version = "0.5.9"
+                edition = "2024"
+
+                [package.metadata.waterui]
+                minimum-cli-version = "0.1.0"
+                android-min-api-level = 33
+                android-gradle-version = "9.7.1"
+                apple-backend-path = "backends/apple"
+                hydrolysis-path = "backends/hydrolysis"
+            };
+            smol::fs::write(
+                framework_root.join("Cargo.toml"),
+                toml::to_string(&checkout).unwrap(),
+            )
+            .await
+            .unwrap();
+            let bundle_identifier =
+                BundleIdentifier::try_from("dev.waterui.backendContract").unwrap();
+            let options = CreateOptions {
+                name: "BackendContract".into(),
+                bundle_identifier: bundle_identifier.clone(),
+                waterui_path: Some(framework_root.clone()),
+                channel: None,
+                framework_manifest: None,
+                framework: None,
+                framework_lock: None,
+                author: String::new(),
+                web: None,
+            };
+            let machine = TestMachine::new();
+            let error = Project::create(&real_toolchain_host(&machine), &project_root, options)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("none (older than contract 1)"), "{error}");
+            assert!(
+                error.contains(&format!("backend-contract {BACKEND_CONTRACT}")),
+                "{error}"
+            );
+            assert!(!project_root.exists());
+
+            smol::fs::create_dir(&project_root).await.unwrap();
+            let mut manifest = Manifest::new(Package {
+                name: "BackendContract".into(),
+                bundle_identifier,
+                assets_path: default_assets_path(),
+                accessory: false,
+                embedded: false,
+            });
+            manifest.waterui_path = Some("../framework".into());
+            manifest.save(&project_root).await.unwrap();
+            let preview_error = Project::open_for_preview_build(&Host::current(), &project_root)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                preview_error.contains("none (older than contract 1)"),
+                "{preview_error}"
+            );
+            assert!(!project_root.join("Cargo.lock").exists());
+        });
+    }
+
+    #[test]
     fn failed_channel_selection_preserves_project_files() {
         smol::block_on(async {
             let directory = tempfile::tempdir().unwrap();
@@ -4915,8 +5195,8 @@ mod webview_backend_tests {
     use crate::toolchain::Host;
 
     use super::{
-        ResolvedWebViewBackend, TargetBackend, TargetPlatform, resolve_enabled_features,
-        resolve_linked_runtime_packages,
+        ResolvedWebViewBackend, TargetBackend, TargetPlatform, package_enables_feature_in_tree,
+        resolve_enabled_features, resolve_linked_runtime_packages, validate_hydrolysis_map_engine,
     };
 
     /// An application that links no engine crate uses whatever the platform
@@ -4987,6 +5267,55 @@ mod webview_backend_tests {
                 .expect("CEF must compose with the native Apple renderer on macOS"),
             ResolvedWebViewBackend::Cef
         );
+    }
+
+    #[test]
+    fn hydrolysis_map_capability_gate_requires_map_gpu_when_map_is_enabled() {
+        for platform in [
+            TargetPlatform::MacOS,
+            TargetPlatform::Linux,
+            TargetPlatform::Windows,
+            TargetPlatform::Android,
+            TargetPlatform::Web,
+            TargetPlatform::IOS,
+        ] {
+            let err = validate_hydrolysis_map_engine(true, false, platform)
+                .expect_err("waterui/map without waterui-map-gpu must fail before build");
+            let message = err.to_string();
+            assert!(
+                message.contains("waterui/map-gpu")
+                    && message.contains("waterui-map-gpu")
+                    && message.contains("hydrolysis/map-gpu"),
+                "missing-map diagnostic should name the facade feature, crate, and backend feature: {message}"
+            );
+            assert!(validate_hydrolysis_map_engine(true, true, platform).is_ok());
+            assert!(validate_hydrolysis_map_engine(false, false, platform).is_ok());
+        }
+    }
+
+    #[test]
+    fn package_enables_feature_in_tree_matches_only_target_package() {
+        let tree_unrelated =
+            "app v0.1.0\nserde_json feature \"map\"\nwaterui feature \"map-extra\"\n";
+        assert!(!package_enables_feature_in_tree(
+            tree_unrelated,
+            "waterui",
+            "map"
+        ));
+
+        let tree_direct = "app v0.1.0\nwaterui feature \"map\"\n";
+        assert!(package_enables_feature_in_tree(
+            tree_direct,
+            "waterui",
+            "map"
+        ));
+
+        let tree_deduped = "app v0.1.0\nwaterui feature \"map\" (*)\n";
+        assert!(package_enables_feature_in_tree(
+            tree_deduped,
+            "waterui",
+            "map"
+        ));
     }
 
     #[test]
@@ -5952,7 +6281,7 @@ mod target_graph_tests {
 
 #[cfg(test)]
 mod scaffold_tests {
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     use super::{BundleIdentifier, CreateOptions, ManagedBackends, Project, real_toolchain_host};
 
@@ -5994,6 +6323,9 @@ mod scaffold_tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let root = dir.path().join("water-example");
 
+        let checkout = dir.path().join("waterui");
+        crate::framework::test_fixtures::write_local_checkout_workspace(&checkout)
+            .expect("local checkout");
         let project = smol::block_on(Project::create(
             &real_toolchain_host(&machine),
             &root,
@@ -6001,12 +6333,10 @@ mod scaffold_tests {
                 name: "Water Example".to_string(),
                 bundle_identifier: BundleIdentifier::try_from("dev.waterui.waterexample")
                     .expect("bundle identifier"),
-                waterui_path: None,
+                waterui_path: Some(checkout),
                 channel: None,
                 framework_manifest: None,
-                // A channel resolution would fetch the newest release from
-                // GitHub; a unit test resolves a fixture in place instead.
-                framework: Some(crate::framework::test_fixtures::stable_framework()),
+                framework: None,
                 framework_lock: None,
                 author: "Lexo Liu".to_string(),
                 web: None,
@@ -6040,6 +6370,9 @@ mod scaffold_tests {
         let machine = crate::toolchain::testing::TestMachine::new();
         let dir = tempfile::tempdir().expect("temp dir");
         let root = dir.path().join("water-example");
+        let checkout = dir.path().join("waterui");
+        crate::framework::test_fixtures::write_local_checkout_workspace(&checkout)
+            .expect("local checkout");
         let project = smol::block_on(Project::create(
             &real_toolchain_host(&machine),
             &root,
@@ -6047,10 +6380,10 @@ mod scaffold_tests {
                 name: "Water Example".to_string(),
                 bundle_identifier: BundleIdentifier::try_from("dev.waterui.waterexample")
                     .expect("bundle identifier"),
-                waterui_path: None,
+                waterui_path: Some(checkout),
                 channel: None,
                 framework_manifest: None,
-                framework: Some(crate::framework::test_fixtures::stable_framework()),
+                framework: None,
                 framework_lock: None,
                 author: "Lexo Liu".to_string(),
                 web: None,
@@ -6081,106 +6414,30 @@ mod scaffold_tests {
         }
     }
 
-    /// Stage the canonical framework checkout the `apple_backend` arm of
-    /// [`create_project`] names in `Water.toml`: the `waterui` facade as root
-    /// package and `waterui-apple` at `backends/apple`.
-    fn stage_waterui_checkout(root: &Path, vendor_dir: &Path) {
-        let mut waterui_manifest = toml_edit::DocumentMut::new();
-        waterui_manifest["package"]["name"] = toml_edit::value("waterui");
-        waterui_manifest["package"]["version"] = toml_edit::value("0.4.1");
-        waterui_manifest["package"]["edition"] = toml_edit::value("2021");
-        for feature in ["dynamic_linking", "media"] {
-            waterui_manifest["features"][feature] = toml_edit::value(toml_edit::Array::new());
-        }
-        waterui_manifest["workspace"]["members"] =
-            toml_edit::value(toml_edit::Array::from_iter(["backends/apple"]));
-        std::fs::create_dir_all(vendor_dir.join("src")).expect("waterui stub dir");
-        std::fs::write(vendor_dir.join("Cargo.toml"), waterui_manifest.to_string())
-            .expect("waterui checkout manifest");
-        std::fs::write(vendor_dir.join("src/lib.rs"), "").expect("waterui lib");
-        crate::framework::test_fixtures::write_vendor_stub(
-            &vendor_dir.join("backends/apple"),
-            "waterui-apple",
-            &["map", "media", "webview"],
-        );
-        let water_toml = root.join("Water.toml");
-        let mut water_document: toml_edit::DocumentMut = std::fs::read_to_string(&water_toml)
-            .expect("Water.toml exists")
-            .parse()
-            .expect("Water.toml parses");
-        water_document["waterui_path"] = toml_edit::value(vendor_dir.to_string_lossy().as_ref());
-        std::fs::write(&water_toml, water_document.to_string())
-            .expect("name the vendored framework checkout");
-    }
-
-    /// A remote-channel project whose framework pins resolve without a
-    /// network: `waterui` rides `[patch.crates-io]` onto a vendor stub (the
-    /// only source `[patch]` can redirect offline), and `waterui-apple`
-    /// rides the canonical `backends/apple` slot of the vendored checkout
-    /// `waterui_path` names — a path dependency — so the Apple companion's
-    /// feature-table probe resolves entirely locally. `apple_backend` stages
-    /// that checkout and names it in `Water.toml` for the opens that select
-    /// the Apple backend.
-    fn create_project(
-        host: &crate::toolchain::Host,
-        root: &Path,
-        vendor_dir: &Path,
-        apple_backend: bool,
-    ) -> Project {
-        let project = smol::block_on(Project::create(
+    /// Creates a scaffold project backed by a local checkout workspace so
+    /// tests run offline against the current `backend-contract` without
+    /// fetching from GitHub or crates.io.
+    fn create_project(host: &crate::toolchain::Host, root: &Path, vendor_dir: &Path) -> Project {
+        let checkout = vendor_dir.join("waterui-checkout");
+        crate::framework::test_fixtures::write_local_checkout_workspace(&checkout)
+            .expect("local checkout");
+        smol::block_on(Project::create(
             host,
             root,
             CreateOptions {
                 name: "Water Example".to_string(),
                 bundle_identifier: BundleIdentifier::try_from("dev.waterui.waterexample")
                     .expect("bundle identifier"),
-                waterui_path: None,
+                waterui_path: Some(checkout),
                 channel: None,
                 framework_manifest: None,
-                framework: Some(crate::framework::test_fixtures::stable_framework()),
+                framework: None,
                 framework_lock: None,
                 author: "Lexo Liu".to_string(),
                 web: None,
             },
         ))
-        .expect("project creation must succeed");
-
-        if apple_backend {
-            stage_waterui_checkout(root, vendor_dir);
-        } else {
-            crate::framework::test_fixtures::write_vendor_stub(
-                &vendor_dir.join("waterui"),
-                "waterui",
-                &["dynamic_linking", "media"],
-            );
-        }
-        let manifest_path = root.join("Cargo.toml");
-        let mut document: toml_edit::DocumentMut = std::fs::read_to_string(&manifest_path)
-            .expect("project Cargo.toml exists")
-            .parse()
-            .expect("project Cargo.toml parses");
-        let patch_targets: [(String, PathBuf); 1] = if apple_backend {
-            [("waterui".to_string(), vendor_dir.to_path_buf())]
-        } else {
-            [("waterui".to_string(), vendor_dir.join("waterui"))]
-        };
-        for (name, dir) in patch_targets {
-            document["patch"]["crates-io"][name]["path"] =
-                toml_edit::value(dir.to_string_lossy().as_ref());
-        }
-        std::fs::write(&manifest_path, document.to_string()).expect("write the patch table");
-
-        // `Project::open` resolves the project's layout with `cargo metadata
-        // --locked`; a plain offline resolve records the patched sources in
-        // the lock first.
-        let mut command = cargo_metadata::MetadataCommand::new();
-        command
-            .manifest_path(&manifest_path)
-            .other_options(vec!["--offline".to_string()]);
-        smol::block_on(host.cargo_metadata(&command))
-            .expect("offline metadata resolves the patched project");
-
-        project
+        .expect("project creation must succeed")
     }
 
     /// Opening a project for a platform the CLI manages a native backend
@@ -6200,12 +6457,7 @@ mod scaffold_tests {
         ] {
             let dir = tempfile::tempdir().expect("temp dir");
             let root = dir.path().join("water-example");
-            create_project(
-                &real_toolchain_host(&machine),
-                &root,
-                dir.path(),
-                apple_expected,
-            );
+            create_project(&real_toolchain_host(&machine), &root, dir.path());
 
             let project = smol::block_on(Project::open(
                 &real_toolchain_host(&machine),
@@ -6241,34 +6493,14 @@ mod scaffold_tests {
 
         let machine = crate::toolchain::testing::TestMachine::new();
         let dir = tempfile::tempdir().expect("temp dir");
-        let root = dir.path().join("water-example");
-        create_project(&real_toolchain_host(&machine), &root, dir.path(), false);
+        let base = dunce::canonicalize(dir.path()).expect("canonical temp dir");
+        let root = base.join("water-example");
+        create_project(&real_toolchain_host(&machine), &root, &base);
 
         // A `waterui_path` checkout carrying the pieces the render
         // resolves: `waterui` at the root and the `backends/apple` member
         // slot `waterui-apple` resolves through.
-        let waterui_root = dir.path().join("waterui");
-        let mut waterui_manifest = toml_edit::DocumentMut::new();
-        waterui_manifest["package"]["name"] = toml_edit::value("waterui");
-        waterui_manifest["package"]["version"] = toml_edit::value("0.4.1");
-        waterui_manifest["package"]["edition"] = toml_edit::value("2021");
-        for feature in ["dynamic_linking", "media"] {
-            waterui_manifest["features"][feature] = toml_edit::value(toml_edit::Array::new());
-        }
-        waterui_manifest["workspace"]["members"] =
-            toml_edit::value(toml_edit::Array::from_iter(["backends/apple"]));
-        std::fs::create_dir_all(waterui_root.join("src")).expect("waterui root dir");
-        std::fs::write(
-            waterui_root.join("Cargo.toml"),
-            waterui_manifest.to_string(),
-        )
-        .expect("waterui root manifest");
-        std::fs::write(waterui_root.join("src/lib.rs"), "").expect("waterui lib");
-        crate::framework::test_fixtures::write_vendor_stub(
-            &waterui_root.join("backends/apple"),
-            "waterui-apple",
-            &["map", "media", "webview"],
-        );
+        let waterui_root = base.join("waterui-checkout");
         // The stale companion's `waterui-apple` dependency names a slot that
         // does not exist — nothing may resolve the stale manifest at all.
         let missing_apple = waterui_root.join("backends/old-apple");
@@ -6369,7 +6601,7 @@ mod scaffold_tests {
         let machine = crate::toolchain::testing::TestMachine::new();
         let dir = tempfile::tempdir().expect("temp dir");
         let root = dir.path().join("water-example");
-        let project = create_project(&real_toolchain_host(&machine), &root, dir.path(), true);
+        let project = create_project(&real_toolchain_host(&machine), &root, dir.path());
 
         smol::block_on(project.scaffold_apple_companion())
             .expect("a scaffold off macOS must succeed");
@@ -6396,6 +6628,9 @@ mod scaffold_tests {
         let machine = crate::toolchain::testing::TestMachine::new();
         let host = real_toolchain_host(&machine);
         let dir = tempfile::tempdir().expect("temp dir");
+        let checkout = dir.path().join("waterui");
+        crate::framework::test_fixtures::write_local_checkout_workspace(&checkout)
+            .expect("local checkout");
         let create = |root: &Path| {
             smol::block_on(Project::create(
                 &host,
@@ -6404,10 +6639,10 @@ mod scaffold_tests {
                     name: "Water Example".to_string(),
                     bundle_identifier: BundleIdentifier::try_from("dev.waterui.waterexample")
                         .expect("bundle identifier"),
-                    waterui_path: None,
+                    waterui_path: Some(checkout.clone()),
                     channel: None,
                     framework_manifest: None,
-                    framework: Some(crate::framework::test_fixtures::stable_framework()),
+                    framework: None,
                     framework_lock: None,
                     author: "Lexo Liu".to_string(),
                     web: None,
@@ -6919,6 +7154,70 @@ mod wpe_metadata_tests {
         });
         MetadataCommand::parse(serde_json::to_string(&document).unwrap())
             .expect("the synthetic Cargo metadata graph must decode")
+    }
+
+    #[test]
+    fn resolved_features_exclude_build_and_test_only_packages() {
+        let mut enabled = node("left", &[]);
+        enabled["features"] = json!(["list"]);
+        let metadata = graph(&[
+            node(
+                "app",
+                &[
+                    ("left", None),
+                    ("right", Some("dev")),
+                    ("wpe-one", Some("build")),
+                ],
+            ),
+            enabled,
+            node("right", &[]),
+            node("wpe-one", &[]),
+        ]);
+        let features = super::resolved_manifest_features(&metadata).expect("runtime feature graph");
+        assert_eq!(
+            features
+                .enabled
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["app", "left"]
+        );
+        assert!(features.enabled["left"].contains("list"));
+    }
+
+    #[test]
+    fn resolved_features_merge_declarations_of_runtime_package_versions() {
+        let mut metadata = graph(&[
+            node("app", &[("wpe-one", None), ("wpe-two", None)]),
+            node("wpe-one", &[]),
+            node("wpe-two", &[]),
+        ]);
+        metadata.packages[3]
+            .features
+            .insert("first".into(), Vec::new());
+        metadata.packages[4]
+            .features
+            .insert("second".into(), Vec::new());
+        let features = super::resolved_manifest_features(&metadata).expect("runtime feature graph");
+        assert_eq!(
+            features.declared["waterui-browser-wpe"],
+            std::collections::BTreeSet::from(["first".to_owned(), "second".to_owned()])
+        );
+        assert!(!features.declared.contains_key("left"));
+    }
+
+    #[test]
+    fn manifest_feature_cache_distinguishes_cargo_selections() {
+        use super::super::facts::Fact as _;
+        let mut query = super::ManifestFeatures {
+            manifest: "/workspace/Cargo.toml".into(),
+            target: "aarch64-linux-android".into(),
+            features: Vec::new(),
+            permits: std::sync::Arc::new(async_lock::Semaphore::new(1)),
+        };
+        let defaults = query.question();
+        query.features.push("app/extra-controls".into());
+        assert_ne!(defaults, query.question());
     }
 
     #[test]

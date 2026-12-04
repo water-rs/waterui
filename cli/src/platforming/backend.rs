@@ -23,6 +23,67 @@ pub struct Backends {
     apple: Option<AppleBackend>,
 }
 
+/// The Cherenkov render backends a desktop or offscreen Hydrolysis build
+/// compiles — `[hydrolysis] render` in `Water.toml`, each value a set of
+/// `hydrolysis` features.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum HydrolysisRender {
+    /// The GPU backend alone: a host without a usable GPU backend fails at
+    /// startup with an unsupported-device error.
+    Gpu,
+    /// The CPU backend alone, with no `wgpu` in the build. Desktop windows
+    /// present its frames through `softbuffer`.
+    Cpu,
+    /// Both: rendering is on the GPU when the host has a usable hardware
+    /// adapter and on the CPU otherwise.
+    Both,
+}
+
+impl HydrolysisRender {
+    /// The `hydrolysis` features (and the launcher features forwarding to
+    /// them) this selection enables.
+    #[must_use]
+    pub const fn features(self) -> &'static [&'static str] {
+        match self {
+            Self::Gpu => &["gpu"],
+            Self::Cpu => &["cpu"],
+            Self::Both => &["gpu", "cpu"],
+        }
+    }
+
+    /// The selection a project that chose none builds with: both backends
+    /// for offscreen rendering and for Linux and Windows, where a host may
+    /// have no usable GPU; the GPU backend for Apple targets, which always
+    /// have one.
+    #[must_use]
+    pub const fn default_for(platform: crate::platform::TargetPlatform, offscreen: bool) -> Self {
+        if offscreen {
+            return Self::Both;
+        }
+        match platform {
+            crate::platform::TargetPlatform::Linux | crate::platform::TargetPlatform::Windows => {
+                Self::Both
+            }
+            _ => Self::Gpu,
+        }
+    }
+}
+
+/// The widget theme a Hydrolysis application runs with — `[hydrolysis] theme` in
+/// `Water.toml`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum HydrolysisTheme {
+    /// Material Design 3, the framework default.
+    #[default]
+    Material3,
+    /// The translucent glass theme package (`hydrolysis-glass`).
+    Glass,
+}
+
 /// The `[hydrolysis]` table: selections the project author declares for
 /// the Hydrolysis backend.
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
@@ -31,14 +92,46 @@ pub struct HydrolysisConfig {
     /// host. Absent means the GPU painter; an explicit painter the pinned
     /// host cannot serve is an error at scaffold time, never a substitute.
     painter: Option<crate::hydrolysis::android::HydrolysisAndroidPainter>,
+    /// The Cherenkov render backends a desktop or offscreen (`water
+    /// preview`) build compiles. Absent means the target's default
+    /// ([`HydrolysisRender::default_for`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    render: Option<HydrolysisRender>,
+    /// The widget theme the generated launcher constructs. Absent means Material 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    theme: Option<HydrolysisTheme>,
 }
 impl HydrolysisConfig {
     /// A `HydrolysisConfig` carrying each of its fields.
     #[must_use]
     pub const fn new(
         painter: Option<crate::hydrolysis::android::HydrolysisAndroidPainter>,
+        render: Option<HydrolysisRender>,
+        theme: Option<HydrolysisTheme>,
     ) -> Self {
-        Self { painter }
+        Self {
+            painter,
+            render,
+            theme,
+        }
+    }
+
+    /// The widget theme the generated launcher constructs, when the project chose one.
+    #[must_use]
+    pub const fn theme(&self) -> Option<HydrolysisTheme> {
+        self.theme
+    }
+
+    /// Set the widget theme the generated launcher constructs.
+    pub const fn set_theme(&mut self, theme: HydrolysisTheme) {
+        self.theme = Some(theme);
+    }
+
+    /// The Cherenkov render backends a desktop or offscreen build compiles,
+    /// when the project chose them.
+    #[must_use]
+    pub const fn render(&self) -> Option<HydrolysisRender> {
+        self.render
     }
 
     /// The Android painter the generated app mounts on the shared Hydrolysis
@@ -189,4 +282,18 @@ pub async fn reinit_backend<B: Backend>(project: &Project) -> Result<B, FailToIn
 
     // Re-scaffold templates (cache dirs untouched)
     B::init(project).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HydrolysisConfig, HydrolysisTheme};
+
+    #[test]
+    fn hydrolysis_config_parses_widget_theme() {
+        let config: HydrolysisConfig = toml::from_str("theme = \"glass\"").expect("theme parses");
+        assert_eq!(config.theme(), Some(HydrolysisTheme::Glass));
+
+        let config: HydrolysisConfig = toml::from_str("").expect("empty config parses");
+        assert_eq!(config.theme(), None);
+    }
 }

@@ -3,25 +3,26 @@
 //! The AppKit/UIKit appearance is the source of truth: the scheme the
 //! application currently draws in, resolved per semantic slot into concrete
 //! colors, and the platform's preferred text styles as concrete fonts.
-//! Every slot is a `Binding` behind a `Computed`, so a platform change —
-//! the user toggling dark mode, or an override the app applies — lands as a
-//! precise per-slot update, exactly the way the Swift `ThemeBridge` fed its
-//! signals.
+//! Every font slot is a `Binding` behind a `Computed`, and every color slot
+//! a derivation from the color scheme over one `Binding` per scheme, so a
+//! platform change — the user toggling dark mode, or an accent or contrast
+//! setting — lands as a precise per-slot update, and a scheme the app
+//! installs on a subtree re-derives that subtree's colors.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use cocoa_ui::{ColorScheme, Retained};
-use waterui::graphics::color::{
+use nami::{Binding, SignalExt};
+#[cfg(target_os = "macos")]
+use nami::{Signal, SignalIdentity};
+use waterui_backend_core::Environment;
+use waterui_controls::theme::{self, color};
+use waterui_graphics::color::{
     WorkingColor, srgb_to_linear,
     working::{self},
 };
-use waterui::reactive::{Binding, SignalExt};
-#[cfg(target_os = "macos")]
-use waterui::reactive::{Signal, SignalIdentity};
-use waterui::text::font::{self, FontWeight, ResolvedFont};
-use waterui::theme::{self, color};
-use waterui_backend_core::Environment;
+use waterui_text::font::{self, FontWeight, ResolvedFont};
 
 /// One font slot: the platform text style it follows and the setter that
 /// writes a resolved [`cocoa_ui::system_font::FontMetrics`] into its
@@ -35,8 +36,10 @@ struct FontSlot {
 /// alive; every slot's `Computed` also holds its `Binding`, so nothing but
 /// [`refresh`] needs to reach it.
 pub struct ThemeSignals {
-    scheme: Binding<waterui::graphics::color::ColorScheme>,
-    colors: Vec<Box<dyn Fn(ColorScheme)>>,
+    scheme: Binding<waterui_graphics::color::ColorScheme>,
+    /// Each color slot's refresh: re-reads the platform color in both
+    /// schemes into the slot's per-scheme signals.
+    colors: Vec<Box<dyn Fn()>>,
     fonts: Vec<FontSlot>,
 }
 
@@ -77,7 +80,7 @@ impl SystemLabelSlots {
             theme::installed_color_signal::<S>(env)
                 .expect("the slot is installed before its identity is read")
                 .identity()
-                .expect("a theme slot is a binding, which has an identity")
+                .expect("a theme slot derives from bindings, so it has an identity")
         }
         Self {
             slots: [
@@ -166,18 +169,25 @@ pub fn platform_color(color: &WorkingColor) -> Retained<cocoa_ui::objc2_app_kit:
 /// resolves against the drawing view's own appearance — and its current
 /// value otherwise.
 ///
-/// # Panics
-///
-/// When `env` has no Apple theme installed.
-#[cfg(target_os = "macos")]
+/// An `env` with no Apple theme installed is a contract violation: a debug
+/// build panics, a release build reports it and draws the signal's current
+/// value.
+#[cfg(all(
+    target_os = "macos",
+    any(test, feature = "calendar", feature = "multi_date_picker")
+))]
 #[must_use]
 pub fn token_color(
     env: &Environment,
     signal: &impl Signal<Output = WorkingColor>,
 ) -> Retained<cocoa_ui::objc2_app_kit::NSColor> {
-    let slots = env
-        .get::<SystemLabelSlots>()
-        .expect("the Apple theme installs its label slots with the color slots");
+    let Some(slots) = env.get::<SystemLabelSlots>() else {
+        waterui_core::contract_violation!(
+            "the environment has no Apple theme installed, so no label slot is known; \
+             the color's current value is drawn"
+        );
+        return platform_color(&signal.snapshot());
+    };
     slots.system_color(signal).map_or_else(
         || platform_color(&signal.snapshot()),
         cocoa_ui::appkit::colors::dynamic,
@@ -201,8 +211,10 @@ pub fn install_controller(
 /// the platform's current appearance. The app feeds [`refresh`] each time
 /// the platform appearance changes.
 pub fn install(env: &mut Environment, scheme: ColorScheme) -> ThemeSignals {
-    let scheme_binding = waterui::reactive::binding(color_scheme(scheme));
-    theme::install_color_scheme(env, scheme_binding.computed());
+    let scheme_binding = nami::binding(color_scheme(scheme));
+    let scheme_computed = scheme_binding.computed();
+    env.insert(theme::SystemColorScheme::new(scheme_computed.clone()));
+    theme::install_color_scheme(env, scheme_computed);
 
     let mut signals = ThemeSignals {
         scheme: scheme_binding,
@@ -311,7 +323,8 @@ pub fn install(env: &mut Environment, scheme: ColorScheme) -> ThemeSignals {
     signals
 }
 
-/// Re-reads the platform for `scheme` and pushes every changed slot value.
+/// Re-reads the platform's colors in both schemes and its fonts, and sets
+/// the scheme signal to `scheme`.
 /// Call it from each surface whose platform reports an appearance change.
 pub fn refresh(signals: &ThemeSignals, scheme: ColorScheme) {
     refresh_colors(signals, scheme);
@@ -334,26 +347,38 @@ pub fn refresh_host(
     }
 }
 
-/// The scheme signal and every color slot for `scheme` — shared by the
-/// ambient and host-driven refreshes.
+/// Every color slot in both schemes, then the scheme signal for `scheme` —
+/// shared by the ambient and host-driven refreshes.
 fn refresh_colors(signals: &ThemeSignals, scheme: ColorScheme) {
-    signals.scheme.set(color_scheme(scheme));
-    for set in &signals.colors {
-        set(scheme);
+    // The per-scheme colors land first, so a scheme change notifies the
+    // slots once, with the colors already current.
+    for refresh in &signals.colors {
+        refresh();
     }
+    signals.scheme.set(color_scheme(scheme));
 }
 
 impl ThemeSignals {
-    fn install_color<S: 'static>(
+    /// Installs slot `S` as the platform color `resolver` reads in each
+    /// scheme, so a scheme the app installs on a subtree re-derives the slot
+    /// there.
+    fn install_color<S: theme::ColorSlot>(
         &mut self,
         env: &mut Environment,
         resolver: impl Fn(ColorScheme) -> Option<cocoa_ui::Rgba> + 'static,
     ) {
-        let binding = waterui::reactive::binding(working::from_linear_srgb([0.0, 0.0, 0.0], 1.0));
-        theme::install_color_signal::<S>(env, binding.computed());
-        self.colors.push(Box::new(move |scheme| {
-            if let Some(rgba) = resolver(scheme) {
-                binding.set(into_working(rgba));
+        let unresolved = working::from_linear_srgb([0.0, 0.0, 0.0], 1.0);
+        let light = nami::binding(unresolved);
+        let dark = nami::binding(unresolved);
+        theme::install_color_derivation::<S>(
+            env,
+            theme::ColorDerivation::per_scheme(light.clone(), dark.clone()),
+        );
+        self.colors.push(Box::new(move || {
+            for (scheme, binding) in [(ColorScheme::Light, &light), (ColorScheme::Dark, &dark)] {
+                if let Some(rgba) = resolver(scheme) {
+                    binding.set(into_working(rgba));
+                }
             }
         }));
     }
@@ -363,7 +388,7 @@ impl ThemeSignals {
         env: &mut Environment,
         style: cocoa_ui::system_font::TextStyle,
     ) {
-        let binding = waterui::reactive::binding(ResolvedFont::new(0.0, FontWeight::Normal));
+        let binding = nami::binding(ResolvedFont::new(0.0, FontWeight::Normal));
         theme::install_font_signal::<F>(env, binding.computed());
         self.fonts.push(FontSlot {
             style,
@@ -382,10 +407,10 @@ impl ThemeSignals {
 }
 
 /// The waterui color scheme a platform scheme projects to.
-const fn color_scheme(scheme: ColorScheme) -> waterui::graphics::color::ColorScheme {
+const fn color_scheme(scheme: ColorScheme) -> waterui_graphics::color::ColorScheme {
     match scheme {
-        ColorScheme::Light => waterui::graphics::color::ColorScheme::Light,
-        ColorScheme::Dark => waterui::graphics::color::ColorScheme::Dark,
+        ColorScheme::Light => waterui_graphics::color::ColorScheme::Light,
+        ColorScheme::Dark => waterui_graphics::color::ColorScheme::Dark,
     }
 }
 
@@ -441,10 +466,10 @@ fn font_weight(weight: f64) -> FontWeight {
 #[allow(clippy::float_cmp)]
 mod tests {
     use cocoa_ui::Rgba;
-    use waterui::graphics::color::ColorScheme as WuiColorScheme;
+    use waterui_graphics::color::ColorScheme as WuiColorScheme;
 
     use super::{color_scheme, font_weight, into_working};
-    use waterui::text::font::FontWeight;
+    use waterui_text::font::FontWeight;
 
     /// Every canonical platform weight snaps to its named weight, including
     /// the float32-rounded constants `AppKit`/`UIKit` publish.
@@ -484,6 +509,15 @@ mod tests {
     fn font_weight_clamps_outside_the_table() {
         assert_eq!(font_weight(-2.0), FontWeight::UltraLight);
         assert_eq!(font_weight(5.0), FontWeight::Black);
+    }
+
+    /// An environment without the Apple theme draws the signal's value.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "no Apple theme installed"))]
+    fn token_color_without_a_theme_draws_the_current_value() {
+        let color = nami::Computed::constant(into_working(Rgba::new(1.0, 0.0, 0.0, 1.0)));
+        let _ = super::token_color(&waterui_backend_core::Environment::new(), &color);
     }
 
     #[test]

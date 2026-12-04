@@ -12,11 +12,8 @@ use cherenkov::{
 };
 use cherenkov_gpu::diag::{AllocEvent, EventKind, Sink};
 use cherenkov_gpu::{Gpu, GpuConfig};
+use cherenkov_oracle::F32Image;
 use cherenkov_oracle::metrics::assert_images_match;
-
-#[path = "support/visual.rs"]
-mod visual;
-use visual::crop;
 
 split_fn! {
 fn diag_engine(sink: &Sink) -> Result<Engine<Gpu>, Box<dyn std::error::Error>> {
@@ -128,7 +125,7 @@ fn multi_surface_frame_grows_instances_once() -> Result<(), Box<dyn std::error::
     }
     let _ = sink.take();
     let start = Instant::now();
-    wait!(engine.render(FrameTime::at(start)))?;
+    wait!(engine.render(FrameTime::unpresented_at(start)))?;
     let grown = grows(&sink.take(), "instances");
     assert_eq!(
         grown.len(),
@@ -138,7 +135,7 @@ fn multi_surface_frame_grows_instances_once() -> Result<(), Box<dyn std::error::
     );
     // The same frame re-rendered keeps the grown buffer: no regrow.
     let _ = sink.take();
-    wait!(engine.render(FrameTime::at(start + Duration::from_millis(16))))?;
+    wait!(engine.render(FrameTime::unpresented_at(start + Duration::from_millis(16))))?;
     assert_eq!(
         grows(&sink.take(), "instances").len(),
         0,
@@ -221,8 +218,8 @@ fn atlas_growth_preserves_coverage_and_commits() -> Result<(), Box<dyn std::erro
     )), "growth discarded the completed coverage instead of moving it");
     let relocated = wait!(surface.readback())?;
     assert_images_match(
-        &crop(&original, 0..64, 488..512),
-        &crop(&relocated, 0..64, 488..512),
+        &original.crop(0..64, 488..512),
+        &relocated.crop(0..64, 488..512),
     );
     // Redraw the committed batch without changing its content: relocated
     // references must hit, with no new rasterization or atlas uploads.
@@ -239,8 +236,8 @@ fn atlas_growth_preserves_coverage_and_commits() -> Result<(), Box<dyn std::erro
     assert!(engine.stats().frame.is_some(), "the idle surface did not redraw");
     let idle_redrawn = wait!(idle.readback())?;
     assert_images_match(
-        &crop(&idle_original, 0..64, 0..64),
-        &crop(&idle_redrawn, 0..64, 0..64),
+        &F32Image::from(idle_original),
+        &F32Image::from(idle_redrawn),
     );
     Ok(())
 }
@@ -415,11 +412,11 @@ fn stale_bind_groups_retire_at_capture_regen() -> Result<(), Box<dyn std::error:
             .backdrop(group.sample());
     });
     let start = Instant::now();
-    wait!(engine.render(FrameTime::at(start)))?;
+    wait!(engine.render(FrameTime::unpresented_at(start)))?;
     surface.update(|tx| {
         tx[&glass].clip(Rect::new(0.0, 0.0, 64.0, 64.0));
     });
-    wait!(engine.render(FrameTime::at(start + Duration::from_millis(16))))?;
+    wait!(engine.render(FrameTime::unpresented_at(start + Duration::from_millis(16))))?;
     let drops = bind_drops(&sink.take());
     assert!(
         drops
@@ -437,7 +434,7 @@ fn stale_bind_groups_retire_at_capture_regen() -> Result<(), Box<dyn std::error:
     surface.update(|tx| {
         tx[&glass].clip(Rect::new(0.0, 0.0, 16.0, 16.0));
     });
-    wait!(engine.render(FrameTime::at(start + Duration::from_millis(32))))?;
+    wait!(engine.render(FrameTime::unpresented_at(start + Duration::from_millis(32))))?;
     assert_eq!(
         wait!(engine.memory())?.backdrop_captures,
         Bytes(64 * 64 * 8),
@@ -477,7 +474,7 @@ fn small_big_small_with_work_in_flight() -> Result<(), Box<dyn std::error::Error
             }
         });
         was_big = big;
-        engine.render(FrameTime::at(start + Duration::from_millis(16 * frame)))
+        engine.render(FrameTime::unpresented_at(start + Duration::from_millis(16 * frame)))
     };
     // No readback or poll between renders — submissions stay in flight.
     wait!(render(false, 0))?;
@@ -550,7 +547,267 @@ fn isolation_storage_follows_content_changes_and_releases_old_bindings() -> Resu
         assert_eq!(allocated[0] * ratio, float_bytes.expect("initial f16 allocation"));
         let actual = wait!(surface.readback())?;
         let expected = wait!(reference_surface.readback())?;
-        assert_images_match(&crop(&expected, 0..64, 0..64), &crop(&actual, 0..64, 0..64));
+        assert_images_match(&F32Image::from(expected), &F32Image::from(actual));
+    }
+    Ok(())
+}
+}
+
+/// Live bytes of the `label` resources the events created, grew and retired.
+fn live_bytes(events: &[AllocEvent], label: &'static str) -> i128 {
+    events
+        .iter()
+        .map(|event| match event.kind {
+            EventKind::Create {
+                label: l, bytes, ..
+            } if l == label => i128::from(bytes),
+            EventKind::Grow {
+                label: l, old, new, ..
+            } if l == label => i128::from(new) - i128::from(old),
+            EventKind::Retire {
+                label: l, bytes, ..
+            } if l == label => -i128::from(bytes),
+            _ => 0,
+        })
+        .sum()
+}
+
+split_test! {
+/// The picture share bounds the picture images every surface keeps, not
+/// each surface's own: three surfaces whose pictures each fit the share but
+/// not together never hold more than it, whether they are lowered together
+/// or one surface is lowered while the others keep composing theirs.
+fn picture_images_share_one_engine_wide_budget() -> Result<(), Box<dyn std::error::Error>> {
+    use cherenkov::Picture;
+    use cherenkov::kurbo::Affine;
+    const SIDE: u32 = 1024;
+    const RED: WorkingColor = WorkingColor::new([1.0, 0.0, 0.0, 1.0]);
+    let sink = Sink::new();
+    let gpu = Bytes::mib(96);
+    let share = i128::from(gpu.0 / 8);
+    let engine = wait!(Engine::<Gpu>::new(GpuConfig {
+        alloc_diag: Some(sink.clone()),
+        budget: cherenkov::Budget {
+            gpu,
+            ..cherenkov::Budget::default()
+        },
+        ..Default::default()
+    }))?;
+    let mut surfaces = Vec::new();
+    for _ in 0..3 {
+        let surface = wait!(engine.surface(Offscreen::new((SIDE, SIDE), OffscreenFormat::LinearF16), || {}))?;
+        surface.clear_color(WorkingColor::new([0.0, 0.0, 0.0, 1.0]));
+        surfaces.push(surface);
+    }
+    let side = f64::from(SIDE);
+    let record = |inset: f64| {
+        Picture::record(|c| {
+            c.fill(
+                polygon(&[(inset, 1.0), (side - 1.0, inset), (side - inset, side - 1.0), (1.0, side - inset)]),
+                RED,
+            );
+        })
+    };
+    let mut live = 0;
+    let mut pictures = 0;
+    for (step, inset) in [2.0, 3.0, 4.0].into_iter().enumerate() {
+        // The first frame lowers every surface in one batch; later frames
+        // replace one surface's picture while the others keep theirs.
+        let changed: &[usize] = if step == 0 { &[0, 1, 2] } else { &[step] };
+        for (&index, offset) in changed.iter().zip([0.0, 1.0, 2.0]) {
+            let surface = &surfaces[index];
+            let picture = record(inset + offset);
+            surface.update(|tx| {
+                tx[surface.root()].content(surface.record(|c| c.picture(&picture, Affine::IDENTITY)));
+            });
+        }
+        wait!(engine.render(FrameTime::now()))?;
+        let events = sink.take();
+        live += live_bytes(&events, "projective image");
+        pictures = pictures.max(
+            events
+                .iter()
+                .filter(|event| matches!(event.kind, EventKind::Create { label: "projective image", .. }))
+                .count(),
+        );
+        assert!(
+            live <= share,
+            "frame {step}: picture images hold {live} bytes, more than the {share}-byte picture share"
+        );
+        for surface in &surfaces {
+            let pixels = wait!(surface.readback())?;
+            let centre = pixels.pixels[(SIDE / 2 * pixels.width + SIDE / 2) as usize];
+            assert!(centre[0] > 0.99 && centre[1] < 0.01, "frame {step}: every picture draws, retained or not");
+        }
+    }
+    assert!(pictures > 0, "the share retains pictures");
+    Ok(())
+}
+}
+
+split_test! {
+/// A picture wider than a device texture stays cached through bounded visible
+/// cells, including a distant scroll and a return to previously visible pixels.
+fn oversized_picture_keeps_visible_tiles_within_budget() -> Result<(), Box<dyn std::error::Error>> {
+    use cherenkov::Picture;
+    use cherenkov::kurbo::Affine;
+    use nami::Binding;
+    let sink = Sink::new();
+    let budget = Bytes::mib(32);
+    let engine = wait!(Engine::<Gpu>::new(GpuConfig {
+        alloc_diag: Some(sink.clone()),
+        budget: cherenkov::Budget { gpu: budget, ..Default::default() },
+        ..Default::default()
+    }))?;
+    let surface = wait!(engine.surface(Offscreen::new((128, 64), OffscreenFormat::LinearF16), || {}))?;
+    // 65536 exceeds the native texture dimension on the supported mobile GPUs.
+    let picture = Picture::record(|c| c.fill(Rect::new(0.0, 0.0, 65536.0, 64.0),
+        WorkingColor::new([0.0, 1.0, 0.0, 1.0])));
+    let placement = Binding::container(Affine::IDENTITY);
+    surface.update(|tx| {
+        tx[surface.root()].content(surface.record(|c| c.picture(&picture, placement.clone())));
+    });
+    let mut live = 0;
+    for x in [0.0, 128.25, 65000.0, 0.0] {
+        placement.set(Affine::translate((-x, 0.0)));
+        wait!(engine.render(FrameTime::now()))?;
+        live += live_bytes(&sink.take(), "projective image");
+        assert!(live > 0, "the oversized picture must use retained images");
+        assert!(live <= i128::from(budget.0 / 8), "visible tiles obey the picture share");
+        let pixels = wait!(surface.readback())?;
+        assert!(pixels.pixels[32 * 128 + 64][1] > 0.99);
+    }
+    Ok(())
+}
+}
+
+split_test! {
+/// Re-recording one small command preserves unrelated pixels in retained tiles.
+fn picture_rerecord_keeps_damage_local() -> Result<(), Box<dyn std::error::Error>> {
+    use cherenkov::Picture;
+    use cherenkov::kurbo::Affine;
+    let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
+    let surface = wait!(engine.surface(Offscreen::new((128, 64), OffscreenFormat::LinearF16), || {}))?;
+    let edits = [
+        Some((10_u32, [1.0, 0.0, 0.0, 1.0])),
+        Some((10_u32, [0.0, 1.0, 0.0, 1.0])),
+        Some((18_u32, [0.0, 1.0, 0.0, 1.0])),
+        None,
+    ];
+    for (step, edit) in edits.into_iter().enumerate() {
+        let picture = Picture::record(|c| {
+            c.fill(Rect::new(0.0, 0.0, 128.0, 64.0), WorkingColor::new([0.0, 0.0, 0.5, 1.0]));
+            if let Some((x, color)) = edit {
+                c.fill(Rect::new(f64::from(x), 10.0, f64::from(x + 4), 14.0), WorkingColor::new(color));
+            }
+        });
+        surface.update(|tx| {
+            tx[surface.root()].content(surface.record(|c| c.picture(&picture, Affine::IDENTITY)));
+        });
+        wait!(engine.render(FrameTime::now()))?;
+        let pixels = wait!(surface.readback())?;
+        if let Some((x, _)) = edit {
+            let column = usize::try_from(x + 2)?;
+            let channel = usize::from(step != 0);
+            assert!(pixels.pixels[12 * 128 + column][channel] > 0.99);
+        }
+        if step >= 2 {
+            assert!(pixels.pixels[12 * 128 + 12][2] > 0.49, "movement clears the old position");
+        }
+        if edit.is_none() {
+            assert!(pixels.pixels[12 * 128 + 20][2] > 0.49, "removal clears the last position");
+        }
+        assert!(pixels.pixels[32 * 128 + 64][2] > 0.49);
+        if step != 0 {
+            let stats = engine.stats();
+            assert!(stats.damaged_surface_pixels * 20 < stats.surface_pixels,
+                "small picture edit damages {} of {} surface pixels", stats.damaged_surface_pixels, stats.surface_pixels);
+        }
+    }
+    Ok(())
+}
+}
+
+split_test! {
+/// Gradient stop edits keep their command identity distinct, and their dirty
+/// texels map through rotation and nonuniform scale into the surface.
+fn transformed_picture_gradient_edit_keeps_damage_local() -> Result<(), Box<dyn std::error::Error>> {
+    use cherenkov::{Picture, LinearGradient};
+    use cherenkov::kurbo::{Affine, Point};
+    let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
+    let surface = wait!(engine.surface(Offscreen::new((128, 64), OffscreenFormat::LinearF16), || {}))?;
+    let transform = Affine::translate((32.25, 12.5)) * Affine::rotate(0.2) * Affine::scale_non_uniform(1.2, 0.8);
+    for step in 0..2 {
+        let color = if step == 0 { [1.0, 0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0, 1.0] };
+        let picture = Picture::record(|c| {
+            c.fill(Rect::new(-100.0, -100.0, 256.0, 256.0), WorkingColor::new([0.0, 0.0, 0.5, 1.0]));
+            c.fill(Rect::new(10.0, 10.0, 16.0, 16.0),
+                LinearGradient::new((10.0, 10.0), (16.0, 16.0))
+                    .stop(0.0, WorkingColor::new(color))
+                    .stop(1.0, WorkingColor::new([color[0] * 0.8, color[1] * 0.8, 0.0, 1.0])));
+        });
+        surface.update(|tx| {
+            tx[surface.root()].content(surface.record(|c| c.picture(&picture, transform)));
+        });
+        wait!(engine.render(FrameTime::now()))?;
+        let pixels = wait!(surface.readback())?;
+        let point = transform * Point::new(13.0, 13.0);
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "the test point lies inside the surface")]
+        let index = point.y as usize * 128 + point.x as usize;
+        assert!(pixels.pixels[index][step] > 0.7, "new gradient paint reaches the transformed tile");
+        if step != 0 {
+            let stats = engine.stats();
+            assert!(stats.damaged_surface_pixels * 20 < stats.surface_pixels,
+                "mapped edit damages {} of {} surface pixels", stats.damaged_surface_pixels, stats.surface_pixels);
+        }
+    }
+    Ok(())
+}
+}
+
+split_test! {
+/// Diagnostic ink is rendered separately and never enters the observed cache.
+fn damage_report_overlay_preserves_retained_pixels() -> Result<(), Box<dyn std::error::Error>> {
+    use cherenkov::{Picture, kurbo::Affine};
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let engine = wait!(Engine::<Gpu>::new(GpuConfig {
+        damage_diag: Some(sender),
+        ..Default::default()
+    }))?;
+    let surface = wait!(engine.surface(Offscreen::new((128, 64), OffscreenFormat::LinearF16), || {}))?;
+    for step in 0..2 {
+        let picture = Picture::record(|c| {
+            c.fill(Rect::new(0.0, 0.0, 256.0, 64.0), WorkingColor::new([0.1, 0.1, 0.3, 1.0]));
+            let color = if step == 0 { [1.0, 0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0, 1.0] };
+            c.fill(Rect::new(10.0, 10.0, 14.0, 14.0), WorkingColor::new(color));
+        });
+        surface.update(|tx| { tx[surface.root()].content(surface.record(|c| c.picture(&picture, Affine::IDENTITY))); });
+        wait!(engine.render(FrameTime::now()))?;
+        let report = receiver.try_recv()?;
+        assert_eq!(report.size, (128, 64));
+        assert_eq!(Some(report.frame), engine.stats().frame);
+        assert_eq!(report.damage.pixel_area(), engine.stats().damaged_surface_pixels);
+        assert!(!report.tiles.is_empty());
+        assert!(report.tiles.iter().any(|tile| tile.repainted));
+        if step == 0 {
+            assert!(report.damage.is_full());
+            continue;
+        }
+        assert!(report.damage.pixel_area() * 20 < 128 * 64);
+        let before = wait!(surface.readback())?;
+        let debug_engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
+        let debug_surface = wait!(debug_engine.surface(Offscreen::new(report.size, OffscreenFormat::LinearF16), || {}))?;
+        let overlay = report.overlay();
+        debug_surface.update(|tx| { tx[debug_surface.root()].content(debug_surface.record(|c| {
+            c.picture(&picture, Affine::IDENTITY);
+            c.picture(&overlay, Affine::IDENTITY);
+        })); });
+        wait!(debug_engine.render(FrameTime::now()))?;
+        let output = wait!(debug_surface.readback())?;
+        #[cfg(not(target_arch = "wasm32"))]
+        F32Image::from(output).write_png(&std::env::temp_dir().join("cherenkov-2558-damage-overlay.png"))?;
+        let after = wait!(surface.readback())?;
+        assert_images_match(&F32Image::from(before), &F32Image::from(after));
     }
     Ok(())
 }

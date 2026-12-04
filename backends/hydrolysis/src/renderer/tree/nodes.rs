@@ -1,24 +1,40 @@
 //! The retained node structs a [`RenderNode`] variant carries, with their
 //! small inherent impls (runtime setup, per-frame effect application).
 
+use super::layout::resolved_or_collapsed;
 #[cfg(feature = "frame-profile")]
 use super::layout::{SignatureHasher, hash_size};
+use core::num::NonZeroUsize;
+use waterui_core::backend::ChildSlot;
+use waterui_core::layout::{LayoutError, ResolvedExtent};
 // glob import of the module vocabulary — the renderer internals are designed to be used wholesale
 #[allow(clippy::wildcard_imports)]
 use super::*;
+#[cfg(feature = "menu")]
+use crate::renderer::ContextMenuPresenter;
+use crate::renderer::mount::motion::{LayerMotion, Motion};
 use crate::text::{TextEngine, TextLayout as _};
-use waterui::gesture::TapGesture;
-use waterui_core::transition::TransitionSpec;
+#[cfg(waterui_feature = "dialog")]
+use crate::theme::DialogLook;
+use crate::theme::{SheetLook, WidgetTheme};
+use executor_core::{AnyLocalExecutorTask, spawn_local};
+use nami::Signal as _;
+use waterui_animation::Angle;
+use waterui_animation::animation::FrameRateVote;
+use waterui_backend_core::Child;
+use waterui_controls::sheet::Sheet;
+use waterui_interaction::event::TaskHook;
+use waterui_interaction::gesture::TapGesture;
+use waterui_layout::report_size::ReportSize;
 use waterui_layout::safe_area::IgnoreSafeArea;
+use waterui_structural_transition::{ReduceMotion, TransitionSpec};
 use waterui_text::styled::TapSpan;
 
-/// A retained sub-view a native widget owns and re-renders every flush — the
-/// solution for a widget's move-only `AnyView` label sub-views (slider min/max
-/// labels, menu label, progress label/value label) which cannot be re-dispatched
-/// twice. The source `AnyView` is built into a persistent [`RenderNode`] once
-/// (going through the same dispatcher path as everything else, so a reactive label
-/// inside it reaches its dedicated `Dynamic`/`Text` node and stays live), then
-/// laid out and flushed at the label's rect each frame.
+/// A retained sub-view a native widget or wrapper owns and re-renders every
+/// flush — holding a move-only child view (a widget label, a navigation slot,
+/// or a context menu's preview and accessory) in the backend's [`Child`] slot
+/// until it is first realized into a persistent [`RenderNode`], then laid out
+/// and flushed at its rect each frame so reactive state inside it stays live.
 ///
 /// The lifecycle is [`RetainedSubviewState::Unbuilt`] — the move-only source is
 /// held — until [`Self::ensure_built`] transitions it to
@@ -34,8 +50,11 @@ pub struct RetainedSubview<E: crate::text::TextEngine> {
 /// The [`RetainedSubview`] lifecycle: the unbuilt source view, or the built
 /// node plus the layout bookkeeping its flushes own.
 enum RetainedSubviewState<E: crate::text::TextEngine> {
-    /// The source view, taken on first build (`AnyView` is move-only).
-    Unbuilt { source: AnyView },
+    /// The source view in the child slot, taken on first build.
+    Unbuilt {
+        source: HeldChild<E>,
+        env: Option<Environment>,
+    },
     /// The built sub-view: the node and the layout bookkeeping its flushes own.
     Built(Box<BuiltSubview<E>>),
 }
@@ -68,10 +87,10 @@ struct BuiltSubview<E: crate::text::TextEngine> {
     /// reach the sub-view again). `None` only while the set is lent to
     /// [`HydroState::layout_dependencies`] for the duration of a pass.
     layout_dependencies: Option<LayoutDependencies<E>>,
-    /// The default spoken accessibility label extracted from the source view once,
-    /// at build time (mirrors `GestureObserverEffect::default_a11y_label`): the
-    /// node owns the source after build, so the per-frame a11y path reads this.
-    default_a11y_label: Option<String>,
+    /// The size [`RetainedSubview::patch_and_measure`] last answered and the
+    /// proposal it answered: an unchanged sub-view answers it again on a
+    /// later frame without re-running its measure.
+    measured: Option<(ProposalSize, Size)>,
 }
 
 /// Writes `safe_area` into a node's stored-context slot, overwriting the
@@ -105,10 +124,11 @@ fn anchored_bounds<E: TextEngine>(
     let theme = renderer.theme();
     let cell = RefCell::new(&mut renderer.state);
     let allocation = Rect::from_size(size);
-    let response = NodeSubView::new(root, &cell, env, &theme)
-        .resolve_extent(allocation, proposal)
-        .unwrap_or_else(|error| panic!("hydrolysis layout: {error}"))
-        .rect;
+    let response = resolved_or_collapsed(
+        NodeSubView::new(root, &cell, env, &theme).resolve_extent(allocation, proposal),
+        allocation,
+    )
+    .rect;
     let target = allocation.align(*response.size(), anchor);
     allocation.translated(target.x() - response.x(), target.y() - response.y())
 }
@@ -183,9 +203,26 @@ impl<E: crate::text::TextEngine> BuiltSubview<E> {
 }
 
 impl<E: crate::text::TextEngine> RetainedSubview<E> {
-    pub(crate) const fn new(source: AnyView) -> Self {
+    pub(crate) fn new(source: impl View) -> Self {
+        Self::held(HeldChild::from_view(source))
+    }
+
+    /// The sub-view of a child a payload held in its slot.
+    pub(crate) const fn held(source: HeldChild<E>) -> Self {
         Self {
-            state: RetainedSubviewState::Unbuilt { source },
+            state: RetainedSubviewState::Unbuilt { source, env: None },
+        }
+    }
+
+    /// The sub-view of a child a payload held in its slot, wrapped in a scoped
+    /// [`RenderNode::Env`] carrying `env` on first build.
+    #[cfg(feature = "navigation")]
+    pub(crate) const fn held_in(source: HeldChild<E>, env: Environment) -> Self {
+        Self {
+            state: RetainedSubviewState::Unbuilt {
+                source,
+                env: Some(env),
+            },
         }
     }
 
@@ -214,20 +251,26 @@ impl<E: crate::text::TextEngine> RetainedSubview<E> {
     /// measure path — which only has `&mut HydroState`, not the renderer — can
     /// measure the already-built node.
     pub(crate) fn ensure_built(&mut self, renderer: &mut SemanticCore<E>, env: &Environment) {
-        let RetainedSubviewState::Unbuilt { source } = &mut self.state else {
+        let RetainedSubviewState::Unbuilt {
+            source,
+            env: scoped_env,
+        } = &mut self.state
+        else {
             return;
         };
-        let view = core::mem::replace(source, AnyView::new(()));
-        // Extract the default a11y label from the source before it is consumed
-        // by `build` (the node owns the view afterward).
-        #[cfg(feature = "accessibility")]
-        let default_a11y_label = renderer.accessibility_label_from_view(&view, env);
-        #[cfg(not(feature = "accessibility"))]
-        let default_a11y_label = None;
-        // Normalize as the container/collection build paths do, so a layout
-        // view (stack/spacer/etc.) inside a label lowers to its native form.
-        let view = normalize_layout_view(view, env);
-        let node = RenderNode::build(view, env, renderer);
+        let source = core::mem::replace(source, HeldChild::from_view(()));
+        let node = if let Some(scoped) = scoped_env.take() {
+            let child = RenderNode::build_held(source, &scoped, renderer);
+            let core = renderer.new_core();
+            child.core().cell.set_parent(&core.cell);
+            RenderNode::Env(Box::new(EnvNode {
+                core,
+                env: scoped,
+                child,
+            }))
+        } else {
+            RenderNode::build_held(source, env, renderer)
+        };
         let layout_dependencies = Some(LayoutDependencies::new(Rc::downgrade(&node.core().cell)));
         self.state = RetainedSubviewState::Built(Box::new(BuiltSubview {
             node,
@@ -237,7 +280,7 @@ impl<E: crate::text::TextEngine> RetainedSubview<E> {
             laid_out_area: None,
             content_anchor: None,
             layout_dependencies,
-            default_a11y_label,
+            measured: None,
         }));
         // The current reader — the record or layout pass this build runs
         // inside — is the owning widget's cell; a build with no reader
@@ -267,23 +310,13 @@ impl<E: crate::text::TextEngine> RetainedSubview<E> {
         built
     }
 
-    /// The default spoken a11y label extracted from the source at build time.
-    pub(crate) fn default_a11y_label(&self) -> Option<String> {
-        self.expect_built("default_a11y_label")
-            .default_a11y_label
-            .clone()
-    }
-
-    /// Transform the still-unbuilt source view (e.g. apply a default foreground
-    /// color before build). Works only on [`RetainedSubviewState::Unbuilt`] —
-    /// the source is consumed at build, so running after it panics naming the
-    /// misuse.
-    pub(crate) fn map_source(&mut self, f: impl FnOnce(AnyView) -> AnyView) {
-        let RetainedSubviewState::Unbuilt { source } = &mut self.state else {
-            panic!("RetainedSubview::map_source ran after the sub-view was built");
-        };
-        let source = core::mem::replace(source, AnyView::new(()));
-        self.state = RetainedSubviewState::Unbuilt { source: f(source) };
+    /// The spoken label the sub-view's realized content derives, read now:
+    /// see [`RenderNode::accessibility_label`].
+    #[cfg(feature = "accessibility")]
+    pub(crate) fn accessibility_label(&self, renderer: &mut SemanticCore<E>) -> Option<String> {
+        self.expect_built("accessibility_label")
+            .node
+            .accessibility_label(renderer)
     }
 
     /// Whether the sub-view's node has been built.
@@ -299,21 +332,33 @@ impl<E: crate::text::TextEngine> RetainedSubview<E> {
         }
     }
 
-    /// Measure the sub-view's intrinsic size (building it once if needed), the
-    /// node analogue of [`measure_view_intrinsic`] at the unspecified proposal.
-    /// For the render path, which has the renderer to build on first use.
+    /// Measure the sub-view's intrinsic size (building it once if needed), at
+    /// the unspecified proposal. For the render path, which has the renderer to
+    /// build on first use.
     pub(crate) fn measure_intrinsic(
         &mut self,
         renderer: &mut HydrolysisRenderer<E>,
         env: &Environment,
     ) -> Size {
+        self.measure(renderer, env, ProposalSize::UNSPECIFIED)
+    }
+
+    /// Measure the sub-view at `proposal` (building it once if needed): the
+    /// size it takes in the room a widget offers it. For the render path,
+    /// which has the renderer to build on first use.
+    pub(crate) fn measure(
+        &mut self,
+        renderer: &mut HydrolysisRenderer<E>,
+        env: &Environment,
+        proposal: ProposalSize,
+    ) -> Size {
         self.ensure_built(renderer, env);
-        let built = self.expect_built_mut("measure_intrinsic");
+        let built = self.expect_built_mut("measure");
         built.node.prepare_for_measure(renderer);
         let theme = renderer.theme();
         built
             .node
-            .measure(&mut renderer.state, env, &theme, ProposalSize::UNSPECIFIED)
+            .measure(&mut renderer.state, env, &theme, proposal)
             .size
     }
 
@@ -355,6 +400,11 @@ impl<E: crate::text::TextEngine> RetainedSubview<E> {
     /// visible items so a connected `Dynamic` is measured through the retained
     /// node that owns its current content, rather than by re-measuring the
     /// already-connected source view.
+    ///
+    /// A sub-view that took no structural patch and no layout mark, and whose
+    /// last layout's signal dependencies are clean, answers the size it last
+    /// answered for the same proposal without measuring: nothing it measures
+    /// against has changed since.
     pub(crate) fn patch_and_measure(
         &mut self,
         renderer: &mut HydrolysisRenderer<E>,
@@ -363,16 +413,27 @@ impl<E: crate::text::TextEngine> RetainedSubview<E> {
     ) -> (Size, StretchAxis) {
         self.ensure_built(renderer, env);
         let built = self.expect_built_mut("patch_and_measure");
-        built.needs_layout |= Self::patch_built(&mut built.node, renderer);
+        let structural = Self::patch_built(&mut built.node, renderer);
+        built.needs_layout |= structural | built.node.take_layout_dirty();
+        let unchanged = !built.needs_layout
+            && !built
+                .layout_dependencies
+                .as_ref()
+                .is_some_and(LayoutDependencies::is_dirty);
+        if unchanged
+            && let Some((measured_proposal, size)) = built.measured
+            && measured_proposal == proposal
+        {
+            return (size, built.node.stretch());
+        }
         built.node.prepare_for_measure(renderer);
         let theme = renderer.theme();
-        (
-            built
-                .node
-                .measure(&mut renderer.state, env, &theme, proposal)
-                .size,
-            built.node.stretch(),
-        )
+        let size = built
+            .node
+            .measure(&mut renderer.state, env, &theme, proposal)
+            .size;
+        built.measured = Some((proposal, size));
+        (size, built.node.stretch())
     }
 
     /// Run the layout-time prepare pass over the sub-view's built node.
@@ -389,18 +450,13 @@ impl<E: crate::text::TextEngine> RetainedSubview<E> {
         self.expect_built("stretch_axis").node.stretch()
     }
 
-    fn collect_dynamic_identities_into(&self, out: &mut FxHashSet<usize>) {
-        self.expect_built("collect_dynamic_identities_into")
-            .node
-            .collect_dynamic_identities_into(out);
-    }
-
     /// Emit this sub-view's accessibility nodes for the semantic walk: builds
     /// the node on first use, applies pending structural patches (a `Dynamic`
     /// inside a widget label is its own retained tree), then walks it. No
     /// layout and no encode — the sub-view emits exactly the nodes it would
     /// under a rendered flush, minus bounds.
     #[cfg(feature = "accessibility")]
+    #[cfg(hydrolysis_cherenkov)]
     pub(crate) fn emit_accessibility(&mut self, renderer: &mut SemanticCore<E>, env: &Environment) {
         self.ensure_built(renderer, env);
         let built = self.expect_built_mut("emit_accessibility");
@@ -423,11 +479,11 @@ impl<E: crate::text::TextEngine> RetainedSubview<E> {
     /// change is reported to the renderer so the next refresh frame runs the
     /// full prune cycle for the dropped subtrees' animation/measurement slots.
     fn patch_built(node: &mut RenderNode<E>, renderer: &mut SemanticCore<E>) -> bool {
-        let structural = node.patch(renderer);
-        if structural {
+        let patch = node.patch(renderer);
+        if patch.structural {
             renderer.note_subview_structural_change();
         }
-        structural
+        patch.layout
     }
 
     /// Applies a pending structural update while the owning window tree is already
@@ -436,11 +492,11 @@ impl<E: crate::text::TextEngine> RetainedSubview<E> {
     /// Unlike [`Self::patch_built`], this does not carry the change into another
     /// frame: the parent tree's current patch result already owns the structural
     /// bookkeeping and will lay out the updated child immediately.
-    fn patch_for_parent(&mut self, renderer: &mut SemanticCore<E>) -> bool {
+    pub(super) fn patch_for_parent(&mut self, renderer: &mut SemanticCore<E>) -> PatchOutcome {
         let built = self.expect_built_mut("patch_for_parent");
-        let structural = built.node.patch(renderer);
-        built.needs_layout |= structural;
-        structural
+        let patch = built.node.patch(renderer);
+        built.needs_layout |= patch.layout;
+        patch
     }
 
     /// Names where the host's placement rule puts the root's response inside
@@ -448,6 +504,7 @@ impl<E: crate::text::TextEngine> RetainedSubview<E> {
     /// bounds move so its response, children and drawing land at `anchor`
     /// ([`RenderNode::layout_in`]). Set before placing; a change re-lays the
     /// sub-view out.
+    #[cfg(feature = "list")]
     pub(crate) fn set_content_anchor(&mut self, anchor: UnitPoint) {
         let built = self.expect_built_mut("set_content_anchor");
         if built.content_anchor != Some(anchor) {
@@ -606,6 +663,7 @@ impl<E: crate::text::TextEngine> RetainedSubview<E> {
     /// gesture registered inside the sub-view is a strict descendant of it and
     /// one attached to the root itself is not. `None` when the root carries no
     /// identity; running before build panics, a caller ordering bug.
+    #[cfg(feature = "list")]
     pub(crate) fn root_accessibility_identity(&self) -> Option<Rc<()>> {
         self.expect_built("root_accessibility_identity")
             .node
@@ -654,6 +712,7 @@ impl<E: crate::text::TextEngine> RetainedSubview<E> {
 
     /// Builds, lays out and records a navigation page into the open page
     /// scope, anchored at the scope's placement.
+    #[cfg(feature = "navigation")]
     pub(crate) fn record_built_page(
         &mut self,
         renderer: &mut HydrolysisRenderer<E>,
@@ -706,6 +765,9 @@ pub struct VisibleSubviewCache<K: Eq + core::hash::Hash + Clone, E: crate::text:
     entries: std::collections::HashMap<K, RetainedSubview<E>>,
     /// Keys touched during the in-progress frame; [`Self::end_frame`] evicts the rest.
     touched: std::collections::HashSet<K>,
+    /// A key [`Self::end_frame`] keeps although no frame touched it: the item
+    /// the collection measures for its estimates while it is scrolled away.
+    pinned: Option<K>,
 }
 
 impl<K: Eq + core::hash::Hash + Clone, E: crate::text::TextEngine> VisibleSubviewCache<K, E> {
@@ -713,7 +775,20 @@ impl<K: Eq + core::hash::Hash + Clone, E: crate::text::TextEngine> VisibleSubvie
         Self {
             entries: std::collections::HashMap::new(),
             touched: std::collections::HashSet::new(),
+            pinned: None,
         }
+    }
+
+    /// Keeps `key` retained across frames that do not touch it, replacing the
+    /// previously pinned key, which is evicted by the next [`Self::end_frame`]
+    /// that does not touch it. `None` unpins.
+    pub(crate) fn pin(&mut self, key: Option<K>) {
+        self.pinned = key;
+    }
+
+    /// The key [`Self::pin`] keeps.
+    pub(crate) const fn pinned(&self) -> Option<&K> {
+        self.pinned.as_ref()
     }
 
     /// Begin a frame: forget which keys were visible last frame.
@@ -722,17 +797,15 @@ impl<K: Eq + core::hash::Hash + Clone, E: crate::text::TextEngine> VisibleSubvie
     }
 
     /// Get-or-build the retained sub-view for `key`, marking it visible this frame.
-    /// `build` produces the item's source view; it runs only the first time an id
-    /// becomes visible (or after it was evicted and scrolled back).
+    /// `build` produces the item's unbuilt sub-view; it runs only the first time
+    /// an id becomes visible (or after it was evicted and scrolled back).
     pub(crate) fn entry(
         &mut self,
         key: K,
-        build: impl FnOnce() -> AnyView,
+        build: impl FnOnce() -> RetainedSubview<E>,
     ) -> &mut RetainedSubview<E> {
         self.touched.insert(key.clone());
-        self.entries
-            .entry(key)
-            .or_insert_with(|| RetainedSubview::new(build()))
+        self.entries.entry(key).or_insert_with(build)
     }
 
     /// Insert the sub-view for `key` without marking it visible this frame —
@@ -741,11 +814,27 @@ impl<K: Eq + core::hash::Hash + Clone, E: crate::text::TextEngine> VisibleSubvie
     pub(crate) fn materialize(
         &mut self,
         key: K,
-        build: impl FnOnce() -> AnyView,
+        build: impl FnOnce() -> RetainedSubview<E>,
     ) -> &mut RetainedSubview<E> {
-        self.entries
-            .entry(key)
-            .or_insert_with(|| RetainedSubview::new(build()))
+        self.entries.entry(key).or_insert_with(build)
+    }
+
+    /// Marks the retained item for `key` visible this frame; `false` when
+    /// none is retained.
+    #[cfg(any(feature = "list", feature = "table"))]
+    pub(crate) fn touch(&mut self, key: &K) -> bool {
+        let retained = self.entries.contains_key(key);
+        if retained {
+            self.touched.insert(key.clone());
+        }
+        retained
+    }
+
+    /// The already-retained item for `key`, mutably, without marking it
+    /// visible this frame.
+    #[cfg(any(feature = "list", feature = "table"))]
+    pub(crate) fn get_mut(&mut self, key: &K) -> Option<&mut RetainedSubview<E>> {
+        self.entries.get_mut(key)
     }
 
     /// Look up an already-retained item without marking it visible this frame.
@@ -778,10 +867,12 @@ impl<K: Eq + core::hash::Hash + Clone, E: crate::text::TextEngine> VisibleSubvie
 
     /// Patches every currently retained (therefore visible) item before its
     /// virtualized parent is measured.
-    pub(crate) fn patch_for_parent(&mut self, renderer: &mut SemanticCore<E>) -> bool {
-        self.entries.values_mut().fold(false, |changed, entry| {
-            entry.patch_for_parent(renderer) | changed
-        })
+    pub(crate) fn patch_for_parent(&mut self, renderer: &mut SemanticCore<E>) -> PatchOutcome {
+        self.entries
+            .values_mut()
+            .fold(PatchOutcome::NONE, |changed, entry| {
+                entry.patch_for_parent(renderer) | changed
+            })
     }
 
     /// Consume the layout-invalidated marks over every currently retained item:
@@ -793,17 +884,12 @@ impl<K: Eq + core::hash::Hash + Clone, E: crate::text::TextEngine> VisibleSubvie
             .fold(false, |dirty, entry| entry.take_layout_dirty() | dirty)
     }
 
-    /// Add every connected `Dynamic` owned by a visible retained item.
-    pub(crate) fn collect_dynamic_identities_into(&self, out: &mut FxHashSet<usize>) {
-        for entry in self.entries.values() {
-            entry.collect_dynamic_identities_into(out);
-        }
-    }
-
     /// Evict every sub-view not touched this frame (items scrolled out of view).
     pub(crate) fn end_frame(&mut self) {
         let touched = &self.touched;
-        self.entries.retain(|key, _| touched.contains(key));
+        let pinned = self.pinned.as_ref();
+        self.entries
+            .retain(|key, _| touched.contains(key) || Some(key) == pinned);
     }
 }
 
@@ -867,8 +953,22 @@ pub trait WidgetBehavior<E: crate::text::TextEngine> {
         state: &mut HydroState<E>,
         proposal: ProposalSize,
         env: &Environment,
-        theme: &Rc<dyn crate::theme::WidgetTheme>,
+        theme: &Rc<dyn WidgetTheme>,
     ) -> ViewDimensions;
+
+    /// Resolves this leaf's response geometry inside `bounds`, returning
+    /// `Ok(None)` when the leaf uses the default [`ResolvedExtent::centred`]
+    /// answer from [`Self::measure`].
+    fn resolve_extent(
+        &self,
+        _state: &mut HydroState<E>,
+        _env: &Environment,
+        _theme: &Rc<dyn WidgetTheme>,
+        _bounds: Rect,
+        _proposal: ProposalSize,
+    ) -> Result<Option<ResolvedExtent>, LayoutError> {
+        Ok(None)
+    }
 
     /// Consume the layout-dirty marks of the [`RetainedSubview`]s this
     /// leaf owns — labels, bar parts, badge content — and report whether
@@ -895,7 +995,8 @@ pub trait WidgetBehavior<E: crate::text::TextEngine> {
     /// Claims the transition declared on the root of this leaf's page
     /// content, for the navigation stack that owns the leaf as a page
     /// (layout-spec.md §4.5). `None` for every leaf that is not a page.
-    fn claim_page_transition(&self) -> Option<waterui_core::transition::TransitionSpec> {
+    #[cfg(feature = "navigation")]
+    fn claim_page_transition(&self) -> Option<waterui_structural_transition::TransitionSpec> {
         None
     }
 
@@ -904,7 +1005,21 @@ pub trait WidgetBehavior<E: crate::text::TextEngine> {
     /// no draw or hit-target work. The default emits nothing: leaves with no
     /// semantics (spacer, divider, gradient, …) need no override.
     #[cfg(feature = "accessibility")]
+    #[cfg(hydrolysis_cherenkov)]
     fn emit_accessibility(self: Rc<Self>, _renderer: &mut SemanticCore<E>, _env: &Environment) {}
+
+    /// The spoken label this widget contributes when an enclosing node names
+    /// itself from its content — a control's own label, so a row of a single
+    /// `toggle("Wi-Fi")` announces "Wi-Fi". `env` is the widget's build
+    /// environment. Widgets that name nothing answer `None`.
+    #[cfg(feature = "accessibility")]
+    fn accessibility_label(
+        &self,
+        _renderer: &mut SemanticCore<E>,
+        _env: &Environment,
+    ) -> Option<String> {
+        None
+    }
 }
 
 /// A native widget leaf rendered every flush from one retained state allocation.
@@ -961,6 +1076,9 @@ pub(super) enum WrapperEffect<E: crate::text::TextEngine> {
     /// Purely a layout hint: it changes which child a stack compresses first and
     /// draws nothing, so the flush path renders straight through it.
     LayoutPriority(LayoutPriority),
+    /// Observes the child's committed placed size after layout and writes it
+    /// into the bound `Binding<Size>` once the layout pass completes.
+    ReportSize(ReportSize),
     /// `.ignore_safe_area(regions.on(edges))` — the window's safe-area
     /// insets are released through the regions and edges the declaration
     /// names: layout offers the child the window bounds expanded by the
@@ -968,9 +1086,14 @@ pub(super) enum WrapperEffect<E: crate::text::TextEngine> {
     /// the subtree reaches through the ignored zones and stops at the
     /// nearest unignored one (layout-spec.md §7.1).
     IgnoreSafeArea(IgnoreSafeArea),
+    #[cfg(feature = "navigation")]
     NavigationTransitionSource(RawId),
+    #[cfg(feature = "navigation")]
     NavigationTransitionDestination(RawId),
     Clip(ClipShape),
+    /// An alpha mask view (`.mask(...)`): renders content into an isolated
+    /// layer, then composites the mask view onto it with `BlendMode::DestIn`.
+    Mask(Box<MaskEffect<E>>),
     Border(Border),
     Shadow(Shadow),
     Cursor(Cursor),
@@ -979,6 +1102,7 @@ pub(super) enum WrapperEffect<E: crate::text::TextEngine> {
     /// the drag begins.
     Draggable(Rc<Draggable>),
     DropDestination(DropDestinationHandles),
+    #[cfg(feature = "menu")]
     ContextMenu(ContextMenuEffect<E>),
     /// Conditional hit-testing: renders the child, then truncates the interaction
     /// targets it registered when disabled. The bookkeeping counts targets across
@@ -1001,6 +1125,9 @@ pub(super) enum WrapperEffect<E: crate::text::TextEngine> {
     /// the registered text input's `focus_binding`/focus state is set from the
     /// child's just-flushed targets — reactive descendants reach their own nodes.
     Focused(Focused),
+    /// A `.frame_rate(...)` modifier contributing its active vote while
+    /// mounted and visible.
+    FrameRate(FrameRateVote),
     /// An `.on_appear`/`.on_disappear` lifecycle hook, owned by this node rather
     /// than by a frame-ordered slot, so it cannot drift onto another subtree's
     /// hook. Appear fires after the child's first flush; disappear
@@ -1009,9 +1136,11 @@ pub(super) enum WrapperEffect<E: crate::text::TextEngine> {
     LifeCycle(LifeCycleEffect),
     /// The theme's drawn context-menu surface behind the wrapped menu rows —
     /// the panel a `PopupWindowManager` window shows instead of a view-level
-    /// fill (water-rs/hydrolysis#200). Draws nothing on targets that lack a
-    /// `draw_text_context_menu_panel` implementation.
-    PopupMenuSurface,
+    /// fill (water-rs/hydrolysis#200): the panel of the theme's `MenuLook`,
+    /// and the look's selected-row part over the rect, in the panel's own
+    /// space, of a picker popup's selected row.
+    #[cfg(feature = "menu")]
+    PopupMenuSurface(Option<kurbo::Rect>),
     /// A within-window `Material` background (water-rs/waterui#1854): every
     /// flush closes the scene segment painted so far — the content behind
     /// the view — and presents a keyed mount that samples a backdrop group
@@ -1024,41 +1153,83 @@ pub(super) enum WrapperEffect<E: crate::text::TextEngine> {
     /// modifier instance join one shared backdrop group and two instances
     /// are two groups.
     MaterialGroup,
+    /// A `.background(Glass…)` (water-rs/waterui#4495): every flush lists the
+    /// theme's glass look behind the child, its backdrop material joining the
+    /// nearest enclosing `.material_group()` scope. The glass takes no input.
+    Glass(crate::renderer::glass::GlassEffect),
+    /// A `.floating()` surface: draws the theme's floating elevation and fill
+    /// behind the child and clips child content to the surface's silhouette.
+    Floating(crate::renderer::floating::FloatingEffect),
     /// An `.anchored_overlay(...)` (water-rs/waterui#1275): every flush the
     /// wrapper registers the anchor's live bounds plus the effect's handles
     /// for the post-flush `render_anchored_overlays` pass, which measures,
     /// places and draws the open overlay at window level above all content.
     AnchoredOverlay(AnchoredOverlayEffect<E>),
+    /// `.sheet(...)`: reports the sheet's presentation to the window's sheet
+    /// stack each flush; the post-flush `render_sheets` pass draws the one on
+    /// screen in the modal sheet layer above regular window content.
+    Sheet(SheetEffect<E>),
     /// `.dialog(...)`: reports the dialog's presentation to the window's
     /// dialog stack each flush; the post-flush `render_dialogs` pass draws
     /// the one on screen in the modal layer above all content — its scrim
     /// plus the composed card.
+    #[cfg(waterui_feature = "dialog")]
     Dialog(DialogEffect<E>),
+    /// `.snackbar_host()`: renders the hosted snackbar stack over the wrapped
+    /// content using [`SnackbarLook`](crate::theme::SnackbarLook).
+    #[cfg(waterui_feature = "snackbar")]
+    SnackbarHost(crate::widgets::layout::snackbar::SnackbarHostEffect<E>),
+    /// `.tooltip(...)`: presents a hover/focus/long-press tooltip bubble over
+    /// the wrapped content using [`TooltipLook`](crate::theme::TooltipLook).
+    Tooltip(crate::widgets::layout::tooltip::TooltipEffect<E>),
     /// A `.transition(...)` declaration (layout-spec.md §4.5): paint- and
     /// layout-transparent. The structural site that swaps the content claims
     /// it from the built instance; one nobody owns fails when reached.
     Transition(super::transition::TransitionDeclaration),
+    /// A `.task(...)` hook: starts the async task once on appear (first flush
+    /// or semantic walk) and drops its handle on unmount to cancel it.
+    Task(TaskEffect),
 }
 
 impl<E: crate::text::TextEngine> WrapperEffect<E> {
     /// Whether this effect carries a callback that captures an environment —
-    /// a hover/`on_tap`/gesture handler, a drop destination, a context menu,
-    /// an anchored overlay or a lifecycle hook. Such a handler resolves against
-    /// the environment its *content* resolves in (water-rs/waterui#1292), and a
-    /// handler wrapper is itself transparent to that resolution when it sits in
-    /// an outer handler's modifier chain.
+    /// a hover/`on_tap`/gesture handler, an `.on_change` handler, a drop
+    /// destination, a context menu, an anchored overlay or a lifecycle hook.
+    /// Such a handler resolves against the environment its *content* resolves
+    /// in (water-rs/waterui#1292), and a handler wrapper is itself transparent
+    /// to that resolution when it sits in an outer handler's modifier chain.
     pub(super) const fn captures_environment(&self) -> bool {
+        #[cfg(feature = "menu")]
+        if matches!(self, Self::ContextMenu(_)) {
+            return true;
+        }
+        #[cfg(waterui_feature = "dialog")]
+        if matches!(self, Self::Dialog(_)) {
+            return true;
+        }
+        #[cfg(waterui_feature = "snackbar")]
+        if matches!(self, Self::SnackbarHost(_)) {
+            return true;
+        }
         matches!(
             self,
             Self::OnEvent(_)
                 | Self::GestureObserver(_)
                 | Self::DropDestination(_)
-                | Self::ContextMenu(_)
                 | Self::AnchoredOverlay(_)
-                | Self::Dialog(_)
+                | Self::Tooltip(_)
+                | Self::Sheet(_)
                 | Self::LifeCycle(_)
+                | Self::Task(_)
         )
     }
+}
+
+/// The node-owned state of a `.mask(...)` wrapper: the retained mask subtree
+/// and its centered placement frame inside the masked content's bounds.
+pub struct MaskEffect<E: crate::text::TextEngine> {
+    pub(super) mask: RenderNode<E>,
+    pub(super) mask_frame: Cell<kurbo::Rect>,
 }
 
 /// The node-owned state of an `.anchored_overlay(...)` wrapper. The content
@@ -1067,7 +1238,7 @@ impl<E: crate::text::TextEngine> WrapperEffect<E> {
 pub struct AnchoredOverlayEffect<E: crate::text::TextEngine> {
     /// Builds a fresh view for each presentation: a presentation started
     /// while an older exit is still animating gets its own instance.
-    pub(crate) builder: waterui_core::handler::AnyViewBuilder,
+    pub(crate) builder: Rc<dyn Fn() -> HeldChild<E>>,
     /// The overlay's presentations: the one presented now, built from
     /// `builder` on each new presentation, and the dismissed ones still
     /// leaving the screen.
@@ -1077,30 +1248,71 @@ pub struct AnchoredOverlayEffect<E: crate::text::TextEngine> {
     /// anchor leaving the tree.
     pub(crate) is_presented: nami::Binding<bool>,
     /// The placement contract.
-    pub(crate) placement: waterui::metadata::anchored_overlay::AnchorPlacement,
+    pub(crate) placement: waterui_controls::anchored_overlay::AnchorPlacement,
     /// What besides the binding closes the overlay.
-    pub(crate) dismissal: waterui::metadata::anchored_overlay::Dismissal,
+    pub(crate) dismissal: waterui_controls::anchored_overlay::Dismissal,
     /// Written with the logical `AnchorEdge` the overlay was placed against
     /// after any flip, on every placement.
-    pub(crate) placed_edge: nami::Binding<waterui::metadata::anchored_overlay::AnchorEdge>,
+    pub(crate) placed_edge: nami::Binding<waterui_controls::anchored_overlay::AnchorEdge>,
+    /// Dismiss handle installed into the overlay content's environment.
+    pub(crate) dismiss: waterui_interaction::Dismiss,
+    /// Cached `(base_env.identity(), extended_env)` so per-frame overlay
+    /// registration keeps a stable environment identity.
+    pub(crate) cached_env: RefCell<Option<(usize, Environment)>>,
     /// Identity shared with the registration, so the render pass can match an
     /// open overlay to the anchor that emitted it — and tell that an anchor
     /// that stopped registering left the tree.
     pub(crate) marker: Rc<()>,
 }
 
+impl<E: crate::text::TextEngine> AnchoredOverlayEffect<E> {
+    /// Returns `base` extended with this overlay's `State(Dismiss)`, reusing
+    /// the cached overlay when `base`'s identity is unchanged.
+    pub(crate) fn overlay_env(&self, base: &Environment) -> Environment {
+        let base_id = base.identity();
+        if let Some((cached_id, cached_env)) = &*self.cached_env.borrow()
+            && *cached_id == base_id
+        {
+            return cached_env.clone();
+        }
+        let extended = base.extending(waterui_core::extract::State(self.dismiss.clone()));
+        *self.cached_env.borrow_mut() = Some((base_id, extended.clone()));
+        extended
+    }
+}
+
+/// The node-owned state of a `.sheet(...)` wrapper. The content slot stays
+/// `None` while dismissed so each presentation builds fresh sheet content and
+/// dismissal drops its subtree cleanly.
+pub struct SheetEffect<E: TextEngine> {
+    /// Lazily-built modal layer (`Scrim` plus detent-sized surface), kept alive
+    /// while this sheet stays at the front of `SheetStack`.
+    pub(crate) content: Rc<RefCell<Option<RetainedSubview<E>>>>,
+    /// Factory created at the `NativeBackend::sheet` dispatch point so
+    /// `sheet_modal_layer` stays unreachable in apps that never use `.sheet`.
+    pub(crate) build_layer: Rc<dyn Fn(SheetLook) -> RetainedSubview<E>>,
+    /// The sheet being presented.
+    pub(crate) sheet: Sheet<HeldChild<E>>,
+    /// The node's identity in the window's sheet stack.
+    pub(crate) marker: Rc<()>,
+}
+
 /// The node-owned state of a `.dialog(...)` wrapper. The content slot is
 /// `Rc`-shared because the post-flush render pass — not this node — measures
 /// and flushes the modal layer, and the node keeps it built across closes.
+#[cfg(waterui_feature = "dialog")]
 pub struct DialogEffect<E: crate::text::TextEngine> {
-    /// The layer content — the dialog's scrim-plus-card modal layer.
-    pub(crate) content: Rc<RefCell<RetainedSubview<E>>>,
+    /// Lazily-built layer content — the dialog's scrim-plus-card modal layer.
+    pub(crate) content: Rc<RefCell<Option<RetainedSubview<E>>>>,
+    /// Factory created at the `NativeBackend::dialog` dispatch point so
+    /// `dialog_modal_layer` stays unreachable in apps that never use `.dialog`.
+    pub(crate) build_layer: Rc<dyn Fn(DialogLook) -> RetainedSubview<E>>,
     /// The dialog being presented: its cancel path is what the modal
     /// environment routes Escape and the Android system back to. Its
     /// presentation binding is read every flush (subscribing the frame to
     /// it) and written `false` by the dialog's own dismiss paths and by the
     /// node leaving the tree.
-    pub(crate) dialog: waterui::dialog::Dialog,
+    pub(crate) dialog: waterui_controls::dialog::Dialog,
     /// The node's identity in the window's dialog stack — a node that stops
     /// reporting left the tree.
     pub(crate) marker: Rc<()>,
@@ -1116,9 +1328,10 @@ pub struct DialogEffect<E: crate::text::TextEngine> {
 /// across the rest of the tree's lifetime exactly like a widget's label
 /// sub-view — built lazily at the first open, patched and re-flushed per frame
 /// while presented.
+#[cfg(feature = "menu")]
 pub struct ContextMenuEffect<E: crate::text::TextEngine> {
     /// The resolved menu items the popup is built from.
-    pub(crate) items: nami::Computed<Vec<ResolvedMenuItem>>,
+    pub(crate) items: nami::Computed<Vec<ResolvedMenuItem<HeldChild<E>>>>,
     /// Counter of the accessory's dismiss requests; every change closes the
     /// open menu (water-rs/waterui#1245).
     pub(crate) dismiss_requests: nami::Computed<i32>,
@@ -1130,6 +1343,10 @@ pub struct ContextMenuEffect<E: crate::text::TextEngine> {
     /// The interactive view anchored to the lifted preview, mounted outside
     /// the menu so its own pointer, touch and keyboard input reaches it.
     pub(crate) accessory: Rc<RefCell<Option<RetainedSubview<E>>>>,
+    /// Popup presenter registered by `NativeBackend::context_menu`, keeping
+    /// `show_context_menu` / `popup_menu_window` unreachable unless a context
+    /// menu is actually constructed.
+    pub(crate) present: ContextMenuPresenter<E>,
 }
 
 /// The node-owned state of a lifecycle hook (see [`WrapperEffect::LifeCycle`]).
@@ -1149,18 +1366,34 @@ impl Drop for LifeCycleEffect {
     }
 }
 
+/// The node-owned state of a view-scoped task hook (see [`WrapperEffect::Task`]).
+/// The pending hook starts once after the child's first flush or semantic walk,
+/// and dropping the node drops the spawned task handle to cancel it.
+pub struct TaskEffect {
+    pub(super) pending: Cell<Option<(TaskHook, Environment)>>,
+    pub(super) running: RefCell<Option<AnyLocalExecutorTask<()>>>,
+}
+
+impl TaskEffect {
+    pub(super) fn start_if_pending(&self) {
+        if let Some((hook, env)) = self.pending.take()
+            && let Some(future) = hook.build_future(&env)
+        {
+            *self.running.borrow_mut() = Some(spawn_local(future));
+        }
+    }
+}
+
 /// The build-resolved state of a `.gesture(...)` observer, shared by the dispatch
 /// handler and the retained `Wrapper` node. A node has no `content: AnyView` at
-/// flush, so the two pieces the dispatch path derives from `content` are resolved
-/// at build time and stored here: `default_a11y_label` (the default spoken label,
-/// via `accessibility_label_from_view`) and `gesture_group_identity` (via
-/// `gesture_group_identity`). The action is shared (`Rc<RefCell<…>>`) so the node
-/// can re-register the same action every flush.
+/// flush, so the gesture group identity the dispatch path derives from `content`
+/// is resolved at build time and stored here; the default spoken label is
+/// derived from the wrapper's realized child when the claim is emitted. The
+/// action is shared (`Rc<RefCell<…>>`) so the node can re-register the same
+/// action every flush.
 pub struct GestureObserverEffect {
     pub gesture: Gesture,
     pub(crate) action: Rc<RefCell<BoxedAction<()>>>,
-    #[cfg(feature = "accessibility")]
-    pub(crate) default_a11y_label: Option<String>,
     pub(crate) gesture_group_identity: usize,
     /// The target the last flush registered. Every scene emit rebuilds the
     /// engine's target list under `clear_targets`, so the next flush
@@ -1170,12 +1403,18 @@ pub struct GestureObserverEffect {
     /// `ListRenderState::row_gestures` performs per row; the node's identity is
     /// the key, so the recognizer dies with the view rather than leaking.
     pub(crate) gesture_target: Cell<Option<crate::gesture::GestureTarget>>,
+    /// A tap under a composed control's [`Chrome`](crate::theme::Chrome)
+    /// plugin: its live chrome, kept across flushes while the chrome and the
+    /// bounds stay the same.
+    pub(crate) chrome: RefCell<Option<crate::renderer::chrome::LiveChromeParts>>,
+    /// The state the tap's live chrome reports between flushes.
+    pub(crate) chrome_state: nami::Binding<waterui_interaction::interaction::InteractionState>,
 }
 
 pub struct ColorNode<E: crate::text::TextEngine> {
     pub(crate) bounds: nami::Binding<kurbo::Rect>,
     pub(crate) core: NodeCore<E>,
-    pub(crate) color: Computed<waterui_graphics::draw::WorkingColor>,
+    pub(crate) color: Computed<cherenkov_record::WorkingColor>,
 }
 
 pub struct TextNode<E: crate::text::TextEngine> {
@@ -1192,21 +1431,26 @@ pub struct TextNode<E: crate::text::TextEngine> {
     pub(crate) content: Computed<StyledStr>,
     pub(crate) alignment: Computed<HorizontalAlignment>,
     /// Maximum laid-out lines, from `TextConfig::line_limit`.
-    pub(crate) line_limit: Option<usize>,
-    /// Set by the `content`/`alignment` subscriptions when a measurement input
-    /// changes. The text's size is a function of what it says, so an outer
-    /// `RetainedSubview` consumes this through [`RenderNode::take_layout_dirty`]
-    /// and re-places its tree: otherwise the leaf keeps the box it measured at
-    /// mount while the flush paints the new string wrapped inside it.
+    pub(crate) line_limit: Computed<Option<NonZeroUsize>>,
+    /// Whether the user can select and copy this text without editing it.
+    pub(crate) selectable: Computed<bool>,
+    /// Retained selection range (plain-text byte offsets) while selectable mode is active.
+    pub(crate) selection_slot: Rc<RefCell<crate::renderer::TextSelectionSlot>>,
+    /// Set by the `content`/`alignment`/`line_limit` subscriptions when a
+    /// measurement input changes. The text's size is a function of what it
+    /// says and how many lines it may occupy, so an outer `RetainedSubview`
+    /// consumes this through [`RenderNode::take_layout_dirty`] and re-places
+    /// its tree: otherwise the leaf keeps the box it measured at mount while
+    /// the flush paints the new string wrapped inside it.
     pub(crate) layout_dirty: Rc<Cell<bool>>,
     /// The geometry this text was committed with at its last
     /// [`RenderNode::layout`], its response placed by the foundation leaf
     /// rule. The glyphs draw and the accessibility node reports in the
     /// response rectangle, not the allocation. `None` until the first layout.
     pub(crate) geometry: Option<PlacedGeometry>,
-    /// The `content` and `alignment` subscriptions that arm `layout_dirty`,
-    /// owned by this retained leaf.
-    pub(crate) _guards: [BoxWatcherGuard; 2],
+    /// The `content`, `alignment`, and `line_limit` subscriptions that arm
+    /// `layout_dirty`, owned by this retained leaf.
+    pub(crate) _guards: [BoxWatcherGuard; 3],
     /// The tap targets the last flush registered for the content's
     /// [`TapSpan`]s — one entry per laid-out span rectangle, reused in order
     /// each flush like [`GestureObserverEffect::gesture_target`] so a tap
@@ -1250,10 +1494,9 @@ pub struct ContainerNode<E: crate::text::TextEngine> {
     pub(crate) placed: Vec<Rect>,
     /// The geometry this container was committed with at its last layout,
     /// its response resolved by `place_layout` — kept so a naming-scope
-    /// owner reports its response rectangle when the parent assigned more
-    /// than it answered (water-rs/hydrolysis#51). `None` until the first
-    /// layout.
-    #[cfg(feature = "accessibility")]
+    /// owner or `report_size` modifier reads its response rectangle when the
+    /// parent assigned more than it answered (water-rs/hydrolysis#51). `None`
+    /// until the first layout.
     pub(crate) geometry: Option<PlacedGeometry>,
     /// Set by this container's `Layout::watch_invalidation` subscription when a
     /// layout input signal changes (shared with the watcher closure). An outer
@@ -1266,31 +1509,183 @@ pub struct ContainerNode<E: crate::text::TextEngine> {
     pub(crate) _guards: Vec<BoxWatcherGuard>,
 }
 
-/// An animated-opacity wrapper: re-samples its alpha each flush and pushes a
-/// layer around the child. Layout-transparent (the child measures/places as if
-/// the wrapper were absent), matching the SwiftUI/WaterUI transform model.
+/// An opacity wrapper: its layer's opacity follows the value on the
+/// engine's clock — each change hands the layer the change's animation —
+/// so a fade never re-records (water-rs/waterui#2203). Layout-transparent
+/// (the child measures/places as if the wrapper were absent), matching the
+/// SwiftUI/WaterUI transform model.
 pub struct OpacityNode<E: crate::text::TextEngine> {
     pub(crate) core: NodeCore<E>,
-    pub(crate) value: Opacity,
+    pub(crate) motion: Motion<f32>,
     pub(crate) child: RenderNode<E>,
 }
 
+/// A scale wrapper: its layer scales about the anchor on the engine's
+/// clock, a track per axis (water-rs/waterui#2203).
 pub struct ScaleNode<E: crate::text::TextEngine> {
     pub(crate) core: NodeCore<E>,
-    pub(crate) value: Scale,
+    pub(crate) anchor: waterui_shape::style::Anchor,
+    pub(crate) motion: Rc<LayerMotion>,
     pub(crate) child: RenderNode<E>,
 }
 
+/// A rotation wrapper: its layer turns about the anchor on the engine's
+/// clock (water-rs/waterui#2203).
 pub struct RotationNode<E: crate::text::TextEngine> {
     pub(crate) core: NodeCore<E>,
-    pub(crate) value: Rotation,
+    pub(crate) anchor: waterui_shape::style::Anchor,
+    pub(crate) motion: Rc<LayerMotion>,
     pub(crate) child: RenderNode<E>,
 }
 
+/// An offset wrapper: its layer translates on the engine's clock, a track
+/// per axis (water-rs/waterui#2203).
 pub struct OffsetNode<E: crate::text::TextEngine> {
     pub(crate) core: NodeCore<E>,
-    pub(crate) value: Offset,
+    pub(crate) motion: Rc<LayerMotion>,
     pub(crate) child: RenderNode<E>,
+}
+
+/// A wrapper property's value as its engine layer property reads it.
+fn unit(value: f32) -> f64 {
+    f64::from(value)
+}
+
+/// A rotation angle as the engine's radians.
+fn radians(angle: Angle) -> f64 {
+    f64::from(angle.to_radians())
+}
+
+/// A transform wrapper's motion axis following `signal` into the layer's
+/// `f64` lanes through `map`.
+fn transform_axis<E: crate::text::TextEngine, T: Clone + 'static>(
+    renderer: &SemanticCore<E>,
+    core: &NodeCore<E>,
+    signal: &Computed<T>,
+    map: fn(T) -> f64,
+) -> Motion<f64> {
+    renderer.wrapper_motion(signal, map, &core.cell, false)
+}
+
+/// A transform wrapper's core, its placement moved by `motion`.
+fn moved_core<E: crate::text::TextEngine>(
+    renderer: &SemanticCore<E>,
+    motion: impl FnOnce(&NodeCore<E>) -> LayerMotion,
+) -> (NodeCore<E>, Rc<LayerMotion>) {
+    let core = renderer.new_core();
+    let motion = Rc::new(motion(&core));
+    core.cell.placement().set_motion(Rc::clone(&motion));
+    (core, motion)
+}
+
+impl<E: crate::text::TextEngine> OpacityNode<E> {
+    pub(crate) fn new(
+        value: &Opacity,
+        renderer: &mut SemanticCore<E>,
+        child: impl FnOnce(&mut SemanticCore<E>) -> RenderNode<E>,
+    ) -> Self {
+        let core = renderer.new_core();
+        let motion = renderer.wrapper_motion(value.value(), |alpha| alpha, &core.cell, true);
+        Self {
+            core,
+            motion,
+            child: child(renderer),
+        }
+    }
+}
+
+impl<E: crate::text::TextEngine> ScaleNode<E> {
+    pub(crate) fn new(
+        value: &Scale,
+        renderer: &mut SemanticCore<E>,
+        child: impl FnOnce(&mut SemanticCore<E>) -> RenderNode<E>,
+    ) -> Self {
+        let clock = Rc::clone(renderer.placement_clock());
+        let (core, motion) = moved_core(renderer, |core| {
+            LayerMotion::scale(
+                transform_axis(renderer, core, value.x(), unit),
+                transform_axis(renderer, core, value.y(), unit),
+                clock,
+            )
+        });
+        Self {
+            core,
+            anchor: value.anchor(),
+            motion,
+            child: child(renderer),
+        }
+    }
+}
+
+impl<E: crate::text::TextEngine> RotationNode<E> {
+    pub(crate) fn new(
+        value: &Rotation,
+        renderer: &mut SemanticCore<E>,
+        child: impl FnOnce(&mut SemanticCore<E>) -> RenderNode<E>,
+    ) -> Self {
+        let clock = Rc::clone(renderer.placement_clock());
+        let (core, motion) = moved_core(renderer, |core| {
+            LayerMotion::rotation(
+                transform_axis(renderer, core, value.angle(), radians),
+                clock,
+            )
+        });
+        Self {
+            core,
+            anchor: value.anchor(),
+            motion,
+            child: child(renderer),
+        }
+    }
+}
+
+impl<E: crate::text::TextEngine> OffsetNode<E> {
+    pub(crate) fn new(
+        value: &Offset,
+        renderer: &mut SemanticCore<E>,
+        child: impl FnOnce(&mut SemanticCore<E>) -> RenderNode<E>,
+    ) -> Self {
+        let clock = Rc::clone(renderer.placement_clock());
+        let (core, motion) = moved_core(renderer, |core| {
+            LayerMotion::offset(
+                transform_axis(renderer, core, value.x(), unit),
+                transform_axis(renderer, core, value.y(), unit),
+                clock,
+            )
+        });
+        Self {
+            core,
+            motion,
+            child: child(renderer),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct PendingScrollTarget {
+    pub(super) generation: i32,
+    pub(super) target: ScrollTarget,
+    pub(super) animation: Option<Animation>,
+    pub(super) cached_index: Option<usize>,
+    pub(super) state: PendingScrollTargetState,
+}
+
+#[derive(Clone)]
+pub(super) enum PendingScrollTargetState {
+    Unarmed,
+    Armed { run: ScrollRun },
+}
+
+pub(super) struct ResolvedLazyItem {
+    pub(super) index: usize,
+    pub(super) measured_extent: Option<f64>,
+    pub(super) approach_offset: Option<Point>,
+    pub(super) is_vertical: bool,
+}
+
+pub(super) struct ResolvedScrollItem {
+    pub(super) offset: Point,
+    pub(super) lazy: Option<ResolvedLazyItem>,
 }
 
 pub struct ScrollNode<E: crate::text::TextEngine> {
@@ -1306,7 +1701,11 @@ pub struct ScrollNode<E: crate::text::TextEngine> {
     pub(crate) core: NodeCore<E>,
     pub(super) axis: ScrollAxis,
     pub(super) child: RenderNode<E>,
-    pub(super) controller: Option<ScrollController<Point>>,
+    pub(super) controller: Option<ScrollDriver<ScrollTarget>>,
+    /// Pending item-identity scroll request (retained while an animated run
+    /// glides, a virtualized row settles its measured height, or the requested
+    /// id has not yet entered the collection).
+    pub(super) pending_scroll: RefCell<Option<PendingScrollTarget>>,
     /// Binding `ScrollView::report_offset` connected to this scroll view —
     /// the scroll handle writes the content offset, in points, into it
     /// whenever the offset changes.
@@ -1340,6 +1739,10 @@ pub struct RetainNode<E: crate::text::TextEngine> {
     pub(crate) core: NodeCore<E>,
     pub(super) _retain: Retain,
     pub(super) child: RenderNode<E>,
+    /// The decoder plane the GPU video player's host wraps its picture in:
+    /// a platform view placed at the child's frame, below it.
+    #[cfg(hydrolysis_video_plane)]
+    pub(super) plane: Option<crate::runner::android::video_plane::VideoPlane>,
 }
 
 pub struct EnvNode<E: crate::text::TextEngine> {
@@ -1350,39 +1753,34 @@ pub struct EnvNode<E: crate::text::TextEngine> {
     pub(super) child: RenderNode<E>,
 }
 
-pub struct SceneViewNode<E: crate::text::TextEngine> {
+#[cfg(hydrolysis_canvas)]
+pub struct CanvasRuntime {
+    pub(crate) view: waterui_graphics::backend::CanvasView,
+    pub(crate) session: waterui_graphics::backend::CanvasSession,
+    pub(crate) resize: crate::renderer::ResizeTracker,
+    pub(super) _watchers: [nami::watcher::BoxWatcherGuard; 4],
+}
+
+#[cfg(hydrolysis_canvas)]
+pub struct CanvasNode<E: crate::text::TextEngine> {
     pub(super) accessibility_identity: Rc<()>,
     pub(crate) core: NodeCore<E>,
-    /// The owned scene content, re-drawn each flush (it reads its own reactive
-    /// inputs in `build_scene`). `RefCell` because `build_scene` needs `&mut` but
-    /// `flush` takes `&self`.
-    pub(super) content: Rc<RefCell<Box<dyn waterui_graphics::SceneContent>>>,
-    /// The semantic invalidator installed at build — the compositor re-installs
-    /// it after a `rebuild_for_engine` clears the content's engine-bound hooks,
-    /// so signal-driven frame requests keep working across a device swap.
-    pub(super) invalidator: waterui_graphics::SceneInvalidator,
-    /// The engine resource-table identity `content` last recorded against —
-    /// `None` until its first mount, a `Weak` that expires with the pooled
-    /// engine's table. Shared into the node's recorded run so every commit
-    /// sees the same recorded identity.
-    pub(super) association:
-        Rc<RefCell<Option<std::rc::Weak<crate::renderer::recording::SceneResources>>>>,
+    pub(super) runtime: Rc<RefCell<CanvasRuntime>>,
     /// The `(proposal, answer)` this leaf last measured at — the mark
     /// [`RenderNode::take_layout_dirty`] reads through
-    /// [`Self::size_drifted`]: a scene whose natural size changes after
+    /// [`Self::size_drifted`]: a canvas whose natural size changes after
     /// mount (a reloaded image's viewBox) must not keep its first box
     /// inside a retained sub-view (water-rs/waterui#1957).
     pub(super) measured: Cell<Option<(ProposalSize, Size)>>,
 }
 
-impl<E: crate::text::TextEngine> SceneViewNode<E> {
+#[cfg(hydrolysis_canvas)]
+impl<E: crate::text::TextEngine> CanvasNode<E> {
     /// The leaf's natural-size answer under `proposal` — the
     /// `measure_body` arm's own computation.
     pub(super) fn intrinsic_dimensions(&self, proposal: ProposalSize) -> ViewDimensions {
-        let resolved = waterui_graphics::resolve_scene_proposal(
-            self.content.borrow().intrinsic_size(),
-            proposal,
-        );
+        let intrinsic = self.runtime.borrow().view.intrinsic_size().snapshot();
+        let resolved = waterui_graphics::backend::resolve_canvas_proposal(intrinsic, proposal);
         ViewDimensions::new(Size::new(
             resolved.width.unwrap_or(0.0),
             resolved.height.unwrap_or(0.0),
@@ -1390,9 +1788,7 @@ impl<E: crate::text::TextEngine> SceneViewNode<E> {
     }
 
     /// Whether a fresh probe at the last proposal answers a different
-    /// size than `measured` latched — the leaf's implicit layout mark:
-    /// there is no consumable flag; the next `measure` rewrites
-    /// `measured` and ends the drift report by itself.
+    /// size than `measured` latched — the leaf's implicit layout mark.
     pub(super) fn size_drifted(&self) -> bool {
         self.measured
             .get()
@@ -1400,8 +1796,22 @@ impl<E: crate::text::TextEngine> SceneViewNode<E> {
     }
 }
 
-/// A `GpuContentView` leaf that OWNS its [`GpuContentRuntime`] — the node
-/// analogue of [`SceneViewNode`], for a `Native<GpuContentView>` reached
+#[cfg(hydrolysis_shader_paint)]
+pub struct ShaderPaintRuntime {
+    pub(crate) scene: waterui_graphics::backend::ShaderPaintScene,
+    pub(crate) session: waterui_graphics::backend::ShaderPaintSession,
+    pub(super) _watchers: [nami::watcher::BoxWatcherGuard; 2],
+}
+
+#[cfg(hydrolysis_shader_paint)]
+pub struct ShaderPaintNode<E: crate::text::TextEngine> {
+    pub(super) accessibility_identity: Rc<()>,
+    pub(crate) core: NodeCore<E>,
+    pub(super) runtime: Rc<RefCell<ShaderPaintRuntime>>,
+}
+
+/// A `GpuView` leaf that OWNS its [`GpuContentRuntime`] — the node
+/// analogue of [`CanvasNode`], for a `Native<GpuView>` reached
 /// through the retained tree. Identity is structural: a reactive swap builds
 /// a fresh node with a fresh runtime (and a fresh one-shot engine-content
 /// install), while a per-frame re-flush re-binds the *same* runtime via an
@@ -1414,7 +1824,7 @@ pub struct GpuContentNode<E: crate::text::TextEngine> {
     pub(super) runtime: Rc<RefCell<crate::gpu_view::GpuContentRuntime>>,
     /// The `(proposal, answer)` this leaf last measured at — the mark
     /// [`RenderNode::take_layout_dirty`] reads through
-    /// [`Self::size_drifted`], as on [`SceneViewNode`]
+    /// [`Self::size_drifted`], as on [`CanvasNode`]
     /// (water-rs/waterui#1957).
     pub(super) measured: Cell<Option<(ProposalSize, Size)>>,
 }
@@ -1422,10 +1832,10 @@ pub struct GpuContentNode<E: crate::text::TextEngine> {
 #[cfg(hydrolysis_gpu)]
 impl<E: crate::text::TextEngine> GpuContentNode<E> {
     /// The leaf's live measure under `proposal` — the `measure_body`
-    /// arm's own call. [`GpuContentView::measure`] asks the content
+    /// arm's own call. [`GpuContentLeaf::measure`] asks the content
     /// itself, so a source whose size resolves after mount answers its
     /// new natural size instead of the `intrinsic_size` snapshot
-    /// [`GpuContentView::new`] took (water-rs/waterui#1958).
+    /// `GpuView::new` took (water-rs/waterui#1958).
     pub(super) fn intrinsic_dimensions(&self, proposal: ProposalSize) -> ViewDimensions {
         self.runtime.borrow().view.measure(proposal)
     }
@@ -1481,6 +1891,7 @@ impl<E: crate::text::TextEngine> ExternalFrameNode<E> {
 /// and patches the child exactly as the child would on its own. Each flush
 /// presents the child's layers inside a keyed filtered mount — the engine
 /// applies the filter across the whole group.
+#[cfg(waterui_feature = "effects")]
 pub struct FilteredNode<E: crate::text::TextEngine> {
     pub(crate) core: NodeCore<E>,
     pub(super) runtime: Rc<RefCell<crate::renderer::effects::FilteredRuntime>>,
@@ -1493,23 +1904,14 @@ pub struct DynamicHostNode<E: crate::text::TextEngine> {
     /// The §7.1 context the host was last laid out against — the flush's
     /// mid-pass layout for a child that applied its pending reuses it.
     pub(super) safe_area: Option<Box<safe_area::SafeAreaLayout>>,
-    /// The source `Dynamic`, kept alive so its identity cannot be reused while
-    /// this node lives — otherwise a freed identity could be reallocated to a
-    /// different `Dynamic` and confused for this one. Also read by
-    /// [`RenderNode::collect_dynamic_identities`] to keep the measure-path dynamic
-    /// dimension cache pruned to the identities still live in the retained tree.
-    pub(super) source: waterui_core::dynamic::Dynamic,
     /// Latest content delivered by the `Dynamic`, awaiting a patch.
-    pub(super) pending: Rc<RefCell<Option<AnyView>>>,
+    pub(super) pending: Rc<RefCell<Option<Child<super::build::backend::HydroFamily<E>>>>>,
     /// Environment captured at build, used to rebuild the child on a change.
     pub(super) env: Environment,
     /// The current expansion of the `Dynamic`'s content. Interior mutability
     /// lets a pass that runs under `&self` (flush, semantic emit) apply a
     /// pending structural change at this node's own entry, instead of waiting
-    /// for the next `patch` walk. The shared cell lets the measurement caches
-    /// hold a weak handle by `Dynamic` identity, so a dispatch measure that
-    /// meets the connected `Dynamic` can re-measure this child for the real
-    /// proposal.
+    /// for the next `patch` walk.
     pub(super) child: Rc<RefCell<RenderNode<E>>>,
     /// A mid-pass swap changed the child after the parent's layout already
     /// placed this host. Read through [`RenderNode::take_layout_dirty`], it
@@ -1544,8 +1946,8 @@ pub struct DynamicTransitions<E: crate::text::TextEngine> {
     /// drawing space of the nearest enclosing layer, where its ghost paints
     /// once it leaves.
     last_context: Cell<RenderContext>,
-    /// Reduce Motion resolved once at build from the host environment.
-    reduce_motion: bool,
+    /// Reduce Motion signal captured from the host environment.
+    reduce_motion: ReduceMotion,
     /// Logical-edge resolution for sampled transition properties.
     direction: waterui_core::layout::LayoutDirection,
 }
@@ -1573,9 +1975,7 @@ impl<E: crate::text::TextEngine> DynamicTransitions<E> {
                 kurbo::Affine::IDENTITY,
                 kurbo::Rect::ZERO,
             )),
-            reduce_motion: env
-                .get::<waterui_core::transition::ReduceMotion>()
-                .is_some_and(|flag| flag.0),
+            reduce_motion: env.get::<ReduceMotion>().cloned().unwrap_or_default(),
             direction: waterui_layout::layout_direction(env).snapshot(),
         }
     }
@@ -1628,7 +2028,7 @@ impl<E: crate::text::TextEngine> DynamicHostNode<E> {
         match pending {
             Some(content) => {
                 let node_env = self.env.clone();
-                let child = RenderNode::build(content, &node_env, renderer);
+                let child = RenderNode::build_held(content, &node_env, renderer);
                 // The rebuilt child re-roots its marks under this host —
                 // without it the subtree is an orphan whose dirty bits can
                 // never reach the window root.
@@ -1644,7 +2044,7 @@ impl<E: crate::text::TextEngine> DynamicHostNode<E> {
                     .map(|spec| {
                         super::transition::TransitionRun::insertion(
                             &spec,
-                            transitions.reduce_motion,
+                            transitions.reduce_motion.snapshot(),
                             renderer.frame_instant,
                         )
                     });
@@ -1670,7 +2070,7 @@ impl<E: crate::text::TextEngine> DynamicHostNode<E> {
             node: outgoing,
             removal: super::transition::TransitionRun::removal(
                 &spec,
-                transitions.reduce_motion,
+                transitions.reduce_motion.snapshot(),
                 now,
             ),
             context: transitions.last_context.get(),
@@ -1832,16 +2232,15 @@ impl<E: crate::text::TextEngine> TextNode<E> {
         renderer: &mut crate::renderer::SemanticCore<E>,
         ctx: Option<RenderContext>,
         styled: &StyledStr,
+        selectable: bool,
+        selection_slot: &Rc<RefCell<crate::renderer::TextSelectionSlot>>,
         env: &Environment,
     ) -> Option<AccessibilityNodeId> {
-        if env
-            .get::<AccessibilityHidden>()
-            .is_some_and(AccessibilityHidden::is_hidden)
-        {
+        if renderer.is_accessibility_hidden(env) {
             return None;
         }
         let plain = styled.to_semantic().to_string();
-        let default_label = (!plain.is_empty()).then_some(plain);
+        let default_label = (!plain.is_empty()).then_some(plain.clone());
         let label = renderer.resolve_accessibility_label(env, default_label);
         let value = renderer.resolve_accessibility_value(env, None);
         if label.is_none() && value.is_none() {
@@ -1861,8 +2260,45 @@ impl<E: crate::text::TextEngine> TextNode<E> {
         }
         if let Some(value) = value {
             node.set_value(value);
+        } else if selectable && !plain.is_empty() {
+            node.set_value(plain.clone());
         }
-        renderer.register_accessibility_leaf(ctx, node, env, None)
+        let action_target = if selectable {
+            node.set_read_only();
+            node.add_action(AccessibilityAction::Focus);
+            node.add_action(AccessibilityAction::SetTextSelection);
+            Some(AccessibilityActionTarget::SelectableText {
+                text: Str::from(plain.clone()),
+                selection: Rc::clone(selection_slot),
+            })
+        } else {
+            None
+        };
+        let node_id = renderer.register_accessibility_leaf(ctx, node, env, action_target)?;
+        if selectable {
+            let slot = selection_slot.borrow();
+            if slot.initialized {
+                let anchor_byte = crate::renderer::clamp_to_char_boundary(&plain, slot.anchor);
+                let focus_byte = crate::renderer::clamp_to_char_boundary(&plain, slot.focus);
+                let anchor = plain[..anchor_byte].chars().count();
+                let focus = plain[..focus_byte].chars().count();
+                renderer.set_accessibility_node_text_selection(
+                    node_id,
+                    accesskit::TextSelection {
+                        anchor: accesskit::TextPosition {
+                            node: node_id,
+                            character_index: anchor,
+                        },
+                        focus: accesskit::TextPosition {
+                            node: node_id,
+                            character_index: focus,
+                        },
+                    },
+                );
+            }
+            renderer.push_pending_text_input_accessibility_node(node_id);
+        }
+        Some(node_id)
     }
 
     /// Emit one `Link` accessibility node per [`TapSpan`] of `styled` —
@@ -1880,15 +2316,11 @@ impl<E: crate::text::TextEngine> TextNode<E> {
         env: &Environment,
         parent: Option<AccessibilityNodeId>,
     ) {
-        if tap_spans.is_empty()
-            || env
-                .get::<AccessibilityHidden>()
-                .is_some_and(AccessibilityHidden::is_hidden)
-        {
+        if tap_spans.is_empty() || renderer.is_accessibility_hidden(env) {
             return;
         }
         let disabled = env
-            .get::<waterui_core::interaction::Disabled>()
+            .get::<waterui_interaction::interaction::Disabled>()
             .is_some_and(|disabled| renderer.read_signal(disabled.signal()));
         if let Some(parent) = parent {
             renderer.push_accessibility_parent(parent);
@@ -1959,7 +2391,7 @@ impl<E: crate::text::TextEngine> TextNode<E> {
             return;
         }
         let disabled = env
-            .get::<waterui_core::interaction::Disabled>()
+            .get::<waterui_interaction::interaction::Disabled>()
             .is_some_and(|disabled| renderer.read_signal(disabled.signal()));
         // The recording's origin is the bounds' top-left: a layout-space
         // rectangle lands there offset into this node's local space.
@@ -1999,6 +2431,7 @@ impl<E: crate::text::TextEngine> TextNode<E> {
                             move |runtime_env: &Environment| {
                                 let slot = slot.borrow();
                                 slot.span.activate(&slot.env.layered_on(runtime_env));
+                                Ok(())
                             }
                         });
                         let target = renderer.register_gesture_target(
@@ -2040,22 +2473,23 @@ impl<E: crate::text::TextEngine> TextNode<E> {
 }
 
 /// Emit an `Image`-role accessibility node for a self-drawn graphics leaf
-/// (`Canvas`/`SceneView`, `GpuSurface`, shapes/gradients) at its bounds, reading
+/// (`Canvas`, `ShaderPaintView`, `GpuSurface`, shapes/gradients) at its bounds, reading
 /// the role/label/value scoped into `env` by any `.a11y_role()` /
 /// `.a11y_label()` / `.a11y_value()` wrappers. These leaves draw their own
 /// pixels, so the node tree is the only place their semantic node can be
 /// emitted — mirroring `TextNode::emit_accessibility` for the text leaf.
 /// Suppressed when the subtree is accessibility-hidden.
 ///
-/// `default_label` is what the drawing says about itself
-/// ([`SceneContent::accessibility_label`](waterui_graphics::SceneContent::accessibility_label)):
-/// a formula's `MathML`, say. It names the node only when the application named
-/// nothing, so `.a11y_label(…)` still wins.
+/// `default_label` is what the drawing says about itself: a formula's `MathML`,
+/// say. It names the node only when the application named nothing, so
+/// `.a11y_label(…)` still wins.
 ///
-/// `default_value` is the drawing's spoken content beside its name
-/// ([`SceneContent::accessibility_value`](waterui_graphics::SceneContent::accessibility_value)),
-/// emitted under the same precedence: a scoped `.a11y_value(…)` wins it.
-#[cfg(feature = "accessibility")]
+/// `default_value` is the drawing's spoken content beside its name, emitted
+/// under the same precedence: a scoped `.a11y_value(…)` wins it.
+#[cfg(all(
+    feature = "accessibility",
+    any(hydrolysis_recorded_leaf, hydrolysis_gpu, hydrolysis_cherenkov)
+))]
 pub(super) fn emit_graphics_image_accessibility<E: crate::text::TextEngine>(
     renderer: &mut crate::renderer::SemanticCore<E>,
     ctx: Option<RenderContext>,
@@ -2064,10 +2498,14 @@ pub(super) fn emit_graphics_image_accessibility<E: crate::text::TextEngine>(
     default_value: Option<String>,
     focusable: bool,
 ) -> Option<AccessibilityNodeId> {
-    if env
-        .get::<AccessibilityHidden>()
-        .is_some_and(AccessibilityHidden::is_hidden)
+    if renderer.is_accessibility_hidden(env) {
+        return None;
+    }
+    let label = renderer.resolve_accessibility_label(env, default_label);
+    let value = renderer.resolve_accessibility_value(env, default_value);
+    if label.is_none() && value.is_none() && !focusable && env.get::<AccessibilityRole>().is_none()
     {
+        renderer.note_suppressed_graphics_leaf(ctx);
         return None;
     }
     let mut node = AccessibilityNode::new(SemanticCore::<E>::resolve_accessibility_role(
@@ -2080,16 +2518,178 @@ pub(super) fn emit_graphics_image_accessibility<E: crate::text::TextEngine>(
         // traversal reach it through this action.
         node.add_action(AccessibilityAction::Focus);
     }
-    if let Some(label) = renderer.resolve_accessibility_label(env, default_label) {
+    if let Some(label) = label {
         node.set_label(label);
     }
-    if let Some(value) = renderer.resolve_accessibility_value(env, default_value) {
+    if let Some(value) = value {
         node.set_value(value);
     }
     renderer.register_accessibility_leaf(ctx, node, env, None)
 }
 
-#[cfg(not(feature = "accessibility"))]
+/// Emits accessibility nodes for a [`CanvasView`]: preserves the single-leaf
+/// `Image` behavior when no child elements are declared, or emits a container
+/// node (defaulting to `Group`, honoring any explicit `.a11y_role(...)`) with
+/// stable-keyed child nodes when `children` is non-empty.
+#[cfg(all(feature = "accessibility", hydrolysis_canvas))]
+pub(super) fn emit_canvas_accessibility<E: crate::text::TextEngine>(
+    renderer: &mut crate::renderer::SemanticCore<E>,
+    ctx: Option<RenderContext>,
+    env: &Environment,
+    view: &waterui_graphics::backend::CanvasView,
+    default_label: Option<String>,
+    default_value: Option<String>,
+    focusable: bool,
+) -> Option<AccessibilityNodeId> {
+    if let Some(ctx) = ctx {
+        let bounds = ctx.bounds();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "canvas layout bounds are logical f32 points"
+        )]
+        view.set_size(Size::new(bounds.width() as f32, bounds.height() as f32));
+    }
+    let children = view.accessibility_children();
+    if children.is_empty() {
+        return emit_graphics_image_accessibility(
+            renderer,
+            ctx,
+            env,
+            default_label,
+            default_value,
+            focusable,
+        );
+    }
+    if renderer.is_accessibility_hidden(env) {
+        return None;
+    }
+    let excludes_descendants = env
+        .get::<waterui_accessibility::AccessibilityChildren>()
+        .is_some_and(waterui_accessibility::AccessibilityChildren::excludes_descendants);
+    if excludes_descendants {
+        return emit_graphics_image_accessibility(
+            renderer,
+            ctx,
+            env,
+            default_label,
+            default_value,
+            focusable,
+        );
+    }
+    let label = renderer.resolve_accessibility_label(env, default_label);
+    let value = renderer.resolve_accessibility_value(env, default_value);
+    let mut parent = AccessibilityNode::new(SemanticCore::<E>::resolve_accessibility_role(
+        env,
+        AccessibilityNodeRole::Group,
+    ));
+    if focusable {
+        parent.add_action(AccessibilityAction::Focus);
+    }
+    if let Some(label) = label {
+        parent.set_label(label);
+    }
+    if let Some(value) = value {
+        parent.set_value(value);
+    }
+    let parent_id = renderer.register_accessibility_leaf(ctx, parent, env, None)?;
+
+    let parent_disabled = env
+        .get::<waterui_interaction::interaction::Disabled>()
+        .is_some_and(|disabled| renderer.read_signal(disabled.signal()));
+    let mut base_child_env = crate::renderer::strip_control_accessibility_env(env);
+    base_child_env.remove::<crate::renderer::ScopedAccessibilitySemantics<E>>();
+    let origin = ctx.map(|ctx| ctx.bounds().origin().to_vec2());
+
+    renderer.push_accessibility_parent(parent_id);
+    for child in &children {
+        emit_canvas_accessibility_child(renderer, child, parent_disabled, &base_child_env, origin);
+    }
+    renderer.pop_accessibility_parent();
+    Some(parent_id)
+}
+
+#[cfg(all(feature = "accessibility", hydrolysis_canvas))]
+fn emit_canvas_accessibility_child<E: crate::text::TextEngine>(
+    renderer: &mut crate::renderer::SemanticCore<E>,
+    child: &waterui_graphics::backend::CanvasAccessibilityElement,
+    parent_disabled: bool,
+    base_child_env: &Environment,
+    origin: Option<kurbo::Vec2>,
+) {
+    let role = child.role().clone();
+    let mut node = AccessibilityNode::new(
+        crate::renderer::accessibility::accessibility_role_to_accesskit_role(role.clone()),
+    );
+    if let AccessibilityRole::Heading(level) = role
+        && level > 0
+    {
+        node.set_level(usize::from(level));
+    }
+    if let Some(label) = child.label() {
+        node.set_label(label.as_str().to_owned());
+    }
+    if let Some(value) = child.value() {
+        node.set_value(value.as_str().to_owned());
+    }
+    let mut state = child.state().clone();
+    if parent_disabled {
+        state = state.disabled(true);
+    }
+    let disabled = state.is_disabled();
+    let action_target = if disabled {
+        None
+    } else {
+        child.action().cloned().map(|action| {
+            node.add_action(AccessibilityAction::Focus);
+            node.add_action(AccessibilityAction::Click);
+            AccessibilityActionTarget::Activate {
+                action: Rc::new(RefCell::new(
+                    move |_renderer: &mut crate::renderer::SemanticCore<E>,
+                          _runtime_env: &Environment| {
+                        action();
+                        true
+                    },
+                )),
+            }
+        })
+    };
+    let mut child_env = base_child_env.clone();
+    child_env.insert(waterui_accessibility::AccessibilityStateSignal::new(state));
+    let child_bounds = origin.map(|origin| {
+        let rect = child.bounds();
+        kurbo::Rect::new(
+            f64::from(rect.x()) + origin.x,
+            f64::from(rect.y()) + origin.y,
+            f64::from(rect.max_x()) + origin.x,
+            f64::from(rect.max_y()) + origin.y,
+        )
+    });
+    let semantic_key = i64::from_ne_bytes(child.id().to_ne_bytes());
+    let _ = renderer.register_accessibility_node_keyed(
+        node,
+        child_bounds,
+        &child_env,
+        action_target,
+        semantic_key,
+    );
+}
+
+#[cfg(all(not(feature = "accessibility"), hydrolysis_canvas))]
+pub(super) fn emit_canvas_accessibility<E: crate::text::TextEngine>(
+    _renderer: &mut crate::renderer::SemanticCore<E>,
+    _ctx: Option<RenderContext>,
+    _env: &Environment,
+    _view: &waterui_graphics::backend::CanvasView,
+    _default_label: Option<String>,
+    _default_value: Option<String>,
+    _focusable: bool,
+) {
+}
+
+#[cfg(all(
+    not(feature = "accessibility"),
+    any(hydrolysis_recorded_leaf, hydrolysis_gpu)
+))]
 pub(super) fn emit_graphics_image_accessibility<E: crate::text::TextEngine>(
     _renderer: &mut crate::renderer::SemanticCore<E>,
     _ctx: Option<RenderContext>,

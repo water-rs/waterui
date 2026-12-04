@@ -2,7 +2,7 @@ name: Windows
 
 # The Windows test leg is split out of `test.yml` because it needs platform-
 # specific exclusions and compile-only coverage. It is a nightly platform
-# (#379): `nightly.yml` calls it once a day against `dev`, beside the full
+# (#379): `nightly.yml` calls it once a day against `main`, beside the full
 # `test.yml` matrix.
 # It left the pull-request path because its three jobs were 43-65 minutes of
 # cold build on the scarcest runners for every change, whatever it touched.
@@ -10,11 +10,17 @@ name: Windows
 # Windows is tier 2, so the leg is informational in the nightly: each job is
 # `continue-on-error`, which keeps a failure from failing the run or blocking
 # certification (a job that calls a reusable workflow cannot set it, so it
-# lives here), and its last step files one tracking issue on `dev`. The jobs
+# lives here), and its last step files one tracking issue on `main`. The jobs
 # still show as failed on the run.
 
 on:
   workflow_call:
+    inputs:
+      ref:
+        description: Commit or ref to test (defaults to caller HEAD)
+        required: false
+        type: string
+        default: ""
   workflow_dispatch:
 
 permissions:
@@ -31,8 +37,7 @@ env:
   # matches the budget install-action sets for its own downloads.
   CARGO_NET_RETRY: "10"
   RUSTUP_MAX_RETRIES: "10"
-  # rust-cache and the install-tool binary caches are the only cache
-  # layers (see the note in ci.yml).
+  # Compilation caching runs through `water-rs/stow@main` inside `setup-rust`.
   CARGO_INCREMENTAL: 0
   WATERUI_TEST_ARTIFACTS_DIR: ${{ github.workspace }}/test-artifacts
   # The nextest `test-fonts` setup script fetches its pinned GitHub-hosted
@@ -51,9 +56,6 @@ jobs:
     runs-on: windows-latest
     permissions:
       contents: read
-      # Saves the replacement, then retires the superseded generations of
-      # only this job's cache family (cargo-sources-Windows-*) on its own ref.
-      actions: write
       issues: write
     continue-on-error: true
     # Windows is the slowest platform and needs additional headroom for cold
@@ -61,38 +63,18 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
-      # Nightly lanes restore caches but do not write target archives: the
-      # 10 GB budget belongs to the PR/dev-push gate (#1441). The one
-      # exception is the shared Cargo sources archive — every family a job
-      # restores needs exactly one writer or the key is dead weight, and
-      # this is the only Windows lane that resolves the full feature graph
-      # (the `--features all`/`--all-features` passes below pull optional-
-      # dependency sources the lint lane's default-features clippy never
-      # downloads), so this job owns `cargo-sources-Windows` (save+retire
-      # at the bottom). The Windows target archive no longer competes for
-      # the budget (#458). Tests still run in every supported shape below.
+        with:
+          ref: ${{ inputs.ref || github.sha }}
       # waterui-cli's `artifact_symbols` tests build a wasm32 rlib
       # fixture at test time; every leg running its suite needs the target.
       - uses: ./.github/actions/setup-rust
         with:
           targets: wasm32-unknown-unknown
-          cache: "false"
-      - name: Restore Cargo sources
-        id: cargo-sources
-        uses: ./.github/actions/cargo-sources
+          shared-key: windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/spirv-tools-windows
       - name: Install DirectX Shader Compiler
         uses: ./.github/actions/install-dxc
-      # #3093: before the first test binary is built, so `target/debug/deps`
-      # already holds the pinned WARP when nextest's executables land there,
-      # and `target/debug` holds it for the binaries tests spawn through
-      # `CARGO_BIN_EXE_*` (#3163).
-      - name: Install current WARP
-        uses: ./.github/actions/install-warp
-        with:
-          into: |
-            target/debug/deps
-            target/debug
       - uses: ./.github/actions/install-tool
         with:
           tool: cargo-nextest@0.9.145
@@ -102,6 +84,9 @@ jobs:
       # the installed test-font families through system font discovery.
       - uses: astral-sh/setup-uv@v6
       - uses: ./.github/actions/test-fonts-cache
+      # The cli's `create --template web` ignored tests scaffold and build a
+      # Vite frontend, and hydrolysis's ignored JS round trip runs on it.
+      - uses: oven-sh/setup-bun@v2
       # Same for the Cherenkov test targets the workspace pass below
       # compiles and runs: their fonts and corpus scenes are generated,
       # not committed. The all-features pass also runs the bench tests
@@ -135,8 +120,27 @@ jobs:
       # the upload-staging timeout it used to hit is fixed in-tree in
       # `graphics/cherenkov`, so the leg is expected to run green.
       #
+      # Build both test sets first so Cargo 1.100+'s per-unit `out/`
+      # directories exist, then stage WARP 1.0.21 beside every built test
+      # executable and `target/debug` `CARGO_BIN_EXE_*` binary (#3093, #4580).
+      - name: Build workspace tests
+        run: cargo nextest run --no-run --timings --locked --workspace --exclude waterui-apple --exclude cocoa-ui --exclude waterui-dylib --exclude '*-example' --profile ci
+      - name: Build example tests
+        run: cargo nextest run --no-run --timings --locked --profile ci -p gallery-example -p list-example -p reply-example -p stress-example -p typography-rtl-example
+      - name: Install current WARP
+        uses: ./.github/actions/install-warp
+        with:
+          profile-dirs: target/debug
       # One full-workspace pass under default features.
       - run: cargo nextest run --timings --locked --workspace --exclude waterui-apple --exclude cocoa-ui --exclude waterui-dylib --exclude '*-example' --profile ci
+      # The cli's `#[ignore]`d suite (#1446) and hydrolysis's named JS round
+      # trip (its other ignored test is a report-only perf probe, #4012), on
+      # the build above: same `--workspace`/`--exclude` set, so nothing
+      # recompiles (#4070). A failing test in that pass must not hide this
+      # suite's result, so it runs unless the job was cancelled.
+      - name: Test (ignored cli and hydrolysis tests)
+        if: ${{ !cancelled() }}
+        run: cargo nextest run --timings --locked --workspace --exclude waterui-apple --exclude cocoa-ui --exclude waterui-dylib --exclude '*-example' --profile ci --run-ignored ignored-only -E 'package(waterui-cli) | (package(hydrolysis) & test(=widgets::platform::webview::android_protocol::tests::the_composed_async_call_survives_a_real_js_round_trip))'
       - name: Test (examples that carry tests)
         run: cargo nextest run --timings --locked --profile ci -p gallery-example -p list-example -p reply-example -p stress-example -p typography-rtl-example
       # nextest cannot run doctests, and this workspace has plenty of them.
@@ -150,37 +154,8 @@ jobs:
           path: test-artifacts/
           if-no-files-found: ignore
           retention-days: 14
-      # Same order as the other cache writers (#2670): sweep the other
-      # purposes' superseded entries, save the replacement once the
-      # headroom check proves it fits next to everything live, and only
-      # then retire the generation it supersedes — so a restorable
-      # `cargo-sources-Windows` exists at every moment.
-      - name: Sweep superseded cache generations
-        if: ${{ github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main' }}
-        uses: ./.github/actions/retire-cargo-caches
-        with:
-          primary-keys: ${{ steps.cargo-sources.outputs.cache-primary-key }}
-          sweep: "true"
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Save Cargo sources
-        id: save-sources
-        if: ${{ (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main') && steps.cargo-sources.outputs.cache-hit != 'true' }}
-        uses: ./.github/actions/cargo-sources
-        with:
-          operation: save
-          primary-key: ${{ steps.cargo-sources.outputs.cache-primary-key }}
-          limit-bytes: ${{ vars.ACTIONS_CACHE_LIMIT_BYTES }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-      # A save the headroom check skipped (no room) keeps the old generation.
-      - name: Retire superseded cache generations
-        if: ${{ (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main') && steps.save-sources.outputs.saved != 'false' }}
-        uses: ./.github/actions/retire-cargo-caches
-        with:
-          families: cargo-sources-${{ runner.os }}-
-          primary-keys: ${{ steps.cargo-sources.outputs.cache-primary-key }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Report failure
-        if: failure() && github.ref == 'refs/heads/dev'
+        if: failure() && github.ref == 'refs/heads/main'
         uses: ./.github/actions/nightly-failure-issue
         with:
           template: .github/WINDOWS_FAILURE.md
@@ -222,23 +197,16 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
       - uses: ./.github/actions/setup-rust
         with:
           targets: wasm32-unknown-unknown
-          cache: "false"
-      # Reads the shared `cargo-sources` archive owned by this OS's single
-      # writer job; read-only lanes never save, so they cannot evict caches.
-      - name: Restore Cargo sources
-        uses: ./.github/actions/cargo-sources
+          shared-key: windows
+          save-if: "false"
       - uses: ./.github/actions/spirv-tools-windows
       - name: Install DirectX Shader Compiler
         uses: ./.github/actions/install-dxc
-      - name: Install current WARP
-        uses: ./.github/actions/install-warp
-        with:
-          into: |
-            target/debug/deps
-            target/debug
       - uses: ./.github/actions/install-tool
         with:
           tool: cargo-nextest@0.9.145
@@ -255,6 +223,36 @@ jobs:
         uses: ./.github/actions/generate-scene-assets
         with:
           mode: full
+      # Compile all feature-matrix test passes first so Cargo 1.100+'s per-unit
+      # `out/` directories exist for every feature combination, then stage WARP
+      # 1.0.21 beside all of them before running (#4580).
+      - name: Build tests (root crate, every feature but dynamic_linking)
+        run: cargo nextest run --no-run --timings --locked --features all --profile ci
+      - name: Build tests (all features, workspace)
+        run: |
+          cargo nextest run --no-run --timings --locked --workspace --all-features --profile ci `
+            --exclude waterui `
+            --exclude waterui-apple `
+            --exclude cocoa-ui `
+            --exclude waterui-dylib `
+            --exclude '*-example' `
+            --exclude waterui-core `
+            --exclude skill_snippets `
+            --exclude layout-twins `
+            --exclude ios-test-host `
+            --exclude filtrate `
+            --exclude hydrolysis `
+            -E 'not binary(/^trybuild_/)'
+      - name: Build tests (hydrolysis, every non-webview feature + webview-system)
+        run: cargo nextest run --no-run --timings --locked -p hydrolysis --features all-controls,accessibility,testing,frame-profile,gpu,cpu,inspector-signals,hwui,video-gpu,map-gpu,video,web,webview-system --profile ci
+      - name: Build tests (hydrolysis, webview-cef)
+        run: cargo nextest run --no-run --timings --locked -p hydrolysis --features all-controls,accessibility,testing,gpu,webview-cef --profile ci
+      - name: Build tests (waterui-core, every stable feature)
+        run: cargo nextest run --no-run --timings --locked -p waterui-core --features std,serde --profile ci
+      - name: Install current WARP
+        uses: ./.github/actions/install-warp
+        with:
+          profile-dirs: target/debug
       - name: Test (root crate, every feature but dynamic_linking)
         run: cargo nextest run --timings --locked --features all --profile ci
       # The `trybuild_*` binaries each drive a cold fixture build that is
@@ -273,7 +271,12 @@ jobs:
             --exclude layout-twins `
             --exclude ios-test-host `
             --exclude filtrate `
+            --exclude hydrolysis `
             -E 'not binary(/^trybuild_/)'
+      - name: Test (hydrolysis, every non-webview feature + webview-system)
+        run: cargo nextest run --timings --locked -p hydrolysis --features all-controls,accessibility,testing,frame-profile,gpu,cpu,inspector-signals,hwui,video-gpu,map-gpu,video,web,webview-system --profile ci
+      - name: Test (hydrolysis, webview-cef)
+        run: cargo nextest run --timings --locked -p hydrolysis --features all-controls,accessibility,testing,gpu,webview-cef --profile ci
       - name: Test (waterui-core, every stable feature)
         run: cargo nextest run --timings --locked -p waterui-core --features std,serde --profile ci
       - name: Upload Test Snapshots
@@ -285,7 +288,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
       - name: Report failure
-        if: failure() && github.ref == 'refs/heads/dev'
+        if: failure() && github.ref == 'refs/heads/main'
         uses: ./.github/actions/nightly-failure-issue
         with:
           template: .github/WINDOWS_FAILURE.md
@@ -304,18 +307,13 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-      # Restore-only like the rest of this leg (#1441): nightly saves no
-      # cache entries of its own; the 10 GB budget belongs to the gate. This
-      # block used to save a 2.2 GB target tarball on every pull request
-      # fingerprint, ungated.
+        with:
+          ref: ${{ inputs.ref || github.sha }}
       - uses: ./.github/actions/setup-rust
         with:
           components: clippy
-          cache: "false"
-      # Reads the shared `cargo-sources` archive owned by this OS's single
-      # writer job; read-only lanes never save, so they cannot evict caches.
-      - name: Restore Cargo sources
-        uses: ./.github/actions/cargo-sources
+          shared-key: windows
+          save-if: "false"
       # Build scripts run under `cargo check` too, so the shader compiler has
       # to be present here as well as in the test job.
       - uses: ./.github/actions/spirv-tools-windows
@@ -335,7 +333,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --timings --locked --profile ci-check --workspace --exclude waterui-apple --exclude cocoa-ui --exclude waterui-dylib --all-targets -- -D warnings
       - name: Report failure
-        if: failure() && github.ref == 'refs/heads/dev'
+        if: failure() && github.ref == 'refs/heads/main'
         uses: ./.github/actions/nightly-failure-issue
         with:
           template: .github/WINDOWS_FAILURE.md

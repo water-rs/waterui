@@ -10,13 +10,17 @@ use std::{
 };
 
 use crate::preview_symbol;
-use hydrolysis::{FontFamilyResolution, HeadlessRuntime, InputEvent, PointerButton, PointerKind};
-use waterui_core::ContentLedger;
-use waterui_core::content_ledger::{ContentError, ContentFailure};
+use hydrolysis::{
+    FontFamilyResolution, HeadlessColorFormat, HeadlessHdrSnapshot, HeadlessRuntime,
+    HeadlessSnapshot, InputEvent, OutputAlpha, PointerButton, PointerKind,
+};
+use waterui::ContentLedger;
+use waterui::content_ledger::{ContentError, ContentFailure};
 use waterui_core::handler::AnyViewBuilder;
 use waterui_preview_protocol::run::{
-    Alpha, PreviewRunConfig, PreviewRunMode, ScenarioEvent, ScenarioEventKind,
-    ScenarioPointerButton, write_png,
+    Alpha, PreviewColorScheme, PreviewRunConfig, PreviewRunMode, RawFrameStreamWriter,
+    ScenarioEvent, ScenarioEventKind, ScenarioPointerButton, VideoCaptureConfig,
+    plan_scenario_timeline, write_hdr_png, write_png,
 };
 
 pub(crate) fn run() {
@@ -35,8 +39,15 @@ pub(crate) fn run() {
             output_dir,
             captures_ms,
             events,
-        } => run_scenario(output_dir, captures_ms, events, &config),
-        PreviewRunMode::Semantic => panic!(
+            video,
+        } => run_scenario(
+            output_dir.as_deref(),
+            captures_ms,
+            events,
+            video.as_ref(),
+            &config,
+        ),
+        PreviewRunMode::Semantic { .. } => panic!(
             "hydrolysis preview: semantic runs require the preview test binary (waterui-preview-test-mode)"
         ),
     }
@@ -53,47 +64,62 @@ struct Preview {
 fn mount(config: &PreviewRunConfig) -> Preview {
     let ledger = ContentLedger::new();
     Preview {
-        runtime: new_runtime(config.width(), config.height(), &ledger),
+        runtime: new_runtime(config, &ledger),
         ledger,
         content_deadline: config.content_deadline(),
     }
 }
 
-fn new_runtime(width: f32, height: f32, ledger: &ContentLedger) -> HeadlessRuntime {
+fn resolve_color_scheme(config: &PreviewRunConfig) -> Option<waterui::theme::ColorScheme> {
+    config.color_scheme().map(|scheme| match scheme {
+        PreviewColorScheme::Light => waterui::theme::ColorScheme::Light,
+        PreviewColorScheme::Dark => waterui::theme::ColorScheme::Dark,
+    })
+}
+
+fn new_runtime(config: &PreviewRunConfig, ledger: &ContentLedger) -> HeadlessRuntime {
     // The environment is the application's own composition root: `app(env)`
-    // installs the realizations and options the application configures
-    // (`waterui_map_gpu::install`, provider options, fonts), and the preview
-    // style is constructed alongside exactly as `main` hands its style to
-    // `hydrolysis::run`. On Apple that leaves video to AVPlayer, and this
-    // host is Hydrolysis on every OS, so the self-drawn player is installed
-    // here — otherwise a `VideoPlayer` stays an unbridged native view.
-    // The capture's ledger layers over that environment, so every view the
-    // preview mounts owes its content to this capture.
-    let mut env = preview_symbol::app_environment();
-    waterui::realization::install_video(&mut env);
+    // installs the options and hooks the application configures, and the
+    // preview style is constructed alongside exactly as `main` hands its style
+    // to `hydrolysis::run`. The capture's ledger layers over that environment,
+    // so every view the preview mounts owes its content to this capture.
+    let color_scheme = resolve_color_scheme(config);
+    let mut env = preview_symbol::app_environment(color_scheme);
+    if let Some(scheme) = color_scheme {
+        waterui::theme::install_color_scheme(&mut env, waterui::Computed::constant(scheme));
+    }
     let env = env.extending(ledger.clone());
     let content = AnyViewBuilder::new(preview_symbol::load_preview_view);
-    // Previews are read on HiDPI displays, so render at 2x: the layout stays in
-    // logical units and only the captured image gets sharper.
-    const PREVIEW_SCALE_FACTOR: f64 = 2.0;
+    let scale_factor = f64::from(config.scale());
 
-    HeadlessRuntime::new(
+    let color_format = if config.hdr() {
+        HeadlessColorFormat::HdrLinearDisplayP3
+    } else {
+        HeadlessColorFormat::SdrDisplayP3
+    };
+
+    HeadlessRuntime::new_with_format(
         env,
         content,
-        dimension_to_u32(width),
-        dimension_to_u32(height),
-        preview_symbol::preview_style(),
+        dimension_to_u32(config.width()),
+        dimension_to_u32(config.height()),
+        preview_symbol::preview_style(color_scheme),
         // A preview host is an application: an uninstalled named family
         // resolves the way it does under `water run`.
         FontFamilyResolution::Lenient,
+        color_format,
     )
-    .with_scale_factor(PREVIEW_SCALE_FACTOR)
+    .unwrap_or_else(|error| match std::error::Error::source(&error) {
+        Some(source) => panic!("hydrolysis preview: {error}: {source}"),
+        None => panic!("hydrolysis preview: {error}"),
+    })
+    .with_scale_factor(scale_factor)
 }
 
 /// Pumps until the frame stops changing and the views owe the capture no
 /// content.
 ///
-/// A `GpuView`'s `setup` is an async future spawned onto the local executor, so
+/// A `GpuContent`'s `setup` is an async future spawned onto the local executor, so
 /// its pipelines do not exist during the first frame. Capturing immediately
 /// yields a snapshot of the surface before any GPU content was drawn — the
 /// window background and nothing else. `rebuilt` is the real readiness signal
@@ -174,34 +200,55 @@ fn run_image(output_path: &Path, config: &PreviewRunConfig) {
     let _ = preview.runtime.pump_at(false, frame_at);
     settle(&mut preview, frame_at);
     let result = preview.runtime.pump_at(true, frame_at);
-    let snapshot = result
-        .into_snapshot()
-        .unwrap_or_else(|| panic!("hydrolysis preview: static capture produced no snapshot"));
-    write_snapshot_png(snapshot, output_path);
+    if config.hdr() {
+        let snapshot = result
+            .into_hdr_snapshot()
+            .unwrap_or_else(|| panic!("hydrolysis preview: HDR capture produced no snapshot"));
+        write_hdr_snapshot_png(snapshot, output_path);
+    } else {
+        let snapshot = result
+            .into_snapshot()
+            .unwrap_or_else(|| panic!("hydrolysis preview: static capture produced no snapshot"));
+        write_snapshot_png(snapshot, output_path);
+    }
 }
 
 fn run_scenario(
-    output_dir: &Path,
+    output_dir: Option<&Path>,
     captures_ms: &[u64],
     events: &[ScenarioEvent],
+    video: Option<&VideoCaptureConfig>,
     config: &PreviewRunConfig,
 ) {
-    assert!(
-        !captures_ms.is_empty(),
-        "hydrolysis preview scenario requires at least one capture"
-    );
-    fs::create_dir_all(output_dir).unwrap_or_else(|error| {
-        panic!(
-            "hydrolysis preview: failed to create scenario output dir `{}`: {error}",
-            output_dir.display()
-        )
+    let samples = plan_scenario_timeline(captures_ms, video, events)
+        .unwrap_or_else(|error| panic!("hydrolysis preview: {error}"));
+    if let Some(output_dir) = output_dir
+        && !captures_ms.is_empty()
+    {
+        fs::create_dir_all(output_dir).unwrap_or_else(|error| {
+            panic!(
+                "hydrolysis preview: failed to create scenario output dir `{}`: {error}",
+                output_dir.display()
+            )
+        });
+    }
+    let hdr = config.hdr();
+    let mut video_writer = video.map(|video| {
+        let writer = if hdr {
+            RawFrameStreamWriter::create_hdr(video.output(), video.fps())
+        } else {
+            RawFrameStreamWriter::create(video.output(), video.fps())
+        };
+        writer.unwrap_or_else(|error| panic!("hydrolysis preview: {error}"))
     });
     let mut preview = mount(config);
     let started_at = Instant::now();
     let _ = preview.runtime.pump_at(false, started_at);
     let mut event_index = 0usize;
-    for capture_ms in captures_ms {
-        while event_index < events.len() && events[event_index].at_ms() <= *capture_ms {
+    for sample in samples {
+        while event_index < events.len()
+            && Duration::from_millis(events[event_index].at_ms()) <= sample.offset()
+        {
             let event_at = started_at + Duration::from_millis(events[event_index].at_ms());
             preview
                 .runtime
@@ -209,32 +256,114 @@ fn run_scenario(
             let _ = preview.runtime.pump_at(false, event_at);
             event_index += 1;
         }
-        let capture_at = started_at + Duration::from_millis(*capture_ms);
+        let capture_at = started_at + sample.offset();
         // Content an interaction made a view owe — a tap that kicks off a
         // fetch — is owed to the same ledger mount-time content is, so a
         // capture settles by the same rule: the tree quiet *and* nothing owed.
         settle(&mut preview, capture_at);
         let result = preview.runtime.pump_at(true, capture_at);
-        let Some(snapshot) = result.into_snapshot() else {
-            panic!("hydrolysis preview: scenario capture at {capture_ms}ms produced no snapshot");
-        };
-        write_snapshot_png(
-            snapshot,
-            &output_dir.join(format!("frame-{capture_ms:04}ms.png")),
-        );
+        if hdr {
+            let Some(snapshot) = result.into_hdr_snapshot() else {
+                panic!(
+                    "hydrolysis preview: HDR scenario capture at {}ms produced no snapshot",
+                    sample.offset().as_millis()
+                );
+            };
+            let (width, height, rgba_f32, _headroom, output_alpha) = snapshot.into_parts();
+            let alpha = snapshot_alpha(output_alpha);
+            if sample.record_video()
+                && let Some(writer) = &mut video_writer
+            {
+                writer
+                    .write_hdr_frame_f32(width, height, &rgba_f32, alpha, sample.offset())
+                    .unwrap_or_else(|error| panic!("hydrolysis preview: {error}"));
+            }
+            if let (Some(capture_ms), Some(output_dir)) = (sample.png_capture_ms(), output_dir) {
+                write_hdr_png(
+                    &output_dir.join(format!("frame-{capture_ms:04}ms.png")),
+                    width,
+                    height,
+                    rgba_f32,
+                    alpha,
+                )
+                .unwrap_or_else(|error| panic!("hydrolysis preview: {error}"));
+            }
+        } else {
+            let Some(snapshot) = result.into_snapshot() else {
+                panic!(
+                    "hydrolysis preview: scenario capture at {}ms produced no snapshot",
+                    sample.offset().as_millis()
+                );
+            };
+            let (width, height, rgba8, output_alpha) = snapshot.into_parts();
+            let alpha = snapshot_alpha(output_alpha);
+            match (sample.png_capture_ms(), sample.record_video()) {
+                (Some(capture_ms), true) => {
+                    if let Some(output_dir) = output_dir {
+                        write_png(
+                            &output_dir.join(format!("frame-{capture_ms:04}ms.png")),
+                            width,
+                            height,
+                            rgba8.clone(),
+                            alpha,
+                        )
+                        .unwrap_or_else(|error| panic!("hydrolysis preview: {error}"));
+                    }
+                    if let Some(writer) = &mut video_writer {
+                        writer
+                            .write_frame(width, height, rgba8, alpha, sample.offset())
+                            .unwrap_or_else(|error| panic!("hydrolysis preview: {error}"));
+                    }
+                }
+                (Some(capture_ms), false) => {
+                    if let Some(output_dir) = output_dir {
+                        write_png(
+                            &output_dir.join(format!("frame-{capture_ms:04}ms.png")),
+                            width,
+                            height,
+                            rgba8,
+                            alpha,
+                        )
+                        .unwrap_or_else(|error| panic!("hydrolysis preview: {error}"));
+                    }
+                }
+                (None, true) => {
+                    if let Some(writer) = &mut video_writer {
+                        writer
+                            .write_frame(width, height, rgba8, alpha, sample.offset())
+                            .unwrap_or_else(|error| panic!("hydrolysis preview: {error}"));
+                    }
+                }
+                (None, false) => {}
+            }
+        }
+    }
+    if let Some(writer) = video_writer {
+        let _ = writer
+            .finish()
+            .unwrap_or_else(|error| panic!("hydrolysis preview: {error}"));
     }
 }
 
-fn write_snapshot_png(snapshot: hydrolysis::HeadlessSnapshot, path: &Path) {
+const fn snapshot_alpha(output_alpha: OutputAlpha) -> Alpha {
+    match output_alpha {
+        OutputAlpha::Premultiplied => Alpha::Premultiplied,
+        OutputAlpha::Opaque | OutputAlpha::Straight => Alpha::Straight,
+    }
+}
+
+fn write_snapshot_png(snapshot: HeadlessSnapshot, path: &Path) {
     // The alpha convention comes from the surface that presented the
     // capture — `Opaque` reads like `Straight` to the flattener, and
     // nothing else is produced.
     let (width, height, rgba8, output_alpha) = snapshot.into_parts();
-    let alpha = match output_alpha {
-        hydrolysis::OutputAlpha::Premultiplied => Alpha::Premultiplied,
-        hydrolysis::OutputAlpha::Opaque | hydrolysis::OutputAlpha::Straight => Alpha::Straight,
-    };
-    write_png(path, width, height, rgba8, alpha)
+    write_png(path, width, height, rgba8, snapshot_alpha(output_alpha))
+        .unwrap_or_else(|error| panic!("hydrolysis preview: {error}"));
+}
+
+fn write_hdr_snapshot_png(snapshot: HeadlessHdrSnapshot, path: &Path) {
+    let (width, height, rgba_f32, _headroom, output_alpha) = snapshot.into_parts();
+    write_hdr_png(path, width, height, rgba_f32, snapshot_alpha(output_alpha))
         .unwrap_or_else(|error| panic!("hydrolysis preview: {error}"));
 }
 

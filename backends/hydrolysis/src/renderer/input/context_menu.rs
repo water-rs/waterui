@@ -13,6 +13,8 @@
 // glob import of the module vocabulary — the renderer internals are designed to be used wholesale
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::renderer::chrome::record_surface_at_rest;
+use crate::theme::MenuPresentationSample;
 
 /// Gap between the lifted preview and its accessory, in logical points.
 pub const CONTEXT_MENU_ACCESSORY_GAP: f64 = 8.0;
@@ -287,6 +289,19 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     }
 }
 
+/// Publishes the chords of the menu `nodes` to the app's shared registry,
+/// when the runner seeded one.
+fn register_popup_chords<E: crate::text::TextEngine>(
+    nodes: &[PopupMenuNode],
+    group: &PopupMenuStateGroup,
+    env: &Environment,
+) {
+    if let Some(registry) = menu_shortcut_registry::<E>(env, "the menu's chords are not registered")
+    {
+        registry.register_popup(nodes, group, env);
+    }
+}
+
 impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
     /// Open a `.context_menu` popup at `origin` (hit space) — the drawn menu a
     /// secondary press or press-and-hold resolves. The drawn presentation
@@ -302,7 +317,6 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         nodes: Vec<PopupMenuNode>,
         target: Option<&ContextMenuTarget<E>>,
         origin: LayoutPoint,
-        metrics: TextContextMenuMetrics,
         env: &Environment,
         opened_by_hold: bool,
     ) -> bool {
@@ -312,7 +326,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         // The menu's rows carry this window's identity — the menu belongs
         // to it however it presents — so a Close Window row they fire
         // targets the owner, not whichever window dispatches.
-        let env = &env.extending(self.window_id);
+        let env = &env.extending(State(self.window_id));
         // Reopening while a menu is up returns the previous presentation's
         // borrowed sub-views to their nodes first, so the new presentation
         // takes them as before.
@@ -321,12 +335,11 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         // The menu's chords publish to the app's shared registry — live while
         // any menu in the group is open — so a popup window that took
         // keyboard focus still resolves them (water-rs/hydrolysis#247).
-        env.get::<MenuShortcutRegistry<E>>()
-            .expect(MISSING_MENU_SHORTCUT_REGISTRY)
-            .register_popup(&nodes, &group, env);
+        register_popup_chords::<E>(&nodes, &group, env);
         let theme = self.theme();
-        let text = self.popup_menu_text_metrics(&nodes, metrics, env, &theme);
-        let (menu_width, menu_height) = popup_menu_size(&nodes, metrics, &text);
+        let look = menu_look(&theme, env);
+        let text = self.popup_menu_text_metrics(&nodes, look.layout(), env, &theme);
+        let (menu_width, menu_height) = popup_menu_size(&nodes, look.layout(), &text);
 
         let presentation = opened_by_hold
             || target.is_some_and(|target| {
@@ -362,67 +375,117 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         } else {
             origin
         };
-        let popup_origin = popup_window_origin(menu_origin, env);
+        let Some(popup_origin) = popup_window_origin(menu_origin, env) else {
+            return false;
+        };
 
         if presentation {
-            // The drawn menu: no borderless window, so no transparent corner
-            // wedges can stray over the dim. Its surface and rows are encoded
-            // into the source window's scene by
-            // `render_context_menu_presentation`; `menu_state` is the group's
-            // close handle exactly as a popup window's would be.
-            let menu_state = Binding::container(WindowState::Normal);
-            group.push(menu_state.clone());
-            let menu = RetainedSubview::new(AnyView::new(
-                popup_menu_content(nodes, 0, metrics, text, popup_origin, menu_width, &theme)
-                    .with(group.clone()),
-            ));
-            self.popup_menu.context_menu_presentation = Some(ContextMenuPresentation {
+            self.present_context_menu_overlay(
+                nodes,
+                target,
                 source_bounds,
-                menu,
-                preview: target.and_then(|target| target.preview.borrow_mut().take()),
-                accessory: target.and_then(|target| target.accessory.borrow_mut().take()),
-                preview_slot: target.map_or_else(
-                    || Rc::new(RefCell::new(None)),
-                    |target| Rc::clone(&target.preview),
-                ),
-                accessory_slot: target.map_or_else(
-                    || Rc::new(RefCell::new(None)),
-                    |target| Rc::clone(&target.accessory),
-                ),
-                dismiss_requests: target.map_or_else(
-                    || nami::Computed::constant(0),
-                    |target| target.dismiss_requests.clone(),
-                ),
-                last_dismiss_requests: target
-                    .map_or(0, |target| target.dismiss_requests.snapshot()),
-                menu_state,
-                menu_frame: kurbo::Rect::new(
-                    f64::from(menu_origin.x),
-                    f64::from(menu_origin.y),
-                    f64::from(menu_origin.x) + menu_width,
-                    f64::from(menu_origin.y) + menu_height,
-                ),
-                menu_size: (menu_width, menu_height),
-                lift_frame: source_bounds,
-                lift_cropped: false,
-                accessory_frame: None,
-                // `env` is the menu's layered environment (the declaring
-                // view's over the dispatch's) — the same env the popup opens
-                // inside is the one its sub-views build and flush in.
-                env: env.clone(),
-            });
-            self.popup_menu.active_popup_menu_group = Some(group);
-            self.context_mark_layout();
+                menu_origin,
+                (menu_width, menu_height),
+                crate::renderer::input::popup_menu::PopupMenuPlacement {
+                    depth: 0,
+                    metrics: look.layout(),
+                    text,
+                    popup_origin,
+                    width: menu_width,
+                },
+                &theme,
+                group,
+                env,
+            );
         } else {
-            let (window, state) =
-                popup_menu_window(nodes, popup_origin, group.clone(), 0, metrics, text, &theme);
+            let Some(manager) = self.popup_window_manager("popup menus") else {
+                return false;
+            };
+            let (window, state) = popup_menu_window::<E>(
+                nodes,
+                popup_origin,
+                group.clone(),
+                0,
+                &look,
+                text,
+                &theme,
+                manager.clone(),
+            );
             group.push(state);
-            env.get::<PopupWindowManager>()
-                .expect("hydrolysis popup menus require PopupWindowManager in environment")
-                .show(window, env);
+            manager.show(window, env);
             self.popup_menu.active_popup_menu_group = Some(group);
         }
         true
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "overlay presentation takes resolved geometry, placement metrics, optional target slots, theme, group, and layered env"
+    )]
+    fn present_context_menu_overlay(
+        &mut self,
+        nodes: Vec<PopupMenuNode>,
+        target: Option<&ContextMenuTarget<E>>,
+        source_bounds: kurbo::Rect,
+        menu_origin: LayoutPoint,
+        menu_size: (f64, f64),
+        placement: crate::renderer::input::popup_menu::PopupMenuPlacement,
+        theme: &Rc<dyn crate::theme::WidgetTheme>,
+        group: PopupMenuStateGroup,
+        env: &Environment,
+    ) {
+        // The drawn menu: no borderless window, so no transparent corner
+        // wedges can stray over the dim. Its surface and rows are encoded
+        // into the source window's scene by
+        // `render_context_menu_presentation`; `menu_state` is the group's
+        // close handle exactly as a popup window's would be.
+        let menu_state = Binding::container(WindowState::Normal);
+        group.push(menu_state.clone());
+        let menu = RetainedSubview::new(waterui_core::env::With::new(
+            popup_menu_content::<E>(
+                nodes,
+                placement,
+                theme,
+                self.popup_menu.popup_opener.clone(),
+            ),
+            State(group.clone()),
+        ));
+        self.popup_menu.context_menu_presentation = Some(ContextMenuPresentation {
+            source_bounds,
+            menu,
+            preview: target.and_then(|target| target.preview.borrow_mut().take()),
+            accessory: target.and_then(|target| target.accessory.borrow_mut().take()),
+            preview_slot: target.map_or_else(
+                || Rc::new(RefCell::new(None)),
+                |target| Rc::clone(&target.preview),
+            ),
+            accessory_slot: target.map_or_else(
+                || Rc::new(RefCell::new(None)),
+                |target| Rc::clone(&target.accessory),
+            ),
+            dismiss_requests: target.map_or_else(
+                || nami::Computed::constant(0),
+                |target| target.dismiss_requests.clone(),
+            ),
+            last_dismiss_requests: target.map_or(0, |target| target.dismiss_requests.snapshot()),
+            menu_state,
+            menu_frame: kurbo::Rect::new(
+                f64::from(menu_origin.x),
+                f64::from(menu_origin.y),
+                f64::from(menu_origin.x) + menu_size.0,
+                f64::from(menu_origin.y) + menu_size.1,
+            ),
+            menu_size,
+            lift_frame: source_bounds,
+            lift_cropped: false,
+            accessory_frame: None,
+            // `env` is the menu's layered environment (the declaring
+            // view's over the dispatch's) — the same env the popup opens
+            // inside is the one its sub-views build and flush in.
+            env: env.clone(),
+        });
+        self.popup_menu.active_popup_menu_group = Some(group);
+        self.context_mark_layout();
     }
 }
 
@@ -487,12 +550,11 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
 
         let window = self.window_bounds;
         let source = presentation.source_bounds;
-        let theme = self.theme();
-        let metrics = theme.text_context_menu_metrics();
+        let presentation_env = presentation.env.clone();
+        let menu = menu_look(&self.theme(), &presentation_env);
+        let metrics = menu.layout();
         let dim = peniko::Color::new([0.0, 0.0, 0.0, CONTEXT_MENU_DIM_OPACITY]);
         let shadow = peniko::Color::new([0.0, 0.0, 0.0, CONTEXT_MENU_SHADOW_OPACITY]);
-
-        let presentation_env = presentation.env.clone();
 
         // Re-measure every frame: the accessory re-lays out whenever its
         // measured size changes (an expanding picker reflows while open). Its
@@ -502,12 +564,8 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
             let (size, _stretch) =
                 accessory.patch_and_measure(self, &presentation_env, ProposalSize::UNSPECIFIED);
             Some((
-                metrics
-                    .horizontal_padding
-                    .mul_add(2.0, f64::from(size.width)),
-                metrics
-                    .vertical_padding
-                    .mul_add(2.0, f64::from(size.height)),
+                f64::from(metrics.horizontal_padding).mul_add(2.0, f64::from(size.width)),
+                f64::from(metrics.vertical_padding).mul_add(2.0, f64::from(size.height)),
             ))
         } else {
             None
@@ -589,10 +647,22 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         // container colour, radius and elevation — the same Material surface
         // the drawn text context menu gets.
         {
-            self.scene_mut().record_picture(transform, |draw| {
-                theme.draw_text_context_menu_panel(&mut *draw, presentation.menu_frame);
+            let panel_sample = MenuPresentationSample::at_rest(
+                presentation.source_bounds,
+                presentation.menu_frame,
+            );
+            self.draw_context(RenderContext::new(transform, window), |draw| {
+                if !menu.record_presentation_panel(draw, &panel_sample) {
+                    record_surface_at_rest(menu.panel(), draw, presentation.menu_frame);
+                }
                 if let Some(accessory_frame) = presentation.accessory_frame {
-                    theme.draw_text_context_menu_panel(&mut *draw, accessory_frame);
+                    let accessory_sample = MenuPresentationSample::at_rest(
+                        presentation.source_bounds,
+                        accessory_frame,
+                    );
+                    if !menu.record_presentation_panel(draw, &accessory_sample) {
+                        record_surface_at_rest(menu.panel(), draw, accessory_frame);
+                    }
                 }
             });
         }
@@ -634,7 +704,11 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
 
         if let Some(accessory) = presentation.accessory.as_mut() {
             let frame = presentation.accessory_frame.unwrap_or(layout.lift);
-            let content = inset_rect(frame, metrics.horizontal_padding, metrics.vertical_padding);
+            let content = inset_rect(
+                frame,
+                f64::from(metrics.horizontal_padding),
+                f64::from(metrics.vertical_padding),
+            );
             accessory.place_detached(
                 self,
                 RenderContext::new(transform, window),

@@ -4,31 +4,117 @@
 //! whose title, frame, state, size limits, background and toolbar are all
 //! wired two-way — declared signals drive the platform, platform events
 //! publish back — and whose content is a dispatched leaf laid out inside a
-//! host view. iOS has no multi-window surface: the service is installed so
-//! `Window::show` finds it, and it fails exactly as the Swift implementation
-//! did.
+//! host view. iOS has no runtime multi-window surface: opening a window at
+//! runtime reports the unsupported-feature contract violation.
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
+use cocoa_ui::MainThreadMarker;
 #[cfg(target_os = "macos")]
 use cocoa_ui::geometry::{Rect, Size};
+use waterui_backend_core::Environment;
+use waterui_backend_core::app::{WindowSink, Windows};
+use waterui_backend_core::window::{Window, WindowChannel, WindowParts, WindowToolbar};
+use waterui_core::extract::State as EnvState;
+use waterui_core::handler::ViewBuilder;
+
+use crate::contract::NativeLeaf;
+use crate::dispatch;
+use crate::frame_rate::WindowFrameRateVotes;
+
+/// A window's content as this backend holds it: the content builder's type
+/// is erased behind the one call that renders the window's tree, so
+/// everything below the window dispatches statically.
+pub type Root = Box<dyn Fn(&Environment, MainThreadMarker) -> NativeLeaf>;
+
+/// A window's toolbar as this backend holds it: the toolbar view's type is
+/// erased behind the one call that renders it, so everything below the toolbar
+/// dispatches statically.
+pub type ToolbarRoot = Box<dyn FnOnce(&Environment, MainThreadMarker) -> NativeLeaf>;
+
+/// A window as this backend holds it, see [`Root`] and [`ToolbarRoot`].
+pub type RootWindow = WindowParts<Root, Option<ToolbarRoot>>;
+
+/// `window` as this backend holds it.
+pub fn root_window<C: ViewBuilder, T: WindowToolbar>(
+    window: Window<C, T>,
+    env: &Environment,
+) -> RootWindow {
+    let handle = window.handle();
+    window.into_parts(env).map(
+        |content| -> Root { Box::new(move |env, mtm| dispatch::render(content.build(), env, mtm)) },
+        |toolbar| {
+            toolbar.into_view().map(|view| -> ToolbarRoot {
+                Box::new(move |env, mtm| {
+                    let env = env.extending(EnvState(handle.clone()));
+                    dispatch::render(view, &env, mtm)
+                })
+            })
+        },
+    )
+}
+
+/// Collects startup [`RootWindow`]s from `windows` and connects every
+/// [`WindowChannel`] to this backend's runtime window presenter.
+pub fn connect_windows(windows: impl Windows, env: &Environment) -> Vec<RootWindow> {
+    struct Collect<'a> {
+        initial: Vec<RootWindow>,
+        env: &'a Environment,
+    }
+    impl WindowSink for Collect<'_> {
+        fn window<C: ViewBuilder, T: WindowToolbar>(&mut self, window: Window<C, T>) {
+            self.initial.push(root_window(window, self.env));
+        }
+
+        fn channel<C: ViewBuilder, T: WindowToolbar>(&mut self, channel: WindowChannel<C, T>) {
+            #[cfg(target_os = "macos")]
+            let queued = imp::connect_channel(channel, self.env);
+            #[cfg(target_os = "ios")]
+            let queued = {
+                let _ = self.env;
+                channel.connect(|_| imp::show_unsupported_on_ios())
+            };
+            self.initial.extend(
+                queued
+                    .into_iter()
+                    .map(|window| root_window(window, self.env)),
+            );
+        }
+    }
+    let mut collect = Collect {
+        initial: Vec::with_capacity(windows.len()),
+        env,
+    };
+    windows.for_each(&mut collect);
+    collect.initial
+}
 #[cfg(target_os = "macos")]
 use waterui_core::layout::{Point as WPoint, Rect as WRect, Size as WSize};
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use alloc::rc::Rc;
+    use alloc::rc::{Rc, Weak};
     use alloc::vec::Vec;
     use core::cell::{Cell, RefCell};
+    use core::mem::{replace, take};
 
+    use super::{RootWindow, ToolbarRoot, WindowFrameRateVotes};
     use super::{into_kit_rect, into_kit_size, into_layout_rect};
-    use cocoa_ui::appkit::{AttentionRequest, HostView, WindowLevel as KitLevel, WindowStyle};
-    use cocoa_ui::{MainThreadMarker, Retained};
-    use waterui::animation::ChangeAnimation;
-    use waterui::reactive::{Binding, Computed, Signal};
-    use waterui::window::{
-        ResolvedWindowBackground, UserAttention, Window, WindowHandle, WindowLevel, WindowState,
-        WindowStyle as WuiStyle,
+    use cocoa_ui::appkit::{
+        Application, AttentionRequest, HostView, WindowLevel as KitLevel, WindowStyle,
     };
+    use cocoa_ui::main_queue::enqueue_local;
+    use cocoa_ui::{MainThreadMarker, Retained};
+    use nami::{Binding, Computed, Signal};
+    use waterui_animation::animation::ChangeAnimation;
     use waterui_backend_core::Environment;
+    use waterui_backend_core::window::{
+        Activation, PresentMode, ResolvedWindowBackground, UserAttention, Window, WindowColorRange,
+        WindowColorSpace, WindowHandle, WindowLevel, WindowState, WindowStyle as WuiStyle,
+        WindowToolbar,
+    };
+    use waterui_core::handler::ViewBuilder;
 
     use crate::contract::KeepAlive;
 
@@ -53,7 +139,7 @@ mod imp {
     /// host clears the root host's handlers, closes the window and stops
     /// the watchers.
     pub struct WindowHost {
-        _window: Rc<cocoa_ui::appkit::Window>,
+        window: Rc<cocoa_ui::appkit::Window>,
         host: Retained<HostView>,
         _keepalive: KeepAlive,
     }
@@ -62,12 +148,8 @@ mod imp {
         /// The realized window — the trials asserting what a declaration
         /// installed drive the platform object through it.
         #[cfg(feature = "native-test")]
-        #[expect(
-            clippy::used_underscore_binding,
-            reason = "the field keeps its ownership-marking name; only the tests read it"
-        )]
         pub fn window(&self) -> &cocoa_ui::appkit::Window {
-            &self._window
+            &self.window
         }
     }
 
@@ -79,29 +161,209 @@ mod imp {
         }
     }
 
-    thread_local! {
-        /// Every window the manager has opened, by insertion order: the set
-        /// the `activeWindows` array tracked. A window removes itself on
-        /// close.
-        static HOSTS: RefCell<Vec<WindowHost>> = const { RefCell::new(Vec::new()) };
+    enum DeclaredPhase {
+        Closed,
+        PendingOpen,
+        Open(WindowHost),
     }
 
-    /// Installs the `WindowManager` service: `window.show(env)` realizes the
-    /// declaration on a fresh platform window, deferred to the next main-queue
-    /// turn exactly as the Swift `show` dispatch was.
-    pub fn install_manager(env: &mut Environment) {
-        let inner = env.clone();
-        let manager = waterui::window::WindowManager::new(move |window| {
-            let inner = inner.clone();
-            cocoa_ui::main_queue::enqueue_local(mtm(), move |mtm| {
-                track(realize(window, &inner, mtm));
+    /// An app-declared window retained across close/reopen cycles and driven
+    /// by its [`WindowState`] binding.
+    struct DeclaredWindow {
+        declaration: waterui_backend_core::window::WindowParts<super::Root>,
+        toolbar: RefCell<Option<ToolbarRoot>>,
+        env: Environment,
+        phase: RefCell<DeclaredPhase>,
+        applying_state: Rc<Cell<bool>>,
+        publishing_state: Rc<Cell<bool>>,
+        state_watch: RefCell<Option<KeepAlive>>,
+    }
+
+    /// Owns an app-declared window registration; dropping it stops observing
+    /// its state binding and tears down any open platform window.
+    pub struct DeclaredHandle(Rc<DeclaredWindow>);
+
+    impl Drop for DeclaredHandle {
+        fn drop(&mut self) {
+            self.0.state_watch.borrow_mut().take();
+            let host = replace(&mut *self.0.phase.borrow_mut(), DeclaredPhase::Closed);
+            drop(host);
+        }
+    }
+
+    impl DeclaredWindow {
+        fn take_open_host(&self) -> Option<WindowHost> {
+            let mut phase = self.phase.borrow_mut();
+            if matches!(*phase, DeclaredPhase::Open(_)) {
+                match replace(&mut *phase, DeclaredPhase::Closed) {
+                    DeclaredPhase::Open(host) => Some(host),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+
+        fn handle_state_write(self: &Rc<Self>, mtm: MainThreadMarker) {
+            let target = self.declaration.state().snapshot();
+            if target == WindowState::Closed {
+                let closing_host = {
+                    let mut phase = self.phase.borrow_mut();
+                    match replace(&mut *phase, DeclaredPhase::Closed) {
+                        DeclaredPhase::Open(host) => Some(host),
+                        DeclaredPhase::Closed | DeclaredPhase::PendingOpen => None,
+                    }
+                };
+                if let Some(host) = closing_host {
+                    self.applying_state.set(true);
+                    host.window.close();
+                    self.applying_state.set(false);
+                    // Defer dropping `host` past the current callback so a
+                    // button inside this window closing itself never drops its
+                    // own action closure while it is on the stack.
+                    enqueue_local(mtm, move |_| drop(host));
+                }
+                return;
+            }
+
+            let open_window = {
+                let mut phase = self.phase.borrow_mut();
+                match &*phase {
+                    DeclaredPhase::Closed => {
+                        *phase = DeclaredPhase::PendingOpen;
+                        None
+                    }
+                    DeclaredPhase::PendingOpen => return,
+                    DeclaredPhase::Open(host) => Some(Rc::clone(&host.window)),
+                }
+            };
+
+            if let Some(window) = open_window {
+                self.applying_state.set(true);
+                apply_state(&window, target);
+                self.applying_state.set(false);
+                if target == WindowState::Normal
+                    && self.declaration.activation() != Activation::Never
+                {
+                    window.make_key_and_order_front();
+                    Application::shared(mtm).activate();
+                }
+                return;
+            }
+
+            let weak = Rc::downgrade(self);
+            enqueue_local(mtm, move |mtm| {
+                let Some(declared) = weak.upgrade() else {
+                    return;
+                };
+                {
+                    let mut phase = declared.phase.borrow_mut();
+                    if !matches!(*phase, DeclaredPhase::PendingOpen) {
+                        return;
+                    }
+                    if declared.declaration.state().snapshot() == WindowState::Closed {
+                        *phase = DeclaredPhase::Closed;
+                        return;
+                    }
+                }
+                let host = realize_declared(&declared, mtm);
+                if declared.declaration.state().snapshot() == WindowState::Closed {
+                    declared.applying_state.set(true);
+                    host.window.close();
+                    declared.applying_state.set(false);
+                    *declared.phase.borrow_mut() = DeclaredPhase::Closed;
+                    drop(host);
+                } else {
+                    *declared.phase.borrow_mut() = DeclaredPhase::Open(host);
+                }
             });
-        });
-        env.insert(manager);
+        }
     }
 
-    /// Keeps `host` — the window the startup path realized — in the open set.
-    pub fn track(host: WindowHost) {
+    thread_local! {
+        /// Every imperative window the manager has opened, by insertion order.
+        static HOSTS: RefCell<Vec<WindowHost>> = const { RefCell::new(Vec::new()) };
+        /// Every app-declared window, retained across close/reopen cycles.
+        static DECLARED: RefCell<Vec<DeclaredHandle>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Connects `channel` so each window shown through its manager realizes on
+    /// a fresh platform window, deferred to the next main-queue turn.
+    pub(super) fn connect_channel<C: ViewBuilder, T: WindowToolbar>(
+        channel: super::WindowChannel<C, T>,
+        env: &Environment,
+    ) -> Vec<Window<C, T>> {
+        let env = env.clone();
+        channel.connect(move |window| {
+            let declaration = super::root_window(window, &env);
+            let env = env.clone();
+            enqueue_local(mtm(), move |mtm| {
+                track(realize_root(declaration, &env, mtm));
+            });
+        })
+    }
+
+    /// Registers an app-declared window under the macOS window manager,
+    /// realizing it immediately when its initial state is not
+    /// [`WindowState::Closed`]. Returns whether a platform window was opened.
+    pub fn declare_root(declaration: RootWindow, env: &Environment, mtm: MainThreadMarker) -> bool {
+        let (handle, opened) = declare_handle(declaration, env, mtm);
+        DECLARED.with(|declared| declared.borrow_mut().push(handle));
+        opened
+    }
+
+    /// Registers an app-declared window scoped to the returned handle's
+    /// lifetime, for embedded macOS mounts.
+    pub fn declare_embedded(
+        declaration: RootWindow,
+        env: &Environment,
+        mtm: MainThreadMarker,
+    ) -> DeclaredHandle {
+        declare_handle(declaration, env, mtm).0
+    }
+
+    fn declare_handle(
+        declaration: RootWindow,
+        env: &Environment,
+        mtm: MainThreadMarker,
+    ) -> (DeclaredHandle, bool) {
+        let (toolbar, declaration) = declaration.take_toolbar();
+        let declared = Rc::new(DeclaredWindow {
+            declaration,
+            toolbar: RefCell::new(toolbar),
+            env: env.clone(),
+            phase: RefCell::new(DeclaredPhase::Closed),
+            applying_state: Rc::new(Cell::new(false)),
+            publishing_state: Rc::new(Cell::new(false)),
+            state_watch: RefCell::new(None),
+        });
+        let mut watch = KeepAlive::default();
+        watch.watch(declared.declaration.state(), {
+            let weak = Rc::downgrade(&declared);
+            move |_| {
+                let Some(declared) = weak.upgrade() else {
+                    return;
+                };
+                if declared.publishing_state.get() {
+                    return;
+                }
+                declared.handle_state_write(self::mtm());
+            }
+        });
+        *declared.state_watch.borrow_mut() = Some(watch);
+        let opened = if declared.declaration.state().snapshot() == WindowState::Closed {
+            false
+        } else {
+            let host = realize_declared(&declared, mtm);
+            *declared.phase.borrow_mut() = DeclaredPhase::Open(host);
+            true
+        };
+        (DeclaredHandle(declared), opened)
+    }
+
+    /// Keeps `host` — an imperative window realized through a channel — in the
+    /// open set.
+    fn track(host: WindowHost) {
         HOSTS.with(|hosts| hosts.borrow_mut().push(host));
     }
 
@@ -111,39 +373,89 @@ mod imp {
     /// windows in thread-local teardown, where the GPU objects they own
     /// can no longer reach their own thread-locals.
     pub fn close_all() {
-        let hosts = HOSTS.with(|hosts| core::mem::take(&mut *hosts.borrow_mut()));
+        let hosts = HOSTS.with(|hosts| take(&mut *hosts.borrow_mut()));
+        let declared = DECLARED.with(|declared| take(&mut *declared.borrow_mut()));
+        drop(declared);
         drop(hosts);
+    }
+
+    /// Realizes `declaration` as a platform window and returns its host, see
+    /// [`realize_root`].
+    #[cfg(feature = "native-test")]
+    pub fn realize<C: ViewBuilder, T: WindowToolbar>(
+        declaration: Window<C, T>,
+        env: &Environment,
+        mtm: MainThreadMarker,
+    ) -> WindowHost {
+        realize_root(super::root_window(declaration, env), env, mtm)
+    }
+
+    enum StateWiring {
+        OneShot,
+        Declared(Weak<DeclaredWindow>),
+    }
+
+    fn realize_declared(declared: &Rc<DeclaredWindow>, mtm: MainThreadMarker) -> WindowHost {
+        let toolbar = declared.toolbar.borrow_mut().take();
+        realize_window(
+            &declared.declaration,
+            toolbar,
+            &declared.env,
+            mtm,
+            StateWiring::Declared(Rc::downgrade(declared)),
+        )
     }
 
     /// Realizes `declaration` as a platform window and returns its host. The
     /// window is ordered front at full transparency and revealed when its
     /// content reports ready — the same path the Swift host took, so a GPU
     /// surface never shows before its first frame.
+    fn realize_root(
+        declaration: RootWindow,
+        env: &Environment,
+        mtm: MainThreadMarker,
+    ) -> WindowHost {
+        let (toolbar, declaration) = declaration.take_toolbar();
+        realize_window(&declaration, toolbar, env, mtm, StateWiring::OneShot)
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "one sequential realization: order is the point, splitting it obscures the wiring"
     )]
-    pub fn realize(declaration: Window, env: &Environment, mtm: MainThreadMarker) -> WindowHost {
+    fn realize_window(
+        declaration: &waterui_backend_core::window::WindowParts<super::Root>,
+        toolbar: Option<ToolbarRoot>,
+        env: &Environment,
+        mtm: MainThreadMarker,
+        state_wiring: StateWiring,
+    ) -> WindowHost {
         let mut keepalive = KeepAlive::default();
 
         declaration.arm_close_requests(env);
+        assert_eq!(
+            declaration.present_mode(),
+            PresentMode::DisplaySynchronized,
+            "unsatisfiable window present_mode {:?}: AppKit Core Animation offers only DisplaySynchronized",
+            declaration.present_mode()
+        );
 
         let style = style_mask(
-            declaration.style.snapshot(),
-            declaration.closable,
-            declaration.resizable,
+            declaration.style().snapshot(),
+            declaration.is_closable(),
+            declaration.is_resizable(),
         );
         // `Window.frame` is the content rect — every other backend treats
         // the binding as content-space (winit `inner_size`, GTK
         // `set_default_size`), and the twin scaffold pins `contentRect`
         // unconditionally.
-        let frame = declaration.frame.snapshot();
+        let frame = declaration.frame().snapshot();
         let window = Rc::new(cocoa_ui::appkit::Window::new(
             mtm,
             into_kit_rect(frame),
             style,
         ));
-        wire_focus_requests(&declaration, &window, mtm);
+        wire_focus_requests(declaration, &window, mtm);
         window.set_accepts_mouse_moved_events(true);
         window.set_alpha_value(0.0);
 
@@ -164,7 +476,7 @@ mod imp {
         // resizes publish back. The `applying` flag is what stops each side
         // from echoing the other's write.
         let applying_frame = Rc::new(Cell::new(false));
-        keepalive.watch(&declaration.frame, {
+        keepalive.watch(declaration.frame(), {
             let window = window.clone();
             let applying = applying_frame.clone();
             move |context| {
@@ -180,7 +492,7 @@ mod imp {
         });
         let publish_frame = {
             let window = window.clone();
-            let frame = declaration.frame.clone();
+            let frame = declaration.frame().clone();
             let applying = applying_frame;
             move || {
                 if !applying.get() {
@@ -190,7 +502,38 @@ mod imp {
         };
         // State, two-way the same way; a chrome zoom arrives as a resize,
         // so the state publish joins the frame publish on that hook.
-        let (applying_state, publish_state) = state_publisher(&declaration.state);
+        let (publish_state, declared_for_close) = match state_wiring {
+            StateWiring::OneShot => {
+                let (applying_state, publish_state) = state_publisher(declaration.state());
+                keepalive.watch(declaration.state(), {
+                    let window = window.clone();
+                    move |context| {
+                        applying_state.set(true);
+                        apply_state(&window, *context.value());
+                        applying_state.set(false);
+                    }
+                });
+                (publish_state, None)
+            }
+            StateWiring::Declared(declared) => {
+                let publish_state = {
+                    let declared_ref = declared
+                        .upgrade()
+                        .expect("DeclaredWindow outlives its realization call");
+                    let state = declaration.state().clone();
+                    let applying = Rc::clone(&declared_ref.applying_state);
+                    let publishing = Rc::clone(&declared_ref.publishing_state);
+                    Rc::new(move |to: WindowState| {
+                        if !applying.get() && state.snapshot() != to {
+                            publishing.set(true);
+                            state.set(to);
+                            publishing.set(false);
+                        }
+                    }) as Rc<dyn Fn(WindowState)>
+                };
+                (publish_state, Some(declared))
+            }
+        };
         window.on_resize({
             let publish = publish_frame.clone();
             let publish_state = publish_state.clone();
@@ -202,17 +545,16 @@ mod imp {
         });
         window.on_move(publish_frame);
 
-        keepalive.watch(&declaration.state, {
-            let window = window.clone();
-            move |context| {
-                applying_state.set(true);
-                apply_state(&window, *context.value());
-                applying_state.set(false);
-            }
-        });
         window.on_close({
             let publish = publish_state.clone();
-            move || publish(WindowState::Closed)
+            move || {
+                if let Some(declared) = declared_for_close.as_ref().and_then(Weak::upgrade)
+                    && let Some(old_host) = declared.take_open_host()
+                {
+                    enqueue_local(mtm, move |_| drop(old_host));
+                }
+                publish(WindowState::Closed);
+            }
         });
         if declaration.has_close_handler() {
             window.on_should_close(close_gate(declaration.handle()));
@@ -233,14 +575,14 @@ mod imp {
 
         // Size limits apply only while declared; an undeclared axis keeps
         // AppKit's defaults.
-        if let Some(min_size) = &declaration.min_size {
+        if let Some(min_size) = declaration.min_size() {
             window.set_content_min_size(into_kit_size(min_size.snapshot()));
             keepalive.watch(min_size, {
                 let window = window.clone();
                 move |context| window.set_content_min_size(into_kit_size(*context.value()))
             });
         }
-        if let Some(max_size) = &declaration.max_size {
+        if let Some(max_size) = declaration.max_size() {
             window.set_content_max_size(into_kit_size(max_size.snapshot()));
             keepalive.watch(max_size, {
                 let window = window.clone();
@@ -250,39 +592,36 @@ mod imp {
 
         // Level: where the window stacks relative to other applications'
         // windows — a change after the window is shown is re-applied.
-        wire_level(&window, &mut keepalive, &declaration.level);
+        wire_level(&window, &mut keepalive, declaration.level());
 
         // Attention: a write asks for the dock-icon bounce; the window
         // gaining focus settles the binding back to `None`.
-        wire_attention(&window, &mut keepalive, &declaration.attention, mtm);
+        wire_attention(&window, &mut keepalive, declaration.attention(), mtm);
 
         // Resize increments: the steps the content size moves in while the
         // user resizes.
-        wire_resize_increments(
-            &window,
-            &mut keepalive,
-            declaration.resize_increments.as_ref(),
-        );
+        wire_resize_increments(&window, &mut keepalive, declaration.resize_increments());
 
         // Style: the window started with the declared mask; every later
         // change is re-applied — `observeStyle`'s half of the port.
         wire_style(
             &window,
             &mut keepalive,
-            &declaration.style,
-            declaration.closable,
-            declaration.resizable,
+            declaration.style(),
+            declaration.is_closable(),
+            declaration.is_resizable(),
         );
 
         // Content: the declared tree becomes one leaf whose view fills the
         // host each layout pass, at the safe-area-aware frame `content_frame`
         // resolves.
-        let content = declaration.build_content();
-        let leaf = crate::dispatch::dispatcher(env)
-            .render(content, env, mtm)
-            .expect("window content must render: no handler or fallback claims it");
+        let mut window_env = env.clone();
+        window_env.insert(WindowFrameRateVotes::default());
+        let env = &window_env;
+        let leaf = (declaration.content())(env, mtm);
 
         let host = HostView::new(mtm, window.content_rect());
+        apply_appkit_color_space(&window, &host, declaration.color_space());
         host.add_subview(leaf.view());
         let leaf_view = cocoa_ui::view::retain_base(leaf.view());
         let leaf_content = leaf_view.clone();
@@ -292,6 +631,7 @@ mod imp {
         // First-paint marking happens on the leaf the fallback produced.
         crate::first_paint::mark(&leaf_view, env);
 
+        #[cfg(feature = "inspector")]
         crate::inspector::install(&host, env, &mut keepalive);
         host.set_layout_handler(move |host| {
             let host_view: &cocoa_ui::PlatformView = host;
@@ -332,11 +672,9 @@ mod imp {
         // The declared toolbar goes through the window's one `NSToolbar`:
         // each child becomes an `NSToolbarItem`, which is what gives it the
         // system's capsule, spacing and overflow.
-        if let Some(toolbar) = declaration.toolbar {
+        if let Some(toolbar) = toolbar {
             let toolbar_env = crate::toolbar_chrome::toolbar_environment(env);
-            let toolbar_leaf = crate::dispatch::dispatcher(env)
-                .render(toolbar, &toolbar_env, mtm)
-                .expect("window toolbar must render: no handler or fallback claims it");
+            let toolbar_leaf = toolbar(&toolbar_env, mtm);
             install_toolbar(
                 window.native(),
                 toolbar_leaf.view(),
@@ -352,7 +690,7 @@ mod imp {
         // `PresentedFrame` receipt turns the alpha up. No timer, no
         // force-reveal: a window that never presents simply never appears,
         // which is the failure the acceptance asks to see.
-        apply_state(&window, declaration.state.snapshot());
+        apply_state(&window, declaration.state().snapshot());
         // `alphaValue` is already 0 from construction — ordering in stays
         // invisible until the first presented frame says otherwise.
         // Ordering in builds the window's key-view loop from the geometry
@@ -381,7 +719,7 @@ mod imp {
         window.fade_in(0.12);
 
         WindowHost {
-            _window: window,
+            window,
             host,
             _keepalive: keepalive,
         }
@@ -471,7 +809,7 @@ mod imp {
     /// back on screen — the same post-teardown answer the winit hook's
     /// weak reference gives.
     pub fn wire_focus_requests(
-        declaration: &Window,
+        declaration: &waterui_backend_core::window::WindowParts<super::Root>,
         window: &Rc<cocoa_ui::appkit::Window>,
         mtm: MainThreadMarker,
     ) {
@@ -489,6 +827,67 @@ mod imp {
                 application.activate();
             }
         });
+    }
+
+    /// Applies `color_space` to `window` and its `host` view per `#2446`:
+    /// `Standard` / `WideGamut` configure `NSWindow.colorSpace` (`sRGB` /
+    /// `Display P3`) and clamp the host view's dynamic range to `Standard`;
+    /// `HighDynamicRange` tags the host view `DynamicRange::High` when the
+    /// screen's potential EDR headroom exceeds `1.0`.
+    fn apply_appkit_color_space(
+        window: &cocoa_ui::appkit::Window,
+        host: &cocoa_ui::PlatformView,
+        color_space: Option<WindowColorSpace>,
+    ) {
+        use cocoa_ui::dynamic_range::{DynamicRange, apply_to_view};
+
+        let Some(request) = color_space else {
+            return;
+        };
+        let p3 = window.screen_supports_display_p3();
+        let headroom = window.screen_potential_edr_headroom();
+        match request {
+            WindowColorSpace::Preferred(WindowColorRange::Standard)
+            | WindowColorSpace::Required(WindowColorRange::Standard) => {
+                window.set_srgb_color_space();
+                apply_to_view(DynamicRange::Standard, host);
+            }
+            WindowColorSpace::Preferred(WindowColorRange::WideGamut) => {
+                if p3 {
+                    window.set_display_p3_color_space();
+                } else {
+                    window.set_srgb_color_space();
+                }
+                apply_to_view(DynamicRange::Standard, host);
+            }
+            WindowColorSpace::Required(WindowColorRange::WideGamut) => {
+                assert!(
+                    p3,
+                    "unsatisfiable window color_space {request:?}: screen offers only Standard (sRGB)"
+                );
+                window.set_display_p3_color_space();
+                apply_to_view(DynamicRange::Standard, host);
+            }
+            WindowColorSpace::Preferred(WindowColorRange::HighDynamicRange) => {
+                if headroom > 1.0 {
+                    apply_to_view(DynamicRange::High, host);
+                } else {
+                    if p3 {
+                        window.set_display_p3_color_space();
+                    } else {
+                        window.set_srgb_color_space();
+                    }
+                    apply_to_view(DynamicRange::Standard, host);
+                }
+            }
+            WindowColorSpace::Required(WindowColorRange::HighDynamicRange) => {
+                assert!(
+                    headroom > 1.0,
+                    "unsatisfiable window color_space {request:?}: screen potential EDR headroom is {headroom} (<= 1.0, SDR only)"
+                );
+                apply_to_view(DynamicRange::High, host);
+            }
+        }
     }
 
     /// Applies `state` to the platform window — `applyState`'s switch.
@@ -693,9 +1092,9 @@ mod imp {
 
     fn apply_background(
         window: &cocoa_ui::appkit::Window,
-        color: waterui::graphics::color::WorkingColor,
+        color: waterui_graphics::color::WorkingColor,
     ) {
-        let srgb = waterui::graphics::color::working::to_srgb(color);
+        let srgb = waterui_graphics::color::working::to_srgb(color);
         let alpha = color.components[3];
         window.set_background_color(cocoa_ui::Rgba {
             red: f64::from(srgb.red),
@@ -738,7 +1137,7 @@ mod imp {
                 );
                 let layer = painted
                     .layer()
-                    .expect("a layer-backed view always answers `layer`");
+                    .expect("`setWantsLayer(true)` above made the view layer-backed");
                 // SAFETY: `layer` is the view's live backing layer; the `CGColor`
                 // `color.CGColor` produces outlives the call.
                 unsafe {
@@ -752,7 +1151,8 @@ mod imp {
     }
 
     fn mtm() -> MainThreadMarker {
-        MainThreadMarker::new().expect("window realization runs on the main thread")
+        MainThreadMarker::new()
+            .expect("the `WindowManager` is an `Rc` built on the main thread, so `show` runs on it")
     }
 }
 
@@ -763,12 +1163,19 @@ mod imp {
     use alloc::vec::Vec;
     use core::cell::{Cell, RefCell};
 
+    use super::RootWindow;
+    use super::WindowFrameRateVotes;
+    use cocoa_ui::objc2_ui_kit::{NSObjectUIAccessibility as _, UIView, UIWindow};
     use cocoa_ui::uikit::{
         ColorSchemeObservation, HostView, ViewController, WindowScene, window_root,
     };
-    use cocoa_ui::{MainThreadMarker, Retained};
-    use waterui::window::Window;
+    use cocoa_ui::{MainThreadMarker, Retained, view};
+    use nami::{Computed, Signal};
     use waterui_backend_core::Environment;
+    use waterui_backend_core::window::WindowState;
+    use waterui_controls::theme::color::Background;
+    use waterui_graphics::Color;
+    use waterui_graphics::color::WorkingColor;
 
     use crate::contract::KeepAlive;
     use crate::theme::ThemeSignals;
@@ -791,17 +1198,64 @@ mod imp {
         }
     }
 
-    #[cfg(feature = "gpu_surface")]
-    use objc2::rc::Weak;
+    /// What a scene window shows until its content has painted: an opaque
+    /// cover over the whole window in the theme background, the colour the
+    /// launch screen draws. The launch screen gives way to that colour and
+    /// it to the content, never to the black behind a window with nothing
+    /// painted. The default status bar style takes its glyph colour from
+    /// what lies beneath it, so a black interval left light glyphs over a
+    /// light header (water-rs/waterui#3608).
+    ///
+    /// The cover is the window's topmost subview, a sibling of the root
+    /// view rather than an ancestor of the content, so the content stays
+    /// visible to the GPU surfaces' visibility gate and presents its first
+    /// frames underneath. It is modal to accessibility, so no content is
+    /// reachable before it shows. Dropping the veil lifts it.
+    pub struct Veil {
+        view: Retained<UIView>,
+        _background: KeepAlive,
+    }
+
+    impl Veil {
+        /// Covers `window`, which must already be visible with its root view
+        /// installed, in `background` and every later value of it.
+        #[must_use]
+        pub fn cover(window: &UIWindow, background: &Computed<WorkingColor>) -> Self {
+            use objc2::MainThreadOnly as _;
+            let mtm = window.mtm();
+            let veil = UIView::new(mtm);
+            view::set_frame(&veil, view::bounds(window));
+            view::set_autoresizing_flexible_size(&veil);
+            veil.setAccessibilityViewIsModal(true, mtm);
+            let mut binding = KeepAlive::default();
+            let painted = veil.clone();
+            binding.bind(background, move |color| {
+                view::set_background_color(&painted, Some(&crate::theme::platform_color(&color)));
+            });
+            view::add_subview(window, &veil);
+            Self {
+                view: veil,
+                _background: binding,
+            }
+        }
+    }
+
+    impl Drop for Veil {
+        fn drop(&mut self) {
+            view::remove_from_superview(&self.view);
+        }
+    }
 
     /// A scene connected before its declaration landed: `UIKit` asks for a
-    /// window eagerly at connection, so the platform objects exist already
-    /// and the content arrives when [`declare`] runs.
+    /// window eagerly at connection, so the platform objects exist already,
+    /// shown under their [`Veil`], and the content arrives when [`declare`]
+    /// runs.
     pub struct Pending {
         pub session_id: String,
-        pub window: Retained<cocoa_ui::objc2_ui_kit::UIWindow>,
+        pub window: Retained<UIWindow>,
         pub controller: Retained<ViewController>,
         pub observation: ColorSchemeObservation,
+        pub veil: Veil,
     }
 
     /// All declarations, observations and scene content belonging to one mount.
@@ -809,13 +1263,14 @@ mod imp {
     pub struct Scenes {
         hosts: RefCell<std::collections::BTreeMap<String, WindowHost>>,
         pending: RefCell<VecDeque<Pending>>,
-        declared: RefCell<Vec<Rc<Window>>>,
+        declared: RefCell<Vec<Rc<RootWindow>>>,
+        dormant_watches: RefCell<Vec<KeepAlive>>,
         claimed: Cell<usize>,
         env: RefCell<Option<Environment>>,
     }
 
     impl Scenes {
-        fn claim(&self) -> Option<Rc<Window>> {
+        fn claim(&self) -> Option<Rc<RootWindow>> {
             let declared = self.declared.borrow();
             if declared.is_empty() {
                 return None;
@@ -835,7 +1290,7 @@ mod imp {
                     .env
                     .borrow()
                     .clone()
-                    .expect("declared scenes have an environment");
+                    .expect("`declare` stores the environment before it declares any scene");
                 let id = pending.session_id.clone();
                 let host = realize(&declaration, pending, &env, mtm);
                 self.hosts.borrow_mut().insert(id, host);
@@ -855,29 +1310,30 @@ mod imp {
     fn scene_id(window: &cocoa_ui::objc2_ui_kit::UIWindow) -> String {
         window
             .windowScene()
-            .expect("a scene window has its scene")
+            .expect("every window here is created from the scene being connected")
             .session()
             .persistentIdentifier()
             .to_string()
     }
 
-    /// Installs the `WindowManager` service: `Window::show` resolves the
-    /// service, and invoking it on a surface with no multi-window support
-    /// fails the way the Swift implementation did.
-    pub fn install_manager(env: &mut Environment) {
-        env.insert(waterui::window::WindowManager::new(|_| {
-            panic!("WaterUI multi-window is unsupported on iOS");
-        }));
+    /// Reports that opening a secondary window at run time is unsupported on
+    /// iOS.
+    pub fn show_unsupported_on_ios() {
+        waterui_core::contract_violation!(
+            "WaterUI multi-window is unsupported on iOS; the window is not shown"
+        );
     }
 
     /// Connects `scene`: the platform window must exist at connection time,
-    /// so it is built eagerly — with an empty root — and its declaration
-    /// fills it; with no declarations landed yet, the scene queues in
-    /// its owner's pending list until [`declare`] runs.
+    /// so it is built eagerly — with an empty root under a [`Veil`] in
+    /// `background`, the theme background — and its declaration fills it;
+    /// with no declarations landed yet, the scene queues in its owner's
+    /// pending list until [`declare`] runs.
     pub fn connect(
         scenes: &Scenes,
         scene: &WindowScene,
         theme: Rc<ThemeSignals>,
+        background: &Computed<WorkingColor>,
         _mtm: MainThreadMarker,
     ) -> cocoa_ui::uikit::Window {
         let mtm = scene.main_thread();
@@ -893,12 +1349,14 @@ mod imp {
         });
 
         let native_window = cocoa_ui::uikit::window_of(controller.host_view())
-            .expect("a visible root controller belongs to its scene window");
+            .expect("the controller was made the root of the visible window just above");
+        let veil = Veil::cover(&native_window, background);
         let pending = Pending {
             session_id: scene_id(&native_window),
             window: native_window,
             controller,
             observation,
+            veil,
         };
         scenes.receive(pending, mtm);
         window
@@ -909,24 +1367,25 @@ mod imp {
         scenes: &Scenes,
         scene: &cocoa_ui::objc2_ui_kit::UIWindowScene,
         mtm: MainThreadMarker,
-    ) -> Retained<cocoa_ui::objc2_ui_kit::UIWindow> {
+    ) -> Retained<UIWindow> {
         use objc2::MainThreadOnly;
-        let window = cocoa_ui::objc2_ui_kit::UIWindow::initWithWindowScene(
-            cocoa_ui::objc2_ui_kit::UIWindow::alloc(mtm),
-            scene,
-        );
+        let window = UIWindow::initWithWindowScene(UIWindow::alloc(mtm), scene);
         let controller = ViewController::new(mtm, window_root(mtm));
         window.setRootViewController(Some(&controller));
-        let mut env = scenes
-            .env
-            .borrow()
-            .clone()
-            .expect("an embedded mount has declared its windows");
+        let mut env = scenes.env.borrow().clone().expect(
+            "`mount` declares its windows before it returns the scene id the host connects by",
+        );
         let theme = Rc::new(crate::theme::install(&mut env, controller.color_scheme()));
         let observation =
             controller.observe_color_scheme(move |scheme| crate::theme::refresh(&theme, scheme));
+        // The window shows as `connect` shows it, under its veil, and the
+        // content fills it the way a late declaration fills a shown scene.
+        window.makeKeyAndVisible();
+        let veil = Veil::cover(&window, &Color::new(Background).resolve(&env));
         // Scene-local appearance overlays the mount's resources and services.
-        let declaration = scenes.claim().expect("an embedded app has a root window");
+        let declaration = scenes
+            .claim()
+            .expect("`mount` declares at least the root window before the host connects a scene");
         let session_id = scene.session().persistentIdentifier().to_string();
         let host = realize(
             &declaration,
@@ -935,12 +1394,12 @@ mod imp {
                 window: window.clone(),
                 controller,
                 observation,
+                veil,
             },
             &env,
             mtm,
         );
         scenes.hosts.borrow_mut().insert(session_id, host);
-        window.makeKeyAndVisible();
         window
     }
 
@@ -951,13 +1410,29 @@ mod imp {
     /// `connect` realizes declarations under the same env.
     pub fn declare(
         scenes: &Scenes,
-        windows: Vec<Window>,
+        windows: Vec<RootWindow>,
         env: &Environment,
         claimed: usize,
         mtm: MainThreadMarker,
     ) {
         *scenes.env.borrow_mut() = Some(env.clone());
-        *scenes.declared.borrow_mut() = windows.into_iter().map(Rc::new).collect();
+        let mut open = Vec::new();
+        let mut dormant_watches = Vec::new();
+        for window in windows {
+            if window.state().snapshot() == WindowState::Closed {
+                let mut watch = KeepAlive::default();
+                watch.watch(window.state(), |ctx| {
+                    if *ctx.value() != WindowState::Closed {
+                        show_unsupported_on_ios();
+                    }
+                });
+                dormant_watches.push(watch);
+            } else {
+                open.push(Rc::new(window));
+            }
+        }
+        *scenes.declared.borrow_mut() = open;
+        *scenes.dormant_watches.borrow_mut() = dormant_watches;
         scenes.claimed.set(claimed);
         loop {
             let pending = scenes.pending.borrow_mut().pop_front();
@@ -1023,11 +1498,53 @@ mod imp {
         });
     }
 
+    fn apply_uikit_presentation(declaration: &RootWindow, headroom: f64, host: &HostView) {
+        use cocoa_ui::dynamic_range::{DynamicRange, apply_to_view};
+        use waterui_backend_core::window::{PresentMode, WindowColorRange, WindowColorSpace};
+
+        assert_eq!(
+            declaration.present_mode(),
+            PresentMode::DisplaySynchronized,
+            "unsatisfiable window present_mode {:?}: UIKit Core Animation offers only DisplaySynchronized",
+            declaration.present_mode()
+        );
+        let Some(request) = declaration.color_space() else {
+            return;
+        };
+        match request {
+            WindowColorSpace::Preferred(
+                WindowColorRange::Standard | WindowColorRange::WideGamut,
+            )
+            | WindowColorSpace::Required(
+                WindowColorRange::Standard | WindowColorRange::WideGamut,
+            ) => {
+                apply_to_view(DynamicRange::Standard, host);
+            }
+            WindowColorSpace::Preferred(WindowColorRange::HighDynamicRange) => {
+                apply_to_view(
+                    if headroom > 1.0 {
+                        DynamicRange::High
+                    } else {
+                        DynamicRange::Standard
+                    },
+                    host,
+                );
+            }
+            WindowColorSpace::Required(WindowColorRange::HighDynamicRange) => {
+                assert!(
+                    headroom > 1.0,
+                    "unsatisfiable window color_space {request:?}: screen potential EDR headroom is {headroom} (<= 1.0)"
+                );
+                apply_to_view(DynamicRange::High, host);
+            }
+        }
+    }
+
     /// Fills a connected scene's window with `declaration`'s content: the
     /// tree becomes one leaf laid out inside the controller's host view, at
     /// the safe-area-aware frame `content_frame` resolves.
     pub fn realize(
-        declaration: &Window,
+        declaration: &RootWindow,
         pending: Pending,
         env: &Environment,
         mtm: MainThreadMarker,
@@ -1046,6 +1563,11 @@ mod imp {
             }
         });
         let host: Retained<HostView> = Retained::from(pending.controller.host_view());
+        let headroom = pending
+            .window
+            .windowScene()
+            .map_or(1.0, |scene| scene.screen().potentialEDRHeadroom());
+        apply_uikit_presentation(declaration, headroom, &host);
 
         // Background: the framework resolves the reactive background to a
         // colour — the theme background for opaque, the declared colour
@@ -1060,10 +1582,10 @@ mod imp {
             mtm,
         );
 
-        let content = declaration.build_content();
-        let leaf = crate::dispatch::dispatcher(env)
-            .render(content, env, mtm)
-            .expect("window content must render: no handler or fallback claims it");
+        let mut window_env = env.clone();
+        window_env.insert(WindowFrameRateVotes::default());
+        let env = &window_env;
+        let leaf = (declaration.content())(env, mtm);
         let leaf_view = cocoa_ui::view::retain_base(leaf.view());
         #[cfg(feature = "gpu_surface")]
         let reveal_view = leaf_view.clone();
@@ -1071,6 +1593,7 @@ mod imp {
         // The root host places the content before the content joins the live
         // window and before any of its controllers is adopted
         // (water-rs/waterui#3744).
+        #[cfg(feature = "inspector")]
         crate::inspector::install(&host, env, &mut keepalive);
         crate::embedding::place_then_join(
             &host,
@@ -1108,24 +1631,18 @@ mod imp {
 
         crate::first_paint::mark(&leaf_view, env);
 
-        // Reveal: the scene's window orders in at `alpha` 0 — still onscreen
-        // to UIKit, still effectively visible to the presenter — and the
-        // first `PresentedFrame` receipt restores it. The probe-validated
-        // mechanism: alpha before `makeKeyAndVisible`, no timer, no
-        // force-reveal.
+        // Reveal: the veil lifts once every GPU surface in the content has
+        // presented its first frame, so none shows before it has painted.
+        // The task is owned by the scene `KeepAlive`: dropping the scene
+        // cancels it and drops the veil with it.
+        let veil = pending.veil;
         #[cfg(feature = "gpu_surface")]
-        {
-            pending.window.setAlpha(0.0);
-            // Owned by the scene `KeepAlive` (drop cancels); the window edge
-            // is weak for the same reason as the macOS reveal.
-            let window = Weak::from_retained(&pending.window);
-            keepalive.keep(executor_core::spawn_local(async move {
-                crate::components::gpu_surface::wait_for_first_frames(&reveal_view).await;
-                if let Some(window) = window.load() {
-                    window.setAlpha(1.0);
-                }
-            }));
-        }
+        keepalive.keep(executor_core::spawn_local(async move {
+            crate::components::gpu_surface::wait_for_first_frames(&reveal_view).await;
+            drop(veil);
+        }));
+        #[cfg(not(feature = "gpu_surface"))]
+        drop(veil);
 
         keepalive.keep(leaf);
         keepalive.keep(pending.observation);
@@ -1153,7 +1670,7 @@ mod imp {
     pub fn bind_background(
         keepalive: &mut KeepAlive,
         host: &cocoa_ui::PlatformView,
-        resolved: &waterui::reactive::Computed<waterui::window::ResolvedWindowBackground>,
+        resolved: &nami::Computed<waterui_backend_core::window::ResolvedWindowBackground>,
         env: &Environment,
         mtm: MainThreadMarker,
     ) {
@@ -1171,15 +1688,14 @@ mod imp {
     }
 }
 
-#[cfg(target_os = "ios")]
-pub use imp::bind_background;
-pub use imp::install_manager;
+#[cfg(all(target_os = "macos", feature = "native-test"))]
+pub use imp::realize;
 #[cfg(all(target_os = "ios", feature = "native-test"))]
-pub use imp::{Pending, WindowHost, realize};
+pub use imp::{Pending, Veil, WindowHost, realize};
 #[cfg(target_os = "ios")]
-pub use imp::{Scenes, connect, connect_embedded, declare};
+pub use imp::{Scenes, bind_background, connect, connect_embedded, declare};
 #[cfg(target_os = "macos")]
-pub use imp::{bind_background, close_all, realize, track};
+pub use imp::{bind_background, close_all, declare_embedded, declare_root};
 
 /// A waterui layout rect, as the kit sees it.
 #[cfg(target_os = "macos")]
@@ -1215,5 +1731,23 @@ fn into_kit_size(size: WSize) -> Size {
     Size {
         width: f64::from(size.width),
         height: f64::from(size.height),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::root_window;
+    use waterui_backend_core::window::Window;
+    use waterui_controls::Divider;
+    use waterui_core::Environment;
+
+    #[test]
+    fn root_window_preserves_absent_and_present_toolbars() {
+        let env = Environment::new();
+        let plain = root_window(Window::new("Plain", || ()), &env);
+        assert!(plain.toolbar().is_none());
+
+        let with_toolbar = root_window(Window::new("Toolbar", || ()).toolbar(Divider), &env);
+        assert!(with_toolbar.toolbar().is_some());
     }
 }

@@ -4,7 +4,8 @@
 //! for clipping views and as filled views.
 //!
 //! Filled shapes are emitted as native `ResolvedShape` raw views so each backend
-//! renders paths with its own 2D engine. Morphing shapes stay GPU-backed.
+//! renders paths with its own 2D engine. Morphing shapes interpolate the
+//! built-in shapes' parameters and draw the resulting path through Canvas.
 //!
 //! # Example
 //!
@@ -21,38 +22,32 @@
 
 extern crate alloc;
 
-use core::f32::consts::{FRAC_PI_2, PI, TAU};
-#[cfg(feature = "gpu")]
-use core::fmt;
-use core::time::Duration;
-#[cfg(feature = "gpu")]
-use num_traits::ToPrimitive;
+use core::marker::PhantomData;
 
-use nami::{Computed, SignalExt as _, signal::IntoComputed};
-#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-use std::time::Instant;
-#[cfg(feature = "gpu")]
-use waterui_core::Binding;
-use waterui_core::{Environment, View, easing::EasingCurve, metadata::MetadataKey};
-#[cfg(feature = "gpu")]
-use waterui_graphics::ShaderSource;
-use waterui_graphics::color::Color;
-#[cfg(feature = "gpu")]
-use waterui_graphics::draw::kurbo::Rect;
-#[cfg(feature = "gpu")]
-use waterui_graphics::draw::{Draw as _, Recorder, ShaderId, ShaderPaint};
-#[cfg(feature = "gpu")]
-use waterui_graphics::scene_view::{SceneContent, SceneInvalidator, SceneView};
-#[cfg(feature = "gpu")]
-use waterui_graphics::{RecordingResources, Registered, WorkingColor};
-#[cfg(all(feature = "gpu", target_arch = "wasm32"))]
-use web_time::Instant;
+use nami::{Computed, SignalExt};
+pub use waterui_animation::Angle;
+use waterui_core::{Environment, View, metadata::MetadataKey};
+pub use waterui_graphics::{ColorPaint, DirectPaint, GradientPaint, IntoPaint, Paint};
+use waterui_signal::IntoSignalF32;
 
-/// The morph fragment, written against the engine's shader-paint prelude:
-/// `uniforms.resolution` sizes the target, `params` carries the uniform list
-/// the content records.
-#[cfg(feature = "gpu")]
-const MORPH_FRAGMENT: &str = include_str!("shaders/morph.wgsl");
+pub mod background;
+pub mod border;
+pub mod filter;
+pub mod floating;
+pub mod mask;
+mod morph;
+pub mod style;
+
+pub use background::{
+    ColorSignalBackground, Glass, GlassBackground, GlassStyle, IntoBackground, Material,
+    MaterialBackground, MaterialGroup, ViewBackground,
+};
+pub use border::Border;
+pub use filter::Opacity;
+pub use floating::Floating;
+pub use mask::{Mask, MaskView};
+pub use morph::MorphShape;
+pub use style::{Anchor, Offset, Rotation, Scale, Shadow, Vector};
 
 // ============================================================================
 // PathCommand - The primitive operations for drawing paths
@@ -122,10 +117,10 @@ pub enum PathCommand {
         rx: f32,
         /// Radius y (normalized, relative to height)
         ry: f32,
-        /// Start angle in radians
-        start: f32,
-        /// Sweep angle in radians (positive = clockwise)
-        sweep: f32,
+        /// Start angle
+        start: Angle,
+        /// Sweep angle (positive = clockwise)
+        sweep: Angle,
     },
 
     /// Close the current subpath by drawing a line to the start.
@@ -133,7 +128,7 @@ pub enum PathCommand {
 }
 
 #[inline]
-const fn clamp_radius(value: f32) -> f32 {
+const fn sanitize_fraction(value: f32) -> f32 {
     if value.is_finite() {
         value.clamp(0.0, 0.5)
     } else {
@@ -141,42 +136,254 @@ const fn clamp_radius(value: f32) -> f32 {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct CornerRadii {
-    top_left: f32,
-    top_right: f32,
-    bottom_right: f32,
-    bottom_left: f32,
+#[inline]
+const fn sanitize_points(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CornerRadiusKind {
+    Points(f32),
+    Fraction(f32),
+}
+
+/// A corner radius for a [`RoundedRectangle`].
+///
+/// An `f32` converts to [`CornerRadius::points`]; use [`CornerRadius::fraction`]
+/// when the radius should scale as a fraction of the shape's shorter side.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CornerRadius {
+    kind: CornerRadiusKind,
+}
+
+impl CornerRadius {
+    /// Creates a corner radius in logical points.
+    ///
+    /// Negative or non-finite values sanitize to `0.0`. When resolved against
+    /// bounds, the radius clamps to half the shape's shorter side.
+    #[must_use]
+    pub const fn points(points: f32) -> Self {
+        Self {
+            kind: CornerRadiusKind::Points(sanitize_points(points)),
+        }
+    }
+
+    /// Creates a normalized corner radius as a fraction of the shorter side.
+    ///
+    /// Clamped to `0.0..=0.5`, where `0.5` is fully rounded (capsule caps);
+    /// non-finite values sanitize to `0.0`.
+    #[must_use]
+    pub const fn fraction(fraction: f32) -> Self {
+        Self {
+            kind: CornerRadiusKind::Fraction(sanitize_fraction(fraction)),
+        }
+    }
+
+    /// Resolves this radius to logical points against a shape's `shorter_side`.
+    ///
+    /// Both point and fraction radii clamp to `shorter_side / 2.0`.
+    #[must_use]
+    pub const fn resolve(self, shorter_side: f32) -> f32 {
+        let side = sanitize_points(shorter_side);
+        let limit = side / 2.0;
+        match self.kind {
+            CornerRadiusKind::Points(points) => points.min(limit),
+            CornerRadiusKind::Fraction(fraction) => (fraction * side).min(limit),
+        }
+    }
+
+    /// Returns the radius in logical points if this corner uses point units.
+    #[must_use]
+    pub const fn as_points(self) -> Option<f32> {
+        match self.kind {
+            CornerRadiusKind::Points(points) => Some(points),
+            CornerRadiusKind::Fraction(_) => None,
+        }
+    }
+
+    /// Returns the normalized fraction if this corner uses fractional units.
+    #[must_use]
+    pub const fn as_fraction(self) -> Option<f32> {
+        match self.kind {
+            CornerRadiusKind::Points(_) => None,
+            CornerRadiusKind::Fraction(fraction) => Some(fraction),
+        }
+    }
+
+    #[inline]
+    const fn equals(self, other: Self) -> bool {
+        match (self.kind, other.kind) {
+            (CornerRadiusKind::Points(a), CornerRadiusKind::Points(b))
+            | (CornerRadiusKind::Fraction(a), CornerRadiusKind::Fraction(b)) => {
+                a.to_bits() == b.to_bits()
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    const fn unit_space(self) -> f32 {
+        match self.kind {
+            CornerRadiusKind::Points(points) => sanitize_fraction(points),
+            CornerRadiusKind::Fraction(fraction) => fraction,
+        }
+    }
+}
+
+impl Default for CornerRadius {
+    fn default() -> Self {
+        Self::points(0.0)
+    }
+}
+
+impl From<f32> for CornerRadius {
+    fn from(points: f32) -> Self {
+        Self::points(points)
+    }
+}
+
+/// Per-corner radii for a [`RoundedRectangle`].
+///
+/// Corners are ordered `(top_leading, top_trailing, bottom_leading, bottom_trailing)`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CornerRadii {
+    top_leading: CornerRadius,
+    top_trailing: CornerRadius,
+    bottom_leading: CornerRadius,
+    bottom_trailing: CornerRadius,
 }
 
 impl CornerRadii {
+    /// Creates per-corner radii from values convertible to [`CornerRadius`].
+    #[must_use]
+    pub fn new(
+        top_leading: impl Into<CornerRadius>,
+        top_trailing: impl Into<CornerRadius>,
+        bottom_leading: impl Into<CornerRadius>,
+        bottom_trailing: impl Into<CornerRadius>,
+    ) -> Self {
+        Self {
+            top_leading: top_leading.into(),
+            top_trailing: top_trailing.into(),
+            bottom_leading: bottom_leading.into(),
+            bottom_trailing: bottom_trailing.into(),
+        }
+    }
+
+    /// `const` constructor from explicit [`CornerRadius`] values.
+    #[must_use]
+    pub const fn from_corners(
+        top_leading: CornerRadius,
+        top_trailing: CornerRadius,
+        bottom_leading: CornerRadius,
+        bottom_trailing: CornerRadius,
+    ) -> Self {
+        Self {
+            top_leading,
+            top_trailing,
+            bottom_leading,
+            bottom_trailing,
+        }
+    }
+
+    /// Creates uniform radii across all four corners.
+    #[must_use]
+    pub const fn uniform(radius: CornerRadius) -> Self {
+        Self {
+            top_leading: radius,
+            top_trailing: radius,
+            bottom_leading: radius,
+            bottom_trailing: radius,
+        }
+    }
+
+    /// Top-leading corner radius.
+    #[must_use]
+    pub const fn top_leading(&self) -> CornerRadius {
+        self.top_leading
+    }
+
+    /// Top-trailing corner radius.
+    #[must_use]
+    pub const fn top_trailing(&self) -> CornerRadius {
+        self.top_trailing
+    }
+
+    /// Bottom-leading corner radius.
+    #[must_use]
+    pub const fn bottom_leading(&self) -> CornerRadius {
+        self.bottom_leading
+    }
+
+    /// Bottom-trailing corner radius.
+    #[must_use]
+    pub const fn bottom_trailing(&self) -> CornerRadius {
+        self.bottom_trailing
+    }
+
+    /// Returns the single radius if all four corners have identical values and units.
+    #[must_use]
+    pub const fn as_uniform(&self) -> Option<CornerRadius> {
+        if self.top_leading.equals(self.top_trailing)
+            && self.top_leading.equals(self.bottom_leading)
+            && self.top_leading.equals(self.bottom_trailing)
+        {
+            Some(self.top_leading)
+        } else {
+            None
+        }
+    }
+
+    /// Resolves all four corners to logical points in clockwise order:
+    /// `[top_leading, top_trailing, bottom_trailing, bottom_leading]`.
+    #[must_use]
+    pub const fn resolve_clockwise(self, shorter_side: f32) -> [f32; 4] {
+        [
+            self.top_leading.resolve(shorter_side),
+            self.top_trailing.resolve(shorter_side),
+            self.bottom_trailing.resolve(shorter_side),
+            self.bottom_leading.resolve(shorter_side),
+        ]
+    }
+
+    /// Unit-space `[tl, tr, br, bl]` radii normalized against overlap.
     #[inline]
-    fn sanitized(mut self) -> Self {
-        self.top_left = clamp_radius(self.top_left);
-        self.top_right = clamp_radius(self.top_right);
-        self.bottom_right = clamp_radius(self.bottom_right);
-        self.bottom_left = clamp_radius(self.bottom_left);
+    fn unit_space_clockwise(self) -> [f32; 4] {
+        let mut tl = self.top_leading.unit_space();
+        let mut tr = self.top_trailing.unit_space();
+        let mut br = self.bottom_trailing.unit_space();
+        let mut bl = self.bottom_leading.unit_space();
 
         // Prevent overlapping corner arcs (same behavior as CSS border-radius normalization).
         let mut scale = 1.0f32;
-        let pairs = [
-            self.top_left + self.top_right,
-            self.bottom_left + self.bottom_right,
-            self.top_left + self.bottom_left,
-            self.top_right + self.bottom_right,
-        ];
-        for sum in pairs {
+        for sum in [tl + tr, bl + br, tl + bl, tr + br] {
             if sum > 1.0 {
                 scale = scale.min(1.0 / sum);
             }
         }
         if scale < 1.0 {
-            self.top_left *= scale;
-            self.top_right *= scale;
-            self.bottom_right *= scale;
-            self.bottom_left *= scale;
+            tl *= scale;
+            tr *= scale;
+            br *= scale;
+            bl *= scale;
         }
-        self
+        [tl, tr, br, bl]
+    }
+}
+
+impl From<CornerRadius> for CornerRadii {
+    fn from(radius: CornerRadius) -> Self {
+        Self::uniform(radius)
+    }
+}
+
+impl From<f32> for CornerRadii {
+    fn from(points: f32) -> Self {
+        Self::uniform(CornerRadius::points(points))
     }
 }
 
@@ -224,8 +431,8 @@ impl Shape for Circle {
             cy: 0.5,
             rx: 0.5,
             ry: 0.5,
-            start: 0.0,
-            sweep: TAU,
+            start: Angle::ZERO,
+            sweep: Angle::FULL,
         }]
     }
 
@@ -247,8 +454,8 @@ impl Shape for Ellipse {
             cy: 0.5,
             rx: 0.5,
             ry: 0.5,
-            start: 0.0,
-            sweep: TAU,
+            start: Angle::ZERO,
+            sweep: Angle::FULL,
         }]
     }
 
@@ -278,16 +485,16 @@ impl Shape for Capsule {
                 cy: 0.5,
                 rx: 0.5,
                 ry: 0.5,
-                start: -FRAC_PI_2,
-                sweep: PI,
+                start: -Angle::QUARTER,
+                sweep: Angle::HALF,
             },
             PathCommand::Arc {
                 cx: 0.5,
                 cy: 0.5,
                 rx: 0.5,
                 ry: 0.5,
-                start: FRAC_PI_2,
-                sweep: PI,
+                start: Angle::QUARTER,
+                sweep: Angle::HALF,
             },
             PathCommand::Close,
         ]
@@ -298,179 +505,51 @@ impl Shape for Capsule {
     }
 }
 
-/// A rectangle with uniform corner radius.
-#[derive(Debug, Clone, Copy)]
+/// A rectangle with rounded corners.
+///
+/// Accepts a radius in logical points (`RoundedRectangle::new(12.0)`), a
+/// [`CornerRadius`] (`CornerRadius::fraction(0.1)`), or per-corner
+/// [`CornerRadii`]. Reach for [`Capsule`] when the intent is "fully rounded
+/// at whatever size this ends up".
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[non_exhaustive]
 pub struct RoundedRectangle {
-    /// Corner radius (normalized, 0.0-0.5 range).
-    corner_radius: f32,
+    radii: CornerRadii,
 }
 
 impl RoundedRectangle {
-    /// Corner radius (normalized, 0.0-0.5 range).
+    /// Creates a rounded rectangle from a uniform radius in points (`f32`), a
+    /// [`CornerRadius`], or per-corner [`CornerRadii`].
     #[must_use]
-    pub const fn corner_radius(&self) -> f32 {
-        self.corner_radius
+    pub fn new(radii: impl Into<CornerRadii>) -> Self {
+        Self {
+            radii: radii.into(),
+        }
     }
-}
 
-impl RoundedRectangle {
-    /// Creates a new rounded rectangle with the given corner radius.
-    ///
-    /// The radius is **normalized**, not a length: it is a fraction of the
-    /// shape's shorter side, so `0.5` is fully rounded and anything above that
-    /// saturates there. Passing a point value (`28.0` for a 56pt-tall row)
-    /// therefore lands on `0.5` rather than failing, which is only what was
-    /// intended when the shape happens to be that tall.
-    ///
-    /// Reach for [`Capsule`] when the intent is "fully rounded at whatever size
-    /// this ends up": it says so directly and cannot drift as the shape resizes.
+    /// `const` constructor from explicit [`CornerRadii`].
     #[must_use]
-    pub const fn new(corner_radius: f32) -> Self {
-        Self { corner_radius }
+    pub const fn from_radii(radii: CornerRadii) -> Self {
+        Self { radii }
+    }
+
+    /// Returns the corner radii configuration.
+    #[must_use]
+    pub const fn radii(&self) -> CornerRadii {
+        self.radii
     }
 }
 
 impl Shape for RoundedRectangle {
     type Iter = [PathCommand; 10];
 
+    /// Unit-space path commands.
+    ///
+    /// Point radii cannot be expressed exactly in normalized coordinates without
+    /// knowing the bounds; backends must render this shape from
+    /// [`ShapeKind::RoundedRect`], not from these commands.
     fn path(&self) -> Self::Iter {
-        let r = CornerRadii {
-            top_left: self.corner_radius,
-            top_right: self.corner_radius,
-            bottom_right: self.corner_radius,
-            bottom_left: self.corner_radius,
-        }
-        .sanitized()
-        .top_left;
-        [
-            PathCommand::MoveTo { x: r, y: 0.0 },
-            PathCommand::LineTo { x: 1.0 - r, y: 0.0 },
-            PathCommand::Arc {
-                cx: 1.0 - r,
-                cy: r,
-                rx: r,
-                ry: r,
-                start: -FRAC_PI_2,
-                sweep: FRAC_PI_2,
-            },
-            PathCommand::LineTo { x: 1.0, y: 1.0 - r },
-            PathCommand::Arc {
-                cx: 1.0 - r,
-                cy: 1.0 - r,
-                rx: r,
-                ry: r,
-                start: 0.0,
-                sweep: FRAC_PI_2,
-            },
-            PathCommand::LineTo { x: r, y: 1.0 },
-            PathCommand::Arc {
-                cx: r,
-                cy: 1.0 - r,
-                rx: r,
-                ry: r,
-                start: FRAC_PI_2,
-                sweep: FRAC_PI_2,
-            },
-            PathCommand::LineTo { x: 0.0, y: r },
-            PathCommand::Arc {
-                cx: r,
-                cy: r,
-                rx: r,
-                ry: r,
-                start: PI,
-                sweep: FRAC_PI_2,
-            },
-            PathCommand::Close,
-        ]
-    }
-
-    fn shape_kind(&self) -> ShapeKind {
-        let r = CornerRadii {
-            top_left: self.corner_radius,
-            top_right: self.corner_radius,
-            bottom_right: self.corner_radius,
-            bottom_left: self.corner_radius,
-        }
-        .sanitized()
-        .top_left;
-        ShapeKind::RoundedRect { corner_radius: r }
-    }
-}
-
-/// A rectangle with independent corner radii.
-#[derive(Debug, Clone, Copy)]
-#[non_exhaustive]
-pub struct UnevenRoundedRectangle {
-    /// Top-leading corner radius (normalized).
-    top_leading: f32,
-    /// Top-trailing corner radius (normalized).
-    top_trailing: f32,
-    /// Bottom-leading corner radius (normalized).
-    bottom_leading: f32,
-    /// Bottom-trailing corner radius (normalized).
-    bottom_trailing: f32,
-}
-
-impl UnevenRoundedRectangle {
-    /// Top-leading corner radius (normalized).
-    #[must_use]
-    pub const fn top_leading(&self) -> f32 {
-        self.top_leading
-    }
-
-    /// Top-trailing corner radius (normalized).
-    #[must_use]
-    pub const fn top_trailing(&self) -> f32 {
-        self.top_trailing
-    }
-
-    /// Bottom-leading corner radius (normalized).
-    #[must_use]
-    pub const fn bottom_leading(&self) -> f32 {
-        self.bottom_leading
-    }
-
-    /// Bottom-trailing corner radius (normalized).
-    #[must_use]
-    pub const fn bottom_trailing(&self) -> f32 {
-        self.bottom_trailing
-    }
-}
-
-impl UnevenRoundedRectangle {
-    /// Creates a new uneven rounded rectangle with independent corner radii.
-    #[must_use]
-    pub const fn new(
-        top_leading: f32,
-        top_trailing: f32,
-        bottom_leading: f32,
-        bottom_trailing: f32,
-    ) -> Self {
-        Self {
-            top_leading,
-            top_trailing,
-            bottom_leading,
-            bottom_trailing,
-        }
-    }
-}
-
-impl Shape for UnevenRoundedRectangle {
-    type Iter = [PathCommand; 10];
-
-    fn path(&self) -> Self::Iter {
-        let corners = CornerRadii {
-            top_left: self.top_leading,
-            top_right: self.top_trailing,
-            bottom_right: self.bottom_trailing,
-            bottom_left: self.bottom_leading,
-        }
-        .sanitized();
-        let tl = corners.top_left;
-        let tr = corners.top_right;
-        let bl = corners.bottom_left;
-        let br = corners.bottom_right;
+        let [tl, tr, br, bl] = self.radii.unit_space_clockwise();
         [
             PathCommand::MoveTo { x: tl, y: 0.0 },
             PathCommand::LineTo {
@@ -482,8 +561,8 @@ impl Shape for UnevenRoundedRectangle {
                 cy: tr,
                 rx: tr,
                 ry: tr,
-                start: -FRAC_PI_2,
-                sweep: FRAC_PI_2,
+                start: -Angle::QUARTER,
+                sweep: Angle::QUARTER,
             },
             PathCommand::LineTo {
                 x: 1.0,
@@ -494,8 +573,8 @@ impl Shape for UnevenRoundedRectangle {
                 cy: 1.0 - br,
                 rx: br,
                 ry: br,
-                start: 0.0,
-                sweep: FRAC_PI_2,
+                start: Angle::ZERO,
+                sweep: Angle::QUARTER,
             },
             PathCommand::LineTo { x: bl, y: 1.0 },
             PathCommand::Arc {
@@ -503,8 +582,8 @@ impl Shape for UnevenRoundedRectangle {
                 cy: 1.0 - bl,
                 rx: bl,
                 ry: bl,
-                start: FRAC_PI_2,
-                sweep: FRAC_PI_2,
+                start: Angle::QUARTER,
+                sweep: Angle::QUARTER,
             },
             PathCommand::LineTo { x: 0.0, y: tl },
             PathCommand::Arc {
@@ -512,184 +591,15 @@ impl Shape for UnevenRoundedRectangle {
                 cy: tl,
                 rx: tl,
                 ry: tl,
-                start: PI,
-                sweep: FRAC_PI_2,
+                start: Angle::HALF,
+                sweep: Angle::QUARTER,
             },
             PathCommand::Close,
         ]
     }
 
     fn shape_kind(&self) -> ShapeKind {
-        let corners = CornerRadii {
-            top_left: self.top_leading,
-            top_right: self.top_trailing,
-            bottom_right: self.bottom_trailing,
-            bottom_left: self.bottom_leading,
-        }
-        .sanitized();
-        ShapeKind::UnevenRoundedRect {
-            top_left: corners.top_left,
-            top_right: corners.top_right,
-            bottom_left: corners.bottom_left,
-            bottom_right: corners.bottom_right,
-        }
-    }
-}
-
-/// A rectangle with a uniform corner radius in logical points.
-///
-/// [`RoundedRectangle`] expresses the corner as a fraction of the shorter side;
-/// this type expresses it as an absolute length — the shape specs give for a
-/// dialog (28dp) or a card (12dp). The rendered radius does not change as the
-/// shape resizes, which is the whole point: spec radii stay constant however
-/// tall or wide the surface ends up.
-#[derive(Debug, Clone, Copy)]
-#[non_exhaustive]
-pub struct FixedRoundedRectangle {
-    /// Corner radius in logical points.
-    corner_radius: f32,
-}
-
-impl FixedRoundedRectangle {
-    /// Corner radius in logical points.
-    #[must_use]
-    pub const fn corner_radius(&self) -> f32 {
-        self.corner_radius
-    }
-}
-
-impl FixedRoundedRectangle {
-    /// Creates a rounded rectangle whose corners are `corner_radius` points.
-    ///
-    /// The radius is clamped to half the shorter side when the shape resolves
-    /// against its bounds — a radius wider than the surface degenerates to the
-    /// capsule, the same way a normalized `0.5` does.
-    #[must_use]
-    pub const fn new(corner_radius: f32) -> Self {
-        Self {
-            corner_radius: if corner_radius.is_finite() {
-                corner_radius.max(0.0)
-            } else {
-                0.0
-            },
-        }
-    }
-}
-
-impl Shape for FixedRoundedRectangle {
-    type Iter = [PathCommand; 10];
-
-    /// Unit-space approximation only — maximally rounded, like a stadium.
-    ///
-    /// An absolute radius cannot be expressed in normalized commands without
-    /// knowing the bounds. Backends must render this shape from
-    /// [`ShapeKind::FixedRoundedRect`], not from these commands.
-    fn path(&self) -> Self::Iter {
-        RoundedRectangle::new(0.5).path()
-    }
-
-    fn shape_kind(&self) -> ShapeKind {
-        ShapeKind::FixedRoundedRect {
-            corner_radius: self.corner_radius,
-        }
-    }
-}
-
-/// A rectangle with independent corner radii in logical points.
-///
-/// The absolute-radius counterpart of [`UnevenRoundedRectangle`]: each corner
-/// is a length in points, used where a spec names per-corner values — a modal
-/// panel's trailing corners, say.
-#[derive(Debug, Clone, Copy)]
-#[non_exhaustive]
-pub struct FixedUnevenRoundedRectangle {
-    /// Top-leading corner radius in logical points.
-    top_leading: f32,
-    /// Top-trailing corner radius in logical points.
-    top_trailing: f32,
-    /// Bottom-leading corner radius in logical points.
-    bottom_leading: f32,
-    /// Bottom-trailing corner radius in logical points.
-    bottom_trailing: f32,
-}
-
-impl FixedUnevenRoundedRectangle {
-    /// Top-leading corner radius in logical points.
-    #[must_use]
-    pub const fn top_leading(&self) -> f32 {
-        self.top_leading
-    }
-
-    /// Top-trailing corner radius in logical points.
-    #[must_use]
-    pub const fn top_trailing(&self) -> f32 {
-        self.top_trailing
-    }
-
-    /// Bottom-leading corner radius in logical points.
-    #[must_use]
-    pub const fn bottom_leading(&self) -> f32 {
-        self.bottom_leading
-    }
-
-    /// Bottom-trailing corner radius in logical points.
-    #[must_use]
-    pub const fn bottom_trailing(&self) -> f32 {
-        self.bottom_trailing
-    }
-}
-
-impl FixedUnevenRoundedRectangle {
-    /// Creates an uneven rounded rectangle with per-corner radii in points.
-    #[must_use]
-    pub const fn new(
-        top_leading: f32,
-        top_trailing: f32,
-        bottom_leading: f32,
-        bottom_trailing: f32,
-    ) -> Self {
-        const fn point_radius(radius: f32) -> f32 {
-            if radius.is_finite() {
-                radius.max(0.0)
-            } else {
-                0.0
-            }
-        }
-        Self {
-            top_leading: point_radius(top_leading),
-            top_trailing: point_radius(top_trailing),
-            bottom_leading: point_radius(bottom_leading),
-            bottom_trailing: point_radius(bottom_trailing),
-        }
-    }
-}
-
-impl Shape for FixedUnevenRoundedRectangle {
-    type Iter = [PathCommand; 10];
-
-    /// Unit-space approximation only — each corner saturates independently,
-    /// like [`UnevenRoundedRectangle`] at its maximum.
-    ///
-    /// Absolute radii cannot be expressed in normalized commands without
-    /// knowing the bounds. Backends must render this shape from
-    /// [`ShapeKind::FixedUnevenRoundedRect`], not from these commands.
-    fn path(&self) -> Self::Iter {
-        UnevenRoundedRectangle::new(
-            clamp_radius(self.top_leading),
-            clamp_radius(self.top_trailing),
-            clamp_radius(self.bottom_leading),
-            clamp_radius(self.bottom_trailing),
-        )
-        .path()
-    }
-
-    fn shape_kind(&self) -> ShapeKind {
-        ShapeKind::FixedUnevenRoundedRect {
-            top_left: self.top_leading,
-            top_right: self.top_trailing,
-            bottom_left: self.bottom_leading,
-            bottom_right: self.bottom_trailing,
-        }
+        ShapeKind::RoundedRect { radii: self.radii }
     }
 }
 
@@ -769,7 +679,7 @@ impl Path {
 
     /// Draws an arc.
     #[must_use]
-    pub fn arc(mut self, cx: f32, cy: f32, rx: f32, ry: f32, start: f32, sweep: f32) -> Self {
+    pub fn arc(mut self, cx: f32, cy: f32, rx: f32, ry: f32, start: Angle, sweep: Angle) -> Self {
         self.commands.push(PathCommand::Arc {
             cx,
             cy,
@@ -814,7 +724,7 @@ impl Shape for Path {
 /// pill. The kind says what the shape *is*, letting a backend resolve a
 /// normalized radius against the shorter side the way [`FilledShape`] already
 /// does. The commands remain the fallback for [`ShapeKind::CustomPath`].
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ClipShape {
     kind: ShapeKind,
     commands: Vec<PathCommand>,
@@ -864,48 +774,13 @@ pub enum ShapeKind {
     Circle,
     /// Ellipse filling bounds.
     Ellipse,
-    /// Rectangle with uniform corner radius.
+    /// Rectangle with rounded corners.
     RoundedRect {
-        /// Corner radius (normalized 0.0-0.5).
-        corner_radius: f32,
-    },
-    /// Rectangle with per-corner radii.
-    UnevenRoundedRect {
-        /// Top-left corner radius.
-        top_left: f32,
-        /// Top-right corner radius.
-        top_right: f32,
-        /// Bottom-left corner radius.
-        bottom_left: f32,
-        /// Bottom-right corner radius.
-        bottom_right: f32,
+        /// Per-corner radii configuration.
+        radii: CornerRadii,
     },
     /// Capsule (pill) shape.
     Capsule,
-    /// Rectangle with a uniform corner radius in logical points.
-    ///
-    /// Unlike [`ShapeKind::RoundedRect`], the radius is an absolute length, not
-    /// a fraction of the shorter side: a `corner_radius` of `28.0` is 28 points
-    /// whether the bounds are 280x140 or 560x300. Backends clamp it to half the
-    /// shorter side at resolve time.
-    FixedRoundedRect {
-        /// Corner radius in logical points.
-        corner_radius: f32,
-    },
-    /// Rectangle with per-corner radii in logical points.
-    ///
-    /// Same absolute semantics as [`ShapeKind::FixedRoundedRect`], with each
-    /// corner named independently.
-    FixedUnevenRoundedRect {
-        /// Top-left corner radius in logical points.
-        top_left: f32,
-        /// Top-right corner radius in logical points.
-        top_right: f32,
-        /// Bottom-left corner radius in logical points.
-        bottom_left: f32,
-        /// Bottom-right corner radius in logical points.
-        bottom_right: f32,
-    },
     /// Custom path.
     CustomPath,
 }
@@ -918,8 +793,8 @@ pub struct ResolvedShape {
     kind: ShapeKind,
     /// Path commands in unit coordinate space.
     commands: Vec<PathCommand>,
-    /// Environment-resolved fill color that remains reactive to theme changes.
-    fill: Computed<waterui_graphics::WorkingColor>,
+    /// Environment-resolved fill paint that remains reactive to theme and signal changes.
+    fill: Computed<waterui_graphics::backend::draw::Paint>,
 }
 
 impl ResolvedShape {
@@ -935,66 +810,123 @@ impl ResolvedShape {
         self.commands.as_slice()
     }
 
-    /// Environment-resolved fill color that remains reactive to theme changes.
+    /// Environment-resolved fill paint that remains reactive to theme and signal changes.
     #[must_use]
-    pub const fn fill(&self) -> &Computed<waterui_graphics::WorkingColor> {
+    pub const fn fill(&self) -> &Computed<waterui_graphics::backend::draw::Paint> {
         &self.fill
     }
 }
 
 waterui_core::raw_view!(ResolvedShape, waterui_core::layout::StretchAxis::Both);
 
-/// Resolved morphing shape payload rendered directly by capable backends.
+/// Resolved stroked shape payload rendered directly by native backends.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
-pub struct ResolvedMorphShape {
-    /// Source shape kind.
-    from: ShapeKind,
-    /// Target shape kind.
-    to: ShapeKind,
-    /// Environment-resolved fill color that remains reactive to theme changes.
-    fill: Computed<waterui_graphics::WorkingColor>,
-    /// Time-based morph animation configuration.
-    animation: MorphAnimation,
-    /// Optional explicit progress signal.
-    progress: Option<Computed<f32>>,
+pub struct ResolvedStrokedShape {
+    /// Shape kind for backend-side optimization.
+    kind: ShapeKind,
+    /// Path commands in unit coordinate space.
+    commands: Vec<PathCommand>,
+    /// Environment-resolved stroke paint that remains reactive to theme and signal changes.
+    paint: Computed<waterui_graphics::backend::draw::Paint>,
+    /// Reactive stroke line width in logical points.
+    width: Computed<f32>,
 }
 
-impl ResolvedMorphShape {
-    /// Source shape kind.
+impl ResolvedStrokedShape {
+    /// Shape kind for backend-side optimization.
     #[must_use]
-    pub const fn from(&self) -> &ShapeKind {
-        &self.from
+    pub const fn kind(&self) -> ShapeKind {
+        self.kind
     }
 
-    /// Target shape kind.
+    /// Path commands in unit coordinate space.
     #[must_use]
-    pub const fn to(&self) -> &ShapeKind {
-        &self.to
+    pub const fn commands(&self) -> &[PathCommand] {
+        self.commands.as_slice()
     }
 
-    /// Environment-resolved fill color that remains reactive to theme changes.
+    /// Environment-resolved stroke paint that remains reactive to theme and signal changes.
     #[must_use]
-    pub const fn fill(&self) -> &Computed<waterui_graphics::WorkingColor> {
-        &self.fill
+    pub const fn paint(&self) -> &Computed<waterui_graphics::backend::draw::Paint> {
+        &self.paint
     }
 
-    /// Time-based morph animation configuration.
+    /// Reactive stroke line width in logical points.
     #[must_use]
-    pub const fn animation(&self) -> MorphAnimation {
-        self.animation
-    }
-
-    /// Optional explicit progress signal.
-    #[must_use]
-    pub const fn progress(&self) -> Option<&Computed<f32>> {
-        self.progress.as_ref()
+    pub const fn width(&self) -> &Computed<f32> {
+        &self.width
     }
 }
 
-impl waterui_core::NativeView for ResolvedMorphShape {
-    fn stretch_axis(&self) -> waterui_core::layout::StretchAxis {
-        waterui_core::layout::StretchAxis::Both
+waterui_core::raw_view!(
+    ResolvedStrokedShape,
+    waterui_core::layout::StretchAxis::Both
+);
+
+// ============================================================================
+// StrokedShape - Shape as a View with backend-native stroke rendering
+// ============================================================================
+
+/// A shape stroked with a [`Paint`] (colour or gradient) and reactive width,
+/// resolved to [`ResolvedStrokedShape`].
+#[derive(Debug)]
+pub struct StrokedShape<S = ()> {
+    kind: ShapeKind,
+    commands: Vec<PathCommand>,
+    paint: Paint,
+    width: Computed<f32>,
+    _shape: PhantomData<fn() -> S>,
+}
+
+impl<S: Shape> StrokedShape<S> {
+    /// Creates a new stroked shape from a shape, paint, and stroke width in points.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn new<M>(shape: S, paint: impl IntoPaint<M>, width: impl IntoSignalF32) -> Self {
+        Self {
+            kind: shape.shape_kind(),
+            commands: shape.path().into_iter().collect(),
+            paint: paint.into_paint(),
+            width: width.into_signal_f32().computed(),
+            _shape: PhantomData,
+        }
+    }
+}
+
+impl<S> StrokedShape<S> {
+    /// Returns the path commands.
+    #[must_use]
+    pub fn commands(&self) -> &[PathCommand] {
+        &self.commands
+    }
+
+    /// Returns the stroke paint.
+    #[must_use]
+    pub const fn paint(&self) -> &Paint {
+        &self.paint
+    }
+
+    /// Returns the stroke width signal in logical points.
+    #[must_use]
+    pub const fn width(&self) -> &Computed<f32> {
+        &self.width
+    }
+
+    /// Returns the shape kind.
+    #[must_use]
+    pub const fn kind(&self) -> ShapeKind {
+        self.kind
+    }
+}
+
+impl<S: 'static> View for StrokedShape<S> {
+    fn body(self, env: &Environment) -> impl View {
+        ResolvedStrokedShape {
+            kind: self.kind,
+            commands: self.commands,
+            paint: self.paint.resolve(env),
+            width: self.width,
+        }
     }
 }
 
@@ -1002,43 +934,38 @@ impl waterui_core::NativeView for ResolvedMorphShape {
 // FilledShape - Shape as a View with backend-native fill rendering
 // ============================================================================
 
-/// A shape filled with a color, resolved to `ResolvedShape`.
+/// A shape filled with a [`Paint`] (colour or gradient), resolved to [`ResolvedShape`].
 #[derive(Debug)]
-pub struct FilledShape {
+pub struct FilledShape<S = ()> {
     kind: ShapeKind,
     commands: Vec<PathCommand>,
-    fill: Color,
+    fill: Paint,
+    _shape: PhantomData<fn() -> S>,
 }
 
-impl FilledShape {
-    /// Creates a new filled shape from a shape and color.
+impl<S: Shape> FilledShape<S> {
+    /// Creates a new filled shape from a shape and paint.
     #[allow(clippy::needless_pass_by_value)]
-    pub fn new(shape: impl Shape, fill: impl Into<Color>) -> Self {
+    pub fn new<M>(shape: S, fill: impl IntoPaint<M>) -> Self {
         Self {
-            kind: ShapeKind::CustomPath,
+            kind: shape.shape_kind(),
             commands: shape.path().into_iter().collect(),
-            fill: fill.into(),
+            fill: fill.into_paint(),
+            _shape: PhantomData,
         }
     }
+}
 
-    #[allow(clippy::needless_pass_by_value)]
-    fn with_kind(kind: ShapeKind, shape: impl Shape, fill: impl Into<Color>) -> Self {
-        Self {
-            kind,
-            commands: shape.path().into_iter().collect(),
-            fill: fill.into(),
-        }
-    }
-
+impl<S> FilledShape<S> {
     /// Returns the path commands.
     #[must_use]
     pub fn commands(&self) -> &[PathCommand] {
         &self.commands
     }
 
-    /// Returns the fill color.
+    /// Returns the fill paint.
     #[must_use]
-    pub const fn fill(&self) -> &Color {
+    pub const fn fill(&self) -> &Paint {
         &self.fill
     }
 
@@ -1047,656 +974,218 @@ impl FilledShape {
     pub const fn kind(&self) -> ShapeKind {
         self.kind
     }
+}
 
-    /// Creates a morphing shape animation from this shape to another built-in shape.
+impl<S: MorphableShape> FilledShape<S> {
+    /// Creates a morphing shape animation from this filled shape to another
+    /// [`MorphableShape`].
     ///
-    /// Morphing currently supports SDF-backed built-in shapes:
-    /// `Rectangle`, `Circle`, `Ellipse`, `RoundedRectangle`, `UnevenRoundedRectangle`, `Capsule`.
+    /// Morphing supports only the built-in parameterized shapes; custom paths
+    /// do not implement [`MorphableShape`] and fail to compile.
+    ///
+    /// ```compile_fail
+    /// use waterui_graphics::color::Color;
+    /// use waterui_shape::{Circle, Path, ShapeExt};
+    ///
+    /// let custom = Path::new().move_to(0.0, 0.0).line_to(1.0, 1.0).close();
+    /// let _ = custom.fill(Color::srgb(255, 0, 0)).morph_to(Circle);
+    /// ```
     #[must_use]
     #[allow(clippy::needless_pass_by_value)]
-    pub fn morph_to(self, target: impl ShapeExt) -> MorphShape {
+    pub fn morph_to(self, target: impl MorphableShape) -> MorphShape {
         MorphShape::new(self.kind, target.shape_kind(), self.fill)
     }
 }
 
-/// Configuration for shape morph animations.
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[non_exhaustive]
-pub struct MorphAnimation {
-    /// Duration of one forward morph cycle.
-    duration: Duration,
-    /// Easing curve applied to normalized cycle progress.
-    easing: EasingCurve,
-    /// Whether the animation repeats after reaching the end.
-    repeat: bool,
-    /// Whether repeating animation should play in reverse every other cycle.
-    autoreverse: bool,
-}
-
-impl MorphAnimation {
-    /// Duration of one forward morph cycle.
-    #[must_use]
-    pub const fn duration(&self) -> Duration {
-        self.duration
-    }
-
-    /// Easing curve applied to normalized cycle progress.
-    #[must_use]
-    pub const fn easing(&self) -> EasingCurve {
-        self.easing
-    }
-
-    /// Whether the animation repeats after reaching the end.
-    #[must_use]
-    pub const fn repeat(&self) -> bool {
-        self.repeat
-    }
-
-    /// Whether repeating animation should play in reverse every other cycle.
-    #[must_use]
-    pub const fn autoreverse(&self) -> bool {
-        self.autoreverse
-    }
-}
-
-impl Default for MorphAnimation {
-    fn default() -> Self {
-        Self {
-            duration: Duration::from_millis(900),
-            easing: EasingCurve::EASE_IN_OUT,
-            repeat: true,
-            autoreverse: true,
-        }
-    }
-}
-
-impl MorphAnimation {
-    /// Creates a one-shot morph animation.
-    #[must_use]
-    pub const fn once(duration: Duration, easing: EasingCurve) -> Self {
-        Self {
-            duration,
-            easing,
-            repeat: false,
-            autoreverse: false,
-        }
-    }
-
-    #[cfg(feature = "gpu")]
-    #[must_use]
-    fn sample(self, elapsed: Duration) -> f32 {
-        if self.duration.is_zero() {
-            return 1.0;
-        }
-        let raw = elapsed.as_secs_f32() / self.duration.as_secs_f32();
-        let cycle = if self.repeat {
-            let base = raw.fract();
-            let index = raw
-                .floor()
-                .to_u64()
-                .expect("MorphAnimation::sample: cycle index must fit into u64");
-            if self.autoreverse && index % 2 == 1 {
-                1.0 - base
-            } else {
-                base
-            }
-        } else {
-            raw.clamp(0.0, 1.0)
-        };
-        self.easing.ease(cycle).clamp(0.0, 1.0)
-    }
-}
-
-/// A morphing filled shape view.
-#[derive(Debug, Clone)]
-pub struct MorphShape {
-    from: ShapeKind,
-    to: ShapeKind,
-    fill: Color,
-    animation: MorphAnimation,
-    progress: Option<Computed<f32>>,
-}
-
-impl MorphShape {
-    fn new(from: ShapeKind, to: ShapeKind, fill: Color) -> Self {
-        Self {
-            from,
-            to,
-            fill,
-            animation: MorphAnimation::default(),
-            progress: None,
-        }
-    }
-
-    /// Sets explicit animation configuration.
-    #[must_use]
-    pub const fn animation(mut self, animation: MorphAnimation) -> Self {
-        self.animation = animation;
-        self
-    }
-
-    /// Sets the cycle duration (keeps other animation options unchanged).
-    #[must_use]
-    pub const fn duration(mut self, duration: Duration) -> Self {
-        self.animation.duration = duration;
-        self
-    }
-
-    /// Sets easing (keeps other animation options unchanged).
-    #[must_use]
-    pub const fn easing(mut self, easing: EasingCurve) -> Self {
-        self.animation.easing = easing;
-        self
-    }
-
-    /// Enables/disables repeating.
-    #[must_use]
-    pub const fn repeat(mut self, repeat: bool) -> Self {
-        self.animation.repeat = repeat;
-        self
-    }
-
-    /// Enables/disables autoreverse for repeating animations.
-    #[must_use]
-    pub const fn autoreverse(mut self, autoreverse: bool) -> Self {
-        self.animation.autoreverse = autoreverse;
-        self
-    }
-
-    /// Overrides animated progress with an explicit reactive progress signal `[0, 1]`.
-    ///
-    /// When set, this takes precedence over the time-based animation config.
-    #[must_use]
-    pub fn progress(mut self, progress: impl IntoComputed<f32>) -> Self {
-        self.progress = Some(progress.into_computed());
-        self
-    }
-}
-
-impl View for FilledShape {
+impl<S: 'static> View for FilledShape<S> {
     fn body(self, env: &Environment) -> impl View {
         ResolvedShape {
             kind: self.kind,
             commands: self.commands,
-            fill: self.fill.resolve(env).computed(),
-        }
-    }
-
-    /// Resolves to `ResolvedShape`, which fills both axes.
-    fn stretch_axis(&self) -> waterui_core::layout::StretchAxis {
-        waterui_core::layout::StretchAxis::Both
-    }
-}
-
-impl View for MorphShape {
-    fn body(self, env: &Environment) -> impl View {
-        let resolved = self.fill.resolve(env).computed();
-        // The fallback content consumes `fill`/`progress` on its own path, so
-        // clone them only when it is compiled in.
-        #[cfg(feature = "gpu")]
-        let (fallback_fill, fallback_progress) = (resolved.clone(), self.progress.clone());
-        let native = waterui_core::Native::new(ResolvedMorphShape {
-            from: self.from,
-            to: self.to,
-            fill: resolved,
-            animation: self.animation,
-            progress: self.progress,
-        });
-        #[cfg(feature = "gpu")]
-        let native = native.with_fallback(SceneView::new(MorphContent::new(
-            kind_to_morph_shape(self.from)
-                .expect("morph source shape must be a built-in morphable shape"),
-            kind_to_morph_shape(self.to)
-                .expect("morph target shape must be a built-in morphable shape"),
-            fallback_fill,
-            self.animation,
-            fallback_progress,
-        )));
-        native
-    }
-
-    /// Resolves to `Native<ResolvedMorphShape>` (or its `GpuContentView`
-    /// fallback), both of which fill both axes.
-    fn stretch_axis(&self) -> waterui_core::layout::StretchAxis {
-        waterui_core::layout::StretchAxis::Both
-    }
-}
-
-// ============================================================================
-// MorphShapeRenderer - SDF morphing for built-in shapes
-// ============================================================================
-
-#[cfg(feature = "gpu")]
-#[derive(Debug, Clone, Copy)]
-struct MorphSdfShape {
-    shape_type: u32,
-    radii: [f32; 4],
-}
-
-#[cfg(feature = "gpu")]
-fn kind_to_morph_shape(kind: ShapeKind) -> Option<MorphSdfShape> {
-    match kind {
-        ShapeKind::Rect => Some(MorphSdfShape {
-            shape_type: 0,
-            radii: [0.0; 4],
-        }),
-        ShapeKind::Circle => Some(MorphSdfShape {
-            shape_type: 1,
-            radii: [0.0; 4],
-        }),
-        ShapeKind::Ellipse => Some(MorphSdfShape {
-            shape_type: 2,
-            radii: [0.0; 4],
-        }),
-        ShapeKind::RoundedRect { corner_radius } => Some(MorphSdfShape {
-            shape_type: 3,
-            radii: [clamp_radius(corner_radius); 4],
-        }),
-        ShapeKind::UnevenRoundedRect {
-            top_left,
-            top_right,
-            bottom_left,
-            bottom_right,
-        } => {
-            let corners = CornerRadii {
-                top_left,
-                top_right,
-                bottom_right,
-                bottom_left,
-            }
-            .sanitized();
-            Some(MorphSdfShape {
-                shape_type: 3,
-                radii: [
-                    corners.top_left,
-                    corners.top_right,
-                    corners.bottom_right,
-                    corners.bottom_left,
-                ],
-            })
-        }
-        ShapeKind::Capsule => Some(MorphSdfShape {
-            shape_type: 4,
-            radii: [0.0; 4],
-        }),
-        // Absolute radii cannot be normalized for the SDF shader without
-        // knowing the bounds the shape resolves against, and custom paths
-        // carry no radius structure at all.
-        ShapeKind::FixedRoundedRect { .. }
-        | ShapeKind::FixedUnevenRoundedRect { .. }
-        | ShapeKind::CustomPath => None,
-    }
-}
-
-// ============================================================================
-// MorphContent - Cherenkov shader-paint fallback for MorphShape
-// ============================================================================
-
-/// The flat `ShaderPaint` uniform list the morph fragment reads: colour in
-/// premultiplied working space, then progress, shape types and both radius
-/// sets, `vec4`-aligned.
-#[cfg(feature = "gpu")]
-fn morph_uniforms(
-    color: WorkingColor,
-    progress: f32,
-    from: MorphSdfShape,
-    to: MorphSdfShape,
-) -> Vec<f32> {
-    let [red, green, blue, alpha] = color.components;
-    vec![
-        red,
-        green,
-        blue,
-        alpha,
-        progress,
-        0.0,
-        0.0,
-        0.0,
-        from.shape_type
-            .to_f32()
-            .expect("morph shape type must be representable as f32"),
-        to.shape_type
-            .to_f32()
-            .expect("morph shape type must be representable as f32"),
-        0.0,
-        0.0,
-        from.radii[0],
-        from.radii[1],
-        from.radii[2],
-        from.radii[3],
-        to.radii[0],
-        to.radii[1],
-        to.radii[2],
-        to.radii[3],
-    ]
-}
-
-/// Time-based morph progress, driven by the host's local executor while the
-/// content is mounted.
-#[cfg(feature = "gpu")]
-struct MorphDriver {
-    animation: MorphAnimation,
-    progress: Binding<f32>,
-    task: Option<executor_core::AnyLocalExecutorTask<()>>,
-}
-
-#[cfg(feature = "gpu")]
-#[expect(
-    clippy::future_not_send,
-    reason = "the driver runs on the host's local executor, whose futures are not Send"
-)]
-async fn drive_morph(progress: Binding<f32>, animation: MorphAnimation) {
-    let start = Instant::now();
-    loop {
-        let age = start.elapsed();
-        progress.set(animation.sample(age));
-        if !animation.repeat && age >= animation.duration {
-            break;
-        }
-        native_executor::sleep(Duration::from_millis(16)).await;
-    }
-}
-
-/// A self-drawn `MorphShape`: the SDF fragment morphs the built-in shape
-/// kinds, and `params` follow the progress and fill-colour signals without
-/// the recording re-encoding.
-#[cfg(feature = "gpu")]
-struct MorphContent {
-    from: MorphSdfShape,
-    to: MorphSdfShape,
-    color: Computed<WorkingColor>,
-    progress: Computed<f32>,
-    driver: Option<MorphDriver>,
-    shader: Option<Registered<ShaderId>>,
-}
-
-#[cfg(feature = "gpu")]
-impl MorphContent {
-    fn new(
-        from: MorphSdfShape,
-        to: MorphSdfShape,
-        color: Computed<WorkingColor>,
-        animation: MorphAnimation,
-        progress: Option<Computed<f32>>,
-    ) -> Self {
-        let (progress, driver) = progress.map_or_else(
-            || {
-                let binding = Binding::container(0.0_f32);
-                (
-                    binding.clone().computed(),
-                    Some(MorphDriver {
-                        animation,
-                        progress: binding,
-                        task: None,
-                    }),
-                )
-            },
-            |progress| (progress, None),
-        );
-        Self {
-            from,
-            to,
-            color,
-            progress,
-            driver,
-            shader: None,
+            fill: self.fill.resolve(env),
         }
     }
 }
 
-#[cfg(feature = "gpu")]
-impl fmt::Debug for MorphContent {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MorphContent")
-            .field("from", &self.from)
-            .field("to", &self.to)
-            .finish_non_exhaustive()
-    }
+mod sealed {
+    pub trait Sealed {}
 }
 
-#[cfg(feature = "gpu")]
-impl SceneContent for MorphContent {
-    fn build_scene(
-        &mut self,
-        recorder: &mut Recorder,
-        resources: &mut RecordingResources<'_>,
-        width: f32,
-        height: f32,
-    ) -> bool {
-        let shader = self.shader.get_or_insert_with(|| {
-            resources
-                .shader(ShaderSource::wgsl(MORPH_FRAGMENT))
-                .unwrap_or_else(|error| panic!("morph shape shader: {error}"))
-        });
-        let shader = resources.name(shader);
-        // The progress the driver writes reaches the recording through the
-        // bound paint below, without another call here.
-        let (from, to) = (self.from, self.to);
-        let paint = self
-            .progress
-            .zip(&self.color)
-            .map(move |(progress, color)| ShaderPaint {
-                shader,
-                uniforms: morph_uniforms(color, progress, from, to),
-            });
-        recorder.fill(
-            Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
-            paint,
-        );
-        false
-    }
-
-    fn rebuild_for_engine(&mut self) {
-        if let Some(driver) = &mut self.driver {
-            driver.task = None;
-        }
-        self.shader = None;
-    }
-
-    /// The morph clock runs while the content is mounted: from the host
-    /// installing its invalidator at mount to the host clearing it.
-    fn set_invalidator(&mut self, invalidator: Option<SceneInvalidator>) {
-        let Some(driver) = &mut self.driver else {
-            return;
-        };
-        if invalidator.is_some() {
-            driver.task.get_or_insert_with(|| {
-                executor_core::spawn_local(drive_morph(driver.progress.clone(), driver.animation))
-            });
-        } else {
-            driver.task = None;
-        }
-    }
-}
+/// Built-in parameterized shapes whose geometry can interpolate in [`MorphShape`].
+///
+/// Only the built-in shapes (`Circle`, `Ellipse`, `Capsule`, `Rectangle`, and
+/// `RoundedRectangle`) implement this trait. Custom [`Path`] values
+/// have no shared corner/box parameters and therefore cannot morph.
+///
+/// ```compile_fail
+/// use waterui_graphics::color::Color;
+/// use waterui_shape::{Circle, Path, ShapeExt};
+///
+/// let tri = Path::new()
+///     .move_to(0.5, 0.0)
+///     .line_to(1.0, 1.0)
+///     .line_to(0.0, 1.0)
+///     .close();
+/// let _ = Circle.morph_to(tri, Color::srgb(255, 0, 0));
+/// ```
+///
+/// ```compile_fail
+/// use waterui_graphics::color::Color;
+/// use waterui_shape::{Circle, Path, ShapeExt};
+///
+/// let tri = Path::new()
+///     .move_to(0.5, 0.0)
+///     .line_to(1.0, 1.0)
+///     .line_to(0.0, 1.0)
+///     .close();
+/// let _ = tri.morph_to(Circle, Color::srgb(255, 0, 0));
+/// ```
+pub trait MorphableShape: ShapeExt + sealed::Sealed {}
 
 // ============================================================================
 // ShapeExt - Extension trait for adding fill to shapes
 // ============================================================================
 
-/// Extension trait for filling shapes with color.
+/// Extension trait for filling, stroking, and morphing shapes.
 pub trait ShapeExt: Shape + Sized {
-    /// Fills the shape with the specified color.
-    fn fill(self, color: impl Into<Color>) -> FilledShape {
-        FilledShape::with_kind(self.shape_kind(), self, color)
+    /// Fills the shape with the specified paint (a colour, colour signal, or gradient).
+    fn fill<M>(self, paint: impl IntoPaint<M>) -> FilledShape<Self> {
+        FilledShape::new(self, paint)
     }
 
-    /// Creates a morphing filled shape from this shape to another built-in shape.
+    /// Strokes the shape's outline with the specified paint and line width in points.
+    fn stroke<M>(self, paint: impl IntoPaint<M>, width: impl IntoSignalF32) -> StrokedShape<Self> {
+        StrokedShape::new(self, paint, width)
+    }
+
+    /// Creates a morphing filled shape from this shape to another [`MorphableShape`].
     ///
-    /// Morphing currently supports SDF-backed built-in shapes:
-    /// `Rectangle`, `Circle`, `Ellipse`, `RoundedRectangle`, `UnevenRoundedRectangle`, `Capsule`.
-    fn morph_to(self, target: impl ShapeExt, fill: impl Into<Color>) -> MorphShape {
-        MorphShape::new(self.shape_kind(), target.shape_kind(), fill.into())
+    /// Morphing supports only the built-in parameterized shapes; custom paths
+    /// do not implement [`MorphableShape`] and fail to compile.
+    fn morph_to<M>(self, target: impl MorphableShape, fill: impl IntoPaint<M>) -> MorphShape
+    where
+        Self: MorphableShape,
+    {
+        MorphShape::new(self.shape_kind(), target.shape_kind(), fill.into_paint())
     }
 }
 
-impl ShapeExt for Circle {}
+macro_rules! impl_morphable_shape {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl ShapeExt for $ty {}
+            impl sealed::Sealed for $ty {}
+            impl MorphableShape for $ty {}
+        )*
+    };
+}
 
-impl ShapeExt for Ellipse {}
-
-impl ShapeExt for Capsule {}
-
-impl ShapeExt for Rectangle {}
-
-impl ShapeExt for RoundedRectangle {}
-
-impl ShapeExt for UnevenRoundedRectangle {}
-
-impl ShapeExt for FixedRoundedRectangle {}
-
-impl ShapeExt for FixedUnevenRoundedRectangle {}
+impl_morphable_shape!(Circle, Ellipse, Capsule, Rectangle, RoundedRectangle);
 
 impl ShapeExt for Path {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use waterui_core::layout::UnitPoint;
+    use waterui_graphics::Gradient;
+    use waterui_graphics::color::Color;
 
-    /// The morph clock runs while the content is mounted: installing the
-    /// host's invalidator starts the driver, which advances `progress`, and
-    /// clearing it drops the driver's task.
-    #[cfg(feature = "gpu")]
     #[test]
-    fn the_morph_clock_runs_from_mount_to_unmount() {
-        use executor_core::async_executor::AsyncLocalExecutor;
-        use futures_lite::future;
-        use nami::Signal as _;
-        use std::rc::Rc;
-
-        let executor = Rc::new(AsyncLocalExecutor::new());
-        executor_core::try_init_local_executor(Rc::clone(&executor))
-            .unwrap_or_else(|_| panic!("the test thread already had a local executor"));
-
-        let morphable = |kind| kind_to_morph_shape(kind).expect("a built-in morphable shape");
-        let mut content = MorphContent::new(
-            morphable(ShapeKind::Rect),
-            morphable(ShapeKind::Circle),
-            nami::constant(WorkingColor::BLACK).computed(),
-            MorphAnimation::default(),
-            None,
-        );
-        let (reporter, readings) = async_channel::unbounded();
-        let _watch = content.progress.watch(move |context| {
-            let _ = reporter.try_send(context.into_value());
-        });
-        let running = |content: &MorphContent| {
-            content
-                .driver
-                .as_ref()
-                .expect("content without a progress signal owns its driver")
-                .task
-                .is_some()
-        };
-        assert!(!running(&content), "nothing runs before mount");
-
-        content.set_invalidator(Some(Rc::new(|| {})));
-        assert!(running(&content), "mounting starts the morph clock");
-        let progressed = future::block_on(executor.run(future::or(
-            async {
-                loop {
-                    let progress = readings.recv().await.expect("the progress watch ended");
-                    if progress > 0.0 {
-                        break progress;
-                    }
-                }
-            },
-            async {
-                native_executor::sleep(Duration::from_secs(5)).await;
-                panic!("the mounted morph clock never advanced progress");
-            },
-        )));
-        assert!(progressed > 0.0);
-
-        content.set_invalidator(None);
+    fn filled_shape_new_keeps_kind() {
+        let via_fill = Capsule.fill(Color::srgb(255, 0, 0));
+        let via_new = FilledShape::new(Capsule, Color::srgb(255, 0, 0));
+        assert!(matches!(via_fill.kind(), ShapeKind::Capsule));
         assert!(
-            !running(&content),
-            "unmounting drops the morph clock's task"
+            matches!(via_new.kind(), ShapeKind::Capsule),
+            "FilledShape::new(Capsule, c) lost the kind: got CustomPath = {}",
+            matches!(via_new.kind(), ShapeKind::CustomPath)
         );
     }
 
     #[test]
-    fn rounded_rectangle_radius_is_clamped() {
-        let kind = RoundedRectangle::new(9.0).shape_kind();
+    fn filled_shape_accepts_gradient_paint() {
+        let gradient = Gradient::linear(
+            [Color::srgb(255, 0, 0), Color::srgb(0, 0, 255)],
+            UnitPoint::TOP_LEADING,
+            UnitPoint::BOTTOM_TRAILING,
+        );
+        let filled = Circle.fill(gradient);
+        assert!(matches!(filled.kind(), ShapeKind::Circle));
+        let resolved = filled.fill().resolve(&Environment::new());
+        assert!(matches!(
+            nami::Signal::snapshot(&resolved),
+            waterui_graphics::backend::draw::Paint::Linear(_)
+        ));
+    }
+
+    #[test]
+    fn stroked_shape_accepts_color_gradient_and_reactive_width() {
+        let width = nami::Binding::f32(2.5);
+        let stroked = Capsule.stroke(Color::srgb(10, 20, 30), width.clone());
+        assert!(matches!(stroked.kind(), ShapeKind::Capsule));
+        assert!((nami::Signal::snapshot(stroked.width()) - 2.5).abs() < f32::EPSILON);
+        width.set(6.0);
+        assert!((nami::Signal::snapshot(stroked.width()) - 6.0).abs() < f32::EPSILON);
+
+        let gradient = Gradient::linear(
+            [Color::srgb(255, 0, 0), Color::srgb(0, 0, 255)],
+            UnitPoint::LEADING,
+            UnitPoint::TRAILING,
+        );
+        let grad_stroked = Circle.stroke(gradient, 4.0);
+        assert!(matches!(grad_stroked.kind(), ShapeKind::Circle));
+        let resolved = grad_stroked.paint().resolve(&Environment::new());
+        assert!(matches!(
+            nami::Signal::snapshot(&resolved),
+            waterui_graphics::backend::draw::Paint::Linear(_)
+        ));
+    }
+
+    #[test]
+    fn rounded_rectangle_new_defaults_to_points() {
+        let kind = RoundedRectangle::new(28.0).shape_kind();
         match kind {
-            ShapeKind::RoundedRect { corner_radius } => {
-                assert!((corner_radius - 0.5).abs() < 1e-6);
+            ShapeKind::RoundedRect { radii } => {
+                assert_eq!(radii, CornerRadii::uniform(CornerRadius::points(28.0)));
+                assert!((radii.resolve_clockwise(100.0)[0] - 28.0).abs() < 1e-6);
+                assert!((radii.resolve_clockwise(40.0)[0] - 20.0).abs() < 1e-6);
             }
             _ => panic!("unexpected kind"),
         }
     }
 
     #[test]
-    fn fixed_rounded_rectangle_carries_its_radius_in_points() {
-        let kind = FixedRoundedRectangle::new(28.0).shape_kind();
+    fn rounded_rectangle_fraction_scales_with_shorter_side_and_clamps() {
+        let kind = RoundedRectangle::new(CornerRadius::fraction(9.0)).shape_kind();
         match kind {
-            ShapeKind::FixedRoundedRect { corner_radius } => {
-                assert!((corner_radius - 28.0).abs() < 1e-6);
+            ShapeKind::RoundedRect { radii } => {
+                assert_eq!(radii, CornerRadii::uniform(CornerRadius::fraction(0.5)));
+                assert!((radii.resolve_clockwise(100.0)[0] - 50.0).abs() < 1e-6);
             }
             _ => panic!("unexpected kind"),
         }
     }
 
     #[test]
-    fn fixed_uneven_rounded_rectangle_carries_each_corner_in_points() {
-        let kind = FixedUnevenRoundedRectangle::new(0.0, 16.0, 0.0, 16.0).shape_kind();
+    fn rounded_rectangle_carries_per_corner_radii() {
+        let kind = RoundedRectangle::new(CornerRadii::new(0.0, 16.0, 0.0, 16.0)).shape_kind();
         match kind {
-            ShapeKind::FixedUnevenRoundedRect {
-                top_left,
-                top_right,
-                bottom_left,
-                bottom_right,
-            } => {
-                assert!((top_left - 0.0).abs() < 1e-6);
-                assert!((top_right - 16.0).abs() < 1e-6);
-                assert!((bottom_left - 0.0).abs() < 1e-6);
-                assert!((bottom_right - 16.0).abs() < 1e-6);
+            ShapeKind::RoundedRect { radii } => {
+                assert_eq!(radii.resolve_clockwise(100.0), [0.0, 16.0, 16.0, 0.0]);
             }
             _ => panic!("unexpected kind"),
         }
     }
 
     #[test]
-    fn fixed_radii_reject_negative_and_non_finite_values() {
-        let kind = FixedRoundedRectangle::new(f32::NAN).shape_kind();
-        match kind {
-            ShapeKind::FixedRoundedRect { corner_radius } => {
-                assert!((corner_radius - 0.0).abs() < 1e-6);
-            }
-            _ => panic!("unexpected kind"),
-        }
-        let kind = FixedRoundedRectangle::new(-4.0).shape_kind();
-        match kind {
-            ShapeKind::FixedRoundedRect { corner_radius } => {
-                assert!((corner_radius - 0.0).abs() < 1e-6);
-            }
-            _ => panic!("unexpected kind"),
-        }
-    }
-
-    #[test]
-    fn uneven_radii_are_normalized_when_edges_overlap() {
-        let kind = UnevenRoundedRectangle::new(0.8, 0.8, 0.8, 0.8).shape_kind();
-        match kind {
-            ShapeKind::UnevenRoundedRect {
-                top_left,
-                top_right,
-                bottom_left,
-                bottom_right,
-            } => {
-                assert!((top_left - 0.5).abs() < 1e-6);
-                assert!((top_right - 0.5).abs() < 1e-6);
-                assert!((bottom_left - 0.5).abs() < 1e-6);
-                assert!((bottom_right - 0.5).abs() < 1e-6);
-            }
-            _ => panic!("unexpected kind"),
-        }
-    }
-
-    #[cfg(feature = "gpu")]
-    #[test]
-    fn one_shot_animation_reaches_end() {
-        let animation = MorphAnimation::once(Duration::from_millis(200), EasingCurve::LINEAR);
-        assert!((animation.sample(Duration::ZERO) - 0.0).abs() < 1e-6);
-        assert!((animation.sample(Duration::from_millis(100)) - 0.5).abs() < 1e-3);
-        assert!((animation.sample(Duration::from_secs(1)) - 1.0).abs() < 1e-6);
+    fn point_radii_reject_negative_and_non_finite_values() {
+        assert_eq!(CornerRadius::points(f32::NAN), CornerRadius::points(0.0));
+        assert_eq!(CornerRadius::points(-4.0), CornerRadius::points(0.0));
+        assert_eq!(
+            CornerRadius::fraction(f32::NAN),
+            CornerRadius::fraction(0.0)
+        );
+        assert_eq!(CornerRadius::fraction(-1.0), CornerRadius::fraction(0.0));
     }
 }

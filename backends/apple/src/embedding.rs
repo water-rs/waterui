@@ -1,6 +1,7 @@
 //! Header-free embedding ABI. Handles and callbacks are main-thread owned.
 
-use crate::contract::{KeepAlive, Mounted};
+use crate::contract::{KeepAlive, Mounted, NativeLeaf};
+use crate::frame_rate::WindowFrameRateVotes;
 use cocoa_ui::{MainThreadMarker, PlatformView, Retained};
 #[cfg(target_os = "ios")]
 use objc2::Message;
@@ -10,7 +11,9 @@ use std::{
     rc::Rc,
 };
 
-use waterui::{Environment, app::App, reactive::Binding};
+use nami::Binding;
+use waterui_backend_core::app::{App, AppMenuBar, Windows};
+use waterui_core::Environment;
 use waterui_core::layout::{LayoutDirection, ProposalSize};
 use waterui_locale::Locale;
 
@@ -52,7 +55,7 @@ impl Runtime {
     pub fn for_test() -> Self {
         let mut env = Environment::new();
         env.insert(crate::first_paint::FirstPaint::default());
-        waterui::text::install_system_font_collection(&mut env);
+        waterui_text::install_system_font_collection(&mut env);
         Self {
             env,
             fonts: std::cell::RefCell::default(),
@@ -63,7 +66,7 @@ impl Runtime {
 /// A host's declared presentation environment for one mount — a `SwiftUI`
 /// representable's snapshot rather than the platform ambient.
 ///
-/// `fonts` is the six resolved metrics in [`HOST_FONT_STYLES`] order:
+/// `fonts` is the six resolved metrics in `HOST_FONT_STYLES` order:
 /// `SwiftUI`'s own `Font.resolve(in:)` against the host's
 /// `fontResolutionContext`, so the sizes, weights and line heights are the
 /// host's, including its content-size category — never a synthesized
@@ -77,7 +80,7 @@ pub struct HostEnvironment {
     /// The host's locale, BCP-47 — scoped to the mount; the process's own
     /// regional settings stay the embedder's.
     pub locale: Locale,
-    /// Resolved metrics in [`HOST_FONT_STYLES`] order.
+    /// Resolved metrics in `HOST_FONT_STYLES` order.
     pub fonts: [cocoa_ui::system_font::FontMetrics; 6],
 }
 
@@ -88,8 +91,9 @@ impl HostEnvironment {
     /// `(size, weight, bold_weight_coordinate, line_height)` group per
     /// style, in that order.
     ///
-    /// # Panics
-    /// Panics when `locale` is not valid UTF-8 or a valid BCP-47 tag.
+    /// A `locale` that is not valid UTF-8 or a valid BCP-47 tag is a host
+    /// contract violation: a debug build panics, a release build reports it
+    /// and the mount takes English.
     ///
     /// # Safety
     /// `locale` is a live NUL-terminated string and `fonts` points to
@@ -103,11 +107,18 @@ impl HostEnvironment {
         fonts: *const f64,
     ) -> Self {
         // SAFETY: the caller contract supplies a live NUL-terminated string.
-        let locale = unsafe { CStr::from_ptr(locale) }
+        let tag = unsafe { CStr::from_ptr(locale) };
+        let locale = tag
             .to_str()
-            .expect("the host locale is valid UTF-8")
-            .parse::<Locale>()
-            .expect("the host locale is a valid BCP-47 tag");
+            .map_err(|error| format!("{error}"))
+            .and_then(|tag| tag.parse::<Locale>().map_err(|error| format!("{error}")))
+            .unwrap_or_else(|error| {
+                waterui_core::contract_violation!(
+                    "the host locale {tag:?} is not valid UTF-8 and a valid BCP-47 tag: \
+                     {error}; English is used"
+                );
+                waterui_locale::locales::EN
+            });
         // SAFETY: the caller contract supplies the readable doubles.
         let slice =
             unsafe { std::slice::from_raw_parts(fonts, HOST_FONT_STYLES.len() * HOST_FONT_FIELDS) };
@@ -157,11 +168,11 @@ impl HostScope {
     fn install(env: &mut Environment, host: &HostEnvironment) -> Self {
         let signals = crate::theme::install(env, host.scheme);
         crate::theme::refresh_host(&signals, host.scheme, &host.fonts);
-        let direction = waterui::reactive::binding(host.direction);
+        let direction = nami::binding(host.direction);
         env.insert(direction.clone());
         env.insert(host.locale.clone());
         env.insert(waterui_locale::regional::current_settings().with_locale(&host.locale));
-        let locale = waterui::reactive::binding(host.locale.clone());
+        let locale = nami::binding(host.locale.clone());
         env.insert(locale.clone());
         Self {
             signals,
@@ -222,17 +233,6 @@ impl Drop for Mount {
     }
 }
 
-pub(crate) fn install_services(env: &mut Environment) {
-    #[cfg(feature = "map")]
-    {
-        use waterui_core::view::ViewConfiguration;
-        env.insert_hook::<waterui_map::MapConfig, _>(|_env, config| config.render());
-    }
-    crate::windows::install_manager(env);
-    #[cfg(feature = "view_renderer")]
-    crate::components::view_renderer::install_service(env);
-}
-
 /// Initializes process services and returns one owned runtime through `ready`.
 ///
 /// # Panics
@@ -247,23 +247,34 @@ pub unsafe extern "C" fn waterui_apple_runtime_create(
     ready: unsafe extern "C" fn(*mut c_void, *mut c_void),
 ) {
     MainThreadMarker::new().expect("embedding initialization runs on the main thread");
+    #[cfg(feature = "inspector")]
     let inspector = crate::startup::initialize();
+    #[cfg(not(feature = "inspector"))]
+    crate::startup::initialize();
     let mut env = Environment::new();
     env.insert(crate::first_paint::FirstPaint::default());
     #[cfg(target_os = "ios")]
     env.insert(crate::scene_registry::SceneRegistry::<crate::windows::Scenes>::default());
-    waterui::inspector::install(&mut env, inspector);
-    waterui::text::install_system_font_collection(&mut env);
-    let mut runtime = Box::new(Runtime {
+    #[cfg(feature = "inspector")]
+    waterui_backend_core::inspector::install(&mut env, inspector);
+    waterui_text::install_system_font_collection(&mut env);
+    let runtime = Box::new(Runtime {
         env,
         fonts: std::cell::RefCell::default(),
     });
     // SAFETY: the owning box moves into the completion closure, keeping the
     // environment alive throughout GPU setup. The host owns it afterwards.
+    #[cfg(feature = "gpu_surface")]
     unsafe {
+        let mut runtime = runtime;
         crate::gpu_runtime::prepare(&raw mut runtime.env, move || {
             ready(context, Box::into_raw(runtime).cast());
         });
+    }
+    #[cfg(not(feature = "gpu_surface"))]
+    // SAFETY: `context` and `ready` uphold the caller contract above.
+    unsafe {
+        ready(context, Box::into_raw(runtime).cast());
     }
 }
 
@@ -294,13 +305,16 @@ pub unsafe extern "C" fn waterui_apple_runtime_drop(runtime: *mut c_void) {
 /// On iOS the host belongs to a view controller. The returned mount is owned.
 /// Registered font files must remain in place until process exit, including
 /// when another package reuses the same font data after this mount is dropped.
-pub unsafe fn mount(
+/// An app that declares no root window is a contract violation: nothing is
+/// mounted and the result is null, which every other entry point accepts as
+/// a mount with no content.
+pub unsafe fn mount<W: Windows, M: AppMenuBar>(
     runtime: *const c_void,
     host: *mut c_void,
     assets: *const c_char,
     fonts: *const c_char,
     host_environment: Option<HostEnvironment>,
-    app: impl FnOnce(Environment) -> App,
+    app: impl FnOnce(Environment) -> App<W, M>,
 ) -> *mut c_void {
     let mtm = MainThreadMarker::new().expect("mount runs on the main thread");
     // SAFETY: the runtime and host are borrowed live objects under the caller contract.
@@ -319,7 +333,6 @@ pub unsafe fn mount(
     runtime.fonts.borrow_mut().register_bundle_fonts(&resources);
     env.insert(resources);
     crate::dispatch::install(&mut env);
-    install_services(&mut env);
 
     let mut keepalive = KeepAlive::default();
     #[cfg(target_os = "macos")]
@@ -328,18 +341,19 @@ pub unsafe fn mount(
     #[cfg(target_os = "ios")]
     let (controller, root, host_scope) =
         prepare_mount_root(&mut env, host, &mut keepalive, mtm, host_environment);
-    let parts = app(env).into_parts();
+    let (windows, mut parts) = app(env).into_parts().take_windows();
     // An embedded application's lifetime belongs to its host — iOS kills the
     // process without notice — so the termination machine is never started.
-    let _ = parts.termination;
-    #[allow(unused_mut)]
-    let mut env = parts.env;
-    #[cfg(feature = "webview")]
-    crate::components::webview::install_service(&mut env);
-    let mut windows = parts.windows.into_iter();
-    let declaration = windows
-        .next()
-        .expect("an embedded app must declare a root window");
+    let _ = parts.take_termination();
+    let env = parts.take_env();
+    keepalive.keep(crate::phase::start(parts.take_phase(), &env, mtm));
+    let mut windows = crate::windows::connect_windows(windows, &env).into_iter();
+    let Some(declaration) = windows.next() else {
+        waterui_core::contract_violation!(
+            "an embedded app must declare a root window; nothing is mounted and the host shows no content"
+        );
+        return std::ptr::null_mut();
+    };
 
     #[cfg(target_os = "ios")]
     {
@@ -352,7 +366,10 @@ pub unsafe fn mount(
     cocoa_ui::view::add_subview(host, &root);
     #[cfg(target_os = "ios")]
     cocoa_ui::uikit::view_controller::did_move_to_parent(&controller);
-    let content = mount_content(&root, declaration.build_content(), &env, &mut keepalive);
+    let mut mount_env = env.clone();
+    mount_env.insert(WindowFrameRateVotes::default());
+    let leaf = (declaration.content())(&mount_env, mtm);
+    let content = mount_leaf(&root, leaf, &mount_env, &mut keepalive);
     #[cfg(target_os = "macos")]
     {
         crate::windows::bind_background(
@@ -364,9 +381,10 @@ pub unsafe fn mount(
             mtm,
         );
         for window in windows {
-            keepalive.keep(crate::windows::realize(window, &env, mtm));
+            keepalive.keep(crate::windows::declare_embedded(window, &env, mtm));
         }
-        keepalive.keep(parts.menu_bar);
+        #[cfg(waterui_feature = "menu")]
+        keepalive.keep(parts.into_menu_bar());
     }
     #[cfg(target_os = "ios")]
     {
@@ -379,7 +397,8 @@ pub unsafe fn mount(
         );
         let declarations = std::iter::once(declaration).chain(windows).collect();
         crate::windows::declare(&scenes.state, declarations, &env, 1, mtm);
-        keepalive.keep(parts.menu_bar);
+        #[cfg(waterui_feature = "menu")]
+        keepalive.keep(parts.into_menu_bar());
     }
     cocoa_ui::view::layout_immediately(&root);
     crate::first_paint::mark(&root, &env);
@@ -451,6 +470,8 @@ fn install_scoped_or_ambient(
     keepalive: &mut KeepAlive,
     ambient: bool,
 ) {
+    keepalive.keep(crate::reduce_motion::install(env, mtm));
+    crate::accessibility_announcer::install(env);
     if ambient {
         keepalive.keep(crate::locale::install(env, mtm));
     }
@@ -510,15 +531,34 @@ pub(crate) fn place_then_join<R>(
     join()
 }
 
+#[cfg(any(preview_entry, feature = "native-test"))]
 pub(crate) fn mount_content(
     root: &HostView,
-    view: waterui::AnyView,
+    view: impl waterui_core::View,
+    env: &Environment,
+    keepalive: &mut KeepAlive,
+    mtm: MainThreadMarker,
+) -> Rc<Mounted> {
+    mount_leaf(
+        root,
+        crate::dispatch::render(view, env, mtm),
+        env,
+        keepalive,
+    )
+}
+
+/// [`mount_content`] for content already rendered into `leaf`.
+pub(crate) fn mount_leaf(
+    root: &HostView,
+    leaf: NativeLeaf,
     env: &Environment,
     keepalive: &mut KeepAlive,
 ) -> Rc<Mounted> {
-    let leaf = crate::dispatch::render(view, env);
     let placed = cocoa_ui::view::retain_base(leaf.view());
+    #[cfg(feature = "inspector")]
     crate::inspector::install(root, env, keepalive);
+    #[cfg(not(feature = "inspector"))]
+    let _ = (env, keepalive);
     let content = place_then_join(
         root,
         move |root| {
@@ -555,10 +595,14 @@ pub(crate) fn mount_content(
 /// Panics off the main thread.
 ///
 /// # Safety
-/// `mount` is the owned result of `waterui_apple_mount`, consumed once on the main thread.
+/// `mount` is the owned result of `waterui_apple_mount`, consumed once on the
+/// main thread, or null (an app with no root window), which is ignored.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn waterui_apple_mount_drop(mount: *mut c_void) {
     MainThreadMarker::new().expect("unmount runs on the main thread");
+    if mount.is_null() {
+        return;
+    }
     // SAFETY: the caller transfers the live mount box exactly once.
     drop(unsafe { Box::from_raw(mount.cast::<Mount>()) });
 }
@@ -577,10 +621,14 @@ pub unsafe extern "C" fn waterui_apple_mount_drop(mount: *mut c_void) {
 /// Panics off the main thread.
 ///
 /// # Safety
-/// `mount` is a live mount handle borrowed on the main thread.
+/// `mount` is a live mount handle borrowed on the main thread, or null (an app
+/// with no root window), which is ignored.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn waterui_apple_update_visibility(mount: *const c_void) {
     MainThreadMarker::new().expect("visibility refresh runs on the main thread");
+    if mount.is_null() {
+        return;
+    }
     // SAFETY: the caller borrows a live mount for this call. Emitting on
     // the mounted root wakes every surface watch that subscribed to it —
     // ancestor subscriptions cover the whole mounted tree.
@@ -595,12 +643,15 @@ pub unsafe extern "C" fn waterui_apple_update_visibility(mount: *const c_void) {
 /// the theme and direction without remounting.
 ///
 /// # Panics
-/// Panics off the main thread, or on a mount created without a host
-/// environment — the ambient path owns its own observers.
+/// Panics off the main thread. A mount created without a host environment
+/// — the ambient path owns its own observers — is a host contract
+/// violation: a debug build panics, a release build reports it and ignores
+/// the update.
 ///
 /// # Safety
 /// `mount` is a live mount handle borrowed on the main thread, created with
-/// a host environment. `host_fonts` points to the readable, initialized
+/// a host environment, or null (an app with no root window), which is
+/// ignored. `host_fonts` points to the readable, initialized
 /// `f64`s [`HostEnvironment::from_abi`] documents — six
 /// `(size, weight, bold_weight_coordinate, line_height)` groups in its style
 /// order.
@@ -613,13 +664,19 @@ pub unsafe extern "C" fn waterui_apple_update_environment(
     host_fonts: *const f64,
 ) {
     MainThreadMarker::new().expect("environment updates run on the main thread");
+    if mount.is_null() {
+        return;
+    }
     // SAFETY: the caller borrows a live mount and passes a live locale
     // string and the readable doubles per the documented ABI.
     let mount = unsafe { &*mount.cast::<Mount>() };
-    let scope = mount
-        .host_scope
-        .as_ref()
-        .expect("environment updates require a mount created with a host environment");
+    let Some(scope) = mount.host_scope.as_ref() else {
+        waterui_core::contract_violation!(
+            "environment updates require a mount created with a host environment; \
+             the update is ignored"
+        );
+        return;
+    };
     // SAFETY: `locale` and `host_fonts` follow `from_abi`'s contract.
     let host = unsafe { HostEnvironment::from_abi(dark, rtl, locale, host_fonts) };
     crate::theme::refresh_host(&scope.signals, host.scheme, &host.fonts);
@@ -640,8 +697,9 @@ pub unsafe extern "C" fn waterui_apple_update_environment(
 /// Panics off the main thread.
 ///
 /// # Safety
-/// `mount` is a live mount handle borrowed on the main thread. `result`
-/// points to two writable `f64`s.
+/// `mount` is a live mount handle borrowed on the main thread, or null (an app
+/// with no root window), which measures as zero. `result` points to two
+/// writable `f64`s.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn waterui_apple_measure(
     mount: *const c_void,
@@ -652,6 +710,14 @@ pub unsafe extern "C" fn waterui_apple_measure(
     result: *mut f64,
 ) {
     MainThreadMarker::new().expect("measuring runs on the main thread");
+    if mount.is_null() {
+        // SAFETY: `result` is a live two-element buffer per the caller contract.
+        unsafe {
+            result.write(0.0);
+            result.add(1).write(0.0);
+        }
+        return;
+    }
     // SAFETY: the caller borrows a live mount and passes a writable
     // two-element `f64` buffer.
     let mount = unsafe { &*mount.cast::<Mount>() };

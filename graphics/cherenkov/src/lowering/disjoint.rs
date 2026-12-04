@@ -104,7 +104,7 @@
 //! the sort-and-deduplicate's result. The merge costs `O(n log w)` for at
 //! most `w` chains entered at once, against the sorts' `O(n log n)`.
 
-use super::{EPS, Seg};
+use super::{EPS, Seg, mul_add_fast};
 
 /// The gap two live chains must keep, in units of `ε` times the two
 /// segments' coordinate magnitudes: far above the few-ulp rounding of the
@@ -118,8 +118,10 @@ const APEX_ULPS: f64 = 16.0;
 /// Coordinates beyond this magnitude are left to the sweep: it keeps the
 /// crossing ordinate's relative rounding (`3ε·|y|`) below `EPS / 4`.
 const LIMIT: f64 = 524_288.0;
-/// The smallest non-zero ordinate magnitude the test accepts. `f32` values
-/// at or above it are at least `2^-29` apart, more than `EPS`.
+/// Threshold below which distinct `f32` ordinates can lie within `EPS`:
+/// outside `[-Y_FLOOR, Y_FLOOR]`, consecutive `f32` values are at least
+/// `2^-29 > EPS` apart; ordinates inside `[-Y_FLOOR, Y_FLOOR]` are checked
+/// directly for `> EPS` separation instead of being rejected outright.
 const Y_FLOOR: f64 = 0.015_625;
 /// Walk, check and reordering steps the test may spend per segment before
 /// it leaves the input to the sweep.
@@ -193,6 +195,7 @@ pub(super) fn prepare<S: Copy + Into<(f32, f32, f32, f32)>>(segments: &[S]) -> (
     let mut count = 0usize;
     let mut chains = 0usize;
     let mut applicable = true;
+    let mut has_small_y = false;
     let mut last: Option<(u32, u32, bool)> = None;
     for &s in segments {
         let (x0, y0, x1, y1) = s.into();
@@ -207,10 +210,9 @@ pub(super) fn prepare<S: Copy + Into<(f32, f32, f32, f32)>>(segments: &[S]) -> (
         }
         applicable &= [x0, y0, x1, y1]
             .iter()
-            .all(|v| f64::from(*v).abs() <= LIMIT)
-            && [y0, y1]
-                .iter()
-                .all(|y| *y == 0.0 || f64::from(*y).abs() >= Y_FLOOR);
+            .all(|v| f64::from(*v).abs() <= LIMIT);
+        has_small_y |= (y0 != 0.0 && f64::from(y0).abs() < Y_FLOOR)
+            || (y1 != 0.0 && f64::from(y1).abs() < Y_FLOOR);
         let down = y0 < y1;
         if last != Some((x0.to_bits(), y0.to_bits(), down)) {
             chains += 1;
@@ -269,7 +271,7 @@ pub(super) fn prepare<S: Copy + Into<(f32, f32, f32, f32)>>(segments: &[S]) -> (
         segs.push(normalized(x0, y0, x1, y1));
     }
     order_events(&segs, &mut scratch, chains);
-    let disjoint = applicable && {
+    let disjoint = applicable && (!has_small_y || small_ordinates_separated(&segs)) && {
         // The live order and changed slots are written before they are
         // read; extending by the chain ids sizes them without a fill.
         let slots = u32::try_from(LIVE_WORDS * chains).expect("slot count fits u32");
@@ -286,6 +288,40 @@ pub(super) fn prepare<S: Copy + Into<(f32, f32, f32, f32)>>(segments: &[S]) -> (
             chains,
         },
     )
+}
+
+/// Verifies that every pair of distinct ordinates in `[-Y_FLOOR, Y_FLOOR]`
+/// differs by strictly more than `EPS`, without heap allocation. Any ordinate
+/// outside `[-Y_FLOOR, Y_FLOOR]` is already at least `2^-29 > EPS` from every
+/// other distinct `f32` ordinate (and `3 * 2^-30 > EPS` from `(-Y_FLOOR, Y_FLOOR)`),
+/// so checking `[-Y_FLOOR, Y_FLOOR]` guarantees the sweep's `EPS` band-separation
+/// invariant globally.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "normalized ordinates are f32 input values widened exactly"
+)]
+fn small_ordinates_separated(segs: &[Seg]) -> bool {
+    let mut small = [0u32; 64];
+    let mut len = 0usize;
+    for seg in segs {
+        for y in [seg.y0, seg.y1] {
+            if y.abs() <= Y_FLOOR {
+                let norm = if y == 0.0 { 0.0f32 } else { y as f32 };
+                let k = key(norm);
+                if !small[..len].contains(&k) {
+                    if len == small.len() {
+                        return false;
+                    }
+                    small[len] = k;
+                    len += 1;
+                }
+            }
+        }
+    }
+    small[..len].sort_unstable();
+    small[..len]
+        .windows(2)
+        .all(|pair| f64::from(ordinate(pair[1])) - f64::from(ordinate(pair[0])) > EPS)
 }
 
 /// The segment `(x0, y0)`–`(x1, y1)`, not horizontal, oriented top to
@@ -814,7 +850,7 @@ impl<'a> Sweep<'a> {
 /// both endpoints' coordinates and its slope times its ordinates.
 fn magnitude(seg: &Seg) -> f64 {
     let rise = seg.y1 - seg.y0;
-    seg.slope.abs().mul_add(seg.y0.abs() + rise, seg.x0.abs()) + seg.y0.abs() + seg.y1.abs()
+    mul_add_fast(seg.slope.abs(), seg.y0.abs() + rise, seg.x0.abs()) + seg.y0.abs() + seg.y1.abs()
 }
 
 #[cfg(test)]
@@ -885,6 +921,30 @@ mod tests {
         assert!(!disjoint(&mixed));
         let bowtie = polygon(&[(0.0, 0.0), (10.0, 10.0), (10.0, 0.0), (0.0, 10.0)]);
         assert!(!disjoint(&bowtie));
+    }
+
+    #[test]
+    fn near_zero_ordinates_check_separation_directly() {
+        // Separated ordinates inside (-Y_FLOOR, Y_FLOOR) prove disjoint
+        // instead of failing a blanket Y_FLOOR cutoff.
+        let near_zero = polygon(&[(1.0, 0.001), (12.0, 0.005), (11.0, 10.0), (2.0, 9.5)]);
+        assert!(disjoint(&near_zero));
+        for rule in [crate::FillRule::NonZero, crate::FillRule::EvenOdd] {
+            assert!(super::super::sweep(prepare(&near_zero).1, rule).is_none());
+        }
+        // Distinct ordinates within EPS near zero (or straddling Y_FLOOR)
+        // must still be left to the sweep.
+        let too_close_zero = polygon(&[(1.0, 0.0), (12.0, 5e-10), (11.0, 10.0), (2.0, 9.5)]);
+        assert!(!disjoint(&too_close_zero));
+        #[expect(clippy::cast_possible_truncation)]
+        let y_floor_f32 = Y_FLOOR as f32;
+        let too_close_floor = polygon(&[
+            (1.0, y_floor_f32.next_down()),
+            (12.0, y_floor_f32),
+            (11.0, 10.0),
+            (2.0, 9.5),
+        ]);
+        assert!(!disjoint(&too_close_floor));
     }
 
     /// Small deterministic generator for the property test.

@@ -4,6 +4,7 @@
 // glob import of the module vocabulary — the renderer internals are designed to be used wholesale
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use waterui_core::contract_violation;
 
 impl<E: crate::text::TextEngine> SemanticCore<E> {
     pub(super) const fn target_hit_priority(
@@ -48,17 +49,18 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         &mut self,
         node_id: AccessibilityNodeId,
     ) -> bool {
-        self.materialize_registries();
-        let focused = self
+        self.registries();
+        let Some(focused) = self
             .text_editing
             .text_input_targets
             .iter()
             .position(|target| target.accessibility_node_id == Some(node_id))
-            .unwrap_or_else(|| {
-                panic!(
-                    "hydrolysis accessibility focus target node {node_id:?} has no matching text input target"
-                )
-            });
+        else {
+            contract_violation!(
+                "hydrolysis accessibility focus target node {node_id:?} has no matching text input target; the focus request is ignored"
+            );
+            return false;
+        };
         self.set_focused_text_input(Some(focused))
     }
 
@@ -76,16 +78,19 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     /// Whether the text input with this stable identity holds focus. Asked by a
     /// field while it is being flushed, before it has registered its target, so
     /// it must not depend on a position in this frame's target list.
+    #[cfg(any(feature = "text-field", feature = "secure-field"))]
     pub(crate) fn is_text_input_focused(&self, key: &InteractionKey) -> bool {
         self.text_editing.is_focused(key)
     }
 
+    #[cfg(any(feature = "text-field", feature = "secure-field"))]
     pub(crate) fn current_ime_preedit(&self) -> Option<Str> {
         self.text_editing.ime_preedit.clone()
     }
 
     /// The platform-reported caret inside [`Self::current_ime_preedit`], so a
     /// field can map it onto the composed text's layout.
+    #[cfg(feature = "text-field")]
     pub(crate) fn current_ime_preedit_caret(&self) -> Option<usize> {
         self.text_editing.ime_preedit.as_ref()?;
         self.text_editing.ime_preedit_caret
@@ -94,7 +99,10 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     /// Whether an IME composition currently owns keyboard input — either a
     /// widget field holding marked text or an embedded surface's session.
     pub(crate) const fn ime_composition_active(&self) -> bool {
-        self.text_editing.ime_preedit.is_some() || self.hit_test.embedded_composing
+        if self.text_editing.ime_preedit.is_some() {
+            return true;
+        }
+        self.hit_test.embedded_composing
     }
 
     /// Records a key press the IME consumed while it owned input; the press's
@@ -121,6 +129,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     /// live target projects that back into the window.
     #[must_use]
     pub fn focused_text_input_state(&self) -> Option<TextInputState> {
+        let activations = self.hit_test.activations();
         if let Some(caret) = self.focused_embedded_ime_caret() {
             return Some(TextInputState::new(
                 caret.x0,
@@ -128,17 +137,20 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                 caret.width().max(1.0),
                 caret.height().max(1.0),
                 crate::platform::TextInputPurpose::Normal,
-                self.text_editing.activations(),
+                activations,
             ));
         }
         let target = self.text_editing.focused_target()?;
+        if !target.model.is_editable() {
+            return None;
+        }
         Some(TextInputState::new(
             target.cursor_area.x0,
             target.cursor_area.y0,
             target.cursor_area.width().max(1.0),
             target.cursor_area.height().max(1.0),
             target.purpose,
-            self.text_editing.activations(),
+            activations,
         ))
     }
 
@@ -246,10 +258,12 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         factor: f32,
         env: &Environment,
     ) -> bool {
-        assert!(
-            factor.is_finite() && factor > 0.0,
-            "hydrolysis magnification factor must be finite and positive"
-        );
+        if !(factor.is_finite() && factor > 0.0) {
+            contract_violation!(
+                "hydrolysis magnification factor {factor} must be finite and positive; the gesture is ignored"
+            );
+            return false;
+        }
         let mut changed = self.handle_magnification(x, y, 0.0, TouchPhase::Started, env);
         changed |= self.handle_magnification(x, y, factor - 1.0, TouchPhase::Moved, env);
         changed |= self.handle_magnification(x, y, 0.0, TouchPhase::Ended, env);
@@ -275,15 +289,21 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         self.gesture_engine.handle_tick(at, env)
     }
 
+    /// The next instant at which input handling changes semantic state on
+    /// its own: a recognizer's timeout, an armed context-menu hold, or the
+    /// end of a released press's minimum duration.
+    ///
+    /// The caret blink is not one of them — it repaints pixels and recurs
+    /// for as long as a field holds focus — so the settle queries, which
+    /// count this deadline as finite work, never see it; the runner wakes
+    /// for it through [`Self::next_wake_deadline`].
     pub fn next_gesture_deadline(&self) -> Option<Instant> {
         let gesture_deadline = self.gesture_engine.next_deadline();
-        let caret_deadline = self
-            .text_editing
-            .has_focus()
-            .then_some(self.text_editing.text_caret_next_frame_at)
-            .flatten();
         // An armed context-menu hold wakes the runner at the same instant
         // its tick fires it — it shares the gesture deadline channel.
+        #[cfg(not(feature = "menu"))]
+        let hold_deadline = None;
+        #[cfg(feature = "menu")]
         let hold_deadline = self
             .hit_test
             .pending_context_menu_hold
@@ -291,15 +311,25 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         // A released press on an engine-realized chrome wakes the runner
         // when its minimum press duration ends, not every frame until then.
         let release_deadline = self.next_live_release_deadline();
-        [
-            gesture_deadline,
-            caret_deadline,
-            hold_deadline,
-            release_deadline,
-        ]
-        .into_iter()
-        .flatten()
-        .min()
+        [gesture_deadline, hold_deadline, release_deadline]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// The next instant the runner must wake without an event: the earlier
+    /// of [`Self::next_gesture_deadline`] and the focused caret's next blink
+    /// frame.
+    pub fn next_wake_deadline(&self) -> Option<Instant> {
+        let caret_deadline = self
+            .text_editing
+            .has_focus()
+            .then_some(self.text_editing.text_caret_next_frame_at)
+            .flatten();
+        self.next_gesture_deadline()
+            .into_iter()
+            .chain(caret_deadline)
+            .min()
     }
 
     pub fn sync_active_interactions_after_layout(&mut self, pointer: Option<(f32, f32)>) {
@@ -419,6 +449,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                 text_bounds: data.target.text_bounds,
                 text_clip_bounds: data.target.text_clip_bounds,
                 content_alpha: data.target.content_alpha,
+                paints: data.target.paints,
                 layout: data.target.layout,
                 display_text: data.target.display_text,
                 display_layout: data.target.display_layout,
@@ -428,6 +459,8 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                 model: data.target.model,
                 selection: data.target.selection,
                 env: data.target.env,
+                #[cfg(feature = "menu")]
+                show_context_menu: data.target.show_context_menu,
                 key_handlers,
                 focus_binding: data.focus_binding,
                 #[cfg(feature = "accessibility")]

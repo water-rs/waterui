@@ -2,22 +2,48 @@
 //! the real main thread.
 
 use std::cell::{Cell, RefCell};
+use std::ops::Range;
 use std::rc::Rc;
 
 use cocoa_ui::appkit::input_view::InputView;
 use cocoa_ui::appkit::{HostView, Label, TextField, Window, WindowLevel, WindowStyle};
+use cocoa_ui::input::{PointerButton, SurfaceEvent};
 use cocoa_ui::objc2::rc::Retained;
 use cocoa_ui::objc2::runtime::Bool;
-use cocoa_ui::objc2::{msg_send, sel};
-use cocoa_ui::objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSMenuItem, NSView};
-use cocoa_ui::objc2_foundation::{NSArray, NSNotFound, NSPoint, NSRange, NSRect, NSString};
+use cocoa_ui::objc2::{AllocAnyThread, msg_send, sel};
+use cocoa_ui::objc2_app_kit::{
+    NSEvent, NSEventModifierFlags, NSEventType, NSMenuItem, NSTextInputClient, NSView,
+};
+use cocoa_ui::objc2_foundation::{
+    NSArray, NSAttributedString, NSNotFound, NSPoint, NSRange, NSRect, NSString,
+};
+use cocoa_ui::text_input::{TextInputClient, TextInputTraits};
 use cocoa_ui::{Point, Rect, Size};
 use libtest_mimic::Trial;
 
 use crate::harness::marker;
 
+// `CGScrollPhase` and `CGMomentumScrollPhase` values; `NSEvent` turns them
+// into its own `NSEventPhase` bits.
+const BEGAN: i64 = 1;
+const CHANGED: i64 = 2;
+const ENDED: i64 = 4;
+const CANCELLED: i64 = 8;
+const MAY_BEGIN: i64 = 128;
+const MOMENTUM_BEGIN: i64 = 1;
+const MOMENTUM_CONTINUE: i64 = 2;
+const MOMENTUM_END: i64 = 3;
+
+/// The virtual key codes of `V` and `C`.
+const V: u16 = 9;
+const C: u16 = 8;
+
 /// The suite's `AppKit` cases, named after the module and test they moved
-/// from.
+/// from — one per line, so the list is long.
+#[expect(
+    clippy::too_many_lines,
+    reason = "a flat list of one `case!` per native case"
+)]
 pub fn trials() -> Vec<Trial> {
     macro_rules! case {
         ($module:literal, $test:ident) => {
@@ -48,6 +74,55 @@ pub fn trials() -> Vec<Trial> {
             "appkit::input_view",
             valid_attributes_for_marked_text_returns_attribute_names
         ),
+        case!(
+            "appkit::input_view",
+            marked_text_composes_against_the_client_document
+        ),
+        case!(
+            "appkit::input_view",
+            insert_text_replaces_replacement_range_marked_range_or_selection
+        ),
+        case!(
+            "appkit::input_view",
+            do_command_by_selector_maps_to_client_editing_commands
+        ),
+        case!(
+            "appkit::input_view",
+            key_down_routes_through_text_input_context_only_while_editing
+        ),
+        case!(
+            "appkit::input_view",
+            attributed_substring_for_proposed_range_reads_and_clamps_document
+        ),
+        case!(
+            "appkit::input_view",
+            first_rect_and_character_index_convert_between_view_and_screen
+        ),
+        case!(
+            "appkit::input_view",
+            text_input_notifier_resets_and_invalidates_cleanly
+        ),
+        case!(
+            "appkit::input_view",
+            an_input_view_without_a_client_is_an_empty_document
+        ),
+        case!(
+            "appkit::input_view",
+            a_mouse_press_and_release_carry_the_platform_click_count
+        ),
+        case!(
+            "appkit::input_view",
+            a_mouse_event_and_exit_report_top_left_coordinates_in_the_flipped_view
+        ),
+        case!(
+            "appkit::input_view",
+            a_wheel_event_reports_its_gesture_and_momentum_phase
+        ),
+        case!(
+            "appkit::input_view",
+            the_paste_action_delivers_the_pasteboard_text_and_validates_against_it
+        ),
+        case!("appkit::input_view", command_v_is_a_paste_and_never_a_key),
         case!(
             "appkit::metal_presenter",
             an_armed_presenter_constructs_pauses_and_invalidates_cleanly
@@ -92,6 +167,18 @@ pub fn trials() -> Vec<Trial> {
         ),
         case!("capture", a_hidden_capture_renders_without_revealing),
         case!(
+            "capture",
+            capture_window_draws_controls_with_active_key_appearance
+        ),
+        case!(
+            "capture",
+            capture_preserves_background_behind_prominent_glass_button
+        ),
+        case!(
+            "capture",
+            render_server_captures_glass_and_orientation_without_windows
+        ),
+        case!(
             "appkit::text_field",
             a_fields_edit_path_carries_selection_undo_and_change
         ),
@@ -106,6 +193,10 @@ pub fn trials() -> Vec<Trial> {
         case!(
             "appkit::text_field",
             a_fields_history_observation_retires_when_editing_moves
+        ),
+        case!(
+            "appkit::dynamic_range",
+            reactive_parent_update_propagates_to_untagged_sublayers_and_preserves_nested_override
         ),
     ])
 }
@@ -191,6 +282,7 @@ fn the_text_input_client_selectors_register_under_appkits_names() {
     let view = InputView::new(mtm);
     for selector in [
         sel!(insertText:replacementRange:),
+        sel!(doCommandBySelector:),
         sel!(setMarkedText:selectedRange:replacementRange:),
         sel!(unmarkText),
         sel!(selectedRange),
@@ -201,6 +293,10 @@ fn the_text_input_client_selectors_register_under_appkits_names() {
         sel!(firstRectForCharacterRange:actualRange:),
         sel!(characterIndexForPoint:),
         sel!(isFlipped),
+        sel!(paste:),
+        sel!(performKeyEquivalent:),
+        sel!(validateMenuItem:),
+        sel!(validateUserInterfaceItem:),
     ] {
         // SAFETY: `respondsToSelector:` is a plain `NSObject` query on the
         // live view.
@@ -238,6 +334,962 @@ fn valid_attributes_for_marked_text_returns_attribute_names() {
     assert!(attributes.count() >= 3);
 }
 
+/// A document in UTF-16 units, the model a [`TextInputClient`] edits.
+#[derive(Debug)]
+struct TestClient {
+    text: RefCell<Vec<u16>>,
+    selection: RefCell<Range<usize>>,
+    marked: RefCell<Option<Range<usize>>>,
+    editing: Cell<bool>,
+    returns: Cell<u32>,
+    last_closest_point: Cell<Option<kurbo::Point>>,
+}
+
+impl TestClient {
+    fn new(text: &str) -> Rc<Self> {
+        let text: Vec<u16> = text.encode_utf16().collect();
+        let end = text.len();
+        Rc::new(Self {
+            text: RefCell::new(text),
+            selection: RefCell::new(end..end),
+            marked: RefCell::new(None),
+            editing: Cell::new(true),
+            returns: Cell::new(0),
+            last_closest_point: Cell::new(None),
+        })
+    }
+
+    fn document(&self) -> String {
+        String::from_utf16(&self.text.borrow()).expect("the document is valid UTF-16")
+    }
+
+    fn select(&self, range: Range<usize>) {
+        self.selection.replace(range);
+    }
+}
+
+/// A count of UTF-16 units as the 10-point-wide cells [`TestClient`] lays its
+/// geometry out in.
+fn cells(units: usize) -> f64 {
+    f64::from(u32::try_from(units).expect("test documents are small")) * 10.0
+}
+
+impl TextInputClient for TestClient {
+    fn is_editing(&self) -> bool {
+        self.editing.get()
+    }
+
+    fn traits(&self) -> TextInputTraits {
+        TextInputTraits::default()
+    }
+
+    fn len(&self) -> usize {
+        self.text.borrow().len()
+    }
+
+    fn text(&self, range: Range<usize>) -> String {
+        String::from_utf16_lossy(&self.text.borrow()[range])
+    }
+
+    fn selection(&self) -> Range<usize> {
+        self.selection.borrow().clone()
+    }
+
+    fn set_selection(&self, range: Range<usize>) {
+        self.selection.replace(range);
+    }
+
+    fn marked_range(&self) -> Option<Range<usize>> {
+        self.marked.borrow().clone()
+    }
+
+    fn set_marked_text(&self, text: &str, selected: Range<usize>) {
+        let range = self.marked_range().unwrap_or_else(|| self.selection());
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let start = range.start;
+        let end = start + units.len();
+        self.text.borrow_mut().splice(range, units);
+        self.marked.replace(Some(start..end));
+        self.selection
+            .replace(start + selected.start..start + selected.end);
+    }
+
+    fn unmark_text(&self) {
+        self.marked.replace(None);
+    }
+
+    fn replace(&self, range: Range<usize>, text: &str) {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let end = range.start + units.len();
+        self.text.borrow_mut().splice(range, units);
+        self.marked.replace(None);
+        self.selection.replace(end..end);
+    }
+
+    fn first_rect(&self, range: Range<usize>) -> Rect {
+        Rect::new(cells(range.start), 10.0, 10.0, 20.0)
+    }
+
+    fn caret_rect(&self, offset: usize) -> Rect {
+        Rect::new(cells(offset), 10.0, 1.0, 20.0)
+    }
+
+    fn selection_rects(&self, range: Range<usize>) -> Vec<Rect> {
+        vec![Rect::new(
+            cells(range.start),
+            10.0,
+            cells(range.end - range.start),
+            20.0,
+        )]
+    }
+
+    fn closest_offset(&self, point: kurbo::Point) -> usize {
+        self.last_closest_point.set(Some(point));
+        (0..=self.len())
+            .min_by(|a, b| {
+                (cells(*a) - point.x)
+                    .abs()
+                    .total_cmp(&(cells(*b) - point.x).abs())
+            })
+            .expect("the range is never empty")
+    }
+
+    fn perform_return(&self) {
+        self.returns.set(self.returns.get() + 1);
+    }
+}
+
+/// An `InputView` over a [`TestClient`] holding `text`, caret at the end.
+fn view_over(text: &str) -> (Retained<InputView>, Rc<TestClient>) {
+    let view = InputView::new(marker());
+    let client = TestClient::new(text);
+    view.set_text_input_client(client.clone());
+    (view, client)
+}
+
+/// `NSNotFound` in `NSRange`'s indexing domain.
+const NOT_FOUND: usize = NSNotFound.cast_unsigned();
+
+/// An input method composes in place: `setMarkedText:selectedRange:replacementRange:`
+/// marks and selects inside the client's document, `markedRange` and `selectedRange`
+/// report UTF-16 offsets (a surrogate pair counts two), an empty mark abandons the
+/// composition, `unmarkText` commits it, and an explicit replacement range replaces
+/// that span.
+fn marked_text_composes_against_the_client_document() {
+    let (view, client) = view_over("ab");
+    let no_replace = NSRange::new(NOT_FOUND, 0);
+
+    let mark = NSString::from_str("ni\u{1F600}");
+    // SAFETY: `NSString` is a valid `NSTextInputClient` text argument.
+    unsafe {
+        view.setMarkedText_selectedRange_replacementRange(&mark, NSRange::new(2, 0), no_replace);
+    }
+    assert_eq!(client.document(), "abni\u{1F600}");
+    assert!(view.hasMarkedText());
+    assert_eq!(view.markedRange(), NSRange::new(2, 4));
+    assert_eq!(view.selectedRange(), NSRange::new(4, 0));
+
+    // A second update replaces the mark, not the document before it, with CJK text.
+    let cjk = NSString::from_str("中日本한");
+    // SAFETY: `NSString` is a valid `NSTextInputClient` text argument.
+    unsafe {
+        view.setMarkedText_selectedRange_replacementRange(&cjk, NSRange::new(2, 1), no_replace);
+    }
+    assert_eq!(client.document(), "ab中日本한");
+    assert_eq!(view.markedRange(), NSRange::new(2, 4));
+    assert_eq!(view.selectedRange(), NSRange::new(4, 1));
+
+    view.unmarkText();
+    assert_eq!(
+        client.document(),
+        "ab中日本한",
+        "unmarking commits the text"
+    );
+    assert!(!view.hasMarkedText());
+    assert_eq!(view.markedRange(), NSRange::new(NOT_FOUND, 0));
+    assert_eq!(view.selectedRange(), NSRange::new(4, 1));
+
+    // An empty mark abandons a composition.
+    client.select(6..6);
+    let temp = NSString::from_str("x");
+    let empty = NSString::from_str("");
+    // SAFETY: `NSString` is a valid `NSTextInputClient` text argument.
+    unsafe {
+        view.setMarkedText_selectedRange_replacementRange(&temp, NSRange::new(1, 0), no_replace);
+        assert_eq!(client.document(), "ab中日本한x");
+        view.setMarkedText_selectedRange_replacementRange(&empty, NSRange::new(0, 0), no_replace);
+    }
+    assert_eq!(client.document(), "ab中日本한");
+    assert!(!view.hasMarkedText());
+
+    // An explicit replacement range targets that span (e.g. accent picker).
+    let accent = NSString::from_str("é");
+    // SAFETY: `NSString` is a valid `NSTextInputClient` text argument.
+    unsafe {
+        view.setMarkedText_selectedRange_replacementRange(
+            &accent,
+            NSRange::new(1, 0),
+            NSRange::new(1, 1),
+        );
+    }
+    assert_eq!(client.document(), "aé中日本한");
+    assert_eq!(view.markedRange(), NSRange::new(1, 1));
+    assert_eq!(view.selectedRange(), NSRange::new(2, 0));
+}
+
+/// `insertText:replacementRange:` replaces an explicit replacement range when
+/// valid, else the marked range, else the selection, and accepts both
+/// `NSString` and `NSAttributedString`.
+fn insert_text_replaces_replacement_range_marked_range_or_selection() {
+    let (view, client) = view_over("hello world");
+    let no_replace = NSRange::new(NOT_FOUND, 0);
+
+    client.select(0..5);
+    let bye = NSString::from_str("bye");
+    // SAFETY: `NSString` is a valid `NSTextInputClient` text argument.
+    unsafe { view.insertText_replacementRange(&bye, no_replace) };
+    assert_eq!(client.document(), "bye world");
+    assert_eq!(view.selectedRange(), NSRange::new(3, 0));
+
+    let mark = NSString::from_str("wo");
+    let attributed =
+        NSAttributedString::initWithString(NSAttributedString::alloc(), &NSString::from_str("W"));
+    // SAFETY: `NSString` and `NSAttributedString` are valid text arguments.
+    unsafe {
+        view.setMarkedText_selectedRange_replacementRange(&mark, NSRange::new(2, 0), no_replace);
+        assert_eq!(client.document(), "byewo world");
+        view.insertText_replacementRange(&attributed, no_replace);
+    }
+    assert_eq!(
+        client.document(),
+        "byeW world",
+        "the committed text replaced the mark, not the selection"
+    );
+    assert!(!view.hasMarkedText());
+
+    // Explicit replacement range replaces the specified slice directly.
+    let accent = NSString::from_str("é");
+    // SAFETY: `NSString` is a valid `NSTextInputClient` text argument.
+    unsafe { view.insertText_replacementRange(&accent, NSRange::new(2, 1)) };
+    assert_eq!(client.document(), "byéW world");
+    assert_eq!(view.selectedRange(), NSRange::new(3, 0));
+}
+
+/// `doCommandBySelector:` maps `AppKit`'s editing selectors onto the client's
+/// commands: backward/forward grapheme deletion, return, and cancelling an
+/// active composition, while unhandled commands do not mutate the document.
+fn do_command_by_selector_maps_to_client_editing_commands() {
+    let (view, client) = view_over("a\u{1F600}");
+    let no_replace = NSRange::new(NOT_FOUND, 0);
+
+    // SAFETY: standard `NSStandardKeyBindingResponding` selectors.
+    unsafe {
+        view.doCommandBySelector(sel!(deleteBackward:));
+        assert_eq!(client.document(), "a", "a surrogate pair deletes whole");
+        assert_eq!(view.selectedRange(), NSRange::new(1, 0));
+
+        client.replace(1..1, "e\u{301}");
+        view.doCommandBySelector(sel!(deleteBackward:));
+        assert_eq!(client.document(), "a", "a combining sequence deletes whole");
+
+        client.replace(1..1, "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}");
+        view.doCommandBySelector(sel!(deleteBackward:));
+        assert_eq!(client.document(), "a", "a ZWJ sequence deletes whole");
+
+        client.replace(1..1, "b\u{1F600}c");
+        client.select(1..1);
+        view.doCommandBySelector(sel!(deleteForward:));
+        assert_eq!(client.document(), "a\u{1F600}c");
+        view.doCommandBySelector(sel!(deleteForward:));
+        assert_eq!(
+            client.document(),
+            "ac",
+            "forward delete removes surrogate pair whole"
+        );
+
+        client.select(0..2);
+        view.doCommandBySelector(sel!(deleteForward:));
+        assert_eq!(client.document(), "", "forward delete removes selection");
+
+        // Deleting at boundaries is a no-op.
+        view.doCommandBySelector(sel!(deleteBackward:));
+        view.doCommandBySelector(sel!(deleteForward:));
+        assert_eq!(client.document(), "");
+
+        // Return selectors invoke `perform_return`.
+        view.doCommandBySelector(sel!(insertNewline:));
+        view.doCommandBySelector(sel!(insertLineBreak:));
+        view.doCommandBySelector(sel!(insertNewlineIgnoringFieldEditor:));
+        assert_eq!(client.returns.get(), 3);
+
+        // `cancelOperation:` cancels marked text when composing and leaves an
+        // unmarked document untouched.
+        client.replace(0..0, "hi");
+        let mark = NSString::from_str("中日本한");
+        view.setMarkedText_selectedRange_replacementRange(&mark, NSRange::new(4, 0), no_replace);
+        assert_eq!(client.document(), "hi中日本한");
+        view.doCommandBySelector(sel!(cancelOperation:));
+        assert_eq!(client.document(), "hi");
+        assert!(!view.hasMarkedText());
+        view.doCommandBySelector(sel!(cancelOperation:));
+        assert_eq!(client.document(), "hi");
+    }
+}
+
+/// `keyDown:` sends events through `NSTextInputContext` only while the client
+/// is editing; outside editing every key reaches the event handler directly,
+/// and while editing only commands not handled by the client fall through.
+fn key_down_routes_through_text_input_context_only_while_editing() {
+    let (view, client) = view_over("hi");
+    let events = recording(&view);
+    let key = |characters: &str, code: u16| {
+        NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::KeyDown,
+            NSPoint::ZERO,
+            NSEventModifierFlags::empty(),
+            0.0,
+            0,
+            None,
+            &NSString::from_str(characters),
+            &NSString::from_str(characters),
+            false,
+            code,
+        )
+        .expect("a key event constructs")
+    };
+    let key_count = || {
+        take(&events, |event| match event {
+            SurfaceEvent::Key { pressed: true, .. } => Some(()),
+            _ => None,
+        })
+        .len()
+    };
+
+    // Not editing: typing 'a' (keyCode 0) goes straight to the event handler.
+    client.editing.set(false);
+    view.keyDown(&key("a", 0));
+    assert_eq!(client.document(), "hi");
+    assert_eq!(key_count(), 1);
+
+    // Editing: typing 'a' goes through `NSTextInputContext` -> `insertText:`.
+    client.editing.set(true);
+    view.keyDown(&key("a", 0));
+    assert_eq!(client.document(), "hia");
+    assert_eq!(key_count(), 0);
+
+    // Editing: Backspace (DEL, keyCode 51) -> `deleteBackward:` -> consumed.
+    view.keyDown(&key("\u{7F}", 51));
+    assert_eq!(client.document(), "hi");
+    assert_eq!(key_count(), 0);
+
+    // Editing without mark: Escape (keyCode 53) falls through as a `Key` event.
+    view.keyDown(&key("\u{1B}", 53));
+    assert_eq!(client.document(), "hi");
+    assert_eq!(key_count(), 1);
+
+    // Editing with mark: Escape cancels the composition and is consumed.
+    let mark = NSString::from_str("中日本한");
+    // SAFETY: `NSString` is a valid `NSTextInputClient` text argument.
+    unsafe {
+        view.setMarkedText_selectedRange_replacementRange(
+            &mark,
+            NSRange::new(4, 0),
+            NSRange::new(NOT_FOUND, 0),
+        );
+    }
+    view.keyDown(&key("\u{1B}", 53));
+    assert_eq!(client.document(), "hi");
+    assert!(!view.hasMarkedText());
+    assert_eq!(key_count(), 0);
+}
+
+/// `attributedSubstringForProposedRange:actualRange:` reads UTF-16 substrings
+/// from the client, clamps to document bounds, writes `actualRange`, and
+/// answers `None` for empty, out-of-bounds or non-editing queries.
+fn attributed_substring_for_proposed_range_reads_and_clamps_document() {
+    let (view, client) = view_over("a\u{1F600}中日本한");
+    // UTF-16 units: 'a'(1) + '😀'(2) + '中'(1) + '日'(1) + '本'(1) + '한'(1) = 7.
+    assert_eq!(client.len(), 7);
+
+    let mut actual = NSRange::new(0, 0);
+    // SAFETY: `actual` is a valid stack `NSRange` pointer.
+    let sub = unsafe {
+        view.attributedSubstringForProposedRange_actualRange(NSRange::new(1, 3), &raw mut actual)
+    }
+    .expect("in-bounds range returns substring");
+    assert_eq!(sub.string().to_string(), "\u{1F600}中");
+    assert_eq!(actual, NSRange::new(1, 3));
+
+    // Extending past the end clamps to the document end.
+    // SAFETY: `actual` is a valid stack `NSRange` pointer.
+    let clamped = unsafe {
+        view.attributedSubstringForProposedRange_actualRange(NSRange::new(4, 50), &raw mut actual)
+    }
+    .expect("partially in-bounds range clamps");
+    assert_eq!(clamped.string().to_string(), "日本한");
+    assert_eq!(actual, NSRange::new(4, 3));
+
+    // Null `actualRange` pointer is permitted.
+    // SAFETY: null `actualRange` is explicitly allowed by `NSTextInputClient`.
+    let with_null = unsafe {
+        view.attributedSubstringForProposedRange_actualRange(
+            NSRange::new(0, 1),
+            std::ptr::null_mut(),
+        )
+    }
+    .expect("null actualRange still returns substring");
+    assert_eq!(with_null.string().to_string(), "a");
+
+    // Empty, out-of-bounds, and `NSNotFound` ranges return `None`.
+    for invalid in [
+        NSRange::new(2, 0),
+        NSRange::new(7, 2),
+        NSRange::new(99, 1),
+        NSRange::new(NOT_FOUND, 0),
+    ] {
+        // SAFETY: `actual` is a valid stack `NSRange` pointer.
+        let none = unsafe {
+            view.attributedSubstringForProposedRange_actualRange(invalid, &raw mut actual)
+        };
+        assert!(none.is_none(), "range {invalid:?} must return None");
+        assert_eq!(actual, NSRange::new(NOT_FOUND, 0));
+    }
+
+    // While not editing, no text is reported.
+    client.editing.set(false);
+    // SAFETY: `actual` is a valid stack `NSRange` pointer.
+    let hidden = unsafe {
+        view.attributedSubstringForProposedRange_actualRange(NSRange::new(0, 3), &raw mut actual)
+    };
+    assert!(hidden.is_none());
+}
+
+/// `firstRectForCharacterRange:actualRange:` converts the client's top-left
+/// logical rect into screen coordinates without double-flipping, and
+/// `characterIndexForPoint:` performs the exact inverse screen -> view lookup.
+fn first_rect_and_character_index_convert_between_view_and_screen() {
+    let mtm = marker();
+    let (view, client) = view_over("hello");
+    let window = Window::new(
+        mtm,
+        Rect::new(100.0, 200.0, 400.0, 300.0),
+        WindowStyle::empty(),
+    );
+    let content: &NSView = &view;
+    window.native().setContentView(Some(content));
+    view.setFrame(NSRect::new(
+        NSPoint::ZERO,
+        cocoa_ui::objc2_foundation::NSSize::new(400.0, 300.0),
+    ));
+
+    // A non-empty range at UTF-16 offset 3: client reports logical
+    // `(x=30, y=10, w=10, h=20)` in the flipped 400x300 view.
+    let mut actual = NSRange::new(0, 0);
+    // SAFETY: `actual` is a valid stack `NSRange` pointer.
+    let screen_rect = unsafe {
+        view.firstRectForCharacterRange_actualRange(NSRange::new(3, 10), &raw mut actual)
+    };
+    assert_eq!(actual, NSRange::new(3, 2), "range clamps to document end");
+    let content_screen = window
+        .native()
+        .contentRectForFrameRect(window.native().frame());
+    let expected_x = content_screen.origin.x + 30.0;
+    let expected_y = content_screen.origin.y + (300.0 - 10.0 - 20.0);
+    assert!(
+        (screen_rect.origin.x - expected_x).abs() < 0.5
+            && (screen_rect.origin.y - expected_y).abs() < 0.5
+            && (screen_rect.size.width - 10.0).abs() < 0.5
+            && (screen_rect.size.height - 20.0).abs() < 0.5,
+        "expected screen rect ({expected_x}, {expected_y}, 10, 20), got {screen_rect:?}"
+    );
+
+    // An empty range queries `caret_rect` (width 1.0 instead of 10.0).
+    // SAFETY: `actual` is a valid stack `NSRange` pointer.
+    let caret_screen =
+        unsafe { view.firstRectForCharacterRange_actualRange(NSRange::new(2, 0), &raw mut actual) };
+    assert_eq!(actual, NSRange::new(2, 0));
+    assert!((caret_screen.size.width - 1.0).abs() < 0.5);
+    assert!((caret_screen.origin.x - (content_screen.origin.x + 20.0)).abs() < 0.5);
+
+    // Round-trip: passing the center of `screen_rect` back into
+    // `characterIndexForPoint:` recovers logical `(x≈35, y≈20)` and offset 3.
+    let probe = NSPoint::new(
+        screen_rect.origin.x + 1.0,
+        f64::mul_add(screen_rect.size.height, 0.5, screen_rect.origin.y),
+    );
+    let index = view.characterIndexForPoint(probe);
+    assert_eq!(index, 3);
+    let local = client
+        .last_closest_point
+        .get()
+        .expect("characterIndexForPoint queried closest_offset");
+    assert!(
+        (local.x - 31.0).abs() < 0.5 && (local.y - 20.0).abs() < 0.5,
+        "expected view-local (31, 20), got {local:?}"
+    );
+
+    // While not editing, geometry queries return zero / `NSNotFound`.
+    client.editing.set(false);
+    // SAFETY: `actual` is a valid stack `NSRange` pointer.
+    let empty_rect =
+        unsafe { view.firstRectForCharacterRange_actualRange(NSRange::new(0, 1), &raw mut actual) };
+    assert_eq!(empty_rect, NSRect::ZERO);
+    assert_eq!(actual, NSRange::new(NOT_FOUND, 0));
+    assert_eq!(view.characterIndexForPoint(probe), NOT_FOUND);
+
+    window.close();
+}
+
+/// `TextInputNotifier` drives `NSTextInputContext`'s coordinate invalidation
+/// and marked-text discard, unmarking any live composition on `reset()`, and
+/// turns into a no-op once the view is dropped.
+fn text_input_notifier_resets_and_invalidates_cleanly() {
+    let (view, client) = view_over("ab");
+    let notifier = view.text_input_notifier();
+    let mark = NSString::from_str("中日本한");
+    // SAFETY: `NSString` is a valid `NSTextInputClient` text argument.
+    unsafe {
+        view.setMarkedText_selectedRange_replacementRange(
+            &mark,
+            NSRange::new(4, 0),
+            NSRange::new(NOT_FOUND, 0),
+        );
+    }
+    assert!(view.hasMarkedText());
+
+    notifier.will_change_text();
+    notifier.did_change_text();
+    notifier.will_change_selection();
+    notifier.did_change_selection();
+    assert!(
+        view.hasMarkedText(),
+        "coordinate invalidation preserves an active mark"
+    );
+
+    notifier.reset();
+    assert!(
+        !view.hasMarkedText(),
+        "reset discards the context's mark and unmarks the document"
+    );
+    assert_eq!(client.marked_range(), None);
+    assert_eq!(client.document(), "ab中日本한");
+
+    // Once the view is released every notifier call is a no-op.
+    drop(view);
+    notifier.will_change_text();
+    notifier.did_change_text();
+    notifier.will_change_selection();
+    notifier.did_change_selection();
+    notifier.reset();
+}
+
+/// Without a client the view is an empty, non-editing document that ignores
+/// text edits and reports `NSNotFound` for ranges and hit-testing.
+fn an_input_view_without_a_client_is_an_empty_document() {
+    let view = InputView::new(marker());
+    let no_replace = NSRange::new(NOT_FOUND, 0);
+    let text = NSString::from_str("ignored");
+
+    // SAFETY: `NSString` and standard selectors are valid protocol arguments.
+    unsafe {
+        view.insertText_replacementRange(&text, no_replace);
+        view.setMarkedText_selectedRange_replacementRange(&text, NSRange::new(0, 0), no_replace);
+        view.doCommandBySelector(sel!(deleteBackward:));
+        view.doCommandBySelector(sel!(insertNewline:));
+    }
+    view.unmarkText();
+
+    assert!(!view.hasMarkedText());
+    assert_eq!(view.markedRange(), NSRange::new(NOT_FOUND, 0));
+    assert_eq!(view.selectedRange(), NSRange::new(NOT_FOUND, 0));
+    let mut actual = NSRange::new(0, 0);
+    // SAFETY: `actual` is a valid stack `NSRange` pointer.
+    let sub = unsafe {
+        view.attributedSubstringForProposedRange_actualRange(NSRange::new(0, 1), &raw mut actual)
+    };
+    assert!(sub.is_none());
+    assert_eq!(actual, NSRange::new(NOT_FOUND, 0));
+    assert_eq!(view.characterIndexForPoint(NSPoint::ZERO), NOT_FOUND);
+}
+
+/// Records every event an input view hands its handler.
+fn recording(view: &InputView) -> Rc<RefCell<Vec<SurfaceEvent>>> {
+    let events = Rc::new(RefCell::new(Vec::new()));
+    view.set_event_handler({
+        let events = Rc::clone(&events);
+        move |event| events.borrow_mut().push(event)
+    });
+    events
+}
+
+/// The events of `events` that satisfy `pick`, drained.
+fn take<T>(
+    events: &RefCell<Vec<SurfaceEvent>>,
+    pick: impl Fn(SurfaceEvent) -> Option<T>,
+) -> Vec<T> {
+    events.take().into_iter().filter_map(pick).collect()
+}
+
+/// A mouse press or release is a pointer button with the click count
+/// `NSEvent.clickCount` reports — on the release, the count of the press
+/// it ends — for the primary and the secondary button alike.
+fn a_mouse_press_and_release_carry_the_platform_click_count() {
+    let mtm = marker();
+    let view = InputView::new(mtm);
+    let events = recording(&view);
+    let mouse = |kind, count| {
+        NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            kind,
+            NSPoint::new(5.0, 5.0),
+            NSEventModifierFlags::empty(),
+            0.0,
+            0,
+            None,
+            1,
+            count,
+            1.0,
+        )
+        .expect("a mouse event constructs")
+    };
+    let buttons = || {
+        take(&events, |event| match event {
+            SurfaceEvent::PointerButton {
+                pressed,
+                button,
+                click_count,
+                ..
+            } => Some((pressed, button, click_count.get())),
+            _ => None,
+        })
+    };
+    for count in [1, 2, 3, 7] {
+        view.mouseDown(&mouse(NSEventType::LeftMouseDown, count));
+        view.mouseUp(&mouse(NSEventType::LeftMouseUp, count));
+        let count = u32::try_from(count).expect("a small count");
+        assert_eq!(
+            buttons(),
+            [
+                (true, PointerButton::Primary, count),
+                (false, PointerButton::Primary, count)
+            ]
+        );
+    }
+    view.rightMouseDown(&mouse(NSEventType::RightMouseDown, 2));
+    view.rightMouseUp(&mouse(NSEventType::RightMouseUp, 2));
+    assert_eq!(
+        buttons(),
+        [
+            (true, PointerButton::Secondary, 2),
+            (false, PointerButton::Secondary, 2)
+        ]
+    );
+}
+
+/// `InputView` overrides `isFlipped` to `true`, so `convertPoint:fromView:`
+/// already yields top-left-origin view coordinates; a mouse press near the
+/// bottom of a 200x100 window (`AppKit` `y = 20`) must land at `y = 80`, and
+/// `mouseExited:` clears hover with `position: None`.
+fn a_mouse_event_and_exit_report_top_left_coordinates_in_the_flipped_view() {
+    use cocoa_ui::input::TouchKind;
+
+    let mtm = marker();
+    let view = InputView::new(mtm);
+    let window = Window::new(mtm, Rect::new(0.0, 0.0, 200.0, 100.0), WindowStyle::empty());
+    let content: &NSView = &view;
+    window.native().setContentView(Some(content));
+    let events = recording(&view);
+    let press = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        NSEventType::LeftMouseDown,
+        NSPoint::new(30.0, 20.0),
+        NSEventModifierFlags::empty(),
+        0.0,
+        window.native().windowNumber(),
+        None,
+        1,
+        1,
+        1.0,
+    )
+    .expect("a mouse event constructs");
+    view.mouseDown(&press);
+    let positions = take(&events, |event| match event {
+        SurfaceEvent::PointerButton { position, .. } => Some((position.x, position.y)),
+        _ => None,
+    });
+    assert_eq!(positions, [(30.0, 80.0)]);
+
+    // SAFETY: `userData` is null and never dereferenced by `mouseExited:`.
+    let exit = unsafe {
+        NSEvent::enterExitEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_trackingNumber_userData(
+            NSEventType::MouseExited,
+            NSPoint::new(30.0, 20.0),
+            NSEventModifierFlags::empty(),
+            0.0,
+            window.native().windowNumber(),
+            None,
+            1,
+            0,
+            std::ptr::null_mut(),
+        )
+    }
+    .expect("an exit event constructs");
+    view.mouseExited(&exit);
+    let exits = take(&events, |event| match event {
+        SurfaceEvent::Hover { position, kind } => Some((position, kind)),
+        _ => None,
+    });
+    assert_eq!(exits, [(None, TouchKind::IndirectPointer)]);
+    window.close();
+}
+
+/// A wheel event's scroll phase follows `AppKit`'s gesture and momentum
+/// phases: fingers on the trackpad are `Contact`, the inertia after lift-off
+/// is `Momentum`, a wheel notch or a precise device with no gesture is
+/// `Discrete`, and fingers resting before any scroll (`MayBegin`) deliver
+/// nothing.
+fn a_wheel_event_reports_its_gesture_and_momentum_phase() {
+    use cocoa_ui::input::{GesturePhase, ScrollPhase, ScrollUnit};
+    use objc2_core_graphics::{CGEvent, CGEventField, CGScrollEventUnit};
+
+    let mtm = marker();
+    let view = InputView::new(mtm);
+    let events = recording(&view);
+    let wheel = |unit, continuous: bool, phase: i64, momentum: i64| {
+        let cg = CGEvent::new_scroll_wheel_event2(None, unit, 1, 10, 0, 0)
+            .expect("CoreGraphics builds a scroll-wheel event");
+        CGEvent::set_integer_value_field(
+            Some(&cg),
+            CGEventField::ScrollWheelEventIsContinuous,
+            i64::from(continuous),
+        );
+        CGEvent::set_integer_value_field(
+            Some(&cg),
+            CGEventField::ScrollWheelEventScrollPhase,
+            phase,
+        );
+        CGEvent::set_integer_value_field(
+            Some(&cg),
+            CGEventField::ScrollWheelEventMomentumPhase,
+            momentum,
+        );
+        NSEvent::eventWithCGEvent(&cg).expect("AppKit wraps the wheel event")
+    };
+    let scrolls = || {
+        take(&events, |event| match event {
+            SurfaceEvent::Scroll { unit, phase, .. } => Some((unit, phase)),
+            _ => None,
+        })
+    };
+
+    for (phase, momentum, expected) in [
+        (BEGAN, 0, ScrollPhase::Contact(GesturePhase::Began)),
+        (CHANGED, 0, ScrollPhase::Contact(GesturePhase::Changed)),
+        (ENDED, 0, ScrollPhase::Contact(GesturePhase::Ended)),
+        (CANCELLED, 0, ScrollPhase::Contact(GesturePhase::Cancelled)),
+        (
+            0,
+            MOMENTUM_BEGIN,
+            ScrollPhase::Momentum(GesturePhase::Began),
+        ),
+        (
+            0,
+            MOMENTUM_CONTINUE,
+            ScrollPhase::Momentum(GesturePhase::Changed),
+        ),
+        (0, MOMENTUM_END, ScrollPhase::Momentum(GesturePhase::Ended)),
+        // A precise device that reports no gesture is complete per event.
+        (0, 0, ScrollPhase::Discrete),
+    ] {
+        view.scrollWheel(&wheel(CGScrollEventUnit::Pixel, true, phase, momentum));
+        assert_eq!(scrolls(), [(ScrollUnit::Pixel, expected)]);
+    }
+
+    // A wheel notch counts lines and is complete on its own.
+    view.scrollWheel(&wheel(CGScrollEventUnit::Line, false, 0, 0));
+    assert_eq!(scrolls(), [(ScrollUnit::Line, ScrollPhase::Discrete)]);
+
+    // Resting fingers have scrolled nothing yet.
+    view.scrollWheel(&wheel(CGScrollEventUnit::Pixel, true, MAY_BEGIN, 0));
+    assert_eq!(scrolls(), []);
+}
+
+/// Runs `body` with the general pasteboard holding `text` (or nothing),
+/// putting the user's text back afterwards.
+fn with_pasteboard(text: Option<&str>, body: impl FnOnce()) {
+    use cocoa_ui::objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+
+    let pasteboard = NSPasteboard::generalPasteboard();
+    // SAFETY: `NSPasteboardTypeString` is a system constant.
+    let kind = unsafe { NSPasteboardTypeString };
+    let before = pasteboard.stringForType(kind);
+    pasteboard.clearContents();
+    if let Some(text) = text {
+        pasteboard.setString_forType(&NSString::from_str(text), kind);
+    }
+    body();
+    pasteboard.clearContents();
+    if let Some(before) = before {
+        pasteboard.setString_forType(&before, kind);
+    }
+}
+
+/// The Edit menu's Paste sends `paste:` down the responder chain: the view
+/// delivers the pasteboard's text as a paste, and validates the menu item
+/// enabled only while the pasteboard has text.
+fn the_paste_action_delivers_the_pasteboard_text_and_validates_against_it() {
+    let mtm = marker();
+    let view = InputView::new(mtm);
+    let events = recording(&view);
+    let item = NSMenuItem::new(mtm);
+    // SAFETY: `paste:` is a valid action selector; the item has no target.
+    unsafe { item.setAction(Some(sel!(paste:))) };
+    let pastes = || {
+        take(&events, |event| match event {
+            SurfaceEvent::Paste(text) => Some(text),
+            _ => None,
+        })
+    };
+    let validates = |item: &NSMenuItem| {
+        // SAFETY: `validateMenuItem:` takes the menu item and answers a BOOL.
+        let enabled: Bool = unsafe { msg_send![&*view, validateMenuItem: item] };
+        enabled.as_bool()
+    };
+    let paste = || {
+        // SAFETY: `paste:` takes the sender, which the view ignores.
+        let _: () = unsafe { msg_send![&*view, paste: None::<&NSView>] };
+    };
+
+    with_pasteboard(Some("line one\nline two — 日本語 한국어"), || {
+        assert!(
+            validates(&item),
+            "Paste is disabled with text on the pasteboard"
+        );
+        paste();
+        assert_eq!(pastes(), ["line one\nline two — 日本語 한국어"]);
+    });
+    with_pasteboard(None, || {
+        assert!(
+            !validates(&item),
+            "Paste is enabled with an empty pasteboard"
+        );
+        paste();
+        assert_eq!(pastes(), Vec::<String>::new());
+    });
+    // Any other action the view implements stays enabled.
+    let flipped = NSMenuItem::new(mtm);
+    // SAFETY: `isFlipped` is a valid action selector; the item has no target.
+    unsafe { flipped.setAction(Some(sel!(isFlipped))) };
+    assert!(validates(&flipped));
+}
+
+/// Command-V on the focused surface is the paste command and nothing else:
+/// one paste, and neither its press nor its release is also a key event —
+/// whether or not the application has a Paste menu item.
+fn command_v_is_a_paste_and_never_a_key() {
+    use cocoa_ui::objc2_app_kit::NSResponder;
+
+    let mtm = marker();
+    let view = InputView::new(mtm);
+    let window = Window::new(mtm, Rect::new(0.0, 0.0, 200.0, 200.0), WindowStyle::empty());
+    let content: &NSView = &view;
+    window.native().setContentView(Some(content));
+    let responder: &NSResponder = &view;
+    assert!(window.native().makeFirstResponder(Some(responder)));
+    let events = recording(&view);
+    let key = |kind, flags, characters: &str, code| {
+        NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            kind,
+            NSPoint::ZERO,
+            flags,
+            0.0,
+            window.native().windowNumber(),
+            None,
+            &NSString::from_str(characters),
+            &NSString::from_str(characters),
+            false,
+            code,
+        )
+        .expect("a key event constructs")
+    };
+    let summary = || {
+        take(&events, |event| match event {
+            SurfaceEvent::Paste(text) => Some(format!("paste {text}")),
+            SurfaceEvent::Key { pressed, .. } => Some(format!("key {pressed}")),
+            _ => None,
+        })
+    };
+
+    with_pasteboard(Some("pasted"), || {
+        assert!(view.performKeyEquivalent(&key(
+            NSEventType::KeyDown,
+            NSEventModifierFlags::Command,
+            "v",
+            V
+        )));
+        view.keyUp(&key(
+            NSEventType::KeyUp,
+            NSEventModifierFlags::Command,
+            "v",
+            V,
+        ));
+        assert_eq!(summary(), ["paste pasted"]);
+
+        // Lock state does not change the chord; any other modifier does.
+        assert!(view.performKeyEquivalent(&key(
+            NSEventType::KeyDown,
+            NSEventModifierFlags::Command | NSEventModifierFlags::CapsLock,
+            "v",
+            V
+        )));
+        view.keyUp(&key(
+            NSEventType::KeyUp,
+            NSEventModifierFlags::Command,
+            "v",
+            V,
+        ));
+        assert_eq!(summary(), ["paste pasted"]);
+        assert!(!view.performKeyEquivalent(&key(
+            NSEventType::KeyDown,
+            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+            "v",
+            V
+        )));
+        assert!(!view.performKeyEquivalent(&key(
+            NSEventType::KeyDown,
+            NSEventModifierFlags::empty(),
+            "v",
+            V
+        )));
+        assert_eq!(summary(), Vec::<String>::new());
+
+        // A release that is not the shortcut's is still a key.
+        view.keyUp(&key(
+            NSEventType::KeyUp,
+            NSEventModifierFlags::Command,
+            "c",
+            C,
+        ));
+        assert_eq!(summary(), ["key false"]);
+    });
+
+    // With nothing to paste the shortcut is still the command: no key.
+    with_pasteboard(None, || {
+        assert!(view.performKeyEquivalent(&key(
+            NSEventType::KeyDown,
+            NSEventModifierFlags::Command,
+            "v",
+            V
+        )));
+        view.keyUp(&key(
+            NSEventType::KeyUp,
+            NSEventModifierFlags::Command,
+            "v",
+            V,
+        ));
+        assert_eq!(summary(), Vec::<String>::new());
+    });
+    window.close();
+}
+
 /// Checks the presenter's arm lifecycle on an on-screen host: it
 /// constructs paused, `set_paused` toggles the link's arm state,
 /// `invalidate` stops delivery for good, and nothing arrives afterwards.
@@ -272,6 +1324,7 @@ fn an_armed_presenter_constructs_pauses_and_invalidates_cleanly() {
 
     let updates = Rc::new(Cell::new(0u32));
     let presenter = MetalPresenter::new(
+        mtm,
         layer,
         {
             let updates = Rc::clone(&updates);
@@ -330,6 +1383,7 @@ fn a_presenter_on_a_screenless_window_delivers_nothing() {
 
     let updates = Rc::new(Cell::new(0u32));
     let presenter = MetalPresenter::new(
+        mtm,
         layer,
         {
             let updates = Rc::clone(&updates);
@@ -1072,6 +2126,283 @@ fn a_hidden_capture_renders_without_revealing() {
     label.removeFromSuperview();
 }
 
+/// A view hosted in `cocoa_ui::bitmap::capture_window` is never ordered on
+/// screen (`!window.isVisible()`), yet `AppKit` controls inside it (`Button`,
+/// `Toggle`, `Slider`, `Progress`) must draw their active key-window accent
+/// appearance rather than inactive gray.
+fn capture_window_draws_controls_with_active_key_appearance() {
+    use crate::harness::{await_fence, capture_target, count_pixels, fence_flag, readback};
+    use cocoa_ui::appkit::toggle::{Kind, Toggle};
+    use cocoa_ui::appkit::{Button, Progress, Slider};
+    use cocoa_ui::bitmap::capture_window;
+    use cocoa_ui::capture::ViewCapture;
+    use cocoa_ui::objc2_app_kit::{
+        NSAppearance, NSAppearanceCustomization as _, NSAppearanceNameAqua, NSBezelStyle, NSColor,
+    };
+    use cocoa_ui::progress::ProgressVariant;
+    use cocoa_ui::view::{add_subview, prepare_for_capture, retain_base, set_frame};
+
+    let mtm = marker();
+    let window = capture_window(mtm, Size::new(200.0, 200.0));
+    assert!(
+        !window.isVisible(),
+        "capture_window must never order onto the screen"
+    );
+    assert!(
+        window.isKeyWindow() && window.isMainWindow(),
+        "capture_window reports key and main state for offscreen control rendering"
+    );
+    // SAFETY: `NSAppearanceNameAqua` is an AppKit string constant.
+    let aqua = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua })
+        .expect("system Aqua appearance exists");
+    window.setAppearance(Some(&aqua));
+
+    let content = window
+        .contentView()
+        .expect("capture_window has a content view");
+    content.setWantsLayer(true);
+
+    let button = Button::new(mtm);
+    button.set_bordered(true);
+    button.set_bezel_style(NSBezelStyle::FlexiblePush);
+    button.set_bezel_color(Some(&NSColor::systemBlueColor()));
+    button.set_title("Action");
+    set_frame(&button, Rect::new(10.0, 10.0, 100.0, 28.0));
+    add_subview(&content, &button);
+
+    let toggle = Toggle::new(mtm, Kind::Switch, true);
+    set_frame(toggle.control(), Rect::new(10.0, 50.0, 60.0, 24.0));
+    add_subview(&content, toggle.control());
+
+    let slider = Slider::new(mtm);
+    slider.set_range(0.0, 1.0);
+    slider.set_value(0.65, None);
+    set_frame(&slider, Rect::new(10.0, 90.0, 140.0, 24.0));
+    add_subview(&content, &slider);
+
+    let progress = Progress::new(mtm);
+    progress.set_variant(ProgressVariant::Linear);
+    progress.set_indeterminate(false);
+    progress.set_range(0.0, 1.0);
+    progress.set_value(0.65);
+    set_frame(&progress, Rect::new(10.0, 130.0, 140.0, 16.0));
+    add_subview(&content, &progress);
+
+    prepare_for_capture(&content);
+
+    for (name, control_view) in [
+        ("button", &*button as &NSView),
+        ("switch", toggle.control()),
+        ("slider", &*slider as &NSView),
+        ("progress", &*progress as &NSView),
+    ] {
+        let target = capture_target();
+        let capture = Rc::new(ViewCapture::new(mtm, retain_base(control_view)));
+        capture.set_on_redraw(|| {});
+        let (flag, complete) = fence_flag();
+        capture.capture(&target, 0, complete);
+        await_fence(&flag, name);
+        let texels = readback(&target);
+        // `capture_target` is BGRA8Unorm: active accent blue has B >= 180 and R <= 100.
+        let active_blue = count_pixels(&texels, [180, 80, 0, 200], [255, 220, 100, 255]);
+        assert!(
+            active_blue > 50,
+            "{name} inside capture_window must render with active accent blue pixels, got {active_blue}"
+        );
+        capture.shutdown();
+    }
+}
+
+/// A prominent `NSBezelStyle::Glass` button (`bezelColor != nil`) in an active
+/// capture window mounts a `CASDFLayer` with `compositingFilter = "destIn"`
+/// that outputs zero alpha in `CALayer.renderInContext:` / `cacheDisplayInRect:`.
+/// In-process capture must suppress `CASDFLayer` descendants during the raster
+/// so the ancestor white background remains `(255, 255, 255, 255)` rather than
+/// being zeroed to `(0, 0, 0, 0)`.
+fn capture_preserves_background_behind_prominent_glass_button() {
+    use std::slice::from_raw_parts;
+
+    use cocoa_ui::appkit::Button;
+    use cocoa_ui::bitmap::capture_window;
+    use cocoa_ui::capture::ViewCapture;
+    use cocoa_ui::objc2_app_kit::{
+        NSAppearance, NSAppearanceCustomization as _, NSAppearanceNameAqua, NSBezelStyle, NSColor,
+    };
+    use cocoa_ui::view::{
+        add_subview, bitmap_rep_for_caching_display, cache_display, prepare_for_capture, set_frame,
+    };
+
+    use crate::harness::{await_fence, capture_target, count_pixels, fence_flag, readback};
+
+    let mtm = marker();
+    let window = capture_window(mtm, Size::new(220.0, 80.0));
+    // SAFETY: `NSAppearanceNameAqua` is an AppKit string constant.
+    let aqua = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua })
+        .expect("system Aqua appearance exists");
+    window.setAppearance(Some(&aqua));
+
+    let content = window
+        .contentView()
+        .expect("capture_window has a content view");
+    content.setWantsLayer(true);
+    content
+        .layer()
+        .expect("content view is layer-backed")
+        .setBackgroundColor(Some(&NSColor::whiteColor().CGColor()));
+
+    let button = Button::new(mtm);
+    button.set_bordered(true);
+    button.set_bezel_style(NSBezelStyle::Glass);
+    button.set_bezel_color(Some(&NSColor::systemBlueColor()));
+    button.set_title("Continue");
+    set_frame(&button, Rect::new(50.0, 24.0, 120.0, 32.0));
+    add_subview(&content, &button);
+
+    prepare_for_capture(&content);
+
+    // 1. Verify `ViewCapture` (`CALayer.renderInContext:` path) preserves the white background.
+    let target = capture_target();
+    let capture = Rc::new(ViewCapture::new(mtm, content.clone()));
+    capture.set_on_redraw(|| {});
+    let (flag, complete) = fence_flag();
+    capture.capture(&target, 0, complete);
+    await_fence(&flag, "prominent_glass_button");
+    let texels = readback(&target);
+    let white_bg = count_pixels(&texels, [250, 250, 250, 250], [255, 255, 255, 255]);
+    assert!(
+        white_bg > 100_000,
+        "ViewCapture must preserve the white ancestor background behind a prominent glass button, got {white_bg} white texels"
+    );
+    capture.shutdown();
+
+    // 2. Verify `cache_display` (`cacheDisplayInRect:toBitmapImageRep:` path) also preserves the white background.
+    let rep = bitmap_rep_for_caching_display(&content).expect("a bitmap rep");
+    cache_display(&content, &rep);
+    // SAFETY: `bitmapData` points to at least 4 readable RGBA8 bytes at `(0, 0)`.
+    let top_left = unsafe { from_raw_parts(rep.bitmapData(), 4) };
+    assert_eq!(
+        top_left,
+        [255, 255, 255, 255],
+        "cache_display must preserve the white ancestor background at (0, 0), got {top_left:?}"
+    );
+}
+
+/// The test-only in-process `Core Animation` render server captures real
+/// `CASDFLayer`/`CABackdropLayer` glass pixels (`NSBezelStyle::Glass` with
+/// `bezelColor`) and preserves top-down layout and right-side-up text without
+/// ordering any window on screen (`!window.isVisible()`, `!NSApp.isActive()`).
+fn render_server_captures_glass_and_orientation_without_windows() {
+    use cocoa_ui::ColorScheme;
+    use cocoa_ui::appkit::{Button, HostView};
+    use cocoa_ui::bitmap::{
+        capture_window, render_layer_via_render_server, set_window_color_scheme,
+    };
+    use cocoa_ui::objc2_app_kit::{NSApplication, NSBezelStyle, NSColor, NSView};
+    use cocoa_ui::view::{add_subview, layer, prepare_for_capture, set_frame};
+
+    let mtm = marker();
+    let app = NSApplication::sharedApplication(mtm);
+    assert!(
+        !app.isActive(),
+        "headless render-server test must never activate the application"
+    );
+
+    let size = Size::new(260.0, 140.0);
+    let window = capture_window(mtm, size);
+    assert!(
+        !window.isVisible(),
+        "capture_window must never order onto the screen"
+    );
+    set_window_color_scheme(&window, ColorScheme::Light);
+
+    let content = window
+        .contentView()
+        .expect("capture_window has a content view");
+    content.setWantsLayer(true);
+
+    // Flipped host view: top half (y = 0..70) is red with a prominent glass button,
+    // bottom half (y = 70..140) is green.
+    let host = HostView::new(mtm, Rect::new(0.0, 0.0, 260.0, 140.0));
+    add_subview(&content, &host);
+
+    let add_band = |y: f64, color: &NSColor| {
+        let band = NSView::new(mtm);
+        band.setWantsLayer(true);
+        set_frame(&band, Rect::new(0.0, y, 260.0, 70.0));
+        band.layer()
+            .expect("band is layer-backed")
+            .setBackgroundColor(Some(&color.CGColor()));
+        add_subview(&host, &band);
+    };
+    add_band(0.0, &NSColor::systemRedColor());
+    add_band(70.0, &NSColor::systemGreenColor());
+
+    let button = Button::new(mtm);
+    button.set_bordered(true);
+    button.set_bezel_style(NSBezelStyle::Glass);
+    button.set_bezel_color(Some(&NSColor::systemBlueColor()));
+    button.set_title("Prominent");
+    set_frame(&button, Rect::new(40.0, 18.0, 180.0, 34.0));
+    add_subview(&host, &button);
+
+    prepare_for_capture(&host);
+    let host_layer = layer(&host).expect("host view is layer-backed");
+
+    // Run twice to prove repeated captures on the same hierarchy stay clean.
+    let mut pixels = Vec::new();
+    for _ in 0..2 {
+        pixels = render_layer_via_render_server(&host_layer, 2.0, 520, 280)
+            .expect("in-process CARenderServer capture must succeed");
+    }
+    assert!(
+        !window.isVisible() && !app.isActive(),
+        "render-server capture must keep the window offscreen and the app inactive"
+    );
+
+    let pixel_at = |x: usize, y: usize| -> [u8; 4] {
+        let offset = (y * 520 + x) * 4;
+        [
+            pixels[offset],
+            pixels[offset + 1],
+            pixels[offset + 2],
+            pixels[offset + 3],
+        ]
+    };
+    let top_px = pixel_at(4, 4);
+    assert!(
+        top_px[0] > 200 && top_px[1] < 110 && top_px[2] < 110 && top_px[3] == 255,
+        "top-left pixel must be red (top-down orientation), got {top_px:?}"
+    );
+    let bottom_px = pixel_at(4, 275);
+    assert!(
+        bottom_px[1] > 150 && bottom_px[0] < 110 && bottom_px[2] < 120 && bottom_px[3] == 255,
+        "bottom-left pixel must be green (top-down orientation), got {bottom_px:?}"
+    );
+
+    // Count active blue glass fill and bright white glyph pixels inside the button rect.
+    let mut glass_blue = 0usize;
+    let mut white_glyph = 0usize;
+    for y in 36..104 {
+        for x in 80..440 {
+            let [r, g, b, a] = pixel_at(x, y);
+            if a >= 200 && b >= 180 && g >= 70 && r <= 100 {
+                glass_blue += 1;
+            }
+            if a >= 200 && r >= 220 && g >= 220 && b >= 220 {
+                white_glyph += 1;
+            }
+        }
+    }
+    assert!(
+        glass_blue > 5_000,
+        "prominent glass button must render real compositor blue glass fill, got {glass_blue}"
+    );
+    assert!(
+        white_glyph > 100,
+        "prominent glass button must render crisp white title glyphs, got {white_glyph}"
+    );
+}
+
 /// A text field in a never-ordered window: `begin_editing` brings up the
 /// shared field editor, `set_selected_range`/`replace_range` act on it
 /// through the native edit path — the change handler observes each splice,
@@ -1347,4 +2678,64 @@ fn a_labels_hit_test_geometry_follows_its_layout() {
         Vec::new(),
         "the visible part of 'alpha' still covers a rectangle"
     );
+}
+
+fn reactive_parent_update_propagates_to_untagged_sublayers_and_preserves_nested_override() {
+    use cocoa_ui::dynamic_range::{self, DynamicRange};
+    use cocoa_ui::objc2_quartz_core::{CADynamicRangeHigh, CADynamicRangeStandard, CALayer};
+
+    let mtm = marker();
+    let parent = HostView::new(mtm, Rect::new(0.0, 0.0, 120.0, 120.0));
+    parent.setWantsLayer(true);
+    let untagged_child = HostView::new(mtm, Rect::new(0.0, 0.0, 60.0, 60.0));
+    untagged_child.setWantsLayer(true);
+    let nested_override = HostView::new(mtm, Rect::new(60.0, 0.0, 60.0, 60.0));
+    nested_override.setWantsLayer(true);
+    parent.add_subview(&untagged_child);
+    parent.add_subview(&nested_override);
+
+    let parent_layer = parent
+        .layer()
+        .expect("layer-backed parent view has a CALayer");
+    let untagged_layer = CALayer::layer();
+    untagged_child.setLayer(Some(&untagged_layer));
+    untagged_child.setWantsLayer(true);
+    parent_layer.addSublayer(&untagged_layer);
+    let extra_untagged = CALayer::layer();
+    untagged_layer.addSublayer(&extra_untagged);
+
+    let nested_layer = CALayer::layer();
+    nested_override.setLayer(Some(&nested_layer));
+    nested_override.setWantsLayer(true);
+    parent_layer.addSublayer(&nested_layer);
+    let nested_sublayer = CALayer::layer();
+    nested_layer.addSublayer(&nested_sublayer);
+
+    // Initial mount stamps `Standard` on `parent` and propagates without tagging
+    // untagged descendants, while `nested_override` gets its own explicit tag.
+    dynamic_range::apply_to_view(DynamicRange::Standard, &parent);
+    dynamic_range::apply_to_view(DynamicRange::Standard, &nested_override);
+
+    // Reactive parent update (`Standard -> High`) must reach untagged children
+    // and sublayers while leaving the explicitly overridden nested subtree at `Standard`.
+    dynamic_range::apply_to_view(DynamicRange::High, &parent);
+
+    // SAFETY: `CADynamicRange*` are immutable Core Animation string constants.
+    let (high, standard) = unsafe { (CADynamicRangeHigh, CADynamicRangeStandard) };
+    assert_eq!(&*parent_layer.preferredDynamicRange(), high);
+    assert_eq!(&*untagged_layer.preferredDynamicRange(), high);
+    assert_eq!(&*extra_untagged.preferredDynamicRange(), high);
+    assert_eq!(&*nested_layer.preferredDynamicRange(), standard);
+    assert_eq!(&*nested_sublayer.preferredDynamicRange(), standard);
+
+    // Subsequent parent toggle (`High -> Standard`) must also update untagged sublayers.
+    dynamic_range::apply_to_view(DynamicRange::Standard, &parent);
+    assert_eq!(&*parent_layer.preferredDynamicRange(), standard);
+    assert_eq!(&*untagged_layer.preferredDynamicRange(), standard);
+    assert_eq!(&*extra_untagged.preferredDynamicRange(), standard);
+
+    // Toggling the nested override directly updates only that subtree.
+    dynamic_range::apply_to_view(DynamicRange::High, &nested_override);
+    assert_eq!(&*nested_layer.preferredDynamicRange(), high);
+    assert_eq!(&*nested_sublayer.preferredDynamicRange(), high);
 }

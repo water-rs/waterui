@@ -1,4 +1,4 @@
-# Determinator rules for the fast gate (ci.yml `scope`, dev.yml `scope`),
+# Determinator rules for the fast gate (ci.yml `scope`),
 # read by the shared lexoliu/affected-crates tool.
 #
 # A changed file under a package's directory already belongs to that
@@ -26,7 +26,7 @@
 # The toolchain and cargo-level configuration can change every build the
 # gate might run.
 [[path-rule]]
-globs = ["rust-toolchain.toml", ".cargo/**"]
+globs = ["rust-toolchain.toml", ".cargo/**", "flake.nix", "flake.lock"]
 mark-changed = "all"
 
 # Lint, format and test-runner configuration that applies to every crate's

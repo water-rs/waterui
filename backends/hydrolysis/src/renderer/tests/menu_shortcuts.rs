@@ -14,8 +14,11 @@ use waterui::ViewExt as _;
 use waterui::app::{App, TerminationHost};
 use waterui::prelude::{ContextMenu, Shortcut};
 use waterui::widget::condition::when;
+use waterui_controls::NoopSlot;
 use waterui_controls::button::button;
-use waterui_controls::menu::{CommandExt as _, Menu, MenuItem, NamedKey};
+use waterui_controls::menu::{
+    CommandExt as _, Menu, MenuItem, NamedKey, ResolvedMenuItem, ShortcutNamedKey,
+};
 use waterui_controls::text_field::field;
 use waterui_core::handler::AnyViewBuilder;
 use waterui_core::{AnyView, Environment};
@@ -26,7 +29,6 @@ use super::popup_windows::find_by_label;
 use super::{MinimalTestTheme, test_environment};
 use crate::HeadlessRuntime;
 use crate::platform::{InputEvent, KeyCode, KeyState, Modifiers, PointerButton, PointerKind};
-use crate::theme::WidgetTheme;
 
 const WINDOW: (u32, u32) = (320, 240);
 
@@ -222,9 +224,7 @@ fn command_shortcut_renders_a_trailing_aligned_hint() {
         })
         .collect();
     let snapshot = capture_until_settled(&mut runtime);
-    let row_inset = MinimalTestTheme::default()
-        .text_context_menu_metrics()
-        .horizontal_padding;
+    let row_inset = MinimalTestTheme::menu_layout().horizontal_padding;
     let (menu_frame, _) = runtime
         .context_menu_presentation_frames()
         .expect("the drawn presentation is open");
@@ -247,7 +247,7 @@ fn command_shortcut_renders_a_trailing_aligned_hint() {
         (trailing[0].abs_diff(trailing[1])) <= 2,
         "shortcut hints share one trailing edge: {trailing:?}"
     );
-    let hint_edge = crate::num_cast::f64_as_u32(menu_frame.x1 - row_inset);
+    let hint_edge = crate::num_cast::f64_as_u32(menu_frame.x1 - f64::from(row_inset));
     assert!(
         trailing[0].abs_diff(hint_edge) <= 2,
         "hint hugs the row's trailing inset: ink {trailing:?} edge {hint_edge}"
@@ -439,12 +439,15 @@ fn menu_bar_chord_fires_without_a_mounted_menu() {
     let fired = Binding::container(0_i32);
     let menu_bar = {
         let fired = fired.clone();
-        nami::Computed::constant(vec![Menu::new(
-            "App",
-            "Quit"
-                .action(move || fired.set(fired.snapshot() + 1))
-                .shortcut(Shortcut::new('w').control()),
-        )])
+        nami::Computed::constant(vec![
+            Menu::new(
+                "App",
+                "Quit"
+                    .action(move || fired.set(fired.snapshot() + 1))
+                    .shortcut(Shortcut::new('w').control()),
+            )
+            .into_semantic(),
+        ])
     };
     let env = test_environment();
     let _menu_bar_items =
@@ -481,7 +484,7 @@ fn command() -> Modifiers {
 
 /// A headless runtime whose app menu bar declares only `MenuItem::Quit`.
 fn runtime_with_declared_quit(env: Environment) -> HeadlessRuntime {
-    let menu_bar = nami::Computed::constant(vec![Menu::new("App", MenuItem::Quit)]);
+    let menu_bar = nami::Computed::constant(vec![Menu::new("App", MenuItem::Quit).into_semantic()]);
     let _menu_bar_items =
         crate::runner::menu_bar::register_menu_bar::<crate::text::ParleyEngine>(&menu_bar, &env);
     let mut runtime = HeadlessRuntime::new_for_tests(
@@ -513,9 +516,9 @@ impl TerminationHost for TerminateCount {
 fn a_declared_quit_chord_requests_termination() {
     let mut env = test_environment();
     let terminated = TerminateCount::default();
-    let _machine = App::new_with_windows(Vec::new(), Environment::new())
+    let _machine = App::new(Environment::new())
         .into_parts()
-        .termination
+        .into_termination()
         .start(&mut env, terminated.clone());
     let mut runtime = runtime_with_declared_quit(env);
 
@@ -544,6 +547,7 @@ fn a_declared_quit_arms_no_chord_where_nothing_can_quit() {
             crate::renderer::WindowId::Orphan,
             &keyboard_types::Key::Character("q".to_owned()),
             command(),
+            false,
             &env,
         ),
         "no menu claims the quit chord where nothing can quit"
@@ -553,7 +557,9 @@ fn a_declared_quit_arms_no_chord_where_nothing_can_quit() {
 /// A headless runtime whose app menu bar declares only
 /// `MenuItem::CloseWindow`.
 fn runtime_with_declared_close_window(env: Environment) -> HeadlessRuntime {
-    let menu_bar = nami::Computed::constant(vec![Menu::new("Window", MenuItem::CloseWindow)]);
+    let menu_bar = nami::Computed::constant(vec![
+        Menu::new("Window", MenuItem::CloseWindow).into_semantic(),
+    ]);
     let _menu_bar_items =
         crate::runner::menu_bar::register_menu_bar::<crate::text::ParleyEngine>(&menu_bar, &env);
     let mut runtime = HeadlessRuntime::new_for_tests(
@@ -597,6 +603,7 @@ fn a_declared_close_window_chord_closes_the_dispatching_window() {
         crate::renderer::WindowId::Runner(42),
         &keyboard_types::Key::Character("w".to_owned()),
         command(),
+        false,
         &env,
     ));
     assert_eq!(
@@ -605,11 +612,8 @@ fn a_declared_close_window_chord_closes_the_dispatching_window() {
         "the dispatching window's own id is the close request's target"
     );
 
-    let nodes = crate::renderer::popup_menu_nodes(
-        &[waterui_controls::menu::ResolvedMenuItem::CloseWindow],
-        &env,
-        true,
-    );
+    let nodes =
+        crate::renderer::popup_menu_nodes(&[ResolvedMenuItem::<NoopSlot>::CloseWindow], &env, true);
     let [
         crate::renderer::PopupMenuNode::Command {
             plain_label,
@@ -637,7 +641,7 @@ fn a_nonclosable_owner_renders_a_disabled_close_row() {
     let mut env = test_environment();
     env.insert(crate::renderer::WindowCloser::new(|_| {}));
     let nodes = crate::renderer::popup_menu_nodes(
-        &[waterui_controls::menu::ResolvedMenuItem::CloseWindow],
+        &[ResolvedMenuItem::<NoopSlot>::CloseWindow],
         &env,
         false,
     );
@@ -722,13 +726,14 @@ fn a_declared_close_window_is_omitted_where_windows_cannot_close() {
             crate::renderer::WindowId::Orphan,
             &keyboard_types::Key::Character("w".to_owned()),
             command(),
+            false,
             &env,
         ),
         "no menu claims the close chord where no window can be closed"
     );
     assert!(
         crate::renderer::popup_menu_nodes(
-            &[waterui_controls::menu::ResolvedMenuItem::CloseWindow],
+            &[ResolvedMenuItem::<NoopSlot>::CloseWindow],
             &env,
             true,
         )
@@ -747,12 +752,15 @@ fn a_mounted_close_window_follows_the_application_decided_chord() {
     let bar_fired = Binding::container(0_i32);
     let menu_bar = {
         let bar_fired = bar_fired.clone();
-        nami::Computed::constant(vec![Menu::new(
-            "File",
-            "Close Tab"
-                .action(move || bar_fired.set(bar_fired.snapshot() + 1))
-                .shortcut(Shortcut::new('w').command()),
-        )])
+        nami::Computed::constant(vec![
+            Menu::new(
+                "File",
+                "Close Tab"
+                    .action(move || bar_fired.set(bar_fired.snapshot() + 1))
+                    .shortcut(Shortcut::new('w').command()),
+            )
+            .into_semantic(),
+        ])
     };
     // What `App::into_parts` installs for this bar: tests reach the
     // decision through the same environment value.
@@ -813,12 +821,15 @@ fn a_mounted_menu_wins_the_app_bars_chord_while_mounted() {
     let menu_fired = Binding::container(0_i32);
     let menu_bar = {
         let bar_fired = bar_fired.clone();
-        nami::Computed::constant(vec![Menu::new(
-            "App",
-            "Quit"
-                .action(move || bar_fired.set(bar_fired.snapshot() + 1))
-                .shortcut(Shortcut::new('w').control()),
-        )])
+        nami::Computed::constant(vec![
+            Menu::new(
+                "App",
+                "Quit"
+                    .action(move || bar_fired.set(bar_fired.snapshot() + 1))
+                    .shortcut(Shortcut::new('w').control()),
+            )
+            .into_semantic(),
+        ])
     };
     let mounted = Binding::container(false);
     let env = test_environment();
@@ -896,28 +907,28 @@ fn named_key_chords_fire_their_commands() {
             let removed = removed.clone();
             "Remove"
                 .action(move || removed.set(removed.snapshot() + 1))
-                .shortcut(Shortcut::new(NamedKey::Delete).control())
+                .shortcut(Shortcut::new(ShortcutNamedKey::Delete).control())
                 .into()
         },
         {
             let reloaded = reloaded.clone();
             "Reload"
                 .action(move || reloaded.set(reloaded.snapshot() + 1))
-                .shortcut(Shortcut::new(NamedKey::F5))
+                .shortcut(Shortcut::new(ShortcutNamedKey::F5))
                 .into()
         },
         {
             let switched = switched.clone();
             "Switch"
                 .action(move || switched.set(switched.snapshot() + 1))
-                .shortcut(Shortcut::new(NamedKey::Tab).control())
+                .shortcut(Shortcut::new(ShortcutNamedKey::Tab).control())
                 .into()
         },
         {
             let back = back.clone();
             "Back"
                 .action(move || back.set(back.snapshot() + 1))
-                .shortcut(Shortcut::new(NamedKey::ArrowLeft).control())
+                .shortcut(Shortcut::new(ShortcutNamedKey::ArrowLeft).control())
                 .into()
         },
     ]);
@@ -1058,7 +1069,7 @@ fn a_bare_named_key_chord_leaves_the_focused_field_its_key() {
                     "Actions",
                     "Remove"
                         .action(move || hits.set(hits.snapshot() + 1))
-                        .shortcut(Shortcut::new(NamedKey::Delete)),
+                        .shortcut(Shortcut::new(ShortcutNamedKey::Delete)),
                 ),
             )))
         })
@@ -1206,5 +1217,128 @@ fn a_bare_character_chord_fires_only_without_a_focused_field() {
         draft.snapshot().to_string(),
         "j",
         "the chord's J types nothing"
+    );
+}
+
+/// `Button::keyboard_shortcut` arms while the button is mounted and enabled,
+/// respects `.disabled(..)`, and disarms when the button unmounts.
+#[test]
+fn button_keyboard_shortcut_respects_enabled_and_mount_lifecycle() {
+    let mounted = Binding::bool(true);
+    let disabled = Binding::bool(false);
+    let hits = Binding::i32(0);
+
+    let view = {
+        let mounted = mounted.clone();
+        let disabled = disabled.clone();
+        let hits = hits.clone();
+        AnyViewBuilder::<AnyView>::new(move || {
+            let disabled = disabled.clone();
+            let hits = hits.clone();
+            AnyView::new(when(mounted.clone(), move || {
+                let hits = hits.clone();
+                button("Send")
+                    .keyboard_shortcut(Shortcut::new(ShortcutNamedKey::Enter).command())
+                    .action(move || hits.set(hits.snapshot() + 1))
+                    .disabled(disabled.clone())
+            }))
+        })
+    };
+
+    let mut runtime = HeadlessRuntime::new_for_tests(
+        test_environment(),
+        view,
+        WINDOW.0,
+        WINDOW.1,
+        MinimalTestTheme::default(),
+    );
+    let _ = pump_until_settled(&mut runtime);
+
+    named_key_press(&mut runtime, NamedKey::Enter, command());
+    assert_eq!(hits.snapshot(), 1, "mounted enabled button shortcut fires");
+
+    disabled.set(true);
+    let _ = pump_until_settled(&mut runtime);
+    named_key_press(&mut runtime, NamedKey::Enter, command());
+    assert_eq!(hits.snapshot(), 1, "disabled button shortcut does not fire");
+
+    disabled.set(false);
+    let _ = pump_until_settled(&mut runtime);
+    named_key_press(&mut runtime, NamedKey::Enter, command());
+    assert_eq!(hits.snapshot(), 2, "re-enabled button shortcut fires again");
+
+    mounted.set(false);
+    let _ = pump_until_settled(&mut runtime);
+    named_key_press(&mut runtime, NamedKey::Enter, command());
+    assert_eq!(
+        hits.snapshot(),
+        2,
+        "unmounted button shortcut no longer fires"
+    );
+}
+
+/// While a modal sheet is presented, shortcuts on buttons behind the modal are
+/// occluded and do not fire, while shortcuts on buttons inside the modal fire.
+#[test]
+fn button_keyboard_shortcut_respects_modal_occlusion() {
+    let sheet_open = Binding::bool(false);
+    let bg_hits = Binding::i32(0);
+    let modal_hits = Binding::i32(0);
+
+    let view = {
+        let sheet_open = sheet_open.clone();
+        let bg_hits = bg_hits.clone();
+        let modal_hits = modal_hits.clone();
+        AnyViewBuilder::<AnyView>::new(move || {
+            let bg_hits = bg_hits.clone();
+            let modal_hits = modal_hits.clone();
+            AnyView::new(
+                button("Save Background")
+                    .keyboard_shortcut(Shortcut::new('s').command())
+                    .action(move || bg_hits.set(bg_hits.snapshot() + 1))
+                    .sheet(waterui::prelude::Sheet::new(&sheet_open, move || {
+                        let modal_hits = modal_hits.clone();
+                        button("Save Modal")
+                            .keyboard_shortcut(Shortcut::new('s').command())
+                            .action(move || modal_hits.set(modal_hits.snapshot() + 1))
+                    })),
+            )
+        })
+    };
+
+    let mut runtime = HeadlessRuntime::new_for_tests(
+        test_environment(),
+        view,
+        WINDOW.0,
+        WINDOW.1,
+        MinimalTestTheme::default(),
+    );
+    let _ = pump_until_settled(&mut runtime);
+
+    key_chord(&mut runtime, "s", command());
+    assert_eq!(
+        (bg_hits.snapshot(), modal_hits.snapshot()),
+        (1, 0),
+        "background button fires when no modal is open"
+    );
+
+    sheet_open.set(true);
+    let _ = pump_until_settled(&mut runtime);
+
+    key_chord(&mut runtime, "s", command());
+    assert_eq!(
+        (bg_hits.snapshot(), modal_hits.snapshot()),
+        (1, 1),
+        "modal button fires and background button is occluded while sheet is open"
+    );
+
+    sheet_open.set(false);
+    let _ = pump_until_settled(&mut runtime);
+
+    key_chord(&mut runtime, "s", command());
+    assert_eq!(
+        (bg_hits.snapshot(), modal_hits.snapshot()),
+        (2, 1),
+        "background button resumes after modal closes"
     );
 }

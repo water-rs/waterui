@@ -25,14 +25,20 @@ use skrifa::instance::{LocationRef, NormalizedCoord, Size};
 use skrifa::metrics::GlyphMetrics;
 use skrifa::{GlyphId, MetadataProvider};
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
+use waterui_core::contract_violation;
 use waterui_core::layout::HorizontalAlignment;
 use waterui_text::FontCollection;
 
-use crate::renderer::{FrameWorkCounters, Glyph, GlyphRun, Recording, rgba8_to_peniko};
+use cherenkov_record::Paint;
+use nami::Computed;
+
+use crate::renderer::{
+    FrameWorkCounters, Glyph, GlyphRun, Recording, rgba8_to_peniko, working_color,
+};
 
 use super::engine::{
-    Affinity, CARET_WIDTH, FontFamilyResolution, LineMetrics, TextEngine, TextLayout, TextPosition,
-    TextSelection,
+    Affinity, CARET_WIDTH, FontFaceRef, FontFamilyResolution, LineMetrics, TextEngine, TextLayout,
+    TextPosition, TextSelection,
 };
 use super::input::{ResolvedTextLayoutInput, ResolvedTextStyleSpec};
 
@@ -79,7 +85,34 @@ const GLYPH_INK_BOUNDS_CACHE_CAPACITY: usize = 16384;
 /// Owned, mutable shaping scratch for one in-flight shape call.
 struct TextShapingScratch {
     font_cx: parley::FontContext,
-    layout_cx: parley::LayoutContext<[u8; 4]>,
+    layout_cx: parley::LayoutContext<RunBrush>,
+}
+
+/// A glyph run's brush: its colour, and whether that is the paragraph's
+/// default colour rather than one the text styled the run with — the runs
+/// a recording's live paint replaces.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RunBrush {
+    rgba: [u8; 4],
+    default: bool,
+}
+
+impl RunBrush {
+    /// The paragraph's default colour.
+    const fn paragraph(rgba: [u8; 4]) -> Self {
+        Self {
+            rgba,
+            default: true,
+        }
+    }
+
+    /// A colour the text styled a run with.
+    const fn styled(rgba: [u8; 4]) -> Self {
+        Self {
+            rgba,
+            default: false,
+        }
+    }
 }
 
 /// The laid-out text this engine hands around: a shared parley layout, the
@@ -91,7 +124,7 @@ struct TextShapingScratch {
 pub struct ParleyLayout(Arc<ParleyLayoutData>);
 
 struct ParleyLayoutData {
-    layout: parley::Layout<[u8; 4]>,
+    layout: parley::Layout<RunBrush>,
     /// The shaped text. Parley's clusters follow the shaper's segmentation, so
     /// a combining mark can be a cluster of its own; caret positions are
     /// extended grapheme boundaries (UAX #29) of this text instead.
@@ -106,7 +139,24 @@ impl ParleyEngine {
         fonts: &FontCollection,
         family_resolution: FontFamilyResolution,
     ) -> Self {
-        Self::new(fonts.with_parley(|fonts| fonts.clone()), family_resolution)
+        let context = fonts.provider::<fonts::ParleyFontProvider>().map_or_else(
+            || {
+                contract_violation!(
+                    "ParleyEngine::from_collection requires a FontCollection backed by Hydrolysis's font provider; an empty font context is used"
+                );
+                parley::FontContext {
+                    collection: parley::fontique::Collection::new(
+                        parley::fontique::CollectionOptions {
+                            system_fonts: false,
+                            ..parley::fontique::CollectionOptions::default()
+                        },
+                    ),
+                    source_cache: parley::fontique::SourceCache::default(),
+                }
+            },
+            fonts::ParleyFontProvider::clone_context,
+        );
+        Self::new(context, family_resolution)
     }
 
     /// An engine shaping against the enumerated system collection — exactly
@@ -245,10 +295,113 @@ impl TextEngine for ParleyEngine {
         layout: &Self::Layout,
         max_lines: Option<usize>,
         x_shift: f32,
+        paint: Option<&Computed<Paint>>,
         scene: &mut Recording,
         counters: &mut FrameWorkCounters,
     ) {
-        encode_text_layout(scene, counters, layout, max_lines, x_shift);
+        encode_text_layout(scene, counters, layout, max_lines, x_shift, paint);
+    }
+
+    fn cherenkov_text(
+        &self,
+        layout: &Self::Layout,
+        font: &mut dyn FnMut(FontFaceRef<'_>) -> Result<cherenkov::Font, cherenkov::ResourceError>,
+    ) -> Result<cherenkov::TextLayout, cherenkov::ResourceError> {
+        let solid = |rgba: [u8; 4]| Paint::Solid(working_color(rgba8_to_peniko(rgba)));
+        let mut resolved_fonts: Vec<(u64, u32, cherenkov::Font)> = Vec::new();
+        let mut builder = cherenkov::TextLayout::builder();
+        let mut default_paint = None;
+        let mut backgrounds = Vec::new();
+
+        for line in layout.0.layout.lines() {
+            builder.try_line(|line_builder| {
+                for item in line.items() {
+                    let parley::PositionedLayoutItem::GlyphRun(run) = item else {
+                        continue;
+                    };
+                    let style = run.style();
+                    if default_paint.is_none() && style.brush.default {
+                        default_paint = Some(solid(style.brush.rgba));
+                    }
+                    let shaped = run.run();
+                    let data = shaped.font();
+                    let key = (data.data.id(), data.index);
+                    let registered = if let Some((_, _, existing)) = resolved_fonts
+                        .iter()
+                        .find(|(blob, index, _)| (*blob, *index) == key)
+                    {
+                        existing.clone()
+                    } else {
+                        let created = font(FontFaceRef {
+                            blob_id: key.0,
+                            data: data.data.data(),
+                            index: key.1,
+                        })?;
+                        resolved_fonts.push((key.0, key.1, created.clone()));
+                        created
+                    };
+                    let synthesis = shaped.synthesis();
+                    line_builder.glyph_run(cherenkov::TextRun {
+                        font: registered,
+                        size: shaped.font_size(),
+                        coords: shaped
+                            .normalized_coords()
+                            .iter()
+                            .map(|coord| coord.to_bits())
+                            .collect(),
+                        glyphs: run
+                            .positioned_glyphs()
+                            .map(|glyph| cherenkov::Glyph {
+                                id: glyph.id,
+                                x: glyph.x,
+                                y: glyph.y,
+                                transform: None,
+                            })
+                            .collect(),
+                        synthesis: cherenkov::TextSynthesis {
+                            skew: synthesis.skew(),
+                            embolden: synthesis.embolden(),
+                        },
+                        paint: solid(style.brush.rgba),
+                    });
+                    let metrics = shaped.font_metrics();
+                    let start = run.offset();
+                    let end = start + run.advance();
+                    if let Some(underline) = &style.underline {
+                        line_builder.underline(cherenkov::TextDecoration {
+                            start,
+                            end,
+                            top: run.baseline()
+                                - underline.offset.unwrap_or(metrics.underline_offset),
+                            thickness: underline.size.unwrap_or(metrics.underline_size),
+                            paint: solid(underline.brush.rgba),
+                        });
+                    }
+                    if let Some(strikethrough) = &style.strikethrough {
+                        line_builder.strikethrough(cherenkov::TextDecoration {
+                            start,
+                            end,
+                            top: run.baseline()
+                                - strikethrough.offset.unwrap_or(metrics.strikethrough_offset),
+                            thickness: strikethrough.size.unwrap_or(metrics.strikethrough_size),
+                            paint: solid(strikethrough.brush.rgba),
+                        });
+                    }
+                }
+                Ok::<(), cherenkov::ResourceError>(())
+            })?;
+            line_backgrounds(&line, layout, 0.0, |start, end, top, bottom, colour| {
+                backgrounds.push((
+                    kurbo::Rect::new(f64::from(start), top, f64::from(end), bottom),
+                    solid(colour),
+                ));
+            });
+        }
+
+        if let Some(default) = default_paint {
+            builder.default_paint(default);
+        }
+        Ok(builder.build().with_underlay(backgrounds))
     }
 }
 
@@ -330,7 +483,7 @@ const TAIL_ELLIPSIS: char = '\u{2026}';
 /// the truncation cut can reserve room for it.
 fn ellipsis_advance(
     input: &ResolvedTextLayoutInput,
-    layout: &parley::Layout<[u8; 4]>,
+    layout: &parley::Layout<RunBrush>,
     limit: usize,
     shape: &mut impl FnMut(&ResolvedTextLayoutInput, Option<f32>) -> ParleyLayout,
 ) -> f32 {
@@ -358,7 +511,7 @@ fn ellipsis_advance(
 /// how a single unbreakable cluster presents. Lines a plain wrap produced
 /// stay inside the bound, so a small epsilon keeps benign rounding from
 /// declaring a truncation.
-fn needs_tail_truncation(layout: &parley::Layout<[u8; 4]>, limit: usize) -> bool {
+fn needs_tail_truncation(layout: &parley::Layout<RunBrush>, limit: usize) -> bool {
     if layout.is_empty() {
         return false;
     }
@@ -378,7 +531,7 @@ type RespelledTail = (String, Vec<(Range<usize>, ResolvedTextStyleSpec)>);
 /// already exactly that, which is how the re-shape loop knows it cannot
 /// shorten further.
 fn truncate_layout_tail(
-    layout: &parley::Layout<[u8; 4]>,
+    layout: &parley::Layout<RunBrush>,
     text: &str,
     spans: &[(Range<usize>, ResolvedTextStyleSpec)],
     limit: usize,
@@ -466,25 +619,37 @@ fn truncate_spans(
     truncated
 }
 
+const OPTICAL_SIZE_AXIS: parley::setting::Tag = parley::setting::Tag::new(b"opsz");
+
+const fn optical_size_variation(size: f32) -> [parley::setting::FontVariation; 1] {
+    [parley::setting::FontVariation::new(OPTICAL_SIZE_AXIS, size)]
+}
+
 fn build_parley_layout(
     scratch: &mut TextShapingScratch,
     input: &ResolvedTextLayoutInput,
     max_width: Option<f32>,
     family_resolution: FontFamilyResolution,
-) -> parley::Layout<[u8; 4]> {
+) -> parley::Layout<RunBrush> {
     if family_resolution.is_strict() {
         let collection = &mut scratch.font_cx.collection;
-        assert_family_list_installed(collection, input.default_font.family.as_deref());
+        report_uninstalled_families(collection, input.default_font.family.as_deref());
         for (_, style) in &input.spans {
-            assert_family_list_installed(collection, style.font.family.as_deref());
+            report_uninstalled_families(collection, style.font.family.as_deref());
         }
     }
     let mut builder =
         scratch
             .layout_cx
             .ranged_builder(&mut scratch.font_cx, &input.plain, 1.0, true);
-    builder.push_default(parley::StyleProperty::Brush(input.default_brush));
+    builder.push_default(parley::StyleProperty::Brush(RunBrush::paragraph(
+        input.default_brush,
+    )));
+    let default_variations = optical_size_variation(input.default_font.size);
     builder.push_default(parley::StyleProperty::FontSize(input.default_font.size));
+    builder.push_default(parley::StyleProperty::FontVariations(
+        parley::FontVariations::from(&default_variations),
+    ));
     builder.push_default(parley::StyleProperty::FontWeight(parley_font_weight(
         input.default_font.weight,
     )));
@@ -496,16 +661,13 @@ fn build_parley_layout(
     builder.push_default(parley::StyleProperty::LetterSpacing(
         input.default_font.letter_spacing,
     ));
-    let locale = input
-        .locale
-        .parse::<parley::Language>()
-        .unwrap_or_else(|error| {
-            panic!(
-                "WaterUI locale `{}` is not a valid BCP 47 language tag: {error}",
-                input.locale
-            )
-        });
-    builder.push_default(parley::StyleProperty::Locale(Some(locale)));
+    match input.locale.parse::<parley::Language>() {
+        Ok(locale) => builder.push_default(parley::StyleProperty::Locale(Some(locale))),
+        Err(error) => contract_violation!(
+            "WaterUI locale `{}` is not a valid BCP 47 language tag: {error}; the text shapes with no locale",
+            input.locale
+        ),
+    }
     builder.push_default(parley::StyleProperty::FontFamily(font_family(
         input.default_font.family.as_deref(),
     )));
@@ -545,12 +707,17 @@ fn build_parley_layout(
 }
 
 fn push_text_style(
-    builder: &mut parley::RangedBuilder<'_, [u8; 4]>,
+    builder: &mut parley::RangedBuilder<'_, RunBrush>,
     style: &ResolvedTextStyleSpec,
     range: Range<usize>,
 ) {
+    let variations = optical_size_variation(style.font.size);
     builder.push(
         parley::StyleProperty::FontSize(style.font.size),
+        range.clone(),
+    );
+    builder.push(
+        parley::StyleProperty::FontVariations(parley::FontVariations::from(&variations)),
         range.clone(),
     );
     builder.push(
@@ -561,7 +728,7 @@ fn push_text_style(
     // preferred metrics (`ResolvedFont` documents it), which parley spells
     // `MetricsRelative(1.0)`. Leaving the span unset would inherit the
     // paragraph default instead — the theme slot's absolute pitch — so a
-    // resized run (whose `Font::size` drops the slot's metrics) would space
+    // resized run (whose `Font::font_size` drops the slot's metrics) would space
     // on the *unresized* face's line height: a 40 pt run inside a 16/24
     // pitch draws its glyph tops above the laid-out frame
     // (water-rs/waterui#2719).
@@ -600,7 +767,7 @@ fn push_text_style(
         range.clone(),
     );
     if let Some(color) = style.foreground {
-        builder.push(parley::StyleProperty::Brush(color), range);
+        builder.push(parley::StyleProperty::Brush(RunBrush::styled(color)), range);
     }
 }
 
@@ -608,9 +775,12 @@ fn push_text_style(
 /// every *named* entry must resolve in the collection — generic families
 /// always resolve, so they are skipped, as is the generic fallback a missing
 /// family list defaults to. A named family that is neither installed on the
-/// host nor provided by a declared font file is a missing declaration;
-/// panic naming it rather than measuring a substitute face.
-fn assert_family_list_installed(
+/// host nor provided by a declared font file is a missing declaration:
+/// reported naming it rather than measuring a substitute face silently. A
+/// debug build panics; a release build logs, and the shape resolves the
+/// entry leniently, falling through to the next list entry. An entry that
+/// is not a CSS family name is reported and skipped.
+fn report_uninstalled_families(
     collection: &mut parley::fontique::Collection,
     family: Option<&str>,
 ) {
@@ -618,17 +788,24 @@ fn assert_family_list_installed(
         return;
     };
     for name in parley::FontFamilyName::parse_css_list(family) {
-        let name = name.unwrap_or_else(|error| {
-            panic!("font family {family:?} is not a CSS family list: {error:?}")
-        });
+        let name = match name {
+            Ok(name) => name,
+            Err(error) => {
+                contract_violation!(
+                    "font family {family:?} is not a CSS family list: {error:?}; the entry is skipped"
+                );
+                continue;
+            }
+        };
         if let parley::FontFamilyName::Named(name) = name
             && collection.family_by_name(&name).is_none()
         {
-            panic!(
+            contract_violation!(
                 "font family `{name}` is neither installed on this host nor provided by a \
                  declared font file; declare it with `local_path` under \
                  `[[package.metadata.waterui.assets.font]]` in the crate that names it (fonts \
-                 declared by registry name or `remote_path` are staged only by the `water` CLI)"
+                 declared by registry name or `remote_path` are staged only by the `water` CLI); \
+                 the shape falls through to the next family"
             );
         }
     }
@@ -636,30 +813,31 @@ fn assert_family_list_installed(
 
 fn font_family(family: Option<&str>) -> parley::FontFamily<'static> {
     family.map_or_else(
-        || parley::style::GenericFamily::SansSerif.into(),
+        || parley::style::GenericFamily::SystemUi.into(),
         |family| parley::FontFamily::Source(std::borrow::Cow::Owned(family.to_string())),
     )
 }
 
 /// The `font-family` value an emoji-presentation range shapes with: the
 /// `emoji` generic family first, then the family list the range's own style
-/// resolved — `sans-serif` when nothing more specific applied.
+/// resolved — `system-ui` when nothing more specific applied.
 fn emoji_font_family(family: Option<&str>) -> parley::FontFamily<'static> {
-    let own = family.map_or_else(
-        || {
-            vec![parley::FontFamilyName::Generic(
-                parley::GenericFamily::SansSerif,
-            )]
-        },
-        |family| {
-            parley::FontFamilyName::parse_css_list(family)
-                .map(|name| name.map(parley::FontFamilyName::into_owned))
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap_or_else(|error| {
-                    panic!("font family {family:?} is not a CSS family list: {error:?}")
-                })
-        },
-    );
+    let system_ui = || {
+        vec![parley::FontFamilyName::Generic(
+            parley::GenericFamily::SystemUi,
+        )]
+    };
+    let own = family.map_or_else(system_ui, |family| {
+        parley::FontFamilyName::parse_css_list(family)
+            .map(|name| name.map(parley::FontFamilyName::into_owned))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap_or_else(|error| {
+                contract_violation!(
+                    "font family {family:?} is not a CSS family list: {error:?}; the emoji range falls back to system-ui"
+                );
+                system_ui()
+            })
+    });
     let mut names = Vec::with_capacity(own.len() + 1);
     names.push(parley::FontFamilyName::Generic(
         parley::GenericFamily::Emoji,
@@ -704,13 +882,15 @@ fn is_emoji_cluster(
 /// Encode `layout`'s glyph runs into `scene` at the local origin, shifted
 /// right by `x_shift`. The caller positions the result by appending it under
 /// a transform, which is what makes the encoded fragment reusable across
-/// frames.
+/// frames. With `paint`, the runs in the paragraph's default colour draw
+/// with it, live.
 fn encode_text_layout(
     scene: &mut Recording,
     counters: &mut FrameWorkCounters,
     layout: &ParleyLayout,
     max_lines: Option<usize>,
     x_shift: f32,
+    paint: Option<&Computed<Paint>>,
 ) {
     let paint_backgrounds = !layout.0.backgrounds.is_empty();
     for (index, line) in layout.0.layout.lines().enumerate() {
@@ -718,13 +898,16 @@ fn encode_text_layout(
             break;
         }
         if paint_backgrounds {
-            encode_line_backgrounds(scene, &line, layout, x_shift);
+            line_backgrounds(&line, layout, x_shift, |start, end, top, bottom, colour| {
+                fill_span_background(scene, start, end, top, bottom, colour);
+            });
         }
         for item in line.items() {
             if let parley::PositionedLayoutItem::GlyphRun(glyph_run) = item {
                 let run = glyph_run.run();
                 let style = glyph_run.style();
-                let brush = rgba8_to_peniko(style.brush);
+                let brush = rgba8_to_peniko(style.brush.rgba);
+                let live = paint.filter(|_| style.brush.default);
                 let normalized_coords: Vec<i16> = run
                     .normalized_coords()
                     .iter()
@@ -744,7 +927,7 @@ fn encode_text_layout(
                     .collect();
 
                 counters.font_registrations += 1;
-                scene.glyphs(&GlyphRun {
+                let run = GlyphRun {
                     font: run.font(),
                     font_size: run.font_size(),
                     normalized_coords: &normalized_coords,
@@ -753,25 +936,30 @@ fn encode_text_layout(
                     brush_alpha: 1.0,
                     style: peniko::StyleRef::Fill(peniko::Fill::NonZero),
                     glyphs: &glyphs,
-                });
+                };
+                match live {
+                    Some(paint) => scene.painted_glyphs(&run, paint),
+                    None => scene.glyphs(&run),
+                }
             }
         }
     }
 }
 
-/// Fill each backgrounded span's glyph extent on `line` — the full line
-/// box (`block_min_coord..block_max_coord`) tall — under the text.
+/// Calls `fill(start, end, top, bottom, colour)` for each backgrounded
+/// span's glyph extent on `line` — the full line box
+/// (`block_min_coord..block_max_coord`) tall — to fill under the text.
 ///
 /// The horizontal cursor accumulates cluster advances over `runs()` in
 /// display order, the same sequence parley's own glyph-run iterator places
 /// left-to-right (both are driven by `Run::visual_clusters`). These layouts
 /// come from a ranged builder, which emits no inline boxes, so runs are
 /// the whole item sequence.
-fn encode_line_backgrounds(
-    scene: &mut Recording,
-    line: &parley::Line<'_, [u8; 4]>,
+fn line_backgrounds(
+    line: &parley::Line<'_, RunBrush>,
     layout: &ParleyLayout,
     x_shift: f32,
+    mut fill: impl FnMut(f32, f32, f64, f64, [u8; 4]),
 ) {
     let metrics = line.metrics();
     let (top, bottom) = (
@@ -796,7 +984,7 @@ fn encode_line_backgrounds(
             );
             if !extends {
                 if let Some((start, colour)) = open.take() {
-                    fill_span_background(scene, start, cursor, top, bottom, colour);
+                    fill(start, cursor, top, bottom, colour);
                 }
                 open = background.map(|colour| (cursor, colour));
             }
@@ -804,7 +992,7 @@ fn encode_line_backgrounds(
         }
     }
     if let Some((start, colour)) = open {
-        fill_span_background(scene, start, cursor, top, bottom, colour);
+        fill(start, cursor, top, bottom, colour);
     }
 }
 
@@ -1025,12 +1213,17 @@ impl TextLayout for ParleyLayout {
     }
 
     fn line_metrics(&self, line: usize) -> LineMetrics {
-        let line = self.0.layout.get(line).unwrap_or_else(|| {
-            panic!(
-                "line {line} is out of bounds for a layout with {} lines",
+        let Some(line) = self.0.layout.get(line) else {
+            contract_violation!(
+                "line {line} is out of bounds for a layout with {} lines; the line measures zero",
                 self.0.layout.len()
-            )
-        });
+            );
+            return LineMetrics {
+                advance: 0.0,
+                line_height: 0.0,
+                baseline: 0.0,
+            };
+        };
         let metrics = line.metrics();
         LineMetrics {
             advance: metrics.advance,

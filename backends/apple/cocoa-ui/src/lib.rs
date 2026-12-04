@@ -89,17 +89,20 @@ pub mod main_queue;
 pub mod map;
 pub mod material;
 pub mod menu;
+pub mod mesh;
 pub mod metal;
 pub mod metal_presenter;
 #[cfg(feature = "native-test")]
 #[doc(hidden)]
 pub mod native_test;
 pub mod notification;
+pub mod patch;
 pub mod path;
 pub mod picker;
 pub mod pointer;
 pub mod process;
 pub mod progress;
+pub mod reduce_motion;
 pub mod response;
 pub mod scroll;
 pub(crate) mod scroll_flight;
@@ -109,6 +112,7 @@ pub mod slider;
 pub mod system_font;
 pub mod teardown;
 pub mod text;
+pub mod text_input;
 #[cfg(target_os = "ios")]
 pub mod uikit;
 pub mod view;
@@ -151,6 +155,7 @@ pub use objc2_core_foundation;
 pub use objc2_core_graphics;
 #[cfg(feature = "avkit")]
 pub use objc2_core_media;
+pub use objc2_core_text;
 pub use objc2_foundation;
 pub use objc2_metal;
 pub use objc2_quartz_core;
@@ -162,3 +167,39 @@ pub use objc2_ui_kit;
 pub use objc2_web_kit;
 pub use system_font::{FontMetrics, TextStyle};
 pub use teardown::{HandlerSlots, HandlerTeardown};
+
+/// Opens `url` with the platform's default handler (`NSWorkspace` on macOS,
+/// `UIApplication` on iOS). Returns `false` if `url` is not a valid `NSURL`
+/// or the system rejects opening it.
+#[must_use]
+pub fn open_url(url: &str, mtm: MainThreadMarker) -> bool {
+    use objc2_foundation::{NSString, NSURL};
+
+    let Some(ns_url) = NSURL::URLWithString(&NSString::from_str(url)) else {
+        return false;
+    };
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::NSWorkspace;
+
+        let _ = mtm;
+        NSWorkspace::sharedWorkspace().openURL(&ns_url)
+    }
+    #[cfg(target_os = "ios")]
+    {
+        use objc2::runtime::AnyObject;
+        use objc2_foundation::NSDictionary;
+        use objc2_ui_kit::{UIApplication, UIApplicationOpenExternalURLOptionsKey};
+
+        let options: Retained<NSDictionary<UIApplicationOpenExternalURLOptionsKey, AnyObject>> =
+            NSDictionary::new();
+        // SAFETY: `UIApplication::openURL_options_completionHandler` is invoked
+        // on the main thread (guaranteed by `mtm`) with valid `NSURL` and empty
+        // options dictionary.
+        unsafe {
+            UIApplication::sharedApplication(mtm)
+                .openURL_options_completionHandler(&ns_url, &options, None);
+        }
+        true
+    }
+}

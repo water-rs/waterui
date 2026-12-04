@@ -105,10 +105,25 @@ impl Entry {
         }
     }
 
-    const fn texture_uint(binding: u32) -> Self {
+    #[allow(dead_code)]
+    const fn texture_unfilterable(binding: u32) -> Self {
         Self {
             binding,
             stages: FRAGMENT,
+            kind: Kind::Texture { filterable: false },
+            dynamic_offset: false,
+            min_size: 0,
+        }
+    }
+
+    const fn texture_uint(binding: u32) -> Self {
+        Self::texture_uint_stages(binding, FRAGMENT)
+    }
+
+    const fn texture_uint_stages(binding: u32, stages: u8) -> Self {
+        Self {
+            binding,
+            stages,
             kind: Kind::TextureUint,
             dynamic_offset: false,
             min_size: 0,
@@ -150,13 +165,28 @@ pub const ENGINE_GROUP0: &[Entry] = &[
 /// (`image_decode` in `shader.wgsl`).
 pub const IMAGE_DECODE_BINDING: u32 = 5;
 
+/// Group 0 of the engine pipelines on devices without storage buffers
+/// (WebGL2): `instances` and `stops` live in `Rgba32Uint` 2D textures,
+/// `image_decode` lives in a 1 KiB uniform buffer, and `coverage_arena` is
+/// omitted because compute coverage never runs without storage buffers.
+#[allow(dead_code)]
+pub const ENGINE_GROUP0_NO_STORAGE: &[Entry] = &[
+    Entry::uniform(0, VERTEX | FRAGMENT, true, 32),
+    Entry::texture_uint_stages(1, VERTEX | FRAGMENT),
+    Entry::texture_uint_stages(2, FRAGMENT),
+    Entry::texture(3),
+    Entry::uniform(IMAGE_DECODE_BINDING, FRAGMENT, false, 1024),
+];
+
 /// Group 1 of the engine pipelines: the textures a composite or paint
-/// samples — composite source, blend backdrop, image paint, clip mask.
+/// samples — composite source, blend backdrop, image paint, clip mask —
+/// and the linear sampler `backdrop_sample_blur` reads the source through.
 pub const ENGINE_GROUP1: &[Entry] = &[
     Entry::texture(0),
     Entry::texture(1),
     Entry::texture(2),
     Entry::texture(3),
+    Entry::sampler(4),
 ];
 
 /// The present pipeline's single group (`present.wgsl`): source texture,
@@ -329,6 +359,17 @@ pub const SHADOW_GROUP0: &[Entry] = &[
     Entry::texture(0),
     Entry::storage_read(1, FRAGMENT),
     Entry::sampler(2),
+];
+
+/// Silhouette convolution on devices without storage buffers (WebGL2):
+/// kernel header in a 16-byte uniform buffer and taps in an `Rgba32Float`
+/// 2D texture.
+#[allow(dead_code)]
+pub const SHADOW_GROUP0_NO_STORAGE: &[Entry] = &[
+    Entry::texture(0),
+    Entry::uniform(1, FRAGMENT, false, 16),
+    Entry::sampler(2),
+    Entry::texture_unfilterable(3),
 ];
 
 /// The silhouette convolution's single bind group.

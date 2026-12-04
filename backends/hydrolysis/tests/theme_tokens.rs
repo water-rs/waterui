@@ -16,9 +16,10 @@ use waterui::graphics::color::Srgb;
 use waterui::reactive::binding;
 use waterui::theme::color::{Background, Foreground};
 use waterui::theme::{
-    ColorScheme, Theme, install_color_signal, installed_color_scheme, installed_color_signal,
+    ColorDerivation, ColorScheme, Theme, install_color_derivation, installed_color_scheme,
+    installed_color_signal,
 };
-use waterui::{Computed, Signal, SignalExt as _};
+use waterui::{Computed, Signal};
 use waterui_core::handler::AnyViewBuilder;
 use waterui_core::{AnyView, Environment, View};
 
@@ -44,28 +45,26 @@ fn probe_dark_foreground() -> WorkingColor {
     Srgb::from_u32(0xE4_E9_F0).resolve()
 }
 
-/// A minimal style whose `install_tokens` projects the environment's
-/// resolved colour scheme into `Background`/`Foreground` — the same seam a
-/// style package's dynamic-colour installer uses, expressed locally so the
-/// token-ordering contract is tested without a style package.
+/// A minimal style whose `install_tokens` derives `Background`/`Foreground`
+/// from the colour scheme — the same seam a style package's dynamic-colour
+/// installer uses, expressed locally so the token-ordering contract is tested
+/// without a style package.
 fn probe_style() -> TestStyle {
     TestStyle::with_token_installer(|env| {
-        let scheme = installed_color_scheme(env)
-            .expect("the framework default scheme installs ahead of style tokens");
-        let background = scheme
-            .map(|scheme| match scheme {
+        install_color_derivation::<Background>(
+            env,
+            ColorDerivation::new(|scheme| match scheme {
                 ColorScheme::Dark => probe_dark_background(),
                 ColorScheme::Light => probe_light_background(),
-            })
-            .computed();
-        install_color_signal::<Background>(env, background);
-        let foreground = scheme
-            .map(|scheme| match scheme {
+            }),
+        );
+        install_color_derivation::<Foreground>(
+            env,
+            ColorDerivation::new(|scheme| match scheme {
                 ColorScheme::Dark => probe_dark_foreground(),
                 ColorScheme::Light => probe_light_foreground(),
-            })
-            .computed();
-        install_color_signal::<Foreground>(env, foreground);
+            }),
+        );
     })
 }
 
@@ -102,7 +101,7 @@ fn token_probe() -> (TokenProbe, Rc<RefCell<CapturedTokens>>) {
 /// composition-root installs, so `env` carries the same entries a real
 /// application's environment does.
 fn app_environment(env: Environment) -> Environment {
-    App::new(|| (), env).into_parts().env
+    App::new(env).into_parts().into_env()
 }
 
 /// Mounts a probe under the styled headless runtime — the same environment
@@ -325,4 +324,251 @@ fn framework_defaults_follow_the_scheme_without_a_rebuild() {
         1,
         "a scheme change updates the bound tokens in place, never rebuilding the view"
     );
+}
+
+/// A colour scheme installed on a subtree re-derives the tokens that subtree
+/// resolves (water-rs/waterui#4243): a Dark scheme under a Light root
+/// resolves the dark defaults, while the root keeps the light ones.
+#[test]
+fn subtree_color_scheme_rederives_the_default_tokens() {
+    let mut root = Environment::new();
+    hydrolysis::theme::install_default_tokens(&mut root);
+    let mut dark = root.clone();
+    dark.install(Theme::new().color_scheme(ColorScheme::Dark));
+
+    let background = |env: &Environment| {
+        installed_color_signal::<Background>(env)
+            .expect("the framework defaults install every colour slot")
+            .snapshot()
+    };
+    assert_resolved_eq(
+        background(&dark),
+        Srgb::from_u32(0x11_18_27).resolve(),
+        "a Dark scheme on a subtree resolves `Background` to the dark default",
+    );
+    assert_resolved_eq(
+        background(&root),
+        Srgb::from_u32(0xFF_FF_FF).resolve(),
+        "the root keeps the light default",
+    );
+}
+
+/// A reactive scheme installed on a subtree drives that subtree's derived
+/// tokens in place, while a colour the application set as a value stays the
+/// same in every scheme.
+#[test]
+fn subtree_color_scheme_binding_rederives_in_place() {
+    use waterui::theme::ColorSettings;
+    use waterui::theme::color::Accent;
+
+    let accent = Srgb::from_u32(0xFF_00_00).resolve();
+    let mut root = Environment::new();
+    root.install(Theme::new().colors(ColorSettings::new().accent(accent)));
+    hydrolysis::theme::install_default_tokens(&mut root);
+    let scheme = binding(ColorScheme::Light);
+    let mut subtree = root.clone();
+    subtree.install(Theme::new().color_scheme(scheme.clone()));
+
+    let background = installed_color_signal::<Background>(&subtree)
+        .expect("the framework defaults install every colour slot");
+    assert_resolved_eq(
+        background.snapshot(),
+        Srgb::from_u32(0xFF_FF_FF).resolve(),
+        "`Background` starts at the light default",
+    );
+
+    scheme.set(ColorScheme::Dark);
+    assert_resolved_eq(
+        background.snapshot(),
+        Srgb::from_u32(0x11_18_27).resolve(),
+        "the subtree's `Background` follows its scheme binding in place",
+    );
+    assert_resolved_eq(
+        installed_color_signal::<Accent>(&subtree)
+            .expect("the application installs `Accent`")
+            .snapshot(),
+        accent,
+        "a colour set as a value is the same in every scheme",
+    );
+}
+
+/// Causal app-environment assembly installs platform signals (`SystemColorScheme`,
+/// `ColorScheme`, `ReduceMotion`), baseline derivations, `FontSettings`, and
+/// `Style::install_tokens` BEFORE `app(env)` runs. Reading all of them inside
+/// `app(env)` succeeds without panicking, and overriding `Theme::color_scheme`
+/// inside `app(env)` re-derives slots without overwriting `SystemColorScheme`.
+#[test]
+fn app_factory_observes_host_signals_and_tokens_before_app_new() {
+    use waterui::ReduceMotion;
+    use waterui::text::font::{Body, ResolvedFont};
+    use waterui::theme::{SystemColorScheme, current_color_scheme, system_color_scheme};
+    use waterui_core::resolve::Resolvable;
+
+    let host_appearance = binding(ColorScheme::Light);
+    let mut host_env = Environment::new();
+    host_env.insert(ReduceMotion::new(true));
+    let style = probe_style();
+    let assembled = hydrolysis::theme::assemble_app_environment(
+        host_env,
+        &Environment::new(),
+        Some(&style),
+        host_appearance.clone(),
+    );
+
+    // Simulating `app(mut env)` reading ambient tokens and signals before `App::new(env)`.
+    let mut env = assembled;
+    let ambient_active = current_color_scheme(&env);
+    let ambient_system = system_color_scheme(&env);
+    assert_eq!(ambient_active.snapshot(), ColorScheme::Light);
+    assert_eq!(ambient_system.snapshot(), ColorScheme::Light);
+    assert!(ReduceMotion::is_reduced(&env));
+    assert_resolved_eq(
+        Foreground.resolve(&env).snapshot(),
+        probe_light_foreground(),
+        "`Foreground` must resolve to the style's light colour inside `app(env)`",
+    );
+    assert_resolved_eq(
+        Background.resolve(&env).snapshot(),
+        probe_light_background(),
+        "`Background` must resolve to the style's light colour inside `app(env)`",
+    );
+    let body_font: ResolvedFont = Body.resolve(&env).snapshot();
+    assert!(
+        body_font.size() > 0.0,
+        "`FontSettings` must be installed before `app(env)`"
+    );
+    assert_eq!(
+        env.get::<SystemColorScheme>().map(Signal::snapshot),
+        Some(ColorScheme::Light),
+    );
+
+    // Override active scheme to Dark inside `app(env)`.
+    env.install(Theme::new().color_scheme(ColorScheme::Dark));
+    let parts_env = App::new(env).into_parts().into_env();
+
+    assert_eq!(
+        current_color_scheme(&parts_env).snapshot(),
+        ColorScheme::Dark,
+        "app's `Theme::color_scheme(Dark)` override must win for `current_color_scheme`"
+    );
+    assert_resolved_eq(
+        Background.resolve(&parts_env).snapshot(),
+        probe_dark_background(),
+        "`Background` must re-derive to dark after `Theme::color_scheme(Dark)`",
+    );
+    assert_resolved_eq(
+        Foreground.resolve(&parts_env).snapshot(),
+        probe_dark_foreground(),
+        "`Foreground` must re-derive to dark after `Theme::color_scheme(Dark)`",
+    );
+    assert_eq!(
+        system_color_scheme(&parts_env).snapshot(),
+        ColorScheme::Light,
+        "`system_color_scheme` must stay Light after `Theme::color_scheme(Dark)`"
+    );
+
+    // Live host OS appearance flips update `system_color_scheme` without clobbering app's override.
+    host_appearance.set(ColorScheme::Dark);
+    assert_eq!(
+        system_color_scheme(&parts_env).snapshot(),
+        ColorScheme::Dark
+    );
+    assert_eq!(
+        current_color_scheme(&parts_env).snapshot(),
+        ColorScheme::Dark
+    );
+
+    host_appearance.set(ColorScheme::Light);
+    assert_eq!(
+        system_color_scheme(&parts_env).snapshot(),
+        ColorScheme::Light
+    );
+    assert_eq!(
+        current_color_scheme(&parts_env).snapshot(),
+        ColorScheme::Dark,
+        "host OS appearance flip must not clobber the app's `ColorScheme` override"
+    );
+}
+
+/// An `app(env)` that does not override `ColorScheme` tracks live host OS
+/// appearance flips in place across `current_color_scheme`, `system_color_scheme`,
+/// and derived color slots.
+#[test]
+fn app_without_override_tracks_live_host_appearance_in_place() {
+    use waterui::theme::{current_color_scheme, system_color_scheme};
+    use waterui_core::resolve::Resolvable;
+
+    let host_appearance = binding(ColorScheme::Light);
+    let style = probe_style();
+    let env = hydrolysis::theme::assemble_app_environment(
+        Environment::new(),
+        &Environment::new(),
+        Some(&style),
+        host_appearance.clone(),
+    );
+
+    let parts_env = App::new(env).into_parts().into_env();
+    let active = current_color_scheme(&parts_env);
+    let system = system_color_scheme(&parts_env);
+    let bg = Background.resolve(&parts_env);
+    let fg = Foreground.resolve(&parts_env);
+
+    assert_eq!(active.snapshot(), ColorScheme::Light);
+    assert_eq!(system.snapshot(), ColorScheme::Light);
+    assert_resolved_eq(bg.snapshot(), probe_light_background(), "starts light");
+    assert_resolved_eq(fg.snapshot(), probe_light_foreground(), "starts light");
+
+    host_appearance.set(ColorScheme::Dark);
+    assert_eq!(active.snapshot(), ColorScheme::Dark);
+    assert_eq!(system.snapshot(), ColorScheme::Dark);
+    assert_resolved_eq(
+        bg.snapshot(),
+        probe_dark_background(),
+        "flips to dark in place",
+    );
+    assert_resolved_eq(
+        fg.snapshot(),
+        probe_dark_foreground(),
+        "flips to dark in place",
+    );
+
+    host_appearance.set(ColorScheme::Light);
+    assert_eq!(active.snapshot(), ColorScheme::Light);
+    assert_eq!(system.snapshot(), ColorScheme::Light);
+    assert_resolved_eq(
+        bg.snapshot(),
+        probe_light_background(),
+        "flips back to light",
+    );
+    assert_resolved_eq(
+        fg.snapshot(),
+        probe_light_foreground(),
+        "flips back to light",
+    );
+}
+
+/// A static style (like `Material3::dark()` or `Glass`) that installs a fixed
+/// `ColorScheme` inside `install_tokens` never overwrites `SystemColorScheme`.
+#[test]
+fn static_style_never_overwrites_system_color_scheme() {
+    use waterui::theme::{current_color_scheme, system_color_scheme};
+
+    let host_appearance = binding(ColorScheme::Light);
+    let static_dark_style = TestStyle::with_token_installer(|env| {
+        env.install(Theme::new().color_scheme(ColorScheme::Dark));
+    });
+    let env = hydrolysis::theme::assemble_app_environment(
+        Environment::new(),
+        &Environment::new(),
+        Some(&static_dark_style),
+        host_appearance.clone(),
+    );
+
+    assert_eq!(current_color_scheme(&env).snapshot(), ColorScheme::Dark);
+    assert_eq!(system_color_scheme(&env).snapshot(), ColorScheme::Light);
+    host_appearance.set(ColorScheme::Dark);
+    assert_eq!(system_color_scheme(&env).snapshot(), ColorScheme::Dark);
+    host_appearance.set(ColorScheme::Light);
+    assert_eq!(system_color_scheme(&env).snapshot(), ColorScheme::Light);
+    assert_eq!(current_color_scheme(&env).snapshot(), ColorScheme::Dark);
 }

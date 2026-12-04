@@ -2,7 +2,7 @@
 //! with Rust values behind them.
 //!
 //! A drag carries typed data on the pasteboard through `NSPasteboardItem`s;
-//! a value that must stay inside the process rides on the [`DragSource`]
+//! a value that must stay inside the process rides on the `DragSource`
 //! object instead, which the destination reads back off
 //! `NSDraggingInfo.draggingSource`. Drags from other applications never
 //! carry one.
@@ -38,6 +38,7 @@ use objc2_foundation::{
 };
 
 use crate::callback::guarded;
+use crate::geometry::Point;
 
 struct SourceIvars {
     payload: Option<Rc<dyn Any>>,
@@ -214,17 +215,26 @@ pub fn begin_drag(
 /// A dragging-info object as a destination sees it.
 pub struct DragInfo<'a> {
     info: &'a ProtocolObject<dyn NSDraggingInfo>,
+    location: Point,
 }
 
 impl fmt::Debug for DragInfo<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DragInfo").finish_non_exhaustive()
+        f.debug_struct("DragInfo")
+            .field("location", &self.location)
+            .finish_non_exhaustive()
     }
 }
 
 impl<'a> DragInfo<'a> {
-    pub(crate) fn new(info: &'a ProtocolObject<dyn NSDraggingInfo>) -> Self {
-        Self { info }
+    pub(crate) fn new(info: &'a ProtocolObject<dyn NSDraggingInfo>, location: Point) -> Self {
+        Self { info, location }
+    }
+
+    /// Drag location in the destination view's flipped local coordinate space.
+    #[must_use]
+    pub const fn location(&self) -> Point {
+        self.location
     }
 
     /// The payload of a same-process [`begin_drag`] source, if this drag is
@@ -243,8 +253,7 @@ impl<'a> DragInfo<'a> {
         self.info
             .draggingPasteboard()
             .types()
-            .map(|types| types.iter().collect())
-            .unwrap_or_default()
+            .map_or_default(|types| types.iter().collect())
     }
 
     /// Whether the drag declares `type_identifier` on its pasteboard.
@@ -270,7 +279,7 @@ impl<'a> DragInfo<'a> {
         unsafe {
             pasteboard
                 .readObjectsForClasses_options(&classes, Some(&*options))
-                .map(|objects| {
+                .map_or_default(|objects| {
                     objects
                         .iter()
                         .filter_map(|object: Retained<AnyObject>| {
@@ -281,7 +290,6 @@ impl<'a> DragInfo<'a> {
                         })
                         .collect()
                 })
-                .unwrap_or_default()
         }
     }
 

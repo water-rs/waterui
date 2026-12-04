@@ -1,28 +1,57 @@
-//! The retained state a `GpuContentView` leaf carries through the frame.
+//! The retained state a `GpuContentLeaf` carries through the frame.
 //!
-//! `GpuContentView` owns its producer — a `Send` `GpuContent` the engine runs
+//! `GpuContentLeaf` owns its producer — a `Send` `GpuContent` the engine runs
 //! on its render thread — plus the UI-side hooks (input, per-frame pump, ime
 //! caret, accessibility label) that stay on this thread. The compositor holds
-//! the view behind this node so input routing and the per-frame
-//! [`waterui_graphics::gpu::GpuContentView::frame`] pump keep working after
+//! the leaf behind this node so input routing and the per-frame
+//! [`waterui_graphics::backend::GpuContentLeaf::frame`] pump keep working after
 //! the producer moves to the engine.
 //!
-//! The producer installs exactly once: [`GpuContentView::take_engine_content`]
+//! The producer installs exactly once: [`GpuContentLeaf::take_engine_content`]
 //! moves it into an engine `GpuContentHandle`, registered as a
 //! `GpuProducer`. The producer outlives any one layer: a keyed mount that is
 //! dropped (a navigation page that is covered) and comes back binds the same
 //! producer to its new layer. Transient (capture) windows never install it at
 //! all: a capture cannot consume the one install the producer gets.
 
-use waterui_graphics::gpu::{ExternalFrameView, FrameReceiver, GpuContentView};
+use std::rc::{Rc, Weak};
 
-/// The `GpuContentView` a [`crate::renderer::tree::GpuContentNode`] owns, and
+use nami::watcher::BoxWatcherGuard;
+use nami::{Computed, Signal};
+use waterui_core::Str;
+use waterui_graphics::backend::GpuContentLeaf;
+use waterui_graphics::gpu::{ExternalFrameView, FrameReceiver};
+
+use crate::renderer::mount::{Dirty, NodeCell};
+use crate::text::TextEngine;
+
+/// Watches an accessibility label/value signal pair and marks `cell` dirty on
+/// change so the next semantic flush re-emits the leaf's updated attributes.
+fn watch_a11y<E: TextEngine>(
+    label: &Computed<Option<Str>>,
+    value: &Computed<Option<Str>>,
+    cell: &Rc<NodeCell<E>>,
+) -> [BoxWatcherGuard; 2] {
+    let watch = |signal: &Computed<Option<Str>>| {
+        let cell: Weak<NodeCell<E>> = Rc::downgrade(cell);
+        signal.watch(move |_| {
+            if let Some(cell) = cell.upgrade() {
+                cell.mark(Dirty::PAINT);
+            }
+        })
+    };
+    [watch(label), watch(value)]
+}
+
+/// The [`GpuContentLeaf`] a [`crate::renderer::tree::GpuContentNode`] owns, and
 /// its engine producer once installed.
 ///
 /// `producer` is set when the node's install layer first commits through the
 /// window's mount (`LayerTarget::mount_gpu_content`).
 pub struct GpuContentRuntime {
-    pub(crate) view: GpuContentView,
+    pub(crate) view: GpuContentLeaf,
+    /// The size and scale the view's input handler was last told about.
+    pub(crate) resize: crate::renderer::ResizeTracker,
     /// The engine producer the content was registered as: `Some` once
     /// `take_engine_content` has run, retained so it can be bound again and
     /// retired on drop.
@@ -30,6 +59,12 @@ pub struct GpuContentRuntime {
     pub(crate) producer: Option<cherenkov::GpuProducer<cherenkov_gpu::Gpu>>,
     /// The engine layer and pixel size the producer is currently bound at.
     pub(crate) binding: Option<(cherenkov::LayerId, (u32, u32))>,
+    /// Keep accessibility signal watchers alive with the runtime.
+    _a11y_watchers: [BoxWatcherGuard; 2],
+    /// The HWUI painter's realization: the view's own platform surface and
+    /// the pump that renders into it.
+    #[cfg(hydrolysis_hwui_gpu)]
+    pub(crate) hosted: crate::runner::android::hosted_gpu::HostedLayer,
 }
 
 impl std::fmt::Debug for GpuContentRuntime {
@@ -47,14 +82,37 @@ pub trait HostedGpuView {
     /// The accessibility label, the accessibility value, and whether the
     /// view takes input events.
     fn semantics(&self) -> (Option<String>, Option<String>, bool);
+
+    /// The platform-view table and placement the HWUI painter mounts the
+    /// view's surface through.
+    #[cfg(hydrolysis_hwui_gpu)]
+    fn placement(
+        &self,
+    ) -> (
+        std::rc::Rc<std::cell::RefCell<crate::platform_view::PlatformViewTable>>,
+        crate::platform_view::PlatformViewPlacement,
+    );
 }
 
 impl HostedGpuView for GpuContentRuntime {
     fn semantics(&self) -> (Option<String>, Option<String>, bool) {
         (
-            self.view.accessibility_label().map(str::to_owned),
-            self.view.accessibility_value().map(str::to_owned),
+            self.view.accessibility_label(),
+            self.view.accessibility_value(),
             self.view.wants_input_events(),
+        )
+    }
+
+    #[cfg(hydrolysis_hwui_gpu)]
+    fn placement(
+        &self,
+    ) -> (
+        std::rc::Rc<std::cell::RefCell<crate::platform_view::PlatformViewTable>>,
+        crate::platform_view::PlatformViewPlacement,
+    ) {
+        (
+            std::rc::Rc::clone(self.hosted.table()),
+            self.hosted.placement(),
         )
     }
 }
@@ -62,19 +120,41 @@ impl HostedGpuView for GpuContentRuntime {
 impl HostedGpuView for ExternalFrameRuntime {
     fn semantics(&self) -> (Option<String>, Option<String>, bool) {
         (
-            self.view.accessibility_label().map(str::to_owned),
-            self.view.accessibility_value().map(str::to_owned),
+            self.view.accessibility_label(),
+            self.view.accessibility_value(),
             self.view.wants_input_events(),
+        )
+    }
+
+    #[cfg(hydrolysis_hwui_gpu)]
+    fn placement(
+        &self,
+    ) -> (
+        std::rc::Rc<std::cell::RefCell<crate::platform_view::PlatformViewTable>>,
+        crate::platform_view::PlatformViewPlacement,
+    ) {
+        (
+            std::rc::Rc::clone(self.hosted.table()),
+            self.hosted.placement(),
         )
     }
 }
 
 impl GpuContentRuntime {
-    pub(crate) const fn new(view: GpuContentView) -> Self {
+    pub(crate) fn new<E: TextEngine>(
+        view: GpuContentLeaf,
+        cell: &Rc<NodeCell<E>>,
+        #[cfg(hydrolysis_hwui_gpu)] hosted: crate::runner::android::hosted_gpu::HostedLayer,
+    ) -> Self {
+        let a11y_watchers = watch_a11y(view.label(), view.value(), cell);
         Self {
             view,
+            resize: crate::renderer::ResizeTracker::new(),
             producer: None,
             binding: None,
+            _a11y_watchers: a11y_watchers,
+            #[cfg(hydrolysis_hwui_gpu)]
+            hosted,
         }
     }
 }
@@ -89,6 +169,8 @@ impl GpuContentRuntime {
 /// on the window's device (`LayerTarget::mount_external_frame`).
 pub struct ExternalFrameRuntime {
     pub(crate) view: ExternalFrameView,
+    /// The size and scale the view's input handler was last told about.
+    pub(crate) resize: crate::renderer::ResizeTracker,
     /// The mailbox drain end, installed by the node's commit.
     pub(crate) receiver: Option<FrameReceiver>,
     /// The submitted-frame producer/sink pair the compositor created with
@@ -104,6 +186,12 @@ pub struct ExternalFrameRuntime {
     pub(crate) frame_pixels: Option<(u32, u32)>,
     /// The engine layer and plane size the producer is currently bound at.
     pub(crate) binding: Option<(cherenkov::LayerId, (u32, u32))>,
+    /// Keep accessibility signal watchers alive with the runtime.
+    _a11y_watchers: [BoxWatcherGuard; 2],
+    /// The HWUI painter's realization: the view's own platform surface and
+    /// the pump that renders into it.
+    #[cfg(hydrolysis_hwui_gpu)]
+    pub(crate) hosted: crate::runner::android::hosted_gpu::HostedLayer,
 }
 
 impl std::fmt::Debug for ExternalFrameRuntime {
@@ -114,14 +202,23 @@ impl std::fmt::Debug for ExternalFrameRuntime {
 }
 
 impl ExternalFrameRuntime {
-    pub(crate) const fn new(view: ExternalFrameView) -> Self {
+    pub(crate) fn new<E: TextEngine>(
+        view: ExternalFrameView,
+        cell: &Rc<NodeCell<E>>,
+        #[cfg(hydrolysis_hwui_gpu)] hosted: crate::runner::android::hosted_gpu::HostedLayer,
+    ) -> Self {
+        let a11y_watchers = watch_a11y(view.label(), view.value(), cell);
         Self {
             view,
+            resize: crate::renderer::ResizeTracker::new(),
             receiver: None,
             producer: None,
             sink: None,
             frame_pixels: None,
             binding: None,
+            _a11y_watchers: a11y_watchers,
+            #[cfg(hydrolysis_hwui_gpu)]
+            hosted,
         }
     }
 }

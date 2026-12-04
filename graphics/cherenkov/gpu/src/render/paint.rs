@@ -18,7 +18,7 @@ pub struct Key {
 struct Entry {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
-    animated: bool,
+    time_dependent: bool,
 }
 
 impl Entry {
@@ -66,23 +66,17 @@ impl Entry {
         Self {
             pipeline,
             layout,
-            animated: source.animated,
+            time_dependent: source.time_dependent,
         }
     }
 }
 
 /// The fragment entry point a user shader paint defines.
-const FRAGMENT_ENTRY: &str = "main";
+const FRAGMENT_ENTRY: &str = cherenkov::wgsl::PAINT_ENTRY;
 
-/// The module a user shader paint compiles to: the colour and paint
-/// preludes, then the user's fragment source.
+/// The module a user shader paint compiles to.
 fn module_text(source: &ShaderSource) -> String {
-    format!(
-        "{}\n{}\n{}",
-        include_str!(concat!(env!("OUT_DIR"), "/color.wgsl")),
-        include_str!("paint.wgsl"),
-        source.source
-    )
+    cherenkov::wgsl::paint_module(&source.source)
 }
 
 /// Validates a user shader paint on the caller thread: the composed module
@@ -174,10 +168,10 @@ impl Registry {
         self.entries.remove(&id);
     }
 
-    pub fn animated(&self, key: &Key) -> bool {
+    pub fn is_time_dependent(&self, key: &Key) -> bool {
         self.entries
             .get(&key.shader)
-            .is_some_and(|pipeline| pipeline.animated)
+            .is_some_and(|pipeline| pipeline.time_dependent)
     }
 
     pub fn render(
@@ -250,7 +244,7 @@ impl Registry {
                 rendered: false,
             }
         });
-        if texture.rendered && !pipeline.animated {
+        if texture.rendered && !pipeline.time_dependent {
             return Ok(());
         }
         #[expect(clippy::cast_precision_loss, reason = "GPU texture dimensions fit f32")]

@@ -27,7 +27,7 @@
 //! * scrolling → `scrolling_counts`
 //! * GPU content under clips/effects → `gpu_content_under_clips_and_effects`
 //! * native-view interleaving → documented only: the `WebView` record
-//!   exists solely under `hydrolysis_macos_system_webview` (winit + macOS +
+//!   exists solely under `hydrolysis_macos_system_webview` (macOS + gpu +
 //!   webview-system) and the `WKWebView` bridge requires a real window — no
 //!   headless harness can mount it.
 //! * capture determinism → `repeated_fixed_clock_captures_are_identical`
@@ -44,13 +44,12 @@ use waterui_controls::button::button;
 use waterui_controls::menu::CommandExt as _;
 use waterui_core::handler::AnyViewBuilder;
 use waterui_core::id::SelfId;
-use waterui_graphics::draw::{Draw, Recorder};
 use waterui_graphics::gpu::{Context as GpuContext, Frame as GpuFrame};
-use waterui_graphics::{GpuContent, GpuContentView, RecordingResources, SceneContent};
+use waterui_graphics::{GpuContent, GpuView};
 use waterui_layout::frame::Frame;
 use waterui_layout::scroll::scroll;
 use waterui_layout::stack::{VStack, vstack};
-use waterui_shape::{Ellipse, FixedRoundedRectangle, ShapeExt as _};
+use waterui_shape::{Ellipse, ShapeExt as _};
 use waterui_text::font::{Body, Font};
 
 use super::{MinimalTestTheme, pumped_test_environment, test_environment};
@@ -115,10 +114,7 @@ fn secondary_click(x: f32, y: f32) -> [InputEvent; 2] {
 }
 
 fn runtime_with(view: impl View) -> HeadlessRuntime {
-    runtime_with_on(
-        view,
-        crate::platform::OffscreenGpuContext::new_for_tests_blocking(),
-    )
+    runtime_with_on(view, crate::platform::OffscreenGpuContext::for_tests())
 }
 
 fn runtime_with_on(view: impl View, gpu: crate::platform::OffscreenGpuContext) -> HeadlessRuntime {
@@ -197,85 +193,58 @@ fn nested_clip_blend_opacity_counts() {
     assert_retained_engine_counters(&counters);
 }
 
-/// Scene content that draws one rotated image plus one image-paint fill —
-/// the `image` and `fill(Paint::Image)` ops a `Recording::image` and a
-/// brush-encoded fill carry into the engine. The `Registered` handle stays
-/// alive on the pane: releasing it unregisters the image under a recording
-/// that still names it.
-struct ImagePane {
-    image: Option<waterui_graphics::Registered<waterui_graphics::draw::ImageId>>,
-}
+fn solid_image() -> waterui_graphics::canvas::ImageSource {
+    use waterui_graphics::canvas::{ImageColorSpace, ImageSource, PixelBuffer, PixelFormat};
 
-impl SceneContent for ImagePane {
-    fn build_scene(
-        &mut self,
-        recorder: &mut Recorder,
-        resources: &mut RecordingResources<'_>,
-        _width: f32,
-        _height: f32,
-    ) -> bool {
-        use kurbo::Affine;
-        use waterui_graphics::draw::{Extend, ImagePattern, Paint, Sampling};
-
-        if self.image.is_none() {
-            self.image = Some(
-                resources
-                    .image(solid_image())
-                    .expect("image registration failed"),
-            );
-        }
-        let image = resources.name(self.image.as_ref().expect("registered above"));
-        recorder.transform(
-            Affine::translate((40.0, 40.0)) * Affine::rotate(0.4),
-            |recorder| {
-                recorder.image(
-                    image,
-                    kurbo::Rect::new(0.0, 0.0, 16.0, 16.0),
-                    Sampling::Linear,
-                );
-            },
-        );
-        recorder.transform(
-            Affine::translate((120.0, 60.0)) * Affine::scale(2.0),
-            |recorder| {
-                recorder.fill(
-                    kurbo::BezPath::from_svg("M0,0 L16,0 L16,16 Z").expect("static path parses"),
-                    Paint::Image(ImagePattern {
-                        image,
-                        transform: Affine::IDENTITY,
-                        extend_x: Extend::Pad,
-                        extend_y: Extend::Pad,
-                        sampling: Sampling::Linear,
-                    }),
-                );
-            },
-        );
-        false
-    }
-
-    fn set_invalidator(&mut self, _invalidator: Option<waterui_graphics::SceneInvalidator>) {}
-
-    fn rebuild_for_engine(&mut self) {
-        self.image = None;
-    }
-}
-
-/// An opaque red image — semitransparent fixtures read back white over the
-/// window's white clear, so the probe must be opaque to be detectable.
-fn solid_image() -> waterui_graphics::ImageData<waterui_graphics::Rgba8> {
     let mut data = vec![0xFFu8; 16 * 16 * 4];
     for px in data.as_chunks_mut::<4>().0 {
         px[1] = 0x00;
         px[2] = 0x00;
     }
-    waterui_graphics::ImageData::new(16, 16, std::sync::Arc::<[u8]>::from(data))
-        .expect("a well-formed Rgba8 image")
-        .premultiplied()
+    let mut buf = PixelBuffer::new(
+        16,
+        16,
+        PixelFormat::Rgba8,
+        std::sync::Arc::<[u8]>::from(data),
+    );
+    buf.color_space = ImageColorSpace::Srgb;
+    buf.premultiplied = true;
+    ImageSource::new(buf).expect("a well-formed Rgba8 image")
 }
 
 #[test]
 fn transformed_image_brushes_count() {
-    let mut runtime = runtime_with(waterui_graphics::SceneView::new(ImagePane { image: None }));
+    use waterui_animation::Angle;
+    use waterui_core::layout::{Point as LPoint, Rect as LRect, Size as LSize};
+    use waterui_graphics::canvas::{Canvas, ImagePattern, Paint, Path};
+    use waterui_layout::Affine2;
+
+    let image = solid_image();
+    let tri = Path::builder()
+        .move_to(LPoint::new(0.0, 0.0))
+        .line_to(LPoint::new(16.0, 0.0))
+        .line_to(LPoint::new(16.0, 16.0))
+        .close()
+        .build();
+    let canvas = Canvas::new(move |cx| {
+        let img = image.clone();
+        cx.transform(Affine2::translate(40.0, 40.0), move |cx| {
+            let img = img;
+            cx.transform(Affine2::rotate(Angle::radians(0.4)), move |cx| {
+                cx.image(img, LRect::from_size(LSize::new(16.0, 16.0)));
+            });
+        });
+        let img = image.clone();
+        let tri = tri;
+        cx.transform(Affine2::translate(120.0, 60.0), move |cx| {
+            let img = img.clone();
+            let tri = tri;
+            cx.transform(Affine2::scale(2.0, 2.0), move |cx| {
+                cx.fill(tri.clone(), Paint::from(ImagePattern::new(img)));
+            });
+        });
+    });
+    let mut runtime = runtime_with(canvas);
     let mut frames = Frames::new();
     let (counters, snapshot) = frames.render(&mut runtime);
     let m = counters.frame_work();
@@ -367,21 +336,16 @@ fn variable_colr_bitmap_fonts_count() {
 #[test]
 fn shadow_silhouettes_count() {
     use waterui::graphics::Color;
-    use waterui::style::{Shadow, Vector};
+    use waterui::style::Shadow;
 
     fn caster(shape: impl waterui::shape::Shape + Clone + 'static) -> impl View {
         ().size(80.0, 80.0)
-            .background(FixedRoundedRectangle::new(12.0).fill(Color::srgb(60, 120, 200)))
-            .shadow(Shadow::new(
-                Color::srgb(0, 0, 0),
-                Vector::new(2.0, 3.0),
-                4.0,
-                shape,
-            ))
+            .background(RoundedRectangle::new(12.0).fill(Color::srgb(60, 120, 200)))
+            .shadow(Shadow::new(4.0).offset(2.0, 3.0).silhouette(shape))
     }
 
     let mut runtime = runtime_with(vstack((
-        caster(FixedRoundedRectangle::new(12.0)),
+        caster(RoundedRectangle::new(12.0)),
         caster(Ellipse),
     )));
     let mut frames = Frames::new();
@@ -576,20 +540,22 @@ struct FillProbe {
 }
 
 impl GpuContent for FillProbe {
+    type Params = ();
+
     fn setup(&mut self, _gpu: &GpuContext<'_>) {}
 
     fn render(&mut self, frame: &mut GpuFrame<'_>) {
         self.renders
             .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let mut encoder = frame
-            .device
+            .device()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("frame_work_fixture_gpu_probe"),
             });
         drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("frame_work_fixture_gpu_probe_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: frame.view,
+                view: frame.view(),
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
@@ -602,7 +568,7 @@ impl GpuContent for FillProbe {
             occlusion_query_set: None,
             multiview_mask: None,
         }));
-        frame.queue.submit([encoder.finish()]);
+        frame.queue().submit([encoder.finish()]);
     }
 }
 
@@ -614,7 +580,7 @@ fn gpu_content_under_clips_and_effects() {
     let probe = FillProbe {
         renders: std::sync::Arc::clone(&renders),
     };
-    let view = Frame::new(GpuContentView::new(probe))
+    let view = Frame::new(GpuView::new(probe))
         .width(120.0)
         .height(120.0)
         .clip(RoundedRectangle::new(12.0))
@@ -693,7 +659,7 @@ fn repeated_fixed_clock_captures_are_identical() {
 #[test]
 fn live_colour_updates_without_layout_or_recording() {
     let color = Binding::container(Color::srgb(210, 30, 10));
-    let mut runtime = runtime_with(waterui_graphics::color::signal_color(color.clone()));
+    let mut runtime = runtime_with(Color::from_signal(color.clone()));
     let mut frames = Frames::new();
     let (_, before) = frames.render(&mut runtime);
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -736,7 +702,7 @@ fn live_colour_updates_without_layout_or_recording() {
 fn short_text_signal_repaints_only_its_changed_region() {
     let value = Binding::container(10u32);
     let label = value.clone();
-    let (gpu, diagnostics, _state) = super::diagnostic_gpu();
+    let (gpu, diagnostics) = super::diagnostic_gpu();
     let mut runtime = runtime_with_on(
         vstack((
             text("Unchanged heading"),
@@ -767,4 +733,160 @@ fn short_text_signal_repaints_only_its_changed_region() {
         super::structural_transitions::save(&after, "text-damage", &number.to_string());
         before = after;
     }
+}
+
+#[test]
+fn paint_and_scroll_flushes_skip_unchanged_window_layout() {
+    use kurbo::{Affine, Rect};
+    use waterui_controls::toggle::toggle;
+    use waterui_core::dynamic::watch;
+
+    let env = pumped_test_environment();
+    let toggled = Binding::container(false);
+    let show_extra = Binding::container(false);
+    let row_tall = Binding::container(false);
+    let tapped = std::rc::Rc::new(std::cell::Cell::new(None));
+    let tapped_for_rows = std::rc::Rc::clone(&tapped);
+    let data = (0..40).map(SelfId::new).collect::<Vec<_>>();
+    let row_tall_for_rows = row_tall.clone();
+    let view = vstack((
+        toggle("Switch", &toggled),
+        watch(show_extra.clone(), |extra| {
+            if extra {
+                AnyView::new(text("Inserted banner"))
+            } else {
+                AnyView::new(())
+            }
+        }),
+        scroll(VStack::for_each(data, move |row| {
+            let idx = row.into_inner();
+            let row_tall = row_tall_for_rows.clone();
+            let tapped = std::rc::Rc::clone(&tapped_for_rows);
+            watch(row_tall, move |tall| {
+                let height = if idx == 0 && tall { 88.0 } else { 44.0 };
+                let tapped = std::rc::Rc::clone(&tapped);
+                Frame::new(button(format!("row {idx}")).action(move || tapped.set(Some(idx))))
+                    .size(260.0, height)
+            })
+        })),
+    ));
+
+    let mut renderer = super::test_renderer();
+    let bounds = Rect::new(0.0, 0.0, 320.0, 320.0);
+    renderer.begin_rebuild_frame();
+    renderer.capture_window_tree(view, &env, bounds, Affine::IDENTITY, Affine::IDENTITY);
+    renderer.finish_rebuild_frame();
+    let initial_layout_calls = renderer.frame_work_counters_mut().layout_calls;
+    assert!(initial_layout_calls > 0);
+    #[cfg(feature = "accessibility")]
+    let _ = renderer.take_accessibility_tree_update();
+
+    toggled.set(true);
+    renderer.frame_work_counters_mut().reset_frame();
+    assert!(renderer.flush_window_tree(&env, bounds, Affine::IDENTITY, Affine::IDENTITY));
+    assert_eq!(renderer.frame_work_counters_mut().layout_calls, 0);
+
+    assert!(renderer.handle_scroll(160.0, 220.0, 0.0, -132.0, false));
+    renderer.frame_work_counters_mut().reset_frame();
+    assert!(renderer.flush_window_tree(&env, bounds, Affine::IDENTITY, Affine::IDENTITY));
+    let scroll_layout_calls = renderer.frame_work_counters_mut().layout_calls;
+    assert!(
+        scroll_layout_calls < initial_layout_calls,
+        "scroll must skip outer window layout ({scroll_layout_calls} vs initial {initial_layout_calls})"
+    );
+    #[cfg(feature = "accessibility")]
+    assert!(renderer.take_accessibility_tree_update().is_some());
+
+    assert!(renderer.handle_scroll(160.0, 220.0, 0.0, -10.0, false));
+    renderer.frame_work_counters_mut().reset_frame();
+    assert!(renderer.flush_window_tree(&env, bounds, Affine::IDENTITY, Affine::IDENTITY));
+    assert_eq!(renderer.frame_work_counters_mut().layout_calls, 0);
+    #[cfg(feature = "accessibility")]
+    let a11y = renderer
+        .take_accessibility_tree_update()
+        .expect("scrolled flush must still publish accessibility updates");
+    #[cfg(feature = "accessibility")]
+    let row5_bounds = super::popup_windows::find_by_label(&a11y, accesskit::Role::Button, "row 5")
+        .and_then(|(_, node)| node.bounds())
+        .expect("visible scrolled row 5 must carry updated accessibility bounds");
+    #[cfg(feature = "accessibility")]
+    {
+        let center_x = crate::num_cast::f64_as_f32(f64::midpoint(row5_bounds.x0, row5_bounds.x1));
+        let center_y = crate::num_cast::f64_as_f32(f64::midpoint(row5_bounds.y0, row5_bounds.y1));
+        let _ = renderer.handle_pointer_down(
+            center_x,
+            center_y,
+            crate::platform::PointerButton::Primary,
+            &env,
+        );
+        let _ = renderer.handle_pointer_up(
+            center_x,
+            center_y,
+            crate::platform::PointerButton::Primary,
+            &env,
+        );
+        assert_eq!(tapped.get(), Some(5));
+    }
+
+    row_tall.set(true);
+    renderer.frame_work_counters_mut().reset_frame();
+    assert!(renderer.flush_window_tree(&env, bounds, Affine::IDENTITY, Affine::IDENTITY));
+    assert!(renderer.frame_work_counters_mut().layout_calls > 0);
+
+    show_extra.set(true);
+    renderer.frame_work_counters_mut().reset_frame();
+    assert!(renderer.flush_window_tree(&env, bounds, Affine::IDENTITY, Affine::IDENTITY));
+    assert!(renderer.frame_work_counters_mut().layout_calls > 0);
+}
+
+#[test]
+fn window_geometry_and_environment_changes_rerun_layout() {
+    use kurbo::{Affine, Rect};
+    use waterui_core::layout::LayoutDirection;
+    use waterui_layout::padding::EdgeInsets;
+
+    let safe_area = Binding::container(EdgeInsets::default());
+    let keyboard_area = Binding::container(EdgeInsets::default());
+    let direction = Binding::container(LayoutDirection::LeftToRight);
+    let direction_signal: nami::Computed<LayoutDirection> = direction.clone().into();
+    let env = pumped_test_environment()
+        .extending(crate::platform::WindowSafeArea(safe_area.clone()))
+        .extending(crate::platform::WindowKeyboardArea(keyboard_area.clone()))
+        .extending(direction_signal);
+
+    let mut renderer = super::test_renderer();
+    let bounds = Rect::new(0.0, 0.0, 320.0, 320.0);
+    renderer.begin_rebuild_frame();
+    renderer.capture_window_tree(
+        vstack((text("Header"), button("Action").action(|| {}))),
+        &env,
+        bounds,
+        Affine::IDENTITY,
+        Affine::IDENTITY,
+    );
+    renderer.finish_rebuild_frame();
+
+    let resized = Rect::new(0.0, 0.0, 360.0, 320.0);
+    renderer.frame_work_counters_mut().reset_frame();
+    assert!(renderer.flush_window_tree(&env, resized, Affine::IDENTITY, Affine::IDENTITY));
+    assert!(renderer.frame_work_counters_mut().layout_calls > 0);
+
+    safe_area.set(EdgeInsets::new(24.0, 0.0, 0.0, 0.0));
+    renderer.frame_work_counters_mut().reset_frame();
+    assert!(renderer.flush_window_tree(&env, resized, Affine::IDENTITY, Affine::IDENTITY));
+    assert!(renderer.frame_work_counters_mut().layout_calls > 0);
+
+    keyboard_area.set(EdgeInsets::new(0.0, 120.0, 0.0, 0.0));
+    renderer.frame_work_counters_mut().reset_frame();
+    assert!(renderer.flush_window_tree(&env, resized, Affine::IDENTITY, Affine::IDENTITY));
+    assert!(renderer.frame_work_counters_mut().layout_calls > 0);
+
+    renderer.frame_work_counters_mut().reset_frame();
+    assert!(renderer.flush_window_tree(&env, resized, Affine::scale(2.0), Affine::IDENTITY));
+    assert!(renderer.frame_work_counters_mut().layout_calls > 0);
+
+    direction.set(LayoutDirection::RightToLeft);
+    renderer.frame_work_counters_mut().reset_frame();
+    assert!(renderer.flush_window_tree(&env, resized, Affine::scale(2.0), Affine::IDENTITY));
+    assert!(renderer.frame_work_counters_mut().layout_calls > 0);
 }

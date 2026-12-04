@@ -7,24 +7,19 @@
 //! asks for `AnchorEdge::Bottom` and flips above; the middle row shows the
 //! same edges where they fit without flipping.
 
-use waterui::app::App;
-use waterui::border::Border;
+use waterui::app::{App, Windows};
 use waterui::metadata::anchored_overlay::{
     AnchorEdge, AnchoredOverlay, Clamp, Dismissal, EdgeAlignment,
 };
-use waterui::prelude::theme_color::{Border as BorderColor, Surface};
 use waterui::prelude::*;
 use waterui::preview;
 use waterui::reactive::binding;
+use waterui::widget::card;
 
 /// The small card every demo presents as overlay content. The label names
 /// the edge the placement asked for.
 fn overlay_card(note: &'static str) -> impl View {
-    text(note)
-        .caption()
-        .padding_with(12.0)
-        .background(Surface)
-        .border_with(Border::new(BorderColor, 1.0).corner_radius(8.0))
+    card(text(note).caption())
 }
 
 /// A taller overlay card for the flip demos — too tall to fit in the band
@@ -97,10 +92,11 @@ fn manual_anchor() -> impl View {
         )
 }
 
+/// The anchored overlay demo: one anchor per edge, alignment and dismissal mode.
 #[preview]
 pub fn demo() -> impl View {
     vstack((
-        text("Anchored Overlay").title().bold(),
+        text("Anchored Overlay").title().bold(true),
         text("Tap an anchor; the overlay tracks it and stays inside the window.")
             .caption()
             .muted(),
@@ -136,6 +132,7 @@ pub fn demo() -> impl View {
     .padding()
 }
 
-pub fn app(env: Environment) -> App {
-    App::new(demo, env)
+/// Builds the example app, showing the anchored overlay demo.
+pub fn app(env: Environment) -> App<impl Windows> {
+    App::new(env).window(Window::new("", demo))
 }

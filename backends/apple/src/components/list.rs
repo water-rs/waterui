@@ -16,48 +16,82 @@ use alloc::rc::{Rc, Weak};
 use alloc::string::ToString;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
+#[cfg(target_os = "ios")]
+use core::cmp::Ordering;
 use core::fmt;
+#[cfg(target_os = "macos")]
+use core::ops::Range;
 use std::collections::{HashMap, HashSet};
 
 use cocoa_ui::geometry::EdgeInsets as KitInsets;
 use cocoa_ui::{Retained, view};
-use waterui::animation::{Animation, ChangeAnimation};
-use waterui::component::list::{
-    ListConfig, ListItem, ListSection, ListSelection, Move, OnDelete, OnMove,
-};
-use waterui::id::Id as RawId;
-use waterui::layout::padding::EdgeInsets;
-use waterui::layout::scroll::{Axis, ScrollController, ScrollPosition, ScrollRequest};
-use waterui::reactive::Signal;
-use waterui::reactive::binding::Binding;
-use waterui::reactive::collection::{CollectionChange, diff, has_duplicate_ids};
-use waterui::reactive::watcher::{BoxWatcherGuard, Metadata};
-#[cfg(target_os = "macos")]
-use waterui::resolve::Resolvable;
-use waterui::text::{StyledStr, Text};
-use waterui::views::{AnyViewsSnapshot, SharedAnyViews, ViewSnapshot, Views};
+use nami::Signal;
+use nami::binding::Binding;
+use nami::collection::{CollectionChange, diff, has_duplicate_ids};
+use nami::watcher::{BoxWatcherGuard, Metadata};
+use waterui_animation::animation::ChangeAnimation;
 use waterui_backend_core::Environment;
 use waterui_backend_core::scroll::animated_row_scroll_approach;
+use waterui_controls::list::{
+    ListConfig, ListEdits, ListRowDeletable, ListRowInsets, ListRowTags, ListScrollController,
+    ListSection, ListSections, ListSelection, ListStyle, ListTagId,
+};
 use waterui_core::Computed;
-use waterui_core::interaction::Disabled;
+use waterui_core::id::Id as RawId;
 use waterui_core::layout::{
     LayoutDirection, LayoutError, Point, ProposalSize, Rect, ResolvedExtent, Size, StretchAxis,
-    SubView, UnitPoint, ViewDimensions, layout_direction,
+    SubView, UnitPoint, ViewDimensions,
 };
+#[cfg(target_os = "macos")]
+use waterui_core::resolve::Resolvable;
+use waterui_core::views::{AnyViewsSnapshot, SharedAnyViews};
+use waterui_interaction::interaction::Disabled;
+use waterui_layout::layout_direction;
+use waterui_layout::padding::EdgeInsets;
+use waterui_layout::scroll::{Axis, ScrollPosition, ScrollRequest};
+use waterui_text::{StyledStr, Text};
 
-use crate::contract::{NativeLeaf, RenderContext, Renderer};
+use crate::backend::AppleBackend;
+use crate::contract::{Held, NativeLeaf, RenderContext, Renderer};
 use crate::proposal::{self, Placement};
 use crate::transition::ghost::Ghost;
 use crate::transition::live::{LiveChild, Removal};
 use crate::transition::slots::{GhostKey, Slot, SlotSequence};
+use waterui_backend_core::ChildView;
+use waterui_core::backend::MapSlots as _;
 
 #[cfg(target_os = "macos")]
 use cocoa_ui::appkit::{
-    DeleteButton, ListTableView as TableView, RowContainer, SectionHeader, SectionKind,
-    TableRowView, TableSource,
+    DeleteButton, ListTableView as TableView, RowCardPosition, RowContainer, SectionHeader,
+    SectionKind, TableRowView, TableSource, TableStyle,
 };
 #[cfg(target_os = "ios")]
-use cocoa_ui::uikit::{IndexPath, SectionKind, TableCell, TableSource, TableView};
+use cocoa_ui::uikit::{IndexPath, SectionKind, TableCell, TableSource, TableStyle, TableView};
+
+#[cfg(target_os = "macos")]
+const fn appkit_table_style(style: ListStyle) -> TableStyle {
+    match style {
+        ListStyle::Plain => TableStyle::Plain,
+        ListStyle::Inset => TableStyle::Inset,
+        ListStyle::InsetGrouped => TableStyle::InsetGrouped,
+        ListStyle::Grouped => TableStyle::Grouped,
+        ListStyle::Sidebar => TableStyle::Sidebar,
+        // `ListStyle::Automatic` and future variants preserve AppKit's default full-width table.
+        _ => TableStyle::Automatic,
+    }
+}
+
+#[cfg(target_os = "ios")]
+const fn uikit_table_style(style: ListStyle) -> TableStyle {
+    match style {
+        ListStyle::Plain => TableStyle::Plain,
+        ListStyle::Inset => TableStyle::Inset,
+        ListStyle::Grouped => TableStyle::Grouped,
+        ListStyle::Sidebar => TableStyle::Sidebar,
+        // `ListStyle::Automatic`, `ListStyle::InsetGrouped`, and future variants preserve iOS's default.
+        _ => TableStyle::InsetGrouped,
+    }
+}
 
 /// A row's identity: the collection id `SharedAnyViews` answers for an
 /// index.
@@ -81,12 +115,6 @@ fn row_height(content_height: f64, insets: KitInsets, minimum: f64) -> f64 {
     (content_height + insets.top + insets.bottom).max(minimum)
 }
 
-/// `peekListItemSection`: the `ListSection` marker `index` carries, when
-/// it starts a section.
-fn peek_section(snapshot: &AnyViewsSnapshot<ListItem>, index: usize) -> Option<ListSection> {
-    snapshot.get_view(index).and_then(ListItem::into_section)
-}
-
 /// A resolved section `Text` as its live styled-string signal.
 fn resolve_text(text: &Text, env: &Environment) -> Computed<StyledStr> {
     text.resolve(env).into_content()
@@ -101,76 +129,61 @@ struct SectionGroup {
     label: Option<Computed<StyledStr>>,
     /// The section's resolved footer text, watched live.
     footer: Option<Computed<StyledStr>>,
+    /// Reactive expanded state for a collapsible section; `None` is always expanded.
+    expanded: Option<Binding<bool>>,
     /// How many items the group covers.
     count: usize,
 }
 
-/// `computeListSectionGroups`: a section marker starts a group, items
-/// accumulate into the pending group, and the pending group flushes when
-/// the next marker — or the end — arrives.
-fn compute_section_groups(
-    snapshot: &AnyViewsSnapshot<ListItem>,
-    positions: &HashMap<ItemId, usize>,
-    item_ids: &[ItemId],
-    env: &Environment,
-) -> Vec<SectionGroup> {
-    let mut groups = Vec::new();
-    let mut pending: Option<SectionGroup> = None;
-    for &id in item_ids {
-        let index = positions[&id];
-        if let Some(section) = peek_section(snapshot, index) {
-            if let Some(group) = pending.take() {
-                groups.push(group);
-            }
-            pending = Some(SectionGroup {
-                label: section.label().map(|text| resolve_text(text, env)),
-                footer: section.get_footer().map(|text| resolve_text(text, env)),
-                count: 0,
-            });
-        }
-        match &mut pending {
-            Some(group) => group.count += 1,
-            None => {
-                pending = Some(SectionGroup {
-                    label: None,
-                    footer: None,
-                    count: 1,
-                });
-            }
-        }
+impl SectionGroup {
+    /// Whether this section's rows are currently visible.
+    fn is_expanded(&self) -> bool {
+        self.expanded.as_ref().is_none_or(Signal::snapshot)
     }
-    if let Some(group) = pending.take() {
-        groups.push(group);
-    }
-    groups
 }
 
-/// `resolveListSectionGroups`: with `uses_sections` on, group by the
-/// items' markers; off, one unlabeled group covers everything.
-fn resolve_section_groups(
-    snapshot: &AnyViewsSnapshot<ListItem>,
-    positions: &HashMap<ItemId, usize>,
+/// `computeListSectionGroups`: consecutive items of one section form a
+/// group carrying that section's chrome. The section comes from each item's
+/// id, so grouping materializes no row, and a section without items forms
+/// no group — it draws neither header nor footer.
+fn compute_section_groups(
+    sections: &ListSections,
     item_ids: &[ItemId],
-    uses_sections: bool,
     env: &Environment,
 ) -> Vec<SectionGroup> {
-    if uses_sections {
-        compute_section_groups(snapshot, positions, item_ids, env)
-    } else if item_ids.is_empty() {
-        Vec::new()
-    } else {
-        vec![SectionGroup {
-            label: None,
-            footer: None,
-            count: item_ids.len(),
-        }]
+    let mut groups: Vec<SectionGroup> = Vec::new();
+    let mut current = None;
+    for &id in item_ids {
+        let section = sections.section_of(id);
+        if current == Some(section) {
+            if let Some(group) = groups.last_mut() {
+                group.count += 1;
+            }
+            continue;
+        }
+        current = Some(section);
+        let chrome = sections.section(section);
+        groups.push(SectionGroup {
+            label: chrome
+                .and_then(ListSection::label)
+                .map(|text| resolve_text(text, env)),
+            footer: chrome
+                .and_then(ListSection::footer)
+                .map(|text| resolve_text(text, env)),
+            expanded: chrome.and_then(ListSection::expanded).cloned(),
+            count: 1,
+        });
     }
+    groups
 }
 
 /// `isSinglePlainSection`: one group carrying no chrome is the shape batch
 /// updates are safe for.
 const fn is_single_plain_section(groups: &[SectionGroup]) -> bool {
-    groups.len() == 1 && groups[0].label.is_none() && groups[0].footer.is_none()
+    groups.len() == 1
+        && groups[0].label.is_none()
+        && groups[0].footer.is_none()
+        && groups[0].expanded.is_none()
 }
 
 /// The row edits that turn one plain section's rows into another's, in
@@ -234,7 +247,7 @@ fn sequential_moves(
 }
 
 /// The snapshot's ids, in order.
-fn ids_snapshot(snapshot: &AnyViewsSnapshot<ListItem>) -> Vec<ItemId> {
+fn ids_snapshot(snapshot: &AnyViewsSnapshot<Held>) -> Vec<ItemId> {
     snapshot
         .range()
         .filter_map(|index| snapshot.get_id(index))
@@ -244,7 +257,7 @@ fn ids_snapshot(snapshot: &AnyViewsSnapshot<ListItem>) -> Vec<ItemId> {
 /// Each snapshot id's collection-wide position — item ids stay stable
 /// across display reordering, so row realization always finds a row's
 /// retained data.
-fn positions_snapshot(snapshot: &AnyViewsSnapshot<ListItem>) -> HashMap<ItemId, usize> {
+fn positions_snapshot(snapshot: &AnyViewsSnapshot<Held>) -> HashMap<ItemId, usize> {
     snapshot
         .range()
         .filter_map(|index| snapshot.get_id(index).map(|id| (id, index)))
@@ -292,15 +305,16 @@ fn is_navigation_scroll_surface(table: &TableView) -> bool {
 }
 
 /// The selection mode `ListConfig` carries — `WuiList`'s
-/// `SelectionController`.
+/// `SelectionController`. The bindings hold row tags (`ListRowTags`), not
+/// row ids.
 enum SelectionMode {
     /// Rows are not selectable.
     None,
-    /// A single selected row; `None` inside the binding means nothing is
+    /// A single selected tag; `None` inside the binding means nothing is
     /// selected.
-    Single(Binding<Option<ItemId>>),
-    /// The set of selected row ids.
-    Multiple(Binding<BTreeSet<ItemId>>),
+    Single(Binding<Option<ListTagId>>),
+    /// The set of selected tags.
+    Multiple(Binding<BTreeSet<ListTagId>>),
 }
 
 impl fmt::Debug for SelectionMode {
@@ -321,8 +335,9 @@ impl SelectionMode {
         matches!(self, Self::Multiple(_))
     }
 
-    /// `SelectionController.selectedIds`: the binding's current selection.
-    fn selected_ids(&self) -> BTreeSet<ItemId> {
+    /// `SelectionController.selectedIds`: the binding's current selection,
+    /// as tags.
+    fn selected_tags(&self) -> BTreeSet<ListTagId> {
         match self {
             Self::None => BTreeSet::new(),
             Self::Single(binding) => {
@@ -336,12 +351,12 @@ impl SelectionMode {
         }
     }
 
-    /// The table's selected ids written back into the binding.
-    fn write(&self, ids: &BTreeSet<ItemId>) {
+    /// The table's selected rows' tags written back into the binding.
+    fn write(&self, tags: &BTreeSet<ListTagId>) {
         match self {
             Self::None => {}
-            Self::Single(binding) => binding.set(ids.iter().next().copied()),
-            Self::Multiple(binding) => binding.set(ids.clone()),
+            Self::Single(binding) => binding.set(tags.iter().next().copied()),
+            Self::Multiple(binding) => binding.set(tags.clone()),
         }
     }
 }
@@ -383,6 +398,9 @@ enum FlatEntry {
     Ghost(GhostKey),
     /// A section footer for `groups[section]`.
     Footer(usize),
+    /// The platform list's top gap, seated below a leading section header
+    /// (the header sits at the list's top, the gap scrolls with the rows).
+    Spacer,
 }
 
 /// `rebuildFlatLayout`: the section header → rows → section footer
@@ -394,10 +412,29 @@ fn rebuild_flat_layout(state: &mut Shared) {
     let rows = state.display_rows();
     let sections = state.groups.len().max(usize::from(!rows.is_empty()));
     for section in 0..sections {
+        if section > 0
+            && matches!(state.style, ListStyle::Grouped | ListStyle::InsetGrouped)
+            && state
+                .groups
+                .get(section)
+                .is_none_or(|group| group.label.is_none())
+        {
+            state.flat_layout.push(FlatEntry::Spacer);
+        }
+        let expanded = state
+            .groups
+            .get(section)
+            .is_none_or(SectionGroup::is_expanded);
         if let Some(group) = state.groups.get(section)
             && group.label.is_some()
         {
             state.flat_layout.push(FlatEntry::Header(section));
+            if section == 0 && !state.is_sidebar() && expanded {
+                state.flat_layout.push(FlatEntry::Spacer);
+            }
+        }
+        if !expanded {
+            continue;
         }
         for (member_section, member) in &rows {
             if *member_section == section {
@@ -427,7 +464,9 @@ fn refresh_separators(state: &Rc<RefCell<Shared>>, table: &TableView) {
         let state = Rc::clone(state);
         move |row, row_view| {
             if let Some(row_view) = row_view.downcast_ref::<TableRowView>() {
-                row_view.set_shows_separator(state.borrow().shows_separator(row));
+                let borrowed = state.borrow();
+                row_view.set_shows_separator(borrowed.shows_separator(row));
+                row_view.set_card_position(borrowed.card_position(row));
             }
         }
     });
@@ -535,18 +574,25 @@ fn claimed_and_configured(shared: &Shared, id: ItemId) -> bool {
         })
 }
 
+/// A scroll-to-identity request deferred until its target item joins the
+/// table's membership snapshot.
+struct PendingListScroll {
+    request: ScrollRequest<ListTagId>,
+    tags: ListRowTags,
+}
+
 /// The list's live state, shared between the source, watchers, and the
 /// layout face.
 struct Shared {
     /// The lazily materialized collection — watches register here and
     /// `snapshot()` captures state; membership and row answers never
     /// read it live.
-    contents: SharedAnyViews<ListItem>,
+    contents: SharedAnyViews<Held>,
     /// The retained row-data snapshot aligned with `item_ids` — every
     /// `get_id`/`get_view` answer comes from it, so row realization
     /// materializes exact retained data even when the source mutates
     /// mid-materialization.
-    snapshot: AnyViewsSnapshot<ListItem>,
+    snapshot: AnyViewsSnapshot<Held>,
     /// `item_ids`-keyed positions inside `snapshot` — survives local
     /// deletes and moves, so a row's retained view stays exact while
     /// display order and snapshot membership differ mid-transition.
@@ -578,23 +624,37 @@ struct Shared {
     pending_inserted: HashMap<ItemId, PendingRow>,
     /// The section groups covering `item_ids`, in order.
     groups: Vec<SectionGroup>,
+    /// Watchers on collapsible sections' `expanded` bindings, re-armed whenever
+    /// section groups recompute.
+    section_expansion_guards: Vec<BoxWatcherGuard>,
+    /// Weak handles to mounted collapsible section header views so external
+    /// `Binding<bool>` updates sync the disclosure indicator in place.
+    #[cfg(target_os = "macos")]
+    section_headers: RefCell<HashMap<usize, cocoa_ui::objc2::rc::Weak<SectionHeader>>>,
+    /// Weak handles to mounted collapsible section header views (`UIKit`).
+    #[cfg(target_os = "ios")]
+    section_headers:
+        RefCell<HashMap<usize, cocoa_ui::objc2::rc::Weak<cocoa_ui::uikit::TableHeaderFooterView>>>,
     /// `AppKit`: `flatLayout` — the table's flat entry list.
     #[cfg(target_os = "macos")]
     flat_layout: Vec<FlatEntry>,
+    /// The resolved presentation style of the list.
+    #[cfg(target_os = "macos")]
+    style: ListStyle,
     /// Selection bookkeeping.
     selection: SelectionMode,
+    /// The tag each row is selected by, by item id.
+    tags: ListRowTags,
     /// `SelectionController.applyingToTable` — guards re-entrancy while a
     /// binding change applies to the table.
     applying_selection: Cell<bool>,
     /// The editing signal.
     #[cfg(target_os = "macos")]
     editing: Computed<bool>,
-    /// Delete callback.
-    on_delete: Option<OnDelete>,
-    /// Reorder callback.
-    on_move: Option<OnMove>,
-    /// `uses_sections` — whether item markers group the list.
-    uses_sections: bool,
+    /// Per-row delete and per-part move routing, by item id.
+    edits: ListEdits,
+    /// The sections the items group into, by item id.
+    sections: ListSections,
     /// The theme's row insets for `None` inputs.
     #[cfg(target_os = "macos")]
     theme_insets: KitInsets,
@@ -611,6 +671,12 @@ struct Shared {
     /// recorded on the row's own render pass, so a `.disabled` binding flip
     /// takes effect without a reload (water-rs/waterui#2244).
     disabled_rows: RefCell<HashMap<ItemId, Computed<bool>>>,
+    /// The `ListRowDeletable` signal each rendered row resolved under, by item id.
+    #[cfg(target_os = "ios")]
+    deletable_rows: RefCell<HashMap<ItemId, Computed<bool>>>,
+    /// Pending scroll request waiting for its target item identity to land
+    /// in `item_ids` (e.g. a newly pushed row whose membership flush is queued).
+    pending_scroll: Option<PendingListScroll>,
 }
 
 impl fmt::Debug for Shared {
@@ -620,13 +686,21 @@ impl fmt::Debug for Shared {
 }
 
 impl Shared {
-    /// Every live row's index path in display order (`UIKit`).
+    /// Every live row's index path in display order (`UIKit`), skipping rows
+    /// inside collapsed sections.
     #[cfg(target_os = "ios")]
     fn live_index_paths(&self) -> Vec<IndexPath> {
         let mut counts: Vec<usize> = Vec::new();
         self.display_rows()
             .into_iter()
             .filter_map(|(section, member)| {
+                if !self
+                    .groups
+                    .get(section)
+                    .is_none_or(SectionGroup::is_expanded)
+                {
+                    return None;
+                }
                 while counts.len() <= section {
                     counts.push(0);
                 }
@@ -640,7 +714,7 @@ impl Shared {
     /// `updateVirtualIds` + `reloadSectionGroups`: take `snapshot` as
     /// current — ids, positions, groups and the height cache all follow
     /// it.
-    fn apply_snapshot(&mut self, snapshot: AnyViewsSnapshot<ListItem>) {
+    fn apply_snapshot(&mut self, snapshot: AnyViewsSnapshot<Held>) {
         self.item_ids = ids_snapshot(&snapshot);
         self.positions = positions_snapshot(&snapshot);
         self.snapshot = snapshot;
@@ -650,18 +724,16 @@ impl Shared {
         self.disabled_rows
             .get_mut()
             .retain(|id, _| seen.contains(id));
+        #[cfg(target_os = "ios")]
+        self.deletable_rows
+            .get_mut()
+            .retain(|id, _| seen.contains(id));
     }
 
     /// Regroups over the current `item_ids` — after a local delete or
     /// move mutates them.
     fn regroup(&mut self) {
-        self.groups = resolve_section_groups(
-            &self.snapshot,
-            &self.positions,
-            &self.item_ids,
-            self.uses_sections,
-            &self.env,
-        );
+        self.groups = compute_section_groups(&self.sections, &self.item_ids, &self.env);
     }
 
     /// Whether `flat`'s row resolved under `.disabled` on its last render
@@ -676,35 +748,67 @@ impl Shared {
             .is_some_and(Signal::snapshot)
     }
 
-    /// `writeSelectionFromTable`: `flat` item indexes selected on the
-    /// table written into the binding — skipped while a binding change is
-    /// applying to the table.
+    /// Whether input may select `flat`'s row: it carries a tag and is not
+    /// disabled. A row without a tag is not selectable.
+    fn row_selectable(&self, flat: usize) -> bool {
+        self.tags.tag(self.item_ids[flat]).is_some() && !self.row_disabled(flat)
+    }
+
+    /// Whether `flat`'s row carries a tag in the binding's selection.
+    fn row_selected(&self, flat: usize, selected: &BTreeSet<ListTagId>) -> bool {
+        self.tags
+            .tag(self.item_ids[flat])
+            .is_some_and(|tag| selected.contains(&tag))
+    }
+
+    /// The flat indexes of the rows the binding's selection holds: every row
+    /// carrying a selected tag.
+    fn selected_flats(&self) -> Vec<usize> {
+        let selected = self.selection.selected_tags();
+        (0..self.item_ids.len())
+            .filter(|flat| self.row_selected(*flat, &selected))
+            .collect()
+    }
+
+    /// `writeSelectionFromTable`: the tags of the `flat` item indexes
+    /// selected on the table written into the binding — skipped while a
+    /// binding change is applying to the table.
     fn write_selection(&self, flats: impl Iterator<Item = usize>) {
         if self.applying_selection.get() {
             return;
         }
-        let mut ids = BTreeSet::new();
-        for flat in flats {
-            if let Some(&id) = self.item_ids.get(flat) {
-                ids.insert(id);
-            }
-        }
-        self.selection.write(&ids);
+        let tags = flats
+            .filter_map(|flat| self.item_ids.get(flat))
+            .filter_map(|id| self.tags.tag(*id))
+            .collect();
+        self.selection.write(&tags);
     }
 
-    /// Renders `flat`'s item, returning its insets, deletable signal and leaf.
+    /// Renders `flat`'s row, returning its insets, deletable signal and leaf.
     fn render_row(&self, flat: usize) -> (Option<EdgeInsets>, Computed<bool>, NativeLeaf) {
-        let item = self
+        let id = self.item_ids[flat];
+        let content = self
             .snapshot
-            .get_view(self.positions[&self.item_ids[flat]])
+            .get_view(self.positions[&id])
             .expect("list item index is in bounds");
-        let (content, deletable, _, insets) = item.into_parts();
-        // The row's `Disabled` signal comes from the scope this render
-        // resolves the content under — the same pass, not a second walk.
-        let (leaf, resolved_env) = self.renderer.render_resolved(content);
+        // The row's `Disabled`, `ListRowDeletable`, and `ListRowInsets` come
+        // from the scope its content's leading environment chain resolved,
+        // which the realized leaf records — the same pass, not a second walk.
+        let leaf = self.renderer.realize(content);
+        let resolved_env = leaf.handler_env(self.renderer.env());
+        let deletable = resolved_env
+            .get::<ListRowDeletable>()
+            .map_or_else(|| Computed::new(true), |entry| entry.0.clone());
+        let insets = resolved_env
+            .get::<ListRowInsets>()
+            .map(|entry| entry.0.clone());
         self.disabled_rows
             .borrow_mut()
-            .insert(self.item_ids[flat], Disabled::resolve(&resolved_env, false));
+            .insert(id, Disabled::resolve(&resolved_env, false));
+        #[cfg(target_os = "ios")]
+        self.deletable_rows
+            .borrow_mut()
+            .insert(id, deletable.clone());
         (insets, deletable, leaf)
     }
 
@@ -735,9 +839,17 @@ impl Shared {
         rows
     }
 
-    /// The display member `section`/`row` names (`UIKit`).
+    /// The display member `section`/`row` names (`UIKit`), `None` when
+    /// `section` is collapsed.
     #[cfg(target_os = "ios")]
     fn display_at(&self, section: usize, row: usize) -> Option<DisplayRow> {
+        if !self
+            .groups
+            .get(section)
+            .is_none_or(SectionGroup::is_expanded)
+        {
+            return None;
+        }
         self.display_rows()
             .into_iter()
             .filter(|(member_section, _)| *member_section == section)
@@ -746,11 +858,19 @@ impl Shared {
     }
 
     /// The `(section, row)` `wanted` displays at — `row` counting within
-    /// `section`'s displayed members (`UIKit`).
+    /// `section`'s displayed members (`UIKit`). Returns `None` while the
+    /// owning section is collapsed.
     #[cfg(target_os = "ios")]
     fn display_index_of(&self, wanted: DisplayRow) -> Option<(usize, usize)> {
         let mut counts: Vec<usize> = Vec::new();
         for (section, member) in self.display_rows() {
+            if !self
+                .groups
+                .get(section)
+                .is_none_or(SectionGroup::is_expanded)
+            {
+                continue;
+            }
             while counts.len() <= section {
                 counts.push(0);
             }
@@ -764,13 +884,22 @@ impl Shared {
     }
 
     /// Each section's displayed member count: its live rows plus the
-    /// ghosts anchored into it. With no live rows at all the ghosts
-    /// still form one section (`UIKit`).
+    /// ghosts anchored into it, or `0` while collapsed. With no live rows at
+    /// all the ghosts still form one section (`UIKit`).
     #[cfg(target_os = "ios")]
     fn display_section_counts(&self) -> Vec<usize> {
-        let mut counts: Vec<usize> = self.groups.iter().map(|group| group.count).collect();
+        let mut counts: Vec<usize> = self
+            .groups
+            .iter()
+            .map(|group| if group.is_expanded() { group.count } else { 0 })
+            .collect();
         for (section, member) in self.display_rows() {
-            if matches!(member, DisplayRow::Ghost(_)) {
+            if matches!(member, DisplayRow::Ghost(_))
+                && self
+                    .groups
+                    .get(section)
+                    .is_none_or(SectionGroup::is_expanded)
+            {
                 if counts.len() <= section {
                     counts.resize(section + 1, 0);
                 }
@@ -1016,15 +1145,55 @@ impl Shared {
         insets.map_or(self.theme_insets, kit_insets)
     }
 
-    /// Whether the flat entry at `row` paints the hairline under it —
-    /// every member but its section's last, matching `SwiftUI`'s inset
-    /// list (water-rs/waterui#3592).
+    /// Whether this list uses the sidebar presentation style.
+    #[cfg(target_os = "macos")]
+    const fn is_sidebar(&self) -> bool {
+        matches!(self.style, ListStyle::Sidebar)
+    }
+
+    /// Card corner position for `row` when the list uses [`ListStyle::InsetGrouped`].
+    #[cfg(target_os = "macos")]
+    fn card_position(&self, row: usize) -> RowCardPosition {
+        if self.style != ListStyle::InsetGrouped {
+            return RowCardPosition::None;
+        }
+        let is_member = |index: Option<usize>| {
+            index
+                .and_then(|i| self.flat_layout.get(i))
+                .is_some_and(|entry| matches!(entry, FlatEntry::Row(_) | FlatEntry::Ghost(_)))
+        };
+        if !is_member(Some(row)) {
+            return RowCardPosition::None;
+        }
+        let prev = is_member(row.checked_sub(1));
+        let next = is_member(row.checked_add(1));
+        match (prev, next) {
+            (false, false) => RowCardPosition::Single,
+            (false, true) => RowCardPosition::First,
+            (true, true) => RowCardPosition::Middle,
+            (true, false) => RowCardPosition::Last,
+        }
+    }
+
+    /// Whether the flat entry at `row` paints the hairline under it. The
+    /// platform list separates every row from whatever follows it, a
+    /// section's last row from the next section's header included, and
+    /// draws none under the list's final row; grouped, inset-grouped, and
+    /// sidebar lists separate only rows within one section
+    /// (water-rs/waterui#3592).
     #[cfg(target_os = "macos")]
     fn shows_separator(&self, row: usize) -> bool {
         let member = |entry: Option<&FlatEntry>| {
             matches!(entry, Some(FlatEntry::Row(_) | FlatEntry::Ghost(_)))
         };
-        member(self.flat_layout.get(row)) && member(self.flat_layout.get(row + 1))
+        if matches!(
+            self.style,
+            ListStyle::Sidebar | ListStyle::Grouped | ListStyle::InsetGrouped
+        ) {
+            member(self.flat_layout.get(row)) && member(self.flat_layout.get(row + 1))
+        } else {
+            member(self.flat_layout.get(row)) && row + 1 < self.flat_layout.len()
+        }
     }
 
     /// `id`'s flat index — linear, row lookups are short.
@@ -1079,7 +1248,7 @@ fn metadata_animated(metadata: &Metadata) -> bool {
 #[derive(Default)]
 struct PendingRows {
     scheduled: bool,
-    snapshot: Option<AnyViewsSnapshot<ListItem>>,
+    snapshot: Option<AnyViewsSnapshot<Held>>,
     metadata: Option<Metadata>,
     dirty: HashSet<ItemId>,
 }
@@ -1091,7 +1260,7 @@ impl PendingRows {
     /// emissions — both index this emission's own snapshot.
     fn record(
         &mut self,
-        snapshot: AnyViewsSnapshot<ListItem>,
+        snapshot: AnyViewsSnapshot<Held>,
         metadata: Metadata,
         change: &CollectionChange,
     ) {
@@ -1107,7 +1276,7 @@ impl PendingRows {
     }
 
     /// Drains the pending batch; the flush owns delivery from here.
-    fn take(&mut self) -> Option<(AnyViewsSnapshot<ListItem>, Metadata, HashSet<ItemId>)> {
+    fn take(&mut self) -> Option<(AnyViewsSnapshot<Held>, Metadata, HashSet<ItemId>)> {
         self.scheduled = false;
         self.snapshot.take().map(|snapshot| {
             (
@@ -1124,7 +1293,7 @@ impl PendingRows {
     /// the take is newer and stays authoritative for snapshot/metadata.
     fn merge_back(
         &mut self,
-        snapshot: AnyViewsSnapshot<ListItem>,
+        snapshot: AnyViewsSnapshot<Held>,
         metadata: Metadata,
         dirty: HashSet<ItemId>,
     ) {
@@ -1282,9 +1451,151 @@ fn apply_contents_change(
         // Entries no cell consumed belonged to rows inserted off screen:
         // they drop without playing, the way an unmaterialized lazy row
         // plays nothing.
-        state_inner.borrow_mut().pending_inserted.clear();
-        apply_binding_selection(&state_inner, &table_inner);
+        finish_contents_change(&state_inner, &table_inner);
     });
+}
+
+/// Clears unconsumed insertion rows, re-arms collapsible section watchers,
+/// reapplies selection, and retries any deferred identity-keyed scroll after
+/// a membership update completes.
+fn finish_contents_change(state: &Rc<RefCell<Shared>>, table: &TableView) {
+    state.borrow_mut().pending_inserted.clear();
+    watch_section_expansions(state, table);
+    apply_binding_selection(state, table);
+    flush_pending_scroll(state, table);
+}
+
+/// Watches every collapsible section's `expanded: Binding<bool>` so external
+/// updates and header clicks animate the section's rows in or out without
+/// disturbing row tags or selection state.
+fn watch_section_expansions(state: &Rc<RefCell<Shared>>, table: &TableView) {
+    let bindings: Vec<(usize, Binding<bool>)> = state
+        .borrow()
+        .groups
+        .iter()
+        .enumerate()
+        .filter_map(|(section, group)| group.expanded.clone().map(|binding| (section, binding)))
+        .collect();
+    let mut guards: Vec<BoxWatcherGuard> = Vec::with_capacity(bindings.len());
+    for (section, binding) in bindings {
+        let state = Rc::clone(state);
+        let table = cocoa_ui::objc2::rc::Weak::new(table);
+        let guard = binding.watch(move |ctx| {
+            let expanded = *ctx.value();
+            let Some(table) = table.load() else {
+                return;
+            };
+            apply_section_expansion(&state, &table, section, expanded);
+        });
+        guards.push(Box::new(guard));
+    }
+    state.borrow_mut().section_expansion_guards = guards;
+}
+
+/// Animates `section` expanding or collapsing on `table` while preserving the
+/// list's selection binding.
+fn apply_section_expansion(
+    state: &Rc<RefCell<Shared>>,
+    table: &TableView,
+    section: usize,
+    expanded: bool,
+) {
+    if let Some(header) = state
+        .borrow()
+        .section_headers
+        .borrow()
+        .get(&section)
+        .and_then(cocoa_ui::objc2::rc::Weak::load)
+    {
+        header.set_expanded(expanded);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let (deletes, inserts) = {
+            let mut shared = state.borrow_mut();
+            let old_layout = shared.flat_layout.clone();
+            rebuild_flat_layout(&mut shared);
+            let new_layout = &shared.flat_layout;
+            // Find the range owned by `section` right after its header (or at
+            // section start) in both layouts.
+            let old_header = old_layout
+                .iter()
+                .position(|entry| *entry == FlatEntry::Header(section));
+            let new_header = new_layout
+                .iter()
+                .position(|entry| *entry == FlatEntry::Header(section));
+            if let (Some(old_start), Some(new_start)) = (old_header, new_header) {
+                let old_end = old_layout[old_start + 1..]
+                    .iter()
+                    .position(|entry| matches!(entry, FlatEntry::Header(_)))
+                    .map_or(old_layout.len(), |offset| old_start + 1 + offset);
+                let new_end = new_layout[new_start + 1..]
+                    .iter()
+                    .position(|entry| matches!(entry, FlatEntry::Header(_)))
+                    .map_or(new_layout.len(), |offset| new_start + 1 + offset);
+                let old_count = old_end.saturating_sub(old_start + 1);
+                let new_count = new_end.saturating_sub(new_start + 1);
+                if old_count == new_count {
+                    return;
+                }
+                if expanded {
+                    (Vec::new(), (new_start + 1..new_end).collect::<Vec<_>>())
+                } else {
+                    ((old_start + 1..old_end).collect::<Vec<_>>(), Vec::new())
+                }
+            } else {
+                shared.applying_selection.set(true);
+                drop(shared);
+                table.reload_data();
+                state.borrow().applying_selection.set(false);
+                apply_binding_selection(state, table);
+                return;
+            }
+        };
+        state.borrow().applying_selection.set(true);
+        table.apply_row_updates(&deletes, &[], &inserts, &[], true);
+        refresh_separators(state, table);
+        state.borrow().applying_selection.set(false);
+        apply_binding_selection(state, table);
+    }
+
+    #[cfg(target_os = "ios")]
+    {
+        let row_count = {
+            let shared = state.borrow();
+            let Some(group) = shared.groups.get(section) else {
+                return;
+            };
+            let ghosts = shared
+                .display_rows()
+                .into_iter()
+                .filter(|(s, m)| *s == section && matches!(m, DisplayRow::Ghost(_)))
+                .count();
+            group.count + ghosts
+        };
+        let current_rows = table
+            .numberOfRowsInSection(section.cast_signed())
+            .cast_unsigned();
+        let target_rows = if expanded { row_count } else { 0 };
+        if current_rows == target_rows {
+            return;
+        }
+        state.borrow().applying_selection.set(true);
+        if expanded {
+            let inserts: Vec<IndexPath> = (0..target_rows)
+                .map(|row| IndexPath { section, row })
+                .collect();
+            table.apply_row_updates(&[], &inserts, &[], &[], true);
+        } else {
+            let deletes: Vec<IndexPath> = (0..current_rows)
+                .map(|row| IndexPath { section, row })
+                .collect();
+            table.apply_row_updates(&deletes, &[], &[], &[], true);
+        }
+        state.borrow().applying_selection.set(false);
+        apply_binding_selection(state, table);
+    }
 }
 
 /// `applyBindingSelection`: push the binding's selection onto the table
@@ -1295,7 +1606,7 @@ fn apply_binding_selection(state: &Rc<RefCell<Shared>>, table: &TableView) {
         return;
     }
     borrowed.applying_selection.set(true);
-    let selected = borrowed.selection.selected_ids();
+    let selected = borrowed.selected_flats();
     #[cfg(target_os = "ios")]
     {
         let current: HashSet<usize> = table
@@ -1306,10 +1617,7 @@ fn apply_binding_selection(state: &Rc<RefCell<Shared>>, table: &TableView) {
                 _ => None,
             })
             .collect();
-        let wanted: HashSet<usize> = selected
-            .iter()
-            .filter_map(|id| borrowed.flat_of_id(*id))
-            .collect();
+        let wanted: HashSet<usize> = selected.into_iter().collect();
         for flat in &current {
             if !wanted.contains(flat)
                 && let Some((section, row)) = borrowed.display_index_of(DisplayRow::Live(*flat))
@@ -1328,8 +1636,7 @@ fn apply_binding_selection(state: &Rc<RefCell<Shared>>, table: &TableView) {
     #[cfg(target_os = "macos")]
     {
         let wanted: Vec<usize> = selected
-            .iter()
-            .filter_map(|id| borrowed.flat_of_id(*id))
+            .into_iter()
             .filter_map(|flat| {
                 borrowed
                     .flat_layout
@@ -1608,8 +1915,9 @@ mod platform_impl {
             return;
         };
         // A `.disabled` row is inert — accessibility activation must not
-        // select it, the way a pointer press must not.
-        if state.borrow().row_disabled(flat) {
+        // select it, the way a pointer press must not — and a row without a
+        // tag is not selectable at all.
+        if !state.borrow().row_selectable(flat) {
             return;
         }
         if selected.contains(&flat) {
@@ -1736,17 +2044,23 @@ mod platform_impl {
             kind: SectionKind,
             section: usize,
         ) -> bool {
-            let computed = {
+            let (computed, expanded_binding) = {
                 let state = self.state.borrow();
                 let Some(group) = state.groups.get(section) else {
                     return false;
                 };
                 match kind {
-                    SectionKind::Header => group.label.clone(),
-                    SectionKind::Footer => group.footer.clone(),
+                    SectionKind::Header => (group.label.clone(), group.expanded.clone()),
+                    SectionKind::Footer => {
+                        if !group.is_expanded() {
+                            return false;
+                        }
+                        (group.footer.clone(), None)
+                    }
                 }
             };
             let Some(signal) = computed else {
+                view.clear_collapsible();
                 return false;
             };
             let weak = cocoa_ui::objc2::rc::Weak::new(view);
@@ -1758,7 +2072,22 @@ mod platform_impl {
                 let plain = cocoa_ui::text::strip_bidi_controls(&styled.to_plain());
                 view.set_text(&objc2_foundation::NSString::from_str(&plain), kind);
             };
-            apply(&signal.snapshot());
+            let initial_styled = signal.snapshot();
+            let initial_plain = cocoa_ui::text::strip_bidi_controls(&initial_styled.to_plain());
+            apply(&initial_styled);
+            if let Some(binding) = expanded_binding {
+                let binding_for_toggle = binding.clone();
+                view.set_collapsible(binding.snapshot(), &initial_plain, move |next| {
+                    binding_for_toggle.set(next);
+                });
+                self.state
+                    .borrow()
+                    .section_headers
+                    .borrow_mut()
+                    .insert(section, cocoa_ui::objc2::rc::Weak::new(view));
+            } else {
+                view.clear_collapsible();
+            }
             let guard = signal.watch(move |ctx| apply(ctx.value()));
             view.set_payload(Box::new(vec![guard]));
             true
@@ -1830,6 +2159,9 @@ mod platform_impl {
             if !anonymous_first {
                 return f64::NAN;
             }
+            if !table.table_style().is_grouped() {
+                return 0.0;
+            }
             // Navigation owns the first scroll surface's top spacing. Later
             // independent lists keep the inset-grouped anonymous-section reserve.
             if is_navigation_scroll_surface(table) {
@@ -1867,29 +2199,35 @@ mod platform_impl {
 
         fn is_row_deletable(&self, _table: &TableView, index: IndexPath) -> bool {
             let state = self.state.borrow();
-            if state.on_delete.is_none() {
-                return false;
-            }
             let Some(DisplayRow::Live(flat)) = state.display_at(index.section, index.row) else {
                 return false;
             };
-            state
-                .item_ids
-                .get(flat)
-                .and_then(|id| state.positions.get(id).copied())
-                .and_then(|pos| state.snapshot.get_view(pos))
-                .is_some_and(|item| item.get_deletable().snapshot())
+            let Some(&id) = state.item_ids.get(flat) else {
+                return false;
+            };
+            if !state.edits.can_delete(id) {
+                return false;
+            }
+            if let Some(deletable) = state.deletable_rows.borrow().get(&id) {
+                return deletable.snapshot();
+            }
+            state.render_row(flat).1.snapshot()
         }
 
         fn delete_row(&self, table: &TableView, index: IndexPath) {
-            let Some(DisplayRow::Live(flat)) =
-                self.state.borrow().display_at(index.section, index.row)
-            else {
-                return;
-            };
-            {
+            let (id, edits, env) = {
                 let mut state = self.state.borrow_mut();
-                let id = state.item_ids.remove(flat);
+                let Some(DisplayRow::Live(flat)) = state.display_at(index.section, index.row)
+                else {
+                    return;
+                };
+                let Some(&id) = state.item_ids.get(flat) else {
+                    return;
+                };
+                if !state.edits.can_delete(id) {
+                    return;
+                }
+                state.item_ids.remove(flat);
                 state.regroup();
                 let ids = state.item_ids.clone();
                 // The table's own delete animation carries this row, so
@@ -1898,52 +2236,106 @@ mod platform_impl {
                 if let Some(slot) = state.live_rows.remove(&id).and_then(|weak| weak.upgrade()) {
                     drop(slot.borrow_mut().take());
                 }
-            }
+                (id, state.edits.clone(), state.env.clone())
+            };
             table.reload_data();
-            let state = self.state.borrow();
-            if let Some(on_delete) = &state.on_delete {
-                on_delete(&state.env, flat);
-            }
+            edits.delete(&env, id);
         }
 
         fn can_move_row(&self, _table: &TableView, index: IndexPath) -> bool {
             let state = self.state.borrow();
-            state.on_move.is_some()
-                && state.groups.len() == 1
-                && index.section == 0
-                && matches!(
-                    state.display_at(index.section, index.row),
-                    Some(DisplayRow::Live(_))
-                )
+            let Some(DisplayRow::Live(flat)) = state.display_at(index.section, index.row) else {
+                return false;
+            };
+            state
+                .item_ids
+                .get(flat)
+                .is_some_and(|&id| state.edits.can_move(id))
+        }
+
+        fn target_move_index_path(
+            &self,
+            _table: &TableView,
+            from: IndexPath,
+            proposed: IndexPath,
+        ) -> IndexPath {
+            let state = self.state.borrow();
+            let Some(DisplayRow::Live(source)) = state.display_at(from.section, from.row) else {
+                return from;
+            };
+            let Some(span) = state.edits.movable_span_in_slice(&state.item_ids, source) else {
+                return from;
+            };
+            let mut first_row: Option<usize> = None;
+            let mut last_row: Option<usize> = None;
+            let mut section_row = 0usize;
+            for (sec, member) in state.display_rows() {
+                if sec != from.section {
+                    continue;
+                }
+                if let DisplayRow::Live(flat) = member
+                    && span.contains(&flat)
+                {
+                    first_row.get_or_insert(section_row);
+                    last_row = Some(section_row);
+                }
+                section_row += 1;
+            }
+            let (Some(first), Some(last)) = (first_row, last_row) else {
+                return from;
+            };
+            let clamped_row = match proposed.section.cmp(&from.section) {
+                Ordering::Less => first,
+                Ordering::Greater => last,
+                Ordering::Equal => proposed.row.clamp(first, last),
+            };
+            IndexPath {
+                section: from.section,
+                row: clamped_row,
+            }
         }
 
         fn move_row(&self, _table: &TableView, from: IndexPath, to: IndexPath) {
-            let (Some(DisplayRow::Live(source)), Some(DisplayRow::Live(destination))) = (
-                self.state.borrow().display_at(from.section, from.row),
-                self.state.borrow().display_at(to.section, to.row),
-            ) else {
-                return;
+            let (from_id, to_id, from_in_part, to_in_part, edits, env) = {
+                let mut state = self.state.borrow_mut();
+                let (Some(DisplayRow::Live(source)), Some(DisplayRow::Live(destination))) = (
+                    state.display_at(from.section, from.row),
+                    state.display_at(to.section, to.row),
+                ) else {
+                    return;
+                };
+                if source == destination {
+                    return;
+                }
+                let Some(span) = state.edits.movable_span_in_slice(&state.item_ids, source) else {
+                    return;
+                };
+                if !span.contains(&destination) {
+                    return;
+                }
+                let from_id = state.item_ids[source];
+                let to_id = state.item_ids[destination];
+                state.item_ids.remove(source);
+                state.item_ids.insert(destination, from_id);
+                state.regroup();
+                let ids = state.item_ids.clone();
+                state.display.reconcile(&ids, |_| false);
+                (
+                    from_id,
+                    to_id,
+                    source - span.start,
+                    destination - span.start,
+                    state.edits.clone(),
+                    state.env.clone(),
+                )
             };
-            let mut state = self.state.borrow_mut();
-            let id = state.item_ids.remove(source);
-            state.item_ids.insert(destination, id);
-            state.regroup();
-            let ids = state.item_ids.clone();
-            state.display.reconcile(&ids, |_| false);
-            let adjusted = if destination > source {
-                destination - 1
-            } else {
-                destination
-            };
-            if let Some(on_move) = &state.on_move {
-                on_move(&state.env, Move::new(source, adjusted));
-            }
+            edits.move_row(&env, from_id, to_id, from_in_part, to_in_part);
         }
 
         fn should_select(&self, _table: &TableView, index: IndexPath) -> bool {
             let state = self.state.borrow();
             match state.display_at(index.section, index.row) {
-                Some(DisplayRow::Live(flat)) => !state.row_disabled(flat),
+                Some(DisplayRow::Live(flat)) => state.row_selectable(flat),
                 _ => false,
             }
         }
@@ -1955,9 +2347,8 @@ mod platform_impl {
                 return;
             };
             let state = self.state.borrow();
-            if let Some(&id) = state.item_ids.get(flat)
-                && state.selection.allows_multiple()
-                && state.selection.selected_ids().contains(&id)
+            if state.selection.allows_multiple()
+                && state.row_selected(flat, &state.selection.selected_tags())
             {
                 table.deselect_row(index, false);
             }
@@ -1972,10 +2363,36 @@ mod platform_impl {
 }
 
 #[cfg(target_os = "macos")]
+fn resolve_macos_drop(
+    edits: &ListEdits,
+    item_ids: &[ItemId],
+    flat_layout: &[FlatEntry],
+    drop_row: usize,
+    source: usize,
+) -> Option<(usize, usize, Range<usize>)> {
+    let span = edits.movable_span_in_slice(item_ids, source)?;
+    let gap = match flat_layout.get(drop_row).copied() {
+        Some(FlatEntry::Row(flat)) if span.contains(&flat) => flat,
+        _ if drop_row > 0
+            && matches!(
+                flat_layout.get(drop_row - 1),
+                Some(FlatEntry::Row(prev)) if *prev + 1 == span.end
+            ) =>
+        {
+            span.end
+        }
+        _ => return None,
+    };
+    let destination = if gap > source { gap - 1 } else { gap };
+    span.contains(&destination)
+        .then_some((source, destination, span))
+}
+
+#[cfg(target_os = "macos")]
 #[allow(clippy::wildcard_imports)]
 mod platform_impl {
     use super::*;
-    use waterui::theme::color::MutedForeground;
+    use waterui_controls::theme::color::MutedForeground;
 
     /// The `AppKit` data source + delegate + drag source: flat entries
     /// answer from `Shared.flat_layout`.
@@ -1995,7 +2412,7 @@ mod platform_impl {
 
         /// The muted-foreground `WorkingColor` as an `AppKit` color.
         fn platform_color(
-            color: &waterui::graphics::color::WorkingColor,
+            color: &waterui_graphics::color::WorkingColor,
         ) -> Retained<cocoa_ui::objc2_app_kit::NSColor> {
             {
                 let [red, green, blue, alpha] = color.components;
@@ -2011,7 +2428,7 @@ mod platform_impl {
         /// A `ResolvedFont` as an `AppKit` font.
         fn platform_font(
             &self,
-            resolved: &waterui::text::font::ResolvedFont,
+            resolved: &waterui_text::font::ResolvedFont,
         ) -> Retained<cocoa_ui::Font> {
             crate::components::font::platform_font(self.mtm, resolved, false)
         }
@@ -2053,7 +2470,7 @@ mod platform_impl {
 
             let editing = self.state.borrow().editing.snapshot();
             let row_deletable = deletable.snapshot();
-            let shows_delete = editing && self.state.borrow().on_delete.is_some() && row_deletable;
+            let shows_delete = editing && self.state.borrow().edits.can_delete(id) && row_deletable;
 
             let container = RowContainer::new(self.mtm);
             let child = if insertion {
@@ -2120,12 +2537,22 @@ mod platform_impl {
             view::retain_base(&*container)
         }
 
+        /// A section band: the platform list's group row for a header (a
+        /// sidebar keeps the source list's), with a native disclosure triangle
+        /// when `expanded` is `Some`.
         fn band_view(
             &self,
+            section: usize,
             kind: SectionKind,
             signal: &Computed<StyledStr>,
+            expanded: Option<Binding<bool>>,
         ) -> Retained<cocoa_ui::PlatformView> {
-            let band = SectionHeader::new(self.mtm, kind);
+            let group_row = kind == SectionKind::Header && !self.state.borrow().is_sidebar();
+            let band = if group_row {
+                SectionHeader::group_row(self.mtm)
+            } else {
+                SectionHeader::new(self.mtm, kind)
+            };
             let weak = cocoa_ui::objc2::rc::Weak::from_retained(&band);
             let apply = move |styled: &StyledStr| {
                 let Some(band) = weak.load() else {
@@ -2148,15 +2575,31 @@ mod platform_impl {
                 band.set_text_color(&Self::platform_color(ctx.value()));
             });
 
-            let font = match kind {
-                SectionKind::Header => waterui::text::font::Caption
-                    .resolve(&self.state.borrow().env)
-                    .snapshot(),
-                SectionKind::Footer => waterui::text::font::Footnote
-                    .resolve(&self.state.borrow().env)
-                    .snapshot(),
-            };
-            band.set_font(&self.platform_font(&font));
+            // The platform list's group row carries its own bold small
+            // system font (`SectionHeader::group_row`); the sidebar and
+            // footers take the caption/footnote tokens.
+            if !group_row {
+                let font = match kind {
+                    SectionKind::Header => waterui_text::font::Caption
+                        .resolve(&self.state.borrow().env)
+                        .snapshot(),
+                    SectionKind::Footer => waterui_text::font::Footnote
+                        .resolve(&self.state.borrow().env)
+                        .snapshot(),
+                };
+                band.set_font(&self.platform_font(&font));
+            }
+            if let Some(binding) = expanded {
+                let binding_for_toggle = binding.clone();
+                band.set_collapsible(self.mtm, binding.snapshot(), move |next| {
+                    binding_for_toggle.set(next);
+                });
+                self.state
+                    .borrow()
+                    .section_headers
+                    .borrow_mut()
+                    .insert(section, cocoa_ui::objc2::rc::Weak::from_retained(&band));
+            }
             let guards: Vec<BoxWatcherGuard> = vec![Box::new(text_guard), Box::new(color_guard)];
             band.set_payload(Box::new(guards));
             view::retain_base(&*band)
@@ -2165,16 +2608,15 @@ mod platform_impl {
         /// The delete action a row's inline button fires — the same
         /// sequence `commit editingStyle .delete` runs.
         fn delete_at(&self, table: &TableView, id: ItemId) {
-            let flat = {
-                let borrowed = self.state.borrow();
-                borrowed.flat_of_id(id)
-            };
-            let Some(flat) = flat else {
-                return;
-            };
-            {
+            let (edits, env) = {
                 let mut state = self.state.borrow_mut();
-                let id = state.item_ids.remove(flat);
+                let Some(flat) = state.flat_of_id(id) else {
+                    return;
+                };
+                if !state.edits.can_delete(id) {
+                    return;
+                }
+                state.item_ids.remove(flat);
                 state.regroup();
                 let ids = state.item_ids.clone();
                 // The table's own delete animation carries this row, so
@@ -2184,12 +2626,28 @@ mod platform_impl {
                     drop(slot.borrow_mut().take());
                 }
                 rebuild_flat_layout(&mut state);
-            }
+                (state.edits.clone(), state.env.clone())
+            };
             table.reload_data();
-            let state = self.state.borrow();
-            if let Some(on_delete) = &state.on_delete {
-                on_delete(&state.env, flat);
-            }
+            edits.delete(&env, id);
+        }
+
+        /// Resolves an `AppKit` above-row drop against the dragged row's
+        /// movable part, returning `(source_flat, destination_flat, part_span)`
+        /// where `destination_flat` is the post-removal flat index.
+        fn resolve_drop(
+            state: &Shared,
+            drop_row: usize,
+            payload: &str,
+        ) -> Option<(usize, usize, Range<usize>)> {
+            let source = payload.parse::<usize>().ok()?;
+            resolve_macos_drop(
+                &state.edits,
+                &state.item_ids,
+                &state.flat_layout,
+                drop_row,
+                source,
+            )
         }
     }
 
@@ -2206,13 +2664,17 @@ mod platform_impl {
             let entry = *self.state.borrow().flat_layout.get(row)?;
             match entry {
                 FlatEntry::Header(section) => {
-                    let signal = self
+                    let (signal, expanded) = self
                         .state
                         .borrow()
                         .groups
                         .get(section)
-                        .and_then(|group| group.label.clone());
-                    signal.map(|signal| self.band_view(SectionKind::Header, &signal))
+                        .map_or((None, None), |group| {
+                            (group.label.clone(), group.expanded.clone())
+                        });
+                    signal.map(|signal| {
+                        self.band_view(section, SectionKind::Header, &signal, expanded)
+                    })
                 }
                 FlatEntry::Footer(section) => {
                     let signal = self
@@ -2221,8 +2683,9 @@ mod platform_impl {
                         .groups
                         .get(section)
                         .and_then(|group| group.footer.clone());
-                    signal.map(|signal| self.band_view(SectionKind::Footer, &signal))
+                    signal.map(|signal| self.band_view(section, SectionKind::Footer, &signal, None))
                 }
+                FlatEntry::Spacer => None,
                 FlatEntry::Ghost(key) => {
                     let container = RowContainer::new(self.mtm);
                     {
@@ -2240,17 +2703,36 @@ mod platform_impl {
         }
 
         fn row_view(&self, _table: &TableView, row: usize) -> Option<Retained<TableRowView>> {
-            let shows_separator = {
+            let (shows_separator, group_row, card_position, grouped_surface, plain_style) = {
                 let state = self.state.borrow();
                 let entry = *state.flat_layout.get(row)?;
-                if !matches!(entry, FlatEntry::Row(_) | FlatEntry::Ghost(_)) {
+                // The platform list hairlines the group row band under a
+                // section header; a sidebar's bands and footers draw none.
+                let group_row = matches!(entry, FlatEntry::Header(_)) && !state.is_sidebar();
+                if !group_row && !matches!(entry, FlatEntry::Row(_) | FlatEntry::Ghost(_)) {
                     return None;
                 }
-                state.shows_separator(row)
+                (
+                    group_row || state.shows_separator(row),
+                    group_row,
+                    state.card_position(row),
+                    state.style == ListStyle::Grouped && !group_row,
+                    state.style == ListStyle::Plain,
+                )
             };
             let row_view = TableRowView::new(self.mtm);
             row_view.set_shows_separator(shows_separator);
-            row_view.set_separator_handler(Some(Rc::new(|row_view| {
+            row_view.set_card_position(card_position);
+            row_view.set_grouped_surface(grouped_surface);
+            row_view.set_separator_handler(Some(Rc::new(move |row_view| {
+                if group_row {
+                    // A group row band separates edge to edge of the
+                    // content, 16 pt in from both sides.
+                    return (16.0, 16.0);
+                }
+                if plain_style {
+                    return (0.0, 0.0);
+                }
                 // `resolvedSeparatorLeading`: the leftmost text x inside
                 // the row's cell view — 16 + the insets' surplus over the
                 // row-content inset.
@@ -2264,11 +2746,15 @@ mod platform_impl {
         }
 
         fn row_height(&self, table: &TableView, row: usize) -> f64 {
-            let (flat, id, insets) = {
+            let (flat, id) = {
                 let state = self.state.borrow();
                 match state.flat_layout.get(row) {
+                    Some(FlatEntry::Header(_)) if !state.is_sidebar() => {
+                        return SectionHeader::GROUP_ROW_HEIGHT;
+                    }
                     Some(FlatEntry::Header(_)) => return 38.0,
                     Some(FlatEntry::Footer(_)) => return 32.0,
+                    Some(FlatEntry::Spacer) => return TableView::TOP_GAP,
                     Some(FlatEntry::Ghost(key)) => {
                         return state.ghosts.get(key).map_or(30.0, |(_, height)| *height);
                     }
@@ -2280,13 +2766,7 @@ mod platform_impl {
                         if let Some(height) = state.measured_heights.get(&id) {
                             return *height;
                         }
-                        let Some(pos) = state.positions.get(&id).copied() else {
-                            return 30.0;
-                        };
-                        let Some(item) = state.snapshot.get_view(pos) else {
-                            return 30.0;
-                        };
-                        (flat, id, state.insets_for(item.get_insets()))
+                        (flat, id)
                     }
                     None => return 30.0,
                 }
@@ -2296,11 +2776,13 @@ mod platform_impl {
             // source — measure the rendered content on demand, the same
             // arithmetic `viewFor` stores back. The row renders through
             // `render_row`, as every other row path does: it resolves the
-            // row's environment wrapper (the selection theming) so the
-            // row's own `.transition(...)` stays at the leaf root, unmounted.
-            let (_insets, _deletable, leaf) = self.state.borrow().render_row(flat);
-            let width = view::bounds(table).size.width - insets.left - insets.right;
+            // row's environment wrapper (the selection theming and row
+            // modifiers) so the row's own `.transition(...)` stays at the leaf
+            // root, unmounted.
+            let (item_insets, _deletable, leaf) = self.state.borrow().render_row(flat);
             let mut state = self.state.borrow_mut();
+            let insets = state.insets_for(item_insets.as_ref());
+            let width = view::bounds(table).size.width - insets.left - insets.right;
             let measured = state.measure_row(leaf.layout(), width, insets);
             state.measured_heights.insert(id, measured);
             measured
@@ -2309,7 +2791,14 @@ mod platform_impl {
         fn is_group_row(&self, _table: &TableView, row: usize) -> bool {
             !matches!(
                 self.state.borrow().flat_layout.get(row),
-                Some(FlatEntry::Row(_) | FlatEntry::Ghost(_))
+                Some(FlatEntry::Row(_) | FlatEntry::Ghost(_) | FlatEntry::Spacer)
+            )
+        }
+
+        fn is_accessibility_element(&self, _table: &TableView, row: usize) -> bool {
+            !matches!(
+                self.state.borrow().flat_layout.get(row),
+                Some(FlatEntry::Spacer)
             )
         }
 
@@ -2317,7 +2806,7 @@ mod platform_impl {
             let state = self.state.borrow();
             state.selection.allows_selection()
                 && match state.flat_layout.get(row) {
-                    Some(&FlatEntry::Row(flat)) => !state.row_disabled(flat),
+                    Some(&FlatEntry::Row(flat)) => state.row_selectable(flat),
                     _ => false,
                 }
         }
@@ -2334,51 +2823,58 @@ mod platform_impl {
         }
 
         fn dragged_payload(&self, _table: &TableView, row: usize) -> Option<String> {
-            let entry = *self.state.borrow().flat_layout.get(row)?;
-            let FlatEntry::Row(flat) = entry else {
+            let state = self.state.borrow();
+            let FlatEntry::Row(flat) = *state.flat_layout.get(row)? else {
                 return None;
             };
-            Some(flat.to_string())
+            let id = *state.item_ids.get(flat)?;
+            state.edits.can_move(id).then(|| flat.to_string())
         }
 
-        fn validate_drop(&self, _table: &TableView, row: usize, on_row: bool) -> bool {
+        fn validate_drop(
+            &self,
+            _table: &TableView,
+            row: usize,
+            on_row: bool,
+            payload: &str,
+        ) -> bool {
+            if on_row {
+                return false;
+            }
             let state = self.state.borrow();
-            !on_row
-                && state.on_move.is_some()
-                && matches!(state.flat_layout.get(row), Some(FlatEntry::Row(_)))
+            Self::resolve_drop(&state, row, payload).is_some()
         }
 
         fn accept_drop(&self, table: &TableView, row: usize, payload: &str) -> bool {
-            let Ok(source) = payload.parse::<usize>() else {
-                return false;
+            let resolved = {
+                let mut state = self.state.borrow_mut();
+                let Some((source, destination, span)) = Self::resolve_drop(&state, row, payload)
+                else {
+                    return false;
+                };
+                if source == destination {
+                    return true;
+                }
+                let from_id = state.item_ids[source];
+                let to_id = state.item_ids[destination];
+                state.item_ids.remove(source);
+                state.item_ids.insert(destination, from_id);
+                state.regroup();
+                let ids = state.item_ids.clone();
+                state.display.reconcile(&ids, |_| false);
+                rebuild_flat_layout(&mut state);
+                (
+                    from_id,
+                    to_id,
+                    source - span.start,
+                    destination - span.start,
+                    state.edits.clone(),
+                    state.env.clone(),
+                )
             };
-            let Some(FlatEntry::Row(destination)) =
-                self.state.borrow().flat_layout.get(row).copied()
-            else {
-                return false;
-            };
-            let mut state = self.state.borrow_mut();
-            let Some(id) = state.item_ids.get(source).copied() else {
-                return false;
-            };
-            state.item_ids.remove(source);
-            let destination = destination.min(state.item_ids.len());
-            let adjusted = if destination > source {
-                destination - 1
-            } else {
-                destination
-            };
-            state.item_ids.insert(destination, id);
-            state.regroup();
-            let ids = state.item_ids.clone();
-            state.display.reconcile(&ids, |_| false);
-            rebuild_flat_layout(&mut state);
-            drop(state);
             table.reload_data();
-            let state = self.state.borrow();
-            if let Some(on_move) = &state.on_move {
-                on_move(&state.env, Move::new(source, adjusted));
-            }
+            let (from_id, to_id, from_in_part, to_in_part, edits, env) = resolved;
+            edits.move_row(&env, from_id, to_id, from_in_part, to_in_part);
             true
         }
     }
@@ -2421,74 +2917,112 @@ fn approach(state: &Rc<RefCell<Shared>>, table: &TableView, target: usize) {
     table.scroll_row_to_top(rows[item]);
 }
 
-/// Wires a `ScrollController<usize>` into the table: a generation bump
-/// scrolls the target row to the top — with the request's animation, if
-/// it carries one: `Animation::Default` is the native animated row
-/// scroll, and an explicit animation drives the offset on the frame
-/// clock along the core curve, landing where the jump would have. An
-/// animated request first closes in through [`approach`], so a far
-/// target animates only its final stretch.
+/// Applies one identity-keyed scroll request against the table's current
+/// membership, or stores it in `state.pending_scroll` when the target item
+/// has not yet joined `item_ids`.
+fn apply_list_scroll_request(
+    state: &Rc<RefCell<Shared>>,
+    table: &TableView,
+    request: &ScrollRequest<ListTagId>,
+    tags: &ListRowTags,
+) {
+    // Resolve the row under a short borrow and release it before the
+    // scroll call: driving the table can run `layoutSubviews` → row
+    // measuring, which borrows `state` again — mutably.
+    let resolved = {
+        let mut borrowed = state.borrow_mut();
+        let flat = borrowed
+            .item_ids
+            .iter()
+            .position(|&id| tags.tag(id) == Some(*request.target()));
+        #[cfg(target_os = "ios")]
+        let target = flat.and_then(|flat| {
+            borrowed
+                .display_index_of(DisplayRow::Live(flat))
+                .map(|(section, row)| (flat, IndexPath { section, row }))
+        });
+        #[cfg(target_os = "macos")]
+        let target = flat.and_then(|flat| {
+            borrowed
+                .flat_layout
+                .iter()
+                .position(|entry| *entry == FlatEntry::Row(flat))
+                .map(|row| (flat, row))
+        });
+        if let Some(resolved) = target {
+            borrowed.pending_scroll = None;
+            Some(resolved)
+        } else {
+            borrowed.pending_scroll = Some(PendingListScroll {
+                request: request.clone(),
+                tags: tags.clone(),
+            });
+            None
+        }
+    };
+    let Some((flat, target)) = resolved else {
+        return;
+    };
+    #[cfg(target_os = "ios")]
+    table.layout_if_needed();
+    if request.animation().is_some() {
+        approach(state, table, flat);
+    }
+    match request.animation().as_ref() {
+        #[cfg(target_os = "ios")]
+        None => table.scroll_to_row(target, false),
+        #[cfg(target_os = "ios")]
+        Some(animation) if animation.is_default() => table.scroll_to_row(target, true),
+        #[cfg(target_os = "ios")]
+        Some(animation) => {
+            table.animate_scroll_to_row(
+                target,
+                animation.duration().as_secs_f64(),
+                crate::animation::progress(animation),
+            );
+        }
+        #[cfg(target_os = "macos")]
+        None => table.scroll_row_to_top(target),
+        #[cfg(target_os = "macos")]
+        Some(animation) if animation.is_default() => table.scroll_row_to_top_animated(target),
+        #[cfg(target_os = "macos")]
+        Some(animation) => {
+            table.animate_scroll_row_to_top(
+                target,
+                animation.duration().as_secs_f64(),
+                crate::animation::progress(animation),
+            );
+        }
+    }
+}
+
+/// Retries any deferred identity scroll after a membership update completes.
+fn flush_pending_scroll(state: &Rc<RefCell<Shared>>, table: &TableView) {
+    let pending = state.borrow_mut().pending_scroll.take();
+    if let Some(pending) = pending {
+        apply_list_scroll_request(state, table, &pending.request, &pending.tags);
+    }
+}
+
+/// Wires a `ListScrollController` into the table: a generation bump
+/// scrolls the row carrying the target identity to the top — with the
+/// request's animation, if it carries one: `Animation::DEFAULT` is the
+/// native animated row scroll, and an explicit animation drives the
+/// offset on the frame clock along the core curve, landing where the jump
+/// would have. An animated request first closes in through [`approach`],
+/// so a far target animates only its final stretch.
 fn wire_controller(
     leaf: &mut NativeLeaf,
     table: &Retained<TableView>,
     state: &Rc<RefCell<Shared>>,
-    controller: &ScrollController<usize>,
+    controller: &ListScrollController,
 ) {
     let request = controller.request();
     let generation = controller.generation();
+    let tags = controller.row_tags().clone();
     leaf.watch(&request, |_| {});
-    let apply = |state: &Rc<RefCell<Shared>>, table: &TableView, request: &ScrollRequest<usize>| {
-        // Resolve the row under a short borrow and release it before the
-        // scroll call: driving the table can run `layoutSubviews` → row
-        // measuring, which borrows `state` again — mutably.
-        #[cfg(target_os = "ios")]
-        let target = state
-            .borrow()
-            .display_index_of(DisplayRow::Live(*request.target()))
-            .map(|(section, row)| IndexPath { section, row });
-        #[cfg(target_os = "macos")]
-        let target = state
-            .borrow()
-            .flat_layout
-            .iter()
-            .position(|entry| *entry == FlatEntry::Row(*request.target()));
-        let Some(target) = target else {
-            return;
-        };
-        #[cfg(target_os = "ios")]
-        table.layout_if_needed();
-        if request.animation().is_some() {
-            approach(state, table, *request.target());
-        }
-        match request.animation().as_ref() {
-            #[cfg(target_os = "ios")]
-            None => table.scroll_to_row(target, false),
-            #[cfg(target_os = "ios")]
-            Some(Animation::Default) => table.scroll_to_row(target, true),
-            #[cfg(target_os = "ios")]
-            Some(animation) => {
-                table.animate_scroll_to_row(
-                    target,
-                    animation.duration().as_secs_f64(),
-                    crate::animation::progress(animation),
-                );
-            }
-            #[cfg(target_os = "macos")]
-            None => table.scroll_row_to_top(target),
-            #[cfg(target_os = "macos")]
-            Some(Animation::Default) => table.scroll_row_to_top_animated(target),
-            #[cfg(target_os = "macos")]
-            Some(animation) => {
-                table.animate_scroll_row_to_top(
-                    target,
-                    animation.duration().as_secs_f64(),
-                    crate::animation::progress(animation),
-                );
-            }
-        }
-    };
     if generation.snapshot() > 0 {
-        apply(state, table, &request.snapshot());
+        apply_list_scroll_request(state, table, &request.snapshot(), &tags);
     }
     leaf.watch(&generation, {
         let state = Rc::downgrade(state);
@@ -2497,7 +3031,7 @@ fn wire_controller(
             if *ctx.value() > 0
                 && let (Some(state), Some(table)) = (state.upgrade(), table.load())
             {
-                apply(&state, &table, &request.snapshot());
+                apply_list_scroll_request(&state, &table, &request.snapshot(), &tags);
             }
         }
     });
@@ -2508,21 +3042,17 @@ fn wire_controller(
     clippy::too_many_lines,
     reason = "one render pass: state init, source wiring, watches"
 )]
-fn render(mut config: ListConfig, ctx: &RenderContext<'_>) -> NativeLeaf {
+fn render(config: &ListConfig<Held>, ctx: &RenderContext<'_>) -> NativeLeaf {
     let mtm = ctx.mtm();
-    let table = TableView::new(mtm);
-    // A navigation split marks its sidebar column with `SidebarContent`:
-    // the table takes the source-list chrome — clear background over the
-    // split's material, and the unemphasised selection rather than the
-    // accent fill (water-rs/waterui#1495).
+    let style = config.style();
+    #[cfg(target_os = "ios")]
+    let table = TableView::with_style(mtm, uikit_table_style(style));
     #[cfg(target_os = "macos")]
-    if ctx
-        .env()
-        .get::<waterui::component::list::SidebarContent>()
-        .is_some()
-    {
-        table.set_sidebar(true);
-    }
+    let table = {
+        let table = TableView::new(mtm);
+        table.set_style(appkit_table_style(style));
+        table
+    };
     #[cfg(target_os = "ios")]
     let stock_height = {
         table.setSelfSizingInvalidation(
@@ -2540,12 +3070,15 @@ fn render(mut config: ListConfig, ctx: &RenderContext<'_>) -> NativeLeaf {
         },
         24.0,
     );
+    let mut row_env = ctx.env().clone();
+    row_env.remove::<ListRowDeletable>();
+    row_env.remove::<ListRowInsets>();
     let state = Rc::new(RefCell::new(Shared {
         contents: config.contents().clone(),
         snapshot: config.contents().snapshot(),
         positions: HashMap::new(),
         env: ctx.env().clone(),
-        renderer: ctx.renderer(),
+        renderer: ctx.with_env(&row_env).renderer(),
         item_ids: Vec::new(),
         display: SlotSequence::new(Vec::new()),
         live_rows: HashMap::new(),
@@ -2553,19 +3086,23 @@ fn render(mut config: ListConfig, ctx: &RenderContext<'_>) -> NativeLeaf {
         ghost_ids: HashMap::new(),
         pending_inserted: HashMap::new(),
         groups: Vec::new(),
+        section_expansion_guards: Vec::new(),
+        section_headers: RefCell::new(HashMap::new()),
         #[cfg(target_os = "macos")]
         flat_layout: Vec::new(),
+        #[cfg(target_os = "macos")]
+        style,
         selection: match &config.selection() {
             ListSelection::None => SelectionMode::None,
             ListSelection::Single(binding) => SelectionMode::Single(binding.clone()),
             ListSelection::Multiple(binding) => SelectionMode::Multiple(binding.clone()),
         },
+        tags: config.row_tags().clone(),
         applying_selection: Cell::new(false),
         #[cfg(target_os = "macos")]
         editing: config.editing().clone(),
-        on_delete: config.take_on_delete(),
-        on_move: config.take_on_move(),
-        uses_sections: config.uses_sections(),
+        edits: config.edits().clone(),
+        sections: config.sections().clone(),
         #[cfg(target_os = "macos")]
         theme_insets,
         resolved_min_height: min_row_height(config.min_row_height(), stock_height),
@@ -2573,6 +3110,9 @@ fn render(mut config: ListConfig, ctx: &RenderContext<'_>) -> NativeLeaf {
         nav_header_applied: Cell::new(false),
         measured_heights: HashMap::new(),
         disabled_rows: RefCell::new(HashMap::new()),
+        #[cfg(target_os = "ios")]
+        deletable_rows: RefCell::new(HashMap::new()),
+        pending_scroll: None,
     }));
 
     #[cfg(target_os = "ios")]
@@ -2582,7 +3122,7 @@ fn render(mut config: ListConfig, ctx: &RenderContext<'_>) -> NativeLeaf {
         table.set_allows_multiple_selection(borrowed.selection.allows_multiple());
     }
     #[cfg(target_os = "macos")]
-    if state.borrow().on_move.is_some() {
+    if state.borrow().edits.has_move() {
         table.set_drag_types(&["dev.waterui.listitem"]);
     }
 
@@ -2605,6 +3145,8 @@ fn render(mut config: ListConfig, ctx: &RenderContext<'_>) -> NativeLeaf {
         rebuild_flat_layout(&mut borrowed);
         drop(borrowed);
         table.reload_data();
+        watch_section_expansions(&state, &table);
+        apply_binding_selection(&state, &table);
     }
 
     // `AppKit`: `layout`/`tileIfNeeded` — a width change tracks the column
@@ -2703,7 +3245,7 @@ fn render(mut config: ListConfig, ctx: &RenderContext<'_>) -> NativeLeaf {
 fn wire_position_report(
     leaf: &mut NativeLeaf,
     table: &Retained<TableView>,
-    controller: &ScrollController<usize>,
+    controller: &ListScrollController,
     _mtm: cocoa_ui::MainThreadMarker,
 ) {
     let position = controller.position_report();
@@ -2767,7 +3309,7 @@ fn wire_position_report(
 fn wire_position_report(
     leaf: &mut NativeLeaf,
     table: &Retained<TableView>,
-    controller: &ScrollController<usize>,
+    controller: &ListScrollController,
     mtm: cocoa_ui::MainThreadMarker,
 ) {
     // `table` is itself the `NSScrollView` — `ListTableView` wraps its
@@ -2827,10 +3369,14 @@ fn wire_position_report(
     ));
 }
 
-/// Installs the `list` handler on the dispatcher: `Native<ListConfig>` →
-/// the platform's table surface.
-pub fn install(dispatcher: &mut crate::dispatch::Dispatcher) {
-    dispatcher.register_native::<ListConfig>(render);
+/// The `list` realization: `Native<ListConfig>` →
+/// the platform's table surface, each row's content realized as the child it
+/// holds.
+pub fn realize_list_config<C: ChildView<AppleBackend>>(
+    value: ListConfig<C>,
+    ctx: &RenderContext<'_>,
+) -> NativeLeaf {
+    render(&value.map_slots(C::into_child), ctx)
 }
 
 #[cfg(test)]
@@ -2908,5 +3454,85 @@ mod tests {
         };
         assert_eq!(row_height(10.0, insets, 24.0).to_bits(), 24.0_f64.to_bits());
         assert_eq!(row_height(40.0, insets, 24.0).to_bits(), 48.0_f64.to_bits());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn drop_resolution_stays_within_owning_part_and_uses_post_removal_index() {
+        use nami::collection::BindingList;
+        use waterui_controls::list::{ForEachExt as _, List, ListMove, Section, row};
+        use waterui_core::id::Identifiable;
+        use waterui_core::views::ForEach;
+        use waterui_text::text;
+
+        #[derive(Clone)]
+        struct Entry(u64);
+        impl Identifiable for Entry {
+            type Id = u64;
+            fn id(&self) -> Self::Id {
+                self.0
+            }
+        }
+
+        let part1 = BindingList::from(vec![Entry(10), Entry(20), Entry(30)]);
+        let part2 = BindingList::from(vec![Entry(100), Entry(200)]);
+        let config = List::content((
+            Section::new("Account").content(row("Plan", "Pro")),
+            Section::new("Items").content(
+                ForEach::new(part1, |e: Entry| text(format!("{}", e.0)))
+                    .on_move(|_: ListMove<u64>| {}),
+            ),
+            Section::new("Archive").content(
+                ForEach::new(part2, |e: Entry| text(format!("{}", e.0)))
+                    .on_move(|_: ListMove<u64>| {}),
+            ),
+        ))
+        .config();
+
+        let snapshot = config.contents().snapshot();
+        let item_ids: Vec<ItemId> = snapshot
+            .range()
+            .filter_map(|index| snapshot.get_id(index))
+            .collect();
+        assert_eq!(item_ids.len(), 6);
+        let edits = config.edits();
+
+        // Simulate AppKit flat_layout:
+        // 0: Header(0), 1: Spacer, 2: Row(0) [static],
+        // 3: Header(1), 4: Row(1), 5: Row(2), 6: Row(3) [part1: 1..4],
+        // 7: Header(2), 8: Row(4), 9: Row(5) [part2: 4..6].
+        let flat_layout = vec![
+            FlatEntry::Header(0),
+            FlatEntry::Spacer,
+            FlatEntry::Row(0),
+            FlatEntry::Header(1),
+            FlatEntry::Row(1),
+            FlatEntry::Row(2),
+            FlatEntry::Row(3),
+            FlatEntry::Header(2),
+            FlatEntry::Row(4),
+            FlatEntry::Row(5),
+        ];
+
+        let resolve = |drop_row: usize, source_flat: usize| {
+            resolve_macos_drop(edits, &item_ids, &flat_layout, drop_row, source_flat)
+        };
+
+        // Static row is not movable.
+        assert_eq!(resolve(4, 0), None);
+        // Dragging part1's first row (flat 1) onto Account section (flat_layout 2) or Archive (8) is rejected.
+        assert_eq!(resolve(2, 1), None);
+        assert_eq!(resolve(3, 1), None);
+        assert_eq!(resolve(8, 1), None);
+        // Dropping above row 3 (flat_layout 6, gap 3) lands at post-removal index 2.
+        assert_eq!(resolve(6, 1), Some((1, 2, 1..4)));
+        // Dropping immediately after part1's last row (flat_layout 7 = Header(2), gap 4) lands at post-removal index 3.
+        assert_eq!(resolve(7, 1), Some((1, 3, 1..4)));
+        // Dragging part1's last row (flat 3) above part1's first row (flat_layout 4, gap 1) lands at index 1.
+        assert_eq!(resolve(4, 3), Some((3, 1, 1..4)));
+        // Dropping part2's row (flat 4) after the very end of the table (flat_layout 10, gap 6) lands at index 5.
+        assert_eq!(resolve(10, 4), Some((4, 5, 4..6)));
+        // Part2 cannot drop into part1.
+        assert_eq!(resolve(5, 4), None);
     }
 }

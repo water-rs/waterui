@@ -1,41 +1,46 @@
-# Event order source: Windows TSF/IME98 as implemented by winit (winit-0.30
-# src/platform_impl/windows/event_loop.rs, WM_IME_COMPOSITION handling). TSF
-# commits text while a composition is still live — GCS_RESULTSTR arrives with
-# GCS_COMPSTR in the same message — so the commit lands BEFORE the preedit is
-# cleared. Every keystroke is consumed by the IME before it reaches the
-# application: no plain key or text events are ever delivered.
-# Order derived from the documented TSF/IMM message flow above; not an
-# observed platform trace.
+initial = ""
 final_text = "你好"
 selection = [6, 6]
 committing_key_swallowed = true
+final_composing = ""
+final_selection = [2, 2]
 
-# Typing "nihao": the composition grows per keystroke with the caret at the
-# end of the marked text.
+[[steps]]
+op = "tsf_compose"
+text = "n"
+
+[[steps]]
+op = "tsf_compose"
+text = "ni"
+
+[[steps]]
+op = "tsf_compose"
+text = "ni hao"
+
+[[steps]]
+op = "tsf_commit"
+text = "你好"
+
+# Reconvert the committed candidate into a live composition, then finish it.
+[[steps]]
+op = "tsf_reconvert"
+start = 0
+end = 2
+text = "你好"
+
+[[steps]]
+op = "finish"
+
+# Generic platform-input replay of the same composition; the `[[steps]]`
+# entries above remain the Win32 TSF/IMM bridge replay.
 [[step]]
-events = [
-    { preedit = { text = "n", caret = 1 } },
-]
+events = [ { preedit = { text = "n", caret = 1 } } ]
 
 [[step]]
-events = [
-    { preedit = { text = "ni", caret = 2 } },
-]
+events = [ { preedit = { text = "ni", caret = 2 } } ]
 
 [[step]]
-events = [
-    { preedit = { text = "ni h", caret = 4 } },
-]
+events = [ { preedit = { text = "ni hao", caret = 6 } } ]
 
 [[step]]
-events = [
-    { preedit = { text = "ni hao", caret = 6 } },
-]
-
-# Enter confirms the whole candidate: the commit arrives while the cleared
-# preedit is only reported afterwards.
-[[step]]
-events = [
-    { commit = "你好" },
-    { preedit = { text = "" } },
-]
+events = [ { preedit = { text = "" } }, { commit = "你好" } ]

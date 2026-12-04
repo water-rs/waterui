@@ -15,27 +15,35 @@ use std::sync::Arc;
 
 use cocoa_ui::PlatformView;
 use cocoa_ui::Retained;
-use cocoa_ui::capture::{CapturableSurface, CaptureError, SurfaceCaptureCompletion};
+use cocoa_ui::capture::{CapturableSurface, CaptureError, CapturePass, SurfaceCaptureCompletion};
 use cocoa_ui::metal_presenter::{DrawableFrame, MetalPresenter};
 use executor_core::spawn_local;
 use futures::FutureExt;
+use nami::Computed;
 use objc2::MainThreadMarker;
 use objc2_metal::{MTLDevice as _, MTLTexture as _};
 use objc2_quartz_core::CAMetalLayer;
-use waterui_backend_core::{AnyView, View};
+use waterui_backend_core::{ChildView, Environment};
+use waterui_core::backend::ErasedPayload;
 use waterui_core::layout::{
     LayoutError, ProposalSize, Rect, ResolvedExtent, Size, StretchAxis, SubView, ViewDimensions,
 };
-use waterui_graphics::filter_view::{AnyEffect, ErasedEffect, FilteredView, ParamGuards};
-use waterui_graphics::filtrate::{
+use waterui_graphics::backend::filtrate::{
     EffectContext, EffectFrameClock, EffectFrameTiming, EffectInput, EffectOutput,
     EffectRedrawCallback,
 };
-use waterui_graphics::gpu::{GpuRuntime, SharedGpuContext};
-use waterui_graphics::wgpu;
+use waterui_graphics::backend::{AnyEffect, ErasedEffect, FilteredView, ParamGuards};
+use waterui_graphics::gpu::{GpuRuntime, SharedGpuContext, wgpu};
+use waterui_structural_transition::{
+    EmptyBodySlot, EmptyBodyVisitor, TransitionFrame, TransitionState,
+};
 
+use waterui_frame_rate::{FrameRate, combine};
+
+use crate::backend::AppleBackend;
 use crate::contract::{Mounted, NativeLeaf, RenderContext};
-use crate::dispatch::{Dispatcher, is_native_boundary};
+use crate::frame_rate::{VoteListener, WindowFrameRateVotes};
+use crate::gpu_runtime::display_rate;
 use crate::publication_park::PublicationPark;
 
 #[cfg(target_os = "macos")]
@@ -140,7 +148,13 @@ impl ExternalRender {
 pub struct FilteredState {
     /// The host view.
     view: Retained<HostView>,
-    /// The output presentation view.
+    /// The output presentation view. Hidden only while a stand-in shows
+    /// in its place ([`FilteredInput::has_stand_in`]) — never as a "no
+    /// frame presented yet" marker: an enclosing `ViewCapture` renders
+    /// only the surfaces the native tree draws, and a filter it renders
+    /// externally never presents on its own, so such a marker would drop
+    /// the filter from that capture for good. A `CAMetalLayer` with no
+    /// presented drawable shows nothing on screen.
     output_view: Retained<PlatformView>,
     /// Where the pipeline reads its input — a `ViewCapture` over a
     /// content view, or an already-realized frame.
@@ -163,6 +177,10 @@ pub struct FilteredState {
     runtime: GpuRuntime,
     /// The pipeline caches every filtered view's effects share, per device.
     pipelines: Rc<crate::gpu_runtime::FilterPipelines>,
+    /// The shared pass this view's frame and external-render captures
+    /// queue into — one transaction commit per run-loop turn for every
+    /// filtered view, never one per view.
+    captures: CapturePass,
     /// The host-owned effect clock — `frame_clock` on the ffi state. It
     /// measures effect time only; it does not drive presentation.
     frame_clock: RefCell<EffectFrameClock>,
@@ -265,6 +283,10 @@ pub struct FilteredState {
     /// frozen copy for a transition's retirement hand-off (§2.1). `None`
     /// for an unarmed surface — its drawables stay framebuffer-only.
     armed: Option<crate::frozen_frame::SharedFrozenFrameSlot>,
+    /// Window-scoped `.frame_rate(...)` votes active on the owning window.
+    window_votes: Option<WindowFrameRateVotes>,
+    /// Subscription keeping the live presenter aligned with window votes.
+    vote_listener: RefCell<Option<VoteListener>>,
 }
 
 impl fmt::Debug for FilteredState {
@@ -305,12 +327,29 @@ enum FilteredInput {
     },
 }
 
+impl FilteredInput {
+    /// Whether something else shows in the output's place until its
+    /// first frame presents — a transition effect's live content or the
+    /// ghost's retired root, which the `first_present` hook hides. A
+    /// mounted leaf's content is hidden at build, so nothing stands in
+    /// for its output.
+    const fn has_stand_in(&self) -> bool {
+        !matches!(
+            self,
+            Self::Captured {
+                owner: ContentOwner::Leaf(_),
+                ..
+            }
+        )
+    }
+}
+
 /// Who owns a captured content view's geometry.
 enum ContentOwner {
     /// A filtered leaf over its own child: the output frames the content
     /// and measurement delegates to the mount's layout face when there is
     /// one.
-    Leaf(Option<Mounted>),
+    Leaf(Option<Box<Mounted>>),
     /// A transition effect over a sibling the transition host lays out.
     Effect,
 }
@@ -354,10 +393,12 @@ fn can_attach_now(view: &PlatformView) -> bool {
 /// reaches the presentation layer through `apply_to_view`'s recursive
 /// sublayer walk.
 fn configure_dynamic_range(state: &FilteredState, mode: cocoa_ui::dynamic_range::DynamicRange) {
-    assert!(
-        !state.attached.get(),
-        "FilteredView dynamic range cannot change while attached"
-    );
+    if state.attached.get() {
+        waterui_core::contract_violation!(
+            "FilteredView dynamic range cannot change while attached; the change is ignored"
+        );
+        return;
+    }
     cocoa_ui::dynamic_range::apply_to_view(mode, &state.view);
     apply_presentation_contract(state, mode);
     state.capture_texture.borrow_mut().take();
@@ -445,6 +486,21 @@ fn publication_replay(state: &Rc<FilteredState>) -> impl FnOnce() + 'static {
     }
 }
 
+/// The publication wait's `Err` outcome — the runtime's rebuild budget is
+/// spent, so no context will ever publish and the view stays unavailable:
+/// readiness resolves as failure so waiters never hang, and the link
+/// demand gate keeps the link paused on the settled `Failed` hold.
+fn publication_unavailable(state: &Rc<FilteredState>) -> impl FnOnce() + 'static {
+    let weak = Rc::downgrade(state);
+    move || {
+        if let Some(state) = weak.upgrade() {
+            state.first_paint_owed.set(false);
+            complete_ready(&state);
+            update_link_demand(&state);
+        }
+    }
+}
+
 /// Pauses the leaf's link, if a presenter is attached — the park's entry
 /// into its publication wait.
 fn pause_presenter(state: &FilteredState) {
@@ -464,6 +520,7 @@ fn park_for_publication(state: &Rc<FilteredState>, generation: u64) {
         generation,
         || pause_presenter(state),
         publication_replay(state),
+        publication_unavailable(state),
     );
 }
 
@@ -486,35 +543,48 @@ fn attach_if_needed(
     let capture_usages = wgpu::TextureUsages::TEXTURE_BINDING
         | wgpu::TextureUsages::RENDER_ATTACHMENT
         | wgpu::TextureUsages::COPY_DST;
-    assert!(
-        context
-            .adapter()
-            .get_texture_format_features(PRESENTATION_FORMAT)
-            .allowed_usages
-            .contains(capture_usages),
-        "filtered attach: output format {PRESENTATION_FORMAT:?} cannot be used for capture"
-    );
-    assert!(
-        width > 0 && height > 0,
-        "FilteredView attach: dimensions must be non-zero, got {width}x{height}"
-    );
+    if !context
+        .adapter()
+        .get_texture_format_features(PRESENTATION_FORMAT)
+        .allowed_usages
+        .contains(capture_usages)
+    {
+        // The adapter refuses the format: no capture can run on it.
+        tracing::error!(
+            "filtered attach: output format {PRESENTATION_FORMAT:?} cannot be used for capture; \
+             the view is not attached"
+        );
+        return;
+    }
+    if width == 0 || height == 0 {
+        waterui_core::contract_violation!(
+            "FilteredView attach: dimensions must be non-zero, got {width}x{height}; \
+             the view is not attached"
+        );
+        return;
+    }
     state.input_size.set((width, height));
     // One presenter per attach: the persistent layer gets a fresh
     // `CAMetalDisplayLink` bound to the current context's device and the
     // drawable size this attach measures.
     let presenter = MetalPresenter::new(
+        objc2::MainThreadOnly::mtm(&*state.view),
         state.presentation_layer.clone(),
         Rc::clone(&state.frame_sink),
         state.armed.is_some(),
     );
     presenter.set_device(&crate::gpu_runtime::raw_metal_device(context));
     presenter.set_drawable_size(cocoa_ui::metal_presenter::drawable_size(width, height));
-    // The display's maximum frame rate — the link is armed for its
-    // cadence (`min 60..=max preferred max` inside `set_display_rate`).
-    if let Some(maximum) = crate::gpu_runtime::display_rate(&state.view) {
-        presenter.set_display_rate(maximum);
-    }
     *state.presenter.borrow_mut() = Some(presenter);
+    apply_filtered_rate(state);
+    *state.vote_listener.borrow_mut() = state.window_votes.as_ref().map(|votes| {
+        let state = Rc::downgrade(state);
+        votes.subscribe(move || {
+            if let Some(state) = state.upgrade() {
+                apply_filtered_rate(&state);
+            }
+        })
+    });
     // A fresh presenter carries the latched colour contract — the layer is
     // persistent across attaches, but `advance_generation` above does not
     // reapply contract properties.
@@ -540,6 +610,20 @@ fn attach_if_needed(
     }
 }
 
+fn apply_filtered_rate(state: &FilteredState) {
+    let Some(maximum) = display_rate(&state.view) else {
+        return;
+    };
+    let window_vote = state
+        .window_votes
+        .as_ref()
+        .and_then(WindowFrameRateVotes::combined);
+    let vote = combine(Some(FrameRate::FAST), window_vote).unwrap_or(FrameRate::FAST);
+    if let Some(presenter) = state.presenter.borrow().as_ref() {
+        presenter.set_frame_rate(vote, maximum);
+    }
+}
+
 /// `detachIfNeeded` — `waterui_applied_filter_detach`. Detaching retires
 /// the presenter: dropping it invalidates the link and advances the
 /// generation, so a late completion settles its lease without presenting.
@@ -548,6 +632,7 @@ fn detach_if_needed(state: &FilteredState) {
         return;
     }
     state.attached.set(false);
+    state.vote_listener.borrow_mut().take();
     state.presenter.borrow_mut().take();
     state.imported_texture.borrow_mut().take();
     state.capture_texture.borrow_mut().take();
@@ -562,15 +647,48 @@ fn detach_if_needed(state: &FilteredState) {
 /// allocation `ensureCaptureTexture` performs, minus the state write.
 /// The transition ghost's one-shot capture targets this; `ViewCapture`
 /// rasterizes into it and the filtered leaf renders it as `frozen_input`.
+///
+/// # Errors
+///
+/// [`CaptureTextureError`] when the device cannot allocate the texture.
 pub fn new_capture_input(
     context: &SharedGpuContext,
     width: u32,
     height: u32,
-) -> Retained<MetalTexture> {
+) -> Result<Retained<MetalTexture>, CaptureTextureError> {
+    new_capture_texture(
+        &crate::gpu_runtime::raw_metal_device(context),
+        output_pixel_format(),
+        width,
+        height,
+    )
+}
+
+/// The device refused a capture texture — an operational failure the
+/// capture settles as a failed frame, never a crash.
+#[derive(Debug, thiserror::Error)]
+#[error("the GPU device could not allocate a {width}x{height} capture texture")]
+pub struct CaptureTextureError {
+    width: u32,
+    height: u32,
+}
+
+/// A private-storage render target on `device` at `format`, the allocation
+/// every capture texture shares.
+///
+/// # Errors
+///
+/// [`CaptureTextureError`] when the device cannot allocate the texture.
+pub fn new_capture_texture(
+    device: &MetalDevice,
+    format: objc2_metal::MTLPixelFormat,
+    width: u32,
+    height: u32,
+) -> Result<Retained<MetalTexture>, CaptureTextureError> {
     // SAFETY: creates a valid descriptor; Metal validates the arguments.
     let descriptor = unsafe {
         objc2_metal::MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-            output_pixel_format(),
+            format,
             width as usize,
             height as usize,
             false,
@@ -580,9 +698,9 @@ pub fn new_capture_input(
         objc2_metal::MTLTextureUsage::ShaderRead | objc2_metal::MTLTextureUsage::RenderTarget,
     );
     descriptor.setStorageMode(objc2_metal::MTLStorageMode::Private);
-    crate::gpu_runtime::raw_metal_device(context)
+    device
         .newTextureWithDescriptor(&descriptor)
-        .expect("Failed to create the filtered-content capture texture")
+        .ok_or(CaptureTextureError { width, height })
 }
 
 /// `ensureCaptureTexture` — a private-storage render target in the
@@ -593,18 +711,18 @@ fn ensure_capture_texture(
     context: &SharedGpuContext,
     width: u32,
     height: u32,
-) -> Retained<MetalTexture> {
+) -> Result<Retained<MetalTexture>, CaptureTextureError> {
     let pixel_format = output_pixel_format();
     if let Some(texture) = state.capture_texture.borrow().as_ref()
         && texture.width() == width as usize
         && texture.height() == height as usize
         && texture.pixelFormat() == pixel_format
     {
-        return texture.clone();
+        return Ok(texture.clone());
     }
-    let texture = new_capture_input(context, width, height);
+    let texture = new_capture_input(context, width, height)?;
     *state.capture_texture.borrow_mut() = Some(texture.clone());
-    texture
+    Ok(texture)
 }
 
 /// `initializeGpuIfNeeded`. A zero-sized host is legitimate and detaches:
@@ -666,8 +784,11 @@ fn attach(state: &Rc<FilteredState>) {
     attach_if_needed(state, &context, width, height);
     // A frozen input needs no capture texture — its texture is the
     // input and the capture path never runs.
-    if let FilteredInput::Captured { .. } = &state.input {
-        let _ = ensure_capture_texture(state, &context, width, height);
+    if let FilteredInput::Captured { .. } = &state.input
+        && let Err(error) = ensure_capture_texture(state, &context, width, height)
+    {
+        let error: Arc<dyn std::error::Error + Send + Sync> = Arc::new(error);
+        settle_capture_failure(state, context.generation(), &error);
     }
 }
 
@@ -845,7 +966,18 @@ fn render_frame(state: &Rc<FilteredState>, frame: DrawableFrame) {
     let FilteredInput::Captured { capture, .. } = &state.input else {
         unreachable!("the frozen input returns above")
     };
-    let input = ensure_capture_texture(state, &context, width, height);
+    let input = match ensure_capture_texture(state, &context, width, height) {
+        Ok(input) => input,
+        Err(error) => {
+            // The frame's lease releases unpresented and the view settles
+            // failed until a new context generation rebinds it.
+            drop(frame);
+            state.render_in_flight.set(false);
+            let error: Arc<dyn std::error::Error + Send + Sync> = Arc::new(error);
+            settle_capture_failure(state, context.generation(), &error);
+            return;
+        }
+    };
     let generation = context.generation();
     let work = PresentWork {
         frame,
@@ -858,7 +990,13 @@ fn render_frame(state: &Rc<FilteredState>, frame: DrawableFrame) {
     let weak = Sendable(Rc::downgrade(state));
     // The capture completion is `Fn` — the work crosses it inside a slot.
     let work = std::sync::Mutex::new(Some(Sendable(work)));
-    capture.capture(&capture_input, generation, move |outcome| {
+    // Queued, not prepared here: every filtered view's link fires in the
+    // same display update, and the pass prepares all of their captures
+    // under one transaction commit before the turn's own (#4074). The
+    // frame stays in flight — its lease held, the link paused — until the
+    // completion settles it.
+    let captures = &state.captures;
+    captures.capture(capture, &capture_input, generation, move |outcome| {
         if let Some(state) = weak.get().upgrade() {
             let work = work.lock().expect("capture fires once").take();
             if let Some(work) = work {
@@ -979,6 +1117,7 @@ fn note_render_failure(
         error.clone(),
         || pause_presenter(state),
         publication_replay(state),
+        publication_unavailable(state),
     );
     if !settled {
         // One failure record and one log per generation — a second Failed
@@ -1155,10 +1294,13 @@ fn encode_effects(
             state.current_scale.get() as f32,
         );
         let output = EffectOutput::new(device, queue, output_target);
-        needs_redraw |= effect
+        let drew = effect
             .encode_render(&input, &output, &mut encoder)
-            .unwrap_or_else(|error| panic!("filtered render: {error}"))
-            || effect.redraw_hint();
+            .unwrap_or_else(|error| {
+                tracing::error!("filtered render: {error}; the effect's pass is skipped");
+                false
+            });
+        needs_redraw |= drew || effect.redraw_hint();
     }
     (needs_redraw, encoder)
 }
@@ -1292,7 +1434,7 @@ fn finish_prepared_frame(state: &Rc<FilteredState>, work: PresentWork) {
     // slot inside this same submission — GPU→GPU, ordered after the
     // effects on the shared queue; the settle promotes it only on a
     // real `PresentedFrame` receipt.
-    let frozen = state.armed.as_ref().map(|armed| {
+    let frozen = state.armed.as_ref().and_then(|armed| {
         armed.encode_copy(
             &context,
             &output_wgpu_texture,
@@ -1408,13 +1550,19 @@ fn finish_presented_frame(
     // The live GPU context already checked above; the remaining gates are
     // the presenter's own — generation and drawable size — plus the
     // visibility contract: attached, windowed, unsuppressed, not
-    // externally captured and not parked on a publication.
+    // externally captured, not parked on a publication, and the same
+    // render gate the link issued the frame under. A participant's owed
+    // first frame presents while occluded — a filter below the fold of
+    // its scroll viewport — as the GPU surface's does: refusing it here
+    // while `can_render_frame` keeps issuing it re-renders the frame on
+    // every display update, never reveals, and the first-paint wait
+    // never ends.
     let presentable = state.attached.get()
         && !state.park.is_held()
         && cocoa_ui::view::window(&state.view).is_some()
         && state.capture_suppression.get() == 0
         && state.external_count.get() == 0
-        && !presentation_occluded(&state.view);
+        && can_render_frame(state);
     // `present` consumes the frame's lease; `None` — stale generation or
     // size — settles it without presenting.
     let presented = if presentable {
@@ -1468,9 +1616,14 @@ fn reveal_output(state: &FilteredState) {
     }
 }
 
+/// Re-arms the first-paint reveal. Only an output with a stand-in hides
+/// until that frame lands; a mounted leaf keeps its last frame on screen
+/// until the next one presents, as across a detach.
 fn hide_output(state: &FilteredState) {
     state.output_revealed.set(false);
-    cocoa_ui::view::set_hidden(&state.output_view, true);
+    if state.input.has_stand_in() {
+        cocoa_ui::view::set_hidden(&state.output_view, true);
+    }
 }
 
 /// `completeReady` — wakes every waiter queued since the last frame.
@@ -1535,18 +1688,33 @@ fn spawn_setup(state: &Rc<FilteredState>) {
                 // main thread; the chain's setups run together.
                 std::panic::AssertUnwindSafe(async {
                     let setups = effects.iter_mut().map(|effect| effect.setup(&ctx));
-                    for outcome in futures::future::join_all(setups).await {
-                        outcome.unwrap_or_else(|error| panic!("filtered setup failed: {error}"));
-                    }
+                    futures::future::join_all(setups)
+                        .await
+                        .into_iter()
+                        .find_map(Result::err)
+                        .map(|error| error.to_string())
                 })
                 .catch_unwind()
                 .await
             };
-            if let Err(payload) = outcome {
-                if context.device_lost_reason().is_none() {
-                    std::panic::resume_unwind(payload);
+            let setup_failure = match outcome {
+                Ok(failure) => failure,
+                Err(payload) => {
+                    if context.device_lost_reason().is_none() {
+                        std::panic::resume_unwind(payload);
+                    }
+                    continue;
                 }
-                continue;
+            };
+            if let Some(failure) = setup_failure {
+                if context.device_lost_reason().is_some() {
+                    continue;
+                }
+                // A setup the device did not lose to fails the same way on
+                // every retry: the effects stay uninstalled, so the view is
+                // never drawn.
+                tracing::error!("filtered setup failed: {failure}; the view is not drawn");
+                return;
             }
             if context.device_lost_reason().is_none()
                 && runtime.context().generation() == context.generation()
@@ -1675,7 +1843,7 @@ impl FilteredSubView {
             FilteredInput::Captured {
                 owner: ContentOwner::Leaf(mounted),
                 ..
-            } => mounted.as_ref(),
+            } => mounted.as_deref(),
             FilteredInput::Captured {
                 owner: ContentOwner::Effect,
                 ..
@@ -1744,8 +1912,14 @@ fn request_ready_frame(state: &Rc<FilteredState>, waker: std::task::Waker) {
     cocoa_ui::view::layout_immediately(&state.view);
     initialize_gpu(state);
     request_render(state);
+    // The waiter queues whether or not the leaf attached: an attach this
+    // pass deferred — a parked publication, an inactive scene — is
+    // retaken by the publication or visibility wake, whose attach owes
+    // the first paint and whose presented frame drains the queue.
+    // Dropping the waker instead would leave the first-paint wait with
+    // nothing to wake it once that frame lands.
+    state.ready_waiters.borrow_mut().push(waker);
     if !state.attached.get() {
-        complete_ready(state);
         return;
     }
     // The waiter is a first-paint participant — owe the reveal frame so
@@ -1753,7 +1927,6 @@ fn request_ready_frame(state: &Rc<FilteredState>, waker: std::task::Waker) {
     state
         .first_paint_owed
         .set(participates_in_first_paint_ready(state));
-    state.ready_waiters.borrow_mut().push(waker);
     update_link_demand(state);
 }
 
@@ -1814,10 +1987,12 @@ impl CapturableSurface for FilteredCapturable {
             return;
         };
         let count = state.capture_suppression.get();
-        assert!(
-            count > 0,
-            "FilteredView capture suppression scopes are unbalanced"
-        );
+        if count == 0 {
+            waterui_core::contract_violation!(
+                "FilteredView capture suppression scopes are unbalanced; the end is ignored"
+            );
+            return;
+        }
         state.capture_suppression.set(count - 1);
         if count == 1 {
             state.presentation_layer.setHidden(false);
@@ -1844,10 +2019,12 @@ impl CapturableSurface for FilteredCapturable {
             return;
         };
         let count = state.external_count.get();
-        assert!(
-            count > 0,
-            "FilteredView external rendering scopes are unbalanced"
-        );
+        if count == 0 {
+            waterui_core::contract_violation!(
+                "FilteredView external rendering scopes are unbalanced; the end is ignored"
+            );
+            return;
+        }
         state.external_count.set(count - 1);
         if count == 1 {
             *state.external_redraw.borrow_mut() = None;
@@ -1874,12 +2051,16 @@ impl CapturableSurface for FilteredCapturable {
         // this capture; `retain` takes our own reference on it.
         let retained =
             unsafe { Retained::<MetalTexture>::retain(std::ptr::from_ref(texture).cast_mut()) }
-                .expect("FilteredView external render received a null texture");
-        assert_eq!(
-            retained.pixelFormat(),
-            output_pixel_format(),
-            "FilteredView external target must be in the presentation format"
-        );
+                .expect("`retain` of a pointer made from a reference is non-null");
+        if retained.pixelFormat() != output_pixel_format() {
+            waterui_core::contract_violation!(
+                "FilteredView external target must be in the presentation format \
+                 ({:?}), got {:?}; the frame is deferred",
+                output_pixel_format(),
+                retained.pixelFormat()
+            );
+            return false;
+        }
         if state.park.is_failed() {
             // Prepared without a target: `render_prepared_external_texture`
             // answers the settled terminal failure itself, matching the
@@ -2027,9 +2208,9 @@ impl CapturableSurface for FilteredCapturable {
             };
             let (needs_redraw, mut encoder) =
                 encode_effects(&state, &context, &input, &output, timing);
-            let frozen = armed
-                .as_ref()
-                .map(|armed| armed.encode_copy(&context, &output, (width, height), &mut encoder));
+            let frozen = armed.as_ref().and_then(|armed| {
+                armed.encode_copy(&context, &output, (width, height), &mut encoder)
+            });
             drop(input);
             drop(output);
             if needs_redraw {
@@ -2038,7 +2219,15 @@ impl CapturableSurface for FilteredCapturable {
             submit_external(&state, &context, encoder, completion, frozen);
             return;
         }
-        let input_native = ensure_capture_texture(&state, &context, width, height);
+        let input_native = match ensure_capture_texture(&state, &context, width, height) {
+            Ok(input) => input,
+            Err(error) => {
+                let error: Arc<dyn std::error::Error + Send + Sync> = Arc::new(error);
+                settle_capture_failure(&state, context.generation(), &error);
+                completion(Err(CaptureError::Failed(error)));
+                return;
+            }
+        };
         let input = imported_input(&state, &context, input_native.clone(), width, height);
         let completion = std::sync::Mutex::new(Some(completion));
         let weak = Sendable(Rc::downgrade(&state));
@@ -2050,7 +2239,10 @@ impl CapturableSurface for FilteredCapturable {
         let FilteredInput::Captured { capture, .. } = &state.input else {
             unreachable!("the frozen input returns above")
         };
-        capture.capture(&input_native, context.generation(), move |outcome| {
+        // A parent's frame drives this render: the child's capture joins
+        // the turn's shared pass like an on-screen frame's.
+        let (captures, generation) = (&state.captures, context.generation());
+        captures.capture(capture, &input_native, generation, move |outcome| {
             let completion = completion.lock().expect("capture completion lock").take();
             let Some(completion) = completion else {
                 return;
@@ -2120,7 +2312,7 @@ impl CapturableSurface for FilteredCapturable {
             };
             let (needs_redraw, mut encoder) =
                 encode_effects(&state, &context, &input, &output, timing);
-            let frozen = armed_for_copy.as_ref().map(|Sendable(armed)| {
+            let frozen = armed_for_copy.as_ref().and_then(|Sendable(armed)| {
                 armed.encode_copy(&context, &output, (width, height), &mut encoder)
             });
             drop(input);
@@ -2240,127 +2432,202 @@ impl Drop for FilteredGuard {
     }
 }
 
+/// Accumulates directly enclosed [`FilteredView`] payloads into one chain
+/// before the innermost content payload realizes.
+#[derive(Clone, Debug)]
+pub struct FilterFusion(Rc<FilterFusionInner>);
+
+#[derive(Debug)]
+struct FilterFusionInner {
+    /// Armed only until the first non-`FilteredView` payload or metadata
+    /// wrapper opens its [`RenderContext`], so filters inside a container or
+    /// beneath a modifier never fuse into an ancestor chain.
+    armed: Cell<bool>,
+    effects: RefCell<Vec<(AnyEffect, ParamGuards)>>,
+}
+
+impl FilterFusion {
+    fn new(effect: AnyEffect, guards: ParamGuards) -> Self {
+        Self(Rc::new(FilterFusionInner {
+            armed: Cell::new(true),
+            effects: RefCell::new(vec![(effect, guards)]),
+        }))
+    }
+
+    /// Disarms the enclosing filter chain once a non-filter payload or
+    /// metadata boundary is crossed.
+    pub fn disarm(&self) {
+        self.0.armed.set(false);
+    }
+
+    fn is_armed(&self) -> bool {
+        self.0.armed.get()
+    }
+
+    fn push(&self, effect: AnyEffect, guards: ParamGuards) {
+        self.0.effects.borrow_mut().push((effect, guards));
+    }
+
+    fn into_effects(self) -> Vec<(AnyEffect, ParamGuards)> {
+        self.0.effects.take()
+    }
+}
+
+enum FusedFilter<'a> {
+    /// An outer [`FilteredView`] already owns this chain; `leaf` is the
+    /// realized innermost content bubbling back up to it.
+    Enclosed(NativeLeaf),
+    /// The outermost [`FilteredView`] of the chain: `chained` holds every
+    /// directly enclosed filter in outer-to-inner order, and `content` is
+    /// the realized leaf beneath the chain.
+    Outermost {
+        content: NativeLeaf,
+        chained: Vec<(AnyEffect, ParamGuards)>,
+        ctx: RenderContext<'a>,
+    },
+}
+
 /// `fuseEnclosedFilters` — folds the filters this one directly encloses
-/// into the chain this leaf renders, returning the view the chain captures.
+/// into the chain this leaf renders, realizing the content view beneath the
+/// fused chain through static dispatch.
 ///
-/// The resolve walk expands `body()` on every composable view; when it
-/// lands on another
-/// `Native<FilteredView>` its effect joins the chain behind this one's —
-/// one capture, one presentation target and one submission instead of two.
-fn fuse_enclosed_filters(
-    filtered: FilteredView,
-    ctx: &RenderContext<'_>,
-) -> (AnyView, Vec<(AnyEffect, ParamGuards)>) {
-    let mut effects = Vec::new();
+/// Composite views and hook scopes expand in place; when the next payload
+/// reached is another [`FilteredView`], its effect joins the chain behind
+/// this one's — one capture, one presentation target and one submission
+/// instead of two. Any non-filter payload or metadata wrapper disarms the
+/// walk before realizing its own children.
+fn fuse_enclosed_filters<'a, C: ChildView<AppleBackend>>(
+    backend: &mut AppleBackend,
+    filtered: FilteredView<C>,
+    env: &'a Environment,
+) -> FusedFilter<'a> {
     let FilteredView {
-        mut content,
+        content,
         effect,
         guards,
     } = filtered;
-    effects.push((effect, guards));
-    loop {
-        while !is_native_boundary(&content) {
-            content = AnyView::new(content.body(ctx.env()));
-        }
-        match content.downcast::<waterui_core::Native<FilteredView>>() {
-            Ok(inner) => {
-                let inner = (*inner).into_inner();
-                content = inner.content;
-                effects.push((inner.effect, inner.guards));
-            }
-            Err(content) => return (content, effects),
-        }
+    if let Some(fusion) = backend.filter_fusion.as_ref()
+        && fusion.is_armed()
+    {
+        fusion.push(effect, guards);
+        return FusedFilter::Enclosed(content.realize(backend, env, ()));
+    }
+    let ctx = backend.entry(env);
+    let fusion = FilterFusion::new(effect, guards);
+    backend.filter_fusion = Some(fusion.clone());
+    let content = content.realize(backend, ctx.env(), ());
+    backend.filter_fusion = None;
+    FusedFilter::Outermost {
+        content,
+        chained: fusion.into_effects(),
+        ctx,
     }
 }
 
-/// Peels the chain `body` forms into `(effect, guards)` pairs in
-/// presentation order — `fuse_enclosed_filters`'s walk without a
-/// `RenderContext`, for the shape `TransitionState::body(AnyView::new(()),
-/// frame)` produces under a `captures_content` transition: a chain of
-/// `Native<FilteredView>` terminating at the empty `Native<()>` the
-/// backend passed in. Anything else is a user-triggerable violation of
-/// the transition contract; a release build reports it once and answers
-/// `None`, so the caller ends the transition (§10).
-fn effects_from_body(
-    mut body: AnyView,
-    env: &waterui_backend_core::Environment,
-) -> Option<Vec<(AnyEffect, ParamGuards)>> {
-    let mut effects = Vec::new();
-    loop {
-        while !is_native_boundary(&body) {
-            body = AnyView::new(body.body(env));
-        }
-        match body.downcast::<waterui_core::Native<FilteredView>>() {
-            Ok(inner) => {
-                let inner = (*inner).into_inner();
-                body = inner.content;
-                effects.push((inner.effect, inner.guards));
-            }
-            Err(body) => {
-                if body.downcast::<waterui_core::Native<()>>().is_ok() {
-                    return Some(effects);
-                }
-                crate::transition::transition_violation!(
-                    "waterui-apple: a `captures_content` transition's body must expand to a \
-                     `FilteredView` chain over the empty content"
-                );
-                return None;
-            }
-        }
-    }
+/// Collects a `captures_content` transition's `(effect, guards)` chain in
+/// presentation order, confirming it terminates at the empty `()` content
+/// view without erasing through `AnyView`.
+#[derive(Default)]
+struct TransitionEffects {
+    effects: Vec<(AnyEffect, ParamGuards)>,
 }
 
-/// Installs the `filtered` handler — `applied_filter` and `view_effect`
-/// collapse into one leaf under the cutover's `Native<FilteredView>`.
-#[allow(clippy::too_many_lines)]
-pub fn install(dispatcher: &mut Dispatcher) {
-    dispatcher.register_native::<FilteredView>(|filtered, ctx| {
-        let mtm = ctx.mtm();
-        let (content, chained) = fuse_enclosed_filters(filtered, ctx);
-        // `NativeFilteredView` on AppKit: a complete native `CIFilter`
-        // plan mounts the content visibly on `CALayer.filters` — no
-        // capture, no GPU setup (#1748). Any unmapped stage, GPU effect or
-        // output-size policy falls through to the capture path. A chain
-        // under a transition declaration always takes the GPU
-        // realization: a `CAFilter`-backed native filter cannot hand off
-        // a frozen GPU frame (§2.2, maintainer decision 10).
-        #[cfg(all(target_os = "macos", feature = "applied_filter"))]
-        if ctx
-            .env()
-            .get::<crate::transition::SnapshotDemand>()
-            .is_none()
-            && let Some(plan) = crate::components::native_filter::plan(&chained)
+impl EmptyBodyVisitor for TransitionEffects {
+    fn native(&mut self, mut native: ErasedPayload<'_>, env: &Environment) -> bool {
+        if let Some(FilteredView {
+            content,
+            effect,
+            guards,
+        }) = native.take::<FilteredView<EmptyBodySlot>>()
         {
-            return crate::components::native_filter::mount(mtm, ctx, content, chained, &plan);
+            self.effects.push((effect, guards));
+            return content.visit(self, env);
         }
-        let runtime = crate::gpu_runtime::runtime(ctx.env());
-        let (sources, guard_list): (Vec<AnyEffect>, Vec<ParamGuards>) = chained.into_iter().unzip();
-        // The chain presents outermost-last: effects render content-adjacent
-        // first, so reverse the collection order.
-        let effects: Vec<Box<dyn ErasedEffect>> =
-            sources.into_iter().rev().map(AnyEffect::build).collect();
+        native.take::<()>().is_some()
+    }
+}
 
-        let view = HostView::new(mtm, cocoa_ui::Rect::ZERO);
-        #[cfg(target_os = "macos")]
-        cocoa_ui::view::ensure_layer_backed(&view);
+/// Peels the chain `state` forms over `()` into `(effect, guards)` pairs in
+/// presentation order for a `captures_content` transition: a chain of
+/// [`FilteredView`] payloads terminating at the empty `()` view. Anything
+/// else when `state.captures_content()` is true is a user-triggerable
+/// violation of the transition contract; a release build reports it once and
+/// answers `None`, so the caller ends the transition (§10).
+pub fn effects_from_transition(
+    state: &TransitionState,
+    frame: Computed<TransitionFrame>,
+    env: &Environment,
+) -> Option<Vec<(AnyEffect, ParamGuards)>> {
+    let mut probe = TransitionEffects::default();
+    if state.visit_empty_body(frame, &mut probe, env)? {
+        return Some(probe.effects);
+    }
+    waterui_core::contract_violation!(
+        "waterui-apple: a `captures_content` transition's body must expand to a \
+         `FilteredView` chain over the empty content"
+    );
+    None
+}
 
-        let mounted = ctx.render(content).mount(&view);
-        let child_view = cocoa_ui::view::retain_base(mounted.view());
-        build_filtered_parts(
-            mtm,
-            GpuServices {
-                runtime,
-                pipelines: crate::gpu_runtime::filter_pipelines(ctx.env()),
-            },
-            &view,
-            &child_view,
-            Some(mounted),
-            effects,
-            guard_list,
-            ctx.env(),
-        )
-        .leaf
-    });
+/// The `filtered` realization — `applied_filter` and `view_effect`
+/// collapse into one leaf under [`FilteredView`].
+pub fn realize_filtered_view<C: ChildView<AppleBackend>>(
+    backend: &mut AppleBackend,
+    filtered: FilteredView<C>,
+    env: &Environment,
+) -> NativeLeaf {
+    let (content, chained, ctx) = match fuse_enclosed_filters(backend, filtered, env) {
+        FusedFilter::Enclosed(leaf) => return leaf,
+        FusedFilter::Outermost {
+            content,
+            chained,
+            ctx,
+        } => (content, chained, ctx),
+    };
+    let mtm = ctx.mtm();
+    // `NativeFilteredView` on AppKit: a complete native `CIFilter`
+    // plan mounts the content visibly on `CALayer.filters` — no
+    // capture, no GPU setup (#1748). Any unmapped stage, GPU effect or
+    // output-size policy falls through to the capture path. A chain
+    // under a transition declaration always takes the GPU
+    // realization: a `CAFilter`-backed native filter cannot hand off
+    // a frozen GPU frame (§2.2, maintainer decision 10).
+    #[cfg(all(target_os = "macos", feature = "applied_filter"))]
+    if ctx
+        .env()
+        .get::<crate::transition::SnapshotDemand>()
+        .is_none()
+        && let Some(plan) = crate::components::native_filter::plan(&chained)
+    {
+        return crate::components::native_filter::mount(mtm, &ctx, content, chained, &plan);
+    }
+    let Some(services) = services(ctx.env()) else {
+        drop(content);
+        return crate::gpu_runtime::unavailable_leaf(mtm, "filtered");
+    };
+    let (sources, guard_list): (Vec<AnyEffect>, Vec<ParamGuards>) = chained.into_iter().unzip();
+    // The chain presents outermost-last: effects render content-adjacent
+    // first, so reverse the collection order.
+    let effects: Vec<Box<dyn ErasedEffect>> =
+        sources.into_iter().rev().map(AnyEffect::build).collect();
+
+    let view = HostView::new(mtm, cocoa_ui::Rect::ZERO);
+    #[cfg(target_os = "macos")]
+    cocoa_ui::view::ensure_layer_backed(&view);
+
+    let mounted = content.mount(&view);
+    let child_view = cocoa_ui::view::retain_base(mounted.view());
+    build_filtered_parts(
+        mtm,
+        services,
+        &view,
+        &child_view,
+        Some(mounted),
+        effects,
+        guard_list,
+        ctx.env(),
+    )
+    .leaf
 }
 
 /// The device-wide services a filtered view mounts against.
@@ -2369,13 +2636,15 @@ struct GpuServices {
     runtime: GpuRuntime,
     /// The pipeline caches the environment's filtered views share.
     pipelines: Rc<crate::gpu_runtime::FilterPipelines>,
+    /// The pass every filtered view's per-frame captures queue into.
+    captures: CapturePass,
 }
 
 /// The built filtered leaf and the owned pieces its settlement paths keep —
 /// `install` keeps the leaf; the native-test fixture drives the state and
 /// capturable handles directly.
 struct FilteredParts {
-    /// The mounted leaf the dispatcher returns.
+    /// The mounted leaf the realization returns.
     leaf: NativeLeaf,
     /// The leaf's render state — read by the native-test fixture.
     #[cfg_attr(
@@ -2427,7 +2696,7 @@ fn build_filtered_parts(
     let input = FilteredInput::Captured {
         capture: Rc::new(cocoa_ui::capture::ViewCapture::new(mtm, child_view.clone())),
         content_view: child_view,
-        owner: ContentOwner::Leaf(mounted),
+        owner: ContentOwner::Leaf(mounted.map(Box::new)),
     };
     let (state, mut guard, capturable) =
         wire_filtered_state(mtm, services, view, input, effects, env);
@@ -2486,7 +2755,11 @@ fn wire_filtered_state(
     effects: Vec<Box<dyn ErasedEffect>>,
     env: &waterui_backend_core::Environment,
 ) -> (Rc<FilteredState>, FilteredGuard, Rc<dyn CapturableSurface>) {
-    let GpuServices { runtime, pipelines } = services;
+    let GpuServices {
+        runtime,
+        pipelines,
+        captures,
+    } = services;
 
     // `setupOutputView`: a layer-backed sibling drawn last. Its
     // presentation is the `CAMetalLayer` sublayer the
@@ -2495,7 +2768,7 @@ fn wire_filtered_state(
     let output_view = cocoa_ui::PlatformView::new(mtm);
     #[cfg(target_os = "macos")]
     cocoa_ui::view::ensure_layer_backed(&output_view);
-    cocoa_ui::view::set_hidden(&output_view, true);
+    cocoa_ui::view::set_hidden(&output_view, input.has_stand_in());
     if let Some(layer) = cocoa_ui::view::layer(&output_view) {
         layer.setOpaque(false);
         cocoa_ui::core_animation::set_contents_gravity_resize(&layer);
@@ -2520,21 +2793,7 @@ fn wire_filtered_state(
     cocoa_ui::view::add_subview(view, &output_view);
 
     let gpu_context = runtime.context();
-    // SAFETY: `raw_device` is the `MTLDevice` the runtime created and
-    // still owns; `retain` takes our own reference on it.
-    let device = unsafe {
-        Retained::<MetalDevice>::retain(
-            Retained::as_ptr(
-                gpu_context
-                    .device()
-                    .as_hal::<wgpu_hal::api::Metal>()
-                    .expect("the Apple runtime's device is Metal")
-                    .raw_device(),
-            )
-            .cast_mut(),
-        )
-        .expect("the Metal device is non-null")
-    };
+    let device = crate::gpu_runtime::raw_metal_device(&gpu_context);
 
     let state = Rc::new_cyclic(|weak| {
         let frame_sink: Rc<dyn Fn(DrawableFrame)> = Rc::new({
@@ -2565,6 +2824,7 @@ fn wire_filtered_state(
             effects: Rc::new(RefCell::new(None)),
             runtime,
             pipelines,
+            captures,
             frame_clock: RefCell::new(EffectFrameClock::new()),
             timeline_parked: Cell::new(true),
             setup_generation: Rc::new(Cell::new(None)),
@@ -2600,6 +2860,8 @@ fn wire_filtered_state(
             armed: env
                 .get::<crate::transition::SnapshotDemand>()
                 .map(|_| Rc::new(crate::frozen_frame::FrozenFrameSlot::new())),
+            window_votes: env.get::<WindowFrameRateVotes>().cloned(),
+            vote_listener: RefCell::new(None),
         }
     });
     *state.effects.borrow_mut() = Some(effects);
@@ -2684,13 +2946,15 @@ fn wire_filtered_state(
     (state, guard, capturable)
 }
 
-/// The runtime and pipeline caches `env`'s GPU installation hands
-/// every filtered realization — the same values `install` reads.
-fn services(env: &waterui_backend_core::Environment) -> GpuServices {
-    GpuServices {
-        runtime: crate::gpu_runtime::runtime(env),
-        pipelines: crate::gpu_runtime::filter_pipelines(env),
-    }
+/// The runtime, pipeline caches and capture pass `env`'s GPU installation
+/// hands every filtered realization — `None` when the process has no GPU
+/// runtime, the caller reports it and realizes nothing.
+fn services(env: &waterui_backend_core::Environment) -> Option<GpuServices> {
+    Some(GpuServices {
+        runtime: crate::gpu_runtime::runtime(env)?,
+        pipelines: crate::gpu_runtime::filter_pipelines(env)?,
+        captures: crate::gpu_runtime::capture_pass(env)?,
+    })
 }
 
 /// A transition's blur effect over an already-realized input — the
@@ -2725,14 +2989,15 @@ impl fmt::Debug for FrozenEffect {
 
 impl FrozenEffect {
     /// The blur realization (§2.6): one `filtrate::filters::Blur` fed
-    /// by `radius` over the frozen `input` frame.
+    /// by `radius` over the frozen `input` frame. `None` (reported) when the
+    /// process has no GPU runtime.
     pub fn blur(
         radius: waterui_core::reactive::Binding<f32>,
         env: &waterui_backend_core::Environment,
         input: Retained<MetalTexture>,
-    ) -> Self {
+    ) -> Option<Self> {
         let mut guards = ParamGuards::default();
-        let effect = AnyEffect::filter(waterui_graphics::filtrate::filters::Blur(
+        let effect = AnyEffect::filter(waterui_graphics::backend::filtrate::filters::Blur(
             guards.bind(radius),
         ));
         Self::new(
@@ -2743,30 +3008,28 @@ impl FrozenEffect {
     }
 
     /// A `captures_content` transition's effect over the frozen `input`
-    /// frame (§2.7): `body` is the `TransitionState::body(AnyView::new(()),
-    /// frame)` product — a `FilteredView` chain over empty content. `None`
-    /// only when the body is no such chain — a user-triggerable violation
-    /// the macro already reported, so the caller ends the transition.
-    pub fn from_body(
-        body: AnyView,
+    /// frame (§2.7), realized from the probed `FilteredView` chain
+    /// `effects`. `None` (reported) when the process has no GPU runtime.
+    pub fn from_effects(
+        effects: Vec<(AnyEffect, ParamGuards)>,
         env: &waterui_backend_core::Environment,
         input: Retained<MetalTexture>,
     ) -> Option<Self> {
-        let effects = effects_from_body(body, env)?;
-        Some(Self::new(
-            effects,
-            FilteredInput::Frozen { texture: input },
-            env,
-        ))
+        Self::new(effects, FilteredInput::Frozen { texture: input }, env)
     }
 
     /// Builds the filtered pipeline over `input` — the construction the
-    /// effect and the mounted leaf share, minus the leaf.
+    /// effect and the mounted leaf share, minus the leaf. `None` (reported)
+    /// when the process has no GPU runtime: no effect is drawn.
     fn new(
         effects: Vec<(AnyEffect, ParamGuards)>,
         input: FilteredInput,
         env: &waterui_backend_core::Environment,
-    ) -> Self {
+    ) -> Option<Self> {
+        let Some(services) = services(env) else {
+            tracing::error!("GPU runtime unavailable; the transition effect is not drawn");
+            return None;
+        };
         let mtm = MainThreadMarker::new().expect("a transition effect builds on the main thread");
         let view = HostView::new(mtm, cocoa_ui::Rect::ZERO);
         #[cfg(target_os = "macos")]
@@ -2779,14 +3042,14 @@ impl FrozenEffect {
             .map(|(effect, guards)| (effect.build(), guards))
             .unzip();
         let (state, guard, capturable) =
-            wire_filtered_state(mtm, services(env), &view, input, built, env);
-        Self {
+            wire_filtered_state(mtm, services, &view, input, built, env);
+        Some(Self {
             view,
             state,
             capturable,
             guards,
             guard,
-        }
+        })
     }
 
     /// The output view — added to the host as a plain subview over the
@@ -2856,14 +3119,26 @@ impl LiveEffect {
     /// Captures `content_view` in place and adds the effect output to
     /// `output_parent`, covering the same area. The content is never
     /// reparented; it hides only once the effect's first frame
-    /// presents, so no frame shows a gap.
+    /// presents, so no frame shows a gap. `None` (reported) when the process
+    /// has no GPU runtime: no effect is drawn.
     pub fn attach(
         effects: Vec<(AnyEffect, ParamGuards)>,
         content_view: &PlatformView,
         output_parent: &PlatformView,
         env: &waterui_backend_core::Environment,
-    ) -> Self {
-        Self::build(effects, content_view, output_parent, output_parent, env)
+    ) -> Option<Self> {
+        let Some(services) = services(env) else {
+            tracing::error!("GPU runtime unavailable; the transition effect is not drawn");
+            return None;
+        };
+        Some(Self::build(
+            effects,
+            services,
+            content_view,
+            output_parent,
+            output_parent,
+            env,
+        ))
     }
 
     /// Whether the effect's first frame has presented — the captured
@@ -2896,20 +3171,21 @@ impl LiveEffect {
         })
     }
 
-    /// A `captures_content` transition's live-capture effect (§2.7):
-    /// `body` is the `TransitionState::body(AnyView::new(()), frame)`
-    /// product — a `FilteredView` chain over empty content — realized
-    /// over `content_view` captured in place, its output presented in
-    /// the window-level `output_parent`. `None` only when the body is no
-    /// such chain — a user-triggerable violation the macro already
-    /// reported, so the caller ends the transition.
-    pub fn from_body(
-        body: AnyView,
+    /// A `captures_content` transition's live-capture effect (§2.7),
+    /// realized from the probed `FilteredView` chain `effects` over
+    /// `content_view` captured in place, with its output presented in the
+    /// window-level `output_parent`. `None` (reported) when the process has
+    /// no GPU runtime.
+    pub fn from_effects(
+        effects: Vec<(AnyEffect, ParamGuards)>,
         content_view: &PlatformView,
         output_parent: &PlatformView,
         env: &waterui_backend_core::Environment,
     ) -> Option<Self> {
-        let effects = effects_from_body(body, env)?;
+        let Some(services) = services(env) else {
+            tracing::error!("GPU runtime unavailable; the transition effect is not drawn");
+            return None;
+        };
         // The output lives in the window overlay, but invalidations from
         // the captured subtree rise through the content's own ancestors —
         // the transition host — so that is where the sink must sit.
@@ -2917,6 +3193,7 @@ impl LiveEffect {
             .expect("a transition's content view is mounted inside its host");
         Some(Self::build(
             effects,
+            services,
             content_view,
             output_parent,
             &sink_view,
@@ -2930,6 +3207,7 @@ impl LiveEffect {
     /// itself when the output sits beside the content, as a blur does).
     fn build(
         effects: Vec<(AnyEffect, ParamGuards)>,
+        services: GpuServices,
         content_view: &PlatformView,
         output_parent: &PlatformView,
         sink_view: &PlatformView,
@@ -2958,7 +3236,7 @@ impl LiveEffect {
             .map(|(effect, guards)| (effect.build(), guards))
             .unzip();
         let (state, mut guard, capturable) =
-            wire_filtered_state(mtm, services(env), &output, input, built, env);
+            wire_filtered_state(mtm, services, &output, input, built, env);
         // The content hides only when the effect's first frame lands —
         // until then it keeps painting, so no frame shows a gap.
         if let FilteredInput::Captured { content_view, .. } = &state.input {
@@ -3010,6 +3288,12 @@ impl Drop for LiveEffect {
 
 #[cfg(test)]
 mod tests {
+    use waterui_core::View;
+    use waterui_graphics::FilterViewExt as _;
+    use waterui_structural_transition::{
+        Transition, TransitionContext, TransitionPhase, TransitionSpec,
+    };
+
     use super::*;
 
     /// The presentation format is the extended-range half-float target the
@@ -3022,10 +3306,85 @@ mod tests {
             objc2_metal::MTLPixelFormat::RGBA16Float
         );
     }
+
+    fn test_frame() -> Computed<TransitionFrame> {
+        use waterui_core::layout::{LayoutDirection, Point};
+        Computed::constant(TransitionFrame::new(
+            Rect::new(Point::new(0.0, 0.0), Size::new(0.0, 0.0)),
+            Size::new(0.0, 0.0),
+            1.0,
+            LayoutDirection::LeftToRight,
+        ))
+    }
+
+    #[test]
+    fn transition_effects_peel_nested_filtered_views_in_presentation_order() {
+        struct Inner<V>(V);
+        impl<V: View> View for Inner<V> {
+            fn body(self, _env: &Environment) -> impl View {
+                self.0
+            }
+        }
+
+        struct NestedFilters;
+        impl Transition for NestedFilters {
+            fn body<V: View>(&self, content: V, _ctx: TransitionContext) -> impl View {
+                Inner(content.blur(2.0_f32)).brightness(0.5_f32)
+            }
+
+            fn captures_content(&self, _phase: TransitionPhase) -> bool {
+                true
+            }
+        }
+
+        let env = Environment::new();
+        let state = TransitionSpec::new(NestedFilters).start(TransitionPhase::Insertion, false);
+        let effects = effects_from_transition(&state, test_frame(), &env)
+            .expect("valid FilteredView chain over ()");
+        assert_eq!(effects.len(), 2);
+        assert_eq!(
+            effects[0]
+                .0
+                .description()
+                .expect("outer brightness is portable")
+                .params(),
+            [0.5]
+        );
+        assert_eq!(
+            effects[1]
+                .0
+                .description()
+                .expect("inner blur is portable")
+                .params(),
+            [2.0]
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "must expand to a `FilteredView` chain over the empty content")
+    )]
+    fn transition_effects_reject_non_empty_leaf() {
+        struct NonEmptyLeaf;
+        impl Transition for NonEmptyLeaf {
+            fn body<V: View>(&self, _content: V, _ctx: TransitionContext) -> impl View {
+                "not empty".blur(2.0_f32)
+            }
+
+            fn captures_content(&self, _phase: TransitionPhase) -> bool {
+                true
+            }
+        }
+
+        let env = Environment::new();
+        let state = TransitionSpec::new(NonEmptyLeaf).start(TransitionPhase::Insertion, false);
+        assert!(effects_from_transition(&state, test_frame(), &env).is_none());
+    }
 }
 
 /// The fixture the native trials mount: a filtered leaf through the real
-/// `build_filtered_parts` construction over a real `SceneView` GPU-surface
+/// `build_filtered_parts` construction over a real `GpuView` GPU-surface
 /// child on the parent's runtime, plus the probe handles each settle
 /// contract assertion needs. Compiled only with `native-test` on macOS;
 /// never in a production build, never on iOS.
@@ -3038,7 +3397,7 @@ pub mod native_test {
     use std::pin::Pin;
 
     use futures::channel::oneshot;
-    use waterui_graphics::filtrate::{
+    use waterui_graphics::backend::filtrate::{
         EffectContext, EffectInput, EffectOutput, EffectRedrawCallback, EffectRenderResult,
         EffectSetupResult, RetainedMemory,
     };
@@ -3049,19 +3408,19 @@ pub mod native_test {
     };
 
     use super::{
-        CAMetalLayer, CapturableSurface, CaptureError, DrawableFrame, ErasedEffect, FilteredParts,
-        FilteredState, GpuRuntime, GpuServices, HostView, MetalPresenter, MetalTexture, Mounted,
-        PlatformView, Rc, RefCell, Retained, Weak, build_filtered_parts, fmt, output_pixel_format,
-        render_frame, settle_capture_failure, wgpu,
+        CAMetalLayer, CapturableSurface, CaptureError, CapturePass, DrawableFrame, ErasedEffect,
+        FilteredParts, FilteredState, GpuRuntime, GpuServices, HostView, MetalPresenter,
+        MetalTexture, Mounted, PlatformView, Rc, RefCell, Retained, Weak, build_filtered_parts,
+        fmt, output_pixel_format, render_frame, settle_capture_failure, wgpu,
     };
-    use crate::components::gpu_surface::native_test::{MountedSceneSurface, fixture_env};
+    use crate::components::gpu_surface::native_test::{MountedGpuSurface, fixture_env};
     use cocoa_ui::MainThreadMarker;
     use std::sync::Arc;
 
     /// A filtered leaf mounted through the production
     /// [`build_filtered_parts`] construction.
     ///
-    /// The child is a real `MountedSceneSurface` mounted into the host's
+    /// The child is a real `MountedGpuSurface` mounted into the host's
     /// hidden content subtree — `child` stays owned beside the leaf so a
     /// trial settles the child first and feeds the carrier the child's
     /// capturable answers back into the filtered settle.
@@ -3084,7 +3443,7 @@ pub mod native_test {
         /// the window's content view, the trials size this one.
         container: Retained<PlatformView>,
         /// The GPU-surface child mounted inside the hidden content subtree.
-        pub child: MountedSceneSurface,
+        pub child: MountedGpuSurface,
         /// The shared GPU runtime.
         pub runtime: GpuRuntime,
         /// The filling effect's encoded-frame count — `Some` on a
@@ -3254,6 +3613,7 @@ pub mod native_test {
             GpuServices {
                 runtime: runtime.clone(),
                 pipelines: Rc::new(crate::gpu_runtime::FilterPipelines::new()),
+                captures: CapturePass::new(mtm),
             },
             &view,
             child_view,
@@ -3299,6 +3659,11 @@ pub mod native_test {
     impl ParentCapture {
         /// Starts a capture: its prepare snapshots the subtree now, and
         /// its submit follows from the main queue.
+        ///
+        /// # Panics
+        ///
+        /// Off the main thread.
+        #[must_use]
         pub fn start(&self) -> ParentOutcome {
             let outcome = ParentOutcome::default();
             let slot = outcome.0.clone();
@@ -3310,6 +3675,12 @@ pub mod native_test {
         }
 
         /// The target's pixels, RGBA8 row-major.
+        ///
+        /// # Panics
+        ///
+        /// Only if the texel buffer's pointer were null, which a `Vec`'s
+        /// never is.
+        #[must_use]
         pub fn pixels(&self) -> Vec<[u8; 4]> {
             let (width, height) = (self.target.width(), self.target.height());
             let mut bytes = vec![0u8; width * height * 4];
@@ -3342,7 +3713,7 @@ pub mod native_test {
     }
 
     impl MountedFilteredSurface {
-        /// Mounts the `SceneView` child through `build_surface_parts` and
+        /// Mounts the `GpuView` child through `build_surface_parts` and
         /// builds the filtered leaf over it with an empty effect chain —
         /// the settle contract under trial is the failure's, not an
         /// effect's. Async because adapter/device creation is; the trial
@@ -3359,33 +3730,6 @@ pub mod native_test {
         pub async fn mount(mtm: MainThreadMarker) -> Result<Self, String> {
             let runtime = GpuRuntime::new().await.map_err(|error| error.to_string())?;
             Self::mount_on(mtm, runtime, Vec::new())
-        }
-
-        /// [`Self::mount`] with one [`FillEffect`] whose setup waits on the
-        /// returned gate: until the trial releases it, `effects_ready`
-        /// keeps the display link paused through attach and the window's
-        /// ordering, so no link-issued frame can consume demand the trial
-        /// set up first.
-        ///
-        /// # Errors
-        ///
-        /// When the runner has no GPU adapter.
-        #[expect(
-            clippy::future_not_send,
-            reason = "the mount is a main-thread fixture: Rc<FilteredState>, the MainThreadMarker and the Objective-C views stay on the trial's main thread"
-        )]
-        pub async fn mount_gated(mtm: MainThreadMarker) -> Result<(Self, SetupGate), String> {
-            let runtime = GpuRuntime::new().await.map_err(|error| error.to_string())?;
-            let (release, gate) = oneshot::channel();
-            let mounted = Self::mount_on(
-                mtm,
-                runtime,
-                vec![Box::new(FillEffect {
-                    gate: Some(gate),
-                    encodes: Arc::new(AtomicU32::new(0)),
-                })],
-            )?;
-            Ok((mounted, SetupGate(RefCell::new(Some(release)))))
         }
 
         /// [`Self::mount`] with one [`FillEffect`] whose setup lands at
@@ -3425,7 +3769,7 @@ pub mod native_test {
         }
 
         /// An empty-chain filtered leaf whose hidden content is a nested
-        /// filtered leaf over the `SceneView` child; the nested leaf's
+        /// filtered leaf over the `GpuView` child; the nested leaf's
         /// [`FillEffect`] setup waits on the returned gate, so the outer
         /// leaf's captures defer on a live context until it is released.
         ///
@@ -3440,7 +3784,7 @@ pub mod native_test {
             mtm: MainThreadMarker,
         ) -> Result<(Self, SetupGate), String> {
             let runtime = GpuRuntime::new().await.map_err(|error| error.to_string())?;
-            let child = MountedSceneSurface::mount_in(mtm, &fixture_env(runtime.clone()))?;
+            let child = MountedGpuSurface::mount_in(mtm, &fixture_env(runtime.clone()))?;
             let (release, gate) = oneshot::channel();
             let nested = filtered_parts(
                 mtm,
@@ -3468,7 +3812,7 @@ pub mod native_test {
             runtime: GpuRuntime,
             effects: Vec<Box<dyn ErasedEffect>>,
         ) -> Result<Self, String> {
-            let child = MountedSceneSurface::mount_in(mtm, &fixture_env(runtime.clone()))?;
+            let child = MountedGpuSurface::mount_in(mtm, &fixture_env(runtime.clone()))?;
             let parts = filtered_parts(mtm, &runtime, &child.platform_view(), effects);
             Ok(Self::assemble(mtm, parts, None, child, runtime))
         }
@@ -3477,7 +3821,7 @@ pub mod native_test {
             mtm: MainThreadMarker,
             parts: FilteredParts,
             nested: Option<FilteredParts>,
-            child: MountedSceneSurface,
+            child: MountedGpuSurface,
             runtime: GpuRuntime,
         ) -> Self {
             let container = PlatformView::new(mtm);
@@ -3502,63 +3846,42 @@ pub mod native_test {
             }
         }
 
-        /// Uses a real `AppKit`/`UIKit` window — the attach door's only
-        /// host requirement — then pumps the main queue until the window
-        /// reports visible. The leaf's visibility watch attaches it on the
-        /// window's occlusion edge inside that pump.
+        /// Places the leaf in a real `AppKit` window — the attach door's
+        /// only host requirement — that is already presentable, so the
+        /// host's own window handler attaches it inside this call and no
+        /// run-loop turn follows in which the effect setup could land and
+        /// the display link take the owed first frame before the trial
+        /// samples it.
         ///
         /// # Panics
         ///
         /// When the trial is not running on the main thread, or the
-        /// fixture window never reports visible.
+        /// fixture window never becomes presentable.
         pub fn ensure_fixture_window(&self) {
-            use cocoa_ui::objc2_foundation::{NSDate, NSRunLoop};
             if self.fixture_window.borrow().is_some() {
                 return;
             }
             let mtm = MainThreadMarker::new().expect("the fixture runs on the main thread");
-            let window = cocoa_ui::appkit::Window::new(
-                mtm,
-                cocoa_ui::Rect::new(0.0, 0.0, 64.0, 64.0),
-                cocoa_ui::appkit::WindowStyle::TITLED,
-            );
             let content = PlatformView::new(mtm);
             cocoa_ui::view::add_subview(&content, &self.container);
-            window.set_content_view(&content);
-            window.make_key_and_order_front();
+            let window = crate::native_test_support::presentable_fixture_window(mtm, &content);
             *self.fixture_window.borrow_mut() = Some(window);
-            let platform = cocoa_ui::view::retain_base(&self.view);
-            let deadline = NSDate::dateWithTimeIntervalSinceNow(5.0);
-            while !cocoa_ui::view::window(&platform)
-                .is_some_and(|window| cocoa_ui::appkit::is_visible(&window))
-                && deadline.timeIntervalSinceNow() > 0.0
-            {
-                NSRunLoop::currentRunLoop()
-                    .runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.02));
-            }
-            assert!(
-                cocoa_ui::view::window(&platform)
-                    .is_some_and(|window| cocoa_ui::appkit::is_visible(&window)),
-                "the fixture window reports visible"
-            );
         }
 
-        /// Attaches through the production door: the fixture window makes
-        /// the leaf presentable, `initialize_gpu` builds the real
-        /// `MetalPresenter`, and the main-queue pump runs until the
-        /// Attached epoch is installed. An ungated effect setup may already
-        /// have landed — and the link delivered frames — while the window
-        /// was ordering in; a trial that must sample the link before its
-        /// first delivery mounts with [`Self::mount_gated`].
+        /// Attaches through the production door: the presentable fixture
+        /// window, then `initialize_gpu` building the real `MetalPresenter`
+        /// — synchronous on a fresh leaf. No run-loop turn runs after the
+        /// attach: the effect setup it starts is still pending, so the link
+        /// stays paused and the first frame owed when this returns.
         ///
         /// # Panics
         ///
-        /// When the attach door does not install the epoch in time.
+        /// When the attach door does not install the epoch.
         pub fn ensure_attached(&self) {
             self.ensure_fixture_window();
             super::initialize_gpu(&self.state);
             assert!(
-                crate::native_test_support::pump_main_until(5.0, || self.state.attached.get()),
+                self.state.attached.get(),
                 "the attach door installs the Attached epoch"
             );
         }

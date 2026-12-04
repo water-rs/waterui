@@ -16,77 +16,232 @@ pub mod split;
 pub mod tab;
 mod transition;
 
-use alloc::{collections::BTreeMap, rc::Rc, vec, vec::Vec};
+use alloc::{
+    boxed::Box,
+    collections::BTreeMap,
+    rc::{Rc, Weak},
+    vec,
+    vec::Vec,
+};
 use core::{
-    any::TypeId,
+    any::{Any, TypeId},
     cell::{Cell, RefCell},
-    fmt::Debug,
+    fmt::{self, Debug},
+    marker::PhantomData,
 };
 
-use nami::{Binding, Computed, Signal as _, SignalExt as _};
-use waterui_controls::{ButtonStyle, IntoLabel, button};
-use waterui_core::handler::{AnyViewBuilder, BoxedAction, Handler, boxed_action};
+use nami::{Binding, Computed, Signal as _, SignalExt as _, zip::zip};
+#[cfg(feature = "serde")]
+use serde::{Serialize, de::DeserializeOwned};
+use waterui_controls::{Button, ButtonStyle, IconSlot, IntoLabel, Label, LabelKind, button};
+use waterui_core::backend::{Backend, ChildSlot, MapSlots};
+use waterui_core::handler::{BoxedAction, Handler, ReportExtraction, boxed_action};
+use waterui_core::metadata::MetadataKey;
 use waterui_core::{
-    AnyView, Environment, Error, IgnorableMetadata, IntoSignal, Metadata, Native, NativeView,
-    Retain, SerialDispatch, Str, View, env::use_env, extract::ExtractionState, extract::Extractor,
-    extract::State, flatten_signal, handler::ViewBuilder, impl_extractor, layout::StretchAxis,
-    metadata::MetadataKey, raw_view,
+    AnyView, Environment, Error, IntoSignal, Metadata, Native, NativeView, OneOf3, Retain, Str,
+    View, contract_violation, extract::ExtractionState, extract::Extractor, extract::State,
+    handler::ViewBuilder, layout::StretchAxis,
 };
 use waterui_graphics::color::{Color, WorkingColor};
-use waterui_icon::SystemIcon;
+use waterui_interaction::Dismiss;
+use waterui_signal::flatten_signal;
 use waterui_text::IntoText;
 use waterui_text::Text;
+use waterui_watcher_set::SerialDispatch;
 
-pub use path::{
-    ErasedNavigationRoute, NavigationPath, NavigationPathReplacement, RestorableNavigationRoute,
-};
+pub use path::{ErasedNavigationRoute, NavigationPath, NavigationPathReplacement};
 pub use router::NavigationRouter;
 pub use search::NavigationSearch;
 pub use split::{
-    ColumnWidth, NativeNavigationSplitStyle, NavigationSplitColumnVisibility,
-    NavigationSplitLayout, NavigationSplitStyle, NavigationSplitView, split_style,
+    ColumnWidth, NavigationSplitColumnVisibility, NavigationSplitLayout, NavigationSplitStyle,
+    NavigationSplitView,
 };
-pub use tab::{Tab, TabBarMinimizeBehavior, TabRole, Tabs, TabsLayout, tab_style};
+pub use tab::{BadgeValue, Tab, TabBarMinimizeBehavior, TabRole, TabStyle, Tabs, TabsLayout};
+use transition::TransitionKeyRegistry;
 pub use transition::{
-    AnyNavigationTransition, NativeNavigationTransition, NavigationTransition,
-    NavigationTransitionDestination, NavigationTransitionDirection, NavigationTransitionFrame,
-    NavigationTransitionLayer, NavigationTransitionSource, NavigationTransitionViewExt,
-    RetainedNavigationTransition, navigation_transition,
+    AnyNavigationTransition, CoreTransitionMarker, IntoNavigationTransition, IntoTransitionSpec,
+    KeyedNavigationTransitionDestination, KeyedNavigationTransitionSource,
+    NativeNavigationTransition, NavigationTransition, NavigationTransitionDestination,
+    NavigationTransitionDirection, NavigationTransitionMarker, NavigationTransitionPair,
+    NavigationTransitionPairMarker, NavigationTransitionSource, NavigationTransitionViewExt,
+    RetainedNavigationTransition, TransitionSpecMarker, navigation_transition,
 };
+pub use waterui_controls::{IconSlot as NavigationIconSlot, SlotBuilder};
+
+/// A navigation view whose content and toolbar items have been lowered into
+/// a backend's child slot `S`.
+pub type ResolvedNavigationView<S> = NavigationView<S, ResolvedNavigationToolbar<S>>;
 
 /// A view that combines a navigation bar with content.
 ///
 /// The `NavigationView` contains a navigation bar with a title and other
-/// configuration options, along with the actual content to display.
+/// configuration options, along with the actual content to display. It
+/// keeps its content's type `C` and toolbar's type `T`; a backend receives
+/// [`ResolvedNavigationView<S>`] with both in its child slot.
 #[must_use]
-pub struct NavigationView {
+pub struct NavigationView<C, T = ()> {
     /// The navigation bar for this view
-    pub bar: Bar,
+    bar: Bar<T>,
     /// The content to display in this view
-    pub content: AnyView,
+    content: C,
     /// Reactive and callback state associated with this destination.
-    #[doc(hidden)]
-    pub state: NavigationDestinationState,
+    state: NavigationDestinationState,
     /// How this destination arrives, when it wants something other than the
     /// motion its stack declared.
     ///
     /// A stack-wide transition cannot name a *matched* pair, because the pair
     /// differs per destination: a gallery's tile and the page it opens share an
     /// identity that the next tile does not. Declaring it here is what lets each
-    /// destination name its own — the same place SwiftUI puts it.
-    #[doc(hidden)]
-    pub transition: Option<AnyNavigationTransition>,
+    /// destination name its own — the same place `SwiftUI` puts it.
+    transition: Option<AnyNavigationTransition>,
 }
 
-impl Debug for NavigationView {
+impl<C, T: Debug> Debug for NavigationView<C, T> {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter
             .debug_struct("NavigationView")
             .field("bar", &self.bar)
-            .field("content", &self.content)
+            .field("content", &core::any::type_name::<C>())
             .field("state", &self.state)
             .field("transition", &self.transition)
             .finish()
+    }
+}
+
+impl<C, T> NavigationView<C, T> {
+    /// Creates a navigation view with an explicit navigation bar and content.
+    pub fn with_bar(bar: Bar<T>, content: C) -> Self {
+        Self {
+            bar,
+            content,
+            state: NavigationDestinationState::default(),
+            transition: None,
+        }
+    }
+
+    /// Returns the navigation bar configuration for this view.
+    #[must_use]
+    pub const fn bar(&self) -> &Bar<T> {
+        &self.bar
+    }
+
+    /// Returns mutable access to the navigation bar configuration for this view.
+    #[must_use]
+    pub const fn bar_mut(&mut self) -> &mut Bar<T> {
+        &mut self.bar
+    }
+
+    /// Consumes this navigation view and returns its navigation bar configuration.
+    #[must_use]
+    pub fn into_bar(self) -> Bar<T> {
+        self.bar
+    }
+
+    /// Returns the content displayed by this navigation view.
+    #[must_use]
+    pub const fn content(&self) -> &C {
+        &self.content
+    }
+
+    /// Returns mutable access to the content displayed by this navigation view.
+    #[must_use]
+    pub const fn content_mut(&mut self) -> &mut C {
+        &mut self.content
+    }
+
+    /// Consumes this navigation view and returns its content.
+    #[must_use]
+    pub fn into_content(self) -> C {
+        self.content
+    }
+
+    /// Returns the explicit arrival/departure transition configured on this destination, if any.
+    #[must_use]
+    pub const fn transition(&self) -> Option<&AnyNavigationTransition> {
+        self.transition.as_ref()
+    }
+
+    /// Returns the reactive policy and lifecycle handlers attached to this destination.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn state(&self) -> &NavigationDestinationState {
+        &self.state
+    }
+
+    /// Returns mutable access to the reactive policy and lifecycle handlers attached to this destination.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn state_mut(&mut self) -> &mut NavigationDestinationState {
+        &mut self.state
+    }
+
+    /// Takes the destination's lifecycle state, leaving the default state in place.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn take_state(&mut self) -> NavigationDestinationState {
+        core::mem::take(&mut self.state)
+    }
+
+    /// Takes the destination's explicit page transition, leaving `None` in place.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn take_transition(&mut self) -> Option<AnyNavigationTransition> {
+        self.transition.take()
+    }
+
+    /// Takes the content out, leaving the bar, state and transition.
+    pub fn split_content(self) -> (C, NavigationView<(), T>) {
+        let Self {
+            bar,
+            content,
+            state,
+            transition,
+        } = self;
+        (
+            content,
+            NavigationView {
+                bar,
+                content: (),
+                state,
+                transition,
+            },
+        )
+    }
+
+    /// The same view with its content mapped through `f`.
+    pub fn map_content<D>(self, f: impl FnOnce(C) -> D) -> NavigationView<D, T> {
+        let Self {
+            bar,
+            content,
+            state,
+            transition,
+        } = self;
+        NavigationView {
+            bar,
+            content: f(content),
+            state,
+            transition,
+        }
+    }
+}
+
+impl<C: View, T: NavigationToolbarItems> NavigationView<C, T> {
+    /// Lowers this view's content and toolbar items into child slot `S`
+    /// without erasing through `AnyView`.
+    #[doc(hidden)]
+    pub fn into_resolved<S: ChildSlot>(self) -> ResolvedNavigationView<S> {
+        let Self {
+            bar,
+            content,
+            state,
+            transition,
+        } = self;
+        NavigationView {
+            bar: bar.map_toolbar(NavigationToolbarItems::into_resolved::<S>),
+            content: S::from_view(content),
+            state,
+            transition,
+        }
     }
 }
 
@@ -168,7 +323,7 @@ impl NavigationDestinationState {
     #[doc(hidden)]
     pub fn attempt_pop(&mut self, env: &Environment) -> bool {
         if let Some(handler) = &mut self.pop_attempted {
-            handler(env);
+            handler(env).report_extraction();
         }
         self.pop_enabled.snapshot()
     }
@@ -177,7 +332,7 @@ impl NavigationDestinationState {
     #[doc(hidden)]
     pub fn appeared(&mut self, env: &Environment) {
         if let Some(handler) = &mut self.appear {
-            handler(env);
+            handler(env).report_extraction();
         }
     }
 
@@ -185,7 +340,7 @@ impl NavigationDestinationState {
     #[doc(hidden)]
     pub fn disappeared(&mut self, env: &Environment) {
         if let Some(handler) = &mut self.disappear {
-            handler(env);
+            handler(env).report_extraction();
         }
     }
 
@@ -193,7 +348,7 @@ impl NavigationDestinationState {
     #[doc(hidden)]
     pub fn popped(&mut self, env: &Environment) {
         if let Some(handler) = &mut self.pop {
-            handler(env);
+            handler(env).report_extraction();
         }
     }
 }
@@ -203,12 +358,112 @@ pub type NavigationTransactionId = u64;
 
 type PathPopHandler = Rc<dyn Fn(usize)>;
 
+/// A page a navigation stack shows, built when its backend inserts it: a
+/// [`NavigationView`] whose content is in the child slot `S`.
+///
+/// A page keeps the environment of the stack that holds it, when the stack
+/// scoped one; building the page scopes its content to it.
+pub struct NavigationPage<S> {
+    build: PageBuild<S>,
+    env: Option<Environment>,
+    dismiss: Option<Dismiss>,
+}
+
+/// Builds a page, scoped to its stack's environment when there is one.
+type PageBuild<S> = Box<dyn FnOnce(Option<&Environment>) -> ResolvedNavigationView<S>>;
+
+impl<S> Debug for NavigationPage<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NavigationPage").finish_non_exhaustive()
+    }
+}
+
+impl<S: ChildSlot> NavigationPage<S> {
+    /// A page built by `build`, its content and toolbar converted into the slot `S`.
+    pub fn new<V: View, T: NavigationToolbarItems>(
+        build: impl FnOnce() -> NavigationView<V, T> + 'static,
+    ) -> Self {
+        Self {
+            build: Box::new(move |env| {
+                let view = build();
+                match env {
+                    Some(env) => scoped_navigation_view::<S, _, _>(view, env),
+                    None => view.into_resolved::<S>(),
+                }
+            }),
+            env: None,
+            dismiss: None,
+        }
+    }
+}
+
+impl<S: 'static> NavigationPage<S> {
+    /// The same page with its content and toolbar mapped through `f`: a backend holds
+    /// them in its own slot.
+    #[must_use]
+    pub fn map_slot<T: 'static>(self, f: impl Fn(S) -> T + Clone + 'static) -> NavigationPage<T> {
+        let Self {
+            build,
+            env,
+            dismiss,
+        } = self;
+        NavigationPage {
+            build: Box::new(move |scope| MapSlots::map_slots(build(scope), f)),
+            env,
+            dismiss,
+        }
+    }
+}
+
+impl<S> NavigationPage<S> {
+    /// The page scoped to `env`, which its content and bar build under.
+    fn in_environment(mut self, env: Option<Environment>) -> Self {
+        if env.is_some() {
+            self.env = env;
+        }
+        self
+    }
+
+    /// Takes the [`Dismiss`] handle bound to this pushed page, if any.
+    #[doc(hidden)]
+    pub const fn take_dismiss(&mut self) -> Option<Dismiss> {
+        self.dismiss.take()
+    }
+
+    /// Builds the page.
+    pub fn build(self) -> ResolvedNavigationView<S> {
+        (self.build)(self.env.as_ref())
+    }
+}
+
+/// A page on its way to a receiver: a [`NavigationPage`] in the slot of
+/// whatever pushed it, which the receiver takes in its own slot.
+struct PendingPage(Box<dyn Any>);
+
+impl PendingPage {
+    fn new<S: ChildSlot>(page: NavigationPage<S>) -> Self {
+        Self(Box::new(page))
+    }
+
+    /// The page in the receiver's slot `S`. A pushed page arrives in that slot
+    /// or erased; [`NavigationController::push`] refuses any other.
+    fn into_slot<S: ChildSlot>(self) -> NavigationPage<S> {
+        match self.0.downcast::<NavigationPage<S>>() {
+            Ok(page) => *page,
+            Err(page) => page
+                .downcast::<NavigationPage<AnyView>>()
+                .expect("a navigation page reaches its receiver in the receiver's slot or erased")
+                .map_slot(S::from_view),
+        }
+    }
+}
+
 /// One atomic change projected from navigation state into a backend stack.
 ///
 /// A transaction always replaces a suffix: the first [`Self::retained_prefix`]
 /// entries stay untouched, the [`Self::removed`] entries above them are
 /// discarded, and [`Self::inserted`] is appended in their place.
-pub struct NavigationTransaction {
+pub struct NavigationTransaction<S> {
     /// Stack-scoped identifier acknowledged by
     /// [`NavigationController::transition_completed`] or
     /// [`NavigationController::transition_cancelled`].
@@ -217,11 +472,11 @@ pub struct NavigationTransaction {
     pub retained_prefix: usize,
     /// Number of entries removed after the retained prefix.
     pub removed: usize,
-    /// Destination builders inserted after the retained prefix.
-    pub inserted: Vec<AnyViewBuilder<NavigationView>>,
+    /// Pages inserted after the retained prefix.
+    pub inserted: Vec<NavigationPage<S>>,
 }
 
-impl Debug for NavigationTransaction {
+impl<S> Debug for NavigationTransaction<S> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("NavigationTransaction")
             .field("id", &self.id)
@@ -235,8 +490,47 @@ impl Debug for NavigationTransaction {
 /// A trait for handling custom navigation actions.
 /// For renderers to implement navigation handling.
 pub trait CustomNavigationController: 'static {
+    /// The child slot the receiver takes pages' content in: its backend's.
+    type Slot: ChildSlot;
+
     /// Applies one complete stack mutation.
-    fn apply(&mut self, transaction: NavigationTransaction);
+    fn apply(&mut self, transaction: NavigationTransaction<Self::Slot>);
+}
+
+/// A transaction before its pages are taken in the receiver's slot.
+struct PendingTransaction {
+    id: NavigationTransactionId,
+    retained_prefix: usize,
+    removed: usize,
+    inserted: Vec<PendingPage>,
+}
+
+/// [`CustomNavigationController`] behind the controller's shared state.
+trait Receiver {
+    fn apply(&mut self, transaction: PendingTransaction);
+}
+
+impl<R: CustomNavigationController> Receiver for R {
+    fn apply(&mut self, transaction: PendingTransaction) {
+        let PendingTransaction {
+            id,
+            retained_prefix,
+            removed,
+            inserted,
+        } = transaction;
+        CustomNavigationController::apply(
+            self,
+            NavigationTransaction {
+                id,
+                retained_prefix,
+                removed,
+                inserted: inserted
+                    .into_iter()
+                    .map(PendingPage::into_slot::<R::Slot>)
+                    .collect(),
+            },
+        );
+    }
 }
 
 /// Shared interior state of one [`NavigationController`].
@@ -247,18 +541,22 @@ pub trait CustomNavigationController: 'static {
 /// [`NavigationLink`] and are owned by the controller alone. Keeping the split
 /// explicit is what lets both link kinds coexist in one stack.
 struct NavigationControllerState {
-    receiver: RefCell<alloc::boxed::Box<dyn CustomNavigationController>>,
+    receiver: RefCell<Box<dyn Receiver>>,
+    /// The receiver's child slot, which a pushed page must arrive in unless
+    /// it arrives erased.
+    slot: TypeId,
     retained: RefCell<Option<Retain>>,
     retained_environment: RefCell<Option<Environment>>,
     depth: Cell<usize>,
     path_depth: Cell<usize>,
+    entry_tokens: RefCell<Vec<Rc<()>>>,
     next_transaction_id: Cell<NavigationTransactionId>,
     pending_transaction_id: Cell<Option<NavigationTransactionId>>,
     path_pop_handler: RefCell<Option<PathPopHandler>>,
     native_applied_pops: Cell<usize>,
     /// Transactions issued while the receiver's `apply` is still running; they
     /// are delivered after it returns, in order, rather than re-entering it.
-    outbox: SerialDispatch<NavigationTransaction>,
+    outbox: SerialDispatch<PendingTransaction>,
 }
 
 /// A receiver that handles navigation actions.
@@ -268,7 +566,15 @@ pub struct NavigationController {
     state: Rc<NavigationControllerState>,
 }
 
-impl_extractor!(NavigationController);
+impl Extractor for NavigationController {
+    fn extract(env: &Environment) -> Result<Self, Error> {
+        State::<Self>::extract(env).map(|State(controller)| controller)
+    }
+
+    fn extract_from_action(env: &Environment, state: &mut ExtractionState) -> Result<Self, Error> {
+        State::<Self>::extract_from_action(env, state).map(|State(controller)| controller)
+    }
+}
 
 impl Debug for NavigationController {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -282,14 +588,16 @@ impl NavigationController {
     /// # Arguments
     ///
     /// * `receiver` - An implementation of `CustomNavigationController`
-    pub fn new(receiver: impl CustomNavigationController) -> Self {
+    pub fn new<R: CustomNavigationController>(receiver: R) -> Self {
         Self {
             state: Rc::new(NavigationControllerState {
-                receiver: RefCell::new(alloc::boxed::Box::new(receiver)),
+                receiver: RefCell::new(Box::new(receiver)),
+                slot: TypeId::of::<R::Slot>(),
                 retained: RefCell::new(None),
                 retained_environment: RefCell::new(None),
                 depth: Cell::new(0),
                 path_depth: Cell::new(0),
+                entry_tokens: RefCell::new(Vec::new()),
                 next_transaction_id: Cell::new(1),
                 pending_transaction_id: Cell::new(None),
                 outbox: SerialDispatch::new(),
@@ -308,16 +616,70 @@ impl NavigationController {
             .expect("navigation path depth cannot exceed the projected stack depth")
     }
 
-    /// Pushes a destination builder onto the stack.
+    /// Whether a page in the slot `S` reaches this controller's receiver: one
+    /// in the receiver's own slot, or an erased one.
+    fn takes<S: ChildSlot>(&self) -> bool {
+        let slot = TypeId::of::<S>();
+        slot == self.state.slot || slot == TypeId::of::<AnyView>()
+    }
+
+    /// Creates a [`Dismiss`] handle bound to one pushed entry token.
+    ///
+    /// Calling `dismiss()` pops only if that entry is still the top page on
+    /// the stack, so double-invocations or stale async completions are no-ops.
+    fn dismiss_for_token(&self, token: Weak<()>) -> Dismiss {
+        let controller = self.clone();
+        Dismiss::new(move || {
+            let Some(token) = token.upgrade() else {
+                return;
+            };
+            let is_top = controller
+                .state
+                .entry_tokens
+                .borrow()
+                .last()
+                .is_some_and(|top| Rc::ptr_eq(top, &token));
+            if is_top {
+                controller.pop();
+            }
+        })
+    }
+
+    /// The page as it travels to the receiver, in the controller's scope.
+    fn pending<S: ChildSlot>(&self, mut page: NavigationPage<S>, dismiss: Dismiss) -> PendingPage {
+        page.dismiss = Some(dismiss.clone());
+        let env = self
+            .retained_environment()
+            .map(|retained| retained.extending(State(dismiss)));
+        PendingPage::new(page.in_environment(env))
+    }
+
+    /// Pushes a page onto the stack.
     ///
     /// The entry is owned by the controller rather than by any explicit path, so
     /// it pops without disturbing route state and is discarded when the path
     /// underneath it changes.
-    pub fn push_builder(&self, content: AnyViewBuilder<NavigationView>) {
-        let content = self.with_retained_environment_builder(content);
+    ///
+    /// # Contract violation
+    ///
+    /// A page arrives in the child slot of the backend that realizes the
+    /// stack, or erased. A page in another backend's slot is reported: a debug
+    /// build panics; a release build logs it and pushes nothing.
+    pub fn push<S: ChildSlot>(&self, page: NavigationPage<S>) {
+        if !self.takes::<S>() {
+            contract_violation!(
+                "a navigation page in the slot `{}` was pushed onto a stack realized by another backend; nothing is pushed",
+                core::any::type_name::<S>()
+            );
+            return;
+        }
+        let token = Rc::new(());
+        let dismiss = self.dismiss_for_token(Rc::downgrade(&token));
+        self.state.entry_tokens.borrow_mut().push(token);
+        let page = self.pending(page, dismiss);
         let depth = self.state.depth.get();
         self.state.depth.set(depth + 1);
-        self.commit(depth, 0, vec![content]);
+        self.commit(depth, 0, vec![page]);
     }
 
     /// Pops the top navigation view off the stack.
@@ -337,7 +699,31 @@ impl NavigationController {
     ///
     /// Panics if `retained_prefix` exceeds the current path depth, or if the
     /// transaction identifier overflows.
-    fn apply_path(&self, retained_prefix: usize, inserted: Vec<AnyViewBuilder<NavigationView>>) {
+    fn apply_path<S: ChildSlot>(&self, retained_prefix: usize, inserted: Vec<NavigationPage<S>>) {
+        if !self.takes::<S>() {
+            contract_violation!(
+                "navigation path pages in the slot `{}` were projected onto a stack realized by another backend; the path is not shown",
+                core::any::type_name::<S>()
+            );
+            return;
+        }
+        // A path's pages build in the stack's own environment, where the
+        // backend realizes them; only a link-pushed page carries the
+        // controller's scope.
+        let inserted: Vec<PendingPage> = {
+            let mut tokens = self.state.entry_tokens.borrow_mut();
+            tokens.truncate(retained_prefix);
+            inserted
+                .into_iter()
+                .map(|mut page| {
+                    let token = Rc::new(());
+                    let dismiss = self.dismiss_for_token(Rc::downgrade(&token));
+                    tokens.push(token);
+                    page.dismiss = Some(dismiss);
+                    PendingPage::new(page)
+                })
+                .collect()
+        };
         let path_depth = self.state.path_depth.get();
         assert!(
             retained_prefix <= path_depth,
@@ -357,12 +743,7 @@ impl NavigationController {
 
     /// Emits one suffix-replacing transaction, skipping work the native
     /// container already performed for an interactive pop.
-    fn commit(
-        &self,
-        retained_prefix: usize,
-        removed: usize,
-        inserted: Vec<AnyViewBuilder<NavigationView>>,
-    ) {
+    fn commit(&self, retained_prefix: usize, removed: usize, inserted: Vec<PendingPage>) {
         // An interactive native pop already removed entries from the platform
         // stack; this transaction only has to cover what is left.
         let native_applied = self.state.native_applied_pops.get();
@@ -383,7 +764,7 @@ impl NavigationController {
         // delivery in flight drains it once `apply` returns, so the receiver is
         // never called re-entrantly.
         self.state.outbox.deliver(
-            NavigationTransaction {
+            PendingTransaction {
                 id,
                 retained_prefix,
                 removed,
@@ -422,15 +803,18 @@ impl NavigationController {
 
     /// Installs the mutation used to commit a native pop into an explicit path.
     ///
-    /// # Panics
+    /// # Contract violation
     ///
-    /// Panics if a path-pop handler is already installed on this controller.
+    /// A controller drives one explicit path. Installing a second handler is
+    /// reported: a debug build panics; a release build logs it and the later
+    /// handler replaces the earlier one.
     pub fn install_path_pop_handler(&self, handler: impl Fn(usize) + 'static) {
         let previous = self.state.path_pop_handler.replace(Some(Rc::new(handler)));
-        assert!(
-            previous.is_none(),
-            "a navigation controller cannot drive more than one explicit path"
-        );
+        if previous.is_some() {
+            contract_violation!(
+                "a navigation controller cannot drive more than one explicit path; the later path handler replaces the earlier one"
+            );
+        }
     }
 
     /// Splits `count` pops into the link-pushed entries the controller owns and
@@ -443,11 +827,15 @@ impl NavigationController {
     /// on [`NavigationPath::pop_n`] still hold for callers that mutate the path
     /// directly, where an over-long pop really is a programming error.
     ///
-    /// # Panics
+    /// # Contract violation
     ///
-    /// Panics when `count` is zero.
+    /// A zero `count` is reported: a debug build panics; a release build logs
+    /// it and pops nothing.
     fn split_pop(&self, count: usize) -> (usize, usize) {
-        assert!(count != 0, "navigation pop count must be non-zero");
+        if count == 0 {
+            contract_violation!("navigation pop count must be non-zero; nothing is popped");
+            return (0, 0);
+        }
         let count = count.min(self.state.depth.get());
         let detached = self.detached_depth().min(count);
         (detached, count - detached)
@@ -469,14 +857,16 @@ impl NavigationController {
     /// path so route state stays authoritative. Asking to pop more than the
     /// projected stack holds pops what there is.
     ///
-    /// # Panics
+    /// # Contract violation
     ///
-    /// Panics when `count` is zero.
+    /// A zero `count` is reported: a debug build panics; a release build logs
+    /// it and pops nothing.
     pub fn request_pop(&self, count: usize) {
         let (detached, from_path) = self.split_pop(count);
         if detached != 0 {
             let retained = self.state.depth.get() - detached;
             self.state.depth.set(retained);
+            self.state.entry_tokens.borrow_mut().truncate(retained);
             self.commit(retained, detached, Vec::new());
         }
         if from_path != 0 {
@@ -486,27 +876,32 @@ impl NavigationController {
 
     /// Commits a pop that the native container has already completed.
     ///
-    /// # Panics
+    /// # Contract violation
     ///
-    /// Panics when `count` is zero, exceeds the projected stack depth, or when
-    /// the explicit path fails to absorb the pop in the same update.
+    /// A zero `count`, or an explicit path that fails to absorb the pop in the
+    /// same update, is reported: a debug build panics; a release build logs it
+    /// and drops the pop that was not applied. A `count` beyond the projected
+    /// stack depth pops what there is.
     pub fn complete_native_pop(&self, count: usize) {
         let (detached, from_path) = self.split_pop(count);
         if detached != 0 {
             // The native container already removed these; only the projection
             // has to catch up, with no transaction sent back.
-            self.state.depth.set(self.state.depth.get() - detached);
+            let retained = self.state.depth.get() - detached;
+            self.state.depth.set(retained);
+            self.state.entry_tokens.borrow_mut().truncate(retained);
         }
         if from_path != 0 {
             let handler = self.path_pop_handler();
             self.state.native_applied_pops.set(from_path);
             handler(from_path);
-            assert_eq!(
-                self.state.native_applied_pops.get(),
-                0,
-                "a native navigation pop must be absorbed by the explicit path in the same update, \
-                 but the path did not shrink by {from_path}"
-            );
+            let unabsorbed = self.state.native_applied_pops.replace(0);
+            if unabsorbed != 0 {
+                contract_violation!(
+                    "a native navigation pop must be absorbed by the explicit path in the same update, \
+                     but the path did not shrink by {from_path}; the unabsorbed pop is dropped"
+                );
+            }
         }
     }
 
@@ -528,70 +923,22 @@ impl NavigationController {
     pub fn retained_environment(&self) -> Option<Environment> {
         self.state.retained_environment.borrow().clone()
     }
-
-    fn with_retained_environment_builder(
-        &self,
-        content: AnyViewBuilder<NavigationView>,
-    ) -> AnyViewBuilder<NavigationView> {
-        if let Some(env) = self.retained_environment() {
-            AnyViewBuilder::new(move || navigation_view_with_environment(content.build(), &env))
-        } else {
-            content
-        }
-    }
 }
 
-fn navigation_slot_with_environment(content: AnyView, env: &Environment) -> AnyView {
-    AnyView::new(Metadata::new(content, env.clone()))
-}
-
-fn navigation_view_with_environment(
-    mut content: NavigationView,
+/// `view` with its bar and content scoped to `env`, its environment-dependent
+/// fields resolved against it.
+fn scoped_navigation_view<S: ChildSlot, V: View, T: NavigationToolbarItems>(
+    view: NavigationView<V, T>,
     env: &Environment,
-) -> NavigationView {
-    content.resolve_native_fields(env);
-    content.bar.title = navigation_slot_with_environment(content.bar.title, env);
-    content.bar.subtitle = navigation_slot_with_environment(content.bar.subtitle, env);
-    for item in &mut content.bar.toolbar.items {
-        item.content = navigation_slot_with_environment(core::mem::take(&mut item.content), env);
+) -> ResolvedNavigationView<S> {
+    let mut resolved = view
+        .map_content(|content| Metadata::new(content, env.clone()))
+        .into_resolved::<S>();
+    resolved.resolve_native_fields(env);
+    for item in resolved.bar.toolbar.items_mut() {
+        item.env = Some(env.clone());
     }
-    content.content = navigation_slot_with_environment(content.content, env);
-    content
-}
-
-/// Resolves a stack's deferred root after its backend controller is installed.
-///
-/// Path-backed stacks defer their root so the `Navigator` and retained path
-/// subscription can be installed in the controller-scoped environment. Backend
-/// implementations must use this function before projecting the root into their
-/// native navigation container.
-#[doc(hidden)]
-pub fn resolve_navigation_root(mut root: AnyView, env: &Environment) -> NavigationView {
-    let mut resolved_env = env.clone();
-    loop {
-        if root.is::<NavigationView>() {
-            let root = *root
-                .downcast::<NavigationView>()
-                .expect("navigation root type must remain stable during downcast");
-            return navigation_view_with_environment(root, &resolved_env);
-        }
-        if root.is::<Native<NavigationView>>() {
-            let root = root
-                .downcast::<Native<NavigationView>>()
-                .expect("native navigation root type must remain stable during downcast")
-                .into_inner();
-            return navigation_view_with_environment(root, &resolved_env);
-        }
-        if root.is::<Metadata<Environment>>() {
-            let metadata = *root
-                .downcast::<Metadata<Environment>>()
-                .expect("navigation environment metadata type must remain stable during downcast");
-            resolved_env = metadata.value;
-            root = metadata.content;
-            continue;
-        }
-        root = AnyView::new(View::body(root, &resolved_env));
-    }
+    resolved
 }
 
 /// Programmatic controller for the nearest typed navigation stack.
@@ -693,20 +1040,59 @@ impl Navigator<ErasedNavigationRoute> {
     }
 }
 
-impl NativeView for NavigationView {
+/// A resolved navigation view reaches its backend with its content and toolbar
+/// items in the backend's child slot.
+impl<S: 'static> MapSlots<S> for ResolvedNavigationView<S> {
+    type With<T: 'static> = ResolvedNavigationView<T>;
+
+    fn map_slots<T: 'static>(
+        self,
+        f: impl Fn(S) -> T + Clone + 'static,
+    ) -> ResolvedNavigationView<T> {
+        let Self {
+            bar,
+            content,
+            state,
+            transition,
+        } = self;
+        NavigationView {
+            bar: bar.map_toolbar(|tb| tb.map_slots(f.clone())),
+            content: f(content),
+            state,
+            transition,
+        }
+    }
+}
+
+impl<S: 'static> MapSlots<S> for NavigationStackLayout<S> {
+    type With<T: 'static> = NavigationStackLayout<T>;
+
+    fn map_slots<T: 'static>(
+        self,
+        f: impl Fn(S) -> T + Clone + 'static,
+    ) -> NavigationStackLayout<T> {
+        self.map_slot(f)
+    }
+}
+
+impl<S: 'static> NativeView for ResolvedNavigationView<S> {
     fn stretch_axis(&self) -> StretchAxis {
         StretchAxis::Both
     }
 }
 
-impl View for NavigationView {
-    fn body(mut self, env: &Environment) -> impl View {
-        self.resolve_native_fields(env);
-        Native::new(self)
+impl<V: View, T: NavigationToolbarItems> View for NavigationView<V, T> {
+    /// The erased form, for code that expands views by hand.
+    fn body(self, env: &Environment) -> impl View {
+        let mut resolved = self.into_resolved::<AnyView>();
+        resolved.resolve_native_fields(env);
+        Native::new(resolved)
     }
 
-    fn stretch_axis(&self) -> StretchAxis {
-        StretchAxis::Both
+    /// Reaches the backend with the content and toolbar items in the backend's
+    /// child slot.
+    fn dispatch<B: Backend>(self, backend: &mut B, env: &Environment, cx: B::Ctx) -> B::Output {
+        backend.native(self.into_resolved::<B::Slot>(), env, cx)
     }
 }
 
@@ -763,39 +1149,261 @@ pub enum NavigationToolbarPlacement {
     TopBarTrailing = 8,
 }
 
-/// One semantic native toolbar item.
+/// Marker for a custom-view [`NavigationToolbarItem`].
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CustomToolbarItem;
+
+/// Marker for a custom-view [`NavigationToolbarItem`] carrying a typed icon.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CustomIconToolbarItem;
+
+/// Marker for a semantic-action [`NavigationToolbarItem`].
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ActionToolbarItem;
+
+/// One semantic native toolbar item before lowering into a backend's child slot.
 #[must_use]
 #[non_exhaustive]
-pub struct NavigationToolbarItem {
-    /// Semantic placement resolved by each platform backend.
+pub struct NavigationToolbarItem<C, Kind = CustomToolbarItem> {
     placement: NavigationToolbarPlacement,
-    /// Item content.
-    content: AnyView,
-    /// The item's name, when it was declared as a semantic label.
-    ///
-    /// Kept beside the content rather than only inside it, because the
-    /// platforms disagree about how much of a toolbar action to draw: a Mac
-    /// shows the icon alone and keeps the name for the overflow menu, its
-    /// tooltip and assistive technology, while a phone's navigation bar
-    /// commonly shows the text. Once the label is erased into a view, no
-    /// backend can tell the name from the icon, so both travel separately and
-    /// each platform draws what its own chrome calls for.
-    title: Option<Text>,
-    /// The item's icon, when it was declared as a semantic label.
-    icon: Option<ToolbarItemIcon>,
+    content: C,
+    disabled: Option<Computed<bool>>,
+    visible: Option<Computed<bool>>,
+    kind: PhantomData<Kind>,
 }
 
-impl NavigationToolbarItem {
+impl<C, Kind> Debug for NavigationToolbarItem<C, Kind> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("NavigationToolbarItem")
+            .field("placement", &self.placement)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<C, Kind> NavigationToolbarItem<C, Kind> {
+    /// Semantic placement resolved by each platform backend.
+    #[must_use]
+    pub const fn placement(&self) -> NavigationToolbarPlacement {
+        self.placement
+    }
+
+    /// Disables this toolbar item reactively while preserving its semantic
+    /// label and icon.
+    ///
+    /// Chaining `.disabled(...)` combines with any previous disabled signal on
+    /// this item by logical OR.
+    pub fn disabled(mut self, disabled: impl IntoSignal<bool>) -> Self {
+        let disabled = disabled.into_computed();
+        self.disabled = Some(match self.disabled {
+            Some(existing) => zip(existing, disabled)
+                .map(|(first, second)| first || second)
+                .into_computed(),
+            None => disabled,
+        });
+        self
+    }
+
+    /// Shows or hides this toolbar item reactively while preserving its
+    /// semantic label and icon.
+    ///
+    /// Hidden items are excluded from bar layout, interaction, and
+    /// accessibility. Chaining `.visible(...)` combines with any previous
+    /// visibility signal on this item by logical AND.
+    pub fn visible(mut self, visible: impl IntoSignal<bool>) -> Self {
+        let visible = visible.into_computed();
+        self.visible = Some(match self.visible {
+            Some(existing) => zip(existing, visible)
+                .map(|(first, second)| first && second)
+                .into_computed(),
+            None => visible,
+        });
+        self
+    }
+}
+
+impl NavigationToolbarItem<(), CustomToolbarItem> {
+    /// Creates a toolbar item with arbitrary content.
+    ///
+    /// Arbitrary content carries no name or icon of its own, so a backend can
+    /// only place the view as given. [`Self::action`] is what lets each platform
+    /// draw the item its own way.
+    pub const fn new<V: View>(
+        placement: NavigationToolbarPlacement,
+        content: V,
+    ) -> NavigationToolbarItem<V, CustomToolbarItem> {
+        NavigationToolbarItem {
+            placement,
+            content,
+            disabled: None,
+            visible: None,
+            kind: PhantomData,
+        }
+    }
+
+    /// Creates a semantic toolbar action.
+    ///
+    /// The label's name and icon stay typed until the backend lowers the
+    /// destination into its child slot, so every backend can draw the item
+    /// the way its own chrome does without `AnyView` erasure.
+    pub fn action<M, I: IntoLabel<M>, Args: 'static>(
+        placement: NavigationToolbarPlacement,
+        label: I,
+        handler: impl Handler<Args>,
+    ) -> NavigationToolbarItem<Button<I::Kind, BoxedAction<()>>, ActionToolbarItem> {
+        let content = button(label.into_label())
+            .style(ButtonStyle::Plain)
+            .action_boxed(boxed_action(handler));
+        NavigationToolbarItem {
+            placement,
+            content,
+            disabled: None,
+            visible: None,
+            kind: PhantomData,
+        }
+    }
+}
+
+impl<C: View> NavigationToolbarItem<C, CustomToolbarItem> {
+    /// Attaches a typed icon view to this custom toolbar item without erasing
+    /// through `AnyView`.
+    pub fn icon<I: View + Clone + 'static>(
+        self,
+        icon: I,
+    ) -> NavigationToolbarItem<(C, I), CustomIconToolbarItem> {
+        NavigationToolbarItem {
+            placement: self.placement,
+            content: (self.content, icon),
+            disabled: self.disabled,
+            visible: self.visible,
+            kind: PhantomData,
+        }
+    }
+}
+
+/// A single authored toolbar item lowered into child slot `S`.
+#[doc(hidden)]
+pub trait NavigationToolbarItemSource: 'static {
+    /// Lowers this item into child slot `S`.
+    fn into_resolved<S: ChildSlot>(self) -> ResolvedNavigationToolbarItem<S>;
+}
+
+impl<V: View> NavigationToolbarItemSource for NavigationToolbarItem<V, CustomToolbarItem> {
+    fn into_resolved<S: ChildSlot>(self) -> ResolvedNavigationToolbarItem<S> {
+        ResolvedNavigationToolbarItem {
+            placement: self.placement,
+            content: S::from_view(self.content),
+            title: None,
+            icon: None,
+            disabled: self.disabled,
+            visible: self.visible,
+            env: None,
+        }
+    }
+}
+
+impl<V: View, I: View + Clone + 'static> NavigationToolbarItemSource
+    for NavigationToolbarItem<(V, I), CustomIconToolbarItem>
+{
+    fn into_resolved<S: ChildSlot>(self) -> ResolvedNavigationToolbarItem<S> {
+        let (content, icon) = self.content;
+        ResolvedNavigationToolbarItem {
+            placement: self.placement,
+            content: S::from_view(content),
+            title: None,
+            icon: Some(IconSlot::from_view(icon)),
+            disabled: self.disabled,
+            visible: self.visible,
+            env: None,
+        }
+    }
+}
+
+impl<L: LabelKind> NavigationToolbarItemSource
+    for NavigationToolbarItem<Button<L, BoxedAction<()>>, ActionToolbarItem>
+{
+    fn into_resolved<S: ChildSlot>(self) -> ResolvedNavigationToolbarItem<S> {
+        let title = Some(self.content.label().semantic_text().clone());
+        let icon = self.content.label().icon_slot::<S>();
+        ResolvedNavigationToolbarItem {
+            placement: self.placement,
+            content: S::from_view(self.content),
+            title,
+            icon,
+            disabled: self.disabled,
+            visible: self.visible,
+            env: None,
+        }
+    }
+}
+
+/// One resolved native toolbar item carrying its view and optional icon in the
+/// backend's child slot `S`.
+#[doc(hidden)]
+#[must_use]
+#[non_exhaustive]
+pub struct ResolvedNavigationToolbarItem<S> {
+    /// Semantic placement resolved by each platform backend.
+    placement: NavigationToolbarPlacement,
+    /// Item content in the backend's child slot.
+    content: S,
+    /// The item's name, when it was declared as a semantic label.
+    title: Option<Text>,
+    /// The item's icon, when it was declared as a semantic label.
+    icon: Option<IconSlot<S>>,
+    /// Reactive disabled state, when declared on the item.
+    disabled: Option<Computed<bool>>,
+    /// Reactive visibility state, when declared on the item.
+    visible: Option<Computed<bool>>,
+    /// Scoped navigation environment attached by a pushed page.
+    env: Option<Environment>,
+}
+
+impl<S: 'static> ResolvedNavigationToolbarItem<S> {
+    /// Maps the item's content and icon slots through `f`.
+    pub fn map_slots<T: 'static>(
+        self,
+        f: impl Fn(S) -> T + Clone + 'static,
+    ) -> ResolvedNavigationToolbarItem<T> {
+        ResolvedNavigationToolbarItem {
+            placement: self.placement,
+            content: f(self.content),
+            title: self.title,
+            icon: self.icon.map(|icon| icon.map_slot(f)),
+            disabled: self.disabled,
+            visible: self.visible,
+            env: self.env,
+        }
+    }
+}
+
+impl<S> ResolvedNavigationToolbarItem<S> {
     /// Takes the value apart into its fields, in declaration order.
+    #[must_use]
+    #[allow(clippy::type_complexity)]
     pub fn into_parts(
         self,
     ) -> (
         NavigationToolbarPlacement,
-        AnyView,
+        S,
         Option<Text>,
-        Option<ToolbarItemIcon>,
+        Option<IconSlot<S>>,
+        Option<Computed<bool>>,
+        Option<Computed<bool>>,
+        Option<Environment>,
     ) {
-        (self.placement, self.content, self.title, self.icon)
+        (
+            self.placement,
+            self.content,
+            self.title,
+            self.icon,
+            self.disabled,
+            self.visible,
+            self.env,
+        )
     }
 
     /// Semantic placement resolved by each platform backend.
@@ -806,34 +1414,11 @@ impl NavigationToolbarItem {
 
     /// Item content.
     #[must_use]
-    pub const fn content(&self) -> &AnyView {
+    pub const fn content(&self) -> &S {
         &self.content
     }
 
-    /// Takes the item content out, leaving an empty view behind.
-    pub fn take_content(&mut self) -> AnyView {
-        core::mem::take(&mut self.content)
-    }
-
-    /// Sets the item content.
-    pub fn set_content(&mut self, content: AnyView) {
-        self.content = content;
-    }
-
-    /// Sets the item's icon.
-    pub fn set_icon(&mut self, icon: Option<ToolbarItemIcon>) {
-        self.icon = icon;
-    }
-
     /// The item's name, when it was declared as a semantic label.
-    ///
-    /// Kept beside the content rather than only inside it, because the
-    /// platforms disagree about how much of a toolbar action to draw: a Mac
-    /// shows the icon alone and keeps the name for the overflow menu, its
-    /// tooltip and assistive technology, while a phone's navigation bar
-    /// commonly shows the text. Once the label is erased into a view, no
-    /// backend can tell the name from the icon, so both travel separately and
-    /// each platform draws what its own chrome calls for.
     #[must_use]
     pub const fn title(&self) -> Option<&Text> {
         self.title.as_ref()
@@ -841,126 +1426,325 @@ impl NavigationToolbarItem {
 
     /// The item's icon, when it was declared as a semantic label.
     #[must_use]
-    pub const fn icon(&self) -> Option<&ToolbarItemIcon> {
+    pub const fn icon(&self) -> Option<&IconSlot<S>> {
         self.icon.as_ref()
     }
-}
 
-/// A toolbar item's icon, kept apart from its name.
-///
-/// The two forms are not interchangeable: a platform that recognizes the symbol
-/// draws it at whatever size and weight its chrome calls for, while a view has
-/// to be rendered into an image at a chosen size.
-#[expect(
-    clippy::exhaustive_enums,
-    reason = "backends realize each toolbar icon source variant by variant; a new toolbar icon source must fail their build instead of falling into a wildcard arm"
-)]
-pub enum ToolbarItemIcon {
-    /// A symbol the platform knows by name.
-    System(SystemIcon),
-    /// A view the backend renders itself.
-    View(AnyViewBuilder<AnyView>),
-}
+    /// Reactive disabled state declared on this item, if any.
+    #[must_use]
+    pub const fn disabled(&self) -> Option<&Computed<bool>> {
+        self.disabled.as_ref()
+    }
 
-impl Debug for ToolbarItemIcon {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::System(icon) => formatter.debug_tuple("System").field(icon).finish(),
-            Self::View(_) => formatter.write_str("View"),
-        }
+    /// Reactive visibility state declared on this item, if any.
+    #[must_use]
+    pub const fn visible(&self) -> Option<&Computed<bool>> {
+        self.visible.as_ref()
+    }
+
+    /// Scoped navigation environment attached by a pushed destination, if any.
+    #[must_use]
+    pub const fn env(&self) -> Option<&Environment> {
+        self.env.as_ref()
     }
 }
 
-impl Debug for NavigationToolbarItem {
+impl<S> Debug for ResolvedNavigationToolbarItem<S> {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter
-            .debug_struct("NavigationToolbarItem")
+            .debug_struct("ResolvedNavigationToolbarItem")
             .field("placement", &self.placement)
-            .field("content", &self.content)
             .field("title", &self.title)
             .field("icon", &self.icon)
-            .finish()
+            .field("env", &self.env)
+            .finish_non_exhaustive()
     }
 }
 
-impl NavigationToolbarItem {
-    /// Creates a toolbar item with arbitrary content.
-    ///
-    /// Arbitrary content carries no name or icon of its own, so a backend can
-    /// only place the view as given. [`Self::action`] is what lets each platform
-    /// draw the item its own way.
-    pub fn new(placement: NavigationToolbarPlacement, content: impl View) -> Self {
-        Self {
-            placement,
-            content: AnyView::new(content),
-            title: None,
-            icon: None,
+/// A sequence of authored navigation toolbar items lowered into child slot `S`.
+pub trait NavigationToolbarItems: 'static {
+    /// The resulting toolbar type after replacing the toolbar items.
+    #[doc(hidden)]
+    type WithToolbar<New: NavigationToolbarItems>: NavigationToolbarItems;
+
+    /// Appends every resolved item in declaration order into `out`.
+    #[doc(hidden)]
+    fn push_into<S: ChildSlot>(self, out: &mut Vec<ResolvedNavigationToolbarItem<S>>);
+
+    /// Lowers all items into a [`ResolvedNavigationToolbar<S>`].
+    #[doc(hidden)]
+    fn into_resolved<S: ChildSlot>(self) -> ResolvedNavigationToolbar<S>
+    where
+        Self: Sized,
+    {
+        let mut items = Vec::new();
+        self.push_into(&mut items);
+        ResolvedNavigationToolbar {
+            items,
+            search_suggestions: None,
         }
     }
 
-    /// Creates a semantic toolbar action.
-    ///
-    /// The label's name and icon are lifted out before the content is erased, so
-    /// every backend can draw the item the way its own chrome does — see
-    /// [`NavigationToolbarItem::title`].
-    pub fn action<Args: 'static>(
-        placement: NavigationToolbarPlacement,
-        label: impl IntoLabel + 'static,
-        handler: impl Handler<Args>,
-    ) -> Self {
-        let label = label.into_label();
-        let title = Some(label.semantic_text().clone());
-        let icon = label.semantic_icon().map_or_else(
-            || label.icon_view().map(ToolbarItemIcon::View),
-            |icon| Some(ToolbarItemIcon::System(icon)),
-        );
-        Self {
-            placement,
-            content: AnyView::new(button(label).style(ButtonStyle::Plain).action(handler)),
-            title,
-            icon,
-        }
+    /// Replaces the toolbar items while keeping any attached search suggestions.
+    #[doc(hidden)]
+    fn with_toolbar<New: NavigationToolbarItems>(self, new: New) -> Self::WithToolbar<New>;
+}
+
+impl NavigationToolbarItems for () {
+    type WithToolbar<New: NavigationToolbarItems> = New;
+
+    fn push_into<S: ChildSlot>(self, _out: &mut Vec<ResolvedNavigationToolbarItem<S>>) {}
+
+    fn with_toolbar<New: NavigationToolbarItems>(self, new: New) -> New {
+        new
     }
 }
+
+impl<Head, Tail> NavigationToolbarItems for (Head, Tail)
+where
+    Head: NavigationToolbarItems,
+    Tail: NavigationToolbarItemSource,
+{
+    type WithToolbar<New: NavigationToolbarItems> = New;
+
+    fn push_into<S: ChildSlot>(self, out: &mut Vec<ResolvedNavigationToolbarItem<S>>) {
+        self.0.push_into(out);
+        out.push(self.1.into_resolved::<S>());
+    }
+
+    fn with_toolbar<New: NavigationToolbarItems>(self, new: New) -> New {
+        new
+    }
+}
+
+impl<Item: NavigationToolbarItemSource> NavigationToolbarItems for Vec<Item> {
+    type WithToolbar<New: NavigationToolbarItems> = New;
+
+    fn push_into<S: ChildSlot>(self, out: &mut Vec<ResolvedNavigationToolbarItem<S>>) {
+        out.reserve(self.len());
+        for item in self {
+            out.push(item.into_resolved::<S>());
+        }
+    }
+
+    fn with_toolbar<New: NavigationToolbarItems>(self, new: New) -> New {
+        new
+    }
+}
+
+impl<Item: NavigationToolbarItemSource, const N: usize> NavigationToolbarItems for [Item; N] {
+    type WithToolbar<New: NavigationToolbarItems> = New;
+
+    fn push_into<S: ChildSlot>(self, out: &mut Vec<ResolvedNavigationToolbarItem<S>>) {
+        out.reserve(N);
+        for item in self {
+            out.push(item.into_resolved::<S>());
+        }
+    }
+
+    fn with_toolbar<New: NavigationToolbarItems>(self, new: New) -> New {
+        new
+    }
+}
+
+impl<Items: NavigationToolbarItems> NavigationToolbarItems for NavigationToolbar<Items> {
+    type WithToolbar<New: NavigationToolbarItems> = New;
+
+    fn push_into<S: ChildSlot>(self, out: &mut Vec<ResolvedNavigationToolbarItem<S>>) {
+        self.items.push_into(out);
+    }
+
+    fn with_toolbar<New: NavigationToolbarItems>(self, new: New) -> New {
+        new
+    }
+}
+
+impl<Items: NavigationToolbarItems> NavigationToolbarItems for Option<Items> {
+    type WithToolbar<New: NavigationToolbarItems> = New;
+
+    fn push_into<S: ChildSlot>(self, out: &mut Vec<ResolvedNavigationToolbarItem<S>>) {
+        if let Some(items) = self {
+            items.push_into(out);
+        }
+    }
+
+    fn with_toolbar<New: NavigationToolbarItems>(self, new: New) -> New {
+        new
+    }
+}
+
+macro_rules! impl_one_of_toolbar_items {
+    ($name:ident { $($variant:ident),+ }) => {
+        impl<$($variant: NavigationToolbarItems),+> NavigationToolbarItems
+            for waterui_core::$name<$($variant),+>
+        {
+            type WithToolbar<New: NavigationToolbarItems> = New;
+
+            fn push_into<S: ChildSlot>(self, out: &mut Vec<ResolvedNavigationToolbarItem<S>>) {
+                match self {
+                    $(Self::$variant(items) => items.push_into(out),)+
+                }
+            }
+
+            fn with_toolbar<New: NavigationToolbarItems>(self, new: New) -> New {
+                new
+            }
+        }
+    };
+}
+
+impl_one_of_toolbar_items!(OneOf2 { A, B });
+impl_one_of_toolbar_items!(OneOf3 { A, B, C });
+impl_one_of_toolbar_items!(OneOf4 { A, B, C, D });
+impl_one_of_toolbar_items!(OneOf5 { A, B, C, D, E });
+impl_one_of_toolbar_items!(OneOf6 { A, B, C, D, E, F });
+impl_one_of_toolbar_items!(OneOf7 {
+    A,
+    B,
+    C,
+    D,
+    E,
+    F,
+    G
+});
+impl_one_of_toolbar_items!(OneOf8 {
+    A,
+    B,
+    C,
+    D,
+    E,
+    F,
+    G,
+    H
+});
 
 /// Native toolbar contents attached to one navigation destination.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 #[non_exhaustive]
-pub struct NavigationToolbar {
-    /// Semantic toolbar items in declaration order.
-    items: Vec<NavigationToolbarItem>,
+pub struct NavigationToolbar<Items = ()> {
+    /// Authored semantic toolbar items in declaration order.
+    items: Items,
 }
 
-impl NavigationToolbar {
+impl Default for NavigationToolbar<()> {
+    fn default() -> Self {
+        Self { items: () }
+    }
+}
+
+impl NavigationToolbar<()> {
+    /// Creates a toolbar from semantic items (for example a `Vec` or array of
+    /// [`NavigationToolbarItem`] values).
+    #[must_use]
+    pub const fn new<Items: NavigationToolbarItems>(items: Items) -> NavigationToolbar<Items> {
+        NavigationToolbar { items }
+    }
+}
+
+impl<Items: NavigationToolbarItems> NavigationToolbar<Items> {
+    /// Appends one semantic toolbar item.
+    #[must_use]
+    pub fn item<Item: NavigationToolbarItemSource>(
+        self,
+        item: Item,
+    ) -> NavigationToolbar<(Items, Item)> {
+        NavigationToolbar {
+            items: (self.items, item),
+        }
+    }
+}
+
+/// Toolbar items paired with search suggestions attached via [`NavigationView::search_suggestions`].
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct WithSearchSuggestions<T, F> {
+    toolbar: T,
+    suggestions: F,
+}
+
+impl<T, F> NavigationToolbarItems for WithSearchSuggestions<T, F>
+where
+    T: NavigationToolbarItems,
+    F: ViewBuilder + 'static,
+{
+    type WithToolbar<New: NavigationToolbarItems> = WithSearchSuggestions<T::WithToolbar<New>, F>;
+
+    fn push_into<S: ChildSlot>(self, out: &mut Vec<ResolvedNavigationToolbarItem<S>>) {
+        self.toolbar.push_into(out);
+    }
+
+    fn into_resolved<S: ChildSlot>(self) -> ResolvedNavigationToolbar<S> {
+        let mut resolved = self.toolbar.into_resolved::<S>();
+        let suggestions = self.suggestions;
+        resolved.search_suggestions =
+            Some(SlotBuilder::new(move || S::from_view(suggestions.build())));
+        resolved
+    }
+
+    fn with_toolbar<New: NavigationToolbarItems>(self, new: New) -> Self::WithToolbar<New> {
+        WithSearchSuggestions {
+            toolbar: self.toolbar.with_toolbar(new),
+            suggestions: self.suggestions,
+        }
+    }
+}
+
+/// Resolved native toolbar items carried on [`ResolvedNavigationView<S>`].
+#[doc(hidden)]
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct ResolvedNavigationToolbar<S> {
+    items: Vec<ResolvedNavigationToolbarItem<S>>,
+    search_suggestions: Option<SlotBuilder<S>>,
+}
+
+impl<S> Default for ResolvedNavigationToolbar<S> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            search_suggestions: None,
+        }
+    }
+}
+
+impl<S> ResolvedNavigationToolbar<S> {
     /// Semantic toolbar items in declaration order.
     #[must_use]
-    pub const fn items(&self) -> &[NavigationToolbarItem] {
+    pub const fn items(&self) -> &[ResolvedNavigationToolbarItem<S>] {
         self.items.as_slice()
     }
 
     /// The items, for in-place edits.
-    pub const fn items_mut(&mut self) -> &mut [NavigationToolbarItem] {
+    pub const fn items_mut(&mut self) -> &mut [ResolvedNavigationToolbarItem<S>] {
         self.items.as_mut_slice()
     }
 
     /// Takes the items out of the toolbar, leaving it empty.
-    pub fn take_items(&mut self) -> Vec<NavigationToolbarItem> {
+    pub fn take_items(&mut self) -> Vec<ResolvedNavigationToolbarItem<S>> {
         core::mem::take(&mut self.items)
+    }
+
+    /// Takes the resolved search suggestions slot builder, if any.
+    pub const fn take_search_suggestions(&mut self) -> Option<SlotBuilder<S>> {
+        self.search_suggestions.take()
     }
 }
 
-impl NavigationToolbar {
-    /// Creates a toolbar from semantic items.
+impl<S: 'static> ResolvedNavigationToolbar<S> {
+    /// Maps every toolbar item's content and icon slots through `f`.
     #[must_use]
-    pub const fn new(items: Vec<NavigationToolbarItem>) -> Self {
-        Self { items }
-    }
-
-    /// Appends one semantic toolbar item.
-    #[must_use]
-    pub fn item(mut self, item: NavigationToolbarItem) -> Self {
-        self.items.push(item);
-        self
+    pub fn map_slots<T: 'static>(
+        self,
+        f: impl Fn(S) -> T + Clone + 'static,
+    ) -> ResolvedNavigationToolbar<T> {
+        ResolvedNavigationToolbar {
+            items: self
+                .items
+                .into_iter()
+                .map(|item| item.map_slots(f.clone()))
+                .collect(),
+            search_suggestions: self.search_suggestions.map(|slot| slot.map_slot(f)),
+        }
     }
 }
 
@@ -969,13 +1753,13 @@ impl NavigationToolbar {
 /// Represents the appearance and behavior of a navigation bar, including
 /// its title, color, and visibility.
 #[derive(Debug)]
-pub struct Bar {
-    /// The title view displayed in the navigation bar
-    pub title: AnyView,
+pub struct Bar<T = ()> {
+    /// The title text displayed in the navigation bar.
+    pub title: Option<Text>,
     /// Optional semantic subtitle rendered by native chrome.
-    pub subtitle: AnyView,
+    pub subtitle: Option<Text>,
     /// Semantic native toolbar content.
-    pub toolbar: NavigationToolbar,
+    pub toolbar: T,
     /// Optional search field configuration displayed in navigation chrome.
     pub search: Option<NavigationSearch>,
     /// Background color of the navigation bar, or `None` for the surrounding
@@ -987,16 +1771,31 @@ pub struct Bar {
     pub display_mode: NavigationTitleDisplayMode,
 }
 
-impl Default for Bar {
+impl<T: Default> Default for Bar<T> {
     fn default() -> Self {
         Self {
-            title: AnyView::default(),
-            subtitle: AnyView::default(),
-            toolbar: NavigationToolbar::default(),
+            title: None,
+            subtitle: None,
+            toolbar: T::default(),
             search: None,
             color: None,
-            hidden: Computed::constant(false),
-            display_mode: NavigationTitleDisplayMode::Automatic,
+            hidden: Computed::default(),
+            display_mode: NavigationTitleDisplayMode::default(),
+        }
+    }
+}
+
+impl<T> Bar<T> {
+    /// Maps the toolbar payload carried by this bar.
+    pub fn map_toolbar<U>(self, f: impl FnOnce(T) -> U) -> Bar<U> {
+        Bar {
+            title: self.title,
+            subtitle: self.subtitle,
+            toolbar: f(self.toolbar),
+            search: self.search,
+            color: self.color,
+            hidden: self.hidden,
+            display_mode: self.display_mode,
         }
     }
 }
@@ -1007,8 +1806,8 @@ impl Default for Bar {
 /// The link itself renders and behaves as a plain button; this marker is how
 /// a platform that draws a destination-following affordance around the row a
 /// link sits in — the iOS disclosure chevron — recognizes one. It carries no
-/// behavior, and a renderer with no such affordance (a Mac list, say) ignores
-/// it, which is why it wraps as [`IgnorableMetadata`].
+/// behavior, and a backend with no such affordance (a Mac list, say) ignores
+/// it explicitly.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NavigationLinkHint;
 
@@ -1061,21 +1860,21 @@ impl BarColor {
 #[must_use]
 #[derive(Debug)]
 #[non_exhaustive]
-pub struct NavigationLink<Label, Content> {
-    /// The label view displayed for this link
-    label: Label,
-    /// A function that creates the destination view when the link is activated
+pub struct NavigationLink<L, Content> {
+    /// The label displayed for this link.
+    label: Label<L>,
+    /// A function that creates the destination view when the link is activated.
     content: Content,
 }
 
-impl<Label, Content> NavigationLink<Label, Content> {
-    /// The label view displayed for this link
+impl<L, Content> NavigationLink<L, Content> {
+    /// The label displayed for this link.
     #[must_use]
-    pub const fn label(&self) -> &Label {
+    pub const fn label(&self) -> &Label<L> {
         &self.label
     }
 
-    /// A function that creates the destination view when the link is activated
+    /// A function that creates the destination view when the link is activated.
     #[must_use]
     pub const fn content(&self) -> &Content {
         &self.content
@@ -1086,17 +1885,17 @@ impl<Label, Content> NavigationLink<Label, Content> {
 #[must_use]
 #[derive(Debug)]
 #[non_exhaustive]
-pub struct NavigationValueLink<Label, T> {
-    /// The label view displayed for this link.
-    label: Label,
+pub struct NavigationValueLink<L, T> {
+    /// The label displayed for this link.
+    label: Label<L>,
     /// The route value pushed when the link is activated.
     value: T,
 }
 
-impl<Label, T> NavigationValueLink<Label, T> {
-    /// The label view displayed for this link.
+impl<L, T> NavigationValueLink<L, T> {
+    /// The label displayed for this link.
     #[must_use]
-    pub const fn label(&self) -> &Label {
+    pub const fn label(&self) -> &Label<L> {
         &self.label
     }
 
@@ -1107,188 +1906,293 @@ impl<Label, T> NavigationValueLink<Label, T> {
     }
 }
 
-impl<Label, Content> NavigationLink<Label, Content>
+impl<L, Content, V, Tb> NavigationLink<L, Content>
 where
-    Label: IntoLabel + 'static,
-    Content: ViewBuilder<Output = NavigationView>,
+    L: LabelKind,
+    Content: ViewBuilder<Output = NavigationView<V, Tb>>,
+    V: View,
+    Tb: NavigationToolbarItems,
 {
     /// Creates a new navigation link.
     ///
     /// # Arguments
     ///
-    /// * `label` - The label view to display for the link
+    /// * `label` - The label to display for the link
     /// * `content` - A function that creates the destination view
-    pub const fn new(label: Label, content: Content) -> Self {
-        Self { label, content }
+    pub fn new<M, I: IntoLabel<M, Kind = L>>(label: I, content: Content) -> Self {
+        Self {
+            label: label.into_label(),
+            content,
+        }
     }
 }
 
 impl NavigationLink<(), ()> {
     /// Creates a typed value link for a path-backed navigation stack.
-    pub const fn value<Label, T>(label: Label, value: T) -> NavigationValueLink<Label, T>
+    pub fn value<M, I: IntoLabel<M>, T>(label: I, value: T) -> NavigationValueLink<I::Kind, T>
     where
-        Label: View,
         T: 'static + Clone,
     {
-        NavigationValueLink { label, value }
+        NavigationValueLink {
+            label: label.into_label(),
+            value,
+        }
     }
 }
 
 /// A stack of navigation views.
+///
+/// `V` is the root's content type, `P` the path whose routes the pages above
+/// the root show (`()` for a stack only links push onto), `F` the
+/// destinations that build those pages, and `Tb` the root's toolbar type.
 #[must_use]
-#[derive(Debug)]
-pub struct NavigationStack<T, F> {
-    root: AnyView, // Renderer requires to inject `NavigationController` to the root view's environment
-    path: T,
+pub struct NavigationStack<V, P, F, Tb = ()> {
+    root: NavigationView<V, Tb>,
+    path: P,
     destination: F,
     transition: AnyNavigationTransition,
 }
 
-struct HeterogeneousDestination {
-    build: Rc<dyn Fn(&ErasedNavigationRoute) -> NavigationView>,
-}
-
-#[doc(hidden)]
-pub struct HeterogeneousDestinations {
-    entries: BTreeMap<TypeId, HeterogeneousDestination>,
-    #[cfg(feature = "serde")]
-    path: NavigationPath<ErasedNavigationRoute>,
-}
-
-impl Debug for HeterogeneousDestinations {
+impl<V, P, F, Tb: Debug> Debug for NavigationStack<V, P, F, Tb> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("HeterogeneousDestinations")
-            .field("len", &self.entries.len())
+        f.debug_struct("NavigationStack")
+            .field("root", &self.root)
+            .field("transition", &self.transition)
             .finish_non_exhaustive()
     }
 }
 
-impl HeterogeneousDestinations {
-    fn new<R, F>(path: NavigationPath<ErasedNavigationRoute>, destination: F) -> Self
-    where
-        R: RestorableNavigationRoute,
-        F: 'static + Fn(R) -> NavigationView,
-    {
-        let mut destinations = Self {
-            entries: BTreeMap::new(),
-            #[cfg(feature = "serde")]
-            path,
-        };
-        #[cfg(not(feature = "serde"))]
-        drop(path);
-        destinations.insert(destination);
-        destinations
-    }
+/// The destinations of a stack whose path holds routes of several types, one
+/// per route type, registered by [`NavigationStack::destination`].
+#[doc(hidden)]
+pub struct RouteDestinations<Prev, R, F> {
+    prev: Prev,
+    destination: Rc<F>,
+    route: PhantomData<fn(R)>,
+}
 
-    fn insert<R, F>(&mut self, destination: F)
-    where
-        R: RestorableNavigationRoute,
-        F: 'static + Fn(R) -> NavigationView,
-    {
-        #[cfg(feature = "serde")]
-        self.path.register_restoration::<R>();
-        let type_id = TypeId::of::<R>();
-        let type_name = core::any::type_name::<R>();
-        let previous = self.entries.insert(
-            type_id,
-            HeterogeneousDestination {
-                build: Rc::new(move |route| {
-                    let route = route
-                        .downcast_ref::<R>()
-                        .expect("registered navigation destination type must match route type");
-                    destination(route.clone())
-                }),
-            },
-        );
-        assert!(
-            previous.is_none(),
-            "navigation destination for `{type_name}` was registered more than once"
-        );
-    }
-
-    fn build(&self, route: &ErasedNavigationRoute) -> NavigationView {
-        let destination = self.entries.get(&route.type_id()).unwrap_or_else(|| {
-            panic!(
-                "heterogeneous navigation route `{}` has no registered destination",
-                route.type_name()
-            )
-        });
-        (destination.build)(route)
+impl<Prev, R, F> Debug for RouteDestinations<Prev, R, F> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RouteDestinations")
+            .field("route", &core::any::type_name::<R>())
+            .finish_non_exhaustive()
     }
 }
 
-impl NavigationStack<(), ()> {
-    /// Creates a new navigation stack with the specified root view.
-    ///
-    /// # Arguments
-    /// * `root` - The semantic root destination of the navigation stack
-    pub fn new(root: NavigationView) -> Self {
-        Self::new_deferred(root)
-    }
+/// Builds the page for one route of a heterogeneous path, in the child slot
+/// `S`.
+type RouteBuilder<S> = Box<dyn Fn(&ErasedNavigationRoute) -> NavigationPage<S>>;
 
-    fn new_deferred(root: impl View) -> Self {
-        Self {
-            root: AnyView::new(root),
-            path: (),
-            destination: (),
-            transition: AnyNavigationTransition::new(navigation_transition::automatic()),
+/// A chain of [`RouteDestinations`], turned into its lookup table once the
+/// stack's backend, and so the pages' slot, is known.
+#[doc(hidden)]
+pub trait RouteTable: 'static {
+    /// Registers each destination in `table`, earliest first.
+    fn register<S: ChildSlot>(self, table: &mut BTreeMap<TypeId, RouteBuilder<S>>);
+}
+
+impl RouteTable for () {
+    fn register<S: ChildSlot>(self, _table: &mut BTreeMap<TypeId, RouteBuilder<S>>) {}
+}
+
+impl<Prev, R, F, D, Tb> RouteTable for RouteDestinations<Prev, R, F>
+where
+    Prev: RouteTable,
+    R: Clone + PartialEq + 'static,
+    F: 'static + Fn(R) -> NavigationView<D, Tb>,
+    D: View,
+    Tb: NavigationToolbarItems,
+{
+    fn register<S: ChildSlot>(self, table: &mut BTreeMap<TypeId, RouteBuilder<S>>) {
+        self.prev.register(table);
+        let destination = self.destination;
+        let previous = table.insert(
+            TypeId::of::<R>(),
+            Box::new(move |route| {
+                let route = route
+                    .downcast_ref::<R>()
+                    .expect("registered navigation destination type must match route type")
+                    .clone();
+                let destination = Rc::clone(&destination);
+                NavigationPage::new(move || destination(route))
+            }),
+        );
+        if previous.is_some() {
+            contract_violation!(
+                "navigation destination for `{}` was registered more than once; the later registration replaces the earlier one",
+                core::any::type_name::<R>()
+            );
         }
     }
+}
 
-    /// Consumes the navigation stack and returns its root view.
-    pub fn into_inner(self) -> AnyView {
-        self.root
+/// The page a heterogeneous path's `route` shows.
+fn route_page<S: ChildSlot>(
+    table: &BTreeMap<TypeId, RouteBuilder<S>>,
+    route: &ErasedNavigationRoute,
+) -> NavigationPage<S> {
+    let Some(build) = table.get(&route.type_id()) else {
+        contract_violation!(
+            "heterogeneous navigation route `{}` has no registered destination; an empty page is shown",
+            route.type_name()
+        );
+        return NavigationPage::new(|| NavigationView::new("", ()));
+    };
+    build(route)
+}
+
+/// What a stack does once its backend placed the controller that realizes
+/// it: drive the controller from its path and scope its pages.
+type StackAttach = Box<dyn FnOnce(&NavigationController, &mut Environment)>;
+
+/// A navigation stack as its backend receives it: the root page with its
+/// content in the backend's child slot `S`, and how the stack attaches to the
+/// [`NavigationController`] the backend realizes it with.
+pub struct NavigationStackLayout<S> {
+    root: NavigationPage<S>,
+    attach: Option<StackAttach>,
+    transition: AnyNavigationTransition,
+}
+
+impl<S> Debug for NavigationStackLayout<S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NavigationStackLayout")
+            .field("transition", &self.transition)
+            .finish_non_exhaustive()
     }
 }
 
-impl<T, F> NavigationStack<T, F> {
+impl<S: 'static> NativeView for NavigationStackLayout<S> {
+    fn stretch_axis(&self) -> StretchAxis {
+        StretchAxis::Both
+    }
+}
+
+impl<S: 'static> NavigationStackLayout<S> {
+    /// The same stack with its root page's content and toolbar mapped through `f`: a
+    /// backend holds them in its own slot.
+    #[must_use]
+    pub fn map_slot<T: 'static>(
+        self,
+        f: impl Fn(S) -> T + Clone + 'static,
+    ) -> NavigationStackLayout<T> {
+        let Self {
+            root,
+            attach,
+            transition,
+        } = self;
+        NavigationStackLayout {
+            root: root.map_slot(f),
+            attach,
+            transition,
+        }
+    }
+}
+
+impl<S> NavigationStackLayout<S> {
     /// Returns the configured transition style.
     #[must_use]
     pub const fn transition_style(&self) -> &AnyNavigationTransition {
         &self.transition
     }
 
-    /// Sets the transition style for push/pop operations.
+    /// Attaches the stack to the [`NavigationController`] its backend
+    /// inserted into `env`, and builds the root page in the environment the
+    /// stack's pages share.
     ///
-    /// This is the default for every page of the stack. A page that declares
-    /// its own arrival replaces it for that page's push and pop, in this
+    /// # Panics
+    ///
+    /// Panics when a path-backed stack is resolved in an environment without
+    /// a [`NavigationController`]: its backend inserts one first.
+    pub fn resolve(self, env: &Environment) -> ResolvedNavigationView<S> {
+        let mut env = TransitionKeyRegistry::scoped(env);
+        if let Some(attach) = self.attach {
+            let controller = env.extract::<NavigationController>().expect(
+                "a navigation stack's backend inserts its NavigationController before resolving the stack",
+            );
+            attach(&controller, &mut env);
+        }
+        self.root.in_environment(Some(env)).build()
+    }
+}
+
+impl<V: View, Tb: NavigationToolbarItems> NavigationStack<V, (), (), Tb> {
+    /// Creates a new navigation stack with the specified root view.
+    ///
+    /// # Arguments
+    /// * `root` - The semantic root destination of the navigation stack
+    pub fn new(root: NavigationView<V, Tb>) -> Self {
+        Self {
+            root,
+            path: (),
+            destination: (),
+            transition: AnyNavigationTransition::new(navigation_transition::automatic()),
+        }
+    }
+}
+
+impl<V, P, F, Tb> NavigationStack<V, P, F, Tb> {
+    /// Returns the configured transition style.
+    #[must_use]
+    pub const fn transition_style(&self) -> &AnyNavigationTransition {
+        &self.transition
+    }
+
+    /// Sets the page transition for push and pop operations.
+    ///
+    /// Accepts any [`NavigationTransition`] (`navigation_transition::{automatic,
+    /// fade, zoom, none, pair}`), any core `Transition` (such as
+    /// `PropertyTransition::opacity()`), a `TransitionSpec`, or a
+    /// [`NavigationTransitionPair`].
+    ///
+    /// This is the default for every page of the stack. A destination that
+    /// declares its own [`NavigationView::page_transition`] (or a content-root
+    /// `.transition(...)`) replaces it for that page's push and pop, in this
     /// order of precedence:
     ///
-    /// 1. A `.transition(...)` on the page's content root: its insertion
-    ///    runs when the page is pushed and its removal when it is popped,
-    ///    while the page beneath stays in place.
-    /// 2. [`NavigationView::transition`] on the destination.
+    /// 1. [`NavigationView::page_transition`] on the destination.
+    /// 2. A `.transition(...)` on the page's content root when no page
+    ///    transition is set on the `NavigationView`.
     /// 3. This stack transition.
-    ///
-    /// A destination may declare 1 or 2, not both.
-    pub fn transition(mut self, transition: impl NavigationTransition) -> Self {
-        self.transition = AnyNavigationTransition::new(transition);
+    pub fn page_transition<M>(mut self, transition: impl IntoNavigationTransition<M>) -> Self {
+        self.transition = transition.into_navigation_transition();
         self
     }
 }
 
-impl<T: 'static + PartialEq> NavigationStack<NavigationPath<T>, ()> {
+impl<V: View, T: 'static, Tb: NavigationToolbarItems>
+    NavigationStack<V, NavigationPath<T>, (), Tb>
+{
     /// Creates a new navigation stack with the specified navigation path and root view.
     ///
     /// # Arguments
     /// * `path` - The navigation path representing the current stack
     /// * `root` - The root view of the navigation stack
-    pub fn with_path(path: NavigationPath<T>, root: NavigationView) -> Self {
+    pub fn with_path(path: NavigationPath<T>, root: NavigationView<V, Tb>) -> Self {
         Self {
-            root: AnyView::new(root),
+            root,
             path,
             destination: (),
             transition: AnyNavigationTransition::new(navigation_transition::automatic()),
         }
     }
+}
 
+impl<V: View, T: 'static + PartialEq, Tb: NavigationToolbarItems>
+    NavigationStack<V, NavigationPath<T>, (), Tb>
+{
     /// Sets the destination builder for the navigation stack.
     ///
     /// # Arguments
     /// * `destination` - A function that creates a `NavigationView` from a path component
-    pub fn destination<F>(self, destination: F) -> NavigationStack<NavigationPath<T>, F>
+    pub fn destination<F, D, DTb>(
+        self,
+        destination: F,
+    ) -> NavigationStack<V, NavigationPath<T>, F, Tb>
     where
-        F: 'static + Fn(T) -> NavigationView,
+        F: 'static + Fn(T) -> NavigationView<D, DTb>,
+        D: View,
+        DTb: NavigationToolbarItems,
     {
         NavigationStack {
             root: self.root,
@@ -1299,51 +2203,154 @@ impl<T: 'static + PartialEq> NavigationStack<NavigationPath<T>, ()> {
     }
 }
 
-impl NavigationStack<NavigationPath<ErasedNavigationRoute>, ()> {
-    /// Registers the first concrete destination type for a heterogeneous path.
-    pub fn destination<R, F>(
+impl<V: View, Prev: RouteTable, Tb: NavigationToolbarItems>
+    NavigationStack<V, NavigationPath<ErasedNavigationRoute>, Prev, Tb>
+{
+    /// Registers the destination for one concrete route type of a
+    /// heterogeneous path.
+    pub fn destination<R, F, D, DTb>(
         self,
         destination: F,
-    ) -> NavigationStack<NavigationPath<ErasedNavigationRoute>, HeterogeneousDestinations>
+    ) -> NavigationStack<V, NavigationPath<ErasedNavigationRoute>, RouteDestinations<Prev, R, F>, Tb>
     where
-        R: RestorableNavigationRoute,
-        F: 'static + Fn(R) -> NavigationView,
+        R: Clone + PartialEq + 'static,
+        F: 'static + Fn(R) -> NavigationView<D, DTb>,
+        D: View,
+        DTb: NavigationToolbarItems,
     {
-        let path = self.path;
         NavigationStack {
             root: self.root,
-            destination: HeterogeneousDestinations::new(path.clone(), destination),
-            path,
+            path: self.path,
+            destination: RouteDestinations {
+                prev: self.destination,
+                destination: Rc::new(destination),
+                route: PhantomData,
+            },
             transition: self.transition,
+        }
+    }
+
+    /// Registers a restorable destination for one concrete route type of a
+    /// heterogeneous path, keying serialized routes by the explicit stable
+    /// `key`.
+    #[cfg(feature = "serde")]
+    pub fn restorable_destination<R, F, D, DTb>(
+        self,
+        key: &'static str,
+        destination: F,
+    ) -> NavigationStack<V, NavigationPath<ErasedNavigationRoute>, RouteDestinations<Prev, R, F>, Tb>
+    where
+        R: Clone + PartialEq + Serialize + DeserializeOwned + 'static,
+        F: 'static + Fn(R) -> NavigationView<D, DTb>,
+        D: View,
+        DTb: NavigationToolbarItems,
+    {
+        self.path.register_restoration::<R>(key);
+        self.destination(destination)
+    }
+}
+
+/// A [`NavigationStack`] that reaches its backend: it becomes the
+/// [`NavigationStackLayout`] of the backend's child slot.
+#[doc(hidden)]
+pub trait IntoNavigationStackLayout: 'static {
+    /// The stack with its pages built in the child slot `S`.
+    fn into_layout<S: ChildSlot>(self) -> NavigationStackLayout<S>;
+}
+
+impl<V: View, Tb: NavigationToolbarItems> IntoNavigationStackLayout
+    for NavigationStack<V, (), (), Tb>
+{
+    fn into_layout<S: ChildSlot>(self) -> NavigationStackLayout<S> {
+        let Self {
+            root, transition, ..
+        } = self;
+        NavigationStackLayout {
+            root: NavigationPage::new(move || root),
+            attach: None,
+            transition,
         }
     }
 }
 
-impl NavigationStack<NavigationPath<ErasedNavigationRoute>, HeterogeneousDestinations> {
-    /// Registers another concrete destination type for a heterogeneous path.
-    pub fn destination<R, F>(mut self, destination: F) -> Self
-    where
-        R: RestorableNavigationRoute,
-        F: 'static + Fn(R) -> NavigationView,
-    {
-        self.destination.insert(destination);
-        self
+impl<V, Tb, T, F, D, DTb> IntoNavigationStackLayout for NavigationStack<V, NavigationPath<T>, F, Tb>
+where
+    V: View,
+    Tb: NavigationToolbarItems,
+    T: 'static + Clone + PartialEq,
+    F: 'static + Fn(T) -> NavigationView<D, DTb>,
+    D: View,
+    DTb: NavigationToolbarItems,
+{
+    fn into_layout<S: ChildSlot>(self) -> NavigationStackLayout<S> {
+        let destination = Rc::new(self.destination);
+        path_stack_layout(
+            self.root,
+            self.path,
+            self.transition,
+            |left, right| left == right,
+            move |route: &T| {
+                let destination = Rc::clone(&destination);
+                let route = route.clone();
+                NavigationPage::new(move || destination(route))
+            },
+        )
     }
 }
 
-raw_view!(NavigationStack<(),()>, StretchAxis::Both);
+impl<V, Tb, Prev, R, F> IntoNavigationStackLayout
+    for NavigationStack<V, NavigationPath<ErasedNavigationRoute>, RouteDestinations<Prev, R, F>, Tb>
+where
+    V: View,
+    Tb: NavigationToolbarItems,
+    RouteDestinations<Prev, R, F>: RouteTable,
+{
+    fn into_layout<S: ChildSlot>(self) -> NavigationStackLayout<S> {
+        let mut table = BTreeMap::new();
+        self.destination.register(&mut table);
+        path_stack_layout(
+            self.root,
+            self.path,
+            self.transition,
+            ErasedNavigationRoute::same_route,
+            move |route| route_page(&table, route),
+        )
+    }
+}
+
+impl<V, P, F, Tb> View for NavigationStack<V, P, F, Tb>
+where
+    Self: IntoNavigationStackLayout,
+{
+    /// The erased form, for code that expands views by hand.
+    fn body(self, env: &Environment) -> impl View {
+        let stack_env = TransitionKeyRegistry::scoped(env);
+        let mut layout = self.into_layout::<AnyView>();
+        layout.transition = layout.transition.resolve(&stack_env);
+        Native::new(layout)
+    }
+
+    /// Reaches the backend with every page built in the backend's child
+    /// slot.
+    fn dispatch<B: Backend>(self, backend: &mut B, env: &Environment, cx: B::Ctx) -> B::Output {
+        let stack_env = TransitionKeyRegistry::scoped(env);
+        let mut layout = self.into_layout::<B::Slot>();
+        layout.transition = layout.transition.resolve(&stack_env);
+        backend.native(layout, &stack_env, cx)
+    }
+}
 
 /// Projects a new path snapshot onto the backend stack as one transaction.
 ///
 /// `same` decides route identity — plain equality for a typed path, type-and-value
 /// equality for a heterogeneous one — and `build` turns a surviving route into its
-/// destination builder.
-fn reconcile_navigation_path<R: Clone + 'static>(
+/// page.
+fn reconcile_navigation_path<R: Clone + 'static, S: ChildSlot>(
     receiver: &NavigationController,
     current_path: &mut Vec<R>,
     next_path: Vec<R>,
     same: &impl Fn(&R, &R) -> bool,
-    build: &impl Fn(&R) -> AnyViewBuilder<NavigationView>,
+    build: &impl Fn(&R) -> NavigationPage<S>,
 ) {
     let shared_prefix = shared_prefix_len(current_path, &next_path, same);
     let inserted = next_path.iter().skip(shared_prefix).map(build).collect();
@@ -1354,11 +2361,11 @@ fn reconcile_navigation_path<R: Clone + 'static>(
 
 /// Subscribes a controller to a path, reconciling every snapshot into one
 /// transaction.
-fn subscribe_navigation_path<R: Clone + 'static>(
+fn subscribe_navigation_path<R: Clone + 'static, S: ChildSlot>(
     path: &NavigationPath<R>,
     receiver: &NavigationController,
     same: impl Fn(&R, &R) -> bool + 'static,
-    build: impl Fn(&R) -> AnyViewBuilder<NavigationView> + 'static,
+    build: impl Fn(&R) -> NavigationPage<S> + 'static,
 ) -> impl nami::watcher::WatcherGuard {
     let current_path = RefCell::new(Vec::new());
     // A path write issued while a reconcile still runs lands here
@@ -1380,100 +2387,78 @@ fn subscribe_navigation_path<R: Clone + 'static>(
     // Subscribing delivers nothing: the path's current routes are the
     // controller's starting stack.
     reconcile(path.snapshot());
-    path.watch(move |next_path| reconcile(next_path))
+    nami::Signal::watch(path, move |context| reconcile(context.into_value()))
 }
 
-/// Shared body of every path-backed stack: publish the `Navigator`, install the
-/// pop handler, and keep the path subscription alive on the controller so it
-/// outlives the root view.
-fn path_stack_body<R: Clone + 'static>(
+/// The layout of every path-backed stack: once attached, it publishes the
+/// `Navigator`, installs the pop handler, and keeps the path subscription
+/// alive on the controller so it outlives the root page.
+fn path_stack_layout<V, Tb, R, S>(
+    root: NavigationView<V, Tb>,
     path: NavigationPath<R>,
-    root: AnyView,
     transition: AnyNavigationTransition,
     same: impl Fn(&R, &R) -> bool + 'static,
-    build: impl Fn(&R) -> AnyViewBuilder<NavigationView> + 'static,
-) -> NavigationStack<(), ()> {
+    build: impl Fn(&R) -> NavigationPage<S> + 'static,
+) -> NavigationStackLayout<S>
+where
+    V: View,
+    Tb: NavigationToolbarItems,
+    R: Clone + 'static,
+    S: ChildSlot,
+{
     let navigator = Navigator(path.clone());
-    NavigationStack::new_deferred(use_env(
-        move |(receiver, mut local_env): (NavigationController, Environment)| {
-            local_env.insert(State(navigator.clone()));
-            receiver.retain_environment(local_env.clone());
+    NavigationStackLayout {
+        root: NavigationPage::new(move || root),
+        attach: Some(Box::new(move |receiver, env| {
+            env.insert(State(navigator));
+            receiver.retain_environment(env.clone());
             receiver.install_path_pop_handler({
                 let path = path.clone();
                 move |count| path.pop_n(count)
             });
-            let guard = subscribe_navigation_path(&path, &receiver, same, build);
-
+            let guard = subscribe_navigation_path(&path, receiver, same, build);
             receiver.retain(Retain::new(guard));
-            Metadata::new(root, local_env)
-        },
-    ))
-    .transition(transition)
+        })),
+        transition,
+    }
 }
 
-impl<T, F> View for NavigationStack<NavigationPath<T>, F>
+impl<L, Content, V, Tb> View for NavigationLink<L, Content>
 where
-    T: 'static + Clone + PartialEq,
-    F: 'static + Fn(T) -> NavigationView,
+    L: LabelKind,
+    Content: ViewBuilder<Output = NavigationView<V, Tb>>,
+    V: View,
+    Tb: NavigationToolbarItems,
 {
-    fn body(self, _env: &Environment) -> impl View {
-        let destination = Rc::new(self.destination);
-        path_stack_body(
-            self.path,
-            self.root,
-            self.transition,
-            |left, right| left == right,
-            move |route| {
-                let destination = Rc::clone(&destination);
-                let route = route.clone();
-                AnyViewBuilder::new(move || destination(route.clone()))
-            },
-        )
+    /// The erased form, for code that expands views by hand: the link pushes
+    /// its destination erased.
+    fn body(self, env: &Environment) -> impl View {
+        self.link::<AnyView>(env)
     }
 
-    /// Resolves through `path_stack_body` to a `NavigationStack<(), ()>` leaf,
-    /// which fills both axes.
-    fn stretch_axis(&self) -> StretchAxis {
-        StretchAxis::Both
+    /// Reaches the backend as a link pushing its destination in the
+    /// backend's child slot.
+    fn dispatch<B: Backend>(self, backend: &mut B, env: &Environment, cx: B::Ctx) -> B::Output {
+        self.link::<B::Slot>(env).dispatch(backend, env, cx)
     }
 }
 
-impl View for NavigationStack<NavigationPath<ErasedNavigationRoute>, HeterogeneousDestinations> {
-    fn body(self, _env: &Environment) -> impl View {
-        let destinations = Rc::new(self.destination);
-        path_stack_body(
-            self.path,
-            self.root,
-            self.transition,
-            ErasedNavigationRoute::same_route,
-            move |route| {
-                let destinations = Rc::clone(&destinations);
-                let route = route.clone();
-                AnyViewBuilder::new(move || destinations.build(&route))
-            },
-        )
-    }
-
-    /// Resolves through `path_stack_body` to a `NavigationStack<(), ()>` leaf,
-    /// which fills both axes.
-    fn stretch_axis(&self) -> StretchAxis {
-        StretchAxis::Both
-    }
-}
-
-impl<Label, Content> View for NavigationLink<Label, Content>
+impl<L, Content, V, Tb> NavigationLink<L, Content>
 where
-    Label: IntoLabel + 'static,
-    Content: ViewBuilder<Output = NavigationView>,
+    L: LabelKind,
+    Content: ViewBuilder<Output = NavigationView<V, Tb>>,
+    V: View,
+    Tb: NavigationToolbarItems,
 {
-    fn body(self, env: &waterui_core::Environment) -> impl View {
+    /// The link as a button pushing its destination built in the slot `S`.
+    fn link<S: ChildSlot>(self, env: &Environment) -> impl View + use<L, Content, V, Tb, S> {
         debug_assert!(
-            env.get::<NavigationController>().is_some(),
+            env.get::<State<NavigationController>>().is_some(),
             "NavigationLink used outside of a navigation context"
         );
 
-        let destination = AnyViewBuilder::new(self.content);
-        IgnorableMetadata::new(
+        let destination = Rc::new(self.content);
+        Metadata::new(
             button(self.label)
                 // A navigation link carries no chrome of its own. It is a button
                 // semantically — it is activated, and reads as one to assistive
@@ -1484,16 +2469,17 @@ where
                 // have.
                 .style(ButtonStyle::Plain)
                 .action(move |receiver: NavigationController| {
-                    receiver.push_builder(destination.clone());
+                    let destination = Rc::clone(&destination);
+                    receiver.push(NavigationPage::<S>::new(move || destination.build()));
                 }),
             NavigationLinkHint,
         )
     }
 }
 
-impl<Label, T> View for NavigationValueLink<Label, T>
+impl<L, T> View for NavigationValueLink<L, T>
 where
-    Label: IntoLabel + 'static,
+    L: LabelKind,
     T: 'static + Clone + PartialEq,
 {
     fn body(self, env: &waterui_core::Environment) -> impl View {
@@ -1501,38 +2487,54 @@ where
         // Plain for the same reason as `NavigationLink` above: the link is a
         // button in behaviour, not in chrome.
         let link = if let Ok(navigator) = Navigator::<T>::extract(env) {
-            AnyView::new(
+            OneOf3::A(
                 button(self.label)
                     .style(ButtonStyle::Plain)
                     .action(move || navigator.push(value.clone())),
             )
         } else if let Ok(navigator) = Navigator::<ErasedNavigationRoute>::extract(env) {
-            AnyView::new(
+            OneOf3::B(
                 button(self.label)
                     .style(ButtonStyle::Plain)
                     .action(move || navigator.push(value.clone())),
             )
         } else {
-            panic!("NavigationLink::value used outside of a compatible path-backed stack")
+            contract_violation!(
+                "NavigationLink::value used outside of a compatible path-backed stack; the link does nothing when activated"
+            );
+            OneOf3::C(button(self.label).style(ButtonStyle::Plain).action(|| {}))
         };
-        IgnorableMetadata::new(link, NavigationLinkHint)
+        Metadata::new(link, NavigationLinkHint)
     }
 }
 
-impl NavigationView {
+impl<S> ResolvedNavigationView<S> {
     /// Resolves environment-dependent native fields without snapshotting signals.
+    ///
+    /// A backend resolves a navigation view against the environment it
+    /// realizes it in before reading its bar, whether the view arrived as a
+    /// view or as a page a stack built. Resolving again is harmless.
     #[doc(hidden)]
     pub fn resolve_native_fields(&mut self, env: &Environment) {
-        if let Some(search) = &mut self.bar.search {
+        if let Some(title) = self.bar.title.take() {
+            self.bar.title = Some(Text::from(title.resolve(env)));
+        }
+
+        if let Some(subtitle) = self.bar.subtitle.take() {
+            self.bar.subtitle = Some(Text::from(subtitle.resolve(env)));
+        }
+
+        if let Some(search) = &mut self.bar.search
+            && let Some(prompt) = search.prompt().cloned()
+        {
             search.set_prompt(waterui_text::Text::computed(
-                search.prompt().resolve(env).into_content(),
+                prompt.resolve(env).into_content(),
             ));
         }
 
         // A toolbar item's name crosses the boundary as resolved content, so it
         // has to stop depending on the environment here — `Text::content` panics
-        // on an environment-dependent text, and the FFI layer has no environment
-        // to resolve one against.
+        // on an environment-dependent text.
         for item in &mut self.bar.toolbar.items {
             if let Some(title) = item.title.take() {
                 item.title = Some(Text::computed(title.resolve(env).into_content()));
@@ -1545,52 +2547,61 @@ impl NavigationView {
                 color.clone().map(move |color| color.resolve(&resolved_env)),
             )));
         }
-    }
 
+        if let Some(transition) = self.transition.take() {
+            self.transition = Some(transition.resolve(env));
+        }
+    }
+}
+
+impl<C> NavigationView<C, ()> {
     /// Creates a new navigation view.
     ///
     /// # Arguments
     ///
     /// * `title` - The semantic title to display in the navigation bar
     /// * `content` - The content view to display
-    pub fn new(title: impl IntoText, content: impl View) -> Self {
+    pub fn new(title: impl IntoText, content: C) -> Self
+    where
+        C: View,
+    {
         let bar = Bar {
-            title: AnyView::new(title.into_text()),
+            title: Some(title.into_text()),
             ..Default::default()
         };
 
         Self {
             bar,
-            content: AnyView::new(content),
+            content,
             state: NavigationDestinationState::default(),
             transition: Option::None,
         }
     }
+}
 
-    /// Sets how this destination arrives, overriding its stack's transition.
+impl<C, T> NavigationView<C, T> {
+    /// Sets how this destination arrives and leaves, overriding its stack's
+    /// transition without shadowing `ViewExt::transition`.
     ///
-    /// A `.transition(...)` on the content root is the other way a destination
-    /// declares its arrival — its insertion on push, its removal on pop. A
-    /// destination declares one or the other, not both; see
-    /// [`NavigationStack::transition`] for the precedence.
-    ///
-    /// A stack-wide transition cannot name a matched pair, because the pair
-    /// differs per destination — a gallery's tile and the page it opens share an
-    /// identity the next tile does not:
+    /// Accepts any [`NavigationTransition`] (`navigation_transition::{automatic,
+    /// fade, zoom, none, pair}`), any core `Transition` (such as
+    /// `PropertyTransition::opacity()`), a `TransitionSpec`, or a
+    /// [`NavigationTransitionPair`].
     ///
     /// ```rust
     /// use waterui::navigation::{NavigationView, navigation_transition};
     /// use waterui::prelude::*;
-    /// use waterui_core::id::Id;
     ///
-    /// # fn photo_id(index: i32) -> Id { Id::try_from(index + 1).expect("non-zero") }
-    /// fn photo_page(index: i32) -> NavigationView {
+    /// #[derive(Hash, PartialEq, Eq)]
+    /// struct PhotoId(i32);
+    ///
+    /// fn photo_page(index: i32) -> NavigationView<impl View> {
     ///     NavigationView::new("Photo", text!("photo {index}"))
-    ///         .transition(navigation_transition::zoom(photo_id(index)))
+    ///         .page_transition(navigation_transition::zoom(PhotoId(index)))
     /// }
     /// ```
-    pub fn transition(mut self, transition: impl NavigationTransition) -> Self {
-        self.transition = Some(AnyNavigationTransition::new(transition));
+    pub fn page_transition<M>(mut self, transition: impl IntoNavigationTransition<M>) -> Self {
+        self.transition = Some(transition.into_navigation_transition());
         self
     }
 
@@ -1604,7 +2615,7 @@ impl NavigationView {
     ///
     /// ```rust,ignore
     /// some_view
-    ///     .title("Settings")
+    ///     .navigation_title("Settings")
     ///     .navigation_title_display_mode(NavigationTitleDisplayMode::Large)
     /// ```
     pub const fn navigation_title_display_mode(mut self, mode: NavigationTitleDisplayMode) -> Self {
@@ -1624,39 +2635,102 @@ impl NavigationView {
 
     /// Sets the semantic navigation subtitle.
     pub fn navigation_subtitle(mut self, subtitle: impl IntoText) -> Self {
-        self.bar.subtitle = AnyView::new(subtitle.into_text());
+        self.bar.subtitle = Some(subtitle.into_text());
         self
     }
 
     /// Installs semantic native toolbar content.
-    pub fn navigation_toolbar(mut self, toolbar: NavigationToolbar) -> Self {
-        self.bar.toolbar = toolbar;
-        self
+    pub fn navigation_toolbar<Items: NavigationToolbarItems>(
+        self,
+        toolbar: NavigationToolbar<Items>,
+    ) -> NavigationView<C, T::WithToolbar<Items>>
+    where
+        T: NavigationToolbarItems,
+    {
+        self.map_toolbar(|existing| existing.with_toolbar(toolbar.items))
     }
 
     /// Controls native navigation bar visibility (`true` means visible).
-    pub fn navigation_bar_visibility(mut self, visible: impl IntoSignal<bool> + 'static) -> Self {
+    pub fn navigation_bar_visibility(mut self, visible: impl IntoSignal<bool>) -> Self {
         self.bar.hidden = visible.into_signal().map(|visible| !visible).computed();
         self
     }
 
     /// Installs a navigation-scoped search field in the bar chrome.
-    pub fn searchable(mut self, text: &Binding<Str>, prompt: impl IntoText) -> Self {
-        self.bar.search = Some(NavigationSearch::new(text, prompt));
+    pub fn searchable(mut self, text: &Binding<Str>) -> Self {
+        self.bar.search = Some(NavigationSearch::new(text));
         self
+    }
+
+    /// Sets the prompt displayed when the search field is empty.
+    pub fn search_prompt(mut self, prompt: impl IntoText) -> Self {
+        let Some(search) = self.bar.search.as_mut() else {
+            contract_violation!(
+                "NavigationView::search_prompt requires calling .searchable(&query) first"
+            );
+            return self;
+        };
+        search.set_prompt(prompt);
+        self
+    }
+
+    /// Binds whether the navigation search field is active.
+    ///
+    /// Writing `false` dismisses an active search field, and native search
+    /// activation/dismissal updates the binding.
+    pub fn search_active(mut self, active: &Binding<bool>) -> Self {
+        let Some(search) = self.bar.search.as_mut() else {
+            contract_violation!(
+                "NavigationView::search_active requires calling .searchable(&query) first"
+            );
+            return self;
+        };
+        search.set_active(active);
+        self
+    }
+
+    /// Runs `action` when the user submits the navigation search query.
+    pub fn on_search_submit<Args>(mut self, action: impl Handler<Args, ()>) -> Self {
+        let Some(search) = self.bar.search.as_mut() else {
+            contract_violation!(
+                "NavigationView::on_search_submit requires calling .searchable(&query) first"
+            );
+            return self;
+        };
+        search.set_on_submit(action);
+        self
+    }
+
+    /// Attaches a suggestions view shown while the navigation search field is active.
+    pub fn search_suggestions<F: ViewBuilder + 'static>(
+        self,
+        suggestions: F,
+    ) -> NavigationView<C, WithSearchSuggestions<T, F>>
+    where
+        T: NavigationToolbarItems,
+    {
+        if self.bar.search.is_none() {
+            contract_violation!(
+                "NavigationView::search_suggestions requires calling .searchable(&query) first"
+            );
+        }
+        self.map_toolbar(|toolbar| WithSearchSuggestions {
+            toolbar,
+            suggestions,
+        })
     }
 
     /// Overrides the platform navigation bar surface color.
     ///
     /// Without this modifier, each backend uses the surrounding `Surface`
     /// theme token and its native material treatment.
-    pub fn navigation_bar_color(mut self, color: impl IntoSignal<Color> + 'static) -> Self {
+    pub fn navigation_bar_color(mut self, color: impl IntoSignal<Color>) -> Self {
         self.bar.color = Some(BarColor::Unresolved(color.into_signal().computed()));
         self
     }
 
     /// Controls whether user and system initiated pop may begin.
-    pub fn navigation_pop_enabled(mut self, enabled: impl IntoSignal<bool> + 'static) -> Self {
+    pub fn navigation_pop_enabled(mut self, enabled: impl IntoSignal<bool>) -> Self {
         self.state.pop_enabled = enabled.into_signal().computed();
         self
     }
@@ -1684,6 +2758,25 @@ impl NavigationView {
         self.state.pop = Some(boxed_action(handler));
         self
     }
+
+    /// Maps the destination's toolbar type, preserving its bar chrome, content,
+    /// and lifecycle state.
+    pub fn map_toolbar<U>(self, f: impl FnOnce(T) -> U) -> NavigationView<C, U> {
+        NavigationView {
+            bar: Bar {
+                title: self.bar.title,
+                subtitle: self.bar.subtitle,
+                toolbar: f(self.bar.toolbar),
+                search: self.bar.search,
+                color: self.bar.color,
+                hidden: self.bar.hidden,
+                display_mode: self.bar.display_mode,
+            },
+            content: self.content,
+            state: self.state,
+            transition: self.transition,
+        }
+    }
 }
 
 /// Translation key for the back affordance every navigation backend draws.
@@ -1694,7 +2787,8 @@ pub const NAVIGATION_BACK_LABEL_KEY: &str = "waterui.navigation.back";
 /// Backends must render and speak this rather than a string of their own, so a
 /// single catalog entry translates the back button on every platform at once.
 #[must_use]
-pub fn navigation_back_label() -> waterui_controls::label::Label {
+pub fn navigation_back_label() -> waterui_controls::label::Label<waterui_controls::label::TitleLabel>
+{
     waterui_text::Text::localized_or(NAVIGATION_BACK_LABEL_KEY, "Back").into_label()
 }
 
@@ -1704,7 +2798,7 @@ pub fn navigation_back_label() -> waterui_controls::label::Label {
 ///
 /// * `title` - The semantic title to display in the navigation bar
 /// * `view` - The content view to display
-pub fn navigation(title: impl IntoText, view: impl View) -> NavigationView {
+pub fn navigation<V: View>(title: impl IntoText, view: V) -> NavigationView<V> {
     NavigationView::new(title, view)
 }
 
@@ -1722,26 +2816,137 @@ mod tests {
     use core::cell::{Cell, RefCell};
 
     use super::{
-        CustomNavigationController, NavigationController, NavigationLink, NavigationPath,
-        NavigationTransaction, NavigationView, Navigator, shared_prefix_len,
+        Bar, CustomNavigationController, IntoNavigationStackLayout, NavigationController,
+        NavigationLink, NavigationPage, NavigationPath, NavigationStack,
+        NavigationTitleDisplayMode, NavigationTransaction, NavigationValueLink, NavigationView,
+        Navigator, ResolvedNavigationView, navigation_transition, shared_prefix_len,
         subscribe_navigation_path,
     };
+    use nami::Signal as _;
     use waterui_core::{
-        Environment, Metadata,
+        AnyView, Environment, Metadata, View,
+        backend::ChildSlot,
         extract::{Extractor, State},
-        handler::AnyViewBuilder,
     };
 
     #[expect(
         clippy::trivially_copy_pass_by_ref,
         reason = "the signature is fixed by the destination-builder closure the reconciler takes"
     )]
-    fn route_destination(_route: &u8) -> AnyViewBuilder<NavigationView> {
-        AnyViewBuilder::new(|| NavigationView::new("Route", ()))
+    fn route_destination(_route: &u8) -> NavigationPage<AnyView> {
+        NavigationPage::new(|| NavigationView::new("Route", ()))
+    }
+
+    /// A page of `title`, erased.
+    fn page(title: &'static str) -> NavigationPage<AnyView> {
+        NavigationPage::new(move || NavigationView::new(title, ()))
     }
 
     fn equal<T: PartialEq>(left: &T, right: &T) -> bool {
         left == right
+    }
+
+    #[test]
+    fn navigation_view_typed_constructors_and_accessors() {
+        let mut view = NavigationView::with_bar(Bar::<()>::default(), 42_u32)
+            .navigation_title_display_mode(NavigationTitleDisplayMode::Inline)
+            .page_transition(navigation_transition::fade());
+
+        assert_eq!(view.bar().display_mode, NavigationTitleDisplayMode::Inline);
+        assert_eq!(*view.content(), 42);
+        *view.content_mut() = 99;
+        assert_eq!(*view.content(), 99);
+        assert!(view.transition().is_some());
+        assert!(view.state().pop_enabled().snapshot());
+
+        let state = view.take_state();
+        assert!(state.pop_enabled().snapshot());
+        assert!(view.take_transition().is_some());
+        assert!(view.transition().is_none());
+
+        view.bar_mut().display_mode = NavigationTitleDisplayMode::Large;
+        let (content, without_content) = view.split_content();
+        assert_eq!(content, 99);
+        assert_eq!(
+            without_content.into_bar().display_mode,
+            NavigationTitleDisplayMode::Large
+        );
+
+        let rebuilt = NavigationView::with_bar(Bar::<()>::default(), "body");
+        assert_eq!(rebuilt.into_content(), "body");
+    }
+
+    /// A stack's root page builds in the environment it resolves in.
+    #[test]
+    fn a_stack_root_resolves_in_its_environment() {
+        let mut env = Environment::new();
+        env.insert(BaseMarker);
+        let root = NavigationStack::new(NavigationView::new("Root", ()))
+            .into_layout::<AnyView>()
+            .resolve(&env);
+        let content = root
+            .content
+            .downcast::<Metadata<Environment, ()>>()
+            .expect("the root's content keeps its type, scoped to the stack's environment");
+        assert!(content.value.get::<BaseMarker>().is_some());
+    }
+
+    /// A child slot of a backend other than the receiver's.
+    struct OtherSlot;
+
+    impl ChildSlot for OtherSlot {
+        fn from_view<V: View>(_view: V) -> Self {
+            Self
+        }
+    }
+
+    /// Takes pages in [`OtherSlot`] and counts them.
+    struct OtherSlotController {
+        pushes: Rc<Cell<usize>>,
+    }
+
+    impl CustomNavigationController for OtherSlotController {
+        type Slot = OtherSlot;
+
+        fn apply(&mut self, transaction: NavigationTransaction<OtherSlot>) {
+            for page in transaction.inserted {
+                let _: OtherSlot = page.build().content;
+                self.pushes.set(self.pushes.get() + 1);
+            }
+        }
+    }
+
+    /// A receiver takes pages in its own slot, and erased ones converted
+    /// into it.
+    #[test]
+    fn a_receiver_takes_its_own_slot_and_erased_pages() {
+        let pushes = Rc::new(Cell::new(0));
+        let controller = NavigationController::new(OtherSlotController {
+            pushes: Rc::clone(&pushes),
+        });
+        controller.push(NavigationPage::<OtherSlot>::new(|| {
+            NavigationView::new("Typed", ())
+        }));
+        controller.push(page("Erased"));
+        assert_eq!(pushes.get(), 2);
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "was pushed onto a stack realized by another backend")
+    )]
+    fn a_page_in_another_backends_slot_is_not_pushed() {
+        let pushes = Rc::new(Cell::new(0));
+        let controller = NavigationController::new(CountingNavigationController {
+            pushes: Rc::clone(&pushes),
+            pops: Rc::new(Cell::new(0)),
+        });
+        controller.push(NavigationPage::<OtherSlot>::new(|| {
+            NavigationView::new("Foreign", ())
+        }));
+        // Release outcome: nothing is pushed.
+        assert_eq!(pushes.get(), 0);
     }
 
     #[test]
@@ -1771,11 +2976,61 @@ mod tests {
     }
 
     impl CustomNavigationController for CountingNavigationController {
-        fn apply(&mut self, transaction: NavigationTransaction) {
+        type Slot = AnyView;
+
+        fn apply(&mut self, transaction: NavigationTransaction<AnyView>) {
             self.pushes
                 .set(self.pushes.get() + transaction.inserted.len());
             self.pops.set(self.pops.get() + transaction.removed);
         }
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "navigation pop count must be non-zero")
+    )]
+    fn a_zero_pop_request_pops_nothing() {
+        let pushes = Rc::new(Cell::new(0));
+        let pops = Rc::new(Cell::new(0));
+        let controller = NavigationController::new(CountingNavigationController {
+            pushes: Rc::clone(&pushes),
+            pops: Rc::clone(&pops),
+        });
+        controller.push(page("One"));
+
+        // Release outcome: the request is ignored.
+        controller.request_pop(0);
+
+        assert_eq!(pops.get(), 0);
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(
+            expected = "a navigation controller cannot drive more than one explicit path"
+        )
+    )]
+    fn a_second_path_handler_replaces_the_first() {
+        let controller = NavigationController::new(CountingNavigationController {
+            pushes: Rc::new(Cell::new(0)),
+            pops: Rc::new(Cell::new(0)),
+        });
+        let first = Rc::new(Cell::new(0));
+        let second = Rc::new(Cell::new(0));
+        controller.install_path_pop_handler({
+            let first = Rc::clone(&first);
+            move |count| first.set(first.get() + count)
+        });
+        controller.install_path_pop_handler({
+            let second = Rc::clone(&second);
+            move |count| second.set(second.get() + count)
+        });
+
+        controller.path_pop_handler()(1);
+
+        assert_eq!((first.get(), second.get()), (0, 1));
     }
 
     #[test]
@@ -1811,7 +3066,7 @@ mod tests {
         });
         let _guard = subscribe_navigation_path(&path, &controller, equal, route_destination);
 
-        controller.push_builder(AnyViewBuilder::new(|| NavigationView::new("Link", ())));
+        controller.push(page("Link"));
         controller.request_pop(1);
         assert_eq!(
             path.snapshot(),
@@ -1838,7 +3093,7 @@ mod tests {
         });
         let _guard = subscribe_navigation_path(&path, &controller, equal, route_destination);
 
-        controller.push_builder(AnyViewBuilder::new(|| NavigationView::new("Link", ())));
+        controller.push(page("Link"));
         pops.set(0);
         path.replace([2_u8]);
 
@@ -1858,7 +3113,9 @@ mod tests {
     }
 
     impl CustomNavigationController for PathWritingNavigationController {
-        fn apply(&mut self, transaction: NavigationTransaction) {
+        type Slot = AnyView;
+
+        fn apply(&mut self, transaction: NavigationTransaction<AnyView>) {
             assert!(
                 !self.inside.replace(true),
                 "the receiver must not run re-entrantly"
@@ -1918,7 +3175,9 @@ mod tests {
     }
 
     impl CustomNavigationController for CommittingNavigationController {
-        fn apply(&mut self, transaction: NavigationTransaction) {
+        type Slot = AnyView;
+
+        fn apply(&mut self, transaction: NavigationTransaction<AnyView>) {
             assert!(
                 !self.inside.replace(true),
                 "the receiver must not run re-entrantly"
@@ -1929,7 +3188,7 @@ mod tests {
                     .borrow()
                     .as_ref()
                     .expect("the test installs the controller")
-                    .push_builder(AnyViewBuilder::new(|| NavigationView::new("Nested", ())));
+                    .push(page("Nested"));
             }
             self.inside.set(false);
         }
@@ -1949,7 +3208,7 @@ mod tests {
         });
         *slot.borrow_mut() = Some(controller.clone());
 
-        controller.push_builder(AnyViewBuilder::new(|| NavigationView::new("Outer", ())));
+        controller.push(page("Outer"));
 
         assert_eq!(&*ids.borrow(), &[1, 2]);
     }
@@ -1989,8 +3248,8 @@ mod tests {
             pops: Rc::new(Cell::new(0)),
         });
 
-        controller.push_builder(AnyViewBuilder::new(|| NavigationView::new("One", ())));
-        controller.push_builder(AnyViewBuilder::new(|| NavigationView::new("Two", ())));
+        controller.push(page("One"));
+        controller.push(page("Two"));
 
         assert!(!controller.transition_completed(1));
         assert!(controller.transition_cancelled(2));
@@ -2005,11 +3264,13 @@ mod tests {
     struct BaseMarker;
 
     struct RecordingNavigationController {
-        pushed: Rc<RefCell<Option<NavigationView>>>,
+        pushed: Rc<RefCell<Option<ResolvedNavigationView<AnyView>>>>,
     }
 
     impl CustomNavigationController for RecordingNavigationController {
-        fn apply(&mut self, transaction: NavigationTransaction) {
+        type Slot = AnyView;
+
+        fn apply(&mut self, transaction: NavigationTransaction<AnyView>) {
             let mut inserted = transaction.inserted;
             if let Some(content) = inserted.pop() {
                 *self.pushed.borrow_mut() = Some(content.build());
@@ -2030,7 +3291,7 @@ mod tests {
         retained_env.insert(State(Navigator(NavigationPath::<TestRoute>::new())));
         controller.retain_environment(retained_env);
 
-        controller.push_builder(AnyViewBuilder::new(|| {
+        controller.push(NavigationPage::<AnyView>::new(|| {
             NavigationView::new(
                 "First",
                 NavigationLink::value("Open Second", TestRoute::Second),
@@ -2043,10 +3304,47 @@ mod tests {
             .expect("pushed navigation view should be recorded");
         let metadata = nav_view
             .content
-            .downcast::<Metadata<Environment>>()
+            .downcast::<Metadata<
+                Environment,
+                NavigationValueLink<waterui_controls::TitleLabel, TestRoute>,
+            >>()
             .expect("pushed content should carry retained navigation environment");
 
         assert!(metadata.value.get::<BaseMarker>().is_some());
         assert!(Navigator::<TestRoute>::extract(&metadata.value).is_ok());
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn restorable_destination_registers_explicit_key_for_stack_restoration() {
+        use alloc::format;
+        use serde::de::DeserializeSeed as _;
+        use serde_json::{Deserializer as JsonDeserializer, to_string};
+
+        let path = NavigationPath::heterogeneous();
+        let _stack = NavigationStack::with_path(path.clone(), NavigationView::new("Home", ()))
+            .restorable_destination("project", |id: u32| {
+                NavigationView::new("Project", format!("Project {id}"))
+            });
+
+        path.push(9_u32);
+        let encoded = to_string(&path).expect("restorable destination must serialize");
+        assert_eq!(encoded, r#"[["project",9]]"#);
+
+        let restored = NavigationPath::heterogeneous();
+        let _restored_stack =
+            NavigationStack::with_path(restored.clone(), NavigationView::new("Home", ()))
+                .restorable_destination("project", |id: u32| {
+                    NavigationView::new("Project", format!("Project {id}"))
+                });
+        let mut deserializer = JsonDeserializer::from_str(&encoded);
+        restored
+            .restoration()
+            .deserialize(&mut deserializer)
+            .expect("restorable destination must deserialize");
+
+        let routes = restored.snapshot();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].downcast_ref::<u32>(), Some(&9));
     }
 }

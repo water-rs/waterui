@@ -1,6 +1,6 @@
 //! `text(&name)`: a borrowed `&String` is not `IntoText`; text positions take
-//! `&'static str`, `String`, `Str`, `StyledStr`, `Text`, or a `Binding` /
-//! `Computed` signal.
+//! `&'static str`, `String`, `Str`, `StyledStr`, `Text`, or any reactive
+//! `Signal` whose output converts into `Text`.
 
 use waterui::prelude::*;
 

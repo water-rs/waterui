@@ -1,18 +1,24 @@
+use core::time::Duration;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use waterui_core::gesture::{GestureObserver, LongPressGesture};
-use waterui_core::handler::{BoxedEventAction, EventHandler, boxed_event_handler};
-use waterui_core::{
-    AnyView, Binding, Computed, Dynamic, Environment, Metadata, SerialDispatch, Signal, SignalExt,
-    View, layout::StretchAxis, reactive::signal::IntoComputed,
+use waterui_accessibility::{AccessibilityHidden, AccessibilityRole, default_role};
+use waterui_core::handler::{
+    BoxedEventAction, EventHandler, ReportExtraction, boxed_event_handler,
 };
+use waterui_core::{
+    Binding, Computed, Dynamic, Environment, Metadata, OneOf2, Signal, SignalExt, View,
+    reactive::signal::IntoSignal,
+};
+use waterui_image::ContentMode;
+use waterui_interaction::gesture::{GestureObserver, LongPressGesture};
 use waterui_layout::overlay;
+use waterui_watcher_set::SerialDispatch;
 
 use crate::{
     PlaybackSession, Playlist, Url,
     photo::Photo,
-    video::{Event as VideoEvent, Video},
+    video::{Video, VideoEvent},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -48,7 +54,7 @@ impl LivePhotoSource {
 /// one that never ran.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
-pub enum Event {
+pub enum LivePhotoEvent {
     /// A long press held past the activation duration started motion playback.
     MotionStarted,
     /// Motion playback reached the end of the video; the still photo is back.
@@ -63,9 +69,12 @@ pub enum Event {
 /// to every native FFI surface.
 pub struct LivePhoto {
     source: Computed<LivePhotoSource>,
-    activation_duration_ms: u32,
+    activation_duration: Duration,
     is_playing: Binding<bool>,
-    on_event: Option<BoxedEventAction<Event>>,
+    resizable: bool,
+    content_mode: Option<ContentMode>,
+    decorative: bool,
+    on_event: Option<BoxedEventAction<LivePhotoEvent>>,
 }
 
 impl core::fmt::Debug for LivePhoto {
@@ -73,8 +82,11 @@ impl core::fmt::Debug for LivePhoto {
         formatter
             .debug_struct("LivePhoto")
             .field("source", &self.source)
-            .field("activation_duration_ms", &self.activation_duration_ms)
+            .field("activation_duration", &self.activation_duration)
             .field("is_playing", &self.is_playing)
+            .field("resizable", &self.resizable)
+            .field("content_mode", &self.content_mode)
+            .field("decorative", &self.decorative)
             .finish_non_exhaustive()
     }
 }
@@ -90,11 +102,14 @@ impl LivePhotoSource {
 impl LivePhoto {
     /// Creates a new `LivePhoto` instance.
     #[must_use]
-    pub fn new(source: impl IntoComputed<LivePhotoSource>) -> Self {
+    pub fn new(source: impl IntoSignal<LivePhotoSource>) -> Self {
         Self {
             source: source.into_computed(),
-            activation_duration_ms: 250,
+            activation_duration: Duration::from_millis(250),
             is_playing: Binding::bool(false),
+            resizable: false,
+            content_mode: None,
+            decorative: false,
             on_event: None,
         }
     }
@@ -103,7 +118,7 @@ impl LivePhoto {
     #[must_use]
     pub fn on_event<H, A>(mut self, handler: H) -> Self
     where
-        H: EventHandler<Event, A, ()> + 'static,
+        H: EventHandler<LivePhotoEvent, A, ()> + 'static,
     {
         self.on_event = Some(boxed_event_handler(handler));
         self
@@ -111,8 +126,31 @@ impl LivePhoto {
 
     /// Sets the long-press duration required to activate motion playback.
     #[must_use]
-    pub const fn activation_duration_ms(mut self, activation_duration_ms: u32) -> Self {
-        self.activation_duration_ms = activation_duration_ms;
+    pub const fn activation_duration(mut self, activation_duration: Duration) -> Self {
+        self.activation_duration = activation_duration;
+        self
+    }
+
+    /// Allows the live photo to stretch to the bounds proposed by its parent.
+    #[must_use]
+    pub const fn resizable(mut self) -> Self {
+        self.resizable = true;
+        self
+    }
+
+    /// Preserves the live photo's aspect ratio inside the bounds the parent
+    /// proposes: [`ContentMode::Fit`] letterboxes, [`ContentMode::Fill`] covers
+    /// the bounds and crops the overflow.
+    #[must_use]
+    pub const fn content_mode(mut self, mode: ContentMode) -> Self {
+        self.content_mode = Some(mode);
+        self
+    }
+
+    /// Marks this live photo as purely decorative, omitting it from the accessibility tree.
+    #[must_use]
+    pub const fn decorative(mut self) -> Self {
+        self.decorative = true;
         self
     }
 }
@@ -120,8 +158,11 @@ impl LivePhoto {
 impl View for LivePhoto {
     fn body(self, env: &Environment) -> impl View {
         let source = self.source;
-        let activation_duration_ms = self.activation_duration_ms;
+        let activation_duration = self.activation_duration;
         let is_playing = self.is_playing;
+        let resizable = self.resizable;
+        let content_mode = self.content_mode;
+        let decorative = self.decorative;
         let motion_source = source.clone();
         let still_source = source.map(|source| source.image).computed();
         let playback_state = is_playing.clone();
@@ -129,34 +170,42 @@ impl View for LivePhoto {
         let report = LivePhotoReporter::new(self.on_event, env.clone());
         let report_on_press = report.clone();
         let motion = Dynamic::watch(is_playing, move |is_playing_now| {
-            if is_playing_now {
-                AnyView::new(live_photo_video(
+            is_playing_now.then(|| {
+                live_photo_video(
                     motion_source.snapshot(),
                     playback_state.clone(),
                     report.clone(),
-                ))
-            } else {
-                AnyView::new(())
-            }
+                    resizable,
+                    content_mode,
+                )
+            })
         });
 
-        Metadata::new(
-            overlay(Photo::new(still_source).resizable(), motion),
-            GestureObserver::new(LongPressGesture::new(activation_duration_ms), move || {
-                if !is_playing_on_press.snapshot() {
-                    is_playing_on_press.set(true);
-                    report_on_press.emit(Event::MotionStarted);
-                }
-            }),
-        )
-    }
+        let mut still = Photo::new(still_source).decorative();
+        if resizable {
+            still = still.resizable();
+        }
+        if let Some(mode) = content_mode {
+            still = still.content_mode(mode);
+        }
 
-    /// Resolves to `overlay(resizable still, motion)`; the overlay is
-    /// transparent to its base, so the axis is the resizable still photo's.
-    /// The `motion` child is a `Dynamic` and never stretches.
-    fn stretch_axis(&self) -> StretchAxis {
-        let still_source = self.source.clone().map(|source| source.image).computed();
-        Photo::new(still_source).resizable().stretch_axis()
+        let composed = Metadata::new(
+            overlay(still, motion),
+            GestureObserver::without_event(
+                LongPressGesture::new().minimum_duration(activation_duration),
+                move || {
+                    if !is_playing_on_press.snapshot() {
+                        is_playing_on_press.set(true);
+                        report_on_press.emit(LivePhotoEvent::MotionStarted);
+                    }
+                },
+            ),
+        );
+        if decorative {
+            OneOf2::A(Metadata::new(composed, AccessibilityHidden::new(true)))
+        } else {
+            OneOf2::B(default_role(env, composed, AccessibilityRole::Image))
+        }
     }
 }
 
@@ -171,15 +220,15 @@ struct LivePhotoReporter {
 }
 
 struct LivePhotoReporterInner {
-    handler: RefCell<Option<BoxedEventAction<Event>>>,
+    handler: RefCell<Option<BoxedEventAction<LivePhotoEvent>>>,
     /// Events emitted while the handler still runs; they are delivered after
     /// it returns, in order, rather than re-entering it.
-    events: SerialDispatch<Event>,
+    events: SerialDispatch<LivePhotoEvent>,
     env: Environment,
 }
 
 impl LivePhotoReporter {
-    fn new(handler: Option<BoxedEventAction<Event>>, env: Environment) -> Self {
+    fn new(handler: Option<BoxedEventAction<LivePhotoEvent>>, env: Environment) -> Self {
         Self {
             inner: Rc::new(LivePhotoReporterInner {
                 handler: RefCell::new(handler),
@@ -189,10 +238,10 @@ impl LivePhotoReporter {
         }
     }
 
-    fn emit(&self, event: Event) {
+    fn emit(&self, event: LivePhotoEvent) {
         self.inner.events.deliver(event, |event| {
             if let Some(handler) = self.inner.handler.borrow_mut().as_mut() {
-                handler(event, &self.inner.env);
+                handler(event, &self.inner.env).report_extraction();
             }
         });
     }
@@ -202,21 +251,30 @@ fn live_photo_video(
     source: LivePhotoSource,
     is_playing: Binding<bool>,
     report: LivePhotoReporter,
+    resizable: bool,
+    content_mode: Option<ContentMode>,
 ) -> Video {
     let session = PlaybackSession::new(Playlist::single(source.video)).autoplay();
     session.controller().muted().set(true);
-    Video::new(session).loops(false).on_event(move |event| {
+    let mut video = Video::new(session);
+    if resizable {
+        video = video.resizable();
+    }
+    if let Some(mode) = content_mode {
+        video = video.content_mode(mode);
+    }
+    video.on_event(move |event| {
         // Both outcomes put the still photo back, but they are not the same
         // thing: one played, the other never could. An observer that cannot
         // tell them apart reads a failure as a completed playback.
         match event {
             VideoEvent::Ended => {
                 is_playing.set(false);
-                report.emit(Event::MotionEnded);
+                report.emit(LivePhotoEvent::MotionEnded);
             }
             VideoEvent::Error { message } => {
                 is_playing.set(false);
-                report.emit(Event::MotionFailed(message));
+                report.emit(LivePhotoEvent::MotionFailed(message));
             }
             _ => {}
         }
@@ -239,20 +297,21 @@ mod tests {
         *reporter.inner.handler.borrow_mut() = Some(Box::new({
             let reporter = reporter.clone();
             let delivered = Rc::clone(&delivered);
-            move |event: Event, _env: &Environment| {
+            move |event: LivePhotoEvent, _env: &Environment| {
                 assert!(
                     !inside.replace(true),
                     "the handler must not run re-entrantly"
                 );
                 delivered.borrow_mut().push(format!("{event:?}"));
                 if !once.replace(true) {
-                    reporter.emit(Event::MotionEnded);
+                    reporter.emit(LivePhotoEvent::MotionEnded);
                 }
                 inside.set(false);
+                Ok(())
             }
         }));
 
-        reporter.emit(Event::MotionStarted);
+        reporter.emit(LivePhotoEvent::MotionStarted);
 
         assert_eq!(&*delivered.borrow(), &["MotionStarted", "MotionEnded"]);
     }

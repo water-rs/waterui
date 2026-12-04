@@ -1,17 +1,16 @@
-name: Setup Rust toolchain and cache
+name: Setup Rust toolchain and stow cache
 description: >
-  Installs the Rust toolchain and restores the Cargo cache: the
-  `dtolnay/rust-toolchain` + `Swatinem/rust-cache` pair that sixteen jobs
-  used to spell out by hand, in five different cache configurations. Every
-  input maps one to one onto a knob of the wrapped action it feeds, so a
-  call site reads exactly like the block it replaced. `cache: "false"`
-  covers the jobs that install the toolchain and nothing else.
+  Installs the Rust toolchain via `dtolnay/rust-toolchain` and wires
+  `water-rs/stow@main` (signed public prebuilt cache + GitHub Actions Cache
+  persistence for `~/.stow/local`, `$CARGO_HOME/git/{db,checkouts}`, and
+  bounded `~/.stow/local-crates-io`). Set `stow: "false"` for lanes that
+  deliberately measure uncached cold compile time or run metadata-only probes.
 
 inputs:
   toolchain:
     description: >
       Toolchain spec handed to dtolnay/rust-toolchain: a channel (`stable`,
-      `beta`, `nightly`) or a pin such as `nightly-2026-09-09`.
+      `beta`, `nightly`) or a version pin.
     required: false
     default: "stable"
   components:
@@ -22,34 +21,58 @@ inputs:
     description: Comma-separated target triples to install for the toolchain.
     required: false
     default: ""
+  stow:
+    description: >
+      Whether `water-rs/stow@main` installs and wires the `rustc`/`cc` cache
+      wrappers. `"false"` keeps plain Cargo with no compile wrapper or cache.
+    required: false
+    default: "true"
   cache:
     description: >
-      Whether Swatinem/rust-cache runs at all. "false" for jobs that only
-      need the toolchain itself.
+      Forwarded to `water-rs/stow@main`: persist `~/.stow/local` (with
+      `$CARGO_HOME/git/{db,checkouts}`) and `~/.stow/local-crates-io` in GitHub
+      Actions Cache.
     required: false
     default: "true"
   shared-key:
-    description: rust-cache `shared-key`; empty keeps its job-based key.
+    description: >
+      Forwarded to `water-rs/stow@main`: shared cache namespace across jobs on
+      the same OS and toolchain; empty keeps the job-scoped key.
     required: false
     default: ""
-  cache-targets:
-    description: rust-cache `cache-targets` — whether `target/` is cached.
+  key:
+    description: >
+      Forwarded to `water-rs/stow@main`: additional cache-key salt appended to
+      the job/shared key.
     required: false
-    default: "true"
-  cache-workspace-crates:
-    description: rust-cache `cache-workspace-crates`.
+    default: ""
+  workspaces:
+    description: >
+      Forwarded to `water-rs/stow@main`: newline-separated workspace
+      directories scanned for `Cargo.lock`, `[profile.*]`, and
+      `.cargo/config(.toml)`.
     required: false
-    default: "false"
+    default: "."
   save-if:
     description: >
-      rust-cache `save-if`. The caller's expression is already evaluated to
-      "true"/"false" by the time it arrives here.
+      Forwarded to `water-rs/stow@main`: `"true"` uploads updated local cache
+      tiers in the post step; `"false"` restores read-only.
     required: false
     default: "true"
-  cache-on-failure:
-    description: rust-cache `cache-on-failure`.
+  local-crates-io-max-bytes:
+    description: >
+      Forwarded to `water-rs/stow@main`: logical byte ceiling on
+      `~/.stow/local-crates-io` before archiving (`0` skips archiving it).
     required: false
-    default: "false"
+    default: "536870912"
+
+outputs:
+  local-cache-hit:
+    description: "`true` when `~/.stow/local` matched its exact primary key."
+    value: ${{ steps.stow.outputs.local-cache-hit || 'false' }}
+  local-crates-io-cache-hit:
+    description: "`true` when `~/.stow/local-crates-io` matched its exact primary key."
+    value: ${{ steps.stow.outputs.local-crates-io-cache-hit || 'false' }}
 
 runs:
   using: composite
@@ -59,14 +82,16 @@ runs:
         toolchain: ${{ inputs.toolchain }}
         components: ${{ inputs.components }}
         targets: ${{ inputs.targets }}
-    - uses: Swatinem/rust-cache@v2
-      if: inputs.cache == 'true'
+    - id: stow
+      if: inputs.stow == 'true'
+      uses: water-rs/stow@main
       with:
+        cache: ${{ inputs.cache }}
         shared-key: ${{ inputs.shared-key }}
-        cache-targets: ${{ inputs.cache-targets }}
-        cache-workspace-crates: ${{ inputs.cache-workspace-crates }}
+        key: ${{ inputs.key }}
+        workspaces: ${{ inputs.workspaces }}
         save-if: ${{ inputs.save-if }}
-        cache-on-failure: ${{ inputs.cache-on-failure }}
+        local-crates-io-max-bytes: ${{ inputs.local-crates-io-max-bytes }}
     # Start marker for `upload-cargo-timings`: reports older than it came
     # from a restored cache, not from this job. Written once per job, after
     # the cache restore.

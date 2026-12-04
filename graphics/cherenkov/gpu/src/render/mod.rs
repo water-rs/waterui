@@ -1,13 +1,20 @@
 //! The render thread: sole owner of GPU state.
 
+use cherenkov::FrameRate;
+use cherenkov::wgsl::content_module;
+use waterui_frame_rate::combine_all;
+
 mod bindings;
 mod bitmap;
 mod capabilities;
 mod colr;
 mod composite;
+#[cfg(all(test, unix, not(target_vendor = "apple")))]
+pub use composite::vulkan::TestOverride as VulkanTileOverride;
 pub mod composition;
 mod content_range;
 mod damage;
+pub mod damage_debug;
 pub mod diag;
 #[cfg(target_os = "linux")]
 pub mod dmabuf_export;
@@ -33,6 +40,7 @@ mod programs;
 mod projective;
 mod raster;
 mod reduce;
+mod resident;
 mod resolve;
 pub mod shaders;
 mod shadow;
@@ -48,6 +56,8 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
 
 use rustc_hash::{FxHashMap, FxHashSet};
+#[cfg(any(target_vendor = "apple", target_os = "android"))]
+use waterui_contract::contract_violation;
 use wgpu::util::DeviceExt;
 
 use crate::interop::ExternalFrame;
@@ -58,9 +68,9 @@ use crate::{
 use bitmap::BitmapKey;
 use cherenkov::{
     ContentOp, EngineError, FontData as EngineFontData, FontId, Frame, FrameId, FrameRedraw,
-    FrameStats, FrameTiming, ImageId, ImageUpload, LayerId, MemoryUsage, OffscreenFormat,
-    PassTiming, Pressure, ProducerId, Readback, RenderError, Renderer, ResourceError, ResourceId,
-    SurfaceError, SurfaceFrame, SurfaceId, SurfaceInfo, Visibility,
+    FrameStats, FrameTime, FrameTiming, ImageId, ImageUpload, LayerId, MemoryUsage,
+    OffscreenFormat, PassTiming, Pressure, ProducerId, Readback, RenderError, Renderer,
+    ResourceError, ResourceId, SurfaceError, SurfaceFrame, SurfaceId, SurfaceInfo, Visibility,
 };
 /// The export pool's platform type: the bounded dma-buf pool on Linux
 /// (#1687), an uninhabited stand-in elsewhere.
@@ -71,12 +81,12 @@ use lower::{
     BackdropGroupInfo, ContentData, Frame as LoweredFrame, GlyphContext, Lowered, Lowering,
     PipelineKind, ShaderVariant, Source, Target,
 };
-use shaders::backdrop_effect_text;
+use shaders::{backdrop_effect_text, content_effect_text};
 
 /// Stands in for the dma-buf export pool where dma-buf does not exist: no
 /// value exists, so no surface there has an export pool.
 #[cfg(not(target_os = "linux"))]
-enum ExportPool {}
+struct ExportPool(core::convert::Infallible);
 
 /// The pipeline bound for a pass range: engine pipelines and the external
 /// frame pipeline are mutually exclusive, so an engine range always rebinds
@@ -281,9 +291,24 @@ fn readback_pitch(format: wgpu::TextureFormat, width: u32) -> u32 {
 }
 
 /// The pixels of a mapped readback of a `size` surface stored in
-/// `format`, `pitch` bytes apart: f16 texels widen exactly, f32 texels
-/// are taken as stored.
+/// `format`, `pitch` bytes apart, in the linear working space: f16 texels
+/// widen exactly, f32 texels are taken as stored, and a surface storing
+/// sRGB-encoded values decodes from `storage`.
 fn decode_readback(
+    data: &[u8],
+    (format, storage): (wgpu::TextureFormat, cherenkov::BlendSpace),
+    (width, height): (u32, u32),
+    pitch: u32,
+) -> Vec<[f32; 4]> {
+    let mut pixels = decode_texels(data, format, (width, height), pitch);
+    if storage == cherenkov::BlendSpace::SrgbEncoded {
+        filtrate_core::space::from_srgb(&mut pixels);
+    }
+    pixels
+}
+
+/// The texels of a mapped readback, as stored.
+fn decode_texels(
     data: &[u8],
     format: wgpu::TextureFormat,
     (width, height): (u32, u32),
@@ -429,6 +454,10 @@ struct SurfaceState {
     /// Surface-level dependencies absent from the layer tree's stamps.
     plane_clear: cherenkov::WorkingColor,
     plane_size: (u32, u32),
+    /// The space the surface's parts store their pixels in — the latest
+    /// lowered frame's storage space, which every blit and readback of
+    /// a part decodes from.
+    storage_space: cherenkov::BlendSpace,
     /// Source observations and immutable captures for recorded planes.
     static_layers: FxHashMap<LayerId, planes::static_layer::Observation>,
     static_walk: Vec<(LayerId, kurbo::Affine)>,
@@ -438,10 +467,12 @@ struct SurfaceState {
     part_ranges: Vec<present::ColorRange>,
     #[cfg(target_os = "android")]
     part_damage: Vec<cherenkov::damage::Region>,
+    #[cfg(target_os = "android")]
+    part_painted: Vec<cherenkov::damage::Region>,
     /// Texture-target hand-off: each rendered texture goes to the host.
     textures: Option<std::sync::mpsc::Sender<wgpu::Texture>>,
     ranges: Option<std::sync::mpsc::Sender<present::ColorRange>>,
-    refresh: cherenkov::RefreshRange,
+    refresh: cherenkov::FrameRate,
     present_pending: bool,
     #[cfg(target_os = "android")]
     present_generation: u64,
@@ -609,7 +640,7 @@ impl SurfaceState {
         window: Option<present::WindowSurface>,
         textures: Option<std::sync::mpsc::Sender<wgpu::Texture>>,
         ranges: Option<std::sync::mpsc::Sender<present::ColorRange>>,
-        refresh: cherenkov::RefreshRange,
+        refresh: cherenkov::FrameRate,
         output: (wgpu::Texture, wgpu::TextureView),
         waker: cherenkov::CompletionWaker,
         promotes: bool,
@@ -623,6 +654,7 @@ impl SurfaceState {
             plane_resources: (0, 0, 0),
             plane_clear: cherenkov::WorkingColor::TRANSPARENT,
             plane_size: (0, 0),
+            storage_space: cherenkov::BlendSpace::Linear,
             static_layers: FxHashMap::default(),
             static_walk: Vec::new(),
             plan_dirty: false,
@@ -630,6 +662,8 @@ impl SurfaceState {
             part_ranges: Vec::new(),
             #[cfg(target_os = "android")]
             part_damage: Vec::new(),
+            #[cfg(target_os = "android")]
+            part_painted: Vec::new(),
             textures,
             ranges,
             refresh,
@@ -677,13 +711,14 @@ impl SurfaceState {
         }
     }
 
-    fn lowering_bytes(&self) -> u64 {
+    fn lowering_bytes(&self, shared: &mut projective::Memory) -> u64 {
         #[cfg(target_os = "android")]
-        let damage_bytes = (self.part_damage.capacity()
+        let damage_bytes = ((self.part_damage.capacity() + self.part_painted.capacity())
             * std::mem::size_of::<cherenkov::damage::Region>()) as u64
             + self
                 .part_damage
                 .iter()
+                .chain(self.part_painted.iter())
                 .map(|region| region.heap_bytes().0)
                 .sum::<u64>();
         #[cfg(not(target_os = "android"))]
@@ -701,9 +736,15 @@ impl SurfaceState {
             + (self.part_ranges.capacity() * std::mem::size_of::<present::ColorRange>()) as u64
             + self.raster_scratch.heap_bytes()
             + self
+                .projective
+                .values()
+                .flatten()
+                .map(|entry| entry.cpu_bytes(shared))
+                .sum::<u64>()
+            + self
                 .layers
                 .values()
-                .map(ContentData::gpu_input_bytes)
+                .map(|content| content.gpu_input_bytes(shared))
                 .sum::<u64>()
     }
 
@@ -810,14 +851,11 @@ impl SurfaceState {
                         lower::ImageSource::Content(id) => producers
                             .get(id)
                             .is_none_or(gpu_content::Producer::wants_redraw),
-                        lower::ImageSource::Shader(key) => shaders.animated(key),
+                        lower::ImageSource::Shader(key) => shaders.is_time_dependent(key),
                         _ => false,
                     })
             })
-            .map(|(layer, e)| projective::LocalKey {
-                layer,
-                bucket: e.bucket,
-            })
+            .map(|(layer, e)| e.local_key(layer))
             .collect()
     }
 
@@ -847,12 +885,42 @@ impl SurfaceState {
         &self,
         producers: &FxHashMap<ProducerId, gpu_content::Producer>,
     ) -> bool {
-        !self.bindings.is_empty()
-            && self.frame.content.iter().any(|(id, _)| {
-                producers
-                    .get(id)
-                    .is_some_and(gpu_content::Producer::wants_redraw)
-            })
+        self.content_redraw_rate(producers).is_some()
+    }
+
+    fn content_redraw_rate(
+        &self,
+        producers: &FxHashMap<ProducerId, gpu_content::Producer>,
+    ) -> Option<FrameRate> {
+        if self.bindings.is_empty() {
+            return None;
+        }
+        combine_all(self.frame.content.iter().map(|(id, _)| {
+            producers
+                .get(id)
+                .and_then(gpu_content::Producer::redraw_rate)
+        }))
+    }
+
+    fn content_source_rate(
+        &self,
+        producers: &FxHashMap<ProducerId, gpu_content::Producer>,
+    ) -> Option<FrameRate> {
+        if self.bindings.is_empty() {
+            return None;
+        }
+        combine_all(
+            self.frame
+                .content
+                .iter()
+                .map(|(id, _)| id)
+                .chain(self.frame.external.iter())
+                .map(|id| {
+                    producers
+                        .get(id)
+                        .and_then(gpu_content::Producer::source_rate)
+                }),
+        )
     }
 
     /// Bytes held by this surface's textures.
@@ -942,7 +1010,7 @@ fn stored_format(
 ) -> Result<wgpu::TextureFormat, RenderError> {
     match target {
         Target::Part(_) | Target::Plane(_) => Ok(surf.format),
-        Target::Projected(_) => Ok(WORKING_FORMAT),
+        Target::Projected(key) => Ok(projective_entry(&surf.projective, key).texture.format()),
         Target::Scratch(_) => Ok(surf.scratch[&surf.composition.scratch_slot(pass, target)]
             .texture
             .format()),
@@ -1033,7 +1101,7 @@ fn projective_entry(
 ) -> &projective::Entry {
     entries
         .get(&key.layer)
-        .and_then(|entries| entries.iter().find(|e| e.bucket == key.bucket))
+        .and_then(|entries| entries.iter().find(|e| e.matches(key)))
         .expect("a composed local image is retained")
 }
 
@@ -1044,7 +1112,7 @@ fn projective_entry_mut(
 ) -> &mut projective::Entry {
     entries
         .get_mut(&key.layer)
-        .and_then(|entries| entries.iter_mut().find(|e| e.bucket == key.bucket))
+        .and_then(|entries| entries.iter_mut().find(|e| e.matches(key)))
         .expect("a composed local image is retained")
 }
 
@@ -1064,10 +1132,7 @@ fn retire_projective(
                 return true;
             }
             bytes += entry.bytes();
-            let key = projective::LocalKey {
-                layer: *layer,
-                bucket: entry.bucket,
-            };
+            let key = entry.local_key(*layer);
             let before = surf.composed.len();
             surf.composed.retain(|k| *k != key);
             composed |= surf.composed.len() != before;
@@ -1118,6 +1183,9 @@ fn retire_binds1(
         diag::bind_groups_dropped(device, dropped as u64, reason);
     }
     surf.binds1_stamp = (surf.bind_gen, images_gen, mask_gen);
+    for entry in surf.projective.values_mut().flatten() {
+        entry.retire_binds((surf.bind_gen, mask_gen));
+    }
 }
 
 impl SurfaceState {
@@ -1126,6 +1194,9 @@ impl SurfaceState {
     /// by the caller; the direct-resolve drops report their own count.
     fn retire_binds(&mut self, device: &wgpu::Device) {
         self.binds1.clear();
+        for entry in self.projective.values_mut().flatten() {
+            entry.binds.clear();
+        }
         self.drop_resolve_binds(device, "backdrop resolve");
     }
 
@@ -1183,6 +1254,9 @@ struct BackdropShaderEntry {
     /// The union-shaped module text, validated at registration; the
     /// module is built on the first union use.
     union_source: std::sync::Arc<str>,
+    /// Whether the shader reaches `backdrop_sample_blur`, which is
+    /// defined only on a group whose pyramid is Gaussian.
+    samples_blur: bool,
     /// The union-shaped module, built lazily with the first union slot.
     union_module: Option<wgpu::ShaderModule>,
     /// The plain-variant pipelines by `[replace][format slot]`: the
@@ -1192,6 +1266,11 @@ struct BackdropShaderEntry {
     /// The union-shaped pipelines by `[replace][format slot]` — built on
     /// first use.
     union: [FormatCells<Option<wgpu::RenderPipeline>>; 2],
+}
+
+struct ContentShaderEntry {
+    module: wgpu::ShaderModule,
+    pipelines: [FormatCells<Option<wgpu::RenderPipeline>>; 2],
 }
 
 /// All render-thread state.
@@ -1236,7 +1315,7 @@ pub struct GpuRenderer {
     shaders: paint::Registry,
     filters: filter::Registry,
     /// The filter pipelines every registered effect on this device shares.
-    filter_pipelines: filtrate::PipelineCache,
+    filter_pipelines: std::rc::Rc<filtrate::PipelineCache>,
     /// The silhouette-morphology pipeline — `None` until a frame actually
     /// composes a shadow, so shadow-free engines pay nothing (#170).
     shadow_blur: Option<shadow::Blur>,
@@ -1251,6 +1330,19 @@ pub struct GpuRenderer {
     space_convert: Option<space_convert::Pipelines>,
     last_frame: Option<Instant>,
     origin: Option<Instant>,
+    /// The Vulkan tile executor's mirror of the engine's pipeline
+    /// layout, descriptor sets and attachments (#2191, #2570).
+    ///
+    /// Declared before `device`/`queue` so `Mirror::drop` destroys its raw
+    /// Vulkan objects before the `wgpu::Device` is released.
+    ///
+    /// The reason the device declined where it cannot run an epoch —
+    /// it lacks local-read attachment access or lazily allocated memory
+    /// — which is also what makes [`GpuRenderer::tile_limits`] decline
+    /// to plan; the two answers come from this one field, so no frame
+    /// can be planned for an executor that is not there.
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    tile_mirror: Result<composite::vulkan::Mirror, composite::vulkan::Declined>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     /// Core pipelines keyed by target format, blend mode and shader
@@ -1279,35 +1371,28 @@ pub struct GpuRenderer {
     pipeline_layout: wgpu::PipelineLayout,
     #[cfg(target_vendor = "apple")]
     tile_executor: composite::metal::Executor,
-    /// The Vulkan tile executor's mirror of the engine's pipeline
-    /// layout, descriptor sets and attachments (#2191).
-    ///
-    /// The reason the device declined where it cannot run an epoch —
-    /// it lacks per-pixel attachment access or lazily allocated memory
-    /// — which is also what makes [`GpuRenderer::tile_limits`] decline
-    /// to plan; the two answers come from this one field, so no frame
-    /// can be planned for an executor that is not there.
-    #[cfg(all(unix, not(target_vendor = "apple")))]
-    tile_mirror: Result<composite::vulkan::Mirror, composite::vulkan::Declined>,
     /// The configured pipeline cache, opened once for the whole set.
     pipeline_cache: PipelineCache,
     /// Registered backdrop effect shaders, by raw id — see
     /// [`BackdropShaderEntry`].
     backdrop_shaders: FxHashMap<u64, BackdropShaderEntry>,
+    /// Registered content effect shaders, by raw id — see
+    /// [`ContentShaderEntry`].
+    content_shaders: FxHashMap<u64, ContentShaderEntry>,
     /// The demand-built engine modules by variant index — union, and
     /// image — each created on the first frame that draws a range of that
     /// variant (async preparation cannot run inside the synchronous
     /// encode loop, so the module materializes in
     /// `prepare_lazy_pipelines`).
     #[cfg(target_arch = "wasm32")]
-    lazy_modules: FxHashMap<usize, shaders::EnginePrograms>,
+    lazy_modules: FxHashMap<(usize, usize), shaders::EnginePrograms>,
     /// The configured isolation texture format.
     scratch_format: wgpu::TextureFormat,
     layout0: wgpu::BindGroupLayout,
-    layout1: wgpu::BindGroupLayout,
+    group1: Group1,
     globals: wgpu::Buffer,
-    instances: wgpu::Buffer,
-    stops: wgpu::Buffer,
+    instances: FrameTable,
+    stops: FrameTable,
     /// `image_storage::transfer_table`, group 0's `image_decode`.
     image_decode: wgpu::Buffer,
     /// `{0, 1, 2, 2, 1, 3}` — see `quad_index_buffer`.
@@ -1322,8 +1407,9 @@ pub struct GpuRenderer {
     /// The globals buffer size `bind0` was built against.
     bound_globals_size: u64,
     /// The one-word stand-in `bind0` binds as the coverage arena until
-    /// the GPU coverage route allocates the real one.
-    arena_placeholder: wgpu::Buffer,
+    /// the GPU coverage route allocates the real one; `None` on storage-less
+    /// devices where compute coverage never runs.
+    arena_placeholder: Option<wgpu::Buffer>,
     /// The coverage arena generation `bind0` was built against.
     bound_arena_gen: u64,
     /// The frame's GPU coverage dispatch context (issue #2543).
@@ -1360,6 +1446,15 @@ pub struct GpuRenderer {
     /// registration, never at idle, a surface's own format at its first
     /// external draw).
     external_pipes: FormatCells<Option<wgpu::RenderPipeline>>,
+    /// Shared Metal event and monotonic signal counter used to retire
+    /// [`crate::interop::FrameRelease`] handles once GPU submissions sampling
+    /// external frames finish on Apple (#2180), without requiring `device.poll`.
+    #[cfg(target_vendor = "apple")]
+    apple_release_event: Option<
+        objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLSharedEvent>>,
+    >,
+    #[cfg(target_vendor = "apple")]
+    apple_release_value: u64,
     /// The Vulkan native external-frame context (issue #166): descriptors,
     /// render passes and pipelines for multiplanar and external-format
     /// frames, built when the first native frame is registered (#170).
@@ -1396,6 +1491,8 @@ pub struct GpuRenderer {
     /// add to this thread. The add skips a `ProducerId` found here.
     pending_retire: FxHashSet<ProducerId>,
     fonts: FxHashMap<u64, FontData>,
+    /// Registered text layouts, expanded to glyph runs in lowering.
+    text_layouts: cherenkov::TextLayouts,
     /// Registered images.
     images: FxHashMap<u64, GpuImage>,
     bitmaps: FxHashMap<BitmapKey, GpuBitmap>,
@@ -1453,6 +1550,9 @@ pub struct GpuRenderer {
     /// Window of every native GPU wait and the deadline of every browser
     /// wait; see [`GpuConfig::wait_timeout`].
     wait_timeout: Duration,
+    /// How long the coverage generation scratch outlives the last frame
+    /// that needed it; see [`GpuConfig::scratch_idle`].
+    scratch_idle: Duration,
     /// The queue's retirement frontier; every native wait reads it between
     /// windows to tell a slow queue (still retiring) from a wedged one.
     tracker: Arc<SubmissionTracker>,
@@ -1483,12 +1583,17 @@ impl std::fmt::Debug for GpuRenderer {
 struct GlyphResources<'a> {
     atlas: &'a Atlas,
     fonts: &'a FxHashMap<u64, FontData>,
+    /// The registered text layouts a `Command::Text` expands to.
+    text: &'a cherenkov::TextLayouts,
     images: &'a FxHashMap<u64, GpuImage>,
     bitmaps: &'a FxHashMap<BitmapKey, GpuBitmap>,
     /// The producers' current frames by id — every binding samples the
     /// one its producer holds. The producers themselves stay on the
     /// render thread: a rendered producer's content is `!Sync`.
     producers: &'a FxHashMap<ProducerId, &'a external::Slot>,
+    /// The engine's device, asked what a picture image will commit before
+    /// the picture share admits it.
+    device: &'a wgpu::Device,
 }
 
 /// Cell origins and raster resolutions produced by one deferred raster.
@@ -1633,6 +1738,15 @@ fn create_device(
     config: &GpuConfig,
 ) -> Result<(wgpu::Instance, wgpu::Adapter, wgpu::Device, wgpu::Queue), EngineError> {
     if let Some(shared) = &config.device {
+        if !shared
+            .device
+            .features()
+            .contains(wgpu::Features::SHADER_F16)
+        {
+            return Err(EngineError::Backend(
+                "the shared device lacks SHADER_F16".into(),
+            ));
+        }
         return Ok((
             shared.instance.clone(),
             shared.adapter.clone(),
@@ -1672,11 +1786,11 @@ fn create_device(
     tracing::debug!(limits = ?adapter.limits(), "adapter limits");
     // The float32 features are what an `Rgba32Float` offscreen surface
     // needs; a device without them rejects that surface by name.
-    let mut required = supported
-        & (image_storage::COMPRESSION_FEATURES
-            | wgpu::Features::INDIRECT_FIRST_INSTANCE
-            | wgpu::Features::SHADER_F16
-            | float32_target_features());
+    let mut required = wgpu::Features::SHADER_F16
+        | supported
+            & (image_storage::COMPRESSION_FEATURES
+                | wgpu::Features::INDIRECT_FIRST_INSTANCE
+                | float32_target_features());
     // The fixed engine shaders are precompiled (#57, #2726): Vulkan loads
     // SPIR-V, Metal a metallib and DX12 DXIL through the passthrough API;
     // wgpu-hal advertises the feature unconditionally on all three.
@@ -1894,6 +2008,9 @@ async fn create_device(
     config: &GpuConfig,
 ) -> Result<(wgpu::Instance, wgpu::Adapter, wgpu::Device, wgpu::Queue), EngineError> {
     if let Some(shared) = &config.device {
+        // On the browser target, WebGL2 (and WebGPU adapters without
+        // `shader-f16`) lack `SHADER_F16`; `ShaderDelivery::engine_programs`
+        // selects the full-precision `ENGINE_F32` variants automatically.
         return Ok((
             shared.instance.clone(),
             shared.adapter.clone(),
@@ -1941,11 +2058,13 @@ async fn create_device(
     );
     tracing::debug!(limits = ?adapter.limits(), "adapter limits");
     // The float32 features are what an `Rgba32Float` offscreen surface
-    // needs; a device without them rejects that surface by name.
+    // needs; a device without them rejects that surface by name. On wasm32,
+    // `SHADER_F16` is requested when the adapter advertises it (WebGL2 never
+    // does, and `ShaderDelivery::engine_programs` falls back to `ENGINE_F32`).
     let mut required = supported
-        & (image_storage::COMPRESSION_FEATURES
+        & (wgpu::Features::SHADER_F16
+            | image_storage::COMPRESSION_FEATURES
             | wgpu::Features::INDIRECT_FIRST_INSTANCE
-            | wgpu::Features::SHADER_F16
             | float32_target_features());
     // Pass-boundary timestamps are all Metal is asked for: Apple GPUs
     // advertise `TIMESTAMP_QUERY_INSIDE_ENCODERS` but sample only at
@@ -2030,20 +2149,283 @@ pub fn layout_entries(entries: &[bindings::Entry]) -> Vec<wgpu::BindGroupLayoutE
         .collect()
 }
 
+/// Width in 16-byte texels of `FrameTable::Texture` (matches the `& 1023u`
+/// and `>> 10u` addressing in `no_storage_tables.wgsl`, well below WebGL2's
+/// 2048 minimum `max_texture_dimension_2d`).
+const DATA_TEX_WIDTH: u32 = 1024;
+/// Bytes per row of a `DATA_TEX_WIDTH`-wide `Rgba32Uint` texture (`1024 * 16`
+/// = 16 KiB, a multiple of `COPY_BYTES_PER_ROW_ALIGNMENT = 256`).
+const DATA_TEX_ROW_BYTES: u64 = DATA_TEX_WIDTH as u64 * 16;
+
+/// How frame-wide read-only tables (`instances`, `stops`) live on the GPU.
+///
+/// Devices with storage buffers use storage buffers directly; storage-less
+/// devices (WebGL2) pack the same 16-byte-aligned records into `Rgba32Uint`
+/// 2D textures sampled through `textureLoad`.
+enum FrameTable {
+    Storage(wgpu::Buffer),
+    Texture {
+        texture: wgpu::Texture,
+        view: wgpu::TextureView,
+        capacity: u64,
+    },
+}
+
+impl FrameTable {
+    fn new(device: &wgpu::Device, label: &str, min_bytes: u64, use_storage: bool) -> Self {
+        if use_storage {
+            return Self::Storage(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: min_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
+        let height = u32::try_from(min_bytes.div_ceil(DATA_TEX_ROW_BYTES).max(1))
+            .expect("frame table height fits u32")
+            .min(max_dim);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: DATA_TEX_WIDTH,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Uint,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Self::Texture {
+            texture,
+            view,
+            capacity: u64::from(height) * DATA_TEX_ROW_BYTES,
+        }
+    }
+
+    fn size(&self) -> u64 {
+        match self {
+            Self::Storage(buffer) => buffer.size(),
+            Self::Texture { capacity, .. } => *capacity,
+        }
+    }
+
+    fn ensure_capacity(&mut self, device: &wgpu::Device, label: &'static str, needed: u64) {
+        if needed <= self.size() {
+            return;
+        }
+        let target = needed.next_power_of_two();
+        match self {
+            Self::Storage(buffer) => {
+                *buffer = grow_buffer(
+                    device,
+                    label,
+                    buffer,
+                    target,
+                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                );
+            }
+            Self::Texture { capacity, .. } => {
+                let old = *capacity;
+                let grown = Self::new(device, label, target, false);
+                diag::grow(
+                    device,
+                    label,
+                    diag::Class::Buffer,
+                    old,
+                    grown.size(),
+                    0,
+                    false,
+                );
+                *self = grown;
+            }
+        }
+    }
+
+    fn binding_resource(&self) -> wgpu::BindingResource<'_> {
+        match self {
+            Self::Storage(buffer) => buffer.as_entire_binding(),
+            Self::Texture { view, .. } => wgpu::BindingResource::TextureView(view),
+        }
+    }
+
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    fn storage_buffer(&self) -> &wgpu::Buffer {
+        match self {
+            Self::Storage(buffer) => buffer,
+            Self::Texture { .. } => {
+                unreachable!("native Vulkan execution requires storage buffers")
+            }
+        }
+    }
+
+    const fn is_storage(&self) -> bool {
+        matches!(self, Self::Storage(_))
+    }
+
+    fn copy_from_staging(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        staging: &wgpu::Buffer,
+        src: u64,
+        dst: u64,
+        size: u64,
+    ) {
+        match self {
+            Self::Storage(buffer) => {
+                encoder.copy_buffer_to_buffer(staging, src, buffer, dst, size);
+            }
+            Self::Texture { .. } => {
+                unreachable!("texture-backed frame tables upload via write_texture")
+            }
+        }
+    }
+
+    /// Uploads a 16-byte-aligned slice into a texture-backed table starting at
+    /// linear byte offset `dst`.
+    fn write_texture(&self, queue: &wgpu::Queue, dst: u64, data: &[u8]) {
+        let Self::Texture { texture, .. } = self else {
+            return;
+        };
+        if data.is_empty() {
+            return;
+        }
+        debug_assert_eq!(dst % 16, 0, "table offset must be 16-byte aligned");
+        debug_assert_eq!(
+            data.len() % 16,
+            0,
+            "table upload size must be 16-byte aligned"
+        );
+        let mut cur_dst = dst;
+        let mut rem = data;
+        let row_rem = cur_dst % DATA_TEX_ROW_BYTES;
+        if row_rem != 0 && !rem.is_empty() {
+            let take = usize::try_from((DATA_TEX_ROW_BYTES - row_rem).min(rem.len() as u64))
+                .expect("partial row fits usize");
+            let x = u32::try_from(row_rem / 16).expect("x fits u32");
+            let y = u32::try_from(cur_dst / DATA_TEX_ROW_BYTES).expect("y fits u32");
+            let width = u32::try_from(take / 16).expect("width fits u32");
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x, y, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &rem[..take],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 16),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            cur_dst += take as u64;
+            rem = &rem[take..];
+        }
+        let full_rows = (rem.len() as u64) / DATA_TEX_ROW_BYTES;
+        if full_rows > 0 {
+            let take =
+                usize::try_from(full_rows * DATA_TEX_ROW_BYTES).expect("full rows fit usize");
+            let y = u32::try_from(cur_dst / DATA_TEX_ROW_BYTES).expect("y fits u32");
+            let height = u32::try_from(full_rows).expect("height fits u32");
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: 0, y, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &rem[..take],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(
+                        u32::try_from(DATA_TEX_ROW_BYTES).expect("row bytes fits u32"),
+                    ),
+                    rows_per_image: Some(height),
+                },
+                wgpu::Extent3d {
+                    width: DATA_TEX_WIDTH,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            cur_dst += take as u64;
+            rem = &rem[take..];
+        }
+        if !rem.is_empty() {
+            let y = u32::try_from(cur_dst / DATA_TEX_ROW_BYTES).expect("y fits u32");
+            let width = u32::try_from(rem.len() / 16).expect("width fits u32");
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: 0, y, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                rem,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 16),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+}
+
 /// The bind group layouts: group 0 is engine data, group 1 the texture a
 /// composite samples.
-fn create_layouts(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::BindGroupLayout) {
+fn create_layouts(device: &wgpu::Device, use_storage: bool) -> (wgpu::BindGroupLayout, Group1) {
+    let group0 = if use_storage {
+        bindings::ENGINE_GROUP0
+    } else {
+        bindings::ENGINE_GROUP0_NO_STORAGE
+    };
     let layout0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("engine data"),
-        entries: &layout_entries(bindings::ENGINE_GROUP0),
+        entries: &layout_entries(group0),
     });
-    let layout1 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("source texture"),
         // 0: composite source, 1: blend backdrop, 2: image paint,
-        // 3: clip mask texture.
+        // 3: clip mask texture, 4: the linear sampler.
         entries: &layout_entries(bindings::ENGINE_GROUP1),
     });
-    (layout0, layout1)
+    // Linear magnification and minification, nearest mipmap,
+    // clamp-to-edge: what the hardware bilinear fetches of
+    // `backdrop_sample_blur` need.
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("engine linear sampling"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+        ..wgpu::SamplerDescriptor::default()
+    });
+    (layout0, Group1 { layout, sampler })
+}
+
+/// What a group-1 bind group is built from (`ENGINE_GROUP1`): its layout
+/// and the sampler bound at binding 4.
+struct Group1 {
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
 }
 
 /// Resolves the image the canonical draw recorded.
@@ -2097,7 +2479,7 @@ fn image_texture<'a>(
 /// Builds a group-1 bind group; `None` binds the dummy view.
 fn make_bind1(
     device: &wgpu::Device,
-    layout1: &wgpu::BindGroupLayout,
+    group1: &Group1,
     dummy: &wgpu::TextureView,
     source: Option<&wgpu::TextureView>,
     backdrop: Option<&wgpu::TextureView>,
@@ -2106,7 +2488,7 @@ fn make_bind1(
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("source texture"),
-        layout: layout1,
+        layout: &group1.layout,
         entries: &[
             wgpu::BindGroupEntry {
                 binding: 0,
@@ -2123,6 +2505,10 @@ fn make_bind1(
             wgpu::BindGroupEntry {
                 binding: 3,
                 resource: wgpu::BindingResource::TextureView(mask.unwrap_or(dummy)),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(&group1.sampler),
             },
         ],
     })
@@ -2143,9 +2529,9 @@ fn arena_placeholder(device: &wgpu::Device) -> wgpu::Buffer {
 #[derive(Clone, Copy)]
 struct EngineBuffers<'a> {
     globals: &'a wgpu::Buffer,
-    instances: &'a wgpu::Buffer,
-    stops: &'a wgpu::Buffer,
-    arena: &'a wgpu::Buffer,
+    instances: &'a FrameTable,
+    stops: &'a FrameTable,
+    arena: Option<&'a wgpu::Buffer>,
     image_decode: &'a wgpu::Buffer,
 }
 
@@ -2162,41 +2548,43 @@ fn make_bind0(
         arena,
         image_decode,
     } = *buffers;
+    let mut entries = Vec::with_capacity(6);
+    entries.push(wgpu::BindGroupEntry {
+        binding: 0,
+        // One Globals window; the dynamic offset selects
+        // the pass's slot inside the buffer.
+        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: globals,
+            offset: 0,
+            size: wgpu::BufferSize::new(std::mem::size_of::<instance::Globals>() as u64),
+        }),
+    });
+    entries.push(wgpu::BindGroupEntry {
+        binding: 1,
+        resource: instances.binding_resource(),
+    });
+    entries.push(wgpu::BindGroupEntry {
+        binding: 2,
+        resource: stops.binding_resource(),
+    });
+    entries.push(wgpu::BindGroupEntry {
+        binding: 3,
+        resource: wgpu::BindingResource::TextureView(atlas.view()),
+    });
+    if let Some(arena) = arena {
+        entries.push(wgpu::BindGroupEntry {
+            binding: 4,
+            resource: arena.as_entire_binding(),
+        });
+    }
+    entries.push(wgpu::BindGroupEntry {
+        binding: bindings::IMAGE_DECODE_BINDING,
+        resource: image_decode.as_entire_binding(),
+    });
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("engine data"),
         layout: layout0,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                // One Globals window; the dynamic offset selects
-                // the pass's slot inside the buffer.
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: globals,
-                    offset: 0,
-                    size: wgpu::BufferSize::new(std::mem::size_of::<instance::Globals>() as u64),
-                }),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: instances.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: stops.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: arena.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: wgpu::BindingResource::TextureView(atlas.view()),
-            },
-            wgpu::BindGroupEntry {
-                binding: bindings::IMAGE_DECODE_BINDING,
-                resource: image_decode.as_entire_binding(),
-            },
-        ],
+        entries: &entries,
     })
 }
 
@@ -2379,11 +2767,11 @@ fn create_pipeline(
     config: &GpuConfig,
     layout: &wgpu::PipelineLayout,
     cache: Option<&wgpu::PipelineCache>,
-    programs: &shaders::EnginePrograms,
+    program: &shaders::RenderProgram,
     format: wgpu::TextureFormat,
     mode: CoveragePass,
 ) -> Result<wgpu::RenderPipeline, EngineError> {
-    let pipeline = compile_pipeline(device, layout, cache, programs, format, mode)?;
+    let pipeline = compile_pipeline(device, layout, cache, program, format, mode)?;
     persist_pipeline_cache(cache, config);
     Ok(pipeline)
 }
@@ -2393,11 +2781,10 @@ fn compile_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     cache: Option<&wgpu::PipelineCache>,
-    programs: &shaders::EnginePrograms,
+    program: &shaders::RenderProgram,
     format: wgpu::TextureFormat,
     mode: CoveragePass,
 ) -> Result<wgpu::RenderPipeline, EngineError> {
-    let program = &programs[mode.program()];
     let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("cherenkov"),
@@ -2444,11 +2831,10 @@ async fn create_pipeline(
     config: &GpuConfig,
     layout: &wgpu::PipelineLayout,
     cache: Option<&wgpu::PipelineCache>,
-    programs: &shaders::EnginePrograms,
+    program: &shaders::RenderProgram,
     format: wgpu::TextureFormat,
     mode: CoveragePass,
 ) -> Result<wgpu::RenderPipeline, EngineError> {
-    let program = &programs[mode.program()];
     let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("cherenkov"),
@@ -2509,13 +2895,13 @@ impl PipelineFactory<'_> {
     ) -> Result<wgpu::RenderPipeline, RenderError> {
         let module = self
             .delivery
-            .engine_programs(self.device, variant_index(variant));
+            .engine_programs(self.device, variant_index(variant), format);
         create_pipeline(
             self.device,
             self.config,
             self.layout,
             self.cache,
-            &module,
+            &module[mode.program()],
             format,
             mode,
         )
@@ -2672,6 +3058,44 @@ fn create_target(
     (texture, view)
 }
 
+/// Creates a render target that may become slot zero of a Vulkan tile epoch.
+/// When `local_read` is active on Vulkan, allocates the underlying `VkImage`
+/// with `VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT` so `RENDERING_LOCAL_READ`
+/// barriers and input-attachment reads satisfy Vulkan valid usage (#2570).
+fn create_tile_target(
+    device: &wgpu::Device,
+    #[cfg_attr(
+        not(all(unix, not(target_vendor = "apple"))),
+        expect(
+            unused_variables,
+            reason = "only Vulkan inspects adapter memory properties"
+        )
+    )]
+    adapter: &wgpu::Adapter,
+    #[cfg_attr(
+        not(all(unix, not(target_vendor = "apple"))),
+        expect(
+            unused_variables,
+            reason = "only Vulkan needs INPUT_ATTACHMENT usage on slot zero"
+        )
+    )]
+    local_read: bool,
+    label: &'static str,
+    size: (u32, u32),
+    usages: wgpu::TextureUsages,
+    format: wgpu::TextureFormat,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    if local_read
+        && let Some(target) = composite::vulkan::mirror::create_local_read_target(
+            device, adapter, label, size, usages, format,
+        )
+    {
+        return target;
+    }
+    create_target(device, label, size, usages, format)
+}
+
 /// Byte size of a `w` × `h` uncompressed texture in `format` — what the
 /// diagnostic tracks for target allocations.
 pub fn texel_bytes(format: wgpu::TextureFormat) -> u64 {
@@ -2687,13 +3111,17 @@ fn target_bytes(c: &ScratchTarget, deep: u32) -> u64 {
     texels * texel_bytes(c.texture.format())
 }
 
-/// The `image_decode` storage binding: the transfer table straight 8-bit
+/// The `image_decode` binding: the transfer table straight 8-bit
 /// image sources decode through (`image_storage::transfer_table`).
-fn image_decode_buffer(device: &wgpu::Device) -> wgpu::Buffer {
+fn image_decode_buffer(device: &wgpu::Device, use_storage: bool) -> wgpu::Buffer {
     device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("image decode"),
         contents: bytemuck::cast_slice(&image_storage::transfer_table()),
-        usage: wgpu::BufferUsages::STORAGE,
+        usage: if use_storage {
+            wgpu::BufferUsages::STORAGE
+        } else {
+            wgpu::BufferUsages::UNIFORM
+        },
     })
 }
 
@@ -2724,7 +3152,16 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
         } else {
             TimestampSupport::Unsupported
         };
-        let (layout0, layout1) = create_layouts(&device);
+        #[cfg(test)]
+        let shader_delivery = if config.force_no_storage {
+            shaders::ShaderDelivery::WgslNoStorage
+        } else {
+            shaders::delivery(info.backend, &device)?
+        };
+        #[cfg(not(test))]
+        let shader_delivery = shaders::delivery(info.backend, &device)?;
+        let use_storage = shader_delivery.uses_storage_buffers();
+        let (layout0, group1) = create_layouts(&device, use_storage);
         fire_probe(
             &config,
             CreationPhase::Layouts,
@@ -2737,7 +3174,6 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
         // the union module is not in this eager
         // set (it materializes with the first union member). On Vulkan
         // and Metal these are the embedded passthrough binaries (#57).
-        let shader_delivery = shaders::delivery(info.backend, &device)?;
         // What this device — the engine's own or a host's shared one —
         // can keep on chip (#2191). A shared device opened outside
         // `interop::open_vulkan_device` reports `None` here, which is
@@ -2750,15 +3186,16 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
                 "vulkan on-chip composition"
             );
         }
-        let modules = core_pipelines_eager()
-            .then(|| EAGER_CORE_VARIANTS.map(|v| shader_delivery.engine_programs(&device, v)));
+        let modules = core_pipelines_eager().then(|| {
+            EAGER_CORE_VARIANTS.map(|v| shader_delivery.engine_programs(&device, v, WORKING_FORMAT))
+        });
         fire_probe(
             &config,
             CreationPhase::ShaderModules,
             Some(&adapter),
             Some(&device),
         )?;
-        let pipeline_layout = create_pipeline_layout(&device, &layout0, &layout1);
+        let pipeline_layout = create_pipeline_layout(&device, &layout0, &group1.layout);
         let pipeline_cache = open_pipeline_cache(&device, &config);
         let mut pipelines = std::array::from_fn(|_| {
             std::array::from_fn(|_| std::array::from_fn(|_| None::<wgpu::RenderPipeline>))
@@ -2793,13 +3230,14 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
                             })
                         {
                             for replace in [false, true] {
+                                let mode = CoveragePass::Painter(replace);
                                 let pipeline = compile_pipeline(
                                     device,
                                     layout,
                                     cache,
-                                    module,
+                                    &module[mode.program()],
                                     format,
-                                    CoveragePass::Painter(replace),
+                                    mode,
                                 )?;
                                 compiled.push((format_slot(format), replace, pipeline));
                             }
@@ -2821,13 +3259,14 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
                 .iter_mut()
                 .zip([CoveragePhase::Opaque, CoveragePhase::Partial])
             {
+                let mode = CoveragePass::Coverage(phase);
                 *cell = Some(compile_pipeline(
                     &device,
                     &pipeline_layout,
                     pipeline_cache.as_ref(),
-                    &modules[0],
+                    &modules[0][mode.program()],
                     WORKING_FORMAT,
-                    CoveragePass::Coverage(phase),
+                    mode,
                 )?);
             }
             persist_pipeline_cache(pipeline_cache.as_ref(), &config);
@@ -2849,20 +3288,10 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let instances = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("instances"),
-            size: 272 * 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let stops = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("stops"),
-            size: 32 * 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let instances = FrameTable::new(&device, "instances", 272 * 16, use_storage);
+        let stops = FrameTable::new(&device, "stops", 32 * 16, use_storage);
         let quad_indices = quad_index_buffer(&device);
-        let image_decode = image_decode_buffer(&device);
+        let image_decode = image_decode_buffer(&device, use_storage);
         diag::create(&device, "globals", globals.size());
         diag::create(&device, "instances", instances.size());
         diag::create(&device, "stops", stops.size());
@@ -2875,7 +3304,7 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
         )?;
         let atlas = Atlas::new(&device, config.budget.gpu.0);
         fire_probe(&config, CreationPhase::Atlas, Some(&adapter), Some(&device))?;
-        let arena_placeholder = arena_placeholder(&device);
+        let arena_placeholder = use_storage.then(|| arena_placeholder(&device));
         let bind0 = make_bind0(
             &device,
             &layout0,
@@ -2883,7 +3312,7 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
                 globals: &globals,
                 instances: &instances,
                 stops: &stops,
-                arena: &arena_placeholder,
+                arena: arena_placeholder.as_ref(),
                 image_decode: &image_decode,
             },
             &atlas,
@@ -2987,25 +3416,38 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
         // #2689). Once the device is eligible, a mirror that fails to
         // build is an engine failure.
         #[cfg(all(unix, not(target_vendor = "apple")))]
-        let tile_mirror = match composite::vulkan::device_eligibility(&device, &adapter) {
-            Ok(eligible) => Ok(composite::vulkan::Mirror::new(
+        let tile_mirror = {
+            #[cfg(test)]
+            let eligible = composite::vulkan::device_eligibility_with_override(
                 &device,
                 &adapter,
-                eligible,
-                config.pipeline_cache.as_deref(),
-            )
-            .map_err(|e| EngineError::Backend(format!("tile composition: {e}")))?),
-            Err(declined) => {
-                tracing::info!(?declined, "vulkan tile composition unavailable");
-                Err(declined)
+                config.vulkan_tile_override,
+            );
+            #[cfg(not(test))]
+            let eligible = composite::vulkan::device_eligibility(&device, &adapter);
+            match eligible {
+                Ok(eligible) => Ok(composite::vulkan::Mirror::new(
+                    &device,
+                    &adapter,
+                    eligible,
+                    config.pipeline_cache.as_deref(),
+                )
+                .map_err(|e| EngineError::Backend(format!("tile composition: {e}")))?),
+                Err(declined) => {
+                    tracing::info!(?declined, "vulkan tile composition unavailable");
+                    Err(declined)
+                }
             }
         };
         let gpu_cov = gpu_cov::GpuCoverage::new(
             &device,
+            crate::interop::suballocation_limit(info.backend),
             config.budget.gpu.0 / gpu_cov::BUDGET_SHARE,
             PipelineCache::new(pipeline_cache.as_ref(), &config),
         );
         let pipeline_cache = PipelineCache::new(pipeline_cache.as_ref(), &config);
+        let bound_instance_size = instances.size();
+        let bound_stop_size = stops.size();
         let renderer = GpuRenderer {
             #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
             preparation: rayon::ThreadPoolBuilder::new()
@@ -3034,10 +3476,11 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
             shader_delivery,
             shaders: paint::Registry::default(),
             backdrop_shaders: FxHashMap::default(),
+            content_shaders: FxHashMap::default(),
             filters: filter::Registry::default(),
-            filter_pipelines: filtrate::PipelineCache::with_driver_cache(
+            filter_pipelines: std::rc::Rc::new(filtrate::PipelineCache::with_driver_cache(
                 pipeline_cache.handle.clone(),
-            ),
+            )),
             shadow_blur: None,
             resolve: None,
             reduce: None,
@@ -3057,7 +3500,7 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
             pipeline_cache,
             scratch_format,
             layout0,
-            layout1,
+            group1,
             globals,
             instances,
             stops,
@@ -3070,6 +3513,10 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
             dummy_uint_view,
             ext_layout: None,
             external_pipes: Default::default(),
+            #[cfg(target_vendor = "apple")]
+            apple_release_event: None,
+            #[cfg(target_vendor = "apple")]
+            apple_release_value: 0,
             #[cfg(all(unix, not(target_vendor = "apple")))]
             native: None,
             #[cfg(all(unix, not(target_vendor = "apple")))]
@@ -3085,11 +3532,11 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
             )]
             exports: FxHashMap::default(),
             bound_atlas: 0,
-            bound_instance_size: 272 * 16,
+            bound_instance_size,
             arena_placeholder,
             bound_arena_gen: 0,
             gpu_cov,
-            bound_stop_size: 32 * 16,
+            bound_stop_size,
             bound_globals_size: 256,
             atlas,
             commit_writes: glyph::CellWrites::default(),
@@ -3100,6 +3547,7 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
             producers: FxHashMap::default(),
             pending_retire: FxHashSet::default(),
             fonts: FxHashMap::default(),
+            text_layouts: cherenkov::TextLayouts::default(),
             images: FxHashMap::default(),
             bitmaps: FxHashMap::default(),
             images_gen: 0,
@@ -3120,6 +3568,7 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
             frame_pass_count: 0,
             pass_meta: Vec::new(),
             wait_timeout: config.wait_timeout,
+            scratch_idle: config.scratch_idle,
             tracker: Arc::new(SubmissionTracker::default()),
             diag: config.alloc_diag.clone(),
             config,
@@ -3161,7 +3610,9 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
     } else {
         TimestampSupport::Unsupported
     };
-    let (layout0, layout1) = create_layouts(&device);
+    let shader_delivery = shaders::delivery(info.backend, &device)?;
+    let use_storage = shader_delivery.uses_storage_buffers();
+    let (layout0, group1) = create_layouts(&device, use_storage);
     fire_probe(
         &config,
         CreationPhase::Layouts,
@@ -3170,10 +3621,10 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
     )?;
     let scratch_format = scratch_wgpu(config.scratch_format);
     // Specialised fragment shaders with statically selected entry points;
-    // the union module is not in this eager set. WebGPU keeps WGSL (#57).
+    // the union module is not in this eager set. WebGPU/WebGL2 keep WGSL (#57).
     let shader_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let shader_delivery = shaders::delivery(info.backend, &device)?;
-    let modules = EAGER_CORE_VARIANTS.map(|v| shader_delivery.engine_programs(&device, v));
+    let modules =
+        EAGER_CORE_VARIANTS.map(|v| shader_delivery.engine_programs(&device, v, WORKING_FORMAT));
     if let Some(error) = shader_scope.pop().await {
         return Err(EngineError::Backend(error.to_string()));
     }
@@ -3183,7 +3634,7 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
         Some(&adapter),
         Some(&device),
     )?;
-    let pipeline_layout = create_pipeline_layout(&device, &layout0, &layout1);
+    let pipeline_layout = create_pipeline_layout(&device, &layout0, &group1.layout);
     let pipeline_cache = open_pipeline_cache(&device, &config);
     let mut pipelines = std::array::from_fn(|_| {
         std::array::from_fn(|_| std::array::from_fn(|_| None::<wgpu::RenderPipeline>))
@@ -3200,15 +3651,16 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
             for (variant, module) in EAGER_CORE_VARIANTS.iter().zip(&modules) {
                 let cell = &mut pipelines[slot][usize::from(replace)][*variant];
                 if cell.is_none() {
+                    let mode = CoveragePass::Painter(replace);
                     *cell = Some(
                         create_pipeline(
                             &device,
                             &config,
                             &pipeline_layout,
                             pipeline_cache.as_ref(),
-                            module,
+                            &module[mode.program()],
                             format,
-                            CoveragePass::Painter(replace),
+                            mode,
                         )
                         .await?,
                     );
@@ -3216,6 +3668,8 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
             }
         }
     }
+    let opaque = CoveragePass::Coverage(CoveragePhase::Opaque);
+    let partial = CoveragePass::Coverage(CoveragePhase::Partial);
     let simple_coverage = <[_; 2]>::from(
         futures_util::future::try_join(
             create_pipeline(
@@ -3223,18 +3677,18 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
                 &config,
                 &pipeline_layout,
                 pipeline_cache.as_ref(),
-                &modules[0],
+                &modules[0][opaque.program()],
                 WORKING_FORMAT,
-                CoveragePass::Coverage(CoveragePhase::Opaque),
+                opaque,
             ),
             create_pipeline(
                 &device,
                 &config,
                 &pipeline_layout,
                 pipeline_cache.as_ref(),
-                &modules[0],
+                &modules[0][partial.program()],
                 WORKING_FORMAT,
-                CoveragePass::Coverage(CoveragePhase::Partial),
+                partial,
             ),
         )
         .await?,
@@ -3255,20 +3709,10 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let instances = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("instances"),
-        size: 272 * 16,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let stops = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("stops"),
-        size: 32 * 16,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
+    let instances = FrameTable::new(&device, "instances", 272 * 16, use_storage);
+    let stops = FrameTable::new(&device, "stops", 32 * 16, use_storage);
     let quad_indices = quad_index_buffer(&device);
-    let image_decode = image_decode_buffer(&device);
+    let image_decode = image_decode_buffer(&device, use_storage);
     diag::create(&device, "globals", globals.size());
     diag::create(&device, "instances", instances.size());
     diag::create(&device, "stops", stops.size());
@@ -3281,7 +3725,7 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
     )?;
     let atlas = Atlas::new(&device, config.budget.gpu.0);
     fire_probe(&config, CreationPhase::Atlas, Some(&adapter), Some(&device))?;
-    let arena_placeholder = arena_placeholder(&device);
+    let arena_placeholder = use_storage.then(|| arena_placeholder(&device));
     let bind0 = make_bind0(
         &device,
         &layout0,
@@ -3289,7 +3733,7 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
             globals: &globals,
             instances: &instances,
             stops: &stops,
-            arena: &arena_placeholder,
+            arena: arena_placeholder.as_ref(),
             image_decode: &image_decode,
         },
         &atlas,
@@ -3372,10 +3816,13 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
     )?;
     let gpu_cov = gpu_cov::GpuCoverage::new(
         &device,
+        crate::interop::suballocation_limit(info.backend),
         config.budget.gpu.0 / gpu_cov::BUDGET_SHARE,
         PipelineCache::new(pipeline_cache.as_ref(), &config),
     );
     let pipeline_cache = PipelineCache::new(pipeline_cache.as_ref(), &config);
+    let bound_instance_size = instances.size();
+    let bound_stop_size = stops.size();
     let renderer = GpuRenderer {
         instance,
         adapter,
@@ -3398,9 +3845,12 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
         shader_delivery,
         shaders: paint::Registry::default(),
         backdrop_shaders: FxHashMap::default(),
+        content_shaders: FxHashMap::default(),
         lazy_modules: FxHashMap::default(),
         filters: filter::Registry::default(),
-        filter_pipelines: filtrate::PipelineCache::with_driver_cache(pipeline_cache.handle.clone()),
+        filter_pipelines: std::rc::Rc::new(filtrate::PipelineCache::with_driver_cache(
+            pipeline_cache.handle.clone(),
+        )),
         shadow_blur: None,
         resolve: None,
         reduce: None,
@@ -3416,7 +3866,7 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
         pipeline_cache,
         scratch_format,
         layout0,
-        layout1,
+        group1,
         globals,
         instances,
         stops,
@@ -3439,8 +3889,8 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
         )]
         exports: FxHashMap::default(),
         bound_atlas: 0,
-        bound_instance_size: 272 * 16,
-        bound_stop_size: 32 * 16,
+        bound_instance_size,
+        bound_stop_size,
         bound_globals_size: 256,
         atlas,
         commit_writes: glyph::CellWrites::default(),
@@ -3451,6 +3901,7 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
         producers: FxHashMap::default(),
         pending_retire: FxHashSet::default(),
         fonts: FxHashMap::default(),
+        text_layouts: cherenkov::TextLayouts::default(),
         images: FxHashMap::default(),
         bitmaps: FxHashMap::default(),
         images_gen: 0,
@@ -3471,6 +3922,7 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
         frame_pass_count: 0,
         pass_meta: Vec::new(),
         wait_timeout: config.wait_timeout,
+        scratch_idle: config.scratch_idle,
         tracker: Arc::new(SubmissionTracker::default()),
         diag: config.alloc_diag.clone(),
         config,
@@ -3743,13 +4195,17 @@ impl Renderer for GpuRenderer {
     /// the reply hands it back before the next frame's acquire (#2261).
     /// The marker is demanded only when the frame carried a commit: a
     /// caller off-main that awaits a frame covering an Apple window
-    /// surface fails here, while frames with nothing to commit apply to
-    /// nothing.
+    /// surface breaks the contract here and the frame is not presented,
+    /// while frames with nothing to commit apply to nothing.
     #[cfg(all(not(target_arch = "wasm32"), target_vendor = "apple"))]
     fn apply_frame_commit(commit: Self::FrameCommit) {
         for commit in commit.into_iter().flatten() {
-            let mtm = objc2::MainThreadMarker::new()
-                .expect("an Apple window surface's frame must be awaited on the main thread");
+            let Some(mtm) = objc2::MainThreadMarker::new() else {
+                contract_violation!(
+                    "an Apple window surface's frame must be awaited on the main thread; the commit is dropped and its drawables are released unpresented"
+                );
+                continue;
+            };
             commit.apply(mtm);
         }
     }
@@ -3770,27 +4226,35 @@ impl Renderer for GpuRenderer {
             GpuTarget::Texture(texture) => (None, Some(texture.textures), texture.refresh, false),
             #[cfg(target_os = "android")]
             GpuTarget::SurfaceControl(target) => {
-                let refresh = self.surface_control(id, target, waker.clone())?;
+                let refresh = self.surface_control(id, &target, waker.clone())?;
                 (None, None, refresh, true)
             }
             #[cfg(target_os = "linux")]
-            GpuTarget::Dmabuf(target) => (None, None, self.dmabuf_export(id, target)?, true),
+            GpuTarget::Dmabuf(target) => (None, None, self.dmabuf_export(id, &target)?, true),
             #[cfg(target_arch = "wasm32")]
             GpuTarget::Dom(target) => (None, None, self.dom_planes(id, &target)?, true),
             GpuTarget::Window(window) => {
-                let refresh = window.refresh.clone();
+                let refresh = window.refresh;
                 // Only Apple windows complete work after a render: a
                 // promoted plane's attach on the main queue.
                 #[cfg(target_vendor = "apple")]
-                let surface = self.open_window(id, window, size, waker.clone());
+                let surface = self.open_window(id, window, size, waker.clone())?;
                 #[cfg(not(target_vendor = "apple"))]
                 let surface = self.open_window(id, window, size)?;
                 (surface, None, refresh, true)
             }
         };
         let promotes = self.planes.contains_key(&id);
-        let (target, view) =
-            create_target(&self.device, "surface target", size, TARGET_USAGES, format);
+        let local_read = self.local_read_targets();
+        let (target, view) = create_tile_target(
+            &self.device,
+            &self.adapter,
+            local_read,
+            "surface target",
+            size,
+            TARGET_USAGES,
+            format,
+        );
         notify_texture(textures.as_ref(), &target);
         diag::create(
             &self.device,
@@ -3831,15 +4295,22 @@ impl Renderer for GpuRenderer {
         surface.visibility = visibility;
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "rebuilds surface targets, parts, planes and swapchain on resize"
+    )]
     fn resize_surface(&mut self, id: SurfaceId, size: (u32, u32)) {
         let _diag_guard = diag::Guard::scope(self.diag.as_ref());
         diag::set_surface(Some(id.raw()));
+        let local_read = self.local_read_targets();
         let Some(state) = self.surfaces.get_mut(&id) else {
             diag::set_surface(None);
             return;
         };
-        let (target, view) = create_target(
+        let (target, view) = create_tile_target(
             &self.device,
+            &self.adapter,
+            local_read,
             "surface target",
             size,
             TARGET_USAGES,
@@ -3893,8 +4364,10 @@ impl Renderer for GpuRenderer {
         }
         state.replace_target(size, target, view);
         for part in &mut state.parts {
-            *part = create_target(
+            *part = create_tile_target(
                 &self.device,
+                &self.adapter,
+                local_read,
                 "engine part",
                 size,
                 TARGET_USAGES,
@@ -3936,18 +4409,17 @@ impl Renderer for GpuRenderer {
     /// swapchain is the band's presentation surface, which the surface's
     /// plane system fills with that region's engine composition.
     ///
-    /// # Panics
-    /// When the target is not a window, when the surface presents through
-    /// no `SurfaceControl` plane system, or when the band's swapchain
-    /// cannot be created.
+    /// # Contract
+    /// A target that is not a window, or a surface that presents through no
+    /// `SurfaceControl` plane system, is a contract violation; the request is
+    /// ignored. A band whose swapchain cannot be created is logged and
+    /// cleared, so its content is not shown.
     #[cfg(target_os = "android")]
     fn set_band(&mut self, id: SurfaceId, window_id: u64, target: Option<Self::Target>) {
-        let band = target.map(|target| {
-            let crate::GpuTarget::Window(window) = target else {
-                panic!("surface {id:?}: a band presents through a window target");
-            };
-            surface_control::planes::Band::new(
-                present::WindowSurface::new(
+        let band = match target {
+            None => None,
+            Some(crate::GpuTarget::Window(window)) => {
+                match present::WindowSurface::new(
                     &self.instance,
                     &self.adapter,
                     &self.device,
@@ -3956,15 +4428,37 @@ impl Renderer for GpuRenderer {
                     window.output,
                     None,
                 )
-                .unwrap_or_else(|error| {
-                    panic!("surface {id:?}: host window {window_id}'s band swapchain: {error}")
-                }),
-            )
-        });
-        self.planes
-            .get_mut(&id)
-            .unwrap_or_else(|| panic!("surface {id:?} has no plane system to present bands"))
-            .set_band(window_id, band);
+                .map_err(|error| error.to_string())
+                .and_then(|swapchain| {
+                    surface_control::planes::Band::new(swapchain).map_err(|format| {
+                        format!(
+                            "a band's RGBA_8888 reader cannot hold the swapchain's {format:?} images"
+                        )
+                    })
+                }) {
+                    Ok(band) => Some(band),
+                    Err(error) => {
+                        tracing::error!(
+                            "surface {id:?}: host window {window_id}'s band swapchain: {error}; the band is cleared and its content is not shown"
+                        );
+                        None
+                    }
+                }
+            }
+            Some(_) => {
+                contract_violation!(
+                    "surface {id:?}: a band presents through a window target; the request is ignored"
+                );
+                return;
+            }
+        };
+        let Some(planes) = self.planes.get_mut(&id) else {
+            contract_violation!(
+                "surface {id:?} has no plane system to present bands; the request is ignored"
+            );
+            return;
+        };
+        planes.set_band(window_id, band);
     }
 
     fn destroy_surface(&mut self, id: SurfaceId) {
@@ -4070,6 +4564,14 @@ impl Renderer for GpuRenderer {
         self.fonts.insert(id.raw(), font.into());
     }
 
+    fn add_text_layout(&mut self, id: cherenkov::TextLayoutId, layout: cherenkov::TextLayoutData) {
+        self.text_layouts.add(id, layout);
+    }
+
+    fn remove_text_layout(&mut self, id: cherenkov::TextLayoutId) {
+        self.text_layouts.remove(id);
+    }
+
     fn remove_font(&mut self, id: FontId) {
         self.fonts.remove(&id.raw());
         self.bitmaps.retain(|key, _| key.font != id.raw());
@@ -4113,6 +4615,14 @@ impl Renderer for GpuRenderer {
                     .get_mut(&layer)
                     .expect("slot update targets a layer without content")
                     .update(updates);
+                None
+            }
+            Some(ContentOp::Edit(edit)) => {
+                state
+                    .layers
+                    .get_mut(&layer)
+                    .expect("a structural edit targets a layer without content")
+                    .edit(*edit);
                 None
             }
             Some(ContentOp::Picture(picture)) => state
@@ -4190,7 +4700,7 @@ impl Renderer for GpuRenderer {
             state
                 .layers
                 .values()
-                .any(|content| content.references(resource))
+                .any(|content| content.references(resource, &self.text_layouts))
         })
     }
 
@@ -4236,16 +4746,9 @@ impl Renderer for GpuRenderer {
     fn trim(&mut self, pressure: Pressure) {
         let _diag_guard = diag::Guard::scope(self.diag.as_ref());
         diag::set_phase("trim");
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            // Free cached encoders now and in-flight storage after retirement.
-            // Normal frames retain their command-buffer reuse.
-            let device = self.device.clone();
-            self.queue.on_submitted_work_done(move || {
-                device.free_unused_command_encoders();
-            });
-            self.device.free_unused_command_encoders();
-        }
+        // TODO(water-rs/waterui#5446): restore idle command-pool reclamation
+        // once upstream wgpu ships Vulkan command-pool resource release /
+        // `CommandAllocator::free_encoders` trimming.
         self.gpu_cov.trim();
         if self.gpu_cov.arena_generation() != self.bound_arena_gen {
             let atlas = &self.atlas;
@@ -4256,7 +4759,7 @@ impl Renderer for GpuRenderer {
                     globals: &self.globals,
                     instances: &self.instances,
                     stops: &self.stops,
-                    arena: &self.arena_placeholder,
+                    arena: self.arena_placeholder.as_ref(),
                     image_decode: &self.image_decode,
                 },
                 atlas,
@@ -4332,10 +4835,7 @@ impl Renderer for GpuRenderer {
             let mut bytes = 0;
             for (layer, entries) in &mut surf.projective {
                 entries.retain(|e| {
-                    let keep = composed.contains(&projective::LocalKey {
-                        layer: *layer,
-                        bucket: e.bucket,
-                    });
+                    let keep = composed.contains(&e.local_key(*layer));
                     if !keep {
                         bytes += e.bytes();
                     }
@@ -4423,18 +4923,9 @@ impl Renderer for GpuRenderer {
             0,
             true,
         );
-        self.instances = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("instances"),
-            size: 272 * 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.stops = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("stops"),
-            size: 32 * 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let use_storage = self.shader_delivery.uses_storage_buffers();
+        self.instances = FrameTable::new(&self.device, "instances", 272 * 16, use_storage);
+        self.stops = FrameTable::new(&self.device, "stops", 32 * 16, use_storage);
         self.globals = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("globals"),
             // One 256-byte stride slot: a single pass's Globals entry.
@@ -4454,7 +4945,7 @@ impl Renderer for GpuRenderer {
                 globals: &self.globals,
                 instances: &self.instances,
                 stops: &self.stops,
-                arena: self.gpu_cov.arena().unwrap_or(&self.arena_placeholder),
+                arena: self.gpu_cov.arena().or(self.arena_placeholder.as_ref()),
                 image_decode: &self.image_decode,
             },
             atlas,
@@ -4470,51 +4961,23 @@ impl Renderer for GpuRenderer {
             .map_or(&[], |planes| planes::SystemPlanes::owned_animations(planes))
     }
 
+    fn idle_release_deadline(&self) -> Option<cherenkov::Instant> {
+        self.gpu_cov.idle_deadline(self.scratch_idle)
+    }
+
+    fn release_idle(&mut self, now: cherenkov::Instant) {
+        // The last submission that used the scratch still holds it until the
+        // device triages completed submissions, which otherwise waits for the
+        // next submit: an idle renderer would keep the memory it released.
+        if self.gpu_cov.release_idle(now, self.scratch_idle)
+            && let Err(error) = self.device.poll(wgpu::PollType::Poll)
+        {
+            tracing::error!(%error, "releasing idle coverage scratch failed");
+        }
+    }
+
     fn memory(&self) -> MemoryUsage {
-        let gpu = self.instances.size()
-            // The GPU coverage route's arena, draws and scratch buffers.
-            + self.gpu_cov.bytes()
-            + self
-                .planes
-                .values()
-                .map(planes::SystemPlanes::native_bytes)
-                .sum::<u64>()
-            + self.uploads.gpu_bytes()
-            + self.stops.size()
-            + self.image_decode.size()
-            + self.globals.size()
-            + self.atlas.gpu_bytes()
-            + self.atlas.mask_texture_bytes()
-            + self
-                .surfaces
-                .values()
-                .map(SurfaceState::gpu_bytes)
-                .sum::<u64>()
-            + self
-                .producers
-                .values()
-                .map(gpu_content::Producer::gpu_bytes)
-                .sum::<u64>()
-            + self.images.values().map(GpuImage::bytes).sum::<u64>()
-            + self
-                .bitmaps
-                .values()
-                .map(|bitmap| bitmap.image.bytes())
-                .sum::<u64>();
-        let captures = self
-            .surfaces
-            .values()
-            .map(SurfaceState::backdrop_bytes)
-            .sum();
-        let filter_targets = self.filters.target_bytes();
-        let filter_images = self.filters.image_bytes();
-        let capture_format = self
-            .surfaces
-            .values()
-            .flat_map(|surf| surf.backdrop_groups.values())
-            .flat_map(|g| &g.captures)
-            .map(|c| format_name(c.target.texture.format()))
-            .next();
+        let mut shared = projective::Memory::default();
         let glyph_cache =
             self.atlas.cpu_bytes() + self.fonts.values().map(FontData::bounds_bytes).sum::<u64>();
         let cpu = glyph_cache
@@ -4528,7 +4991,7 @@ impl Renderer for GpuRenderer {
             + self
                 .surfaces
                 .values()
-                .map(SurfaceState::lowering_bytes)
+                .map(|surface| surface.lowering_bytes(&mut shared))
                 .sum::<u64>()
             + self
                 .surfaces
@@ -4541,42 +5004,10 @@ impl Renderer for GpuRenderer {
                         as u64
                 })
                 .sum::<u64>();
-        // The tile executor's attachments, reported apart from the rest
-        // because they are the one allocation the engine makes that it
-        // expects device memory *not* to back (#2191). Apple's are
-        // memoryless and have no commitment to read; Vulkan's are
-        // lazily allocated, and the driver says how much of them it had
-        // to commit. Only the committed part is real device memory, so
-        // only it joins `gpu`.
-        #[cfg(target_vendor = "apple")]
-        let (tile_reserved, tile_committed) = (
-            self.surfaces
-                .values()
-                .map(|surf| surf.tile_targets.reserved_bytes())
-                .sum(),
-            None,
-        );
-        #[cfg(all(unix, not(target_vendor = "apple")))]
-        let (tile_reserved, tile_committed) = self.tile_mirror.as_ref().map_or((0, None), |m| {
-            (m.reserved_bytes(), Some(m.committed_total_bytes()))
-        });
-        #[cfg(not(unix))]
-        let (tile_reserved, tile_committed) = (0, None);
         MemoryUsage {
-            gpu: cherenkov::Bytes(
-                gpu + filter_targets
-                    + filter_images
-                    + self.shadow_blur.as_ref().map_or(0, shadow::Blur::gpu_bytes)
-                    + tile_committed.unwrap_or(0),
-            ),
             cpu: cherenkov::Bytes(cpu),
             glyph_cache: cherenkov::Bytes(glyph_cache),
-            tile_reserved: cherenkov::Bytes(tile_reserved),
-            tile_committed: tile_committed.map(cherenkov::Bytes),
-            backdrop_captures: cherenkov::Bytes(captures),
-            backdrop_capture_format: capture_format,
-            filter_targets: cherenkov::Bytes(filter_targets),
-            filter_images: cherenkov::Bytes(filter_images),
+            ..self.gpu_memory()
         }
     }
 
@@ -4686,6 +5117,7 @@ impl Renderer for GpuRenderer {
         };
         let (w, h) = state.size;
         let format = state.format;
+        let storage = state.storage_space;
         diag::set_surface(Some(surface.raw()));
         diag::set_phase("readback");
         let bytes_per_row = readback_pitch(format, w);
@@ -4731,7 +5163,7 @@ impl Renderer for GpuRenderer {
         let data = slice
             .get_mapped_range()
             .expect("buffer range is mapped and not overlapping");
-        let pixels = decode_readback(&data, format, (w, h), bytes_per_row);
+        let pixels = decode_readback(&data, (format, storage), (w, h), bytes_per_row);
         drop(data);
         buf.unmap();
         diag::retire(
@@ -4765,6 +5197,7 @@ impl Renderer for GpuRenderer {
         };
         let (w, h) = state.size;
         let format = state.format;
+        let storage = state.storage_space;
         diag::set_surface(Some(surface.raw()));
         diag::set_phase("readback");
         let bytes_per_row = readback_pitch(format, w);
@@ -4811,7 +5244,7 @@ impl Renderer for GpuRenderer {
         let data = slice
             .get_mapped_range()
             .expect("buffer range is mapped and not overlapping");
-        let pixels = decode_readback(&data, format, (w, h), bytes_per_row);
+        let pixels = decode_readback(&data, (format, storage), (w, h), bytes_per_row);
         drop(data);
         buf.unmap();
         diag::retire(
@@ -4979,9 +5412,9 @@ impl GpuRenderer {
     fn surface_control(
         &mut self,
         id: SurfaceId,
-        target: crate::interop::android::SurfaceControlTarget,
+        target: &crate::interop::android::SurfaceControlTarget,
         waker: cherenkov::CompletionWaker,
-    ) -> Result<cherenkov::RefreshRange, SurfaceError> {
+    ) -> Result<cherenkov::FrameRate, SurfaceError> {
         // The context is built on first need (#170); a surface-control
         // target needs it now — planes import frame buffers natively.
         self.ensure_native();
@@ -4996,7 +5429,7 @@ impl GpuRenderer {
         let system = surface_control::planes::Planes::new(
             native.shared.clone(),
             std::sync::Arc::clone(&self.submit_lock),
-            &target,
+            target,
             waker,
         )?;
         self.planes.insert(id, system);
@@ -5017,7 +5450,7 @@ impl GpuRenderer {
         &mut self,
         id: SurfaceId,
         target: &crate::interop::web::DomTarget,
-    ) -> Result<cherenkov::RefreshRange, SurfaceError> {
+    ) -> Result<cherenkov::FrameRate, SurfaceError> {
         let system =
             planes::web::DomPlanes::new(&self.instance, &self.adapter, &self.device, target)?;
         self.planes.insert(id, system);
@@ -5028,17 +5461,17 @@ impl GpuRenderer {
                 self.pipeline_cache.clone(),
             )
         });
-        Ok(target.refresh.clone())
+        Ok(target.refresh)
     }
 
     /// Realizes surface `id`'s bounded pool of exportable dma-buf images
-    /// and returns its refresh range (#1687).
+    /// and returns its refresh vote (#1687).
     #[cfg(target_os = "linux")]
     fn dmabuf_export(
         &mut self,
         id: SurfaceId,
-        target: crate::interop::dmabuf::DmabufTarget,
-    ) -> Result<cherenkov::RefreshRange, SurfaceError> {
+        target: &crate::interop::dmabuf::DmabufTarget,
+    ) -> Result<cherenkov::FrameRate, SurfaceError> {
         // The native context is built on first need (#170); the pool
         // allocates images and exports their memory through it.
         self.ensure_native();
@@ -5053,7 +5486,7 @@ impl GpuRenderer {
         let pool = dmabuf_export::Pool::new(
             &native.shared,
             std::sync::Arc::clone(&self.submit_lock),
-            &target,
+            target,
         )?;
         self.exports.insert(id, pool);
         self.presenter.get_or_insert_with(|| {
@@ -5080,7 +5513,8 @@ impl GpuRenderer {
         frame: &Frame<'_>,
         stats: &mut FrameStats,
     ) -> Result<(FrameRedraw, FrameCommits), RenderError> {
-        let origin = *self.origin.get_or_insert(frame.time.0);
+        let instant = frame.time.instant();
+        let origin = *self.origin.get_or_insert(instant);
         self.frame_count += 1;
         self.drain_timestamps();
         self.plane_only.clear();
@@ -5130,7 +5564,7 @@ impl GpuRenderer {
         // producer's new ring frame must be its current frame before
         // `ready_planes`/`lower_content` build this frame's plane
         // candidates, and one render serves every dirty surface.
-        self.render_producers(&dirty, frame.time.0).await?;
+        self.render_producers(&dirty, frame.time).await?;
         // Lower every dirty surface first: the GPU timestamp bracket must
         // start after CPU lowering (rasters, uploads) so it measures GPU
         // work only. Instances, stops and globals are appended frame-wide
@@ -5149,7 +5583,7 @@ impl GpuRenderer {
             })
             .collect();
         diag::set_phase("lower");
-        let results = self.lower_all(&mut pending, &dirty, &inputs, prepared);
+        let results = self.lower_all(&mut pending, &dirty, inputs, prepared);
         // GPU coverage generations count once per commit, wherever the
         // entry landed (water-rs/waterui#3081).
         stats.paths_rasterized += self.gpu_cov.generated();
@@ -5192,7 +5626,11 @@ impl GpuRenderer {
             for sf in &dirty {
                 self.render_shaders(
                     sf.id,
-                    frame.time.0.saturating_duration_since(origin).as_secs_f32(),
+                    frame
+                        .time
+                        .instant()
+                        .saturating_duration_since(origin)
+                        .as_secs_f32(),
                 )?;
                 self.prepare_filters(sf.id).await?;
                 // wasm cannot create pipelines inside encode — the
@@ -5223,10 +5661,19 @@ impl GpuRenderer {
                     || surface.promotes
                     || self.exports.contains_key(&sf.id);
             }
-            self.evict_projective();
+            if result.is_ok() {
+                self.finish_picture_coverage();
+            }
+            self.evict_projective(0, 0);
             // Set once the encode has consumed the filters' redraw
             // requests (`SurfaceWakes::set`).
             self.update_filter_activity();
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.filters.has_preparing() {
+                stats.filters_pending = stats
+                    .filters_pending
+                    .max(self.count_pending_filters(frame.surfaces));
+            }
             stats.phases.encode_seconds = t.elapsed().as_secs_f64();
             stats.frame = Some(frame.id);
             if self.timestamps && self.frame_pass_count > 0 {
@@ -5254,9 +5701,11 @@ impl GpuRenderer {
         frame: &Frame<'_>,
         stats: &mut FrameStats,
     ) -> Result<(FrameRedraw, FrameCommits), RenderError> {
-        let origin = *self.origin.get_or_insert(frame.time.0);
+        let instant = frame.time.instant();
+        let origin = *self.origin.get_or_insert(instant);
         self.frame_count += 1;
         self.drain_timestamps();
+        self.filters.poll_preparing(&self.pipeline_cache);
         #[cfg(all(unix, not(target_vendor = "apple")))]
         self.flush_native_releases();
         self.plane_only.clear();
@@ -5295,6 +5744,9 @@ impl GpuRenderer {
         }
         dirty.truncate(full);
         if dirty.is_empty() {
+            if self.filters.has_preparing() {
+                stats.filters_pending = self.count_pending_filters(frame.surfaces);
+            }
             diag::set_phase("present");
             return self.present_windows(frame);
         }
@@ -5306,7 +5758,7 @@ impl GpuRenderer {
         // producer's new ring frame must be its current frame before
         // `ready_planes`/`lower_content` build this frame's plane
         // candidates, and one render serves every dirty surface.
-        self.render_producers(&dirty, frame.time.0)?;
+        self.render_producers(&dirty, frame.time)?;
         // Lower every dirty surface first: the GPU timestamp bracket must
         // start after CPU lowering (rasters, uploads) so it measures GPU
         // work only. Instances, stops and globals are appended frame-wide
@@ -5325,7 +5777,7 @@ impl GpuRenderer {
             })
             .collect();
         diag::set_phase("lower");
-        let results = self.lower_all(&mut pending, &dirty, &inputs, prepared);
+        let results = self.lower_all(&mut pending, &dirty, inputs, prepared);
         // GPU coverage generations count once per commit, wherever the
         // entry landed (water-rs/waterui#3081).
         stats.paths_rasterized += self.gpu_cov.generated();
@@ -5366,7 +5818,11 @@ impl GpuRenderer {
             for sf in &dirty {
                 self.render_shaders(
                     sf.id,
-                    frame.time.0.saturating_duration_since(origin).as_secs_f32(),
+                    frame
+                        .time
+                        .instant()
+                        .saturating_duration_since(origin)
+                        .as_secs_f32(),
                 )?;
             }
             diag::set_phase("encode");
@@ -5390,10 +5846,19 @@ impl GpuRenderer {
                     || surface.promotes
                     || self.exports.contains_key(&sf.id);
             }
-            self.evict_projective();
+            if result.is_ok() {
+                self.finish_picture_coverage();
+            }
+            self.evict_projective(0, 0);
             // Set once the encode has consumed the filters' redraw
             // requests (`SurfaceWakes::set`).
             self.update_filter_activity();
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.filters.has_preparing() {
+                stats.filters_pending = stats
+                    .filters_pending
+                    .max(self.count_pending_filters(frame.surfaces));
+            }
             stats.phases.encode_seconds = t.elapsed().as_secs_f64();
             stats.frame = Some(frame.id);
             if self.timestamps && self.frame_pass_count > 0 {
@@ -5413,13 +5878,13 @@ impl GpuRenderer {
 
     fn filter_timing(&mut self, frame: &Frame<'_>, origin: Instant) -> filtrate::EffectFrameTiming {
         let timing = filtrate::EffectFrameTiming::new(
-            frame.time.0.saturating_duration_since(origin),
+            frame.time.instant().saturating_duration_since(origin),
             self.last_frame.map_or(std::time::Duration::ZERO, |last| {
-                frame.time.0.saturating_duration_since(last)
+                frame.time.instant().saturating_duration_since(last)
             }),
             frame.id.get(),
         );
-        self.last_frame = Some(frame.time.0);
+        self.last_frame = Some(frame.time.instant());
         timing
     }
 
@@ -5470,6 +5935,29 @@ impl GpuRenderer {
         }
         self.filters.set_surfaces(&uses);
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cold]
+    fn count_pending_filters(&self, surfaces: &[cherenkov::SurfaceFrame<'_>]) -> u32 {
+        let count = surfaces
+            .iter()
+            .filter_map(|sf| self.surfaces.get(&sf.id))
+            .flat_map(|surface| {
+                surface.frame.filters.iter().map(|(_, id)| *id).chain(
+                    surface.composed.iter().flat_map(|key| {
+                        projective_entry(&surface.projective, *key)
+                            .deps
+                            .filters
+                            .iter()
+                            .copied()
+                    }),
+                )
+            })
+            .filter(|key| self.filters.is_preparing(*key))
+            .count();
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
+
     pub fn add_filter(&mut self, id: cherenkov::FilterId, source: Box<dyn filter::Source>) {
         self.filters.add(filter::FilterKey::Layer(id.raw()), source);
     }
@@ -5556,6 +6044,16 @@ impl GpuRenderer {
         shaders::validate_wgsl(&backdrop_effect_text(&source.source, true)).map(drop)
     }
 
+    /// Validates a content effect shader on the caller thread against both
+    /// the standalone content contract (enforcing GPU/CPU parity) and the
+    /// engine module.
+    pub(crate) fn validate_content_shader(
+        source: &cherenkov::ContentShaderSource,
+    ) -> Result<(), ResourceError> {
+        shaders::validate_wgsl(&content_module(&source.source))?;
+        shaders::validate_wgsl(&content_effect_text(&source.source)).map(drop)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub fn add_shader(
         &mut self,
@@ -5598,13 +6096,20 @@ impl GpuRenderer {
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         // The union-shaped text validates now — invalid WGSL still
         // fails fast — but its module builds on the first union use.
-        let union_source: std::sync::Arc<str> = backdrop_effect_text(&source.source, true).into();
-        shaders::validate_wgsl(&union_source)?;
+        let validated_union = backdrop_effect_text(&source.source, true);
+        let samples_blur = shaders::reads_backdrop_blur(shaders::validate_wgsl(&validated_union)?);
+        let union_source: std::sync::Arc<str> = self
+            .shader_delivery
+            .backdrop_effect_text(&source.source, true)
+            .into();
         let module = self
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("backdrop effect"),
-                source: wgpu::ShaderSource::Wgsl(backdrop_effect_text(&source.source, false)),
+                source: wgpu::ShaderSource::Wgsl(
+                    self.shader_delivery
+                        .backdrop_effect_text(&source.source, false),
+                ),
             });
         let make =
             |module: &wgpu::ShaderModule, format| -> Result<wgpu::RenderPipeline, ResourceError> {
@@ -5613,7 +6118,7 @@ impl GpuRenderer {
                     &self.config,
                     &self.pipeline_layout,
                     self.pipeline_cache.handle.as_ref(),
-                    &shaders::wgsl_engine_programs(module),
+                    &shaders::wgsl_painter_program(module),
                     format,
                     CoveragePass::Painter(false),
                 )
@@ -5644,6 +6149,7 @@ impl GpuRenderer {
             BackdropShaderEntry {
                 plain_module: module,
                 union_source,
+                samples_blur,
                 union_module: None,
                 plain,
                 union: Default::default(),
@@ -5667,13 +6173,20 @@ impl GpuRenderer {
         // The union-shaped text validates now — invalid WGSL still
         // fails fast — but its module builds on the first union use in
         // `prepare_lazy_pipelines`.
-        let union_source: std::sync::Arc<str> = backdrop_effect_text(&source.source, true).into();
-        shaders::validate_wgsl(&union_source)?;
+        let validated_union = backdrop_effect_text(&source.source, true);
+        let samples_blur = shaders::reads_backdrop_blur(shaders::validate_wgsl(&validated_union)?);
+        let union_source: std::sync::Arc<str> = self
+            .shader_delivery
+            .backdrop_effect_text(&source.source, true)
+            .into();
         let module = self
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("backdrop effect"),
-                source: wgpu::ShaderSource::Wgsl(backdrop_effect_text(&source.source, false)),
+                source: wgpu::ShaderSource::Wgsl(
+                    self.shader_delivery
+                        .backdrop_effect_text(&source.source, false),
+                ),
             });
         // One pipeline per distinct working or scratch format on the plain
         // variant — equal formats share one slot (#170).
@@ -5688,7 +6201,7 @@ impl GpuRenderer {
                         &self.config,
                         &self.pipeline_layout,
                         self.pipeline_cache.handle.as_ref(),
-                        &shaders::wgsl_engine_programs(&module),
+                        &shaders::wgsl_painter_program(&module),
                         format,
                         CoveragePass::Painter(false),
                     )
@@ -5714,6 +6227,7 @@ impl GpuRenderer {
             BackdropShaderEntry {
                 plain_module: module,
                 union_source,
+                samples_blur,
                 union_module: None,
                 plain,
                 union: Default::default(),
@@ -5726,6 +6240,114 @@ impl GpuRenderer {
     /// samples it fails at encode with a render error.
     pub fn remove_backdrop_shader(&mut self, id: cherenkov::BackdropShaderId) {
         self.backdrop_shaders.remove(&id.raw());
+    }
+
+    /// Compiles `source` into a content effect pipeline per target format.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn add_content_shader(
+        &mut self,
+        id: cherenkov::ContentShaderId,
+        source: &cherenkov::ContentShaderSource,
+    ) -> Result<(), ResourceError> {
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("content effect"),
+                source: wgpu::ShaderSource::Wgsl(
+                    self.shader_delivery.content_effect_text(&source.source),
+                ),
+            });
+        let make =
+            |module: &wgpu::ShaderModule, format| -> Result<wgpu::RenderPipeline, ResourceError> {
+                create_pipeline(
+                    &self.device,
+                    &self.config,
+                    &self.pipeline_layout,
+                    self.pipeline_cache.handle.as_ref(),
+                    &shaders::wgsl_painter_program(module),
+                    format,
+                    CoveragePass::Painter(false),
+                )
+                .map_err(|e| ResourceError::Shader(e.to_string()))
+            };
+        let mut built_cells: FormatCells<Option<Result<wgpu::RenderPipeline, ResourceError>>> =
+            Default::default();
+        for format in [WORKING_FORMAT, self.scratch_format] {
+            let slot = format_slot(format);
+            if built_cells[slot].is_none() {
+                built_cells[slot] = Some(make(&module, format));
+            }
+        }
+        let scope_error = pollster::block_on(scope.pop());
+        if let Some(error) = scope_error {
+            return Err(ResourceError::Shader(format!("{error}")));
+        }
+        let mut pipelines = <[FormatCells<Option<wgpu::RenderPipeline>>; 2]>::default();
+        for (cell, built) in pipelines[0].iter_mut().zip(built_cells) {
+            *cell = built.transpose()?;
+        }
+        self.content_shaders
+            .insert(id.raw(), ContentShaderEntry { module, pipelines });
+        Ok(())
+    }
+
+    /// The wasm variant of [`GpuRenderer::add_content_shader`].
+    #[cfg(target_arch = "wasm32")]
+    #[expect(
+        clippy::future_not_send,
+        reason = "the browser engine is single-threaded and its futures run on the page's event loop"
+    )]
+    pub async fn add_content_shader(
+        &mut self,
+        id: cherenkov::ContentShaderId,
+        source: &cherenkov::ContentShaderSource,
+    ) -> Result<(), ResourceError> {
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("content effect"),
+                source: wgpu::ShaderSource::Wgsl(
+                    self.shader_delivery.content_effect_text(&source.source),
+                ),
+            });
+        let mut built_cells: FormatCells<Option<Result<wgpu::RenderPipeline, ResourceError>>> =
+            Default::default();
+        for format in [WORKING_FORMAT, self.scratch_format] {
+            let slot = format_slot(format);
+            if built_cells[slot].is_none() {
+                built_cells[slot] = Some(
+                    create_pipeline(
+                        &self.device,
+                        &self.config,
+                        &self.pipeline_layout,
+                        self.pipeline_cache.handle.as_ref(),
+                        &shaders::wgsl_painter_program(&module),
+                        format,
+                        CoveragePass::Painter(false),
+                    )
+                    .await
+                    .map_err(|e| ResourceError::Shader(e.to_string())),
+                );
+            }
+        }
+        let scope_error = scope.pop().await;
+        if let Some(error) = scope_error {
+            return Err(ResourceError::Shader(format!("{error}")));
+        }
+        let mut pipelines = <[FormatCells<Option<wgpu::RenderPipeline>>; 2]>::default();
+        for (cell, built) in pipelines[0].iter_mut().zip(built_cells) {
+            *cell = built.transpose()?;
+        }
+        self.content_shaders
+            .insert(id.raw(), ContentShaderEntry { module, pipelines });
+        Ok(())
+    }
+
+    /// Frees a content effect shader's pipelines.
+    pub fn remove_content_shader(&mut self, id: cherenkov::ContentShaderId) {
+        self.content_shaders.remove(&id.raw());
     }
 
     pub fn remove_shader(&mut self, id: cherenkov::ShaderId) {
@@ -5792,7 +6414,7 @@ impl GpuRenderer {
     fn render_producers(
         &mut self,
         dirty: &[&SurfaceFrame<'_>],
-        time: Instant,
+        time: FrameTime,
     ) -> Result<(), RenderError> {
         let mut wanted: FxHashMap<ProducerId, ((u32, u32), f32)> = FxHashMap::default();
         for sf in dirty {
@@ -5816,7 +6438,14 @@ impl GpuRenderer {
             self.producers
                 .get_mut(&id)
                 .expect("composed GPU producer")
-                .render(&self.adapter, &self.device, &self.queue, time, size, scale)?;
+                .render(
+                    &self.instance,
+                    &self.adapter,
+                    &self.device,
+                    &self.queue,
+                    time,
+                    (size, scale),
+                )?;
         }
         Ok(())
     }
@@ -5835,7 +6464,7 @@ impl GpuRenderer {
     async fn render_producers(
         &mut self,
         dirty: &[&SurfaceFrame<'_>],
-        time: Instant,
+        time: FrameTime,
     ) -> Result<(), RenderError> {
         let mut wanted: FxHashMap<ProducerId, ((u32, u32), f32)> = FxHashMap::default();
         for sf in dirty {
@@ -5859,7 +6488,14 @@ impl GpuRenderer {
             self.producers
                 .get_mut(&id)
                 .expect("composed GPU producer")
-                .render(&self.adapter, &self.device, &self.queue, time, size, scale)
+                .render(
+                    &self.instance,
+                    &self.adapter,
+                    &self.device,
+                    &self.queue,
+                    time,
+                    (size, scale),
+                )
                 .await?;
         }
         Ok(())
@@ -5879,13 +6515,18 @@ impl GpuRenderer {
                 .filters
                 .iter()
                 .any(|(_, id)| self.filters.wants_redraw(*id))
-                || surface.content_wants_redraw(&self.producers)
                 || surface
                     .shader_textures
                     .keys()
-                    .any(|key| self.shaders.animated(key))
+                    .any(|key| self.shaders.is_time_dependent(key))
             {
-                redraw.request(*id, surface.refresh.clone());
+                redraw.request(*id, surface.refresh);
+            }
+            if let Some(rate) = surface.content_redraw_rate(&self.producers) {
+                redraw.request(*id, rate);
+            }
+            if let Some(rate) = surface.content_source_rate(&self.producers) {
+                redraw.vote(*id, rate);
             }
         }
     }
@@ -5902,13 +6543,13 @@ impl GpuRenderer {
         window: crate::WindowTarget,
         size: (u32, u32),
         waker: cherenkov::CompletionWaker,
-    ) -> Option<present::WindowSurface> {
+    ) -> Result<Option<present::WindowSurface>, SurfaceError> {
         let system = planes::apple::LayerPlanes::new(
             &self.instance,
             &self.adapter,
             &self.device,
             &self.queue,
-            window.parent,
+            window.parent?,
             size,
             window.output,
             window.probe,
@@ -5922,7 +6563,7 @@ impl GpuRenderer {
                 self.pipeline_cache.clone(),
             )
         });
-        None
+        Ok(None)
     }
 
     /// Opens a window target: one swapchain the surface's target is blitted
@@ -5988,6 +6629,13 @@ impl GpuRenderer {
         }
     }
 
+    /// Sets or clears a producer's latched non-redrawing source cadence vote.
+    pub fn set_producer_source_rate(&mut self, id: ProducerId, rate: Option<FrameRate>) {
+        if let Some(producer) = self.producers.get_mut(&id) {
+            producer.set_source_rate(rate);
+        }
+    }
+
     /// Binds a layer on `surface` to `producer` at the size the layer
     /// needs (`cherenkov::GpuContent`). A layer has one content kind at a
     /// time; a size change is a new binding. Returns the current frame's
@@ -6011,15 +6659,45 @@ impl GpuRenderer {
             self.atlas.mask_texture_generation(),
             layer,
         );
+        let producer_id = producer.id();
         state
             .bindings
             .insert(layer, gpu_content::Binding::new(producer.clone(), size));
         state.interop += 1;
-        let producer = self.producers.get(&producer.id());
+        #[cfg(target_os = "android")]
+        let promotes = state.promotes;
+        let producer = self.producers.get(&producer_id);
         assert!(producer.is_some(), "GPU producer registered");
-        producer
-            .and_then(gpu_content::Producer::current)
-            .map(|slot| slot.frame.alpha() == crate::interop::RgbAlpha::Opaque)
+        let slot = producer.and_then(gpu_content::Producer::current);
+        #[cfg(target_os = "android")]
+        if promotes && let Some(slot) = slot {
+            Self::trace_android_frame_eligibility(layer, producer_id, &slot.frame);
+        }
+        slot.map(|slot| slot.frame.alpha() == crate::interop::RgbAlpha::Opaque)
+    }
+
+    #[cfg(target_os = "android")]
+    fn trace_android_frame_eligibility(
+        layer: LayerId,
+        producer: ProducerId,
+        frame: &crate::interop::ExternalFrame,
+    ) {
+        if !<planes::Platform as planes::Compositor>::shows(frame) {
+            let reason = match &frame.planes {
+                crate::interop::FramePlanes::Native(native) => {
+                    surface_control::planes::ineligible(native)
+                        .unwrap_or(surface_control::planes::Ineligible::NotABuffer)
+                }
+                _ => surface_control::planes::Ineligible::NotABuffer,
+            };
+            tracing::debug!(
+                target: "cherenkov::planes",
+                layer = ?layer,
+                producer = ?producer,
+                reason = ?Some(reason),
+                "external frame eligibility"
+            );
+        }
     }
 
     /// Binds a layer on `surface` to a hosted system layer at `extent` in
@@ -6134,6 +6812,8 @@ impl GpuRenderer {
         let mut bound = Vec::new();
         for (sid, state) in &mut self.surfaces {
             let mut draws = false;
+            #[cfg(target_os = "android")]
+            let start = bound.len();
             for (layer, binding) in &state.bindings {
                 if binding.producer() == id {
                     bound.push((*sid, *layer));
@@ -6146,15 +6826,10 @@ impl GpuRenderer {
                 // and the layer's plane hands the system a new buffer.
                 state.interop += 1;
                 #[cfg(target_os = "android")]
-                if state.promotes && !<planes::Platform as planes::Compositor>::shows(&frame) {
-                    let reason = match &frame.planes {
-                        crate::interop::FramePlanes::Native(native) => {
-                            surface_control::planes::ineligible(native)
-                                .unwrap_or(surface_control::planes::Ineligible::NotABuffer)
-                        }
-                        _ => surface_control::planes::Ineligible::NotABuffer,
-                    };
-                    tracing::debug!(target: "cherenkov::planes", producer = ?id, reason = ?reason, "frame producer eligibility");
+                if state.promotes {
+                    for &(_, layer) in &bound[start..] {
+                        Self::trace_android_frame_eligibility(layer, id, &frame);
+                    }
                 }
             }
         }
@@ -6300,6 +6975,90 @@ impl GpuRenderer {
         Ok(())
     }
 
+    fn gpu_memory(&self) -> MemoryUsage {
+        let gpu = self.instances.size()
+            // The GPU coverage route's arena, draws and scratch buffers.
+            + self.gpu_cov.bytes()
+            + self
+                .planes
+                .values()
+                .map(planes::SystemPlanes::native_bytes)
+                .sum::<u64>()
+            + self.uploads.gpu_bytes()
+            + self.stops.size()
+            + self.image_decode.size()
+            + self.globals.size()
+            + self.atlas.gpu_bytes()
+            + self.atlas.mask_texture_bytes()
+            + self
+                .surfaces
+                .values()
+                .map(SurfaceState::gpu_bytes)
+                .sum::<u64>()
+            + self
+                .producers
+                .values()
+                .map(gpu_content::Producer::gpu_bytes)
+                .sum::<u64>()
+            + self.images.values().map(GpuImage::bytes).sum::<u64>()
+            + self
+                .bitmaps
+                .values()
+                .map(|bitmap| bitmap.image.bytes())
+                .sum::<u64>();
+        let captures = self
+            .surfaces
+            .values()
+            .map(SurfaceState::backdrop_bytes)
+            .sum();
+        let filter_targets = self.filters.target_bytes();
+        let filter_images = self.filters.image_bytes();
+        let capture_format = self
+            .surfaces
+            .values()
+            .flat_map(|surf| surf.backdrop_groups.values())
+            .flat_map(|g| &g.captures)
+            .map(|c| format_name(c.target.texture.format()))
+            .next();
+        // The tile executor's attachments, reported apart from the rest
+        // because they are the one allocation the engine makes that it
+        // expects device memory *not* to back (#2191). Apple's are
+        // memoryless and have no commitment to read; Vulkan's are
+        // lazily allocated, and the driver says how much of them it had
+        // to commit. Only the committed part is real device memory, so
+        // only it joins `gpu`.
+        #[cfg(target_vendor = "apple")]
+        let (tile_reserved, tile_committed) = (
+            self.surfaces
+                .values()
+                .map(|surf| surf.tile_targets.reserved_bytes())
+                .sum(),
+            None,
+        );
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        let (tile_reserved, tile_committed) = self.tile_mirror.as_ref().map_or((0, None), |m| {
+            (m.reserved_bytes(), Some(m.committed_total_bytes()))
+        });
+        #[cfg(not(unix))]
+        let (tile_reserved, tile_committed) = (0, None);
+        MemoryUsage {
+            gpu: cherenkov::Bytes(
+                gpu + filter_targets
+                    + filter_images
+                    + self.shadow_blur.as_ref().map_or(0, shadow::Blur::gpu_bytes)
+                    + tile_committed.unwrap_or(0),
+            ),
+            cpu: cherenkov::Bytes(0),
+            glyph_cache: cherenkov::Bytes(0),
+            tile_reserved: cherenkov::Bytes(tile_reserved),
+            tile_committed: tile_committed.map(cherenkov::Bytes),
+            backdrop_captures: cherenkov::Bytes(captures),
+            backdrop_capture_format: capture_format,
+            filter_targets: cherenkov::Bytes(filter_targets),
+            filter_images: cherenkov::Bytes(filter_images),
+        }
+    }
+
     /// Bytes of every retained local image.
     fn projective_bytes(&self) -> u64 {
         self.surfaces
@@ -6308,10 +7067,27 @@ impl GpuRenderer {
             .sum()
     }
 
+    /// Bytes of the retained picture images the latest frames of the
+    /// registered surfaces composed, which [`Self::evict_projective`] never
+    /// evicts. Surfaces being lowered are out of the map.
+    fn composed_picture_bytes(&self) -> u64 {
+        self.surfaces
+            .values()
+            .flat_map(|surf| {
+                surf.projective.iter().flat_map(move |(layer, entries)| {
+                    entries.iter().filter(move |entry| {
+                        entry.picture.is_some() && surf.composed.contains(&entry.local_key(*layer))
+                    })
+                })
+            })
+            .map(projective::Entry::bytes)
+            .sum()
+    }
+
     /// Every resident GPU byte except the local images, which are
     /// evictable and give way to everything else.
     fn resident_bytes(&self) -> u64 {
-        self.memory().gpu.0 - self.projective_bytes()
+        self.gpu_memory().gpu.0 - self.projective_bytes()
     }
 
     /// The bytes local images may hold: the GPU budget less every other
@@ -6338,6 +7114,9 @@ impl GpuRenderer {
             &self.device,
             "projective content changed",
             |layer, entry| {
+                if entry.picture.is_some() {
+                    return !entry.key.is_some_and(|key| key.is_current(0, replacements));
+                }
                 tree.projective_pose(layer).is_none()
                     || !entry
                         .key
@@ -6353,6 +7132,10 @@ impl GpuRenderer {
             replacements,
             interop: surf.interop,
             stale: surf.stale_projective(&self.filters, &self.shaders, &self.producers),
+            picture_bytes: self
+                .projective_available()
+                .saturating_sub(self.gpu_cov.generation_reservation())
+                .min(self.config.budget.gpu.0 / gpu_cov::BUDGET_SHARE),
         }
     }
 
@@ -6373,6 +7156,9 @@ impl GpuRenderer {
                 .map_or(WORKING_FORMAT, |surf| surf.format);
             self.ensure_projective(&[surface, self.scratch_format, WORKING_FORMAT])?;
         }
+        if !realize.is_empty() {
+            self.ensure_projective(&[WORKING_FORMAT])?;
+        }
         let available = self.projective_available();
         let Some(surf) = self.surfaces.get_mut(&id) else {
             return Ok(());
@@ -6381,12 +7167,7 @@ impl GpuRenderer {
         for key in &composed {
             required += realize.iter().find(|r| r.key == *key).map_or_else(
                 || projective_entry(&surf.projective, *key).bytes(),
-                |r| {
-                    r.levels
-                        .iter()
-                        .map(|&(w, h)| 8 * u64::from(w) * u64::from(h))
-                        .sum()
-                },
+                projective::Realize::bytes,
             );
             if required > available {
                 return Err(RenderError::ProjectiveUnsupported {
@@ -6397,18 +7178,54 @@ impl GpuRenderer {
                 });
             }
         }
+        let (mut incoming_bytes, mut incoming_pictures) = (0_u64, 0_u64);
+        for r in &realize {
+            let old = surf
+                .projective
+                .get(&r.key.layer)
+                .and_then(|entries| entries.iter().find(|entry| entry.matches(r.key)));
+            if old.is_some_and(|entry| entry.fits(&r.levels)) {
+                continue;
+            }
+            let growth = r
+                .bytes()
+                .saturating_sub(old.map_or(0, projective::Entry::bytes));
+            incoming_bytes += growth;
+            if r.picture.is_some() {
+                incoming_pictures += growth;
+            }
+        }
+        surf.composed = composed;
+        // Release unused images before allocating their replacements, rather
+        // than holding both sets until this frame has been encoded.
+        self.evict_projective(incoming_bytes, incoming_pictures);
+        let surf = self.surfaces.get_mut(&id).expect("registered surface");
         for r in &realize {
             let entries = surf.projective.entry(r.key.layer).or_default();
-            let slot = entries.iter().position(|e| e.bucket == r.key.bucket);
+            let slot = entries.iter().position(|e| e.matches(r.key));
             if let Some(entry) = slot.map(|i| &mut entries[i])
-                && entry.fits(r.levels[0])
+                && entry.fits(&r.levels)
             {
                 entry.key = None;
+                entry.picture.clone_from(&r.picture);
                 continue;
             }
             let pipelines = self.projective.as_ref().expect("built above");
-            surf.command_damage.forget();
-            let entry = projective::Entry::new(&self.device, pipelines, r.key.bucket, &r.levels);
+            surf.command_damage.forget_target(Target::Projected(r.key));
+            let mut entry =
+                projective::Entry::new(&self.device, pipelines, r.key.bucket, &r.levels, r.bytes());
+            if r.picture.is_some() {
+                // The share admitted what the driver said it would commit;
+                // a texture committing more would overrun it unseen.
+                let committed = resident::committed_bytes(&self.device, &entry.texture);
+                assert!(
+                    committed <= r.bytes(),
+                    "picture image {:?} committed {committed} bytes; its admission counted {}",
+                    r.levels[0],
+                    r.bytes()
+                );
+            }
+            entry.picture.clone_from(&r.picture);
             let bytes = entry.bytes();
             if let Some(i) = slot {
                 let old = std::mem::replace(&mut entries[i], entry);
@@ -6427,7 +7244,6 @@ impl GpuRenderer {
             }
         }
         surf.realized = realize;
-        surf.composed = composed;
         Ok(())
     }
 
@@ -6455,13 +7271,24 @@ impl GpuRenderer {
         }
     }
 
-    /// Evicts least-recently-used local images until the retained set fits
-    /// the budget; the images each surface's latest frame composed are
-    /// required and never evicted.
-    fn evict_projective(&mut self) {
-        let available = self.projective_available();
+    /// Evicts least-recently-used local images until the retained set,
+    /// together with the `incoming_bytes` about to be allocated, fits the
+    /// budget, and retained picture images together with the
+    /// `incoming_pictures` among them fit the picture share; the images
+    /// each surface's latest frame composed are required and never evicted.
+    fn evict_projective(&mut self, incoming_bytes: u64, incoming_pictures: u64) {
+        let available = self.projective_available().saturating_sub(incoming_bytes);
         let mut total = self.projective_bytes();
-        if total <= available {
+        let mut pictures: u64 = self
+            .surfaces
+            .values()
+            .flat_map(|surface| surface.projective.values().flatten())
+            .filter(|entry| entry.picture.is_some())
+            .map(projective::Entry::bytes)
+            .sum();
+        let picture_limit =
+            (self.config.budget.gpu.0 / gpu_cov::BUDGET_SHARE).saturating_sub(incoming_pictures);
+        if total <= available && pictures <= picture_limit {
             return;
         }
         let mut optional: Vec<(u64, SurfaceId, projective::LocalKey)> = self
@@ -6471,24 +7298,18 @@ impl GpuRenderer {
                 surf.projective.iter().flat_map(move |(layer, entries)| {
                     entries
                         .iter()
-                        .map(move |e| {
-                            (
-                                e.last_used,
-                                *sid,
-                                projective::LocalKey {
-                                    layer: *layer,
-                                    bucket: e.bucket,
-                                },
-                            )
-                        })
+                        .map(move |e| (e.last_used, *sid, e.local_key(*layer)))
                         .filter(|(_, _, key)| !surf.composed.contains(key))
                 })
             })
             .collect();
         optional.sort_unstable_by_key(|(last, ..)| *last);
         for (_, sid, key) in optional {
-            if total <= available {
+            if total <= available && pictures <= picture_limit {
                 break;
+            }
+            if total <= available && key.picture.is_none() {
+                continue;
             }
             let Some(entries) = self
                 .surfaces
@@ -6497,9 +7318,12 @@ impl GpuRenderer {
             else {
                 continue;
             };
-            if let Some(i) = entries.iter().position(|e| e.bucket == key.bucket) {
+            if let Some(i) = entries.iter().position(|e| e.matches(key)) {
                 let entry = entries.swap_remove(i);
                 total -= entry.bytes();
+                if entry.picture.is_some() {
+                    pictures -= entry.bytes();
+                }
                 diag::retire(
                     &self.device,
                     diag::RetireArgs {
@@ -6568,7 +7392,7 @@ impl GpuRenderer {
                             &self.device,
                             &self.queue,
                             self.presenter.as_mut().expect("checked above"),
-                            &surface.view,
+                            (&surface.view, surface.storage_space),
                             sf.display.headroom,
                         )
                     })
@@ -6587,6 +7411,7 @@ impl GpuRenderer {
                         ),
                         surface,
                         sf,
+                        frame.time,
                         &currents,
                     )?,
                 };
@@ -6607,7 +7432,7 @@ impl GpuRenderer {
                     planes::SystemPlanes::withdraw_animations(system);
                 }
                 if presentation == planes::Presentation::Retry {
-                    redraw.request(sf.id, surface.refresh.clone());
+                    redraw.request(sf.id, surface.refresh);
                 }
             }
             if !surface.present_pending
@@ -6643,6 +7468,72 @@ impl GpuRenderer {
         Ok(())
     }
 
+    /// Computes the disjoint painted device-pixel rectangles of each engine
+    /// part (`part > 0`) in `frame` so Android region bands cover only what is
+    /// actually drawn above embedded platform views.
+    #[cfg(any(target_os = "android", test))]
+    fn compute_part_painted(
+        frame: &lower::Frame,
+        part_painted: &mut [cherenkov::damage::Region],
+        extent: (u32, u32),
+    ) {
+        for pass in &frame.passes {
+            let lower::Target::Part(part) = pass.target else {
+                continue;
+            };
+            if part == 0 {
+                continue;
+            }
+            let Some(region) = part_painted.get_mut(part as usize) else {
+                continue;
+            };
+            if pass.clear.is_some_and(|clear| clear[3] != 0.0) {
+                region.add(
+                    pass.region[0],
+                    pass.region[1],
+                    pass.region[2],
+                    pass.region[3],
+                );
+            }
+            for range in &pass.ranges {
+                if range.gpu.is_some() {
+                    region.add(
+                        pass.region[0],
+                        pass.region[1],
+                        pass.region[2],
+                        pass.region[3],
+                    );
+                    continue;
+                }
+                let start = range.instances.start as usize;
+                let end = range.instances.end as usize;
+                for instance in &frame.instances[start..end] {
+                    let bounds = damage::clipped_bounds(instance);
+                    if !bounds.iter().all(|value| value.is_finite())
+                        || bounds[2] <= bounds[0]
+                        || bounds[3] <= bounds[1]
+                    {
+                        continue;
+                    }
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "bounds are clamped non-negative before converting to device pixel extent"
+                    )]
+                    let (x0, y0, x1, y1) = (
+                        (bounds[0].floor().max(0.0) as u32).min(extent.0),
+                        (bounds[1].floor().max(0.0) as u32).min(extent.1),
+                        (bounds[2].ceil().max(0.0) as u32).min(extent.0),
+                        (bounds[3].ceil().max(0.0) as u32).min(extent.1),
+                    );
+                    if x1 > x0 && y1 > y0 {
+                        region.add(x0, y0, x1 - x0, y1 - y0);
+                    }
+                }
+            }
+        }
+    }
+
     /// Presents `sf`'s surface: through its plane system when it has one —
     /// the frame-swap refresh when this render admitted frames only, a
     /// full compose otherwise — and through the window presenter when it
@@ -6654,6 +7545,7 @@ impl GpuRenderer {
         present: (&wgpu::Device, &wgpu::Queue, &mut present::Presenter),
         surface: &mut SurfaceState,
         sf: &SurfaceFrame<'_>,
+        time: FrameTime,
         currents: &FxHashMap<ProducerId, &external::Slot>,
     ) -> Result<(planes::Presentation, PlatformCommit), RenderError> {
         let (device, queue, presenter) = present;
@@ -6668,6 +7560,7 @@ impl GpuRenderer {
                 planes::SystemPlanes::refresh(
                     system,
                     plane_stack(surface, sf.tree, currents, sf.plane_frames),
+                    time,
                 )?;
                 Ok((planes::Presentation::Presented, PlatformCommit::default()))
             } else {
@@ -6676,6 +7569,8 @@ impl GpuRenderer {
                         range: surface.part_ranges[n],
                         #[cfg(target_os = "android")]
                         damage: &surface.part_damage[n],
+                        #[cfg(target_os = "android")]
+                        painted: &surface.part_painted[n],
                         view: match n {
                             0 => &surface.view,
                             n => &surface.parts[n - 1].1,
@@ -6688,12 +7583,15 @@ impl GpuRenderer {
                     planes::Composition {
                         #[cfg(target_os = "android")]
                         generation: surface.present_generation,
+                        #[cfg(target_os = "android")]
+                        vsync_id: time.vsync_id(),
                         device,
                         queue,
                         presenter,
                         size: surface.size,
                         display: sf.display,
                         parts: &parts,
+                        storage_space: surface.storage_space,
                         planes: &stack,
                     },
                 )
@@ -6710,7 +7608,7 @@ impl GpuRenderer {
                     device,
                     queue,
                     surface.window.as_ref().expect("pending window"),
-                    &surface.view,
+                    (&surface.view, surface.storage_space),
                     sf.display.headroom,
                 )? {
                     planes::Presentation::Presented
@@ -6723,11 +7621,12 @@ impl GpuRenderer {
     }
 
     fn coverage_options(&self) -> (Option<gpu_cov::CoverageLimit>, path::CoverageRoute) {
-        let has_compute = self
-            .adapter
-            .get_downlevel_capabilities()
-            .flags
-            .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+        let has_compute = self.shader_delivery.uses_storage_buffers()
+            && self
+                .adapter
+                .get_downlevel_capabilities()
+                .flags
+                .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
             && self.device.limits().max_compute_workgroups_per_dimension > 0
             && self
                 .device
@@ -6752,12 +7651,95 @@ impl GpuRenderer {
         has_compute.then(|| gpu_cov::CoverageLimit::new(&self.device.limits()))
     }
 
+    /// Commit raster storage before accepting optional picture images. Every
+    /// revision lowers the picture allowance, rather than letting new images
+    /// refill space just released by rejected images.
+    fn lower_all(
+        &mut self,
+        pending: &mut [SurfaceState],
+        frames: &[&SurfaceFrame<'_>],
+        mut inputs: Vec<projective::Inputs>,
+        prepared: FxHashMap<SurfaceId, Lowered>,
+    ) -> Vec<Result<Lowered, RenderError>> {
+        let mut results = self.lower_batch(pending, frames, &inputs, prepared);
+        loop {
+            let mut required = 0_u64;
+            let mut pictures = Vec::new();
+            for (surf, result) in pending.iter().zip(&results) {
+                let mut picture_bytes = 0_u64;
+                let Ok(lowered) = result else {
+                    return results;
+                };
+                for key in &lowered.composed {
+                    let bytes = lowered.realize.iter().find(|r| r.key == *key).map_or_else(
+                        || projective_entry(&surf.projective, *key).bytes(),
+                        projective::Realize::bytes,
+                    );
+                    required += bytes;
+                    if key.picture.is_some() {
+                        picture_bytes += bytes;
+                    }
+                }
+                pictures.push(picture_bytes);
+            }
+            if pictures.iter().all(|bytes| *bytes == 0) {
+                break;
+            }
+            let resident = self.resident_bytes() + self.gpu_cov.planned_bytes()
+                - self.gpu_cov.bytes()
+                + pending
+                    .iter()
+                    .map(|surf| surf.gpu_bytes() - surf.projective_bytes())
+                    .sum::<u64>();
+            let available = self.config.budget.gpu.0.saturating_sub(resident);
+            // The picture share is engine-wide: every surface's composed
+            // pictures, those of surfaces outside this batch included, are
+            // never evicted, so together they must fit it.
+            let picture_excess = (pictures.iter().sum::<u64>() + self.composed_picture_bytes())
+                .saturating_sub(self.config.budget.gpu.0 / gpu_cov::BUDGET_SHARE);
+            let mut excess = required.saturating_sub(available).max(picture_excess);
+            if excess == 0 {
+                break;
+            }
+            for (input, bytes) in inputs.iter_mut().zip(pictures).rev() {
+                let reduction = excess.min(bytes);
+                input.picture_bytes = input.picture_bytes.min(bytes - reduction);
+                excess -= reduction;
+                if excess == 0 {
+                    break;
+                }
+            }
+            for surf in pending.iter_mut() {
+                for content in surf.layers.values_mut() {
+                    content.discard_emissions();
+                }
+            }
+            results = self.lower_batch(pending, frames, &inputs, FxHashMap::default());
+        }
+        // Publish every surface's working set before any allocation can evict
+        // a cached image that a later surface is about to reuse.
+        for (surf, result) in pending.iter_mut().zip(&results) {
+            if let Ok(lowered) = result {
+                if lowered.composed.is_empty() {
+                    surf.composed.clear();
+                } else {
+                    surf.composed.clone_from(&lowered.composed);
+                }
+            }
+        }
+        results
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[expect(
         clippy::cast_possible_truncation,
         reason = "validated display scale fits f32"
     )]
-    fn lower_all(
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the scoped-thread and single-surface preparations share one batch commit"
+    )]
+    fn lower_batch(
         &mut self,
         pending: &mut [SurfaceState],
         frames: &[&SurfaceFrame<'_>],
@@ -6784,7 +7766,9 @@ impl GpuRenderer {
             .collect();
         let producers = &currents;
         let mut results: Vec<Result<Lowered, RenderError>> = if pending.len() > 1 {
-            let (atlas, images, bitmaps) = (&self.atlas, &self.images, &self.bitmaps);
+            let (atlas, images, bitmaps, device) =
+                (&self.atlas, &self.images, &self.bitmaps, &self.device);
+            let text = &self.text_layouts;
             // `FontData`'s COLR cache is a `RefCell` — !Sync — so
             // each worker moves in its own snapshot built here.
             let snapshots: Vec<FxHashMap<u64, FontData>> = pending
@@ -6803,7 +7787,7 @@ impl GpuRenderer {
                     .zip(frames)
                     .zip(group_maps.iter().zip(inputs).zip(self.ready_sets.iter()))
                     .map(|(((surf, fonts), frame), ((groups, inputs), ready))| {
-                        let prepared = prepared.remove(&frame.id).unwrap_or_default();
+                        let mut prepared = prepared.remove(&frame.id).unwrap_or_default();
                         s.spawn(move || {
                             let result = Self::lower_content(
                                 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
@@ -6813,17 +7797,19 @@ impl GpuRenderer {
                                 GlyphResources {
                                     atlas,
                                     fonts: &fonts,
+                                    text,
                                     images,
                                     bitmaps,
                                     producers,
+                                    device,
                                 },
                                 groups,
                                 inputs,
                                 ready,
                                 coverage_options,
-                                prepared,
+                                &mut prepared,
                             );
-                            (result, fonts)
+                            (result.map(|()| prepared), fonts)
                         })
                     })
                     .collect::<Vec<_>>()
@@ -6846,6 +7832,7 @@ impl GpuRenderer {
                 .zip(frames)
                 .zip(group_maps.iter().zip(inputs).zip(self.ready_sets.iter()))
                 .map(|((surf, frame), ((groups, inputs), ready))| {
+                    let mut prepared = prepared.remove(&frame.id).unwrap_or_default();
                     Self::lower_content(
                         #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
                         preparation,
@@ -6854,16 +7841,19 @@ impl GpuRenderer {
                         GlyphResources {
                             atlas: &self.atlas,
                             fonts: &self.fonts,
+                            text: &self.text_layouts,
                             images: &self.images,
                             bitmaps: &self.bitmaps,
                             producers,
+                            device: &self.device,
                         },
                         groups,
                         inputs,
                         ready,
                         coverage_options,
-                        prepared.remove(&frame.id).unwrap_or_default(),
+                        &mut prepared,
                     )
+                    .map(|()| prepared)
                 })
                 .collect()
         };
@@ -6880,7 +7870,7 @@ impl GpuRenderer {
         clippy::cast_possible_truncation,
         reason = "validated display scale fits f32"
     )]
-    fn lower_all(
+    fn lower_batch(
         &mut self,
         pending: &mut [SurfaceState],
         frames: &[&SurfaceFrame<'_>],
@@ -6905,22 +7895,26 @@ impl GpuRenderer {
             .zip(frames)
             .zip(group_maps.iter().zip(inputs).zip(self.ready_sets.iter()))
             .map(|((surf, frame), ((groups, inputs), ready))| {
+                let mut prepared = prepared.remove(&frame.id).unwrap_or_default();
                 Self::lower_content(
                     surf,
                     frame,
                     GlyphResources {
                         atlas: &self.atlas,
                         fonts: &self.fonts,
+                        text: &self.text_layouts,
                         images: &self.images,
                         bitmaps: &self.bitmaps,
                         producers,
+                        device: &self.device,
                     },
                     groups,
                     inputs,
                     ready,
                     coverage_options,
-                    prepared.remove(&frame.id).unwrap_or_default(),
+                    &mut prepared,
                 )
+                .map(|()| prepared)
             })
             .collect();
         // The batch's pending rasters commit transactionally
@@ -6947,7 +7941,7 @@ impl GpuRenderer {
             || surface
                 .shader_textures
                 .keys()
-                .any(|key| self.shaders.animated(key))
+                .any(|key| self.shaders.is_time_dependent(key))
     }
 
     /// Prepare native-plane content before admission and output classification.
@@ -6968,11 +7962,17 @@ impl GpuRenderer {
             }
             let mut lowered = Lowered::default();
             for content in surf.layers.values_mut() {
-                lowered.commands += content.retained.prepare(&mut prepared::Lowerer {
-                    fonts: &self.fonts,
-                    images: &self.images,
-                    pending: &mut lowered.pending,
-                })?;
+                lowered.commands += content
+                    .retained
+                    .prepare(
+                        &mut prepared::Lowerer {
+                            fonts: &self.fonts,
+                            images: &self.images,
+                            pending: &mut lowered.pending,
+                        },
+                        &self.text_layouts,
+                    )?
+                    .commands;
             }
             if lowered.commands != 0 {
                 prepared.insert(sf.id, lowered);
@@ -7107,10 +8107,12 @@ impl GpuRenderer {
         let candidates = plane_candidates(surface, sf.tree, &currents, &mut self.candidates);
         let installed = plane_frames(surface, &currents, &mut self.candidate_frames);
         planes::SystemPlanes::prepare(system, candidates, installed, &mut self.ready);
+        self.candidate_frames.clear();
         if let Some(frames) = sf.plane_frames {
             return planes::frames_only::<planes::Platform>(
                 &surface.plan,
                 sf.tree,
+                sf.storage_space,
                 &self.candidates,
                 &self.ready,
                 frames,
@@ -7119,6 +8121,7 @@ impl GpuRenderer {
         }
         if surface.plan.planes.is_empty()
             || (surface.plane_clear, surface.plane_size) != (sf.clear, sf.size)
+            || surface.storage_space != sf.storage_space
             || surface.display.scale.to_bits() != sf.display.scale.to_bits()
             || surface.plan.planes.iter().any(|plane| {
                 !self.candidates.contains_key(&plane.layer)
@@ -7134,6 +8137,7 @@ impl GpuRenderer {
         }
         planes::plan_with::<planes::Platform>(
             sf.tree,
+            sf.storage_space,
             &self.candidates,
             &self.ready,
             &mut self.plan_scratch,
@@ -7190,6 +8194,7 @@ impl GpuRenderer {
             let candidates = plane_candidates(surface, sf.tree, &currents, &mut self.candidates);
             let frames = plane_frames(surface, &currents, &mut self.candidate_frames);
             planes::SystemPlanes::groom_with_frames(system, candidates, frames);
+            self.candidate_frames.clear();
             if surface.plan_dirty || planes::SystemPlanes::wants_plan(system) {
                 dirty.push(sf);
             }
@@ -7228,6 +8233,7 @@ impl GpuRenderer {
                 ready.clear();
                 ready.extend(candidates.keys().copied());
             }
+            candidate_frames.clear();
         }
     }
 
@@ -7260,6 +8266,10 @@ impl GpuRenderer {
         clippy::too_many_arguments,
         reason = "one surface's prepared inputs and lowering resources"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one surface transaction assembles local images before composition"
+    )]
     fn lower_content(
         #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
         preparation: &rayon::ThreadPool,
@@ -7270,14 +8280,14 @@ impl GpuRenderer {
         inputs: &projective::Inputs,
         ready: &FxHashSet<LayerId>,
         coverage_options: (Option<gpu_cov::CoverageLimit>, path::CoverageRoute),
-        mut lowered: Lowered,
-    ) -> Result<Lowered, RenderError> {
+        lowered: &mut Lowered,
+    ) -> Result<(), RenderError> {
         surf.frame.reset();
         surf.plan_dirty = false;
         let mut candidates = FxHashMap::default();
         surf.plan = if surf.promotes {
             plane_candidates(surf, frame.tree, resources.producers, &mut candidates);
-            planes::plan::<planes::Platform>(frame.tree, &candidates, ready)
+            planes::plan::<planes::Platform>(frame.tree, frame.storage_space, &candidates, ready)
         } else {
             planes::Plan::default()
         };
@@ -7298,6 +8308,7 @@ impl GpuRenderer {
             .composition_stamp(|layer| surf.plan.planes.iter().any(|plane| plane.layer == layer));
         surf.plane_clear = frame.clear;
         surf.plane_size = frame.size;
+        surf.storage_space = frame.storage_space;
         // Lowering borrows `layers` immutably while mutating `frame`;
         // taking the map out keeps the two borrows disjoint.
         let mut layers = std::mem::take(&mut surf.layers);
@@ -7325,39 +8336,52 @@ impl GpuRenderer {
             let _ = lowering.preparation.insert(preparation);
             lowering.coverage_route = coverage_options.1;
             lowering.pending = std::mem::take(&mut lowered.pending);
-            let result = lowering.prepare(&mut layers, &glyphs).and_then(|()| {
-                for placement in &surf.plan.planes {
-                    if let Some(entry) = surf.static_layers.get(&placement.layer)
-                        && entry.capture.as_ref().is_none_or(|capture| capture.dirty)
-                    {
-                        lowering.run_plane(
-                            frame.tree,
-                            &mut layers,
-                            &glyphs,
-                            groups,
-                            placement.layer,
-                            entry.domain.expect("a static candidate has a domain"),
-                        )?;
+            let result = lowering
+                .prepare(&mut layers, &glyphs, resources.text)
+                .and_then(|pictures| {
+                    for placement in &surf.plan.planes {
+                        if let Some(entry) = surf.static_layers.get(&placement.layer)
+                            && entry.capture.as_ref().is_none_or(|capture| capture.dirty)
+                        {
+                            lowering.run_plane(
+                                frame.tree,
+                                &mut layers,
+                                &glyphs,
+                                groups,
+                                placement.layer,
+                                entry.domain.expect("a static candidate has a domain"),
+                            )?;
+                        }
                     }
-                }
-                let placed = Self::lower_projective(
-                    &mut lowering,
-                    frame,
-                    &mut layers,
-                    (&glyphs, groups),
-                    (&surf.projective, inputs, surf.size),
-                    &mut lowered,
-                )?;
-                lowering.run(
-                    frame.tree,
-                    &mut layers,
-                    frame.clear,
-                    &glyphs,
-                    groups,
-                    placed,
-                    &surf.plan,
-                )
-            });
+                    let placed = Self::lower_projective(
+                        &mut lowering,
+                        frame,
+                        &mut layers,
+                        (&glyphs, groups),
+                        (&surf.projective, inputs, surf.size),
+                        lowered,
+                    )?;
+                    if pictures {
+                        return Self::run_pictures(
+                            &mut lowering,
+                            frame,
+                            &mut layers,
+                            (&glyphs, groups, resources.device),
+                            (&surf.projective, inputs, &surf.plan),
+                            placed,
+                            lowered,
+                        );
+                    }
+                    lowering.run(
+                        frame.tree,
+                        &mut layers,
+                        (frame.clear, frame.storage_space),
+                        &glyphs,
+                        groups,
+                        placed,
+                        &surf.plan,
+                    )
+                });
             lowered.commands += lowering.commands_lowered;
             lowered.layers = lowering.layers_composed;
             lowered.glyphs = lowering.glyphs_rasterized();
@@ -7376,7 +8400,63 @@ impl GpuRenderer {
         surf.frame.content.sort_unstable_by_key(|(id, _)| id.raw());
         surf.frame.external.sort_unstable_by_key(|id| id.raw());
         surf.frame.external.dedup();
-        result.map(|()| lowered)
+        result
+    }
+
+    /// Runs the surface walk of content holding a retained picture: admits
+    /// picture images into the local-image budget the projective layers left,
+    /// and records the picture images the walk realizes and composes.
+    #[inline(never)]
+    fn run_pictures<'a>(
+        lowering: &mut Lowering<'a>,
+        frame: &SurfaceFrame<'_>,
+        layers: &mut FxHashMap<LayerId, ContentData>,
+        (glyphs, groups, device): (
+            &GlyphContext<'_>,
+            &FxHashMap<u64, BackdropGroupInfo>,
+            &'a wgpu::Device,
+        ),
+        (retained, inputs, plan): (
+            &'a FxHashMap<LayerId, Vec<projective::Entry>>,
+            &'a projective::Inputs,
+            &planes::Plan,
+        ),
+        placed: FxHashMap<LayerId, projective::Placement>,
+        lowered: &mut Lowered,
+    ) -> Result<(), RenderError> {
+        let projective_bytes: u64 = lowered
+            .composed
+            .iter()
+            .map(|key| {
+                lowered.realize.iter().find(|r| r.key == *key).map_or_else(
+                    || projective_entry(retained, *key).bytes(),
+                    projective::Realize::bytes,
+                )
+            })
+            .sum();
+        lowering.pictures = Some(lower::PictureInputs::new(
+            (retained, inputs, device),
+            inputs
+                .picture_bytes
+                .min(inputs.limits.max_bytes.saturating_sub(projective_bytes)),
+            layers,
+        ));
+        let result = lowering.run(
+            frame.tree,
+            layers,
+            (frame.clear, frame.storage_space),
+            glyphs,
+            groups,
+            placed,
+            plan,
+        );
+        let mut pictures = lowering
+            .pictures
+            .take()
+            .expect("the surface walk restores its picture inputs");
+        lowered.realize.append(&mut pictures.realize);
+        lowered.composed.append(&mut pictures.composed);
+        result
     }
 
     /// Plans the surface's projective layers and lowers the local image of
@@ -7404,15 +8484,20 @@ impl GpuRenderer {
             let nested = placed.remove(&Some(plan.layer)).unwrap_or_default();
             let key = projective::LocalKey {
                 layer: plan.layer,
+                picture: None,
                 bucket: projective::bucket(image.density),
             };
-            let cache =
-                projective::Key::new(&image, tree.content_stamp(plan.layer), inputs.replacements);
+            let cache = projective::Key::new(
+                &image,
+                cherenkov::BlendSpace::Linear,
+                tree.content_stamp(plan.layer),
+                inputs.replacements,
+            );
             let current = !inputs.stale.contains(&key)
                 && retained.get(&plan.layer).is_some_and(|entries| {
                     entries
                         .iter()
-                        .any(|e| e.bucket == key.bucket && e.key == Some(cache))
+                        .any(|e| e.matches(key) && e.key == Some(cache))
                 });
             if !current {
                 let (filters, passes) = (
@@ -7433,8 +8518,10 @@ impl GpuRenderer {
                 let deps = projective::Deps::of(lowered_frame, filters, passes, inputs.interop);
                 lowering.push_mips(last, key);
                 lowered.realize.push(projective::Realize {
+                    picture: None,
                     key,
                     cache,
+                    bytes: projective::mip_bytes(&image.levels),
                     levels: image.levels.clone(),
                     deps,
                 });
@@ -7505,7 +8592,7 @@ impl GpuRenderer {
     ) {
         // The frame's GPU coverage context restarts with its lowers
         // (issue #2543).
-        self.gpu_cov.begin_frame();
+        self.gpu_cov.begin_frame(cherenkov::Instant::now());
         let rasters: Vec<&glyph::PendingRaster> = results
             .iter()
             .filter_map(|r| r.as_ref().ok())
@@ -7516,14 +8603,14 @@ impl GpuRenderer {
         // frame draws (water-rs/waterui#3081).
         let mut draws_coverage = false;
         for raster in &rasters {
-            if let glyph::PendingRaster::GpuPath(draw) = raster {
+            if let glyph::PendingRaster::GpuPath { draw, .. } = raster {
                 self.gpu_cov.touch(draw.key);
                 draws_coverage = true;
             }
         }
         // One eviction and compaction pass per commit, ahead of every
         // miss's allocation.
-        self.gpu_cov.settle(&self.device, draws_coverage);
+        self.gpu_cov.settle(draws_coverage);
         let n_cells: usize = rasters.iter().map(|r| r.cell_count()).sum();
         // A frame whose batch places strictly needs no replay pins and
         // no eviction, so no emission scan and no touch decoding runs —
@@ -8100,10 +9187,25 @@ impl GpuRenderer {
                 }
                 Ok(PendingOrigin::None)
             }
-            PendingRaster::GpuPath(draw) => {
-                let index = self.gpu_cov.draw(&self.device, &draw)?;
+            PendingRaster::GpuPath { draw, retain } => {
+                let index = self.gpu_cov.draw(&draw, retain)?;
                 Ok(PendingOrigin::Gpu(index))
             }
+        }
+    }
+
+    #[cfg_attr(
+        not(all(unix, not(target_vendor = "apple"))),
+        expect(clippy::unused_self, reason = "only Vulkan checks self.tile_mirror")
+    )]
+    const fn local_read_targets(&self) -> bool {
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        {
+            self.tile_mirror.is_ok()
+        }
+        #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+        {
+            false
         }
     }
 
@@ -8120,10 +9222,11 @@ impl GpuRenderer {
     ///
     /// - Apple's shaders come from the prebuilt metallib (#57), so a
     ///   build that delivers WGSL has no executor to plan for.
-    /// - Vulkan's need the device to have been opened with per-pixel
-    ///   attachment access and to have lazily allocated memory for the
-    ///   slots; [`GpuRenderer::tile_mirror`] holds the mirror exactly
-    ///   when both hold, and otherwise the capability that is missing.
+    /// - Vulkan's need the device to have been opened with local read
+    ///   (per-pixel attachment access or by-region barriers, #2570) and to
+    ///   have lazily allocated memory for the slots;
+    ///   [`GpuRenderer::tile_mirror`] holds the mirror exactly when both
+    ///   hold, and otherwise the capability that is missing.
     ///
     /// The error is the reason the frame's images are attributed to, so
     /// a census distinguishes "this build has no executor" from "this
@@ -8142,18 +9245,18 @@ impl GpuRenderer {
         // Apple build and a target with no executor at all share
         // `NoExecutor`.
         #[cfg(target_vendor = "apple")]
-        let (slots, available) = (
+        let (slots, ordering) = (
             composite::metal::SLOTS,
             (self.shader_delivery == shaders::ShaderDelivery::Metallib)
-                .then_some(())
+                .then_some(composite::plan::Ordering::PerPixel)
                 .ok_or(composition::Materialization::NoExecutor),
         );
         #[cfg(all(unix, not(target_vendor = "apple")))]
-        let (slots, available) = (
+        let (slots, ordering) = (
             composite::vulkan::SLOTS,
             self.tile_mirror
                 .as_ref()
-                .map(|_| ())
+                .map(composite::vulkan::Mirror::ordering)
                 .map_err(|declined| match declined {
                     composite::vulkan::Declined::Access(_) => {
                         composition::Materialization::DeviceAccess
@@ -8164,13 +9267,12 @@ impl GpuRenderer {
                 }),
         );
         #[cfg(not(unix))]
-        let (slots, available) = (0, Err(composition::Materialization::NoExecutor));
+        let (slots, ordering) = (0, Err(composition::Materialization::NoExecutor));
 
-        available?;
         Ok(composite::plan::Limits {
             slots,
             format: WORKING_FORMAT,
-            ordering: composite::plan::Ordering::PerPixel,
+            ordering: ordering?,
         })
     }
 
@@ -8201,16 +9303,37 @@ impl GpuRenderer {
         stats.layers_composed += layers;
         stats.glyphs_rasterized += glyphs;
         stats.paths_rasterized += paths;
-        stats.projective_realized += u32::try_from(realize.len()).unwrap_or(u32::MAX);
-        stats.projective_composed += u32::try_from(composed.len()).unwrap_or(u32::MAX);
+        stats.projective_realized += u32::try_from(
+            realize
+                .iter()
+                .filter(|image| image.key.picture.is_none())
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+        stats.projective_composed +=
+            u32::try_from(composed.iter().filter(|key| key.picture.is_none()).count())
+                .unwrap_or(u32::MAX);
+        stats.picture_tiles_invalidated += u32::try_from(
+            realize
+                .iter()
+                .filter(|image| image.key.picture.is_some())
+                .count(),
+        )
+        .expect("frame tile count fits u32");
+        stats.picture_tiles_composed +=
+            u32::try_from(composed.iter().filter(|key| key.picture.is_some()).count())
+                .expect("frame tile count fits u32");
         self.allocate_projective(id, realize, composed)?;
         // What the backend's tile executor can hold, read before the
         // surface is borrowed for the frame's attachment planning.
         let tile_limits = self.tile_limits();
         // Apply this surface's frame and plan materialized image storage.
+        let filters = &self.filters;
+        let local_read = self.local_read_targets();
         let Some(surf) = self.surfaces.get_mut(&id) else {
             return Ok(());
         };
+        surf.frame.resolve_filter_outputs(filters)?;
         for (&layer, entry) in &mut surf.static_layers {
             if !surf.plan.planes.iter().any(|plane| plane.layer == layer) {
                 entry.capture = None;
@@ -8239,8 +9362,10 @@ impl GpuRenderer {
         let parts = surf.plan.parts() - 1;
         let part_bytes = u64::from(surf.size.0) * u64::from(surf.size.1) * texel_bytes(surf.format);
         while surf.parts.len() < parts {
-            surf.parts.push(create_target(
+            surf.parts.push(create_tile_target(
                 &self.device,
+                &self.adapter,
+                local_read,
                 "engine part",
                 surf.size,
                 TARGET_USAGES,
@@ -8295,7 +9420,7 @@ impl GpuRenderer {
         for (index, pass) in surf.frame.passes.iter().enumerate() {
             for range in &pass.ranges {
                 if let Some(lower::ImageSource::Shader(key)) = &range.image
-                    && self.shaders.animated(key)
+                    && self.shaders.is_time_dependent(key)
                 {
                     surf.command_damage
                         .invalidate_range(&surf.frame, index, range);
@@ -8305,21 +9430,43 @@ impl GpuRenderer {
         surf.propagated_damage
             .update(&surf.frame, &surf.composition, |index, region| {
                 for rect in surf.command_damage.pass(index).rectangles() {
-                    let (x, y, w, h) = rect.xywh();
-                    region.add(x, y, w, h);
+                    damage::add(region, rect.xywh().into());
                 }
             });
         tracing::trace!(
             command_invalidated_pass_pixels = surf.command_damage.pixels(),
             "command damage before effect propagation"
         );
-        surf.draw_demand
-            .update(&surf.frame, &surf.composition, |index, _, _, required| {
-                for rect in surf.propagated_damage.pass(index).rectangles() {
-                    let (x, y, w, h) = rect.xywh();
-                    required.add(x, y, w, h);
+        surf.draw_demand.update(
+            &surf.frame,
+            &surf.composition,
+            |index, target, pass_region, required| {
+                let changed = surf.propagated_damage.pass(index);
+                if changed.is_empty() {
+                    return;
                 }
-            });
+                let clears_target = surf
+                    .frame
+                    .passes
+                    .iter()
+                    .find(|pass| pass.target == target)
+                    .is_some_and(|pass| pass.clear.is_some());
+                let area = u64::from(pass_region[2]) * u64::from(pass_region[3]);
+                // Partial clear runs a load+store clear pass plus a load+store
+                // content pass (4 attachment transfers over the damaged area),
+                // whereas hardware LoadOp::Clear writes the target once with no
+                // attachment load. Past 1/4 of the target, full clear wins.
+                if clears_target && changed.pixel_area().saturating_mul(4) >= area {
+                    damage::add(required, pass_region);
+                } else {
+                    for rect in changed.rectangles() {
+                        damage::add(required, rect.xywh().into());
+                    }
+                }
+            },
+        );
+        stats.surface_pixels += u64::from(surf.size.0) * u64::from(surf.size.1);
+        stats.damaged_surface_pixels += surf.draw_demand.surface_pixels(&surf.frame, surf.size);
         surf.repaint_clears
             .prepare(&mut surf.frame, &surf.draw_demand);
         let region_max: Vec<_> = surf
@@ -8397,8 +9544,10 @@ impl GpuRenderer {
             let old_scratch = surf.scratch.get(&i).map_or(0, |s| {
                 u64::from(s.width) * u64::from(s.height) * texel_bytes(s.texture.format())
             });
-            let (texture, view) = create_target(
+            let (texture, view) = create_tile_target(
                 &self.device,
+                &self.adapter,
+                local_read,
                 "isolation scratch",
                 (nw, nh),
                 TARGET_USAGES,
@@ -8767,7 +9916,7 @@ impl GpuRenderer {
                         globals: &self.globals,
                         instances: &self.instances,
                         stops: &self.stops,
-                        arena: self.gpu_cov.arena().unwrap_or(&self.arena_placeholder),
+                        arena: self.gpu_cov.arena().or(self.arena_placeholder.as_ref()),
                         image_decode: &self.image_decode,
                     },
                     atlas,
@@ -8792,7 +9941,7 @@ impl GpuRenderer {
                     globals: &self.globals,
                     instances: &self.instances,
                     stops: &self.stops,
-                    arena: self.gpu_cov.arena().unwrap_or(&self.arena_placeholder),
+                    arena: self.gpu_cov.arena().or(self.arena_placeholder.as_ref()),
                     image_decode: &self.image_decode,
                 },
                 atlas,
@@ -8808,6 +9957,33 @@ impl GpuRenderer {
         Ok(())
     }
 
+    fn finish_picture_coverage(&mut self) {
+        self.gpu_cov.finish_pictures();
+        self.rebind_coverage_arena();
+    }
+
+    fn rebind_coverage_arena(&mut self) {
+        if self.gpu_cov.arena_generation() != self.bound_arena_gen {
+            let atlas = &self.atlas;
+            diag::bind_groups_dropped(&self.device, 1, "coverage arena");
+            self.bind0 = make_bind0(
+                &self.device,
+                &self.layout0,
+                &EngineBuffers {
+                    globals: &self.globals,
+                    instances: &self.instances,
+                    stops: &self.stops,
+                    arena: self.gpu_cov.arena().or(self.arena_placeholder.as_ref()),
+                    image_decode: &self.image_decode,
+                },
+                atlas,
+            );
+            self.bound_atlas = atlas.generation();
+            self.bound_arena_gen = self.gpu_cov.arena_generation();
+            self.invalidate_painter_replays();
+        }
+    }
+
     fn invalidate_painter_replays(&mut self) {
         for surface in self.surfaces.values_mut() {
             surface.painter_replays.clear();
@@ -8820,35 +9996,27 @@ impl GpuRenderer {
     fn grow_frame_buffers(&mut self, copies: &[upload::Copy]) {
         let mut passes = 0u64;
         for copy in copies {
-            let (label, usage, buffer) = match copy.dest {
-                upload::Dest::Instances => (
-                    "instances",
-                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    &mut self.instances,
-                ),
-                upload::Dest::Stops => (
-                    "stops",
-                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    &mut self.stops,
-                ),
-                upload::Dest::Globals => (
-                    "globals",
-                    wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    &mut self.globals,
-                ),
-            };
             let needed = copy.dst + copy.size;
-            if needed > buffer.size() {
-                *buffer = grow_buffer(
-                    &self.device,
-                    label,
-                    buffer,
-                    needed.next_power_of_two(),
-                    usage,
-                );
-            }
-            if matches!(copy.dest, upload::Dest::Globals) {
-                passes = copy.size / 256;
+            match copy.dest {
+                upload::Dest::Instances => {
+                    self.instances
+                        .ensure_capacity(&self.device, "instances", needed);
+                }
+                upload::Dest::Stops => {
+                    self.stops.ensure_capacity(&self.device, "stops", needed);
+                }
+                upload::Dest::Globals => {
+                    if needed > self.globals.size() {
+                        self.globals = grow_buffer(
+                            &self.device,
+                            "globals",
+                            &self.globals,
+                            needed.next_power_of_two(),
+                            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        );
+                    }
+                    passes = copy.size / 256;
+                }
             }
         }
         // The timestamp query set and resolve buffer grow once for the
@@ -8861,26 +10029,36 @@ impl GpuRenderer {
         }
     }
 
-    /// The frame's upload size and copies: every dirty surface's instances,
-    /// stops and 256-byte globals entries, laid out in the staging slot in
-    /// the order they occupy the frame-wide buffers from offset 0.
-    fn upload_layout(&self, dirty: &[&SurfaceFrame<'_>]) -> (u64, Vec<upload::Copy>) {
+    /// The frame's upload layout: total capacities needed for each table plus
+    /// the staging-buffer copies for storage-backed tables and globals.
+    fn upload_layout(&self, dirty: &[&SurfaceFrame<'_>]) -> ((u64, u64), u64, Vec<upload::Copy>) {
         let (mut instances, mut stops, mut passes) = (0u64, 0u64, 0u64);
         for surf in dirty.iter().filter_map(|sf| self.surfaces.get(&sf.id)) {
             instances += surf.frame.instances.len() as u64;
             stops += surf.frame.stops.len() as u64;
             passes += surf.frame.passes.len() as u64 + u64::from(surf.frame.reduce_slots());
         }
+        let instance_bytes = instances * std::mem::size_of::<instance::Instance>() as u64;
+        let stop_bytes = stops * std::mem::size_of::<instance::Stop>() as u64;
+        let global_bytes = passes * 256;
         let sizes = [
             (
                 upload::Dest::Instances,
-                instances * std::mem::size_of::<instance::Instance>() as u64,
+                if self.instances.is_storage() {
+                    instance_bytes
+                } else {
+                    0
+                },
             ),
             (
                 upload::Dest::Stops,
-                stops * std::mem::size_of::<instance::Stop>() as u64,
+                if self.stops.is_storage() {
+                    stop_bytes
+                } else {
+                    0
+                },
             ),
-            (upload::Dest::Globals, passes * 256),
+            (upload::Dest::Globals, global_bytes),
         ];
         let mut src = 0;
         let mut copies = Vec::new();
@@ -8895,10 +10073,11 @@ impl GpuRenderer {
                 src += size;
             }
         }
-        (src, copies)
+        ((instance_bytes, stop_bytes), src, copies)
     }
 
-    /// Fills the acquired staging slot with this frame's uploads.
+    /// Fills the acquired staging slot with this frame's uploads, and writes
+    /// texture-backed tables directly through `queue.write_texture`.
     #[expect(
         clippy::cast_precision_loss,
         reason = "pixel sizes are well within f32"
@@ -8909,17 +10088,42 @@ impl GpuRenderer {
             .iter()
             .filter_map(|sf| self.surfaces.get(&sf.id))
             .collect();
+        if !self.instances.is_storage() {
+            let mut dst = 0u64;
+            for surf in &surfaces {
+                let data: &[u8] = bytemuck::cast_slice(&surf.frame.instances);
+                self.instances.write_texture(&self.queue, dst, data);
+                dst += data.len() as u64;
+            }
+        }
+        if !self.stops.is_storage() {
+            let mut dst = 0u64;
+            for surf in &surfaces {
+                let data: &[u8] = bytemuck::cast_slice(&surf.frame.stops);
+                self.stops.write_texture(&self.queue, dst, data);
+                dst += data.len() as u64;
+            }
+        }
+        if size == 0 {
+            return;
+        }
+        let stage_instances = self.instances.is_storage();
+        let stage_stops = self.stops.is_storage();
         self.uploads.write(size, copies, |bytes| {
             let mut at = 0;
             let mut put = |data: &[u8]| {
                 bytes.slice(at..at + data.len()).copy_from_slice(data);
                 at += data.len();
             };
-            for surf in &surfaces {
-                put(bytemuck::cast_slice(&surf.frame.instances));
+            if stage_instances {
+                for surf in &surfaces {
+                    put(bytemuck::cast_slice(&surf.frame.instances));
+                }
             }
-            for surf in &surfaces {
-                put(bytemuck::cast_slice(&surf.frame.stops));
+            if stage_stops {
+                for surf in &surfaces {
+                    put(bytemuck::cast_slice(&surf.frame.stops));
+                }
             }
             let mut entry = [0u8; 256];
             for surf in &surfaces {
@@ -8954,6 +10158,11 @@ impl GpuRenderer {
                 // level above's spec extent.
                 for &(index, levels) in &surf.frame.reduces {
                     let pass = &surf.frame.passes[index];
+                    let group = pass
+                        .capture
+                        .expect("a reduced pass is a capture pass")
+                        .group;
+                    let pyramid = surf.backdrop_groups[&group].spec.capture_pyramid();
                     for k in 1..levels {
                         let dst = (
                             pass.region[2].div_ceil(1 << k),
@@ -8964,7 +10173,7 @@ impl GpuRenderer {
                             pass.region[3].div_ceil(1 << (k - 1)),
                         );
                         let g = lower::globals([dst.0 as f32, dst.1 as f32], [0.0; 2], pass.space);
-                        let params = reduce::params(src);
+                        let params = reduce::params(src, pyramid);
                         let g = bytemuck::bytes_of(&g);
                         let params = bytemuck::bytes_of(&params);
                         entry[..g.len()].copy_from_slice(g);
@@ -8984,12 +10193,18 @@ impl GpuRenderer {
         dirty: &[&SurfaceFrame<'_>],
         stats: &mut FrameStats,
     ) -> Result<(), RenderError> {
-        let (size, copies) = self.upload_layout(dirty);
-        if size == 0 {
+        let ((instance_bytes, stop_bytes), size, copies) = self.upload_layout(dirty);
+        if instance_bytes == 0 && stop_bytes == 0 && size == 0 {
             return Ok(());
         }
+        self.instances
+            .ensure_capacity(&self.device, "instances", instance_bytes);
+        self.stops
+            .ensure_capacity(&self.device, "stops", stop_bytes);
         self.grow_frame_buffers(&copies);
-        if let upload::Acquire::Wait(submission) = self.uploads.acquire(&self.device, size)? {
+        if size > 0
+            && let upload::Acquire::Wait(submission) = self.uploads.acquire(&self.device, size)?
+        {
             let start = Instant::now();
             self.wait(&submission, "upload staging")?;
             stats.phases.wait_seconds += start.elapsed().as_secs_f64();
@@ -9011,12 +10226,18 @@ impl GpuRenderer {
         dirty: &[&SurfaceFrame<'_>],
         stats: &mut FrameStats,
     ) -> Result<(), RenderError> {
-        let (size, copies) = self.upload_layout(dirty);
-        if size == 0 {
+        let ((instance_bytes, stop_bytes), size, copies) = self.upload_layout(dirty);
+        if instance_bytes == 0 && stop_bytes == 0 && size == 0 {
             return Ok(());
         }
+        self.instances
+            .ensure_capacity(&self.device, "instances", instance_bytes);
+        self.stops
+            .ensure_capacity(&self.device, "stops", stop_bytes);
         self.grow_frame_buffers(&copies);
-        if let upload::Acquire::Wait(submission) = self.uploads.acquire(&self.device, size)? {
+        if size > 0
+            && let upload::Acquire::Wait(submission) = self.uploads.acquire(&self.device, size)?
+        {
             tracing::trace!(?submission, "awaiting the upload slot's map");
             let start = Instant::now();
             if let Some(mapped) = self.uploads.take_mapped() {
@@ -9099,7 +10320,7 @@ impl GpuRenderer {
                     globals: &self.globals,
                     instances: &self.instances,
                     stops: &self.stops,
-                    arena: self.gpu_cov.arena().unwrap_or(&self.arena_placeholder),
+                    arena: self.gpu_cov.arena().or(self.arena_placeholder.as_ref()),
                     image_decode: &self.image_decode,
                 },
                 atlas,
@@ -9118,30 +10339,20 @@ impl GpuRenderer {
         let gpu_active = self.gpu_cov.has_draws();
         if gpu_active {
             self.gpu_cov.validate_output_sizes(&self.device.limits())?;
-            self.gpu_cov.ensure(&self.device);
-            if self.gpu_cov.arena_generation() != self.bound_arena_gen {
-                let atlas = &self.atlas;
-                diag::bind_groups_dropped(&self.device, 1, "coverage arena");
-                self.bind0 = make_bind0(
-                    &self.device,
-                    &self.layout0,
-                    &EngineBuffers {
-                        globals: &self.globals,
-                        instances: &self.instances,
-                        stops: &self.stops,
-                        arena: self.gpu_cov.arena().expect("coverage arena sized"),
-                        image_decode: &self.image_decode,
-                    },
-                    atlas,
-                );
-                self.bound_atlas = atlas.generation();
-                self.bound_arena_gen = self.gpu_cov.arena_generation();
-                self.invalidate_painter_replays();
-            }
+            self.gpu_cov.ensure(&self.device)?;
         }
+        self.rebind_coverage_arena();
         let Some(surf) = self.surfaces.get_mut(&id) else {
             return Ok(());
         };
+        if let Some(sender) = &self.config.damage_diag {
+            let report =
+                damage_debug::capture(frame, id, surf.size, &surf.frame, &surf.draw_demand);
+            if sender.send(report).is_err() {
+                tracing::warn!("damage diagnostic receiver disconnected");
+                self.config.damage_diag = None;
+            }
+        }
         #[cfg(target_os = "android")]
         {
             surf.part_damage.resize_with(surf.plan.parts(), || {
@@ -9154,6 +10365,17 @@ impl GpuRenderer {
                     *region = cherenkov::damage::Region::new(surf.size);
                 }
             }
+            surf.part_painted.resize_with(surf.plan.parts(), || {
+                cherenkov::damage::Region::new(surf.size)
+            });
+            for region in &mut surf.part_painted {
+                if region.extent() == surf.size {
+                    region.clear();
+                } else {
+                    *region = cherenkov::damage::Region::new(surf.size);
+                }
+            }
+            Self::compute_part_painted(&surf.frame, &mut surf.part_painted, surf.size);
         }
         diag::set_surface(Some(id.raw()));
         let inst_base = surf.inst_base;
@@ -9182,12 +10404,29 @@ impl GpuRenderer {
                         label: Some("upload staging"),
                     });
             for copy in &copies {
-                let dest = match copy.dest {
-                    upload::Dest::Instances => &self.instances,
-                    upload::Dest::Stops => &self.stops,
-                    upload::Dest::Globals => &self.globals,
-                };
-                upload_encoder.copy_buffer_to_buffer(&staging, copy.src, dest, copy.dst, copy.size);
+                match copy.dest {
+                    upload::Dest::Instances => self.instances.copy_from_staging(
+                        &mut upload_encoder,
+                        &staging,
+                        copy.src,
+                        copy.dst,
+                        copy.size,
+                    ),
+                    upload::Dest::Stops => self.stops.copy_from_staging(
+                        &mut upload_encoder,
+                        &staging,
+                        copy.src,
+                        copy.dst,
+                        copy.size,
+                    ),
+                    upload::Dest::Globals => upload_encoder.copy_buffer_to_buffer(
+                        &staging,
+                        copy.src,
+                        &self.globals,
+                        copy.dst,
+                        copy.size,
+                    ),
+                }
             }
             upload_encoder.finish()
         });
@@ -9219,6 +10458,9 @@ impl GpuRenderer {
         surf.painter_replays
             .retain(|index, _| *index < surf.frame.passes.len());
         let mask_gen = self.atlas.mask_texture_generation();
+        for entry in surf.projective.values_mut().flatten() {
+            entry.retire_binds((surf.bind_gen, mask_gen));
+        }
         // Decision S2: the whole frame's coverage dispatch runs once,
         // in this encoder ahead of the raster passes — whichever dirty
         // surface is encoded first records it (#2543).
@@ -9251,7 +10493,7 @@ impl GpuRenderer {
                 &mut encoder,
                 self.shader_delivery,
                 timestamp_writes,
-            )?;
+            );
         }
         let mut i = 0;
         // The pyramid steps' globals-slot index within this surface:
@@ -9298,6 +10540,7 @@ impl GpuRenderer {
                 .epoch_at(i)
                 .map_or(i + 1, |epoch| epoch.passes.end);
             if (i..end).all(|pass| surf.draw_demand.pass(pass).is_empty()) {
+                stats.passes_culled += u32::try_from(end - i).expect("frame pass count fits u32");
                 reduce_slot += surf
                     .frame
                     .reduces
@@ -9339,8 +10582,8 @@ impl GpuRenderer {
                     &composite::vulkan::exec::Resources {
                         device: &self.device,
                         globals: &self.globals,
-                        instances: &self.instances,
-                        stops: &self.stops,
+                        instances: self.instances.storage_buffer(),
+                        stops: self.stops.storage_buffer(),
                         image_decode: &self.image_decode,
                         dummy: &self.dummy_view,
                         dummy_texture: &self.dummy,
@@ -9352,6 +10595,8 @@ impl GpuRenderer {
                     self.images_gen,
                     i,
                     composite::vulkan::exec::Recording {
+                        #[cfg(feature = "parallel")]
+                        preparation: &self.preparation,
                         encoder: &mut encoder,
                         buffers: &mut buffers,
                         timestamps: self.query_set.as_ref().map(|query_set| {
@@ -9396,7 +10641,7 @@ impl GpuRenderer {
                     &composite::metal::Resources {
                         device: &self.device,
                         layout: &self.pipeline_layout,
-                        layout1: &self.layout1,
+                        group1: &self.group1,
                         dummy: &self.dummy_view,
                         bind0: &self.bind0,
                         images: &self.images,
@@ -9772,7 +11017,7 @@ impl GpuRenderer {
                         stats.bind_groups_created += 1;
                         make_bind1(
                             &self.device,
-                            &self.layout1,
+                            &self.group1,
                             &self.dummy_view,
                             None,
                             None,
@@ -9874,7 +11119,7 @@ impl GpuRenderer {
                         stats.bind_groups_created += 1;
                         make_bind1(
                             &self.device,
-                            &self.layout1,
+                            &self.group1,
                             &self.dummy_view,
                             None,
                             None,
@@ -10002,7 +11247,7 @@ impl GpuRenderer {
                         stats.bind_groups_created += 1;
                         make_bind1(
                             &self.device,
-                            &self.layout1,
+                            &self.group1,
                             &self.dummy_view,
                             None,
                             None,
@@ -10199,8 +11444,8 @@ impl GpuRenderer {
                     let set0 = native
                         .set0_set(
                             raw_vk_buffer(&self.globals),
-                            raw_vk_buffer(&self.instances),
-                            raw_vk_buffer(&self.stops),
+                            raw_vk_buffer(self.instances.storage_buffer()),
+                            raw_vk_buffer(self.stops.storage_buffer()),
                             raw_vk_view(self.atlas.view()),
                         )
                         .map_err(|e| RenderError::Render(e.to_string()))?;
@@ -10340,6 +11585,25 @@ impl GpuRenderer {
                     ri += 1;
                     continue;
                 }
+                // `backdrop_sample_blur` is defined only on a Gaussian
+                // pyramid: a shader calling it composited over a Box
+                // group is an invalid combination, never a silent
+                // different read.
+                if let PipelineKind::Effect { id, .. } = range.pipeline
+                    && let Some(Source::Backdrop { group, .. }) = range.source
+                    && self
+                        .backdrop_shaders
+                        .get(&id)
+                        .is_some_and(|entry| entry.samples_blur)
+                    && surf.backdrop_groups[&group].spec.capture_pyramid()
+                        == cherenkov::CapturePyramid::Box
+                {
+                    return Err(RenderError::Render(format!(
+                        "backdrop shader {id} calls backdrop_sample_blur on backdrop group \
+                         {group}, whose capture pyramid is Box; the function is defined only \
+                         on a Gaussian pyramid"
+                    )));
+                }
                 let want = if coverage_order {
                     Bound::Coverage(range.gpu.is_some())
                 } else {
@@ -10399,7 +11663,7 @@ impl GpuRenderer {
                                             &self.config,
                                             &self.pipeline_layout,
                                             self.pipeline_cache.handle.as_ref(),
-                                            &shaders::wgsl_engine_programs(module),
+                                            &shaders::wgsl_painter_program(module),
                                             target_format,
                                             CoveragePass::Painter(replace),
                                         )
@@ -10424,6 +11688,39 @@ impl GpuRenderer {
                                 cells[replace_i][format_i]
                                     .as_ref()
                                     .expect("the effect pipeline is built")
+                            }
+                            PipelineKind::ContentEffect { id, replace } => {
+                                let entry = self.content_shaders.get_mut(&id).ok_or_else(|| {
+                                    RenderError::Render(format!(
+                                        "content shader {id} is not registered"
+                                    ))
+                                })?;
+                                let replace_i = usize::from(replace);
+                                if entry.pipelines[replace_i][format_i].is_none() {
+                                    #[cfg(not(target_arch = "wasm32"))]
+                                    {
+                                        let built = create_pipeline(
+                                            &self.device,
+                                            &self.config,
+                                            &self.pipeline_layout,
+                                            self.pipeline_cache.handle.as_ref(),
+                                            &shaders::wgsl_painter_program(&entry.module),
+                                            target_format,
+                                            CoveragePass::Painter(replace),
+                                        )
+                                        .map_err(|e| {
+                                            RenderError::Render(format!("content shader {id}: {e}"))
+                                        })?;
+                                        entry.pipelines[replace_i][format_i] = Some(built);
+                                    }
+                                    #[cfg(target_arch = "wasm32")]
+                                    return Err(RenderError::Render(format!(
+                                        "content shader {id}'s pipeline was not prepared"
+                                    )));
+                                }
+                                entry.pipelines[replace_i][format_i]
+                                    .as_ref()
+                                    .expect("the content effect pipeline is built")
                             }
                             kind => core_pipeline(
                                 &mut self.pipelines,
@@ -10451,7 +11748,7 @@ impl GpuRenderer {
                             .and_then(|slot| surf.backdrop[slot].as_ref().map(|b| &b.view));
                         &*e.insert(make_bind1(
                             &self.device,
-                            &self.layout1,
+                            &self.group1,
                             &self.dummy_view,
                             source.map(|s| match s {
                                 Source::Scratch(i) => &surf.scratch[&i].view,
@@ -10567,6 +11864,7 @@ impl GpuRenderer {
                     })
                     .apply(
                         &self.device,
+                        &self.queue,
                         &mut encoder,
                         &surf.scratch[&surf.composition.scratch_slot(i, Target::Scratch(depth))],
                         (pass.region[2], pass.region[3]),
@@ -10590,8 +11888,11 @@ impl GpuRenderer {
                 };
                 // A filter works in the linear working space: over an
                 // sRGB-encoded scope its input is decoded and its output
-                // encoded back.
-                let convert = (pass.space == cherenkov::BlendSpace::SrgbEncoded).then(|| {
+                // encoded back. A backdrop group's chain runs in the
+                // group's working space, the space its capture stores.
+                let scope_encoded = pass.space == cherenkov::BlendSpace::SrgbEncoded
+                    && !matches!(pass.target, Target::Backdrop { .. });
+                let convert = scope_encoded.then(|| {
                     self.space_convert.get_or_insert_with(|| {
                         space_convert::Pipelines::new(
                             &self.device,
@@ -10600,28 +11901,50 @@ impl GpuRenderer {
                         )
                     })
                 });
-                self.filters.apply(
-                    *filter,
-                    &filtrate::EffectContext {
-                        device: &self.device,
-                        queue: &self.queue,
-                        input_format: capture.texture.format(),
-                        output_format: capture.texture.format(),
-                        pipelines: &self.filter_pipelines,
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "filter transforms are f32 on the GPU"
+                )]
+                let transform = surf.frame.filter_transform(i).map_or(
+                    filtrate_core::IDENTITY_AFFINE,
+                    |layer_transform| {
+                        let local_to_input = kurbo::Affine::translate((
+                            -f64::from(pass.region[0]),
+                            -f64::from(pass.region[1]),
+                        )) * layer_transform;
+                        local_to_input.as_coeffs().map(|c| c as f32)
                     },
+                );
+                match self.filters.apply(
+                    *filter,
+                    &self.device,
+                    &self.queue,
+                    &self.filter_pipelines,
                     filter::Scope {
+                        #[cfg(not(target_arch = "wasm32"))]
                         cache: &self.pipeline_cache,
                         target: capture,
                         size: (pass.region[2], pass.region[3]),
                         length_scale: surf.display.scale as f32,
+                        transform,
                         encoded: convert,
                     },
                     timing,
                     &mut encoder,
-                )?;
+                )? {
+                    filter::ApplyOutcome::Applied => {
+                        stats.filters_applied +=
+                            u32::from(matches!(filter, filter::FilterKey::Layer(_)));
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    filter::ApplyOutcome::Pending => {
+                        stats.filters_pending += 1;
+                    }
+                }
             }
             // A levelled group's pyramid: each level reduces the filtered
-            // level above by an exact 2×2 box, appended in pass and level
+            // level above by the group's kernel (`CapturePyramid`), the
+            // same pass count either way, appended in pass and level
             // order after `write_uploads`' pass slots.
             if let Some(capture) = pass.capture {
                 let levels = capture.levels;
@@ -10820,6 +12143,44 @@ impl GpuRenderer {
                 native.releases = releases;
             }
         }
+        // Collect Apple external-frame release handles sampled in this
+        // submission so they remain held until the GPU finishes reading their
+        // planes (#2180).
+        #[cfg(target_vendor = "apple")]
+        let apple_releases: Vec<crate::interop::FrameRelease> = surf
+            .frame
+            .external
+            .iter()
+            .filter_map(|id| {
+                self.producers
+                    .get(id)
+                    .and_then(gpu_content::Producer::current)
+                    .and_then(|slot| slot.frame.release.clone())
+            })
+            .collect();
+        #[cfg(target_vendor = "apple")]
+        let apple_release_signal = if apple_releases.is_empty() {
+            None
+        } else {
+            use objc2_metal::MTLDevice as _;
+            let event = if let Some(event) = &self.apple_release_event {
+                event.clone()
+            } else {
+                // SAFETY: `self.device` is a Metal device on Apple targets;
+                // the HAL guard drops immediately after creating the event.
+                let event = unsafe { self.device.as_hal::<wgpu::hal::metal::Api>() }
+                    .expect("the engine device is Metal")
+                    .raw_device()
+                    .newSharedEvent()
+                    .ok_or_else(|| {
+                        RenderError::Render("Metal refused an external-frame release event".into())
+                    })?;
+                self.apple_release_event = Some(event.clone());
+                event
+            };
+            self.apple_release_value += 1;
+            Some((event, self.apple_release_value, apple_releases))
+        };
         let submission = {
             #[cfg(all(unix, not(target_vendor = "apple")))]
             let _submit = self.submit_lock.lock().expect("submit guard");
@@ -10833,6 +12194,18 @@ impl GpuRenderer {
                 diag::submit(&self.device, &self.queue, "upload staging");
                 submission
             });
+            #[cfg(target_vendor = "apple")]
+            if let Some((event, value, _)) = &apple_release_signal {
+                // SAFETY: `self.queue` is a Metal queue; the signal attaches
+                // to the last command buffer of `self.queue.submit(buffers)`
+                // directly below, after `upload_buffer` has already submitted.
+                unsafe {
+                    self.queue
+                        .as_hal::<wgpu::hal::metal::Api>()
+                        .expect("the engine queue is Metal")
+                        .add_signal_event(event.clone(), *value);
+                }
+            }
             #[cfg(all(unix, not(target_vendor = "apple")))]
             if let Some(native) = self.native.as_mut()
                 && (!native.staged.is_empty() || !native.releases.is_empty())
@@ -10850,6 +12223,30 @@ impl GpuRenderer {
             }
             buffers.push(encoder.finish());
             let submission = self.queue.submit(buffers);
+            #[cfg(target_vendor = "apple")]
+            if let Some((event, value, releases)) = apple_release_signal {
+                use objc2::runtime::ProtocolObject;
+                use objc2_metal::{MTLSharedEvent, MTLSharedEventListener};
+                use std::ptr::NonNull;
+                objc2::rc::autoreleasepool(|_| {
+                    let releases = std::cell::Cell::new(Some(releases));
+                    let block = block2::RcBlock::new(
+                        move |_: NonNull<ProtocolObject<dyn MTLSharedEvent>>, _: u64| {
+                            drop(releases.take());
+                        },
+                    );
+                    // SAFETY: Metal retains `block` until `event` reaches
+                    // `value` (including immediately if already signalled),
+                    // then drops `releases` on the shared listener queue.
+                    unsafe {
+                        event.notifyListener_atValue_block(
+                            &MTLSharedEventListener::sharedListener(),
+                            value,
+                            block2::RcBlock::as_ptr(&block),
+                        );
+                    }
+                });
+            }
             surf.command_damage.submitted();
             // The coverage prologue this encoder carries has landed:
             // entries it generated are replayable and a pending
@@ -11667,7 +13064,9 @@ impl GpuRenderer {
                         .texture
                         .format(),
                     Target::Part(_) | Target::Plane(_) => surface.format,
-                    Target::Projected(_) => WORKING_FORMAT,
+                    Target::Projected(key) => {
+                        projective_entry(&surface.projective, key).texture.format()
+                    }
                 };
                 (*id, format)
             })
@@ -11709,6 +13108,7 @@ impl GpuRenderer {
         // frame draws.
         let mut core = FxHashSet::default();
         let mut effects = FxHashSet::default();
+        let mut content_effects = FxHashSet::default();
         // Format slots whose simple-module coverage pair a coverage pass
         // draws with and init did not build.
         let mut coverage = FxHashSet::default();
@@ -11728,7 +13128,9 @@ impl GpuRenderer {
                     .texture
                     .format(),
                 Target::Part(_) | Target::Plane(_) => surface.format,
-                Target::Projected(_) => WORKING_FORMAT,
+                Target::Projected(key) => {
+                    projective_entry(&surface.projective, key).texture.format()
+                }
             };
             let format_i = format_slot(format);
             // Init builds every eager cell of the working and scratch
@@ -11747,6 +13149,8 @@ impl GpuRenderer {
                 let module = variant_index(range.module());
                 if let PipelineKind::Effect { id, replace } = range.pipeline {
                     effects.insert((id, union, replace, format_i));
+                } else if let PipelineKind::ContentEffect { id, replace } = range.pipeline {
+                    content_effects.insert((id, replace, format_i));
                 } else if !EAGER_CORE_VARIANTS.contains(&module)
                     || (!eager
                         && !matches!(range.pipeline, PipelineKind::Projective { .. })
@@ -11763,47 +13167,103 @@ impl GpuRenderer {
             self.prepare_lazy_coverage(format_i, gpu).await?;
         }
         for (id, union, replace, format_i) in effects {
-            let Some(entry) = self.backdrop_shaders.get_mut(&id) else {
-                continue;
-            };
-            let replace_i = usize::from(replace);
-            let missing = if union {
-                entry.union[replace_i][format_i].is_none()
-            } else {
-                entry.plain[replace_i][format_i].is_none()
-            };
-            if !missing {
-                continue;
-            }
-            let module = if union {
-                &*entry.union_module.get_or_insert_with(|| {
-                    self.device
-                        .create_shader_module(wgpu::ShaderModuleDescriptor {
-                            label: Some("backdrop effect (union)"),
-                            source: wgpu::ShaderSource::Wgsl((&*entry.union_source).into()),
-                        })
-                })
-            } else {
-                &entry.plain_module
-            };
-            let built = create_pipeline(
-                &self.device,
-                &self.config,
-                &self.pipeline_layout,
-                self.pipeline_cache.handle.as_ref(),
-                &shaders::wgsl_engine_programs(module),
-                RENDER_FORMATS[format_i],
-                CoveragePass::Painter(replace),
-            )
-            .await
-            .map_err(|e| RenderError::Render(e.to_string()))?;
-            let cells = if union {
-                &mut entry.union
-            } else {
-                &mut entry.plain
-            };
-            cells[replace_i][format_i] = Some(built);
+            self.prepare_lazy_effect(id, union, replace, format_i)
+                .await?;
         }
+        for (id, replace, format_i) in content_effects {
+            self.prepare_lazy_content_effect(id, replace, format_i)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// wasm: builds one demand-built backdrop-effect pipeline slot if missing.
+    #[cfg(target_arch = "wasm32")]
+    #[expect(
+        clippy::future_not_send,
+        reason = "the browser engine is single-threaded and its futures run on the page's event loop"
+    )]
+    async fn prepare_lazy_effect(
+        &mut self,
+        id: u64,
+        union: bool,
+        replace: bool,
+        format_i: usize,
+    ) -> Result<(), RenderError> {
+        let Some(entry) = self.backdrop_shaders.get_mut(&id) else {
+            return Ok(());
+        };
+        let replace_i = usize::from(replace);
+        let missing = if union {
+            entry.union[replace_i][format_i].is_none()
+        } else {
+            entry.plain[replace_i][format_i].is_none()
+        };
+        if !missing {
+            return Ok(());
+        }
+        let module = if union {
+            &*entry.union_module.get_or_insert_with(|| {
+                self.device
+                    .create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("backdrop effect (union)"),
+                        source: wgpu::ShaderSource::Wgsl((&*entry.union_source).into()),
+                    })
+            })
+        } else {
+            &entry.plain_module
+        };
+        let built = create_pipeline(
+            &self.device,
+            &self.config,
+            &self.pipeline_layout,
+            self.pipeline_cache.handle.as_ref(),
+            &shaders::wgsl_painter_program(module),
+            RENDER_FORMATS[format_i],
+            CoveragePass::Painter(replace),
+        )
+        .await
+        .map_err(|e| RenderError::Render(e.to_string()))?;
+        let cells = if union {
+            &mut entry.union
+        } else {
+            &mut entry.plain
+        };
+        cells[replace_i][format_i] = Some(built);
+        Ok(())
+    }
+
+    /// wasm: builds one demand-built content-effect pipeline slot if missing.
+    #[cfg(target_arch = "wasm32")]
+    #[expect(
+        clippy::future_not_send,
+        reason = "the browser engine is single-threaded and its futures run on the page's event loop"
+    )]
+    async fn prepare_lazy_content_effect(
+        &mut self,
+        id: u64,
+        replace: bool,
+        format_i: usize,
+    ) -> Result<(), RenderError> {
+        let Some(entry) = self.content_shaders.get_mut(&id) else {
+            return Ok(());
+        };
+        let replace_i = usize::from(replace);
+        if entry.pipelines[replace_i][format_i].is_some() {
+            return Ok(());
+        }
+        let built = create_pipeline(
+            &self.device,
+            &self.config,
+            &self.pipeline_layout,
+            self.pipeline_cache.handle.as_ref(),
+            &shaders::wgsl_painter_program(&entry.module),
+            RENDER_FORMATS[format_i],
+            CoveragePass::Painter(replace),
+        )
+        .await
+        .map_err(|e| RenderError::Render(e.to_string()))?;
+        entry.pipelines[replace_i][format_i] = Some(built);
         Ok(())
     }
 
@@ -11826,17 +13286,24 @@ impl GpuRenderer {
         }
         let module = self
             .lazy_modules
-            .entry(variant)
-            .or_insert_with(|| self.shader_delivery.engine_programs(&self.device, variant));
+            .entry((variant, format_i))
+            .or_insert_with(|| {
+                self.shader_delivery.engine_programs(
+                    &self.device,
+                    variant,
+                    RENDER_FORMATS[format_i],
+                )
+            });
+        let mode = CoveragePass::Painter(replace);
         *cell = Some(
             create_pipeline(
                 &self.device,
                 &self.config,
                 &self.pipeline_layout,
                 self.pipeline_cache.handle.as_ref(),
-                module,
+                &module[mode.program()],
                 RENDER_FORMATS[format_i],
-                CoveragePass::Painter(replace),
+                mode,
             )
             .await
             .map_err(|e| RenderError::Render(e.to_string()))?,
@@ -11868,18 +13335,25 @@ impl GpuRenderer {
         });
         let module = self
             .lazy_modules
-            .entry(variant)
-            .or_insert_with(|| self.shader_delivery.engine_programs(&self.device, variant));
+            .entry((variant, format_i))
+            .or_insert_with(|| {
+                self.shader_delivery.engine_programs(
+                    &self.device,
+                    variant,
+                    RENDER_FORMATS[format_i],
+                )
+            });
         for phase in [CoveragePhase::Opaque, CoveragePhase::Partial] {
+            let mode = CoveragePass::Coverage(phase);
             self.coverage_pipelines[format_i][usize::from(gpu)][phase as usize] = Some(
                 create_pipeline(
                     &self.device,
                     &self.config,
                     &self.pipeline_layout,
                     self.pipeline_cache.handle.as_ref(),
-                    module,
+                    &module[mode.program()],
                     RENDER_FORMATS[format_i],
-                    CoveragePass::Coverage(phase),
+                    mode,
                 )
                 .await
                 .map_err(|e| RenderError::Render(e.to_string()))?,
@@ -11926,6 +13400,38 @@ fn notify_texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A commit that records whether it was applied.
+    #[cfg(all(not(target_arch = "wasm32"), target_vendor = "apple"))]
+    struct Applied(Arc<std::sync::atomic::AtomicBool>);
+
+    #[cfg(all(not(target_arch = "wasm32"), target_vendor = "apple"))]
+    impl planes::apple::CommitApply for Applied {
+        fn apply(self: Box<Self>, _mtm: objc2::MainThreadMarker) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// A frame awaited off the main thread drops its commit unapplied.
+    #[cfg(all(not(target_arch = "wasm32"), target_vendor = "apple"))]
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(
+            expected = "an Apple window surface's frame must be awaited on the main thread"
+        )
+    )]
+    fn a_frame_commit_off_the_main_thread_is_dropped() {
+        let applied = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let commit: FrameCommits = vec![None, Some(Box::new(Applied(applied.clone())))];
+        // A spawned thread is never the main thread.
+        if let Err(panic) =
+            std::thread::spawn(move || GpuRenderer::apply_frame_commit(commit)).join()
+        {
+            std::panic::resume_unwind(panic);
+        }
+        assert!(!applied.load(Ordering::Relaxed), "the commit is dropped");
+    }
 
     /// Drives the window decision with scripted poll outcomes and a
     /// scripted retirement frontier — no device needed.
@@ -12056,5 +13562,77 @@ mod tests {
             covered += rows;
         }
         assert_eq!(covered, 20011);
+    }
+
+    #[test]
+    fn part_painted_tracks_only_painted_band_regions() {
+        let mut frame = lower::Frame::default();
+        let mut inst_top = instance::Instance::new(instance::KIND_FILL);
+        inst_top.affine = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+        inst_top.bounds = [10.0, 5.0, 30.0, 15.0];
+        let mut inst_bottom = instance::Instance::new(instance::KIND_FILL);
+        inst_bottom.affine = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+        inst_bottom.bounds = [60.0, 200.0, 100.0, 212.0];
+        frame.instances.push(inst_top);
+        frame.instances.push(inst_bottom);
+        // Pass targeting Part(0) is the base surface and must not populate bands.
+        frame.passes.push(lower::Pass {
+            color_range: present::ColorRange::Standard,
+            target: lower::Target::Part(0),
+            clear: Some([1.0, 1.0, 1.0, 1.0]),
+            ranges: Vec::new(),
+            space: cherenkov::BlendSpace::Linear,
+            region: [0, 0, 300, 400],
+            backdrop_copy: None,
+            capture: None,
+            tier_ranges: [0..0, 0..0],
+        });
+        // Part(1) clears to transparent black ([0.0; 4]) and paints nothing:
+        // painted region stays empty.
+        frame.passes.push(lower::Pass {
+            color_range: present::ColorRange::Standard,
+            target: lower::Target::Part(1),
+            clear: Some([0.0; 4]),
+            ranges: Vec::new(),
+            space: cherenkov::BlendSpace::Linear,
+            region: [0, 0, 300, 400],
+            backdrop_copy: None,
+            capture: None,
+            tier_ranges: [0..0, 0..0],
+        });
+        // Part(2) clears to transparent black and draws two disjoint items.
+        frame.passes.push(lower::Pass {
+            color_range: present::ColorRange::Standard,
+            target: lower::Target::Part(2),
+            clear: Some([0.0; 4]),
+            ranges: vec![lower::DrawRange {
+                instances: 0..2,
+                source: None,
+                image: None,
+                mask: None,
+                pipeline: lower::PipelineKind::SrcOver,
+                variant: lower::ShaderVariant::Simple,
+                gpu: None,
+            }],
+            space: cherenkov::BlendSpace::Linear,
+            region: [0, 0, 300, 400],
+            backdrop_copy: None,
+            capture: None,
+            tier_ranges: [0..0, 0..0],
+        });
+        let mut painted = vec![
+            cherenkov::damage::Region::new((300, 400)),
+            cherenkov::damage::Region::new((300, 400)),
+            cherenkov::damage::Region::new((300, 400)),
+        ];
+        GpuRenderer::compute_part_painted(&frame, &mut painted, (300, 400));
+        assert!(painted[0].is_empty());
+        assert!(painted[1].is_empty());
+        let rects: Vec<[u32; 4]> = painted[2]
+            .rectangles()
+            .iter()
+            .map(|rect| rect.xywh().into())
+            .collect();
+        assert_eq!(rects, [[10, 5, 20, 10], [60, 200, 40, 12]]);
     }
 }

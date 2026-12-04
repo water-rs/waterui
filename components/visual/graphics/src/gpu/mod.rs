@@ -1,13 +1,14 @@
-//! User GPU work inside the scene: [`GpuContent`], external frames, and the
-//! views that host them.
+//! User GPU work inside the scene: [`GpuContent`](crate::GpuContent),
+//! external frames, and the views that host them.
 //!
 //! The engine owns the device. Content that draws with `wgpu` directly — a
-//! particle system, a 3D viewport — implements [`GpuContent`] and the backend
-//! installs it on a layer of an engine whose backend hosts GPU content, where
-//! it renders into a texture the engine composites like any other layer. The
-//! content runs on the render thread: it is `Send`, and whatever it shares
-//! with the UI (a pointer position, a simulation parameter) crosses through
-//! its own synchronised state.
+//! particle system, a 3D viewport — implements [`GpuContent`](crate::GpuContent)
+//! and the backend installs it on a layer of an engine whose backend hosts GPU
+//! content, where it renders into a texture the engine composites like any
+//! other layer. The content runs on the render thread: it is `Send`, and
+//! reactive UI parameters cross through
+//! [`GpuContent::update`](crate::GpuContent::update) and
+//! [`GpuView::params`](crate::GpuView::params).
 //!
 //! Frames that already exist in GPU memory — a video decoder's or a camera's
 //! output — do not draw at all: an [`ExternalFrameSource`] publishes them to
@@ -15,36 +16,67 @@
 
 extern crate alloc;
 
+mod content;
 #[cfg(target_os = "android")]
 pub mod device;
 pub mod external;
+pub(crate) mod leaf;
 pub mod runtime;
+pub use content::{GpuContent, GpuView};
 pub use external::{
     ExternalFrameSource, ExternalFrameStream, ExternalFrameView, FrameOutput, FrameReceiver,
     PresentedSize, RetiredOutput,
 };
-#[cfg(not(target_arch = "wasm32"))]
-pub use runtime::RebuildHold;
 pub use runtime::{
     DeviceLoss, ExternalFrameRenderer, GpuContentRenderer, GpuRuntime, GpuRuntimeError,
     HostedLayerError, SharedGpuContext, preferred_surface_format,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use runtime::{HostedFrame, RebuildHold, RenderedFrame, Unrecoverable};
+
+/// The rectangle an IME caret query ([`CaretQuery`]) answers with.
+pub use crate::draw::kurbo::Rect;
+/// The display a frame is composited for and the presentation time it
+/// targets, which [`GpuContentRenderer`] and [`ExternalFrameRenderer`] take
+/// per frame, and the offscreen target and readback a content author renders
+/// a frame into to read it back.
+pub use cherenkov::{Display, FrameTime, Offscreen, OffscreenFormat, Readback, Visibility};
+/// The GPU backend [`OffscreenRenderer`](crate::OffscreenRenderer) and
+/// [`GpuRuntime`]'s engines run on.
+pub use cherenkov_gpu::Gpu;
+/// Importing frames that already live in GPU memory — a decoder's, a
+/// camera's or a browser compositor's planes, shader modules, platform
+/// textures — onto the engine's device, with the colour description each
+/// frame carries.
+pub use cherenkov_gpu::interop;
+
+/// The exact `wgpu` this build links: [`Context`] and [`Frame`] hand content
+/// its device, queue and target in its types.
+pub use wgpu;
+
+/// Plain-bytes casts for the uniform and vertex data content writes to its
+/// buffers, so a content author uses the version the framework links.
+pub use bytemuck;
 
 use alloc::boxed::Box;
 use alloc::rc::Rc;
-use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::cell::Cell;
 use core::fmt;
 use core::time::Duration;
 
+use cherenkov::Instant;
+use nami::watcher::BoxWatcherGuard;
+
 use std::sync::Mutex;
 
-use waterui_core::layout::{ProposalSize, Size, StretchAxis, ViewDimensions};
-use waterui_core::{Environment, Native, NativeView, View};
-use wgpu::{Adapter, Device, Queue, Texture, TextureFormat, TextureView};
+use waterui_core::layout::{ProposalSize, Size, ViewDimensions};
+use waterui_frame_rate::FrameRate;
+use wgpu::{Adapter, Device, Instance, Queue, Texture, TextureFormat, TextureView};
 
 use crate::draw::kurbo;
-
+use crate::gpu::content::ErasedGpuContent;
 use crate::input::SurfaceInputEvent;
 
 /// The GPU layer's shared pointer: `Arc` where device handles and frames
@@ -56,38 +88,14 @@ type Shared<T> = Arc<T>;
 #[cfg(target_arch = "wasm32")]
 type Shared<T> = Rc<T>;
 
-/// Wakes the host for another frame from anywhere: a decoder thread, a
-/// browser's compositor callback, a network task.
-///
-/// The backend supplies it in [`Context`]; requesting a redraw while a frame
-/// is already scheduled is a no-op. It wakes the same view instance only: a
-/// [`GpuContentView`] that a parent rebuild tears down takes its content with
-/// it, and a later request through its handle redraws nothing.
-#[derive(Clone)]
-pub struct RedrawHandle(Arc<dyn Fn() + Send + Sync>);
+pub use crate::host::RedrawHandle;
 
-impl fmt::Debug for RedrawHandle {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("RedrawHandle")
-    }
-}
-
-impl RedrawHandle {
-    /// A handle that runs `wake` on every request.
-    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
-        Self(Arc::new(wake))
-    }
-
-    /// Asks the host for another frame.
-    pub fn request_redraw(&self) {
-        (self.0)();
-    }
-}
-
-/// The engine's device, handed to [`GpuContent::setup`].
+/// The engine's device, handed to [`GpuContent::setup`](crate::GpuContent::setup).
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Context<'a> {
+    /// The instance the adapter was created from.
+    instance: &'a Instance,
     /// The adapter the device was created from.
     adapter: &'a Adapter,
     /// The device the engine renders with.
@@ -101,11 +109,12 @@ pub struct Context<'a> {
 }
 
 impl<'a> Context<'a> {
-    /// A context over the engine's device: the adapter it was created from,
-    /// the device and its queue, the format content renders into, and the
-    /// handle that wakes the host for another frame.
+    /// A context over the engine's device: the instance and adapter it was
+    /// created from, the device and its queue, the format content renders
+    /// into, and the handle that wakes the host for another frame.
     #[must_use]
     pub const fn new(
+        instance: &'a Instance,
         adapter: &'a Adapter,
         device: &'a Device,
         queue: &'a Queue,
@@ -113,12 +122,19 @@ impl<'a> Context<'a> {
         redraw: RedrawHandle,
     ) -> Self {
         Self {
+            instance,
             adapter,
             device,
             queue,
             format,
             redraw,
         }
+    }
+
+    /// The instance the adapter was created from.
+    #[must_use]
+    pub const fn instance(&self) -> &'a Instance {
+        self.instance
     }
 
     /// The adapter the device was created from.
@@ -152,36 +168,54 @@ impl<'a> Context<'a> {
     }
 }
 
-/// One frame of a [`GpuContent`]: the texture to draw into and the clock.
+/// Pending source-rate change recorded on [`Frame::set_source_rate`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceRateUpdate {
+    /// Leave the producer's latched source rate as-is.
+    Unchanged,
+    /// Clear the producer's latched source rate.
+    Clear,
+    /// Latch `FrameRate` as the producer's source cadence.
+    Set(waterui_frame_rate::FrameRate),
+}
+
+/// Per-frame context passed into [`GpuContent::render`](crate::GpuContent::render).
 #[derive(Debug)]
 pub struct Frame<'a> {
-    /// The device the engine renders with.
-    pub device: &'a Device,
-    /// Its queue.
-    pub queue: &'a Queue,
-    /// The texture the content draws into.
-    pub texture: &'a Texture,
-    /// A view of the whole texture.
-    pub view: &'a TextureView,
-    /// The texture's format.
-    pub format: TextureFormat,
-    /// The texture's width in pixels.
-    pub width: u32,
-    /// The texture's height in pixels.
-    pub height: u32,
-    /// Pixels per logical point.
-    pub scale: f32,
-    /// Time since the content was set up.
-    pub elapsed: Duration,
-    /// Time since the previous frame.
-    pub delta: Duration,
-    redraw: bool,
+    /// Engine-owned device.
+    device: &'a Device,
+    /// Engine-owned queue.
+    queue: &'a Queue,
+    /// Offscreen render target for this frame.
+    texture: &'a Texture,
+    /// Color attachment view of the render target texture.
+    view: &'a TextureView,
+    /// Format of the render target texture.
+    format: TextureFormat,
+    /// Width of the render target texture in physical pixels.
+    width: u32,
+    /// Height of the render target texture in physical pixels.
+    height: u32,
+    /// Display scale factor.
+    scale: f32,
+    /// Elapsed time since the producer's first rendered frame.
+    elapsed: Duration,
+    /// Time delta since the previous frame.
+    delta: Duration,
+    /// The platform's target presentation time for this frame, when available.
+    presentation_time: Option<Instant>,
+    redraw_rate: Option<FrameRate>,
+    source_rate_update: SourceRateUpdate,
 }
 
 impl<'a> Frame<'a> {
     /// A frame that has not yet requested a redraw.
     #[must_use]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "constructs every per-frame render target parameter in one const constructor"
+    )]
     pub const fn new(
         device: &'a Device,
         queue: &'a Queue,
@@ -191,6 +225,7 @@ impl<'a> Frame<'a> {
         (width, height): (u32, u32),
         scale: f32,
         (elapsed, delta): (Duration, Duration),
+        presentation_time: Option<Instant>,
     ) -> Self {
         Self {
             device,
@@ -203,78 +238,125 @@ impl<'a> Frame<'a> {
             scale,
             elapsed,
             delta,
-            redraw: false,
+            presentation_time,
+            redraw_rate: None,
+            source_rate_update: SourceRateUpdate::Unchanged,
         }
     }
 
-    /// Asks for another frame after this one.
+    /// Engine-owned device.
+    #[must_use]
+    pub const fn device(&self) -> &'a Device {
+        self.device
+    }
+
+    /// Engine-owned queue.
+    #[must_use]
+    pub const fn queue(&self) -> &'a Queue {
+        self.queue
+    }
+
+    /// Offscreen render target for this frame.
+    #[must_use]
+    pub const fn texture(&self) -> &'a Texture {
+        self.texture
+    }
+
+    /// Color attachment view of [`Self::texture`].
+    #[must_use]
+    pub const fn view(&self) -> &'a TextureView {
+        self.view
+    }
+
+    /// Format of [`Self::texture`].
+    #[must_use]
+    pub const fn format(&self) -> TextureFormat {
+        self.format
+    }
+
+    /// Width of [`Self::texture`] in physical pixels.
+    #[must_use]
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Height of [`Self::texture`] in physical pixels.
+    #[must_use]
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Physical pixel dimensions `(width, height)` of [`Self::texture`].
+    #[must_use]
+    pub const fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Display scale factor.
+    #[must_use]
+    pub const fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// Elapsed time since the producer's first rendered frame.
+    #[must_use]
+    pub const fn elapsed(&self) -> Duration {
+        self.elapsed
+    }
+
+    /// Time delta since the previous frame.
+    #[must_use]
+    pub const fn delta(&self) -> Duration {
+        self.delta
+    }
+
+    /// The platform's target presentation time for this frame, when available.
+    #[must_use]
+    pub const fn presentation_time(&self) -> Option<Instant> {
+        self.presentation_time
+    }
+
+    /// Asks for another frame after this one at [`FrameRate::FAST`].
     pub const fn request_redraw(&mut self) {
-        self.redraw = true;
+        self.request_redraw_at(FrameRate::FAST);
+    }
+
+    /// Asks for another frame after this one at `rate`, combining repeated
+    /// requests within one pass by field-wise max.
+    pub const fn request_redraw_at(&mut self, rate: FrameRate) {
+        self.redraw_rate = Some(match self.redraw_rate {
+            Some(current) => current.combine_with(rate),
+            None => rate,
+        });
+    }
+
+    /// Declares or clears this producer's non-redrawing source cadence
+    /// (latched across subsequent frames until replaced or cleared with
+    /// `None`). Unlike [`Self::request_redraw_at`], this never requests
+    /// another frame on its own.
+    pub const fn set_source_rate(&mut self, rate: Option<FrameRate>) {
+        self.source_rate_update = match rate {
+            Some(rate) => SourceRateUpdate::Set(rate),
+            None => SourceRateUpdate::Clear,
+        };
     }
 
     /// Whether the content asked for another frame.
     #[must_use]
     pub const fn redraw_requested(&self) -> bool {
-        self.redraw
-    }
-}
-
-/// GPU work the engine composites as a layer.
-pub trait GpuContent: Send + 'static {
-    /// Creates pipelines and resources against the engine's device.
-    ///
-    /// Called on the render thread before the first [`render`](Self::render),
-    /// and again on each new device after the GPU runtime replaces a lost one.
-    /// Each call replaces every device resource the previous call created:
-    /// resources from the old device must not be used after it.
-    fn setup(&mut self, gpu: &Context<'_>);
-
-    /// Draws one frame into `frame`'s texture.
-    ///
-    /// Call [`Frame::request_redraw`] when the content animates and needs
-    /// the next frame too.
-    fn render(&mut self, frame: &mut Frame<'_>);
-
-    /// Whether every pixel the content draws is opaque, letting the engine
-    /// skip blending underneath it.
-    fn is_opaque(&self) -> bool {
-        false
+        self.redraw_rate.is_some()
     }
 
-    /// The size the content is naturally, in logical points; `None` takes
-    /// whatever the layout gives.
-    ///
-    /// Content whose natural size only resolves asynchronously — a decoder
-    /// that learns the stream dimensions after setup — leaves this `None` and
-    /// answers [`measure`](Self::measure) instead.
-    fn intrinsic_size(&self) -> Option<Size> {
-        None
+    /// The refresh-rate vote requested for the next frame, if any.
+    #[must_use]
+    pub const fn redraw_rate(&self) -> Option<FrameRate> {
+        self.redraw_rate
     }
 
-    /// Measures the content against a layout proposal.
-    ///
-    /// The default answers [`intrinsic_size`](Self::intrinsic_size) when it
-    /// knows one and fills the proposal otherwise. Override it for content
-    /// whose size resolves at runtime: the measurement is read again for every
-    /// layout pass, so an asynchronous source reports its size as soon as it
-    /// has one — announce the change through [`Context::redraw`].
-    ///
-    /// This is layout-only and must not touch GPU or render state.
-    fn measure(&self, proposal: ProposalSize) -> ViewDimensions {
-        measure_by_intrinsic_size(self.intrinsic_size(), proposal)
-    }
-
-    /// Which dynamic range the content prefers its presentation target to
-    /// carry.
-    ///
-    /// - `Some(true)`: prefer an HDR target.
-    /// - `Some(false)`: prefer an SDR target.
-    /// - `None` — the default — means follow the host's surrounding policy.
-    ///
-    /// The view's own [`prefer_hdr_surface`](GpuContentView::prefer_hdr_surface)
-    /// overrides this answer.
-    fn preferred_surface_hdr(&self) -> Option<bool> {
-        None
+    /// The source-cadence update recorded in this frame.
+    #[must_use]
+    pub const fn source_rate_update(&self) -> SourceRateUpdate {
+        self.source_rate_update
     }
 }
 
@@ -289,7 +371,7 @@ fn measure_by_intrinsic_size(intrinsic: Option<Size>, proposal: ProposalSize) ->
     }))
 }
 
-/// A UI-side handler for input the backend routes to a [`GpuContentView`]
+/// A UI-side handler for input the backend routes to a [`GpuView`](crate::GpuView)
 /// or an [`ExternalFrameView`].
 pub type InputHandler = Rc<dyn Fn(&SurfaceInputEvent)>;
 
@@ -305,13 +387,27 @@ pub type FrameHook = Rc<dyn Fn()>;
 pub type CaretQuery = Rc<dyn Fn() -> Option<kurbo::Rect>>;
 
 /// The UI-thread hooks a GPU-backed view carries for its host: input
-/// routing, the per-frame pump and the caret query, shared by
-/// [`GpuContentView`] and [`ExternalFrameView`].
-#[derive(Default)]
+/// routing, the per-frame pump, visibility state, reactive parameter watcher
+/// guards, and the caret query, shared by [`GpuView`](crate::GpuView) and
+/// [`ExternalFrameView`].
 struct SurfaceHooks {
     input: Option<InputHandler>,
     frame: Option<FrameHook>,
     caret: Option<CaretQuery>,
+    guards: Vec<BoxWatcherGuard>,
+    visible: Cell<bool>,
+}
+
+impl Default for SurfaceHooks {
+    fn default() -> Self {
+        Self {
+            input: None,
+            frame: None,
+            caret: None,
+            guards: Vec::new(),
+            visible: Cell::new(true),
+        }
+    }
 }
 
 impl SurfaceHooks {
@@ -325,8 +421,18 @@ impl SurfaceHooks {
         }
     }
 
+    fn set_visible(&self, visible: bool) {
+        self.visible.set(visible);
+    }
+
+    const fn is_visible(&self) -> bool {
+        self.visible.get()
+    }
+
     fn frame(&self) {
-        if let Some(hook) = &self.frame {
+        if self.visible.get()
+            && let Some(hook) = &self.frame
+        {
             hook();
         }
     }
@@ -336,271 +442,13 @@ impl SurfaceHooks {
     }
 }
 
-/// A view whose pixels come from [`GpuContent`].
-///
-/// # Content lifetime
-///
-/// The view owns one [`GpuContent`] instance for its whole lifetime, and
-/// [`GpuContent::setup`] is where that instance creates its persistent GPU
-/// resources. When a parent rebuild tears the view down, the content goes
-/// with it and the rebuilt view starts a new instance. Content state does not
-/// move into hidden shared caches to survive that.
-///
-/// # Layout Behavior
-///
-/// Stretches on both axes unless the content reports an intrinsic size, in
-/// which case it is that size and does not stretch.
-pub struct GpuContentView {
-    content: Option<Box<dyn GpuContent>>,
-    content_handle: Option<GpuContentHandle>,
-    intrinsic_size: Option<Size>,
-    opaque: bool,
-    surface_prefers_hdr: Option<bool>,
-    hooks: SurfaceHooks,
-    label: Option<String>,
-    value: Option<String>,
-}
-
-impl fmt::Debug for GpuContentView {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GpuContentView")
-            .field("intrinsic_size", &self.intrinsic_size)
-            .field("opaque", &self.opaque)
-            .field("label", &self.label)
-            .finish_non_exhaustive()
-    }
-}
-
-impl GpuContentView {
-    /// A view drawing `content`.
-    #[must_use]
-    pub fn new(content: impl GpuContent) -> Self {
-        Self {
-            intrinsic_size: content.intrinsic_size(),
-            opaque: content.is_opaque(),
-            content: Some(Box::new(content)),
-            content_handle: None,
-            surface_prefers_hdr: None,
-            hooks: SurfaceHooks::default(),
-            label: None,
-            value: None,
-        }
-    }
-
-    /// Receives pointer, keyboard and gesture events the backend routes to
-    /// this view.
-    #[must_use]
-    pub fn on_input(mut self, handler: impl Fn(&SurfaceInputEvent) + 'static) -> Self {
-        self.hooks.input = Some(Rc::new(handler));
-        self
-    }
-
-    /// Runs `hook` on the UI thread once per frame before the content renders.
-    #[must_use]
-    pub fn on_frame(mut self, hook: impl Fn() + 'static) -> Self {
-        self.hooks.frame = Some(Rc::new(hook));
-        self
-    }
-
-    /// Answers where the content's text caret is, for input-method panels.
-    #[must_use]
-    pub fn on_ime_caret(mut self, query: impl Fn() -> Option<kurbo::Rect> + 'static) -> Self {
-        self.hooks.caret = Some(Rc::new(query));
-        self
-    }
-
-    /// The content's text caret, if it has one right now.
-    #[must_use]
-    pub fn ime_caret(&self) -> Option<kurbo::Rect> {
-        self.hooks.ime_caret()
-    }
-
-    /// Runs the per-frame UI hook, if any.
-    pub fn frame(&self) {
-        self.hooks.frame();
-    }
-
-    /// The accessibility name of the content.
-    #[must_use]
-    pub fn labeled(mut self, label: impl Into<String>) -> Self {
-        self.label = Some(label.into());
-        self
-    }
-
-    /// The accessibility value of the content.
-    #[must_use]
-    pub fn described(mut self, value: impl Into<String>) -> Self {
-        self.value = Some(value.into());
-        self
-    }
-
-    /// Whether this view takes input events.
-    #[must_use]
-    pub const fn wants_input_events(&self) -> bool {
-        self.hooks.wants_input_events()
-    }
-
-    /// Routes an input event to the content's handler.
-    pub fn input(&self, event: &SurfaceInputEvent) {
-        self.hooks.input(event);
-    }
-
-    /// The natural size of the content, if it has one.
-    #[must_use]
-    pub const fn intrinsic_size(&self) -> Option<Size> {
-        self.intrinsic_size
-    }
-
-    /// Measures this view's content against a layout proposal.
-    ///
-    /// Unlike [`intrinsic_size`](Self::intrinsic_size) — the snapshot taken at
-    /// [`GpuContentView::new`] — this asks the live content, so a source whose
-    /// size resolves asynchronously reports it once it has one.
-    #[must_use]
-    pub fn measure(&self, proposal: ProposalSize) -> ViewDimensions {
-        self.content_handle.as_ref().map_or_else(
-            || {
-                self.content.as_ref().map_or_else(
-                    || measure_by_intrinsic_size(None, proposal),
-                    |content| content.measure(proposal),
-                )
-            },
-            |handle| handle.measure(proposal),
-        )
-    }
-
-    /// Whether the content is opaque.
-    #[must_use]
-    pub const fn is_opaque(&self) -> bool {
-        self.opaque
-    }
-
-    /// Prefer HDR presentation formats for this content even when the
-    /// surrounding platform style is SDR.
-    ///
-    /// This overrides the surrounding platform style for this surface only.
-    #[must_use]
-    pub const fn prefer_hdr_surface(mut self) -> Self {
-        self.surface_prefers_hdr = Some(true);
-        self
-    }
-
-    /// Prefer SDR presentation formats for this content even when HDR is
-    /// available.
-    ///
-    /// This overrides the surrounding platform style for this surface only.
-    #[must_use]
-    pub const fn prefer_sdr_surface(mut self) -> Self {
-        self.surface_prefers_hdr = Some(false);
-        self
-    }
-
-    /// Resolves this view's explicit or content-provided HDR preference.
-    ///
-    /// `None` means follow the surrounding platform style.
-    #[must_use]
-    pub fn resolved_hdr_preference(&self) -> Option<bool> {
-        self.surface_prefers_hdr.or_else(|| {
-            self.content_handle
-                .as_ref()
-                .and_then(GpuContentHandle::preferred_surface_hdr)
-                .or_else(|| {
-                    self.content
-                        .as_ref()
-                        .and_then(|content| content.preferred_surface_hdr())
-                })
-        })
-    }
-
-    /// The accessibility name.
-    #[must_use]
-    pub fn accessibility_label(&self) -> Option<&str> {
-        self.label.as_deref()
-    }
-
-    /// The accessibility value.
-    #[must_use]
-    pub fn accessibility_value(&self) -> Option<&str> {
-        self.value.as_deref()
-    }
-
-    /// Transfers this producer to a Cherenkov GPU layer.
-    ///
-    /// Asynchronous producer work wakes the host through the wake of each
-    /// engine surface that draws the layer. The UI hooks and input handlers
-    /// stay in this view.
-    ///
-    /// # Panics
-    /// Panics if the content has already been transferred.
-    #[must_use]
-    pub fn take_engine_content(&mut self) -> cherenkov_gpu::interop::GpuContentBox {
-        cherenkov_gpu::interop::GpuContentBox::new(self.engine_content())
-    }
-
-    /// A shareable handle to this view's content for the engine.
-    ///
-    /// Every call answers a handle to the *same* content object: a host that
-    /// rebuilds its engine layer after device loss re-installs a fresh handle
-    /// so the engine's setup runs the one content on the new device, keeping
-    /// the state the content had accumulated.
-    ///
-    /// # Panics
-    /// Panics if the content was already taken with [`take_content`].
-    ///
-    /// [`take_content`]: Self::take_content
-    pub fn engine_content(&mut self) -> GpuContentHandle {
-        if self.content_handle.is_none() {
-            let content = self
-                .content
-                .take()
-                .expect("GpuContentView content installed twice");
-            self.content_handle = Some(GpuContentHandle::new(content));
-        }
-        self.content_handle
-            .as_ref()
-            .expect("GpuContentView content installed twice")
-            .clone()
-    }
-
-    /// Takes the content out for installation on a layer.
-    ///
-    /// # Panics
-    /// When the content was already taken: a view is installed once.
-    #[must_use]
-    pub fn take_content(&mut self) -> Box<dyn GpuContent> {
-        self.content
-            .take()
-            .expect("GpuContentView content installed twice")
-    }
-}
-
-impl NativeView for GpuContentView {
-    fn stretch_axis(&self) -> StretchAxis {
-        if self.intrinsic_size.is_some() {
-            StretchAxis::None
-        } else {
-            StretchAxis::Both
-        }
-    }
-}
-
-impl View for GpuContentView {
-    fn body(self, _env: &Environment) -> impl View {
-        Native::new(self)
-    }
-
-    fn stretch_axis(&self) -> StretchAxis {
-        NativeView::stretch_axis(self)
-    }
-}
-
-/// Shared access to a [`GpuContent`] after the engine took it.
+/// Shared access to a [`GpuContent`](crate::GpuContent) after the engine took it.
 ///
 /// The engine drives the content through this handle; the view keeps a clone
 /// so UI-side queries — layout measurement, the HDR preference — still reach
 /// the live content, and so a rebuilt engine can re-install the same object
 /// after device loss.
-pub struct GpuContentHandle(Arc<Mutex<Box<dyn GpuContent>>>);
+pub struct GpuContentHandle(Arc<Mutex<Box<dyn ErasedGpuContent>>>);
 
 impl fmt::Debug for GpuContentHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -615,11 +463,11 @@ impl Clone for GpuContentHandle {
 }
 
 impl GpuContentHandle {
-    fn new(content: Box<dyn GpuContent>) -> Self {
+    fn new(content: Box<dyn ErasedGpuContent>) -> Self {
         Self(Arc::new(Mutex::new(content)))
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Box<dyn GpuContent>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Box<dyn ErasedGpuContent>> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -646,6 +494,7 @@ impl cherenkov_gpu::interop::GpuContent for GpuContentHandle {
     ) -> impl core::future::Future<Output = ()> {
         let redraw = gpu.redraw.clone();
         self.lock().setup(&Context {
+            instance: gpu.instance,
             adapter: gpu.adapter,
             device: gpu.device,
             queue: gpu.queue,
@@ -665,10 +514,470 @@ impl cherenkov_gpu::interop::GpuContent for GpuContentHandle {
             (gpu.width, gpu.height),
             gpu.scale,
             (gpu.elapsed, gpu.delta),
+            gpu.presentation_time,
         );
         self.lock().render(&mut frame);
-        if frame.redraw_requested() {
-            gpu.request_redraw();
+        if let Some(rate) = frame.redraw_rate() {
+            gpu.request_redraw_at(rate);
         }
+        match frame.source_rate_update() {
+            SourceRateUpdate::Unchanged => {}
+            SourceRateUpdate::Clear => gpu.set_source_rate(None),
+            SourceRateUpdate::Set(rate) => gpu.set_source_rate(Some(rate)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::cell::Cell;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use nami::Binding;
+    use waterui_core::layout::StretchAxis;
+    use waterui_core::{NativeView, Str};
+
+    use super::leaf::GpuContentLeaf;
+    use super::{
+        Arc, Context, Display, Frame, FrameTime, GpuContentRenderer, GpuRuntime, Mutex,
+        ProposalSize, Rc, RedrawHandle, Size, Vec,
+    };
+    use crate::{GpuContent, GpuView};
+
+    /// Content that reports an intrinsic size.
+    struct Sized;
+
+    impl GpuContent for Sized {
+        type Params = ();
+
+        fn setup(&mut self, _gpu: &Context<'_>) {}
+
+        fn render(&mut self, _frame: &mut Frame<'_>) {}
+
+        fn intrinsic_size(&self) -> Option<Size> {
+            Some(Size::new(4.0, 4.0))
+        }
+    }
+
+    #[test]
+    fn engine_content_returns_shared_handle_across_reinstalls() {
+        let mut leaf = GpuContentLeaf::from(GpuView::new(Sized));
+        let first = leaf.engine_content();
+        let second = leaf.engine_content();
+        assert_eq!(
+            first.measure(ProposalSize::UNSPECIFIED).size,
+            Size::new(4.0, 4.0)
+        );
+        assert_eq!(
+            second.measure(ProposalSize::UNSPECIFIED).size,
+            Size::new(4.0, 4.0)
+        );
+    }
+
+    #[test]
+    fn gpu_view_lowers_to_leaf_preserving_metadata_and_measurement() {
+        let leaf = GpuContentLeaf::from(
+            GpuView::new(Sized)
+                .offered_label(Str::from("Chart"))
+                .prefer_hdr_surface(),
+        );
+        assert_eq!(leaf.accessibility_label().as_deref(), Some("Chart"));
+        assert_eq!(leaf.resolved_hdr_preference(), Some(true));
+        assert_eq!(
+            leaf.measure(ProposalSize::UNSPECIFIED).size,
+            Size::new(4.0, 4.0)
+        );
+        assert_eq!(NativeView::stretch_axis(&leaf), StretchAxis::None);
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ParamEvent {
+        Setup,
+        Update(u32),
+        Render(u32),
+    }
+
+    struct RecordingContent {
+        current: u32,
+        events: Arc<Mutex<Vec<ParamEvent>>>,
+    }
+
+    impl GpuContent for RecordingContent {
+        type Params = u32;
+        fn setup(&mut self, _gpu: &Context<'_>) {
+            self.events
+                .lock()
+                .expect("event log lock poisoned")
+                .push(ParamEvent::Setup);
+        }
+
+        fn update(&mut self, params: u32) {
+            self.current = params;
+            self.events
+                .lock()
+                .expect("event log lock poisoned")
+                .push(ParamEvent::Update(params));
+        }
+
+        fn render(&mut self, _frame: &mut Frame<'_>) {
+            self.events
+                .lock()
+                .expect("event log lock poisoned")
+                .push(ParamEvent::Render(self.current));
+        }
+
+        fn is_opaque(&self) -> bool {
+            true
+        }
+
+        fn intrinsic_size(&self) -> Option<Size> {
+            Some(Size::new(16.0, 16.0))
+        }
+
+        fn preferred_surface_hdr(&self) -> Option<bool> {
+            Some(true)
+        }
+    }
+
+    #[test]
+    fn parameterized_view_preserves_metadata_and_chains_on_frame_in_both_orders() {
+        let param = Binding::u32(7);
+        let before_count = Rc::new(Cell::new(0_usize));
+        let before_hook = Rc::clone(&before_count);
+        let leaf_before = GpuContentLeaf::from(
+            GpuView::new(RecordingContent {
+                current: 0,
+                events: Arc::new(Mutex::new(Vec::new())),
+            })
+            .offered_label(Str::from("Before"))
+            .offered_value(Str::from("Val"))
+            .on_frame(move || before_hook.set(before_hook.get() + 1))
+            .params(param.clone()),
+        );
+        assert!(leaf_before.is_opaque());
+        assert_eq!(leaf_before.intrinsic_size(), Some(Size::new(16.0, 16.0)));
+        assert_eq!(leaf_before.resolved_hdr_preference(), Some(true));
+        assert_eq!(leaf_before.accessibility_label().as_deref(), Some("Before"));
+        assert_eq!(leaf_before.accessibility_value().as_deref(), Some("Val"));
+        leaf_before.frame();
+        assert_eq!(before_count.get(), 1);
+
+        let after_count = Rc::new(Cell::new(0_usize));
+        let after_hook = Rc::clone(&after_count);
+        let leaf_after = GpuContentLeaf::from(
+            GpuView::new(RecordingContent {
+                current: 0,
+                events: Arc::new(Mutex::new(Vec::new())),
+            })
+            .params(param)
+            .on_frame(move || after_hook.set(after_hook.get() + 1)),
+        );
+        leaf_after.frame();
+        assert_eq!(after_count.get(), 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn parameterized_view_delivers_initial_and_updated_params_and_wakes_idle_host() {
+        use cherenkov::Next;
+        use cherenkov_gpu::interop::GpuContentBox;
+
+        use crate::OffscreenSize;
+
+        let runtime =
+            pollster::block_on(GpuRuntime::new()).expect("GPU runtime opens on test hardware");
+        let param = Binding::u32(10);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let hook_runs = Rc::new(Cell::new(0_usize));
+        let hook_runs_clone = Rc::clone(&hook_runs);
+
+        let mut leaf = GpuContentLeaf::from(
+            GpuView::new(RecordingContent {
+                current: 0,
+                events: Arc::clone(&events),
+            })
+            .params(param.clone())
+            .on_frame(move || hook_runs_clone.set(hook_runs_clone.get() + 1)),
+        );
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_clone = Arc::clone(&wakes);
+        let size = OffscreenSize::try_from_pixels(16, 16).expect("non-zero test size");
+        let display = Display {
+            scale: 1.0,
+            headroom: 1.0,
+        };
+        let mut renderer = pollster::block_on(GpuContentRenderer::new(
+            &runtime,
+            runtime.context(),
+            leaf.take_engine_content(),
+            size,
+            RedrawHandle::new(move || {
+                wakes_clone.fetch_add(1, Ordering::SeqCst);
+            }),
+        ))
+        .expect("GPU content renderer mounts");
+
+        let take_events = || core::mem::take(&mut *events.lock().expect("event log lock poisoned"));
+
+        // First frame delivers initial params after setup and before render, then idles.
+        leaf.frame();
+        let frame1 = pollster::block_on(renderer.render(size, display, FrameTime::now()))
+            .expect("first hosted frame renders");
+        assert!(matches!(frame1, Next::Idle), "idle content stays idle");
+        assert_eq!(hook_runs.get(), 1);
+        assert_eq!(
+            take_events(),
+            vec![
+                ParamEvent::Setup,
+                ParamEvent::Update(10),
+                ParamEvent::Render(10),
+            ]
+        );
+
+        // Multiple updates before the next frame wake the idle host and coalesce to the latest value.
+        let wakes_before = wakes.load(Ordering::SeqCst);
+        param.set(20);
+        param.set(30);
+        assert!(
+            wakes.load(Ordering::SeqCst) > wakes_before,
+            "signal change must wake an idle GPU host"
+        );
+
+        leaf.frame();
+        let frame2 = pollster::block_on(renderer.render(size, display, FrameTime::now()))
+            .expect("second hosted frame renders");
+        assert!(matches!(frame2, Next::Idle));
+        assert_eq!(hook_runs.get(), 2);
+        assert_eq!(
+            take_events(),
+            vec![ParamEvent::Update(30), ParamEvent::Render(30)]
+        );
+
+        // While quiet, the idle producer does not re-render; a size change renders without re-running `update`.
+        leaf.frame();
+        let _ = pollster::block_on(renderer.render(size, display, FrameTime::now()))
+            .expect("quiet hosted frame renders");
+        assert!(
+            take_events().is_empty(),
+            "idle producer skips render while quiet"
+        );
+        let resized = OffscreenSize::try_from_pixels(24, 24).expect("non-zero resized test size");
+        let _ = pollster::block_on(renderer.render(resized, display, FrameTime::now()))
+            .expect("resized hosted frame renders");
+        assert_eq!(take_events(), vec![ParamEvent::Render(30)]);
+
+        // Re-installing the same handle (simulating device-loss re-setup) re-delivers the latest params.
+        let mut rebuilt = pollster::block_on(GpuContentRenderer::new(
+            &runtime,
+            runtime.context(),
+            GpuContentBox::new(leaf.engine_content()),
+            size,
+            RedrawHandle::new(|| {}),
+        ))
+        .expect("rebuilt GPU content renderer mounts");
+        let _ = pollster::block_on(rebuilt.render(size, display, FrameTime::now()))
+            .expect("rebuilt hosted frame renders");
+        assert_eq!(
+            take_events(),
+            vec![
+                ParamEvent::Setup,
+                ParamEvent::Update(30),
+                ParamEvent::Render(30),
+            ]
+        );
+    }
+
+    struct IdleExternalSource;
+
+    impl super::ExternalFrameSource for IdleExternalSource {
+        fn start(&mut self, _output: super::FrameOutput) {}
+    }
+
+    #[test]
+    fn hidden_leaf_suppresses_on_frame_until_visible() {
+        let gpu_runs = Rc::new(Cell::new(0_usize));
+        let gpu_leaf = GpuContentLeaf::from(GpuView::new(Sized).on_frame({
+            let runs = Rc::clone(&gpu_runs);
+            move || runs.set(runs.get() + 1)
+        }));
+        assert!(gpu_leaf.is_visible());
+        gpu_leaf.frame();
+        assert_eq!(gpu_runs.get(), 1);
+
+        gpu_leaf.set_visible(false);
+        assert!(!gpu_leaf.is_visible());
+        gpu_leaf.frame();
+        gpu_leaf.frame();
+        assert_eq!(gpu_runs.get(), 1, "hidden leaf must not invoke on_frame");
+
+        gpu_leaf.set_visible(true);
+        assert!(gpu_leaf.is_visible());
+        gpu_leaf.frame();
+        assert_eq!(gpu_runs.get(), 2, "visible leaf invokes on_frame again");
+
+        let ext_runs = Rc::new(Cell::new(0_usize));
+        let ext_view = super::ExternalFrameView::new(IdleExternalSource).on_frame({
+            let runs = Rc::clone(&ext_runs);
+            move || runs.set(runs.get() + 1)
+        });
+        assert!(ext_view.is_visible());
+        ext_view.frame();
+        assert_eq!(ext_runs.get(), 1);
+
+        ext_view.set_visible(false);
+        assert!(!ext_view.is_visible());
+        ext_view.frame();
+        assert_eq!(
+            ext_runs.get(),
+            1,
+            "hidden external frame view must not invoke on_frame"
+        );
+
+        ext_view.set_visible(true);
+        ext_view.frame();
+        assert_eq!(ext_runs.get(), 2);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    struct WakingContent {
+        current: u32,
+        events: Arc<Mutex<Vec<ParamEvent>>>,
+        content_redraw: Arc<Mutex<Option<RedrawHandle>>>,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl GpuContent for WakingContent {
+        type Params = u32;
+
+        fn setup(&mut self, gpu: &Context<'_>) {
+            *self
+                .content_redraw
+                .lock()
+                .expect("redraw slot lock poisoned") = Some(gpu.redraw().clone());
+            self.events
+                .lock()
+                .expect("event log lock poisoned")
+                .push(ParamEvent::Setup);
+        }
+
+        fn update(&mut self, params: u32) {
+            self.current = params;
+            self.events
+                .lock()
+                .expect("event log lock poisoned")
+                .push(ParamEvent::Update(params));
+        }
+
+        fn render(&mut self, _frame: &mut Frame<'_>) {
+            self.events
+                .lock()
+                .expect("event log lock poisoned")
+                .push(ParamEvent::Render(self.current));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn hidden_gpu_content_suppresses_wakes_and_renders_latest_state_when_visible() {
+        use cherenkov::{Next, RenderError};
+
+        use super::HostedLayerError;
+        use crate::OffscreenSize;
+
+        let runtime =
+            pollster::block_on(GpuRuntime::new()).expect("GPU runtime opens on test hardware");
+        let param = Binding::u32(10);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let content_redraw = Arc::new(Mutex::new(None));
+        let hook_runs = Rc::new(Cell::new(0_usize));
+
+        let mut leaf = GpuContentLeaf::from(
+            GpuView::new(WakingContent {
+                current: 0,
+                events: Arc::clone(&events),
+                content_redraw: Arc::clone(&content_redraw),
+            })
+            .params(param.clone())
+            .on_frame({
+                let hook_runs = Rc::clone(&hook_runs);
+                move || hook_runs.set(hook_runs.get() + 1)
+            }),
+        );
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let size = OffscreenSize::try_from_pixels(16, 16).expect("non-zero test size");
+        let display = Display {
+            scale: 1.0,
+            headroom: 1.0,
+        };
+        let mut renderer = pollster::block_on(GpuContentRenderer::new(
+            &runtime,
+            runtime.context(),
+            leaf.take_engine_content(),
+            size,
+            RedrawHandle::new({
+                let wakes = Arc::clone(&wakes);
+                move || {
+                    wakes.fetch_add(1, Ordering::SeqCst);
+                }
+            }),
+        ))
+        .expect("GPU content renderer mounts");
+
+        let take_events = || core::mem::take(&mut *events.lock().expect("event log lock poisoned"));
+
+        leaf.frame();
+        let first = pollster::block_on(renderer.render(size, display, FrameTime::now()))
+            .expect("first frame renders");
+        assert!(matches!(first, Next::Idle));
+        assert_eq!(hook_runs.get(), 1);
+        assert_eq!(
+            take_events(),
+            vec![
+                ParamEvent::Setup,
+                ParamEvent::Update(10),
+                ParamEvent::Render(10),
+            ]
+        );
+
+        let content_wake = content_redraw
+            .lock()
+            .expect("redraw slot lock poisoned")
+            .clone()
+            .expect("setup stored content redraw handle");
+
+        leaf.set_visible(false);
+        renderer.set_visible(false).expect("hide succeeds");
+        assert!(!renderer.is_visible());
+
+        let wakes_while_hidden_start = wakes.load(Ordering::SeqCst);
+        leaf.frame();
+        leaf.frame();
+        param.set(20);
+        param.set(30);
+        content_wake.request_redraw();
+        assert_eq!(hook_runs.get(), 1);
+        assert_eq!(wakes.load(Ordering::SeqCst), wakes_while_hidden_start);
+        assert!(matches!(
+            pollster::block_on(renderer.render(size, display, FrameTime::now())),
+            Err(HostedLayerError::Render(RenderError::Hidden))
+        ));
+        assert_eq!(take_events(), Vec::new());
+
+        leaf.set_visible(true);
+        renderer.set_visible(true).expect("show succeeds");
+        assert!(renderer.is_visible());
+        assert_eq!(wakes.load(Ordering::SeqCst), wakes_while_hidden_start + 1);
+
+        leaf.frame();
+        let resumed = pollster::block_on(renderer.render(size, display, FrameTime::now()))
+            .expect("visible frame renders");
+        assert!(matches!(resumed, Next::Idle));
+        assert_eq!(hook_runs.get(), 2);
+        assert_eq!(
+            take_events(),
+            vec![ParamEvent::Update(30), ParamEvent::Render(30)]
+        );
     }
 }

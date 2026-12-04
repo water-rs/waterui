@@ -364,7 +364,8 @@ impl Engine for VelloClassic {
             .ok_or_else(|| BenchError::Engine("vello-classic: encode before prepare".into()))?;
         self.counters = Counters::default();
         self.counters.layers = lowered.layers;
-        let mut scene = VelloScene::new();
+        let mut scene = self.scene.take().unwrap_or_default();
+        scene.reset();
         let clear = convert::peniko_solid(&input.scene.clear);
         scene.fill(
             Fill::NonZero,
@@ -379,7 +380,7 @@ impl Engine for VelloClassic {
             ),
         );
         self.counters.draw_commands += 1;
-        let scroll = input.scroll_transform();
+        let scroll = input.frame_transform();
         for op in &lowered.ops {
             replay_op(&mut scene, op, &mut self.counters, scroll);
         }
@@ -487,6 +488,76 @@ impl Engine for VelloClassic {
                 &self.gpu.device,
                 self.gpu.info.backend,
             ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Blobs;
+    use cherenkov_scene::{Color, Scene, Shape};
+
+    /// Regression test for #3203: when a scene overflows `tile_alloc`'s initial
+    /// `tiles` capacity in a single workgroup, `vello-classic` must never accept
+    /// a blank frame after its overflow readback check.
+    #[test]
+    fn dense_tile_overflow_never_returns_blank_frame() {
+        let (width, height) = (1600, 1200);
+        let mut builder = Scene::builder(width, height).clear(Color::srgb(0.0, 0.0, 0.0));
+        // 32 overlapping full-viewport rects request ~240,000 tiles in one
+        // `tile_alloc` workgroup against `for_layout`'s ~4,096-tile initial
+        // buffer, forcing repeated overflow-growth rounds.
+        for i in 0..32_u32 {
+            let inset = f64::from(i) * 2.0;
+            let colour = if i == 31 {
+                Color::srgb(0.2, 0.8, 0.4)
+            } else if i % 2 == 0 {
+                Color::srgb(0.6, 0.2, 0.8)
+            } else {
+                Color::srgb(0.8, 0.6, 0.2)
+            };
+            builder.root().fill(
+                Shape::rect(
+                    inset,
+                    inset,
+                    f64::from(width - i * 4),
+                    f64::from(height - i * 4),
+                ),
+                colour.into(),
+            );
+        }
+        let scene = builder.build();
+        let blobs = Blobs::new();
+        let input = EncodeInput {
+            scene: &scene,
+            blobs: &blobs,
+            scroll_offset: None,
+            drift: None,
+        };
+
+        let mut baseline = None;
+        for run in 0..5 {
+            let mut engine = VelloClassic::new().expect("create vello-classic adapter");
+            engine
+                .prepare(&input)
+                .expect("prepare dense overflow scene");
+            engine.encode(&input).expect("encode dense overflow scene");
+            let submit = engine.submit(0, true).expect("submit dense overflow scene");
+            let image = submit.image.expect("readback image requested");
+            let centre = image.pixels[(height / 2 * width + width / 2) as usize];
+            assert!(
+                centre[1] > 0.5 && centre[3] > 0.99,
+                "run {run}: centre pixel was blank or wrong after overflow check: {centre:?}"
+            );
+            if let Some(ref first) = baseline {
+                assert_eq!(
+                    &image.pixels, first,
+                    "run {run}: frame differed across repeated overflow-growth renders"
+                );
+            } else {
+                baseline = Some(image.pixels);
+            }
         }
     }
 }

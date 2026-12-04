@@ -7,59 +7,40 @@
 //! header on macOS — publishing into the window toolbar instead when the
 //! window is titled.
 
-use waterui::navigation::NavigationView;
-use waterui_core::layout::{LayoutError, ProposalSize, Rect, ResolvedExtent};
+use crate::contract::{Held, NativeLeaf, RenderContext};
+use waterui_backend_core::navigation::ResolvedNavigationView;
 
-use crate::dispatch::Dispatcher;
-
-/// Installs the `NavigationView` handler.
-pub fn install(dispatcher: &mut Dispatcher) {
-    dispatcher.register_native::<NavigationView>(platform::nav_view_leaf);
+/// The `NavigationView` realization, its fields resolved against the
+/// environment it is realized in.
+pub fn realize_navigation_view(
+    mut value: ResolvedNavigationView<Held>,
+    ctx: &RenderContext<'_>,
+) -> NativeLeaf {
+    value.resolve_native_fields(ctx.env());
+    platform::nav_view_leaf(value, ctx)
 }
 
-struct Fill;
-
-impl waterui_core::layout::SubView for Fill {
-    fn resolve_extent(
-        &self,
-        bounds: Rect,
-        proposal: ProposalSize,
-    ) -> Result<ResolvedExtent, LayoutError> {
-        ResolvedExtent::centred(bounds, self.measure(proposal).size)
-    }
-
-    fn measure(
-        &self,
-        _proposal: waterui_core::layout::ProposalSize,
-    ) -> waterui_core::layout::ViewDimensions {
-        waterui_core::layout::ViewDimensions::new(waterui_core::layout::Size::new(0.0, 0.0))
-    }
-
-    fn stretch_axis(&self) -> waterui_core::layout::StretchAxis {
-        waterui_core::layout::StretchAxis::Both
-    }
-
-    fn priority(&self) -> i32 {
-        0
-    }
-}
+use super::Fill;
 
 #[cfg(target_os = "ios")]
 mod platform {
-    use core::mem;
 
-    use cocoa_ui::uikit::{LargeTitle, NavBar, NavPage, SearchBar};
-    use cocoa_ui::{Rect, view};
-    use waterui::Str;
-    use waterui::navigation::{NavigationController, NavigationTitleDisplayMode, NavigationView};
-    use waterui::resolve::Resolvable;
-    use waterui::theme::color::Foreground;
+    use cocoa_ui::objc2_ui_kit::UIView;
+    use cocoa_ui::uikit::{HostView, LargeTitle, NavBar, NavPage, SearchBar};
+    use cocoa_ui::{MainThreadMarker, Rect, Retained, view};
+    use waterui_backend_core::navigation::{
+        NavigationController, NavigationSearch, NavigationTitleDisplayMode, ResolvedNavigationView,
+        SlotBuilder,
+    };
+    use waterui_controls::theme::color::Foreground;
+    use waterui_core::Str;
     use waterui_core::reactive::Signal;
+    use waterui_core::resolve::Resolvable;
 
     use crate::components::navigation::bar::{
-        BarItem, BarState, bar_color, bar_item_frame, search_prompt,
+        BarItem, BarState, bar_color, bar_item_frame, ios_suggestions_controller, search_prompt,
     };
-    use crate::contract::{KeepAlive, NativeLeaf, RenderContext};
+    use crate::contract::{Held, KeepAlive, NativeLeaf, RenderContext, Renderer};
     use crate::theme::platform_color;
 
     use super::Fill;
@@ -69,11 +50,14 @@ mod platform {
     /// The standalone page: the content under an in-content `NavBar`; hosted
     /// pages render content only — the stack owns the chrome.
     #[allow(clippy::too_many_lines)]
-    pub(super) fn nav_view_leaf(view: NavigationView, ctx: &RenderContext) -> NativeLeaf {
-        let mut view = view;
+    pub(super) fn nav_view_leaf(
+        view: ResolvedNavigationView<Held>,
+        ctx: &RenderContext,
+    ) -> NativeLeaf {
+        let (content, mut view) = view.split_content();
         let env = ctx.env();
         let mtm = ctx.mtm();
-        let content = ctx.render(mem::take(&mut view.content));
+        let content = ctx.realize(content);
         let host = cocoa_ui::uikit::HostView::new(mtm, Rect::ZERO);
         view::add_subview(&host, content.view());
         // The page's own chrome (the bar and search field that may follow)
@@ -83,7 +67,7 @@ mod platform {
             let content = view::retain_base(content.view());
             move |_host| vec![content.clone()]
         });
-        let state = Rc::new(RefCell::new(view.state));
+        let state = Rc::new(RefCell::new(view.take_state()));
         let mut keep = KeepAlive::default();
         keep.keep(content);
         keep.keep(host.clone());
@@ -102,7 +86,7 @@ mod platform {
             }
         });
 
-        if env.get::<NavigationController>().is_some() {
+        if env.extract::<NavigationController>().is_ok() {
             host.set_layout_handler(|host| {
                 let bounds = view::bounds(host);
                 if let Some(content) = view::subviews(host).first() {
@@ -120,29 +104,38 @@ mod platform {
         // it, and the hosted content stays clear of both regions (§7.1).
         host.set_manages_safe_area(true);
 
-        let bar = BarState::new(&mut view.bar, ctx);
+        let bar = BarState::new(view.bar_mut(), ctx);
         let bar_view = NavBar::new(mtm);
         view::add_subview(&host, &bar_view);
 
-        let search_bar = bar.search.as_ref().map(|search| {
-            let field = SearchBar::new(mtm);
-            field.set_change_handler({
-                let text = search.text().clone();
-                move |value| text.set(Str::from(value))
-            });
-            keep.bind(search.text(), {
-                let field = field.clone();
-                move |text: Str| field.set_text(text.as_ref())
-            });
-            keep.bind(&search_prompt(search, env), {
-                let field = field.clone();
-                move |prompt| field.set_placeholder(&prompt.to_plain())
-            });
-            view::add_subview(&host, &field);
-            field
-        });
+        let renderer = ctx.renderer();
+        let search_bar = install_ios_search(
+            mtm,
+            &host,
+            bar.search.as_ref(),
+            bar.search_suggestions.as_ref(),
+            &renderer,
+            env,
+            &mut keep,
+        );
 
-        bar_view.set_page(&page(&bar, &mut keep, env));
+        let built_items = Rc::new(crate::components::navigation::BuiltBarItems::build(
+            &bar,
+            &mut keep,
+            |item, keep| button(item, keep, env),
+        ));
+        bar_view.set_page(&page(&bar, &built_items));
+        built_items.watch_visibility(&mut keep, {
+            let bar_view = bar_view.clone();
+            let built_items = Rc::clone(&built_items);
+            move || {
+                let title_view = built_items.visible_title_view();
+                let leading = built_items.visible_leading();
+                let trailing = built_items.visible_trailing();
+                bar_view.set_items(title_view.as_deref(), &leading, &trailing);
+            }
+        });
+        keep.keep(built_items);
         keep.bind(&Foreground.resolve(env), {
             let bar_view = bar_view.clone();
             move |color| bar_view.set_title_color(&platform_color(&color))
@@ -194,25 +187,23 @@ mod platform {
                     );
                     top += size.height;
                 }
+                let body_frame = Rect::new(
+                    bounds.origin.x,
+                    top,
+                    bounds.size.width,
+                    (bounds.size.height - (top - bounds.origin.y)).max(0.0),
+                );
                 for sub in view::subviews(host) {
-                    let bar_u: &cocoa_ui::objc2_ui_kit::UIView = &bar_view;
-                    if *sub == *bar_u
+                    let bar_u: &UIView = &bar_view;
+                    let is_bar = *sub == *bar_u
                         || search_bar.as_ref().is_some_and(|field| {
-                            let field_u: &cocoa_ui::objc2_ui_kit::UIView = field;
+                            let field_u: &UIView = field;
                             *sub == *field_u
-                        })
-                    {
+                        });
+                    if is_bar {
                         continue;
                     }
-                    view::set_frame(
-                        &sub,
-                        Rect::new(
-                            bounds.origin.x,
-                            top,
-                            bounds.size.width,
-                            bounds.size.height - (top - bounds.origin.y),
-                        ),
-                    );
+                    view::set_frame(&sub, body_frame);
                 }
             }
         });
@@ -226,35 +217,92 @@ mod platform {
         leaf
     }
 
+    fn install_ios_search(
+        mtm: MainThreadMarker,
+        host: &Retained<HostView>,
+        search: Option<&NavigationSearch>,
+        suggestions: Option<&SlotBuilder<Held>>,
+        renderer: &Renderer,
+        env: &waterui_core::Environment,
+        keep: &mut KeepAlive,
+    ) -> Option<Retained<SearchBar>> {
+        let search = search?;
+        let field = SearchBar::new(mtm);
+        field.set_text(search.text().snapshot().as_ref());
+        field.set_change_handler({
+            let text = search.text().clone();
+            move |value| text.set(Str::from(value))
+        });
+        keep.bind(search.text(), {
+            let field = field.clone();
+            move |text: Str| field.set_text(text.as_ref())
+        });
+        if let Some(prompt) = search_prompt(search, env) {
+            keep.bind(&prompt, {
+                let field = field.clone();
+                move |prompt| field.set_placeholder(&prompt.to_plain())
+            });
+        }
+        if let Some(on_submit) = search.on_submit().cloned() {
+            let env = env.clone();
+            field.set_submit_handler(move || {
+                let _ = on_submit.call(&env);
+            });
+        }
+        let (_results_host, sync_suggestions) =
+            ios_suggestions_controller(mtm, Some(host), suggestions, renderer, keep);
+        let active = search.active().cloned();
+        field.set_begin_editing_handler({
+            let active = active.clone();
+            let sync_suggestions = Rc::clone(&sync_suggestions);
+            move || {
+                if let Some(active) = active.as_ref()
+                    && !active.snapshot()
+                {
+                    active.set(true);
+                }
+                sync_suggestions(true);
+            }
+        });
+        field.set_end_editing_handler({
+            let active = active.clone();
+            let sync_suggestions = Rc::clone(&sync_suggestions);
+            move || {
+                if let Some(active) = active.as_ref()
+                    && active.snapshot()
+                {
+                    active.set(false);
+                }
+                sync_suggestions(false);
+            }
+        });
+        if let Some(active) = active {
+            if active.snapshot() {
+                field.set_active(true);
+                sync_suggestions(true);
+            }
+            keep.bind(&active, {
+                let field = field.clone();
+                move |is_active| {
+                    field.set_active(is_active);
+                    sync_suggestions(is_active);
+                }
+            });
+        }
+        view::add_subview(host, &field);
+        Some(field)
+    }
+
     /// The standalone page chrome — no back affordance: there is nothing to
     /// pop without a controller in the environment.
-    fn page(bar: &BarState, keep: &mut KeepAlive, env: &waterui::Environment) -> NavPage {
-        let title_view = bar.principal().map_or_else(
-            || {
-                if bar.title.text.is_some() {
-                    None
-                } else {
-                    Some(cocoa_ui::view::retain_base(bar.title.leaf.view()))
-                }
-            },
-            |item| Some(cocoa_ui::view::retain_base(item.leaf.view())),
-        );
+    fn page(bar: &BarState, items: &crate::components::navigation::BuiltBarItems) -> NavPage {
         NavPage {
             title: bar.title.text.clone().unwrap_or_default(),
-            title_view,
+            title_view: items.visible_title_view(),
             subtitle: bar.subtitle.text.clone(),
-            leading: bar
-                .leading_items()
-                .map(|item| button(item, keep, env))
-                .collect(),
-            trailing: bar
-                .trailing_items()
-                .map(|item| button(item, keep, env))
-                .collect(),
-            bottom: bar
-                .bottom_items()
-                .map(|item| button(item, keep, env))
-                .collect(),
+            leading: items.visible_leading(),
+            trailing: items.visible_trailing(),
+            bottom: items.visible_bottom(),
             hides_back: true,
             on_back: None,
             search: None,
@@ -276,9 +324,9 @@ mod platform {
     fn button(
         item: &BarItem,
         keep: &mut KeepAlive,
-        env: &waterui::Environment,
+        env: &waterui_core::Environment,
     ) -> cocoa_ui::Retained<cocoa_ui::objc2_ui_kit::UIBarButtonItem> {
-        let mtm = cocoa_ui::MainThreadMarker::new().expect("main thread");
+        let mtm = cocoa_ui::MainThreadMarker::new().expect("views render on the main thread");
         crate::components::navigation::button_bar_item(item, keep, mtm, |icon, action, keep| {
             view_icon_item(item, icon, action, env, keep, mtm)
         })
@@ -293,7 +341,7 @@ mod platform {
         item: &BarItem,
         icon: &NativeLeaf,
         action: Option<Rc<dyn Fn()>>,
-        env: &waterui::Environment,
+        env: &waterui_core::Environment,
         keep: &mut KeepAlive,
         mtm: cocoa_ui::MainThreadMarker,
     ) -> cocoa_ui::Retained<cocoa_ui::objc2_ui_kit::UIBarButtonItem> {
@@ -321,7 +369,7 @@ mod platform {
         item: &BarItem,
         icon: &NativeLeaf,
         action: Option<Rc<dyn Fn()>>,
-        _env: &waterui::Environment,
+        _env: &waterui_core::Environment,
         _keep: &mut KeepAlive,
         mtm: cocoa_ui::MainThreadMarker,
     ) -> cocoa_ui::Retained<cocoa_ui::objc2_ui_kit::UIBarButtonItem> {
@@ -336,7 +384,6 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use core::mem;
 
     use cocoa_ui::appkit::{
         HostView, HostedItem, HostedSearch, Label, SearchField, ToolbarChild, ToolbarContent,
@@ -345,15 +392,16 @@ mod platform {
     use cocoa_ui::objc2_app_kit::NSWindowStyleMask;
     use cocoa_ui::text::WrapWidth;
     use cocoa_ui::{Rect, Retained, view};
-    use waterui::Str;
-    use waterui::navigation::{NavigationController, NavigationToolbarPlacement, NavigationView};
-    use waterui::reactive::Signal;
+    use nami::Signal;
+    use waterui_backend_core::navigation::{
+        NavigationController, NavigationToolbarPlacement, ResolvedNavigationView,
+    };
     use waterui_core::layout::ProposalSize;
 
     use crate::components::navigation::bar::{
-        BarItem, BarItemIcon, BarState, bar_color, bar_item_frame, search_prompt,
+        BarItem, BarItemIcon, BarState, bar_color, bar_item_frame, bind_macos_search_field,
     };
-    use crate::contract::{KeepAlive, NativeLeaf, RenderContext};
+    use crate::contract::{Held, KeepAlive, NativeLeaf, RenderContext};
     use crate::theme::platform_color;
 
     use super::Fill;
@@ -363,22 +411,25 @@ mod platform {
     /// The standalone page on macOS: a material header under non-titled
     /// windows; the window toolbar when the window is titled.
     #[allow(clippy::too_many_lines)]
-    pub(super) fn nav_view_leaf(view: NavigationView, ctx: &RenderContext) -> NativeLeaf {
-        let mut view = view;
+    pub(super) fn nav_view_leaf(
+        view: ResolvedNavigationView<Held>,
+        ctx: &RenderContext,
+    ) -> NativeLeaf {
+        let (content, mut view) = view.split_content();
         let env = ctx.env();
         let mtm = ctx.mtm();
-        let content = ctx.render(mem::take(&mut view.content));
+        let content = ctx.realize(content);
         let host = HostView::new(mtm, Rect::ZERO);
         view::add_subview(&host, content.view());
         let content_view = view::retain_base(content.view());
-        let state = Rc::new(RefCell::new(view.state));
+        let state = Rc::new(RefCell::new(view.take_state()));
         let mut keep = KeepAlive::default();
         keep.keep(content);
         keep.keep(host.clone());
         keep.keep(state);
         keep.keep(env.clone());
 
-        if env.get::<NavigationController>().is_some() {
+        if env.extract::<NavigationController>().is_ok() {
             // A hosted page draws no chrome — the stack owns it — so the
             // host is a transparent wrapper: the safe-area question
             // descends into the content, and a scroll surface in it keeps
@@ -403,7 +454,7 @@ mod platform {
         // way.
         host.set_manages_safe_area(true);
 
-        let bar = Rc::new(BarState::new(&mut view.bar, ctx));
+        let bar = Rc::new(BarState::new(view.bar_mut(), ctx));
 
         // In-content chrome: a material header strip with the title and the
         // hosted item views; replaced by the window toolbar on titled
@@ -416,22 +467,20 @@ mod platform {
         }
         header.addSubview(&title);
         for item in &bar.items {
+            view::set_hidden(item.leaf.view(), !item.is_visible());
             header.addSubview(item.leaf.view());
         }
         let search_field = bar.search.as_ref().map(|search| {
             let field = SearchField::new(mtm);
-            field.set_change_handler({
-                let text = search.text().clone();
-                move |field| text.set(Str::from(field.text()))
-            });
-            keep.bind(search.text(), {
-                let field = field.clone();
-                move |text: Str| field.set_text(text.as_ref())
-            });
-            keep.bind(&search_prompt(search, env), {
-                let field = field.clone();
-                move |prompt| field.set_placeholder(prompt.to_plain().as_ref())
-            });
+            bind_macos_search_field(
+                mtm,
+                &field,
+                search,
+                bar.search_suggestions.as_ref(),
+                &ctx.renderer(),
+                env,
+                &mut keep,
+            );
             header.addSubview(&field);
             field
         });
@@ -499,6 +548,9 @@ mod platform {
                     let mut left = 12.0;
                     let mut right = chrome.size.width - 12.0;
                     for item in &bar.items {
+                        if !item.is_visible() {
+                            continue;
+                        }
                         let size = bar_item_frame(item).size;
                         let leading = matches!(
                             item.placement,
@@ -589,11 +641,13 @@ mod platform {
                 }
                 let owner = Rc::as_ptr(&bar) as usize;
                 if bar.hidden.snapshot() || view::is_hidden_in_hierarchy(host) {
-                    slot.as_ref().expect("attached").clear_content(owner);
+                    slot.as_ref()
+                        .expect("the window toolbar slot is filled just above")
+                        .clear_content(owner);
                     return;
                 }
                 slot.as_ref()
-                    .expect("attached")
+                    .expect("the window toolbar slot is filled just above")
                     .set_content(toolbar_content(&bar, search_field.as_ref(), &icons), owner);
                 view::set_hidden(&header, true);
                 host_weak.set_needs_layout();
@@ -623,6 +677,23 @@ mod platform {
             let publish = publish_bar.clone();
             move |host, _hidden| publish(host)
         });
+        for item in &bar.items {
+            if let Some(visible) = &item.visible {
+                let publish = publish_bar.clone();
+                let host = host.clone();
+                let item_view = view::retain_base(item.leaf.view());
+                keep.watch(visible, move |visible| {
+                    view::set_hidden(&item_view, !visible.into_value());
+                    host.set_needs_layout();
+                    publish(host.as_ref());
+                });
+            }
+            if let Some(disabled) = &item.disabled {
+                let publish = publish_bar.clone();
+                let host = host.clone();
+                keep.watch(disabled, move |_| publish(host.as_ref()));
+            }
+        }
         keep.watch(&bar.hidden, {
             let publish = publish_bar;
             let host = host.clone();
@@ -681,6 +752,7 @@ mod platform {
     /// forwarded to the content's own button.
     fn child(item: &BarItem, icons: &Rc<crate::toolbar::IconJobs>) -> ToolbarChild {
         let button = first_button(item.leaf.view());
+        let enabled = !item.is_disabled() && button.as_ref().is_none_or(|b| b.isEnabled());
         let action = button.as_ref().map(|button| {
             let button = button.clone();
             alloc::rc::Rc::new(move || {
@@ -717,6 +789,7 @@ mod platform {
                 .as_ref()
                 .map_or_else(String::new, |title| title.snapshot().to_plain().to_string()),
             action,
+            enabled,
         }
     }
 

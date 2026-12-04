@@ -22,24 +22,24 @@ use core::cell::{Cell, RefCell};
 
 use cocoa_ui::geometry::Rect as KitRect;
 use cocoa_ui::{PlatformView, Retained, view};
-use waterui::metadata::anchored_overlay::{
-    AnchorEdge, AnchorPlacement, AnchoredOverlay, Dismissal,
-};
-use waterui::reactive::{Binding, Signal};
+use nami::{Binding, Signal};
 use waterui_backend_core::Environment;
 use waterui_backend_core::overlay::{PhysicalEdge, logical_edge, place_anchored_overlay};
-use waterui_core::handler::AnyViewBuilder;
+use waterui_controls::anchored_overlay::{AnchorEdge, AnchorPlacement, AnchoredOverlay, Dismissal};
+use waterui_controls::slot::SlotBuilder;
 use waterui_core::layout::{
     LayoutDirection, LayoutError, Point, ProposalSize, Rect, ResolvedExtent, Size, StretchAxis,
-    SubView, ViewDimensions, layout_direction,
+    SubView, ViewDimensions,
 };
-use waterui_core::{Computed, Metadata};
+use waterui_core::{Computed, Metadata, extract::State as EnvState};
+use waterui_interaction::Dismiss;
+use waterui_layout::layout_direction;
 
-use crate::contract::{Mounted, NativeLeaf, Renderer};
-use crate::dispatch::Dispatcher;
+use crate::contract::{Held, Mounted, NativeLeaf, Renderer};
 use crate::transition::ghost::Ghost;
 use crate::transition::live::{LiveChild, Removal};
 
+use crate::contract::RenderContext;
 #[cfg(target_os = "macos")]
 use cocoa_ui::appkit::{HostView, Panel, window_of};
 #[cfg(target_os = "ios")]
@@ -54,8 +54,8 @@ struct OverlayState {
     host: Retained<HostView>,
     /// The anchor's content, laid out over the host's full bounds.
     child: Mounted,
-    /// Builds a fresh overlay view for each presentation.
-    builder: AnyViewBuilder,
+    /// Builds a fresh overlay child slot for each presentation.
+    builder: SlotBuilder<Held>,
     /// A `'static` render handle the builder's output mounts through.
     renderer: Renderer,
     /// The overlay content, moved into the presentation surface while shown;
@@ -362,7 +362,7 @@ fn present(state: &Rc<OverlayState>) {
         // Every presentation is a fresh instance that plays its
         // insertion — including one overtaking an exit in flight and the
         // first-build present, as Hydrolysis's `present` does.
-        let leaf = state.renderer.render(state.builder.build());
+        let leaf = state.renderer.realize(state.builder.build());
         let overlay = LiveChild::mount_inserted(leaf, host_view, None, &state.env);
         *state.overlay.borrow_mut() = Some(overlay);
         *state.presentation.borrow_mut() = Some(Presentation {
@@ -423,7 +423,7 @@ fn present(state: &Rc<OverlayState>) {
         // insertion — the passthrough host's rule on iOS, Hydrolysis's
         // `present` on both.
         let container = panel.content_view(state.mtm);
-        let leaf = state.renderer.render(state.builder.build());
+        let leaf = state.renderer.realize(state.builder.build());
         let overlay = LiveChild::mount_inserted(leaf, &container, None, &state.env);
         view::set_autoresizing_flexible_size(overlay.view());
         *state.overlay.borrow_mut() = Some(overlay);
@@ -559,89 +559,96 @@ impl SubView for AnchoredSubView {
     }
 }
 
-/// Installs the `anchored_overlay` handler on the dispatcher:
+fn overlay_content_env(base: &Environment, is_presented: &Binding<bool>) -> Environment {
+    let is_presented = is_presented.clone();
+    base.extending(EnvState(Dismiss::new(move || is_presented.set(false))))
+}
+
+/// The `anchored_overlay` realization:
 /// `Metadata<AnchoredOverlay>` maps to a transparent container that
 /// presents the overlay content in a window-level surface against the
 /// anchor's frame.
-pub fn install(dispatcher: &mut Dispatcher) {
-    dispatcher.register_view::<Metadata<AnchoredOverlay>>(|metadata, ctx| {
-        let mtm = ctx.mtm();
-        let host = HostView::new(mtm, KitRect::ZERO);
-        let host_view: &PlatformView = &host;
-        let mounted = ctx.render(metadata.content).mount(host_view);
-        crate::primary_content::forward(&host, mounted.view());
+pub fn realize_anchored_overlay_metadata(
+    metadata: Metadata<AnchoredOverlay<Held>, Held>,
+    ctx: &RenderContext<'_>,
+) -> NativeLeaf {
+    let mtm = ctx.mtm();
+    let host = HostView::new(mtm, KitRect::ZERO);
+    let host_view: &PlatformView = &host;
+    let mounted = ctx.realize(metadata.content).mount(host_view);
+    crate::primary_content::forward(&host, mounted.view());
 
-        let state = Rc::new(OverlayState {
-            mtm,
-            host: host.clone(),
-            child: mounted,
-            builder: metadata.value.content,
-            renderer: ctx.renderer(),
-            overlay: RefCell::new(None),
-            env: ctx.env().clone(),
-            ghosts: Rc::new(RefCell::new(Vec::new())),
-            is_presented: metadata.value.is_presented,
-            placed_edge: metadata.value.placed_edge,
-            placement: metadata.value.placement,
-            dismissal: metadata.value.dismissal,
-            direction: layout_direction(ctx.env()),
-            pending: Cell::new(false),
-            presentation: RefCell::new(None),
-            #[cfg(target_os = "macos")]
-            watchers: RefCell::new(None),
-            #[cfg(target_os = "ios")]
-            overlay_frame: Rc::new(Cell::new(KitRect::ZERO)),
-        });
-
-        // `layout`/`layoutSubviews`: the content fills the host and the
-        // overlay follows the anchor's new position.
-        host.set_layout_handler({
-            let child = view::retain_base(state.child.view());
-            let state = Rc::clone(&state);
-            move |view| {
-                view::set_frame(&child, view::bounds(view));
-                reposition(&state);
-            }
-        });
-        host.set_window_handler({
-            let state = Rc::clone(&state);
-            move |_| {
-                attachment_changed(&state);
-            }
-        });
-
-        let mut leaf = NativeLeaf::new(
-            host_view,
-            AnchoredSubView {
-                state: Rc::clone(&state),
-            },
-        );
-
-        // The objects the watchers fire on are kept first so the guards
-        // — kept after — drop before them (reverse insertion order).
-        leaf.keep(Rc::clone(&state));
-        leaf.watch(&state.is_presented, {
-            let state = Rc::downgrade(&state);
-            move |ctx| {
-                let Some(state) = state.upgrade() else {
-                    return;
-                };
-                if *ctx.value() {
-                    present(&state);
-                } else {
-                    dismiss(&state);
-                }
-            }
-        });
-
-        // An initially-presented overlay before the window exists is
-        // replayed on attach, as `presentOverlay`'s pending path did.
-        if state.is_presented.snapshot() {
-            present(&state);
-        }
-
-        leaf
+    let overlay_env = overlay_content_env(ctx.env(), &metadata.value.is_presented);
+    let state = Rc::new(OverlayState {
+        mtm,
+        host: host.clone(),
+        child: mounted,
+        builder: metadata.value.content,
+        renderer: ctx.with_env(&overlay_env).renderer(),
+        overlay: RefCell::new(None),
+        env: overlay_env,
+        ghosts: Rc::new(RefCell::new(Vec::new())),
+        is_presented: metadata.value.is_presented,
+        placed_edge: metadata.value.placed_edge,
+        placement: metadata.value.placement,
+        dismissal: metadata.value.dismissal,
+        direction: layout_direction(ctx.env()),
+        pending: Cell::new(false),
+        presentation: RefCell::new(None),
+        #[cfg(target_os = "macos")]
+        watchers: RefCell::new(None),
+        #[cfg(target_os = "ios")]
+        overlay_frame: Rc::new(Cell::new(KitRect::ZERO)),
     });
+
+    // `layout`/`layoutSubviews`: the content fills the host and the
+    // overlay follows the anchor's new position.
+    host.set_layout_handler({
+        let child = view::retain_base(state.child.view());
+        let state = Rc::clone(&state);
+        move |view| {
+            view::set_frame(&child, view::bounds(view));
+            reposition(&state);
+        }
+    });
+    host.set_window_handler({
+        let state = Rc::clone(&state);
+        move |_| {
+            attachment_changed(&state);
+        }
+    });
+
+    let mut leaf = NativeLeaf::new(
+        host_view,
+        AnchoredSubView {
+            state: Rc::clone(&state),
+        },
+    );
+
+    // The objects the watchers fire on are kept first so the guards
+    // — kept after — drop before them (reverse insertion order).
+    leaf.keep(Rc::clone(&state));
+    leaf.watch(&state.is_presented, {
+        let state = Rc::downgrade(&state);
+        move |ctx| {
+            let Some(state) = state.upgrade() else {
+                return;
+            };
+            if *ctx.value() {
+                present(&state);
+            } else {
+                dismiss(&state);
+            }
+        }
+    });
+
+    // An initially-presented overlay before the window exists is
+    // replayed on attach, as `presentOverlay`'s pending path did.
+    if state.is_presented.snapshot() {
+        present(&state);
+    }
+
+    leaf
 }
 
 #[cfg(test)]
@@ -677,5 +684,37 @@ mod tests {
         let top_band = KitRect::new(0.0, 0.0, 800.0, 40.0);
         let mirrored = mirror(top_band, container);
         assert_eq!(mirrored.origin.y, 560.0);
+    }
+
+    #[test]
+    fn overlay_content_env_installs_innermost_dismiss_and_closes_overlay() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use waterui_core::State as EnvState;
+        use waterui_core::extract::Extractor as _;
+        use waterui_core::reactive::{Signal as _, binding};
+        use waterui_interaction::Dismiss;
+
+        let outer_called = Rc::new(Cell::new(false));
+        let outer_flag = Rc::clone(&outer_called);
+        let is_presented = binding(true);
+
+        let mut base = Environment::new();
+        base.insert(EnvState(Dismiss::new(move || outer_flag.set(true))));
+
+        let content_env = overlay_content_env(&base, &is_presented);
+        let extracted =
+            Dismiss::extract(&content_env).expect("overlay content env must carry Dismiss");
+        extracted.dismiss();
+
+        assert!(
+            !is_presented.snapshot(),
+            "Dismiss must clear AnchoredOverlay is_presented binding"
+        );
+        assert!(
+            !outer_called.get(),
+            "AnchoredOverlay Dismiss must shadow any enclosing Dismiss"
+        );
     }
 }

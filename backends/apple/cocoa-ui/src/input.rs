@@ -13,6 +13,9 @@
 
 pub use keyboard_types::{Code, Key, Location, Modifiers, NamedKey};
 
+use core::num::NonZeroU32;
+
+use bitflags::bitflags;
 use kurbo::Point;
 
 /// A pointer button, in the W3C UI Events button vocabulary.
@@ -34,6 +37,64 @@ pub enum PointerButton {
     Forward,
 }
 
+bitflags! {
+    /// The pointer buttons held down, in the W3C UI Events button vocabulary.
+    ///
+    /// A set of [`PointerButton`]s: `UIKit` reports an indirect pointer's
+    /// held buttons as a mask, and a direct touch holds none.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+    pub struct PointerButtons: u8 {
+        /// [`PointerButton::Primary`].
+        const PRIMARY = 1 << 0;
+        /// [`PointerButton::Secondary`].
+        const SECONDARY = 1 << 1;
+        /// [`PointerButton::Middle`].
+        const MIDDLE = 1 << 2;
+        /// [`PointerButton::Back`].
+        const BACK = 1 << 3;
+        /// [`PointerButton::Forward`].
+        const FORWARD = 1 << 4;
+    }
+}
+
+impl From<PointerButton> for PointerButtons {
+    fn from(button: PointerButton) -> Self {
+        match button {
+            PointerButton::Primary => Self::PRIMARY,
+            PointerButton::Secondary => Self::SECONDARY,
+            PointerButton::Middle => Self::MIDDLE,
+            PointerButton::Back => Self::BACK,
+            PointerButton::Forward => Self::FORWARD,
+        }
+    }
+}
+
+/// Where one touch is in its life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TouchPhase {
+    /// The touch began.
+    Began,
+    /// The touch moved.
+    Moved,
+    /// The touch lifted: the user completed it.
+    Ended,
+    /// The system cancelled the touch — a call, a system gesture, a
+    /// recognizer taking over. It is *not* a release: a view must undo, not
+    /// commit, whatever the touch started.
+    Cancelled,
+}
+
+/// What produced a touch or a hover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TouchKind {
+    /// A finger on the screen.
+    Direct,
+    /// An Apple Pencil.
+    Pencil,
+    /// A trackpad or mouse pointer clicking.
+    IndirectPointer,
+}
+
 /// What one unit of a [`SurfaceEvent::Scroll`] delta means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ScrollUnit {
@@ -41,6 +102,19 @@ pub enum ScrollUnit {
     Line,
     /// Deltas are logical pixels — a trackpad or precise wheel.
     Pixel,
+}
+
+/// Which part of a scroll gesture a [`SurfaceEvent::Scroll`] delta belongs
+/// to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScrollPhase {
+    /// A delta complete on its own: a wheel notch, or a device that reports
+    /// no gesture around its deltas.
+    Discrete,
+    /// The user is touching the input device — fingers on a trackpad.
+    Contact(GesturePhase),
+    /// Inertia the platform generates after the fingers lift.
+    Momentum(GesturePhase),
 }
 
 /// One input event delivered to a view that asked for input.
@@ -69,6 +143,42 @@ pub enum SurfaceEvent {
         button: PointerButton,
         /// Where the pointer was when it changed.
         position: Point,
+        /// Which click of a multi-click run this is — 1 for a single click,
+        /// 2 for a double click, counted by the platform with its own
+        /// interval and distance. A release carries the count of the press
+        /// it ends.
+        click_count: NonZeroU32,
+    },
+    /// One touch changed phase.
+    ///
+    /// Every touch reports for itself — multi-touch gestures are recognized
+    /// by the receiver from these streams. Delivered by `UIKit` in place of
+    /// the mouse variants, which only `AppKit` produces.
+    Touch {
+        /// The touch's identity, stable from [`TouchPhase::Began`] to its
+        /// end or cancellation and meaningless afterwards.
+        id: u64,
+        /// The touch's phase.
+        phase: TouchPhase,
+        /// Where the touch is.
+        position: Point,
+        /// What produced the touch.
+        kind: TouchKind,
+        /// The pointer buttons held; empty unless `kind` is
+        /// [`TouchKind::IndirectPointer`].
+        buttons: PointerButtons,
+        /// Which tap of a run of rapid taps this touch is — 1 for a single
+        /// tap, 2 for a double tap, counted by the platform with its own
+        /// interval and distance, and the same for every phase of the touch.
+        tap_count: NonZeroU32,
+    },
+    /// A hovering pointer or pencil moved over the surface (`Some`) or left
+    /// it (`None`), without touching.
+    Hover {
+        /// Where the hover is, or `None` when it left.
+        position: Option<Point>,
+        /// What is hovering.
+        kind: TouchKind,
     },
     /// A scroll gesture over the surface.
     Scroll {
@@ -80,10 +190,32 @@ pub enum SurfaceEvent {
         delta_y: f64,
         /// What one unit of the deltas means.
         unit: ScrollUnit,
-        /// `true` on the event that ends a continuous gesture, so a view can
-        /// settle momentum or release a scroll-driven state. Discrete wheel
-        /// notches carry `true` because each notch is complete on its own.
-        finished: bool,
+        /// Which part of a scroll gesture this delta belongs to.
+        phase: ScrollPhase,
+    },
+    /// A trackpad pinch over the surface.
+    ///
+    /// Delivered by `UIKit` for indirect-pointer pinches only; a pinch of
+    /// direct touches is recognized by the receiver from the
+    /// [`SurfaceEvent::Touch`] streams.
+    Magnification {
+        /// The gesture center.
+        position: Point,
+        /// The relative scale change since the last event: the content's
+        /// scale is multiplied by `1 + delta`.
+        delta: f64,
+        /// The gesture's phase.
+        phase: GesturePhase,
+    },
+    /// A trackpad rotation over the surface, with the same delivery rule as
+    /// [`SurfaceEvent::Magnification`].
+    Rotation {
+        /// The gesture center.
+        position: Point,
+        /// The angle change since the last event, in radians.
+        delta: f64,
+        /// The gesture's phase.
+        phase: GesturePhase,
     },
     /// A key went down (`pressed`) or up while this surface had focus.
     ///
@@ -103,6 +235,9 @@ pub enum SurfaceEvent {
         /// `true` when the platform generated this press by auto-repeat.
         repeat: bool,
     },
+    /// The system cancelled the keys it was tracking — a held key will never
+    /// report its release, so the receiver must treat every key as up.
+    KeyboardCancel,
     /// Text to insert at the caret, already committed by the platform.
     ///
     /// Following a [`SurfaceEvent::Key`] press it is that press's text — the
@@ -110,6 +245,13 @@ pub enum SurfaceEvent {
     /// character the logical key implies. It may also arrive standalone, for
     /// text no key produced (an injected insertion).
     TextInput(String),
+    /// The platform's paste command targeted this focused surface, carrying
+    /// the pasteboard's text.
+    ///
+    /// The shortcut's own key press and release are not also delivered as
+    /// [`SurfaceEvent::Key`]. A paste with no text on the pasteboard is not
+    /// delivered.
+    Paste(String),
     /// An input-method composition session began.
     CompositionStart,
     /// The in-progress (pre-edit) composition text changed.
@@ -204,4 +346,66 @@ pub enum PointerInteraction {
     },
     /// A double-tap gesture fired.
     DoubleTap,
+}
+
+/// A platform's click count as the neutral, non-zero count.
+///
+/// `NSEvent.clickCount` and `UITouch.tapCount` count the press itself, so a
+/// real press is at least 1. A count of 0 comes from an event synthesized
+/// without click state; it is still a press, so it reads as the first
+/// click.
+#[must_use]
+pub fn click_count(platform_count: usize) -> NonZeroU32 {
+    NonZeroU32::new(u32::try_from(platform_count).unwrap_or(u32::MAX)).unwrap_or(NonZeroU32::MIN)
+}
+
+/// Whether a key press with `modifiers` that types `key` is the platform's
+/// paste shortcut: Command with the letter V and no other chord modifier.
+///
+/// The logical key decides, as the platform's own menu shortcuts do, so a
+/// layout that types V elsewhere still pastes on that key. Lock state does
+/// not make a chord a different chord.
+#[must_use]
+pub fn is_paste_shortcut(modifiers: Modifiers, key: &Key) -> bool {
+    modifiers.difference(Modifiers::CAPS_LOCK | Modifiers::NUM_LOCK) == Modifiers::META
+        && matches!(key, Key::Character(text) if text.eq_ignore_ascii_case("v"))
+}
+
+#[cfg(test)]
+mod tests {
+    use keyboard_types::{Key, Modifiers, NamedKey};
+
+    use super::{click_count, is_paste_shortcut};
+
+    #[test]
+    fn only_command_v_is_the_paste_shortcut() {
+        let v = Key::Character("v".into());
+        assert!(is_paste_shortcut(Modifiers::META, &v));
+        assert!(is_paste_shortcut(
+            Modifiers::META | Modifiers::CAPS_LOCK,
+            &Key::Character("V".into())
+        ));
+        assert!(!is_paste_shortcut(Modifiers::empty(), &v));
+        assert!(!is_paste_shortcut(Modifiers::META | Modifiers::SHIFT, &v));
+        assert!(!is_paste_shortcut(Modifiers::META | Modifiers::ALT, &v));
+        assert!(!is_paste_shortcut(Modifiers::CONTROL, &v));
+        assert!(!is_paste_shortcut(
+            Modifiers::META,
+            &Key::Character("c".into())
+        ));
+        assert!(!is_paste_shortcut(
+            Modifiers::META,
+            &Key::Named(NamedKey::Enter)
+        ));
+    }
+
+    #[test]
+    fn a_platform_click_count_is_at_least_the_first_click() {
+        assert_eq!(click_count(0).get(), 1);
+        assert_eq!(click_count(1).get(), 1);
+        assert_eq!(click_count(2).get(), 2);
+        assert_eq!(click_count(3).get(), 3);
+        assert_eq!(click_count(40).get(), 40, "a run is not capped");
+        assert_eq!(click_count(usize::MAX).get(), u32::MAX);
+    }
 }

@@ -14,21 +14,21 @@ use core::cell::RefCell;
 use cocoa_ui::shape::{self, PathBuilder};
 use cocoa_ui::view;
 use cocoa_ui::{PlatformView, Point, Rect, Retained};
-use waterui::shape::{ClipShape, PathCommand, ShapeKind};
 use waterui_core::Metadata;
 use waterui_core::layout::{
     LayoutError, ProposalSize, Rect as LayoutRect, ResolvedExtent, StretchAxis, SubView,
     ViewDimensions,
 };
+use waterui_shape::{ClipShape, PathCommand, ShapeKind};
 
-use crate::contract::{Mounted, NativeLeaf};
-use crate::dispatch::Dispatcher;
+use crate::contract::{Held, Mounted, NativeLeaf};
 use crate::proposal;
 
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGPath;
 use objc2_quartz_core::CAShapeLayer;
 
+use crate::contract::RenderContext;
 #[cfg(target_os = "macos")]
 use cocoa_ui::appkit::HostView;
 #[cfg(target_os = "ios")]
@@ -84,8 +84,8 @@ fn commands_path(commands: &[PathCommand], bounds: Rect) -> CFRetained<CGPath> {
                         f64::from(rx) * bounds.size.width,
                         f64::from(ry) * bounds.size.height,
                     ),
-                    f64::from(start),
-                    f64::from(sweep),
+                    f64::from(start.to_radians()),
+                    f64::from(sweep.to_radians()),
                 );
             }
             PathCommand::Close => {
@@ -96,22 +96,11 @@ fn commands_path(commands: &[PathCommand], bounds: Rect) -> CFRetained<CGPath> {
     builder.finish()
 }
 
+use super::resolved_shape::resolve_corner;
+
 /// The per-corner-arc rounded rect `ShapeKind` spells without a single
 /// `roundedRect` call.
-fn uneven_rounded_rect(
-    tl: f32,
-    tr: f32,
-    br: f32,
-    bl: f32,
-    scale: f64,
-    limit: f64,
-    bounds: Rect,
-) -> CFRetained<CGPath> {
-    let tl = (f64::from(tl) * scale).min(limit);
-    let tr = (f64::from(tr) * scale).min(limit);
-    let br = (f64::from(br) * scale).min(limit);
-    let bl = (f64::from(bl) * scale).min(limit);
-
+fn uneven_rounded_rect(tl: f64, tr: f64, br: f64, bl: f64, bounds: Rect) -> CFRetained<CGPath> {
     let min_x = bounds.origin.x;
     let min_y = bounds.origin.y;
     let max_x = bounds.origin.x + bounds.size.width;
@@ -130,7 +119,7 @@ fn uneven_rounded_rect(
 /// Resolves the shape into a `CGPath` in `bounds`, preferring the
 /// structured kind over the unit-space commands so a normalized radius
 /// still resolves against the shorter side.
-fn shape_path(kind: ShapeKind, commands: &[PathCommand], bounds: Rect) -> CFRetained<CGPath> {
+pub fn shape_path(kind: ShapeKind, commands: &[PathCommand], bounds: Rect) -> CFRetained<CGPath> {
     let shorter = bounds.size.width.min(bounds.size.height);
     match kind {
         ShapeKind::Rect => shape::rect_path(bounds),
@@ -144,44 +133,20 @@ fn shape_path(kind: ShapeKind, commands: &[PathCommand], bounds: Rect) -> CFReta
             ))
         }
         ShapeKind::Ellipse => shape::ellipse_path(bounds),
-        ShapeKind::RoundedRect { corner_radius } => {
-            let radius = (f64::from(corner_radius) * shorter).min(shorter / 2.0);
-            shape::rounded_rect_path(bounds, radius)
-        }
-        ShapeKind::UnevenRoundedRect {
-            top_left,
-            top_right,
-            bottom_left,
-            bottom_right,
-        } => uneven_rounded_rect(
-            top_left,
-            top_right,
-            bottom_right,
-            bottom_left,
-            shorter,
-            shorter / 2.0,
-            bounds,
+        ShapeKind::RoundedRect { radii } => radii.as_uniform().map_or_else(
+            || {
+                uneven_rounded_rect(
+                    resolve_corner(radii.top_leading(), shorter),
+                    resolve_corner(radii.top_trailing(), shorter),
+                    resolve_corner(radii.bottom_trailing(), shorter),
+                    resolve_corner(radii.bottom_leading(), shorter),
+                    bounds,
+                )
+            },
+            |uniform| shape::rounded_rect_path(bounds, resolve_corner(uniform, shorter)),
         ),
         ShapeKind::Capsule => shape::rounded_rect_path(bounds, shorter / 2.0),
         ShapeKind::CustomPath => commands_path(commands, bounds),
-        ShapeKind::FixedRoundedRect { corner_radius } => {
-            let radius = f64::from(corner_radius).min(shorter / 2.0);
-            shape::rounded_rect_path(bounds, radius)
-        }
-        ShapeKind::FixedUnevenRoundedRect {
-            top_left,
-            top_right,
-            bottom_left,
-            bottom_right,
-        } => uneven_rounded_rect(
-            top_left,
-            top_right,
-            bottom_right,
-            bottom_left,
-            1.0,
-            shorter / 2.0,
-            bounds,
-        ),
     }
 }
 
@@ -242,79 +207,82 @@ impl SubView for ClipShapeSubView {
     }
 }
 
-/// Installs the `clip_shape` handler on the dispatcher:
+/// The `clip_shape` realization:
 /// `Metadata<ClipShape>` maps to a transparent container whose backing
 /// layer masks its bounds to the shape.
-pub fn install(dispatcher: &mut Dispatcher) {
-    dispatcher.register_view::<Metadata<ClipShape>>(|metadata, ctx| {
-        let mtm = ctx.mtm();
-        let host = HostView::new(mtm, Rect::ZERO);
-        let host_view: &PlatformView = &host;
+pub fn realize_clip_shape_metadata(
+    metadata: Metadata<ClipShape, Held>,
+    ctx: &RenderContext<'_>,
+) -> NativeLeaf {
+    let mtm = ctx.mtm();
+    let host = HostView::new(mtm, Rect::ZERO);
+    let host_view: &PlatformView = &host;
 
-        let mounted = ctx.render(metadata.content).mount(host_view);
-        crate::primary_content::forward(&host, mounted.view());
-        view::set_translates_autoresizing(mounted.view(), true);
+    let mounted = ctx.realize(metadata.content).mount(host_view);
+    crate::primary_content::forward(&host, mounted.view());
+    view::set_translates_autoresizing(mounted.view(), true);
 
-        // `UIKit` clips through the view; `AppKit` through the backing
-        // layer `setWantsLayer` installs.
-        #[cfg(target_os = "ios")]
-        host_view.setClipsToBounds(true);
-        #[cfg(target_os = "macos")]
-        if let Some(layer) = shape::layer(host_view) {
-            layer.setMasksToBounds(true);
-        }
+    // `UIKit` clips through the view; `AppKit` through the backing
+    // layer `setWantsLayer` installs.
+    #[cfg(target_os = "ios")]
+    host_view.setClipsToBounds(true);
+    #[cfg(target_os = "macos")]
+    if let Some(layer) = shape::layer(host_view) {
+        layer.setMasksToBounds(true);
+    }
 
-        let state = Rc::new(ClipShapeState {
-            child: mounted,
-            mask: RefCell::new(None),
-            kind: metadata.value.kind(),
-            commands: metadata.value.commands().to_vec(),
-        });
-
-        // Each layout pass stretches the content over the bounds and
-        // rebuilds the mask at the new size, as `WuiClipShape.updateMask`.
-        host.set_layout_handler({
-            let state = Rc::clone(&state);
-            move |host| {
-                let bounds = view::bounds(host);
-                view::set_frame(state.child.view(), bounds);
-                if bounds.size.width <= 0.0 || bounds.size.height <= 0.0 {
-                    return;
-                }
-                {
-                    let mut mask = state.mask.borrow_mut();
-                    if mask.is_none() {
-                        let layer = shape::shape_layer();
-                        shape::set_mask(host, Some(&layer));
-                        *mask = Some(layer);
-                    }
-                    if let Some(mask) = mask.as_ref() {
-                        let path = shape_path(state.kind, &state.commands, bounds);
-                        shape::set_path(mask, &path);
-                    }
-                }
-            }
-        });
-
-        // `setPlacementProposal`: the proposal selected for this wrapper is
-        // the proposal its content was negotiated with.
-        let sink_guard = proposal::register_sink(host_view, {
-            let state = Rc::clone(&state);
-            move |selected| {
-                proposal::deliver(state.child.view(), selected);
-            }
-        });
-
-        let mut leaf = NativeLeaf::new(
-            host_view,
-            ClipShapeSubView {
-                state: Rc::clone(&state),
-            },
-        );
-        leaf.keep(sink_guard);
-        leaf.keep(state);
-        leaf
+    let clip_shape = metadata.value;
+    let state = Rc::new(ClipShapeState {
+        child: mounted,
+        mask: RefCell::new(None),
+        kind: clip_shape.kind(),
+        commands: clip_shape.commands().to_vec(),
     });
+
+    // Each layout pass stretches the content over the bounds and
+    // rebuilds the mask at the new size, as `WuiClipShape.updateMask`.
+    host.set_layout_handler({
+        let state = Rc::clone(&state);
+        move |host| {
+            let bounds = view::bounds(host);
+            view::set_frame(state.child.view(), bounds);
+            if bounds.size.width <= 0.0 || bounds.size.height <= 0.0 {
+                return;
+            }
+            {
+                let mut mask = state.mask.borrow_mut();
+                if mask.is_none() {
+                    let layer = shape::shape_layer();
+                    shape::set_mask(host, Some(&layer));
+                    *mask = Some(layer);
+                }
+                if let Some(mask) = mask.as_ref() {
+                    let path = shape_path(state.kind, &state.commands, bounds);
+                    shape::set_path(mask, &path);
+                }
+            }
+        }
+    });
+
+    // `setPlacementProposal`: the proposal selected for this wrapper is
+    // the proposal its content was negotiated with.
+    let sink_guard = proposal::register_sink(host_view, {
+        let state = Rc::clone(&state);
+        move |selected| {
+            proposal::deliver(state.child.view(), selected);
+        }
+    });
+
+    let mut leaf = NativeLeaf::new(
+        host_view,
+        ClipShapeSubView {
+            state: Rc::clone(&state),
+        },
+    );
+    leaf.keep(sink_guard);
+    leaf.set_clip_shape(clip_shape);
+    leaf.keep(state);
+    leaf
 }
 
 #[cfg(test)]

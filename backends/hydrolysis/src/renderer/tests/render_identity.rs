@@ -17,17 +17,17 @@ use waterui::animation::Animation;
 use waterui::component::text;
 use waterui::graphics::Color;
 use waterui::{Binding, SignalExt as _, ViewExt as _};
-use waterui_core::AnyView;
 use waterui_core::dynamic::Dynamic;
 use waterui_core::handler::AnyViewBuilder;
 use waterui_core::id::Identifiable;
 use waterui_core::views::ForEach;
+use waterui_core::{AnyView, OneOf2};
 use waterui_layout::AbsoluteLayout;
 use waterui_layout::container::LazyContainer;
 use waterui_layout::stack::vstack;
 use waterui_layout::stack::zstack;
 
-use nami::collection::List;
+use nami::collection::BindingList;
 
 use super::{MinimalTestTheme, test_environment};
 use crate::HeadlessRuntime;
@@ -75,7 +75,7 @@ fn scalar_update_preserves_node_cells() {
             let animated = value.with(Animation::linear(Duration::from_millis(1_000)));
             AnyView::new(vstack((
                 text("kept sibling"),
-                ().size(80.0, 80.0).scale(animated.clone(), animated),
+                ().size(80.0, 80.0).scale(animated),
             )))
         })
     };
@@ -106,14 +106,14 @@ fn scalar_update_preserves_node_cells() {
 #[test]
 fn dynamic_swap_replaces_only_the_swapped_mounts() {
     let (handler, dynamic) = Dynamic::new();
-    handler.set(text("first"));
+    handler.set(OneOf2::A(text("first")));
     let mut runtime =
         runtime(move || AnyView::new(vstack((text("kept sibling"), dynamic.clone()))));
     let start = Instant::now();
     let _ = runtime.pump_at(true, start);
     let before = tree_cells(&runtime);
 
-    handler.set(vstack((text("second"), ().size(40.0, 20.0))));
+    handler.set(OneOf2::B(vstack((text("second"), ().size(40.0, 20.0)))));
     let _ = runtime.pump_at(true, start + Duration::from_millis(16));
     let after = tree_cells(&runtime);
 
@@ -164,7 +164,7 @@ fn collection_reconcile_replaces_only_the_touched_mounts() {
         }
     }
 
-    let overlay = |list: &List<Shade>| {
+    let overlay = |list: &BindingList<Shade>| {
         let list = list.clone();
         AnyView::new(zstack((
             ().size(360.0, 600.0),
@@ -179,7 +179,7 @@ fn collection_reconcile_replaces_only_the_touched_mounts() {
 
     // Removal: only the dropped item's cells leave; every survivor keeps its
     // node.
-    let mut list: List<Shade> = List::from(vec![
+    let mut list: BindingList<Shade> = BindingList::from(vec![
         Shade { id: 0, level: 0 },
         Shade { id: 1, level: 1 },
         Shade { id: 2, level: 2 },

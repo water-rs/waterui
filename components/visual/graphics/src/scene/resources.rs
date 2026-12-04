@@ -3,8 +3,9 @@
 //! A host builds one [`SceneResources`] over the render target it already
 //! selected — the `SceneBackend` its `cherenkov` engine fills, or another
 //! target's own registry — and keeps it for as long as that target lives.
-//! Each recording of scene content borrows it as [`RecordingResources`],
-//! which is what [`SceneContent::build_scene`] receives.
+//! Each recording of a scene leaf borrows it as [`RecordingResources`],
+//! which is what [`CanvasView::record`] and [`ShaderPaintScene::record`]
+//! receive.
 //!
 //! # Who holds a registration
 //!
@@ -39,14 +40,15 @@
 //! silent miss; a source in a language the target does not draw is a
 //! [`ResourceError::Shader`] naming the language it got.
 //!
-//! [`SceneContent::build_scene`]: crate::scene_view::SceneContent::build_scene
-//! [`SceneResources`]: crate::resources::SceneResources
-//! [`RecordingResources`]: crate::resources::RecordingResources
-//! [`RecordingResources::name`]: crate::resources::RecordingResources::name
-//! [`Registered`]: crate::resources::Registered
-//! [`HeldResources`]: crate::resources::HeldResources
-//! [`ResourceError::Unsupported`]: crate::source::ResourceError::Unsupported
-//! [`ResourceError::Shader`]: crate::source::ResourceError::Shader
+//! [`CanvasView::record`]: crate::backend::CanvasView::record
+//! [`ShaderPaintScene::record`]: crate::backend::ShaderPaintScene::record
+//! [`SceneResources`]: crate::backend::SceneResources
+//! [`RecordingResources`]: crate::backend::RecordingResources
+//! [`RecordingResources::name`]: crate::backend::RecordingResources::name
+//! [`Registered`]: crate::backend::Registered
+//! [`HeldResources`]: crate::backend::HeldResources
+//! [`ResourceError::Unsupported`]: crate::backend::ResourceError::Unsupported
+//! [`ResourceError::Shader`]: crate::backend::ResourceError::Shader
 
 use alloc::borrow::Cow;
 use alloc::rc::{Rc, Weak};
@@ -60,6 +62,18 @@ use core::ptr;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 
+#[cfg(feature = "text")]
+use waterui_core::Environment;
+use waterui_core::contract_violation;
+#[cfg(feature = "text")]
+use waterui_core::layout::Size;
+#[cfg(feature = "text")]
+use waterui_text::styled::StyledStr;
+
+#[cfg(feature = "text")]
+use crate::canvas::TextPlacement;
+#[cfg(feature = "text")]
+use crate::draw::TextLayoutId;
 use crate::draw::{FontId, ImageId, ResourceId, ShaderId};
 use crate::scene::source::{
     FontSource, Format, ImageColorSpace, ImageData, ResourceError, Rgba8, Rgba16F, ShaderLanguage,
@@ -189,11 +203,11 @@ enum FontShape {
 }
 
 /// Everything besides its text that makes a shader source a different
-/// shader: the same text in another language or with the other `animated`
-/// flag compiles to a different program.
+/// shader: the same text in another language or with the other
+/// `time_dependent` flag compiles to a different program.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct ShaderShape {
-    animated: bool,
+    time_dependent: bool,
     language: ShaderLanguage,
 }
 
@@ -213,6 +227,9 @@ enum EntryKey {
     Rgba8(Key<ImageShape>),
     Rgba16F(Key<ImageShape>),
     Shader(Key<ShaderShape>),
+    /// A laid-out text: never shared, so it occupies no listing.
+    #[cfg(feature = "text")]
+    Text,
 }
 
 /// The registration a render target always provides: fonts and image
@@ -284,6 +301,87 @@ pub trait ShaderBackend: SceneBackend {
     /// target draws or fails its validation, [`ResourceError::Lost`] when
     /// the renderer is gone.
     fn register_shader(&self, source: ShaderSource) -> Result<Handle<ShaderId>, ResourceError>;
+}
+
+/// The registration only a target that lays text out provides.
+///
+/// The target lays the text out with its own text stack — the one every
+/// other `Text` on the screen goes through — so canvas text matches them.
+/// The canvas never measures: it asks, and the registration reports the
+/// box the target made.
+#[cfg(feature = "text")]
+pub trait TextBackend: 'static {
+    /// Lays `request`'s text out and registers the result; `None` when
+    /// the text has nothing to draw.
+    ///
+    /// # Errors
+    ///
+    /// [`ResourceError::Font`] when a font of the text cannot be used,
+    /// [`ResourceError::Lost`] when the renderer is gone.
+    fn register_text(
+        &self,
+        request: TextRequest,
+    ) -> Result<Option<TextRegistration>, ResourceError>;
+}
+
+/// The text a canvas asks its target to lay out, and how.
+///
+/// The environment is the canvas's own, so the target resolves the text's
+/// theme colours, locale and default font in the same context as the other
+/// text under it.
+#[cfg(feature = "text")]
+#[derive(Debug)]
+pub struct TextRequest {
+    text: StyledStr,
+    placement: TextPlacement,
+    env: Environment,
+}
+
+#[cfg(feature = "text")]
+impl TextRequest {
+    pub(crate) const fn new(text: StyledStr, placement: TextPlacement, env: Environment) -> Self {
+        Self {
+            text,
+            placement,
+            env,
+        }
+    }
+
+    /// The text: its runs carry the font, size, weight, colour and
+    /// decorations.
+    #[must_use]
+    pub const fn text(&self) -> &StyledStr {
+        &self.text
+    }
+
+    /// The alignment lines are laid out in and the width they break at.
+    #[must_use]
+    pub const fn placement(&self) -> &TextPlacement {
+        &self.placement
+    }
+
+    /// The environment the text resolves in.
+    #[must_use]
+    pub const fn environment(&self) -> &Environment {
+        &self.env
+    }
+}
+
+/// What a target made of a [`TextRequest`].
+#[cfg(feature = "text")]
+#[derive(Debug)]
+pub struct TextRegistration {
+    handle: Handle<TextLayoutId>,
+    size: Size,
+}
+
+#[cfg(feature = "text")]
+impl TextRegistration {
+    /// The registered layout, and the size of the box it filled, in points.
+    #[must_use]
+    pub const fn new(handle: Handle<TextLayoutId>, size: Size) -> Self {
+        Self { handle, size }
+    }
 }
 
 /// A target's own handle to a registered resource — what [`Handle::new`]
@@ -363,6 +461,15 @@ impl ResourceHandle for cherenkov::Shader {
     }
 }
 
+#[cfg(all(feature = "text", any(feature = "cherenkov", test)))]
+impl ResourceHandle for cherenkov::TextLayoutHandle {
+    type Id = TextLayoutId;
+
+    fn id(&self) -> TextLayoutId {
+        Self::id(self)
+    }
+}
+
 #[cfg(any(feature = "cherenkov", test))]
 impl<B> SceneBackend for cherenkov::Engine<B>
 where
@@ -404,10 +511,16 @@ where
         + cherenkov::ShaderPaintCapability,
 {
     fn register_shader(&self, source: ShaderSource) -> Result<Handle<ShaderId>, ResourceError> {
-        let (source, language, animated) = source.into_parts();
+        let (source, language, time_dependent) = source.into_parts();
         match language {
             ShaderLanguage::Wgsl => {
-                let shader = Self::shader(self, cherenkov::ShaderSource { source, animated })?;
+                let shader = Self::shader(
+                    self,
+                    cherenkov::ShaderSource {
+                        source,
+                        time_dependent,
+                    },
+                )?;
                 Ok(Handle::new(shader))
             }
             language @ ShaderLanguage::Agsl => Err(ResourceError::Shader(format!(
@@ -456,7 +569,11 @@ impl SceneCaps for cherenkov_gpu::Gpu {
 }
 
 #[cfg(feature = "cpu")]
-impl SceneCaps for cherenkov_cpu::Raster {}
+impl SceneCaps for cherenkov_cpu::Raster {
+    fn resources(engine: Rc<cherenkov::Engine<Self>>) -> SceneResources {
+        SceneResources::with_shaders(engine.clone(), engine)
+    }
+}
 
 /// One live registration: the target's handle, erased to its kind, plus the
 /// table entry that dedupes it. Dropping it takes the entry out of the
@@ -481,6 +598,8 @@ mod sealed {
     impl Sealed for crate::draw::FontId {}
     impl Sealed for crate::draw::ImageId {}
     impl Sealed for crate::draw::ShaderId {}
+    #[cfg(feature = "text")]
+    impl Sealed for crate::draw::TextLayoutId {}
 
     /// The erased target handle a [`Handle`](super::Handle) owns: dropping
     /// the object releases the registration. A marker only — the wrapper
@@ -557,6 +676,20 @@ impl PlainId for ShaderId {
     }
 }
 
+#[cfg(feature = "text")]
+impl PlainId for TextLayoutId {
+    fn into_resource_id(self) -> ResourceId {
+        ResourceId::TextLayout(self)
+    }
+
+    fn from_resource_id(id: ResourceId) -> Self {
+        match id {
+            ResourceId::TextLayout(id) => id,
+            _ => unreachable!("the entry stores a text layout id"),
+        }
+    }
+}
+
 /// A resource registered through [`SceneResources`], shared by everyone who
 /// asked for the same source while it was held.
 ///
@@ -599,6 +732,33 @@ impl<I: PlainId> fmt::Debug for Registered<I> {
         f.debug_tuple("Registered")
             .field(&self.entry.handle.id())
             .finish()
+    }
+}
+
+/// A text laid out and registered through [`SceneResources::text`].
+///
+/// Name [`layout`](Self::layout) in the recording that draws it, with
+/// [`RecordingResources::name`].
+#[cfg(feature = "text")]
+#[derive(Debug, Clone)]
+pub struct RegisteredText {
+    layout: Registered<TextLayoutId>,
+    size: Size,
+}
+
+#[cfg(feature = "text")]
+impl RegisteredText {
+    /// The registered layout.
+    #[must_use]
+    pub const fn layout(&self) -> &Registered<TextLayoutId> {
+        &self.layout
+    }
+
+    /// The box the target laid the text out in, in points: as wide as the
+    /// requested width, or as its longest line when there was none.
+    #[must_use]
+    pub const fn size(&self) -> Size {
+        self.size
     }
 }
 
@@ -658,8 +818,8 @@ impl fmt::Debug for HeldResources {
 /// be held only by a set that nobody installs:
 ///
 /// ```compile_fail
-/// # use waterui_graphics::draw::ImageId;
-/// # use waterui_graphics::{RecordingResources, Registered};
+/// # use waterui_graphics::backend::draw::ImageId;
+/// # use waterui_graphics::backend::{RecordingResources, Registered};
 /// fn stale_id(resources: &RecordingResources<'_>, image: &Registered<ImageId>) {
 ///     // The id would be held by a temporary that drops at the semicolon.
 ///     let _ = resources.recording().name(image);
@@ -667,10 +827,11 @@ impl fmt::Debug for HeldResources {
 /// ```
 ///
 /// A host begins one with [`SceneResources::recording`] for each recording it
-/// makes, hands it to every [`SceneContent::build_scene`] that records into
-/// that recording, and takes the set with [`finish`](Self::finish).
+/// makes, hands it to [`CanvasView::record`] or [`ShaderPaintScene::record`],
+/// and takes the set with [`finish`](Self::finish).
 ///
-/// [`SceneContent::build_scene`]: crate::scene_view::SceneContent::build_scene
+/// [`CanvasView::record`]: crate::backend::CanvasView::record
+/// [`ShaderPaintScene::record`]: crate::backend::ShaderPaintScene::record
 pub struct RecordingResources<'a> {
     resources: &'a SceneResources,
     held: HashMap<usize, Rc<dyn HeldEntry>>,
@@ -678,6 +839,7 @@ pub struct RecordingResources<'a> {
 
 impl RecordingResources<'_> {
     /// The engine-scoped table this recording borrows.
+    #[cfg(any(test, feature = "gpu", feature = "cpu"))]
     pub(crate) const fn scene_resources(&self) -> &SceneResources {
         self.resources
     }
@@ -687,39 +849,41 @@ impl RecordingResources<'_> {
     /// Name a resource in every recording that draws it — an id kept from an
     /// earlier recording is not held by this one.
     ///
-    /// # Panics
-    ///
-    /// When `resource` was registered through another target's
+    /// `None` when `resource` was registered through another target's
     /// [`SceneResources`]: its id means nothing, or something else, on this
-    /// one.
-    pub fn name<I: PlainId>(&mut self, resource: &Registered<I>) -> I {
-        assert!(
-            ptr::eq(
-                resource.entry.table.as_ptr(),
-                Rc::as_ptr(&self.resources.table)
-            ),
-            "a resource registered on another target was named in this recording"
-        );
+    /// one, so it is a contract violation — a debug build panics, a release
+    /// build logs it — and the caller skips the draw command that named it.
+    pub fn name<I: PlainId>(&mut self, resource: &Registered<I>) -> Option<I> {
+        if !ptr::eq(
+            resource.entry.table.as_ptr(),
+            Rc::as_ptr(&self.resources.table),
+        ) {
+            contract_violation!(
+                "a resource registered on another target was named in this recording; the draw command is skipped"
+            );
+            return None;
+        }
         let entry: Rc<dyn HeldEntry> = Rc::<Entry>::clone(&resource.entry);
         self.held.entry(entry_address(&entry)).or_insert(entry);
-        I::from_resource_id(resource.entry.handle.id())
+        Some(I::from_resource_id(resource.entry.handle.id()))
     }
 
     /// Holds every registration in `held` for this recording too — for a
-    /// recording that draws another one, such as a picture recorded with
-    /// [`Picture::record_with`](crate::picture::Picture::record_with).
+    /// recording that embeds a pre-lowered [`Drawing`](crate::canvas::Drawing).
     ///
-    /// # Panics
-    ///
-    /// When `held` belongs to another target's [`SceneResources`].
+    /// A `held` that belongs to another target's [`SceneResources`] is a
+    /// contract violation: its ids mean nothing on this target, so the call
+    /// is ignored and this recording holds none of its registrations.
     pub fn hold(&mut self, held: &HeldResources) {
         if held.entries.is_empty() {
             return;
         }
-        assert!(
-            ptr::eq(held.table.as_ptr(), Rc::as_ptr(&self.resources.table)),
-            "a recording naming another target's resources was drawn in this recording"
-        );
+        if !ptr::eq(held.table.as_ptr(), Rc::as_ptr(&self.resources.table)) {
+            contract_violation!(
+                "a recording naming another target's resources was drawn in this recording; its registrations are not held"
+            );
+            return;
+        }
         for entry in held.entries.iter() {
             self.held
                 .entry(entry_address(entry))
@@ -761,6 +925,21 @@ impl RecordingResources<'_> {
     /// As [`SceneResources::shader`].
     pub fn shader(&self, source: ShaderSource) -> Result<Registered<ShaderId>, ResourceError> {
         self.resources.shader(source)
+    }
+
+    /// Lays text out and registers it; see [`SceneResources::text`].
+    ///
+    /// # Errors
+    ///
+    /// As [`SceneResources::text`].
+    #[cfg(feature = "text")]
+    pub fn text(
+        &self,
+        text: StyledStr,
+        placement: TextPlacement,
+        env: Environment,
+    ) -> Result<Option<RegisteredText>, ResourceError> {
+        self.resources.text(text, placement, env)
     }
 
     /// The largest image the target admits; see
@@ -846,6 +1025,9 @@ impl<S: Copy + Eq + Hash> Listing<S> {
 struct Table {
     backend: Rc<dyn SceneBackend>,
     shaders: Option<Rc<dyn ShaderBackend>>,
+    /// Installed by the host once its text stack exists.
+    #[cfg(feature = "text")]
+    text: RefCell<Option<Rc<dyn TextBackend>>>,
     fonts: RefCell<Listing<FontShape>>,
     images_rgba8: RefCell<Listing<ImageShape>>,
     images_rgba16f: RefCell<Listing<ImageShape>>,
@@ -860,6 +1042,8 @@ impl Table {
             EntryKey::Rgba8(key) => self.images_rgba8.borrow_mut().unlist(key),
             EntryKey::Rgba16F(key) => self.images_rgba16f.borrow_mut().unlist(key),
             EntryKey::Shader(key) => self.shaders_cache.borrow_mut().unlist(key),
+            #[cfg(feature = "text")]
+            EntryKey::Text => {}
         }
     }
 }
@@ -870,11 +1054,11 @@ impl Table {
 /// Constructed once from the host's already-selected target — the
 /// `SceneBackend` its registry fills, with its `ShaderBackend` when the
 /// target draws shader paints — and lent, as [`RecordingResources`], to
-/// every [`SceneContent::build_scene`] on that target; see the module
-/// documentation for the ownership contract. The table holds the registry
-/// strongly and its registrations weakly: it never keeps a resource alive,
-/// so it can live as long as the target does without pinning anything that
-/// is no longer drawn.
+/// every [`CanvasView::record`] or [`ShaderPaintScene::record`] on that
+/// target; see the module documentation for the ownership contract. The table
+/// holds the registry strongly and its registrations weakly: it never keeps a
+/// resource alive, so it can live as long as the target does without pinning
+/// anything that is no longer drawn.
 ///
 /// Deduplication is exact. Each live registration keeps the bytes it was made
 /// from — the `Arc` the request handed over, not a copy; owned shader text is
@@ -900,19 +1084,23 @@ impl Table {
 /// [`ResourceError::OverBudget`], before anything is queued, never as a
 /// failed render.
 ///
-/// [`SceneContent::build_scene`]: crate::scene_view::SceneContent::build_scene
+/// [`CanvasView::record`]: crate::backend::CanvasView::record
+/// [`ShaderPaintScene::record`]: crate::backend::ShaderPaintScene::record
 pub struct SceneResources {
     table: Rc<Table>,
 }
 
 impl SceneResources {
+    pub(crate) fn table_id(&self) -> usize {
+        Rc::as_ptr(&self.table) as usize
+    }
     /// Resource registration over `backend`, the registry of the host's
     /// already-selected render target — fonts and image uploads, no shader
     /// paints: a shader source reports [`ResourceError::Unsupported`] at
     /// registration. A target that draws them is built with
     /// [`with_shaders`](Self::with_shaders).
     ///
-    /// [`ResourceError::Unsupported`]: crate::source::ResourceError::Unsupported
+    /// [`ResourceError::Unsupported`]: crate::backend::ResourceError::Unsupported
     pub fn new<B: SceneBackend>(backend: Rc<B>) -> Self {
         Self::over(backend, None)
     }
@@ -933,6 +1121,8 @@ impl SceneResources {
             table: Rc::new(Table {
                 backend,
                 shaders,
+                #[cfg(feature = "text")]
+                text: RefCell::new(None),
                 fonts: Listing::new(),
                 images_rgba8: Listing::new(),
                 images_rgba16f: Listing::new(),
@@ -1137,13 +1327,61 @@ impl SceneResources {
         self.intern(
             |table| &table.shaders_cache,
             ShaderShape {
-                animated: source.get_animated(),
+                time_dependent: source.is_time_dependent(),
                 language: source.language(),
             },
             bytes,
             EntryKey::Shader,
             move |_| backend.register_shader(source),
         )
+    }
+
+    /// Installs the registry laid-out text registers through, replacing
+    /// any earlier one. A host calls it once its text stack exists; until
+    /// then a text request reports [`ResourceError::Unsupported`].
+    #[cfg(feature = "text")]
+    pub fn set_text<B: TextBackend>(&self, backend: Rc<B>) {
+        *self.table.text.borrow_mut() = Some(backend);
+    }
+
+    /// Lays `text` out in `placement` and registers the result.
+    ///
+    /// Every call lays out and registers anew: a laid-out text is not
+    /// shared. The registration holds the fonts the layout draws with.
+    /// `None` when the text has nothing to draw.
+    ///
+    /// # Errors
+    ///
+    /// [`ResourceError::Unsupported`] when no text registry is installed,
+    /// otherwise as [`TextBackend::register_text`].
+    #[cfg(feature = "text")]
+    pub fn text(
+        &self,
+        text: StyledStr,
+        placement: TextPlacement,
+        env: Environment,
+    ) -> Result<Option<RegisteredText>, ResourceError> {
+        let backend = self
+            .table
+            .text
+            .borrow()
+            .clone()
+            .ok_or(ResourceError::Unsupported("canvas text"))?;
+        let registration = backend.register_text(TextRequest::new(text, placement, env))?;
+        Ok(registration.map(|TextRegistration { handle, size }| {
+            let entry = Rc::new(Entry {
+                handle: Box::new(handle),
+                key: EntryKey::Text,
+                table: Rc::downgrade(&self.table),
+            });
+            RegisteredText {
+                layout: Registered {
+                    entry,
+                    marker: PhantomData,
+                },
+                size,
+            }
+        }))
     }
 
     /// How many registrations the table lists across every kind — dead
@@ -1167,7 +1405,7 @@ impl fmt::Debug for SceneResources {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+pub mod tests {
     use alloc::rc::Rc;
     use alloc::sync::Arc;
     use alloc::vec::Vec;
@@ -1187,7 +1425,8 @@ pub(crate) mod tests {
     use super::{
         Content, HeldResources, RecordingResources, Registered, SceneResources, SourceBytes,
     };
-    use crate::scene_view::SceneContent;
+    use crate::backend::{CanvasSession, CanvasView};
+    use crate::host::{SceneFrame, SceneUpdate};
 
     fn null_engine() -> (Rc<Engine<Null>>, Receiver<Event>) {
         let (events, probe) = channel();
@@ -1254,15 +1493,17 @@ pub(crate) mod tests {
         let (new_resources, _new_events) = null_resources();
         let old_image = old_resources.image(one_pixel()).expect("old image");
         let mut new_recording = new_resources.recording();
+        // A debug build panics on the contract violation; a release build
+        // logs it and answers `None`.
         let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            new_recording.name(&old_image);
+            new_recording.name(&old_image)
         }));
         assert!(
-            rejected.is_err(),
+            rejected.map_or(true, |named| named.is_none()),
             "a recording on a replacement engine must reject an old resource handle"
         );
         let new_image = new_resources.image(one_pixel()).expect("new image");
-        let _new_id = new_recording.name(&new_image);
+        let _new_id = new_recording.name(&new_image).expect("this target's image");
     }
 
     fn added_images(events: &[Event]) -> Vec<ImageId> {
@@ -1307,16 +1548,14 @@ pub(crate) mod tests {
                 image: None,
             }
         }
-    }
 
-    impl SceneContent for LateImage {
-        fn build_scene(
+        fn record(
             &mut self,
             recorder: &mut Recorder,
             resources: &mut RecordingResources<'_>,
             width: f32,
             height: f32,
-        ) -> bool {
+        ) {
             self.frame += 1;
             let bounds = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
             recorder.fill(bounds, WorkingColor::BLACK);
@@ -1326,15 +1565,14 @@ pub(crate) mod tests {
                         .image(one_pixel())
                         .expect("image registration failed")
                 });
-                recorder.image(resources.name(image), bounds, Sampling::Nearest);
+                recorder.image(
+                    resources.name(image).expect("registered on this target"),
+                    bounds,
+                    Sampling::Nearest,
+                );
             } else {
                 self.image = None;
             }
-            false
-        }
-
-        fn rebuild_for_engine(&mut self) {
-            self.image = None;
         }
     }
 
@@ -1347,9 +1585,7 @@ pub(crate) mod tests {
     }
 
     /// Every image id `commands` draws, counting the ones inside recorded
-    /// pictures: drawing a `PictureRecording` emits one `Command::Picture`
-    /// whose shared list carries the images, so a flat scan reports nothing
-    /// for exactly the content these tests mount.
+    /// pictures.
     fn drawn_images(commands: &[Command], drawn: &mut Vec<ImageId>) {
         for command in commands {
             match command {
@@ -1362,15 +1598,18 @@ pub(crate) mod tests {
         }
     }
 
-    /// What one frame did: the image ids the installed recording draws, and
-    /// the render-thread events from recording it through rendering it.
+    /// What one frame did: whether the leaf kept its installed recording,
+    /// the image ids a new recording draws (none when it was kept), and the
+    /// render-thread events from updating or recording it through rendering
+    /// it.
     pub struct FrameReport {
+        pub retained: bool,
         pub drawn: Vec<ImageId>,
         pub events: Vec<Event>,
     }
 
-    /// A host mounting one content on a `Null` engine's surface root, holding
-    /// the installed recording's resources the way a real host does.
+    /// A host mounting content on a `Null` engine's surface root, holding the
+    /// installed recording's resources the way a real host does.
     pub struct Mount {
         engine: Rc<Engine<Null>>,
         probe: Receiver<Event>,
@@ -1395,11 +1634,14 @@ pub(crate) mod tests {
             }
         }
 
-        /// Records `content` without installing the recording.
-        pub fn record(&self, content: &mut dyn SceneContent) -> Recorded {
+        /// Records `f` without installing the recording.
+        pub fn record_with(
+            &self,
+            f: impl FnOnce(&mut Recorder, &mut RecordingResources<'_>, f32, f32),
+        ) -> Recorded {
             let mut resources = self.resources.recording();
             let mut recorded = self.surface.record(|recorder| {
-                content.build_scene(recorder, &mut resources, 8.0, 8.0);
+                f(recorder, &mut resources, 8.0, 8.0);
             });
             let mut drawn = Vec::new();
             drawn_images(recorded.snapshot().commands(), &mut drawn);
@@ -1422,18 +1664,55 @@ pub(crate) mod tests {
         /// Renders one frame and returns every render-thread event since the
         /// last render.
         pub fn render(&self) -> Vec<Event> {
-            self.engine.render(FrameTime::now()).expect("render");
+            self.render_at(FrameTime::now())
+        }
+
+        fn render_at(&self, time: FrameTime) -> Vec<Event> {
+            self.engine.render(time).expect("render");
             self.probe.try_iter().collect()
         }
 
-        /// One host frame: record, install the recording, render.
-        pub fn frame(&self, content: &mut dyn SceneContent) -> FrameReport {
-            let recorded = self.record(content);
+        /// Records and installs `f`, then renders one frame.
+        pub fn frame_with(
+            &self,
+            f: impl FnOnce(&mut Recorder, &mut RecordingResources<'_>, f32, f32),
+        ) -> FrameReport {
+            let time = FrameTime::now();
+            let recorded = self.record_with(f);
             let drawn = recorded.drawn.clone();
             self.install(recorded);
             FrameReport {
+                retained: false,
                 drawn,
-                events: self.render(),
+                events: self.render_at(time),
+            }
+        }
+
+        /// Presents one host frame of `view` with `session`.
+        pub fn frame_canvas(
+            &self,
+            view: &mut CanvasView,
+            session: &mut CanvasSession,
+        ) -> FrameReport {
+            let time = FrameTime::now();
+            let frame = SceneFrame::new(8.0, 8.0, 1.0, time.instant());
+            let update = view.prepare(session, &self.resources, frame);
+            if let SceneUpdate::Retained { .. } = update {
+                return FrameReport {
+                    retained: true,
+                    drawn: Vec::new(),
+                    events: self.render_at(time),
+                };
+            }
+            let recorded = self.record_with(|recorder, resources, _, _| {
+                view.record(session, recorder, resources.scene_resources(), frame);
+            });
+            let drawn = recorded.drawn.clone();
+            self.install(recorded);
+            FrameReport {
+                retained: false,
+                drawn,
+                events: self.render_at(time),
             }
         }
     }
@@ -1485,7 +1764,7 @@ pub(crate) mod tests {
         let mut content = LateImage::new();
 
         for _ in 0..2 {
-            let report = mount.frame(&mut content);
+            let report = mount.frame_with(|rec, res, w, h| content.record(rec, res, w, h));
             assert_eq!(report.drawn, Vec::<ImageId>::new());
             assert!(
                 added_images(&report.events).is_empty(),
@@ -1493,7 +1772,7 @@ pub(crate) mod tests {
             );
         }
 
-        let third = mount.frame(&mut content);
+        let third = mount.frame_with(|rec, res, w, h| content.record(rec, res, w, h));
         let registered = added_images(&third.events);
         assert_eq!(
             registered.len(),
@@ -1514,7 +1793,7 @@ pub(crate) mod tests {
         assert_eq!(Some(&shared), content.image.as_ref());
         drop(shared);
 
-        let fourth = mount.frame(&mut content);
+        let fourth = mount.frame_with(|rec, res, w, h| content.record(rec, res, w, h));
         assert_eq!(fourth.drawn, [id], "a held image keeps drawing");
         assert!(
             added_images(&fourth.events).is_empty(),
@@ -1525,7 +1804,7 @@ pub(crate) mod tests {
             "dropping a shared clone must not release a registration the content still holds"
         );
 
-        let fifth = mount.frame(&mut content);
+        let fifth = mount.frame_with(|rec, res, w, h| content.record(rec, res, w, h));
         assert_eq!(fifth.drawn, Vec::<ImageId>::new());
         assert!(content.image.is_none());
         assert_released_then_replaced(&fifth, id);
@@ -1540,7 +1819,11 @@ pub(crate) mod tests {
             .resources
             .image(one_pixel())
             .expect("image registration");
-        let fresh_id = mount.resources.recording().name(&fresh);
+        let fresh_id = mount
+            .resources
+            .recording()
+            .name(&fresh)
+            .expect("registered on this target");
         assert_ne!(fresh_id, id);
         assert_eq!(added_images(&mount.render()), [fresh_id]);
         assert_eq!(mount.resources.listed(), 1);
@@ -1557,9 +1840,9 @@ pub(crate) mod tests {
         let mount = Mount::new();
         let mut content = LateImage::drawing_until(5);
         for _ in 0..3 {
-            mount.frame(&mut content);
+            mount.frame_with(|rec, res, w, h| content.record(rec, res, w, h));
         }
-        let fourth = mount.frame(&mut content);
+        let fourth = mount.frame_with(|rec, res, w, h| content.record(rec, res, w, h));
         let [id] = fourth.drawn[..] else {
             panic!("the fourth frame draws the image: {:?}", fourth.drawn);
         };
@@ -1568,7 +1851,7 @@ pub(crate) mod tests {
         // registration the installed fourth recording holds. The host
         // discards it: dropping its share must not release what the
         // installed recording draws.
-        let fifth = mount.record(&mut content);
+        let fifth = mount.record_with(|rec, res, w, h| content.record(rec, res, w, h));
         assert_eq!(fifth.drawn, [id]);
         assert!(
             !fifth.held.entries.is_empty(),
@@ -1582,7 +1865,7 @@ pub(crate) mod tests {
 
         // The sixth recording lets the image go, and the host renders before
         // installing it: the fourth recording is still the one drawn.
-        let sixth = mount.record(&mut content);
+        let sixth = mount.record_with(|rec, res, w, h| content.record(rec, res, w, h));
         assert_eq!(sixth.drawn, Vec::<ImageId>::new());
         assert!(content.image.is_none());
         let rendered = mount.render();
@@ -1602,6 +1885,7 @@ pub(crate) mod tests {
         let events = mount.render();
         assert_released_then_replaced(
             &FrameReport {
+                retained: false,
                 drawn: Vec::new(),
                 events,
             },
@@ -1610,11 +1894,39 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "registered on another target")]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "another target's resources")
+    )]
+    fn a_recording_from_another_target_is_not_held() {
+        let (theirs, _events) = null_resources();
+        let (ours, _events) = null_resources();
+        let image = theirs.image(one_pixel()).expect("image registration");
+        let mut recording = theirs.recording();
+        let _ = recording.name(&image);
+        let foreign = recording.finish();
+        let mut mine = ours.recording();
+        mine.hold(&foreign);
+        assert!(mine.finish().entries.is_empty());
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "registered on another target")
+    )]
     fn a_resource_from_another_target_cannot_be_named() {
         let (theirs, _events) = null_resources();
         let (ours, _events) = null_resources();
         let image = theirs.image(one_pixel()).expect("image registration");
-        let _ = ours.recording().name(&image);
+        let mut recording = ours.recording();
+        assert!(
+            recording.name(&image).is_none(),
+            "a foreign resource has no id on this target"
+        );
+        assert!(
+            recording.finish().entries.is_empty(),
+            "the foreign registration is not held"
+        );
     }
 }

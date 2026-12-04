@@ -5,20 +5,15 @@
 use waterui::prelude::*;
 
 // ---------------------------------------------------------------------------
-// SKILL.md § "## Quick start" — rust block 8/16
+// SKILL.md § "## Quick start" — rust block 8/18
 //
 // At module scope because the skill presents these as the imports later
 // snippets in the same file rely on.
 // ---------------------------------------------------------------------------
-use waterui::Identifiable; // the derive macro
-use waterui::animation::Animation; // animation curves
-use waterui::component::lazy::Lazy; // reactive stacks over a collection
 use waterui::cursor::CursorStyle;
 use waterui::drag_drop::{Files, Transferable};
 use waterui::env::with; // scope a value to a subtree
 use waterui::gesture::{DragGesture, LongPressGesture, TapGesture};
-use waterui::reactive::binding; // the general Binding constructor
-use waterui::reactive::collection::List as ReactiveList;
 use waterui::task::{sleep, spawn_local}; // async utilities
 use waterui::views::ForEach; // the collection itself
 use waterui::widget::condition::when; // conditionals
@@ -34,12 +29,12 @@ pub struct GlueRow {
 }
 
 /// Glue: the `row_view` free function rules 2 and 3 hand to a container.
-fn glue_row_view(row: GlueRow) -> ListItem {
-    ListItem::new(text(row.title))
+fn glue_row_view(row: GlueRow) -> impl View {
+    text(row.title)
 }
 
 // ---------------------------------------------------------------------------
-// SKILL.md § "### 1. Pass the signal, never a snapshot of it" — rust block 1/16
+// SKILL.md § "### 1. Pass the signal, never a snapshot of it" — rust block 1/18
 // Listing: four independent one-line examples.
 // ---------------------------------------------------------------------------
 // `fade.snapshot()` is SKILL.md's deliberate broken line — the section teaches that
@@ -69,14 +64,14 @@ pub fn skill_block_01() {
 
 // ---------------------------------------------------------------------------
 // SKILL.md § "### 2. `watch` is not the reactive primitive — it is the escape
-// hatch" — rust block 2/16
+// hatch" — rust block 2/18
 // Listing: three independent replacements for `watch`.
 // ---------------------------------------------------------------------------
 pub fn skill_block_02() {
     let status = Binding::container(Str::from("idle"));
     let blur = Binding::f64(4.0);
     let url = "https://waterui.dev/logo.png";
-    let rows = ReactiveList::<GlueRow>::new();
+    let rows = BindingList::<GlueRow>::new();
     let row_view = glue_row_view;
 
     let _ = {
@@ -86,12 +81,12 @@ pub fn skill_block_02() {
         Photo::new(url).blur(blur.clone()) // reactive value — pass the signal
     };
     let _ = {
-        Lazy::for_each(rows.clone(), row_view) // dynamic set of views — a collection
+        VStack::for_each(rows.clone(), row_view) // dynamic set of views — a collection
     };
 }
 
 // ---------------------------------------------------------------------------
-// SKILL.md § "### 3. Inject handler state with `.state()`" — rust block 3/16
+// SKILL.md § "### 3. Inject handler state with `.state()`" — rust block 3/18
 // ---------------------------------------------------------------------------
 pub fn skill_block_03() -> impl View {
     let count = Binding::i32(0);
@@ -102,7 +97,7 @@ pub fn skill_block_03() -> impl View {
 }
 
 // ---------------------------------------------------------------------------
-// SKILL.md § "### 3. Inject handler state with `.state()`" — rust block 4/16
+// SKILL.md § "### 3. Inject handler state with `.state()`" — rust block 4/18
 // ---------------------------------------------------------------------------
 pub fn skill_block_04() -> impl View {
     let query = Binding::container(Str::from(""));
@@ -111,7 +106,7 @@ pub fn skill_block_04() -> impl View {
     button("Search")
         .action(
             |State(q): State<Binding<Str>>, State(hist): State<Binding<Vec<Str>>>| {
-                hist.get_mut().push(q.snapshot());
+                hist.with_mut(|h| h.push(q.snapshot()));
             },
         )
         .state(&query) // -> first parameter
@@ -119,16 +114,16 @@ pub fn skill_block_04() -> impl View {
 }
 
 // ---------------------------------------------------------------------------
-// SKILL.md § "### 3. Inject handler state with `.state()`" — rust block 5/16
+// SKILL.md § "### 3. Inject handler state with `.state()`" — rust block 5/18
 // ---------------------------------------------------------------------------
 pub mod skill_block_05 {
-    use super::{GlueRow as Row, ReactiveList, glue_row_view as row_view};
+    use super::{GlueRow as Row, glue_row_view as row_view};
     use waterui::prelude::*;
 
     #[state]
     #[derive(Clone)]
     pub struct Editor {
-        rows: ReactiveList<Row>,
+        rows: BindingList<Row>,
         editing: Binding<bool>,
     }
 
@@ -147,7 +142,7 @@ pub mod skill_block_05 {
     /// Glue: constructs an `Editor` and hands it to the snippet's `content`.
     pub fn use_it() -> impl View {
         content(Editor {
-            rows: ReactiveList::new(),
+            rows: BindingList::new(),
             editing: Binding::bool(false),
         })
     }
@@ -155,14 +150,10 @@ pub mod skill_block_05 {
 
 // ---------------------------------------------------------------------------
 // SKILL.md § "### 4. A changing set of views is a collection, not a `watch`"
-// — rust block 6/16
+// — rust block 6/18
 // Prefix is a real statement sequence; the last two lines are a listing.
 // ---------------------------------------------------------------------------
 pub fn skill_block_06() {
-    use waterui::Identifiable;
-    use waterui::component::lazy::Lazy;
-    use waterui::reactive::collection::List as ReactiveList; // the derive is NOT in the prelude
-
     #[derive(Clone, Identifiable)]
     struct Row {
         #[id]
@@ -175,22 +166,22 @@ pub fn skill_block_06() {
         title: Str::from("Hello"),
     }];
 
-    let rows = ReactiveList::from(seed_rows); // bulk-seed; .push/.insert/.remove (&mut self) diff by id
+    let rows = BindingList::from(seed_rows); // bulk-seed; .push/.insert/.remove (&mut self) diff by id
 
     let _ = {
-        Lazy::for_each(rows.clone(), |row| text(row.title)) // reactive sequence in a stack
+        scroll(VStack::for_each(rows.clone(), |row| text(row.title))) // virtualized inside scroll
     };
     let _ = {
         // platform list: lazy, editable
-        List::for_each(rows.clone(), |row| ListItem::new(text(row.title))) // [ellipsis filled]
+        List::for_each(rows.clone(), |row| text(row.title)) // [ellipsis filled]
     };
 }
 
 // ---------------------------------------------------------------------------
-// SKILL.md § "## Quick start" — rust block 7/16
+// SKILL.md § "## Quick start" — rust block 7/18
 // ---------------------------------------------------------------------------
 pub mod skill_block_07 {
-    use waterui::app::App;
+    use waterui::app::{App, Windows};
     use waterui::prelude::*;
 
     fn counter() -> impl View {
@@ -206,13 +197,13 @@ pub mod skill_block_07 {
         .padding()
     }
 
-    pub fn app(env: Environment) -> App {
-        App::new(counter, env)
+    pub fn app(env: Environment) -> App<impl Windows> {
+        App::new(env).window(Window::new("Counter", counter))
     }
 }
 
 // ---------------------------------------------------------------------------
-// SKILL.md § "### Views" — rust block 9/16
+// SKILL.md § "### Views" — rust block 9/18
 // ---------------------------------------------------------------------------
 pub fn skill_block_09() -> impl View {
     fn card(title: &'static str) -> impl View {
@@ -223,7 +214,7 @@ pub fn skill_block_09() -> impl View {
 }
 
 // ---------------------------------------------------------------------------
-// SKILL.md § "### Views" — rust block 10/16
+// SKILL.md § "### Views" — rust block 10/18
 // ---------------------------------------------------------------------------
 pub mod skill_block_10 {
     use waterui::prelude::*;
@@ -234,16 +225,16 @@ pub mod skill_block_10 {
 
     impl View for ColorSwatch {
         fn body(self, _env: &Environment) -> impl View {
-            signal_color(self.color).size(64.0, 32.0) // a Color is itself a view
+            ().size(64.0, 32.0).background(self.color)
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// SKILL.md § "### State" — rust block 11/16
+// SKILL.md § "### State" — rust block 11/18
 // ---------------------------------------------------------------------------
 pub fn skill_block_11() {
-    use waterui::media::media_picker::Selected;
+    use waterui::media::Media;
 
     #[derive(Clone)]
     enum Pane {
@@ -260,7 +251,7 @@ pub fn skill_block_11() {
     let count = Binding::i32(0); // bool f32 f64 i32 i64 isize u32 u64 usize
     let flag = Binding::bool(false);
     let name = Binding::container(String::new()); // any Clone type
-    let sel: Binding<Option<Selected>> = Binding::default(); // empty optional
+    let sel: Binding<Option<Media>> = Binding::default(); // empty optional
 
     let pane: Binding<Pane> = binding(Pane::Inbox); // general form, needs an inferable type
     let settings = Settings::binding(); // #[form] types: inference-free
@@ -269,7 +260,7 @@ pub fn skill_block_11() {
 }
 
 // ---------------------------------------------------------------------------
-// SKILL.md § "### Text" — rust block 12/16
+// SKILL.md § "### Text" — rust block 12/18
 // Listing: four independent one-line examples.
 // ---------------------------------------------------------------------------
 pub fn skill_block_12() {
@@ -289,7 +280,7 @@ pub fn skill_block_12() {
     };
 
     let _ = {
-        text("Settings").title() // title/headline/sub_headline/body/caption/footnote
+        text("Settings").title() // title/headline/subheadline/body/caption/footnote
     };
     let _ = {
         text!("Count: {count}") // updates automatically
@@ -301,12 +292,25 @@ pub fn skill_block_12() {
         text!("Blur: {blur:.1}") // format specs work
     };
     let _ = {
-        text("0x1F60").monospaced() // the platform's fixed-pitch face, same size
+        text("0x1F60").monospaced(true) // the platform's fixed-pitch face, same size
     };
 }
 
 // ---------------------------------------------------------------------------
-// SKILL.md § "### Layout" — rust block 13/16
+// SKILL.md § "### Text" — (prose) `s!("{name}-{count}")` from `waterui::reactive::s`
+// Prose naming an API, not counted among the file's rust blocks.
+// ---------------------------------------------------------------------------
+pub fn prose_s_macro() {
+    use waterui::reactive::s;
+
+    let name = Binding::container(Str::from("inbox"));
+    let count = Binding::i32(3);
+
+    let _ = s!("{name}-{count}");
+}
+
+// ---------------------------------------------------------------------------
+// SKILL.md § "### Layout" — rust block 13/18
 // Listing: six one-line examples plus one `let`.
 // ---------------------------------------------------------------------------
 pub fn skill_block_13() {
@@ -332,13 +336,16 @@ pub fn skill_block_13() {
         spacer().height(16.0) // fixed gap
     };
 
-    let buttons: HStack<_> = items.iter().map(|i| button(i.label)).collect();
+    let buttons: HStack<_> = items
+        .iter()
+        .map(|i| button(i.label).action(|| {}))
+        .collect();
 
     let _ = buttons;
 }
 
 // ---------------------------------------------------------------------------
-// SKILL.md § "### Conditionals" — rust block 14/16
+// SKILL.md § "### Conditionals" — rust block 14/18
 // Listing: independent conditional forms.
 // ---------------------------------------------------------------------------
 #[expect(
@@ -370,11 +377,19 @@ pub fn skill_block_14() {
     fn new_marker() -> impl View {
         text("new")
     }
+    fn summary(_items: Binding<Vec<Str>>) -> impl View {
+        text("summary")
+    }
+    fn empty() -> impl View {
+        text("empty")
+    }
 
     let row = RowFlags { flagged: true };
     let logged_in = Binding::bool(false);
     let state = Binding::i32(0);
     let is_new = Binding::bool(true);
+    let loaded = Binding::bool(true);
+    let items = Binding::container(Vec::<Str>::new());
 
     use waterui::widget::condition::when; // not in the prelude
 
@@ -392,18 +407,39 @@ pub fn skill_block_14() {
     let _ = {
         new_marker().visible(is_new.clone()) // keep the view, drive its visibility
     };
+
+    // Real payloads capture state: the closure is an `Fn` builder, so clone inside it
+    let _ = { when(loaded.clone(), move || summary(items.clone())).otherwise(|| empty()) };
+
+    // Static branches of different view types: #[view_builder] (or a view! { .. } block)
+    #[waterui::view_builder]
+    fn gate(logged_in: bool) -> impl View {
+        if logged_in { dashboard() } else { login() }
+    }
+
+    #[waterui::view_builder]
+    fn page(tab: i32) -> impl View {
+        match tab {
+            0 => loading(),
+            1 => ready(),
+            _ => error(),
+        }
+    }
+
+    // Glue: call both so the nested items are used.
+    let _ = gate(true);
+    let _ = page(0);
 }
 
 // ---------------------------------------------------------------------------
-// SKILL.md § "### Modifiers" — rust block 15/16
+// SKILL.md § "### Modifiers" — rust block 15/18
 //
 // A signature listing: every line is a `/`-separated set of alternatives, each
 // a bare method fragment. Each fragment is applied to a fresh receiver so the
 // method itself is proven to exist. `(..)` markers are ellipsis placeholders.
 //
-// The receiver is `Divider` rather than `text(..)`: the skill itself warns
-// (§ "### Text") that `Text::size(..)` is the font size and shadows the
-// two-argument frame `.size(w, h)`.
+// The receiver is `Divider` to test every `ViewExt` modifier against a bare
+// view type.
 // ---------------------------------------------------------------------------
 pub fn skill_block_15() {
     use waterui::accessibility::AccessibilityRole;
@@ -412,9 +448,8 @@ pub fn skill_block_15() {
 
     let (w, h) = (100.0_f32, 40.0_f32);
     let (x, y) = (1.5_f32, 2.5_f32);
-    let degrees = 30.0_f32;
+    let angle = Angle::degrees(30.0);
     let width = 2.0_f32;
-    use waterui::shape::Circle;
     let shape = Circle;
 
     let view = Divider;
@@ -422,9 +457,11 @@ pub fn skill_block_15() {
     let view = Divider;
     let _ = { view.padding_with(16.0) };
     let view = Divider;
-    let _ = { view.padding_with((8.0, 16.0)) };
+    let _ = { view.padding_with(EdgeInsets::vertical(8.0).with_horizontal(16.0)) };
     let view = Divider;
     let _ = { view.padding_horizontal(16.0) };
+    let view = Divider;
+    let _ = { view.padding_on(EdgeSet::TOP, 8.0) };
 
     let color = Color::srgb_hex("#3B82F6");
     let view = Divider;
@@ -432,6 +469,9 @@ pub fn skill_block_15() {
     let color = Color::srgb_hex("#3B82F6");
     let view = Divider;
     let _ = { view.foreground(color) };
+    let color = Color::srgb_hex("#3B82F6");
+    let view = Divider;
+    let _ = { view.tint(color) };
     let overlaid = text("overlay");
     let view = Divider;
     let _ = { view.overlay(overlaid) };
@@ -455,10 +495,13 @@ pub fn skill_block_15() {
         view.max_size(w, h) // [ellipsis filled]
     };
 
+    let factor = 1.5_f32;
     let view = Divider;
-    let _ = { view.scale(x, y) };
+    let _ = { view.scale(factor) };
     let view = Divider;
-    let _ = { view.rotation(degrees) };
+    let _ = { view.scale_xy(x, y) };
+    let view = Divider;
+    let _ = { view.rotation(angle) };
     let view = Divider;
     let _ = {
         view.offset(x, y) // two arguments, not one
@@ -507,7 +550,7 @@ pub fn skill_block_15() {
     };
     let view = Divider;
     let _ = {
-        view.hue_rotation(30.0) // [ellipsis filled]
+        view.hue_rotation(Angle::degrees(30.0)) // [ellipsis filled]
     };
 
     let view = Divider;
@@ -515,11 +558,21 @@ pub fn skill_block_15() {
         view.a11y_label("Delete") // [ellipsis filled]
     };
     let view = Divider;
+    let _ = {
+        view.a11y_hint("Opens the thread") // [ellipsis filled]
+    };
+    let view = Divider;
     let _ = { view.a11y_id("settings.wifi") };
     let view = Divider;
     let _ = {
         view.a11y_role(AccessibilityRole::Button) // [ellipsis filled]
     };
+    let view = Divider;
+    let _ = { view.a11y_live(LiveRegion::Polite) };
+    let view = Divider;
+    let _ = { view.a11y_action("Archive", || ()) };
+    let view = Divider;
+    let _ = { view.a11y_adjustable(|| (), || ()) };
 
     let signal = Binding::bool(true);
     let view = Divider;
@@ -534,8 +587,9 @@ pub fn skill_block_15() {
     let _ = {
         view.on_tap(|| ()) // [ellipsis filled]
     };
+    use waterui::gesture::GestureEvent;
     let g = Gesture::from(TapGesture::new());
-    let handler = || ();
+    let handler = |_: GestureEvent| ();
     let view = Divider;
     let _ = { view.gesture(g, handler) };
     let items = ("Copy".action(|| ()),);
@@ -550,11 +604,15 @@ pub fn skill_block_15() {
     let view = Divider;
     let _ = { view.floating() };
     let view = Divider;
+    let _ = {
+        view.secure() // .secure(): no screenshots
+    };
+    let view = Divider;
     let _ = { view.ignore_safe_area(SafeAreaRegions::KEYBOARD.on(EdgeSet::BOTTOM)) };
 }
 
 // ---------------------------------------------------------------------------
-// SKILL.md § "### The Environment" — rust block 16/16
+// SKILL.md § "### The Environment" — rust block 16/18
 // Listing: seeding alternatives, then three independent reading examples.
 // ---------------------------------------------------------------------------
 pub mod skill_block_16 {
@@ -562,13 +620,12 @@ pub mod skill_block_16 {
     use waterui::prelude::*;
 
     use waterui::env::{use_env, with};
-    use waterui::impl_extractor;
 
+    #[state]
     #[derive(Clone)]
     pub struct ApiClient {
         base_url: Str,
     }
-    impl_extractor!(ApiClient); // makes it a handler/`use_env` parameter
 
     fn send(_client: &ApiClient) {}
 
@@ -583,21 +640,22 @@ pub mod skill_block_16 {
     }
 
     pub fn seeding() {
-        // Seeding, usually in `app(env)`:
+        // Seeding, usually in `app(env)` or `.state(&client)` on a container:
         {
             let mut env = Environment::new();
             let client = glue_client();
-            env.insert(client); // in place
-        }
-        {
-            let mut env = Environment::new();
-            let client = glue_client();
-            env.with(client); // in place, chains
+            env.insert(State(client)); // in place
         }
         {
             let env = Environment::new();
             let client = glue_client();
-            let scoped = env.extending(client); // non-mutating overlay
+            let env = env.with(State(client)); // consuming builder, chains
+            let _ = env;
+        }
+        {
+            let env = Environment::new();
+            let client = glue_client();
+            let scoped = env.extending(State(client)); // non-mutating overlay
             let _ = scoped;
         }
         {
@@ -636,13 +694,13 @@ pub mod skill_block_16 {
 /// this file consumes proven to resolve.
 pub fn skill_block_08_imports_are_live() {
     let _ = DragGesture::new(5.0);
-    let _ = LongPressGesture::new(500);
+    let _ = LongPressGesture::new();
     let _ = TapGesture::new();
     let _ = CursorStyle::Arrow;
     let _ = Files::new([waterui::Url::from("file:///tmp/payload")]);
     let _ = text("tab").draggable(GlueTab);
     let _ = Animation::default();
-    let _ = ForEach::new(ReactiveList::<GlueRow>::new(), glue_row_view);
+    let _ = ForEach::new(BindingList::<GlueRow>::new(), glue_row_view);
     let _ = binding::<i32>(0);
     let _ = when(Binding::bool(true), || text("a")).otherwise(|| text("b"));
     let _ = with(text("x"), 1_i32);
@@ -650,7 +708,5 @@ pub fn skill_block_08_imports_are_live() {
 }
 
 /// Glue: an app type made transferable, as the block 8 import implies.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Transferable)]
 struct GlueTab;
-impl Transferable for GlueTab {}
-waterui::reactive::impl_constant!(GlueTab);

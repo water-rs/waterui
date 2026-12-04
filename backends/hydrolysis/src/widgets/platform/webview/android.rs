@@ -33,13 +33,13 @@ use jni::vm::JavaVM;
 use jni::{Env, EnvUnowned, jni_sig, jni_str};
 use nami::Signal;
 use nami::watcher::BoxWatcherGuard;
-use waterui_core::{Computed, Str};
-use waterui_webview::{
-    ASSET_HTTPS_ORIGIN, AssetServer, BackendEvent, Cookie, CustomWebViewController,
-    DOCUMENT_START_SCRIPT, DocumentScripts, NavigationPolicy, NavigationRequest,
-    ScriptInjectionTime, ScriptMessageHandler, Url, UserScript, WatcherGuard, WatcherSet,
-    WebViewConfig, WebViewError, WebViewEvent, WebViewHandle, assets, bridge,
+use waterui_backend_core::webview::{
+    ASSET_HTTPS_ORIGIN, AssetServer, BackendEvent, Cookie, DOCUMENT_START_SCRIPT, DocumentScripts,
+    NavigationPolicy, NavigationRequest, ScriptInjectionTime, ScriptMessageHandler, Url,
+    UserScript, WatcherGuard, WatcherSet, WebViewConfig, WebViewController, WebViewError,
+    WebViewEvent, WebViewHandle, WebViewOpenError, assets, bridge,
 };
+use waterui_core::{Computed, Str};
 
 use crate::runner::android::jni::{JniError, get_string, guard, guard_val};
 
@@ -99,14 +99,13 @@ impl WebViewMethods {
     }
 }
 
-/// `panic!` carrying the pending Java exception's own `toString` when there
-/// is one — the named Kotlin errors ("lacks `WEB_MESSAGE_LISTENER`", an
-/// unbound session, a non-Activity context) must reach the panic text. The
+/// The pending Java exception's own `toString` when there is one, else the
+/// JNI error — the named Kotlin errors ("lacks `WEB_MESSAGE_LISTENER`", an
+/// unbound session, a non-Activity context) must reach the failure text. The
 /// exception is cleared so the guard's `IllegalStateException` stays the
 /// pending report.
-fn panic_with_java_detail(env: &mut Env<'_>, context: &str, error: &jni::errors::Error) -> ! {
-    let detail = env
-        .exception_occurred()
+fn java_detail(env: &mut Env<'_>, error: &jni::errors::Error) -> String {
+    env.exception_occurred()
         .and_then(|throwable| {
             env.exception_clear();
             env.call_method(
@@ -123,19 +122,23 @@ fn panic_with_java_detail(env: &mut Env<'_>, context: &str, error: &jni::errors:
                     .and_then(|string| string.try_to_string(env).ok())
             })
         })
-        .unwrap_or_else(|| error.to_string());
-    panic!("android webview: {context} failed: {detail}");
+        .unwrap_or_else(|| error.to_string())
 }
 
-/// The error path of a `JavaVM::with_local_frame` call: re-acquires the
-/// attached thread's env to read the pending Java exception's own `toString`
-/// into the panic. When no env exists — the caller ran on an unattached
-/// thread, a contract breach — the JNI error is the panic text.
+/// The message for the error path of a `JavaVM::with_local_frame` call:
+/// re-acquires the attached thread's env to read the pending Java exception's
+/// own `toString` into it. When no env exists — the caller ran on an
+/// unattached thread, a contract breach — the JNI error is the detail.
+fn jni_failure(vm: &JavaVM, context: &str, error: &jni::errors::Error) -> String {
+    let detail: Result<String, jni::errors::Error> =
+        vm.with_top_local_frame(|env| Ok(java_detail(env, error)));
+    let detail = detail.unwrap_or_else(|_| error.to_string());
+    format!("android webview: {context} failed: {detail}")
+}
+
+/// `panic!` with [`jni_failure`]'s message.
 fn panic_for_jni_error(vm: &JavaVM, context: &str, error: &jni::errors::Error) -> ! {
-    let _: Result<(), jni::errors::Error> = vm.with_top_local_frame(|env| {
-        panic_with_java_detail(env, context, error);
-    });
-    panic!("android webview: {context} failed: {error}");
+    panic!("{}", jni_failure(vm, context, error));
 }
 
 /// The Rust half of one mounted `HydrolysisWebView`. Kotlin holds a leaked
@@ -307,10 +310,7 @@ struct AssetServerHandle {
     response: Arc<AssetResponseCtor>,
 }
 
-/// The controller the session's environment carries. `new` resolves the
-/// wrapper class and its method table while still on the JNI thread, and
-/// `open` builds wrappers against both.
-pub struct AndroidSystemWebViewController {
+struct ControllerInner {
     vm: JavaVM,
     /// The `HydrolysisSession` — the object `HostBridge` calls back into and
     /// the instance registry `create` registers the wrapper on. The same
@@ -327,11 +327,34 @@ pub struct AndroidSystemWebViewController {
     next_instance: Cell<u64>,
 }
 
+/// The Android system [`WebViewController`] attached to a session.
+///
+/// `new` resolves the wrapper class and its method table while still on the
+/// JNI thread, and `open` builds wrappers against both. A `Default` instance
+/// carries no session and fails `open` cleanly with [`WebViewOpenError::Engine`].
+#[derive(Clone, Default)]
+pub struct AndroidSystemWebViewController {
+    inner: Option<Rc<ControllerInner>>,
+}
+
+impl core::fmt::Debug for AndroidSystemWebViewController {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AndroidSystemWebViewController")
+            .field("has_session", &self.inner.is_some())
+            .finish()
+    }
+}
+
 impl AndroidSystemWebViewController {
     /// Resolve the wrapper class and its method table, and capture the
     /// session. `env` must be the JNI environment of `nativeCreateSession` —
     /// the only call that reaches app classes by name on every thread model.
     /// A method R8 stripped or renamed fails here, naming it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`JniError`] if the JNI wrapper classes or their method table
+    /// cannot be resolved on `env`.
     pub fn new(
         env: &mut Env<'_>,
         session: Arc<Global<JObject<'static>>>,
@@ -358,20 +381,29 @@ impl AndroidSystemWebViewController {
             init,
         });
         Ok(Self {
-            vm: env.get_java_vm().map_err(JniError::from)?,
-            session,
-            webview_class,
-            methods,
-            asset_response,
-            next_instance: Cell::new(0),
+            inner: Some(Rc::new(ControllerInner {
+                vm: env.get_java_vm().map_err(JniError::from)?,
+                session,
+                webview_class,
+                methods,
+                asset_response,
+                next_instance: Cell::new(0),
+            })),
         })
     }
 }
 
-impl CustomWebViewController for AndroidSystemWebViewController {
-    fn open(&self, config: WebViewConfig) -> impl WebViewHandle {
-        let instance = self.next_instance.get() + 1;
-        self.next_instance.set(instance);
+impl WebViewController for AndroidSystemWebViewController {
+    type Handle = AndroidSystemWebViewHandle;
+
+    fn open(&self, config: WebViewConfig) -> Result<Self::Handle, WebViewOpenError> {
+        let Some(inner) = self.inner.as_ref() else {
+            return Err(WebViewOpenError::Engine(String::from(
+                "hydrolysis android: AndroidSystemWebViewController has no attached session",
+            )));
+        };
+        let instance = inner.next_instance.get() + 1;
+        inner.next_instance.set(instance);
 
         let origin_rules = androidx_origin_rules(config.bridge_origins());
         let scripts = DocumentScripts::new(&config);
@@ -384,14 +416,14 @@ impl CustomWebViewController for AndroidSystemWebViewController {
         let asset_server = asset_server.map_or(0, |server| {
             Box::into_raw(Box::new(AssetServerHandle {
                 server,
-                response: Arc::clone(&self.asset_response),
+                response: Arc::clone(&inner.asset_response),
             })) as jlong
         });
 
         let shared = Rc::new(SharedState {
-            vm: self.vm.clone(),
+            vm: inner.vm.clone(),
             wrapper: RefCell::new(None),
-            methods: self.methods.clone(),
+            methods: inner.methods.clone(),
             watchers: WatcherSet::new(),
             handlers: RefCell::new(HashMap::new()),
             scripts: RefCell::new(scripts),
@@ -403,11 +435,12 @@ impl CustomWebViewController for AndroidSystemWebViewController {
         let native_handle = Box::into_raw(Box::new(Rc::downgrade(&shared))) as jlong;
 
         let wrapper = Rc::new(
-            self.vm
+            inner
+                .vm
                 .with_local_frame::<_, _, jni::errors::Error>(16, |env| {
-                    self.create_wrapper(env, instance, native_handle, asset_server)
+                    inner.create_wrapper(env, instance, native_handle, asset_server)
                 })
-                .unwrap_or_else(|error| {
+                .map_err(|error| {
                     // Keep the leak surface honest on the failure path too.
                     // SAFETY: `native_handle` and `asset_server` were
                     // `Box::into_raw`'d above; this is their only free short
@@ -426,15 +459,19 @@ impl CustomWebViewController for AndroidSystemWebViewController {
                             drop(Box::from_raw(asset_server as *mut AssetServerHandle));
                         }
                     }
-                    panic_for_jni_error(&self.vm, "HydrolysisWebView.create", &error)
-                }),
+                    WebViewOpenError::Engine(jni_failure(
+                        &inner.vm,
+                        "HydrolysisWebView.create",
+                        &error,
+                    ))
+                })?,
         );
         *shared.wrapper.borrow_mut() = Some(Rc::clone(&wrapper));
 
         let handle = AndroidSystemWebViewHandle {
             inner: Rc::new(HandleInner {
                 wrapper,
-                methods: self.methods.clone(),
+                methods: inner.methods.clone(),
                 shared,
                 instance,
                 native_handle,
@@ -444,12 +481,19 @@ impl CustomWebViewController for AndroidSystemWebViewController {
         };
         // The admission rules and the creation-time scripts reach Kotlin
         // before anything can navigate the view.
-        handle.inner.call_str_array(
-            WebViewMethodId::SetBridgeOrigins,
-            &handle.inner.shared.origin_rules,
-        );
-        handle.inner.push_document_start_scripts();
+        // A failure drops `handle`, whose `Drop` releases the Kotlin wrapper.
         handle
+            .inner
+            .try_call_str_array(
+                WebViewMethodId::SetBridgeOrigins,
+                &handle.inner.shared.origin_rules,
+            )
+            .map_err(WebViewOpenError::Engine)?;
+        handle
+            .inner
+            .try_push_document_start_scripts()
+            .map_err(WebViewOpenError::Engine)?;
+        Ok(handle)
     }
 
     fn asset_origin(&self) -> Option<Url> {
@@ -464,7 +508,7 @@ impl CustomWebViewController for AndroidSystemWebViewController {
 /// The Kotlin `HydrolysisWebView.create` call — the companion's static
 /// factory, resolved on the class at session create. Returns the wrapper as
 /// a `Global<JObject<'static>>`.
-impl AndroidSystemWebViewController {
+impl ControllerInner {
     fn create_wrapper(
         &self,
         env: &mut Env<'_>,
@@ -523,7 +567,7 @@ struct HandleInner {
 
 /// The local-frame capacity every wrapper call runs under — the fixed
 /// arguments plus a margin. The script-array loop is unbounded, so
-/// `call_str_array` adds the array length on top of this.
+/// `try_call_str_array` adds the array length on top of this.
 const LOCAL_FRAME_CAPACITY: usize = 32;
 
 impl HandleInner {
@@ -547,13 +591,27 @@ impl HandleInner {
         f: impl FnOnce(&mut Env<'_>) -> Result<T, jni::errors::Error>,
         context: &str,
     ) -> T {
+        self.try_jni(locals, dead_value, f, context)
+            .unwrap_or_else(|message| panic!("{message}"))
+    }
+
+    /// [`jni`](Self::jni), answering a failed call as its message instead of
+    /// panicking — for the calls `open` makes, where a failure is the engine
+    /// refusing the view rather than a broken contract.
+    fn try_jni<T>(
+        &self,
+        locals: usize,
+        dead_value: T,
+        f: impl FnOnce(&mut Env<'_>) -> Result<T, jni::errors::Error>,
+        context: &str,
+    ) -> Result<T, String> {
         if self.shared.pending.borrow().dead() {
-            return dead_value;
+            return Ok(dead_value);
         }
         self.shared
             .vm
             .with_local_frame(locals, f)
-            .unwrap_or_else(|error| panic_for_jni_error(&self.shared.vm, context, &error))
+            .map_err(|error| jni_failure(&self.shared.vm, context, &error))
     }
 
     /// `call_method_unchecked` on the wrapper through the cached table.
@@ -632,28 +690,25 @@ impl HandleInner {
         );
     }
 
-    /// Push a `String[]` argument to a one-argument setter. The frame
-    /// covers the array itself plus one local per element — the list is
-    /// unbounded, so a fixed capacity would overflow on enough scripts.
-    fn call_str_array(&self, method: WebViewMethodId, values: &[String]) {
+    /// Push a `String[]` argument to a one-argument setter, answering a
+    /// failure as its message. The frame covers the array itself plus one
+    /// local per element — the list is unbounded, so a fixed capacity would
+    /// overflow on enough scripts.
+    fn try_call_str_array(&self, method: WebViewMethodId, values: &[String]) -> Result<(), String> {
         let id = self.methods.id(method);
         let locals = LOCAL_FRAME_CAPACITY + values.len();
-        self.jni(
+        self.try_jni(
             locals,
             (),
             |env| {
-                let array = env
-                    .new_object_array(
-                        jint::try_from(values.len()).expect("a script list fits a jint"),
-                        jni_str!("java/lang/String"),
-                        JObject::null(),
-                    )
-                    .expect("android webview: allocating a string array failed");
+                let array = env.new_object_array(
+                    jint::try_from(values.len()).expect("a script list fits a jint"),
+                    jni_str!("java/lang/String"),
+                    JObject::null(),
+                )?;
                 for (index, value) in values.iter().enumerate() {
                     let value = env.new_string(value).expect("Java-safe UTF-8");
-                    array
-                        .set_element(env, index, &value)
-                        .expect("android webview: writing a string array failed");
+                    array.set_element(env, index, &value)?;
                 }
                 // SAFETY: `id` was resolved for the wrapper class and the
                 // table entry's signature declares `([Ljava/lang/String;)V`.
@@ -668,7 +723,7 @@ impl HandleInner {
                 .map(|_| ())
             },
             WEBVIEW_METHODS[method as usize].name,
-        );
+        )
     }
 
     /// Push the document-start script list — the transport, the shared bridge
@@ -676,6 +731,13 @@ impl HandleInner {
     /// which rebuilds its `ScriptHandler` set under the current origin rules.
     /// `rebuildDocumentStartScripts` on this side of JNI.
     fn push_document_start_scripts(&self) {
+        self.try_push_document_start_scripts()
+            .unwrap_or_else(|message| panic!("{message}"));
+    }
+
+    /// [`push_document_start_scripts`](Self::push_document_start_scripts),
+    /// answering a failure as its message.
+    fn try_push_document_start_scripts(&self) -> Result<(), String> {
         let sources: Vec<String> = [
             TRANSPORT_SCRIPT.to_string(),
             DOCUMENT_START_SCRIPT.to_string(),
@@ -689,7 +751,7 @@ impl HandleInner {
             }
         }))
         .collect();
-        self.call_str_array(WebViewMethodId::SetDocumentStartScripts, &sources);
+        self.try_call_str_array(WebViewMethodId::SetDocumentStartScripts, &sources)
     }
 
     /// Register `pending` under a fresh call id and issue `call` against
@@ -937,7 +999,7 @@ impl WebViewHandle for AndroidSystemWebViewHandle {
             |call_id, _token| {
                 self.inner.call_str(
                     WebViewMethodId::Evaluate,
-                    &waterui_webview::raw_evaluation(script),
+                    &waterui_backend_core::webview::raw_evaluation(script),
                     &[JValue::Long(
                         jlong::try_from(call_id).expect("a call id fits a jlong"),
                     )],
@@ -1140,7 +1202,8 @@ pub extern "system" fn Java_dev_waterui_hydrolysis_webview_HydrolysisWebView_nat
             return Ok(());
         };
         let url = parse_url(&get_string(env, &url)?, "a history entry for")?;
-        shared.navigation.borrow_mut().history_updated(url);
+        shared.navigation.borrow_mut().history_updated(url.clone());
+        shared.emit(&BackendEvent::UrlChanged(url));
         Ok(())
     });
 }
@@ -1162,6 +1225,27 @@ pub extern "system" fn Java_dev_waterui_hydrolysis_webview_HydrolysisWebView_nat
         };
         let progress = percent(progress)?;
         shared.navigate(|tracker| (tracker.progress(progress), ()));
+        Ok(())
+    });
+}
+
+/// `onReceivedTitle` — the page title reported by `WebChromeClient`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_waterui_hydrolysis_webview_HydrolysisWebView_nativeTitleChanged<
+    'local,
+>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    title: JString<'local>,
+) {
+    guard(&mut env, |env| {
+        let Some(shared) = shared_from_handle(handle) else {
+            tracing::debug!("android webview: an event on a released view dropped");
+            return Ok(());
+        };
+        let title = get_string(env, &title)?;
+        shared.emit(&BackendEvent::TitleChanged(Str::from(title)));
         Ok(())
     });
 }

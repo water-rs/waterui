@@ -10,8 +10,8 @@
 //! size — is in the layer tree the capture reads.
 
 use cocoa_ui::PlatformView;
-use waterui_core::ContentLedger;
-use waterui_core::content_ledger::ContentError;
+use waterui_capture::ContentLedger;
+use waterui_capture::content_ledger::ContentError;
 
 /// Awaits `ledger` for the subtree rooted at `root`, bounded by `deadline`.
 ///
@@ -30,12 +30,16 @@ pub async fn await_content(
 ) -> Result<(), ContentError> {
     let root = cocoa_ui::view::retain_base(root);
     ledger
-        .wait(deadline, waterui::task::sleep(deadline), || {
-            drain(&root);
-            // The main executor's next turn runs after the work the drain
-            // queued — a load an `Appear` hook spawned.
-            waterui::task::yield_now()
-        })
+        .wait(
+            deadline,
+            waterui_backend_core::task::sleep(deadline),
+            || {
+                drain(&root);
+                // The main executor's next turn runs after the work the drain
+                // queued — a load an `Appear` hook spawned.
+                waterui_backend_core::task::yield_now()
+            },
+        )
         .await
 }
 

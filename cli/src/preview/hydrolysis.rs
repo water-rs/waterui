@@ -1,8 +1,10 @@
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use askama::Template;
-use eyre::{Context as _, Result};
+use cargo_toml::Manifest as CargoManifest;
+use eyre::{Context as _, Result, bail};
 
 use crate::artifact_symbols::ArtifactSymbols;
 use crate::build::{BuildOptions, BuildProgress, BuiltTarget};
@@ -12,19 +14,21 @@ use crate::hydrolysis::platform::{
 };
 use crate::platform::{TargetBackend, TargetPlatform};
 use crate::preview::run::{self, absolute_output_path, expect_nonempty_output, write_run_config};
-use crate::preview::{PreviewSource, PreviewTargetTemplate};
+use crate::preview::{
+    PreviewScenario, PreviewSource, PreviewTargetTemplate, PreviewVideoOptions,
+    effective_preview_frame, encode_raw_frame_stream_to_mp4,
+};
 use crate::project::Project;
 use crate::project_model::assets;
 use waterui_assets_planner::{FontDeclaration, FontSource};
+use waterui_meta::PreviewMeta;
 
 const HYDROLYSIS_PREVIEW_FEATURE: &str = "waterui-preview-mode";
 const HYDROLYSIS_PREVIEW_TEST_FEATURE: &str = "waterui-preview-test-mode";
 
-use waterui_preview_protocol::run::{DEFAULT_CONTENT_DEADLINE, PreviewRunConfig, PreviewRunMode};
-pub use waterui_preview_protocol::run::{
-    ScenarioEvent as HydrolysisPreviewScenarioEvent,
-    ScenarioEventKind as HydrolysisPreviewEventKind,
-    ScenarioPointerButton as HydrolysisPreviewPointerButton,
+use waterui_preview_protocol::run::{
+    DEFAULT_CONTENT_DEADLINE, DEFAULT_PREVIEW_SCALE, PreviewColorScheme, PreviewRunConfig,
+    PreviewRunMode, VideoCaptureConfig,
 };
 
 /// Theme package selected for Hydrolysis preview rendering.
@@ -33,6 +37,8 @@ pub use waterui_preview_protocol::run::{
 pub enum HydrolysisPreviewTheme {
     /// Material Design 3 package.
     Material3,
+    /// Translucent glass theme package (`hydrolysis-glass`).
+    Glass,
 }
 
 impl HydrolysisPreviewTheme {
@@ -40,7 +46,18 @@ impl HydrolysisPreviewTheme {
     /// preview runtimes are constructed with.
     const fn style(self) -> &'static str {
         match self {
-            Self::Material3 => "hydrolysis_m3::Material3::defaults()",
+            Self::Material3 => "{ let _ = color_scheme; hydrolysis_m3::Material3::defaults() }",
+            Self::Glass => {
+                "hydrolysis_glass::Glass::for_scheme(color_scheme.unwrap_or(waterui::theme::ColorScheme::Light))"
+            }
+        }
+    }
+
+    /// Cargo features passed to the generated Hydrolysis launcher crate.
+    pub(crate) fn preview_features(self, mode_feature: &'static str) -> Vec<&'static str> {
+        match self {
+            Self::Material3 => vec![mode_feature],
+            Self::Glass => vec![mode_feature, "waterui-preview-glass"],
         }
     }
 
@@ -52,53 +69,7 @@ impl HydrolysisPreviewTheme {
                 "hydrolysis-m3".to_string(),
                 None,
             )],
-        }
-    }
-}
-
-/// Interactive capture scenario for Hydrolysis preview.
-#[derive(Debug, Clone, PartialEq)]
-pub struct HydrolysisPreviewScenario {
-    /// Capture timestamps in milliseconds from scenario start.
-    captures_ms: Vec<u64>,
-    /// Input events sorted by timestamp.
-    events: Vec<HydrolysisPreviewScenarioEvent>,
-    /// Directory where captured frames are written.
-    output_dir: PathBuf,
-}
-impl HydrolysisPreviewScenario {
-    /// Capture timestamps in milliseconds from scenario start.
-    #[must_use]
-    pub fn captures_ms(&self) -> &[u64] {
-        &self.captures_ms
-    }
-
-    /// Input events sorted by timestamp.
-    #[must_use]
-    pub fn events(&self) -> &[HydrolysisPreviewScenarioEvent] {
-        &self.events
-    }
-
-    /// Directory where captured frames are written.
-    #[must_use]
-    pub fn output_dir(&self) -> &Path {
-        &self.output_dir
-    }
-}
-
-impl HydrolysisPreviewScenario {
-    /// A scenario replaying `events` and capturing at each of `captures_ms`
-    /// into `output_dir`.
-    #[must_use]
-    pub const fn new(
-        captures_ms: Vec<u64>,
-        events: Vec<HydrolysisPreviewScenarioEvent>,
-        output_dir: PathBuf,
-    ) -> Self {
-        Self {
-            captures_ms,
-            events,
-            output_dir,
+            Self::Glass => Vec::new(),
         }
     }
 }
@@ -122,9 +93,18 @@ pub struct HydrolysisPreviewRequest<'a> {
     pub width: f32,
     /// Viewport height in logical units.
     pub height: f32,
+    /// Whether the caller explicitly set `--frame` (overriding any frame size
+    /// declared on `#[preview(width = ..., height = ...)]`).
+    pub explicit_frame: bool,
     /// How long a capture waits for the content its views owe — a decoding
     /// image, a `Suspense` future — before the preview fails naming them.
     pub content_deadline: Duration,
+    /// Optional color scheme override (`None` follows the host default).
+    pub color_scheme: Option<PreviewColorScheme>,
+    /// Display scale factor applied to the captured image.
+    pub scale: f32,
+    /// Capture extended-dynamic-range HDR output (`--hdr`).
+    pub hdr: bool,
     /// `sccache` binary used for compilation caching, when available.
     pub sccache_path: Option<PathBuf>,
     /// Sink compile progress is reported to while the preview build runs cargo.
@@ -146,7 +126,7 @@ pub struct HydrolysisPreviewRequest<'a> {
 pub async fn render_preview_with_hydrolysis(
     request: HydrolysisPreviewRequest<'_>,
     output_path: &Path,
-    scenario: Option<&HydrolysisPreviewScenario>,
+    scenario: Option<&PreviewScenario>,
     kotlin_toolchain: Option<&crate::android::KotlinToolchain>,
     android: Option<crate::android::device::AndroidTarget>,
 ) -> Result<()> {
@@ -168,14 +148,19 @@ pub async fn render_preview_with_hydrolysis(
         .await;
     }
     let theme = request.theme;
-    let (project, built) = build_preview_session(&request, None).await?;
-    stage_hydrolysis_resources(
-        &project,
-        request.platform,
-        theme,
-        &built.app_symbols().await?,
-    )
-    .await?;
+    let (project, built) = build_preview_session(&request, None, false).await?;
+    let symbols = built.app_symbols().await?;
+    let (width, height) = effective_preview_frame(
+        &symbols,
+        request.source,
+        request.explicit_frame,
+        request.width,
+        request.height,
+    )?;
+    let mut request = request;
+    request.width = width;
+    request.height = height;
+    stage_hydrolysis_resources(&project, request.platform, theme, &symbols).await?;
     stage_hydrolysis_shared_runtime(&project, &built, request.platform).await?;
     run_preview_binary(
         &project,
@@ -194,18 +179,52 @@ pub async fn render_preview_with_hydrolysis(
 pub async fn test_preview_with_hydrolysis(
     request: HydrolysisPreviewRequest<'_>,
     automation_body: &str,
+    video: Option<&PreviewVideoOptions>,
 ) -> Result<String> {
     let theme = request.theme;
-    let (project, built) = build_preview_session(&request, Some(automation_body)).await?;
-    stage_hydrolysis_resources(
-        &project,
-        request.platform,
-        theme,
-        &built.app_symbols().await?,
-    )
-    .await?;
+    let (project, built) =
+        build_preview_session(&request, Some(automation_body), video.is_some()).await?;
+    let symbols = built.app_symbols().await?;
+    let (width, height) = effective_preview_frame(
+        &symbols,
+        request.source,
+        request.explicit_frame,
+        request.width,
+        request.height,
+    )?;
+    let mut request = request;
+    request.width = width;
+    request.height = height;
+    stage_hydrolysis_resources(&project, request.platform, theme, &symbols).await?;
     stage_hydrolysis_shared_runtime(&project, &built, request.platform).await?;
-    run_preview_test_binary(&project, built.executable()?, &request).await
+    run_preview_test_binary(&project, built.executable()?, &request, video).await
+}
+
+/// Ensures the generated Hydrolysis backend declares `waterui-preview-glass`
+/// before previewing with [`HydrolysisPreviewTheme::Glass`], allowing projects
+/// that depend on `hydrolysis-glass` locally while failing fast otherwise on
+/// channels or older frameworks that do not distribute it.
+pub async fn ensure_glass_theme_available(project: &Project) -> Result<()> {
+    let backend_manifest = project
+        .backend_path::<HydrolysisBackend>()
+        .join("Cargo.toml");
+    let has_glass_feature = fs::read(&backend_manifest)
+        .ok()
+        .and_then(|bytes| CargoManifest::from_slice(&bytes).ok())
+        .is_some_and(|manifest| manifest.features.contains_key("waterui-preview-glass"));
+    if has_glass_feature {
+        return Ok(());
+    }
+
+    let framework = project.resolved_framework().await?;
+    framework.require_distributable("hydrolysis-glass")?;
+    if !framework.has_scaffold("hydrolysis-glass") {
+        bail!(
+            "the selected framework does not declare `hydrolysis-glass` scaffold metadata; \
+             use `--channel dev`, `--channel nightly`, or a local WaterUI checkout"
+        );
+    }
+    bail!("the generated Hydrolysis backend manifest does not declare `waterui-preview-glass`")
 }
 
 /// Build the managed hydrolysis binary for a preview request: write the
@@ -216,10 +235,21 @@ pub async fn test_preview_with_hydrolysis(
 async fn build_preview_session(
     request: &HydrolysisPreviewRequest<'_>,
     automation_body: Option<&str>,
+    offscreen_semantic_test: bool,
 ) -> Result<(Project, BuiltTarget)> {
     let project =
         crate::hydrolysis::backend::open_ready(request.host, request.project_path).await?;
-    write_preview_bindings(&project, request.source, request.theme, automation_body).await?;
+    if request.theme == HydrolysisPreviewTheme::Glass {
+        ensure_glass_theme_available(&project).await?;
+    }
+    write_preview_bindings(
+        &project,
+        request.source,
+        request.theme,
+        automation_body,
+        offscreen_semantic_test,
+    )
+    .await?;
 
     let mut build_options = BuildOptions::default_development(TargetBackend::Hydrolysis);
     if let Some(sccache_path) = request.sccache_path.clone() {
@@ -233,35 +263,37 @@ async fn build_preview_session(
     } else {
         HYDROLYSIS_PREVIEW_FEATURE
     };
+    let features = request.theme.preview_features(feature);
     let built = build_hydrolysis_with_envs_and_features(
         &project,
         request.platform,
         build_options,
         &[],
-        &[feature],
+        &features,
+        true,
     )
     .await?;
     Ok((project, built))
 }
 
-/// Enumerate the `waterui_preview_*` exports the project crate carries.
+/// Enumerate the `#[preview]` `.wmeta` records the project crate carries.
 ///
-/// The names are read from the library artifact of a preview-mode build of
-/// the project's managed backend — `preview test --all` discovers its
-/// targets this way, and the probe compiles the same crate graph the
-/// per-target builds then reuse warm.
+/// The records are read from the `.wmeta` metadata directory of the library
+/// artifact produced by a preview-mode build of the project's managed backend
+/// — `preview test --all` discovers its targets this way, and the probe
+/// compiles the same crate graph the per-target builds then reuse warm.
 ///
 /// # Errors
 /// Returns an error when the preview build fails or its artifact cannot be
 /// parsed.
-pub async fn discover_hydrolysis_preview_exports(
+pub async fn discover_hydrolysis_previews(
     host: &crate::toolchain::Host,
     project_path: &Path,
     theme: HydrolysisPreviewTheme,
     platform: TargetPlatform,
     sccache_path: Option<PathBuf>,
     progress: Option<BuildProgress>,
-) -> Result<Vec<String>> {
+) -> Result<Vec<PreviewMeta>> {
     let request = HydrolysisPreviewRequest {
         host,
         project_path,
@@ -270,15 +302,16 @@ pub async fn discover_hydrolysis_preview_exports(
         platform,
         width: 0.0,
         height: 0.0,
+        explicit_frame: false,
         content_deadline: DEFAULT_CONTENT_DEADLINE,
+        color_scheme: None,
+        scale: DEFAULT_PREVIEW_SCALE,
+        hdr: false,
         sccache_path,
         progress,
     };
-    let (_project, built) = build_preview_session(&request, None).await?;
-    Ok(built
-        .app_symbols()
-        .await?
-        .leaves_with_prefix("waterui_preview_"))
+    let (_project, built) = build_preview_session(&request, None, false).await?;
+    built.app_symbols().await?.preview_records()
 }
 
 /// Stages the project's assets and the selected theme's fonts into the
@@ -324,6 +357,7 @@ pub async fn write_preview_bindings(
     source: PreviewSource<'_>,
     theme: HydrolysisPreviewTheme,
     automation_body: Option<&str>,
+    offscreen_semantic_test: bool,
 ) -> Result<()> {
     let file_name = if automation_body.is_some() {
         "preview_test.rs"
@@ -340,6 +374,7 @@ pub async fn write_preview_bindings(
         crate_name_ident.as_str(),
         theme.style(),
         automation_body,
+        offscreen_semantic_test,
     )
     .render()
     .wrap_err("Failed to render hydrolysis preview bindings template")?;
@@ -354,17 +389,33 @@ async fn run_preview_binary(
     binary_path: &Path,
     request: &HydrolysisPreviewRequest<'_>,
     output_path: &Path,
-    scenario: Option<&HydrolysisPreviewScenario>,
+    scenario: Option<&PreviewScenario>,
 ) -> Result<()> {
     let host = project.host();
+    let video_target = scenario
+        .and_then(PreviewScenario::video)
+        .map(|video| -> Result<_> {
+            let temp_dir = tempfile::tempdir()
+                .wrap_err("Failed to create temp dir for preview video frames")?;
+            let raw_path = temp_dir.path().join("frames.wuirf");
+            let output = absolute_output_path(host, video.output_path());
+            Ok((temp_dir, raw_path, output, video.fps()))
+        })
+        .transpose()?;
     let mode = scenario.map_or_else(
         || PreviewRunMode::Image {
             output: absolute_output_path(host, output_path),
         },
         |scenario| PreviewRunMode::Scenario {
-            output_dir: absolute_output_path(host, &scenario.output_dir),
-            captures_ms: scenario.captures_ms.clone(),
-            events: scenario.events.clone(),
+            output_dir: scenario
+                .output_dir()
+                .map(|dir| absolute_output_path(host, dir)),
+            captures_ms: scenario.captures_ms().to_vec(),
+            events: scenario.events().to_vec(),
+            video: video_target.as_ref().map(|(_, raw_path, _, fps)| {
+                VideoCaptureConfig::new(raw_path.clone(), *fps)
+                    .with_duration_ms(scenario.duration_ms())
+            }),
         },
     );
     let config = PreviewRunConfig::new(
@@ -372,7 +423,10 @@ async fn run_preview_binary(
         request.height,
         mode,
         request.content_deadline,
-    );
+    )
+    .with_optional_color_scheme(request.color_scheme)
+    .with_scale(request.scale)
+    .with_hdr(request.hdr);
     let backend_path = project.backend_path::<HydrolysisBackend>();
     let config_path = write_run_config(&backend_path, &config).await?;
     run::run_preview_binary(
@@ -390,17 +444,28 @@ async fn run_preview_binary(
             captures_ms,
             ..
         } => {
-            for capture_ms in captures_ms {
-                let frame_path = scenario_frame_path(output_dir, *capture_ms);
-                expect_nonempty_output(&frame_path, "scenario frame").await?;
+            if let Some(output_dir) = output_dir {
+                for capture_ms in captures_ms {
+                    let frame_path = scenario_frame_path(output_dir, *capture_ms);
+                    expect_nonempty_output(&frame_path, "scenario frame").await?;
+                }
             }
         }
         PreviewRunMode::Image { output } => {
             expect_nonempty_output(output, "output").await?;
         }
-        PreviewRunMode::Semantic => {
+        PreviewRunMode::Semantic { .. } => {
             unreachable!("render runs only produce images or scenarios")
         }
+    }
+
+    if let Some((_temp_dir, raw_path, video_output, _)) = video_target {
+        let video_output_for_encode = video_output.clone();
+        let _ = smol::unblock(move || {
+            encode_raw_frame_stream_to_mp4(&raw_path, &video_output_for_encode)
+        })
+        .await?;
+        expect_nonempty_output(&video_output, "preview video").await?;
     }
 
     Ok(())
@@ -410,17 +475,35 @@ async fn run_preview_test_binary(
     project: &Project,
     binary_path: &Path,
     request: &HydrolysisPreviewRequest<'_>,
+    video: Option<&PreviewVideoOptions>,
 ) -> Result<String> {
+    let host = project.host();
+    let video_target = video
+        .map(|video| -> Result<_> {
+            let temp_dir =
+                tempfile::tempdir().wrap_err("Failed to create temp dir for preview test video")?;
+            let raw_path = temp_dir.path().join("frames.wuirf");
+            let output = absolute_output_path(host, video.output_path());
+            Ok((temp_dir, raw_path, output, video.fps()))
+        })
+        .transpose()?;
     let config = PreviewRunConfig::new(
         request.width,
         request.height,
-        PreviewRunMode::Semantic,
+        PreviewRunMode::Semantic {
+            video: video_target
+                .as_ref()
+                .map(|(_, raw_path, _, fps)| VideoCaptureConfig::new(raw_path.clone(), *fps)),
+        },
         request.content_deadline,
-    );
+    )
+    .with_optional_color_scheme(request.color_scheme)
+    .with_scale(request.scale)
+    .with_hdr(request.hdr);
     let backend_path = project.backend_path::<HydrolysisBackend>();
     let config_path = write_run_config(&backend_path, &config).await?;
     let output = run::run_preview_binary(
-        project.host(),
+        host,
         &backend_path,
         binary_path,
         &config_path,
@@ -428,9 +511,79 @@ async fn run_preview_test_binary(
     )
     .await?;
 
+    if let Some((_temp_dir, raw_path, video_output, _)) = video_target {
+        let video_output_for_encode = video_output.clone();
+        let _ = smol::unblock(move || {
+            encode_raw_frame_stream_to_mp4(&raw_path, &video_output_for_encode)
+        })
+        .await?;
+        expect_nonempty_output(&video_output, "preview test video").await?;
+    }
+
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 pub fn scenario_frame_path(output_dir: &Path, capture_ms: u64) -> PathBuf {
     output_dir.join(format!("frame-{capture_ms:04}ms.png"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tempfile::tempdir;
+
+    use super::ensure_glass_theme_available;
+    use crate::hydrolysis::backend::HydrolysisBackend;
+    use crate::project::{ManagedBackends, Project};
+    use crate::toolchain::Host;
+
+    #[test]
+    fn glass_theme_available_when_generated_manifest_declares_feature() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).expect("create src dir");
+        fs::write(root.join("src/lib.rs"), "").expect("write lib.rs");
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .expect("write Cargo.toml");
+        fs::write(
+            root.join("Water.toml"),
+            "[package]\nname = \"Demo\"\nbundle_identifier = \"dev.example.demo\"\n",
+        )
+        .expect("write Water.toml");
+
+        let host = Host::current();
+        smol::block_on(async {
+            let project = Project::open(&host, root, ManagedBackends::NONE)
+                .await
+                .expect("open project");
+            let backend_manifest = project
+                .backend_path::<HydrolysisBackend>()
+                .join("Cargo.toml");
+            fs::create_dir_all(backend_manifest.parent().expect("backend dir"))
+                .expect("create backend dir");
+            fs::write(
+                &backend_manifest,
+                "[package]\nname = \"demo-hydrolysis\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\nwaterui-preview-glass = [\"dep:hydrolysis-glass\"]\n\n[dependencies]\nhydrolysis-glass = { path = \"..\", optional = true }\n",
+            )
+            .expect("write backend Cargo.toml");
+
+            ensure_glass_theme_available(&project)
+                .await
+                .expect("local glass feature must allow glass preview");
+
+            fs::write(
+                &backend_manifest,
+                "[package]\nname = \"demo-hydrolysis\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            )
+            .expect("write backend Cargo.toml without glass");
+            assert!(
+                ensure_glass_theme_available(&project).await.is_err(),
+                "missing waterui-preview-glass without scaffolded framework must fail fast"
+            );
+        });
+    }
 }

@@ -2,7 +2,7 @@
 name = "cocoa-ui"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/water-rs/waterui"
 readme = "README.md"
@@ -49,6 +49,15 @@ webview = ["dep:objc2-web-kit", "dep:objc2-security"]
 # The alert surfaces (`appkit::alert` `NSAlert`, `uikit::alert`
 # `UIAlertController`) — the `dialog` leaf's platform objects.
 dialog = ["objc2-app-kit/NSAlert", "objc2-ui-kit/UIAlertController"]
+# In-process Core Animation render-server layer capture (`CARenderServer*` /
+# `CAContext`) for windowless glass and backdrop rendering on macOS and Mac
+# Catalyst. Strictly opt-in and forwarded only by `cocoa-ui/native-test` and
+# `waterui-apple/preview` — never in default or production features.
+render-server-capture = [
+    "dep:half",
+    "objc2-io-surface/IOSurfaceTypes",
+    "objc2-io-surface/libc",
+]
 # Harness-only reach for `tests/native`: compiles the doc(hidden)
 # test-support entry points that touch implementation-private surfaces
 # (`accessory_overlay_window_for_test`), the harnesses' shared
@@ -56,9 +65,28 @@ dialog = ["objc2-app-kit/NSAlert", "objc2-ui-kit/UIAlertController"]
 # power assertion's `IOKit` edge on macOS and, on iOS, the
 # `uikit::native_test` application the `native_app` harnesses run their
 # cases in — never part of a production build.
-native-test = ["dep:libtest-mimic", "dep:objc2-io-kit"]
+native-test = [
+    "dep:libtest-mimic",
+    "dep:objc2-io-kit",
+    "render-server-capture",
+]
+
+# The `NativeLog` `tracing` writer (`log` module): `tracing` records into the
+# unified log under the caller's subsystem. Opt-in so a consumer without a
+# `tracing` subscriber links no `tracing-subscriber`.
+tracing = ["dep:tracing-subscriber"]
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+# The spring and curve definition `core_animation::Timing` plays, the one
+# WaterUI core and the Cherenkov engine evaluate.
+waterui-easing.workspace = true
+# Frame-rate votes and display clamping shared with core and Cherenkov.
+waterui-frame-rate.workspace = true
+# Reports a broken contract: a panic in a debug build, an error log in a
+# release build.
+waterui-contract.workspace = true
+# The typed errors of the mesh pass's Metal refusals.
+thiserror.workspace = true
 block2 = "0.6"
 dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2", "block2"] }
 libc = "0.2"
@@ -73,6 +101,9 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
     "CFLocale",
     "CFRunLoop",
     "CFURL",
+    "CFAttributedString",
+    "CFDictionary",
+    "CFNumber",
     "block2",
 ] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = [
@@ -86,11 +117,19 @@ objc2-core-graphics = { version = "0.3", default-features = false, features = [
     "CGContext",
     "CGDataProvider",
     "CGImage",
+    "block2",
 ] }
 objc2-core-text = { version = "0.3", default-features = false, features = [
     "std",
     "CTFont",
+    "CTFontDescriptor",
     "CTFontManager",
+    "CTFrame",
+    "CTFramesetter",
+    "CTLine",
+    "CTStringAttributes",
+    "CTRun",
+    "objc2-core-graphics",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "std",
@@ -164,6 +203,16 @@ objc2-web-kit = { version = "0.3", default-features = false, features = [
     "WKWebsiteDataStore",
     "WKWindowFeatures",
 ], optional = true }
+# Decodes half-float (`RGBA16F`) `IOSurface` pixels read back from the opt-in
+# `render-server-capture` HDR path.
+half = { version = "2.7", default-features = false, optional = true }
+# The canvas mesh gradient pass paints into IOSurfaces that layers show as
+# their contents.
+objc2-io-surface = { version = "0.3", default-features = false, features = [
+    "std",
+    "IOSurfaceRef",
+    "objc2-core-foundation",
+] }
 objc2-metal = { version = "0.3", default-features = false, features = [
     "std",
     "MTLCommandBuffer",
@@ -258,17 +307,27 @@ kurbo = { version = "0.13" }
 # source into its target's colour with — the filter working space's own
 # definition, so the two cannot drift apart.
 filtrate-core = { workspace = true }
-wgpu = { version = "30.0.1", default-features = false }
-wgpu-hal = { version = "30.0.1", default-features = false, features = [
+wgpu = { version = "30.0.2", default-features = false }
+wgpu-hal = { version = "30.0.2", default-features = false, features = [
     "metal",
 ] }
 # `os_log` is a family of C macros; this crate compiles the one-line wrapper
 # that forwards a preformatted `%{public}s` message through them.
 oslog = { version = "0.2", default-features = false }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"], optional = true }
 
 [dev-dependencies]
 libtest-mimic = "0.8"
+
+# The scroll-phase cases synthesize a wheel event with gesture and momentum
+# phases through `CGEventCreateScrollWheelEvent2` → `+[NSEvent eventWithCGEvent:]`.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "std",
+    "CGEvent",
+    "CGEventTypes",
+] }
 
 # The `native` suite (tests/native/main.rs) holds the cases that touch real
 # `AppKit`/`UIKit` objects. `harness = false` makes `main` the process's real
@@ -314,6 +373,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSApplication",
     "NSAccessibility",
     "NSAccessibilityConstants",
+    "NSAccessibilityCustomAction",
     "NSAccessibilityElement",
     "NSAccessibilityProtocols",
     "NSActionCell",
@@ -447,6 +507,7 @@ objc2-ui-kit = { version = "0.3", default-features = false, features = [
     # iPad idiom.
     "UIDevice",
     "UIControl",
+    "UIToolTipInteraction",
     "UIButton",
     "UISwitch",
     "NSLayoutAnchor",
@@ -458,6 +519,7 @@ objc2-ui-kit = { version = "0.3", default-features = false, features = [
     "UIInterface",
     "UIResponder",
     "UIScene",
+    "UISceneSizeRestrictions",
     "UISceneDefinitions",
     "UIScrollView",
     "UISceneOptions",
@@ -524,6 +586,8 @@ objc2-ui-kit = { version = "0.3", default-features = false, features = [
     "UIListContentConfiguration",
     "NSIndexPath_UIKitAdditions",
     "UIPickerView",
+    "UIPageControl",
+    "UIPageViewController",
     "UIColorWell",
     "UIBarCommon",
     "UICommand",
@@ -555,6 +619,7 @@ objc2-ui-kit = { version = "0.3", default-features = false, features = [
     "UIContextMenuConfiguration",
     "UIContextMenuInteraction",
     "UIPresentationController",
+    "UISheetPresentationController",
     "UIBackgroundConfiguration",
     "UIPopoverPresentationController",
     "UIPopoverSupport",
@@ -604,6 +669,7 @@ objc2-ui-kit = { version = "0.3", default-features = false, features = [
     "UIKey",
     "UITouch",
     "UITextInput",
+    "UIPasteboard",
     "objc2-quartz-core",
     "objc2-core-graphics",
     "block2",

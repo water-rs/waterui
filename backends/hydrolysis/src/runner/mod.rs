@@ -2,45 +2,47 @@
 //! frame-driving core.
 //!
 //! - [`window`]: `FrameMode`/`RuntimeWindow` frame pump shared by all loops
+//! - [`desktop`]: shared desktop window management (mount, popups, focus, close, termination)
 //! - [`headless`]: pump-based runtime for tests and offscreen rendering
 //! - [`winit_runner`] / [`web_runner`]: desktop and browser event loops
 //! - [`fonts`]: resource font registration and CJK fallbacks
 //! - [`diagnostics`]: opt-in frame timing reports
 
-#[cfg(all(feature = "accessibility", hydrolysis_gpu_painter))]
+#[cfg(all(feature = "accessibility", hydrolysis_cherenkov))]
 use accesskit::{
     ActionRequest as AccessibilityActionRequest, TreeUpdate as AccessibilityTreeUpdate,
 };
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_cherenkov)]
 use executor_core::try_init_local_executor;
 use nami::Signal as _;
-#[cfg(not(target_arch = "wasm32"))]
 use std::cell::Cell;
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_cherenkov)]
 use std::collections::VecDeque;
 use std::time::Duration;
 use std::{cell::RefCell, rc::Rc};
 #[cfg(hydrolysis_run)]
-use waterui::app::App;
+use waterui_backend_core::app::{App, AppMenuBar};
+use waterui_backend_core::app::{WindowSink, Windows};
+use waterui_backend_core::window::WindowParts;
 #[cfg(all(
     not(target_arch = "wasm32"),
-    not(hydrolysis_winit),
+    not(hydrolysis_desktop_host),
+    not(hydrolysis_uikit),
     not(target_os = "android")
 ))]
-use waterui::app::AppParts;
-use waterui::component::table::TableConfig;
-use waterui::window::Window;
-use waterui::window::WindowManager;
-#[cfg(hydrolysis_gpu_painter)]
-use waterui_core::AnyView;
+use waterui_backend_core::window::WindowState;
 use waterui_core::Environment;
-use waterui_core::Native;
 use waterui_core::Retain;
-#[cfg(hydrolysis_gpu_painter)]
-use waterui_core::handler::AnyViewBuilder;
-use waterui_core::key::KeyPress;
-use waterui_core::view::Hook;
-#[cfg(hydrolysis_gpu_painter)]
+use waterui_core::handler::ViewBuilder;
+use waterui_interaction::key::KeyPress;
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(hydrolysis_desktop_host),
+    not(hydrolysis_uikit),
+    not(target_os = "android")
+))]
+use waterui_structural_transition::ReduceMotion;
+#[cfg(hydrolysis_cherenkov)]
 use waterui_text::FontCollection;
 
 // The JNI host exists only where a painter does: a painter-less Android
@@ -59,13 +61,15 @@ pub mod android_accessibility;
 /// JNI bridge and on host for the Kotlin-agreement test; dead elsewhere.
 #[cfg(any(target_os = "android", all(test, not(target_arch = "wasm32"))))]
 pub mod android_methods;
+/// The Apple hosts built on `cocoa-ui` views: `AppKit` on macOS and `UIKit` on
+/// iOS/iPadOS.
+#[cfg(hydrolysis_apple)]
+mod apple;
+/// The Linux Wayland/X11 desktop host.
+#[cfg(hydrolysis_linux)]
+pub mod linux;
 // Bare wasm has no window pump to drive these modules' diagnostics
 // and menu-bar plumbing.
-/// The Android UI-thread executor and its `eventfd` wake — compiled on
-/// Android for the JNI bridge and, because `eventfd` is Linux-only, on a
-/// Linux host for the fd tests; dead elsewhere.
-#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
-pub mod android_executor;
 /// The insets-region metrics the Android session's `set_metrics`
 /// change-detects on — compiled on Android for the session and on host
 /// for its tests; dead elsewhere.
@@ -73,133 +77,178 @@ pub mod android_executor;
 pub mod android_metrics;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod content_tests;
+#[cfg(any(
+    hydrolysis_desktop_host,
+    all(test, not(target_arch = "wasm32"), hydrolysis_cherenkov)
+))]
+mod desktop;
 #[cfg_attr(all(target_arch = "wasm32", not(feature = "web")), allow(dead_code))]
 #[cfg_attr(
     hydrolysis_hwui,
     expect(dead_code, reason = "the GPU pump is the sole diagnostics consumer")
 )]
 mod diagnostics;
-/// The `InputConnection` protocol state machine — compiled on Android for the
-/// JNI bridge and on host for its tests; dead elsewhere.
-#[cfg(any(target_os = "android", all(test, not(target_arch = "wasm32"))))]
+/// The platform range-editing protocol state machine (UTF-16 ranges,
+/// composition, selection) — compiled where a host speaks it and on host for
+/// its tests; dead elsewhere.
+#[cfg(any(hydrolysis_range_editing, all(test, not(target_arch = "wasm32"))))]
+#[cfg(any(feature = "text-field", feature = "secure-field"))]
 pub mod editing;
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_cherenkov)]
 mod executor;
-#[cfg(all(not(target_arch = "wasm32"), hydrolysis_gpu_painter))]
+#[cfg(all(not(target_arch = "wasm32"), hydrolysis_cherenkov))]
 mod headless;
+/// The host UI-thread executor and its wake — compiled where a platform
+/// schedules the frames (Android, Apple) and, because `eventfd` is
+/// Linux-only, on a Linux host for the fd tests; dead elsewhere.
+#[cfg(any(hydrolysis_frame_transaction, all(test, target_os = "linux")))]
+pub mod host_executor;
 pub mod ime;
 #[cfg_attr(all(target_arch = "wasm32", not(feature = "web")), allow(dead_code))]
+#[cfg(feature = "menu")]
 pub mod menu_bar;
-#[cfg(hydrolysis_winit)]
-pub mod placement;
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_cherenkov)]
 mod semantic;
 /// The windowed runner's SIGINT/SIGTERM/SIGHUP contract on Unix — compiled
-/// where the winit runner needs it, and in test builds for its child-process
-/// suite, which runs without the `winit` feature.
-#[cfg(all(unix, not(target_os = "android"), any(hydrolysis_winit, test)))]
+/// where a desktop host needs it, and in test builds for its child-process
+/// suite.
+#[cfg(all(unix, not(target_os = "android"), any(hydrolysis_desktop_host, test)))]
 mod termination;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
-#[cfg(all(target_arch = "wasm32", feature = "web"))]
+/// The web DOM accessibility mirror and its retained AccessKit tree state —
+/// compiled on `wasm32` with `web` for the browser bridge and on host for its
+/// unit tests; dead elsewhere.
+#[cfg(all(
+    feature = "accessibility",
+    any(
+        all(target_arch = "wasm32", feature = "web"),
+        all(test, not(target_arch = "wasm32"))
+    )
+))]
 mod web_accessibility;
 #[cfg(all(target_arch = "wasm32", feature = "web"))]
 mod web_runner;
 // Bare wasm compiles the module for its profile types (the semantic runtime
 // uses them everywhere) but has no window pump to call the rest.
 // `pub` within the private `runner` module: the platform surfaces name
-// `GpuSurfaceFrame` from outside `runner`.
+// `PaintedFrame` from outside `runner`.
 #[cfg_attr(all(target_arch = "wasm32", not(feature = "web")), allow(dead_code))]
 pub mod window;
-#[cfg(hydrolysis_winit)]
-mod winit_runner;
-#[cfg(hydrolysis_wayland_platform)]
-mod x11_state_watch;
+#[cfg(hydrolysis_win32)]
+mod windows;
 
 use diagnostics::{RenderDiagnostics, RenderDiagnosticsConfig};
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_cherenkov)]
 use diagnostics::{RenderPhaseSample, elapsed_or_zero};
-#[cfg(all(not(target_arch = "wasm32"), hydrolysis_gpu_painter))]
+#[cfg(all(not(target_arch = "wasm32"), hydrolysis_cherenkov))]
 use executor::{DrainExecutorOnDrop, HeadlessMainThreadExecutor};
-#[cfg(all(not(target_arch = "wasm32"), hydrolysis_gpu_painter))]
-pub use headless::{HeadlessPumpResult, HeadlessRuntime};
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(all(not(target_arch = "wasm32"), hydrolysis_cherenkov))]
+pub use headless::{HeadlessPumpResult, HeadlessRuntime, PreparedHeadlessState};
+#[cfg(hydrolysis_cherenkov)]
 pub use semantic::{SemanticPumpResult, SemanticRuntime};
 // Bare wasm has no window model until `web` compiles the browser runner.
 #[cfg(all(
     any(not(target_arch = "wasm32"), feature = "web"),
-    hydrolysis_gpu_painter
+    hydrolysis_cherenkov
 ))]
 use window::RuntimeWindow;
 #[cfg(all(
     any(not(target_arch = "wasm32"), feature = "web"),
-    hydrolysis_gpu_painter
+    hydrolysis_cherenkov
 ))]
 use window::{advance_runtime, handle_input_events};
-// One frame's entry is shared by the winit pump, the headless `run`, the
-// `#[cfg(test)]` suite, and the browser runner; the Android host reaches it
-// through `window::` itself, so it stays out of this re-export.
+// One frame's entry is shared by the headless `run`, the `#[cfg(test)]` suite,
+// and the browser runner; the platform-transaction hosts reach it through
+// `window::` itself, so it stays out of this re-export.
 #[cfg(any(
-    hydrolysis_winit,
     all(test, not(target_arch = "wasm32")),
-    all(not(target_arch = "wasm32"), not(target_os = "android")),
+    all(
+        not(target_arch = "wasm32"),
+        not(hydrolysis_desktop_host),
+        not(hydrolysis_uikit),
+        not(target_os = "android")
+    ),
     all(target_arch = "wasm32", feature = "web")
 ))]
-use window::render_window;
+use window::{WindowFrame, render_window};
 // Only the native headless/capture paths read frames back; the browser surface presents directly.
-#[cfg(all(not(target_arch = "wasm32"), hydrolysis_gpu_painter))]
+#[cfg(all(not(target_arch = "wasm32"), hydrolysis_cherenkov))]
 use window::{FrameReader, render_window_with_capture};
-// `runtime_window_origin` is reached by the winit runner and by headless's
+// `runtime_window_origin` is reached by desktop runners and by headless's
 // accessibility-action path.
 #[cfg(any(
-    hydrolysis_winit,
+    hydrolysis_desktop_host,
+    all(test, not(target_arch = "wasm32"), hydrolysis_cherenkov),
     all(
         not(target_arch = "wasm32"),
         feature = "accessibility",
-        hydrolysis_gpu_painter
+        hydrolysis_cherenkov
     )
 ))]
+#[cfg(any(feature = "menu", feature = "color-picker"))]
 use window::runtime_window_origin;
-// The winit runner pumps events and window semantics through these.
-#[cfg(hydrolysis_winit)]
+// Desktop runners pump events and window semantics through these.
+#[cfg(any(
+    hydrolysis_desktop_host,
+    all(test, not(target_arch = "wasm32"), hydrolysis_cherenkov)
+))]
 use window::handle_input_events_with;
-#[cfg(any(test, all(not(target_arch = "wasm32"), hydrolysis_winit)))]
+#[cfg(any(test, all(not(target_arch = "wasm32"), hydrolysis_desktop_host)))]
 use window::pump_window_semantics;
 // Names the `#[cfg(test)]` suite pulls through `super::`; kept out of the
 // unconditional import so non-test builds report no unused names.
 #[cfg(all(test, any(not(target_arch = "wasm32"), feature = "web")))]
 use window::{
-    FrameMode, acquire_surface_frame, axes_whose_limits_changed, clamp_window_size,
-    reports_ui_idle, schedule_animation_update, schedule_redraw_or_refresh,
-    surface_error_requires_reconfigure,
+    FrameMode, axes_whose_limits_changed, clamp_window_size, reports_ui_idle,
+    schedule_animation_update, schedule_redraw_or_refresh,
 };
+#[cfg(all(
+    test,
+    hydrolysis_gpu_painter,
+    any(not(target_arch = "wasm32"), feature = "web")
+))]
+use window::{acquire_surface_frame, surface_error_requires_reconfigure};
 // Frame and tree profiles are published to the inspector endpoint, which exists
-// only where `waterui::inspector` does.
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg(hydrolysis_gpu_painter)]
+// only where `waterui::inspector` and the `inspector` feature are enabled.
+#[cfg(all(hydrolysis_inspector, hydrolysis_cherenkov))]
 mod inspector;
 
-#[cfg(all(not(target_arch = "wasm32"), hydrolysis_gpu_painter))]
-pub use window::HeadlessSnapshot;
-#[cfg(hydrolysis_winit)]
+#[cfg(any(
+    hydrolysis_appkit,
+    hydrolysis_win32,
+    all(test, hydrolysis_desktop_host)
+))]
 pub use window::window_requires_transparency;
 pub use window::{FrameCounters, FramePhases, FrameProfile};
+#[cfg(all(not(target_arch = "wasm32"), hydrolysis_cherenkov))]
+pub use window::{HeadlessHdrSnapshot, HeadlessSnapshot};
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(hydrolysis_desktop_host),
+    not(hydrolysis_uikit),
+    not(target_os = "android")
+))]
+use waterui_core::contract_violation;
 
 use crate::env::{parse_bool_env, parse_optional_positive_u64_env, parse_positive_u64_env};
 use crate::platform::{InputEvent, KeyState, PlatformWindow};
-#[cfg(all(not(target_arch = "wasm32"), hydrolysis_gpu_painter))]
-use crate::platform::{OffscreenGpuContext, OffscreenWindow};
+#[cfg(all(not(target_arch = "wasm32"), hydrolysis_cherenkov))]
+use crate::platform::{OffscreenPainter, OffscreenWindow};
 #[cfg(all(not(target_arch = "wasm32"), hydrolysis_gpu_painter))]
 use crate::readback::readback_surface_texture_rgba8;
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_cherenkov)]
 use crate::renderer::FontFamilyResolution;
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(all(hydrolysis_cherenkov, feature = "menu"))]
 use crate::renderer::HydrolysisTextContextMenuMode;
-use crate::renderer::{
-    HydrolysisRenderer, HydrolysisWindowOrigin, KeyDelivery, KeyPressOutcome, SemanticCore,
-};
-use crate::renderer::{MenuShortcutRegistry, PopupWindowManager};
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(any(feature = "menu", feature = "color-picker"))]
+use crate::renderer::HydrolysisWindowOrigin;
+use crate::renderer::MenuShortcutRegistry;
+#[cfg(any(feature = "menu", feature = "color-picker"))]
+use crate::renderer::PopupWindowManager;
+use crate::renderer::{HydrolysisRenderer, KeyDelivery, KeyPressOutcome, SemanticCore};
+#[cfg(hydrolysis_cherenkov)]
 use crate::text::ParleyEngine;
 use crate::time::Instant;
 
@@ -237,26 +286,26 @@ use crate::time::Instant;
 /// `env` must carry the installed theme — colour scheme and colour slots —
 /// the resolved background reads; every runner installs it before mounting
 /// a window.
-fn subscribe_window_declaration_signals<E: crate::text::TextEngine>(
-    window: &Window,
+fn subscribe_window_declaration_signals<E: crate::text::TextEngine, C, T>(
+    window: &WindowParts<C, T>,
     env: &Environment,
     core: &SemanticCore<E>,
 ) -> Vec<Retain> {
     let mut watches = vec![
-        core.refresh_watch(&window.title),
-        core.refresh_watch(&window.frame),
-        core.refresh_watch(&window.state),
-        core.refresh_watch(&window.style),
+        core.refresh_watch(window.title()),
+        core.refresh_watch(window.frame()),
+        core.refresh_watch(window.state()),
+        core.refresh_watch(window.style()),
         core.refresh_watch(&window.resolved_background(env)),
-        core.refresh_watch(&waterui::theme::current_color_scheme(env)),
-        core.refresh_watch(&window.level),
-        core.refresh_watch(&window.attention),
-        core.refresh_watch(&window.icon),
+        core.refresh_watch(&waterui_controls::theme::current_color_scheme(env)),
+        core.refresh_watch(window.level()),
+        core.refresh_watch(window.attention()),
+        core.refresh_watch(window.icon()),
     ];
     for signal in [
-        &window.resize_increments,
-        &window.min_size,
-        &window.max_size,
+        window.resize_increments(),
+        window.min_size(),
+        window.max_size(),
     ]
     .into_iter()
     .flatten()
@@ -266,19 +315,25 @@ fn subscribe_window_declaration_signals<E: crate::text::TextEngine>(
     watches
 }
 
-/// The global executor every runner installs before anything can spawn.
-fn init_global_executor() {
-    let _ = executor_core::try_init_global_executor(native_executor::NativeExecutor::new());
+/// The global executor and main-thread context every runner installs before
+/// anything can spawn.
+fn init_global_executor() -> waterui_backend_core::task::MainThreadContextGuard {
+    waterui_backend_core::task::init_main_thread_runtime()
 }
 
-/// Installs the global executor and prepares inspection.
+/// Installs the global executor, enters the main-thread runtime context, and
+/// prepares inspection.
 ///
-/// A browser page has no transport for the inspector endpoint, so the wasm
-/// runner installs the executor alone.
-#[cfg(not(target_arch = "wasm32"))]
-fn init_main_thread_executors() -> Option<waterui::inspector::InspectorRuntime> {
-    init_global_executor();
-    waterui::inspector::maybe_init_from_env("hydrolysis")
+/// Only compiled when `hydrolysis/inspector` is enabled off wasm32; otherwise
+/// runners call [`init_global_executor`] alone.
+#[cfg(hydrolysis_inspector)]
+fn init_main_thread_executors() -> (
+    waterui_backend_core::task::MainThreadContextGuard,
+    Option<waterui_backend_core::inspector::InspectorRuntime>,
+) {
+    let main_thread_context = init_global_executor();
+    let inspector = waterui_backend_core::inspector::maybe_init_from_env("hydrolysis");
+    (main_thread_context, inspector)
 }
 
 /// Physical pixels per logical pixel for offscreen rendering, from
@@ -289,7 +344,8 @@ fn init_main_thread_executors() -> Option<waterui::inspector::InspectorRuntime> 
 /// logical pixel looks soft. Defaults to 2.
 #[cfg(all(
     not(target_arch = "wasm32"),
-    not(hydrolysis_winit),
+    not(hydrolysis_desktop_host),
+    not(hydrolysis_uikit),
     not(target_os = "android")
 ))]
 fn offscreen_scale_factor() -> f64 {
@@ -299,65 +355,146 @@ fn offscreen_scale_factor() -> f64 {
     let Some(raw) = std::env::var_os(VARIABLE) else {
         return DEFAULT;
     };
-    let raw = raw
-        .to_str()
-        .unwrap_or_else(|| panic!("{VARIABLE} must be valid UTF-8"));
-    let parsed: f64 = raw
-        .parse()
-        .unwrap_or_else(|error| panic!("{VARIABLE} must be a number, got {raw:?}: {error}"));
-    assert!(
-        parsed.is_finite() && parsed > 0.0,
-        "{VARIABLE} must be finite and positive, got {parsed}"
-    );
+    let Some(raw) = raw.to_str() else {
+        contract_violation!("{VARIABLE} must be valid UTF-8; the scale stays {DEFAULT}");
+        return DEFAULT;
+    };
+    let parsed = match raw.parse::<f64>() {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            contract_violation!(
+                "{VARIABLE} must be a number, got {raw:?}: {error}; the scale stays {DEFAULT}"
+            );
+            return DEFAULT;
+        }
+    };
+    if !(parsed.is_finite() && parsed > 0.0) {
+        contract_violation!(
+            "{VARIABLE} must be finite and positive, got {parsed}; the scale stays {DEFAULT}"
+        );
+        return DEFAULT;
+    }
     parsed
 }
 
-/// Hooks for the platform services this renderer itself provides.
-///
-/// The self-drawn realizations of semantic components — the GPU video player,
-/// the vector map — are not among them: which realization draws a component is
-/// the application's choice, installed by `waterui::app::App` from the
-/// `video-gpu` / `map-gpu` features. What this renderer installs are the
-/// platform's own primitives it bridges: the system web view on macOS and the
-/// `<video>` element on the web.
-fn install_native_component_hooks(env: &mut Environment) {
+/// The environment services this renderer provides: the localization catalog.
+#[cfg(any(test, hydrolysis_platform_services))]
+fn install_platform_services(env: &mut Environment) {
+    #[cfg(any(test, hydrolysis_localization))]
     crate::localization::install(env);
-    // The only web engine this backend knows about is the platform's own: a
-    // browser engine an application links installs its realization itself.
-    #[cfg(hydrolysis_system_webview)]
-    crate::widgets::platform::webview::install_controller(env);
-    // The page's own `<video>` element is the web's native player.
-    #[cfg(all(target_arch = "wasm32", feature = "web", feature = "video"))]
-    crate::widgets::platform::video::install(env);
-    env.insert(Hook::new(|_env: &Environment, config: TableConfig| {
-        Native::new(config)
-    }));
 }
 
-fn install_headless_window_managers<E: crate::text::TextEngine>(
-    env: &mut Environment,
-    pending_windows: Rc<RefCell<Vec<Window>>>,
-) {
-    env.insert(WindowManager::new({
-        let pending_windows = Rc::clone(&pending_windows);
-        move |window| {
-            pending_windows.borrow_mut().push(window);
-        }
-    }));
-    env.insert(PopupWindowManager::new(move |window| {
+fn queue_window_opener<E: crate::text::TextEngine>(
+    pending_windows: &Rc<RefCell<Vec<window::RootWindow<E>>>>,
+) -> Rc<dyn Fn(window::RootWindow<E>)> {
+    let pending_windows = Rc::clone(pending_windows);
+    Rc::new(move |window| {
         pending_windows.borrow_mut().push(window);
-    }));
+    })
+}
+
+fn install_core_window_openers<E: crate::text::TextEngine>(
+    core: &mut SemanticCore<E>,
+    opener: Rc<dyn Fn(window::RootWindow<E>)>,
+) {
+    #[cfg(any(feature = "menu", feature = "color-picker"))]
+    core.set_popup_window_manager(PopupWindowManager::from_opener(opener));
+    #[cfg(not(any(feature = "menu", feature = "color-picker")))]
+    let _ = (core, opener);
+}
+
+#[cfg(feature = "accessibility")]
+pub fn install_accessibility_announcer(
+    env: &mut Environment,
+    record_history: bool,
+    is_active: Option<Rc<dyn Fn() -> bool>>,
+) -> crate::renderer::accessibility::AccessibilityAnnouncementChannel {
+    if let Some(existing) = env
+        .get::<crate::renderer::accessibility::AccessibilityAnnouncementChannel>()
+        .cloned()
+    {
+        return existing;
+    }
+    let channel =
+        crate::renderer::accessibility::AccessibilityAnnouncementChannel::new(record_history, None);
+    env.insert(channel.clone());
+    if waterui_accessibility::AccessibilityAnnouncer::from_env(env).is_none() {
+        env.install(channel.announcer(is_active));
+    }
+    channel
+}
+
+fn install_window_registries<E: crate::text::TextEngine>(env: &mut Environment) {
+    let _ = env.get_or_insert_with::<crate::renderer::WindowIdentities, _>(
+        crate::renderer::WindowIdentities::default,
+    );
+    #[cfg(feature = "accessibility")]
+    let _ = install_accessibility_announcer(env, false, None);
     let _ = env.get_or_insert_with::<MenuShortcutRegistry<E>, _>(MenuShortcutRegistry::default);
 }
+
+/// The exit status of an app that cannot start because the host has no GPU
+/// Hydrolysis can render on.
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+const GPU_UNAVAILABLE_EXIT_CODE: i32 = 1;
+
+/// Ends a native app whose host has no GPU Hydrolysis can render on — no
+/// usable device or engine (or, for an offscreen host on the CPU painter, a
+/// CPU engine that cannot start), or a first window whose surface failed for
+/// good before it ever presented: the app cannot show anything, so the error is
+/// logged and the process exits with a failure status instead of running
+/// without a window.
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+fn exit_without_gpu(error: impl core::error::Error + Send + Sync + 'static) -> ! {
+    tracing::error!(
+        "{:#}; the app does not start",
+        waterui_core::Error::from(error)
+    );
+    std::process::exit(GPU_UNAVAILABLE_EXIT_CODE)
+}
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(hydrolysis_desktop_host),
+    not(hydrolysis_uikit),
+    not(target_os = "android")
+))]
+use self::headless::HeadlessSurface;
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(hydrolysis_desktop_host),
+    not(hydrolysis_uikit),
+    not(target_os = "android")
+))]
+use crate::platform::HeadlessColorFormat;
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(hydrolysis_desktop_host),
+    not(hydrolysis_uikit),
+    not(target_os = "android")
+))]
+use waterui_backend_core::{
+    install_application_resources,
+    task::{RefreshRate, RuntimeProbe, monitored_local_executor_with_probes as monitored_local},
+};
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(hydrolysis_desktop_host),
+    not(hydrolysis_uikit),
+    not(target_os = "android")
+))]
+use waterui_controls::theme::ColorScheme;
 
 // The headless offscreen `run` never exists on Android: `hydrolysis::run`
 // must not silently dispatch an app to the one-shot offscreen pump there.
 // The Android host's entry point is `runner::android` — a missing `run` is a
 // compile error naming the real boundary, which is the plan's "no accidental
-// Android-to-headless dispatch" made mechanical.
+// Android-to-headless dispatch" made mechanical. The same holds on iOS, whose
+// entry point is the `UIKit` host.
 #[cfg(all(
     not(target_arch = "wasm32"),
-    not(hydrolysis_winit),
+    not(hydrolysis_desktop_host),
+    not(hydrolysis_uikit),
     not(target_os = "android")
 ))]
 /// Runs `app` once offscreen and returns — the headless one-shot `run` that
@@ -367,15 +504,31 @@ fn install_headless_window_managers<E: crate::text::TextEngine>(
 /// installed before it runs, so events the application emits while building
 /// its `App` reach the log (water-rs/waterui#2513).
 ///
+/// When the host has no GPU Hydrolysis can render on, the error is logged and
+/// the process exits with a failure status.
+///
 /// # Panics
 /// Panics when the seeded environment lost its `MenuShortcutRegistry`.
-pub fn run(app: impl FnOnce(Environment) -> App, env: Environment, style: impl crate::Style) {
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "public runner signature owns the caller Environment uniformly across all hosts"
+)]
+pub fn run<W: Windows, M: AppMenuBar>(
+    app: impl FnOnce(Environment) -> App<W, M>,
+    caller_env: Environment,
+    style: impl crate::Style,
+) {
     init_tracing();
-    let inspector = init_main_thread_executors();
-    let app = app(env);
+    #[cfg(hydrolysis_inspector)]
+    let (_main_thread_context, inspector) = init_main_thread_executors();
+    #[cfg(not(hydrolysis_inspector))]
+    let _main_thread_context = init_global_executor();
+    #[cfg(hydrolysis_inspector)]
     let inspector_probe = inspector
         .as_ref()
-        .map(waterui::inspector::InspectorRuntime::runtime_probe);
+        .map(|inspector| inspector.task_probe() as std::sync::Arc<dyn RuntimeProbe>);
+    #[cfg(not(hydrolysis_inspector))]
+    let inspector_probe: Option<std::sync::Arc<dyn RuntimeProbe>> = None;
     // This path renders each window once offscreen and returns; it owns no event
     // loop, so it supplies the headless executor rather than a platform one.
     // Keep a handle on the executor: the render loop below has to drive it, or
@@ -388,43 +541,52 @@ pub fn run(app: impl FnOnce(Environment) -> App, env: Environment, style: impl c
     let _executor_teardown = executor::DrainExecutorOnDrop::new(local_executor.clone());
     // This host paces frames itself rather than vsyncing against a panel, so
     // the executor budgets at the headless rate.
-    let _ = try_init_local_executor(waterui::task::monitored_local_executor_with_probes(
+    let _ = try_init_local_executor(monitored_local(
         local_executor.clone(),
-        waterui::task::RefreshRate::HEADLESS,
+        RefreshRate::HEADLESS,
         inspector_probe,
     ));
 
     // Locale changes reach views through a mailbox, whose pump needs the
     // executor installed just above.
     waterui_locale::start_system_locale_listener();
+
+    let mut host_env = Environment::new();
+    #[cfg(hydrolysis_inspector)]
+    waterui_backend_core::inspector::install(&mut host_env, inspector);
+    #[cfg(any(test, hydrolysis_platform_services))]
+    install_platform_services(&mut host_env);
+    install_window_registries::<crate::text::ParleyEngine>(&mut host_env);
+    #[cfg(feature = "menu")]
+    host_env.insert(HydrolysisTextContextMenuMode::Overlay);
+    // A headless host has no platform appearance: the scheme is Light
+    // unless the application installs its own.
+    host_env.insert(ReduceMotion::default());
+    let mut env = crate::theme::assemble_app_environment(
+        host_env,
+        &caller_env,
+        Some(&style),
+        ColorScheme::Light,
+    );
+    install_application_resources(&mut env);
+
     // This host renders each window once and returns, so no window's closing
     // ends it and the last-window policy has nothing to decide. Its lifetime
     // is the pump's, not the app's, so the termination machine is never
     // started.
-    let AppParts {
-        windows,
-        menu_bar,
-        env,
-        last_window: _,
-        termination: _,
-    } = app.into_parts();
-    let mut env = env.extending(waterui_graphics::scene_view::SceneViewMergeToParent);
-    waterui_core::install_application_resources(&mut env);
-    waterui::inspector::install(&mut env, inspector);
+    let (windows, mut parts) = app(env).into_parts().take_windows();
+    let mut env = parts.take_env();
+    install_application_resources(&mut env);
     let pending_window_queue = Rc::new(RefCell::new(Vec::new()));
     let render_diagnostics_config = RenderDiagnosticsConfig::from_env();
-    install_native_component_hooks(&mut env);
-    install_headless_window_managers::<crate::text::ParleyEngine>(
-        &mut env,
-        Rc::clone(&pending_window_queue),
-    );
     // App-level menu bar: arms its chords on the shared registry. The
     // headless host renders no chrome, so there is no surface to draw.
-    menu_bar::register_menu_bar::<crate::text::ParleyEngine>(&menu_bar, &env);
-    env.insert(HydrolysisTextContextMenuMode::Overlay);
-    // A headless host has no platform appearance: the scheme is Light
-    // unless the application installs its own.
-    crate::theme::install_theme_tokens(&mut env, Some(&style), waterui::theme::ColorScheme::Light);
+    #[cfg(feature = "menu")]
+    if M::HAS_DECLARED
+        && let Some(menu_bar) = parts.menu_bar().declared()
+    {
+        menu_bar::register_menu_bar::<crate::text::ParleyEngine>(menu_bar, &env);
+    }
     let theme: Rc<dyn crate::theme::WidgetTheme> = Rc::new(style);
     // The application's fonts, discovered once. Every window's renderer is
     // seeded from this collection, and a self-drawn component that typesets
@@ -432,38 +594,48 @@ pub fn run(app: impl FnOnce(Environment) -> App, env: Environment, style: impl c
     // system's fonts for itself.
     let fonts = crate::text::fonts::native_collection(&env);
     fonts.clone().install(&mut env);
-    // The capture service mounts its subtree under a snapshot of the
-    // assembled environment — the theme tokens, hooks and font collection a
-    // window's subtree resolves — so it must be installed last
-    // (water-rs/waterui#2703).
-    env.insert(waterui_core::ViewRenderer::new(
-        crate::view_renderer::HydrolysisViewRenderer::new(
-            Rc::clone(&theme),
-            env.clone(),
-            FontFamilyResolution::Lenient,
-        ),
-    ));
-    let shortcuts = env
-        .get::<MenuShortcutRegistry<crate::text::ParleyEngine>>()
-        .expect("install_headless_window_managers seeds MenuShortcutRegistry")
+    let painter = OffscreenPainter::select().unwrap_or_else(|error| exit_without_gpu(error));
+    let identities = env
+        .get::<crate::renderer::WindowIdentities>()
+        .expect("install_window_registries seeds WindowIdentities")
         .clone();
-    let mut pending_windows = VecDeque::from(windows);
+    let window::RootWindows { initial, channels } = window::RootWindows::collect(windows, &env);
+    let opener = queue_window_opener(&pending_window_queue);
+    window::RootWindows::connect_channels(channels, &opener);
+    let mut pending_windows = VecDeque::from(initial);
     while let Some(window) = pending_windows.pop_front() {
-        let frame = crate::platform::validated_window_frame(window.frame.snapshot());
+        if window.state().snapshot() == WindowState::Closed {
+            continue;
+        }
+        let frame = crate::platform::validated_window_frame(window.frame().snapshot());
         let width = crate::num_cast::f32_as_u32(frame.width().max(1.0));
         let height = crate::num_cast::f32_as_u32(frame.height().max(1.0));
-        let mut platform = OffscreenWindow::new(width, height, wgpu::TextureFormat::Rgba8Unorm)
-            .with_scale_factor(offscreen_scale_factor());
+        let mut platform = OffscreenWindow::new(HeadlessSurface::on_painter_with_format(
+            &painter,
+            width,
+            height,
+            HeadlessColorFormat::SdrSrgb,
+        ))
+        .with_scale_factor(offscreen_scale_factor());
         platform.apply_properties(&window);
         let mut renderer = HydrolysisRenderer::with_engine(
             Rc::clone(&theme),
             ParleyEngine::from_collection(&fonts, FontFamilyResolution::Lenient),
         );
-        renderer.set_window_id(shortcuts.mint_window_id());
-        renderer.set_window_closable(window.closable);
+        #[cfg(waterui_feature = "capture")]
+        renderer.set_offscreen_painter(&painter, FontFamilyResolution::Lenient);
+        renderer.set_window_id(identities.mint_window_id());
+        renderer.set_window_closable(window.is_closable());
+        install_core_window_openers(&mut renderer, Rc::clone(&opener));
         let mut runtime =
-            RuntimeWindow::new_gpu(window, platform, renderer, render_diagnostics_config, &env);
-        render_window(&mut runtime, &env, &mut || local_executor.drain());
+            RuntimeWindow::new_painted(window, platform, renderer, render_diagnostics_config, &env);
+        // The one offscreen frame is the window's only one: a surface that
+        // failed for good has shown nothing and never can.
+        if let WindowFrame::Failed(error) =
+            render_window(&mut runtime, &env, &mut || local_executor.drain())
+        {
+            exit_without_gpu(error);
+        }
         pending_windows.extend(pending_window_queue.borrow_mut().drain(..));
     }
 }
@@ -480,7 +652,15 @@ pub fn run(app: impl FnOnce(Environment) -> App, env: Environment, style: impl c
 ///
 /// # Panics
 /// Propagates panics from `web_runner::run`.
-pub fn run(app: impl FnOnce(Environment) -> App, env: Environment, style: impl crate::Style) {
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "public runner signature owns the caller Environment uniformly across all hosts"
+)]
+pub fn run<W: Windows, M: AppMenuBar>(
+    app: impl FnOnce(Environment) -> App<W, M>,
+    env: Environment,
+    style: impl crate::Style,
+) {
     // The page has no stderr, so the default hook's report goes nowhere;
     // this one sends the message and location to `console.error`, and shows
     // it on the page: a panic traps the wasm instance, so the app is gone and
@@ -489,33 +669,88 @@ pub fn run(app: impl FnOnce(Environment) -> App, env: Environment, style: impl c
         console_error_panic_hook::hook(info);
         crate::platform::report_fatal_error(&info.to_string());
     }));
-    init_global_executor();
-    let app = app(env);
-    web_runner::run(app, style);
+    let _main_thread_context = init_global_executor();
+    web_runner::run(app, &env, style);
 }
 
 // The plan of record's Android host is the Kotlin `HydrolysisHostView`, not
 // winit (no NativeActivity/GameActivity): `run` is absent on Android under
 // every feature combination, so a winit-enabled Android build cannot
 // silently dispatch to a windowing model the host does not have.
-/// Runs `app` on the winit runner.
+/// Runs `app` on the macOS `AppKit` host via `cocoa-ui`.
 ///
-/// `app` is a factory, not a built value: the tracing subscriber is
-/// installed before it runs, so events the application emits while building
+/// `app` is a factory, not a built value: the tracing subscriber and executors
+/// are installed before it runs, so events the application emits while building
 /// its `App` reach the log (water-rs/waterui#2513).
 ///
 /// # Panics
-/// Propagates panics from `winit_runner::run` and tracing initialization.
-#[cfg(all(not(target_arch = "wasm32"), hydrolysis_winit))]
-pub fn run(app: impl FnOnce(Environment) -> App, env: Environment, style: impl crate::Style) {
-    init_tracing();
-    let executors = init_main_thread_executors();
-    let app = app(env);
-    winit_runner::run(app, style, executors);
+/// When called off the main thread.
+#[cfg(hydrolysis_appkit)]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "public runner signature owns the caller Environment uniformly across all hosts"
+)]
+pub fn run<W: Windows, M: AppMenuBar>(
+    app: impl FnOnce(Environment) -> App<W, M>,
+    env: Environment,
+    style: impl crate::Style,
+) {
+    apple::appkit::run(app, &env, style);
 }
 
-/// Installs the process-wide tracing subscriber when `RUST_LOG` is set:
-/// its directives, to stderr.
+/// Runs `app` on the Linux Wayland/X11 host.
+///
+/// `WAYLAND_DISPLAY` selects Wayland when non-empty; otherwise `DISPLAY`
+/// selects X11. Starting with neither fails fast in the host connector.
+#[cfg(hydrolysis_linux)]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "public runner signature owns the caller Environment uniformly across all hosts"
+)]
+pub fn run<W: Windows, M: AppMenuBar>(
+    app: impl FnOnce(Environment) -> App<W, M>,
+    env: Environment,
+    style: impl crate::Style,
+) {
+    linux::run(app, &env, style);
+}
+
+/// Runs `app` on the native Win32 host.
+///
+/// `app` is a factory, not a built value: the tracing subscriber and executors
+/// are installed before it runs, so events the application emits while building
+/// its `App` reach the log (water-rs/waterui#2513).
+#[cfg(hydrolysis_win32)]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "public runner signature owns the caller Environment uniformly across all hosts"
+)]
+pub fn run<W: Windows, M: AppMenuBar>(
+    app: impl FnOnce(Environment) -> App<W, M>,
+    env: Environment,
+    style: impl crate::Style,
+) {
+    windows::run(app, &env, style);
+}
+
+/// Runs `app` on the `UIKit` host and never returns: the process lives in
+/// `UIApplicationMain`.
+///
+/// `app` is a factory, not a built value: the subscriber and executors are
+/// installed before it runs, so events the application emits while building
+/// its `App` reach the log (water-rs/waterui#2513).
+#[cfg(hydrolysis_uikit)]
+pub fn run<W: Windows, M: AppMenuBar>(
+    app: impl FnOnce(Environment) -> App<W, M> + 'static,
+    env: Environment,
+    style: impl crate::Style,
+) -> ! {
+    apple::uikit::run(app, env, style)
+}
+
+/// Installs the process-wide tracing subscriber when `RUST_LOG` or
+/// `WATERUI_LOG` (the level `water run --logs` sets) is set: the shared
+/// [`waterui_backend_core::log::env_filter`], to stderr.
 ///
 /// Entry points that run application code outside [`run`] — preview,
 /// preview-test and MCP runtimes mount the app through `waterui-testing`
@@ -525,11 +760,13 @@ pub fn run(app: impl FnOnce(Environment) -> App, env: Environment, style: impl c
 /// writer at `nativeInit` instead, so this function does not exist there.
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub fn init_tracing() {
-    if std::env::var_os("RUST_LOG").is_none() {
+    use waterui_backend_core::log::{env_filter, log_requested};
+
+    if !log_requested() {
         return;
     }
     let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(env_filter())
         .with_writer(std::io::stderr)
         .try_init();
 }

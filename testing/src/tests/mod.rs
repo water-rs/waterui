@@ -1,4 +1,13 @@
+#[cfg(feature = "camera")]
+mod camera_preview;
+mod canvas;
 mod harness;
+mod list_bindings;
+mod pager;
+mod resizable_split;
+mod settle;
+mod shape_morph;
+mod sheet;
 mod transitions;
 
 use super::*;
@@ -14,19 +23,20 @@ use accesskit::{
 };
 use hydrolysis::InputEvent;
 use waterui::Binding;
+use waterui::ContentLedger;
 use waterui::ViewExt as _;
 use waterui::accessibility::AccessibilityGeometry;
-use waterui::component::list::{List, ListItem};
+use waterui::app::App;
+use waterui::component::list::List;
 use waterui::component::{text, vstack};
+use waterui::graphics::canvas::Canvas;
 use waterui::graphics::color::Srgb;
-use waterui::graphics::draw::{self, Draw as _, Recorder, kurbo};
-use waterui::graphics::scene_view::SceneViewMergeToParent;
-use waterui::graphics::{RecordingResources, SceneContent, SceneView, WorkingColor};
-use waterui::layout::scroll::ScrollView;
+use waterui::layout::scroll::{Axis, ScrollView};
 use waterui::text::Text;
-use waterui_canvas::Canvas;
+use waterui::window::Window;
 use waterui_core::layout::{Point, Rect, Size};
-use waterui_core::{AnyView, ContentLedger, Native, Signal, View};
+use waterui_core::{AnyView, Native, Signal, View};
+use waterui_graphics::backend::CanvasView;
 
 #[derive(Debug)]
 struct NoopDriver;
@@ -39,6 +49,8 @@ impl RuntimeDriver for NoopDriver {
             tree_update: None,
             content_types: hydrolysis::AccessibilityContentTypes::new(),
             snapshot: None,
+            hdr_snapshot: None,
+            device_lost: false,
             ui_focus: None,
         }
     }
@@ -87,6 +99,7 @@ fn node(
         id: node_id(id),
         role,
         label: label.map(ToOwned::to_owned),
+        description: None,
         identifier: None,
         value: value.map(ToOwned::to_owned),
         placeholder: None,
@@ -97,6 +110,8 @@ fn node(
         expanded: None,
         busy: false,
         hidden: false,
+        invalid: false,
+        error_message: None,
         children: Vec::new(),
         actions: Vec::new(),
         scroll_x: None,
@@ -170,6 +185,7 @@ fn mounted_on<R: RuntimeDriver>(runtime: R, tree: TreeSnapshot) -> SemanticApp<R
         clock: None,
         resources: ResourceSampler::new(),
         ledger: ContentLedger::new(),
+        frame_recorder: None,
     }
 }
 
@@ -195,6 +211,8 @@ impl RuntimeDriver for EmitThenSettleDriver {
             tree_update: (self.pumps == self.emit_at).then(|| self.update.clone()),
             content_types: hydrolysis::AccessibilityContentTypes::new(),
             snapshot: None,
+            hdr_snapshot: None,
+            device_lost: false,
             ui_focus: None,
         }
     }
@@ -226,6 +244,128 @@ impl RuntimeDriver for EmitThenSettleDriver {
     fn wait_for_local_work(&self, _timeout: Duration) -> bool {
         false
     }
+}
+
+/// One scripted capture frame: a snapshot, or a frame its device loss
+/// skipped, or neither.
+#[derive(Clone, Copy)]
+enum CaptureFrame {
+    Captured,
+    DeviceLost,
+    Empty,
+}
+
+/// A driver that answers each capture pump with the next scripted
+/// [`CaptureFrame`] and records the instant and capture flag every pump got.
+/// The headless runtime's own device-loss reporting is covered against a
+/// real device in Hydrolysis (`generation_tests`); this checks what the
+/// capture does with the report.
+struct CaptureDriver {
+    frames: std::collections::VecDeque<CaptureFrame>,
+    pumps: Vec<(std::time::Instant, bool)>,
+}
+
+impl CaptureDriver {
+    fn new(frames: impl IntoIterator<Item = CaptureFrame>) -> Self {
+        Self {
+            frames: frames.into_iter().collect(),
+            pumps: Vec::new(),
+        }
+    }
+}
+
+impl RuntimeDriver for CaptureDriver {
+    fn pump_at(&mut self, at: std::time::Instant, capture_snapshot: bool) -> DriverPumpResult {
+        self.pumps.push((at, capture_snapshot));
+        let frame = self
+            .frames
+            .pop_front()
+            .expect("the capture pumped past its scripted frames");
+        DriverPumpResult {
+            rebuilt: false,
+            profile: hydrolysis::FrameProfile::default(),
+            tree_update: None,
+            content_types: hydrolysis::AccessibilityContentTypes::new(),
+            snapshot: matches!(frame, CaptureFrame::Captured)
+                .then(|| Snapshot::new(1, 1, vec![255, 0, 0, 255])),
+            hdr_snapshot: None,
+            device_lost: matches!(frame, CaptureFrame::DeviceLost),
+            ui_focus: None,
+        }
+    }
+
+    fn is_settled(&self) -> bool {
+        true
+    }
+
+    fn is_settled_except_perpetual(&self) -> bool {
+        true
+    }
+
+    fn has_pending_semantic_update(&self) -> bool {
+        false
+    }
+
+    fn perform_accessibility_action(&mut self, _request: AccessibilityActionRequest) -> bool {
+        false
+    }
+
+    fn push_input_event(&mut self, _event: InputEvent) {}
+
+    fn request_redraw(&mut self) {}
+
+    fn clear_ui_focus(&mut self) -> bool {
+        false
+    }
+
+    fn wait_for_local_work(&self, _timeout: Duration) -> bool {
+        false
+    }
+}
+
+/// A capture whose frames lose their device re-renders at the same frame
+/// instant until one carries a snapshot, so the capture neither fails on a
+/// recoverable loss nor lands a frame later than it asked for.
+#[test]
+fn capture_rerenders_a_device_lost_frame_at_the_same_instant() {
+    let mut app = mounted_on(
+        CaptureDriver::new([
+            CaptureFrame::DeviceLost,
+            CaptureFrame::DeviceLost,
+            CaptureFrame::Captured,
+        ]),
+        tree(vec![node(1, Role::GROUP, Some("root"), None, true)]),
+    );
+    let snapshot = app.capture_frame();
+    assert_eq!((snapshot.width(), snapshot.height()), (1, 1));
+
+    let pumps = &app.runtime.pumps;
+    assert_eq!(pumps.len(), 3, "two lost frames, then the captured one");
+    assert!(
+        pumps
+            .iter()
+            .all(|&(at, capture)| at == pumps[0].0 && capture),
+        "every attempt captures at the one frame instant"
+    );
+}
+
+/// A capture frame that carries no snapshot without a device loss to
+/// explain it fails at once, naming why.
+#[test]
+fn capture_without_a_snapshot_or_device_loss_fails_fast() {
+    let mut app = mounted_on(
+        CaptureDriver::new([CaptureFrame::Empty]),
+        tree(vec![node(1, Role::GROUP, Some("root"), None, true)]),
+    );
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = app.capture_frame();
+    }));
+    let message = panic_message(&*outcome.expect_err("an empty capture frame must fail"));
+    assert!(
+        message.contains("did not produce a snapshot") && message.contains("no device loss"),
+        "the failure names the missing snapshot and that no loss explains it: {message}"
+    );
+    assert_eq!(app.runtime.pumps.len(), 1, "no retry without a device loss");
 }
 
 /// A full-tree update carrying a `role`/`label` node under the root.
@@ -261,10 +401,13 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 #[test]
 fn scroll_view_and_button_structure_mounts_without_a_style() {
     let mut app = ui().viewport(240, 160).mount(|| {
-        ScrollView::vertical(vstack((
-            waterui::component::button("Submit"),
-            text("Scrolled content").body(),
-        )))
+        ScrollView::new(
+            Axis::Vertical,
+            vstack((
+                waterui::component::button("Submit").action(|| {}),
+                text("Scrolled content").body(),
+            )),
+        )
     });
     assert_eq!(app.query().role(Role::BUTTON).all().len(), 1);
     app.query()
@@ -293,26 +436,21 @@ mod token_probe {
     use std::time::Duration;
 
     use hydrolysis::theme::{
-        BadgeMetrics, ButtonMetrics, DividerMetrics, InputFieldMetrics, InteractionMotion,
-        ListMetrics, NavigationMetrics, NavigationMotion, PickerMetrics, ProgressIndicatorStyle,
-        ProgressMetrics, ProgressMotion, RadioIndicatorState, RadioSelectionMotion, SliderMetrics,
-        SliderValueIndicatorMetrics, StepperEnd, StepperMetrics, TabItemGeometry, TabItemLayout,
-        TableMetrics, TabsMetrics, TextCaretMotion, TextContextMenuMetrics, ToggleMetrics,
-        WidgetInteractionState, WidgetTheme,
+        BadgeLook, ButtonLook, ButtonSpec, Chrome, CornerShape, DragMapping, FocusIndicator,
+        HitRegion, IndicatorLook, Knob, Label, LinearProgressLook, ListLook, ListSpec, MenuLook,
+        MenuPickerLook, MenuSpec, Motion, NavigationBarLook, NavigationSpec, PickerSpec,
+        PressFeedback, ProgressControl, ProgressSpec, RadioGroupLook, ScrollIndicatorLook,
+        SliderLayout, SliderLook, SliderSpec, StateLayer, StepperLook, StepperSpec, Surface,
+        TableLook, TabsLook, TabsSpec, TextFieldLook, TextFieldSpec, ToggleSpec, WidgetTheme,
     };
-    use kurbo::{BezPath, Point, Rect};
+    use hydrolysis::theme::{CheckboxLook, SwitchDrag, SwitchLook};
     use waterui::animation::Animation;
     use waterui::color::Srgb;
     use waterui::component::text;
-    use waterui::component::toggle::ToggleStyle;
-    use waterui::component::{ControlSize, button::ButtonStyle};
     use waterui::env::use_env;
-    use waterui::form::picker::PickerStyle;
-    use waterui::graphics::draw::{Paint, Recorder};
     use waterui::reactive::constant;
-    use waterui::text::font::Font;
     use waterui::theme::{color as theme_color, install_color_signal, installed_color_signal};
-    use waterui::{Color, EasingCurve, Environment, Signal as _, SignalExt as _, View};
+    use waterui::{Color, Environment, Signal as _, SignalExt as _, View};
 
     use crate::Style;
 
@@ -352,474 +490,146 @@ mod token_probe {
     }
 
     impl WidgetTheme for TokenProbeStyle {
-        fn interaction_motion(&self) -> InteractionMotion {
-            InteractionMotion {
-                hover_opacity: 0.08,
-                focus_opacity: 0.12,
-                pressed_opacity: 0.12,
-                dragged_opacity: 0.16,
-                hover_enter: Animation::linear(Duration::from_millis(15)),
-                hover_exit: Animation::linear(Duration::from_millis(15)),
-                focus_enter: Animation::linear(Duration::from_millis(15)),
-                focus_exit: Animation::linear(Duration::from_millis(15)),
-                press_fade_in: Animation::linear(Duration::from_millis(105)),
-                press_fade_out: Animation::linear(Duration::from_millis(375)),
-                press_grow: Animation::bezier(Duration::from_millis(450), 0.2, 0.0, 0.0, 1.0),
-                press_shape: Animation::linear(Duration::from_millis(15)),
-                minimum_press_duration: Duration::from_millis(225),
-                touch_delay: Duration::from_millis(150),
-            }
+        fn button(&self, _spec: &ButtonSpec, _env: &Environment) -> ButtonLook {
+            let chrome = Chrome::new(
+                Surface::clear(CornerShape::radius(0.0)),
+                StateLayer::new(Color::new(theme_color::Foreground)),
+                PressFeedback::new(),
+                FocusIndicator::Tint,
+                Motion::uniform(Animation::linear(Duration::from_millis(15))),
+            )
+            // The theme's `touch_delay`.
+            .hit(HitRegion::NONE.press_delay(Duration::from_millis(150)));
+            ButtonLook::new(chrome, Label::new())
+                .padding(1.0, 2.0)
+                .minimum_size(kurbo::Size::new(123.0, 45.0))
         }
 
-        fn progress_motion(&self) -> ProgressMotion {
-            ProgressMotion {
-                linear_determinate: Animation::bezier(
-                    Duration::from_millis(250),
-                    0.4,
-                    0.0,
-                    0.6,
-                    1.0,
-                ),
-                circular_determinate: Animation::bezier(
-                    Duration::from_millis(500),
-                    0.0,
-                    0.0,
-                    0.2,
-                    1.0,
-                ),
-                linear_indeterminate_cycle: Duration::from_secs(2),
-                loading_cycle: Duration::from_millis(4_666),
-                circular_indeterminate_cycle: Duration::from_millis(5_332),
-            }
+        fn switch(&self, spec: &ToggleSpec, _env: &Environment) -> SwitchLook {
+            SwitchLook::new(
+                hydrolysis::testing::plain_toggle_control(),
+                SwitchDrag::new(6.0, spec.direction()),
+            )
         }
 
-        fn text_caret_motion(&self) -> TextCaretMotion {
-            TextCaretMotion {
-                fade_cycle_duration: Duration::from_millis(1_060),
-                frame_interval: Duration::from_millis(530),
-                min_opacity: 0.2,
-            }
+        fn checkbox(&self, _spec: &ToggleSpec, _env: &Environment) -> CheckboxLook {
+            CheckboxLook::new(hydrolysis::testing::plain_toggle_control())
+                .with_mixed(hydrolysis::testing::plain_toggle_control())
         }
 
-        fn navigation_motion(&self) -> NavigationMotion {
-            NavigationMotion {
-                transition_duration: Duration::from_millis(450),
-                transition_easing: EasingCurve::bezier(0.2, 0.0, 0.0, 1.0),
-                shared_axis_slide_distance: 30.0,
-                fade_through_threshold: 0.35,
-            }
+        fn stepper(&self, _spec: &StepperSpec, _env: &Environment) -> StepperLook {
+            hydrolysis::testing::plain_stepper_look()
         }
 
-        fn button_metrics(&self, _style: ButtonStyle, _size: ControlSize) -> ButtonMetrics {
-            ButtonMetrics {
-                padding_x: 1.0,
-                padding_y: 2.0,
-                min_width: 123.0,
-                min_height: 45.0,
-            }
+        fn text_field(&self, _spec: &TextFieldSpec, _env: &Environment) -> TextFieldLook {
+            hydrolysis::testing::plain_text_field_look(
+                hydrolysis::testing::plain_chrome(),
+                hydrolysis::testing::plain_input_metrics(),
+            )
         }
 
-        fn draw_button_chrome(
+        fn menu(&self, _spec: &MenuSpec, _env: &Environment) -> MenuLook {
+            hydrolysis::testing::plain_menu_look()
+        }
+
+        fn menu_picker(&self, _spec: &PickerSpec, _env: &Environment) -> MenuPickerLook {
+            hydrolysis::testing::plain_menu_picker_look()
+        }
+
+        fn radio_group(&self, _spec: &PickerSpec, _env: &Environment) -> RadioGroupLook {
+            hydrolysis::testing::plain_radio_group_look()
+        }
+
+        fn segmented_picker(
             &self,
-            _recorder: &mut Recorder,
-            _bounds: Rect,
-            _style: ButtonStyle,
-            _icon_only: bool,
-            _state: WidgetInteractionState,
-        ) {
+            _spec: &hydrolysis::theme::SegmentedSpec,
+            _env: &Environment,
+        ) -> hydrolysis::theme::SegmentedLook {
+            hydrolysis::testing::plain_segmented_look()
         }
 
-        fn toggle_metrics(&self, _style: ToggleStyle) -> ToggleMetrics {
-            ToggleMetrics {
-                width: 10.0,
-                height: 20.0,
-                label_spacing: 3.0,
-            }
-        }
-
-        fn toggle_value_animation(&self) -> Animation {
-            Animation::linear(Duration::from_millis(100))
-        }
-
-        fn draw_toggle_switch(
+        fn wheel_picker(
             &self,
-            _recorder: &mut Recorder,
-            _bounds: Rect,
-            _progress: f32,
-            _selected: bool,
-            _state: WidgetInteractionState,
-        ) {
+            spec: &PickerSpec,
+            _env: &Environment,
+        ) -> hydrolysis::theme::WheelPickerLook {
+            hydrolysis::testing::plain_wheel_picker_look(spec)
         }
 
-        fn draw_toggle_checkbox(
-            &self,
-            _recorder: &mut Recorder,
-            _bounds: Rect,
-            _progress: f32,
-            _state: WidgetInteractionState,
-        ) {
-        }
-
-        fn stepper_metrics(&self) -> StepperMetrics {
-            StepperMetrics {
-                button_min_size: 12.0,
-                button_max_size: 18.0,
-                button_intrinsic_size: 14.0,
-                button_spacing: 4.0,
-                label_spacing: 8.0,
-            }
-        }
-
-        fn draw_stepper_button(
-            &self,
-            _recorder: &mut Recorder,
-            _bounds: Rect,
-            _end: StepperEnd,
-            _state: WidgetInteractionState,
-        ) {
-        }
-        fn draw_stepper_decrement_icon(&self, _recorder: &mut Recorder, _bounds: Rect) {}
-        fn draw_stepper_increment_icon(&self, _recorder: &mut Recorder, _bounds: Rect) {}
-
-        fn input_field_metrics(&self) -> InputFieldMetrics {
-            InputFieldMetrics {
-                label_height: 14.0,
-                min_width: 100.0,
-                min_height: 32.0,
-                horizontal_inset: 8.0,
-                vertical_inset: 6.0,
-            }
-        }
-
-        fn input_placeholder_color(&self) -> Color {
-            Color::srgb(0, 0, 0)
-        }
-
-        fn input_selection_paint(&self) -> Paint {
-            Paint::Solid(Srgb::new(0.20, 0.45, 0.90).resolve().with_alpha(0.28))
-        }
-
-        fn input_caret_paint(&self, opacity: f32) -> Paint {
-            Paint::Solid(Srgb::new(0.12, 0.14, 0.18).resolve().with_alpha(opacity))
-        }
-
-        fn draw_input_field(
-            &self,
-            _recorder: &mut Recorder,
-            _bounds: Rect,
-            _state: WidgetInteractionState,
-        ) {
-        }
-
-        fn text_context_menu_metrics(&self) -> TextContextMenuMetrics {
-            TextContextMenuMetrics {
-                row_height: 56.0,
-                horizontal_padding: 16.0,
-                vertical_padding: 12.0,
-                min_width: 112.0,
-                max_width: 320.0,
-                width_per_char: 8.5,
-                corner_radius: 4.0,
-                separator_horizontal_inset: 16.0,
-                separator_thickness: 1.0,
-            }
-        }
-
-        fn draw_text_context_menu_panel(&self, _recorder: &mut Recorder, _bounds: Rect) {}
-
-        fn draw_text_context_menu_separator(&self, _recorder: &mut Recorder, _bounds: Rect) {}
-
-        fn picker_metrics(&self, _style: PickerStyle) -> PickerMetrics {
-            PickerMetrics {
-                min_width: 72.0,
-                min_height: 28.0,
-                horizontal_inset: 8.0,
-                vertical_inset: 6.0,
-                label_spacing: 8.0,
-                indicator_space: 18.0,
-                radio_indicator_size: 16.0,
-                radio_label_spacing: 8.0,
-                radio_row_spacing: 8.0,
-                popup_top_spacing: 4.0,
-                popup_row_height: 48.0,
-                popup_corner_radius: 6.0,
-                segment_min_width: 58.0,
-            }
-        }
-
-        fn radio_selection_motion(&self) -> RadioSelectionMotion {
-            RadioSelectionMotion {
-                inner_grow: Animation::linear(Duration::from_millis(1)),
-                inner_opacity: Animation::linear(Duration::from_millis(1)),
-                outer_color: Animation::linear(Duration::from_millis(1)),
-            }
-        }
-
-        fn draw_picker_indicator(&self, _recorder: &mut Recorder, _bounds: Rect) {}
-
-        fn draw_picker_popup(&self, _recorder: &mut Recorder, _popup_rect: Rect) {}
-
-        fn draw_picker_popup_row_background(
-            &self,
-            _recorder: &mut Recorder,
-            _row_rect: Rect,
-            _selected: bool,
-        ) {
-        }
-
-        fn draw_picker_separator(&self, _recorder: &mut Recorder, _separator: Rect) {}
-
-        fn draw_radio_indicator(
-            &self,
-            _recorder: &mut Recorder,
-            _center: Point,
-            _radius: f64,
-            _state: RadioIndicatorState,
-        ) {
-        }
-
-        fn slider_metrics(&self, _size: ControlSize) -> SliderMetrics {
-            SliderMetrics {
-                horizontal_inset: 12.0,
-                horizontal_spacing: 8.0,
-                vertical_spacing: 6.0,
-                min_track_width: 72.0,
-                track_height: 6.0,
-                handle_width: 4.0,
-                handle_height: 44.0,
-            }
-        }
-
-        fn draw_slider_track(
-            &self,
-            _recorder: &mut Recorder,
-            _track_rect: Rect,
-            _fill_rect: Rect,
-            _size: ControlSize,
-            _state: WidgetInteractionState,
-        ) {
-        }
-
-        fn draw_slider_thumb(
-            &self,
-            _recorder: &mut Recorder,
-            _center: Point,
-            _radius: f64,
-            _size: ControlSize,
-            _state: WidgetInteractionState,
-        ) {
-        }
-
-        fn slider_value_indicator_metrics(&self) -> SliderValueIndicatorMetrics {
-            SliderValueIndicatorMetrics::new(8.0, 4.0, 4.0, 0.0, 0.0)
-        }
-
-        fn slider_value_indicator_color(&self) -> Color {
-            Color::srgb(255, 255, 255)
-        }
-
-        fn slider_value_indicator_font(&self) -> Font {
-            Font::default()
-        }
-
-        fn draw_slider_value_indicator(&self, _recorder: &mut Recorder, _bounds: Rect) {}
-
-        fn progress_metrics(&self, style: ProgressIndicatorStyle) -> ProgressMetrics {
-            match style {
-                ProgressIndicatorStyle::Loading => ProgressMetrics::loading(48.0, 38.0),
-                ProgressIndicatorStyle::Linear => ProgressMetrics {
-                    label_height: 18.0,
-                    bar_top_offset: 10.0,
-                    bar_height: 8.0,
-                    bar_horizontal_inset: 8.0,
-                    value_label_top_spacing: 6.0,
-                    min_track_width: 72.0,
-                    circular_diameter: 0.0,
-                    circular_stroke_width: 0.0,
-                    loading_indicator_size: 0.0,
+        fn slider(&self, _spec: &SliderSpec, _env: &Environment) -> SliderLook {
+            SliderLook::new(
+                SliderLayout {
+                    row_height: 44.0,
+                    track_inset: 12.0,
+                    label_inset: 12.0,
+                    label_gap: 8.0,
+                    minimum_track: 72.0,
+                    label_spacing: Some(6.0),
                 },
-                ProgressIndicatorStyle::Circular => ProgressMetrics {
-                    label_height: 0.0,
-                    bar_top_offset: 0.0,
-                    bar_height: 0.0,
-                    bar_horizontal_inset: 0.0,
-                    value_label_top_spacing: 0.0,
-                    min_track_width: 0.0,
-                    circular_diameter: 32.0,
-                    circular_stroke_width: 5.0,
-                    loading_indicator_size: 0.0,
+                Knob {
+                    size: kurbo::Size::new(4.0, 44.0),
+                    hit: HitRegion::NONE,
                 },
-            }
+                DragMapping::Absolute,
+                Motion::uniform(Animation::linear(Duration::from_millis(15))),
+            )
         }
 
-        fn draw_progress_linear_track(
-            &self,
-            _recorder: &mut Recorder,
-            _bounds: Rect,
-            _active_end: Option<f64>,
-        ) {
-        }
-        fn draw_progress_linear_fill(&self, _recorder: &mut Recorder, _bounds: Rect) {}
-        fn draw_progress_linear_indeterminate(
-            &self,
-            _recorder: &mut Recorder,
-            _bounds: Rect,
-            _elapsed: Duration,
-            _four_color: bool,
-        ) {
-        }
-        fn draw_progress_circular_track(
-            &self,
-            _recorder: &mut Recorder,
-            _center: Point,
-            _radius: f64,
-            _width: f64,
-            _active_turns: Option<f64>,
-        ) {
-        }
-        fn draw_progress_circular_fill(
-            &self,
-            _recorder: &mut Recorder,
-            _path: &BezPath,
-            _width: f64,
-        ) {
-        }
-        fn draw_progress_loading(
-            &self,
-            _recorder: &mut Recorder,
-            _bounds: Rect,
-            _elapsed: Duration,
-            _four_color: bool,
-        ) {
+        fn linear_progress(&self, _spec: &ProgressSpec, _env: &Environment) -> LinearProgressLook {
+            LinearProgressLook::new(
+                ProgressControl::new(
+                    kurbo::Size::new(72.0, 8.0),
+                    Motion::uniform(Animation::linear(Duration::from_millis(15))),
+                ),
+                8.0,
+            )
+            .label_band(18.0, 10.0)
+            .value_label_band(6.0)
         }
 
-        fn draw_progress_circular_indeterminate(
-            &self,
-            _recorder: &mut Recorder,
-            _center: Point,
-            _radius: f64,
-            _width: f64,
-            _elapsed: Duration,
-            _four_color: bool,
-        ) {
+        fn circular_progress(&self, _spec: &ProgressSpec, _env: &Environment) -> IndicatorLook {
+            IndicatorLook::new(ProgressControl::new(
+                kurbo::Size::new(32.0, 32.0),
+                Motion::uniform(Animation::linear(Duration::from_millis(15))),
+            ))
         }
 
-        fn navigation_metrics(&self) -> NavigationMetrics {
-            NavigationMetrics {
-                automatic_bar_height: 64.0,
-                inline_bar_height: 64.0,
-                medium_bar_height: 112.0,
-                large_bar_height: 152.0,
-                inline_title_height: 28.0,
-                medium_title_height: 36.0,
-                large_title_height: 36.0,
-                title_leading_inset: 16.0,
-                title_trailing_inset: 16.0,
-                large_title_bottom_inset: 28.0,
-                horizontal_inset: 4.0,
-                item_spacing: 0.0,
-                search_height: 56.0,
-                search_vertical_inset: 4.0,
-                back_button_size: 40.0,
-                back_button_leading_inset: 4.0,
-                back_button_top_inset: 12.0,
-            }
+        fn loading_indicator(&self, _spec: &ProgressSpec, _env: &Environment) -> IndicatorLook {
+            IndicatorLook::new(ProgressControl::new(
+                kurbo::Size::new(48.0, 48.0),
+                Motion::uniform(Animation::linear(Duration::from_millis(15))),
+            ))
         }
 
-        fn draw_navigation_bar(
-            &self,
-            _recorder: &mut Recorder,
-            _bounds: Rect,
-            _background: &Paint,
-        ) {
+        fn navigation_bar(&self, _spec: &NavigationSpec, _env: &Environment) -> NavigationBarLook {
+            hydrolysis::testing::plain_navigation_look()
         }
 
-        fn draw_navigation_bar_separator(&self, _recorder: &mut Recorder, _bounds: Rect) {}
-        fn draw_navigation_back_button(&self, _recorder: &mut Recorder, _bounds: Rect) {}
-        fn tabs_metrics(&self, _layout: TabItemLayout) -> TabsMetrics {
-            TabsMetrics {
-                bar_height: 48.0,
-                button_min_width: 48.0,
-                button_horizontal_inset: 16.0,
-                icon_label_spacing: 4.0,
-            }
-        }
-        fn draw_tabs_bar(&self, _recorder: &mut Recorder, _surface: Rect) {}
-        fn draw_tabs_bar_divider(&self, _recorder: &mut Recorder, _divider: Rect) {}
-        fn draw_tabs_highlight(&self, _recorder: &mut Recorder, _item: TabItemGeometry) {}
-        fn draw_scroll_indicator(&self, _recorder: &mut Recorder, _bounds: Rect) {}
-
-        fn divider_metrics(&self) -> DividerMetrics {
-            DividerMetrics { thickness: 1.0 }
+        fn tabs(&self, _spec: &TabsSpec, _env: &Environment) -> TabsLook {
+            hydrolysis::testing::plain_tabs_look()
         }
 
-        fn draw_divider(&self, _recorder: &mut Recorder, _bounds: Rect) {}
-
-        fn badge_metrics(&self) -> BadgeMetrics {
-            BadgeMetrics {
-                small_size: 6.0,
-                large_size: 16.0,
-                large_horizontal_padding: 4.0,
-                small_offset_x: 6.0,
-                small_offset_y: 6.0,
-                large_offset_x: 12.0,
-                large_offset_y: 14.0,
-            }
+        fn scroll_indicator(&self, _env: &Environment) -> ScrollIndicatorLook {
+            hydrolysis::testing::plain_scroll_indicator_look()
         }
 
-        fn badge_label_color(&self) -> Color {
-            Color::srgb(255, 255, 255)
+        fn badge(&self, _env: &Environment) -> BadgeLook {
+            hydrolysis::testing::plain_badge_look()
         }
 
-        fn badge_label_font(&self) -> Font {
-            Font::default()
+        fn list(&self, spec: &ListSpec, _env: &Environment) -> ListLook {
+            hydrolysis::testing::plain_list_look().style_metrics(
+                hydrolysis::theme::ListStyleMetrics::default_for(spec.style()),
+            )
         }
 
-        fn draw_badge_small(&self, _recorder: &mut Recorder, _bounds: Rect) {}
-        fn draw_badge_large(&self, _recorder: &mut Recorder, _bounds: Rect) {}
-
-        fn list_metrics(&self) -> ListMetrics {
-            ListMetrics {
-                one_line_row_height: 56.0,
-                horizontal_inset: 16.0,
-                vertical_inset: 10.0,
-                divider_leading_inset: 16.0,
-                divider_trailing_inset: 16.0,
-                move_control_width: 20.0,
-                delete_control_width: 26.0,
-                trailing_control_spacing: 6.0,
-                trailing_control_vertical_inset: 6.0,
-                section_header_height: 48.0,
-                section_footer_height: 40.0,
-            }
+        fn table(&self, _env: &Environment) -> TableLook {
+            hydrolysis::testing::plain_table_look()
         }
 
-        fn draw_list_row_background(
-            &self,
-            _recorder: &mut Recorder,
-            _bounds: Rect,
-            _alternate: bool,
-        ) {
+        fn code(&self, env: &Environment) -> hydrolysis::theme::CodeLook {
+            hydrolysis::theme::default_code_look(env)
         }
-        fn draw_list_move_control(&self, _recorder: &mut Recorder, _bounds: Rect) {}
-        fn draw_list_delete_control(&self, _recorder: &mut Recorder, _bounds: Rect) {}
-        fn draw_list_separator(&self, _recorder: &mut Recorder, _bounds: Rect) {}
-
-        fn table_metrics(&self) -> TableMetrics {
-            TableMetrics {
-                min_column_width: 72.0,
-                cell_horizontal_padding: 32.0,
-                cell_vertical_inset: 16.0,
-                header_height: 56.0,
-                row_height: 52.0,
-                outline_width: 1.0,
-            }
-        }
-
-        fn draw_table_background(&self, _recorder: &mut Recorder, _bounds: Rect) {}
-        fn draw_table_header_background(&self, _recorder: &mut Recorder, _bounds: Rect) {}
-        fn draw_table_cell_border(&self, _recorder: &mut Recorder, _bounds: Rect) {}
-        fn draw_table_column_separator(&self, _recorder: &mut Recorder, _from: Point, _to: Point) {}
     }
 }
 
@@ -857,8 +667,8 @@ fn styled_semantic_mount_installs_style_tokens_over_framework_defaults() {
     assert_ne!(styled_label, unstyled_label);
 }
 
-/// `UiBuilder<Styled<S>>::mount_app` honours the builder's viewport and scale
-/// factor over the window's declared frame: the window content is allocated
+/// [`UiBuilder::mount_app`] honours the builder's viewport and scale factor
+/// over the window's declared frame: the window content is allocated
 /// `320x240` logical points — not the `800x600` `Window::new` declares — and
 /// the scale factor stays a capture concern, so bounds read back in logical
 /// points. A text root reports its centred response by default
@@ -866,15 +676,18 @@ fn styled_semantic_mount_installs_style_tokens_over_framework_defaults() {
 /// report the frame the mount assigned.
 #[test]
 fn styled_builder_mount_app_mounts_at_the_builder_viewport() {
-    let app = waterui::app::App::new(
-        || text("app content").a11y_geometry(AccessibilityGeometry::Allocation),
-        waterui::Environment::new(),
-    );
+    use waterui::app::App;
+    use waterui::window::Window;
+
     let mut app = ui()
         .theme(token_probe::TokenProbeStyle)
         .viewport(320, 240)
         .scale_factor(2.0)
-        .mount_app(app);
+        .mount_app(|env| {
+            App::new(env).window(Window::new("", || {
+                text("app content").a11y_geometry(AccessibilityGeometry::Allocation)
+            }))
+        });
     let bounds = app.query().role(Role::LABEL).single().bounds();
     assert_eq!(bounds, NodeBounds::new(0.0, 0.0, 320.0, 240.0));
 }
@@ -886,13 +699,37 @@ fn styled_builder_mount_app_mounts_at_the_builder_viewport() {
 /// than the text's centred response.
 #[test]
 fn free_mount_app_mounts_at_the_window_frame() {
-    let app = waterui::app::App::new(
-        || text("app content").a11y_geometry(AccessibilityGeometry::Allocation),
-        waterui::Environment::new(),
+    use waterui::app::App;
+    use waterui::window::Window;
+
+    let mut app = mount_app(
+        |env| {
+            App::new(env).window(Window::new("", || {
+                text("app content").a11y_geometry(AccessibilityGeometry::Allocation)
+            }))
+        },
+        token_probe::TokenProbeStyle,
     );
-    let mut app = mount_app(app, token_probe::TokenProbeStyle);
     let bounds = app.query().role(Role::LABEL).single().bounds();
     assert_eq!(bounds, NodeBounds::new(0.0, 0.0, 800.0, 600.0));
+}
+
+#[test]
+#[should_panic(expected = "requires a style")]
+fn unstyled_mount_offscreen_panics_without_theme() {
+    let _ = ui().mount_offscreen(|| text("unstyled"));
+}
+
+#[test]
+#[should_panic(expected = "requires a style")]
+fn unstyled_mount_app_panics_without_theme() {
+    let _ = ui().mount_app(|env| App::new(env).window(Window::new("", || text("unstyled"))));
+}
+
+#[test]
+#[should_panic(expected = "requires a style")]
+fn unstyled_perf_panics_without_theme() {
+    let _ = ui().perf(|| text("unstyled"));
 }
 
 /// Chained frame setters mutate one `FrameLayout`, so `.size(40, 20)` followed
@@ -936,8 +773,10 @@ fn a_size_then_min_height_and_min_width_chain_resolves_to_the_minimum() {
 fn a11y_identifier_flows_from_modifier_to_selector() {
     let mut app = ui().mount(|| {
         vstack((
-            waterui::component::button("Submit").a11y_id("login.submit"),
-            waterui::component::button("Submit"),
+            waterui::component::button("Submit")
+                .action(|| {})
+                .a11y_id("login.submit"),
+            waterui::component::button("Submit").action(|| {}),
         ))
     });
     let element = app.query().identifier("login.submit").single();
@@ -1095,22 +934,24 @@ fn tappable_composed_view_exposes_clickable_accessibility_node() {
         .assert_not_exists();
 }
 
-/// A `Canvas` composes to `SceneView`, whose accessibility metadata is a
+/// A `Canvas` composes to `CanvasView`, whose accessibility metadata is a
 /// product of the view tree — the IMAGE role and its label exist on the
 /// semantic pipeline with nothing rendered.
 #[test]
 fn canvas_and_text_expose_accessibility_nodes_semantically() {
     let mut app = ui().viewport(320, 320).mount(|| {
         vstack((
-            Canvas::new(|ctx| {
-                ctx.set_fill_style(Srgb::new(0.0, 0.85, 0.65));
-                ctx.fill_rect(Rect::new(Point::new(0.0, 0.0), Size::new(240.0, 180.0)));
+            Canvas::new(|cx| {
+                cx.fill(
+                    Rect::new(Point::new(0.0, 0.0), Size::new(240.0, 180.0)),
+                    Srgb::new(0.0, 0.85, 0.65).resolve(),
+                );
             })
             .size(240.0, 180.0)
             .a11y_role(waterui::accessibility::AccessibilityRole::Image)
             .a11y_label("Canvas layer"),
             text("W")
-                .size(48.0)
+                .font_size(48.0)
                 .color(Srgb::WHITE)
                 .body()
                 .padding_with(6.0)
@@ -1129,53 +970,14 @@ fn canvas_and_text_expose_accessibility_nodes_semantically() {
         .assert_exists();
 }
 
-/// A `SceneView` marked to merge exposes its accessibility node on the
-/// semantic pipeline: the role and label are view-tree metadata, the scene's
-/// pixels are the rendered pipeline's concern.
 #[test]
-fn scene_view_exposes_accessibility_node_semantically() {
-    let mut app = ui().viewport(96, 72).mount(|| {
-        SceneView::new(TestSceneContent(Rc::new(Cell::new(false))))
-            .a11y_role(waterui::accessibility::AccessibilityRole::Image)
-            .a11y_label("Scene layer")
-    });
-    app.query()
-        .role(Role::IMAGE)
-        .label("Scene layer")
-        .assert_exists();
-}
-
-struct TestSceneContent(Rc<Cell<bool>>);
-
-impl SceneContent for TestSceneContent {
-    fn build_scene(
-        &mut self,
-        recorder: &mut Recorder,
-        _resources: &mut RecordingResources<'_>,
-        width: f32,
-        height: f32,
-    ) -> bool {
-        self.0.set(true);
-        let rect = kurbo::Rect::from_origin_size(
-            (8.0, 8.0),
-            (f64::from(width.min(40.0)), f64::from(height.min(24.0))),
-        );
-        let red = draw::Color::<draw::Srgb>::new([1.0, 0.0, 0.0, 1.0]);
-        recorder.fill(rect, WorkingColor::from(red));
-        false
-    }
-
-    fn rebuild_for_engine(&mut self) {}
-}
-
-#[test]
-fn scene_view_body_merges_to_native_when_marker_is_present() {
-    let env = waterui_core::Environment::new().extending(SceneViewMergeToParent);
-    let body = SceneView::new(TestSceneContent(Rc::new(Cell::new(false)))).body(&env);
+fn canvas_body_resolves_to_native_canvas_view() {
+    let env = waterui_core::Environment::new();
+    let body = Canvas::new(|_| {}).body(&env).body(&env);
     let any = AnyView::new(body);
     assert!(
-        any.is::<Native<SceneView>>(),
-        "expected SceneView body to resolve to Native<SceneView> when merge marker is present"
+        any.is::<Native<CanvasView>>(),
+        "expected Canvas body to resolve to Native<CanvasView>"
     );
 }
 
@@ -1200,7 +1002,7 @@ fn semantic_mount_drains_spawned_local_work() {
             .state(&status_for_view)
     });
 
-    let status_selector = Selector::default().role(Role::LABEL).label("ready");
+    let status_selector = Selector::new().role(Role::LABEL).label("ready");
     assert!(
         app.wait_for_existence(&status_selector, Duration::from_millis(500)),
         "expected the semantic runtime to drain spawn_local task and update the binding"
@@ -1335,8 +1137,8 @@ fn wait_for_existence_and_nonexistence_complete_immediately() {
         node(2, Role::LABEL, Some("status"), Some("ready"), true),
     ]));
 
-    let status_selector = Selector::default().role(Role::LABEL).label("status");
-    let missing_button_selector = Selector::default().role(Role::BUTTON).label("missing");
+    let status_selector = Selector::new().role(Role::LABEL).label("status");
+    let missing_button_selector = Selector::new().role(Role::BUTTON).label("missing");
     assert!(app.wait_for_existence(&status_selector, Duration::from_millis(50),));
     assert!(app.wait_for_nonexistence(&missing_button_selector, Duration::from_millis(50),));
     assert!(app.wait_for_value_eq(&status_selector, "ready", Duration::from_millis(50),));
@@ -1350,7 +1152,10 @@ fn wait_for_inverted_reports_fulfillment() {
     ]));
 
     let expectation = app
-        .expect_exists(Selector::default().role(Role::BUTTON).label("Delete"))
+        .query()
+        .role(Role::BUTTON)
+        .label("Delete")
+        .expect_exists()
         .inverted();
     let result = app.wait_for(&[expectation], WaitOptions::new(Duration::from_millis(10)));
     assert_eq!(result, WaitResult::InvertedFulfillment);
@@ -1360,7 +1165,11 @@ fn wait_for_inverted_reports_fulfillment() {
 fn wait_for_times_out_when_condition_never_matches() {
     let mut app = mounted(tree(vec![node(1, Role::LIST, Some("root"), None, true)]));
 
-    let expectation = app.expect_exists(Selector::default().role(Role::BUTTON).label("never"));
+    let expectation = app
+        .query()
+        .role(Role::BUTTON)
+        .label("never")
+        .expect_exists();
     let result = app.wait_for(&[expectation], WaitOptions::new(Duration::from_millis(10)));
     assert_eq!(result, WaitResult::TimedOut);
 }
@@ -1385,10 +1194,16 @@ fn wait_for_ordered_expectations_skip_inverted_positions() {
     // An inverted expectation holds no position in the required order, so the
     // two present elements fulfill in list order and the wait completes.
     let expectations = [
-        app.expect_exists(Selector::default().role(Role::BUTTON).label("Delete"))
+        app.query()
+            .role(Role::BUTTON)
+            .label("Delete")
+            .expect_exists()
             .inverted(),
-        app.expect_exists(Selector::default().role(Role::LABEL).label("Ready")),
-        app.expect_exists(Selector::default().role(Role::BUTTON).label("Continue")),
+        app.query().role(Role::LABEL).label("Ready").expect_exists(),
+        app.query()
+            .role(Role::BUTTON)
+            .label("Continue")
+            .expect_exists(),
     ];
     let result = app.wait_for(
         &expectations,
@@ -1404,8 +1219,10 @@ fn wait_for_frames_completes_when_the_expectation_is_met() {
         node(2, Role::IMAGE, Some("Video content"), None, true),
     ]));
 
-    let motion = app.expect_exists(Selector::default().role(Role::IMAGE).label("Video content"));
-    assert_eq!(app.wait_for_frames(&[motion], 4), WaitResult::Completed);
+    app.query()
+        .role(Role::IMAGE)
+        .label("Video content")
+        .assert_exists_within_frames(4);
 }
 
 #[test]
@@ -1414,8 +1231,18 @@ fn wait_for_frames_stops_when_a_quiescent_runtime_cannot_produce_the_node() {
 
     // `NoopDriver` is settled from the start: with nothing in flight the wait
     // must not burn its frame budget before answering TimedOut.
-    let missing = app.expect_exists(Selector::default().role(Role::IMAGE).label("Video content"));
+    let missing = app
+        .query()
+        .role(Role::IMAGE)
+        .label("Video content")
+        .expect_exists();
     assert_eq!(app.wait_for_frames(&[missing], 60), WaitResult::TimedOut);
+    assert!(
+        !app.query()
+            .role(Role::IMAGE)
+            .label("Video content")
+            .wait_for_existence_within_frames(60)
+    );
 }
 
 #[test]
@@ -1435,8 +1262,84 @@ fn wait_for_frames_observes_the_pump_that_settled_the_runtime() {
         tree(vec![node(1, Role::LIST, Some("root"), None, true)]),
     );
 
-    let motion = app.expect_exists(Selector::default().role(Role::IMAGE).label("Video content"));
-    assert_eq!(app.wait_for_frames(&[motion], 60), WaitResult::Completed);
+    app.query()
+        .role(Role::IMAGE)
+        .label("Video content")
+        .assert_exists_within_frames(60);
+}
+
+#[test]
+fn query_expect_and_frame_assert_terminals_cover_all_kinds() {
+    let mut app = mounted(tree(vec![
+        node(1, Role::LIST, Some("root"), None, true),
+        node(2, Role::LABEL, Some("status"), Some("ready"), true),
+    ]));
+
+    app.query()
+        .role(Role::LABEL)
+        .label("status")
+        .assert_value_eq_within_frames("ready", 2);
+    app.query()
+        .role(Role::BUTTON)
+        .label("missing")
+        .assert_not_exists_within_frames(2);
+    assert!(
+        app.query()
+            .role(Role::LABEL)
+            .label("status")
+            .wait_for_value_eq_within_frames("ready", 2)
+    );
+    assert!(
+        app.query()
+            .role(Role::BUTTON)
+            .label("missing")
+            .wait_for_nonexistence_within_frames(2)
+    );
+
+    let expectations = [
+        app.query()
+            .role(Role::LABEL)
+            .label("status")
+            .expect_value_eq("ready"),
+        app.query()
+            .role(Role::BUTTON)
+            .label("missing")
+            .expect_not_exists(),
+    ];
+    assert_eq!(
+        app.wait_for(&expectations, WaitOptions::new(Duration::from_millis(10))),
+        WaitResult::Completed
+    );
+}
+
+#[test]
+fn a_focus_only_update_keeps_the_tree() {
+    // An update without `tree` is incremental (water-rs/waterui#2940): a
+    // focus move carries no nodes, and the tree it lands on is unchanged.
+    let focus_move = AccessibilityTreeUpdate {
+        nodes: Vec::new(),
+        tree: None,
+        tree_id: AccessibilityTreeId::ROOT,
+        focus: AccessibilityNodeId(3),
+    };
+    let mut app = mounted_on(
+        EmitThenSettleDriver {
+            pumps: 0,
+            emit_at: 1,
+            update: focus_move,
+        },
+        tree(vec![
+            node(1, Role::LIST, Some("root"), None, true),
+            node(2, Role::BUTTON, Some("Save"), None, true),
+            node(3, Role::BUTTON, Some("Cancel"), None, true),
+        ]),
+    );
+
+    app.settle();
+
+    assert!(app.query().role(Role::BUTTON).label("Save").exists());
+    assert_eq!(app.tree.root, node_id(1));
+    assert_eq!(app.tree.focus, node_id(3));
 }
 
 #[test]
@@ -1461,7 +1364,7 @@ fn assert_ui_focus_failure_names_the_actual_focus_target() {
     app.ui_focus = Some(node_id(3));
 
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        app.assert_ui_focus(&Selector::default().role(Role::BUTTON).label("Save"));
+        app.assert_ui_focus(&Selector::new().role(Role::BUTTON).label("Save"));
     }));
     let message = panic_message(&*outcome.expect_err("assertion must fail"));
     assert!(
@@ -1499,7 +1402,7 @@ fn element_set_index_by_node_id_panics_when_missing() {
 }
 
 #[test]
-fn stale_handle_panics_for_interaction_and_relative_query() {
+fn handle_and_scope_survive_revision_advance_while_node_remains() {
     let mut app = mounted(scoped_tree());
 
     let alpha = app
@@ -1515,14 +1418,42 @@ fn stale_handle_panics_for_interaction_and_relative_query() {
         .single();
     app.tree.revision = 99;
 
+    app.assert_current_element(&edit, "tap");
+    let re_found = app
+        .query()
+        .within(&alpha)
+        .role(Role::BUTTON)
+        .label("Edit")
+        .single();
+    assert_eq!(re_found.id(), edit.id());
+}
+
+#[test]
+fn removed_handle_panics_for_interaction_and_relative_query() {
+    let mut app = mounted(scoped_tree());
+
+    let alpha = app
+        .query()
+        .role(Role::LIST_ITEM)
+        .label("Alpha card")
+        .single();
+    let edit = app
+        .query()
+        .within(&alpha)
+        .role(Role::BUTTON)
+        .label("Edit")
+        .single();
+    app.tree.nodes.remove(&edit.id());
+    app.tree.nodes.remove(&alpha.id());
+
     let interaction = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         edit.tap(&mut app);
     }));
-    let interaction_payload = interaction.expect_err("stale handle should panic");
+    let interaction_payload = interaction.expect_err("removed handle should panic");
     let interaction_message = panic_message(&*interaction_payload);
     assert!(
-        interaction_message.contains("stale element handle"),
-        "unexpected stale interaction panic: {interaction_message}"
+        interaction_message.contains("no longer exists in tree"),
+        "unexpected removed interaction panic: {interaction_message}"
     );
 
     let scoped_query = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1533,11 +1464,11 @@ fn stale_handle_panics_for_interaction_and_relative_query() {
             .label("Edit")
             .single();
     }));
-    let scoped_query_payload = scoped_query.expect_err("stale scoped query should panic");
+    let scoped_query_payload = scoped_query.expect_err("removed scoped query should panic");
     let scoped_query_message = panic_message(&*scoped_query_payload);
     assert!(
-        scoped_query_message.contains("stale element handle"),
-        "unexpected stale scoped query panic: {scoped_query_message}"
+        scoped_query_message.contains("no longer exists in tree"),
+        "unexpected removed scoped query panic: {scoped_query_message}"
     );
 }
 
@@ -1560,14 +1491,12 @@ fn ui_focus_is_separate_from_accessibility_focus() {
         vstack((
             TextField::new(text("Username"), &username).focused(&focus_for_view, Field::Username),
             SecureField::new(text("Password"), &password).focused(&focus_for_view, Field::Password),
-            button("Submit"),
+            button("Submit").action(|| {}),
         ))
     });
 
-    let username_selector = Selector::default().role(Role::TEXT_INPUT).label("Username");
-    let password_selector = Selector::default()
-        .role(Role::PASSWORD_INPUT)
-        .label("Password");
+    let username_selector = Selector::new().role(Role::TEXT_INPUT).label("Username");
+    let password_selector = Selector::new().role(Role::PASSWORD_INPUT).label("Password");
 
     assert!(
         app.wait_for_ui_focus(&username_selector, Duration::from_millis(200)),
@@ -1632,10 +1561,8 @@ fn runtime_focus_writes_move_and_clear_ui_focus() {
         ))
     });
 
-    let username_selector = Selector::default().role(Role::TEXT_INPUT).label("Username");
-    let password_selector = Selector::default()
-        .role(Role::PASSWORD_INPUT)
-        .label("Password");
+    let username_selector = Selector::new().role(Role::TEXT_INPUT).label("Username");
+    let password_selector = Selector::new().role(Role::PASSWORD_INPUT).label("Password");
 
     assert_eq!(app.ui_focus(), None);
 
@@ -1667,7 +1594,7 @@ fn ui_focus_accepts_a_new_target_after_being_cleared() {
     let mut app =
         ui().mount(move || TextField::new(text("Field"), &value).focused(&focus_for_view, 0));
 
-    let selector = Selector::default().role(Role::TEXT_INPUT).label("Field");
+    let selector = Selector::new().role(Role::TEXT_INPUT).label("Field");
 
     focus.set(Some(0));
     assert!(app.wait_for_ui_focus(&selector, Duration::from_millis(200)));
@@ -1687,7 +1614,7 @@ fn focused_modifier_without_a_text_anchor_panics() {
     use waterui::prelude::*;
 
     let focus = Binding::container(None::<i32>);
-    let _app = ui().mount(move || button("No anchor").focused(&focus, 0));
+    let _app = ui().mount(move || button("No anchor").action(|| {}).focused(&focus, 0));
 }
 
 #[test]
@@ -1911,7 +1838,7 @@ fn list_arrow_keys_move_row_focus() {
     let mut app = ui().mount(|| {
         List::content(
             (0..4)
-                .map(|index| move || ListItem::new(text(format!("Row {index}"))))
+                .map(|index| move || text(format!("Row {index}")))
                 .collect::<Vec<_>>(),
         )
     });
@@ -1942,10 +1869,10 @@ fn list_arrow_keys_do_not_activate_rows() {
                     .map(|index| {
                         let taps = taps.clone();
                         move || {
-                            ListItem::new(text(format!("Row {index}")).on_tap({
+                            text(format!("Row {index}")).on_tap({
                                 let taps = taps.clone();
                                 move || taps.with_mut(|t| *t += 1)
-                            }))
+                            })
                         }
                     })
                     .collect::<Vec<_>>(),
@@ -1983,12 +1910,12 @@ fn list_enter_activates_focused_row() {
                     .map(|index| {
                         let taps = taps.clone();
                         move || {
-                            ListItem::new(vstack((text(format!("Row {index}"))
+                            vstack((text(format!("Row {index}"))
                                 .on_tap({
                                     let taps = taps.clone();
                                     move || taps.with_mut(|t| *t += 1)
                                 })
-                                .a11y_role(waterui::accessibility::AccessibilityRole::Button),)))
+                                .a11y_role(waterui::accessibility::AccessibilityRole::Button),))
                         }
                     })
                     .collect::<Vec<_>>(),
@@ -2021,7 +1948,7 @@ fn list_arrow_key_scrolls_row_into_view() {
     let mut app = ui().mount(|| {
         List::content(
             (0..20)
-                .map(|index| move || ListItem::new(text(format!("Row {index}"))))
+                .map(|index| move || text(format!("Row {index}")))
                 .collect::<Vec<_>>(),
         )
     });
@@ -2060,7 +1987,7 @@ fn list_home_end_move_row_focus_to_edges() {
     let mut app = ui().mount(|| {
         List::content(
             (0..4)
-                .map(|index| move || ListItem::new(text(format!("Row {index}"))))
+                .map(|index| move || text(format!("Row {index}")))
                 .collect::<Vec<_>>(),
         )
     });
@@ -2080,7 +2007,7 @@ fn list_arrow_keys_stop_at_row_boundaries() {
     let mut app = ui().mount(|| {
         List::content(
             (0..3)
-                .map(|index| move || ListItem::new(text(format!("Row {index}"))))
+                .map(|index| move || text(format!("Row {index}")))
                 .collect::<Vec<_>>(),
         )
     });
@@ -2092,4 +2019,109 @@ fn list_arrow_keys_stop_at_row_boundaries() {
     assert_row_focus(&mut app, 2);
     app.press_named_key("ArrowDown");
     assert_row_focus(&mut app, 2);
+}
+
+/// `card(text(..))` renders with default padding, `Surface` fill, and `Border`
+/// outline through `NativeBackend::card` and `WidgetTheme::card` using the
+/// baseline widget theme default.
+#[test]
+fn card_renders_padding_surface_fill_and_border_with_default_widget_theme() {
+    use waterui::theme::{ColorScheme, Theme};
+    use waterui::widget::card;
+
+    fn pixel_at(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+        let idx = ((y * width + x) * 4) as usize;
+        [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+    }
+
+    // Use `TokenProbeStyle` (which relies on the baseline `WidgetTheme::card`
+    // default) in dark mode where `Background` (#111827), `Surface` (#1F2937),
+    // and `Border` (#4B5563) are distinct.
+    let mut app = ui()
+        .viewport(260, 140)
+        .theme(token_probe::TokenProbeStyle)
+        .mount_offscreen(|| {
+            vstack((card(text("Card body"))
+                .title("Summary")
+                .subtitle("This week"),))
+            .padding_with(12.0)
+            .install(Theme::new().color_scheme(ColorScheme::Dark))
+        });
+
+    let title_bounds = app
+        .query()
+        .role(Role::LABEL)
+        .label("Summary")
+        .single()
+        .bounds();
+    let subtitle_bounds = app
+        .query()
+        .role(Role::LABEL)
+        .label("This week")
+        .single()
+        .bounds();
+    let body_bounds = app
+        .query()
+        .role(Role::LABEL)
+        .label("Card body")
+        .single()
+        .bounds();
+
+    // Card inner padding (16pt) + outer container padding (12pt) insets text from edges.
+    assert!(
+        title_bounds.x() >= 27.0 && title_bounds.y() >= 27.0,
+        "card title should be inset by card padding; got {title_bounds:?}"
+    );
+    assert!(
+        subtitle_bounds.y() > title_bounds.y() + title_bounds.height(),
+        "subtitle should sit below title with spacing: title={title_bounds:?}, subtitle={subtitle_bounds:?}"
+    );
+    assert!(
+        body_bounds.y() > subtitle_bounds.y() + subtitle_bounds.height(),
+        "body should sit below subtitle with spacing: subtitle={subtitle_bounds:?}, body={body_bounds:?}"
+    );
+
+    let snapshot = app.snapshot();
+    let rgba = snapshot.rgba8();
+    let width = snapshot.width();
+    let height = snapshot.height();
+
+    // Outer viewport corner at (2, 2) is viewport background.
+    let bg_px = pixel_at(rgba, width, 2, 2);
+
+    // Scan vertically down through the card's horizontal center from above the
+    // card into the top padding band above the title: we must encounter both
+    // border pixels (distinct from bg and surface) and surface fill pixels
+    // (distinct from bg) before reaching the title text.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "viewport bounds are positive pixel coordinates within 260x140"
+    )]
+    let probe_x = title_bounds.width().mul_add(0.5, title_bounds.x()) as u32;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "viewport bounds are positive pixel coordinates within 260x140"
+    )]
+    let title_top_y = (title_bounds.y().floor() as u32).min(height - 1);
+    assert!(title_top_y > 16, "expected top padding band above title");
+
+    // Interior padding pixel ~8pt above the title should be the card's `Surface` fill.
+    let surface_px = pixel_at(rgba, width, probe_x, title_top_y - 8);
+    assert_ne!(
+        surface_px, bg_px,
+        "card interior padding pixel must be painted with Surface fill, not Background: bg={bg_px:?}, surface={surface_px:?}"
+    );
+
+    // Along the top edge above the padding band (y in 2..title_top_y - 8),
+    // there must be a border stroke distinct from both Background and Surface.
+    let has_border = (2..title_top_y - 8).any(|y| {
+        let px = pixel_at(rgba, width, probe_x, y);
+        px != bg_px && px != surface_px
+    });
+    assert!(
+        has_border,
+        "card perimeter must render a visible Border stroke distinct from Background ({bg_px:?}) and Surface ({surface_px:?})"
+    );
 }

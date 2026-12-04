@@ -94,15 +94,15 @@ struct AppConfig {
 }
 
 let env = Environment::new()
-    .with(AppConfig {
+    .with(State(AppConfig {
         api_url: "https://waterui.dev".to_string(),
-    });
+    }));
 
 // Later, in a view:
 use waterui_core::env::use_env;
-use waterui_core::extract::Use;
+use waterui_core::extract::State;
 
-let config_view = use_env(|Use(config): Use<AppConfig>| {
+let config_view = use_env(|State(config): State<AppConfig>| {
     format!("API: {}", config.api_url)
 });
 ```
@@ -213,7 +213,7 @@ impl View for Toggle {
 ### Environment-based Configuration
 
 ```rust
-use waterui_core::{View, Environment, env::use_env, extract::Use};
+use waterui_core::{View, Environment, env::use_env, extract::State};
 
 #[derive(Clone, Debug)]
 struct Theme {
@@ -221,15 +221,15 @@ struct Theme {
 }
 
 fn themed_view() -> impl View {
-    use_env(|Use(theme): Use<Theme>| {
+    use_env(|State(theme): State<Theme>| {
         format!("Using theme color: {}", theme.primary_color)
     })
 }
 
 fn init() -> Environment {
-    Environment::new().with(Theme {
+    Environment::new().with(State(Theme {
         primary_color: "#007AFF".to_string(),
-    })
+    }))
 }
 ```
 
@@ -287,10 +287,7 @@ AnalyticsPlugin {
 
 ### Core Traits
 - `View` - The fundamental UI component trait
-- `IntoView` - Convert types into views
-- `TupleViews` - Convert tuples of views into collections
-- `ConfigurableView` - Views with configuration objects
-- `ViewConfiguration` - Configuration types for configurable views
+- `ViewSequence` - Convert tuples, arrays, and vectors of views into child slots
 
 ### Type Erasure
 - `AnyView` - Type-erased view container
@@ -310,7 +307,6 @@ AnalyticsPlugin {
 
 ### Metadata & Hooks
 - `Metadata<T>` - Attach metadata to views (must be handled by renderer)
-- `IgnorableMetadata<T>` - Optional metadata (can be ignored by renderer)
 - `Retain` - Keep values alive for view lifetime
 - `Hook<C>` - Intercept and modify view configurations
 
@@ -325,19 +321,12 @@ AnalyticsPlugin {
 - `Event` - Enumeration of UI events (`Appear`, `Disappear`)
 - `OnEvent` - Event handler component
 - `Handler<T>`, `HandlerOnce<T>` - Handler traits for environment-based callbacks
-- `ActionObject` - Type alias for action handlers
 
 ### View Collections
 - `Views` - Trait for collections with stable identities
 - `AnyViews<V>` - Type-erased view collection
 - `ForEach<C, F, V>` - Transform data collections into views
 - `ViewsExt` - Extension methods for view collections
-
-### Animation
-- `Animation` - Declarative animation specifications
-- `AnimationExt` - Extension trait for reactive values
-- `.animated()` - Apply the system-default animation
-- `.with(animation)` - Apply a specific animation (from `SignalExt`)
 
 ## Features
 
@@ -384,11 +373,12 @@ Custom View → body() → ... → body() → Raw View → Native Backend → Pl
 The handler system supports automatic parameter extraction from environments:
 
 ```rust
-use waterui_core::{handler::into_handler, extract::Use};
+use waterui_core::{handler::into_handler, extract::State};
 
+#[derive(Clone)]
 struct Config { value: i32 }
 
-let handler = into_handler(|Use(config): Use<Config>| {
+let handler = into_handler(|State(config): State<Config>| {
     println!("Config value: {}", config.value);
 });
 ```

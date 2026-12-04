@@ -180,7 +180,7 @@ impl ChromaSiting {
         x: ChromaOffset::Cosited,
         y: ChromaOffset::Centered,
     };
-    /// Cosited on both axes (BT.2020 4:2:0, H.273 type 2).
+    /// Cosited on both axes (H.273 chroma location type 2, HDR10 practice).
     pub const TOP_LEFT: Self = Self {
         x: ChromaOffset::Cosited,
         y: ChromaOffset::Cosited,
@@ -208,6 +208,17 @@ impl Primaries {
             Self::Bt2020 => &REC2020_TO_XYZ,
         }
     }
+
+    /// Luminance coefficients `[Kr, Kg, Kb]` for the HLG OOTF.
+    ///
+    /// BT.2100 Table 5 specifies the published four-digit coefficients for
+    /// BT.2020; other primaries take the `Y` row of their XYZ matrix.
+    const fn hlg_luminance(self) -> [f64; 3] {
+        match self {
+            Self::Bt2020 => [0.2627, 0.6780, 0.0593],
+            Self::Bt709 | Self::DisplayP3 => self.to_xyz()[1],
+        }
+    }
 }
 
 /// The transfer a frame's `R'G'B'` signal is encoded with, and the levels
@@ -232,6 +243,10 @@ pub enum Transfer {
     /// `Ys` the luminance of `E` on the frame's primaries and
     /// `γ = 1.2 + 0.42 · log10(peak / 1000)`; `Fd` is divided by
     /// `reference_white`. Scene black (`Ys = 0`) decodes to black.
+    ///
+    /// BT.2100 Note 5f specifies this `γ` formula only for nominal peak
+    /// luminances of roughly `400..=2000` nits and assumes no black lift
+    /// (`Lb = 0`).
     Hlg {
         /// The nits reference white occupies.
         reference_white: f64,
@@ -280,7 +295,7 @@ impl Transfer {
                 peak,
             } => {
                 let scene = signal.map(|c| hlg_inverse_oetf(c.max(0.0)));
-                let [kr, kg, kb] = primaries.to_xyz()[1];
+                let [kr, kg, kb] = primaries.hlg_luminance();
                 let ys = kb.mul_add(scene[2], kr.mul_add(scene[0], kg * scene[1]));
                 if ys <= 0.0 {
                     return [0.0; 3];

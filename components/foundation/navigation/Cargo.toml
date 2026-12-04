@@ -17,10 +17,13 @@ serde = ["dep:erased-serde", "dep:serde"]
 
 [dependencies]
 waterui-core.workspace = true
+waterui-signal.workspace = true
+waterui-watcher-set.workspace = true
+waterui-structural-transition.workspace = true
 waterui-text.workspace = true
 waterui-graphics = { workspace = true, default-features = false }
 waterui-controls.workspace = true
-waterui-icon.workspace = true
+waterui-interaction.workspace = true
 waterui-url.workspace = true
 
 nami.workspace = true

@@ -17,7 +17,7 @@
 //!
 //! Reactive parameters are [`Reactive`] slots: a nami signal on the UI side
 //! feeds a `Send` value slot the render side samples, and a change naming
-//! a public [`Animation`](waterui_core::animation::Animation) in its
+//! a public [`Animation`](waterui_animation::animation::Animation) in its
 //! metadata hands an interpolator to every watcher. The engine consumes its own `crate::draw::Animation`, so the
 //! metadata type is mapped through the public `curve()`/`duration()`
 //! contract at the watcher boundary.
@@ -39,8 +39,10 @@ use core::fmt;
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
 
+use waterui_animation::animation::Repeat;
+
 use crate::animation::engine_animation;
-use crate::draw::{curve_value, settled, spring_step};
+use crate::draw::{Animation as EngineAnimation, Timing as EngineTiming};
 
 /// Values crossing the render-thread boundary, mirroring the engine's
 /// `RenderTransfer` marker so `effects` builds without it.
@@ -54,19 +56,34 @@ impl<T: Send + ?Sized> RenderTransfer for T {}
 pub trait RenderTransfer {}
 #[cfg(target_arch = "wasm32")]
 impl<T: ?Sized> RenderTransfer for T {}
+/// The built-in filters `.filter(F)` takes, by their `filtrate` names.
+pub use filtrate::filters;
 pub use filtrate::filters::{BlendMode, TransitionDirection};
 use filtrate::{
-    AnimatedCallback, AnimatedTarget, AuxData, AuxImage, Chain, ColorStage, Filter, FilterExt as _,
+    AnimatedCallback, AnimatedTarget, AuxData, AuxImage, Chain, ColorStage, FilterExt as _,
     FilterLink, FilterParam, ImageVisitor, Interpolator, LinkVisitor, ParamArray, Placed,
     SignalVisitor, SpatialStage, StageCollector, WatchGuard,
 };
-pub use filtrate::{FilterImage, LutImage};
+/// What writing a custom effect for `.effect(E)` names: the `Effect` trait,
+/// the contexts it runs with and the results it returns, and the
+/// application-supplied shader effect with its parameter bound and error.
+#[cfg(feature = "gpu")]
+pub use filtrate::{
+    Effect, EffectContext, EffectInput, EffectOutput, EffectRenderResult, EffectSetupResult,
+    RetainedMemory, SHADER_EFFECT_MAX_PARAMS, ShaderEffect, ShaderEffectError, TextureViews,
+};
+/// The traits `.filter(F)` requires of a filter: a [`Filter`] whose kind
+/// reports its footprint ([`Reach`]), as every colour and spatial filter's
+/// does.
+pub use filtrate::{Filter, FilterImage, LutImage, Reach};
 #[cfg(feature = "gpu")]
 use nami::SignalExt;
-use nami::{Signal, signal::IntoComputed};
-use waterui_core::animation::ChangeAnimation;
-use waterui_core::layout::StretchAxis;
-use waterui_core::{AnyView, Environment, IntoSignalF32, View};
+use nami::{Signal, signal::IntoSignal, watcher::Metadata};
+use waterui_animation::Angle;
+use waterui_animation::animation::ChangeAnimation;
+use waterui_core::backend::{Backend, ChildSlot, MapSlots};
+use waterui_core::{AnyView, Environment, Native, View};
+use waterui_signal::IntoSignalF32;
 
 #[cfg(feature = "gpu")]
 mod gpu;
@@ -260,7 +277,7 @@ impl OutputSizeState {
         self.watchers.subscribe(callback)
     }
 
-    fn bind(&self, value: impl IntoComputed<OutputSize>, guards: &mut ParamGuards) {
+    fn bind(&self, value: impl IntoSignal<OutputSize>, guards: &mut ParamGuards) {
         let value = value.into_computed();
         self.policy.store(Arc::new(Some(value.snapshot())));
         let policy = Arc::clone(&self.policy);
@@ -283,22 +300,52 @@ impl ParamGuards {
         });
         let target = Arc::clone(&slot);
         let guard = signal.watch(move |context| {
-            let animation = ChangeAnimation::of(context.metadata())
-                .animation()
-                .map(|animation| engine_animation(&animation));
-            let value = context.into_value();
-            target.value.store(value.to_bits(), Ordering::Release);
-            target.watchers.for_each(|callback| {
-                callback(AnimatedTarget {
-                    value,
-                    interpolator: animation.map(|animation| {
-                        Box::new(AnimationInterpolator(animation)) as Box<dyn Interpolator>
-                    }),
-                });
-            });
+            let animation = extract_animation(context.metadata());
+            notify_slot(&target, context.into_value(), animation);
         });
         self.0.push(Box::new(guard));
         Reactive(slot)
+    }
+
+    /// Binds an angle signal (converting to degrees for `filtrate` shaders) to a new [`Reactive`] slot.
+    pub fn bind_angle(&mut self, value: impl IntoSignal<Angle>) -> Reactive {
+        let signal = value.into_computed();
+        let slot = Arc::new(Slot {
+            value: AtomicU32::new(signal.snapshot().to_degrees().to_bits()),
+            watchers: Watchers::new(),
+        });
+        let target = Arc::clone(&slot);
+        let guard = signal.watch(move |context| {
+            let animation = extract_animation(context.metadata());
+            notify_slot(&target, context.into_value().to_degrees(), animation);
+        });
+        self.0.push(Box::new(guard));
+        Reactive(slot)
+    }
+
+    fn bind_slice<T: Clone + 'static, const N: usize>(
+        &mut self,
+        value: impl IntoSignal<T>,
+        flatten: fn(&T) -> [f32; N],
+    ) -> [Reactive; N] {
+        let signal = value.into_computed();
+        let initial = signal.with_ref(flatten);
+        let slots: [Arc<Slot>; N] = core::array::from_fn(|i| {
+            Arc::new(Slot {
+                value: AtomicU32::new(initial[i].to_bits()),
+                watchers: Watchers::new(),
+            })
+        });
+        let targets = slots.each_ref().map(Arc::clone);
+        let guard = signal.watch(move |context| {
+            let animation = extract_animation(context.metadata());
+            let values = flatten(&context.into_value());
+            for (slot, value) in targets.iter().zip(values) {
+                notify_slot(slot, value, animation);
+            }
+        });
+        self.0.push(Box::new(guard));
+        slots.map(Reactive)
     }
 
     /// Retains a UI-side subscription until this filtered view is dropped.
@@ -311,68 +358,189 @@ impl ParamGuards {
     }
 }
 
-/// A Cherenkov animation driving a scalar filter parameter.
-struct AnimationInterpolator(crate::draw::Animation);
+fn extract_animation(metadata: &Metadata) -> Option<crate::draw::Animation> {
+    ChangeAnimation::of(metadata)
+        .animation()
+        .map(|animation| engine_animation(&animation))
+}
 
-const SPRING_STEP: f64 = 1.0 / 240.0;
-const SPRING_STEP_NANOS: u128 = 1_000_000_000 / 240;
-const SPRING_LIMIT: Duration = Duration::from_secs(10);
+fn notify_slot(slot: &Slot, value: f32, animation: Option<crate::draw::Animation>) {
+    slot.value.store(value.to_bits(), Ordering::Release);
+    slot.watchers.for_each(|callback| {
+        callback(AnimatedTarget {
+            value,
+            interpolator: animation.map(|animation| {
+                Box::new(AnimationInterpolator(animation)) as Box<dyn Interpolator>
+            }),
+        });
+    });
+}
 
-#[allow(clippy::cast_possible_truncation)]
+const fn flatten_color_matrix(matrix: &[[f32; 4]; 3]) -> [f32; 12] {
+    [
+        matrix[0][0],
+        matrix[0][1],
+        matrix[0][2],
+        matrix[0][3],
+        matrix[1][0],
+        matrix[1][1],
+        matrix[1][2],
+        matrix[1][3],
+        matrix[2][0],
+        matrix[2][1],
+        matrix[2][2],
+        matrix[2][3],
+    ]
+}
+
+const fn flatten_quad(quad: &[[f32; 2]; 4]) -> [f32; 8] {
+    [
+        quad[0][0], quad[0][1], quad[1][0], quad[1][1], quad[2][0], quad[2][1], quad[3][0],
+        quad[3][1],
+    ]
+}
+
+/// A Cherenkov animation driving a scalar filter parameter from rest,
+/// evaluated through the shared evaluator exactly as core and the engine
+/// evaluate it.
+struct AnimationInterpolator(EngineAnimation);
+
 impl AnimationInterpolator {
-    fn spring_at(
-        spring: &crate::draw::Spring,
-        from: f32,
-        to: f32,
-        elapsed: Duration,
-    ) -> (f64, bool) {
-        let (mut pos, mut velocity) = ([f64::from(from)], [0.0]);
-        let target = [f64::from(to)];
-        let steps = (elapsed.min(SPRING_LIMIT).as_nanos() / SPRING_STEP_NANOS) + 1;
-        for _ in 0..steps {
-            (pos, velocity) = spring_step(pos, velocity, target, spring, SPRING_STEP);
-            if settled(pos, velocity, target) {
-                return (target[0], true);
-            }
-        }
-        (pos[0], false)
+    /// The parameter `elapsed` after it left `from` at rest for `to`, and
+    /// whether the animation is done there; a decay lands at once.
+    fn sample(&self, from: f32, to: f32, elapsed: Duration) -> (f64, bool) {
+        let Some(playback) = self.0.playback() else {
+            return (f64::from(to), true);
+        };
+        let (mut position, mut rate) = ([0.0], [0.0]);
+        let done = playback.sample_lanes(
+            &[f64::from(from)],
+            &[0.0],
+            &[f64::from(to)],
+            elapsed.as_secs_f64(),
+            &mut position,
+            &mut rate,
+        );
+        (position[0], done)
     }
 }
 
-#[allow(clippy::cast_possible_truncation)]
 impl Interpolator for AnimationInterpolator {
+    /// A curve's duration; for a spring, the time a unit step from rest
+    /// takes to settle for good, as `Animation::duration` reports it.
     fn duration(&self) -> Duration {
         match &self.0 {
-            crate::draw::Animation::Curve(curve) => curve.duration,
-            crate::draw::Animation::Spring(_) => SPRING_LIMIT,
-            crate::draw::Animation::Decay(_) => Duration::ZERO,
+            EngineAnimation::Curve(curve) => curve.duration,
+            EngineAnimation::Spring(spring) => spring
+                .unit_settling_duration()
+                .expect("`engine_animation` validates its spring, which settles in finite time"),
+            EngineAnimation::Scheduled(playback) => playback
+                .total_duration()
+                .map_or(Duration::MAX, Duration::from_secs_f64),
+            EngineAnimation::Decay(_) => Duration::ZERO,
         }
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a filter parameter is an f32; the evaluator works in f64"
+    )]
     fn interpolate(&self, from: f32, to: f32, elapsed: Duration) -> f32 {
-        match &self.0 {
-            crate::draw::Animation::Curve(curve) => {
-                let t = if curve.duration.is_zero() {
-                    1.0
-                } else {
-                    (elapsed.as_secs_f64() / curve.duration.as_secs_f64()).min(1.0)
-                };
-                let k = curve_value(curve, t);
-                (f64::from(to) - f64::from(from)).mul_add(k, f64::from(from)) as f32
-            }
-            crate::draw::Animation::Spring(spring) => {
-                Self::spring_at(spring, from, to, elapsed).0 as f32
-            }
-            crate::draw::Animation::Decay(_) => to,
-        }
+        self.sample(from, to, elapsed).0 as f32
     }
 
     fn is_complete(&self, elapsed: Duration) -> bool {
-        match &self.0 {
-            crate::draw::Animation::Spring(spring) => {
-                elapsed >= SPRING_LIMIT || Self::spring_at(spring, 0.0, 1.0, elapsed).1
+        self.sample(0.0, 1.0, elapsed).1
+    }
+
+    fn repeat_forever_cycle(&self) -> Option<(Duration, Duration, bool)> {
+        let playback = self.0.playback()?;
+        let Repeat::Forever { autoreverse } = playback.repeat else {
+            return None;
+        };
+        let cycle = playback.cycle_duration()?;
+        let speed = playback.effective_speed();
+        Some((
+            Duration::from_secs_f64(playback.delay.max(0.0)),
+            Duration::from_secs_f64(cycle / speed),
+            autoreverse,
+        ))
+    }
+
+    /// The span of every value `interpolate` returns: the endpoints, widened
+    /// by the animation's overshoot.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a filter parameter is an f32; the bounds are computed in f64"
+    )]
+    fn bounds(&self, from: f32, to: f32) -> (f32, f32) {
+        let (from, to) = (f64::from(from), f64::from(to));
+        let (lo, hi) = self.unit_range();
+        let (a, b) = (
+            f64::mul_add(to - from, lo, from),
+            f64::mul_add(to - from, hi, from),
+        );
+        // Rounding to f32 is monotonic, so covering the f64 samples covers
+        // their f32 casts.
+        (a.min(b) as f32, a.max(b) as f32)
+    }
+}
+
+/// Relative widening of an analytically computed extremum, so rounding in
+/// the evaluator's own arithmetic cannot put a sample outside the bound.
+const EXTREMUM_MARGIN: f64 = 1e-9;
+
+impl AnimationInterpolator {
+    /// The range `[lo, hi]` of the animation's unit progress from rest, as
+    /// the samples of a unit step from 0 to 1 span it.
+    fn unit_range(&self) -> (f64, f64) {
+        match self.0.timing() {
+            Some(EngineTiming::Spring(spring)) if spring.damping < 1.0 => {
+                // An underdamped step response peaks first at
+                // `1 + e^(-πζ/√(1-ζ²))`, which bounds every later sample,
+                // and never drops below its start.
+                let zeta = spring.damping;
+                let peak =
+                    (-core::f64::consts::PI * zeta / f64::mul_add(zeta, -zeta, 1.0).sqrt()).exp();
+                (0.0, peak.mul_add(1.0 + EXTREMUM_MARGIN, 1.0))
             }
-            _ => elapsed >= self.duration(),
+            Some(EngineTiming::Spring(_)) => (0.0, 1.0),
+            Some(EngineTiming::Curve { curve, .. }) => {
+                // y(s) = a·s³ + b·s² + c·s over s in [0, 1], with y(0) = 0
+                // and y(1) = 1; its extrema are the endpoints and the real
+                // roots of y'(s) = 3a·s² + 2b·s + c inside (0, 1).
+                let (y1, y2) = (curve.y1, curve.y2);
+                let (a, b, c) = (
+                    3.0f64.mul_add(y1, 3.0f64.mul_add(-y2, 1.0)),
+                    3.0 * 2.0f64.mul_add(-y1, y2),
+                    3.0 * y1,
+                );
+                let y = |s: f64| f64::mul_add(f64::mul_add(a, s, b), s, c) * s;
+                let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+                let mut visit = |s: f64| {
+                    if s > 0.0 && s < 1.0 {
+                        let value = y(s);
+                        lo = lo.min(f64::mul_add(value.abs(), -EXTREMUM_MARGIN, value));
+                        hi = hi.max(f64::mul_add(value.abs(), EXTREMUM_MARGIN, value));
+                    }
+                };
+                let (qa, qb) = (3.0 * a, 2.0 * b);
+                if qa.abs() < f64::EPSILON {
+                    if qb.abs() >= f64::EPSILON {
+                        visit(-c / qb);
+                    }
+                } else {
+                    let discriminant = f64::mul_add(4.0 * qa, -c, qb * qb);
+                    if discriminant >= 0.0 {
+                        let root = discriminant.sqrt();
+                        visit((-qb + root) / (2.0 * qa));
+                        visit((-qb - root) / (2.0 * qa));
+                    }
+                }
+                (lo, hi)
+            }
+            // A decay lands at once, at `to`.
+            None => (1.0, 1.0),
         }
     }
 }
@@ -393,9 +561,12 @@ trait FilterSource: RenderTransfer {
     /// Lowers the filter into `filtrate`'s executor on the render thread.
     #[cfg(feature = "gpu")]
     fn build(self: Box<Self>, output_size: OutputSizeState) -> Box<dyn ErasedEffect>;
+    /// Plans and compiles the filter for `cherenkov-cpu`'s lane executor.
+    #[cfg(feature = "cpu")]
+    fn cpu(self: Box<Self>) -> Result<cherenkov_cpu::CpuEffect, filtrate::LaneFilterError>;
 }
 
-impl<F: Filter + RenderTransfer> FilterSource for F {
+impl<F: Reach + RenderTransfer> FilterSource for F {
     fn dyn_params(&self) -> Vec<f32> {
         let mut values = alloc::vec![0.0; <F::Params as ParamArray>::LEN];
         self.params().write_to(&mut values);
@@ -421,6 +592,11 @@ impl<F: Filter + RenderTransfer> FilterSource for F {
     #[cfg(feature = "gpu")]
     fn build(self: Box<Self>, output_size: OutputSizeState) -> Box<dyn ErasedEffect> {
         gpu::lower_filter(*self, output_size)
+    }
+
+    #[cfg(feature = "cpu")]
+    fn cpu(self: Box<Self>) -> Result<cherenkov_cpu::CpuEffect, filtrate::LaneFilterError> {
+        cherenkov_cpu::CpuEffect::new(*self)
     }
 }
 
@@ -679,8 +855,30 @@ impl AnyEffect {
     }
 
     /// Erases a filter, keeping its portable description.
-    pub fn filter(filter: impl Filter + RenderTransfer) -> Self {
+    pub fn filter(filter: impl Reach + RenderTransfer) -> Self {
         Self::from_source(EffectSource::Filter(Box::new(filter)))
+    }
+
+    /// The effect as `cherenkov-cpu`'s raster runs it: the filter's
+    /// composed stages on the raster's lane executor, registered with
+    /// `Engine::effect`.
+    ///
+    /// # Errors
+    /// [`CpuEffectError::Gpu`] for an arbitrary GPU effect, which has no
+    /// stages to run; [`CpuEffectError::OutputSize`] when the view declares
+    /// an output size, which the raster's in-place bands do not resize to;
+    /// [`CpuEffectError::Stages`] when the stages do not run on the lane
+    /// executor.
+    #[cfg(feature = "cpu")]
+    pub fn into_cpu(self) -> Result<cherenkov_cpu::CpuEffect, CpuEffectError> {
+        if self.output_size().is_some() {
+            return Err(CpuEffectError::OutputSize);
+        }
+        match self.source {
+            EffectSource::Filter(filter) => filter.cpu().map_err(CpuEffectError::Stages),
+            #[cfg(feature = "gpu")]
+            EffectSource::Gpu(_) => Err(CpuEffectError::Gpu),
+        }
     }
 
     /// The portable description of the filter this effect applies, or `None`
@@ -714,9 +912,25 @@ impl AnyEffect {
         WatchGuard::new(self.output_size.watch(Arc::new(callback)))
     }
 
-    fn bind_output_size(&self, size: impl IntoComputed<OutputSize>, guards: &mut ParamGuards) {
+    fn bind_output_size(&self, size: impl IntoSignal<OutputSize>, guards: &mut ParamGuards) {
         self.output_size.bind(size, guards);
     }
+}
+
+/// Why [`AnyEffect::into_cpu`] cannot hand an effect to the CPU raster.
+#[cfg(feature = "cpu")]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum CpuEffectError {
+    /// The effect is an arbitrary GPU effect, with no stages to run.
+    #[error("the effect is an arbitrary GPU effect, which only a GPU can run")]
+    Gpu,
+    /// The view declares an output size for its filter.
+    #[error("the view declares an output size, which the CPU raster does not resize to")]
+    OutputSize,
+    /// The filter's stages do not run on the lane executor.
+    #[error("{0}")]
+    Stages(filtrate::LaneFilterError),
 }
 
 /// A view with a filter applied to its rendered subtree.
@@ -727,7 +941,7 @@ pub struct Filtered<V, F> {
     guards: ParamGuards,
 }
 
-impl<V: View, F: Filter + RenderTransfer> Filtered<V, F> {
+impl<V: View, F: Reach + RenderTransfer> Filtered<V, F> {
     /// Applies `filter` to `view`.
     pub fn new(view: V, filter: F) -> Self {
         Self::bound(view, filter, ParamGuards::default())
@@ -743,11 +957,11 @@ impl<V: View, F: Filter + RenderTransfer> Filtered<V, F> {
     }
 
     /// Appends `next` to the filter chain.
-    pub fn then<G: Filter + RenderTransfer>(self, next: G) -> Filtered<V, Chain<F, G>> {
+    pub fn then<G: Reach + RenderTransfer>(self, next: G) -> Filtered<V, Chain<F, G>> {
         self.then_bound(next, ParamGuards::default())
     }
 
-    fn then_bound<G: Filter + RenderTransfer>(
+    fn then_bound<G: Reach + RenderTransfer>(
         mut self,
         next: G,
         guards: ParamGuards,
@@ -760,67 +974,79 @@ impl<V: View, F: Filter + RenderTransfer> Filtered<V, F> {
         }
     }
 
-    /// Erases the view and the filter into the form a backend receives.
-    fn erase(self) -> FilteredView {
+    /// Erases the filter into [`AnyEffect`], keeping the content's view type.
+    fn into_filtered_view(self) -> FilteredView<V> {
         FilteredView {
-            content: AnyView::new(self.view),
+            content: self.view,
             effect: AnyEffect::filter(self.filter),
             guards: self.guards,
         }
     }
 }
 
-impl<V: View, F: Filter + RenderTransfer> View for Filtered<V, F> {
+impl<V: View, F: Reach + RenderTransfer> View for Filtered<V, F> {
     fn body(self, _env: &Environment) -> impl View {
-        self.erase()
-    }
-
-    fn stretch_axis(&self) -> StretchAxis {
-        self.view.stretch_axis()
+        self.into_filtered_view()
     }
 }
 
 /// A view with an effect on its rendered subtree, as a backend receives it.
 ///
-/// The backend realizes `effect` on the layer rendering `content` — from its
-/// [`description`](AnyEffect::description), or, with the `gpu` feature, by
-/// registering it with its engine (`Engine::effect`) — and keeps `guards`
-/// alive as long as the realization.
+/// The content keeps its own type, `C`, until the view reaches a backend,
+/// which receives it in its child slot and realizes `effect` on the layer
+/// rendering `content` — from its [`description`](AnyEffect::description), or,
+/// with the `gpu` feature, by registering it with its engine
+/// (`Engine::effect`) — while keeping `guards` alive as long as the
+/// realization.
 #[derive(Debug)]
-pub struct FilteredView {
+pub struct FilteredView<C> {
     /// The filtered subtree.
-    pub content: AnyView,
+    pub content: C,
     /// The effect to realize.
     pub effect: AnyEffect,
     /// The subscriptions feeding the effect's reactive parameters.
     pub guards: ParamGuards,
 }
 
-impl FilteredView {
+impl<C> FilteredView<C> {
     /// Sets the output texture dimensions without changing layout.
     #[must_use]
-    pub fn output_size(mut self, size: impl IntoComputed<OutputSize>) -> Self {
+    pub fn output_size(mut self, size: impl IntoSignal<OutputSize>) -> Self {
         self.effect.bind_output_size(size, &mut self.guards);
         self
     }
-}
 
-// `raw_view!` only takes a constant axis; an effect never changes how its
-// subtree stretches, so both impls report the content's axis, as `Filtered`
-// does.
-impl waterui_core::NativeView for FilteredView {
-    fn stretch_axis(&self) -> StretchAxis {
-        self.content.stretch_axis()
+    /// The same view with its content mapped through `f`.
+    pub fn map_content<D>(self, f: impl FnOnce(C) -> D) -> FilteredView<D> {
+        FilteredView {
+            content: f(self.content),
+            effect: self.effect,
+            guards: self.guards,
+        }
     }
 }
 
-impl View for FilteredView {
+/// An effect never changes how its subtree stretches, so backends answer
+/// the axis from the realized content.
+impl<C: 'static> waterui_core::NativeView for FilteredView<C> {}
+
+impl<C: View> View for FilteredView<C> {
+    /// The erased form, for code that expands views by hand.
     fn body(self, _env: &Environment) -> impl View {
-        waterui_core::Native::new(self)
+        Native::new(self.map_content(AnyView::new))
     }
 
-    fn stretch_axis(&self) -> StretchAxis {
-        self.content.stretch_axis()
+    /// Reaches the backend with the content in the backend's child slot.
+    fn dispatch<B: Backend>(self, backend: &mut B, env: &Environment, cx: B::Ctx) -> B::Output {
+        backend.native(self.map_content(B::Slot::from_view), env, cx)
+    }
+}
+
+impl<C> MapSlots<C> for FilteredView<C> {
+    type With<T: 'static> = FilteredView<T>;
+
+    fn map_slots<T: 'static>(self, f: impl Fn(C) -> T + Clone + 'static) -> FilteredView<T> {
+        self.map_content(f)
     }
 }
 
@@ -828,13 +1054,14 @@ impl View for FilteredView {
 ///
 /// Unlike [`Filtered`], which carries a portable [`Filter`], `WithEffect`
 /// pairs the view with an [`Effect`](filtrate::Effect) only a GPU can run:
-/// its body erases both into a [`FilteredView`] whose
-/// [`description`](AnyEffect::description) is `None`. The subscriptions of
+/// its body lowers the effect into a [`FilteredView`] whose
+/// [`description`](AnyEffect::description) is `None`, keeping the content's
+/// view type. The subscriptions of
 /// the effect's reactive parameters live in `guards` and cross to the
 /// backend with the lowered view, exactly as a filter's do.
 ///
 /// For a [`filtrate::ShaderEffect`], [`param`](Self::param) and
-/// [`animated`](Self::animated) bind reactive parameters without rebuilding
+/// [`continuous`](Self::continuous) bind reactive parameters without rebuilding
 /// the view.
 #[cfg(feature = "gpu")]
 #[derive(Debug)]
@@ -860,17 +1087,17 @@ impl<V: View, E: filtrate::Effect + RenderTransfer> WithEffect<V, E> {
 
     /// Sets the output texture dimensions without changing layout.
     #[must_use]
-    pub fn output_size(mut self, size: impl IntoComputed<OutputSize>) -> Self {
+    pub fn output_size(mut self, size: impl IntoSignal<OutputSize>) -> Self {
         self.output_size.bind(size, &mut self.guards);
         self
     }
 
-    /// Erases the view and the effect into the form a backend receives.
-    fn erase(self) -> FilteredView {
+    /// Erases the effect into [`AnyEffect`], keeping the content's view type.
+    fn into_filtered_view(self) -> FilteredView<V> {
         let mut effect = AnyEffect::new(self.effect);
         effect.output_size = self.output_size;
         FilteredView {
-            content: AnyView::new(self.view),
+            content: self.view,
             effect,
             guards: self.guards,
         }
@@ -895,13 +1122,13 @@ impl<V: View> WithEffect<V, filtrate::ShaderEffect> {
         self
     }
 
-    /// Drives the effect's animation flag: while `animated` holds `true` the
-    /// effect asks its host for another frame after each one it renders —
-    /// the reactive form of [`filtrate::ShaderEffect::animated`].
+    /// Drives the effect's continuous-redraw flag: while `continuous` holds
+    /// `true` the effect asks its host for another frame after each one it
+    /// renders — the reactive form of [`filtrate::ShaderEffect::continuous`].
     #[must_use]
-    pub fn animated(mut self, animated: impl IntoComputed<bool>) -> Self {
-        let flag = self.guards.bind(animated.into_computed().map(f32::from));
-        let (effect, guard) = self.effect.watch_animated(&flag);
+    pub fn continuous(mut self, continuous: impl IntoSignal<bool>) -> Self {
+        let flag = self.guards.bind(continuous.into_computed().map(f32::from));
+        let (effect, guard) = self.effect.watch_continuous(&flag);
         self.effect = effect;
         self.guards.retain(guard);
         self
@@ -911,60 +1138,7 @@ impl<V: View> WithEffect<V, filtrate::ShaderEffect> {
 #[cfg(feature = "gpu")]
 impl<V: View, E: filtrate::Effect + RenderTransfer> View for WithEffect<V, E> {
     fn body(self, _env: &Environment) -> impl View {
-        self.erase()
-    }
-
-    fn stretch_axis(&self) -> StretchAxis {
-        self.view.stretch_axis()
-    }
-}
-
-/// Generates the inherent method appending a single-parameter filter.
-///
-/// The filter is built by `$constructor` from the bound parameter; without
-/// one, by the filter's tuple constructor.
-macro_rules! inherent_single_param_filter {
-    ($method:ident, $filter:ident) => {
-        inherent_single_param_filter!($method, $filter, filtrate::filters::$filter);
-    };
-    ($method:ident, $filter:ident, $constructor:path) => {
-        #[doc = concat!("Append a `", stringify!($filter), "` filter to the chain.")]
-        #[must_use]
-        pub fn $method<P: IntoSignalF32>(
-            self,
-            value: P,
-        ) -> Filtered<V, Chain<F, filtrate::filters::$filter<Reactive>>> {
-            let mut guards = ParamGuards::default();
-            let filter = $constructor(guards.bind(value));
-            self.then_bound(filter, guards)
-        }
-    };
-}
-
-impl<V: View, F: Filter + RenderTransfer> Filtered<V, F> {
-    inherent_single_param_filter!(blur, Blur);
-    inherent_single_param_filter!(brightness, Brightness);
-    inherent_single_param_filter!(contrast, Contrast);
-    inherent_single_param_filter!(crystallize, Crystallize);
-    inherent_single_param_filter!(exposure, Exposure);
-    inherent_single_param_filter!(gamma, Gamma);
-    inherent_single_param_filter!(
-        gaussian_blur,
-        GaussianBlur,
-        filtrate::filters::GaussianBlur::new
-    );
-    inherent_single_param_filter!(grayscale, Grayscale);
-    inherent_single_param_filter!(hue_rotation, HueRotation);
-    inherent_single_param_filter!(pixellate, Pixellate);
-    inherent_single_param_filter!(saturation, Saturation);
-    inherent_single_param_filter!(sepia, Sepia);
-    inherent_single_param_filter!(sharpen, Sharpen);
-    inherent_single_param_filter!(vibrance, Vibrance);
-
-    /// Append an `Invert` filter to the chain.
-    #[must_use]
-    pub fn invert(self) -> Filtered<V, Chain<F, filtrate::filters::Invert>> {
-        self.then(filtrate::filters::Invert)
+        self.into_filtered_view()
     }
 }
 
@@ -978,7 +1152,7 @@ pub type Contrast = filtrate::filters::Contrast<Reactive>;
 /// Alias for the `Exposure` filter.
 pub type Exposure = filtrate::filters::Exposure<Reactive>;
 /// Alias for the `ColorMatrix` filter.
-pub type ColorMatrix = filtrate::filters::ColorMatrix<f32>;
+pub type ColorMatrix = filtrate::filters::ColorMatrix<Reactive>;
 /// Alias for the `Gamma` filter.
 pub type Gamma = filtrate::filters::Gamma<Reactive>;
 /// Alias for the `GaussianBlur` filter.
@@ -1042,9 +1216,9 @@ pub type TwirlDistortion = filtrate::filters::TwirlDistortion<Reactive>;
 /// Alias for the `VortexDistortion` filter.
 pub type VortexDistortion = filtrate::filters::VortexDistortion<Reactive>;
 /// Alias for the `PerspectiveTransform` filter.
-pub type PerspectiveTransform = filtrate::filters::PerspectiveTransform<f32>;
+pub type PerspectiveTransform = filtrate::filters::PerspectiveTransform<Reactive>;
 /// Alias for the `PerspectiveCorrection` filter.
-pub type PerspectiveCorrection = filtrate::filters::PerspectiveCorrection<f32>;
+pub type PerspectiveCorrection = filtrate::filters::PerspectiveCorrection<Reactive>;
 /// Alias for the `Sepia` filter.
 pub type Sepia = filtrate::filters::Sepia<Reactive>;
 /// Alias for the `Vibrance` filter.
@@ -1102,25 +1276,82 @@ pub type LutColorGrade = filtrate::filters::LutColorGrade<Reactive>;
 /// Alias for the `ToneCurve` filter with reactive parameters.
 pub type ToneCurve = filtrate::filters::ToneCurve<Reactive>;
 
-/// Filters on any view: `.filter(F)`, `.effect(E)` and the named shortcuts.
-pub trait FilterViewExt: View + Sized {
-    /// Apply a `filtrate` filter to this view.
-    fn filter<F: Filter + RenderTransfer>(self, filter: F) -> Filtered<Self, F> {
-        Filtered::new(self, filter)
-    }
+/// Generates both [`FilterViewExt`] shortcuts and inherent chaining methods on
+/// [`Filtered`] from one shared filter list, so every shortcut chains into a
+/// single pass.
+macro_rules! define_filter_shortcuts {
+    (
+        $(
+            $(#[$doc:meta])+
+            fn $method:ident $(<$($gen:ident : $bound:path),+ $(,)?>)? ($($param:ident : $param_ty:ty),* $(,)?) -> $filter_ty:ty {
+                $($body:tt)*
+            }
+        )*
+    ) => {
+        impl<Inner: View, Base: Reach + RenderTransfer> Filtered<Inner, Base> {
+            /// Appends `filter` to the filter chain.
+            #[must_use]
+            pub fn filter<G: Reach + RenderTransfer>(self, filter: G) -> Filtered<Inner, Chain<Base, G>> {
+                self.then(filter)
+            }
 
-    /// Apply a custom `filtrate` effect to this view.
-    ///
-    /// An arbitrary effect has no portable description, so only a backend
-    /// that runs effects on a GPU can realize it. For a
-    /// [`filtrate::ShaderEffect`], the returned [`WithEffect`] binds
-    /// reactive parameters through [`WithEffect::param`] and
-    /// [`WithEffect::animated`].
-    #[cfg(feature = "gpu")]
-    fn effect<E: filtrate::Effect + RenderTransfer>(self, effect: E) -> WithEffect<Self, E> {
-        WithEffect::new(self, effect)
-    }
+            $(
+                #[doc = concat!("Appends a [`", stringify!($filter_ty), "`] filter to the chain.")]
+                #[must_use]
+                pub fn $method $(<$($gen : $bound),+>)? (
+                    self,
+                    $($param : $param_ty),*
+                ) -> Filtered<Inner, Chain<Base, $filter_ty>> {
+                    let (filter, guards) = define_filter_shortcuts!(@build $($body)*);
+                    self.then_bound(filter, guards)
+                }
+            )*
+        }
 
+        /// Filters on any view: `.filter(F)`, `.effect(E)` and the named shortcuts.
+        pub trait FilterViewExt: View + Sized {
+            /// Apply a `filtrate` filter to this view.
+            fn filter<F: Reach + RenderTransfer>(self, filter: F) -> Filtered<Self, F> {
+                Filtered::new(self, filter)
+            }
+
+            /// Apply a custom `filtrate` effect to this view.
+            ///
+            /// An arbitrary effect has no portable description, so only a backend
+            /// that runs effects on a GPU can realize it. For a
+            /// [`filtrate::ShaderEffect`], the returned [`WithEffect`] binds
+            /// reactive parameters through [`WithEffect::param`] and
+            /// [`WithEffect::animated`].
+            #[cfg(feature = "gpu")]
+            fn effect<E: filtrate::Effect + RenderTransfer>(self, effect: E) -> WithEffect<Self, E> {
+                WithEffect::new(self, effect)
+            }
+
+            $(
+                $(#[$doc])+
+                fn $method $(<$($gen : $bound),+>)? (
+                    self,
+                    $($param : $param_ty),*
+                ) -> Filtered<Self, $filter_ty> {
+                    let (filter, guards) = define_filter_shortcuts!(@build $($body)*);
+                    Filtered::bound(self, filter, guards)
+                }
+            )*
+        }
+
+        impl<V: View> FilterViewExt for V {}
+    };
+    (@build pure $filter:expr) => {
+        ($filter, ParamGuards::default())
+    };
+    (@build bound |$guards:ident| $filter:expr) => {{
+        let mut $guards = ParamGuards::default();
+        let filter = $filter;
+        (filter, $guards)
+    }};
+}
+
+define_filter_shortcuts! {
     /// Apply a blur filter.
     ///
     /// Accepts reactive values that will be automatically animated.
@@ -1143,846 +1374,575 @@ pub trait FilterViewExt: View + Sized {
     /// my_view.blur(radius)
     /// # }
     /// ```
-    fn blur<T: IntoSignalF32>(self, radius: T) -> Filtered<Self, Blur> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(self, filtrate::filters::Blur(guards.bind(radius)), guards)
+    fn blur<T: IntoSignalF32>(radius: T) -> Blur {
+        bound |guards| filtrate::filters::Blur(guards.bind(radius))
     }
 
     /// Apply a brightness filter.
-    fn brightness<T: IntoSignalF32>(self, amount: T) -> Filtered<Self, Brightness> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::Brightness(guards.bind(amount)),
-            guards,
-        )
+    fn brightness<T: IntoSignalF32>(amount: T) -> Brightness {
+        bound |guards| filtrate::filters::Brightness(guards.bind(amount))
     }
 
     /// Apply an exposure filter in photographic stops.
-    fn exposure<T: IntoSignalF32>(self, ev: T) -> Filtered<Self, Exposure> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(self, filtrate::filters::Exposure(guards.bind(ev)), guards)
+    fn exposure<T: IntoSignalF32>(ev: T) -> Exposure {
+        bound |guards| filtrate::filters::Exposure(guards.bind(ev))
     }
 
     /// Apply a gamma adjustment filter.
-    fn gamma<T: IntoSignalF32>(self, gamma: T) -> Filtered<Self, Gamma> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(self, filtrate::filters::Gamma(guards.bind(gamma)), guards)
+    fn gamma<T: IntoSignalF32>(gamma: T) -> Gamma {
+        bound |guards| filtrate::filters::Gamma(guards.bind(gamma))
     }
 
     /// Apply a contrast filter.
-    fn contrast<T: IntoSignalF32>(self, amount: T) -> Filtered<Self, Contrast> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::Contrast(guards.bind(amount)),
-            guards,
-        )
+    fn contrast<T: IntoSignalF32>(amount: T) -> Contrast {
+        bound |guards| filtrate::filters::Contrast(guards.bind(amount))
     }
 
     /// Apply a saturation filter.
-    fn saturation<T: IntoSignalF32>(self, amount: T) -> Filtered<Self, Saturation> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::Saturation(guards.bind(amount)),
-            guards,
-        )
+    fn saturation<T: IntoSignalF32>(amount: T) -> Saturation {
+        bound |guards| filtrate::filters::Saturation(guards.bind(amount))
     }
 
     /// Apply a vibrance filter.
-    fn vibrance<T: IntoSignalF32>(self, amount: T) -> Filtered<Self, Vibrance> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::Vibrance(guards.bind(amount)),
-            guards,
-        )
+    fn vibrance<T: IntoSignalF32>(amount: T) -> Vibrance {
+        bound |guards| filtrate::filters::Vibrance(guards.bind(amount))
     }
 
     /// Apply a grayscale filter.
-    fn grayscale<T: IntoSignalF32>(self, intensity: T) -> Filtered<Self, Grayscale> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::Grayscale(guards.bind(intensity)),
-            guards,
-        )
+    fn grayscale<T: IntoSignalF32>(intensity: T) -> Grayscale {
+        bound |guards| filtrate::filters::Grayscale(guards.bind(intensity))
     }
 
     /// Apply a hue rotation filter.
-    fn hue_rotation<T: IntoSignalF32>(self, angle: T) -> Filtered<Self, HueRotation> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::HueRotation(guards.bind(angle)),
-            guards,
-        )
+    fn hue_rotation<T: IntoSignal<Angle>>(angle: T) -> HueRotation {
+        bound |guards| filtrate::filters::HueRotation(guards.bind_angle(angle))
     }
 
     /// Apply an invert filter.
-    fn invert(self) -> Filtered<Self, Invert> {
-        Filtered::new(self, filtrate::filters::Invert)
+    fn invert() -> Invert {
+        pure filtrate::filters::Invert
     }
 
     /// Apply a Sobel edge-detection filter (3x3, gradient magnitude).
-    fn sobel(self) -> Filtered<Self, Sobel> {
-        Filtered::new(self, filtrate::filters::Sobel)
+    fn sobel() -> Sobel {
+        pure filtrate::filters::Sobel
     }
 
     /// Apply a Prewitt edge-detection filter (3x3, uniform-weight kernels).
-    fn prewitt(self) -> Filtered<Self, Prewitt> {
-        Filtered::new(self, filtrate::filters::Prewitt)
+    fn prewitt() -> Prewitt {
+        pure filtrate::filters::Prewitt
     }
 
     /// Apply a 3x3 per-channel median filter for salt-and-pepper denoising.
-    fn median3x3(self) -> Filtered<Self, Median3x3> {
-        Filtered::new(self, filtrate::filters::Median3x3)
+    fn median3x3() -> Median3x3 {
+        pure filtrate::filters::Median3x3
     }
 
     /// Apply a 3x3 convolution filter with a caller-supplied kernel
     /// (row-major, top-left to bottom-right).
-    fn convolution3x3<P: IntoSignalF32 + Copy>(
-        self,
-        kernel: [P; 9],
-    ) -> Filtered<Self, Convolution3x3> {
-        let mut guards = ParamGuards::default();
-        let signals: [Reactive; 9] = core::array::from_fn(|i| guards.bind(kernel[i]));
-        Filtered::bound(self, filtrate::filters::Convolution3x3(signals), guards)
+    fn convolution3x3<P: IntoSignalF32>(kernel: [P; 9]) -> Convolution3x3 {
+        bound |guards| filtrate::filters::Convolution3x3(kernel.map(|param| guards.bind(param)))
     }
 
     /// Apply a 5x5 convolution filter with a caller-supplied 25-element
     /// kernel (row-major).
-    fn convolution5x5<P: IntoSignalF32 + Copy>(
-        self,
-        kernel: [P; 25],
-    ) -> Filtered<Self, Convolution5x5> {
-        let mut guards = ParamGuards::default();
-        let signals: [Reactive; 25] = core::array::from_fn(|i| guards.bind(kernel[i]));
-        Filtered::bound(self, filtrate::filters::Convolution5x5(signals), guards)
+    fn convolution5x5<P: IntoSignalF32>(kernel: [P; 25]) -> Convolution5x5 {
+        bound |guards| filtrate::filters::Convolution5x5(kernel.map(|param| guards.bind(param)))
     }
 
     /// Apply a 3x3 morphological erosion (per-channel minimum).
-    fn morphology_min(self) -> Filtered<Self, MorphologyMin> {
-        Filtered::new(self, filtrate::filters::MorphologyMin)
+    fn morphology_min() -> MorphologyMin {
+        pure filtrate::filters::MorphologyMin
     }
 
     /// Apply a 3x3 morphological dilation (per-channel maximum).
-    fn morphology_max(self) -> Filtered<Self, MorphologyMax> {
-        Filtered::new(self, filtrate::filters::MorphologyMax)
+    fn morphology_max() -> MorphologyMax {
+        pure filtrate::filters::MorphologyMax
     }
 
     /// Apply a 3x3 morphological gradient (per-channel max minus min).
-    fn morphology_gradient(self) -> Filtered<Self, MorphologyGradient> {
-        Filtered::new(self, filtrate::filters::MorphologyGradient)
+    fn morphology_gradient() -> MorphologyGradient {
+        pure filtrate::filters::MorphologyGradient
     }
 
     /// Apply the monochrome photo preset.
-    fn photo_effect_mono(self) -> Filtered<Self, PhotoEffectMono> {
-        Filtered::new(self, filtrate::filters::PhotoEffectMono)
+    fn photo_effect_mono() -> PhotoEffectMono {
+        pure filtrate::filters::PhotoEffectMono
     }
 
     /// Apply the noir photo preset.
-    fn photo_effect_noir(self) -> Filtered<Self, PhotoEffectNoir> {
-        Filtered::new(self, filtrate::filters::PhotoEffectNoir)
+    fn photo_effect_noir() -> PhotoEffectNoir {
+        pure filtrate::filters::PhotoEffectNoir
     }
 
     /// Apply the chrome photo preset.
-    fn photo_effect_chrome(self) -> Filtered<Self, PhotoEffectChrome> {
-        Filtered::new(self, filtrate::filters::PhotoEffectChrome)
+    fn photo_effect_chrome() -> PhotoEffectChrome {
+        pure filtrate::filters::PhotoEffectChrome
     }
 
     /// Apply the instant photo preset.
-    fn photo_effect_instant(self) -> Filtered<Self, PhotoEffectInstant> {
-        Filtered::new(self, filtrate::filters::PhotoEffectInstant)
+    fn photo_effect_instant() -> PhotoEffectInstant {
+        pure filtrate::filters::PhotoEffectInstant
     }
 
     /// Apply the fade photo preset.
-    fn photo_effect_fade(self) -> Filtered<Self, PhotoEffectFade> {
-        Filtered::new(self, filtrate::filters::PhotoEffectFade)
+    fn photo_effect_fade() -> PhotoEffectFade {
+        pure filtrate::filters::PhotoEffectFade
     }
 
     /// Apply the process photo preset.
-    fn photo_effect_process(self) -> Filtered<Self, PhotoEffectProcess> {
-        Filtered::new(self, filtrate::filters::PhotoEffectProcess)
+    fn photo_effect_process() -> PhotoEffectProcess {
+        pure filtrate::filters::PhotoEffectProcess
     }
 
     /// Apply the tonal photo preset.
-    fn photo_effect_tonal(self) -> Filtered<Self, PhotoEffectTonal> {
-        Filtered::new(self, filtrate::filters::PhotoEffectTonal)
+    fn photo_effect_tonal() -> PhotoEffectTonal {
+        pure filtrate::filters::PhotoEffectTonal
     }
 
     /// Apply the transfer photo preset.
-    fn photo_effect_transfer(self) -> Filtered<Self, PhotoEffectTransfer> {
-        Filtered::new(self, filtrate::filters::PhotoEffectTransfer)
+    fn photo_effect_transfer() -> PhotoEffectTransfer {
+        pure filtrate::filters::PhotoEffectTransfer
     }
 
     /// Apply a sepia filter.
-    fn sepia<T: IntoSignalF32>(self, intensity: T) -> Filtered<Self, Sepia> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::Sepia(guards.bind(intensity)),
-            guards,
-        )
+    fn sepia<T: IntoSignalF32>(intensity: T) -> Sepia {
+        bound |guards| filtrate::filters::Sepia(guards.bind(intensity))
     }
 
     /// Apply a sharpen filter.
-    fn sharpen<T: IntoSignalF32>(self, amount: T) -> Filtered<Self, Sharpen> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::Sharpen(guards.bind(amount)),
-            guards,
-        )
+    fn sharpen<T: IntoSignalF32>(amount: T) -> Sharpen {
+        bound |guards| filtrate::filters::Sharpen(guards.bind(amount))
     }
 
     /// Apply a temperature/tint white-balance adjustment.
     fn temperature_tint<T: IntoSignalF32, U: IntoSignalF32>(
-        self,
         temperature: T,
         tint: U,
-    ) -> Filtered<Self, TemperatureTint> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::TemperatureTint(guards.bind(temperature), guards.bind(tint)),
-            guards,
-        )
+    ) -> TemperatureTint {
+        bound |guards| filtrate::filters::TemperatureTint(guards.bind(temperature), guards.bind(tint))
     }
 
     /// Recover highlights while lifting shadows.
     fn highlights_shadows<H: IntoSignalF32, S: IntoSignalF32>(
-        self,
         highlights: H,
         shadows: S,
-    ) -> Filtered<Self, HighlightsShadows> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::HighlightsShadows(guards.bind(highlights), guards.bind(shadows)),
-            guards,
-        )
+    ) -> HighlightsShadows {
+        bound |guards| filtrate::filters::HighlightsShadows(guards.bind(highlights), guards.bind(shadows))
     }
 
     /// Apply directional motion blur.
-    fn motion_blur<R: IntoSignalF32, A: IntoSignalF32>(
-        self,
-        radius: R,
-        angle: A,
-    ) -> Filtered<Self, MotionBlur> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::MotionBlur(guards.bind(radius), guards.bind(angle)),
-            guards,
-        )
+    fn motion_blur<R: IntoSignalF32, A: IntoSignal<Angle>>(radius: R, angle: A) -> MotionBlur {
+        bound |guards| filtrate::filters::MotionBlur(guards.bind(radius), guards.bind_angle(angle))
     }
 
     /// Apply a vignette filter.
-    fn vignette<R: IntoSignalF32, S: IntoSignalF32>(
-        self,
-        radius: R,
-        softness: S,
-    ) -> Filtered<Self, Vignette> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::Vignette(guards.bind(radius), guards.bind(softness)),
-            guards,
-        )
+    fn vignette<R: IntoSignalF32, S: IntoSignalF32>(radius: R, softness: S) -> Vignette {
+        bound |guards| filtrate::filters::Vignette(guards.bind(radius), guards.bind(softness))
     }
 
     /// Adjust color balance using an explicit white point triplet.
     fn white_point<R: IntoSignalF32, G: IntoSignalF32, B: IntoSignalF32>(
-        self,
         red: R,
         green: G,
         blue: B,
-    ) -> Filtered<Self, WhitePoint> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::WhitePoint(guards.bind(red), guards.bind(green), guards.bind(blue)),
-            guards,
-        )
+    ) -> WhitePoint {
+        bound |guards| {
+            filtrate::filters::WhitePoint(guards.bind(red), guards.bind(green), guards.bind(blue))
+        }
     }
 
     /// Apply radial zoom blur around a focal point.
     fn zoom_blur<A: IntoSignalF32, X: IntoSignalF32, Y: IntoSignalF32>(
-        self,
         amount: A,
         center_x: X,
         center_y: Y,
-    ) -> Filtered<Self, ZoomBlur> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
+    ) -> ZoomBlur {
+        bound |guards| {
             filtrate::filters::ZoomBlur(
                 guards.bind(amount),
                 guards.bind(center_x),
                 guards.bind(center_y),
-            ),
-            guards,
-        )
+            )
+        }
     }
 
     /// Apply a gaussian blur filter.
-    fn gaussian_blur<T: IntoSignalF32>(self, sigma: T) -> Filtered<Self, GaussianBlur> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::GaussianBlur::new(guards.bind(sigma)),
-            guards,
-        )
+    fn gaussian_blur<T: IntoSignalF32>(sigma: T) -> GaussianBlur {
+        bound |guards| filtrate::filters::GaussianBlur::new(guards.bind(sigma))
     }
 
     /// Apply a 3x4 color matrix transform.
-    fn color_matrix(self, matrix: [[f32; 4]; 3]) -> Filtered<Self, ColorMatrix> {
-        let params = [
-            matrix[0][0],
-            matrix[0][1],
-            matrix[0][2],
-            matrix[0][3],
-            matrix[1][0],
-            matrix[1][1],
-            matrix[1][2],
-            matrix[1][3],
-            matrix[2][0],
-            matrix[2][1],
-            matrix[2][2],
-            matrix[2][3],
-        ];
-        Filtered::new(self, filtrate::filters::ColorMatrix(params))
+    fn color_matrix(matrix: impl IntoSignal<[[f32; 4]; 3]>) -> ColorMatrix {
+        bound |guards| {
+            let params = guards.bind_slice(matrix, flatten_color_matrix);
+            filtrate::filters::ColorMatrix(params)
+        }
     }
 
     /// Apply bloom around bright regions.
     fn bloom<T: IntoSignalF32, U: IntoSignalF32, V: IntoSignalF32>(
-        self,
         radius: T,
         intensity: U,
         threshold: V,
-    ) -> Filtered<Self, Bloom> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::Bloom {
-                radius: guards.bind(radius),
-                intensity: guards.bind(intensity),
-                threshold: guards.bind(threshold),
-            },
-            guards,
-        )
+    ) -> Bloom {
+        bound |guards| filtrate::filters::Bloom {
+            radius: guards.bind(radius),
+            intensity: guards.bind(intensity),
+            threshold: guards.bind(threshold),
+        }
     }
 
     /// Apply gloom around bright regions.
     fn gloom<T: IntoSignalF32, U: IntoSignalF32, V: IntoSignalF32>(
-        self,
         radius: T,
         intensity: U,
         threshold: V,
-    ) -> Filtered<Self, Gloom> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::Gloom {
-                radius: guards.bind(radius),
-                intensity: guards.bind(intensity),
-                threshold: guards.bind(threshold),
-            },
-            guards,
-        )
+    ) -> Gloom {
+        bound |guards| filtrate::filters::Gloom {
+            radius: guards.bind(radius),
+            intensity: guards.bind(intensity),
+            threshold: guards.bind(threshold),
+        }
     }
 
     /// Apply an unsharp mask.
-    fn unsharp_mask<T: IntoSignalF32, U: IntoSignalF32>(
-        self,
-        radius: T,
-        amount: U,
-    ) -> Filtered<Self, UnsharpMask> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::UnsharpMask {
-                radius: guards.bind(radius),
-                intensity: guards.bind(amount),
-            },
-            guards,
-        )
+    fn unsharp_mask<T: IntoSignalF32, U: IntoSignalF32>(radius: T, amount: U) -> UnsharpMask {
+        bound |guards| filtrate::filters::UnsharpMask {
+            radius: guards.bind(radius),
+            intensity: guards.bind(amount),
+        }
     }
 
     /// Apply bump distortion around a center.
     fn bump_distortion<T: IntoSignalF32, U: IntoSignalF32, V: IntoSignalF32, W: IntoSignalF32>(
-        self,
         center_x: T,
         center_y: U,
         radius: V,
         scale: W,
-    ) -> Filtered<Self, BumpDistortion> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::BumpDistortion([
-                guards.bind(center_x),
-                guards.bind(center_y),
-                guards.bind(radius),
-                guards.bind(scale),
-            ]),
-            guards,
-        )
+    ) -> BumpDistortion {
+        bound |guards| filtrate::filters::BumpDistortion([
+            guards.bind(center_x),
+            guards.bind(center_y),
+            guards.bind(radius),
+            guards.bind(scale),
+        ])
     }
 
     /// Apply pinch distortion around a center.
     fn pinch_distortion<T: IntoSignalF32, U: IntoSignalF32, V: IntoSignalF32, W: IntoSignalF32>(
-        self,
         center_x: T,
         center_y: U,
         radius: V,
         scale: W,
-    ) -> Filtered<Self, PinchDistortion> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::PinchDistortion([
-                guards.bind(center_x),
-                guards.bind(center_y),
-                guards.bind(radius),
-                guards.bind(scale),
-            ]),
-            guards,
-        )
+    ) -> PinchDistortion {
+        bound |guards| filtrate::filters::PinchDistortion([
+            guards.bind(center_x),
+            guards.bind(center_y),
+            guards.bind(radius),
+            guards.bind(scale),
+        ])
     }
 
     /// Apply twirl distortion around a center.
-    fn twirl_distortion<T: IntoSignalF32, U: IntoSignalF32, V: IntoSignalF32, W: IntoSignalF32>(
-        self,
+    fn twirl_distortion<
+        T: IntoSignalF32,
+        U: IntoSignalF32,
+        V: IntoSignalF32,
+        W: IntoSignal<Angle>,
+    >(
         center_x: T,
         center_y: U,
         radius: V,
         angle: W,
-    ) -> Filtered<Self, TwirlDistortion> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::TwirlDistortion([
-                guards.bind(center_x),
-                guards.bind(center_y),
-                guards.bind(radius),
-                guards.bind(angle),
-            ]),
-            guards,
-        )
+    ) -> TwirlDistortion {
+        bound |guards| filtrate::filters::TwirlDistortion([
+            guards.bind(center_x),
+            guards.bind(center_y),
+            guards.bind(radius),
+            guards.bind_angle(angle),
+        ])
     }
 
     /// Apply vortex distortion around a center.
-    fn vortex_distortion<T: IntoSignalF32, U: IntoSignalF32, V: IntoSignalF32, W: IntoSignalF32>(
-        self,
+    fn vortex_distortion<
+        T: IntoSignalF32,
+        U: IntoSignalF32,
+        V: IntoSignalF32,
+        W: IntoSignal<Angle>,
+    >(
         center_x: T,
         center_y: U,
         radius: V,
         angle: W,
-    ) -> Filtered<Self, VortexDistortion> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::VortexDistortion([
-                guards.bind(center_x),
-                guards.bind(center_y),
-                guards.bind(radius),
-                guards.bind(angle),
-            ]),
-            guards,
-        )
+    ) -> VortexDistortion {
+        bound |guards| filtrate::filters::VortexDistortion([
+            guards.bind(center_x),
+            guards.bind(center_y),
+            guards.bind(radius),
+            guards.bind_angle(angle),
+        ])
     }
 
     /// Warp a source quadrilateral into the output rectangle.
-    fn perspective_transform(self, quad: [[f32; 2]; 4]) -> Filtered<Self, PerspectiveTransform> {
-        let params = [
-            quad[0][0], quad[0][1], quad[1][0], quad[1][1], quad[2][0], quad[2][1], quad[3][0],
-            quad[3][1],
-        ];
-        Filtered::new(self, filtrate::filters::PerspectiveTransform(params))
+    fn perspective_transform(quad: impl IntoSignal<[[f32; 2]; 4]>) -> PerspectiveTransform {
+        bound |guards| {
+            let params = guards.bind_slice(quad, flatten_quad);
+            filtrate::filters::PerspectiveTransform(params)
+        }
     }
 
     /// Correct a perspective-skewed quadrilateral back to a rectangle.
-    fn perspective_correction(self, quad: [[f32; 2]; 4]) -> Filtered<Self, PerspectiveCorrection> {
-        let params = [
-            quad[0][0], quad[0][1], quad[1][0], quad[1][1], quad[2][0], quad[2][1], quad[3][0],
-            quad[3][1],
-        ];
-        Filtered::new(self, filtrate::filters::PerspectiveCorrection(params))
+    fn perspective_correction(quad: impl IntoSignal<[[f32; 2]; 4]>) -> PerspectiveCorrection {
+        bound |guards| {
+            let params = guards.bind_slice(quad, flatten_quad);
+            filtrate::filters::PerspectiveCorrection(params)
+        }
     }
 
     /// Apply a pixellate effect.
-    fn pixellate<T: IntoSignalF32>(self, size: T) -> Filtered<Self, Pixellate> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::Pixellate(guards.bind(size)),
-            guards,
-        )
+    fn pixellate<T: IntoSignalF32>(size: T) -> Pixellate {
+        bound |guards| filtrate::filters::Pixellate(guards.bind(size))
     }
 
     /// Apply a crystallize effect.
-    fn crystallize<T: IntoSignalF32>(self, size: T) -> Filtered<Self, Crystallize> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::Crystallize(guards.bind(size)),
-            guards,
-        )
+    fn crystallize<T: IntoSignalF32>(size: T) -> Crystallize {
+        bound |guards| filtrate::filters::Crystallize(guards.bind(size))
     }
 
     /// Apply an edge-work effect.
-    fn edge_work<T: IntoSignalF32, U: IntoSignalF32>(
-        self,
-        radius: T,
-        amount: U,
-    ) -> Filtered<Self, EdgeWork> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::EdgeWork([guards.bind(radius), guards.bind(amount)]),
-            guards,
-        )
+    fn edge_work<T: IntoSignalF32, U: IntoSignalF32>(radius: T, amount: U) -> EdgeWork {
+        bound |guards| filtrate::filters::EdgeWork([guards.bind(radius), guards.bind(amount)])
     }
 
     /// Apply a dot halftone effect.
-    fn dot_halftone<T: IntoSignalF32, U: IntoSignalF32, V: IntoSignalF32, W: IntoSignalF32>(
-        self,
+    fn dot_halftone<T: IntoSignalF32, U: IntoSignal<Angle>, V: IntoSignalF32, W: IntoSignalF32>(
         scale: T,
         angle: U,
         center_x: V,
         center_y: W,
-    ) -> Filtered<Self, DotHalftone> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::DotHalftone([
-                guards.bind(scale),
-                guards.bind(angle),
-                guards.bind(center_x),
-                guards.bind(center_y),
-            ]),
-            guards,
-        )
+    ) -> DotHalftone {
+        bound |guards| filtrate::filters::DotHalftone([
+            guards.bind(scale),
+            guards.bind_angle(angle),
+            guards.bind(center_x),
+            guards.bind(center_y),
+        ])
     }
 
     /// Apply a line halftone effect.
-    fn line_halftone<T: IntoSignalF32, U: IntoSignalF32, V: IntoSignalF32, W: IntoSignalF32>(
-        self,
+    fn line_halftone<T: IntoSignalF32, U: IntoSignal<Angle>, V: IntoSignalF32, W: IntoSignalF32>(
         scale: T,
         angle: U,
         center_x: V,
         center_y: W,
-    ) -> Filtered<Self, LineHalftone> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::LineHalftone([
-                guards.bind(scale),
-                guards.bind(angle),
-                guards.bind(center_x),
-                guards.bind(center_y),
-            ]),
-            guards,
-        )
+    ) -> LineHalftone {
+        bound |guards| filtrate::filters::LineHalftone([
+            guards.bind(scale),
+            guards.bind_angle(angle),
+            guards.bind(center_x),
+            guards.bind(center_y),
+        ])
     }
 
     /// Apply a kaleidoscope effect.
-    fn kaleidoscope<T: IntoSignalF32, U: IntoSignalF32, V: IntoSignalF32, W: IntoSignalF32>(
-        self,
+    fn kaleidoscope<T: IntoSignalF32, U: IntoSignal<Angle>, V: IntoSignalF32, W: IntoSignalF32>(
         segments: T,
         angle: U,
         center_x: V,
         center_y: W,
-    ) -> Filtered<Self, Kaleidoscope> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::Kaleidoscope([
-                guards.bind(segments),
-                guards.bind(angle),
-                guards.bind(center_x),
-                guards.bind(center_y),
-            ]),
-            guards,
-        )
+    ) -> Kaleidoscope {
+        bound |guards| filtrate::filters::Kaleidoscope([
+            guards.bind(segments),
+            guards.bind_angle(angle),
+            guards.bind(center_x),
+            guards.bind(center_y),
+        ])
     }
 
     /// Apply mirrored tiling.
-    fn mirror_tile<T: IntoSignalF32, U: IntoSignalF32>(
-        self,
-        repeat_x: T,
-        repeat_y: U,
-    ) -> Filtered<Self, MirrorTile> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::MirrorTile([guards.bind(repeat_x), guards.bind(repeat_y)]),
-            guards,
-        )
+    fn mirror_tile<T: IntoSignalF32, U: IntoSignalF32>(repeat_x: T, repeat_y: U) -> MirrorTile {
+        bound |guards| filtrate::filters::MirrorTile([guards.bind(repeat_x), guards.bind(repeat_y)])
     }
 
     /// Blend the current content with an auxiliary image.
     fn blend_with_image<T: IntoSignalF32>(
-        self,
         image: FilterImage,
         amount: T,
         mode: BlendMode,
-    ) -> Filtered<Self, BlendWithImage> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::BlendWithImage {
-                image,
-                amount: guards.bind(amount),
-                mode,
-            },
-            guards,
-        )
+    ) -> BlendWithImage {
+        bound |guards| filtrate::filters::BlendWithImage {
+            image,
+            amount: guards.bind(amount),
+            mode,
+        }
     }
 
     /// Apply masked blur using an auxiliary mask image.
     fn masked_blur<T: IntoSignalF32, U: IntoSignalF32>(
-        self,
         mask: FilterImage,
         radius: T,
         strength: U,
-    ) -> Filtered<Self, MaskedBlur> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::MaskedBlur {
-                mask,
-                radius: guards.bind(radius),
-                strength: guards.bind(strength),
-            },
-            guards,
-        )
+    ) -> MaskedBlur {
+        bound |guards| filtrate::filters::MaskedBlur {
+            mask,
+            radius: guards.bind(radius),
+            strength: guards.bind(strength),
+        }
     }
 
     /// Transition to another image.
     fn transition_to_image<T: IntoSignalF32, U: IntoSignalF32>(
-        self,
         target: FilterImage,
         progress: T,
         softness: U,
-    ) -> Filtered<Self, TransitionToImage> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::TransitionToImage {
-                target,
-                progress: guards.bind(progress),
-                softness: guards.bind(softness),
-            },
-            guards,
-        )
+    ) -> TransitionToImage {
+        bound |guards| filtrate::filters::TransitionToImage {
+            target,
+            progress: guards.bind(progress),
+            softness: guards.bind(softness),
+        }
     }
 
     /// Transition to another image with a directional swipe.
     fn swipe_transition_to_image<T: IntoSignalF32, U: IntoSignalF32>(
-        self,
         target: FilterImage,
         progress: T,
         softness: U,
         direction: TransitionDirection,
-    ) -> Filtered<Self, SwipeTransitionToImage> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::SwipeTransitionToImage {
-                target,
-                progress: guards.bind(progress),
-                softness: guards.bind(softness),
-                direction,
-            },
-            guards,
-        )
+    ) -> SwipeTransitionToImage {
+        bound |guards| filtrate::filters::SwipeTransitionToImage {
+            target,
+            progress: guards.bind(progress),
+            softness: guards.bind(softness),
+            direction,
+        }
     }
 
     /// Transition to another image from a radial reveal center.
     fn radial_transition_to_image<T: IntoSignalF32, U: IntoSignalF32>(
-        self,
         target: FilterImage,
         progress: T,
         softness: U,
         center_x: f32,
         center_y: f32,
-    ) -> Filtered<Self, RadialTransitionToImage> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::RadialTransitionToImage {
-                target,
-                progress: guards.bind(progress),
-                softness: guards.bind(softness),
-                center_x: guards.bind(center_x),
-                center_y: guards.bind(center_y),
-            },
-            guards,
-        )
+    ) -> RadialTransitionToImage {
+        bound |guards| filtrate::filters::RadialTransitionToImage {
+            target,
+            progress: guards.bind(progress),
+            softness: guards.bind(softness),
+            center_x: guards.bind(center_x),
+            center_y: guards.bind(center_y),
+        }
     }
 
     /// Transition to another image with a zooming blend.
     fn zoom_transition_to_image<T: IntoSignalF32, U: IntoSignalF32>(
-        self,
         target: FilterImage,
         progress: T,
         amount: U,
         center_x: f32,
         center_y: f32,
-    ) -> Filtered<Self, ZoomTransitionToImage> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::ZoomTransitionToImage {
-                target,
-                progress: guards.bind(progress),
-                amount: guards.bind(amount),
-                center_x: guards.bind(center_x),
-                center_y: guards.bind(center_y),
-            },
-            guards,
-        )
+    ) -> ZoomTransitionToImage {
+        bound |guards| filtrate::filters::ZoomTransitionToImage {
+            target,
+            progress: guards.bind(progress),
+            amount: guards.bind(amount),
+            center_x: guards.bind(center_x),
+            center_y: guards.bind(center_y),
+        }
     }
 
     /// Transition to another image driven by a displacement map.
     fn displacement_transition_to_image<T: IntoSignalF32, U: IntoSignalF32>(
-        self,
         target: FilterImage,
         map: FilterImage,
         progress: T,
         scale: U,
-    ) -> Filtered<Self, DisplacementTransitionToImage> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::DisplacementTransitionToImage {
-                target,
-                map,
-                progress: guards.bind(progress),
-                scale: guards.bind(scale),
-            },
-            guards,
-        )
+    ) -> DisplacementTransitionToImage {
+        bound |guards| filtrate::filters::DisplacementTransitionToImage {
+            target,
+            map,
+            progress: guards.bind(progress),
+            scale: guards.bind(scale),
+        }
     }
 
     /// Warp with an auxiliary displacement map.
     fn displacement_warp<T: IntoSignalF32, U: IntoSignalF32>(
-        self,
         map: FilterImage,
         scale_x: T,
         scale_y: U,
-    ) -> Filtered<Self, DisplacementWarp> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::DisplacementWarp {
-                map,
-                scale_x: guards.bind(scale_x),
-                scale_y: guards.bind(scale_y),
-            },
-            guards,
-        )
+    ) -> DisplacementWarp {
+        bound |guards| filtrate::filters::DisplacementWarp {
+            map,
+            scale_x: guards.bind(scale_x),
+            scale_y: guards.bind(scale_y),
+        }
     }
 
     /// Apply guide-image-aware smoothing.
     fn guided_smooth<T: IntoSignalF32, U: IntoSignalF32, W: IntoSignalF32>(
-        self,
         guide: FilterImage,
         radius: T,
         range_sigma: U,
         amount: W,
-    ) -> Filtered<Self, GuidedSmooth> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::GuidedSmooth {
-                guide,
-                radius: guards.bind(radius),
-                range_sigma: guards.bind(range_sigma),
-                amount: guards.bind(amount),
-            },
-            guards,
-        )
+    ) -> GuidedSmooth {
+        bound |guards| filtrate::filters::GuidedSmooth {
+            guide,
+            radius: guards.bind(radius),
+            range_sigma: guards.bind(range_sigma),
+            amount: guards.bind(amount),
+        }
     }
 
     /// Apply depth-aware blur using a depth map.
     fn depth_aware_blur<T: IntoSignalF32, U: IntoSignalF32, W: IntoSignalF32>(
-        self,
         depth: FilterImage,
         focus_depth: T,
         aperture: U,
         max_radius: W,
-    ) -> Filtered<Self, DepthAwareBlur> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::DepthAwareBlur {
-                depth,
-                focus_depth: guards.bind(focus_depth),
-                aperture: guards.bind(aperture),
-                max_radius: guards.bind(max_radius),
-            },
-            guards,
-        )
+    ) -> DepthAwareBlur {
+        bound |guards| filtrate::filters::DepthAwareBlur {
+            depth,
+            focus_depth: guards.bind(focus_depth),
+            aperture: guards.bind(aperture),
+            max_radius: guards.bind(max_radius),
+        }
     }
 
     /// Temporal denoise/stabilize using history and motion maps.
     fn temporal_denoise<T: IntoSignalF32>(
-        self,
         history: FilterImage,
         motion: FilterImage,
         history_weight: T,
-    ) -> Filtered<Self, TemporalDenoise> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::TemporalDenoise {
-                history,
-                motion,
-                history_weight: guards.bind(history_weight),
-            },
-            guards,
-        )
+    ) -> TemporalDenoise {
+        bound |guards| filtrate::filters::TemporalDenoise {
+            history,
+            motion,
+            history_weight: guards.bind(history_weight),
+        }
     }
 
     /// Replace background using matte and background images.
     fn replace_background<T: IntoSignalF32>(
-        self,
         matte: FilterImage,
         background: FilterImage,
         edge_softness: T,
-    ) -> Filtered<Self, BackgroundReplace> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::BackgroundReplace {
-                matte,
-                background,
-                edge_softness: guards.bind(edge_softness),
-            },
-            guards,
-        )
+    ) -> BackgroundReplace {
+        bound |guards| filtrate::filters::BackgroundReplace {
+            matte,
+            background,
+            edge_softness: guards.bind(edge_softness),
+        }
     }
 
     /// Apply a 3D LUT color transform encoded as a 2D strip (`size*size x size`).
-    fn lut_color_grade<T: IntoSignalF32>(
-        self,
-        lut: LutImage,
-        intensity: T,
-    ) -> Filtered<Self, LutColorGrade> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::LutColorGrade {
-                lut,
-                intensity: guards.bind(intensity),
-            },
-            guards,
-        )
+    fn lut_color_grade<T: IntoSignalF32>(lut: LutImage, intensity: T) -> LutColorGrade {
+        bound |guards| filtrate::filters::LutColorGrade {
+            lut,
+            intensity: guards.bind(intensity),
+        }
     }
 
     /// Apply a simple master tone curve.
@@ -1993,29 +1953,21 @@ pub trait FilterViewExt: View + Sized {
         X: IntoSignalF32,
         Y: IntoSignalF32,
     >(
-        self,
         shadows: T,
         midtones: U,
         highlights: W,
         gamma: X,
         amount: Y,
-    ) -> Filtered<Self, ToneCurve> {
-        let mut guards = ParamGuards::default();
-        Filtered::bound(
-            self,
-            filtrate::filters::ToneCurve {
-                shadows: guards.bind(shadows),
-                midtones: guards.bind(midtones),
-                highlights: guards.bind(highlights),
-                gamma: guards.bind(gamma),
-                amount: guards.bind(amount),
-            },
-            guards,
-        )
+    ) -> ToneCurve {
+        bound |guards| filtrate::filters::ToneCurve {
+            shadows: guards.bind(shadows),
+            midtones: guards.bind(midtones),
+            highlights: guards.bind(highlights),
+            gamma: guards.bind(gamma),
+            amount: guards.bind(amount),
+        }
     }
 }
-
-impl<V: View> FilterViewExt for V {}
 
 #[cfg(test)]
 mod tests {
@@ -2024,8 +1976,9 @@ mod tests {
     use super::{
         AnimationInterpolator, Brightness, ColorStage, FilterLink, FilterParam as _, FilterSignal,
         FilterViewExt as _, FilteredView, GaussianBlur, OutputSize, ParamGuards, Placed,
-        SPRING_LIMIT, SpatialStage, StageCollector,
+        SpatialStage, StageCollector,
     };
+
     use crate::animation::engine_animation;
     use core::time::Duration;
     use filtrate::Interpolator as _;
@@ -2035,11 +1988,7 @@ mod tests {
     #[cfg(feature = "gpu")]
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
-    #[cfg(feature = "gpu")]
-    use waterui_core::AnyView;
-    use waterui_core::animation::Animation;
-    use waterui_core::layout::StretchAxis;
-    use waterui_core::{Native, NativeView, View};
+    use waterui_animation::animation::Animation;
 
     /// Records each stage's kind, name and parameter offset, and checks that
     /// it carries its shader source.
@@ -2059,8 +2008,38 @@ mod tests {
     }
 
     #[test]
+    fn every_filter_shortcut_and_filter_method_chains_into_one_pass() {
+        let matrix = [
+            [1.0_f32, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        let chained =
+            ().blur(4.0_f32)
+                .vignette(0.8_f32, 0.3_f32)
+                .bloom(1.0_f32, 0.5_f32, 0.8_f32)
+                .sobel()
+                .motion_blur(2.0_f32, super::Angle::degrees(45.0))
+                .color_matrix(matrix)
+                .photo_effect_noir()
+                .filter(filtrate::filters::Invert);
+
+        let FilteredView {
+            content: (),
+            effect,
+            guards,
+        }: FilteredView<()> = chained.into_filtered_view();
+        let description = effect.description().expect("a chained filter is portable");
+        let mut link_count = 0usize;
+        description.visit_links(|_| link_count += 1);
+        assert_eq!(link_count, 8);
+        drop(guards);
+    }
+
+    #[test]
     fn filter_chain_describes_its_stages_in_order() {
-        let FilteredView { effect, guards, .. } = ().brightness(0.25_f32).blur(4.0_f32).erase();
+        let FilteredView { effect, guards, .. } =
+            ().brightness(0.25_f32).blur(4.0_f32).into_filtered_view();
         let description = effect.description().expect("a filter is portable");
         let mut stages = Stages::default();
         description.collect_stages(&mut stages);
@@ -2079,7 +2058,9 @@ mod tests {
     #[test]
     fn described_filter_links_are_the_concrete_filters() {
         let FilteredView { effect, guards, .. } =
-            ().gaussian_blur(1.5_f32).brightness(0.25_f32).erase();
+            ().gaussian_blur(1.5_f32)
+                .brightness(0.25_f32)
+                .into_filtered_view();
         let description = effect.description().expect("a filter is portable");
 
         let mut links = Vec::new();
@@ -2100,7 +2081,9 @@ mod tests {
     fn described_filter_signals_follow_their_bindings() {
         let amount = nami::binding(0.25_f32);
         let FilteredView { effect, guards, .. } =
-            ().brightness(amount.clone()).blur(4.0_f32).erase();
+            ().brightness(amount.clone())
+                .blur(4.0_f32)
+                .into_filtered_view();
         let description = effect.description().expect("a filter is portable");
 
         let (send, receive) = mpsc::channel();
@@ -2186,7 +2169,7 @@ mod tests {
         assert_eq!(filtrate::Effect::output_size(&executor, 10, 20), (30, 80));
 
         let filtered = FilteredView {
-            content: AnyView::new(()),
+            content: (),
             effect: AnyEffect::filter(filtrate::filters::Invert),
             guards: ParamGuards::default(),
         }
@@ -2199,20 +2182,6 @@ mod tests {
 
         assert_eq!(effect.output_size(10, 20), (1920, 1080));
         drop(guards);
-    }
-
-    /// Content that stretches horizontally only.
-    struct HorizontalRule;
-    waterui_core::raw_view!(HorizontalRule, StretchAxis::Horizontal);
-
-    #[cfg(feature = "gpu")]
-    #[test]
-    fn effect_view_reports_its_content_stretch_axis() {
-        let effected = HorizontalRule.effect(NoopEffect);
-        assert_eq!(View::stretch_axis(&effected), StretchAxis::Horizontal);
-        let erased = effected.erase();
-        assert_eq!(View::stretch_axis(&erased), StretchAxis::Horizontal);
-        assert_eq!(NativeView::stretch_axis(&erased), StretchAxis::Horizontal);
     }
 
     /// A shader effect's reactive parameter reaches the built effect: the
@@ -2229,7 +2198,10 @@ mod tests {
             }",
         )
         .expect("the test shader is valid WGSL");
-        let FilteredView { effect, guards, .. } = ().effect(shader).param(strength.clone()).erase();
+        let FilteredView { effect, guards, .. } =
+            ().effect(shader)
+                .param(strength.clone())
+                .into_filtered_view();
         let mut effect = effect.build();
         let redraws = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&redraws);
@@ -2247,12 +2219,12 @@ mod tests {
         drop(guards);
     }
 
-    /// The reactive animation flag reaches the render side through the built
-    /// effect: toggling it wakes the host and flips the redraw hint.
+    /// The reactive continuous-redraw flag reaches the render side through the
+    /// built effect: toggling it wakes the host and flips the redraw hint.
     #[cfg(feature = "gpu")]
     #[test]
-    fn shader_effect_animated_signal_reaches_the_render_side() {
-        let animated = nami::binding(false);
+    fn shader_effect_continuous_signal_reaches_the_render_side() {
+        let continuous = nami::binding(false);
         let shader = filtrate::ShaderEffect::new(
             "@fragment
             fn main(in: VertexOutput) -> @location(0) vec4<f32> {
@@ -2261,7 +2233,9 @@ mod tests {
         )
         .expect("the test shader is valid WGSL");
         let FilteredView { effect, guards, .. } =
-            ().effect(shader).animated(animated.clone()).erase();
+            ().effect(shader)
+                .continuous(continuous.clone())
+                .into_filtered_view();
         let mut effect = effect.build();
         let redraws = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&redraws);
@@ -2269,7 +2243,7 @@ mod tests {
             count.fetch_add(1, Ordering::Relaxed);
         }));
 
-        animated.set(true);
+        continuous.set(true);
         assert_eq!(
             redraws.load(Ordering::Relaxed),
             1,
@@ -2277,30 +2251,16 @@ mod tests {
         );
         assert!(effect.redraw_hint(), "the flag is set on the render side");
 
-        animated.set(false);
+        continuous.set(false);
         assert_eq!(redraws.load(Ordering::Relaxed), 2);
         drop(guards);
-    }
-
-    #[test]
-    fn output_sized_view_reports_its_content_stretch_axis() {
-        let sized = HorizontalRule
-            .brightness(0.25_f32)
-            .erase()
-            .output_size(OutputSize::Scale(2.0));
-        assert_eq!(View::stretch_axis(&sized), StretchAxis::Horizontal);
-        assert_eq!(NativeView::stretch_axis(&sized), StretchAxis::Horizontal);
-        assert_eq!(
-            View::stretch_axis(&Native::new(sized)),
-            StretchAxis::Horizontal
-        );
     }
 
     #[cfg(feature = "gpu")]
     #[test]
     fn filter_without_declared_size_matches_input() {
         let filtered = FilteredView {
-            content: AnyView::new(()),
+            content: (),
             effect: AnyEffect::filter(filtrate::filters::Invert),
             guards: ParamGuards::default(),
         };
@@ -2315,7 +2275,7 @@ mod tests {
     fn output_size_signal_updates_without_rebuilding_the_effect() {
         let size = nami::binding(OutputSize::Scale(2.0));
         let filtered = FilteredView {
-            content: AnyView::new(()),
+            content: (),
             effect: AnyEffect::filter(filtrate::filters::Invert),
             guards: ParamGuards::default(),
         }
@@ -2343,7 +2303,7 @@ mod tests {
     fn output_size_watchers_survive_the_gpu_redraw_callback() {
         let size = nami::binding(OutputSize::Scale(2.0));
         let FilteredView { effect, guards, .. } = FilteredView {
-            content: AnyView::new(()),
+            content: (),
             effect: AnyEffect::filter(filtrate::filters::Invert),
             guards: ParamGuards::default(),
         }
@@ -2440,7 +2400,7 @@ mod tests {
 
     #[test]
     fn animation_default_resolves_documented_ease_in_out() {
-        let interpolator = AnimationInterpolator(engine_animation(&Animation::Default));
+        let interpolator = AnimationInterpolator(engine_animation(&Animation::default()));
         assert_eq!(interpolator.duration(), Duration::from_millis(250));
         let mid = interpolator.interpolate(0.0, 1.0, Duration::from_millis(125));
         assert!(
@@ -2474,13 +2434,227 @@ mod tests {
 
     #[test]
     fn animation_spring_uses_engine_physics() {
-        let interpolator = AnimationInterpolator(engine_animation(&Animation::spring(200.0, 15.0)));
-        assert_eq!(interpolator.duration(), SPRING_LIMIT);
+        let animation = Animation::spring(200.0, 15.0);
+        let interpolator = AnimationInterpolator(engine_animation(&animation));
+        // The filter runs the spring core defines, for as long as core does.
+        assert_eq!(interpolator.duration(), animation.duration());
         let early = interpolator.interpolate(0.0, 1.0, Duration::from_millis(30));
         assert!(
             early > 0.0 && early < 1.0,
             "spring progresses without snapping, got {early}"
         );
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the interpolator answers in f32"
+        )]
+        let core = animation.progress(Duration::from_millis(30)) as f32;
+        assert_eq!(early.to_bits(), core.to_bits());
         assert!(!interpolator.is_complete(Duration::from_millis(30)));
+        assert!(interpolator.is_complete(animation.duration()));
+    }
+
+    /// Every sample over a dense grid to the settling duration lies inside
+    /// the reported bounds; returns the sampled extremes.
+    fn assert_samples_within_bounds(
+        interpolator: &AnimationInterpolator,
+        from: f32,
+        to: f32,
+    ) -> (f32, f32, (f32, f32)) {
+        let bounds = interpolator.bounds(from, to);
+        let end = u64::try_from(interpolator.duration().as_micros()).unwrap() + 100_000;
+        let (mut low, mut high) = (f32::MAX, f32::MIN);
+        for micros in (0..=end).step_by(250) {
+            let value = interpolator.interpolate(from, to, Duration::from_micros(micros));
+            assert!(
+                bounds.0 <= value && value <= bounds.1,
+                "{value} at {micros}us is outside {bounds:?}"
+            );
+            low = low.min(value);
+            high = high.max(value);
+        }
+        (low, high, bounds)
+    }
+
+    #[test]
+    fn an_underdamped_spring_bounds_its_overshoot() {
+        let interpolator = AnimationInterpolator(engine_animation(&Animation::spring(100.0, 10.0)));
+        let (_, high) = interpolator.bounds(0.0, 10.0);
+        let peak = (0..=2000)
+            .map(|ms| interpolator.interpolate(0.0, 10.0, Duration::from_millis(ms)))
+            .fold(f32::MIN, f32::max);
+        assert!(
+            peak <= high,
+            "blur radius peaks at {peak}, bounds report {high}"
+        );
+        let (low, sampled_high, bounds) = assert_samples_within_bounds(&interpolator, 0.0, 10.0);
+        assert!(
+            (bounds.1 - sampled_high).abs() < 1e-3,
+            "{bounds:?} vs {sampled_high}"
+        );
+        assert!((bounds.0 - low).abs() < 1e-3, "{bounds:?} vs {low}");
+    }
+
+    #[test]
+    fn damped_springs_stay_within_endpoints() {
+        for damping in [60.0, 20.0] {
+            let interpolator =
+                AnimationInterpolator(engine_animation(&Animation::spring(100.0, damping)));
+            let (_, _, bounds) = assert_samples_within_bounds(&interpolator, 0.0, 10.0);
+            assert_eq!(bounds, (0.0, 10.0));
+        }
+    }
+
+    #[test]
+    fn overshooting_bezier_bounds_are_tight() {
+        let animation = Animation::bezier(Duration::from_millis(350), 0.68, -0.6, 0.32, 1.6);
+        let interpolator = AnimationInterpolator(engine_animation(&animation));
+        let (low, high, bounds) = assert_samples_within_bounds(&interpolator, 0.0, 10.0);
+        assert!(bounds.0 < 0.0 && bounds.1 > 10.0, "{bounds:?}");
+        assert!((bounds.0 - low).abs() < 1e-3, "{bounds:?} vs {low}");
+        assert!((bounds.1 - high).abs() < 1e-3, "{bounds:?} vs {high}");
+    }
+
+    #[test]
+    fn plain_ease_bounds_are_the_endpoints() {
+        let interpolator = AnimationInterpolator(engine_animation(&Animation::default()));
+        let (_, _, bounds) = assert_samples_within_bounds(&interpolator, 0.0, 10.0);
+        assert_eq!(bounds, (0.0, 10.0));
+    }
+
+    #[test]
+    fn reversed_direction_bounds_cover_the_overshoot() {
+        let spring = AnimationInterpolator(engine_animation(&Animation::spring(100.0, 10.0)));
+        let (low, _, bounds) = assert_samples_within_bounds(&spring, 10.0, 0.0);
+        assert!(
+            bounds.0 < 0.0 && (bounds.1 - 10.0).abs() < 1e-6,
+            "{bounds:?}"
+        );
+        assert!((bounds.0 - low).abs() < 1e-3, "{bounds:?} vs {low}");
+
+        let animation = Animation::bezier(Duration::from_millis(350), 0.68, -0.6, 0.32, 1.6);
+        let bezier = AnimationInterpolator(engine_animation(&animation));
+        let (low, high, bounds) = assert_samples_within_bounds(&bezier, 10.0, 0.0);
+        assert!(bounds.0 < 0.0 && bounds.1 > 10.0, "{bounds:?}");
+        assert!((bounds.0 - low).abs() < 1e-3 && (bounds.1 - high).abs() < 1e-3);
+    }
+
+    #[test]
+    fn color_matrix_accepts_signal_and_updates_in_place() {
+        use nami::binding;
+
+        let matrix = binding([
+            [1.0_f32, 0.0, 0.0, 0.1],
+            [0.0, 1.0, 0.0, 0.2],
+            [0.0, 0.0, 1.0, 0.3],
+        ]);
+        let FilteredView { effect, guards, .. } =
+            ().color_matrix(matrix.clone()).into_filtered_view();
+        let description = effect.description().expect("a filter is portable");
+        assert_eq!(
+            description.params(),
+            [1.0, 0.0, 0.0, 0.1, 0.0, 1.0, 0.0, 0.2, 0.0, 0.0, 1.0, 0.3]
+        );
+
+        let (send, receive) = mpsc::channel();
+        let mut subscriptions = Vec::new();
+        description.visit_signals(|signal: FilterSignal<'_>| {
+            let index = signal.index();
+            let send = send.clone();
+            subscriptions.push(signal.watch_animated(move |target| {
+                send.send((index, target.value)).expect("receiver exists");
+            }));
+        });
+        assert_eq!(subscriptions.len(), 12);
+
+        matrix.set([
+            [0.5, 0.0, 0.0, 0.0],
+            [0.0, 0.5, 0.0, 0.0],
+            [0.0, 0.0, 0.5, 0.4],
+        ]);
+        let updates: Vec<(usize, f32)> = (0..12)
+            .map(|_| receive.try_recv().expect("matrix update"))
+            .collect();
+        assert_eq!(updates[0], (0, 0.5));
+        assert_eq!(updates[11], (11, 0.4));
+        drop(subscriptions);
+        drop(guards);
+    }
+
+    #[test]
+    fn perspective_filters_accept_quad_signals_and_update_in_place() {
+        use nami::binding;
+
+        let quad = binding([[0.0_f32, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+        let FilteredView { effect, guards, .. } =
+            ().perspective_correction(quad.clone()).into_filtered_view();
+        let description = effect.description().expect("a filter is portable");
+        assert_eq!(
+            description.params(),
+            [0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]
+        );
+
+        let (send, receive) = mpsc::channel();
+        let mut subscriptions = Vec::new();
+        description.visit_signals(|signal: FilterSignal<'_>| {
+            let index = signal.index();
+            let send = send.clone();
+            subscriptions.push(signal.watch_animated(move |target| {
+                send.send((index, target.value)).expect("receiver exists");
+            }));
+        });
+        assert_eq!(subscriptions.len(), 8);
+
+        quad.set([[0.1, 0.2], [0.9, 0.1], [0.8, 0.9], [0.2, 0.8]]);
+        let updates: Vec<(usize, f32)> = (0..8)
+            .map(|_| receive.try_recv().expect("quad update"))
+            .collect();
+        assert_eq!(updates[0], (0, 0.1));
+        assert_eq!(updates[1], (1, 0.2));
+        assert_eq!(updates[7], (7, 0.8));
+        drop(subscriptions);
+        drop(guards);
+
+        let constant =
+            ().perspective_transform([[0.0_f32, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+        let _ = constant.into_filtered_view();
+    }
+
+    #[test]
+    fn convolution_accepts_non_copy_signal_kernels() {
+        use nami::binding;
+
+        let center = binding(5.0_f32);
+        let kernel = [
+            binding(0.0_f32),
+            binding(-1.0_f32),
+            binding(0.0_f32),
+            binding(-1.0_f32),
+            center.clone(),
+            binding(-1.0_f32),
+            binding(0.0_f32),
+            binding(-1.0_f32),
+            binding(0.0_f32),
+        ];
+        let FilteredView { effect, guards, .. } = ().convolution3x3(kernel).into_filtered_view();
+        let description = effect.description().expect("a filter is portable");
+        assert_eq!(
+            description.params(),
+            [0.0, -1.0, 0.0, -1.0, 5.0, -1.0, 0.0, -1.0, 0.0]
+        );
+
+        let (send, receive) = mpsc::channel();
+        let mut subscriptions = Vec::new();
+        description.visit_signals(|signal: FilterSignal<'_>| {
+            if signal.index() == 4 {
+                let send = send.clone();
+                subscriptions.push(signal.watch_animated(move |target| {
+                    send.send(target.value).expect("receiver exists");
+                }));
+            }
+        });
+        center.set(9.0);
+        assert_eq!(receive.try_recv().expect("kernel center update"), 9.0);
+        drop(subscriptions);
+        drop(guards);
     }
 }

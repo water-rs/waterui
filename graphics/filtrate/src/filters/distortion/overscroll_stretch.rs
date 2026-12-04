@@ -49,6 +49,7 @@ pub const STRETCH_INTERPOLATION_STRENGTH: f32 = 0.7;
 )]
 pub struct OverscrollStretch<T> {
     /// The frame's own space to input pixels, `[a, b, c, d, e, f]`.
+    #[filter(frame)]
     pub frame: [T; 6],
     /// The frame's width and height in its own space.
     pub size: [T; 2],

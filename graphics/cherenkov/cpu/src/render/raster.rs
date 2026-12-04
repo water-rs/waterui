@@ -5,16 +5,22 @@ use arrayvec::ArrayVec;
 use half::slice::HalfFloatSliceExt;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
+#[cfg(feature = "shaders")]
+use std::array::from_fn;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::num::NonZeroUsize;
 use std::ops::Range;
+#[cfg(feature = "shaders")]
+use std::slice::from_mut;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cherenkov::FillRule;
 use cherenkov_simd::math::erf4;
 
 use crate::render::bins::{FrameIndex, FrameMeter, Selection, SelectionBuffer};
+#[cfg(feature = "shaders")]
+use crate::render::lower::ContentEffectRun;
 use crate::render::lower::{
     BoxClip, CaptureItem, ClipMask, ClipRef, FrameFilter, IRect, Item, SampleEffect, SdfEffect,
     SdfKind, UnionSample,
@@ -23,13 +29,19 @@ use crate::render::paint::PaintData;
 use crate::render::shadow;
 use crate::render::tiles::EdgeTiles;
 use crate::{Band as BandOut, BandPixels};
-use cherenkov::OffscreenFormat;
+#[cfg(feature = "shaders")]
+use cherenkov::BlendSpace;
+use cherenkov::{OffscreenFormat, RenderError};
+#[cfg(feature = "shaders")]
+use cherenkov_shader::lanes::{Host, ImageOp, LANES, Lanes, Mask};
 use cherenkov_simd::math::{exp4, ln4};
 use fearless_simd::{Select, Simd, SimdBase, SimdInterleaved, f32x4};
 use filtrate_core::space::{
     P3_TO_SRGB, SRGB_ENCODED_BREAK, SRGB_GAMMA, SRGB_INVERSE_GAMMA, SRGB_LINEAR_BREAK, SRGB_OFFSET,
     SRGB_SCALE, SRGB_SLOPE, SRGB_TO_P3,
 };
+#[cfg(feature = "shaders")]
+use filtrate_core::space::{from_srgb, to_srgb};
 use filtrate_core::{CpuFilterError, CpuImage, WorkingSpace};
 
 /// Rows per rasterization band.
@@ -132,6 +144,10 @@ struct Capture {
     /// deeper level's `CaptureLevel::y0` counts from this origin's
     /// level-k row `ry0 / 2^k`.
     ry0: usize,
+    /// The capture region's height in texels: with `w`, the
+    /// `backdrop_size` a backdrop shader reads.
+    #[cfg(feature = "shaders")]
+    rh: usize,
     /// The pyramid's deeper levels: `levels[k − 1]` holds level `k`'s
     /// kept texel rows, `k` in `1..n`; empty on a one-level capture.
     levels: Vec<CaptureLevel>,
@@ -139,8 +155,23 @@ struct Capture {
     device_rows: (usize, usize),
     /// The device columns `[x0, x1)` the region's texels cover.
     device_cols: (usize, usize),
-    /// The space the captured rows are stored in.
+    /// The group's working space, which every level's rows are stored
+    /// and averaged in; [`Capture::read`] returns a read in the linear
+    /// working space.
     space: cherenkov::BlendSpace,
+}
+
+impl Capture {
+    /// A read of the capture — `raw`, averaged in the group's working
+    /// space — in the linear working space effects see.
+    #[expect(
+        clippy::inline_always,
+        reason = "compiled under the dispatched CPU level"
+    )]
+    #[inline(always)]
+    fn read<S: Simd>(&self, simd: S, raw: [f32; 4]) -> [f32; 4] {
+        move_space(simd, raw, self.space, cherenkov::BlendSpace::Linear)
+    }
 }
 
 /// A pyramid level's kept rows: level `k`'s texels, `w` columns wide
@@ -264,15 +295,24 @@ fn capture_rows(
             let last = ((k1 as f64 - 0.5) * s / d - 0.5).floor().max(0.0) as usize + 2;
             *slot = (first.clamp(gy0, gy1), last.min(gy1));
         }
-        // Level-k texel `r` reads level `k−1` texels `{2r, 2r+1}` — each
-        // level's kept rows must cover the deeper level's parents,
-        // folding down into the level-0 window the capture keeps.
+        // Level-k texel `r` reads level `k−1` texels `{2r, 2r+1}` — or
+        // `2r − 2 ..= 2r + 3` of a Gaussian pyramid, clamped to the
+        // region's rows — each level's kept rows must cover the deeper
+        // level's parents, folding down into the level-0 window the
+        // capture keeps.
+        let (before, after) = match item.pyramid {
+            cherenkov::CapturePyramid::Box => (0, 0),
+            cherenkov::CapturePyramid::Gaussian => (2, 2),
+        };
         for k in (1..item.levels as usize).rev() {
             let (r0, r1) = levels[k - 1];
             if r0 >= r1 {
                 continue;
             }
-            let (lo, hi) = (2 * r0, (2 * r1).min(ty1.div_ceil(1 << (k - 1))));
+            let (lo, hi) = (
+                (2 * r0).saturating_sub(before).max(ty0 >> (k - 1)),
+                (2 * r1 + after).min(ty1.div_ceil(1 << (k - 1))),
+            );
             if k == 1 {
                 kept = (kept.0.min(lo), kept.1.max(hi));
             } else {
@@ -359,6 +399,14 @@ fn sample_rows(
                 rows = (rows.0.min(nested.0), rows.1.max(nested.1));
                 i = end;
             }
+            #[cfg(feature = "shaders")]
+            Item::PushContentEffect { end, apron, .. } => {
+                let (end, apron) = (*end as usize, *apron);
+                let sub = (band.0.saturating_sub(apron), (band.1 + apron).min(h));
+                let nested = sample_rows_at(level, items, i + 1..end, group, sub, (w, h), meter);
+                rows = (rows.0.min(nested.0), rows.1.max(nested.1));
+                i = end;
+            }
             Item::Sample {
                 group: sampled,
                 bounds,
@@ -401,7 +449,19 @@ fn sample_rows(
                             }
                         }
                     } else {
-                        rows = (rows.0.min(first), rows.1.max(last));
+                        // A shader's reads land anywhere within its reach,
+                        // plus the bilinear tap's next row.
+                        #[cfg(feature = "shaders")]
+                        let reach = match effect {
+                            SampleEffect::Shader(shader) => shader.reach.ceil() as usize + 1,
+                            _ => 0,
+                        };
+                        #[cfg(not(feature = "shaders"))]
+                        let reach = 0;
+                        rows = (
+                            rows.0.min(first.saturating_sub(reach)),
+                            rows.1.max((last + reach).min(h)),
+                        );
                     }
                 }
             }
@@ -539,6 +599,19 @@ impl Buffers {
         let mut buf = self.free.pop().unwrap_or_default();
         buf.clear();
         buf.resize(len, [0.0; 4]);
+        self.meter.take(len);
+        buf
+    }
+
+    /// A colour buffer of `len` pixels whose contents will be overwritten
+    /// before reading. Reuses existing initialized pixels without zeroing.
+    fn take_color_dirty(&mut self, len: usize) -> Vec<[f32; 4]> {
+        let mut buf = self.free.pop().unwrap_or_default();
+        if buf.len() < len {
+            buf.resize(len, [0.0; 4]);
+        } else {
+            buf.truncate(len);
+        }
         self.meter.take(len);
         buf
     }
@@ -935,7 +1008,8 @@ fn color_matrix(m: &[f32; 12], s: [f32; 4]) -> [f32; 4] {
     reason = "compiled under the dispatched CPU level so mul_add is one instruction"
 )]
 #[inline(always)]
-fn sdf_sample(
+fn sdf_sample<S: Simd>(
+    simd: S,
     capture: &Capture,
     sdf: &SdfEffect,
     (d, nx, ny): (f32, f32, f32),
@@ -946,12 +1020,12 @@ fn sdf_sample(
     match sdf.kind {
         SdfKind::Refraction { depth, strength } => {
             let (qx, qy) = refracted((d, nx, ny), depth, strength, px, py);
-            capture_sample(capture, qx, qy)
+            capture.read(simd, capture_sample(capture, qx, qy))
         }
         SdfKind::Rim { width, color, gain } => {
             let t = d.mul_add(width.recip(), 1.0).clamp(0.0, 1.0);
             let k = color[3] * gain * t * t;
-            let s = pixel_sample(capture, px, py, crow);
+            let s = capture.read(simd, pixel_sample(capture, px, py, crow));
             [
                 color[0].mul_add(k, s[0]),
                 color[1].mul_add(k, s[1]),
@@ -966,7 +1040,10 @@ fn sdf_sample(
         } => {
             let t = d.mul_add(depth.recip(), 1.0).clamp(0.0, 1.0);
             let level = (edge - interior).mul_add(t, interior);
-            capture_sample_level(capture, px as f32 + 0.5, py as f32 + 0.5, level)
+            capture.read(
+                simd,
+                capture_sample_level(capture, px as f32 + 0.5, py as f32 + 0.5, level),
+            )
         }
     }
 }
@@ -993,6 +1070,345 @@ fn refracted(
     )
 }
 
+/// One member pixel `c`, in the linear working space, at coverage `cc`
+/// blended source-over onto `d` in the group's member space — the canvas
+/// converts into it and the result back. `spaces` is `(member, canvas)`.
+#[expect(
+    clippy::inline_always,
+    reason = "compiled under the dispatched CPU level so mul_add is one instruction"
+)]
+#[inline(always)]
+fn member_over<S: Simd>(
+    simd: S,
+    d: &mut [f32; 4],
+    c: [f32; 4],
+    cc: f32,
+    (member_space, space): (cherenkov::BlendSpace, cherenkov::BlendSpace),
+) {
+    let src = move_space(
+        simd,
+        c.map(|v| v * cc),
+        cherenkov::BlendSpace::Linear,
+        member_space,
+    );
+    *d = if member_space == space {
+        src_over(*d, src)
+    } else {
+        move_space(
+            simd,
+            src_over(move_space(simd, *d, space, member_space), src),
+            member_space,
+            space,
+        )
+    };
+}
+
+/// A backdrop shader member's field at device point `(x, y)`: the
+/// distance and unit normal `px.sdf`/`px.normal` read — the union field
+/// under a union, the member's own clip otherwise — the composite
+/// coverage the field contributes, and the member's own distance
+/// `px.own_sdf`.
+#[cfg(feature = "shaders")]
+fn shader_field(
+    own: &BoxClip,
+    union: Option<&UnionSample>,
+    x: f32,
+    y: f32,
+) -> ((f32, f32, f32), f32, f32) {
+    let mine = box_sdf_at(own, x, y);
+    union.map_or((mine, 1.0, mine.0), |u| {
+        let (d, nx, ny, w_own, width) = union_field_at(u, x, y);
+        let coverage = w_own * (0.5 - (d - u.outer) / width).clamp(0.0, 1.0);
+        ((d, nx, ny), coverage, mine.0)
+    })
+}
+
+/// The capture reads a backdrop shader calls (`render::shader`'s host
+/// functions), against one member's capture and field. Capture reads
+/// return the linear working space.
+#[cfg(feature = "shaders")]
+struct BackdropHost<'a, S> {
+    simd: S,
+    capture: &'a Capture,
+    own: &'a BoxClip,
+    union: Option<&'a UnionSample>,
+}
+
+#[cfg(feature = "shaders")]
+impl<S: Simd> cherenkov_shader::lanes::Host for BackdropHost<'_, S> {
+    fn call(
+        &mut self,
+        function: usize,
+        args: &[cherenkov_shader::lanes::Lanes],
+        out: &mut [cherenkov_shader::lanes::Lanes],
+        active: &cherenkov_shader::lanes::Mask,
+    ) {
+        use crate::render::shader::{
+            FIELD, SAMPLE, SAMPLE_LEVEL, SIBLING, SIBLING_COUNT, SIBLING_INDEX,
+        };
+        let real_union = self.union.filter(|u| u.k > 0.0);
+        for (l, &live) in active.iter().enumerate() {
+            if !live {
+                continue;
+            }
+            match function {
+                SAMPLE => {
+                    let v = self.capture.read(
+                        self.simd,
+                        capture_sample(self.capture, args[0][l], args[1][l]),
+                    );
+                    for (slot, value) in out.iter_mut().zip(v) {
+                        slot[l] = value;
+                    }
+                }
+                SAMPLE_LEVEL => {
+                    let v = self.capture.read(
+                        self.simd,
+                        capture_sample_level(self.capture, args[0][l], args[1][l], args[2][l]),
+                    );
+                    for (slot, value) in out.iter_mut().zip(v) {
+                        slot[l] = value;
+                    }
+                }
+                FIELD => {
+                    let (x, y) = (args[0][l], args[1][l]);
+                    let v = if let Some(u) = self.union {
+                        let (d, nx, ny, w_own, _) = union_field_at(u, x, y);
+                        [d, nx, ny, w_own]
+                    } else {
+                        let (d, nx, ny) = box_sdf_at(self.own, x, y);
+                        [d, nx, ny, 1.0]
+                    };
+                    for (slot, value) in out.iter_mut().zip(v) {
+                        slot[l] = value;
+                    }
+                }
+                SIBLING_COUNT => {
+                    let count = real_union.map_or(0u32, |u| {
+                        u32::try_from(u.members.len()).expect("union member count fits in u32")
+                    });
+                    out[0][l] = f32::from_bits(count);
+                }
+                SIBLING_INDEX => {
+                    out[0][l] = f32::from_bits(real_union.map_or(0u32, |u| u.ord));
+                }
+                SIBLING => {
+                    let idx = args[0][l].to_bits() as usize;
+                    let (qx, qy) = (args[1][l], args[2][l]);
+                    let v = if let Some(u) = real_union
+                        && let Some(member) = u.members.get(idx)
+                    {
+                        let (d, nx, ny) = box_sdf_at(&member.clip, qx, qy);
+                        let em = member.emission;
+                        [d, nx, ny, em[0], em[1], em[2], em[3]]
+                    } else {
+                        [0.0; 7]
+                    };
+                    for (slot, value) in out.iter_mut().zip(v) {
+                        slot[l] = value;
+                    }
+                }
+                other => unreachable!("the backdrop prelude declares no host function {other}"),
+            }
+        }
+    }
+
+    fn image(
+        &mut self,
+        op: cherenkov_shader::lanes::ImageOp<'_>,
+        _: &mut [cherenkov_shader::lanes::Lanes; 4],
+        _: &cherenkov_shader::lanes::Mask,
+    ) {
+        unreachable!(
+            "a backdrop effect's entry takes a pixel and its parameters, no texture: {op:?}"
+        );
+    }
+}
+
+/// The content reads a content-effect shader calls (`content_sample(q)`),
+/// against one isolated layer window. Reads return premultiplied extended
+/// linear Display P3 and transparent outside the silhouette bounds.
+#[cfg(feature = "shaders")]
+struct ContentHost<'a> {
+    window: &'a [[f32; 4]],
+    w: usize,
+    top: usize,
+    bottom: usize,
+    bounds: IRect,
+    space: BlendSpace,
+}
+
+#[cfg(feature = "shaders")]
+impl ContentHost<'_> {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        reason = "clamped finite coordinates map to bounded window indices"
+    )]
+    fn sample(&self, qx: f32, qy: f32) -> [f32; 4] {
+        if !qx.is_finite() || !qy.is_finite() {
+            return [0.0; 4];
+        }
+        let fx = qx - 0.5;
+        let fy = qy - 0.5;
+        let x0 = fx.floor() as i32;
+        let y0 = fy.floor() as i32;
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+        let texel = |ix: i32, iy: i32| -> [f32; 4] {
+            if ix < self.bounds.x0
+                || ix >= self.bounds.x1
+                || iy < self.bounds.y0
+                || iy >= self.bounds.y1
+                || ix < 0
+                || ix >= self.w as i32
+                || iy < self.top as i32
+                || iy >= self.bottom as i32
+            {
+                return [0.0; 4];
+            }
+            self.window[(iy as usize - self.top) * self.w + ix as usize]
+        };
+        let c00 = texel(x0, y0);
+        let c10 = texel(x0 + 1, y0);
+        let c01 = texel(x0, y0 + 1);
+        let c11 = texel(x0 + 1, y0 + 1);
+        let mut c = from_fn(|k| {
+            let top = (c10[k] - c00[k]).mul_add(tx, c00[k]);
+            let bot = (c11[k] - c01[k]).mul_add(tx, c01[k]);
+            (bot - top).mul_add(ty, top)
+        });
+        if self.space == BlendSpace::SrgbEncoded {
+            from_srgb(from_mut(&mut c));
+        }
+        c
+    }
+}
+
+#[cfg(feature = "shaders")]
+impl Host for ContentHost<'_> {
+    fn call(&mut self, function: usize, args: &[Lanes], out: &mut [Lanes], active: &Mask) {
+        use crate::render::shader::CONTENT_SAMPLE;
+        for (l, &live) in active.iter().enumerate() {
+            if !live {
+                continue;
+            }
+            let values = match function {
+                CONTENT_SAMPLE => self.sample(args[0][l], args[1][l]),
+                other => unreachable!("the content prelude declares no host function {other}"),
+            };
+            for (slot, value) in out.iter_mut().zip(values) {
+                slot[l] = value;
+            }
+        }
+    }
+
+    fn image(&mut self, op: ImageOp<'_>, _: &mut [Lanes; 4], _: &Mask) {
+        unreachable!(
+            "a content effect's entry takes a pixel and its parameters, no texture: {op:?}"
+        );
+    }
+}
+
+/// Evaluates `effect`'s content shader over the band rows intersecting
+/// `effect.bounds`, reading from the isolated `window` and writing shaded
+/// pixels in `dst_space` into `out` (`w * bh`).
+#[cfg(feature = "shaders")]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "device pixel coordinates fit f32"
+)]
+fn shade_content_effect(
+    effect: &ContentEffectRun,
+    window: &[[f32; 4]],
+    (width, top, bottom): (usize, usize, usize),
+    src_space: BlendSpace,
+    out: &mut [[f32; 4]],
+    (band_y0, bh): (usize, usize),
+    dst_space: BlendSpace,
+) {
+    let y_lo = usize::try_from(effect.bounds.y0)
+        .unwrap_or(0)
+        .max(band_y0)
+        .min(band_y0 + bh);
+    let y_hi = usize::try_from(effect.bounds.y1)
+        .unwrap_or(0)
+        .max(band_y0)
+        .min(band_y0 + bh);
+    let x_lo = usize::try_from(effect.bounds.x0).unwrap_or(0).min(width);
+    let x_hi = usize::try_from(effect.bounds.x1).unwrap_or(0).min(width);
+    if y_lo >= y_hi || x_lo >= x_hi {
+        return;
+    }
+
+    let compiled = &*effect.program;
+    let program = &compiled.program;
+    let mut regs = program.registers();
+    for (&reg, &value) in compiled.params.iter().zip(effect.params.iter()) {
+        regs.splat(reg, value);
+    }
+    let mut host = ContentHost {
+        window,
+        w: width,
+        top,
+        bottom,
+        bounds: effect.bounds,
+        space: src_space,
+    };
+    let local = effect.local;
+    let mut at = [0usize; LANES];
+    for qy in (y_lo & !1..y_hi).step_by(2) {
+        for x0 in (x_lo & !1..x_hi).step_by(LANES / 2) {
+            let mut active = [false; LANES];
+            for lane in 0..LANES {
+                let px = x0 + (lane >> 2) * 2 + (lane & 1);
+                let py = qy + ((lane >> 1) & 1);
+                let (cx, cy) = (px as f32 + 0.5, py as f32 + 0.5);
+                let (sdf, nx, ny) = box_sdf_at(&effect.clip, cx, cy);
+                let inside = (x_lo..x_hi).contains(&px) && (y_lo..y_hi).contains(&py);
+                active[lane] = inside;
+                at[lane] = if inside {
+                    (py - band_y0) * width + px
+                } else {
+                    0
+                };
+                let values = [
+                    cx,
+                    cy,
+                    sdf,
+                    nx,
+                    ny,
+                    effect.size[0],
+                    effect.size[1],
+                    effect.scale,
+                    local[0].mul_add(cx, local[2].mul_add(cy, local[4])),
+                    local[1].mul_add(cx, local[3].mul_add(cy, local[5])),
+                ];
+                for (&reg, value) in compiled.pixel.iter().zip(values) {
+                    regs.get_mut(reg)[lane] = value;
+                }
+            }
+            if !active.contains(&true) {
+                continue;
+            }
+            let done = program.run(&mut regs, active, &mut host);
+            let result = program.result();
+            for lane in 0..LANES {
+                if !done[lane] {
+                    continue;
+                }
+                let mut pixel = from_fn(|k| regs.get(result[k])[lane]);
+                if dst_space == BlendSpace::SrgbEncoded {
+                    to_srgb(from_mut(&mut pixel));
+                }
+                out[at[lane]] = pixel;
+            }
+        }
+    }
+}
+
 /// The distance, normal and union coverage of pixel `(px, py)`, shared
 /// by capture planning and member compositing: the union field when the
 /// member is in a union, the SDF effect's own clip distance otherwise.
@@ -1014,6 +1430,10 @@ fn sample_field(
             SampleEffect::Sdf(sdf) => (box_sdf_at(&sdf.clip, x, y), 1.0),
             SampleEffect::None | SampleEffect::Color(_) => {
                 unreachable!("only union members and SDF effects evaluate a field")
+            }
+            #[cfg(feature = "shaders")]
+            SampleEffect::Shader(_) => {
+                unreachable!("a shader member's field is evaluated by `shader_field`")
             }
         },
         |u| {
@@ -1049,7 +1469,7 @@ fn union_field_at(
     // primitive for every pixel, including footprint-planning samples.
     let mut fields = ArrayVec::<_, MAX>::new();
     for member in union.members.iter() {
-        fields.push(box_sdf_at(member, x, y));
+        fields.push(box_sdf_at(&member.clip, x, y));
     }
     let count = fields.len();
     let ord = union.ord as usize;
@@ -1117,7 +1537,7 @@ fn union_field_at(
 )]
 #[inline(always)]
 fn length(x: f32, y: f32) -> f32 {
-    x.mul_add(x, y * y).sqrt()
+    x.hypot(y)
 }
 
 /// The signed distance and unit outward normal of device point `(x, y)`
@@ -1897,14 +2317,90 @@ fn composite_solid_in<S: Simd, C: Source, const CLIPPED: bool>(
     }
 }
 
+/// Shades one positive coverage source under the dispatched CPU level without
+/// enum dispatch, used by glyph (`&[u8]`) and silhouette (`&[f32]`) masks.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::cast_sign_loss,
+    reason = "integer crop inlines into the caller in release; each pixel kernel has its own SIMD boundary"
+)]
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(
+    not(debug_assertions),
+    expect(
+        clippy::inline_always,
+        reason = "integer crop inlines into the caller in release; each pixel kernel has its own SIMD boundary"
+    ),
+    inline(always)
+)]
+fn shade_source<S: Simd, C: Source>(
+    simd: S,
+    dst: &mut [[f32; 4]],
+    cov: C,
+    range: Range<usize>,
+    py: usize,
+    w: usize,
+    paint: &PaintData,
+    clip: Option<&ClipCoverage<'_>>,
+    space: cherenkov::BlendSpace,
+    src: &mut [MaybeUninit<[f32; 4]>],
+) {
+    let (range, cov, clip) = if let Some(ClipCoverage::Rect(rect)) = clip {
+        if py < rect.y0.max(0) as usize || py >= rect.y1.max(0) as usize {
+            return;
+        }
+        let start = range.start.max(rect.x0.max(0) as usize);
+        let end = range.end.min(rect.x1.max(0) as usize);
+        if start >= end {
+            return;
+        }
+        let cov = cov.slice(start - range.start..end - range.start);
+        (start..end, cov, None)
+    } else {
+        (range, cov, clip)
+    };
+    if let PaintData::Solid(color) = paint {
+        let clip = ClipRun::new(clip, w, range.start, py);
+        let dst = &mut dst[range];
+        let color = *color;
+        simd.vectorize(
+            #[inline(always)]
+            move || composite_solid(simd, dst, cov, clip, color, space),
+        );
+        return;
+    }
+    simd.vectorize(
+        #[inline(always)]
+        move || {
+            let mut x = range.start;
+            while x < range.end {
+                let n = (range.end - x).min(SPAN_CHUNK);
+                let src = paint.eval_span(simd, x, py, &mut src[..n]);
+                let clip = ClipRun::new(clip, w, x, py);
+                let dst = &mut dst[x..x + n];
+                let slice = cov.slice(x - range.start..x - range.start + n);
+                composite_span(simd, dst, src, slice, clip, space);
+                x += n;
+            }
+        },
+    );
+}
+
 /// Shades one positive compiler run under the dispatched CPU level.
 #[expect(
     clippy::too_many_arguments,
-    clippy::inline_always,
     clippy::cast_sign_loss,
-    reason = "integer crop inlines into the caller; each pixel kernel has its own SIMD boundary"
+    reason = "integer crop inlines into the caller in release; each pixel kernel has its own SIMD boundary"
 )]
-#[inline(always)]
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(
+    not(debug_assertions),
+    expect(
+        clippy::inline_always,
+        reason = "integer crop inlines into the caller; each pixel kernel has its own SIMD boundary"
+    ),
+    inline(always)
+)]
 fn shade_run<S: Simd>(
     simd: S,
     dst: &mut [[f32; 4]],
@@ -1996,9 +2492,11 @@ fn kept_rows(union: &IRect, reach: usize, band: (usize, usize), h: usize) -> (us
 }
 
 /// A band's working background; the public output remains linear P3.
-/// When every root composite is normal sRGB, keep that working space
-/// through the band instead of converting the destination at every group.
-/// Backdrop captures and filter windows retain their linear root canvas.
+/// A surface storing sRGB-encoded values keeps that space through the
+/// band. A linear surface whose every root composite is normal sRGB
+/// keeps that working space too, instead of converting the destination
+/// at every group; there, backdrop captures and filter windows retain
+/// their linear root canvas.
 #[derive(Clone, Copy)]
 struct Background {
     color: [f32; 4],
@@ -2006,13 +2504,23 @@ struct Background {
 }
 
 impl Background {
+    /// The background of a surface cleared to premultiplied linear
+    /// `clear` and storing `storage`.
     fn new(
         level: fearless_simd::Level,
         items: &[Item],
-        clear: [f32; 4],
+        (clear, storage): ([f32; 4], cherenkov::BlendSpace),
         has_backdrop: bool,
     ) -> Self {
         use cherenkov::{BlendMode, BlendSpace};
+        let encoded = || Self {
+            color: cherenkov_simd::dispatch!(level, simd =>
+                move_space(simd, clear, BlendSpace::Linear, BlendSpace::SrgbEncoded)),
+            space: BlendSpace::SrgbEncoded,
+        };
+        if storage == BlendSpace::SrgbEncoded {
+            return encoded();
+        }
         let linear = Self {
             color: clear,
             space: BlendSpace::Linear,
@@ -2036,16 +2544,38 @@ impl Background {
                     }
                 }
                 Item::PushFilter { .. } => return linear,
+                #[cfg(feature = "shaders")]
+                Item::PushContentEffect { .. } => return linear,
                 _ if depth == 0 => return linear,
                 _ => {}
             }
         }
-        Self {
-            color: cherenkov_simd::dispatch!(level, simd =>
-                move_space(simd, clear, BlendSpace::Linear, BlendSpace::SrgbEncoded)),
-            space: BlendSpace::SrgbEncoded,
-        }
+        encoded()
     }
+}
+
+/// Fills a band buffer with a constant colour using wide SIMD stores for
+/// non-zero backgrounds and `slice::fill` for all-zero clears.
+fn fill_solid_band(level: fearless_simd::Level, slice: &mut [[f32; 4]], color: [f32; 4]) {
+    if color.map(f32::to_bits) == [0; 4] {
+        slice.fill([0.0; 4]);
+        return;
+    }
+    cherenkov_simd::dispatch!(level, simd => {
+        let planes = [
+            simd.splat_f32x4(color[0]),
+            simd.splat_f32x4(color[1]),
+            simd.splat_f32x4(color[2]),
+            simd.splat_f32x4(color[3]),
+        ];
+        let (groups, tail) = slice.as_chunks_mut::<4>();
+        for group in groups {
+            store_solid_block(planes, group);
+        }
+        for pixel in tail {
+            *pixel = color;
+        }
+    });
 }
 
 /// Shades one band of `slice` rows (`w * bh` pixels, cleared first),
@@ -2059,11 +2589,15 @@ impl Background {
     clippy::too_many_arguments,
     reason = "the band context travels together"
 )]
-#[expect(
-    clippy::inline_always,
-    reason = "compiled under the dispatched CPU level so mul_add is one instruction"
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(
+    not(debug_assertions),
+    expect(
+        clippy::inline_always,
+        reason = "compiled under the dispatched CPU level so mul_add is one instruction"
+    ),
+    inline(always)
 )]
-#[inline(always)]
 fn shade(
     level: fearless_simd::Level,
     items: &[Item],
@@ -2083,7 +2617,7 @@ fn shade(
         scratch.buffers.give_color(capture.buf);
     }
     scratch.buffers.meter.reset();
-    slice.fill(background.color);
+    fill_solid_band(level, slice, background.color);
     let surface = (y0, y0 + bh);
     // A surface that used no backdrop group cannot contain a `Capture`,
     // so the scan is skipped outright.
@@ -2113,7 +2647,7 @@ fn shade(
             level,
             items,
             index,
-            background.color,
+            background,
             slice,
             w,
             surface,
@@ -2177,6 +2711,10 @@ fn top_captures(
             Item::PushFilter { end, .. } if i >= scope_end => {
                 scope_end = usize::try_from(*end).unwrap_or(items.len());
             }
+            #[cfg(feature = "shaders")]
+            Item::PushContentEffect { end, .. } if i >= scope_end => {
+                scope_end = usize::try_from(*end).unwrap_or(items.len());
+            }
             Item::Capture(capture) if i >= scope_end => {
                 plan.push((i, capture.group, usize::MAX));
             }
@@ -2211,13 +2749,17 @@ fn top_captures(
 
 /// The band's pass with no capture: `run` over the caller's slice.
 #[expect(
-    clippy::inline_always,
-    reason = "compiled under the dispatched CPU level so mul_add is one instruction"
-)]
-#[inline(always)]
-#[expect(
     clippy::too_many_arguments,
     reason = "the band context travels together"
+)]
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(
+    not(debug_assertions),
+    expect(
+        clippy::inline_always,
+        reason = "compiled under the dispatched CPU level so mul_add is one instruction"
+    ),
+    inline(always)
 )]
 fn shade_plain(
     level: fearless_simd::Level,
@@ -2274,16 +2816,20 @@ fn shade_plain(
     clippy::too_many_arguments,
     reason = "the band's captured state travels together"
 )]
-#[expect(
-    clippy::inline_always,
-    reason = "compiled under the dispatched CPU level so mul_add is one instruction"
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(
+    not(debug_assertions),
+    expect(
+        clippy::inline_always,
+        reason = "compiled under the dispatched CPU level so mul_add is one instruction"
+    ),
+    inline(always)
 )]
-#[inline(always)]
 fn shade_windowed(
     level: fearless_simd::Level,
     items: &[Item],
     index: &FrameIndex,
-    clear: [f32; 4],
+    background: Background,
     slice: &mut [[f32; 4]],
     w: usize,
     surface: (usize, usize),
@@ -2297,13 +2843,13 @@ fn shade_windowed(
     let bh = y1 - y0;
     let win1 = win1.min(h);
     let rows = win1 - win0;
-    let mut window = scratch.buffers.take_color(w * rows);
-    window.fill(clear);
+    let mut window = scratch.buffers.take_color_dirty(w * rows);
+    fill_solid_band(level, &mut window, background.color);
     let mut band = Band {
         fb: &mut window,
         w,
         y0: win0,
-        space: cherenkov::BlendSpace::Linear,
+        space: background.space,
     };
     // The window's item selection lives in the depth-0 slot; the run
     // and its nested scopes take slots 1 and deeper.
@@ -2337,7 +2883,7 @@ fn shade_windowed(
         let first = (y0 - win0) * w;
         slice.copy_from_slice(&window[first..first + w * bh]);
         for plane in scratch.stack.iter_mut() {
-            let mut cropped = scratch.buffers.take_color(w * bh);
+            let mut cropped = scratch.buffers.take_color_dirty(w * bh);
             cropped.copy_from_slice(&plane.buf[first..first + w * bh]);
             scratch
                 .buffers
@@ -2350,7 +2896,7 @@ fn shade_windowed(
         fb: slice,
         w,
         y0,
-        space: cherenkov::BlendSpace::Linear,
+        space: background.space,
     };
     // The aligned band's bins, restricted to the items after the last
     // top-level capture.
@@ -2497,7 +3043,7 @@ pub fn render_bands(
     level: fearless_simd::Level,
     items: &[Item],
     index: &mut FrameIndex,
-    clear: [f32; 4],
+    clear: ([f32; 4], cherenkov::BlendSpace),
     fb: &mut [[f32; 4]],
     w: usize,
     h: usize,
@@ -2549,7 +3095,7 @@ pub fn render_bands_f16(
     level: fearless_simd::Level,
     items: &[Item],
     index: &mut FrameIndex,
-    clear: [f32; 4],
+    clear: ([f32; 4], cherenkov::BlendSpace),
     out: &mut [[half::f16; 4]],
     w: usize,
     h: usize,
@@ -2572,7 +3118,7 @@ pub fn render_bands_f16(
         meter,
         selected,
         |y0, out_slice, scratch| {
-            let mut band_px = scratch.buffers.take_color(out_slice.len());
+            let mut band_px = scratch.buffers.take_color_dirty(out_slice.len());
             let result = shade(
                 level,
                 items,
@@ -2608,7 +3154,7 @@ pub fn render_bands_f16(
 pub fn render_bands_stream(
     level: fearless_simd::Level,
     items: &[Item],
-    clear: [f32; 4],
+    clear: ([f32; 4], cherenkov::BlendSpace),
     size: (usize, usize),
     emit: &mut Vec<[half::f16; 4]>,
     format: OffscreenFormat,
@@ -2624,7 +3170,7 @@ pub fn render_bands_stream(
     meter.record_index(index.heap_bytes());
     let meter = &*meter;
     let mut scratch = Scratch::new(Some(meter), w, index.coverage_capacity(has_backdrop));
-    let mut band_px = scratch.buffers.take_color(w * h.min(BAND_H));
+    let mut band_px = scratch.buffers.take_color_dirty(w * h.min(BAND_H));
     let mut y0 = 0;
     while y0 < h {
         let bh = (h - y0).min(BAND_H);
@@ -2652,8 +3198,11 @@ pub fn render_bands_stream(
                 pixels: BandPixels::F32(&band_px[..w * bh]),
             }),
             OffscreenFormat::LinearF16 => {
-                emit.clear();
-                emit.resize(w * bh, [half::f16::ZERO; 4]);
+                if emit.len() < w * bh {
+                    emit.resize(w * bh, [half::f16::ZERO; 4]);
+                } else {
+                    emit.truncate(w * bh);
+                }
                 store_f16(emit, &band_px[..w * bh]);
                 sink(BandOut {
                     y,
@@ -2718,11 +3267,15 @@ fn run_at(
     clippy::too_many_arguments,
     reason = "the band context travels together"
 )]
-#[expect(
-    clippy::inline_always,
-    reason = "compiled under the dispatched CPU level so mul_add is one instruction"
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(
+    not(debug_assertions),
+    expect(
+        clippy::inline_always,
+        reason = "compiled under the dispatched CPU level so mul_add is one instruction"
+    ),
+    inline(always)
 )]
-#[inline(always)]
 fn run<S: Simd>(
     simd: S,
     items: &[Item],
@@ -2803,9 +3356,7 @@ fn run<S: Simd>(
                 let scope_end = usize::try_from(*end)
                     .map_err(|_| cherenkov::RenderError::Render("invalid filter scope".into()))?;
                 if scope_end <= i || scope_end >= limit {
-                    return Err(cherenkov::RenderError::Render(
-                        "invalid filter scope".into(),
-                    ));
+                    return Err(RenderError::Render("invalid filter scope".into()));
                 }
                 let Some(Item::PopFilter {
                     filter,
@@ -2814,9 +3365,7 @@ fn run<S: Simd>(
                     clip,
                 }) = items.get(scope_end)
                 else {
-                    return Err(cherenkov::RenderError::Render(
-                        "invalid filter scope".into(),
-                    ));
+                    return Err(RenderError::Render("invalid filter scope".into()));
                 };
                 let y1 = band.y0 + bh;
                 let top = band.y0.saturating_sub(*apron);
@@ -2889,9 +3438,100 @@ fn run<S: Simd>(
                 skip = scope_end + 1;
             }
             Item::PopFilter { .. } => {
-                return Err(cherenkov::RenderError::Render(
-                    "unpaired filter scope".into(),
-                ));
+                return Err(RenderError::Render("unpaired filter scope".into()));
+            }
+            #[cfg(feature = "shaders")]
+            Item::PushContentEffect { end, apron, space } => {
+                let scope_end = usize::try_from(*end)
+                    .map_err(|_| RenderError::Render("invalid content-effect scope".into()))?;
+                if scope_end <= i || scope_end >= limit {
+                    return Err(RenderError::Render("invalid content-effect scope".into()));
+                }
+                let Some(Item::PopContentEffect {
+                    effect,
+                    opacity,
+                    blend,
+                    clip,
+                }) = items.get(scope_end)
+                else {
+                    return Err(RenderError::Render("invalid content-effect scope".into()));
+                };
+                let y1 = band.y0 + bh;
+                let top = band.y0.saturating_sub(*apron);
+                let bottom = y1.saturating_add(*apron).min(h);
+                let mut window = buffers.take_color(band.w * (bottom - top));
+                let coverage = buffers.take_coverage(
+                    band.w,
+                    index.coverage_capacity(true).unwrap_or(0),
+                    bottom - top,
+                );
+                let mut nested = buffers.take_sel_items(depth, ctx.meter);
+                index.query_items(i + 1..scope_end, (top, bottom), &mut nested);
+                buffers.charge_sel_items(depth, &nested, ctx.meter);
+                let nested_result = {
+                    let mut scope_band = Band {
+                        fb: &mut window,
+                        w: band.w,
+                        y0: top,
+                        space: *space,
+                    };
+                    let mut scope_acc = coverage;
+                    let mut scope_stack = Vec::new();
+                    let result = run_at(
+                        ctx.level,
+                        items,
+                        index,
+                        index.selected(&nested, items),
+                        scope_end,
+                        &mut scope_band,
+                        &mut scope_acc,
+                        &mut scope_stack,
+                        buffers,
+                        ctx,
+                        depth + 1,
+                    );
+                    for plane in scope_stack {
+                        buffers.give_color(plane.buf);
+                    }
+                    buffers.give_coverage(scope_acc);
+                    result
+                };
+                buffers.give_sel_items(depth, nested);
+                if let Err(error) = nested_result {
+                    buffers.give_color(window);
+                    return Err(error);
+                }
+                let mut shaded = buffers.take_color(band.w * bh);
+                shade_content_effect(
+                    effect,
+                    &window,
+                    (band.w, top, bottom),
+                    *space,
+                    &mut shaded,
+                    (band.y0, bh),
+                    blend.1,
+                );
+                buffers.give_color(window);
+                band.composite_isolate(
+                    simd,
+                    (&shaded, blend.1),
+                    *opacity,
+                    *blend,
+                    clips.prepare(
+                        clip.as_ref(),
+                        band.y0..band.y0 + bh,
+                        band.w,
+                        acc,
+                        ctx.meter.map(|m| (&mut buffers.clip_charge, m)),
+                    ),
+                    stack,
+                );
+                buffers.give_color(shaded);
+                skip = scope_end + 1;
+            }
+            #[cfg(feature = "shaders")]
+            Item::PopContentEffect { .. } => {
+                return Err(RenderError::Render("unpaired content-effect scope".into()));
             }
             Item::Capture(capture) => {
                 let rows = match ctx.top.iter().find(|(j, _)| *j == i) {
@@ -2969,13 +3609,11 @@ fn run<S: Simd>(
                 );
                 band.project(simd, stack, item, clip);
             }
-            Item::Silhouette { slot, paint, clip } => {
-                band.glyph(
+            Item::Silhouette { mask, paint, clip } => {
+                band.silhouette(
                     simd,
                     stack,
-                    slot,
-                    0,
-                    0,
+                    mask,
                     paint,
                     clips
                         .prepare(
@@ -3028,7 +3666,7 @@ fn run<S: Simd>(
 /// pixels are decoded before it and encoded again after it.
 fn apply_filter<S: Simd>(
     simd: S,
-    (filter, params): &FrameFilter,
+    filter: &FrameFilter,
     pixels: &mut [[f32; 4]],
     space: cherenkov::BlendSpace,
     top: usize,
@@ -3043,21 +3681,7 @@ fn apply_filter<S: Simd>(
             cherenkov::BlendSpace::Linear,
         );
     }
-    filter
-        .apply(
-            params,
-            &WorkingSpace::LINEAR_DISPLAY_P3,
-            &mut CpuImage {
-                pixels: &mut *pixels,
-                top,
-                size,
-            },
-        )
-        .map_err(|error| match error {
-            CpuFilterError::GpuImage { .. } => {
-                cherenkov::RenderError::Unsupported(crate::names::FILTER_GPU_IMAGE)
-            }
-        })?;
+    run_filter(filter, pixels, top, size)?;
     if encoded {
         convert_span(
             simd,
@@ -3067,6 +3691,28 @@ fn apply_filter<S: Simd>(
         );
     }
     Ok(())
+}
+
+/// Runs `filter` over `pixels` as they are stored: the premultiplied
+/// values it averages are those of the pixels' own space.
+fn run_filter(
+    (filter, params): &FrameFilter,
+    pixels: &mut [[f32; 4]],
+    top: usize,
+    size: (usize, usize),
+) -> Result<(), cherenkov::RenderError> {
+    filter
+        .apply(
+            params,
+            &WorkingSpace::LINEAR_DISPLAY_P3,
+            &mut CpuImage { pixels, top, size },
+        )
+        .map_err(|error| match error {
+            CpuFilterError::GpuImage { .. } => {
+                cherenkov::RenderError::Unsupported(crate::names::FILTER_GPU_IMAGE)
+            }
+            other => cherenkov::RenderError::Render(format!("CPU filter failed: {other}")),
+        })
 }
 
 /// Runs one backdrop group's capture for this band: copies the device
@@ -3080,11 +3726,15 @@ fn apply_filter<S: Simd>(
     clippy::cast_sign_loss,
     reason = "device spans of texels inside the surface are small and non-negative"
 )]
-#[expect(
-    clippy::inline_always,
-    reason = "compiled under the dispatched CPU level so mul_add is one instruction"
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(
+    not(debug_assertions),
+    expect(
+        clippy::inline_always,
+        reason = "compiled under the dispatched CPU level so mul_add is one instruction"
+    ),
+    inline(always)
 )]
-#[inline(always)]
 fn capture_band<S: Simd>(
     simd: S,
     band: &Band<'_>,
@@ -3135,13 +3785,17 @@ fn capture_band<S: Simd>(
     }
     let cw = c1 - c0;
     let mut flat = buffers.take_color(cw * (d1 - d0));
-    let space = match flatten(band, stack, item.flatten, (d0, d1), (c0, c1), &mut flat) {
+    let stored = match flatten(band, stack, item.flatten, (d0, d1), (c0, c1), &mut flat) {
         Ok(space) => space,
         Err(error) => {
             buffers.give_color(flat);
             return Err(error);
         }
     };
+    // The capture's area mean, chain and pyramid average premultiplied
+    // values in the group's working space.
+    let space = item.space;
+    convert_span(simd, &mut flat, stored, space);
     let mut canvas = if reduced {
         let mut canvas = buffers.take_color(rw * texel_rows);
         let mut across = buffers.take_color(rw * (d1 - d0));
@@ -3163,17 +3817,10 @@ fn capture_band<S: Simd>(
         flat
     };
     if let Some(filter) = &item.filter {
-        apply_filter(
-            simd,
-            filter,
-            &mut canvas,
-            space,
-            win0 - ry0,
-            (rw, ry1 - ry0),
-        )?;
+        run_filter(filter, &mut canvas, win0 - ry0, (rw, ry1 - ry0))?;
     }
     let kept_rows = kept1 - kept0;
-    let mut buf = buffers.take_color(rw * kept_rows);
+    let mut buf = buffers.take_color_dirty(rw * kept_rows);
     buf.copy_from_slice(&canvas[(kept0 - win0) * rw..(kept0 - win0) * rw + rw * kept_rows]);
     // A levelled group's pyramid over the chain's output: `canvas` is
     // level 0, holding the `win0..win1` window.
@@ -3190,6 +3837,8 @@ fn capture_band<S: Simd>(
             x0: rx0,
             w: rw,
             ry0,
+            #[cfg(feature = "shaders")]
+            rh: ry1 - ry0,
             levels,
             device_rows: rows.device,
             device_cols: (c0, c1),
@@ -3229,7 +3878,14 @@ fn capture_pyramid(
             let src: &[[f32; 4]] = levels
                 .last()
                 .map_or_else(|| canvas, |prev| prev.buf.as_slice());
-            reduce_rows(src, sw, (src_y0, gy0 + sh), (r0, r1), &mut dst);
+            match item.pyramid {
+                cherenkov::CapturePyramid::Box => {
+                    reduce_rows(src, sw, (src_y0, gy0 + sh), (r0, r1), &mut dst);
+                }
+                cherenkov::CapturePyramid::Gaussian => {
+                    reduce_rows_gaussian(src, sw, (src_y0, gy0, gy0 + sh), (r0, r1), &mut dst);
+                }
+            }
         }
         src_y0 = r0;
         gy0 >>= 1;
@@ -3281,6 +3937,41 @@ fn reduce_rows(
             }
             let n = ((y1 - y0 + 1) * (x1 - x0 + 1)) as f32;
             dst[(r - r0) * dw + x] = [acc[0] / n, acc[1] / n, acc[2] / n, acc[3] / n];
+        }
+    }
+}
+
+/// Rows `r0..r1` of the next Gaussian pyramid level into `dst`: texel
+/// `(x, r)` is `Σ_{a, b ∈ 0..=5} w[a]·w[b]·src(2x − 2 + a, 2r − 2 + b)`
+/// with `w = [1, 5, 10, 10, 5, 1] / 32`, row and column indices clamped to the
+/// source level's grid — rows `grid_start..grid_end`, `sw` columns —
+/// values unclamped. `src` holds the source rows from `src_y0` on.
+fn reduce_rows_gaussian(
+    src: &[[f32; 4]],
+    sw: usize,
+    (src_y0, grid_start, grid_end): (usize, usize, usize),
+    (r0, r1): (usize, usize),
+    dst: &mut [[f32; 4]],
+) {
+    const W: [f32; 6] = [0.03125, 0.15625, 0.3125, 0.3125, 0.15625, 0.03125];
+    let dw = sw.div_ceil(2);
+    for r in r0..r1 {
+        for x in 0..dw {
+            let mut acc = [0f32; 4];
+            for (b, wy) in W.iter().enumerate() {
+                let row = (2 * r + b)
+                    .saturating_sub(2)
+                    .clamp(grid_start, grid_end - 1);
+                for (a, wx) in W.iter().enumerate() {
+                    let col = (2 * x + a).saturating_sub(2).min(sw - 1);
+                    let c = src[(row - src_y0) * sw + col];
+                    let weight = wx * wy;
+                    for (s, v) in acc.iter_mut().zip(c) {
+                        *s = weight.mul_add(v, *s);
+                    }
+                }
+            }
+            dst[(r - r0) * dw + x] = acc;
         }
     }
 }
@@ -3438,11 +4129,15 @@ impl Band<'_> {
         clippy::too_many_arguments,
         reason = "the draw context travels together"
     )]
-    #[expect(
-        clippy::inline_always,
-        reason = "compiled under the dispatched CPU level so mul_add is one instruction"
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(
+        not(debug_assertions),
+        expect(
+            clippy::inline_always,
+            reason = "compiled under the dispatched CPU level so mul_add is one instruction"
+        ),
+        inline(always)
     )]
-    #[inline(always)]
     fn draw<S: Simd>(
         &mut self,
         simd: S,
@@ -3490,11 +4185,15 @@ impl Band<'_> {
         reason = "pixel indices and band offsets are far below 2^24 and \
                   the quadrature weights mirror the reference formula"
     )]
-    #[expect(
-        clippy::inline_always,
-        reason = "compiled under the dispatched CPU level so mul_add is one instruction"
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(
+        not(debug_assertions),
+        expect(
+            clippy::inline_always,
+            reason = "compiled under the dispatched CPU level so mul_add is one instruction"
+        ),
+        inline(always)
     )]
-    #[inline(always)]
     fn shadow<S: Simd>(
         &mut self,
         simd: S,
@@ -3554,9 +4253,10 @@ impl Band<'_> {
         // left/right edges: `erf` reaches ±1 within `margin` of an edge,
         // so interior columns all evaluate to the same `s` (the sum of
         // in-box sample weights) and only the two edge bands pay the
-        // per-sample `erf` sum. For `sigma`-wide margins the tail error
-        // is `erf(5)-1 < 1e-11`.
-        let margin = 5.0 * sigma * std::f32::consts::SQRT_2;
+        // per-sample `erf` sum. erfc(4) is approximately 1.54e-8,
+        // below half the f32 spacing immediately below 1 (2^-25),
+        // so erf4 already rounds to ±1 at this boundary.
+        let margin = 4.0 * sigma * std::f32::consts::SQRT_2;
         // Consecutive rows with the same x intervals — every row whose
         // window misses the corner bands, and every row whose window
         // covers a whole corner band — form a run that shares the
@@ -3698,11 +4398,15 @@ impl Band<'_> {
         clippy::too_many_arguments,
         reason = "one sample item's fields plus the band's plane stack"
     )]
-    #[expect(
-        clippy::inline_always,
-        reason = "compiled under the dispatched CPU level so mul_add is one instruction"
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(
+        not(debug_assertions),
+        expect(
+            clippy::inline_always,
+            reason = "compiled under the dispatched CPU level so mul_add is one instruction"
+        ),
+        inline(always)
     )]
-    #[inline(always)]
     fn sample<S: Simd>(
         &mut self,
         simd: S,
@@ -3734,6 +4438,20 @@ impl Band<'_> {
         if y_lo >= y_hi || x_lo >= x_hi {
             return;
         }
+        #[cfg(feature = "shaders")]
+        if let SampleEffect::Shader(shader) = effect {
+            self.sample_shader(
+                simd,
+                capture,
+                (x_lo, x_hi, y_lo, y_hi),
+                clip,
+                shader,
+                union,
+                member_space,
+                stack,
+            );
+            return;
+        }
         let needs_field = union.is_some() || matches!(effect, SampleEffect::Sdf(_));
         let (dst, space) = top(&mut *self.fb, self.space, stack);
         for py in y_lo..y_hi {
@@ -3762,27 +4480,150 @@ impl Band<'_> {
                     (0.0, 0.0, 0.0)
                 };
                 let c = match effect {
-                    SampleEffect::None => pixel_sample(capture, px, py, crow),
-                    SampleEffect::Color(m) => color_matrix(m, pixel_sample(capture, px, py, crow)),
-                    SampleEffect::Sdf(sdf) => sdf_sample(capture, sdf, field, px, py, crow),
+                    SampleEffect::None => capture.read(simd, pixel_sample(capture, px, py, crow)),
+                    SampleEffect::Color(m) => {
+                        color_matrix(m, capture.read(simd, pixel_sample(capture, px, py, crow)))
+                    }
+                    SampleEffect::Sdf(sdf) => sdf_sample(simd, capture, sdf, field, px, py, crow),
+                    #[cfg(feature = "shaders")]
+                    SampleEffect::Shader(_) => unreachable!("shader members run `sample_shader`"),
                 };
-                // The sample at its coverage blends source-over in the
-                // group's member space: the canvas converts into it and
-                // the result back.
-                let src = move_space(simd, c.map(|v| v * cc), capture.space, member_space);
-                let d = &mut dst[row + px];
-                *d = if member_space == space {
-                    src_over(*d, src)
-                } else {
-                    move_space(
-                        simd,
-                        src_over(move_space(simd, *d, space, member_space), src),
-                        member_space,
-                        space,
-                    )
-                };
+                member_over(simd, &mut dst[row + px], c, cc, (member_space, space));
             }
         }
+    }
+
+    /// [`Band::sample`] for a backdrop shader member: the band's pixels
+    /// inside `x_lo..x_hi` × `y_lo..y_hi` run through the member's program
+    /// [`LANES`](cherenkov_shader::lanes::LANES) at a time, laid out as
+    /// 2×2 quads aligned to even device coordinates — a quad's pixels
+    /// outside the member still run, as GPU helper invocations do, so
+    /// derivatives see their neighbours — and the results composite as
+    /// every other member effect's do.
+    #[cfg(feature = "shaders")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one sample item's fields plus the band's plane stack"
+    )]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "pixel coordinates and capture extents are small"
+    )]
+    fn sample_shader<S: Simd>(
+        &mut self,
+        simd: S,
+        capture: &Capture,
+        (x_lo, x_hi, y_lo, y_hi): (usize, usize, usize, usize),
+        clip: Option<ClipCoverage<'_>>,
+        shader: &crate::render::lower::ShaderEffect,
+        union: Option<&UnionSample>,
+        member_space: cherenkov::BlendSpace,
+        stack: &mut [Plane],
+    ) {
+        use cherenkov_shader::lanes::LANES;
+        let compiled = &*shader.program;
+        let program = &compiled.program;
+        let mut regs = program.registers();
+        for (&reg, &value) in compiled.params.iter().zip(shader.params.iter()) {
+            regs.splat(reg, value);
+        }
+        let mut host = BackdropHost {
+            simd,
+            capture,
+            own: &shader.clip,
+            union,
+        };
+        let inputs = [
+            (compiled.origin[0], capture.x0 as f32),
+            (compiled.origin[1], capture.ry0 as f32),
+            (compiled.size[0], capture.w as f32),
+            (compiled.size[1], capture.rh as f32),
+            (compiled.scale, capture.scale.get()),
+            (compiled.levels, (capture.levels.len() + 1) as f32),
+        ];
+        let m = shader.local;
+        let (dst, space) = top(&mut *self.fb, self.space, stack);
+        let mut cover = [0.0f32; LANES];
+        let mut at = [0usize; LANES];
+        for qy in (y_lo & !1..y_hi).step_by(2) {
+            for x0 in (x_lo & !1..x_hi).step_by(LANES / 2) {
+                let mut active = [false; LANES];
+                for l in 0..LANES {
+                    let px = x0 + (l >> 2) * 2 + (l & 1);
+                    let py = qy + ((l >> 1) & 1);
+                    let (x, y) = (px as f32 + 0.5, py as f32 + 0.5);
+                    let ((d, nx, ny), coverage, own) = shader_field(&shader.clip, union, x, y);
+                    let inside = (x_lo..x_hi).contains(&px) && (y_lo..y_hi).contains(&py);
+                    let cc = if inside {
+                        clip_cov(clip, self.w, px, py) * coverage
+                    } else {
+                        0.0
+                    };
+                    active[l] = cc > 0.0;
+                    cover[l] = cc;
+                    at[l] = (py - self.y0) * self.w + px;
+                    let values = [
+                        x,
+                        y,
+                        d,
+                        nx,
+                        ny,
+                        own,
+                        shader.size[0],
+                        shader.size[1],
+                        shader.scale,
+                        m[0].mul_add(x, m[2].mul_add(y, m[4])),
+                        m[1].mul_add(x, m[3].mul_add(y, m[5])),
+                    ];
+                    for (&reg, value) in compiled.pixel.iter().zip(values) {
+                        regs.get_mut(reg)[l] = value;
+                    }
+                }
+                if !active.contains(&true) {
+                    continue;
+                }
+                // Reset every run: the shader may write its private inputs.
+                for (reg, value) in inputs {
+                    regs.splat(reg, value);
+                }
+                let done = program.run(&mut regs, active, &mut host);
+                let result = program.result();
+                for l in 0..LANES {
+                    if !done[l] {
+                        continue;
+                    }
+                    let c = std::array::from_fn(|k| regs.get(result[k])[l]);
+                    member_over(simd, &mut dst[at[l]], c, cover[l], (member_space, space));
+                }
+            }
+        }
+    }
+
+    /// Clipped mask bounds inside the current band: `(mx0, my0, x_lo..x_hi, y_lo..y_hi)`.
+    #[expect(
+        clippy::cast_possible_wrap,
+        reason = "mask dimensions are bounded by surface/glyph sizes"
+    )]
+    #[inline]
+    fn mask_bounds(
+        &self,
+        mx0: i32,
+        my0: i32,
+        mw: u32,
+        mh: u32,
+    ) -> Option<(Range<usize>, Range<usize>)> {
+        let bh = self.fb.len() / self.w;
+        let x_lo = usize::try_from(mx0).unwrap_or(0).min(self.w);
+        let x_hi = usize::try_from(mx0 + mw as i32).unwrap_or(0).min(self.w);
+        let y_lo = usize::try_from(my0)
+            .unwrap_or(0)
+            .saturating_sub(self.y0)
+            .min(bh);
+        let y_hi = usize::try_from(my0 + mh as i32)
+            .unwrap_or(0)
+            .saturating_sub(self.y0)
+            .min(bh);
+        (y_lo < y_hi && x_lo < x_hi).then_some((x_lo..x_hi, y_lo..y_hi))
     }
 
     /// Rasterizes one glyph mask instance: `mask` rows intersecting the
@@ -3793,14 +4634,18 @@ impl Band<'_> {
         reason = "mask coordinates and pixel indices are small"
     )]
     #[expect(
-        clippy::inline_always,
-        reason = "compiled under the dispatched CPU level so mul_add is one instruction"
-    )]
-    #[expect(
         clippy::too_many_arguments,
         reason = "the glyph context travels together"
     )]
-    #[inline(always)]
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(
+        not(debug_assertions),
+        expect(
+            clippy::inline_always,
+            reason = "compiled under the dispatched CPU level so mul_add is one instruction"
+        ),
+        inline(always)
+    )]
     fn glyph<S: Simd>(
         &mut self,
         simd: S,
@@ -3812,34 +4657,80 @@ impl Band<'_> {
         clip: Option<&ClipCoverage<'_>>,
     ) {
         let Some(mask) = slot.get() else { return };
-        let bh = self.fb.len() / self.w;
         let (mx0, my0) = (ox + mask.left, oy + mask.top);
-        let (x_lo, x_hi) = (
-            usize::try_from(mx0).unwrap_or(0).min(self.w),
-            usize::try_from(mx0 + mask.w as i32)
-                .unwrap_or(0)
-                .min(self.w),
-        );
-        let (y_lo, y_hi) = (
-            usize::try_from(my0)
-                .unwrap_or(0)
-                .saturating_sub(self.y0)
-                .min(bh),
-            usize::try_from(my0 + mask.h as i32)
-                .unwrap_or(0)
-                .saturating_sub(self.y0)
-                .min(bh),
-        );
-        if y_lo >= y_hi || x_lo >= x_hi {
+        let Some((x_range, y_range)) = self.mask_bounds(mx0, my0, mask.w, mask.h) else {
             return;
-        }
+        };
+        let (x_lo, x_hi) = (x_range.start, x_range.end);
         let (dst, space) = top(&mut *self.fb, self.space, stack.as_mut_slice());
         let mut src = [const { MaybeUninit::<[f32; 4]>::uninit() }; SPAN_CHUNK];
-        for y in y_lo..y_hi {
+        let m_lo = usize::try_from(x_lo as i32 - mx0).unwrap_or(0);
+        for y in y_range {
             let py = self.y0 + y;
             let row = usize::try_from(py as i32 - my0).unwrap_or(0) * mask.w as usize;
-            // The mask columns under `x_lo..x_hi`, indexed `x - mx0`.
-            let m_lo = usize::try_from(x_lo as i32 - mx0).unwrap_or(0);
+            let cov = &mask.cov[row + m_lo..row + m_lo + (x_hi - x_lo)];
+            let mut start = 0;
+            while start < cov.len() {
+                while start < cov.len() && cov[start] == 0 {
+                    start += 1;
+                }
+                let mut end = start;
+                while end < cov.len() && cov[end] != 0 {
+                    end += 1;
+                }
+                if start < end {
+                    shade_source(
+                        simd,
+                        &mut dst[y * self.w..(y + 1) * self.w],
+                        &cov[start..end],
+                        x_lo + start..x_lo + end,
+                        py,
+                        self.w,
+                        paint,
+                        clip,
+                        space,
+                        &mut src,
+                    );
+                }
+                start = end;
+            }
+        }
+    }
+
+    /// Rasterizes one `f32` convolved silhouette shadow mask.
+    #[expect(
+        clippy::cast_possible_wrap,
+        clippy::cast_possible_truncation,
+        reason = "mask coordinates and pixel indices are small"
+    )]
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(
+        not(debug_assertions),
+        expect(
+            clippy::inline_always,
+            reason = "compiled under the dispatched CPU level so mul_add is one instruction"
+        ),
+        inline(always)
+    )]
+    fn silhouette<S: Simd>(
+        &mut self,
+        simd: S,
+        stack: &mut Vec<Plane>,
+        mask: &crate::render::lower::SilhouetteMask,
+        paint: &PaintData,
+        clip: Option<&ClipCoverage<'_>>,
+    ) {
+        let (mx0, my0) = (mask.left, mask.top);
+        let Some((x_range, y_range)) = self.mask_bounds(mx0, my0, mask.w, mask.h) else {
+            return;
+        };
+        let (x_lo, x_hi) = (x_range.start, x_range.end);
+        let (dst, space) = top(&mut *self.fb, self.space, stack.as_mut_slice());
+        let mut src = [const { MaybeUninit::<[f32; 4]>::uninit() }; SPAN_CHUNK];
+        let m_lo = usize::try_from(x_lo as i32 - mx0).unwrap_or(0);
+        for y in y_range {
+            let py = self.y0 + y;
+            let row = usize::try_from(py as i32 - my0).unwrap_or(0) * mask.w as usize;
             let cov = &mask.cov[row + m_lo..row + m_lo + (x_hi - x_lo)];
             let mut start = 0;
             while start < cov.len() {
@@ -3851,10 +4742,10 @@ impl Band<'_> {
                     end += 1;
                 }
                 if start < end {
-                    shade_run(
+                    shade_source(
                         simd,
                         &mut dst[y * self.w..(y + 1) * self.w],
-                        Run::Slice(&cov[start..end]),
+                        &cov[start..end],
                         x_lo + start..x_lo + end,
                         py,
                         self.w,
@@ -3877,11 +4768,15 @@ impl Band<'_> {
         clippy::cast_precision_loss,
         reason = "pixel indices are far below 2^53"
     )]
-    #[expect(
-        clippy::inline_always,
-        reason = "compiled under the dispatched CPU level so mul_add is one instruction"
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(
+        not(debug_assertions),
+        expect(
+            clippy::inline_always,
+            reason = "compiled under the dispatched CPU level so mul_add is one instruction"
+        ),
+        inline(always)
     )]
-    #[inline(always)]
     fn project<S: Simd>(
         &mut self,
         simd: S,
@@ -3917,11 +4812,15 @@ impl Band<'_> {
     /// paired with its buffer), which is its declared `blend_space` for a
     /// semantic level or the parent's for a pass-through one — members
     /// already composited in it.
-    #[expect(
-        clippy::inline_always,
-        reason = "compiled under the dispatched CPU level so mul_add is one instruction"
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(
+        not(debug_assertions),
+        expect(
+            clippy::inline_always,
+            reason = "compiled under the dispatched CPU level so mul_add is one instruction"
+        ),
+        inline(always)
     )]
-    #[inline(always)]
     fn composite_isolate<S: Simd>(
         &mut self,
         simd: S,
@@ -3933,7 +4832,7 @@ impl Band<'_> {
     ) {
         let (dst, dst_space) = top(&mut *self.fb, self.space, stack.as_mut_slice());
         let direct = blend.0 == cherenkov::BlendMode::Normal && src_space == dst_space;
-        if !direct && !super::blend::is_destructive(blend.0) {
+        if !direct && !blend.0.is_destructive() {
             // Every other operator leaves the destination unchanged for a
             // transparent source, so the clip coverage scales the source
             // instead of bounding the whole composite. Only the pixels
@@ -3988,27 +4887,31 @@ impl Band<'_> {
             }
             return;
         }
-        for (i, &src) in scratch.iter().enumerate() {
-            let px = i % self.w;
-            let py = self.y0 + i / self.w;
-            let cc = clip_cov(clip, self.w, px, py);
-            if direct {
-                let s = src.map(|v| v * opacity * cc);
-                dst[i] = src_over(dst[i], s);
-            } else if cc > 0.0 {
-                // The clip limits the composite operation, including Clear
-                // and DestIn; multiplying only source alpha is not equivalent.
-                let source = src.map(|value| value * opacity);
-                let result = composite(
-                    simd, blend.0, src_space, dst_space, src_space, dst[i], source,
-                );
-                dst[i] = if cc >= 1.0 {
-                    result
-                } else {
-                    std::array::from_fn(|channel| {
-                        cc.mul_add(result[channel] - dst[i][channel], dst[i][channel])
-                    })
-                };
+        for (row, (src_row, dst_row)) in scratch
+            .chunks_exact(self.w)
+            .zip(dst.chunks_exact_mut(self.w))
+            .enumerate()
+        {
+            let py = self.y0 + row;
+            for (px, (&src, dst)) in src_row.iter().zip(dst_row).enumerate() {
+                let cc = clip_cov(clip, self.w, px, py);
+                if direct {
+                    let s = src.map(|v| v * opacity * cc);
+                    *dst = src_over(*dst, s);
+                } else if cc > 0.0 {
+                    // The clip limits the composite operation, including Clear
+                    // and DestIn; multiplying only source alpha is not equivalent.
+                    let source = src.map(|value| value * opacity);
+                    let result =
+                        composite(simd, blend.0, src_space, dst_space, src_space, *dst, source);
+                    *dst = if cc >= 1.0 {
+                        result
+                    } else {
+                        std::array::from_fn(|channel| {
+                            cc.mul_add(result[channel] - dst[channel], dst[channel])
+                        })
+                    };
+                }
             }
         }
     }
@@ -4041,6 +4944,16 @@ pub fn coverage_mask(edges: &[Edge], rule: FillRule, w: usize, h: usize) -> Vec<
 pub fn boundary_mask(edges: &[super::tiles::IntegerEdge], w: usize, h: usize) -> Vec<f32> {
     let edges = EdgeTiles::from_boundaries(edges);
     let mut mask = vec![0.0; w * h];
+    if h <= BAND_H {
+        let mut compiler = Compiler::default();
+        compiler.prepare(&edges, super::tiles::Fixed::default(), 0..h, w);
+        compiler.rows(h, |y, range, run| {
+            for (i, x) in range.enumerate() {
+                mask[y * w + x] = run.at(i);
+            }
+        });
+        return mask;
+    }
     mask.par_chunks_mut(BAND_H * w).enumerate().for_each_init(
         Compiler::default,
         |compiler, (band, slice)| {
@@ -4183,7 +5096,7 @@ mod tests {
                                 == usize::from(selected[index]))
                     );
                     assert!(output.iter().enumerate().all(|(index, &value)| value
-                        == if selected[index / chunk_len.get()] {
+                        == if selected[index / chunk_len] {
                             index
                         } else {
                             usize::MAX
@@ -4303,6 +5216,41 @@ mod tests {
         assert_texel(dst[4], mean(&[(2, 4), (3, 4)]));
         // The corner: the single texel present.
         assert_texel(dst[5], texel(4, 4));
+    }
+
+    /// The Gaussian reduction weights `2x − 2 ..= 2x + 3` by `2r − 2 ..=
+    /// 2r + 3` with `[1, 5, 10, 10, 5, 1] / 32`, indices clamped to the
+    /// grid — checked against the footprint written out per texel.
+    #[test]
+    fn gaussian_pyramid_weights_a_clamped_six_by_six_footprint() {
+        // A 5×5 source level, all rows kept (a Gaussian level row `r`
+        // reads rows `2r − 2 ..= 2r + 3`): level rows 1..3.
+        let src: Vec<[f32; 4]> = (0..5)
+            .flat_map(|y| (0..5).map(move |x| texel(x, y)))
+            .collect();
+        let mut dst = vec![[0.0; 4]; 2 * 3];
+        super::reduce_rows_gaussian(&src, 5, (0, 0, 5), (1, 3), &mut dst);
+        let weight = |a: usize| [1.0_f32, 5.0, 10.0, 10.0, 5.0, 1.0][a] / 32.0;
+        for (r, x) in [(1_usize, 0_usize), (1, 1), (1, 2), (2, 0), (2, 1), (2, 2)] {
+            let mut expected = [0.0_f32; 4];
+            for b in 0..6 {
+                for a in 0..6 {
+                    let tx = u8::try_from((2 * x + a).saturating_sub(2).min(4)).expect("clamped");
+                    let ty = u8::try_from((2 * r + b).saturating_sub(2).min(4)).expect("clamped");
+                    for (e, v) in expected.iter_mut().zip(texel(tx, ty)) {
+                        *e = f32::mul_add(weight(a) * weight(b), v, *e);
+                    }
+                }
+            }
+            // f32 sums of up to 36 weighted terms of magnitude ≤ 16:
+            // a relative tolerance of 1e-5 sits far above the rounding.
+            for (a, e) in dst[(r - 1) * 3 + x].iter().zip(expected) {
+                assert!(
+                    (a - e).abs() <= 1e-5 * e.abs().max(1.0),
+                    "texel ({x}, {r}): {a}, expected {e}"
+                );
+            }
+        }
     }
 
     /// `composite_span` and `composite_solid` produce the scalar

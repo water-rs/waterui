@@ -96,10 +96,12 @@ water run --platform macos
 ### Creating a Window
 
 ```rust
+let (windows, channel) = WindowManager::new();
+// Register `channel` with `App::new(env).window(channel)`.
 Window::new("Window Title", content)
     .style(WindowStyle::Titled)
     .resizable(true)
-    .show(env);
+    .show(&windows);
 ```
 
 ### Window with Material Blur
@@ -108,7 +110,7 @@ Window::new("Window Title", content)
 Window::new("Frosted Glass", content)
     .style(WindowStyle::Titled)
     .background(Material::Regular)
-    .show(env);
+    .show(&windows);
 ```
 
 ### Window with Custom Color
@@ -117,30 +119,28 @@ Window::new("Frosted Glass", content)
 let color = Color::srgb_f32(0.2, 0.4, 0.8).with_opacity(0.85);
 Window::new("Colored Window", content)
     .background(color)
-    .show(env);
+    .show(&windows);
 ```
 
 ### Managing Window State
 
 ```rust
-let handle = binding(None::<WindowHandle>);
+let state = binding(WindowState::Closed);
 
-// Show window and save handle
-let window = Window::new("My Window", content);
-let new_handle = window.handle();
-handle.set(Some(new_handle));
-window.show(env);
+// Declare the secondary window on `App`, driven by its state binding
+App::new(env)
+    .window(Window::new("Main", main_content))
+    .window(Window::new("My Window", content).state(&state));
 
-// Close window later
-if let Some(h) = handle.snapshot() {
-    h.close();
-}
+// Closed -> Normal opens (or reopens); Normal while open focuses it; Closed tears it down
+state.set(WindowState::Normal);
+state.set(WindowState::Closed);
 ```
 
 ## Architecture Notes
 
-- Windows are managed by the `WindowManager` in the environment
-- Each window can have its own reactive state via `WindowHandle`
+- Single-instance secondary windows are declared directly on `App::window` with a `Binding<WindowState>`; unbounded imperative windows use a typed `(WindowManager<C>, WindowChannel<C>)` pair registered on `App`
+- Each window tracks its lifecycle reactively through its `Binding<WindowState>`
 - Window backgrounds are composited by the native platform
 - Material effects leverage platform-native blur APIs for best performance
 

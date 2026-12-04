@@ -146,6 +146,8 @@ impl CargoTarget<'_> {
 /// landed under and the artifact Cargo reported for the selected target.
 #[derive(Debug)]
 pub struct BuiltTarget {
+    /// Build-script outputs reported by this Cargo invocation, including fresh units.
+    pub build_scripts: Vec<cargo_metadata::BuildScript>,
     /// Explicit Cargo features used for this invocation. Post-build metadata
     /// scans must resolve the same graph instead of inferring launcher features.
     pub features: Vec<String>,
@@ -341,26 +343,26 @@ impl RustLinkage {
         }
     }
 
-    /// Whether `triple` supports the shared-runtime linkage, and therefore
-    /// `waterui/dynamic_linking`.
+    /// Whether `triple` supports the shared-runtime linkage (`waterui-dylib`).
     #[must_use]
     pub fn supports_shared_runtime(triple: &Triple) -> bool {
         Self::supported_on(triple).contains(&Self::SharedRuntime)
     }
 }
 
-/// Fail a build whose resolved graph enables `waterui/dynamic_linking` on a
-/// target with no shared-runtime linkage.
+/// Fail a build whose resolved graph includes `waterui-dylib` on a target with
+/// no shared-runtime linkage.
 ///
 /// [`BuildOptions::with_supported_linkage`] resolves the requested linkage to
 /// [`RustLinkage::Static`] on such a target before this runs, so a resolved
-/// `dynamic_linking` is always the project's own request — the `dev` feature
-/// [`RustBuild::with_linkage`] turns on is never enabled there. Failing here
-/// names the request instead of compiling a runtime the target cannot load.
+/// `waterui-dylib` is always the project's own request — the host crate's `dev`
+/// feature that [`RustBuild::with_linkage`] turns on is never enabled there.
+/// Failing here names the request instead of compiling a runtime the target
+/// cannot load.
 ///
 /// # Errors
 /// Returns an error when the managed crate's lock cannot be seeded, its
-/// graph cannot be resolved, or it enables `waterui/dynamic_linking`.
+/// graph cannot be resolved, or it resolves `waterui-dylib`.
 pub(crate) async fn reject_unsupported_dynamic_linking(
     project: &Project,
     build_manifest: &Path,
@@ -370,17 +372,12 @@ pub(crate) async fn reject_unsupported_dynamic_linking(
         return Ok(());
     }
     crate::assets::seed_managed_crate_lock(project, build_manifest).await?;
-    if crate::assets::package_feature_enabled(
-        project,
-        build_manifest,
-        "waterui",
-        "dynamic_linking",
-        triple,
-    )
-    .await?
-    {
+    let graph = project
+        .generated_manifest_features(build_manifest, triple, &[])
+        .await?;
+    if graph.enabled.contains_key("waterui-dylib") {
         bail!(
-            "dynamic linking (`waterui/dynamic_linking`) is not supported on Windows; remove it from the Windows build"
+            "dynamic linking (`waterui-dylib`) is not supported on Windows; remove it from the Windows build"
         );
     }
     Ok(())
@@ -651,6 +648,19 @@ impl RustDynamicLibraries {
             .map(|library| library.source.as_path())
     }
 
+    /// Source and destination files whose identities vouch for a prepared runtime.
+    pub(crate) fn staged_files(&self, destination: &Path) -> Vec<PathBuf> {
+        [&self.waterui, &self.standard_library]
+            .into_iter()
+            .flat_map(|library| {
+                [
+                    library.source.clone(),
+                    destination.join(&library.staged_name),
+                ]
+            })
+            .collect()
+    }
+
     /// Copy all required dynamic libraries into a runtime search directory.
     ///
     /// Staging goes through the reflinking copy so a shared runtime that every build
@@ -668,11 +678,17 @@ impl RustDynamicLibraries {
         // so the staged-copy cleanup must leave sources alone and the copy
         // must not rewrite a library over itself.
         let libraries = [&self.waterui, &self.standard_library];
-        let sources: Vec<PathBuf> = libraries
+        let mut retained: Vec<PathBuf> = libraries
             .iter()
             .map(|library| library.source.clone())
             .collect();
-        Self::remove_staged_except(destination, &self.triple, &sources).await?;
+        retained.extend(
+            libraries
+                .iter()
+                .map(|library| destination.join(&library.staged_name)),
+        );
+        retained.push(self.apple_canonical_waterui(destination));
+        Self::remove_staged_except(destination, &self.triple, &retained).await?;
         for library in &libraries {
             let staged = destination.join(&library.staged_name);
             if library.source == staged {
@@ -1203,6 +1219,7 @@ impl BuildProfile {
 /// Options for building Rust libraries.
 #[derive(Debug, Clone)]
 pub struct BuildOptions {
+    features: Vec<String>,
     profile: BuildProfile,
     output_dir: Option<std::path::PathBuf>,
     /// Optional path to sccache for compilation caching.
@@ -1216,6 +1233,8 @@ pub struct BuildOptions {
     dev_server: bool,
     /// `CARGO_PROFILE_*` overrides applied to the cargo invocation.
     cargo_envs: Vec<(String, OsString)>,
+    /// Whether this build enables `waterui/erased-dispatch`.
+    erased_dispatch: bool,
     /// Sink compile progress is reported to while cargo runs.
     progress: Option<BuildProgress>,
 }
@@ -1232,12 +1251,14 @@ impl BuildOptions {
     pub fn development(profile: BuildProfile) -> Self {
         Self {
             profile,
+            features: Vec::new(),
             output_dir: None,
             sccache_path: None,
             target_triple: None,
             linkage: RustLinkage::SharedRuntime,
             dev_server: false,
             cargo_envs: profile.development_envs(),
+            erased_dispatch: !profile.is_release(),
             progress: None,
         }
     }
@@ -1300,20 +1321,47 @@ impl BuildOptions {
     pub const fn packaging(profile: BuildProfile) -> Self {
         Self {
             profile,
+            features: Vec::new(),
             output_dir: None,
             sccache_path: None,
             target_triple: None,
             linkage: RustLinkage::Static,
             dev_server: false,
             cargo_envs: Vec::new(),
+            erased_dispatch: false,
             progress: None,
         }
+    }
+
+    /// Enable application Cargo features, preserving explicitly qualified dependencies.
+    #[must_use]
+    pub fn with_features(mut self, features: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.features.extend(features.into_iter().map(Into::into));
+        self
+    }
+
+    /// Features as seen from a generated backend crate's application dependency.
+    pub fn app_features(&self, project: &Project) -> impl Iterator<Item = String> {
+        self.features.iter().map(|feature| {
+            if feature.contains('/') {
+                feature.clone()
+            } else {
+                format!("{}/{feature}", project.crate_name())
+            }
+        })
     }
 
     /// Whether the build uses Cargo's `release` profile.
     #[must_use]
     pub const fn is_release(&self) -> bool {
         self.profile.is_release()
+    }
+
+    /// Whether this build enables the framework's `erased-dispatch` debug
+    /// build strategy.
+    #[must_use]
+    pub const fn uses_erased_dispatch(&self) -> bool {
+        self.erased_dispatch
     }
 
     /// The selected build profile.
@@ -1753,10 +1801,11 @@ impl RustBuild {
 
     /// Configure this build for the selected Rust runtime linkage.
     ///
-    /// A shared-runtime development build enables the project's `dev` feature (which
-    /// resolves the shared `waterui-dylib` runtime), prefers dynamic linking, and —
-    /// when the platform's loader needs them — embeds loader search paths into the
-    /// final artifact only. A static packaging build needs none of this.
+    /// A shared-runtime development build enables the generated host crate's
+    /// `dev` feature (which resolves the shared `waterui-dylib` runtime),
+    /// prefers dynamic linking, and — when the platform's loader needs them —
+    /// embeds loader search paths into the final artifact only. A static
+    /// packaging build needs none of this.
     ///
     /// A platform generally needs more than one: the binary is run both where it was
     /// built, with the runtime staged beside it, and from inside a packaged artifact
@@ -2072,6 +2121,7 @@ Automatic meson installation failed: {install_err}\n\n{}",
             None => None,
         };
         Ok(BuiltTarget {
+            build_scripts: cargo_messages(&output.stdout, "build-script-executed")?,
             features: self.features.clone(),
             profile_dir,
             artifact,
@@ -2255,7 +2305,7 @@ Automatic meson installation failed: {install_err}\n\n{}",
         let flags = config
             .rustflags(self.triple.to_string().as_str())
             .map_err(rustflags_resolution_error)?;
-        Ok(flags.map(|flags| flags.flags).unwrap_or_default())
+        Ok(flags.map_or_default(|flags| flags.flags))
     }
 
     /// `rustc` resolving to the toolchain the cargo invocation runs under:
@@ -2939,6 +2989,13 @@ fn canonical_manifest_path(crate_dir: &Path) -> Result<PathBuf, RustBuildError> 
 pub(crate) fn compiler_artifacts(
     stdout: &[u8],
 ) -> Result<Vec<cargo_metadata::Artifact>, RustBuildError> {
+    cargo_messages(stdout, "compiler-artifact")
+}
+
+fn cargo_messages<T: serde::de::DeserializeOwned>(
+    stdout: &[u8],
+    expected_reason: &str,
+) -> Result<Vec<T>, RustBuildError> {
     /// The one field that classifies a cargo message line.
     #[derive(serde::Deserialize)]
     struct Reason {
@@ -2958,21 +3015,20 @@ pub(crate) fn compiler_artifacts(
             RustBuildError::FailToBuildRustLibrary(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "cargo emitted a malformed `compiler-artifact` message on line {}: {error}\n{line}",
+                    "cargo emitted a malformed `{expected_reason}` message on line {}: {error}\n{line}",
                     index + 1
                 ),
             ))
         };
         match serde_json::from_str::<Reason>(line) {
-            Ok(Reason { reason }) if reason == "compiler-artifact" => {
-                let artifact =
-                    serde_json::from_str::<cargo_metadata::Artifact>(line).map_err(malformed)?;
+            Ok(Reason { reason }) if reason == expected_reason => {
+                let artifact = serde_json::from_str::<T>(line).map_err(malformed)?;
                 artifacts.push(artifact);
             }
             // A line that is not readable JSON cannot yield its `reason`
             // field; one that still names itself a `compiler-artifact`
             // carries an unreadable payload — the hard error, never a drop.
-            Err(error) if line.contains("\"reason\":\"compiler-artifact\"") => {
+            Err(error) if line.contains(expected_reason) => {
                 return Err(malformed(error));
             }
             Ok(_) | Err(_) => {}
@@ -3812,6 +3868,38 @@ mod tests {
     };
 
     #[test]
+    fn cargo_build_script_outputs_preserve_generated_sources() {
+        let message = serde_json::json!({
+            "reason": "build-script-executed",
+            "package_id": "path+file:///framework#hydrolysis@0.3.1",
+            "linked_libs": [], "linked_paths": [], "cfgs": [],
+            "env": [["WATERUI_HWUI_KOTLIN_DIR", "/target/build/hydrolysis/out/hwui-kotlin"]],
+            "out_dir": "/target/build/hydrolysis/out"
+        });
+        let bytes = serde_json::to_vec(&message).expect("Cargo message serializes");
+        let outputs =
+            super::cargo_messages::<cargo_metadata::BuildScript>(&bytes, "build-script-executed")
+                .expect("Cargo build-script output parses");
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(
+            outputs[0].env[0].1,
+            "/target/build/hydrolysis/out/hwui-kotlin"
+        );
+        assert_eq!(
+            super::compiler_artifacts(&bytes).expect("other messages are ignored"),
+            [] as [cargo_metadata::Artifact; 0]
+        );
+        let mut malformed = message;
+        malformed["env"] = serde_json::json!(42);
+        let error = super::cargo_messages::<cargo_metadata::BuildScript>(
+            &serde_json::to_vec(&malformed).expect("message serializes"),
+            "build-script-executed",
+        )
+        .expect_err("a malformed build-script report cannot be dropped");
+        assert!(error.to_string().contains("build-script-executed"));
+    }
+
+    #[test]
     fn cargo_timings_follow_the_truthy_environment_switch() {
         let cases = [
             (Some("1"), true),
@@ -3910,6 +3998,7 @@ mod tests {
 
         let profile_dir = temporary.path().join("target/debug");
         let error = BuiltTarget {
+            build_scripts: Vec::new(),
             features: Vec::new(),
             profile_dir: profile_dir.clone(),
             artifact: temporary.path().join("app"),
@@ -4016,6 +4105,18 @@ mod tests {
         );
         assert!(BuildOptions::development(BuildProfile::Release).is_release());
         assert!(BuildOptions::packaging(BuildProfile::Release).is_release());
+        assert!(BuildOptions::development(BuildProfile::Debug).uses_erased_dispatch());
+        assert!(BuildOptions::development(BuildProfile::Optimized).uses_erased_dispatch());
+        assert!(!BuildOptions::development(BuildProfile::Release).uses_erased_dispatch());
+        assert!(!BuildOptions::development(BuildProfile::Profiling).uses_erased_dispatch());
+        for profile in [
+            BuildProfile::Debug,
+            BuildProfile::Optimized,
+            BuildProfile::Release,
+            BuildProfile::Profiling,
+        ] {
+            assert!(!BuildOptions::packaging(profile).uses_erased_dispatch());
+        }
     }
 
     #[test]
@@ -4160,22 +4261,18 @@ mod tests {
         manifest
     }
 
-    /// A Windows build fails when the resolved graph enables
-    /// `waterui/dynamic_linking` — the feature has no linkage to resolve
-    /// against there (water-rs/waterui#3049).
+    /// A Windows build fails when the resolved graph includes `waterui-dylib` —
+    /// the shared runtime has no linkage to resolve against there
+    /// (water-rs/waterui#3049).
     #[test]
     fn windows_rejects_a_project_enabling_dynamic_linking() {
         smol::block_on(async {
             let directory = tempdir().expect("temp project");
-            write_crate(
-                &directory.path().join("waterui"),
-                "waterui",
-                "[features]\ndynamic_linking = []\n",
-            );
+            write_crate(&directory.path().join("waterui-dylib"), "waterui-dylib", "");
             let backend_manifest = write_crate(
                 &directory.path().join("backend"),
                 "app-backend",
-                "[dependencies]\nwaterui = { path = \"../waterui\", features = [\"dynamic_linking\"] }\n\n[workspace]\n",
+                "[dependencies]\nwaterui-dylib = { path = \"../waterui-dylib\" }\n\n[workspace]\n",
             );
 
             // The project the check resolves through, the way the assets
@@ -4204,10 +4301,10 @@ mod tests {
             let error =
                 super::reject_unsupported_dynamic_linking(&project, &backend_manifest, &windows)
                     .await
-                    .expect_err("a resolved dynamic_linking must fail on Windows");
+                    .expect_err("a resolved waterui-dylib must fail on Windows");
             let message = format!("{error:#}");
             assert!(
-                message.contains("waterui/dynamic_linking") && message.contains("Windows"),
+                message.contains("waterui-dylib") && message.contains("Windows"),
                 "{message}"
             );
 
@@ -5226,6 +5323,32 @@ mod tests {
             .expect("standard library name"),
             triple: triple("aarch64-apple-darwin"),
         }
+    }
+
+    #[test]
+    fn staging_preserves_current_libraries_and_removes_superseded_ones() {
+        let temporary = tempdir().unwrap();
+        let source = temporary.path().join("libwaterui_dylib-current.dylib");
+        let standard = temporary.path().join("libstd-current.dylib");
+        std::fs::write(&source, b"runtime").unwrap();
+        std::fs::write(&standard, b"standard").unwrap();
+        let mut libraries = canonical_staging_libraries(source);
+        libraries.standard_library = super::StagedDynamicLibrary::reported(standard).unwrap();
+        let destination = temporary.path().join("dist");
+        smol::block_on(libraries.stage(&destination)).unwrap();
+        let staged = destination.join("libstd-current.dylib");
+        // An old destination mtime makes an unnecessary copy observable even
+        // on filesystems whose copying preserves the source's mtime.
+        let old = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+        filetime::set_file_mtime(&staged, old).unwrap();
+        let stale = destination.join("libstd-stale.dylib");
+        std::fs::write(&stale, b"stale").unwrap();
+        smol::block_on(libraries.stage(&destination)).unwrap();
+        assert!(!stale.exists());
+        assert_eq!(
+            filetime::FileTime::from_last_modification_time(&std::fs::metadata(staged).unwrap()),
+            old
+        );
     }
 
     fn dylib_bytes() -> Vec<u8> {

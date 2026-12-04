@@ -26,7 +26,12 @@ about whether a view works instead of checking.
 
 ## `#[preview]`
 
-Any no-argument function returning `impl View` can be rendered to a PNG.
+Any free function returning `impl View` can be rendered to a PNG. A parameter needs a
+default in the attribute, `#[preview(count = 5)]`, and optional default frame dimensions
+can be declared with `#[preview(width = 320, height = 240)]` (overridden by `--frame`).
+Export symbols are disambiguated by `module_path!()` (`waterui_preview_<module_path>::<fn>`),
+so sibling modules can both define `#[preview] fn card()` and be targeted as `alpha::card`
+and `beta::card`. Both exports and `.wmeta` preview records are omitted from release builds.
 
 ```rust
 use waterui::preview;
@@ -43,8 +48,16 @@ water preview demo --backend hydrolysis --theme material3 --frame 390x844
 water preview demo --platform ios
 water preview demo --platform android --device <serial-or-avd>
 water preview --expr 'vstack((text("Hi").title(), button("Go").action(|| {})))'
+water preview demo --scenario steps.toml --output-dir frames/   # Hydrolysis interaction/timeline capture
+water preview test demo --code 'app.query().label("Go").tap();'  # semantic assertions on a preview
+water preview test --all                                         # every #[preview] in the crate
 ```
 
+`--content-timeout <seconds>` is how long the capture waits for content its views still
+owe (a decoding image, a `Suspense` future) before failing with their names. `--offline`
+fails on a declared font missing from the cache instead of fetching it. `preview test`
+takes `--code` / `--code-file` (a Rust body receiving `app: &mut SemanticApp`),
+`--platform`, `--theme`, `--frame` and `--path`; Hydrolysis themes are `material3` and `glass`.
 `--platform ios` renders the UIKit realization on the Mac itself through Mac Catalyst,
 under the iPad idiom, so it shows the iOS look without booting a simulator. It builds for
 the `aarch64-apple-ios-macabi` Rust target, which `water doctor --fix` installs.
@@ -59,10 +72,9 @@ the platform default `gtk4` has no preview renderer. See
 [platforms and backends](project.md#platforms-and-backends).
 
 `--expr` compiles the expression into generated preview code with `waterui::prelude::*`
-in scope, so it is a real compile, not a string interpreter. The preview pipeline links
-the generated preview binary against the shared WaterUI runtime, which is
-why generated projects carry the `dev = ["waterui/dynamic_linking"]` feature
-(see `references/project.md`).
+in scope, so it is a real compile, not a string interpreter. On non-Windows hosts the preview
+pipeline links the generated preview binary against the shared `waterui-dylib` runtime
+automatically (see `references/project.md`).
 
 Keeping the preview function self-contained — owning its own bindings — is what lets the
 same function be embedded in a gallery, previewed, and used by tests. A screen with a
@@ -122,11 +134,16 @@ example `hydrolysis_m3::Material3::defaults()`), `viewport = (w, h)` sizes the w
 and the bare `offscreen` flag mounts the rendered runtime and switches the parameter
 to `&mut OffscreenApp`. `offscreen` and `#[waterui::bench]` require `theme =` — the
 rendered runtime is styled by construction; without `theme =` the test is semantic.
+`offscreen` also needs the view path: the manual-mount form calls `mount_offscreen`
+itself.
 `ui().theme(style).mount(..)` is still semantic; it adds the style's tokens for
 components whose bodies read them.
 The macro expands to a plain `#[test]`, so do not also write `#[test]`, and the
-function must take exactly one parameter and return `()`. A styled manual mount names
-the style in its parameter type: `ui: UiBuilder<Styled<hydrolysis_m3::Material3>>`.
+function must take exactly one parameter and return `()` or `Result<(), E>`
+(any `std::process::Termination`, matching `#[test]`). `waterui::test` is an alias of
+the macro `ui_test`, which is the name `waterui::prelude` exports, so a glob import of the
+prelude leaves the built-in `#[test]` unshadowed; write `#[waterui::test]` qualified.
+A styled manual mount also takes a plain `UiBuilder`.
 
 Use the mounting form whenever the test needs only a view function. Take the
 manual-mount form when the test must own the bindings the view closes over. Check
@@ -142,9 +159,14 @@ app.query()
     .label("Wi-Fi")            // or .label_contains("Wi-")
     .identifier("settings.wifi")
     .within(&handle)           // or .children_of(&handle)
-    .enabled(true) .selected(true) .checked(true) .expanded(true) .busy(false) .hidden(false)
+    .enabled(true) .selected(true) .checked(true) .mixed() .expanded(true) .busy(false) .hidden(false)
     .value("42")               // or .value_contains("4")
+    .placeholder("Search")     // or .placeholder_contains("Sea")
+    .content_type(ContentType::EmailAddress)
 ```
+
+`ContentType` is re-exported by `waterui_testing`. `Selector` carries the same filters,
+for the session-level methods below.
 
 Terminate the query:
 
@@ -154,9 +176,10 @@ Terminate the query:
 .optional() -> Option<ElementRef>
 .wait_for_existence(timeout) -> bool      // returns, does NOT assert — wrap in assert!
 .wait_for_nonexistence(timeout) -> bool
+.wait_for_value_eq(value, timeout) -> bool
 ```
 
-The two `wait_for_*` terminators return a `bool` rather than panicking; called bare they
+The `wait_for_*` terminators return a `bool` rather than panicking; called bare they
 are a wait that cannot fail. Always `assert!(query.wait_for_existence(..), "…")`.
 
 Tag views that resist a natural label with `.a11y_id("settings.wifi")` and query
@@ -211,20 +234,41 @@ Pointer input exists only on a rendered session:
 
 ```rust
 app.tap_at(x, y);   app.scroll_at(x, y, dx, dy, is_line_delta);   app.hover_at(x, y);
+app.secondary_click_at(x, y);   app.pointer_down_at(x, y);   app.pointer_up_at(x, y);
+app.magnify_at(x, y, 1.5);
+app.hover_files_at(x, y, [path]);   app.drop_files_at(x, y, [path]);   app.cancel_files_hover();
 ```
+
+`secondary_click_at` opens context menus; the file calls drive drop targets. Every call
+above except `tap_at` has a `queue_*` twin that queues the event without settling, for a
+test that pumps and captures the frames between events: `queue_scroll_at`,
+`queue_hover_at`, `queue_pointer_down_at`, `queue_pointer_up_at`, `queue_magnify_at`,
+`queue_hover_files_at`, `queue_drop_files_at`, `queue_cancel_files_hover`, and
+`queue_secondary_click` for `secondary_click_at`.
 
 ## Waiting
 
-Wait on the condition, never on the clock. A `Selector` is built the same way a query is:
+Wait on the condition, never on the clock. Wait and expectation terminals live directly on
+`Query` — both frame-bounded (`*_within_frames`, for readiness inside the runtime) and
+wall-clock (`*_within` / `wait_for_*`, for work arriving from outside the runtime):
 
 ```rust
-let selector = Selector::default().label("Done");
+app.query().role(Role::IMAGE).label("Video content").assert_exists_within_frames(4);
+app.query().label("Done").assert_value_eq_within("Done", Duration::from_secs(2));
 
-app.wait_for_existence(&selector, Duration::from_secs(2));
-app.wait_for_nonexistence(&selector, timeout);
-app.wait_for_value_eq(&selector, "Done", timeout);
-app.wait_for(&[app.expect_value_eq(selector, "Done")], WaitOptions::new(timeout));
+assert!(app.query().label("Done").wait_for_existence(Duration::from_secs(2)), "missing Done");
+app.query().label("Done").wait_for_nonexistence(timeout);
+app.query().label("Done").wait_for_value_eq("Done", timeout);
+
+let ready = app.query().label("Done").expect_value_eq("Done");
+app.wait_for(&[ready], WaitOptions::new(timeout));
 ```
+
+The `wait_for_*` terminals return `bool`; `assert_*_within` and `assert_*_within_frames`
+panic with the selector and outcome on failure; `expect_*` converts a query into an
+`Expectation` (or `Expectation::value_eq(Selector::new().label("Done"), "Done")` from a
+detached `Selector`) for multi-condition `app.wait_for(..)` calls (`WaitResult`).
+`wait_for_ui_focus` waits for keyboard focus, and `assert_ui_focus` asserts it at once.
 
 The frame pumps — `app.pump_for(duration)` and `app.pump_until(timeout, || cond())` —
 exist on **`OffscreenApp` only**, not on `SemanticApp`; a `SemanticApp` test waits on
@@ -255,18 +299,27 @@ fn renders(app: &mut OffscreenApp) {
 path — an image a human or another tool will look at — take the raw snapshot instead:
 
 ```rust
-let shot = app.snapshot();                       // pumps a frame; Snapshot { rgba8, width, height }
+let shot = app.snapshot();                       // pumps a frame; shot.width(), shot.height(), shot.rgba8()
 shot.save_png("/tmp/my_view.png").expect("snapshot must be writable");
 ```
+
+`WATERUI_TEST_ARTIFACTS_DIR` defaults to a `waterui-testing-artifacts` directory under
+the system temp dir. `ui().theme(style).scale_factor(2.0)` captures at 2 physical pixels
+per logical pixel: a `200x100` viewport then yields a `400x200` snapshot.
 
 "Visual test" means *looking at the image*. Pixel-count heuristics, opaque-pixel
 thresholds, bbox approximations, dominant-color checks, and similar proxies do not verify
 appearance and should not be written.
 
-A whole `App` mounts through `waterui_testing::mount_app(app, style)`, which sizes the
-session from the window's declared frame; a host that owns the viewport and DPI — `water
-mcp` is one — uses the builder form `ui().theme(style).viewport(w,
-h).runtime(RuntimeFlavor::Application).scale_factor(dpi).mount_app(app)` instead.
+A whole `App` mounts through `waterui_testing::mount_app(app, style)` where `app` is a
+factory `impl FnOnce(Environment) -> App<W, M>`, sizing the session from the window's
+declared frame and assembling host signals (`SystemColorScheme`, `ReduceMotion`), baseline
+tokens, and `style` before invoking `app(env)`; a host that owns the viewport and DPI —
+`water mcp` is one — uses the builder form `ui().theme(style).viewport(w,
+h).scale_factor(dpi).mount_app(app)` instead. Either mounts only the app's first window
+and panics when the app declares none: the app's menu bar and further windows are not
+mounted, though popups the app opens at runtime (context menus, pickers) join the tree.
+`ui().with(service)` and `ui().install(plugin)` layer services and plugins additively onto a manual mount's environment without discarding defaults or earlier calls.
 
 ## `#[waterui::bench]` and `water bench`
 
@@ -287,8 +340,26 @@ fn dashboard_redraw(perf: &mut PerfApp) {
 ```
 
 The closure runs **before every frame**: queue input (`run.pointer_move/down/up`,
-`run.scroll_at`) or call `run.redraw()`, and the frame that follows is what gets timed.
-`run.app()` exposes the full query and interaction API mid-run.
+`run.scroll_at`, `run.query()`) or call `run.redraw()`, and the frame that follows is
+what gets timed. `run.app()` exposes read-only `&OffscreenApp` state mid-run.
+
+A bench that owns the bindings its view closes over omits the view path, takes the
+builder by value, and returns the report:
+
+```rust
+use waterui_testing::{PerfReport, UiBuilder};
+
+#[waterui::bench(theme = hydrolysis_m3::Material3::defaults(), max_rebuild_ratio = 0.2)]
+fn counter_updates(ui: UiBuilder) -> PerfReport {
+    let value = Binding::i32(0);
+    let for_view = value.clone();
+    ui.perf_with(move || stepper("Count", &for_view), |perf| {
+        perf.measure("increment", |run| {
+            run.query().label("Count").increment();
+        });
+    })
+}
+```
 
 Budgets are attribute arguments and apply to every measurement in the bench:
 `max_p95_us`, `max_mean_us`, `max_rebuild_ratio` (0.0–1.0), `max_scene_layers`,
@@ -305,11 +376,13 @@ as a correctness test. `water bench` runs the real measurement and enforces budg
 water bench                             # every bench in the current crate
 water bench scroll                      # only benches whose name contains "scroll"
 water bench --path examples/stress
-water bench --samples 240 --warmups 20
+water bench --samples 240 --warmups 20 --repetitions 7   # defaults: 120 / 10 / 7
 water bench --format html -o report.html
 water bench --format json               # machine-readable
 water bench --gha bench.json            # github-action-benchmark JSON
-water bench --max-p95-us 8000           # tighten from the CLI (tighter of the two wins)
+water bench --max-p95-us 8000           # tighten from the CLI (tighter of the two wins);
+                                        # also --max-mean-us, --max-rebuild-ratio, --max-scene-layers,
+                                        # --max-gpu-surface-layers, --max-clip-layers
 ```
 
 ## Running tests

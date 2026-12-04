@@ -49,6 +49,11 @@ on:
     - cron: "23 5 * * 0"
   workflow_call:
     inputs:
+      ref:
+        description: Commit or ref to test (defaults to caller HEAD)
+        required: false
+        type: string
+        default: ""
       # The release CLI the caller already built; empty makes `prepare`
       # build and upload its own `water-cli`.
       cli_artifact:
@@ -114,9 +119,8 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   # e2e lanes build fully cold: some of what they measure is cold compile
-  # time, so no job in this suite restores or saves any Actions cache (no
-  # rust-cache, `cargo-sources`, install-tool or apt archive) and none runs
-  # a compile wrapper (sccache, stow). Caching is for the everyday gates.
+  # time, so no job in this suite restores or saves any Actions cache and none
+  # runs a compile wrapper (`stow: "false"`). Caching is for the everyday gates.
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
   SHARD_TOTAL: 8
@@ -142,6 +146,8 @@ jobs:
       package_groups: ${{ steps.groups.outputs.package_groups }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
 
       - name: Prepare the e2e workspace
         id: setup
@@ -167,7 +173,7 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           toolchain: stable
-          cache: "false"
+          stow: "false"
 
       - name: Build the water CLI
         if: inputs.cli_artifact == ''
@@ -243,6 +249,8 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
 
       - name: Prepare the e2e workspace
         env:
@@ -254,7 +262,7 @@ jobs:
         with:
           toolchain: "1.99.1"
           targets: aarch64-apple-ios-sim
-          cache: "false"
+          stow: "false"
 
       - name: Install the Metal toolchain
         uses: ./.github/actions/metal-toolchain
@@ -302,7 +310,6 @@ jobs:
         with:
           name: packaged-ios-${{ matrix.group.i }}
           path: packaged-ios-${{ matrix.group.i }}.tar
-          retention-days: 14
           if-no-files-found: error
 
       # Separate from the bundle tar so startup-report can merge the numbers
@@ -345,6 +352,8 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
 
       - name: Prepare the e2e workspace
         env:
@@ -355,7 +364,7 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           toolchain: "1.99.1"
-          cache: "false"
+          stow: "false"
 
       - name: Install the Metal toolchain
         uses: ./.github/actions/metal-toolchain
@@ -403,7 +412,6 @@ jobs:
         with:
           name: packaged-macos-${{ matrix.group.i }}
           path: packaged-macos-${{ matrix.group.i }}.tar
-          retention-days: 14
           if-no-files-found: error
 
       # Separate from the bundle tar so startup-report can merge the numbers
@@ -438,6 +446,8 @@ jobs:
         shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
 
       - name: Prepare the e2e workspace
         env:
@@ -476,11 +486,7 @@ jobs:
       - name: Select iOS simulator
         run: |
           set -euo pipefail
-          simulator_udid="$(xcrun simctl list devices available | awk -F '[()]' '/iPhone 17 \(/ {print $2; exit}')"
-          if [[ -z "${simulator_udid}" ]]; then
-            echo "::error::No available iPhone 17 simulator found."
-            exit 1
-          fi
+          simulator_udid="$(./.github/scripts/select-ios-simulator.sh --model-regex '^iPhone 17$')"
           echo "SIMULATOR_UDID=${simulator_udid}" >> "${GITHUB_ENV}"
 
       # The .github/scripts e2e scripts require bash >= 4.2 (#2683).
@@ -553,6 +559,8 @@ jobs:
         shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
 
       - name: Prepare the e2e workspace
         env:
@@ -654,11 +662,13 @@ jobs:
       CARGO_BUILD_TARGET: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
       - uses: ./.github/actions/setup-rust
         with:
           toolchain: stable
           targets: aarch64-apple-darwin
-          cache: "false"
+          stow: "false"
       # install-action directly, not the cached install-tool wrapper: this
       # suite keeps no Actions cache.
       - uses: taiki-e/install-action@v2
@@ -714,6 +724,8 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
 
       - name: Prepare the e2e workspace
         env:
@@ -728,7 +740,7 @@ jobs:
           # run-ios-device-tests.sh verifies the packaged archive's exports
           # with the llvm-nm shipped by this toolchain.
           components: llvm-tools-preview
-          cache: "false"
+          stow: "false"
 
       - name: Install the Metal toolchain
         uses: ./.github/actions/metal-toolchain
@@ -761,18 +773,8 @@ jobs:
       - name: Create and boot the iOS simulator
         run: |
           set -euo pipefail
-          runtimes="$(xcrun simctl list runtimes --json)"
           device_type="com.apple.CoreSimulator.SimDeviceType.iPhone-17"
-          runtime_identifier="$(jq -r --arg device_type "${device_type}" '
-            [.runtimes[]
-              | select(.platform == "iOS" and (.isAvailable // false))
-              | select(any(.supportedDeviceTypes[]; .identifier == $device_type))]
-            | sort_by(.version | [split(".")[] | tonumber])
-            | if length == 0 then empty else .[length - 1].identifier end' <<<"${runtimes}")"
-          if [[ -z "${runtime_identifier}" ]]; then
-            echo "::error::No available iOS simulator runtime on this runner image supports ${device_type}."
-            exit 1
-          fi
+          runtime_identifier="$(./.github/scripts/select-ios-simulator.sh --runtime-for-device "${device_type}")"
           simulator_udid="$(xcrun simctl create waterui-ios-device-tests "${device_type}" "${runtime_identifier}")"
           echo "SIMULATOR_UDID=${simulator_udid}" >> "${GITHUB_ENV}"
           xcrun simctl bootstatus "${simulator_udid}" -b
@@ -966,6 +968,8 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
 
       - name: Prepare the e2e workspace
         env:
@@ -977,7 +981,7 @@ jobs:
         with:
           toolchain: "1.99.1"
           targets: aarch64-apple-ios-sim
-          cache: "false"
+          stow: "false"
 
       - name: Install the Metal toolchain
         uses: ./.github/actions/metal-toolchain
@@ -997,11 +1001,7 @@ jobs:
         if: matrix.platform == 'ios-simulator'
         run: |
           set -euo pipefail
-          simulator_udid="$(xcrun simctl list devices available | awk -F '[()]' '/iPhone 17 \(/ {print $2; exit}')"
-          if [[ -z "${simulator_udid}" ]]; then
-            echo "::error::No available iPhone 17 simulator found."
-            exit 1
-          fi
+          simulator_udid="$(./.github/scripts/select-ios-simulator.sh --model-regex '^iPhone 17$')"
           echo "SIMULATOR_UDID=${simulator_udid}" >> "${GITHUB_ENV}"
           xcrun simctl boot "${simulator_udid}" || true
           xcrun simctl bootstatus "${simulator_udid}" -b
@@ -1039,7 +1039,6 @@ jobs:
         with:
           name: release-packages-${{ matrix.platform }}
           path: release-packages-${{ matrix.platform }}.tar
-          retention-days: 14
           if-no-files-found: ignore
 
       - name: Summarize release metrics
@@ -1127,6 +1126,8 @@ jobs:
       pull-requests: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
 
       - name: Download recorded baselines
         uses: actions/download-artifact@v4
@@ -1177,7 +1178,7 @@ jobs:
           git checkout -b "${branch}"
           git commit -m "test: refresh e2e release measurements"
           git push -u origin "${branch}"
-          gh pr create --base dev \
+          gh pr create --base main \
             --title "test: refresh e2e release measurements" \
             --body "Measurements recorded by nightly run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}. Captures and FLIP reports remain on the run artifacts for whole-image visual review; recorded differences do not automatically change comparison tolerances."
 
@@ -1191,6 +1192,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
       - uses: JasonEtco/create-an-issue@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

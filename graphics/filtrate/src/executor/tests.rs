@@ -11,10 +11,9 @@ use cherenkov_shader::{
 };
 use image::RgbaImage;
 
-use super::{
-    Executor, entry,
-    plan::{PassAux, Plan},
-};
+use super::{Executor, entry};
+use crate::plan::{PassAux, Plan, PlanError};
+use crate::test_filters::{Masked, SdfReadout, assert_field_close, disc_coverage, disc_distance};
 use crate::{
     AnimatedCallback, AnimatedTarget, AuxSource, ColorFilter, ColorStage, CpuFilter, CpuImage,
     CpuKernel, Effect, EffectContext, EffectFrameTiming, EffectInput, EffectOutput,
@@ -30,68 +29,6 @@ use filtrate_core::space::{
 // ============================================================================
 // Test filters for the declarations no built-in uses yet
 // ============================================================================
-
-/// Writes the shape's signed distance field to red.
-struct SdfReadout;
-
-impl Filter for SdfReadout {
-    type Kind = kind::Spatial;
-    type Params = [f32; 0];
-
-    fn params(&self) -> [f32; 0] {
-        []
-    }
-
-    fn collect_stages<C: StageCollector>(&self, collector: &mut C) {
-        const STAGE: SpatialStage = SpatialStage {
-            name: "sdf_readout",
-            source: include_str!("test_snippets/sdf_readout.wgsl"),
-            source_f16: None,
-            params: &[],
-            space: OperatingSpace::Working,
-            shape: Some(ShapeInput::Sdf),
-            aux: &[],
-        };
-        collector.spatial(Placed::new(&STAGE));
-    }
-}
-
-impl SpatialFilter for SdfReadout {
-    fn footprint_of(_params: &[f32; 0]) -> Footprint {
-        Footprint::ZERO
-    }
-}
-
-/// Scales the input by the shape's mask.
-struct Masked;
-
-impl Filter for Masked {
-    type Kind = kind::Spatial;
-    type Params = [f32; 0];
-
-    fn params(&self) -> [f32; 0] {
-        []
-    }
-
-    fn collect_stages<C: StageCollector>(&self, collector: &mut C) {
-        const STAGE: SpatialStage = SpatialStage {
-            name: "masked",
-            source: include_str!("test_snippets/masked.wgsl"),
-            source_f16: None,
-            params: &[],
-            space: OperatingSpace::Working,
-            shape: Some(ShapeInput::Mask),
-            aux: &[],
-        };
-        collector.spatial(Placed::new(&STAGE));
-    }
-}
-
-impl SpatialFilter for Masked {
-    fn footprint_of(_params: &[f32; 0]) -> Footprint {
-        Footprint::ZERO
-    }
-}
 
 /// Declares a shape input its snippet does not take.
 struct UndeclaredShape;
@@ -524,8 +461,8 @@ fn the_reference_program_materializes_every_spatial_stage() {
         stages,
         [
             (0..1, None),
-            (1..2, Some(SamplerFilter::Point)),
-            (2..3, Some(SamplerFilter::Point)),
+            (1..2, Some(SamplerFilter::Filtered)),
+            (2..3, Some(SamplerFilter::Filtered)),
             (3..5, None),
         ]
     );
@@ -588,7 +525,7 @@ fn a_stage_declares_the_shape_input_its_snippet_takes() {
             false,
             cherenkov_shader::Precision::F32
         ),
-        Err(EffectSetupError::StageMismatch {
+        Err(PlanError::StageMismatch {
             stage: "median",
             ..
         })
@@ -633,8 +570,12 @@ fn evaluate(stage: &ColorStage, params: &[f32], colour: [f32; 4]) -> [f32; 4] {
                         ParamSource::Param(index) | ParamSource::Length(index) => {
                             Value::Float(params[index])
                         }
+                        ParamSource::Frame { base, component } => {
+                            Value::Float(params[base + usize::from(component)])
+                        }
                         ParamSource::Constant(&[value]) => Value::Float(value),
                         ParamSource::Constant(values) => Value::vec(values),
+                        other => panic!("unsupported ParamSource variant: {other:?}"),
                     })
                     .collect(),
             ),
@@ -1521,58 +1462,17 @@ fn shape_sdf(gpu: &TestGpu, size: (u32, u32), coverage: &[f32]) -> Vec<f32> {
         .collect()
 }
 
-/// Asserts `field` is within `tolerance` pixels of `expected` at every
-/// pixel centre.
-fn assert_field_close(
-    size: (u32, u32),
-    field: &[f32],
-    tolerance: f32,
-    expected: impl Fn(f32, f32) -> f32,
-) {
-    for y in 0..size.1 {
-        for x in 0..size.0 {
-            let got = field[usize::try_from(y * size.0 + x).expect("fits usize")];
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "test coordinates are small integers"
-            )]
-            let want = expected(x as f32 + 0.5, y as f32 + 0.5);
-            assert!(
-                (got - want).abs() <= tolerance,
-                "pixel ({x}, {y}): distance {got}, expected {want}"
-            );
-        }
-    }
-}
-
 #[test]
 #[expect(
     clippy::cast_precision_loss,
     reason = "test coordinates are small integers"
 )]
 fn gpu_shape_sdf_is_the_distance_to_the_half_coverage_contour() {
-    // An anti-aliased disc, its coverage supersampled 8 × 8 per pixel.
-    const SAMPLES: u32 = 8;
     let gpu = create_test_device();
     let size = (48, 40);
 
-    let (center, radius) = ([20.0f32, 22.0], 13.5f32);
-    let disc: Vec<f32> = (0..size.1)
-        .flat_map(|y| (0..size.0).map(move |x| (x, y)))
-        .map(|(x, y)| {
-            let inside = (0..SAMPLES * SAMPLES)
-                .filter(|sample| {
-                    let px = x as f32 + ((sample % SAMPLES) as f32 + 0.5) / SAMPLES as f32;
-                    let py = y as f32 + ((sample / SAMPLES) as f32 + 0.5) / SAMPLES as f32;
-                    (px - center[0]).hypot(py - center[1]) < radius
-                })
-                .count();
-            inside as f32 / (SAMPLES * SAMPLES) as f32
-        })
-        .collect();
-    assert_field_close(size, &shape_sdf(&gpu, size, &disc), 0.25, |x, y| {
-        (x - center[0]).hypot(y - center[1]) - radius
-    });
+    let disc = disc_coverage(size);
+    assert_field_close(size, &shape_sdf(&gpu, size, &disc), 0.25, disc_distance);
 
     // Opaque content ends at the input's edges. A corner pixel's
     // neighbourhood is also that of a 45° edge through both crossings, so
@@ -1701,27 +1601,27 @@ fn gpu_folded_chain_matches_the_unfolded_chain() {
     let size = (16, 16);
     let rgba = create_test_input_rgba(size.0, size.1);
     // A colour prefix followed by a spatial stage: the composer folds the
-    // prefix into the stage's samples — here through the `load` helper box
-    // blur samples with — so the folded program is one pass where the plain
+    // prefix into the stage's samples — here through the `load` helper sharpen
+    // samples with — so the folded program is one pass where the plain
     // one is two.
     let unfolded = run(
         &gpu,
-        filters::Brightness(0.1_f32).then(filters::Blur(1.0_f32)),
+        filters::Brightness(0.1_f32).then(filters::Sharpen(1.0_f32)),
         size,
         &rgba,
     );
-    let mut executor = Executor::new(filters::Brightness(0.1_f32).then(filters::Blur(1.0_f32)));
+    let mut executor = Executor::new(filters::Brightness(0.1_f32).then(filters::Sharpen(1.0_f32)));
     setup_folded(&gpu, &mut executor);
-    // Box blur is separable (two spatial stages): the colour prefix folds
-    // into the first; the second stays a plain segment.
+    let stages = executor
+        .gpu
+        .as_ref()
+        .expect("setup succeeded")
+        .segment_stages();
+    assert_eq!(stages.len(), 1);
     assert_eq!(
-        executor
-            .gpu
-            .as_ref()
-            .expect("setup succeeded")
-            .segment_stages(),
-        [0..2, 2..3],
-        "the colour prefix folded into the blur's samples"
+        stages[0],
+        0..2,
+        "the colour prefix folded into the spatial stage's samples"
     );
     let folded = render_rgba8(&gpu, &mut executor, size, &rgba);
     metrics::assert_unorm8_close(&folded, &unfolded);
@@ -1885,6 +1785,59 @@ fn setup_error<F: Filter>(gpu: &TestGpu, executor: &mut Executor<F>) -> EffectSe
     pollster::block_on(executor.setup(&ctx)).expect_err("setup should fail")
 }
 
+/// `ReadAux` whose `visit_images` visits each of the given indices with the
+/// image, breaking the declaration of one image.
+struct VisitsImages {
+    image: crate::FilterImage,
+    visits: &'static [usize],
+}
+
+impl Filter for VisitsImages {
+    type Kind = kind::Spatial;
+    type Params = [f32; 0];
+    const IMAGES: usize = 1;
+
+    fn params(&self) -> [f32; 0] {
+        []
+    }
+
+    fn collect_stages<C: StageCollector>(&self, collector: &mut C) {
+        collector.spatial(Placed::new(&READ_AUX));
+    }
+
+    fn visit_images<V: ImageVisitor>(&self, visitor: &mut V) {
+        for &index in self.visits {
+            visitor.visit(index, &self.image);
+        }
+    }
+}
+
+impl SpatialFilter for VisitsImages {
+    fn footprint_of(_params: &[f32; 0]) -> Footprint {
+        Footprint::ZERO
+    }
+}
+
+#[test]
+fn gpu_filter_visiting_images_against_its_declaration_fails_setup() {
+    let gpu = create_test_device();
+    for (visits, reason) in [
+        (&[][..], "never visited image 0"),
+        (&[1][..], "visited image 1 but declares 1 images"),
+        (&[0, 0][..], "visited image 0 twice"),
+    ] {
+        let mut executor = Executor::new(VisitsImages {
+            image: crate::FilterImage::from_rgba8(1, 1, vec![0; 4]),
+            visits,
+        });
+        let error = setup_error(&gpu, &mut executor);
+        assert!(
+            matches!(&error, EffectSetupError::AuxImages(message) if message.contains(reason)),
+            "{visits:?}: {error}"
+        );
+    }
+}
+
 #[test]
 fn gpu_texture_aux_rejects_cpu_images() {
     let gpu = create_test_device();
@@ -1960,11 +1913,15 @@ fn output_size_defaults_and_chain_policy() {
 }
 
 #[test]
-#[should_panic(expected = "effect declared a zero output dimension")]
-fn output_size_rejects_zero_dimensions() {
-    Executor::new(filters::Brightness(0.0_f32))
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "effect declared a zero output dimension")
+)]
+fn output_size_raises_zero_dimensions_to_one() {
+    let size = Executor::new(filters::Brightness(0.0_f32))
         .with_output_size(|_, height| (0, height))
         .output_size(6, 4);
+    assert_eq!(size, (1, 4));
 }
 
 #[test]
@@ -2223,11 +2180,16 @@ const F16_ONE_PASS: f64 = 1.0;
 /// writing `Rgba16Float` once.
 const F16_SEPARABLE: f64 = 2.0;
 
+/// Steps for a separable bilinear-paired Gaussian pass in the working space:
+/// two `Rgba16Float` writes plus hardware 8-bit sub-texel bilinear phase
+/// quantization (`<= 1/512` of each adjacent-tap difference per paired sample).
+const F16_SEPARABLE_BILINEAR: f64 = 6.0;
+
 /// Steps for a separable stage in encoded sRGB. The route runs `to_srgb`,
 /// the horizontal stage, the vertical stage and `from_srgb`: three
 /// writes of encoded values, which decoding amplifies by up to sRGB's
 /// exponent 2.4, and one of the linear result.
-const F16_SEPARABLE_SRGB: f64 = 3.0 * 2.4 + 1.0;
+const F16_SEPARABLE_SRGB: f64 = 3.0f64.mul_add(2.4, 1.0);
 
 /// Runs `filter` on the wgpu executor over f16 textures and on the CPU,
 /// checks they agree to the precision of the `steps` half-float writes on
@@ -2306,7 +2268,7 @@ fn cpu_blurs_match_the_wgpu_executor_and_window_aprons() {
     let size = (23_usize, 17_usize);
     let input = premultiplied_input(size);
     let gaussian = filters::GaussianBlur::new(1.7_f32);
-    assert_f16_matches_cpu(&gpu, gaussian, (23, 17), &input, F16_SEPARABLE);
+    assert_f16_matches_cpu(&gpu, gaussian, (23, 17), &input, F16_SEPARABLE_BILINEAR);
     let encoded = gaussian.in_space(OperatingSpace::Srgb);
     assert_f16_matches_cpu(&gpu, encoded, (23, 17), &input, F16_SEPARABLE_SRGB);
     let box_blur = filters::Blur(2.0_f32);
@@ -2341,7 +2303,7 @@ fn cpu_blurs_match_the_wgpu_executor_and_window_aprons() {
         (crossing - 16.0).abs() < 0.05,
         "the sRGB blur crosses encoded half at {crossing}, not at the edge"
     );
-    let blurred = assert_f16_matches_cpu(&gpu, gaussian, (32, 3), &step, F16_SEPARABLE);
+    let blurred = assert_f16_matches_cpu(&gpu, gaussian, (32, 3), &step, F16_SEPARABLE_BILINEAR);
     let crossing = encoded_half_crossing(&blurred[middle]);
     assert!(
         crossing < 15.0,
@@ -3025,7 +2987,7 @@ fn gpu_shader_effect_reads_input_time_and_params() {
         }",
     )
     .expect("the test shader is valid WGSL")
-    .animated()
+    .continuous()
     .watch_param(&strength);
     setup_shader_effect(&gpu, &mut effect, FORMAT);
 
@@ -3478,4 +3440,105 @@ fn an_unstretched_frame_reads_nothing_beyond_its_own_texel() {
         filtrate_core::SpatialFilter::footprint(&filter),
         Footprint::ZERO
     );
+}
+
+#[test]
+fn overscroll_stretch_with_input_transform_matches_precomposed_frame() {
+    struct Case {
+        label: &'static str,
+        world: [f32; 6],
+        size: [f32; 2],
+        stretch: [f32; 2],
+    }
+
+    let gpu = create_test_device();
+    let local_origin = [2.0_f32, 3.0];
+    let local_frame = [1.0, 0.0, 0.0, 1.0, local_origin[0], local_origin[1]];
+    let transforms = [
+        Case {
+            label: "scaled and translated",
+            world: [2.0, 0.0, 0.0, 2.0, 4.0, 6.0],
+            size: [16.0, 30.0],
+            stretch: [0.0, 0.25],
+        },
+        Case {
+            label: "rotated and translated",
+            world: [0.0, 1.0, -1.0, 0.0, 36.0, 6.0],
+            size: [50.0, 28.0],
+            stretch: [0.2, -0.15],
+        },
+    ];
+    let image_size = (40_usize, 72_usize);
+    let tex_size = (40_u32, 72_u32);
+    let ramp = stretch_ramp(image_size);
+    let input_texture = upload_f16(&gpu, tex_size, &ramp);
+
+    for Case {
+        label,
+        world,
+        size,
+        stretch,
+    } in transforms
+    {
+        let local_filter = filters::OverscrollStretch {
+            frame: local_frame,
+            size,
+            stretch,
+        };
+        let composed_filter = filters::OverscrollStretch {
+            frame: filtrate_core::compose_affine(world, local_frame),
+            size,
+            stretch,
+        };
+        let mut local_exec = Executor::new(local_filter);
+        let mut composed_exec = Executor::new(composed_filter);
+        local_exec.set_transform(world);
+        assert_eq!(
+            local_exec.footprint((40.0, 72.0)),
+            composed_exec.footprint((40.0, 72.0)),
+            "{label}: set_transform must scale footprint identically to pre-composed frame"
+        );
+        setup_format(
+            &gpu,
+            &mut local_exec,
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        setup_format(
+            &gpu,
+            &mut composed_exec,
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        let out_local = texture_format(
+            &gpu,
+            tex_size,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        let out_composed = texture_format(
+            &gpu,
+            tex_size,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        local_exec
+            .render(
+                &frame_input(&gpu, &input_texture, Duration::ZERO).with_transform(world),
+                &frame_output(&gpu, &out_local),
+            )
+            .expect("local render");
+        composed_exec
+            .render(
+                &frame_input(&gpu, &input_texture, Duration::ZERO),
+                &frame_output(&gpu, &out_composed),
+            )
+            .expect("composed render");
+        let actual = readback_f16_image(&gpu, &out_local, tex_size);
+        let expected = readback_f16_image(&gpu, &out_composed, tex_size);
+        assert_eq!(
+            actual, expected,
+            "{label}: EffectInput::with_transform must match pre-composed frame bit-for-bit"
+        );
+    }
 }

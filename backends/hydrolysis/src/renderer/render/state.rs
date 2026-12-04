@@ -9,7 +9,7 @@ pub struct HydroState<E: crate::text::TextEngine> {
     /// with worker-thread layout measurement via `Arc`. See [`TextService`].
     pub(crate) text: Arc<TextService<E>>,
     pub(crate) text_scenes: crate::text::TextScenes,
-    pub(crate) measurement: MeasurementCaches<E>,
+    pub(crate) measurement: MeasurementCaches,
     /// Per-frame work counters for the fine-grained frame model; see
     /// [`crate::renderer::FrameWorkCounters`].
     pub(crate) counters: FrameWorkCounters,
@@ -20,11 +20,21 @@ pub struct HydroState<E: crate::text::TextEngine> {
     /// pass reads into it; outside a pass it stays `None` (a pass never
     /// nests: `RenderNode::layout` does not lay out a retained sub-view).
     pub(in crate::renderer) layout_dependencies: Option<LayoutDependencies<E>>,
+    /// Nesting depth of active [`RenderNode::layout_in`] calls; size reports
+    /// queued during layout flush once the outermost pass completes so watchers
+    /// never re-enter an in-flight layout or borrow active tree `RefCell`s.
+    pub(in crate::renderer) layout_depth: usize,
+    /// Committed placed sizes recorded by `WrapperEffect::ReportSize` during
+    /// the current layout pass, drained when `layout_depth` returns to zero.
+    pub(in crate::renderer) pending_size_reports:
+        Vec<(waterui_layout::ReportSize, waterui_core::layout::Size)>,
     /// Advances whenever the session's fonts gain faces after text was
     /// shaped — a web page's faces arriving after its first frame. Every text
     /// measurement reads it through [`Self::measuring_text`], so a cached
     /// layout that measured text is laid out again when a face arrives.
     pub(crate) font_revision: nami::Binding<u64>,
+    #[cfg(all(target_vendor = "apple", hydrolysis_cherenkov))]
+    pub(crate) sf_symbols: crate::widgets::visual::sf_symbol::SfSymbolCache,
 }
 
 impl<E: crate::text::TextEngine> HydroState<E> {
@@ -35,7 +45,11 @@ impl<E: crate::text::TextEngine> HydroState<E> {
             measurement: MeasurementCaches::default(),
             counters: FrameWorkCounters::default(),
             layout_dependencies: None,
+            layout_depth: 0,
+            pending_size_reports: Vec::new(),
             font_revision: nami::Binding::container(0),
+            #[cfg(all(target_vendor = "apple", hydrolysis_cherenkov))]
+            sf_symbols: crate::widgets::visual::sf_symbol::SfSymbolCache::new(),
         }
     }
 

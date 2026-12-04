@@ -3,29 +3,47 @@
 
 use super::*;
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_cherenkov)]
 use crate::animation::PerpetualAnimation;
-#[cfg(hydrolysis_gpu_painter)]
-use crate::platform::GpuSurfaceWindow;
+use crate::num_cast::f64_as_f32;
+#[cfg(hydrolysis_cherenkov)]
+use crate::platform::PaintedWindow;
+use crate::renderer::Next;
+use waterui_frame_rate::{DisplayCapabilities, FrameRate, combine, resolve};
 // Concrete `PresentationSurface` method calls — `WinitSurface::device_loss`
-// and `BrowserSurface::device_loss` in the `GpuSurfaceFrame` impls below —
+// and `BrowserSurface::device_loss` in the `PaintedFrame` impls below —
 // exist only on these cfgs; everywhere else the trait is reached through
 // `dyn SurfaceProvider`, which needs no import.
-#[cfg(any(
-    all(target_os = "macos", hydrolysis_winit),
-    all(target_arch = "wasm32", feature = "web")
-))]
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(all(target_arch = "wasm32", feature = "web"))]
+#[cfg(hydrolysis_cherenkov)]
 use crate::platform::PresentationSurface as _;
+#[cfg(hydrolysis_cpu_painter)]
+use crate::platform::{DEFAULT_HDR_CAPTURE_HEADROOM, HeadlessColorFormat};
+#[cfg(all(not(target_arch = "wasm32"), hydrolysis_gpu_painter))]
+use crate::platform::{SurfaceError, SurfaceProvider};
+#[cfg(all(not(target_arch = "wasm32"), hydrolysis_gpu_painter))]
+use crate::readback::{ReadbackError, readback_surface_texture_rgba16f};
 use crate::renderer::material::{BehindWindowLevel, Blending, WithinWindowLevel};
-#[cfg(any(target_os = "android", test))]
+#[cfg(hydrolysis_cpu_painter)]
+use crate::renderer::{FrameGeometry, working_color};
+use crate::text::TextEngine;
+#[cfg(hydrolysis_cherenkov)]
+use cherenkov::OutputAlpha;
+#[cfg(any(hydrolysis_frame_transaction, test))]
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use waterui::theme::color::Background;
-use waterui::window::ResolvedWindowBackground;
+use waterui_backend_core::window::{
+    ResolvedWindowBackground, Window, WindowParts, WindowState, WindowToolbar,
+};
+use waterui_controls::theme::color::Background;
+#[cfg(all(not(target_arch = "wasm32"), hydrolysis_gpu_painter))]
+use waterui_core::Error;
+use waterui_core::contract_violation;
 use waterui_graphics::{Color, color::WorkingColor};
+#[cfg(all(not(target_arch = "wasm32"), hydrolysis_gpu_painter))]
+use wgpu::{Texture, TextureFormat};
 
 /// The work scheduled for the next pump of a window.
 ///
@@ -56,7 +74,7 @@ impl FrameMode {
     /// animation tick, and every animation other than a perpetual one is
     /// counted separately by the renderer's own scheduled-work query, so when
     /// perpetual animation is ignored only `Refresh` remains pending.
-    #[cfg(all(not(target_arch = "wasm32"), hydrolysis_gpu_painter))]
+    #[cfg(all(not(target_arch = "wasm32"), hydrolysis_cherenkov))]
     pub(super) const fn is_pending_with(self, perpetual: PerpetualAnimation) -> bool {
         match perpetual {
             PerpetualAnimation::Counts => self.is_pending(),
@@ -67,19 +85,209 @@ impl FrameMode {
     /// Whether the scheduled frame exists to apply an unapplied semantic
     /// change. `Animate` is scheduled continuation work, not staleness.
     #[cfg(not(target_arch = "wasm32"))]
-    #[cfg(hydrolysis_gpu_painter)]
+    #[cfg(hydrolysis_cherenkov)]
     pub(super) const fn is_unapplied_change(self) -> bool {
         matches!(self, Self::Refresh)
     }
 }
 
+/// A window's content as a runner holds it: the content builder's type is
+/// erased behind the one call that builds the window's tree, so everything
+/// below the window dispatches statically.
+pub trait WindowRoot<E: crate::text::TextEngine> {
+    /// Builds the window's content, calls `built`, then builds the window's
+    /// tree from it into `renderer`, see
+    /// [`HydrolysisRenderer::capture_window_tree`].
+    fn capture_tree(
+        &self,
+        renderer: &mut HydrolysisRenderer<E>,
+        env: &Environment,
+        bounds: kurbo::Rect,
+        transform: kurbo::Affine,
+        hit_transform: kurbo::Affine,
+        built: &mut dyn FnMut(),
+    );
+
+    /// Builds the window's tree into `core` for its semantics only.
+    #[cfg(hydrolysis_cherenkov)]
+    fn capture_semantics(&self, core: &mut SemanticCore<E>, env: &Environment);
+}
+
+impl<E: crate::text::TextEngine, C: ViewBuilder> WindowRoot<E> for C {
+    fn capture_tree(
+        &self,
+        renderer: &mut HydrolysisRenderer<E>,
+        env: &Environment,
+        bounds: kurbo::Rect,
+        transform: kurbo::Affine,
+        hit_transform: kurbo::Affine,
+        built: &mut dyn FnMut(),
+    ) {
+        let content = self.build();
+        built();
+        renderer.capture_window_tree(content, env, bounds, transform, hit_transform);
+    }
+
+    #[cfg(hydrolysis_cherenkov)]
+    fn capture_semantics(&self, core: &mut SemanticCore<E>, env: &Environment) {
+        core.capture_window_semantics(self.build(), env);
+    }
+}
+
+/// A window as a runner holds it, see [`WindowRoot`].
+pub type RootWindow<E> = WindowParts<Box<dyn WindowRoot<E>>>;
+
+/// `window` as a runner holds it.
+pub fn root_window<E: TextEngine, C: ViewBuilder, T: WindowToolbar>(
+    window: Window<C, T>,
+    env: &Environment,
+) -> RootWindow<E> {
+    window.into_parts(env).map(
+        |content| Box::new(content) as Box<dyn WindowRoot<E>>,
+        |_| (),
+    )
+}
+
+pub type RootChannelConnector<E> = Box<dyn FnOnce(Rc<dyn Fn(RootWindow<E>)>)>;
+
+/// Collects an application's startup windows and runtime window channels as a
+/// runner holds them.
+pub struct RootWindows<E: crate::text::TextEngine> {
+    pub(crate) initial: Vec<RootWindow<E>>,
+    pub(crate) channels: Vec<RootChannelConnector<E>>,
+}
+
+impl<E: crate::text::TextEngine> RootWindows<E> {
+    /// `windows` as a runner holds them, in declaration order.
+    pub(crate) fn collect(windows: impl Windows, env: &Environment) -> Self {
+        let mut sink = RootWindowSink {
+            initial: Vec::with_capacity(windows.len()),
+            channels: Vec::new(),
+            env,
+        };
+        windows.for_each(&mut sink);
+        Self {
+            initial: sink.initial,
+            channels: sink.channels,
+        }
+    }
+
+    /// Connects every collected [`WindowChannel`](waterui_backend_core::window::WindowChannel)
+    /// to `opener`.
+    pub(crate) fn connect_channels(
+        channels: Vec<RootChannelConnector<E>>,
+        opener: &Rc<dyn Fn(RootWindow<E>)>,
+    ) {
+        for connect in channels {
+            connect(Rc::clone(opener));
+        }
+    }
+}
+
+enum ChannelTarget<E: crate::text::TextEngine> {
+    Pending(Vec<RootWindow<E>>),
+    Connected(Rc<dyn Fn(RootWindow<E>)>),
+}
+
+struct RootWindowSink<'a, E: TextEngine> {
+    initial: Vec<RootWindow<E>>,
+    channels: Vec<RootChannelConnector<E>>,
+    env: &'a Environment,
+}
+
+impl<E: TextEngine> WindowSink for RootWindowSink<'_, E> {
+    fn window<C: ViewBuilder, T: waterui_backend_core::window::WindowToolbar>(
+        &mut self,
+        window: Window<C, T>,
+    ) {
+        self.initial.push(root_window(window, self.env));
+    }
+
+    fn channel<C: ViewBuilder, T: waterui_backend_core::window::WindowToolbar>(
+        &mut self,
+        channel: waterui_backend_core::window::WindowChannel<C, T>,
+    ) {
+        let target = Rc::new(RefCell::new(ChannelTarget::Pending(Vec::new())));
+        let receiver_target = Rc::clone(&target);
+        let channel_env = self.env.clone();
+        let queued = channel.connect(move |window| {
+            let root = root_window(window, &channel_env);
+            let opener = match &mut *receiver_target.borrow_mut() {
+                ChannelTarget::Pending(pending) => {
+                    pending.push(root);
+                    return;
+                }
+                ChannelTarget::Connected(opener) => Rc::clone(opener),
+            };
+            opener(root);
+        });
+        self.initial.extend(
+            queued
+                .into_iter()
+                .map(|window| root_window(window, self.env)),
+        );
+        self.channels.push(Box::new(move |opener| {
+            let pending = match &mut *target.borrow_mut() {
+                ChannelTarget::Pending(pending) => core::mem::take(pending),
+                ChannelTarget::Connected(_) => Vec::new(),
+            };
+            *target.borrow_mut() = ChannelTarget::Connected(Rc::clone(&opener));
+            for window in pending {
+                opener(window);
+            }
+        }));
+    }
+}
+
+/// Partitions app-declared windows into initially open windows (`state != Closed`)
+/// and dormant secondary declarations (`state == Closed`), watching each dormant
+/// window's state so opening one on a single-window host reports `on_unsupported`.
+#[cfg_attr(
+    not(any(
+        target_os = "android",
+        target_os = "ios",
+        all(target_arch = "wasm32", feature = "web")
+    )),
+    expect(
+        dead_code,
+        reason = "used by the single-window runners (Android, iOS UIKit, and Web)"
+    )
+)]
+pub(super) fn split_open_and_watch_dormant<E: TextEngine>(
+    windows: Vec<RootWindow<E>>,
+    on_unsupported: impl Fn() + 'static,
+) -> (Vec<RootWindow<E>>, Vec<Retain>) {
+    let on_unsupported = Rc::new(on_unsupported);
+    let mut open = Vec::new();
+    let mut dormant_watches = Vec::new();
+    for window in windows {
+        if window.state().snapshot() == WindowState::Closed {
+            let on_unsupported = Rc::clone(&on_unsupported);
+            let guard = window.state().watch(move |ctx| {
+                if *ctx.value() != WindowState::Closed {
+                    on_unsupported();
+                }
+            });
+            dormant_watches.push(Retain::new(guard));
+        } else {
+            open.push(window);
+        }
+    }
+    (open, dormant_watches)
+}
+
 pub(super) struct RuntimeWindow<P: PlatformWindow, E: crate::text::TextEngine> {
-    pub(super) window: Window,
+    pub(super) window: Rc<RootWindow<E>>,
+    /// True while platform chrome callbacks publish state back into
+    /// `window.state`, suppressing echo into declared-window watchers.
+    pub(super) suppress_state_echo: Rc<Cell<bool>>,
     pub(super) platform: P,
     pub(super) renderer: HydrolysisRenderer<E>,
     pub(super) mode: FrameMode,
-    #[cfg(target_os = "android")]
-    pub(super) engine_next: crate::renderer::Next,
+    pub(super) engine_next: Next,
+    /// Earliest instant the next self-paced continuous frame should draw when
+    /// an active lower vote caps below the display's peak refresh rate.
+    pub(super) next_paced_due: Option<Instant>,
     /// The pump is parked: the host reports the window cannot be seen
     /// (minimized, occluded, backgrounded or surface-less). While parked no
     /// frame is produced and no wake is posted — armed work stays armed for
@@ -91,6 +299,8 @@ pub(super) struct RuntimeWindow<P: PlatformWindow, E: crate::text::TextEngine> {
     pub(super) presented_frames: u64,
     pub(super) pointer_position: Option<(f32, f32)>,
     pub(super) render_diagnostics: RenderDiagnostics,
+    #[cfg(all(target_os = "android", hydrolysis_gpu_painter))]
+    pub(super) pending_render_diagnostic: Option<(RenderPhaseSample, Instant)>,
     /// Last display refresh rate (Hz) observed from the platform, used to detect changes
     /// and re-derive the diagnostics frame budget. `None` until first observed.
     pub(super) refresh_rate_hz: Option<f64>,
@@ -125,51 +335,95 @@ pub(super) struct RuntimeWindow<P: PlatformWindow, E: crate::text::TextEngine> {
 // a compile-time painter boundary.
 impl<P: PlatformWindow, E: crate::text::TextEngine> RuntimeWindow<P, E> {
     pub(super) fn new(
-        window: Window,
+        window: impl Into<Rc<RootWindow<E>>>,
         platform: P,
-        renderer: HydrolysisRenderer<E>,
+        #[cfg_attr(
+            not(feature = "accessibility"),
+            expect(
+                unused_mut,
+                reason = "renderer is mutated only when attaching the accessibility announcement channel"
+            )
+        )]
+        mut renderer: HydrolysisRenderer<E>,
         render_diagnostics_config: RenderDiagnosticsConfig,
         env: &Environment,
     ) -> Self {
+        let window = window.into();
         // The window's host wake, installed before any subscription can
         // record a request: from here on, a `Binding::set` outside a frame
         // — an executor drain, a platform-view callback, an accessibility
         // action — fires it on the none→some edge and schedules the frame
         // the request needs, by construction.
-        renderer.install_host_wake(platform.frame_wake());
+        let frame_wake = platform.frame_wake();
+        renderer.install_host_wake(Rc::clone(&frame_wake));
+        #[cfg(feature = "accessibility")]
+        if let Some(channel) = env
+            .get::<crate::renderer::accessibility::AccessibilityAnnouncementChannel>()
+            .cloned()
+        {
+            channel.attach_wake(frame_wake);
+            renderer.set_accessibility_announcement_channel(channel);
+        }
         let declaration_watches = subscribe_window_declaration_signals(&window, env, &renderer);
         Self {
             window,
+            suppress_state_echo: Rc::new(Cell::new(false)),
             platform,
             renderer,
             mode: FrameMode::Refresh,
-            #[cfg(target_os = "android")]
-            engine_next: crate::renderer::Next::Idle,
+            engine_next: Next::Idle,
+            next_paced_due: None,
             hidden: false,
             presented_frames: 0,
             pointer_position: None,
             render_diagnostics: RenderDiagnostics::new(render_diagnostics_config),
+            #[cfg(all(target_os = "android", hydrolysis_gpu_painter))]
+            pending_render_diagnostic: None,
             refresh_rate_hz: None,
             applied_size_limits: None,
             _declaration_watches: declaration_watches,
         }
     }
+
+    #[cfg(any(
+        hydrolysis_desktop_host,
+        all(test, not(target_arch = "wasm32"), hydrolysis_cherenkov)
+    ))]
+    pub(super) fn set_suppress_state_echo(&mut self, suppress_state_echo: Rc<Cell<bool>>) {
+        self.suppress_state_echo = suppress_state_echo;
+    }
+
+    /// Writes a platform-driven window state transition (miniaturize, zoom,
+    /// fullscreen) back into `Window::state` without echoing it to the
+    /// declared-window state watcher.
+    #[cfg(any(hydrolysis_appkit, hydrolysis_win32))]
+    pub(super) fn write_window_state_from_platform(
+        &self,
+        target: waterui_backend_core::window::WindowState,
+    ) {
+        if self.window.state().snapshot() == target {
+            return;
+        }
+        self.suppress_state_echo.set(true);
+        self.window.state().set(target);
+        self.suppress_state_echo.set(false);
+    }
 }
 
-#[cfg(hydrolysis_gpu_painter)]
-impl<P: GpuSurfaceWindow> RuntimeWindow<P, crate::text::ParleyEngine> {
-    /// The GPU painter's window: the shared construction plus the surface
+#[cfg(hydrolysis_cherenkov)]
+impl<P: PaintedWindow> RuntimeWindow<P, crate::text::ParleyEngine> {
+    /// A Cherenkov painter's window: the shared construction plus the host
     /// redraw handle, installed before the window's first frame.
-    pub(super) fn new_gpu(
-        window: Window,
+    pub(super) fn new_painted(
+        window: impl Into<Rc<RootWindow<crate::text::ParleyEngine>>>,
         platform: P,
         renderer: HydrolysisRenderer<crate::text::ParleyEngine>,
         config: RenderDiagnosticsConfig,
         env: &Environment,
     ) -> Self {
         let mut runtime = Self::new(window, platform, renderer, config, env);
-        if let Some(handle) = runtime.platform.gpu_surface_redraw_handle() {
-            runtime.renderer.set_host_redraw_handle(handle.into());
+        if let Some(handle) = runtime.platform.host_redraw_handle() {
+            runtime.renderer.set_host_redraw_handle(handle);
         }
         runtime
     }
@@ -249,12 +503,45 @@ impl<P: PlatformWindow, E: crate::text::TextEngine> RuntimeWindow<P, E> {
             self.platform.request_redraw();
         }
     }
+
+    /// Returns the window's effective refresh-rate vote, or `None` when
+    /// hidden or idle.
+    pub(super) fn effective_frame_rate_vote(&self) -> Option<FrameRate> {
+        if self.hidden {
+            return None;
+        }
+        let engine = match self.engine_next {
+            Next::At { rate, .. } => Some(rate),
+            Next::Idle => None,
+        };
+        combine(self.renderer.frame_rate_vote(), engine)
+    }
+}
+
+/// Returns the self-pacing interval when `vote` resolves meaningfully below
+/// the display's peak refresh rate on hosts that do not enforce lower caps in
+/// their compositor (Windows, Wayland, X11, and Web).
+pub(super) fn self_pace_interval(vote: Option<FrameRate>, peak_hz: f32) -> Option<Duration> {
+    let vote = vote?;
+    let display = DisplayCapabilities::continuous(peak_hz);
+    let resolved = resolve(vote, display);
+    (resolved + 0.5 < display.peak()).then(|| vote.interval(display))
+}
+
+/// Whether the Windows DWM compositor clock should be boosted for `vote` on a
+/// display whose peak rate is `peak_hz`.
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn should_boost_windows_clock(vote: Option<FrameRate>, peak_hz: f32) -> bool {
+    let Some(vote) = vote else {
+        return false;
+    };
+    vote.clamped(peak_hz.max(60.0)).preferred() > 60.5
 }
 
 /// Android's frame transaction and the gate shared with its installed wake.
 /// Requests made during a transaction join its continuation; occluded requests
 /// wait for the restore frame. Winit and web retain their own scheduling rules.
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(hydrolysis_frame_transaction, test))]
 #[derive(Debug, Default)]
 pub(super) struct FrameTransaction {
     open: Cell<bool>,
@@ -263,8 +550,20 @@ pub(super) struct FrameTransaction {
     wake_gate: Arc<AtomicBool>,
 }
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(hydrolysis_frame_transaction, test))]
 impl FrameTransaction {
+    /// A running engine animation consumes the host's display callback. Its
+    /// requested rate is applied to the surface; comparing ideal frame periods
+    /// with actual vsync timestamps can skip a refresh. Only timer wakes need
+    /// the absolute deadline gate.
+    pub(super) fn engine_frame_due(
+        next: &crate::renderer::Next,
+        now: Instant,
+        presentation: Option<Instant>,
+    ) -> bool {
+        matches!(next, crate::renderer::Next::At { time, .. } if presentation.is_some() || *time <= now)
+    }
+
     /// Wraps the host's frame post in the gate: the returned wake posts only
     /// while no transaction is open and the window is not occluded.
     pub(super) fn frame_wake(&self, post: Rc<dyn Fn()>) -> Rc<dyn Fn()> {
@@ -312,8 +611,8 @@ impl FrameTransaction {
     /// continuation instead) and while the window is occluded (it stays
     /// armed for the restore frame).
     #[cfg_attr(
-        not(target_os = "android"),
-        allow(dead_code, reason = "read by the Android host's request_redraw")
+        not(hydrolysis_frame_transaction),
+        allow(dead_code, reason = "read by a transaction host's request_redraw")
     )]
     pub(super) fn may_post(&self) -> bool {
         self.wake_gate.load(Ordering::Relaxed)
@@ -351,7 +650,7 @@ impl FrameTransaction {
 }
 
 /// Work still pending when Android closes its frame transaction.
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(hydrolysis_frame_transaction, test))]
 #[derive(Clone, Copy)]
 pub(super) struct FrameDemand {
     pub(super) mode: FrameMode,
@@ -362,9 +661,295 @@ pub(super) struct FrameDemand {
 /// A request raised after the pump drained the flags fired no wake while the
 /// transaction was open, so it must count toward continuation. Hidden work waits
 /// for the restore frame instead.
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(hydrolysis_frame_transaction, test))]
 const fn wants_next_frame(hidden: bool, demand: FrameDemand) -> bool {
     !hidden && (demand.mode.is_pending() || demand.redraw_pending || demand.signals_pending)
+}
+
+/// The host-specific steps of [`run_frame_transaction`]: everything a
+/// windowed host owns around the shared sequence — its executor, its render
+/// call, the publishes (accessibility, editing, platform views) and its
+/// readiness reporting. The sequence itself lives once, in
+/// [`run_frame_transaction`], so hosts cannot drift apart.
+#[cfg(hydrolysis_frame_transaction)]
+pub(super) trait FrameHost {
+    /// The host's platform window.
+    type Platform: PlatformWindow;
+    /// The host's text engine.
+    type Engine: crate::text::TextEngine;
+
+    /// The window's runtime and the process environment it runs in.
+    fn parts(
+        &mut self,
+    ) -> (
+        &mut RuntimeWindow<Self::Platform, Self::Engine>,
+        &Environment,
+    );
+
+    /// The window's frame transaction.
+    fn frame_transaction(&self) -> &FrameTransaction;
+
+    /// Runs every local task and post queued on the host's UI-thread
+    /// executor.
+    fn drain_executor(&self);
+
+    /// Work the host pulls in before this frame's input is dispatched; the
+    /// frame reads this frame's answer.
+    fn before_input(&mut self) {}
+
+    /// Whether this frame's input may be dispatched. Startup input must
+    /// target the first presented tree, not the empty renderer that exists
+    /// while a painter whose frames complete asynchronously has not yet
+    /// presented one.
+    fn input_ready(&self) -> bool {
+        true
+    }
+
+    /// Dispatches this frame's queued platform input events, returning whether
+    /// the window's content asked to close. Desktop hosts override this to
+    /// supply the window's live screen origin for popup positioning.
+    fn dispatch_input(&mut self) -> bool {
+        let (runtime, env) = self.parts();
+        handle_input_events(runtime, env)
+    }
+
+    /// Collects the completion of a frame the painter submitted earlier, for
+    /// a painter whose frames complete asynchronously.
+    fn poll_submitted_frame(&mut self) {}
+
+    /// Whether a submitted frame's completion is still outstanding: no new
+    /// frame renders and no continuation is owed until it lands, since its
+    /// completion wakes the host itself.
+    fn frame_in_flight(&self) -> bool {
+        false
+    }
+
+    /// Whether the window's rendering ended for good: it draws nothing
+    /// again, so it owes no frame whatever work is armed.
+    fn rendering_ended(&self) -> bool {
+        false
+    }
+
+    /// Whether the window's content asked the host to close.
+    fn should_close(&self) -> bool;
+
+    /// Whether the host has something to present into.
+    fn presentation_attached(&self) -> bool;
+
+    /// Scene changes queued for the host's painter that no wake was posted
+    /// for; the transaction counts them into its continuation.
+    fn has_pending_scene_changes(&self) -> bool {
+        false
+    }
+
+    /// Consumes the host's latched redraw request.
+    fn take_redraw_pending(platform: &Self::Platform) -> bool;
+
+    /// The redraw request latched when the transaction closes. A frame in
+    /// flight leaves the latch armed for the frame its completion wakes, so
+    /// such a host reads it without consuming it.
+    fn closing_redraw_pending(&mut self) -> bool {
+        Self::take_redraw_pending(&self.parts().0.platform)
+    }
+
+    /// Renders the frame through the host's painter, draining local tasks
+    /// between its phases, and reports whether it was presented.
+    fn render(&mut self) -> bool;
+
+    /// Follows a frame that rendered, with whether it was presented.
+    fn after_render(&mut self, presented: bool);
+
+    /// Tells the host the window's content asked it to close.
+    fn notify_close(&mut self);
+
+    /// Publishes what the frame changed to the platform: accessibility,
+    /// platform views, text-input state. `flushed` is whether this
+    /// transaction rendered.
+    fn publish(&mut self, flushed: bool);
+
+    /// Follows the closed transaction with whether work is still pending:
+    /// another frame is owed or a submitted frame is in flight.
+    fn finished(&mut self, pending: bool);
+}
+
+/// What one frame transaction leaves for the host's scheduler.
+#[cfg(hydrolysis_frame_transaction)]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FrameOutcome {
+    /// Another frame is owed: animations, a pending refresh, or a redraw
+    /// request raised inside the transaction. False means the window goes
+    /// fully idle, with no callbacks and no CPU or GPU work.
+    pub(super) wants_next_frame: bool,
+    /// When the next gesture or engine deadline falls, if any: the host
+    /// schedules a fallback frame then in case no other wake fires first.
+    pub(super) deadline: Option<Instant>,
+    /// The window's content asked to close.
+    pub(super) should_close: bool,
+    /// Active refresh-rate vote for this window, or `None` when idle or hidden.
+    pub(super) frame_rate_vote: Option<FrameRate>,
+}
+
+/// The one coordinated frame transaction every windowed host shares.
+/// Executor wakes and input dispatch run against the last presented
+/// geometry; the pump renders only when the engine's `Next` says there is
+/// work, and the outcome tells the host whether another frame is owed.
+///
+/// `presentation` is when the platform reports this frame will reach the
+/// display, for a platform that reports one.
+#[cfg(hydrolysis_frame_transaction)]
+pub(super) fn run_frame_transaction<H: FrameHost>(
+    host: &mut H,
+    presentation: Option<Instant>,
+) -> FrameOutcome {
+    #[cfg(all(target_os = "android", not(hydrolysis_hwui)))]
+    host.parts()
+        .0
+        .renderer
+        .set_presentation_target(presentation);
+    // Tasks and input callbacks can start animations. Publish this frame's
+    // time before either runs so idle time is not charged to a new track.
+    let now = Instant::now();
+    host.parts().0.renderer.set_frame_instant(now);
+    // The transaction is open: a frame request recorded from now on
+    // fires no wake — its scheduling is counted into `wants_next_frame`
+    // below instead of posting into a frame already running.
+    host.frame_transaction().begin();
+    host.drain_executor();
+    host.before_input();
+    let should_close = (host.input_ready() && host.dispatch_input()) || host.should_close();
+    host.poll_submitted_frame();
+    let mut deadline = {
+        let (runtime, env) = host.parts();
+        let deadline = advance_runtime(runtime, env, now);
+        if FrameTransaction::engine_frame_due(&runtime.engine_next, now, presentation)
+            && !runtime.is_hidden()
+        {
+            runtime.platform.request_redraw();
+        }
+        deadline
+    };
+    render_and_publish_frame(
+        host,
+        #[cfg(all(target_os = "android", hydrolysis_hwui, feature = "frame-profile"))]
+        now,
+        should_close,
+    );
+
+    // The redraw latch now holds only requests raised after this
+    // frame's render — an animation asking for its next frame; the
+    // requests before it were drained into the render demand above and
+    // served. A hidden session reports no continuation either way: the
+    // armed mode stays armed for the restore frame, but the scheduler
+    // must not keep posting wakes into a parked pump.
+    let frame_in_flight = host.frame_in_flight();
+    let redraw_pending = host.closing_redraw_pending();
+    // The signals' pending count covers a frame request raised inside
+    // this transaction after the pump drained the flags: its wake was
+    // suppressed by the gate, so this is its only path to the frame it
+    // needs. One raised while hidden stays armed for the restore frame.
+    let (occluded, demand, engine_next, hidden) = {
+        let runtime = host.parts().0;
+        (
+            runtime.platform.is_occluded(),
+            FrameDemand {
+                mode: runtime.mode,
+                redraw_pending,
+                signals_pending: runtime.renderer.has_pending_frame_request(),
+            },
+            runtime.engine_next.clone(),
+            runtime.is_hidden(),
+        )
+    };
+    // A window whose rendering ended draws nothing again, and a frame in
+    // flight wakes the host on its completion: neither owes a frame.
+    let wants_next_frame = host.frame_transaction().finish(occluded, demand)
+        && !host.rendering_ended()
+        && !frame_in_flight;
+    host.finished(wants_next_frame || frame_in_flight);
+    // A deadline already elapsed wakes the frame once: its tick then
+    // runs at or after the deadline, which is when the recognizer that
+    // armed it clears itself.
+    if !hidden
+        && !frame_in_flight
+        && let Next::At { time, .. } = engine_next
+    {
+        deadline = Some(deadline.map_or(time, |other| other.min(time)));
+    }
+    let frame_rate_vote = host.parts().0.effective_frame_rate_vote();
+    host.parts().0.platform.set_frame_rate_vote(frame_rate_vote);
+    FrameOutcome {
+        wants_next_frame,
+        deadline,
+        should_close,
+        frame_rate_vote,
+    }
+}
+
+/// Renders the frame when ready, delivers any close signal, publishes the
+/// frame, and logs stage timings when HWUI frame profiling is enabled.
+#[cfg(hydrolysis_frame_transaction)]
+fn render_and_publish_frame<H: FrameHost>(
+    host: &mut H,
+    #[cfg(all(target_os = "android", hydrolysis_hwui, feature = "frame-profile"))] now: Instant,
+    should_close: bool,
+) {
+    let mut flushed = false;
+    #[cfg(all(target_os = "android", hydrolysis_hwui, feature = "frame-profile"))]
+    let mut render_started = now;
+    #[cfg(all(target_os = "android", hydrolysis_hwui, feature = "frame-profile"))]
+    let mut render_time = Duration::ZERO;
+    if !host.rendering_ended() && !host.frame_in_flight() {
+        let surface_attached = host.presentation_attached();
+        // A redraw request raised before this frame renders is served by
+        // that render — it drains into the render demand here, so only a
+        // request raised from this point on, an animation asking for its
+        // next frame, still counts toward the transaction's continuation.
+        if host.has_pending_scene_changes() {
+            // Queued scene changes the host's callback posted no wake for —
+            // the transaction counts them into its continuation; no frame
+            // post runs inside the open transaction.
+            host.parts().0.platform.request_redraw();
+        }
+        if FrameTransaction::take_render_request(
+            host.parts().0,
+            surface_attached,
+            H::take_redraw_pending,
+        ) {
+            #[cfg(all(target_os = "android", hydrolysis_hwui, feature = "frame-profile"))]
+            {
+                render_started = Instant::now();
+            }
+            let presented = host.render();
+            #[cfg(all(target_os = "android", hydrolysis_hwui, feature = "frame-profile"))]
+            {
+                render_time = render_started.elapsed();
+            }
+            flushed = true;
+            host.after_render(presented);
+        }
+    }
+    if should_close {
+        host.notify_close();
+    }
+    #[cfg(all(target_os = "android", hydrolysis_hwui, feature = "frame-profile"))]
+    let publication_started = Instant::now();
+    host.publish(flushed);
+    #[cfg(all(target_os = "android", hydrolysis_hwui, feature = "frame-profile"))]
+    if flushed {
+        let publication_time = publication_started.elapsed();
+        let stages = host.parts().0.renderer.take_frame_stage_times();
+        tracing::info!(
+            target: "hydrolysis::frame_profile",
+            total_ms = now.elapsed().as_secs_f64() * 1000.0,
+            input_ms = render_started.duration_since(now).as_secs_f64() * 1000.0,
+            render_ms = render_time.as_secs_f64() * 1000.0,
+            publication_ms = publication_time.as_secs_f64() * 1000.0,
+            update_ms = stages.update().as_secs_f64() * 1000.0,
+            layout_ms = stages.layout().as_secs_f64() * 1000.0,
+            encode_ms = stages.encode().as_secs_f64() * 1000.0,
+            "hwui stages"
+        );
+    }
 }
 
 /// Whether a frame transaction may report the pump's "first frame presented;
@@ -402,13 +987,11 @@ pub(super) fn apply_window_size_limits<P: PlatformWindow, E: crate::text::TextEn
     }
     let explicit_min = runtime
         .window
-        .min_size
-        .as_ref()
+        .min_size()
         .map(|signal| validated_min_size(signal.snapshot()));
     let explicit_max = runtime
         .window
-        .max_size
-        .as_ref()
+        .max_size()
         .map(|signal| validated_max_size(signal.snapshot()));
     let min = match explicit_min {
         Some(min) => Some(min),
@@ -426,13 +1009,13 @@ pub(super) fn apply_window_size_limits<P: PlatformWindow, E: crate::text::TextEn
     let moved = axes_whose_limits_changed(runtime.applied_size_limits.replace(limits), limits);
     runtime.platform.set_size_limits(min, max);
     if moved != (false, false) {
-        let frame = crate::platform::validated_window_frame(runtime.window.frame.snapshot());
+        let frame = crate::platform::validated_window_frame(runtime.window.frame().snapshot());
         let size = *frame.size();
         let clamped = clamp_window_size(size, min, max, moved);
         if clamped != size {
             runtime
                 .window
-                .frame
+                .frame()
                 .set(waterui_core::layout::Rect::new(frame.origin(), clamped));
         }
     }
@@ -466,29 +1049,39 @@ pub(super) fn axes_whose_limits_changed(
     )
 }
 
-/// Asserts an app-pinned `Window::min_size` is finite on both axes — a NaN
-/// or infinite minimum is a programming error, not a bound to repair.
+/// Checks an app-pinned `Window::min_size` is finite on both axes — a NaN
+/// or infinite minimum is a contract violation by the app, not a bound to
+/// repair: the axis then has no minimum (`0`).
 fn validated_min_size(size: waterui_core::layout::Size) -> waterui_core::layout::Size {
-    for (axis, value) in [("width", size.width), ("height", size.height)] {
-        assert!(
-            value.is_finite(),
-            "hydrolysis runner: Window::min_size.{axis} must be finite, got {value}"
-        );
-    }
-    size
+    let finite = |axis: &str, value: f32| {
+        if value.is_finite() {
+            value
+        } else {
+            contract_violation!(
+                "hydrolysis runner: Window::min_size.{axis} must be finite, got {value}; the axis has no minimum"
+            );
+            0.0
+        }
+    };
+    waterui_core::layout::Size::new(finite("width", size.width), finite("height", size.height))
 }
 
-/// Asserts an app-pinned `Window::max_size` component is finite or `+∞` —
+/// Checks an app-pinned `Window::max_size` component is finite or `+∞` —
 /// the explicit per-axis "unbounded" an app writes to leave one side open.
-/// Any other non-finite value is a programming error.
+/// Any other non-finite value is a contract violation by the app: the axis
+/// is then unbounded.
 fn validated_max_size(size: waterui_core::layout::Size) -> waterui_core::layout::Size {
-    for (axis, value) in [("width", size.width), ("height", size.height)] {
-        assert!(
-            value.is_finite() || value == f32::INFINITY,
-            "hydrolysis runner: Window::max_size.{axis} must be finite or +inf for an unbounded axis, got {value}"
-        );
-    }
-    size
+    let bounded = |axis: &str, value: f32| {
+        if value.is_finite() || value == f32::INFINITY {
+            value
+        } else {
+            contract_violation!(
+                "hydrolysis runner: Window::max_size.{axis} must be finite or +inf for an unbounded axis, got {value}; the axis is unbounded"
+            );
+            f32::INFINITY
+        }
+    };
+    waterui_core::layout::Size::new(bounded("width", size.width), bounded("height", size.height))
 }
 
 /// Clamps a window size into the new limits, axis by axis — but only on
@@ -545,7 +1138,7 @@ pub(super) const fn schedule_animation_update<P: PlatformWindow, E: crate::text:
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 /// A captured headless frame: raw pixels, the alpha convention the
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_cherenkov)]
 /// producing surface reports, plus dimensions.
 #[non_exhaustive]
 pub struct HeadlessSnapshot {
@@ -558,12 +1151,12 @@ pub struct HeadlessSnapshot {
     rgba8: Vec<u8>,
     /// The alpha convention the producing surface presented with — the
     /// convention `rgba8` reads, not a comment's claim about it.
-    output_alpha: cherenkov_gpu::interop::OutputAlpha,
+    output_alpha: cherenkov::OutputAlpha,
 }
 
 // The accessors are the public surface `runner` re-exports off wasm32; the
 // browser runner only builds and drops a snapshot.
-#[cfg(all(not(target_arch = "wasm32"), hydrolysis_gpu_painter))]
+#[cfg(all(not(target_arch = "wasm32"), hydrolysis_cherenkov))]
 impl HeadlessSnapshot {
     /// Snapshot width in pixels.
     #[must_use]
@@ -592,26 +1185,195 @@ impl HeadlessSnapshot {
     /// The alpha convention the producing surface presented with — the
     /// convention `rgba8` reads, not a comment's claim about it.
     #[must_use]
-    pub const fn output_alpha(&self) -> cherenkov_gpu::interop::OutputAlpha {
+    pub const fn output_alpha(&self) -> cherenkov::OutputAlpha {
         self.output_alpha
     }
 
     /// Takes the value apart into its fields, in declaration order.
     #[must_use]
-    pub fn into_parts(self) -> (u32, u32, Vec<u8>, cherenkov_gpu::interop::OutputAlpha) {
+    pub fn into_parts(self) -> (u32, u32, Vec<u8>, OutputAlpha) {
         (self.width, self.height, self.rgba8, self.output_alpha)
     }
 }
 
+/// A captured extended dynamic range headless frame: unclamped linear Display
+/// P3 `f32` RGBA pixels, headroom ceiling, alpha convention, and dimensions.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg(hydrolysis_cherenkov)]
+#[non_exhaustive]
+pub struct HeadlessHdrSnapshot {
+    /// Snapshot width in pixels.
+    width: u32,
+    /// Snapshot height in pixels.
+    height: u32,
+    /// Raw linear Display P3 `f32` RGBA pixel data, `width * height * 4` floats,
+    /// top-left origin, in the alpha convention [`Self::output_alpha`] reports.
+    rgba_f32: Vec<f32>,
+    /// Capture headroom ceiling (`>= 1.0`) configured on the surface.
+    headroom: f32,
+    /// The alpha convention the producing surface presented with.
+    output_alpha: OutputAlpha,
+}
+
+#[cfg(all(not(target_arch = "wasm32"), hydrolysis_cherenkov))]
+impl HeadlessHdrSnapshot {
+    /// Snapshot width in pixels.
+    #[must_use]
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Snapshot height in pixels.
+    #[must_use]
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Raw extended linear Display P3 `f32` RGBA pixels (`width * height * 4` floats).
+    #[must_use]
+    pub const fn rgba_f32(&self) -> &[f32] {
+        self.rgba_f32.as_slice()
+    }
+
+    /// Mutable extended linear Display P3 `f32` RGBA pixels, for compositing into.
+    pub const fn rgba_f32_mut(&mut self) -> &mut [f32] {
+        self.rgba_f32.as_mut_slice()
+    }
+
+    /// Capture headroom ceiling (`>= 1.0`) configured on the surface.
+    #[must_use]
+    pub const fn headroom(&self) -> f32 {
+        self.headroom
+    }
+
+    /// The alpha convention the producing surface presented with.
+    #[must_use]
+    pub const fn output_alpha(&self) -> OutputAlpha {
+        self.output_alpha
+    }
+
+    /// Takes the value apart into `(width, height, rgba_f32, headroom, output_alpha)`.
+    #[must_use]
+    pub fn into_parts(self) -> (u32, u32, Vec<f32>, f32, OutputAlpha) {
+        (
+            self.width,
+            self.height,
+            self.rgba_f32,
+            self.headroom,
+            self.output_alpha,
+        )
+    }
+}
+
+/// Captured headless pixels produced by one window render pass: SDR RGBA8 or
+/// HDR extended linear Display P3 `f32` RGBA.
 #[derive(Debug)]
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_cherenkov)]
+#[cfg_attr(
+    target_arch = "wasm32",
+    expect(
+        dead_code,
+        reason = "browser surfaces never read back headless snapshots"
+    )
+)]
+pub(super) enum CapturedSnapshot {
+    Sdr(HeadlessSnapshot),
+    Hdr(HeadlessHdrSnapshot),
+}
+
+#[cfg(all(test, not(target_arch = "wasm32"), hydrolysis_cherenkov))]
+impl CapturedSnapshot {
+    pub(super) fn into_sdr(self) -> Option<HeadlessSnapshot> {
+        match self {
+            Self::Sdr(snapshot) => Some(snapshot),
+            Self::Hdr(_) => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+#[cfg(hydrolysis_cherenkov)]
 pub(super) struct RenderWindowResult {
     pub(super) rebuilt: bool,
-    pub(super) snapshot: Option<HeadlessSnapshot>,
+    pub(super) snapshot: Option<CapturedSnapshot>,
     pub(super) profile: FrameProfile,
     /// The frame's CPU/GPU stage split under `frame-profile`.
     #[cfg(feature = "frame-profile")]
     pub(super) stages: crate::renderer::FrameStageTimes,
+    /// The terminal failure that ended the window's rendering: the surface
+    /// cannot render again, and the pump asked for no further frame.
+    pub(super) failed: Option<crate::renderer::FrameError>,
+}
+
+/// What became of one frame a live window's pump ran.
+#[derive(Debug)]
+#[cfg(hydrolysis_cherenkov)]
+pub(super) enum WindowFrame {
+    /// The frame reached the surface.
+    Presented,
+    /// No frame reached the surface: the window is hidden, or a transient
+    /// surface failure skipped it and the pump asked for another.
+    Skipped,
+    /// The surface can never render again: the pump asked for no further
+    /// frame, and the runner ends the window.
+    Failed(crate::renderer::FrameError),
+}
+
+// The runners that track their first presented frame — the browser page and
+// the frame-transaction hosts — and the pump tests read it.
+#[cfg(any(
+    test,
+    hydrolysis_frame_transaction,
+    all(target_arch = "wasm32", feature = "web")
+))]
+#[cfg(hydrolysis_cherenkov)]
+impl WindowFrame {
+    /// Whether the frame reached the surface.
+    #[must_use]
+    pub(super) const fn presented(&self) -> bool {
+        matches!(self, Self::Presented)
+    }
+}
+
+/// Why a window's frame did not reach its surface.
+#[derive(Debug)]
+#[cfg(hydrolysis_cherenkov)]
+pub enum FrameFailure {
+    /// Transient: the frame is skipped and the pump asks for another.
+    Skipped(crate::platform::SurfaceError),
+    /// Terminal: the surface cannot render again, and no further frame is
+    /// asked for.
+    Failed(crate::renderer::FrameError),
+}
+
+#[cfg(hydrolysis_cherenkov)]
+impl From<crate::platform::SurfaceError> for FrameFailure {
+    fn from(error: crate::platform::SurfaceError) -> Self {
+        Self::Skipped(error)
+    }
+}
+
+#[cfg(hydrolysis_gpu_painter)]
+impl From<crate::platform::DeviceLostError> for FrameFailure {
+    fn from(error: crate::platform::DeviceLostError) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
+#[cfg(hydrolysis_cherenkov)]
+impl From<crate::renderer::FrameError> for FrameFailure {
+    /// A terminal frame error ends the surface; a render failure skips the
+    /// frame and reports the surface lost, so the next frame retries — a
+    /// lost device recovers there.
+    fn from(error: crate::renderer::FrameError) -> Self {
+        if error.is_terminal() {
+            return Self::Failed(error);
+        }
+        tracing::error!(
+            "hydrolysis renderer: engine render failed: {error:#}; the frame is skipped and the surface reports lost"
+        );
+        Self::Skipped(crate::platform::SurfaceError::Lost)
+    }
 }
 
 /// Phase timing for one Hydrolysis frame.
@@ -744,7 +1506,7 @@ pub struct FrameCounters {
     scene_layers: u32,
     /// Number of recorded scene segment layers submitted for this frame.
     scene_segment_layers: u32,
-    /// Number of mounted `GpuContentView` layers submitted for this frame.
+    /// Number of mounted `GpuView` layers submitted for this frame.
     gpu_content_layers: u32,
     /// Number of clip scopes pushed while building this frame.
     clip_layers: u32,
@@ -802,7 +1564,7 @@ impl FrameCounters {
         self.scene_segment_layers
     }
 
-    /// Number of mounted `GpuContentView` layers submitted for this frame.
+    /// Number of mounted `GpuView` layers submitted for this frame.
     #[must_use]
     pub const fn gpu_content_layers(&self) -> u32 {
         self.gpu_content_layers
@@ -931,7 +1693,7 @@ impl FrameProfile {
 }
 
 impl FrameProfile {
-    #[cfg(hydrolysis_gpu_painter)]
+    #[cfg(hydrolysis_cherenkov)]
     pub(super) const fn with_total(mut self, total: Duration) -> Self {
         self.total = total;
         self
@@ -953,11 +1715,18 @@ pub(super) fn schedule_redraw_or_refresh<P: PlatformWindow, E: crate::text::Text
     runtime.renderer.frame_work_counters_mut().host_wakeups += 1;
 }
 
+/// The logical bounds of a `width` x `height` pixel surface. A platform that
+/// reports a scale factor that is not finite and positive violates the host
+/// contract: the report is logged and the surface is taken at scale `1`.
 pub(super) fn create_bounds(width: u32, height: u32, scale_factor: f64) -> kurbo::Rect {
-    assert!(
-        scale_factor.is_finite() && scale_factor > 0.0,
-        "hydrolysis runner: invalid scale factor {scale_factor}"
-    );
+    let scale_factor = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        contract_violation!(
+            "hydrolysis runner: invalid scale factor {scale_factor}; the surface is taken at scale 1"
+        );
+        1.0
+    };
     kurbo::Rect::new(
         0.0,
         0.0,
@@ -974,7 +1743,7 @@ pub(super) struct SurfaceBackground(ResolvedWindowBackground);
 
 impl SurfaceBackground {
     /// `window`'s background as it resolves now.
-    pub(super) fn of(window: &Window, env: &Environment) -> Self {
+    pub(super) fn of<C, T>(window: &WindowParts<C, T>, env: &Environment) -> Self {
         Self(window.resolved_background(env).snapshot())
     }
 
@@ -1037,7 +1806,7 @@ impl SurfaceBackground {
             ResolvedWindowBackground::Material(material) => match Blending::of(material) {
                 Blending::WithinWindow(_) => srgb(Color::new(Background).resolve(env).snapshot()),
                 Blending::BehindWindow(level) => level
-                    .tint(waterui::theme::current_color_scheme(env).snapshot())
+                    .tint(waterui_controls::theme::current_color_scheme(env).snapshot())
                     .srgb(),
             },
         }
@@ -1051,8 +1820,8 @@ impl SurfaceBackground {
 /// renderer the within-window material the root mounts over, and returns the
 /// clear colour. This is the one place the background reaches the
 /// presentation path.
-#[cfg(hydrolysis_gpu_painter)]
-pub(super) fn apply_window_background<P: GpuSurfaceWindow, E: crate::text::TextEngine>(
+#[cfg(hydrolysis_cherenkov)]
+pub(super) fn apply_window_background<P: PaintedWindow, E: crate::text::TextEngine>(
     runtime: &mut RuntimeWindow<P, E>,
     env: &Environment,
 ) -> peniko::Color {
@@ -1063,31 +1832,32 @@ pub(super) fn apply_window_background<P: GpuSurfaceWindow, E: crate::text::TextE
     background.clear(env)
 }
 
-#[cfg(hydrolysis_winit)]
-pub fn window_requires_transparency(window: &Window, env: &Environment) -> bool {
+#[cfg(hydrolysis_desktop_host)]
+pub fn window_requires_transparency<C, T>(window: &WindowParts<C, T>, env: &Environment) -> bool {
     SurfaceBackground::of(window, env).transparent()
 }
 
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_cherenkov)]
 crate::engine::cfg_async_fn! {
-    /// Runs one frame and reports whether it was presented to the surface — an
-    /// idle frame, or one whose surface had to be reconfigured, is not. The
-    /// frame renders through the window's presentation kind
-    /// ([`GpuSurfaceFrame`]).
+    /// Runs one frame and reports what became of it: presented to the
+    /// surface, skipped — an idle frame, or one whose surface had to be
+    /// reconfigured — or failed for good, when the surface cannot render
+    /// again. The frame renders through the window's presentation kind
+    /// ([`PaintedFrame`]).
     ///
     /// Async on wasm32, where the engine render inside awaits the browser device.
     #[cfg(not(hydrolysis_hwui))]
-    pub(super) fn render_window<P: GpuSurfaceWindow>(
+    pub(super) fn render_window<P: PaintedWindow>(
         runtime: &mut RuntimeWindow<P, crate::text::ParleyEngine>,
         env: &Environment,
         drain_local_tasks: &mut dyn FnMut() -> bool,
-    ) -> bool {
+    ) -> WindowFrame {
 
     // A hidden window produces no frame: nothing is encoded, submitted or
     // presented, and a redraw already in flight when it hid is stale —
     // dropped here rather than rendered.
     if runtime.hidden {
-        return false;
+        return WindowFrame::Skipped;
     }
 
     let result = crate::engine::engine_await!(render_window_pumped(
@@ -1096,7 +1866,7 @@ crate::engine::cfg_async_fn! {
         FrameReader::Display,
         drain_local_tasks,
         #[cfg(not(target_arch = "wasm32"))]
-        GpuSurfaceFrame::render_frame,
+        PaintedFrame::render_frame,
         #[cfg(target_arch = "wasm32")]
         async |surface: &mut P::Presentation, renderer, clear_color, display_scale| {
             surface
@@ -1107,12 +1877,15 @@ crate::engine::cfg_async_fn! {
     // The rebuild flag and the snapshot belong to the headless harness; a live
     // window only asks whether the frame reached its surface.
     let _ = (result.rebuilt, result.snapshot);
-    let rendered = result.profile.counters.rendered;
-    if rendered {
-        runtime.presented_frames += 1;
-        tracing::debug!(frames = runtime.presented_frames, "frame presented");
+    if let Some(error) = result.failed {
+        return WindowFrame::Failed(error);
     }
-    rendered
+    if !result.profile.counters.rendered {
+        return WindowFrame::Skipped;
+    }
+    runtime.presented_frames += 1;
+    tracing::debug!(frames = runtime.presented_frames, "frame presented");
+    WindowFrame::Presented
     }
 }
 
@@ -1189,19 +1962,21 @@ fn build_window_scene<P: PlatformWindow, E: crate::text::TextEngine>(
     runtime.renderer.reset_scene();
     runtime.renderer.begin_rebuild_frame();
     let build_content_started_at = Instant::now();
-    let content = runtime.window.build_content();
-    phases.build_content += build_content_started_at.elapsed();
-    let _ = drain_local_tasks();
-    let scene_dispatch_started_at = Instant::now();
+    let mut scene_dispatch_started_at = build_content_started_at;
     // The capture records the presentation hosts too — an open text
     // context menu or `.context_menu` presentation builds and places its
     // sub-views there, under its host cell.
-    runtime.renderer.capture_window_tree(
-        content,
+    runtime.window.content().capture_tree(
+        &mut runtime.renderer,
         env,
         bounds,
         root_transform,
         kurbo::Affine::IDENTITY,
+        &mut || {
+            phases.build_content += build_content_started_at.elapsed();
+            let _ = drain_local_tasks();
+            scene_dispatch_started_at = Instant::now();
+        },
     );
     phases.scene_dispatch += scene_dispatch_started_at.elapsed();
     let scene_finish_started_at = Instant::now();
@@ -1291,14 +2066,19 @@ pub(super) fn pump_window_scene<P: PlatformWindow, E: crate::text::TextEngine>(
     // per encoded frame, and a frame whose `current` is empty reads as
     // "no views". The record is idempotent, so the build and refresh arms
     // running their own frame-end step cost nothing here.
-    runtime.renderer.registries();
+    runtime.renderer.frame_registries();
     runtime.renderer.record_platform_views();
     if runtime.renderer.has_structure_marks() {
         // A structural mark raised mid-flush — an effect needs another frame.
         runtime.request_refresh();
         runtime.request_redraw();
         runtime.renderer.frame_work_counters_mut().host_wakeups += 1;
-    } else if runtime.renderer.animations_active() && !runtime.mode.is_pending() {
+    } else if (runtime.renderer.animations_active()
+        || runtime
+            .renderer
+            .scene_frames_requested(crate::animation::PerpetualAnimation::Counts))
+        && !runtime.mode.is_pending()
+    {
         schedule_animation_update(runtime, true);
         runtime.request_redraw();
         runtime.renderer.frame_work_counters_mut().host_wakeups += 1;
@@ -1316,7 +2096,7 @@ pub(super) struct ScenePumpOutcome {
     pub(super) phases: FramePhases,
 }
 
-#[cfg(any(test, all(not(target_arch = "wasm32"), hydrolysis_winit)))]
+#[cfg(any(test, all(not(target_arch = "wasm32"), hydrolysis_desktop_host)))]
 pub(super) fn pump_window_semantics<P: PlatformWindow, E: crate::text::TextEngine>(
     runtime: &mut RuntimeWindow<P, E>,
     env: &Environment,
@@ -1326,10 +2106,10 @@ pub(super) fn pump_window_semantics<P: PlatformWindow, E: crate::text::TextEngin
     // `min_size`/`max_size` when present — are subscribed once on the
     // `RuntimeWindow` for its lifetime; the pump only consumes the values.
     runtime.platform.apply_properties(&runtime.window);
-    #[cfg(hydrolysis_winit)]
+    #[cfg(all(hydrolysis_desktop_host, feature = "accessibility"))]
     runtime
         .renderer
-        .set_accessibility_root_label(runtime.window.title.snapshot().as_str());
+        .set_accessibility_root_label(runtime.window.title().snapshot().as_str());
 
     if runtime.renderer.has_structure_marks() {
         runtime.request_refresh();
@@ -1354,10 +2134,13 @@ pub(super) fn pump_window_semantics<P: PlatformWindow, E: crate::text::TextEngin
             runtime
                 .renderer
                 .flush_window_tree(env, bounds, transform, kurbo::Affine::IDENTITY);
-        assert!(
-            flushed,
-            "hydrolysis runner: retained render tree vanished during semantics pump"
-        );
+        if !flushed {
+            contract_violation!(
+                "hydrolysis runner: retained render tree vanished during semantics pump; the pump publishes nothing"
+            );
+            runtime.clear_frame_mode();
+            return false;
+        }
         apply_window_size_limits(runtime, env);
         runtime.clear_frame_mode();
         return true;
@@ -1373,22 +2156,39 @@ pub(super) fn pump_window_semantics<P: PlatformWindow, E: crate::text::TextEngin
     rebuilt
 }
 
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_cherenkov)]
 pub struct SurfaceRenderResult {
+    presented: bool,
     acquire: Duration,
     render: Duration,
     present: Duration,
-    snapshot: Option<HeadlessSnapshot>,
+    snapshot: Option<CapturedSnapshot>,
 }
 
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_cherenkov)]
 impl SurfaceRenderResult {
     #[cfg(all(target_os = "android", not(hydrolysis_hwui)))]
-    pub(crate) const fn engine_presented(render: Duration) -> Self {
+    pub(crate) const fn engine_submitted(render: Duration) -> Self {
         Self {
+            presented: false,
             acquire: Duration::ZERO,
             render,
             present: Duration::ZERO,
+            snapshot: None,
+        }
+    }
+
+    #[cfg(hydrolysis_software_surface)]
+    pub(crate) const fn window_presented(
+        acquire: Duration,
+        render: Duration,
+        present: Duration,
+    ) -> Self {
+        Self {
+            presented: true,
+            acquire,
+            render,
+            present,
             snapshot: None,
         }
     }
@@ -1396,24 +2196,25 @@ impl SurfaceRenderResult {
 
 /// How a window's presentation kind renders one frame and gets it to the
 /// display. Host-acquired surfaces ([`SurfaceProvider`]) acquire, copy the
-/// engine output in and present; the macOS winit window's and the browser
+/// engine output in and present; the Apple engine-presented windows and the browser
 /// page's engine targets present inside `Engine::render`, so they have no
 /// acquire, copy or present to call.
 ///
 /// [`SurfaceProvider`]: crate::platform::SurfaceProvider
-#[cfg(hydrolysis_gpu_painter)]
-pub trait GpuSurfaceFrame {
+#[cfg(hydrolysis_cherenkov)]
+pub trait PaintedFrame {
     /// Renders and presents one frame into the surface, reporting the
-    /// stage durations.
+    /// stage durations, or why the frame was skipped or the surface can
+    /// never render again.
     #[cfg(all(not(target_arch = "wasm32"), not(hydrolysis_hwui)))]
     fn render_frame(
         &mut self,
         renderer: &mut HydrolysisRenderer<crate::text::ParleyEngine>,
         clear_color: peniko::Color,
         display_scale: f64,
-    ) -> Result<SurfaceRenderResult, crate::platform::SurfaceError>;
+    ) -> Result<SurfaceRenderResult, FrameFailure>;
 
-    /// [`GpuSurfaceFrame::render_frame`], async on wasm32 where the browser
+    /// [`PaintedFrame::render_frame`], async on wasm32 where the browser
     /// device renders inside an await.
     #[cfg(target_arch = "wasm32")]
     fn render_frame(
@@ -1421,20 +2222,20 @@ pub trait GpuSurfaceFrame {
         renderer: &mut HydrolysisRenderer<crate::text::ParleyEngine>,
         clear_color: peniko::Color,
         display_scale: f64,
-    ) -> impl Future<Output = Result<SurfaceRenderResult, crate::platform::SurfaceError>>;
+    ) -> impl Future<Output = Result<SurfaceRenderResult, FrameFailure>>;
 }
 
 /// Every host-acquired surface renders through [`render_host_acquired_frame`];
 /// a live window reads no snapshot.
 #[cfg(hydrolysis_gpu_painter)]
-impl<S: crate::platform::SurfaceProvider> GpuSurfaceFrame for S {
+impl<S: crate::platform::SurfaceProvider> PaintedFrame for S {
     #[cfg(all(not(target_arch = "wasm32"), not(hydrolysis_hwui)))]
     fn render_frame(
         &mut self,
         renderer: &mut HydrolysisRenderer<crate::text::ParleyEngine>,
         clear_color: peniko::Color,
         display_scale: f64,
-    ) -> Result<SurfaceRenderResult, crate::platform::SurfaceError> {
+    ) -> Result<SurfaceRenderResult, FrameFailure> {
         render_host_acquired_frame(renderer, self, clear_color, display_scale, false)
     }
 
@@ -1448,7 +2249,7 @@ impl<S: crate::platform::SurfaceProvider> GpuSurfaceFrame for S {
         renderer: &mut HydrolysisRenderer<crate::text::ParleyEngine>,
         clear_color: peniko::Color,
         display_scale: f64,
-    ) -> Result<SurfaceRenderResult, crate::platform::SurfaceError> {
+    ) -> Result<SurfaceRenderResult, FrameFailure> {
         render_host_acquired_frame(renderer, self, clear_color, display_scale, false).await
     }
 }
@@ -1475,16 +2276,17 @@ crate::engine::cfg_async_fn! {
         clear_color: peniko::Color,
         display_scale: f64,
         capture_snapshot: bool,
-    } -> Result<SurfaceRenderResult, crate::platform::SurfaceError> {
+    } -> Result<SurfaceRenderResult, FrameFailure> {
     // Restore a lost device generation before any handle is read: the
     // recovered device, its fresh context id and the reconfigured
     // swapchain are what the frame below renders on. An unrecoverable
-    // device panics inside, naming the recorded losses.
-    surface.ensure_live();
+    // device is the surface's terminal failure.
+    surface.ensure_live()?;
     let (width, height) = surface.size();
     let format = surface.format();
-    let context = surface.device_loss().gpu_context();
-    let context_id = context.context_id;
+    #[cfg(feature = "frame-profile")]
+    let context_id = surface.device_loss().gpu_context().context_id;
+    let headroom = surface.display_headroom();
     // The engine renders into its own retained output before the swapchain
     // image is acquired: the render awaits the GPU device on wasm32, and a
     // browser expires a canvas texture when the task that acquired it ends,
@@ -1492,23 +2294,15 @@ crate::engine::cfg_async_fn! {
     // in between.
     let render_started_at = Instant::now();
     let engine_frame = crate::engine::engine_await!(renderer.render_texture_frame(
-        crate::renderer::FrameRenderTarget {
-            adapter: surface.adapter(),
-            device: surface.device(),
-            device_loss: surface.device_loss().clone(),
-            gpu_context_id: context_id,
-            shared_device: context.shared_device.clone(),
+        crate::renderer::FrameRenderTarget::new(
+            surface.generation(),
             display_scale,
-            width,
-            height,
-            base_color: crate::renderer::working_color(clear_color),
-        },
+            (width, height),
+            crate::renderer::working_color(clear_color),
+        ),
         format,
-        surface.display_headroom(),
-    ))
-    .unwrap_or_else(|error| {
-        panic!("hydrolysis renderer: engine render failed: {error:#}")
-    });
+        headroom,
+    ))?;
     surface.set_content_range(engine_frame.content_range);
     let output_alpha = surface.output_alpha();
     let engine_render = render_started_at.elapsed();
@@ -1536,21 +2330,20 @@ crate::engine::cfg_async_fn! {
     let snapshot = {
         #[cfg(feature = "frame-profile")]
         let readback_started_at = Instant::now();
-        let snapshot = capture_snapshot.then(|| {
+        let snapshot = if capture_snapshot {
             renderer.frame_work_counters_mut().gpu_submissions += 1;
-            HeadlessSnapshot {
+            readback_host_snapshot(
+                &*surface,
+                frame.texture(),
                 width,
                 height,
-                rgba8: readback_surface_texture_rgba8(&*surface, frame.texture(), width, height)
-                    .unwrap_or_else(|error| {
-                        panic!(
-                            "hydrolysis headless snapshot readback failed: {:#}",
-                            waterui_core::Error::from(error)
-                        )
-                    }),
+                format,
+                headroom,
                 output_alpha,
-            }
-        });
+            )?
+        } else {
+            None
+        };
         #[cfg(feature = "frame-profile")]
         {
             renderer.frame_stage_times.set_readback(renderer.frame_stage_times.readback() + readback_started_at.elapsed());
@@ -1559,10 +2352,11 @@ crate::engine::cfg_async_fn! {
     };
     #[cfg(target_arch = "wasm32")]
     let snapshot = {
-        assert!(
-            !capture_snapshot,
-            "browser surfaces cannot be synchronously read back for a headless snapshot"
-        );
+        if capture_snapshot {
+            contract_violation!(
+                "browser surfaces cannot be synchronously read back for a headless snapshot; the frame carries no snapshot"
+            );
+        }
         None
     };
     let present_started_at = Instant::now();
@@ -1573,6 +2367,7 @@ crate::engine::cfg_async_fn! {
     // the submission done.
     surface.device_loss().note_frame_presented();
     Ok(SurfaceRenderResult {
+        presented: true,
         acquire,
         render,
         present,
@@ -1581,39 +2376,108 @@ crate::engine::cfg_async_fn! {
     }
 }
 
-/// The macOS winit window's frame: `Engine::render` is the whole
-/// presentation — the engine acquires the drawable and presents inside it,
-/// so there is no host acquire, copy or present. `acquire` and `present`
+/// Reads back a presented offscreen texture into an SDR RGBA8 or HDR linear
+/// Display P3 `f32` snapshot according to `format`.
+#[cfg(all(not(target_arch = "wasm32"), hydrolysis_gpu_painter))]
+fn readback_host_snapshot(
+    surface: &dyn SurfaceProvider,
+    texture: &Texture,
+    width: u32,
+    height: u32,
+    format: TextureFormat,
+    headroom: f32,
+    output_alpha: OutputAlpha,
+) -> Result<Option<CapturedSnapshot>, FrameFailure> {
+    let readback = if format == TextureFormat::Rgba16Float {
+        readback_surface_texture_rgba16f(surface, texture, width, height).map(|rgba_f32| {
+            CapturedSnapshot::Hdr(HeadlessHdrSnapshot {
+                width,
+                height,
+                rgba_f32,
+                headroom,
+                output_alpha,
+            })
+        })
+    } else {
+        readback_surface_texture_rgba8(surface, texture, width, height).map(|rgba8| {
+            CapturedSnapshot::Sdr(HeadlessSnapshot {
+                width,
+                height,
+                rgba8,
+                output_alpha,
+            })
+        })
+    };
+    match readback {
+        Ok(captured) => Ok(Some(captured)),
+        // The device died under the frame: its texture holds no rendered
+        // pixels. The frame is skipped, unpresented, like every frame a lost
+        // device ends, so the next one recovers the device under the recovery
+        // budget and captures again.
+        Err(ReadbackError::DeviceLost(error)) => {
+            tracing::error!(
+                "hydrolysis headless snapshot readback failed: {:#}; the frame is skipped",
+                Error::from(error)
+            );
+            Err(FrameFailure::Skipped(SurfaceError::Lost))
+        }
+        Err(error) => {
+            tracing::error!(
+                "hydrolysis headless snapshot readback failed: {:#}; the frame carries no snapshot",
+                Error::from(error)
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// The frame of an engine-presented Apple window: `Engine::render` is the
+/// whole presentation — the engine acquires the drawable and presents inside
+/// it, so there is no host acquire, copy or present. `acquire` and `present`
 /// report zero because no such calls run; the drawable wait and the layer
 /// presents are inside `render`. No snapshot can be asked of this kind: the
 /// capture path is bound on [`SurfaceProvider`], which it does not
 /// implement.
 ///
 /// [`SurfaceProvider`]: crate::platform::SurfaceProvider
-#[cfg(all(target_os = "macos", hydrolysis_winit))]
-impl GpuSurfaceFrame for crate::platform::WinitSurface {
+#[cfg(hydrolysis_apple_engine_window)]
+#[cfg(hydrolysis_gpu_painter)]
+pub(super) fn render_engine_presented_frame<S: crate::platform::EnginePresented>(
+    surface: &mut S,
+    renderer: &mut HydrolysisRenderer<crate::text::ParleyEngine>,
+    clear_color: peniko::Color,
+    display_scale: f64,
+) -> Result<SurfaceRenderResult, FrameFailure> {
+    let render_started_at = Instant::now();
+    // Restore a lost device generation before the render target is
+    // built: the engine window is rebuilt on the new context id.
+    surface.ensure_live()?;
+    let (target, engine_target) =
+        surface.render_targets(display_scale, crate::renderer::working_color(clear_color));
+    renderer.render_window_frame(&target, engine_target)?;
+    surface.device_loss().note_frame_presented();
+    Ok(SurfaceRenderResult {
+        presented: true,
+        acquire: Duration::ZERO,
+        render: render_started_at.elapsed(),
+        present: Duration::ZERO,
+        snapshot: None,
+    })
+}
+
+#[cfg(hydrolysis_software_surface)]
+impl<D, W> PaintedFrame for crate::platform::SoftwareWindowSurface<D, W>
+where
+    D: raw_window_handle::HasDisplayHandle,
+    W: raw_window_handle::HasWindowHandle,
+{
     fn render_frame(
         &mut self,
         renderer: &mut HydrolysisRenderer<crate::text::ParleyEngine>,
         clear_color: peniko::Color,
         display_scale: f64,
-    ) -> Result<SurfaceRenderResult, crate::platform::SurfaceError> {
-        let render_started_at = Instant::now();
-        // Restore a lost device generation before the render target is
-        // built: the engine window is rebuilt on the new context id.
-        self.ensure_live();
-        let (target, engine_target) =
-            self.render_targets(display_scale, crate::renderer::working_color(clear_color));
-        renderer
-            .render_window_frame(&target, engine_target)
-            .unwrap_or_else(|error| panic!("hydrolysis renderer: engine render failed: {error:#}"));
-        self.device_loss().note_frame_presented();
-        Ok(SurfaceRenderResult {
-            acquire: Duration::ZERO,
-            render: render_started_at.elapsed(),
-            present: Duration::ZERO,
-            snapshot: None,
-        })
+    ) -> Result<SurfaceRenderResult, FrameFailure> {
+        self.present_frame(renderer, clear_color, display_scale, || {})
     }
 }
 
@@ -1623,7 +2487,7 @@ impl GpuSurfaceFrame for crate::platform::WinitSurface {
 /// and `present` report zero. No snapshot can be asked of this kind: a
 /// browser surface is never read back.
 #[cfg(all(target_arch = "wasm32", feature = "web"))]
-impl GpuSurfaceFrame for crate::platform::BrowserSurface {
+impl PaintedFrame for crate::platform::BrowserSurface {
     #[allow(
         clippy::future_not_send,
         reason = "wasm32 is single-threaded; the engine's Rc handles never cross a thread"
@@ -1633,22 +2497,23 @@ impl GpuSurfaceFrame for crate::platform::BrowserSurface {
         renderer: &mut HydrolysisRenderer<crate::text::ParleyEngine>,
         clear_color: peniko::Color,
         display_scale: f64,
-    ) -> Result<SurfaceRenderResult, crate::platform::SurfaceError> {
+    ) -> Result<SurfaceRenderResult, FrameFailure> {
         let render_started_at = Instant::now();
         // Restore a lost device generation before the render target is
         // built; a still-dead one reports the surface lost so the pump
-        // reschedules and the next frame retries under the loss budget.
-        if !self.ensure_live().await {
-            return Err(crate::platform::SurfaceError::Lost);
+        // reschedules and the next frame retries under the loss budget,
+        // and an exhausted budget is the surface's terminal failure.
+        if !self.ensure_live().await? {
+            return Err(crate::platform::SurfaceError::Lost.into());
         }
-        let (target, root, window_slot) =
+        let (target, root, primary_canvas, color_space, window_slot) =
             self.render_targets(display_scale, crate::renderer::working_color(clear_color));
         renderer
-            .render_dom_frame(&target, root, window_slot)
-            .await
-            .unwrap_or_else(|error| panic!("hydrolysis renderer: engine render failed: {error:#}"));
+            .render_dom_frame(&target, root, primary_canvas, color_space, window_slot)
+            .await?;
         self.device_loss().note_frame_presented();
         Ok(SurfaceRenderResult {
+            presented: true,
             acquire: Duration::ZERO,
             render: render_started_at.elapsed(),
             present: Duration::ZERO,
@@ -1666,7 +2531,7 @@ impl GpuSurfaceFrame for crate::platform::BrowserSurface {
         reason = "the browser has no headless runtime, so only `Display` frames exist there"
     )
 )]
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_cherenkov)]
 pub(super) enum FrameReader {
     /// A live window: the display reads the presented surface.
     #[cfg(not(hydrolysis_hwui))]
@@ -1680,7 +2545,7 @@ pub(super) enum FrameReader {
     Nobody,
 }
 
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_cherenkov)]
 impl FrameReader {
     /// The reader of a headless frame: the snapshot when the pump captures
     /// one, nobody otherwise.
@@ -1698,21 +2563,139 @@ impl FrameReader {
     }
 }
 
-/// Runs one frame of a host-acquired window for `reader`: a
-/// [`FrameReader::Snapshot`] reads the acquired frame back. Bound on
-/// [`SurfaceProvider`](crate::platform::SurfaceProvider), because only an
-/// acquired frame can be read back — an engine-presented window has none,
-/// so a snapshot of one does not compile.
+/// A presentation whose frame can be read back: a host-acquired GPU
+/// surface ([`SurfaceProvider`](crate::platform::SurfaceProvider)), the CPU
+/// painter's framebuffer, or the headless window's selected one of the two.
+/// An engine-presented window has no frame to read, so a snapshot of one
+/// does not compile.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg(hydrolysis_cherenkov)]
+pub trait CapturedFrame {
+    /// Renders one frame and, with `capture`, reads it back as a snapshot,
+    /// or reports why the frame was skipped or the surface can never render
+    /// again.
+    fn render_captured(
+        &mut self,
+        renderer: &mut HydrolysisRenderer<crate::text::ParleyEngine>,
+        clear_color: peniko::Color,
+        display_scale: f64,
+        capture: bool,
+    ) -> Result<SurfaceRenderResult, FrameFailure>;
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg(hydrolysis_gpu_painter)]
-pub(super) fn render_window_with_capture<P: GpuSurfaceWindow>(
+impl<S: crate::platform::SurfaceProvider> CapturedFrame for S {
+    fn render_captured(
+        &mut self,
+        renderer: &mut HydrolysisRenderer<crate::text::ParleyEngine>,
+        clear_color: peniko::Color,
+        display_scale: f64,
+        capture: bool,
+    ) -> Result<SurfaceRenderResult, FrameFailure> {
+        render_host_acquired_frame(renderer, self, clear_color, display_scale, capture)
+    }
+}
+
+/// The CPU painter's frame: the renderer commits and renders into its
+/// framebuffer surface on the target's engine, and a capture reads the
+/// presentation pass's sRGB bytes in straight alpha, the convention the
+/// GPU offscreen texture presents with. There is no acquire or present:
+/// the framebuffer is the frame.
+#[cfg(hydrolysis_cpu_painter)]
+impl CapturedFrame for crate::platform::RasterOffscreen {
+    fn render_captured(
+        &mut self,
+        renderer: &mut HydrolysisRenderer<crate::text::ParleyEngine>,
+        clear_color: peniko::Color,
+        display_scale: f64,
+        capture: bool,
+    ) -> Result<SurfaceRenderResult, FrameFailure> {
+        let (width, height) = crate::platform::OffscreenTarget::size(self);
+        let render_started_at = Instant::now();
+        let geometry = FrameGeometry {
+            display_scale,
+            width,
+            height,
+            base_color: working_color(clear_color),
+        };
+        let capture_alpha = capture.then_some(OutputAlpha::Straight);
+        // A surface the engine cannot create ends the window; a failed
+        // render or readback skips the frame and the next one retries.
+        let snapshot = match self.color_format() {
+            HeadlessColorFormat::SdrSrgb => renderer
+                .render_raster_frame(&self.state, geometry, capture_alpha)?
+                .map(|rgba8| {
+                    CapturedSnapshot::Sdr(HeadlessSnapshot {
+                        width,
+                        height,
+                        rgba8,
+                        output_alpha: OutputAlpha::Straight,
+                    })
+                }),
+            HeadlessColorFormat::SdrDisplayP3 => renderer
+                .render_raster_frame_display_p3(&self.state, geometry, capture_alpha)?
+                .map(|rgba8| {
+                    CapturedSnapshot::Sdr(HeadlessSnapshot {
+                        width,
+                        height,
+                        rgba8,
+                        output_alpha: OutputAlpha::Straight,
+                    })
+                }),
+            HeadlessColorFormat::HdrLinearDisplayP3 => renderer
+                .render_raster_frame_hdr(
+                    &self.state,
+                    geometry,
+                    DEFAULT_HDR_CAPTURE_HEADROOM,
+                    capture_alpha,
+                )?
+                .map(|rgba_f32| {
+                    CapturedSnapshot::Hdr(HeadlessHdrSnapshot {
+                        width,
+                        height,
+                        rgba_f32,
+                        headroom: DEFAULT_HDR_CAPTURE_HEADROOM,
+                        output_alpha: OutputAlpha::Straight,
+                    })
+                }),
+        };
+        Ok(SurfaceRenderResult {
+            presented: true,
+            acquire: Duration::ZERO,
+            render: render_started_at.elapsed(),
+            present: Duration::ZERO,
+            snapshot,
+        })
+    }
+}
+
+/// The CPU framebuffer as a window presentation: nothing reads a live
+/// frame of it, so the frame is rendered without a capture.
+#[cfg(hydrolysis_cpu_painter)]
+impl PaintedFrame for crate::platform::RasterOffscreen {
+    fn render_frame(
+        &mut self,
+        renderer: &mut HydrolysisRenderer<crate::text::ParleyEngine>,
+        clear_color: peniko::Color,
+        display_scale: f64,
+    ) -> Result<SurfaceRenderResult, FrameFailure> {
+        self.render_captured(renderer, clear_color, display_scale, false)
+    }
+}
+
+/// Runs one frame of a window whose frame can be read back for `reader`: a
+/// [`FrameReader::Snapshot`] reads the frame back ([`CapturedFrame`]).
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg(hydrolysis_cherenkov)]
+pub(super) fn render_window_with_capture<P>(
     runtime: &mut RuntimeWindow<P, crate::text::ParleyEngine>,
     env: &Environment,
     reader: FrameReader,
     drain_local_tasks: &mut dyn FnMut() -> bool,
 ) -> RenderWindowResult
 where
-    P::Presentation: crate::platform::SurfaceProvider,
+    P: PaintedWindow<Presentation: CapturedFrame>,
 {
     render_window_pumped(
         runtime,
@@ -1720,18 +2703,12 @@ where
         reader,
         drain_local_tasks,
         |surface: &mut P::Presentation, renderer, clear_color, display_scale| {
-            render_host_acquired_frame(
-                renderer,
-                surface,
-                clear_color,
-                display_scale,
-                reader.captures(),
-            )
+            surface.render_captured(renderer, clear_color, display_scale, reader.captures())
         },
     )
 }
 
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_cherenkov)]
 crate::engine::cfg_async_fn! {
     /// The frame pump [`render_window`] and [`render_window_with_capture`]
     /// share: `render_frame` renders the frame through the window's surface,
@@ -1741,7 +2718,7 @@ crate::engine::cfg_async_fn! {
     /// device.
     // the pump renders, encodes and delivers in one pass; the sequence is the feature
     #[allow(clippy::too_many_lines)]
-    fn render_window_pumped<P: GpuSurfaceWindow> {
+    fn render_window_pumped<P: PaintedWindow> {
         runtime: &mut RuntimeWindow<P, crate::text::ParleyEngine>,
         env: &Environment,
         reader: FrameReader,
@@ -1751,7 +2728,7 @@ crate::engine::cfg_async_fn! {
             &mut HydrolysisRenderer<crate::text::ParleyEngine>,
             peniko::Color,
             f64,
-        ) -> Result<SurfaceRenderResult, crate::platform::SurfaceError>,
+        ) -> Result<SurfaceRenderResult, FrameFailure>,
     } {
         runtime: &mut RuntimeWindow<P, crate::text::ParleyEngine>,
         env: &Environment,
@@ -1762,14 +2739,14 @@ crate::engine::cfg_async_fn! {
             &mut HydrolysisRenderer<crate::text::ParleyEngine>,
             peniko::Color,
             f64,
-        ) -> Result<SurfaceRenderResult, crate::platform::SurfaceError>,
+        ) -> Result<SurfaceRenderResult, FrameFailure>,
     } -> RenderWindowResult {
     let capture_snapshot = reader.captures();
     runtime.platform.apply_properties(&runtime.window);
-    #[cfg(hydrolysis_winit)]
+    #[cfg(all(hydrolysis_desktop_host, feature = "accessibility"))]
     runtime
         .renderer
-        .set_accessibility_root_label(runtime.window.title.snapshot().as_str());
+        .set_accessibility_root_label(runtime.window.title().snapshot().as_str());
     let mut snapshot = None;
     let mut rebuilt = false;
     let profile;
@@ -1777,11 +2754,11 @@ crate::engine::cfg_async_fn! {
     let stages: crate::renderer::FrameStageTimes;
     // What the inspector is told about this frame, captured before the pump:
     // the scheduled mode is cleared while the scene is pumped, and the elapsed
-    // total has to start before any of it runs. A browser page hosts no
-    // inspector endpoint, so neither is measured there.
-    #[cfg(not(target_arch = "wasm32"))]
+    // total has to start before any of it runs. Neither is measured without
+    // the inspector endpoint.
+    #[cfg(hydrolysis_inspector)]
     let frame_mode = runtime.mode;
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(hydrolysis_inspector)]
     let frame_pump_started_at = Instant::now();
     {
         let diagnostics_enabled = runtime.render_diagnostics.enabled();
@@ -1806,23 +2783,33 @@ crate::engine::cfg_async_fn! {
 
         let rendered = match render_result {
             Ok(rendered) => rendered,
-            Err(
-                crate::platform::SurfaceError::Lost
-                | crate::platform::SurfaceError::Outdated
-                | crate::platform::SurfaceError::Timeout
-                | crate::platform::SurfaceError::Occluded,
-            ) => {
-                runtime.request_refresh();
-                runtime.request_redraw();
-                runtime.renderer.frame_work_counters_mut().host_wakeups += 1;
+            Err(failure) => {
+                // A skipped frame asks for another; a terminal failure asks
+                // for nothing — the surface cannot render again, and a
+                // redraw would only fail the same way, forever.
+                let failed = match failure {
+                    FrameFailure::Skipped(error) => {
+                        if error == crate::platform::SurfaceError::Validation {
+                            tracing::error!(
+                                "hydrolysis surface acquisition failed validation; the frame is skipped"
+                            );
+                        }
+                        runtime.request_refresh();
+                        runtime.request_redraw();
+                        runtime.renderer.frame_work_counters_mut().host_wakeups += 1;
+                        None
+                    }
+                    FrameFailure::Failed(error) => Some(error),
+                };
                 let (measurement_cache_hits, measurement_cache_misses) =
-                    runtime.renderer.measurement_cache_stats();
+                    runtime.renderer.take_measurement_cache_stats();
                 let mount_stats = runtime.renderer.mount_stats();
                 let (applied_filter_count, applied_filter_capture_us, applied_filter_effect_us) =
                     runtime.renderer.applied_filter_stats();
                 return RenderWindowResult {
                     rebuilt,
                     snapshot,
+                    failed,
                     #[cfg(feature = "frame-profile")]
                     stages: runtime.renderer.take_frame_stage_times(),
                     profile: FrameProfile {
@@ -1854,9 +2841,6 @@ crate::engine::cfg_async_fn! {
                     },
                 };
             }
-            Err(crate::platform::SurfaceError::Validation) => {
-                panic!("hydrolysis surface acquisition failed validation")
-            }
         };
         if P::SAMPLES_TOP_EDGE {
             let (width, _) = runtime.platform.content_size();
@@ -1875,7 +2859,7 @@ crate::engine::cfg_async_fn! {
             stages = runtime.renderer.take_frame_stage_times();
         }
         let (measurement_cache_hits, measurement_cache_misses) =
-            runtime.renderer.measurement_cache_stats();
+            runtime.renderer.take_measurement_cache_stats();
         let mount_stats = runtime.renderer.mount_stats();
         let (applied_filter_count, applied_filter_capture_us, applied_filter_effect_us) =
             runtime.renderer.applied_filter_stats();
@@ -1903,7 +2887,7 @@ crate::engine::cfg_async_fn! {
                 applied_filter_count,
                 applied_filter_capture_us,
                 applied_filter_effect_us,
-                rendered: true,
+                rendered: rendered.presented,
                 captured_snapshot: capture_snapshot,
                 frame_work: runtime.renderer.take_frame_work_counters(),
             },
@@ -1911,10 +2895,8 @@ crate::engine::cfg_async_fn! {
         };
 
         if diagnostics_enabled {
-            let window_title = runtime.window.title.snapshot();
-            runtime.render_diagnostics.record_frame(
-                window_title.as_str(),
-                RenderPhaseSample {
+            let window_title = runtime.window.title().snapshot();
+            let sample = RenderPhaseSample {
                     rebuild: rebuild_phases.rebuild,
                     build_content: rebuild_phases.build_content,
                     scene_dispatch: rebuild_phases.scene_dispatch,
@@ -1926,8 +2908,35 @@ crate::engine::cfg_async_fn! {
                     rebuild_iterations: u32::from(pump_outcome.built),
                     filtered_layers: mount_stats.filtered,
                     rebuilt: pump_outcome.built,
-                },
-            );
+                };
+            #[cfg(all(target_os = "android", hydrolysis_gpu_painter))]
+            if rendered.presented {
+                runtime.render_diagnostics.record_frame(window_title.as_str(), sample);
+            } else {
+                let now = Instant::now();
+                let sample = if let Some((mut preparation, started)) = runtime.pending_render_diagnostic.take() {
+                    // Surface preparation and the following submission are one
+                    // presented frame. Keep the wait between their CPU phases.
+                    let elapsed = now.duration_since(started);
+                    preparation.render += elapsed.saturating_sub(sample.total) + sample.render;
+                    preparation.total += elapsed;
+                    preparation.rebuild += sample.rebuild;
+                    preparation.build_content += sample.build_content;
+                    preparation.scene_dispatch += sample.scene_dispatch;
+                    preparation.scene_finish += sample.scene_finish;
+                    preparation.acquire += sample.acquire;
+                    preparation.present += sample.present;
+                    preparation.rebuild_iterations += sample.rebuild_iterations;
+                    preparation.filtered_layers = sample.filtered_layers;
+                    preparation.rebuilt |= sample.rebuilt;
+                    preparation
+                } else {
+                    sample
+                };
+                runtime.pending_render_diagnostic = Some((sample, now));
+            }
+            #[cfg(not(all(target_os = "android", hydrolysis_gpu_painter)))]
+            runtime.render_diagnostics.record_frame(window_title.as_str(), sample);
         }
     }
 
@@ -1940,16 +2949,26 @@ crate::engine::cfg_async_fn! {
     // next frame through `Next::At` (the surface's wake may already have woken
     // the host too — the request is idempotent).
     if let Some(next) = runtime.renderer.take_engine_next() {
-        #[cfg(target_os = "android")]
-        {
-            runtime.engine_next = next;
-        }
-        #[cfg(not(target_os = "android"))]
-        if matches!(next, crate::renderer::Next::At { .. }) {
+        runtime.engine_next = next;
+    }
+    let vote = runtime.effective_frame_rate_vote();
+    runtime.platform.set_frame_rate_vote(vote);
+    let peak_hz = runtime.refresh_rate_hz.map_or(60.0, f64_as_f32);
+    let self_paced = if cfg!(not(any(target_os = "macos", target_os = "ios", target_os = "android"))) {
+        self_pace_interval(vote, peak_hz)
+    } else {
+        None
+    };
+    if let Some(interval) = self_paced {
+        runtime.next_paced_due = Some(Instant::now() + interval);
+    } else {
+        runtime.next_paced_due = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(runtime.engine_next, Next::At { .. }) {
             runtime.platform.request_redraw();
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(hydrolysis_inspector)]
     {
         super::inspector::publish_frame(
             env,
@@ -1970,15 +2989,23 @@ crate::engine::cfg_async_fn! {
         profile,
         #[cfg(feature = "frame-profile")]
         stages,
+        failed: None,
     }
     }
 }
 
+/// `value` physical pixels in logical points. A platform that reports a scale
+/// factor that is not finite and positive violates the host contract: the
+/// report is logged and the dimension is taken at scale `1`.
 pub(super) fn physical_to_logical_dimension(value: u32, scale_factor: f64) -> f32 {
-    assert!(
-        scale_factor.is_finite() && scale_factor > 0.0,
-        "hydrolysis runner: invalid scale factor {scale_factor}"
-    );
+    let scale_factor = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        contract_violation!(
+            "hydrolysis runner: invalid scale factor {scale_factor}; the dimension is taken at scale 1"
+        );
+        1.0
+    };
     crate::num_cast::f64_as_f32(f64::from(value) / scale_factor)
 }
 
@@ -1987,14 +3014,23 @@ pub(super) fn handle_input_events<P: PlatformWindow, E: crate::text::TextEngine>
     env: &Environment,
 ) -> bool {
     handle_input_events_with(runtime, env, |runtime, env| {
-        env.extending(runtime_window_origin(runtime))
+        #[cfg(any(feature = "menu", feature = "color-picker"))]
+        {
+            env.extending(runtime_window_origin(runtime))
+        }
+        #[cfg(not(any(feature = "menu", feature = "color-picker")))]
+        {
+            let _ = runtime;
+            env.clone()
+        }
     })
 }
 
+#[cfg(any(feature = "menu", feature = "color-picker"))]
 pub(super) fn runtime_window_origin<P: PlatformWindow, E: crate::text::TextEngine>(
     runtime: &RuntimeWindow<P, E>,
 ) -> HydrolysisWindowOrigin {
-    let frame = crate::platform::validated_window_frame(runtime.window.frame.snapshot());
+    let frame = crate::platform::validated_window_frame(runtime.window.frame().snapshot());
     HydrolysisWindowOrigin {
         x: frame.x(),
         y: frame.y(),
@@ -2033,12 +3069,15 @@ fn refresh_pending_input_geometry<P: PlatformWindow, E: crate::text::TextEngine>
     let (width, height) = runtime.platform.content_size();
     let bounds = create_bounds(width, height, scale_factor);
     let transform = kurbo::Affine::scale(scale_factor);
-    assert!(
-        runtime
-            .renderer
-            .flush_window_tree(env, bounds, transform, kurbo::Affine::IDENTITY,),
-        "hydrolysis input geometry refresh lost the retained window tree"
-    );
+    if !runtime
+        .renderer
+        .flush_window_tree(env, bounds, transform, kurbo::Affine::IDENTITY)
+    {
+        contract_violation!(
+            "hydrolysis input geometry refresh lost the retained window tree; the geometry stays as the last frame left it"
+        );
+        return;
+    }
     apply_window_size_limits(runtime, env);
 }
 
@@ -2074,13 +3113,20 @@ where
     P: PlatformWindow,
     F: Fn(&RuntimeWindow<P, E>, &Environment) -> Environment,
 {
-    let mut should_close = runtime.window.state.snapshot() == waterui::window::WindowState::Closed;
+    let mut should_close =
+        runtime.window.state().snapshot() == waterui_backend_core::window::WindowState::Closed;
     // The platform's touch-gesture parameters ride the event drain: a host
     // update (metrics, configuration) reaches the gesture before the
     // events it applies to.
     runtime
         .renderer
         .set_touch_scroll_config(runtime.platform.touch_scroll_config());
+    // So do the settings the user can change while the app runs: the
+    // double-click interval and distance the presses of this batch are
+    // counted with, and the paste shortcut.
+    runtime
+        .renderer
+        .set_input_conventions(runtime.platform.input_conventions());
     let events = runtime.platform.drain_events();
     // Platform IMEs mark their own keystrokes by what they emit: ownership
     // follows the event order inside the batch (see `ime_owned_events`), so
@@ -2137,28 +3183,28 @@ where
                 // `closable` says, a window-manager close and a `WM_CLOSE`
                 // sent straight to a Windows window: a non-closable window
                 // ignores them all.
-                if runtime.window.closable {
+                if runtime.window.is_closable() {
                     // Files through the close-request machine: an
                     // `on_close_request` handler answers it on the local
                     // executor — `Close` writes `Closed` then and the watch
                     // on `state` wakes the loop for the reap — while a
                     // handlerless request closes synchronously as before.
                     runtime.window.request_close(env);
-                    should_close =
-                        runtime.window.state.snapshot() == waterui::window::WindowState::Closed;
+                    should_close = runtime.window.state().snapshot()
+                        == waterui_backend_core::window::WindowState::Closed;
                 }
             }
             InputEvent::Moved { x, y } => {
                 let frame =
-                    crate::platform::validated_window_frame(runtime.window.frame.snapshot());
-                runtime.window.frame.set(waterui_core::layout::Rect::new(
+                    crate::platform::validated_window_frame(runtime.window.frame().snapshot());
+                runtime.window.frame().set(waterui_core::layout::Rect::new(
                     waterui_core::layout::Point::new(x, y),
                     *frame.size(),
                 ));
             }
             InputEvent::Resize { width, height } => {
                 let frame =
-                    crate::platform::validated_window_frame(runtime.window.frame.snapshot());
+                    crate::platform::validated_window_frame(runtime.window.frame().snapshot());
                 let logical_width =
                     physical_to_logical_dimension(width, runtime.platform.scale_factor());
                 let logical_height =
@@ -2167,7 +3213,7 @@ where
                     frame.origin(),
                     waterui_core::layout::Size::new(logical_width, logical_height),
                 );
-                runtime.window.frame.set(frame);
+                runtime.window.frame().set(frame);
                 runtime.request_refresh();
                 runtime.request_redraw();
                 runtime.renderer.frame_work_counters_mut().host_wakeups += 1;
@@ -2246,6 +3292,9 @@ where
                 schedule_redraw_or_refresh(runtime, changed);
             }
             InputEvent::PointerCancel { id, kind } => {
+                if kind == crate::PointerKind::Mouse {
+                    runtime.pointer_position = None;
+                }
                 let changed = runtime.renderer.handle_pointer_cancel_with_source(
                     id,
                     kind,
@@ -2304,16 +3353,16 @@ where
                 schedule_redraw_or_refresh(runtime, changed);
             }
             InputEvent::Magnification { x, y, delta, phase } => {
+                // A pinch or rotation only fires gesture actions, which mark
+                // what they change themselves: nothing here asks for a refresh.
                 runtime.pointer_position = Some((x, y));
-                let changed = runtime
+                let _fired = runtime
                     .renderer
                     .handle_magnification(x, y, delta, phase, env);
-                schedule_redraw_or_refresh(runtime, changed);
             }
             InputEvent::Rotation { x, y, delta, phase } => {
                 runtime.pointer_position = Some((x, y));
-                let changed = runtime.renderer.handle_rotation(x, y, delta, phase, env);
-                schedule_redraw_or_refresh(runtime, changed);
+                let _fired = runtime.renderer.handle_rotation(x, y, delta, phase, env);
             }
             InputEvent::TextInput { text } => {
                 let changed = !ime_owned
@@ -2363,13 +3412,20 @@ where
                     let key_env = input_env(runtime, env);
                     let press =
                         KeyPress::new(logical_key.clone(), physical_code, modifiers.into(), repeat);
-                    let outcome = if runtime.renderer.handle_embedded_key(&KeyDelivery {
+                    let delivery = KeyDelivery {
                         pressed: true,
                         logical: &logical_key,
                         code: physical_code,
                         repeat,
                         modifiers,
-                    }) {
+                    };
+                    let outcome = if runtime.renderer.handle_embedded_paste_shortcut(&delivery) {
+                        // The shortcut is the paste command, not a key: the
+                        // surface hears `Paste`, and the text the press
+                        // would pair with is suppressed like any consumed
+                        // press's.
+                        KeyPressOutcome::Consumed
+                    } else if runtime.renderer.handle_embedded_key(&delivery) {
                         // Forwarded, not consumed — the surface owns its
                         // key+text pair; the paired text is still delivered.
                         KeyPressOutcome::ForwardedToSurface
@@ -2439,20 +3495,28 @@ where
                 let changed =
                     !runtime.renderer.take_ime_swallowed_release(physical_code) && !ime_owned && {
                         let key_env = input_env(runtime, env);
-                        runtime.renderer.handle_bubbled_key_release(&KeyDelivery {
+                        let delivery = KeyDelivery {
                             pressed: false,
                             logical: &logical_key,
                             code: physical_code,
                             repeat,
                             modifiers,
-                        }) || runtime.renderer.handle_embedded_key(&KeyDelivery {
-                            pressed: false,
-                            logical: &logical_key,
-                            code: physical_code,
-                            repeat,
-                            modifiers,
-                        }) || runtime.renderer.handle_key_release_with_env(&key, &key_env)
+                        };
+                        runtime.renderer.handle_embedded_paste_shortcut(&delivery)
+                            || runtime.renderer.handle_bubbled_key_release(&delivery)
+                            || runtime.renderer.handle_embedded_key(&delivery)
+                            || runtime.renderer.handle_key_release_with_env(&key, &key_env)
                     };
+                schedule_redraw_or_refresh(runtime, changed);
+            }
+            InputEvent::Paste { text } => {
+                let changed = runtime.renderer.paste_text(&text);
+                tracing::trace!(
+                    target: "waterui::hydrolysis::input",
+                    event = "paste",
+                    changed,
+                    "runner dispatched input event"
+                );
                 schedule_redraw_or_refresh(runtime, changed);
             }
             InputEvent::KeyboardCancel => {
@@ -2473,25 +3537,28 @@ where
                 // directly; write it back so `Window::state` tracks the real
                 // window. Only Normal/Maximized are touched — a minimized or
                 // fullscreen window's state is not overridden by the flag.
-                let state = runtime.window.state.snapshot();
+                let state = runtime.window.state().snapshot();
                 let next = if maximized {
-                    waterui::window::WindowState::Maximized
+                    waterui_backend_core::window::WindowState::Maximized
                 } else {
-                    waterui::window::WindowState::Normal
+                    waterui_backend_core::window::WindowState::Normal
                 };
                 if matches!(
                     state,
-                    waterui::window::WindowState::Normal | waterui::window::WindowState::Maximized
+                    waterui_backend_core::window::WindowState::Normal
+                        | waterui_backend_core::window::WindowState::Maximized
                 ) && state != next
                 {
-                    runtime.window.state.set(next);
+                    runtime.suppress_state_echo.set(true);
+                    runtime.window.state().set(next);
+                    runtime.suppress_state_echo.set(false);
                 }
             }
             InputEvent::Focused(focused) => {
                 // The window gained focus: any outstanding attention request
                 // is spent — the contract hands the binding back as `None`.
-                if focused && runtime.window.attention.snapshot().is_some() {
-                    runtime.window.attention.set(None);
+                if focused && runtime.window.attention().snapshot().is_some() {
+                    runtime.window.attention().set(None);
                 }
                 let changed = runtime.renderer.handle_window_focused(focused);
                 tracing::trace!(
@@ -2522,6 +3589,9 @@ where
                 let changed = runtime.renderer.handle_file_hover_cancelled(&event_env);
                 schedule_redraw_or_refresh(runtime, changed);
             }
+            #[cfg(not(feature = "navigation"))]
+            InputEvent::BackNavigation(_) => {}
+            #[cfg(feature = "navigation")]
             InputEvent::BackNavigation(navigation) => {
                 let event_env = input_env(runtime, env);
                 let changed = runtime
@@ -2608,9 +3678,12 @@ pub(super) fn advance_runtime<P: PlatformWindow, E: crate::text::TextEngine>(
     // A gesture tick can mount a popup window — an armed context-menu hold
     // fires here — and the popup anchors in absolute coordinates through
     // `HydrolysisWindowOrigin`, the same extension pointer dispatch gets.
-    let gesture_env = env.extending(runtime_window_origin(runtime));
-    if runtime.renderer.handle_gesture_tick(now, &gesture_env) {
-        tracing::debug!("wake cause: gesture tick fired");
+    #[cfg(any(feature = "menu", feature = "color-picker"))]
+    let gesture_env = &env.extending(runtime_window_origin(runtime));
+    #[cfg(not(any(feature = "menu", feature = "color-picker")))]
+    let gesture_env = &env;
+    if runtime.renderer.handle_gesture_tick(now, gesture_env) {
+        tracing::debug!("wake cause: context-menu hold opened");
         runtime.request_refresh();
     }
     // Smoothed wheel scrolling eases offsets toward their targets per frame;
@@ -2653,14 +3726,47 @@ pub(super) fn advance_runtime<P: PlatformWindow, E: crate::text::TextEngine>(
         tracing::debug!("wake cause: structural mark");
         runtime.request_refresh();
     }
-    let next_deadline = runtime.renderer.next_gesture_deadline();
+    let mut next_deadline = runtime.renderer.next_wake_deadline();
     if next_deadline.is_some() {
         tracing::debug!(?next_deadline, "wake armed: engine deadline");
     }
-    if runtime.mode.is_pending() {
-        tracing::debug!("wake cause: frame mode still pending");
+    let vote = runtime.effective_frame_rate_vote();
+    runtime.platform.set_frame_rate_vote(vote);
+    if matches!(runtime.mode, FrameMode::Refresh) {
+        runtime.next_paced_due = None;
+        tracing::debug!("wake cause: frame refresh still pending");
         runtime.request_redraw();
         runtime.renderer.frame_work_counters_mut().host_wakeups += 1;
+    } else if runtime.mode.is_pending() || matches!(runtime.engine_next, Next::At { .. }) {
+        let peak_hz = runtime.refresh_rate_hz.map_or(60.0, f64_as_f32);
+        let self_paced = if cfg!(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "android"
+        ))) {
+            self_pace_interval(vote, peak_hz)
+        } else {
+            None
+        };
+        if let (Some(interval), Some(due)) = (self_paced, runtime.next_paced_due) {
+            if now >= due {
+                runtime.next_paced_due = Some(now + interval);
+                tracing::debug!("wake cause: self-paced frame due");
+                runtime.request_redraw();
+                runtime.renderer.frame_work_counters_mut().host_wakeups += 1;
+            } else {
+                next_deadline = Some(next_deadline.map_or(due, |existing| existing.min(due)));
+            }
+        } else {
+            runtime.next_paced_due = None;
+            if runtime.mode.is_pending() {
+                tracing::debug!("wake cause: frame mode still pending");
+                runtime.request_redraw();
+                runtime.renderer.frame_work_counters_mut().host_wakeups += 1;
+            }
+        }
+    } else {
+        runtime.next_paced_due = None;
     }
     next_deadline
 }

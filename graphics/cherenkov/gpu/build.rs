@@ -44,22 +44,12 @@ mod programs;
 mod stroke_abi;
 
 mod build_tile_spirv;
-/// The SPIR-V writer flags `cherenkov_shader::emit::spirv` emits with,
-/// pulled in the same way so the two emitters cannot drift
-/// (water-rs/waterui#3079).
-#[path = "../shader/src/spv_flags.rs"]
-mod spv_flags;
 #[path = "build_tile.rs"]
 mod tile;
-/// The union member cap the WGSL fold compiles against — the same
-/// definition `cherenkov::BackdropUnion::MAX_MEMBERS` re-exports, kept
-/// free of a crate dependency so this build script does not link the
-/// engine.
-#[path = "../record/src/union_cap.rs"]
-mod union_cap;
 
 use std::env;
 use std::fmt::Write as _;
+use std::fs;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
@@ -121,11 +111,63 @@ fn drop_marked(source: &str, marker: &str) -> String {
 }
 
 /// What the `// union-stub` spans carry.
-const UNION_NAMES: &[&str] = &["union_field", "member_field"];
+const UNION_NAMES: &[&str] = &[
+    "union_field",
+    "member_field",
+    "UnionSibling",
+    "union_sibling_count",
+    "union_sibling",
+];
 /// What the `// image-source` spans carry.
 const IMAGE_SOURCE_NAMES: &[&str] = &["image_decode", "image_source_texel"];
 /// What the `// cell-buffer` spans carry: the GPU coverage arena reads.
 const CELL_NAMES: &[&str] = &["coverage_arena"];
+/// Dead non-effect paths that specialized effect templates must not carry.
+const NON_EFFECT_NAMES: &[&str] = &[
+    "paint_mesh",
+    "paint_image",
+    "eval_stops",
+    "composite_space",
+    "plain_composite",
+    "glyph_coverage",
+    "vs_opaque",
+    "fs_opaque",
+    "vs_partial",
+    "fs_partial",
+    "if kind == EFFECT_SAMPLE",
+    "if kind == EFFECT_COLOR",
+    "if kind == EFFECT_REFRACTION",
+    "if kind == EFFECT_RIM",
+    "if kind == EFFECT_LEVEL",
+    "image_tex",
+    "image_decode",
+    "coverage_arena",
+];
+/// Backdrop-only helpers that `effect_content.wgsl` must not carry.
+const BACKDROP_ONLY_NAMES: &[&str] = &[
+    "BackdropPixel",
+    "BackdropField",
+    "BackdropSibling",
+    "backdrop_sampler",
+    "backdrop_sample",
+    "backdrop_sample_level",
+    "backdrop_sample_blur",
+    "backdrop_field",
+    "backdrop_sibling_count",
+    "backdrop_sibling_index",
+    "backdrop_sibling",
+    "backdrop_effect",
+    "erf_tail",
+    "if kind == EFFECT_CONTENT",
+];
+/// Content-only helpers that `effect_backdrop*.wgsl` must not carry.
+const CONTENT_ONLY_NAMES: &[&str] = &[
+    "ContentPixel",
+    "content_texel",
+    "content_sample",
+    "content_effect",
+    "if kind == EFFECT_CONTENT",
+];
 
 /// The invariant of every stripped product: none of `names` survives — a
 /// marker span that drifted fails loudly here rather than leaving dead code
@@ -282,19 +324,16 @@ fn main() {
     // The working-space ↔ sRGB conversion every colour-converting module
     // shares: filtrate-core's `space::WGSL`, rendered from the same
     // constants as the CPU conversion. It precedes `shared.wgsl` (and so
-    // every module built on it), `present.wgsl`, `space_convert.wgsl` and
-    // the `color.wgsl` producer prelude. Every module spec lands in
-    // `OUT_DIR` below; the `shared` prelude and the `color` prelude, which
-    // the runtime and the tests compose with their own sources, land there
-    // too, so nothing can drift from what this script compiles.
+    // every module built on it), `present.wgsl`, `resolve.wgsl`,
+    // `headroom.wgsl` and `space_convert.wgsl`;
+    // the producer and shader-paint preludes are `cherenkov::wgsl`'s. Every
+    // module spec lands in `OUT_DIR` below; the `shared` prelude, which the
+    // runtime and the tests compose with their own sources, lands there too,
+    // so nothing can drift from what this script compiles.
     let space = filtrate_core::space::WGSL;
-    let shared = format!("{space}\n{shared}");
-    let present = format!("{space}\n{present}");
-    let space_convert = format!("{space}\n{space_convert}");
-    let color = format!("{space}\n{}", read("color"));
-    for (name, text) in [("shared", &shared), ("color", &color)] {
-        std::fs::write(out_dir.join(format!("{name}.wgsl")), text).unwrap();
-    }
+    let [shared, present, resolve, headroom, space_convert] =
+        [shared, present, resolve, headroom, space_convert].map(|s| format!("{space}\n{s}"));
+    std::fs::write(out_dir.join("shared.wgsl"), &shared).unwrap();
 
     // The union member cap the WGSL fold is compiled against:
     // `union_cap::UNION_MAX_MEMBERS` prepended like `VARIANT`, so the
@@ -305,7 +344,7 @@ fn main() {
     // `shader_plain.wgsl`, which also drops every `// image-source` span.
     let union_max = format!(
         "const UNION_MAX_MEMBERS: u32 = {}u;\n",
-        union_cap::UNION_MAX_MEMBERS
+        cherenkov_record::BackdropUnion::MAX_MEMBERS
     );
     std::fs::write(out_dir.join("union_max_members.wgsl"), &union_max).unwrap();
     // The coverage module is the stroke ABI prelude, `coverage.wgsl` and the
@@ -318,7 +357,7 @@ fn main() {
     let cell_specialized = drop_marked(&stripped.shader_cell_plain, "full-fragment");
     let cell_glyph = format!("{cell_specialized}\n{}", read("shader_glyph"));
     let composite = format!("{specialized}\n{}", read("shader_composite"));
-    let specs = module_specs(&Modules {
+    let modules = Modules {
         simple_entry: &read("entry_simple"),
         shadow_entry: &read("entry_shadow"),
         full_entry: &read("entry_full"),
@@ -348,9 +387,101 @@ fn main() {
         space_convert: &space_convert,
         coverage: &coverage,
         tile: &tile,
-    });
+    };
+    write_effect_templates(&out_dir, &manifest, &modules);
+    compile_specs(&out_dir, &module_specs(&modules));
+}
 
-    compile_specs(&out_dir, &specs);
+/// Writes the three specialized WGSL templates for runtime user effect
+/// shaders (`backdrop_effect_text` and `content_effect_text`): plain
+/// backdrop, union backdrop, and content effect. Each strips every
+/// unreachable non-effect primitive, paint, coverage-pass, blend-mode and
+/// built-in-effect path so user pipelines compile only the `KIND_SPAN` +
+/// `PAINT_BACKDROP` shader surface.
+fn write_effect_templates(out_dir: &Path, manifest: &Path, m: &Modules<'_>) {
+    let shader_effect = read_shader(manifest, "shader_effect");
+    let strip_markers = |mut text: String, markers: &[&str]| {
+        for marker in markers {
+            text = drop_marked(&text, marker);
+        }
+        text
+    };
+    let effect_plain_fs = drop_marked(&shader_effect, "union-stub");
+
+    let backdrop_body = strip_markers(
+        m.shader_plain.to_owned(),
+        &[
+            "non-effect",
+            "builtin-effects",
+            "full-fragment",
+            "backdrop-effect-stub",
+            "content-effect-only",
+            "content-effect-branch",
+        ],
+    );
+    let effect_backdrop = format!(
+        "{}\n{backdrop_body}\n{effect_plain_fs}\n{}",
+        m.shared_plain, m.full_entry,
+    );
+    assert_absent(&effect_backdrop, "effect_backdrop", UNION_NAMES);
+    assert_absent(&effect_backdrop, "effect_backdrop", NON_EFFECT_NAMES);
+    assert_absent(&effect_backdrop, "effect_backdrop", CONTENT_ONLY_NAMES);
+    fs::write(out_dir.join("effect_backdrop.wgsl"), &effect_backdrop).unwrap();
+
+    let backdrop_union_body = strip_markers(
+        m.shader_no_long.to_owned(),
+        &[
+            "cell-buffer",
+            "image-source",
+            "non-effect",
+            "builtin-effects",
+            "full-fragment",
+            "backdrop-effect-stub",
+            "content-effect-only",
+            "content-effect-branch",
+        ],
+    );
+    let effect_backdrop_union = format!(
+        "{}{}\n{backdrop_union_body}\n{}\n{shader_effect}\n{}",
+        m.union_max, m.shared_plain, m.union, m.full_entry,
+    );
+    assert_absent(
+        &effect_backdrop_union,
+        "effect_backdrop_union",
+        NON_EFFECT_NAMES,
+    );
+    assert_absent(
+        &effect_backdrop_union,
+        "effect_backdrop_union",
+        CONTENT_ONLY_NAMES,
+    );
+    fs::write(
+        out_dir.join("effect_backdrop_union.wgsl"),
+        &effect_backdrop_union,
+    )
+    .unwrap();
+
+    let content_body = strip_markers(
+        m.shader_plain.to_owned(),
+        &[
+            "non-effect",
+            "builtin-effects",
+            "full-fragment",
+            "backdrop-only",
+            "backdrop-effect-stub",
+            "backdrop-effect-branch",
+            "content-effect-stub",
+            "content-effect-guard",
+        ],
+    );
+    let effect_content = format!(
+        "{}\n{content_body}\n{effect_plain_fs}\n{}",
+        m.shared_plain, m.full_entry,
+    );
+    assert_absent(&effect_content, "effect_content", UNION_NAMES);
+    assert_absent(&effect_content, "effect_content", NON_EFFECT_NAMES);
+    assert_absent(&effect_content, "effect_content", BACKDROP_ONLY_NAMES);
+    fs::write(out_dir.join("effect_content.wgsl"), &effect_content).unwrap();
 }
 
 /// The stroke ABI as WGSL: every `stroke_abi` constant as a `u32` `const`,
@@ -489,6 +620,7 @@ struct Modules<'a> {
     mip: &'a str,
     resolve: &'a str,
     reduce: &'a str,
+    /// `headroom.wgsl` behind the space fragment.
     headroom: &'a str,
     shadow: &'a str,
     /// `space_convert.wgsl` behind the space fragment.
@@ -555,10 +687,10 @@ fn module_specs(m: &Modules<'_>) -> Vec<Spec> {
             };
             Spec {
                 name: format!("engine{variant}"),
-                source: format!(
-                    "const VARIANT: u32 = {paint_variant}u;\n{cap}{shared}\n{shader}\n{union}{}\n{entry}",
+                source: half_colour(&format!(
+                    "enable f16;\nconst VARIANT: u32 = {paint_variant}u;\n{cap}{shared}\n{shader}\n{union}{}\n{entry}",
                     m.blend
-                ),
+                )),
                 groups: bindings::ENGINE_GROUPS,
                 programs: programs::ENGINE,
                 metal: true,
@@ -633,7 +765,38 @@ fn module_specs(m: &Modules<'_>) -> Vec<Spec> {
         merge_pair: None,
         attachment: true,
     });
+    let precise = precise_engine_specs(&specs);
+    specs.extend(precise);
     specs
+}
+
+/// `source` with the colour aliases narrowed to half precision.
+fn half_colour(source: &str) -> String {
+    source
+        .replace("alias Color = vec4<f32>;", "alias Color = vec4<f16>;")
+        .replace("alias ColorRgb = vec3<f32>;", "alias ColorRgb = vec3<f16>;")
+        .replace("alias ColorScalar = f32;", "alias ColorScalar = f16;")
+}
+
+/// The full-precision colour twin of each of the twelve engine specs, for
+/// `Rgba32Float` targets.
+fn precise_engine_specs(specs: &[Spec]) -> Vec<Spec> {
+    (0..12)
+        .map(|index| Spec {
+            name: format!("engine{index}_f32"),
+            source: specs[index]
+                .source
+                .replace("enable f16;\n", "")
+                .replace("alias Color = vec4<f16>;", "alias Color = vec4<f32>;")
+                .replace("alias ColorRgb = vec3<f16>;", "alias ColorRgb = vec3<f32>;")
+                .replace("alias ColorScalar = f16;", "alias ColorScalar = f32;"),
+            groups: bindings::ENGINE_GROUPS,
+            programs: programs::ENGINE,
+            metal: true,
+            merge_pair: None,
+            attachment: false,
+        })
+        .collect()
 }
 
 /// The single-program helper modules' specs.
@@ -651,7 +814,7 @@ fn helper_specs(m: &Modules<'_>, specs: &mut Vec<Spec>) {
             "headroom",
             m.headroom,
             bindings::HEADROOM_GROUPS,
-            programs::MAIN,
+            programs::HEADROOM,
         ),
         (
             "shadow",
@@ -683,7 +846,10 @@ fn helper_specs(m: &Modules<'_>, specs: &mut Vec<Spec>) {
             source: source.into(),
             groups,
             programs,
-            metal: true,
+            // TODO(water-rs/waterui#5446): re-enable Metal passthrough for
+            // `coverage` once upstream wgpu ships gfx-rs/wgpu#10800
+            // (threadgroup-memory sizes on `PassthroughShaderEntryPoint`).
+            metal: name != "coverage",
             merge_pair: None,
             attachment: false,
         });
@@ -839,8 +1005,17 @@ fn compile(
         validated
     };
     check_programs(spec, &module);
+    let uses_workgroup = module
+        .global_variables
+        .iter()
+        .any(|(_, variable)| variable.space == naga::AddressSpace::WorkGroup);
+    assert!(
+        !(spec.metal && uses_workgroup),
+        "{}: declares `var<workgroup>`, which cannot use Metal passthrough on wgpu 30.0.2 (gfx-rs/wgpu#10673 / #10800)",
+        spec.name
+    );
     if !spec.programs.is_empty() {
-        dxil::write_entries(&spec.name, &module, &info, entries);
+        dxil::write_entries(&spec.name, &module, entries);
     }
     if wasm {
         return;
@@ -928,9 +1103,9 @@ fn write_spirv(out_dir: &Path, spec: &Spec, module: &naga::Module, info: &naga::
         // The attachment pass finds the reads by name; it strips the
         // names again, so the written module matches the others.
         flags: if spec.attachment {
-            spv_flags::SPIRV_WRITER_FLAGS | spv::WriterFlags::DEBUG
+            cherenkov_shader::SPIRV_WRITER_FLAGS | spv::WriterFlags::DEBUG
         } else {
-            spv_flags::SPIRV_WRITER_FLAGS
+            cherenkov_shader::SPIRV_WRITER_FLAGS
         },
         fake_missing_bindings: false,
         binding_map: binding_map(spec, module),

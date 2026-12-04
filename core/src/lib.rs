@@ -86,66 +86,27 @@
 //!
 //! This enables modular functionality like theming, localization, and platform-specific features.
 
-#![cfg_attr(not(feature = "std"), no_std)]
+#![no_std]
+extern crate self as waterui_core;
+
 extern crate alloc;
 
 #[macro_use]
 mod macros;
-mod animation_system;
 mod components;
 mod foundation;
-mod state;
 mod ui;
 
-pub use animation::{Animatable, AnimationExt, AnimationTrack};
-pub use animation_system::{animation, easing, vector_arithmetic};
 pub use anyhow::Error;
 pub use anyview::AnyView;
 pub use components::*;
-pub use easing::{EasingCurve, Interpolatable};
 pub use env::Environment;
-#[cfg(feature = "std")]
-pub use foundation::resources::ResourceContext;
-
-/// Capture standalone resource roots once when creating an application environment.
-///
-/// # Panics
-/// Panics if the native executable's location cannot be determined.
-#[doc(hidden)]
-// On wasm32 or without std the whole body below collapses to a no-op, so
-// the function is const-eligible only under those cfgs.
-#[cfg_attr(
-    any(not(feature = "std"), target_arch = "wasm32"),
-    allow(clippy::missing_const_for_fn)
-)]
-pub fn install_application_resources(env: &mut Environment) {
-    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    if env.get::<ResourceContext>().is_none() {
-        env.insert(
-            ResourceContext::application()
-                .expect("application resources require an executable path"),
-        );
-    }
-    #[cfg(any(not(feature = "std"), target_arch = "wasm32"))]
-    let _ = env;
-}
-pub use content_ledger::ContentLedger;
 pub use extract::State;
-pub use foundation::main_thread::MainThreadBound;
-pub use foundation::serial::{LatestDispatch, SerialDispatch};
-pub use foundation::signal::flatten_signal;
-pub use foundation::{env, extract, handler, id, main_thread, plugin, resolve};
+pub use foundation::{env, extract, handler, id, plugin, resolve};
 pub use nami as reactive;
 pub use nami::signal::IntoSignal;
 pub use nami::{Binding, Computed, Signal, SignalExt, binding, constant, impl_constant};
-pub use state::IntoSignalF32;
 pub use suiteki::Str;
-pub use ui::{
-    accessibility, content_ledger, event, gesture, interaction, key, layout, transition, view,
-    view_renderer, views,
-};
+pub use ui::{backend, layout, view, views};
 pub use view::View;
-pub use view_renderer::{
-    CustomViewRenderer, RenderError, RenderRequest, RenderResult, ViewRenderer,
-};
-pub use waterui_macros::catalog;
+pub use waterui_contract::contract_violation;

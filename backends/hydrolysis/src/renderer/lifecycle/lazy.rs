@@ -1,9 +1,11 @@
 // glob import of the module vocabulary — the renderer internals are designed to be used wholesale
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use waterui_core::contract_violation;
 use waterui_core::layout::{LayoutError, PlacementInput};
 use waterui_layout::container::directional_response;
-use waterui_layout::stack::{HStackLayout, LazyStackAxis, VStackLayout};
+use waterui_layout::scroll::Axis as ScrollAxis;
+use waterui_layout::stack::{HStackLayout, LazyStackAxis, VStackLayout, lazy_stack_axis_for};
 
 #[derive(Default)]
 pub struct LazyState {
@@ -24,6 +26,7 @@ impl LazyState {
 }
 
 #[derive(Debug, Default)]
+#[cfg(feature = "table")]
 pub struct LazyTableSlot {
     pub(crate) column_widths: Vec<f64>,
     pub max_rows: usize,
@@ -37,6 +40,7 @@ pub struct VisibleIndexWindow {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[cfg(feature = "table")]
 pub struct VisibleColumnWindow {
     pub(crate) start: usize,
     pub(crate) end: usize,
@@ -95,9 +99,11 @@ impl LazyStackAxisConfig {
     }
 }
 
+#[cfg(feature = "table")]
 impl LazyTableSlot {
     pub(crate) fn prepare_columns(&mut self, len: usize, metrics: crate::theme::TableMetrics) {
-        self.column_widths.resize(len, metrics.min_column_width);
+        self.column_widths
+            .resize(len, f64::from(metrics.min_column_width()));
     }
 }
 
@@ -109,9 +115,10 @@ impl LazyTableSlot {
 /// and reconciles membership changes incrementally.
 pub fn lazy_stack_axis_config(
     layout: &dyn Layout,
+    virtualize_axes: Option<ScrollAxis>,
     direction: nami::Computed<waterui_core::layout::LayoutDirection>,
 ) -> Option<LazyStackAxisConfig> {
-    waterui_layout::stack::lazy_stack_axis(layout).map(|axis| match axis {
+    lazy_stack_axis_for(layout, virtualize_axes).map(|axis| match axis {
         LazyStackAxis::Vertical { spacing, alignment } => LazyStackAxisConfig::Vertical {
             spacing,
             alignment,
@@ -250,10 +257,12 @@ impl VirtualExtentIndex {
     }
 
     pub(crate) fn set_measured(&mut self, index: usize, extent: f64) {
-        assert!(
-            extent.is_finite() && extent >= 0.0,
-            "virtualized item extent must be finite and non-negative"
-        );
+        if !(extent.is_finite() && extent >= 0.0) {
+            contract_violation!(
+                "virtualized item extent {extent} must be finite and non-negative; the item keeps its previous extent"
+            );
+            return;
+        }
         let previous = self.measured[index].unwrap_or(self.estimate);
         self.measured[index] = Some(extent);
         let delta = extent - previous;
@@ -354,6 +363,7 @@ impl VirtualExtentIndex {
     }
 }
 
+#[cfg(feature = "table")]
 pub fn resolve_visible_column_window(
     widths: &[f64],
     start_offset: f64,
@@ -392,24 +402,27 @@ pub fn resolve_visible_column_window(
     }
 }
 
+#[cfg(feature = "table")]
 pub fn resolve_table_visible_rows(
     offset_y: f64,
     viewport_height: f64,
     max_rows: usize,
     metrics: crate::theme::TableMetrics,
 ) -> VisibleIndexWindow {
-    let data_start = (offset_y - metrics.header_height).max(0.0);
-    let data_end = (offset_y + viewport_height - metrics.header_height).max(0.0);
-    let start =
-        (crate::num_cast::f64_as_usize((data_start / metrics.row_height).floor())).min(max_rows);
-    let end = (crate::num_cast::f64_as_usize((data_end / metrics.row_height).ceil())).min(max_rows);
+    let header_height = f64::from(metrics.header_height());
+    let row_height = f64::from(metrics.row_height());
+    let data_start = (offset_y - header_height).max(0.0);
+    let data_end = (offset_y + viewport_height - header_height).max(0.0);
+    let start = (crate::num_cast::f64_as_usize((data_start / row_height).floor())).min(max_rows);
+    let end = (crate::num_cast::f64_as_usize((data_end / row_height).ceil())).min(max_rows);
     VisibleIndexWindow {
         start,
         end: end.max(start),
-        leading_offset: crate::num_cast::usize_as_f64(start) * metrics.row_height,
+        leading_offset: crate::num_cast::usize_as_f64(start) * row_height,
     }
 }
 
+#[cfg(feature = "table")]
 pub fn table_metrics_from_slot(
     slot: &LazyTableSlot,
     metrics: crate::theme::TableMetrics,
@@ -417,9 +430,9 @@ pub fn table_metrics_from_slot(
     MeasuredTableMetrics {
         column_widths: slot.column_widths.clone(),
         table_width: slot.column_widths.iter().sum(),
-        table_height: metrics.row_height.mul_add(
+        table_height: f64::from(metrics.row_height()).mul_add(
             crate::num_cast::usize_as_f64(slot.max_rows),
-            metrics.header_height,
+            f64::from(metrics.header_height()),
         ),
     }
 }
@@ -444,6 +457,22 @@ mod tests {
         assert_eq!(window.end, 90_010);
         approx::assert_relative_eq!(window.leading_offset, 90_000.0 * 52.0);
         assert!(index.measured(89_999).is_none());
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "virtualized item extent NaN must be finite and non-negative")
+    )]
+    fn a_non_finite_extent_leaves_the_item_at_its_previous_extent() {
+        let mut index = VirtualExtentIndex::default();
+        index.reset(2, 10.0, 0.0);
+        index.set_measured(0, 20.0);
+
+        index.set_measured(0, f64::NAN);
+
+        assert_eq!(index.measured(0), Some(20.0));
+        approx::assert_relative_eq!(index.offset_of(1), 20.0);
     }
 
     #[test]

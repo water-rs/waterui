@@ -1,23 +1,25 @@
-//! WaterUI + Waterkit Camera Filter Lab
+//! `WaterUI` + Waterkit Camera Filter Lab
 //!
 //! This example demonstrates collaboration between:
-//! - WaterUI: camera-style interface + real-time reactive filter pipeline
+//! - `WaterUI`: camera-style interface + real-time reactive filter pipeline
 //! - Waterkit Permission: camera permission check/request
 //! - Waterkit Camera: native camera streaming + device enumeration
 
+use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
 use shaderloom::CompiledShader;
 use waterkit_camera::{Camera, FrameConverter};
 use waterkit_permission::{Permission, PermissionStatus, check, request};
-use waterui::app::App;
-use waterui::graphics::{Context, Frame, GpuContent, GpuContentView, bytemuck};
+use waterui::app::{App, Windows};
+use waterui::graphics::gpu::bytemuck;
+use waterui::graphics::{Context, Frame, GpuContent, GpuView};
 use waterui::prelude::slider::slider;
-use waterui::prelude::theme_color::Surface;
 use waterui::prelude::*;
 use waterui::preview;
 use waterui::task::spawn_local;
+use waterui::theme::color::Surface;
 
 #[state]
 #[derive(Clone)]
@@ -72,19 +74,18 @@ pub fn demo() -> impl View {
         state.reconnect_ticket.clone(),
         state.preview_status.clone(),
     );
-    camera_filter_lab(preview, state)
+    camera_filter_lab(preview, &state)
 }
 
 #[preview]
 fn camera_filter_lab_preview() -> impl View {
     let state = CameraLabState::preview();
-    let preview =
-        synthetic_camera_surface(state.active_filter.clone(), state.filter_strength.clone());
-    camera_filter_lab(preview, state)
+    let preview = synthetic_camera_surface(&state.active_filter, &state.filter_strength);
+    camera_filter_lab(preview, &state)
 }
 
-fn camera_filter_lab(preview: impl View, state: CameraLabState) -> impl View {
-    let filter_label = state.active_filter.clone().map(filter_name);
+fn camera_filter_lab<V: View>(preview: V, state: &CameraLabState) -> impl View + use<V> {
+    let filter_label = state.active_filter.map(filter_name);
     let filter_strength = state.filter_strength.clone();
     let preview_status = state.preview_status.clone();
     let waterkit_status = state.waterkit_status.clone();
@@ -92,10 +93,14 @@ fn camera_filter_lab(preview: impl View, state: CameraLabState) -> impl View {
     let camera_inventory = state.camera_inventory.clone();
 
     let header = vstack((
-        text("WaterUI + Waterkit Camera Filter Lab").title().bold(),
-        text("Live camera preview via waterkit-camera, rendered and filtered with WaterUI GpuContentView.")
-            .body()
-            .muted(),
+        text("WaterUI + Waterkit Camera Filter Lab")
+            .title()
+            .bold(true),
+        text(
+            "Live camera preview via waterkit-camera, rendered and filtered with WaterUI GpuView.",
+        )
+        .body()
+        .muted(),
         Divider,
     ))
     .spacing(8.0);
@@ -148,7 +153,7 @@ fn camera_filter_lab(preview: impl View, state: CameraLabState) -> impl View {
                 .await;
             })
             .bordered_prominent()
-            .state(&state),
+            .state(state),
     ))
     .spacing(8.0);
 
@@ -177,12 +182,21 @@ fn camera_surface(
     .padding_with(8.0)
 }
 
+fn filter_uniforms_signal(
+    active_filter: &Binding<usize>,
+    filter_strength: &Binding<f64>,
+) -> impl Signal<Output = FilterUniforms> + use<> {
+    active_filter
+        .zip(filter_strength)
+        .map(|(active, strength)| FilterUniforms(filter_params(active, strength_uniform(strength))))
+}
+
 fn synthetic_camera_surface(
-    active_filter: Binding<usize>,
-    filter_strength: Binding<f64>,
-) -> impl View {
-    SyntheticCameraPreviewRenderer::new(active_filter, filter_strength)
-        .into_view()
+    active_filter: &Binding<usize>,
+    filter_strength: &Binding<f64>,
+) -> impl View + use<> {
+    GpuView::new(SyntheticCameraPreviewContent::default())
+        .params(filter_uniforms_signal(active_filter, filter_strength))
         .size(960.0, 540.0)
         .background(Surface)
         .padding_with(8.0)
@@ -192,39 +206,53 @@ fn filter_button(
     label: &'static str,
     filter_index: usize,
     active_filter: &Binding<usize>,
-) -> impl View {
+) -> impl View + use<> {
     button(label)
         .action(move |State(selected): State<Binding<usize>>| selected.set(filter_index))
         .state(active_filter)
 }
 
-/// The newest filter parameters posted from the UI side to the render side.
-///
-/// `Binding`s are UI-thread state and cannot cross into a `GpuContent`, so
-/// the value the shader sees travels through this mailbox instead.
+/// Filter uniforms delivered reactively from the UI thread through
+/// [`GpuContent::update`].
 #[derive(Clone, Copy)]
 struct FilterUniforms([f32; 5]);
 
-/// Render-side half of [`SyntheticCameraPreviewRenderer`]: draws the last
-/// posted uniform set as a flat color.
+impl Default for FilterUniforms {
+    fn default() -> Self {
+        Self(filter_params(0, 0.75))
+    }
+}
+
+/// Render-side synthetic preview: draws the latest delivered [`FilterUniforms`]
+/// as a flat color.
+#[derive(Default)]
 struct SyntheticCameraPreviewContent {
-    uniforms: Arc<Mutex<FilterUniforms>>,
+    uniforms: FilterUniforms,
 }
 
 impl GpuContent for SyntheticCameraPreviewContent {
+    type Params = FilterUniforms;
+
     fn setup(&mut self, _gpu: &Context<'_>) {}
 
+    fn update(&mut self, uniforms: FilterUniforms) {
+        self.uniforms = uniforms;
+    }
+
     fn render(&mut self, frame: &mut Frame<'_>) {
-        let FilterUniforms([brightness, saturation, contrast, tint, vignette]) = *self
-            .uniforms
-            .lock()
-            .expect("synthetic preview uniform mailbox poisoned");
-        let red = (0.32 + brightness + tint * 0.08).clamp(0.0, 1.0);
-        let green = (0.46 + brightness + saturation * 0.04 - vignette * 0.03).clamp(0.0, 1.0);
-        let blue = (0.58 + brightness - tint * 0.08 + contrast * 0.03).clamp(0.0, 1.0);
+        let FilterUniforms([brightness, saturation, contrast, tint, vignette]) = self.uniforms;
+        let red = f32::mul_add(tint, 0.08, 0.32 + brightness).clamp(0.0, 1.0);
+        let green = f32::mul_add(
+            vignette,
+            -0.03,
+            f32::mul_add(saturation, 0.04, 0.46 + brightness),
+        )
+        .clamp(0.0, 1.0);
+        let blue = f32::mul_add(contrast, 0.03, f32::mul_add(tint, -0.08, 0.58 + brightness))
+            .clamp(0.0, 1.0);
 
         let mut encoder = frame
-            .device
+            .device()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Synthetic Camera Preview Encoder"),
             });
@@ -232,7 +260,7 @@ impl GpuContent for SyntheticCameraPreviewContent {
             let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Synthetic Camera Preview Render Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: frame.view,
+                    view: frame.view(),
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
@@ -251,58 +279,23 @@ impl GpuContent for SyntheticCameraPreviewContent {
                 multiview_mask: None,
             });
         }
-        frame.queue.submit([encoder.finish()]);
+        frame.queue().submit([encoder.finish()]);
     }
 }
 
-/// UI-side half of the synthetic preview: owns the filter bindings and posts
-/// their values to the render side once per frame.
-struct SyntheticCameraPreviewRenderer {
-    active_filter: Binding<usize>,
-    filter_strength: Binding<f64>,
-}
-
-impl SyntheticCameraPreviewRenderer {
-    fn new(active_filter: Binding<usize>, filter_strength: Binding<f64>) -> Self {
-        Self {
-            active_filter,
-            filter_strength,
-        }
-    }
-
-    fn into_view(self) -> GpuContentView {
-        let uniforms = Arc::new(Mutex::new(FilterUniforms(filter_params(0, 0.75))));
-        let bridge = std::cell::RefCell::new(self);
-        GpuContentView::new(SyntheticCameraPreviewContent {
-            uniforms: Arc::clone(&uniforms),
-        })
-        .on_frame(move || {
-            let bridge = bridge.borrow();
-            *uniforms
-                .lock()
-                .expect("synthetic preview uniform mailbox poisoned") =
-                FilterUniforms(filter_params(
-                    bridge.active_filter.snapshot(),
-                    bridge.filter_strength.snapshot() as f32,
-                ));
-        })
-    }
-}
-
-/// What the UI side of the camera filter posts to the render side.
+/// Camera device handles and incoming frames shared between the UI camera task
+/// and the render thread.
 struct CameraShared {
     /// The render device's handles, published once at setup so the camera
     /// opens on the device the engine draws with.
     gpu_handles: Option<(wgpu::Device, wgpu::Queue)>,
-    /// The newest filter parameters the bindings produced.
-    uniforms: FilterUniforms,
     /// The newest camera frame the stream task delivered; `None` once the
     /// render side took it.
     latest_frame: Option<waterkit_camera::Frame>,
 }
 
-/// UI-side half of the camera filter: owns the bindings and the task that
-/// opens the camera and drains its frame stream — all confined to the UI
+/// UI-side half of the camera filter: owns the reconnect state and the task
+/// that opens the camera and drains its frame stream — all confined to the UI
 /// thread.
 struct CameraFilterRenderer {
     active_filter: Binding<usize>,
@@ -316,9 +309,11 @@ struct CameraFilterRenderer {
 }
 
 /// Render-side half of the camera filter: pipelines, resources, the frame
-/// converter and the newest converted camera texture — all `Send`.
+/// converter, the newest converted camera texture, and the latest filter
+/// uniforms — all `Send`.
 struct CameraFilterContent {
     shared: Arc<Mutex<CameraShared>>,
+    uniforms: FilterUniforms,
     pipeline: Option<wgpu::RenderPipeline>,
     bind_group_layout: Option<wgpu::BindGroupLayout>,
     sampler: Option<wgpu::Sampler>,
@@ -345,17 +340,18 @@ impl CameraFilterRenderer {
             camera_task: None,
             shared: Arc::new(Mutex::new(CameraShared {
                 gpu_handles: None,
-                uniforms: FilterUniforms(filter_params(0, 0.75)),
                 latest_frame: None,
             })),
         }
     }
 
-    fn into_view(self) -> GpuContentView {
+    fn into_view(self) -> impl View {
         let shared = Arc::clone(&self.shared);
-        let bridge = std::cell::RefCell::new(self);
-        GpuContentView::new(CameraFilterContent {
+        let uniforms = filter_uniforms_signal(&self.active_filter, &self.filter_strength);
+        let bridge = RefCell::new(self);
+        GpuView::new(CameraFilterContent {
             shared,
+            uniforms: FilterUniforms::default(),
             pipeline: None,
             bind_group_layout: None,
             sampler: None,
@@ -365,19 +361,18 @@ impl CameraFilterRenderer {
             latest_bind_group: None,
             pipeline_format: None,
         })
+        .params(uniforms)
         .on_frame(move || bridge.borrow_mut().frame())
     }
 
-    /// Drives the camera pipeline once per presented frame.
+    /// Drives the camera stream lifecycle once per presented frame.
     fn frame(&mut self) {
-        let gpu_handles = {
-            let mut shared = self.shared.lock().expect("camera mailbox poisoned");
-            shared.uniforms = FilterUniforms(filter_params(
-                self.active_filter.snapshot(),
-                self.filter_strength.snapshot() as f32,
-            ));
-            shared.gpu_handles.clone()
-        };
+        let gpu_handles = self
+            .shared
+            .lock()
+            .expect("camera mailbox poisoned")
+            .gpu_handles
+            .clone();
         let Some((device, queue)) = gpu_handles else {
             return;
         };
@@ -547,6 +542,8 @@ impl CameraFilterContent {
 }
 
 impl GpuContent for CameraFilterContent {
+    type Params = FilterUniforms;
+
     fn setup(&mut self, context: &Context<'_>) {
         self.ensure_pipeline(context);
         self.converter = Some(FrameConverter::new(context.device()));
@@ -556,24 +553,30 @@ impl GpuContent for CameraFilterContent {
             .gpu_handles = Some((context.device().clone(), context.queue().clone()));
     }
 
+    fn update(&mut self, uniforms: FilterUniforms) {
+        self.uniforms = uniforms;
+    }
+
     fn render(&mut self, frame: &mut Frame<'_>) {
-        let (incoming, uniforms) = {
-            let mut shared = self.shared.lock().expect("camera mailbox poisoned");
-            (shared.latest_frame.take(), shared.uniforms)
-        };
+        let incoming = self
+            .shared
+            .lock()
+            .expect("camera mailbox poisoned")
+            .latest_frame
+            .take();
 
         if let Some(uniform_buffer) = &self.uniform_buffer {
-            let FilterUniforms([brightness, saturation, contrast, tint, vignette]) = uniforms;
+            let FilterUniforms([brightness, saturation, contrast, tint, vignette]) = self.uniforms;
             let uniforms: [f32; 8] = [
                 brightness, saturation, contrast, tint, vignette, 0.0, 0.0, 0.0,
             ];
             frame
-                .queue
+                .queue()
                 .write_buffer(uniform_buffer, 0, bytemuck::cast_slice(&uniforms));
         }
 
         let mut encoder = frame
-            .device
+            .device()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Camera Filter Encoder"),
             });
@@ -591,12 +594,12 @@ impl GpuContent for CameraFilterContent {
                 .as_ref()
                 .is_none_or(|texture| texture.size() != FrameConverter::upright_size(&camera_frame))
             {
-                self.upright = Some(FrameConverter::create_output(frame.device, &camera_frame));
+                self.upright = Some(FrameConverter::create_output(frame.device(), &camera_frame));
                 self.latest_bind_group = None;
             }
             let upright = self.upright.as_ref().expect("the output was just created");
             converter
-                .encode(frame.device, &mut encoder, &camera_frame, upright)
+                .encode(frame.device(), &mut encoder, &camera_frame, upright)
                 .expect("the camera frame converts on the device it was imported into");
         }
 
@@ -608,8 +611,8 @@ impl GpuContent for CameraFilterContent {
         ) && self.latest_bind_group.is_none()
         {
             let texture_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            self.latest_bind_group =
-                Some(frame.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            self.latest_bind_group = Some(frame.device().create_bind_group(
+                &wgpu::BindGroupDescriptor {
                     label: Some("Camera Filter Bind Group"),
                     layout,
                     entries: &[
@@ -626,14 +629,15 @@ impl GpuContent for CameraFilterContent {
                             resource: uniform_buffer.as_entire_binding(),
                         },
                     ],
-                }));
+                },
+            ));
         }
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Camera Filter Render Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: frame.view,
+                    view: frame.view(),
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -654,9 +658,21 @@ impl GpuContent for CameraFilterContent {
             }
         }
 
-        frame.queue.submit([encoder.finish()]);
+        frame.queue().submit([encoder.finish()]);
         frame.request_redraw();
     }
+}
+
+/// Narrows the slider's filter strength to the shader's `f32` uniform.
+///
+/// The strength is a slider fraction in `0.0..=1.0`, which `f32` holds to far
+/// more precision than the filter uses.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the filter strength is a 0.0..=1.0 slider fraction, which f32 represents"
+)]
+const fn strength_uniform(strength: f64) -> f32 {
+    strength as f32
 }
 
 fn filter_params(filter_kind: usize, strength: f32) -> [f32; 5] {
@@ -664,40 +680,40 @@ fn filter_params(filter_kind: usize, strength: f32) -> [f32; 5] {
         // Cinematic
         1 => [
             -0.05 * strength,
-            1.1 + 0.25 * strength,
-            1.0 + 0.3 * strength,
+            0.25f32.mul_add(strength, 1.1),
+            0.3f32.mul_add(strength, 1.0),
             0.35 * strength,
             0.45 * strength,
         ],
         // Noir
         2 => [
             -0.12 * strength,
-            1.0 - 0.95 * strength,
-            1.15 + 0.4 * strength,
+            0.95f32.mul_add(-strength, 1.0),
+            0.4f32.mul_add(strength, 1.15),
             0.0,
             0.2 * strength,
         ],
         // Vintage
         3 => [
             0.02 * strength,
-            1.0 - 0.3 * strength,
-            1.0 + 0.1 * strength,
+            0.3f32.mul_add(-strength, 1.0),
+            0.1f32.mul_add(strength, 1.0),
             0.65 * strength,
             0.35 * strength,
         ],
         // Neon
         4 => [
             0.08 * strength,
-            1.3 + 0.55 * strength,
-            1.15 + 0.45 * strength,
+            0.55f32.mul_add(strength, 1.3),
+            0.45f32.mul_add(strength, 1.15),
             -0.55 * strength,
             0.15 * strength,
         ],
         // Dream
         5 => [
             0.1 * strength,
-            1.05 + 0.2 * strength,
-            0.92 + 0.08 * strength,
+            0.2f32.mul_add(strength, 1.05),
+            0.08f32.mul_add(strength, 0.92),
             0.2 * strength,
             0.6 * strength,
         ],
@@ -706,6 +722,10 @@ fn filter_params(filter_kind: usize, strength: f32) -> [f32; 5] {
     }
 }
 
+#[expect(
+    clippy::future_not_send,
+    reason = "camera permission and feed task runs on the UI thread"
+)]
 async fn sync_waterkit_camera(
     status: Binding<Str>,
     permission: Binding<Str>,
@@ -793,7 +813,7 @@ async fn sync_waterkit_camera(
     }
 }
 
-fn permission_status_text(status: PermissionStatus) -> &'static str {
+const fn permission_status_text(status: PermissionStatus) -> &'static str {
     match status {
         PermissionStatus::Granted => "granted",
         PermissionStatus::Denied => "denied",
@@ -803,7 +823,7 @@ fn permission_status_text(status: PermissionStatus) -> &'static str {
     }
 }
 
-fn filter_name(index: usize) -> &'static str {
+const fn filter_name(index: usize) -> &'static str {
     match index {
         1 => "Cinematic",
         2 => "Noir",
@@ -817,6 +837,7 @@ fn filter_name(index: usize) -> &'static str {
 const CAMERA_FILTER_SHADER: CompiledShader =
     include!(concat!(env!("OUT_DIR"), "/camera_filter.rs"));
 
-pub fn app(env: Environment) -> App {
-    App::new(demo, env)
+/// Builds the camera filter lab app around [`demo`].
+pub fn app(env: Environment) -> App<impl Windows> {
+    App::new(env).window(Window::new("", demo))
 }

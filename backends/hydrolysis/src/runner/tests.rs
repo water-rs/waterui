@@ -1,13 +1,20 @@
+use super::ViewBuilder;
 use super::headless::HeadlessPlatformWindow;
+use super::window::{CapturedSnapshot, root_window};
 use super::{
-    FrameMode, FrameReader, RenderDiagnosticsConfig, RuntimeWindow, acquire_surface_frame,
-    advance_runtime, axes_whose_limits_changed, clamp_window_size, handle_input_events,
-    pump_window_semantics, render_window, render_window_with_capture, reports_ui_idle,
-    schedule_animation_update, schedule_redraw_or_refresh, surface_error_requires_reconfigure,
+    FrameMode, FrameReader, RenderDiagnosticsConfig, RuntimeWindow, advance_runtime,
+    axes_whose_limits_changed, clamp_window_size, handle_input_events, pump_window_semantics,
+    render_window, render_window_with_capture, reports_ui_idle, schedule_animation_update,
+    schedule_redraw_or_refresh,
 };
+#[cfg(hydrolysis_gpu_painter)]
+use super::{WindowFrame, acquire_surface_frame, surface_error_requires_reconfigure};
 use crate::platform::{
-    GpuSurfaceWindow as _, InputEvent, OffscreenSurface, PlatformWindow as _, SurfaceError,
-    SurfaceFrame, SurfaceProvider,
+    InputEvent, OffscreenPainter, OffscreenTarget as _, PaintedWindow as _, PlatformWindow as _,
+};
+#[cfg(hydrolysis_gpu_painter)]
+use crate::platform::{
+    OffscreenGpuContext, OffscreenSurface, SurfaceError, SurfaceFrame, SurfaceProvider,
 };
 use crate::renderer::tests::{MinimalTestTheme, test_environment};
 use crate::renderer::{FontFamilyResolution, HydrolysisRenderer, InteractionKey};
@@ -17,10 +24,10 @@ use core::time::Duration;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
-use waterui::component::list::{List, ListItem};
-use waterui::window::{Window, WindowState};
+use waterui::component::list::List;
+use waterui::window::Window;
 use waterui::{Binding, Signal, ViewExt as _};
-use waterui_core::animation::Animation;
+use waterui_animation::animation::Animation;
 use waterui_core::id::SelfId;
 use waterui_core::{AnyView, Environment, binding};
 use waterui_graphics::Color;
@@ -94,6 +101,7 @@ fn animation_ticks_schedule_full_frames() {
     );
 }
 
+#[cfg(hydrolysis_gpu_painter)]
 #[test]
 fn only_invalid_swap_chains_require_surface_reconfiguration() {
     assert!(surface_error_requires_reconfigure(SurfaceError::Lost));
@@ -102,6 +110,7 @@ fn only_invalid_swap_chains_require_surface_reconfiguration() {
     assert!(!surface_error_requires_reconfigure(SurfaceError::Occluded));
 }
 
+#[cfg(hydrolysis_gpu_painter)]
 #[test]
 fn invalid_swap_chain_is_reconfigured_and_retried_in_the_same_frame() {
     let mut surface = RecoveringSurface::new(SurfaceError::Outdated);
@@ -118,11 +127,7 @@ fn invalid_swap_chain_is_reconfigured_and_retried_in_the_same_frame() {
 fn text_caret_tick_wakes_redraw_without_layout_rebuild() {
     let mut runtime = test_runtime_window(&test_environment());
     let now = Instant::now();
-    let motion = TextCaretMotion {
-        fade_cycle_duration: Duration::from_millis(1_000),
-        frame_interval: Duration::from_millis(16),
-        min_opacity: 0.2,
-    };
+    let motion = TextCaretMotion::new(Duration::from_millis(1_000), Duration::from_millis(16), 0.2);
     runtime.renderer.set_frame_instant(now);
     runtime.renderer.set_text_caret_motion(motion);
     // Focus by identity: the caret animates off the focused field's identity, and
@@ -144,7 +149,7 @@ fn text_caret_tick_wakes_redraw_without_layout_rebuild() {
     assert!(!runtime.platform.take_redraw_request());
 
     let deadline = now
-        .checked_add(motion.frame_interval)
+        .checked_add(motion.frame_interval())
         .expect("test caret deadline overflow");
     let env = Environment::new();
 
@@ -185,12 +190,12 @@ fn hidden_window_parks_the_pump_and_restores_exactly_one_frame() {
         "a hidden window reports no wake deadline"
     );
     assert!(
-        !render_window(&mut runtime, &env, &mut || false),
+        !render_window(&mut runtime, &env, &mut || false).presented(),
         "a hidden window presents no frame"
     );
     runtime.platform.request_redraw();
     assert!(
-        !render_window(&mut runtime, &env, &mut || false),
+        !render_window(&mut runtime, &env, &mut || false).presented(),
         "a stale in-flight wake renders nothing either"
     );
     assert_eq!(
@@ -215,11 +220,58 @@ fn hidden_window_parks_the_pump_and_restores_exactly_one_frame() {
         if !wake {
             break;
         }
-        if render_window(&mut runtime, &env, &mut || false) {
+        if render_window(&mut runtime, &env, &mut || false).presented() {
             rendered += 1;
         }
     }
     assert_eq!(rendered, 1, "un-hiding must render exactly one frame");
+}
+
+/// A surface that fails for good — here, a device whose recovery budget ran
+/// out — ends the window's rendering: the frame reports the failure and the
+/// pump asks for no further frame, instead of spinning on redraws that would
+/// fail the same way forever.
+#[test]
+#[cfg(hydrolysis_gpu_painter)]
+fn a_terminal_frame_failure_requests_no_further_frame() {
+    let env = test_environment();
+    let gpu = OffscreenGpuContext::for_tests();
+    let platform = HeadlessPlatformWindow::on_painter(&OffscreenPainter::Gpu(gpu.clone()), 16, 16);
+    let mut runtime = runtime_window_with_platform(Window::new("", || ()), platform, &env);
+    let mut now = Instant::now();
+    assert!(
+        drive_until_idle(&mut runtime, &env, &mut now, 60) < 60,
+        "the window never went idle"
+    );
+
+    // The device dies and every rebuild fails until the budget runs out.
+    runtime
+        .platform
+        .surface()
+        .gpu()
+        .device_loss()
+        .simulate_loss("gone for good");
+    let unrecoverable = (0..=crate::platform::MAX_UNPRODUCTIVE_LOSSES)
+        .find_map(|_| {
+            gpu.recoverable()
+                .ensure_live(|_| Err("no adapter".to_owned()))
+                .err()
+        })
+        .expect("failed rebuilds exhaust the recovery budget");
+
+    runtime.request_refresh();
+    let _ = runtime.platform.take_redraw_request();
+    match render_window(&mut runtime, &env, &mut || false) {
+        WindowFrame::Failed(crate::renderer::FrameError::DeviceUnrecoverable(error)) => {
+            assert_eq!(error.reason(), unrecoverable.reason());
+        }
+        other => panic!("an unrecoverable device must end the window's rendering, got {other:?}"),
+    }
+    assert!(!runtime.mode.is_pending(), "a failed frame arms no refresh");
+    assert!(
+        !runtime.platform.take_redraw_request(),
+        "a failed frame posts no redraw"
+    );
 }
 
 /// An animation in flight does not wake a hidden pump: no gesture
@@ -229,11 +281,7 @@ fn hidden_window_parks_the_pump_and_restores_exactly_one_frame() {
 fn hidden_window_reports_no_deadline_for_an_armed_animation() {
     let mut runtime = test_runtime_window(&test_environment());
     let now = Instant::now();
-    let motion = TextCaretMotion {
-        fade_cycle_duration: Duration::from_millis(1_000),
-        frame_interval: Duration::from_millis(16),
-        min_opacity: 0.2,
-    };
+    let motion = TextCaretMotion::new(Duration::from_millis(1_000), Duration::from_millis(16), 0.2);
     runtime.renderer.set_frame_instant(now);
     runtime.renderer.set_text_caret_motion(motion);
     let focused_field = Rc::new(());
@@ -243,7 +291,7 @@ fn hidden_window_reports_no_deadline_for_an_armed_animation() {
 
     let env = Environment::new();
     let deadline = now
-        .checked_add(motion.frame_interval)
+        .checked_add(motion.frame_interval())
         .expect("test caret deadline overflow");
 
     // The same arm the caret test proves wakes a visible pump.
@@ -257,7 +305,7 @@ fn hidden_window_reports_no_deadline_for_an_armed_animation() {
         "an armed caret animation must not post a redraw while hidden"
     );
     assert!(
-        !render_window(&mut runtime, &env, &mut || false),
+        !render_window(&mut runtime, &env, &mut || false).presented(),
         "a hidden window presents no frame"
     );
 }
@@ -369,7 +417,7 @@ fn window_size_limits_reach_the_platform_window() {
             .max_width(640.0)
             .max_height(480.0)
     };
-    let window = Window::new("", binding(WindowState::Normal), content);
+    let window = Window::new("", content);
     let mut runtime = runtime_window_for(window, &test_environment());
     let env = Environment::new();
     let _ = super::pump_window_semantics(&mut runtime, &env);
@@ -381,7 +429,7 @@ fn window_size_limits_reach_the_platform_window() {
     assert_eq!(max, None);
 
     // Explicit limits win over the content-derived ones on both axes.
-    let window = Window::new("", binding(WindowState::Normal), content)
+    let window = Window::new("", content)
         .min_size(Size::new(300.0, 150.0))
         .max_size(Size::new(640.0, 480.0));
     let mut runtime = runtime_window_for(window, &test_environment());
@@ -487,7 +535,7 @@ fn a_reapply_clamps_only_the_axes_whose_limits_changed() {
 fn stretch_axis_content_leaves_the_window_maximum_unbounded() {
     use waterui_layout::frame::Frame;
 
-    let window = Window::new("", binding(WindowState::Normal), || {
+    let window = Window::new("", || {
         Frame::new(().size(100.0, 50.0)).max_width(f32::INFINITY)
     });
     let mut runtime = runtime_window_for(window, &test_environment());
@@ -511,8 +559,7 @@ fn an_infinite_max_size_component_leaves_that_axis_unbounded() {
     use waterui_core::layout::Size;
 
     let max = binding(Size::new(640.0, 480.0));
-    let window = Window::new("", binding(WindowState::Normal), || ().size(100.0, 50.0))
-        .max_size(max.clone());
+    let window = Window::new("", || ().size(100.0, 50.0)).max_size(max.clone());
     let env = test_environment();
     let mut runtime = runtime_window_for(window, &env);
     let _ = pump_window_semantics(&mut runtime, &env);
@@ -525,7 +572,7 @@ fn an_infinite_max_size_component_leaves_that_axis_unbounded() {
     let _ = handle_input_events(&mut runtime, &env);
     let _ = pump_window_semantics(&mut runtime, &env);
     assert_eq!(
-        *runtime.window.frame.snapshot().size(),
+        *runtime.window.frame().snapshot().size(),
         Size::new(900.0, 700.0)
     );
 
@@ -537,52 +584,79 @@ fn an_infinite_max_size_component_leaves_that_axis_unbounded() {
         .expect("runner must apply size limits on the pump");
     assert_eq!(applied_max, Some(Size::new(500.0, f32::INFINITY)));
     assert_eq!(
-        *runtime.window.frame.snapshot().size(),
+        *runtime.window.frame().snapshot().size(),
         Size::new(500.0, 700.0),
         "the bounded axis clamps while the +∞ axis keeps the user size"
     );
 }
 
 /// A NaN in the app's `frame` binding is a programming error: the runner
-/// panics at the read, naming the field and the value, rather than quietly
-/// repairing it deeper in the geometry path.
+/// reports it at the read, naming the field and the value, and reads the
+/// component as zero rather than quietly repairing it deeper in the geometry
+/// path.
 #[test]
-#[should_panic(expected = "Window::frame.width must be finite, got NaN")]
-fn a_nan_frame_panics_naming_the_field_and_value() {
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "Window::frame.width must be finite, got NaN")
+)]
+fn a_nan_frame_reports_the_field_and_value() {
+    use waterui::binding;
     use waterui_core::layout::{Point, Rect, Size};
 
-    let window = Window::new("", binding(WindowState::Normal), || ().size(100.0, 50.0));
-    window
-        .frame
-        .set(Rect::new(Point::new(0.0, 0.0), Size::new(f32::NAN, 300.0)));
-    let _ = runtime_window_for(window, &test_environment());
+    let frame = binding(Rect::new(Point::new(0.0, 0.0), Size::new(f32::NAN, 300.0)));
+    let window = Window::new("", || ().size(100.0, 50.0)).frame(&frame);
+    let mut runtime = runtime_window_for(window, &test_environment());
+    let _ = pump_window_semantics(&mut runtime, &test_environment());
+    let read = crate::platform::validated_window_frame(runtime.window.frame().snapshot());
+    assert!(read.width().abs() < f32::EPSILON);
+    assert!((read.height() - 300.0).abs() < f32::EPSILON);
 }
 
 /// The same trust boundary applies to the explicit size limits: a NaN
-/// `min_size` panics at the read naming the field.
+/// `min_size` is reported at the read naming the field, and the axis has no
+/// minimum.
 #[test]
-#[should_panic(expected = "Window::min_size.width must be finite, got NaN")]
-fn a_nan_min_size_panics_naming_the_field_and_value() {
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "Window::min_size.width must be finite, got NaN")
+)]
+fn a_nan_min_size_reports_the_field_and_value() {
     use waterui_core::layout::Size;
 
-    let window = Window::new("", binding(WindowState::Normal), || ().size(100.0, 50.0))
-        .min_size(Size::new(f32::NAN, 100.0));
+    let window = Window::new("", || ().size(100.0, 50.0)).min_size(Size::new(f32::NAN, 100.0));
     let mut runtime = runtime_window_for(window, &test_environment());
     let _ = pump_window_semantics(&mut runtime, &test_environment());
 }
 
-/// `max_size` accepts `+∞` per axis but nothing else non-finite.
+/// `max_size` accepts `+∞` per axis but nothing else non-finite: the axis is
+/// reported and unbounded.
 #[test]
-#[should_panic(
-    expected = "Window::max_size.height must be finite or +inf for an unbounded axis, got NaN"
+#[cfg_attr(
+    debug_assertions,
+    should_panic(
+        expected = "Window::max_size.height must be finite or +inf for an unbounded axis, got NaN"
+    )
 )]
-fn a_nan_max_size_panics_naming_the_field_and_value() {
+fn a_nan_max_size_reports_the_field_and_value() {
     use waterui_core::layout::Size;
 
-    let window = Window::new("", binding(WindowState::Normal), || ().size(100.0, 50.0))
-        .max_size(Size::new(640.0, f32::NAN));
+    let window = Window::new("", || ().size(100.0, 50.0)).max_size(Size::new(640.0, f32::NAN));
     let mut runtime = runtime_window_for(window, &test_environment());
     let _ = pump_window_semantics(&mut runtime, &test_environment());
+}
+
+/// A platform that reports a scale factor that is not finite and positive is
+/// reported, and the surface is taken at scale 1.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "hydrolysis runner: invalid scale factor 0")
+)]
+fn an_invalid_platform_scale_factor_reports_and_reads_as_one() {
+    assert_eq!(
+        super::window::create_bounds(200, 100, 0.0),
+        kurbo::Rect::new(0.0, 0.0, 200.0, 100.0)
+    );
 }
 
 /// A re-measure on a screen change updates the limits only: a user-set size
@@ -598,7 +672,7 @@ fn a_remeasure_preserves_the_user_size_inside_the_new_limits() {
 
     let main = binding(false);
     let main_for_view = main.clone();
-    let window = Window::new("", binding(WindowState::Normal), move || {
+    let window = Window::new("", move || {
         let main = main_for_view.clone();
         watch(main, |main| {
             ().size(
@@ -619,7 +693,7 @@ fn a_remeasure_preserves_the_user_size_inside_the_new_limits() {
     let _ = handle_input_events(&mut runtime, &env);
     let _ = pump_window_semantics(&mut runtime, &env);
     assert_eq!(
-        *runtime.window.frame.snapshot().size(),
+        *runtime.window.frame().snapshot().size(),
         Size::new(900.0, 700.0)
     );
 
@@ -633,7 +707,7 @@ fn a_remeasure_preserves_the_user_size_inside_the_new_limits() {
     assert_eq!(min, Some(Size::new(700.0, 500.0)));
     assert_eq!(max, None);
     assert_eq!(
-        *runtime.window.frame.snapshot().size(),
+        *runtime.window.frame().snapshot().size(),
         Size::new(900.0, 700.0),
         "a re-measure must not override a user size inside the new limits"
     );
@@ -647,7 +721,7 @@ fn a_remeasure_clamps_the_window_size_into_the_new_limits() {
 
     let main = binding(false);
     let main_for_view = main.clone();
-    let window = Window::new("", binding(WindowState::Normal), move || {
+    let window = Window::new("", move || {
         let main = main_for_view.clone();
         watch(main, |main| {
             ().size(
@@ -667,7 +741,7 @@ fn a_remeasure_clamps_the_window_size_into_the_new_limits() {
     let _ = handle_input_events(&mut runtime, &env);
     let _ = pump_window_semantics(&mut runtime, &env);
     assert_eq!(
-        *runtime.window.frame.snapshot().size(),
+        *runtime.window.frame().snapshot().size(),
         Size::new(400.0, 300.0)
     );
 
@@ -676,7 +750,7 @@ fn a_remeasure_clamps_the_window_size_into_the_new_limits() {
     main.set(true);
     let _ = pump_window_semantics(&mut runtime, &env);
     assert_eq!(
-        *runtime.window.frame.snapshot().size(),
+        *runtime.window.frame().snapshot().size(),
         Size::new(700.0, 500.0),
         "a size outside the new limits clamps to the nearer bound"
     );
@@ -693,18 +767,18 @@ fn an_explicit_maximum_clamps_a_larger_window() {
     // The pin is reactive: tightening it below the settled window size is a
     // limits change, so the window is clamped into it.
     let pinned_max = Binding::container(Size::new(2000.0, 2000.0));
-    let window = Window::new("", binding(WindowState::Normal), || ()).max_size(pinned_max.clone());
+    let window = Window::new("", || ()).max_size(pinned_max.clone());
     let mut runtime = runtime_window_sized(window, 800, 600, &test_environment());
     let _ = pump_window_semantics(&mut runtime, &Environment::new());
     assert_eq!(
-        *runtime.window.frame.snapshot().size(),
+        *runtime.window.frame().snapshot().size(),
         Size::new(800.0, 600.0),
         "a pin the window already satisfies leaves its size alone"
     );
     pinned_max.set(Size::new(500.0, 400.0));
     let _ = pump_window_semantics(&mut runtime, &Environment::new());
     assert_eq!(
-        *runtime.window.frame.snapshot().size(),
+        *runtime.window.frame().snapshot().size(),
         Size::new(500.0, 400.0),
         "tightening the app-pinned maximum clamps the window into it"
     );
@@ -747,9 +821,7 @@ fn zero_layout_minimum_is_not_replaced_by_ideal_size() {
         }
     }
 
-    let window = Window::new("", binding(WindowState::Normal), || {
-        FixedContainer::new(IdealOnlyLayout, ())
-    });
+    let window = Window::new("", || FixedContainer::new(IdealOnlyLayout, ()));
     let mut runtime = runtime_window_for(window, &test_environment());
     let _ = super::pump_window_semantics(&mut runtime, &Environment::new());
     let (min, _) = runtime
@@ -774,7 +846,7 @@ fn window_minimum_is_the_coupled_box_not_independent_axes() {
 
     let env = test_environment();
     let minimum_of = |content: &'static str| {
-        let window = Window::new("", binding(WindowState::Normal), move || text(content));
+        let window = Window::new("", move || text(content));
         let mut runtime = runtime_window_for(window, &env);
         let _ = super::pump_window_semantics(&mut runtime, &env);
         runtime
@@ -806,7 +878,7 @@ fn rapid_resize_events_keep_the_retained_tree_at_the_latest_size() {
     use std::{cell::Cell, rc::Rc};
 
     let build_count = Rc::new(Cell::new(0));
-    let window = Window::new("", binding(WindowState::Normal), {
+    let window = Window::new("", {
         let build_count = Rc::clone(&build_count);
         move || build_count.set(build_count.get() + 1)
     });
@@ -838,8 +910,8 @@ fn rapid_resize_events_keep_the_retained_tree_at_the_latest_size() {
         "resize must retain the existing view tree"
     );
     assert_eq!(runtime.platform.surface().size(), (640, 480));
-    approx::assert_relative_eq!(runtime.window.frame.snapshot().width(), 640.0);
-    approx::assert_relative_eq!(runtime.window.frame.snapshot().height(), 480.0);
+    approx::assert_relative_eq!(runtime.window.frame().snapshot().width(), 640.0);
+    approx::assert_relative_eq!(runtime.window.frame().snapshot().height(), 480.0);
 
     // The runtime's own `frame` write on a resize must not loop
     // (water-rs/waterui#2131): the declaration's subscription requests one
@@ -860,7 +932,7 @@ fn rapid_resize_events_keep_the_retained_tree_at_the_latest_size() {
 #[test]
 fn an_idle_window_repaints_when_its_background_changes() {
     let title = binding(waterui_core::Str::from("old title"));
-    let window = Window::new(title.clone(), binding(WindowState::Normal), || ());
+    let window = Window::new(title.clone(), || ());
     let handle = window.handle();
     let env = test_environment();
     let mut runtime = runtime_window_sized(window, 16, 16, &env);
@@ -886,6 +958,7 @@ fn an_idle_window_repaints_when_its_background_changes() {
     let snapshot =
         render_window_with_capture(&mut runtime, &env, FrameReader::Snapshot, &mut || false)
             .snapshot
+            .and_then(CapturedSnapshot::into_sdr)
             .expect("the refresh frame captures a snapshot");
     let pixel = &snapshot.rgba8()[0..4];
     assert!(
@@ -927,7 +1000,7 @@ fn a_scheme_change_repaints_the_clear_colour_of_an_idle_window() {
 
     let scheme = binding(ColorScheme::Light);
     let env = crate::renderer::tests::test_environment_with_scheme(scheme.clone());
-    let window = Window::new("", binding(WindowState::Normal), || ());
+    let window = Window::new("", || ());
     let mut runtime = runtime_window_sized(window, 16, 16, &env);
     let mut now = Instant::now();
 
@@ -951,6 +1024,7 @@ fn a_scheme_change_repaints_the_clear_colour_of_an_idle_window() {
     let snapshot =
         render_window_with_capture(&mut runtime, &env, FrameReader::Snapshot, &mut || false)
             .snapshot
+            .and_then(CapturedSnapshot::into_sdr)
             .expect("the refresh frame captures a snapshot");
     let srgb =
         waterui_graphics::color::working::to_srgb(Color::new(Background).resolve(&env).snapshot());
@@ -982,7 +1056,7 @@ fn pending_lazy_height_refresh_precedes_scroll_input() {
     let expanded = binding(false);
     let expanded_for_view = expanded.clone();
     let rows = vec![SelfId::new(0usize)];
-    let window = Window::new("", binding(WindowState::Normal), move || {
+    let window = Window::new("", move || {
         let expanded = expanded_for_view.clone();
         scroll(VStack::for_each(rows.clone(), move |_| {
             let expanded = expanded.clone();
@@ -1037,7 +1111,7 @@ fn a_behind_window_material_asks_the_platform_to_blur_behind() {
         (Material::Thick, false),
         (Material::UltraThick, false),
     ] {
-        let window = Window::new("", binding(WindowState::Normal), || ()).background(material);
+        let window = Window::new("", || ()).background(material);
         let mut runtime = runtime_window_for(window, &env);
         render_window(&mut runtime, &env, &mut || false);
         assert_eq!(
@@ -1052,7 +1126,7 @@ fn a_behind_window_material_asks_the_platform_to_blur_behind() {
         waterui::Color::srgb(51, 51, 51),
         waterui::Color::srgb(51, 51, 51).with_opacity(0.5),
     ] {
-        let window = Window::new("", binding(WindowState::Normal), || ()).background(color);
+        let window = Window::new("", || ()).background(color);
         let mut runtime = runtime_window_for(window, &test_environment());
         render_window(&mut runtime, &env, &mut || false);
         assert_eq!(
@@ -1064,34 +1138,35 @@ fn a_behind_window_material_asks_the_platform_to_blur_behind() {
 }
 
 fn runtime_window_for(
-    window: Window,
+    window: Window<impl ViewBuilder>,
     env: &Environment,
 ) -> RuntimeWindow<HeadlessPlatformWindow, crate::text::ParleyEngine> {
     runtime_window_sized(window, 16, 16, env)
 }
 
 fn runtime_window_sized(
-    window: Window,
+    window: Window<impl ViewBuilder>,
     width: u32,
     height: u32,
     env: &Environment,
 ) -> RuntimeWindow<HeadlessPlatformWindow, crate::text::ParleyEngine> {
     let platform =
-        HeadlessPlatformWindow::new_for_tests(width, height, wgpu::TextureFormat::Rgba8Unorm);
+        HeadlessPlatformWindow::on_painter(&OffscreenPainter::for_tests(), width, height);
     runtime_window_with_platform(window, platform, env)
 }
 
 fn runtime_window_with_platform(
-    window: Window,
+    window: Window<impl ViewBuilder>,
     mut platform: HeadlessPlatformWindow,
     env: &Environment,
 ) -> RuntimeWindow<HeadlessPlatformWindow, crate::text::ParleyEngine> {
+    let window = root_window(window, env);
     platform.apply_properties(&window);
     let renderer = HydrolysisRenderer::with_engine(
         Rc::new(MinimalTestTheme::default()),
         ParleyEngine::system(FontFamilyResolution::Strict),
     );
-    RuntimeWindow::new_gpu(
+    RuntimeWindow::new_painted(
         window,
         platform,
         renderer,
@@ -1106,17 +1181,17 @@ fn runtime_window_with_platform(
 
 /// The host-side construction, input pump and scene pump need only
 /// `PlatformWindow`: these helpers are deliberately generic over it, so an
-/// accidental `GpuSurfaceWindow` bound fails this test's compilation.
+/// accidental `PaintedWindow` bound fails this test's compilation.
 #[test]
 fn host_window_pipeline_requires_no_gpu_surface_trait() {
     fn construct<P: crate::platform::PlatformWindow, E: crate::text::TextEngine>(
-        window: Window,
+        window: Window<impl ViewBuilder>,
         platform: P,
         renderer: HydrolysisRenderer<E>,
         env: &Environment,
     ) -> RuntimeWindow<P, E> {
         RuntimeWindow::new(
-            window,
+            root_window(window, env),
             platform,
             renderer,
             RenderDiagnosticsConfig {
@@ -1141,14 +1216,10 @@ fn host_window_pipeline_requires_no_gpu_surface_trait() {
         );
     }
 
-    let platform = HeadlessPlatformWindow::new_for_tests(320, 200, wgpu::TextureFormat::Rgba8Unorm);
+    let platform = HeadlessPlatformWindow::on_painter(&OffscreenPainter::for_tests(), 320, 200);
     let env = test_environment();
     let mut runtime = construct(
-        Window::new(
-            "",
-            waterui::Binding::container(waterui::window::WindowState::Normal),
-            || (),
-        ),
+        Window::new("", || ()),
         platform,
         HydrolysisRenderer::with_engine(
             Rc::new(MinimalTestTheme::default()),
@@ -1175,13 +1246,11 @@ fn an_animated_list_scroll_keeps_the_window_awake_until_it_settles() {
 
     let controller = ScrollController::new(0usize);
     let controller_for_view = controller.clone();
-    let window = Window::new("", binding(WindowState::Normal), move || {
+    let window = Window::new("", move || {
         let rows = (0..ROWS).map(SelfId::new).collect::<Vec<_>>();
         AnyView::new(
-            List::for_each(rows, |_row| {
-                ListItem::new(().size(160.0, ROW_HEIGHT_FOR_JUMP_TEST))
-            })
-            .scroll_controller(&controller_for_view),
+            List::for_each(rows, |_row| ().size(160.0, ROW_HEIGHT_FOR_JUMP_TEST))
+                .scroll_controller(&controller_for_view),
         )
     });
     let env = test_environment();
@@ -1277,15 +1346,15 @@ fn an_open_context_menu_presentation_builds_once_through_the_build_path() {
     let mut runtime = sized_test_runtime_window(320, 240, &env);
     env.insert(crate::renderer::HydrolysisWindowOrigin { x: 0.0, y: 0.0 });
     let items = vec![ResolvedMenuItem::Command(
-        "Copy".action(|| {}).resolve(&env),
+        "Copy"
+            .action(|| {})
+            .resolve::<waterui_controls::NoopSlot>(&env),
     )];
     let nodes = crate::renderer::popup_menu_nodes(&items, &env, runtime.renderer.window_closable());
-    let metrics = runtime.renderer.theme().text_context_menu_metrics();
     assert!(runtime.renderer.show_context_menu(
         nodes,
         None,
         waterui_core::layout::Point::new(40.0, 40.0),
-        metrics,
         &env,
         true,
     ));
@@ -1294,7 +1363,7 @@ fn an_open_context_menu_presentation_builds_once_through_the_build_path() {
         "the menu must be open before the first build"
     );
 
-    assert!(render_window(&mut runtime, &env, &mut || false));
+    assert!(render_window(&mut runtime, &env, &mut || false).presented());
     assert!(runtime.renderer.has_render_tree());
     assert!(
         runtime
@@ -1310,7 +1379,7 @@ fn an_open_context_menu_presentation_builds_once_through_the_build_path() {
     // build frame registered exactly what it does.
     runtime.renderer.root_cell().mark_layout();
     runtime.request_refresh();
-    assert!(render_window(&mut runtime, &env, &mut || false));
+    assert!(render_window(&mut runtime, &env, &mut || false).presented());
     assert!(
         runtime
             .renderer
@@ -1340,15 +1409,16 @@ fn sized_test_runtime_window(
     height: u32,
     env: &Environment,
 ) -> RuntimeWindow<HeadlessPlatformWindow, crate::text::ParleyEngine> {
-    let window = Window::new("", binding(WindowState::Normal), || ());
+    let window = Window::new("", || ());
     let mut platform =
-        HeadlessPlatformWindow::new_for_tests(width, height, wgpu::TextureFormat::Rgba8Unorm);
+        HeadlessPlatformWindow::on_painter(&OffscreenPainter::for_tests(), width, height);
+    let window = root_window(window, env);
     platform.apply_properties(&window);
     let renderer = HydrolysisRenderer::with_engine(
         Rc::new(MinimalTestTheme::default()),
         ParleyEngine::system(FontFamilyResolution::Strict),
     );
-    RuntimeWindow::new_gpu(
+    RuntimeWindow::new_painted(
         window,
         platform,
         renderer,
@@ -1361,6 +1431,7 @@ fn sized_test_runtime_window(
     )
 }
 
+#[cfg(hydrolysis_gpu_painter)]
 struct RecoveringSurface {
     inner: OffscreenSurface,
     first_error: Option<SurfaceError>,
@@ -1368,14 +1439,16 @@ struct RecoveringSurface {
     resize_count: usize,
 }
 
+#[cfg(hydrolysis_gpu_painter)]
 impl RecoveringSurface {
     fn new(first_error: SurfaceError) -> Self {
         Self {
-            inner: pollster::block_on(OffscreenSurface::new_for_tests(
+            inner: OffscreenSurface::on_context(
+                OffscreenGpuContext::for_tests(),
                 16,
                 16,
                 wgpu::TextureFormat::Rgba8Unorm,
-            )),
+            ),
             first_error: Some(first_error),
             acquire_count: 0,
             resize_count: 0,
@@ -1383,11 +1456,8 @@ impl RecoveringSurface {
     }
 }
 
+#[cfg(hydrolysis_gpu_painter)]
 impl crate::platform::PresentationSurface for RecoveringSurface {
-    fn adapter(&self) -> &wgpu::Adapter {
-        self.inner.adapter()
-    }
-
     fn device(&self) -> &wgpu::Device {
         self.inner.device()
     }
@@ -1396,8 +1466,8 @@ impl crate::platform::PresentationSurface for RecoveringSurface {
         self.inner.queue()
     }
 
-    fn device_loss(&self) -> &crate::platform::DeviceLoss {
-        self.inner.device_loss()
+    fn generation(&self) -> &crate::platform::GpuGeneration {
+        self.inner.generation()
     }
 
     fn size(&self) -> (u32, u32) {
@@ -1406,16 +1476,17 @@ impl crate::platform::PresentationSurface for RecoveringSurface {
 
     fn resize(&mut self, width: u32, height: u32) {
         self.resize_count += 1;
-        self.inner.resize(width, height);
+        crate::platform::PresentationSurface::resize(&mut self.inner, width, height);
     }
 }
 
+#[cfg(hydrolysis_gpu_painter)]
 impl SurfaceProvider for RecoveringSurface {
     fn acquire(&mut self) -> Result<SurfaceFrame, SurfaceError> {
         self.acquire_count += 1;
         self.first_error
             .take()
-            .map_or_else(|| Ok(self.inner.acquire()), Err)
+            .map_or_else(|| SurfaceProvider::acquire(&mut self.inner), Err)
     }
 
     fn present(&mut self, frame: SurfaceFrame) {
@@ -1499,12 +1570,8 @@ fn a_binding_set_outside_a_frame_fires_the_installed_wake_once() {
     let value = Binding::i32(0);
     let content = value.clone();
     let env = test_environment();
-    let mut runtime = runtime_window_for(
-        Window::new("", binding(WindowState::Normal), move || {
-            waterui::text!("{content}")
-        }),
-        &env,
-    );
+    let mut runtime =
+        runtime_window_for(Window::new("", move || waterui::text!("{content}")), &env);
     let mut now = Instant::now();
     assert!(drive_until_idle(&mut runtime, &env, &mut now, 60) < 60);
     let fires = Rc::clone(&runtime.platform.frame_wake_count);
@@ -1537,19 +1604,40 @@ fn a_binding_set_outside_a_frame_fires_the_installed_wake_once() {
 }
 
 #[test]
+fn frame_transaction_serves_running_animation_on_vsync() {
+    use super::window::FrameTransaction;
+    use crate::renderer::Next;
+    use waterui_frame_rate::FrameRate;
+
+    let now = Instant::now();
+    let due = now + Duration::from_millis(8);
+    let next = Next::At {
+        time: due,
+        rate: FrameRate::FAST,
+    };
+    assert!(!FrameTransaction::engine_frame_due(&next, now, None));
+    assert!(
+        FrameTransaction::engine_frame_due(&next, now, Some(now)),
+        "a display callback must not be skipped for an ideal-period deadline"
+    );
+    assert!(FrameTransaction::engine_frame_due(&next, now, Some(due)));
+    assert!(FrameTransaction::engine_frame_due(&next, due, None));
+    assert!(!FrameTransaction::engine_frame_due(
+        &Next::Idle,
+        now,
+        Some(due)
+    ));
+}
+
+#[test]
 fn frame_transaction_gates_wakes_and_renders_the_restore_frame() {
     use super::window::{FrameDemand, FrameTransaction};
 
     let transaction = Rc::new(FrameTransaction::default());
-    let mut platform =
-        HeadlessPlatformWindow::new_for_tests(16, 16, wgpu::TextureFormat::Rgba8Unorm);
+    let mut platform = HeadlessPlatformWindow::on_painter(&OffscreenPainter::for_tests(), 16, 16);
     platform.frame_transaction = Some(Rc::clone(&transaction));
     let env = test_environment();
-    let mut runtime = runtime_window_with_platform(
-        Window::new("", binding(WindowState::Normal), || ()),
-        platform,
-        &env,
-    );
+    let mut runtime = runtime_window_with_platform(Window::new("", || ()), platform, &env);
     let now = Instant::now();
     transaction.sync_occlusion(runtime.platform.is_occluded());
     let _ = pump_frame_transaction(&mut runtime, &transaction, &env, now);
@@ -1686,12 +1774,10 @@ fn frame_transaction_consumes_a_focused_fields_caret_redraw() {
     use waterui_controls::text_field::TextField;
     use waterui_core::Str;
 
-    let value = binding(Str::from("Caret"));
+    let value = binding::<Str>(Str::from("Caret"));
     let env = test_environment();
     let mut runtime = runtime_window_sized(
-        Window::new("", binding(WindowState::Normal), move || {
-            TextField::new("Value", &value).hide_label()
-        }),
+        Window::new("", move || TextField::new("Value", &value).hide_label()),
         240,
         120,
         &env,
@@ -1773,7 +1859,7 @@ fn a_frame_transaction_serves_redraws_raised_before_its_render() {
         surface_attached,
         HeadlessPlatformWindow::take_redraw_request,
     ));
-    assert!(render_window(&mut runtime, &env, &mut || false));
+    assert!(render_window(&mut runtime, &env, &mut || false).presented());
     runtime.request_redraw();
     assert!(
         transaction.finish(
@@ -1807,7 +1893,7 @@ fn pump_frame_transaction(
         surface_attached,
         HeadlessPlatformWindow::take_redraw_request,
     ) {
-        assert!(render_window(runtime, env, &mut || false));
+        assert!(render_window(runtime, env, &mut || false).presented());
     }
     transaction.finish(
         runtime.platform.is_occluded(),
@@ -1824,9 +1910,13 @@ fn pump_frame_transaction(
 /// log instead of being dropped (water-rs/waterui#2513). The headless
 /// one-shot `run` is the only `hydrolysis::run` that returns — the winit
 /// `run` never does, so this test exists only under that cfg — and only
-/// where the headless one-shot `run` itself exists: not on Android, whose
-/// host mounts `runner::android` instead.
-#[cfg(all(not(hydrolysis_winit), not(target_os = "android")))]
+/// where the headless one-shot `run` itself exists: not on Android or iOS,
+/// whose hosts mount `runner::android` / `runner::apple` instead.
+#[cfg(all(
+    not(hydrolysis_desktop_host),
+    not(hydrolysis_uikit),
+    not(target_os = "android")
+))]
 #[test]
 fn a_run_installs_tracing_before_the_app_factory_runs() {
     // SAFETY: nextest gives each test its own process, so mutating the
@@ -1835,6 +1925,8 @@ fn a_run_installs_tracing_before_the_app_factory_runs() {
     let mut factory_saw_subscriber = false;
     super::run(
         |env| {
+            use waterui::app::App;
+
             // `set_global_default` succeeds only where no subscriber exists:
             // an Err means `run` installed the subscriber first, an Ok means
             // the factory ran against none — the #2513 order.
@@ -1842,7 +1934,7 @@ fn a_run_installs_tracing_before_the_app_factory_runs() {
                 tracing::subscriber::NoSubscriber::default(),
             )
             .is_err();
-            waterui::app::App::new_with_windows(Vec::new(), env)
+            App::new(env)
         },
         Environment::new(),
         crate::testing::TestStyle::new(),
@@ -1851,4 +1943,135 @@ fn a_run_installs_tracing_before_the_app_factory_runs() {
         factory_saw_subscriber,
         "the app factory ran before the tracing subscriber was installed"
     );
+}
+
+#[test]
+fn self_pace_interval_only_caps_votes_below_display_peak() {
+    use super::window::self_pace_interval;
+    use waterui_frame_rate::FrameRate;
+
+    assert_eq!(self_pace_interval(None, 120.0), None);
+    assert_eq!(self_pace_interval(Some(FrameRate::FAST), 120.0), None);
+    assert_eq!(self_pace_interval(Some(FrameRate::SLOW), 60.0), None);
+
+    let slow_on_120 = self_pace_interval(Some(FrameRate::SLOW), 120.0)
+        .expect("SLOW (60Hz cap) self-paces on a 120Hz display");
+    assert!((slow_on_120.as_secs_f64() - 1.0 / 60.0).abs() < 0.0005);
+
+    let cinema = self_pace_interval(Some(FrameRate::fixed(24.0)), 60.0)
+        .expect("24Hz fixed vote self-paces below 60Hz display");
+    assert!((cinema.as_secs_f64() - 1.0 / 24.0).abs() < 0.0005);
+}
+
+#[test]
+fn windows_compositor_boost_only_activates_above_60hz() {
+    use super::window::should_boost_windows_clock;
+    use waterui_frame_rate::FrameRate;
+
+    assert!(!should_boost_windows_clock(None, 120.0));
+    assert!(!should_boost_windows_clock(Some(FrameRate::SLOW), 120.0));
+    assert!(!should_boost_windows_clock(Some(FrameRate::FAST), 60.0));
+    assert!(should_boost_windows_clock(Some(FrameRate::FAST), 120.0));
+}
+
+#[test]
+fn hidden_runtime_window_drops_effective_frame_rate_vote() {
+    use crate::HeadlessRuntime;
+    use crate::testing::TestStyle;
+    use waterui::prelude::text;
+    use waterui_core::handler::AnyViewBuilder;
+    use waterui_frame_rate::FrameRate;
+
+    let mut runtime = HeadlessRuntime::new_for_tests(
+        test_environment(),
+        AnyViewBuilder::new(|| AnyView::new(text("Voted").frame_rate(Some(FrameRate::FAST)))),
+        64,
+        64,
+        TestStyle::new(),
+    );
+    let _ = runtime.pump(false);
+    assert_eq!(runtime.effective_frame_rate_vote(), Some(FrameRate::FAST));
+
+    runtime.set_hidden_for_tests(true);
+    assert_eq!(runtime.effective_frame_rate_vote(), None);
+
+    runtime.set_hidden_for_tests(false);
+    assert_eq!(runtime.effective_frame_rate_vote(), Some(FrameRate::FAST));
+}
+
+#[test]
+fn app_phase_updates_environment_signal_and_runs_background_hook_in_headless_runtime() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use crate::HeadlessRuntime;
+    use crate::testing::TestStyle;
+    use nami::SignalExt as _;
+    use waterui::app::{App, AppPhase};
+    use waterui::env::use_env;
+    use waterui::prelude::text;
+    use waterui_core::handler::AnyViewBuilder;
+
+    #[waterui::state]
+    #[derive(Clone)]
+    struct Store {
+        saves: Rc<Cell<u32>>,
+    }
+
+    impl Store {
+        fn record_save(&self) {
+            self.saves.set(self.saves.get() + 1);
+        }
+    }
+
+    let saves = Rc::new(Cell::new(0_u32));
+    let store = Store {
+        saves: Rc::clone(&saves),
+    };
+    let mut parts = App::new(Environment::new())
+        .state(&store)
+        .on_phase_change(|phase: AppPhase, store: Store| async move {
+            if phase == AppPhase::Background {
+                core::future::ready(()).await;
+                store.record_save();
+            }
+        })
+        .into_parts();
+
+    let phase_signal = parts
+        .env()
+        .get::<nami::Computed<AppPhase>>()
+        .expect("App::new installs Computed<AppPhase> in env")
+        .clone();
+    let mut runtime = HeadlessRuntime::new_for_tests(
+        parts.env().clone(),
+        AnyViewBuilder::new(|| {
+            AnyView::new(use_env(
+                |waterui::State(phase): waterui::State<nami::Computed<AppPhase>>| {
+                    text(phase.map(|p| format!("phase:{p:?}")).computed())
+                },
+            ))
+        }),
+        120,
+        40,
+        TestStyle::new(),
+    );
+
+    let phase = parts.take_phase();
+    let phase_handle = phase.start(parts.env());
+    let _ = runtime.pump(false);
+    assert_eq!(phase_signal.snapshot(), AppPhase::Active);
+    assert_eq!(saves.get(), 0);
+
+    phase_handle.set_phase(AppPhase::Inactive);
+    let _ = runtime.pump(false);
+    assert_eq!(phase_signal.snapshot(), AppPhase::Inactive);
+    assert_eq!(saves.get(), 0);
+
+    // Transition to Background fires the async hook once; a duplicate Background is ignored.
+    phase_handle.set_phase(AppPhase::Background);
+    phase_handle.set_phase(AppPhase::Background);
+    let _ = runtime.pump(false);
+    assert_eq!(phase_signal.snapshot(), AppPhase::Background);
+    assert_eq!(saves.get(), 1);
 }

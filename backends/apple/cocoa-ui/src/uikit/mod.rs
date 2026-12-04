@@ -47,6 +47,7 @@ mod color_view;
 pub mod color_well;
 mod context_menu;
 mod date_picker;
+pub mod disclosure;
 pub mod drag_drop;
 pub mod gesture;
 mod menu_panel;
@@ -65,22 +66,30 @@ pub mod image;
 pub mod input_view;
 mod key_commands;
 pub mod keyboard;
+mod keyboard_band;
+pub use keyboard_band::KeyboardBand;
 mod menu;
 mod navigation;
-pub use pointer::PointerInteraction;
+mod pager;
+pub use pointer::{CursorInteraction, PointerCursor, PointerInteraction};
+mod resizable_split;
 mod search_bar;
+pub mod sheet;
 mod split;
 pub mod surface_view;
 mod tabs;
+mod tooltip;
 mod trait_change;
 pub mod view_controller;
 mod window;
 
 #[cfg(feature = "dialog")]
 pub use alert::AlertController;
-pub use appearance::{ColorSchemeObservation, current_scheme};
+pub use appearance::{ColorSchemeObservation, DisplayScaleObservation, current_scheme};
 pub use application::{
-    ApplicationHandlers, MenuBuilder, WindowScene, request_main_menu_rebuild, run,
+    ApplicationHandlers, ApplicationState, BackgroundTask, MenuBuilder, WindowScene,
+    application_state, begin_background_task, request_main_menu_rebuild, run,
+    set_main_menu_builder,
 };
 pub use badge::BadgeView;
 pub use button::{Button, CocoaUiButton};
@@ -91,6 +100,7 @@ pub use date_picker::{DatePicker, DatePickerMode};
 pub use gesture::GestureAttachment;
 pub use host_view::{HitTest, HostView, window_root};
 pub use image::ImageView;
+pub use sheet::{SheetController, SheetDetentSpec};
 pub mod label;
 pub use key_commands::KeyCommands;
 pub use menu::{Menu, MenuAction, MenuButton, MenuElement, edit_menu};
@@ -113,14 +123,19 @@ pub use navigation::{
     SearchBarPlacement, SearchUpdater, bar_item, bar_item_accessibility_label, first_button,
     first_control, image_bar_item, mirror_enabled, title_bar_item,
 };
+pub use pager::PagerView;
+pub use resizable_split::ResizableSplitView;
 pub use search_bar::SearchBar;
 pub use split::{ColumnWidth, SplitColumnController, SplitController};
 pub mod table;
 pub use crate::geometry::IndexPath;
 pub use stepper::Stepper;
-pub use table::{SectionKind, TableCell, TableHeaderFooterView, TableSource, TableView};
+pub use table::{
+    SectionKind, TableCell, TableHeaderFooterView, TableSource, TableStyle, TableView,
+};
 pub use tabs::{TabContentController, TabSpec, TabsController};
 pub use text_field::{SecureField, TextField};
+pub use tooltip::ToolTipInteraction;
 #[cfg(feature = "native-test")]
 pub use view_controller::AppearanceCounts;
 pub use view_controller::ViewController;

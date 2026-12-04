@@ -71,10 +71,16 @@ fn compare_retained_outputs(filtered: bool) {
                 }
             });
             engine.render(FrameTime::now()).unwrap();
-            let passes = engine.stats().passes;
+            let stats = engine.stats();
+            let passes = stats.passes;
+            let pixels = u64::from(size.0) * u64::from(size.1);
+            assert_eq!(stats.surface_pixels, pixels);
             if step == 0 {
                 assert_eq!(passes, 64);
+                assert_eq!(stats.damaged_surface_pixels, pixels);
             } else {
+                assert!(stats.damaged_surface_pixels > 0);
+                assert!(stats.damaged_surface_pixels * if filtered { 4 } else { 20 } < pixels);
                 assert!(
                     passes > 0 && passes * if filtered { 4 } else { 20 } < 64,
                     "frame {step}: {passes} bands"
@@ -101,16 +107,8 @@ fn compare_retained_outputs(filtered: bool) {
             });
             engine.render(FrameTime::now()).unwrap();
             let expected = reference.readback().unwrap();
-            let actual = F32Image {
-                width: size.0,
-                height: size.1,
-                pixels: actual.pixels,
-            };
-            let expected = F32Image {
-                width: size.0,
-                height: size.1,
-                pixels: expected.pixels,
-            };
+            let actual = F32Image::from(actual);
+            let expected = F32Image::from(expected);
             assert_images_match(&expected, &actual);
             let path = std::env::temp_dir().join(format!(
                 "cherenkov-cpu-damage-{filtered}-{format:?}-{step}.png"
@@ -182,16 +180,8 @@ fn retained_command_motion_preserves_background_and_layer_changes() {
             });
             engine.render(FrameTime::now()).unwrap();
             let expected = reference.readback().unwrap();
-            let actual = F32Image {
-                width: size.0,
-                height: size.1,
-                pixels: actual.pixels,
-            };
-            let expected = F32Image {
-                width: size.0,
-                height: size.1,
-                pixels: expected.pixels,
-            };
+            let actual = F32Image::from(actual);
+            let expected = F32Image::from(expected);
             assert_images_match(&expected, &actual);
             actual
                 .write_png(&std::env::temp_dir().join(format!(

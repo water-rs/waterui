@@ -2,34 +2,38 @@
 //! instanced-quad passes.
 
 use cherenkov::lowering::Realization;
+use cherenkov::lowering::hidden::HiddenLayers;
 use std::hash::{Hash, Hasher};
+use std::mem::take;
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
+use waterui_contract::contract_violation;
 
 use super::MAX_PASS_INSTANCES;
 use super::prepared::{ClipShape, Op, OutlineRef, PaintData, ResolvedPaint, box_shape};
 use cherenkov::kurbo::{self, Affine, BezPath, PathEl, Point, Rect, Vec2};
-use cherenkov::{FillRule, GlyphRun, ShapeData, WorkingColor};
-
-use cherenkov::RenderError;
+use cherenkov::{
+    BlendMode, BlendSpace, ContentShaderEffect, FillRule, GlyphRun, LayerId, LayerNode, ProducerId,
+    RenderError, ShapeData, SurfaceTree, WorkingColor,
+};
 
 use crate::names;
-use cherenkov::{LayerId, ProducerId, SurfaceTree};
 
 use crate::render::GpuImage;
-use crate::render::filter::FilterKey;
+use crate::render::filter::{FilterKey, Registry};
 
 use crate::render::glyph::{self, Atlas, FontData, MaskCell, PathEmit, PendingRaster, glyph_key};
 use crate::render::gpu_cov::CoverageLimit;
 use crate::render::instance::{
-    BLEND_CODE_SHIFT, ELLIPSE_TIER16_MIN_AREA, ELLIPSE_TIER32_MIN_AREA, FLAG_BLEND_SRC,
-    FLAG_HAS_CLIP, FLAG_HAS_INNER, FLAG_HAS_MASK, FLAG_MASK_TEXTURE, FLAG_TEX_SRGB, FLAG_UNION,
-    Globals, Instance, KIND_FILL, KIND_GLYPH, KIND_POLYGON, KIND_REGION, KIND_SHADOW, KIND_SPAN,
-    KIND_STROKE_DIST, KIND_STROKE_OFFSET, PAINT_IMAGE, PAINT_LINEAR, PAINT_PROJECTIVE,
-    PAINT_RADIAL, PAINT_SOLID, PAINT_SWEEP, PAINT_TEXTURE, Shape, Stop, affine, blend_code,
+    BLEND_CODE_SHIFT, EFFECT_CONTENT, ELLIPSE_TIER16_MIN_AREA, ELLIPSE_TIER32_MIN_AREA,
+    FLAG_BLEND_SRC, FLAG_HAS_CLIP, FLAG_HAS_INNER, FLAG_HAS_MASK, FLAG_MASK_TEXTURE,
+    FLAG_PICTURE_TILE, FLAG_TEX_SRGB, FLAG_UNION, Globals, Instance, KIND_FILL, KIND_GLYPH,
+    KIND_POLYGON, KIND_REGION, KIND_SHADOW, KIND_SPAN, KIND_STROKE_DIST, KIND_STROKE_OFFSET,
+    PAINT_BACKDROP, PAINT_IMAGE, PAINT_LINEAR, PAINT_PROJECTIVE, PAINT_RADIAL, PAINT_SOLID,
+    PAINT_SWEEP, PAINT_TEXTURE, Shape, Stop, affine, blend_code,
 };
 use crate::render::path;
 use crate::render::projective::{LocalKey, Placement};
@@ -76,6 +80,15 @@ pub enum PipelineKind {
     /// `replace` for a member composite that reads the backdrop copy
     /// and writes its result unblended.
     Effect {
+        /// The shader's raw id.
+        id: u64,
+        /// Write the fragment result unblended.
+        replace: bool,
+    },
+    /// A registered content effect shader's pipeline: its raw id, and
+    /// `replace` for a cross-space composite that reads the backdrop copy
+    /// and writes its result unblended.
+    ContentEffect {
         /// The shader's raw id.
         id: u64,
         /// Write the fragment result unblended.
@@ -228,16 +241,21 @@ pub struct Capture {
     pub levels: u32,
 }
 
-/// A reduced-scale capture (`resolve.wgsl`): the pass's `region` is on the
-/// capture grid, and the device pixels under it resolve into it. With no
-/// draw ranges the resolve reads `copy_from` directly; with looked-through
-/// composites to apply first, `device` is copied 1:1 into the surface's
-/// shared staging texture, the composites draw there, and the resolve
-/// reads it.
+/// A resolved capture (`resolve.wgsl`) — one at reduced scale, or one
+/// whose group's working space is unlike the pass's: the pass's `region`
+/// is on the capture grid, and the device pixels under it, moved into
+/// `space`, resolve into it. With no draw ranges the resolve reads
+/// `copy_from` directly; with looked-through composites to apply first,
+/// `device` is copied 1:1 into the surface's shared staging texture, the
+/// composites draw there in the pass's space, and the resolve reads it.
 #[derive(Clone, Copy, Debug)]
 pub struct Resolve {
-    /// The capture scale `s`, below 1.
+    /// The capture scale `s`: below 1, or 1 for a capture resolved only
+    /// to move it into `space`.
     pub scale: f32,
+    /// The space the capture stores: the group's working space
+    /// (`BackdropSpec::member_blend_space`).
+    pub space: cherenkov::BlendSpace,
     /// The device rect `(x, y, w, h)` the region's texels cover, clipped
     /// to `extent`.
     pub device: [u32; 4],
@@ -266,6 +284,17 @@ pub struct Frame {
     /// order — rendered and submitted alike.
     pub external: Vec<ProducerId>,
     pub filters: Vec<(usize, FilterKey)>,
+    /// Layer-local-to-target transforms for passes whose layer filter runs in
+    /// [`cherenkov::FilterSpace::Local`], keyed by pass index.
+    pub filter_transforms: Vec<(usize, Affine)>,
+    /// Declared `(width, height)` output dimensions for filtered passes
+    /// (`(pass_index, (output_width, output_height))`), resolved before
+    /// execution planning and allocation.
+    pub filter_outputs: Vec<(usize, (u32, u32))>,
+    /// Filtered isolations (and enclosing scratch scopes) in post-order,
+    /// used to propagate `Effect::output_size` across lowering and
+    /// reactive filter redraws.
+    pub filter_scopes: Vec<FilterScope>,
     pub shadows: Vec<(usize, super::shadow::Parameters)>,
     /// Local images whose mip chains build after the pass at the index:
     /// the last pass of their realization.
@@ -316,6 +345,9 @@ struct FrameSnapshot {
     stops: usize,
     passes: usize,
     filters: usize,
+    filter_transforms: usize,
+    filter_outputs: usize,
+    filter_scopes: usize,
     shadows: usize,
     open: Option<OpenPass>,
 }
@@ -330,6 +362,9 @@ impl Frame {
             stops: self.stops.len(),
             passes: self.passes.len(),
             filters: self.filters.len(),
+            filter_transforms: self.filter_transforms.len(),
+            filter_outputs: self.filter_outputs.len(),
+            filter_scopes: self.filter_scopes.len(),
             shadows: self.shadows.len(),
             open: self.open.clone(),
         }
@@ -344,6 +379,9 @@ impl Frame {
         self.passes.truncate(snap.passes);
         self.reduces.retain(|&(pass, _)| pass < snap.passes);
         self.filters.truncate(snap.filters);
+        self.filter_transforms.truncate(snap.filter_transforms);
+        self.filter_outputs.truncate(snap.filter_outputs);
+        self.filter_scopes.truncate(snap.filter_scopes);
         self.shadows.truncate(snap.shadows);
         self.open = snap.open;
         // Entries recorded since the snapshot index reverting instances;
@@ -373,8 +411,30 @@ impl Frame {
         self.passes.remove(i);
         shift(&mut self.shadows, i);
         shift(&mut self.filters, i);
+        shift(&mut self.filter_transforms, i);
+        shift(&mut self.filter_outputs, i);
         shift(&mut self.mips, i);
         shift(&mut self.reduces, i);
+        self.filter_scopes.retain_mut(|scope| {
+            if scope.filter_pass == Some(i) || scope.composite_pass == i {
+                return false;
+            }
+            if scope.passes_start > i {
+                scope.passes_start -= 1;
+            }
+            if scope.last_pass >= i {
+                scope.last_pass = scope.last_pass.saturating_sub(1);
+            }
+            if let Some(pass) = &mut scope.filter_pass
+                && *pass > i
+            {
+                *pass -= 1;
+            }
+            if scope.composite_pass > i {
+                scope.composite_pass -= 1;
+            }
+            true
+        });
     }
 
     /// This frame's pyramid reduce count: one globals slot per level
@@ -396,12 +456,247 @@ impl Frame {
         self.content.clear();
         self.external.clear();
         self.filters.clear();
+        self.filter_transforms.clear();
+        self.filter_outputs.clear();
+        self.filter_scopes.clear();
         self.shadows.clear();
         self.mips.clear();
         self.reduces.clear();
         self.tier_scratch.clear();
         self.open = None;
     }
+
+    /// Declared output dimensions `(width, height)` for filtered pass
+    /// `pass_index`, if different from or resolved alongside `filters`.
+    #[must_use]
+    pub fn filter_output_size(&self, pass_index: usize) -> Option<(u32, u32)> {
+        self.filter_outputs
+            .iter()
+            .find(|&&(index, _)| index == pass_index)
+            .map(|&(_, size)| size)
+    }
+
+    /// Returns the layer-local-to-target transform for `pass_index` if its
+    /// filter runs in [`cherenkov::FilterSpace::Local`].
+    #[must_use]
+    pub fn filter_transform(&self, pass_index: usize) -> Option<Affine> {
+        self.filter_transforms
+            .iter()
+            .find(|&&(index, _)| index == pass_index)
+            .map(|&(_, transform)| transform)
+    }
+
+    /// Resolves declared output dimensions for every filtered layer scope
+    /// (and enclosing scratch scope) in post-order, updating scratch pass
+    /// capture regions and downstream composite placement/quads without
+    /// re-lowering.
+    pub fn resolve_filter_outputs(&mut self, filters: &Registry) -> Result<(), RenderError> {
+        self.filter_outputs.clear();
+        if self.filter_scopes.is_empty() {
+            return Ok(());
+        }
+        for scope in self.filter_scopes.iter().rev() {
+            if scope.needs_backdrop_copy {
+                self.passes[scope.composite_pass].backdrop_copy = scope.prior_backdrop_copy;
+            }
+        }
+        for index in 0..self.filter_scopes.len() {
+            let scope = self.filter_scopes[index];
+            if scope.extent.0 == 0 || scope.extent.1 == 0 {
+                continue;
+            }
+            let tight = self.scope_tight_region(&scope);
+            let (input_region, output_size) = resolve_scope_extent(&scope, filters, tight)?;
+
+            for pass in &mut self.passes[scope.passes_start..=scope.last_pass] {
+                if pass.target == scope.target {
+                    pass.region = input_region;
+                }
+            }
+            if let Some(filter_pass) = scope.filter_pass {
+                self.filter_outputs.push((filter_pass, output_size));
+            }
+            let quad_region = self.update_scope_composite(&scope, input_region, output_size);
+            if scope.needs_backdrop_copy {
+                let pass = &mut self.passes[scope.composite_pass];
+                pass.backdrop_copy = Some(pass.backdrop_copy.map_or(quad_region, |prev| {
+                    let x0 = prev[0].min(quad_region[0]);
+                    let y0 = prev[1].min(quad_region[1]);
+                    let x1 = (prev[0] + prev[2]).max(quad_region[0] + quad_region[2]);
+                    let y1 = (prev[1] + prev[3]).max(quad_region[1] + quad_region[3]);
+                    [x0, y0, x1 - x0, y1 - y0]
+                }));
+            }
+        }
+        Ok(())
+    }
+
+    fn scope_tight_region(&self, scope: &FilterScope) -> [u32; 4] {
+        if !matches!(scope.bounds, FilterScopeBounds::Tight) {
+            return [0; 4];
+        }
+        let mut min = [f32::INFINITY; 2];
+        let mut max = [f32::NEG_INFINITY; 2];
+        for pass in &self.passes[scope.passes_start..=scope.last_pass] {
+            if pass.target != scope.target {
+                continue;
+            }
+            for range in &pass.ranges {
+                let start = range.instances.start as usize;
+                let end = range.instances.end as usize;
+                for inst in &self.instances[start..end] {
+                    let b = device_bbox(inst);
+                    if b.iter().any(|v| !v.is_finite()) {
+                        continue;
+                    }
+                    min[0] = min[0].min(b[0]);
+                    min[1] = min[1].min(b[1]);
+                    max[0] = max[0].max(b[2]);
+                    max[1] = max[1].max(b[3]);
+                }
+            }
+        }
+        padded_region(min, max, scope.extent.0, scope.extent.1)
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "region and output dimensions fit surface-sized coordinates"
+    )]
+    fn update_scope_composite(
+        &mut self,
+        scope: &FilterScope,
+        input_region: [u32; 4],
+        output_size: (u32, u32),
+    ) -> [u32; 4] {
+        let extent = scope.extent;
+        let (placed_origin, quad_region) = if output_size == (input_region[2], input_region[3]) {
+            ([input_region[0], input_region[1]], input_region)
+        } else {
+            let ox = input_region[0].min(extent.0.saturating_sub(output_size.0));
+            let oy = input_region[1].min(extent.1.saturating_sub(output_size.1));
+            let cw = output_size.0.min(extent.0.saturating_sub(ox));
+            let ch = output_size.1.min(extent.1.saturating_sub(oy));
+            ([ox, oy], [ox, oy, cw, ch])
+        };
+
+        let inst = &mut self.instances[scope.composite_inst];
+        match scope.composite {
+            FilterScopeComposite::ContentEffect => {
+                inst.grad[0] = placed_origin[0] as f32;
+                inst.grad[1] = placed_origin[1] as f32;
+                inst.grad2[0] = output_size.0 as f32;
+                inst.grad2[1] = output_size.1 as f32;
+            }
+            FilterScopeComposite::Texture => {
+                inst.bounds = [
+                    quad_region[0] as f32,
+                    quad_region[1] as f32,
+                    (quad_region[0] + quad_region[2]) as f32,
+                    (quad_region[1] + quad_region[3]) as f32,
+                ];
+                inst.grad[0] = placed_origin[0] as f32;
+                inst.grad[1] = placed_origin[1] as f32;
+            }
+        }
+        quad_region
+    }
+}
+
+fn resolve_scope_extent(
+    scope: &FilterScope,
+    filters: &Registry,
+    tight: [u32; 4],
+) -> Result<([u32; 4], (u32, u32)), RenderError> {
+    let extent = scope.extent;
+    let full_region = [0, 0, extent.0, extent.1];
+    let tight_nonempty = tight[2] > 0 && tight[3] > 0;
+    let Some(key) = scope.filter else {
+        return Ok(match scope.bounds {
+            FilterScopeBounds::Destructive(clip) => (clip, (clip[2], clip[3])),
+            FilterScopeBounds::Tight if tight_nonempty => (tight, (tight[2], tight[3])),
+            FilterScopeBounds::FullSurface | FilterScopeBounds::Tight => (full_region, extent),
+        });
+    };
+    match scope.bounds {
+        FilterScopeBounds::FullSurface => Ok((full_region, filters.output_size(key, extent)?)),
+        FilterScopeBounds::Destructive(clip) => {
+            let input = if clip[2] > 0 && clip[3] > 0 {
+                clip
+            } else {
+                full_region
+            };
+            let out = filters.output_size(key, (input[2], input[3]))?;
+            Ok((input, out))
+        }
+        FilterScopeBounds::Tight if filters.preserves_surface_input(key) || !tight_nonempty => {
+            Ok((full_region, filters.output_size(key, extent)?))
+        }
+        FilterScopeBounds::Tight => {
+            let tight_size = (tight[2], tight[3]);
+            let declared_tight = filters.output_size(key, tight_size)?;
+            let declared_full = filters.output_size(key, extent)?;
+            if declared_tight == tight_size && declared_full == extent {
+                Ok((full_region, declared_full))
+            } else {
+                Ok((tight, declared_tight))
+            }
+        }
+    }
+}
+
+/// How an isolation scope bounds its captured scratch region.
+#[derive(Clone, Copy, Debug)]
+pub enum FilterScopeBounds {
+    /// Full surface required (e.g. an interior backdrop capture).
+    FullSurface,
+    /// Destructive blend bounded by its effective clip region.
+    Destructive([u32; 4]),
+    /// Bounded tightly to the drawn instances inside the scratch.
+    Tight,
+}
+
+/// How a filter scope composites back into its enclosing pass.
+#[derive(Clone, Copy, Debug)]
+pub enum FilterScopeComposite {
+    /// Standard `PAINT_TEXTURE` composite quad.
+    Texture,
+    /// Content-effect composite (`PAINT_BACKDROP` / `EFFECT_CONTENT`).
+    ContentEffect,
+}
+
+/// A lowered scratch isolation carrying or enclosing a layer filter, recorded
+/// in post-order so output-size propagation resolves nested and reactive
+/// scopes without re-lowering.
+#[derive(Clone, Copy, Debug)]
+pub struct FilterScope {
+    /// The scratch target holding the scope's captured subtree.
+    pub target: Target,
+    /// First pass index in `frame.passes` owned by this isolation.
+    pub passes_start: usize,
+    /// Last pass index in `frame.passes` owned by this isolation.
+    pub last_pass: usize,
+    /// Pass running `FilterKey::Layer`, if this scope itself is filtered.
+    pub filter_pass: Option<usize>,
+    /// Registered layer filter key, if this scope itself is filtered.
+    pub filter: Option<FilterKey>,
+    /// Enclosing pass into which this scope's composite instance draws.
+    pub composite_pass: usize,
+    /// Instance index of this scope's composite draw in `frame.instances`.
+    pub composite_inst: usize,
+    /// How this scope's input scratch capture is bounded.
+    pub bounds: FilterScopeBounds,
+    /// Composite path targeting `composite_inst`.
+    pub composite: FilterScopeComposite,
+    /// Whether this composite required a backdrop copy on `composite_pass`.
+    pub needs_backdrop_copy: bool,
+    /// Any `backdrop_copy` already present on `composite_pass` from non-filter
+    /// draws before the first filter scope targeted it.
+    pub prior_backdrop_copy: Option<[u32; 4]>,
+    /// Coordinate extent `(width, height)` in which this scope was lowered
+    /// (the surface size at top level, or the padded silhouette size inside a
+    /// shadow capture).
+    pub extent: (u32, u32),
 }
 
 /// A clip shape with its device-to-clip-local transform, plus its device
@@ -460,18 +755,31 @@ const fn f32_f64(v: f64) -> f32 {
 
 /// `count` stays a valid coverage-order index: `shader.wgsl` derives each
 /// instance's depth as `bitcast<f32>(0x3e000000u + ii * 8u)`, injective only
-/// below `MAX_PASS_INSTANCES` — fail fast rather than alias two depths.
+/// below `MAX_PASS_INSTANCES`. A scene that draws more into one pass is a
+/// contract violation; the instances past the bound alias the depths of
+/// earlier ones and may composite out of order.
 fn check_instance_bound(count: usize) {
-    assert!(
-        count <= MAX_PASS_INSTANCES,
-        "a coverage-order pass emits at most MAX_PASS_INSTANCES ({MAX_PASS_INSTANCES}) instances"
-    );
+    if count > MAX_PASS_INSTANCES {
+        contract_violation!(
+            "a coverage-order pass emits at most MAX_PASS_INSTANCES ({MAX_PASS_INSTANCES}) instances, found {count}; instances past the bound share depths with earlier ones and may composite out of order"
+        );
+    }
 }
 
 #[expect(clippy::cast_possible_truncation, reason = "bounded above")]
 fn instance_index(count: usize) -> u32 {
     check_instance_bound(count);
     count as u32
+}
+
+/// Encodes a premultiplied linear clear colour into `SrgbEncoded` out of line
+/// so the common `Linear` path in [`Lowering::run`] keeps its hot code shape.
+#[cold]
+#[inline(never)]
+fn encode_clear_srgb(clear: [f32; 4]) -> [f32; 4] {
+    let mut out = [clear];
+    filtrate_core::space::to_srgb(&mut out);
+    out[0]
 }
 
 fn aa_margin(transform: Affine) -> f64 {
@@ -697,9 +1005,21 @@ impl ContentData {
 
     pub fn replace(&mut self, list: cherenkov::Picture) -> cherenkov::Picture {
         let (previous, changed) = self.retained.replace(list);
-        if !changed {
-            return previous;
+        if changed {
+            self.reset_storage();
         }
+        previous
+    }
+
+    /// Applies a structural edit: the content is lowered again, so its
+    /// emitted storage goes as after a replacement.
+    pub fn edit(&mut self, edit: cherenkov::Edit) {
+        self.retained.edit(edit);
+        self.reset_storage();
+    }
+
+    /// Drops the device storage emitted for the previous lowering.
+    fn reset_storage(&mut self) {
         self.range = None;
         self.storage.instances.clear();
         self.storage.stops.clear();
@@ -710,23 +1030,30 @@ impl ContentData {
         // check (#119).
         self.storage.refs.clear();
         self.storage.geometry.flag_reconcile();
-        previous
     }
 
-    pub fn gpu_input_bytes(&self) -> u64 {
+    pub fn gpu_input_bytes(&self, shared: &mut crate::render::projective::Memory) -> u64 {
         (self.storage.templates.capacity() * size_of::<InstanceTemplate>()
             + self.storage.covers.capacity() * size_of::<Cover>()
             + self.storage.instances.capacity() * size_of::<RetainedInstance>()
             + self.storage.stops.capacity() * size_of::<Stop>()
             + self.storage.refs.capacity() * size_of::<(u32, u64)>()
             + self.storage.gpu_paths.capacity() * std::mem::size_of::<(usize, PreparedGpu)>()
+            + self.storage.picture_domains.capacity()
+                * std::mem::size_of::<(usize, picture::PreparedDomain)>()
             + self
                 .storage
                 .gpu_paths
                 .values()
-                .map(|entry| entry.path.elements.len() * std::mem::size_of::<path::GpuElement>())
+                .map(|entry| entry.path.heap_bytes())
                 .sum::<usize>()) as u64
             + self.storage.geometry.heap_bytes()
+            + self
+                .storage
+                .picture_domains
+                .values()
+                .map(|domain| domain.source_bytes(shared))
+                .sum::<u64>()
     }
 
     pub fn into_picture(self) -> cherenkov::Picture {
@@ -757,9 +1084,25 @@ impl ContentData {
         self.storage = EmissionStorage::default();
     }
 
+    /// Rebuild emissions after picture admission changes their raster target.
+    /// Compiled operations and prepared geometry do not depend on that target.
+    pub fn discard_emissions(&mut self) {
+        self.retained.trim();
+        self.storage = EmissionStorage {
+            gpu_paths: std::mem::take(&mut self.storage.gpu_paths),
+            picture_domains: std::mem::take(&mut self.storage.picture_domains),
+            geometry: std::mem::take(&mut self.storage.geometry),
+            ..EmissionStorage::default()
+        };
+    }
+
     /// Whether the content samples `resource`.
-    pub fn references(&self, resource: cherenkov::ResourceId) -> bool {
-        self.retained.references(resource)
+    pub fn references(
+        &self,
+        resource: cherenkov::ResourceId,
+        text: &cherenkov::TextLayouts,
+    ) -> bool {
+        self.retained.references(resource, text)
     }
 
     /// Discards the lowering of content that samples image `id`, whose
@@ -782,6 +1125,7 @@ impl ContentData {
 #[derive(Default)]
 pub struct EmissionStorage {
     gpu_paths: FxHashMap<usize, PreparedGpu>,
+    picture_domains: FxHashMap<usize, picture::PreparedDomain>,
     /// CPU-route path geometry retained across content replacements by
     /// semantic key; bounded to the latest walk's marks.
     pub(crate) geometry: GeometryCache,
@@ -1078,6 +1422,8 @@ impl GeometryCache {
 
 impl EmissionStorage {
     fn retain_gpu_paths(&mut self, ops: &[Op]) {
+        self.picture_domains
+            .retain(|index, _| matches!(ops.get(*index), Some(Op::BeginPicture { .. })));
         self.gpu_paths
             .retain(|index, _| matches!(ops.get(*index), Some(Op::Path { .. })));
     }
@@ -1109,6 +1455,7 @@ impl EmissionStorage {
         }
         let mut storage = Self {
             gpu_paths: std::mem::take(&mut self.gpu_paths),
+            picture_domains: std::mem::take(&mut self.picture_domains),
             geometry: std::mem::take(&mut self.geometry),
             templates: Vec::with_capacity(templates),
             covers: Vec::with_capacity(covers),
@@ -1456,8 +1803,11 @@ pub struct GlyphContext<'a> {
     pub bitmaps: &'a FxHashMap<super::bitmap::BitmapKey, super::GpuBitmap>,
     /// Producer bindings by layer (`cherenkov::GpuContent`): the quad
     /// each emits samples the producer's current frame.
-    pub content: &'a FxHashMap<LayerId, super::gpu_content::Binding>,
+    pub content: &'a Bindings,
 }
+
+/// Producer bindings by layer.
+type Bindings = FxHashMap<LayerId, super::gpu_content::Binding>;
 
 /// One surface's lowering output: the raster counts plus every deferred
 /// atlas insert and COLR cache update, in lowering order, for the render
@@ -1654,6 +2004,9 @@ struct MemberEntry {
     outer: f32,
     /// The member effect's sampling reach, device pixels.
     reach: f32,
+    /// Optional member emission in straight linear Display P3 RGB plus
+    /// scalar emission strength; `[0.0; 4]` when unset.
+    emission: [f32; 4],
 }
 
 /// Reusable state for anchor planning and capture emission, owned by the
@@ -1671,6 +2024,8 @@ pub(super) struct AnchorScratch {
     members: Vec<(u64, Option<LayerId>, usize)>,
     /// `(anchor, group)` capture links, sorted for range lookup.
     links: Vec<(LayerId, u64)>,
+    /// The layers that show nothing, and which of them the walk skips.
+    hidden: HiddenLayers,
 }
 
 impl AnchorScratch {
@@ -1679,10 +2034,12 @@ impl AnchorScratch {
         self.pos.clear();
         self.members.clear();
         self.links.clear();
+        self.hidden.clear();
     }
 
+    /// Collects `groups`' anchor layers into the scratch `clear` emptied.
     fn prepare(&mut self, groups: &FxHashMap<u64, BackdropGroupInfo>) {
-        self.clear();
+        debug_assert!(self.refs.is_empty(), "the walk clears the scratch first");
         self.refs
             .extend(groups.values().filter_map(|info| info.spec.anchor_layer()));
     }
@@ -1692,6 +2049,7 @@ impl AnchorScratch {
             + self.pos.capacity() * size_of::<(LayerId, (Option<LayerId>, usize))>()
             + self.members.capacity() * size_of::<(u64, Option<LayerId>, usize)>()
             + self.links.capacity() * size_of::<(LayerId, u64)>()) as u64
+            + self.hidden.heap_bytes()
     }
 }
 
@@ -1699,10 +2057,44 @@ impl AnchorScratch {
 /// declared composite inputs (enough to reopen it identically), the
 /// scratch depth it draws into, and the enclosing state its tail
 /// restores.
+/// A layer or group filter carried on an open [`Isolation`].
+#[derive(Clone, Copy)]
+struct LayerFilter {
+    id: cherenkov::FilterId,
+    /// Layer-local-to-target transform when the filter runs in
+    /// [`cherenkov::FilterSpace::Local`]; `None` for
+    /// [`cherenkov::FilterSpace::Device`].
+    transform: Option<Affine>,
+}
+
+impl LayerFilter {
+    const fn device(id: cherenkov::FilterId) -> Self {
+        Self {
+            id,
+            transform: None,
+        }
+    }
+
+    fn for_node(
+        id: cherenkov::FilterId,
+        space: cherenkov::FilterSpace,
+        layer_transform: Affine,
+    ) -> Self {
+        Self {
+            id,
+            transform: match space {
+                cherenkov::FilterSpace::Device => None,
+                cherenkov::FilterSpace::Local => Some(layer_transform),
+                other => unreachable!("unsupported FilterSpace variant: {other:?}"),
+            },
+        }
+    }
+}
+
 struct Isolation {
     /// The clip the scope's body draws under.
     inner_clip: Option<DeviceClip>,
-    filter: Option<cherenkov::FilterId>,
+    filter: Option<LayerFilter>,
     opacity: f32,
     blend: cherenkov::BlendMode,
     /// The scope's declared space; `storage` resolves it at open.
@@ -1722,6 +2114,8 @@ struct Isolation {
     /// `frame.instances.len()` when the scope's segment opened: the
     /// tight region is measured over these.
     inst_start: usize,
+    /// `frame.filter_scopes.len()` when the scope opened.
+    filters_start: usize,
     /// `capture_isolation` in force outside the scope.
     saved_capture: bool,
     /// `semantic_target` in force outside the scope.
@@ -1742,15 +2136,34 @@ impl Isolation {
     /// and the scratch covers the surface).
     fn splittable(&self) -> bool {
         self.filter
-            .is_none_or(cherenkov::FilterId::is_coordinate_remap)
+            .is_none_or(|filter| filter.id.is_coordinate_remap())
             && self.opacity >= 1.0
             && self.blend == cherenkov::BlendMode::Normal
             && self.storage == cherenkov::BlendSpace::Linear
     }
 }
 
+mod picture;
+
+/// Retained local images available to nested picture composition.
+pub struct PictureInputs<'a> {
+    pub retained: &'a FxHashMap<LayerId, Vec<super::projective::Entry>>,
+    pub inputs: &'a super::projective::Inputs,
+    /// Asked what a picture image will commit before it is admitted.
+    device: &'a wgpu::Device,
+    pub available: u64,
+    selected: Option<FxHashMap<LocalKey, bool>>,
+    /// Picture images this walk realizes, in realization order.
+    pub realize: Vec<super::projective::Realize>,
+    /// Picture images this walk composes.
+    pub composed: Vec<LocalKey>,
+}
+
 /// The lowering walk state for one surface frame.
 pub struct Lowering<'a> {
+    /// Present only when the surface's content holds a picture, so
+    /// picture-free walks carry no picture state.
+    pub pictures: Option<PictureInputs<'a>>,
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     pub(super) preparation: Option<&'a rayon::ThreadPool>,
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
@@ -1763,6 +2176,9 @@ pub struct Lowering<'a> {
     width: f32,
     height: f32,
     transform: Affine,
+    /// Unsnapped world-to-content transform propagated to child layers so
+    /// nested animating transforms compose exactly before snapping at draw/clip.
+    exact_transform: Affine,
     /// Whether an enclosing layer's transform or scroll track is running;
     /// content then snaps its translation to the ¼-pixel grid.
     animating: bool,
@@ -1837,8 +2253,12 @@ pub struct Lowering<'a> {
     /// The nearest semantic isolation's target the capture copies from.
     semantic_target: Target,
     /// The storage space of the enclosing level, innermost last; the
-    /// surface renders in `Linear` (the implicit base).
+    /// active walk's [`root_space`](Self::root_space) is the implicit base.
     space_stack: Vec<cherenkov::BlendSpace>,
+    /// The space of the active walk's root target: the surface's storage
+    /// space during [`Lowering::run`], the picture's pass space while
+    /// realizing a retained picture, or `Linear` for local and plane walks.
+    root_space: cherenkov::BlendSpace,
     /// The open isolations, outermost first: each entry carries the
     /// scope's declared composite and the walk state its tail restores,
     /// so a part boundary can close and reopen them
@@ -1892,8 +2312,9 @@ impl<'a> Lowering<'a> {
         raster_scratch: &'a mut path::EmitScratch,
         compute: Option<CoverageLimit>,
     ) -> Self {
-        anchor_scratch.clear();
+        // Each walk clears `anchor_scratch` before it plans.
         Self {
+            pictures: None,
             frame,
             anchor_scratch,
             raster_scratch,
@@ -1904,6 +2325,7 @@ impl<'a> Lowering<'a> {
             width: size.0 as f32,
             height: size.1 as f32,
             transform: Affine::IDENTITY,
+            exact_transform: Affine::IDENTITY,
             animating: false,
             margin: None,
             clip: None,
@@ -1932,6 +2354,7 @@ impl<'a> Lowering<'a> {
             promoted: Vec::new(),
             opens: Vec::new(),
             space_stack: Vec::new(),
+            root_space: cherenkov::BlendSpace::Linear,
             isolations: Vec::new(),
             scratch_space: Vec::new(),
             capture_space: FxHashMap::default(),
@@ -1982,20 +2405,24 @@ impl<'a> Lowering<'a> {
     /// `cluster` cost model into one or more regions. A group that ends up
     /// with one region produces exactly the union rect this planning
     /// always made.
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "region coordinates are finite, non-negative and below the surface size"
-    )]
     fn plan_backdrops(
         &mut self,
         tree: &SurfaceTree,
         groups: &FxHashMap<u64, BackdropGroupInfo>,
+        bindings: &Bindings,
     ) -> Result<(), RenderError> {
         self.anchor_scratch.prepare(groups);
+        self.anchor_scratch.hidden.begin(tree.has_hidden_layers());
         self.plan_order = 0;
         let start = self.start(tree);
-        self.plan_layer(start, tree, groups, Affine::IDENTITY, None)?;
+        self.plan_layer(
+            start,
+            (tree, bindings),
+            groups,
+            Affine::IDENTITY,
+            None,
+            self.root_space,
+        )?;
         // Union-field members need the group's full membership before
         // their footprints and bounds inflate: the union fold's `r(n)`
         // depends on the member count. Rebuild each touched plan's
@@ -2006,120 +2433,135 @@ impl<'a> Lowering<'a> {
         }
         let (width, height) = (f64::from(self.width), f64::from(self.height));
         for (gid, plan) in &mut self.backdrops {
-            let s = f64::from(plan.spec.scale().get());
-            let levels = plan.spec.levels().get();
-            // The capture grid's extent in texels: `⌈len · s⌉`.
-            let (w, h) = ((width * s).ceil(), (height * s).ceil());
-            // A reduced capture is sampled bilinearly at `p · s`: an edge
-            // pixel's second tap lies one texel past the member's rect on
-            // the grid, so level 0's footprint covers that texel too.
-            let taps = if plan.spec.scale().is_full() {
-                0.0
-            } else {
-                1.0
-            };
-            // A member's device rect aproned on the capture grid in whole
-            // texels, `None` when it is empty or clipped fully off it:
-            // every level's read footprint, in level-0 texels, inflated
-            // by the filter's `apron` so each filtered texel any level
-            // reads is computed from uncut filter input — a member's
-            // result never depends on the other members.
-            let aproned = |r: Rect, apron: f64| -> Option<[u32; 4]> {
-                // Level 0: the member rect plus the bilinear taps.
-                let a = apron + taps;
-                let mut x0 = r.x0.mul_add(s, -a).floor().max(0.0);
-                let mut y0 = r.y0.mul_add(s, -a).floor().max(0.0);
-                let mut x1 = r.x1.mul_add(s, a).ceil().min(w);
-                let mut y1 = r.y1.mul_add(s, a).ceil().min(h);
-                // Levels 1..n: a bilinear read at level `k` taps level-k
-                // texels `floor(q·s/2^k − 0.5)` through `+1`, and level-k
-                // texel `t` reduces capture texels `[2^k·t, 2^k·(t+1))`.
-                for k in 1..levels {
-                    let div = f64::from(1u32 << k);
-                    x0 = x0
-                        .min((r.x0 * s / div - 0.5).floor().mul_add(div, -apron))
-                        .max(0.0);
-                    y0 = y0
-                        .min((r.y0 * s / div - 0.5).floor().mul_add(div, -apron))
-                        .max(0.0);
-                    x1 = x1
-                        .max(((r.x1 * s / div - 0.5).floor() + 2.0).mul_add(div, apron))
-                        .min(w);
-                    y1 = y1
-                        .max(((r.y1 * s / div - 0.5).floor() + 2.0).mul_add(div, apron))
-                        .min(h);
-                }
-                // The region's origin sits on the deepest level's grid so
-                // level `k` texel `(i, j)` covers capture texels
-                // `[2^k·i, 2^k·(i+1))`; its far edge stays grid-clipped.
-                let grid = f64::from(1u32 << (levels - 1));
-                x0 = (x0 / grid).floor() * grid;
-                y0 = (y0 / grid).floor() * grid;
-                x1 = ((x1 / grid).ceil() * grid).min(w);
-                y1 = ((y1 / grid).ceil() * grid).min(h);
-                (x1 > x0 && y1 > y0).then_some([
-                    x0 as u32,
-                    y0 as u32,
-                    (x1 - x0) as u32,
-                    (y1 - y0) as u32,
-                ])
-            };
             let footprint = groups
                 .get(gid)
                 .and_then(|info| info.footprint)
                 .ok_or_else(|| {
                     RenderError::Render(format!("backdrop group {gid} has no footprint bound"))
                 })?;
-            if footprint.extent.partial_cmp(&0.5) != Some(std::cmp::Ordering::Less) {
-                return Err(RenderError::Unsupported(names::BACKDROP_FOOTPRINT));
-            }
-            let (uw, uh) = (plan.union.width(), plan.union.height());
-            if uw.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
-                || uh.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
-            {
-                plan.regions = Vec::new();
-                continue;
-            }
-            // The footprint resolves against the capture's size in texels;
-            // the filter's apron, in capture texels.
-            let extent = uw.max(uh) * s;
-            let a = (f64::from(footprint.extent).mul_add(extent, f64::from(footprint.pixels))
-                / 2.0f64.mul_add(-f64::from(footprint.extent), 1.0))
-            .ceil();
-            // Relative-extent filters make the apron depend on the region
-            // size, so per-cluster regions are not guaranteed identical:
-            // they stay a single union region (a rule, not an error).
-            if footprint.extent > 0.0 {
-                plan.regions = aproned(plan.union, a).into_iter().collect();
-                for (i, _) in &plan.aproned {
-                    plan.members.entry(*i).and_modify(|e| e.region = 0);
-                }
-                continue;
-            }
-            // Integer aproned rects per member, in paint order. Members
-            // fully outside the surface take no region index.
-            let rects: Vec<(LayerId, Option<[u32; 4]>)> = plan
-                .aproned
-                .iter()
-                .map(|(id, r)| (*id, aproned(*r, a)))
-                .collect();
-            let have: Vec<usize> = (0..rects.len()).filter(|&i| rects[i].1.is_some()).collect();
-            let clusters = cluster(
-                &have
-                    .iter()
-                    .map(|&i| rects[i].1.unwrap())
-                    .collect::<Vec<_>>(),
-                OVERHEAD_PX,
-            );
-            plan.regions = clusters.iter().map(|c| c.bbox).collect();
-            for (r, c) in clusters.iter().enumerate() {
-                for &m in &c.members {
-                    let id = rects[have[m as usize]].0;
-                    plan.members.entry(id).and_modify(|e| e.region = r as u32);
-                }
-            }
+            Self::plan_backdrop_regions(plan, footprint, width, height)?;
         }
         self.plan_anchors(tree)
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "region coordinates are finite, non-negative and below the surface size"
+    )]
+    fn plan_backdrop_regions(
+        plan: &mut BackdropPlan,
+        footprint: filtrate_core::Footprint,
+        width: f64,
+        height: f64,
+    ) -> Result<(), RenderError> {
+        let s = f64::from(plan.spec.scale().get());
+        let levels = plan.spec.levels().get();
+        // The capture grid's extent in texels: `⌈len · s⌉`.
+        let (w, h) = ((width * s).ceil(), (height * s).ceil());
+        // A reduced capture is sampled bilinearly at `p · s`: an edge
+        // pixel's second tap lies one texel past the member's rect on
+        // the grid, so level 0's footprint covers that texel too.
+        let taps = if plan.spec.scale().is_full() {
+            0.0
+        } else {
+            1.0
+        };
+        // A member's device rect aproned on the capture grid in whole
+        // texels, `None` when it is empty or clipped fully off it:
+        // every level's read footprint, in level-0 texels, inflated
+        // by the filter's `apron` so each filtered texel any level
+        // reads is computed from uncut filter input — a member's
+        // result never depends on the other members.
+        let aproned = |r: Rect, apron: f64| -> Option<[u32; 4]> {
+            // Level 0: the member rect plus the bilinear taps.
+            let a = apron + taps;
+            let mut x0 = r.x0.mul_add(s, -a).floor().max(0.0);
+            let mut y0 = r.y0.mul_add(s, -a).floor().max(0.0);
+            let mut x1 = r.x1.mul_add(s, a).ceil().min(w);
+            let mut y1 = r.y1.mul_add(s, a).ceil().min(h);
+            // Levels 1..n: a bilinear read at level `k` taps level-k
+            // texels `floor(q·s/2^k − 0.5)` through `+1`, and level-k
+            // texel `t` reduces capture texels `[2^k·t, 2^k·(t+1))`.
+            for k in 1..levels {
+                let div = f64::from(1u32 << k);
+                x0 = x0
+                    .min((r.x0 * s / div - 0.5).floor().mul_add(div, -apron))
+                    .max(0.0);
+                y0 = y0
+                    .min((r.y0 * s / div - 0.5).floor().mul_add(div, -apron))
+                    .max(0.0);
+                x1 = x1
+                    .max(((r.x1 * s / div - 0.5).floor() + 2.0).mul_add(div, apron))
+                    .min(w);
+                y1 = y1
+                    .max(((r.y1 * s / div - 0.5).floor() + 2.0).mul_add(div, apron))
+                    .min(h);
+            }
+            // The region's origin sits on the deepest level's grid so
+            // level `k` texel `(i, j)` covers capture texels
+            // `[2^k·i, 2^k·(i+1))`; its far edge stays grid-clipped.
+            let grid = f64::from(1u32 << (levels - 1));
+            x0 = (x0 / grid).floor() * grid;
+            y0 = (y0 / grid).floor() * grid;
+            x1 = ((x1 / grid).ceil() * grid).min(w);
+            y1 = ((y1 / grid).ceil() * grid).min(h);
+            (x1 > x0 && y1 > y0).then_some([
+                x0 as u32,
+                y0 as u32,
+                (x1 - x0) as u32,
+                (y1 - y0) as u32,
+            ])
+        };
+        if footprint.extent.partial_cmp(&0.5) != Some(std::cmp::Ordering::Less) {
+            return Err(RenderError::Unsupported(names::BACKDROP_FOOTPRINT));
+        }
+        let (uw, uh) = (plan.union.width(), plan.union.height());
+        if uw.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
+            || uh.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
+        {
+            plan.regions = Vec::new();
+            return Ok(());
+        }
+        // The footprint resolves against the capture's size in texels;
+        // the filter's apron, in capture texels.
+        let extent = uw.max(uh) * s;
+        let a = (f64::from(footprint.extent).mul_add(extent, f64::from(footprint.pixels))
+            / 2.0f64.mul_add(-f64::from(footprint.extent), 1.0))
+        .ceil();
+        // Relative-extent filters make the apron depend on the region
+        // size, so per-cluster regions are not guaranteed identical:
+        // they stay a single union region (a rule, not an error).
+        if footprint.extent > 0.0 {
+            plan.regions = aproned(plan.union, a).into_iter().collect();
+            for (i, _) in &plan.aproned {
+                plan.members.entry(*i).and_modify(|e| e.region = 0);
+            }
+            return Ok(());
+        }
+        // Integer aproned rects per member, in paint order. Members
+        // fully outside the surface take no region index.
+        let rects: Vec<(LayerId, Option<[u32; 4]>)> = plan
+            .aproned
+            .iter()
+            .map(|(id, r)| (*id, aproned(*r, a)))
+            .collect();
+        let have: Vec<usize> = (0..rects.len()).filter(|&i| rects[i].1.is_some()).collect();
+        let clusters = cluster(
+            &have
+                .iter()
+                .map(|&i| rects[i].1.unwrap())
+                .collect::<Vec<_>>(),
+            OVERHEAD_PX,
+        );
+        plan.regions = clusters.iter().map(|c| c.bbox).collect();
+        for (r, c) in clusters.iter().enumerate() {
+            for &m in &c.members {
+                let id = rects[have[m as usize]].0;
+                plan.members.entry(id).and_modify(|e| e.region = r as u32);
+            }
+        }
+        Ok(())
     }
 
     /// Validates every anchored group's member range. A member can be any
@@ -2182,117 +2624,191 @@ impl<'a> Lowering<'a> {
         Ok(())
     }
 
+    /// Enters layer `id` on the hidden-layer planning: it hides when it
+    /// shows nothing and is not the local root, whose opacity and blend
+    /// apply where its image composes. A promoted plane, a layer opening a
+    /// part and a producer's frame are drawn outside the walk's raster, so
+    /// the hidden layers around them are walked; outside every hidden layer
+    /// there is none to walk, and nothing is looked up.
+    fn plan_hidden(&mut self, id: LayerId, node: &cherenkov::LayerNode, bindings: &Bindings) {
+        let local_root = self.local.is_some_and(|(root, _)| root == id);
+        let hidden = &mut self.anchor_scratch.hidden;
+        hidden.enter(id, !local_root && node.shows_nothing());
+        if hidden.in_hidden()
+            && (self.promoted.contains(&id)
+                || self.opens.contains(&id)
+                || bindings.contains_key(&id))
+        {
+            hidden.keep();
+        }
+    }
+
     /// One layer of the planning walk, mirroring `layer`'s transform
     /// math: the clip sits in `parent * node.transform` space, children in
     /// `parent * node.content_transform()` space. A projective layer's
     /// members plan in its own local walk.
+    ///
+    /// It also finds the layers that show nothing, which the drawing walk
+    /// skips unless something beneath one is needed outside it: a capture
+    /// point, a projected image, a promoted plane or a producer's frame.
     fn plan_layer(
         &mut self,
         id: LayerId,
-        tree: &SurfaceTree,
+        (tree, bindings): (&SurfaceTree, &Bindings),
         groups: &FxHashMap<u64, BackdropGroupInfo>,
         parent: Affine,
         canvas: Option<LayerId>,
+        space: cherenkov::BlendSpace,
     ) -> Result<(), RenderError> {
         if self.projects(id, tree) {
+            self.anchor_scratch.hidden.keep();
             return Ok(());
         }
         let node = tree.layer(id);
         self.plan_order += 1;
         let order = self.plan_order;
+        // A tree with no layer that shows nothing has none to plan.
+        let hiding = self.anchor_scratch.hidden.is_active();
+        if hiding {
+            self.plan_hidden(id, node, bindings);
+        }
         if !self.anchor_scratch.refs.is_empty() && self.anchor_scratch.refs.contains(&id) {
             self.anchor_scratch.pos.insert(id, (canvas, order));
+            self.anchor_scratch.hidden.anchor(id);
         }
         let (transform, children) = self.placement(id, node, parent);
         if let Some(sample) = &node.backdrop {
-            let g = sample.group().raw();
-            if !groups.contains_key(&g) {
-                return Err(RenderError::Render(format!(
-                    "layer {id:?} samples unknown backdrop group {:?}",
-                    sample.group()
-                )));
-            }
-            let clip = node
-                .clip
-                .as_ref()
-                .ok_or(RenderError::Unsupported(names::BACKDROP_UNCLIPPED))?;
-            let member = clip_device_bounds(transform, clip)?;
-            let reach = sample.effect().map(effect_reach).transpose()?;
-            // The capture region covers every member's reach; the member's
-            // own bounds stay uninflated for its composite and size input.
-            let footprint = member.inflate(
-                f64::from(reach.unwrap_or(0.0)),
-                f64::from(reach.unwrap_or(0.0)),
-            );
-            let spec = groups[&g].spec;
-            let outer = sample.outer_extent().get();
-            // A union-field member's own clip is a group datum the
-            // composite reads back through the union records in `stops`:
-            // its analytic shape and inverse must exist — a path clip has
-            // none (`backdrop-effect-sdf-path`), and neither does a
-            // degenerate one (`backdrop-union-degenerate-member`).
-            let record = (spec.union_field().is_some() || outer > 0.0)
-                .then(|| {
-                    box_shape(clip)
-                        .map_err(|e| match e {
-                            RenderError::Unsupported(names::PATH) => {
-                                RenderError::Unsupported(names::BACKDROP_EFFECT_SDF_PATH)
-                            }
-                            other => other,
-                        })?
-                        .ok_or(RenderError::Unsupported(
-                            names::BACKDROP_UNION_DEGENERATE_MEMBER,
-                        ))
-                        .map(|boxed| DeviceClip {
-                            inv: (transform * boxed.extra).inverse(),
-                            shape: boxed.shape,
-                            aligned_rect: None,
-                            mask: None,
-                        })
-                })
-                .transpose()?;
-            let plan = self.backdrops.entry(g).or_insert_with(|| BackdropPlan {
-                first: id,
-                spec,
-                union: footprint,
-                aproned: Vec::new(),
-                regions: Vec::new(),
-                members: FxHashMap::default(),
-                next_ord: 0,
-            });
-            plan.union = plan.union.union(footprint);
-            plan.aproned.push((id, footprint));
-            let ord = plan.next_ord;
-            plan.next_ord += 1;
-            plan.members.insert(
-                id,
-                MemberEntry {
-                    bounds: member,
-                    transform,
-                    draw: member,
-                    region: 0,
-                    ord,
-                    union: None,
-                    record,
-                    outer,
-                    reach: reach.unwrap_or(0.0),
-                },
-            );
-            if spec.anchor_layer().is_some() {
-                self.anchor_scratch.members.push((g, canvas, order));
-            }
+            self.plan_backdrop_member(id, node, sample, groups, transform, (canvas, order))?;
         }
-        // A semantically isolating layer — filtered or blended — is its
-        // children's compositing canvas; other layers share their
-        // parent's.
-        let canvas = if node.filter.is_some() || node.blend != cherenkov::BlendMode::Normal {
+        // A semantically isolating layer — filtered, blended or in a
+        // space unlike its parent level's — is its children's compositing
+        // canvas; other layers share their parent's.
+        let (own_space, space_isolates) = match node.blend_space {
+            Some(declared) if declared != space => (declared, true),
+            _ => (space, false),
+        };
+        let canvas = if node.filter.is_some()
+            || node.blend != cherenkov::BlendMode::Normal
+            || space_isolates
+        {
             Some(id)
         } else {
             canvas
         };
         for child in &node.children {
-            self.plan_layer(*child, tree, groups, children, canvas)?;
+            self.plan_layer(
+                *child,
+                (tree, bindings),
+                groups,
+                children,
+                canvas,
+                own_space,
+            )?;
         }
+        if hiding {
+            self.anchor_scratch.hidden.leave(id);
+        }
+        Ok(())
+    }
+
+    /// Plans backdrop member `id`: its capture group's footprint and region
+    /// record, and whether its group anchors it at `canvas` and `order`.
+    fn plan_backdrop_member(
+        &mut self,
+        id: LayerId,
+        node: &cherenkov::LayerNode,
+        sample: &cherenkov::BackdropSample,
+        groups: &FxHashMap<u64, BackdropGroupInfo>,
+        transform: Affine,
+        (canvas, order): (Option<LayerId>, usize),
+    ) -> Result<(), RenderError> {
+        let g = sample.group().raw();
+        if !groups.contains_key(&g) {
+            return Err(RenderError::Render(format!(
+                "layer {id:?} samples unknown backdrop group {:?}",
+                sample.group()
+            )));
+        }
+        let clip = node
+            .clip
+            .as_ref()
+            .ok_or(RenderError::Unsupported(names::BACKDROP_UNCLIPPED))?;
+        let member = clip_device_bounds(transform, clip)?;
+        let reach = sample.effect().map(effect_reach).transpose()?;
+        // The capture region covers every member's reach; the member's
+        // own bounds stay uninflated for its composite and size input.
+        let footprint = member.inflate(
+            f64::from(reach.unwrap_or(0.0)),
+            f64::from(reach.unwrap_or(0.0)),
+        );
+        let spec = groups[&g].spec;
+        let outer = sample.outer_extent().get();
+        let emission = sample.member_emission();
+        if !emission.into_iter().all(f32::is_finite) {
+            return Err(RenderError::Render(
+                "backdrop emission has a non-finite entry".into(),
+            ));
+        }
+        // A union-field member's own clip is a group datum the
+        // composite reads back through the union records in `stops`:
+        // its analytic shape and inverse must exist — a path clip has
+        // none (`backdrop-effect-sdf-path`), and neither does a
+        // degenerate one (`backdrop-union-degenerate-member`).
+        let record = (spec.union_field().is_some() || outer > 0.0)
+            .then(|| {
+                box_shape(clip)
+                    .map_err(|e| match e {
+                        RenderError::Unsupported(names::PATH) => {
+                            RenderError::Unsupported(names::BACKDROP_EFFECT_SDF_PATH)
+                        }
+                        other => other,
+                    })?
+                    .ok_or(RenderError::Unsupported(
+                        names::BACKDROP_UNION_DEGENERATE_MEMBER,
+                    ))
+                    .map(|boxed| DeviceClip {
+                        inv: (transform * boxed.extra).inverse(),
+                        shape: boxed.shape,
+                        aligned_rect: None,
+                        mask: None,
+                    })
+            })
+            .transpose()?;
+        let plan = self.backdrops.entry(g).or_insert_with(|| BackdropPlan {
+            first: id,
+            spec,
+            union: footprint,
+            aproned: Vec::new(),
+            regions: Vec::new(),
+            members: FxHashMap::default(),
+            next_ord: 0,
+        });
+        plan.union = plan.union.union(footprint);
+        plan.aproned.push((id, footprint));
+        let plan_first = plan.first;
+        let ord = plan.next_ord;
+        plan.next_ord += 1;
+        plan.members.insert(
+            id,
+            MemberEntry {
+                bounds: member,
+                transform,
+                draw: member,
+                region: 0,
+                ord,
+                union: None,
+                record,
+                outer,
+                reach: reach.unwrap_or(0.0),
+                emission,
+            },
+        );
+        let anchored = spec.anchor_layer().is_some();
+        if anchored {
+            self.anchor_scratch.members.push((g, canvas, order));
+        }
+        let captures_here = !anchored && plan_first == id;
+        self.anchor_scratch.hidden.member(g, captures_here);
         Ok(())
     }
 
@@ -2304,16 +2820,22 @@ impl<'a> Lowering<'a> {
         &mut self,
         caches: &mut FxHashMap<LayerId, ContentData>,
         glyphs: &GlyphContext<'_>,
-    ) -> Result<(), RenderError> {
+        text: &cherenkov::TextLayouts,
+    ) -> Result<bool, RenderError> {
+        let mut pictures = false;
         for content in caches.values_mut() {
-            let changed = content.retained.prepare(&mut super::prepared::Lowerer {
-                fonts: glyphs.fonts,
-                images: glyphs.images,
-                pending: &mut self.pending,
-            })?;
-            self.commands_lowered += changed;
+            let prepared = content.retained.prepare(
+                &mut super::prepared::Lowerer {
+                    fonts: glyphs.fonts,
+                    images: glyphs.images,
+                    pending: &mut self.pending,
+                },
+                text,
+            )?;
+            self.commands_lowered += prepared.commands;
+            pictures |= prepared.pictures;
         }
-        Ok(())
+        Ok(pictures)
     }
 
     /// Lowers a surface's sampled tree and its clear colour into the
@@ -2329,20 +2851,26 @@ impl<'a> Lowering<'a> {
         &mut self,
         tree: &SurfaceTree,
         caches: &mut FxHashMap<LayerId, ContentData>,
-        clear: WorkingColor,
+        (clear, storage): (WorkingColor, cherenkov::BlendSpace),
         glyphs: &GlyphContext<'_>,
         groups: &FxHashMap<u64, BackdropGroupInfo>,
         projected: FxHashMap<LayerId, Placement>,
         plan: &super::planes::Plan,
     ) -> Result<(), RenderError> {
         let [r, g, b, a] = clear.components;
+        // The parts store the surface's storage space, their clear too.
+        self.root_space = storage;
+        let mut clear = [r * a, g * a, b * a, a];
+        if storage == cherenkov::BlendSpace::SrgbEncoded {
+            clear = encode_clear_srgb(clear);
+        }
         self.raster(self.surface);
         self.walk(
             tree,
             caches,
             glyphs,
             groups,
-            (None, Target::Part(0), Some([r * a, g * a, b * a, a])),
+            (None, Target::Part(0), Some(clear)),
             projected,
             plan,
         )
@@ -2367,6 +2895,7 @@ impl<'a> Lowering<'a> {
         size: (u32, u32),
         projected: FxHashMap<LayerId, Placement>,
     ) -> Result<(), RenderError> {
+        self.root_space = cherenkov::BlendSpace::Linear;
         self.raster(size);
         self.walk(
             tree,
@@ -2394,6 +2923,7 @@ impl<'a> Lowering<'a> {
         layer: LayerId,
         domain: super::planes::static_layer::Domain,
     ) -> Result<(), RenderError> {
+        self.root_space = cherenkov::BlendSpace::Linear;
         self.raster(domain.size);
         self.walk(
             tree,
@@ -2437,6 +2967,7 @@ impl<'a> Lowering<'a> {
         self.opens = plan.opens_part().collect();
         self.part = 0;
         self.transform = Affine::IDENTITY;
+        self.exact_transform = Affine::IDENTITY;
         self.animating = false;
         self.set_clip(None);
         self.backdrops.clear();
@@ -2445,7 +2976,9 @@ impl<'a> Lowering<'a> {
             .iter()
             .filter_map(|(g, info)| info.filter.map(|key| (*g, key)))
             .collect();
-        self.plan_backdrops(tree, groups)?;
+        self.plan_backdrops(tree, groups, glyphs.content)?;
+        let scratch = &mut *self.anchor_scratch;
+        scratch.hidden.resolve(&scratch.links);
         self.begin_pass(root_target, clear);
         self.layer(self.start(tree), tree, caches, glyphs)?;
         self.finish_pass();
@@ -2536,11 +3069,9 @@ impl<'a> Lowering<'a> {
     /// the space recorded when their level or group opened.
     fn target_space(&self, target: Target) -> cherenkov::BlendSpace {
         match target {
-            // A local image stores its layer's linear isolation; a part is
-            // the surface's own working space.
-            Target::Part(_) | Target::Projected(_) | Target::Plane(_) => {
-                cherenkov::BlendSpace::Linear
-            }
+            // Root walk targets store the active walk's `root_space`;
+            // scratch and capture passes track their own space.
+            Target::Part(_) | Target::Projected(_) | Target::Plane(_) => self.root_space,
             Target::Scratch(k) => self
                 .scratch_space
                 .get(k)
@@ -2627,11 +3158,9 @@ impl<'a> Lowering<'a> {
     }
 
     /// The storage space of the level currently being drawn into.
+    #[inline]
     fn current_space(&self) -> cherenkov::BlendSpace {
-        self.space_stack
-            .last()
-            .copied()
-            .unwrap_or(cherenkov::BlendSpace::Linear)
+        self.space_stack.last().copied().unwrap_or(self.root_space)
     }
 
     fn begin_pass(&mut self, target: Target, clear: Option<[f32; 4]>) {
@@ -2891,7 +3420,7 @@ impl<'a> Lowering<'a> {
     fn isolate(
         &mut self,
         inner_clip: Option<DeviceClip>,
-        filter: Option<cherenkov::FilterId>,
+        filter: Option<LayerFilter>,
         opacity: f32,
         blend: cherenkov::BlendMode,
         space: cherenkov::BlendSpace,
@@ -2922,7 +3451,7 @@ impl<'a> Lowering<'a> {
     fn isolate_direct(
         &mut self,
         inner_clip: Option<DeviceClip>,
-        filter: Option<cherenkov::FilterId>,
+        filter: Option<LayerFilter>,
         opacity: f32,
         blend: cherenkov::BlendMode,
         space: cherenkov::BlendSpace,
@@ -2941,7 +3470,7 @@ impl<'a> Lowering<'a> {
     fn open_isolation(
         &mut self,
         inner_clip: Option<DeviceClip>,
-        filter: Option<cherenkov::FilterId>,
+        filter: Option<LayerFilter>,
         opacity: f32,
         blend: cherenkov::BlendMode,
         space: cherenkov::BlendSpace,
@@ -2963,15 +3492,12 @@ impl<'a> Lowering<'a> {
         // member sees; translucent and pass-through ones do not.
         let semantic = filter.is_some()
             || blend != cherenkov::BlendMode::Normal
-            || space != cherenkov::BlendSpace::Linear;
-        // Members composite in the declared space when the level
-        // composites onto it in isolation — isolated or translucent;
-        // a pass-through level shares the space it merges back into.
-        let storage = if semantic || opacity < 1.0 {
-            space
-        } else {
-            self.current_space()
-        };
+            || space != self.current_space();
+        // Members composite in the level's resolved space: the declared
+        // one, or the space it merges back into for a level declaring
+        // none — the caller resolves it, so a pass-through level shares
+        // the enclosing space.
+        let storage = space;
         if self.scratch_space.len() <= scratch {
             self.scratch_space
                 .resize(scratch + 1, cherenkov::BlendSpace::Linear);
@@ -2979,9 +3505,10 @@ impl<'a> Lowering<'a> {
         self.scratch_space[scratch] = storage;
         self.begin_pass(Target::Scratch(scratch), Some([0.0; 4]));
         let inst_start = self.frame.instances.len();
+        let filters_start = self.frame.filter_scopes.len();
         let saved_capture = self.capture_isolation;
         let saved_target = self.semantic_target;
-        let saved_scratches = std::mem::take(&mut self.looked_through_scratches);
+        let saved_scratches = take(&mut self.looked_through_scratches);
         self.capture_isolation = false;
         if semantic {
             self.semantic_target = Target::Scratch(scratch);
@@ -3002,6 +3529,7 @@ impl<'a> Lowering<'a> {
             outer_member_clip,
             passes_start,
             inst_start,
+            filters_start,
             saved_capture,
             saved_target,
             saved_scratches,
@@ -3013,11 +3541,6 @@ impl<'a> Lowering<'a> {
     /// enclosing target under the saved outer clip. Returns the scope's
     /// record so a part boundary can reopen it
     /// ([`Lowering::next_part`]).
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "surface size is a small positive float"
-    )]
     fn close_isolation(&mut self) -> Isolation {
         let mut entry = self
             .isolations
@@ -3035,34 +3558,15 @@ impl<'a> Lowering<'a> {
         self.semantic_target = entry.saved_target;
         self.looked_through_scratches = std::mem::take(&mut entry.saved_scratches);
         let outer_target = self.current_target();
-        let region = if let Some(filter) = entry.filter {
-            self.frame
-                .filters
-                .push((self.frame.passes.len() - 1, FilterKey::Layer(filter.raw())));
-            [0, 0, self.width as u32, self.height as u32]
-        } else if inner_capture {
-            // A capture inside reads this scratch at texel origin (0, 0):
-            // its region must cover the whole surface.
-            [0, 0, self.width as u32, self.height as u32]
-        } else if is_destructive(entry.blend) {
-            clip_region(
-                entry.inner_clip.or(entry.outer_clip),
-                self.width as u32,
-                self.height as u32,
-            )
-        } else {
-            tight_region(
-                &self.frame.instances[entry.inst_start..],
-                self.width as u32,
-                self.height as u32,
-            )
-        };
+        let has_descendant_filters = self.frame.filter_scopes.len() > entry.filters_start;
+        let destructive = entry.blend.is_destructive();
+        let bounds = self.isolation_scope_bounds(&entry, inner_capture, destructive);
+        let last_pass = self.frame.passes.len() - 1;
+        let filter_pass = entry.filter.map(|_| last_pass);
+        let filter_key = entry.filter.map(|f| FilterKey::Layer(f.id.raw()));
+        let region = self.isolation_region(filter_key, bounds, &entry);
         if region[2] == 0 || region[3] == 0 {
-            // A capture inside forces the full-surface region, so this
-            // depth is never empty when one ran.
             debug_assert!(!inner_capture);
-            // Nothing visible in the scratch: drop this depth's segment
-            // passes and the composite entirely.
             for i in (entry.passes_start..self.frame.passes.len()).rev() {
                 if self.frame.passes[i].target == Target::Scratch(scratch) {
                     self.frame.remove_pass(i);
@@ -3077,22 +3581,23 @@ impl<'a> Lowering<'a> {
             }
         }
         self.begin_pass(outer_target, None);
-        let dst_space = self.current_space();
-        if entry.blend != cherenkov::BlendMode::Normal || entry.storage != dst_space {
-            // A blended or cross-space composite samples the backdrop
-            // explicitly: the target's current contents are copied aside
-            // before this pass.
-            if let Some(open) = &mut self.frame.open {
-                open.backdrop_copy = Some(region);
-            }
-        }
-        // The composite instance: a quad over the scratch's region
-        // sampling it with `grad.xy` as the texel origin. A destructive
-        // composite carries the effective clip itself: its coverage decides
-        // where the operator applies across the whole region.
-        if is_destructive(entry.blend) {
+        let needs_backdrop_copy =
+            entry.blend != BlendMode::Normal || entry.storage != self.current_space();
+        let composite_pass = self.frame.passes.len();
+        let prior_backdrop_copy = needs_backdrop_copy
+            .then(|| {
+                let open = self.frame.open.as_mut();
+                let prev = open.as_ref().and_then(|o| o.backdrop_copy);
+                if let Some(o) = open {
+                    o.backdrop_copy = Some(region);
+                }
+                prev
+            })
+            .flatten();
+        if destructive {
             self.set_clip(entry.inner_clip.or(entry.outer_clip));
         }
+        let composite_inst = self.frame.instances.len();
         #[expect(clippy::cast_precision_loss, reason = "region fits the surface")]
         let origin = [region[0] as f32, region[1] as f32];
         self.emit_composite(
@@ -3103,10 +3608,79 @@ impl<'a> Lowering<'a> {
             entry.blend,
             entry.storage,
         );
-        if is_destructive(entry.blend) {
+        if destructive {
             self.set_clip(entry.outer_clip);
         }
+        if filter_key.is_some() || has_descendant_filters {
+            self.push_filter_scope(
+                scratch,
+                entry.passes_start,
+                last_pass,
+                filter_pass,
+                filter_key,
+                composite_pass,
+                composite_inst,
+                bounds,
+                FilterScopeComposite::Texture,
+                needs_backdrop_copy,
+                prior_backdrop_copy,
+            );
+        }
         entry
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "surface size is a small positive float"
+    )]
+    fn isolation_scope_bounds(
+        &self,
+        entry: &Isolation,
+        inner_capture: bool,
+        destructive: bool,
+    ) -> FilterScopeBounds {
+        if inner_capture {
+            FilterScopeBounds::FullSurface
+        } else if destructive {
+            FilterScopeBounds::Destructive(clip_region(
+                entry.inner_clip.or(entry.outer_clip),
+                self.width as u32,
+                self.height as u32,
+            ))
+        } else {
+            FilterScopeBounds::Tight
+        }
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "surface size is a small positive float"
+    )]
+    fn isolation_region(
+        &mut self,
+        filter_key: Option<FilterKey>,
+        bounds: FilterScopeBounds,
+        entry: &Isolation,
+    ) -> [u32; 4] {
+        let last_pass = self.frame.passes.len() - 1;
+        if let Some(key) = filter_key {
+            self.frame.filters.push((last_pass, key));
+            if let Some(transform) = entry.filter.and_then(|filter| filter.transform) {
+                self.frame.filter_transforms.push((last_pass, transform));
+            }
+            return [0, 0, self.width as u32, self.height as u32];
+        }
+        match bounds {
+            FilterScopeBounds::FullSurface => [0, 0, self.width as u32, self.height as u32],
+            FilterScopeBounds::Destructive(clip) => clip,
+            FilterScopeBounds::Tight => tight_region(
+                &self.frame.instances[entry.inst_start..],
+                self.width as u32,
+                self.height as u32,
+            ),
+        }
     }
 
     /// Capture a silhouette in padded device coordinates, convolve it, then
@@ -3243,7 +3817,11 @@ impl<'a> Lowering<'a> {
         if let Some(open) = &mut self.frame.open {
             open.color_range = super::present::ColorRange::Standard;
         }
+        // A speculative pass may roll back its local render passes. Only
+        // the final surface walk may retain picture pixels.
+        let pictures = self.pictures.take();
         let result = body(self, glyphs);
+        self.pictures = pictures;
         // The speculated level is translucent, and eligibility keeps every
         // ancestor of a promoted layer opaque: its body never crosses a
         // part boundary.
@@ -3356,6 +3934,10 @@ impl<'a> Lowering<'a> {
     /// the copy. A reduced-scale group composes over the device pixels
     /// under the region and resolves them onto the capture grid.
     fn emit_capture(&mut self, gid: u64, copy_from: Target) {
+        // A group no drawn member samples is not captured.
+        if !self.anchor_scratch.hidden.captures(gid) {
+            return;
+        }
         let plan = &self.backdrops[&gid];
         let regions = plan.regions.clone();
         if regions.is_empty() {
@@ -3363,13 +3945,16 @@ impl<'a> Lowering<'a> {
         }
         let scale = plan.spec.scale();
         let levels = plan.spec.levels().get();
+        let space = plan.spec.member_blend_space();
         let current = self.current_target();
-        // The capture texture stores the semantic target's space, and
-        // every looked-through scratch shares it — layers never sit
-        // inside an encoded group scope, so each is stored in the root's
-        // linear space and composites over the copy source-over at full
-        // opacity.
-        self.capture_space.insert(gid, self.target_space(copy_from));
+        // The capture pass draws in the semantic target's space — the
+        // surface's storage space at the root — and every looked-through
+        // scratch shares it: a level in another space is semantic, so
+        // each composites over the copy source-over at full opacity. The
+        // capture itself stores the group's working space: a capture in
+        // another space resolves into it, at any scale.
+        let copy_space = self.target_space(copy_from);
+        self.capture_space.insert(gid, copy_space);
         // Only a looked-through level that painted something before the
         // capture composites over the copy. Whether it did is the
         // lowering's own record: the scratch's passes since its level
@@ -3403,7 +3988,8 @@ impl<'a> Lowering<'a> {
                 },
                 None,
             );
-            let resolve = (!scale.is_full()).then(|| self.resolve(*region, scale));
+            let resolve = (!scale.is_full() || space != copy_space)
+                .then(|| self.resolve(*region, scale, space));
             if let Some(open) = &mut self.frame.open {
                 open.capture = Some(Capture {
                     group: gid,
@@ -3418,8 +4004,7 @@ impl<'a> Lowering<'a> {
                 let k = self.painted_scratches[i];
                 // Looked-through scratches cover the full surface (see
                 // `isolate`), so their texel origin is (0, 0), and each
-                // is stored in the copy's space — the root's linear
-                // space.
+                // is stored in the copy's space.
                 self.emit_composite(
                     Source::Scratch(k),
                     [0.0, 0.0],
@@ -3439,15 +4024,21 @@ impl<'a> Lowering<'a> {
         self.capture_isolation = true;
     }
 
-    /// The resolve of capture-grid `region` at `scale`: the device rect
-    /// its texels cover, one pixel wider on each side so the shader's f32
-    /// spans never reach past it, clipped to this walk's raster.
+    /// The resolve of capture-grid `region` at `scale` into `space`: the
+    /// device rect its texels cover, one pixel wider on each side so the
+    /// shader's f32 spans never reach past it, clipped to this walk's
+    /// raster.
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "the region lies on the grid of this walk's raster, which is a small positive size"
     )]
-    fn resolve(&self, region: [u32; 4], scale: cherenkov::CaptureScale) -> Resolve {
+    fn resolve(
+        &self,
+        region: [u32; 4],
+        scale: cherenkov::CaptureScale,
+        space: cherenkov::BlendSpace,
+    ) -> Resolve {
         let (w, h) = (self.width as u32, self.height as u32);
         let s = f64::from(scale.get());
         let x0 = ((f64::from(region[0]) / s).floor() as u32).saturating_sub(1);
@@ -3456,6 +4047,7 @@ impl<'a> Lowering<'a> {
         let y1 = ((f64::from(region[1] + region[3]) / s).ceil() as u32 + 1).min(h);
         Resolve {
             scale: scale.get(),
+            space,
             device: [x0, y0, x1 - x0, y1 - y0],
             extent: [w, h],
         }
@@ -3586,7 +4178,9 @@ impl<'a> Lowering<'a> {
         {
             pipeline = effect_pipeline;
         }
-        if self.capture_space.get(&gid).copied() == Some(cherenkov::BlendSpace::SrgbEncoded) {
+        // The capture stores the group's working space; every read of it
+        // interpolates there and returns the linear working space.
+        if spec.member_blend_space() == cherenkov::BlendSpace::SrgbEncoded {
             inst.meta[3] |= FLAG_TEX_SRGB << 24;
         }
         if explicit {
@@ -3923,6 +4517,11 @@ impl<'a> Lowering<'a> {
         caches: &mut FxHashMap<LayerId, ContentData>,
         glyphs: &GlyphContext<'_>,
     ) -> Result<(), RenderError> {
+        // A layer that shows nothing draws nothing beneath it, and no
+        // capture point a drawn member reads lies beneath it.
+        if self.anchor_scratch.hidden.skips(id) {
+            return Ok(());
+        }
         // Groups anchored at this layer each capture the backdrop
         // beneath it, taken at its paint-order position — before the
         // anchor's own content and children — and read the semantic
@@ -3950,29 +4549,38 @@ impl<'a> Lowering<'a> {
         } else {
             node.clip.as_ref()
         };
-        // A local root's opacity and blend apply when its image composes.
-        let (opacity, blend) = if local_root {
-            (1.0, cherenkov::BlendMode::Normal)
+        // A local root's opacity, blend and space apply when its image
+        // composes. Every other layer composites in its declared space,
+        // else in the space of the level it composites into.
+        let (opacity, blend, declared_space) = if local_root {
+            (1.0, cherenkov::BlendMode::Normal, None)
         } else {
-            (node.opacity, node.blend)
+            (node.opacity, node.blend, node.blend_space)
         };
         let backdrop = &node.backdrop;
         let saved = self.transform;
+        let saved_exact = self.exact_transform;
         let saved_animating = self.animating;
         if !local_root {
             self.animating |= node.animating();
         }
-        let (transform, mut content_space) = self.placement(id, node, saved);
+        let (exact_transform, exact_content_space) = self.placement(id, node, saved_exact);
+        self.exact_transform = exact_content_space;
+        let (transform, content_space) = if self.animating {
+            (
+                cherenkov::snap_animating(exact_transform),
+                cherenkov::snap_animating(exact_content_space),
+            )
+        } else {
+            (exact_transform, exact_content_space)
+        };
         self.transform = transform;
-        if self.animating {
-            self.transform = cherenkov::snap_animating(self.transform);
-            content_space = cherenkov::snap_animating(content_space);
-        }
         let isolates = node.filter.is_some()
             // A promoted layer draws nothing: its opacity lives on its
             // system plane (`Placement::opacity`), never in an isolation.
             || (opacity < 1.0 && !self.promoted.contains(&id))
             || blend != cherenkov::BlendMode::Normal
+            || declared_space.is_some_and(|space| space != self.current_space())
             // The root already renders into the surface target, and a
             // local root into its image.
             || (id != self.start(tree) && node.blends_within());
@@ -3991,20 +4599,34 @@ impl<'a> Lowering<'a> {
             self.next_part();
         }
         let member_outer = std::mem::replace(&mut self.member_outer_clip, self.clip);
-        let result = self.layer_body(
-            id,
-            node,
-            tree,
-            caches,
-            glyphs,
-            clip,
-            content_space,
-            opacity,
-            blend,
-            isolates,
-        );
+        let result = if let Some(content_effect) = &node.content_effect {
+            self.content_effect_scope(
+                id,
+                node,
+                tree,
+                caches,
+                glyphs,
+                clip,
+                content_space,
+                (opacity, blend, self.resolve_space(declared_space)),
+                content_effect,
+            )
+        } else {
+            self.layer_body(
+                id,
+                node,
+                tree,
+                caches,
+                glyphs,
+                clip,
+                content_space,
+                (opacity, blend, declared_space),
+                isolates,
+            )
+        };
         self.member_outer_clip = member_outer;
         self.transform = saved;
+        self.exact_transform = saved_exact;
         self.animating = saved_animating;
         result
     }
@@ -4020,6 +4642,11 @@ impl<'a> Lowering<'a> {
     /// beside a nested filter scope over the items; the member's blend
     /// applies to the sample either way. The
     /// filter covers the member's items, never its sample.
+    #[inline]
+    fn resolve_space(&self, declared: Option<cherenkov::BlendSpace>) -> cherenkov::BlendSpace {
+        declared.unwrap_or_else(|| self.current_space())
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "the layer walk's fixed context, not real complexity"
@@ -4033,18 +4660,25 @@ impl<'a> Lowering<'a> {
         glyphs: &GlyphContext<'_>,
         clip: Option<&ShapeData>,
         content_space: Affine,
-        opacity: f32,
-        blend: cherenkov::BlendMode,
+        (opacity, blend, declared_space): (
+            f32,
+            cherenkov::BlendMode,
+            Option<cherenkov::BlendSpace>,
+        ),
         isolates: bool,
     ) -> Result<(), RenderError> {
-        // A filtered member whose opacity or blend is not a no-op
+        let layer_transform = self.transform;
+        let layer_filter = node
+            .filter
+            .map(|filter| LayerFilter::for_node(filter, node.filter_space, layer_transform));
+        // A filtered member whose opacity, blend or space is not a no-op
         // composites in two nested member scopes; the scope carries the
         // member's sample and filter by type.
-        let member_scope = node
-            .backdrop
-            .as_ref()
-            .zip(node.filter)
-            .filter(|_| opacity < 1.0 || blend != cherenkov::BlendMode::Normal);
+        let member_scope = node.backdrop.as_ref().zip(layer_filter).filter(|_| {
+            opacity < 1.0
+                || blend != cherenkov::BlendMode::Normal
+                || declared_space.is_some_and(|space| space != self.current_space())
+        });
         match member_scope {
             Some((sample, filter)) => self.filtered_member_scope(
                 id,
@@ -4054,12 +4688,11 @@ impl<'a> Lowering<'a> {
                 glyphs,
                 clip,
                 content_space,
-                opacity,
-                blend,
+                (opacity, blend, self.resolve_space(declared_space)),
                 sample,
                 filter,
             ),
-            None if isolates && node.filter.is_none() && !is_destructive(blend) => {
+            None if isolates && node.filter.is_none() && !blend.is_destructive() => {
                 // The layer clip applies inside the scratch only; the composite
                 // runs under the clip in force outside the layer. A member's
                 // sample is its canvas's bottom-most content: the layer's
@@ -4070,9 +4703,7 @@ impl<'a> Lowering<'a> {
                     None,
                     opacity,
                     blend,
-                    // Layers declare no space; their isolation composites
-                    // in the enclosing level's linear storage.
-                    cherenkov::BlendSpace::Linear,
+                    self.resolve_space(declared_space),
                     |s, glyphs| {
                         // As in the `None` arm below: a union member's
                         // sample composites under the ancestors only, so
@@ -4116,7 +4747,7 @@ impl<'a> Lowering<'a> {
                     .backdrop
                     .as_ref()
                     .is_some_and(|sample| self.union_member(sample.group().raw(), id))
-                    && !is_destructive(blend);
+                    && !blend.is_destructive();
                 if outside && let Some(sample) = &node.backdrop {
                     self.emit_backdrop_sample(sample, id)?;
                 }
@@ -4138,10 +4769,10 @@ impl<'a> Lowering<'a> {
                             let inner = s.clip;
                             s.isolate(
                                 inner,
-                                node.filter,
+                                layer_filter,
                                 opacity,
                                 blend,
-                                cherenkov::BlendSpace::Linear,
+                                s.resolve_space(declared_space),
                                 |s, glyphs| {
                                     if let Some(sample) = &node.backdrop
                                         && node.filter.is_none()
@@ -4163,6 +4794,352 @@ impl<'a> Lowering<'a> {
                 )
             }
         }
+    }
+
+    /// Isolates a layer carrying a content effect shader, renders its items
+    /// under the layer's analytic clip into a scratch, and composites the
+    /// scratch through `content_effect` without double-refracting any
+    /// backdrop behind it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the layer walk's fixed context, matching layer_body"
+    )]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "surface extent fits u32"
+    )]
+    fn content_effect_scope(
+        &mut self,
+        id: LayerId,
+        node: &LayerNode,
+        tree: &SurfaceTree,
+        caches: &mut FxHashMap<LayerId, ContentData>,
+        glyphs: &GlyphContext<'_>,
+        clip: Option<&ShapeData>,
+        content_space: Affine,
+        (opacity, blend, space): (f32, BlendMode, BlendSpace),
+        effect: &ContentShaderEffect,
+    ) -> Result<(), RenderError> {
+        if effect.uniforms.len() > 64
+            || !effect.uniforms.iter().all(|v| v.is_finite())
+            || !(effect.reach().is_finite() && effect.reach() >= 0.0)
+        {
+            return Err(RenderError::Render(
+                "content shader effect needs at most 64 finite uniforms and a finite non-negative reach"
+                    .into(),
+            ));
+        }
+        let Some(clip_shape) = clip else {
+            return Err(RenderError::Unsupported(names::CONTENT_EFFECT_SDF_PATH));
+        };
+        if matches!(clip_shape, ShapeData::Path { .. }) {
+            return Err(RenderError::Unsupported(names::CONTENT_EFFECT_SDF_PATH));
+        }
+        let Some(boxed) = box_shape(clip_shape)? else {
+            return Ok(());
+        };
+        let layer_transform = self.transform;
+        let member_clip = DeviceClip {
+            inv: (layer_transform * boxed.extra).inverse(),
+            shape: boxed.shape,
+            aligned_rect: match clip_shape {
+                ShapeData::Rect(r) if axis_aligned(layer_transform) => {
+                    Some(device_rect(layer_transform, *r))
+                }
+                _ => None,
+            },
+            mask: None,
+        };
+        let member_bounds = clip_device_bounds(layer_transform, clip_shape)?;
+        let draw_region = clip_region(Some(member_clip), self.width as u32, self.height as u32);
+        if draw_region[2] == 0 || draw_region[3] == 0 {
+            return Ok(());
+        }
+        let needs_outer = self.clip.is_some() || blend != BlendMode::Normal;
+        if needs_outer {
+            self.isolate(
+                None,
+                None,
+                opacity,
+                blend,
+                space,
+                |s, glyphs| {
+                    if let Some(sample) = &node.backdrop {
+                        s.run_clipped(
+                            member_clip,
+                            |s, _| s.emit_backdrop_sample(sample, id),
+                            glyphs,
+                        )?;
+                    }
+                    s.emit_content_effect_isolated(
+                        id,
+                        node,
+                        tree,
+                        caches,
+                        glyphs,
+                        layer_transform,
+                        content_space,
+                        member_clip,
+                        member_bounds,
+                        draw_region,
+                        1.0,
+                        space,
+                        effect,
+                    )
+                },
+                glyphs,
+            )
+        } else {
+            if let Some(sample) = &node.backdrop {
+                self.run_clipped(
+                    member_clip,
+                    |s, _| s.emit_backdrop_sample(sample, id),
+                    glyphs,
+                )?;
+            }
+            self.emit_content_effect_isolated(
+                id,
+                node,
+                tree,
+                caches,
+                glyphs,
+                layer_transform,
+                content_space,
+                member_clip,
+                member_bounds,
+                draw_region,
+                opacity,
+                space,
+                effect,
+            )
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the isolated content-effect pass's geometry, style and walk state"
+    )]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "surface and region coordinates fit u32"
+    )]
+    fn emit_content_effect_isolated(
+        &mut self,
+        id: LayerId,
+        node: &LayerNode,
+        tree: &SurfaceTree,
+        caches: &mut FxHashMap<LayerId, ContentData>,
+        glyphs: &GlyphContext<'_>,
+        layer_transform: Affine,
+        content_space: Affine,
+        member_clip: DeviceClip,
+        member_bounds: Rect,
+        draw_region: [u32; 4],
+        opacity: f32,
+        space: BlendSpace,
+        effect: &ContentShaderEffect,
+    ) -> Result<(), RenderError> {
+        self.depth += 1;
+        let scratch = self.depth - 1;
+        let (outer_clip, outer_member_clip) = (self.clip, self.member_outer_clip.take());
+        self.set_clip(Some(member_clip));
+        let passes_start = self.frame.passes.len();
+        let filters_start = self.frame.filter_scopes.len();
+        if self.scratch_space.len() <= scratch {
+            self.scratch_space.resize(scratch + 1, BlendSpace::Linear);
+        }
+        self.scratch_space[scratch] = space;
+        self.begin_pass(Target::Scratch(scratch), Some([0.0; 4]));
+        let saved_capture = self.capture_isolation;
+        let saved_target = self.semantic_target;
+        let saved_scratches = take(&mut self.looked_through_scratches);
+        self.capture_isolation = false;
+        self.semantic_target = Target::Scratch(scratch);
+        self.space_stack.push(space);
+
+        self.transform = content_space;
+        let result = self.layer_items(id, node, tree, caches, glyphs);
+
+        self.space_stack.pop();
+        self.finish_pass();
+        self.depth -= 1;
+        self.set_clip(outer_clip);
+        self.member_outer_clip = outer_member_clip;
+        let inner_capture = self.capture_isolation;
+        self.capture_isolation |= saved_capture;
+        self.semantic_target = saved_target;
+        self.looked_through_scratches = saved_scratches;
+        self.transform = layer_transform;
+        result?;
+
+        let last_pass = self.frame.passes.len() - 1;
+        let filter_pass = node.filter.map(|_| last_pass);
+        let filter_key = node.filter.map(|f| FilterKey::Layer(f.raw()));
+        let has_descendant_filters = self.frame.filter_scopes.len() > filters_start;
+        let scratch_region = if let Some(key) = filter_key {
+            self.frame.filters.push((last_pass, key));
+            if node.filter_space == cherenkov::FilterSpace::Local {
+                self.frame
+                    .filter_transforms
+                    .push((last_pass, layer_transform));
+            }
+            [0, 0, self.width as u32, self.height as u32]
+        } else if inner_capture {
+            [0, 0, self.width as u32, self.height as u32]
+        } else {
+            draw_region
+        };
+        for pass in &mut self.frame.passes[passes_start..] {
+            if pass.target == Target::Scratch(scratch) {
+                pass.region = scratch_region;
+            }
+        }
+        let mut inst = self.build_content_effect_instance(
+            layer_transform,
+            member_clip,
+            member_bounds,
+            draw_region,
+            scratch_region,
+            opacity,
+            space,
+            effect,
+        );
+        self.begin_pass(self.current_target(), None);
+        let explicit = space != self.current_space();
+        let mut pipeline = PipelineKind::ContentEffect {
+            id: effect.shader.raw(),
+            replace: explicit,
+        };
+        if explicit {
+            self.open_member_blend_pass(&mut inst, &mut pipeline);
+        }
+        let (composite_pass, composite_inst) =
+            (self.frame.passes.len(), self.frame.instances.len());
+        self.set_source(Some(Source::Scratch(scratch)));
+        self.set_pipeline(pipeline);
+        self.push_instance(&inst);
+        self.set_pipeline(PipelineKind::SrcOver);
+        self.set_source(None);
+        if filter_key.is_some() || has_descendant_filters {
+            self.push_filter_scope(
+                scratch,
+                passes_start,
+                last_pass,
+                filter_pass,
+                filter_key,
+                composite_pass,
+                composite_inst,
+                if inner_capture {
+                    FilterScopeBounds::FullSurface
+                } else {
+                    FilterScopeBounds::Tight
+                },
+                FilterScopeComposite::ContentEffect,
+                false,
+                None,
+            );
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::cast_precision_loss,
+        reason = "packs device geometry and uniforms for the isolated content-effect quad"
+    )]
+    fn build_content_effect_instance(
+        &mut self,
+        layer_transform: Affine,
+        member_clip: DeviceClip,
+        member_bounds: Rect,
+        draw_region: [u32; 4],
+        scratch_region: [u32; 4],
+        opacity: f32,
+        space: BlendSpace,
+        effect: &ContentShaderEffect,
+    ) -> Instance {
+        let mut inst = Self::base(KIND_SPAN, affine(layer_transform), Some(member_clip));
+        inst.bounds = [
+            draw_region[0] as f32,
+            draw_region[1] as f32,
+            (draw_region[0] + draw_region[2]) as f32,
+            (draw_region[1] + draw_region[3]) as f32,
+        ];
+        inst.meta[1] = PAINT_BACKDROP;
+        inst.params[1] = opacity;
+        inst.grad = [scratch_region[0] as f32, scratch_region[1] as f32, 1.0, 1.0];
+        inst.grad2 = [
+            scratch_region[2] as f32,
+            scratch_region[3] as f32,
+            f32_f64(member_bounds.width()),
+            f32_f64(member_bounds.height()),
+        ];
+        inst.color[0] = effect.recording_scale().get();
+        let (first, count) = self.push_effect_uniforms(&effect.uniforms);
+        inst.meta[2] = first;
+        inst.meta[3] |= EFFECT_CONTENT | (count << 8);
+        if space == BlendSpace::SrgbEncoded {
+            inst.meta[3] |= FLAG_TEX_SRGB << 24;
+        }
+        inst
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "records post-order filter scope indices and positive lowering extent"
+    )]
+    fn push_filter_scope(
+        &mut self,
+        scratch: usize,
+        passes_start: usize,
+        last_pass: usize,
+        filter_pass: Option<usize>,
+        filter: Option<FilterKey>,
+        composite_pass: usize,
+        composite_inst: usize,
+        bounds: FilterScopeBounds,
+        composite: FilterScopeComposite,
+        needs_backdrop_copy: bool,
+        prior_backdrop_copy: Option<[u32; 4]>,
+    ) {
+        self.frame.filter_scopes.push(FilterScope {
+            target: Target::Scratch(scratch),
+            passes_start,
+            last_pass,
+            filter_pass,
+            filter,
+            composite_pass,
+            composite_inst,
+            bounds,
+            composite,
+            needs_backdrop_copy,
+            prior_backdrop_copy,
+            extent: (self.width as u32, self.height as u32),
+        });
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "stop offsets and uniform counts fit u32"
+    )]
+    fn push_effect_uniforms(&mut self, uniforms: &[f32]) -> (u32, u32) {
+        let first = self.frame.stops.len() as u32;
+        let mut count = 0u32;
+        for chunk in uniforms.chunks(4) {
+            let mut v = [0.0; 4];
+            v[..chunk.len()].copy_from_slice(chunk);
+            self.frame.stops.push(Stop {
+                color: v,
+                offset: 0.0,
+                pad: [0.0; 3],
+            });
+            count += 1;
+        }
+        (first, count)
     }
 
     /// A filtered member whose opacity or blend is not a no-op
@@ -4188,14 +5165,14 @@ impl<'a> Lowering<'a> {
         glyphs: &GlyphContext<'_>,
         clip: Option<&ShapeData>,
         content_space: Affine,
-        opacity: f32,
-        blend: cherenkov::BlendMode,
+        (opacity, blend, space): (f32, cherenkov::BlendMode, cherenkov::BlendSpace),
         sample: &cherenkov::BackdropSample,
-        filter: cherenkov::FilterId,
+        filter: LayerFilter,
     ) -> Result<(), RenderError> {
         // The member scope's contents: the sample at full strength —
         // outside the filter — beside a nested filter scope over the
-        // member's items at opacity 1, `Normal` blend.
+        // member's items at opacity 1, `Normal` blend, in the member's
+        // space.
         let mut body = |s: &mut Self, glyphs: &GlyphContext<'_>| {
             s.emit_backdrop_sample(sample, id)?;
             let inner = s.clip;
@@ -4204,26 +5181,18 @@ impl<'a> Lowering<'a> {
                 Some(filter),
                 1.0,
                 cherenkov::BlendMode::Normal,
-                cherenkov::BlendSpace::Linear,
+                space,
                 |s, glyphs| s.layer_items(id, node, tree, caches, glyphs),
                 glyphs,
             )
         };
-        if is_destructive(blend) {
+        if blend.is_destructive() {
             self.with_clip(
                 clip,
                 |s, glyphs| {
                     s.transform = content_space;
                     let inner = s.clip;
-                    s.isolate_direct(
-                        inner,
-                        None,
-                        opacity,
-                        blend,
-                        cherenkov::BlendSpace::Linear,
-                        &mut body,
-                        glyphs,
-                    )
+                    s.isolate_direct(inner, None, opacity, blend, space, &mut body, glyphs)
                 },
                 glyphs,
             )
@@ -4233,7 +5202,7 @@ impl<'a> Lowering<'a> {
                 None,
                 opacity,
                 blend,
-                cherenkov::BlendSpace::Linear,
+                space,
                 |s, glyphs| {
                     s.with_clip(
                         clip,
@@ -4261,15 +5230,52 @@ impl<'a> Lowering<'a> {
         node: &cherenkov::LayerNode,
         glyphs: &GlyphContext<'_>,
     ) -> Result<(), RenderError> {
+        // The local image is reconstructed in the linear working space;
+        // a projective layer composites in no other.
+        if node.blend_space == Some(cherenkov::BlendSpace::SrgbEncoded) {
+            return Err(RenderError::Unsupported(names::PROJECTIVE_BLEND_SPACE));
+        }
         let Some(placement) = self.projected.get(&id).copied() else {
             // No area this frame: behind the viewer, edge-on or off the
             // raster.
             return Ok(());
         };
         self.projective_draws += 1;
-        if !is_destructive(node.blend) {
-            self.emit_projected(&placement, node.opacity, node.blend);
-            return Ok(());
+        // Over a level storing another space the image is a linear
+        // island: it composites into a linear isolation, which composites
+        // across the spaces with the layer's opacity and blend.
+        let island = self.current_space() != cherenkov::BlendSpace::Linear;
+        let emit = |s: &mut Self, glyphs: &GlyphContext<'_>| {
+            if island {
+                s.isolate_direct(
+                    None,
+                    None,
+                    node.opacity,
+                    node.blend,
+                    cherenkov::BlendSpace::Linear,
+                    |s, _| {
+                        s.emit_projected(
+                            &placement,
+                            1.0,
+                            cherenkov::BlendMode::Normal,
+                            cherenkov::BlendSpace::Linear,
+                        );
+                        Ok(())
+                    },
+                    glyphs,
+                )
+            } else {
+                s.emit_projected(
+                    &placement,
+                    node.opacity,
+                    node.blend,
+                    cherenkov::BlendSpace::Linear,
+                );
+                Ok(())
+            }
+        };
+        if !node.blend.is_destructive() {
+            return emit(self, glyphs);
         }
         let clip = node
             .clip
@@ -4287,15 +5293,7 @@ impl<'a> Lowering<'a> {
             return Ok(());
         };
         let saved = std::mem::replace(&mut self.transform, Affine::IDENTITY);
-        let result = self.with_path_clip(
-            outline.elements(),
-            rule,
-            |s, _| {
-                s.emit_projected(&placement, node.opacity, node.blend);
-                Ok(())
-            },
-            glyphs,
-        );
+        let result = self.with_path_clip(outline.elements(), rule, emit, glyphs);
         self.transform = saved;
         result
     }
@@ -4308,7 +5306,13 @@ impl<'a> Lowering<'a> {
         clippy::cast_possible_truncation,
         reason = "regions fit the f32 raster space and stop counts fit u32"
     )]
-    fn emit_projected(&mut self, placement: &Placement, opacity: f32, blend: cherenkov::BlendMode) {
+    fn emit_projected(
+        &mut self,
+        placement: &Placement,
+        opacity: f32,
+        blend: cherenkov::BlendMode,
+        source_space: cherenkov::BlendSpace,
+    ) {
         let [x0, y0, x1, y1] = placement.bounds;
         let code = blend_code(blend);
         if code != 0 {
@@ -4327,7 +5331,15 @@ impl<'a> Lowering<'a> {
         inst.grad[1] = y0 as f32;
         inst.meta[2] = self.frame.stops.len() as u32;
         self.frame.stops.extend(placement.record());
+        if placement.tile.is_some() {
+            inst.meta[3] |= FLAG_PICTURE_TILE << 24;
+        }
         inst.meta[3] |= code << BLEND_CODE_SHIFT;
+        // An image storing encoded values samples in that space: a
+        // retained picture realized in an encoded pass.
+        if source_space == cherenkov::BlendSpace::SrgbEncoded {
+            inst.meta[3] |= FLAG_TEX_SRGB << 24;
+        }
         self.set_pipeline(PipelineKind::Projective { replace: code != 0 });
         self.set_source(Some(Source::Projected(placement.key)));
         self.push_instance(&inst);
@@ -4432,6 +5444,13 @@ impl<'a> Lowering<'a> {
         let (mut changed, mut i) = (false, range.start);
         while i < range.end {
             match &ops[i] {
+                Op::BeginPicture { .. } => {
+                    let (next, realized) =
+                        self.picture_ops(source, ops, emissions, storage, (layer, i), glyphs)?;
+                    changed |= realized;
+                    i = next;
+                    continue;
+                }
                 Op::BeginClip { local, shape, end } => {
                     let saved = self.transform;
                     self.transform = saved * *local;
@@ -4458,12 +5477,13 @@ impl<'a> Lowering<'a> {
                     filter,
                     end,
                 } => {
+                    let space = space.unwrap_or(self.current_space());
                     self.isolate(
                         None,
-                        *filter,
+                        filter.map(LayerFilter::device),
                         *opacity,
                         *blend,
-                        *space,
+                        space,
                         |s, g| {
                             changed |= s.ops(
                                 source,
@@ -4662,7 +5682,11 @@ impl<'a> Lowering<'a> {
             let cache = &mut emissions[i];
             if matches!(
                 op,
-                Op::BeginClip { .. } | Op::BeginIsolate { .. } | Op::BeginShadow { .. } | Op::End
+                Op::BeginPicture { .. }
+                    | Op::BeginClip { .. }
+                    | Op::BeginIsolate { .. }
+                    | Op::BeginShadow { .. }
+                    | Op::End
             ) {
                 break;
             }
@@ -4694,6 +5718,111 @@ impl<'a> Lowering<'a> {
                     .map(|_| glyphs.live_stamp),
             });
         Ok((i, changed))
+    }
+
+    /// Whether `self.clip` is absent or an unmasked axis-aligned rectangle
+    /// covering the entire active target `[0, width] × [0, height]`, so every
+    /// pixel inside the target has analytic clip coverage identically 1.
+    #[inline]
+    fn clip_covers_viewport(&self) -> bool {
+        let Some(clip) = self.clip else {
+            return true;
+        };
+        clip.mask.is_none()
+            && clip.aligned_rect.is_some_and(|cr| {
+                cr.x0 <= 0.0
+                    && cr.y0 <= 0.0
+                    && cr.x1 >= f64::from(self.width)
+                    && cr.y1 >= f64::from(self.height)
+            })
+    }
+
+    /// Whether `self.clip` has coverage identically 1 across every pixel of
+    /// `placed` inside `[0, width] × [0, height]`.
+    #[inline]
+    fn clip_redundant_for(&self, placed: Rect) -> bool {
+        let Some(clip) = self.clip else {
+            return true;
+        };
+        if clip.mask.is_some() {
+            return false;
+        }
+        let Some(cr) = clip.aligned_rect else {
+            return false;
+        };
+        let w = f64::from(self.width);
+        let h = f64::from(self.height);
+        (cr.x0 <= 0.0 || placed.x0 >= cr.x0 + 1.0)
+            && (cr.y0 <= 0.0 || placed.y0 >= cr.y0 + 1.0)
+            && (cr.x1 >= w || placed.x1 <= cr.x1 - 1.0)
+            && (cr.y1 >= h || placed.y1 <= cr.y1 - 1.0)
+    }
+
+    /// Active visible rectangle in device space: the target viewport
+    /// intersected with any active axis-aligned clip rectangle.
+    #[inline]
+    fn visible_rect(&self) -> Rect {
+        let viewport = Rect::new(0.0, 0.0, f64::from(self.width), f64::from(self.height));
+        self.clip
+            .and_then(|c| c.aligned_rect)
+            .map_or(viewport, |cr| viewport.intersect(cr))
+    }
+
+    /// Fast conservative device-space bounding box of `rect` under `aff`,
+    /// avoiding 4-corner projection when `aff` is axis-aligned.
+    #[inline]
+    fn device_bbox_fast(aff: Affine, rect: Rect) -> Rect {
+        let [sx, ky, kx, sy, tx, ty] = aff.as_coeffs();
+        if ky == 0.0 && kx == 0.0 {
+            let x0 = sx.mul_add(rect.x0, tx);
+            let x1 = sx.mul_add(rect.x1, tx);
+            let y0 = sy.mul_add(rect.y0, ty);
+            let y1 = sy.mul_add(rect.y1, ty);
+            Rect::new(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))
+        } else {
+            aff.transform_rect_bbox(rect)
+        }
+    }
+
+    /// Conservative device-space bounding box for leaves whose quad extent is
+    /// known directly from `op`, used for visibility culling and redundant-clip
+    /// elimination. When `self.clip` is `None`, only `Op::Glyphs` runs this
+    /// check so unclipped analytic-shape leaves avoid redundant transform work.
+    #[inline]
+    fn leaf_device_bbox(&mut self, op: &Op) -> Option<Rect> {
+        match op {
+            Op::Glyphs { local, bounds, .. } => Some(
+                // Include the atlas apron and integer rounding. The active
+                // target includes filter/silhouette capture expansion.
+                Self::device_bbox_fast(self.transform * *local, *bounds).inflate(2.0, 2.0),
+            ),
+            Op::Shaped {
+                local,
+                ambient,
+                bounds,
+                extra_margin,
+                ..
+            } if self.clip.is_some() => {
+                let margin = *extra_margin + self.margin(self.transform * *ambient);
+                let b = bounds.inflate(margin, margin);
+                if b.width() <= 0.0 || b.height() <= 0.0 {
+                    return Some(Rect::ZERO);
+                }
+                Some(Self::device_bbox_fast(self.transform * *local, b).inflate(1.0, 1.0))
+            }
+            Op::Shadow {
+                local,
+                ambient,
+                bounds,
+                sigma_eff,
+                ..
+            } if self.clip.is_some() => {
+                let margin = sigma_eff.mul_add(3.0, 1.0) + self.margin(self.transform * *ambient);
+                let b = bounds.inflate(margin, margin);
+                Some(Self::device_bbox_fast(self.transform * *local, b).inflate(1.0, 1.0))
+            }
+            _ => None,
+        }
     }
 
     /// Retain each leaf's instances and gradient stops independently. A dirty
@@ -4744,22 +5873,36 @@ impl<'a> Lowering<'a> {
             });
         cache.valid = true;
         let (changed, revision) = if hit || replaced {
+            let effective_clip = if self.clip.is_none() || self.clip_covers_viewport() {
+                None
+            } else if let Some(placed) = self.leaf_device_bbox(op) {
+                if placed.intersect(self.visible_rect()).is_zero_area() {
+                    self.frame.commands.push(super::damage::Command {
+                        instances_end: self.frame.instances.len(),
+                        revision: self.frame.revision,
+                    });
+                    return Ok(false);
+                }
+                if self.clip_redundant_for(placed) {
+                    None
+                } else {
+                    self.clip
+                }
+            } else {
+                self.clip
+            };
             let emission = cache.data.as_mut().expect("a retained leaf has data");
             if replaced {
                 emission.revision = self.frame.revision;
             }
-            self.compose(emission, storage);
+            self.compose(emission, storage, effective_clip);
             (replaced, emission.revision)
-        } else {
+        } else if self.clip.is_none() {
             // An unchanged retained emission has already passed visibility testing.
-            let visibility = match op {
-                Op::Glyphs { local, bounds, .. } => Some((*local, *bounds)),
-                _ => None,
-            };
-            if let Some((local, bounds)) = visibility {
+            if let Op::Glyphs { local, bounds, .. } = op {
                 // Include the atlas apron and integer rounding. The active
                 // target includes filter/silhouette capture expansion.
-                let placed = (self.transform * local).transform_rect_bbox(bounds);
+                let placed = Self::device_bbox_fast(self.transform * *local, *bounds);
                 let visible = Rect::new(0.0, 0.0, f64::from(self.width), f64::from(self.height));
                 if placed.inflate(2.0, 2.0).intersect(visible).is_zero_area() {
                     *cache = Realization::default();
@@ -4770,13 +5913,42 @@ impl<'a> Lowering<'a> {
                     return Ok(false);
                 }
             }
+            self.realize_leaf(indexed, cover, cache, storage, glyphs, source)?;
+            (true, self.frame.revision)
+        } else {
+            // Under an active clip, cull off-clip leaves (including shaped
+            // fills and shadows) and strip redundant unmasked aligned rect
+            // clips so enclosed leaves bypass rollback and FLAG_HAS_CLIP.
+            let placed = self.leaf_device_bbox(op);
+            if let Some(placed) = placed
+                && placed.intersect(self.visible_rect()).is_zero_area()
+            {
+                *cache = Realization::default();
+                self.frame.commands.push(super::damage::Command {
+                    instances_end: self.frame.instances.len(),
+                    revision: self.frame.revision,
+                });
+                return Ok(false);
+            }
+            let needs_clip = placed.map_or_else(
+                || !self.clip_covers_viewport(),
+                |placed| !self.clip_redundant_for(placed),
+            );
             // GPU leaves retain like CPU leaves (water-rs/waterui#3081): the
             // anchor instance and its coverage draw record live on the
             // emission; the coverage entry itself survives by placement key.
-            if self.clip.is_some() {
+            if needs_clip {
                 self.realize_clipped_leaf(indexed, cover, cache, storage, glyphs, source)?;
             } else {
-                self.realize_leaf(indexed, cover, cache, storage, glyphs, source)?;
+                // An unmasked aligned rect clip enclosing this leaf (or the
+                // whole viewport) has coverage identically 1 across every
+                // covered pixel; realize directly without rollback or
+                // FLAG_HAS_CLIP. `mask_key` and `mask_pending` are already
+                // `None` because `clip.mask.is_none()`.
+                let saved_clip = self.clip.take();
+                let result = self.realize_leaf(indexed, cover, cache, storage, glyphs, source);
+                self.clip = saved_clip;
+                result?;
             }
             (true, self.frame.revision)
         };
@@ -4789,14 +5961,7 @@ impl<'a> Lowering<'a> {
 
     fn path_visible(&self, bounds: Rect, raster: Affine) -> bool {
         let placed = raster.transform_rect_bbox(bounds).inflate(2.0, 2.0);
-        !placed
-            .intersect(Rect::new(
-                0.0,
-                0.0,
-                f64::from(self.width),
-                f64::from(self.height),
-            ))
-            .is_zero_area()
+        !placed.intersect(self.visible_rect()).is_zero_area()
     }
 
     /// The automatic route's predicate (decisions R1 and R2): a path
@@ -4958,6 +6123,7 @@ impl<'a> Lowering<'a> {
         self.compose(
             cache.data.as_ref().expect("realized leaf has data"),
             storage,
+            self.clip,
         );
         Ok(())
     }
@@ -5080,18 +6246,23 @@ impl<'a> Lowering<'a> {
         debug_assert!(
             !earlier
                 .iter()
-                .any(|pending| matches!(pending, PendingRaster::GpuPath(_))),
+                .any(|pending| matches!(pending, PendingRaster::GpuPath { .. })),
             "a leaf's GPU draw is the last pending raster it pushes"
         );
         match last {
-            PendingRaster::GpuPath(draw) => Some(draw),
+            PendingRaster::GpuPath { draw, .. } => Some(draw),
             _ => None,
         }
     }
 
     /// Emits a retained leaf's instances and stops into this frame under
-    /// the current clip, rebasing its stop and pending-cell indices.
-    fn compose(&mut self, emission: &Emission, storage: &EmissionStorage) {
+    /// `clip`, rebasing its stop and pending-cell indices.
+    fn compose(
+        &mut self,
+        emission: &Emission,
+        storage: &EmissionStorage,
+        clip: Option<DeviceClip>,
+    ) {
         let offset = u32::try_from(self.frame.stops.len()).expect("stop count fits u32");
         self.frame
             .stops
@@ -5105,7 +6276,7 @@ impl<'a> Lowering<'a> {
             let stored_template = &storage.templates[emission.template];
             let mut template = first.restore(stored_template, offset);
             template.meta[0] = stored_template.kind;
-            Self::apply_clip(&mut template, self.clip);
+            Self::apply_clip(&mut template, clip);
             self.set_variant(&template);
             if let Some(gpu) = &emission.gpu {
                 // The retained anchor re-enters the frame under the
@@ -6073,7 +7244,10 @@ impl<'a> Lowering<'a> {
             open.seg_start = index + 1;
         }
         let pending = u32::try_from(self.pending.len()).expect("pending count fits u32");
-        self.pending.push(PendingRaster::GpuPath(draw));
+        self.pending.push(PendingRaster::GpuPath {
+            draw,
+            retain: !matches!(self.root_target, Target::Projected(key) if key.picture.is_some()),
+        });
         self.push_gpu_range(pending);
     }
 
@@ -6569,9 +7743,13 @@ fn plan_union(plan: &mut BackdropPlan, stops: &mut Vec<Stop>) -> Result<(), Rend
         reason = "member runs stay below u32 and member counts below 2^24"
     )]
     if let Some(k) = union_k {
+        let has_emission = plan
+            .members
+            .values()
+            .any(|m| m.emission.into_iter().any(|v| v.abs() > 0.0));
         let base = stops.len() as u32;
         stops.push(Stop {
-            color: [k, n as f32, 0.0, 0.0],
+            color: [k, n as f32, f32::from(u8::from(has_emission)), 1.0],
             offset: 0.0,
             pad: [0.0; 3],
         });
@@ -6581,6 +7759,13 @@ fn plan_union(plan: &mut BackdropPlan, stops: &mut Vec<Stop>) -> Result<(), Rend
                 .get_mut(id)
                 .expect("an aproned member is planned");
             push_union_record(stops, entry.record.expect("union members carry records"));
+            if has_emission {
+                stops.push(Stop {
+                    color: entry.emission,
+                    offset: 0.0,
+                    pad: [0.0; 3],
+                });
+            }
             entry.union = Some(base);
         }
     } else {
@@ -6718,11 +7903,16 @@ pub const fn globals(size: [f32; 2], origin: [f32; 2], space: cherenkov::BlendSp
         attachment_origin: origin,
         size,
         origin,
-        space: match space {
-            cherenkov::BlendSpace::Linear => 0,
-            cherenkov::BlendSpace::SrgbEncoded => 1,
-        },
+        space: space_code(space),
         pad: 0,
+    }
+}
+
+/// A space as the shaders code it: `SPACE_LINEAR` (0) or `SPACE_SRGB` (1).
+pub const fn space_code(space: cherenkov::BlendSpace) -> u32 {
+    match space {
+        cherenkov::BlendSpace::Linear => 0,
+        cherenkov::BlendSpace::SrgbEncoded => 1,
     }
 }
 
@@ -6893,7 +8083,11 @@ pub fn shadow_support(frame: &Frame, last: usize) -> [u32; 4] {
                     .filters
                     .iter()
                     .any(|&(pass_index, _)| pass_index == first + index)
-                    .then_some(pass.region);
+                    .then(|| {
+                        let [rx, ry, rw, rh] = pass.region;
+                        let (ow, oh) = frame.filter_output_size(first + index).unwrap_or((rw, rh));
+                        [rx, ry, rw.max(ow), rh.max(oh)]
+                    });
                 pass.ranges
                     .iter()
                     .flat_map(|range| {
@@ -6953,17 +8147,6 @@ fn padded_region(min: [f32; 2], max: [f32; 2], width: u32, height: u32) -> [u32;
     [x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32]
 }
 
-/// Porter-Duff operators where a transparent source writes over the
-/// destination instead of leaving it unchanged. These composite over the
-/// layer's whole clip (or parent), not the tight content region.
-const fn is_destructive(blend: cherenkov::BlendMode) -> bool {
-    use cherenkov::BlendMode as B;
-    matches!(
-        blend,
-        B::Clear | B::Src | B::SrcIn | B::SrcOut | B::DestIn | B::DestAtop
-    )
-}
-
 /// The device region a destructive composite covers: the clip's extent,
 /// or the whole parent when there is no clip. Without an axis-aligned
 /// rect, the conservative bbox is the clip shape's half extents mapped to
@@ -7002,6 +8185,34 @@ fn clip_region(clip: Option<DeviceClip>, width: u32, height: u32) -> [u32; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cherenkov::testing::LayerOp;
+
+    /// Clips `layer` to `shape` at once.
+    const fn clip(layer: LayerId, shape: ShapeData) -> LayerOp {
+        LayerOp::Clip(
+            layer,
+            Some(cherenkov::Retarget {
+                target: shape,
+                animation: None,
+                start: None,
+            }),
+        )
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "a coverage-order pass emits at most MAX_PASS_INSTANCES")
+    )]
+    fn an_instance_past_the_pass_bound_still_gets_an_index() {
+        let index = |count: usize| u32::try_from(count).unwrap();
+        assert_eq!(
+            instance_index(MAX_PASS_INSTANCES),
+            index(MAX_PASS_INSTANCES)
+        );
+        let past = MAX_PASS_INSTANCES + 1;
+        assert_eq!(instance_index(past), index(past));
+    }
 
     #[test]
     fn command_damage_survives_content_replacement_and_resource_invalidation() {
@@ -7038,12 +8249,14 @@ mod tests {
                 &mut rasters,
                 Some(test_limit()),
             );
-            lowering.prepare(caches, &glyphs).expect("prepare content");
+            lowering
+                .prepare(caches, &glyphs, &cherenkov::TextLayouts::default())
+                .expect("prepare content");
             lowering
                 .run(
                     &tree,
                     caches,
-                    WorkingColor::BLACK,
+                    (WorkingColor::BLACK, cherenkov::BlendSpace::Linear),
                     &glyphs,
                     &FxHashMap::default(),
                     FxHashMap::default(),
@@ -7392,7 +8605,7 @@ mod tests {
                 let tasks = lowering
                     .pending
                     .iter()
-                    .filter(|task| matches!(task, PendingRaster::GpuPath(_)))
+                    .filter(|task| matches!(task, PendingRaster::GpuPath { .. }))
                     .count();
                 assert_eq!(
                     tasks,
@@ -7864,7 +9077,7 @@ mod tests {
             B::Xor,
             B::PlusLighter,
         ];
-        let destructive: Vec<_> = all.into_iter().filter(|b| is_destructive(*b)).collect();
+        let destructive: Vec<_> = all.into_iter().filter(|b| b.is_destructive()).collect();
         assert_eq!(
             destructive,
             [
@@ -8206,12 +9419,14 @@ mod tests {
                 &mut raster_scratch,
                 Some(test_limit()),
             );
-            lowering.prepare(&mut caches, &glyphs).expect("prepared");
+            lowering
+                .prepare(&mut caches, &glyphs, &cherenkov::TextLayouts::default())
+                .expect("prepared");
             lowering
                 .run(
                     &tree,
                     &mut caches,
-                    WorkingColor::BLACK,
+                    (WorkingColor::BLACK, cherenkov::BlendSpace::Linear),
                     &glyphs,
                     &FxHashMap::default(),
                     FxHashMap::default(),
@@ -8311,8 +9526,8 @@ mod tests {
                 parent: tree.root(),
                 child: above,
             });
-            tree.apply(LayerOp::Clip(holder, Some(outer)));
-            tree.apply(LayerOp::Clip(video, Some(inner)));
+            tree.apply(clip(holder, outer));
+            tree.apply(clip(video, inner));
             let mut caches: FxHashMap<LayerId, ContentData> = std::iter::once((
                 above,
                 ContentData::new(Picture::record(|c| {
@@ -8341,12 +9556,14 @@ mod tests {
                 &mut raster_scratch,
                 Some(test_limit()),
             );
-            lowering.prepare(&mut caches, &glyphs).expect("prepared");
+            lowering
+                .prepare(&mut caches, &glyphs, &cherenkov::TextLayouts::default())
+                .expect("prepared");
             lowering
                 .run(
                     &tree,
                     &mut caches,
-                    WorkingColor::BLACK,
+                    (WorkingColor::BLACK, cherenkov::BlendSpace::Linear),
                     &glyphs,
                     &FxHashMap::default(),
                     FxHashMap::default(),
@@ -8401,12 +9618,14 @@ mod tests {
             &mut raster_scratch,
             Some(test_limit()),
         );
-        lowering.prepare(&mut caches, &glyphs).expect("prepared");
+        lowering
+            .prepare(&mut caches, &glyphs, &cherenkov::TextLayouts::default())
+            .expect("prepared");
         lowering
             .run(
                 tree,
                 &mut caches,
-                WorkingColor::BLACK,
+                (WorkingColor::BLACK, cherenkov::BlendSpace::Linear),
                 &glyphs,
                 &FxHashMap::default(),
                 FxHashMap::default(),
@@ -8447,7 +9666,6 @@ mod tests {
     /// isolate the same way.
     #[test]
     fn a_promoted_layer_inside_an_ancestor_clip_pair_splits_the_scope() {
-        use cherenkov::testing::LayerOp;
         let rect = ShapeData::Rect(Rect::new(0.0, 0.0, 30.0, 30.0));
         let round = ShapeData::RoundedRect(kurbo::RoundedRect::new(0.0, 0.0, 30.0, 30.0, 4.0));
         let [gp, holder, video, overlay, above] = [1, 2, 3, 4, 5].map(LayerId::new);
@@ -8466,8 +9684,8 @@ mod tests {
                     (None, above),
                 ],
             );
-            tree.apply(LayerOp::Clip(gp, Some(outer)));
-            tree.apply(LayerOp::Clip(holder, Some(inner)));
+            tree.apply(clip(gp, outer));
+            tree.apply(clip(holder, inner));
             let Some(frame) = lower_promoted(
                 &tree,
                 [
@@ -8506,7 +9724,6 @@ mod tests {
     /// and the walk resumes under it once the inner scope closes.
     #[test]
     fn a_split_scope_reopens_under_the_clip_merged_before_it() {
-        use cherenkov::testing::LayerOp;
         let rounded = |inset: f64| {
             ShapeData::RoundedRect(kurbo::RoundedRect::new(
                 inset,
@@ -8533,23 +9750,22 @@ mod tests {
         );
         // `holder` isolates against `gp`; `mid` merges into `holder`'s
         // rect in place; `inner` isolates against the merged rect.
-        tree.apply(LayerOp::Clip(gp, Some(rounded(0.0))));
-        tree.apply(LayerOp::Clip(
+        tree.apply(clip(gp, rounded(0.0)));
+        tree.apply(clip(
             holder,
-            Some(ShapeData::Rect(Rect::new(0.0, 0.0, 32.0, 32.0))),
+            ShapeData::Rect(Rect::new(0.0, 0.0, 32.0, 32.0)),
         ));
-        tree.apply(LayerOp::Clip(
-            mid,
-            Some(ShapeData::Rect(Rect::new(2.0, 2.0, 30.0, 30.0))),
-        ));
-        tree.apply(LayerOp::Clip(inner, Some(rounded(4.0))));
+        tree.apply(clip(mid, ShapeData::Rect(Rect::new(2.0, 2.0, 30.0, 30.0))));
+        tree.apply(clip(inner, rounded(4.0)));
         let Some(frame) = lower_promoted(
             &tree,
             [
                 (mid, square(4.0, 4.0)),
                 (inner, square(12.0, 4.0)),
                 (overlay, square(4.0, 12.0)),
-                (tail, square(12.0, 12.0)),
+                // Crosses the merged rect clip edge (`x0 = 2.0`) so the clip is
+                // active rather than stripped as redundant for an interior leaf.
+                (tail, square(1.0, 12.0)),
                 (above, square(20.0, 20.0)),
             ],
             video,
@@ -8617,9 +9833,9 @@ mod tests {
             parent: tree.root(),
             child: above,
         });
-        tree.apply(LayerOp::Clip(
+        tree.apply(clip(
             holder,
-            Some(ShapeData::Circle(kurbo::Circle::new((16.0, 16.0), 0.0))),
+            ShapeData::Circle(kurbo::Circle::new((16.0, 16.0), 0.0)),
         ));
         let candidates: FxHashMap<LayerId, Candidate> = std::iter::once((
             video,
@@ -8631,7 +9847,12 @@ mod tests {
         ))
         .collect();
         let ready = candidates.keys().copied().collect();
-        let plan = planes::plan::<planes::Platform>(&tree, &candidates, &ready);
+        let plan = planes::plan::<planes::Platform>(
+            &tree,
+            cherenkov::BlendSpace::Linear,
+            &candidates,
+            &ready,
+        );
         assert!(plan.planes.is_empty(), "promoted: {:?}", plan.planes);
         assert_eq!(plan.parts(), 1);
         let mut caches: FxHashMap<LayerId, ContentData> = std::iter::once((
@@ -8662,12 +9883,14 @@ mod tests {
             &mut raster_scratch,
             Some(test_limit()),
         );
-        lowering.prepare(&mut caches, &glyphs).expect("prepared");
+        lowering
+            .prepare(&mut caches, &glyphs, &cherenkov::TextLayouts::default())
+            .expect("prepared");
         lowering
             .run(
                 &tree,
                 &mut caches,
-                WorkingColor::BLACK,
+                (WorkingColor::BLACK, cherenkov::BlendSpace::Linear),
                 &glyphs,
                 &FxHashMap::default(),
                 FxHashMap::default(),
@@ -8958,5 +10181,244 @@ mod tests {
         // bounds; its explicit region joins the union.
         frame.filters.push((3, FilterKey::Layer(7)));
         assert_eq!(shadow_support(&frame, 3), [0, 0, 64, 64]);
+    }
+
+    #[test]
+    fn resolve_filter_outputs_respects_scope_extent_past_surface_size() {
+        use super::super::present::ColorRange;
+        use core::future::{Future, ready};
+        use filtrate::{
+            Effect, EffectContext, EffectInput, EffectOutput, EffectRenderResult,
+            EffectSetupResult, RetainedMemory,
+        };
+        use wgpu::CommandEncoder;
+
+        struct DoubleEffect;
+
+        impl Effect for DoubleEffect {
+            fn output_size(&self, input_width: u32, input_height: u32) -> (u32, u32) {
+                (input_width * 2, input_height * 2)
+            }
+
+            fn setup(&mut self, _: &EffectContext<'_>) -> impl Future<Output = EffectSetupResult> {
+                ready(Ok(()))
+            }
+
+            fn encode_render(
+                &mut self,
+                _: &EffectInput<'_>,
+                _: &EffectOutput<'_>,
+                _: &mut CommandEncoder,
+            ) -> EffectRenderResult {
+                Ok(false)
+            }
+
+            fn retained_memory(&self) -> RetainedMemory {
+                RetainedMemory::default()
+            }
+
+            fn trim(&mut self) {}
+        }
+
+        let mut registry = Registry::default();
+        let key = FilterKey::Layer(42);
+        registry.add(key, Box::new(DoubleEffect));
+
+        let mut draw_inst = Instance::new(KIND_SPAN);
+        draw_inst.bounds = [60.0, 60.0, 72.0, 72.0];
+        let composite_inst = Instance::new(KIND_SPAN);
+        let mut frame = Frame {
+            instances: vec![draw_inst, composite_inst],
+            passes: vec![
+                Pass {
+                    color_range: ColorRange::Standard,
+                    target: Target::Scratch(1),
+                    clear: Some([0.0; 4]),
+                    ranges: vec![DrawRange {
+                        source: None,
+                        image: None,
+                        mask: None,
+                        pipeline: PipelineKind::SrcOver,
+                        variant: ShaderVariant::Simple,
+                        instances: 0..1,
+                        gpu: None,
+                    }],
+                    space: BlendSpace::Linear,
+                    region: [0, 0, 96, 96],
+                    backdrop_copy: None,
+                    capture: None,
+                    tier_ranges: [Range::default(), Range::default()],
+                },
+                Pass {
+                    color_range: ColorRange::Standard,
+                    target: Target::Scratch(0),
+                    clear: None,
+                    ranges: vec![DrawRange {
+                        source: Some(Source::Scratch(1)),
+                        image: None,
+                        mask: None,
+                        pipeline: PipelineKind::SrcOver,
+                        variant: ShaderVariant::Simple,
+                        instances: 1..2,
+                        gpu: None,
+                    }],
+                    space: BlendSpace::Linear,
+                    region: [0, 0, 96, 96],
+                    backdrop_copy: None,
+                    capture: None,
+                    tier_ranges: [Range::default(), Range::default()],
+                },
+            ],
+            filter_scopes: vec![FilterScope {
+                target: Target::Scratch(1),
+                passes_start: 0,
+                last_pass: 0,
+                filter_pass: Some(0),
+                filter: Some(key),
+                composite_pass: 1,
+                composite_inst: 1,
+                bounds: FilterScopeBounds::Tight,
+                composite: FilterScopeComposite::Texture,
+                needs_backdrop_copy: false,
+                prior_backdrop_copy: None,
+                extent: (96, 96),
+            }],
+            ..Frame::default()
+        };
+
+        frame
+            .resolve_filter_outputs(&registry)
+            .expect("valid output dimensions");
+        assert_eq!(frame.passes[0].region, [59, 59, 14, 14]);
+        assert_eq!(frame.filter_output_size(0), Some((28, 28)));
+        assert_eq!(frame.instances[1].bounds, [59.0, 59.0, 87.0, 87.0]);
+        assert_eq!(frame.instances[1].grad[..2], [59.0, 59.0]);
+    }
+
+    fn lower_clipped_root(device: &wgpu::Device, clip_rect: Rect, content: ContentData) -> Frame {
+        let atlas = Atlas::new(device, u64::MAX);
+        let fonts = FxHashMap::default();
+        let images = FxHashMap::default();
+        let bitmaps = FxHashMap::default();
+        let glyphs = GlyphContext {
+            atlas: &atlas,
+            live_stamp: atlas.live_stamp(),
+            fonts: &fonts,
+            images: &images,
+            bitmaps: &bitmaps,
+            content: &FxHashMap::default(),
+        };
+        let root = LayerId::new(1);
+        let mut tree = tree_of(&[root], &[(None, root)]);
+        tree.apply(clip(root, ShapeData::Rect(clip_rect)));
+        let mut caches: FxHashMap<LayerId, ContentData> =
+            std::iter::once((root, content)).collect();
+        let mut frame = Frame::default();
+        let mut anchor_scratch = AnchorScratch::default();
+        let mut raster_scratch = path::EmitScratch::new();
+        let mut lowering = Lowering::new(
+            &mut frame,
+            (128, 128),
+            &mut anchor_scratch,
+            &mut raster_scratch,
+            Some(test_limit()),
+        );
+        lowering
+            .prepare(&mut caches, &glyphs, &cherenkov::TextLayouts::default())
+            .expect("prepared");
+        lowering
+            .run(
+                &tree,
+                &mut caches,
+                (WorkingColor::BLACK, cherenkov::BlendSpace::Linear),
+                &glyphs,
+                &FxHashMap::default(),
+                FxHashMap::default(),
+                &plan(&[], false),
+            )
+            .expect("lowered");
+        frame
+    }
+
+    #[test]
+    fn redundant_rect_clip_strips_flag_and_culls_offscreen_leaves() {
+        use cherenkov::{Draw as _, Picture, Shadow};
+        let Some((device, _queue)) = device_and_queue() else {
+            return;
+        };
+        let shadow = Shadow {
+            offset: kurbo::Vec2::ZERO,
+            sigma: 4.0,
+            spread: 0.0,
+            color: WorkingColor::new([0.0, 0.0, 0.0, 0.5]),
+        };
+        // Full-viewport rect clip strips FLAG_HAS_CLIP (using Shadow/Simple
+        // variants) and culls completely off-screen shadow + shaped leaves.
+        let full_clip_content = ContentData::new(Picture::record(|c| {
+            c.shadow(kurbo::RoundedRect::new(20.0, 20.0, 80.0, 80.0, 8.0), shadow);
+            c.fill(
+                kurbo::RoundedRect::new(20.0, 20.0, 80.0, 80.0, 8.0),
+                WorkingColor::WHITE,
+            );
+            c.shadow(
+                kurbo::RoundedRect::new(20.0, 500.0, 80.0, 560.0, 8.0),
+                shadow,
+            );
+            c.fill(
+                kurbo::RoundedRect::new(20.0, 500.0, 80.0, 560.0, 8.0),
+                WorkingColor::WHITE,
+            );
+        }));
+        let frame = lower_clipped_root(
+            &device,
+            Rect::new(0.0, 0.0, 128.0, 128.0),
+            full_clip_content,
+        );
+        assert!(
+            frame
+                .instances
+                .iter()
+                .all(|inst| inst.meta[3] & (FLAG_HAS_CLIP << 24) == 0),
+            "full-viewport rect clip should not set FLAG_HAS_CLIP"
+        );
+        assert!(
+            frame
+                .passes
+                .iter()
+                .flat_map(|p| &p.ranges)
+                .all(|r| matches!(r.variant, ShaderVariant::Shadow | ShaderVariant::Simple)),
+            "full-viewport rect clip should route to Shadow/Simple variants"
+        );
+        assert!(
+            frame
+                .instances
+                .iter()
+                .all(|inst| device_bbox(inst)[1] < 200.0),
+            "off-screen shadow and fill leaves must be culled"
+        );
+
+        // Sub-viewport rect clip strips FLAG_HAS_CLIP for strictly interior
+        // leaves, preserves it for straddling leaves, and culls outside leaves.
+        let sub_clip_content = ContentData::new(Picture::record(|c| {
+            c.fill(Rect::new(32.0, 32.0, 48.0, 48.0), WorkingColor::WHITE);
+            c.fill(Rect::new(8.0, 32.0, 24.0, 48.0), WorkingColor::WHITE);
+            c.fill(Rect::new(32.0, 0.0, 48.0, 8.0), WorkingColor::WHITE);
+        }));
+        let sub = lower_clipped_root(
+            &device,
+            Rect::new(16.0, 16.0, 112.0, 112.0),
+            sub_clip_content,
+        );
+        assert_eq!(sub.instances.len(), 2, "outside rect must be culled");
+        assert_eq!(
+            sub.instances[0].meta[3] & (FLAG_HAS_CLIP << 24),
+            0,
+            "strictly interior leaf drops redundant clip"
+        );
+        assert_ne!(
+            sub.instances[1].meta[3] & (FLAG_HAS_CLIP << 24),
+            0,
+            "straddling leaf keeps clip"
+        );
     }
 }

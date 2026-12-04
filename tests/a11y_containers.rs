@@ -98,7 +98,7 @@ fn signal_panel(state: AccessibilityState) -> impl waterui::View {
     vstack((button("Inbox").action(|| {}),))
         .a11y_label("Panel")
         .a11y_role(AccessibilityRole::Group)
-        .a11y_state_signal(waterui::Computed::constant(state))
+        .a11y_state(waterui::Computed::constant(state))
 }
 
 fn check_hidden_panel_survives(tree: &TreeSnapshot) {
@@ -133,7 +133,7 @@ fn check_leaf_panel_survives(tree: &TreeSnapshot) {
 
 #[waterui::test(viewport = (300, 300))]
 fn expanded_panel_survives(ui: UiBuilder) {
-    let mut app = ui.mount(move || stateful_panel(AccessibilityState::new().expanded(Some(true))));
+    let mut app = ui.mount(move || stateful_panel(AccessibilityState::new().expanded(true)));
     app.settle();
     check_expanded_panel_survives(app.tree());
 }
@@ -147,7 +147,7 @@ fn selected_panel_survives(ui: UiBuilder) {
 
 #[waterui::test(viewport = (300, 300))]
 fn toggled_panel_survives(ui: UiBuilder) {
-    let mut app = ui.mount(move || stateful_panel(AccessibilityState::new().checked(Some(true))));
+    let mut app = ui.mount(move || stateful_panel(AccessibilityState::new().checked(true)));
     app.settle();
     check_toggled_panel_survives(app.tree());
 }
@@ -161,8 +161,8 @@ fn hidden_panel_survives(ui: UiBuilder) {
 
 #[waterui::test(viewport = (300, 300))]
 fn leaf_reduced_panel_survives(ui: UiBuilder) {
-    let mut app = ui
-        .mount(move || panel_with_decorative_leaf(AccessibilityState::new().expanded(Some(true))));
+    let mut app =
+        ui.mount(move || panel_with_decorative_leaf(AccessibilityState::new().expanded(true)));
     app.settle();
     check_leaf_panel_survives(app.tree());
 }
@@ -176,7 +176,7 @@ fn icon_button_like() -> impl waterui::View {
         .a11y_label("New tab")
         .a11y_role(AccessibilityRole::Button)
         .a11y_children(AccessibilityChildren::ExcludeDescendants)
-        .on_long_press_gesture(500, || {})
+        .on_long_press(|| {})
 }
 
 /// The semantic walk must keep the claim's node when a non-registering
@@ -199,7 +199,7 @@ fn long_press_observer_over_unclaimed_scope_still_excludes_descendants(ui: UiBui
             .a11y_label("New tab")
             .a11y_role(AccessibilityRole::Button)
             .a11y_children(AccessibilityChildren::ExcludeDescendants)
-            .on_long_press_gesture(500, || {})
+            .on_long_press(|| {})
     });
     // No gesture claims the scope, so the container itself claims it: the
     // button node exists and the "+" text leaf stays excluded.
@@ -230,13 +230,60 @@ fn tap_claim_registers_the_button_node(ui: UiBuilder) {
 /// A plain waterui `button` under a long-press observer keeps its node.
 #[waterui::test(viewport = (320, 200))]
 fn long_press_observer_preserves_a_plain_button_node(ui: UiBuilder) {
-    let mut app = ui.mount(|| {
-        button("New tab")
-            .action(|| {})
-            .on_long_press_gesture(500, || {})
-    });
+    let mut app = ui.mount(|| button("New tab").action(|| {}).on_long_press(|| {}));
     app.query()
         .role(Role::BUTTON)
         .label("New tab")
         .assert_exists();
+}
+
+/// `AccessibilityChildren::Combine` merges descendants' labels in reading order
+/// into one element for any role and hides the merged descendants.
+#[waterui::test(viewport = (320, 200))]
+fn combine_merges_descendant_labels_and_hides_children_for_any_role(ui: UiBuilder) {
+    use waterui::component::hstack;
+
+    let mut app = ui.mount(|| {
+        hstack((text("Alice"), text("Hey there"), text("2m")))
+            .a11y_role(AccessibilityRole::ListItem)
+            .a11y_children(AccessibilityChildren::Combine)
+    });
+    app.query()
+        .role(Role::LIST_ITEM)
+        .label("Alice, Hey there, 2m")
+        .assert_exists();
+    app.query().role(Role::LABEL).assert_not_exists();
+}
+
+/// `AccessibilityChildren::Combine` works without an explicit role, respects
+/// explicit `.a11y_label` override, skips hidden descendants, and promotes a
+/// lone descendant button's action onto the combined element.
+#[waterui::test(viewport = (320, 200))]
+fn combine_promotes_single_action_and_respects_explicit_label_and_hidden(ui: UiBuilder) {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use waterui::component::hstack;
+
+    let replied = Rc::new(Cell::new(0u32));
+    let replied_action = Rc::clone(&replied);
+    let mut app = ui.mount(move || {
+        let replied_action = Rc::clone(&replied_action);
+        vstack((
+            hstack((
+                text("Alice"),
+                text("Secret").a11y_hidden(true),
+                button("Reply").action(move || replied_action.set(replied_action.get() + 1)),
+            ))
+            .a11y_children(AccessibilityChildren::Combine),
+            hstack((text("Part A"), text("Part B")))
+                .a11y_label("Custom Summary")
+                .a11y_children(AccessibilityChildren::Combine),
+        ))
+    });
+
+    app.query().label("Alice, Reply").tap();
+    assert_eq!(replied.get(), 1);
+    app.query().label("Custom Summary").assert_exists();
+    app.query().role(Role::BUTTON).assert_not_exists();
+    app.query().role(Role::LABEL).assert_not_exists();
 }

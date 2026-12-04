@@ -3,22 +3,27 @@
 mod browser;
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
+#[cfg(not(target_arch = "wasm32"))]
+mod pending;
 pub mod thread;
 mod wake;
 #[cfg(target_arch = "wasm32")]
 pub use browser::Engine;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::Engine;
+#[cfg(not(target_arch = "wasm32"))]
+pub use pending::PendingFrame;
 pub use wake::{CompletionWaker, FrameScope, SurfaceWaker, SurfaceWakes};
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Weak;
 use std::sync::Arc;
 
 use crate::backend::{Backend, Visibility};
 use crate::error::{RenderError, SurfaceRejection};
 use crate::frame::{FrameTime, Next};
-use cherenkov_record::{ChangeSet, Shared, SurfaceId};
+use crate::message::SurfaceNext;
+use cherenkov_record::{ChangeSet, RunningTracks, Shared, SurfaceId};
 
 /// A live surface's engine-side entry: its shared UI-thread queue state
 /// (weak — the `Surface` handle owns it), its host waker, and the cell the
@@ -30,6 +35,10 @@ pub struct SurfaceEntry<B: Backend> {
     pub waker: Arc<SurfaceWaker>,
     /// The cell `Surface::next_frame` reads.
     pub next_frame: Weak<RefCell<Next>>,
+    /// The cell `Surface::rate_vote` reads.
+    pub rate_vote: Weak<Cell<Option<crate::FrameRate>>>,
+    /// The cell `Surface::running_tracks` reads.
+    pub running_tracks: Weak<Cell<RunningTracks>>,
 }
 
 /// The engine's surfaces, by their shared UI-thread state.
@@ -65,7 +74,7 @@ fn drain_visible<B: Backend>(
         if entry.waker.visibility() == Visibility::Visible {
             entry.waker.arm();
             let mut shared_mut = shared.borrow_mut();
-            if let Some(changes) = shared_mut.take_changes(time.0) {
+            if let Some(changes) = shared_mut.take_changes(time.instant()) {
                 commits.push((shared_mut.id, changes));
             }
         }
@@ -93,16 +102,21 @@ fn rendered(next: Next, rejected: Vec<SurfaceRejection>) -> Result<Next, RenderE
 
 fn publish_next<B: Backend>(
     surfaces: &Surfaces<B>,
-    frame_next: &rustc_hash::FxHashMap<SurfaceId, Next>,
+    frame_next: &rustc_hash::FxHashMap<SurfaceId, SurfaceNext>,
 ) {
     for entry in surfaces {
-        let (Some(shared), Some(next_frame)) = (entry.shared.upgrade(), entry.next_frame.upgrade())
-        else {
+        let (Some(shared), Some(next_frame), Some(rate_vote), Some(running_tracks)) = (
+            entry.shared.upgrade(),
+            entry.next_frame.upgrade(),
+            entry.rate_vote.upgrade(),
+            entry.running_tracks.upgrade(),
+        ) else {
             continue;
         };
-        let next = frame_next
-            .get(&shared.borrow().id)
-            .map_or(Next::Idle, Clone::clone);
-        next_frame.replace(next);
+        let published = frame_next.get(&shared.borrow().id);
+        next_frame.replace(published.map_or(Next::Idle, |published| published.next.clone()));
+        rate_vote.set(published.and_then(|published| published.rate_vote));
+        running_tracks
+            .set(published.map_or_else(RunningTracks::default, |published| published.tracks));
     }
 }
