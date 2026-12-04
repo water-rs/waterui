@@ -20,22 +20,34 @@ pub(in crate::render) struct Grid {
     level: u32,
 }
 
+/// Maximum interior texel span of one retained picture cell. Capping cells at
+/// 512 texels keeps partially visible large pictures from allocating off-screen
+/// area while bounding per-cell rasterization work during pan.
+const MAX_CELL_SPAN: f64 = 512.0;
+
 impl Grid {
-    /// Start with viewport-sized cells, bounded by the picture and the device.
-    /// The retained grid keeps this size while the viewport scrolls; no dense
-    /// allocation scales with the full picture's area.
+    /// Start with viewport-bounded cells capped at [`MAX_CELL_SPAN`] and
+    /// subdivided evenly so a picture whose extent is not a multiple of
+    /// [`MAX_CELL_SPAN`] avoids large unused overhang cells. The retained grid
+    /// keeps this size while the viewport scrolls; no dense allocation scales
+    /// with the full picture's area, and an edge-clipped picture entering the
+    /// viewport never locks into narrow strips.
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "positive spans are bounded by the device dimension"
     )]
-    pub fn for_view(inverse: Affine, source: Rect, visible: Rect, limit: u32) -> Option<Self> {
+    pub fn for_view(inverse: Affine, source: Rect, viewport: Rect, limit: u32) -> Option<Self> {
         let mut grid = Self::new(inverse, [1, 1], limit)?;
         let alignment = 1_u32 << grid.level;
         let requested = [
-            source.width().min(visible.width()),
-            source.height().min(visible.height()),
-        ];
+            source.width().min(viewport.width()),
+            source.height().min(viewport.height()),
+        ]
+        .map(|bounded| {
+            let count = (bounded / MAX_CELL_SPAN).ceil().max(1.0);
+            (bounded / count).ceil()
+        });
         for (axis, requested) in requested.into_iter().enumerate() {
             let available = (limit - 2 * grid.apron[axis]) / alignment * alignment;
             let requested = (requested / f64::from(alignment)).ceil() * f64::from(alignment);
@@ -221,5 +233,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn for_view_uses_viewport_span_and_balanced_sub_tile_cells() {
+        let source = Rect::new(0.0, 0.0, 1176.0, 1176.0);
+        let viewport = Rect::new(1156.0, 0.0, 3716.0, 1600.0);
+        let grid = Grid::for_view(Affine::IDENTITY, source, viewport, 8192).unwrap();
+        // 1176 / ceil(1176 / 512) = 392 -> 3x3 cells with zero overhang waste,
+        // unaffected by the 20-texel intersection at the viewport edge.
+        assert_eq!(grid.span, [392, 392]);
+        let wide_source = Rect::new(0.0, 0.0, 4096.0, 2048.0);
+        let wide_grid = Grid::for_view(Affine::IDENTITY, wide_source, viewport, 8192).unwrap();
+        assert!(wide_grid.span[0] <= 512);
+        assert!(wide_grid.span[1] <= 512);
+        assert!(wide_grid.span[0] >= 256);
+        assert!(wide_grid.span[1] >= 256);
     }
 }

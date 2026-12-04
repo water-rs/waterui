@@ -168,6 +168,11 @@ impl CoveragePass {
 /// paint textures, images and tile attachments always do.
 const WORKING_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
+/// Fraction denominator of `budget.gpu` reserved as the engine-wide cap for
+/// retained picture tiles (1/2 = 256 MiB of the 512 MiB default budget, still
+/// bounded by remaining `projective_available()`).
+const PICTURE_BUDGET_SHARE: u64 = 2;
+
 /// The closed set of formats a pass renders into, by format slot: the
 /// working format, linear/encoded 8-bit scratch formats and an
 /// `Rgba32Float` offscreen target. Every format-keyed pipeline and texture array is
@@ -7135,7 +7140,7 @@ impl GpuRenderer {
             picture_bytes: self
                 .projective_available()
                 .saturating_sub(self.gpu_cov.generation_reservation())
-                .min(self.config.budget.gpu.0 / gpu_cov::BUDGET_SHARE),
+                .min(self.config.budget.gpu.0 / PICTURE_BUDGET_SHARE),
         }
     }
 
@@ -7287,7 +7292,7 @@ impl GpuRenderer {
             .map(projective::Entry::bytes)
             .sum();
         let picture_limit =
-            (self.config.budget.gpu.0 / gpu_cov::BUDGET_SHARE).saturating_sub(incoming_pictures);
+            (self.config.budget.gpu.0 / PICTURE_BUDGET_SHARE).saturating_sub(incoming_pictures);
         if total <= available && pictures <= picture_limit {
             return;
         }
@@ -7696,7 +7701,7 @@ impl GpuRenderer {
             // pictures, those of surfaces outside this batch included, are
             // never evicted, so together they must fit it.
             let picture_excess = (pictures.iter().sum::<u64>() + self.composed_picture_bytes())
-                .saturating_sub(self.config.budget.gpu.0 / gpu_cov::BUDGET_SHARE);
+                .saturating_sub(self.config.budget.gpu.0 / PICTURE_BUDGET_SHARE);
             let mut excess = required.saturating_sub(available).max(picture_excess);
             if excess == 0 {
                 break;
