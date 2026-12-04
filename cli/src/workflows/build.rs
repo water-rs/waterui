@@ -623,6 +623,14 @@ impl RustDynamicLibraries {
                 })?;
             return Ok(staged);
         }
+        smol::fs::create_dir_all(destination)
+            .await
+            .wrap_err_with(|| {
+                format!(
+                    "Failed to create shared library staging directory {}",
+                    destination.display()
+                )
+            })?;
         crate::utils::copy_file_if_changed(&self.waterui.source, &staged)
             .await
             .wrap_err_with(|| {
@@ -5405,6 +5413,27 @@ mod tests {
             bytes,
             "staging leaves the reported source in place"
         );
+    }
+
+    /// Cargo's `build-dir` layout (1.100+) may report an artifact without
+    /// creating `<target_dir>/<triple>/<profile>/deps` first; staging creates
+    /// that destination directory before copying into it.
+    #[test]
+    fn canonical_stage_creates_missing_destination_directory() {
+        let temporary = tempdir().expect("tempdir");
+        let source = temporary
+            .path()
+            .join("build-dir/debug/deps/libwaterui_dylib-0123456789abcdef.dylib");
+        let destination = temporary.path().join("target/aarch64-apple-ios/debug/deps");
+        std::fs::create_dir_all(source.parent().expect("source dir")).expect("source dir");
+        let bytes = dylib_bytes();
+        std::fs::write(&source, &bytes).expect("reported artifact");
+        let libraries = canonical_staging_libraries(source);
+
+        let staged = smol::block_on(libraries.stage_apple_canonical(&destination))
+            .expect("missing destination directory should be created before staging");
+        assert_eq!(staged, destination.join("libwaterui_dylib.dylib"));
+        assert_eq!(std::fs::read(&staged).expect("read staged copy"), bytes);
     }
 
     /// A reported runtime that does not exist is a build defect, never a
