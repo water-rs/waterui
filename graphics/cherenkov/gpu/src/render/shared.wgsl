@@ -9,6 +9,19 @@ fn premultiplied_color(color: vec4<f32>) -> Color {
     return Color(vec4<f32>(color.rgb * color.a, color.a));
 }
 
+// Convert a straight working-space solid colour into `dst` and premultiply
+// once per vertex instead of repeating `space_to_srgb` on every fragment.
+fn premultiplied_in_space(color: vec4<f32>, dst: u32) -> Color {
+    if color.a == 0.0 {
+        return Color(vec4<f32>(0.0));
+    }
+    var rgb = color.rgb;
+    if dst == SPACE_SRGB {
+        rgb = space_srgb_encode(SPACE_P3_TO_SRGB * rgb);
+    }
+    return Color(vec4<f32>(rgb * color.a, color.a));
+}
+
 fn color_coverage(color: vec4<f32>, coverage: f32) -> vec4<f32> {
     return vec4<f32>(Color(color) * ColorScalar(coverage));
 }
@@ -308,7 +321,11 @@ fn instance_vertex(vi: u32, ii: u32, inst: Instance) -> VsOut {
     // Region metadata belongs to the opaque vertex stage. Sampled coverage
     // uses the original atlas-cell fragment path for both cell kinds.
     out.meta_.x = select(inst.meta_.x, KIND_GLYPH, inst.meta_.x == KIND_REGION);
-    out.color = premultiplied_color(inst.color);
+    out.color = select(
+        Color(vec4<f32>(0.0)),
+        premultiplied_in_space(inst.color, globals.space),
+        inst.meta_.y == PAINT_SOLID,
+    );
     out.params = inst.params;
     out.shape_a = vec4<f32>(inst.shape.half, inst.shape.aspect, inst.shape.exponent);
     out.shape_radii = inst.shape.radii;
