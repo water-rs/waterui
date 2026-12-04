@@ -1239,11 +1239,33 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # No runner XDG_CONFIG_HOME, as in the package step above.
+          # No runner XDG_CONFIG_HOME, as in the package step above, and carry
+          # the provisioned Nix compiler/pkg-config/libclang/Vulkan environment
+          # so `water run`'s toolchain check sees the host's capabilities.
+          nix_env=()
+          for var in \
+            WATERUI_NIX_PATH \
+            PKG_CONFIG_PATH \
+            NIX_CFLAGS_COMPILE \
+            NIX_LDFLAGS \
+            LIBCLANG_PATH \
+            VK_DRIVER_FILES \
+            VK_ICD_FILENAMES \
+            WGPU_BACKEND \
+            GALLIUM_OVERRIDE_CPU_CAPS \
+            FONTCONFIG_FILE; do
+            if [ -n "${!var:-}" ]; then
+              nix_env+=("${var}=${!var}")
+            fi
+          done
+          while IFS= read -r var; do
+            nix_env+=("${var}=${!var}")
+          done < <(compgen -e | grep -E '^NIX_(CC|BINTOOLS|PKG_CONFIG)_WRAPPER_TARGET_HOST_' || true)
           sudo -u "$E2E_USER" -H env -u XDG_CONFIG_HOME E2E_PLATFORM="$E2E_PLATFORM" E2E_BACKEND="$E2E_BACKEND" \
+            ${nix_env[@]+"${nix_env[@]}"} \
             bash -s <<'SCRIPT'
           set -uo pipefail
-          export PATH="$HOME/.cargo/bin:$PATH"
+          export PATH="$HOME/.cargo/bin${WATERUI_NIX_PATH:+:$WATERUI_NIX_PATH}:$PATH"
           # Same cold-ness rules as the build script: no compiler wrapper. The
           # run's own `--timings` report shows anything it still compiles on
           # top of the cold build.
