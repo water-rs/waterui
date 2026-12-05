@@ -460,6 +460,10 @@ fn trials() -> Vec<Trial> {
     tests.extend(ios_trials());
     tests.extend(migration::trials());
     tests.extend(transition::trials());
+    // `UIControl::sendActionsForControlEvents:` routes through `UIApplication.shared`;
+    // the iOS `dismiss`, `async_button_pending`, `mixed_checkbox`, `code::native_copy_button`,
+    // and `a11y_combine::forwards_*` cases run inside the real app in `native_app`.
+    #[cfg(target_os = "macos")]
     tests.extend(dismiss::trials());
     tests.extend(owner_lifetimes::trials());
     tests.extend(scroll::trials());
@@ -474,6 +478,7 @@ fn trials() -> Vec<Trial> {
     tests.extend(canvas_accessibility_children::trials());
     #[cfg(feature = "link")]
     tests.extend(link::trials());
+    #[cfg(target_os = "macos")]
     tests.extend(async_button_pending::trials());
     tests.extend(button_keyboard_shortcut::trials());
     tests.extend(a11y_trials());
@@ -573,6 +578,7 @@ fn base_trials() -> Vec<Trial> {
             resolve::toggle_rows_place_the_control_by_kind();
             Ok(())
         }),
+        #[cfg(target_os = "macos")]
         Trial::test(
             "resolve::mixed_checkbox_renders_mixed_and_activates_to_on",
             || {
@@ -1708,7 +1714,11 @@ mod resolve {
     /// (`NSControlStateValueMixed` on `AppKit`, `"Mixed"` accessibility value on
     /// `UIKit`), follows reactive changes to `mixed`, resolves activation while
     /// mixed to `true`, and never cycles `Off -> Mixed -> On` once unmixed.
+    #[cfg(target_os = "macos")]
     pub fn mixed_checkbox_renders_mixed_and_activates_to_on() {
+        use cocoa_ui::objc2_app_kit::{
+            NSButton, NSControlStateValueMixed, NSControlStateValueOff, NSControlStateValueOn,
+        };
         use nami::{Binding, Signal as _, SignalExt as _};
 
         let items = Binding::container([true, false, false]);
@@ -1730,93 +1740,51 @@ mod resolve {
         assert_eq!(subviews.len(), 2, "checkbox row holds label and control");
         let control = &subviews[1];
 
-        #[cfg(target_os = "macos")]
-        {
-            use cocoa_ui::objc2_app_kit::{
-                NSButton, NSControlStateValueMixed, NSControlStateValueOff, NSControlStateValueOn,
-            };
+        let button = control
+            .downcast_ref::<NSButton>()
+            .expect("AppKit checkbox control is an NSButton");
+        assert!(
+            button.allowsMixedState(),
+            "mixed checkbox enables allowsMixedState"
+        );
+        assert_eq!(
+            button.state(),
+            NSControlStateValueMixed,
+            "mixed checkbox starts in NSControlStateValueMixed (-1)"
+        );
 
-            let button = control
-                .downcast_ref::<NSButton>()
-                .expect("AppKit checkbox control is an NSButton");
-            assert!(
-                button.allowsMixedState(),
-                "mixed checkbox enables allowsMixedState"
-            );
-            assert_eq!(
-                button.state(),
-                NSControlStateValueMixed,
-                "mixed checkbox starts in NSControlStateValueMixed (-1)"
-            );
+        // Clicking while mixed resolves the binding to `true` (all selected),
+        // leaving mixed state and disabling `allowsMixedState`.
+        // SAFETY: `performClick:` is a main-thread `NSControl` action trigger with nil sender.
+        unsafe { button.performClick(None) };
+        assert!(
+            all.snapshot(),
+            "clicking a mixed checkbox must resolve binding to true"
+        );
+        assert!(!some_but_not_all.snapshot());
+        assert_eq!(items.snapshot(), [true, true, true]);
+        assert_eq!(button.state(), NSControlStateValueOn);
+        assert!(!button.allowsMixedState());
 
-            // Clicking while mixed resolves the binding to `true` (all selected),
-            // leaving mixed state and disabling `allowsMixedState`.
-            // SAFETY: `performClick:` is a main-thread `NSControl` action trigger with nil sender.
-            unsafe { button.performClick(None) };
-            assert!(
-                all.snapshot(),
-                "clicking a mixed checkbox must resolve binding to true"
-            );
-            assert!(!some_but_not_all.snapshot());
-            assert_eq!(items.snapshot(), [true, true, true]);
-            assert_eq!(button.state(), NSControlStateValueOn);
-            assert!(!button.allowsMixedState());
+        // Clicking again turns all items off.
+        // SAFETY: `performClick:` is a main-thread `NSControl` action trigger with nil sender.
+        unsafe { button.performClick(None) };
+        assert!(!all.snapshot());
+        assert_eq!(items.snapshot(), [false, false, false]);
+        assert_eq!(button.state(), NSControlStateValueOff);
+        assert!(!button.allowsMixedState());
 
-            // Clicking again turns all items off.
-            // SAFETY: `performClick:` is a main-thread `NSControl` action trigger with nil sender.
-            unsafe { button.performClick(None) };
-            assert!(!all.snapshot());
-            assert_eq!(items.snapshot(), [false, false, false]);
-            assert_eq!(button.state(), NSControlStateValueOff);
-            assert!(!button.allowsMixedState());
+        // Clicking while off and unmixed goes straight Off -> On (never Mixed).
+        // SAFETY: `performClick:` is a main-thread `NSControl` action trigger with nil sender.
+        unsafe { button.performClick(None) };
+        assert!(all.snapshot());
+        assert_eq!(button.state(), NSControlStateValueOn);
+        assert!(!button.allowsMixedState());
 
-            // Clicking while off and unmixed goes straight Off -> On (never Mixed).
-            // SAFETY: `performClick:` is a main-thread `NSControl` action trigger with nil sender.
-            unsafe { button.performClick(None) };
-            assert!(all.snapshot());
-            assert_eq!(button.state(), NSControlStateValueOn);
-            assert!(!button.allowsMixedState());
-
-            // Partial selection reactively restores NSControlStateValueMixed.
-            items.set([false, true, false]);
-            assert!(button.allowsMixedState());
-            assert_eq!(button.state(), NSControlStateValueMixed);
-        }
-
-        #[cfg(target_os = "ios")]
-        {
-            use cocoa_ui::objc2_ui_kit::{NSObjectUIAccessibility, UIButton, UIControlEvents};
-
-            let mtm = mtm();
-            let button = control
-                .downcast_ref::<UIButton>()
-                .expect("UIKit checkbox control is a UIButton");
-            assert!(!button.isSelected(), "mixed checkbox is not selected");
-            assert_eq!(
-                button.accessibilityValue(mtm).map(|v| v.to_string()),
-                Some("Mixed".to_owned()),
-                "mixed checkbox announces accessibilityValue Mixed"
-            );
-
-            // Tapping while mixed resolves the binding to `true` (all selected)
-            // and clears the `"Mixed"` accessibility value.
-            button.sendActionsForControlEvents(UIControlEvents::PrimaryActionTriggered);
-            assert!(
-                all.snapshot(),
-                "tapping a mixed checkbox must resolve binding to true"
-            );
-            assert!(!some_but_not_all.snapshot());
-            assert!(button.isSelected());
-            assert_eq!(button.accessibilityValue(mtm), None);
-
-            // Partial selection reactively restores mixed accessibility state.
-            items.set([false, true, false]);
-            assert!(!button.isSelected());
-            assert_eq!(
-                button.accessibilityValue(mtm).map(|v| v.to_string()),
-                Some("Mixed".to_owned())
-            );
-        }
+        // Partial selection reactively restores NSControlStateValueMixed.
+        items.set([false, true, false]);
+        assert!(button.allowsMixedState());
+        assert_eq!(button.state(), NSControlStateValueMixed);
     }
 
     /// water-rs/waterui#3596: the wheel style's `UIPickerView` asks
@@ -20115,6 +20083,7 @@ mod link {
     }
 }
 
+#[cfg(target_os = "macos")]
 mod async_button_pending {
     use core::cell::{Cell, RefCell};
     use core::future::Future;
@@ -20889,11 +20858,18 @@ mod icon_a11y {
 
 #[cfg(feature = "highlight")]
 mod code {
+    #[cfg(target_os = "macos")]
     use std::sync::Arc;
+    #[cfg(target_os = "macos")]
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[cfg(target_os = "macos")]
+    use cocoa_ui::appkit::Button as PlatformButton;
+    #[cfg(target_os = "macos")]
     use cocoa_ui::objc2::Message;
+    #[cfg(target_os = "macos")]
     use cocoa_ui::view::subviews;
+    #[cfg(target_os = "macos")]
     use cocoa_ui::{PlatformView, Retained};
     use libtest_mimic::Trial;
     use waterui::reactive::{SignalExt as _, binding};
@@ -20901,11 +20877,6 @@ mod code {
     use waterui::theme::install_font_signal;
     use waterui::widget::code::code;
     use waterui_core::layout::{ProposalSize, StretchAxis};
-
-    #[cfg(target_os = "macos")]
-    use cocoa_ui::appkit::Button as PlatformButton;
-    #[cfg(target_os = "ios")]
-    use cocoa_ui::uikit::button::CocoaUiButton as PlatformButton;
 
     use super::resolve;
 
@@ -20915,6 +20886,7 @@ mod code {
                 body_scales_with_installed_body_font_slot();
                 Ok(())
             }),
+            #[cfg(target_os = "macos")]
             Trial::test("code::native_copy_button_invokes_on_copied", || {
                 native_copy_button_invokes_on_copied();
                 Ok(())
@@ -20922,6 +20894,7 @@ mod code {
         ]
     }
 
+    #[cfg(target_os = "macos")]
     fn find_button(root: &PlatformView) -> Option<Retained<PlatformButton>> {
         for sub in subviews(root) {
             if let Some(button) = sub.downcast_ref::<PlatformButton>() {
@@ -20965,7 +20938,10 @@ mod code {
         );
     }
 
+    #[cfg(target_os = "macos")]
     fn native_copy_button_invokes_on_copied() {
+        use cocoa_ui::objc2_app_kit::NSControl;
+
         let copied = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&copied);
         let leaf = resolve::render_with(
@@ -20975,17 +20951,8 @@ mod code {
             install_code_tokens,
         );
         let button = find_button(leaf.view()).expect("code block must mount a native Copy button");
-        #[cfg(target_os = "macos")]
-        {
-            use cocoa_ui::objc2_app_kit::NSControl;
-            // SAFETY: `performClick:` runs the button's target-action on the main thread.
-            unsafe { NSControl::performClick(&button, None) };
-        }
-        #[cfg(target_os = "ios")]
-        {
-            use cocoa_ui::objc2_ui_kit::UIControlEvents;
-            button.sendActionsForControlEvents(UIControlEvents::TouchUpInside);
-        }
+        // SAFETY: `performClick:` runs the button's target-action on the main thread.
+        unsafe { NSControl::performClick(&button, None) };
         assert_eq!(
             copied.load(Ordering::SeqCst),
             1,
@@ -21280,13 +21247,17 @@ mod a11y_actions_modifiers {
 /// and forwards descendant actions on any role, independent of tap gestures
 /// (water-rs/waterui#4385).
 mod a11y_combine {
+    #[cfg(target_os = "macos")]
     use std::cell::Cell;
+    #[cfg(target_os = "macos")]
     use std::rc::Rc;
 
     use libtest_mimic::Trial;
     use waterui::ViewExt as _;
     use waterui::accessibility::{AccessibilityChildren, AccessibilityRole};
-    use waterui::component::{button, hstack, text};
+    #[cfg(target_os = "macos")]
+    use waterui::component::button;
+    use waterui::component::{hstack, text};
 
     use super::resolve;
 
@@ -21303,6 +21274,7 @@ mod a11y_combine {
                 explicit_label_wins_over_descendants();
                 Ok(())
             }),
+            #[cfg(target_os = "macos")]
             Trial::test(
                 "a11y_combine::forwards_single_and_multiple_descendant_actions",
                 || {
@@ -21398,6 +21370,7 @@ mod a11y_combine {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn forwards_single_and_multiple_descendant_actions() {
         let single_pressed = Rc::new(Cell::new(0u32));
         let single_leaf = resolve::render({
@@ -21904,6 +21877,7 @@ mod report_size {
 }
 
 /// `Dismiss` extractor trials across `NavigationStack` and `AnchoredOverlay`.
+#[cfg(target_os = "macos")]
 mod dismiss {
     use std::cell::Cell;
     use std::rc::Rc;
