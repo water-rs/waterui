@@ -425,12 +425,17 @@ struct LamePoint {
 fn lame_point(r: vec2<f32>, n: f32, w: f32) -> LamePoint {
     // w^(n-2) is 1 at w = 0 for an ellipse (n = 2) and 0 for n > 2.
     var wm2 = 1.0;
-    if n != 2.0 {
+    var s: f32;
+    var one: f32;
+    if n == 2.0 {
+        one = 1.0 + w * w;
+        s = inverseSqrt(one);
+    } else {
         wm2 = pow(max(w, 1e-30), n - 2.0);
+        one = 1.0 + w * w * wm2;
+        s = pow(one, -1.0 / n);
     }
     let p = w * wm2;
-    let one = 1.0 + w * p;
-    let s = pow(one, -1.0 / n);
     return LamePoint(r * vec2<f32>(1.0, w) * s, vec2<f32>(r.y, r.x * p), wm2, s, one);
 }
 
@@ -520,7 +525,7 @@ fn diagonal_start(q: vec2<f32>, r: f32, n: f32) -> f32 {
 // iterate, never exceeds the box's signed distance and equals it at the
 // foot.
 fn lame_corner(q_in: vec2<f32>, r_in: vec2<f32>, n: f32) -> vec4<f32> {
-    let k = exp2(-1.0 / n);
+    let k = select(exp2(-1.0 / n), SQRT_HALF, n == 2.0);
     let swap = dot(q_in - r_in * k, vec2<f32>(-r_in.x, r_in.y)) > 0.0;
     let q = select(q_in, q_in.yx, swap);
     let r = select(r_in, r_in.yx, swap);

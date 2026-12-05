@@ -1955,4 +1955,35 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn extract_convex_accepts_single_reflex_chevron_and_rejects_multi_reflex() {
+        // 6-vertex chevron with one reflex vertex at (6, 8).
+        let chevron = [
+            PathEl::MoveTo(Point::new(2.0, 2.0)),
+            PathEl::LineTo(Point::new(14.0, 8.0)),
+            PathEl::LineTo(Point::new(2.0, 14.0)),
+            PathEl::LineTo(Point::new(6.0, 8.0)),
+            PathEl::ClosePath,
+        ];
+        let (verts, count, notch) =
+            extract_convex(&chevron).expect("single-reflex dart must extract");
+        assert_eq!(count, 4);
+        assert!(notch);
+        assert_eq!(verts[3], Point::new(6.0, 8.0));
+
+        // 2-reflex H-notch must be rejected.
+        let two_reflex = [
+            PathEl::MoveTo(Point::new(0.0, 0.0)),
+            PathEl::LineTo(Point::new(10.0, 0.0)),
+            PathEl::LineTo(Point::new(10.0, 4.0)),
+            PathEl::LineTo(Point::new(6.0, 4.0)),
+            PathEl::LineTo(Point::new(6.0, 6.0)),
+            PathEl::LineTo(Point::new(10.0, 6.0)),
+            PathEl::LineTo(Point::new(10.0, 10.0)),
+            PathEl::LineTo(Point::new(0.0, 10.0)),
+            PathEl::ClosePath,
+        ];
+        assert!(extract_convex(&two_reflex).is_none());
+    }
 }

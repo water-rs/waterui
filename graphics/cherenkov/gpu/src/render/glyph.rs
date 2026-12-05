@@ -804,12 +804,20 @@ pub struct Relocation {
     cells: rustc_hash::FxHashMap<(u32, u32), CellLocation>,
     /// `(epoch, live)` per old shelf slot.
     old_shelves: Vec<(u64, bool)>,
+    /// True when pure page-append copied every existing page verbatim at its
+    /// original `(x, y)` coordinates, so no retained UVs or refs moved.
+    identity: bool,
+    /// True when the encoder recorded GPU texture copies to submit.
+    copied: bool,
 }
 
 impl Relocation {
     /// The new placement of the cell whose old texel origin was
     /// `(x, y)`; `None` when the repack dropped it.
     pub fn cell(&self, x: u32, y: u32) -> Option<CellLocation> {
+        if self.identity {
+            return Some(CellLocation { x, y });
+        }
         self.cells.get(&(x, y)).copied()
     }
 
@@ -817,13 +825,28 @@ impl Relocation {
     /// the repack ran — the validity check for references recorded
     /// before it.
     pub fn old_ref_live(&self, slot: u32, epoch: u64) -> bool {
+        if self.identity {
+            return true;
+        }
         usize::try_from(slot)
             .ok()
             .and_then(|i| self.old_shelves.get(i))
             .is_some_and(|&(ep, live)| live && ep == epoch)
     }
 
+    /// Whether every existing cell kept its exact `(x, y)` origin and shelf
+    /// slot (pure page-append growth), so callers can skip surface UV remapping.
+    pub const fn is_identity(&self) -> bool {
+        self.identity
+    }
+
+    /// Whether the relocation recorded GPU copy work on the encoder.
+    pub const fn has_copies(&self) -> bool {
+        self.copied
+    }
+
     /// Cells the repack carried over.
+    #[cfg(test)]
     pub fn moved(&self) -> usize {
         self.cells.len()
     }
@@ -1139,8 +1162,8 @@ impl Atlas {
             self.outline_bytes = 0;
         }
         let bytes = outline.as_ref().map_or(0, |o| {
-            (o.segments.capacity() * size_of::<(f32, f32, f32, f32)>() + size_of::<ResolvedOutline>())
-                as u64
+            (o.segments.capacity() * size_of::<(f32, f32, f32, f32)>()
+                + size_of::<ResolvedOutline>()) as u64
         });
         self.outlines.insert(key, outline);
         self.outline_bytes = self.outline_bytes.saturating_add(bytes);
@@ -2386,6 +2409,75 @@ impl Atlas {
         let pages = pages.clamp(1, self.max_pages(size));
         self.shrink_cooldown = 0;
         let tick = self.tick;
+        // Pure page-append fast path: when the page width is unchanged and we
+        // are adding new pages while existing cold shelves occupy less than
+        // half of one page, copy all existing pages verbatim with one
+        // `copy_texture_to_texture` instead of repacking and issuing hundreds
+        // of per-glyph blits. All existing cell coordinates, shelf slots, and
+        // epochs stay unchanged.
+        if size == self.size && pages > self.pages && self.texture.is_some() {
+            let cold_texels: u64 = self
+                .layout
+                .shelves
+                .iter()
+                .filter(|s| s.live && s.last_used != tick)
+                .map(|s| u64::from(s.x) * u64::from(s.h))
+                .sum();
+            let page_texels = u64::from(size) * u64::from(size);
+            if cold_texels < page_texels / 2 {
+                let old_pages = self.pages;
+                let old_bytes = self.gpu_bytes();
+                let old_texture = self.texture.take().expect("checked is_some above");
+                let (texture, view) = Self::allocate(device, size, pages);
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &old_texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: size,
+                        height: size * old_pages,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                self.pages = pages;
+                self.texture = Some(texture);
+                self.view = view;
+                self.generation = self
+                    .generation
+                    .checked_add(1)
+                    .expect("atlas generation overflow");
+                self.layout.tops.resize(pages as usize, 0);
+                for shelf in &mut self.layout.shelves {
+                    if shelf.live {
+                        shelf.base = shelf.x;
+                    }
+                }
+                crate::diag::grow(
+                    device,
+                    "glyph atlas",
+                    crate::diag::Class::Atlas,
+                    old_bytes,
+                    self.gpu_bytes(),
+                    u64::from(size) * u64::from(size * old_pages),
+                    true,
+                );
+                return Some(Relocation {
+                    cells: rustc_hash::FxHashMap::default(),
+                    old_shelves: Vec::new(),
+                    identity: true,
+                    copied: true,
+                });
+            }
+        }
         // Continuing the old counter keeps every migrated band's
         // epoch above any stale `(slot, epoch)` reference, so old
         // references can never alias the new layout (#3302).
@@ -2423,16 +2515,37 @@ impl Atlas {
         let old_bytes = self.gpu_bytes();
         self.size = size;
         self.pages = pages;
+        let mut copied = false;
         if let Some(old_texture) = self.texture.take() {
             let (texture, view) = Self::allocate(device, size, pages);
-            for m in &moves {
+            // Coalesce horizontally adjacent moves on the same source and
+            // destination rows to cut Metal/Vulkan per-cell blit overhead.
+            let mut mi = 0;
+            while mi < moves.len() {
+                let first = &moves[mi];
+                let mut run_w = first.w;
+                let mut mj = mi + 1;
+                while mj < moves.len() {
+                    let next = &moves[mj];
+                    if next.src.1 == first.src.1
+                        && next.dst.1 == first.dst.1
+                        && next.h == first.h
+                        && next.src.0 == first.src.0 + run_w
+                        && next.dst.0 == first.dst.0 + run_w
+                    {
+                        run_w += next.w;
+                        mj += 1;
+                    } else {
+                        break;
+                    }
+                }
                 encoder.copy_texture_to_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: &old_texture,
                         mip_level: 0,
                         origin: wgpu::Origin3d {
-                            x: m.src.0,
-                            y: m.src.1,
+                            x: first.src.0,
+                            y: first.src.1,
                             z: 0,
                         },
                         aspect: wgpu::TextureAspect::All,
@@ -2441,18 +2554,20 @@ impl Atlas {
                         texture: &texture,
                         mip_level: 0,
                         origin: wgpu::Origin3d {
-                            x: m.dst.0,
-                            y: m.dst.1,
+                            x: first.dst.0,
+                            y: first.dst.1,
                             z: 0,
                         },
                         aspect: wgpu::TextureAspect::All,
                     },
                     wgpu::Extent3d {
-                        width: m.w,
-                        height: m.h,
+                        width: run_w,
+                        height: first.h,
                         depth_or_array_layers: 1,
                     },
                 );
+                copied = true;
+                mi = mj;
             }
             self.texture = Some(texture);
             self.view = view;
@@ -2622,6 +2737,8 @@ impl Atlas {
                 })
                 .collect(),
             old_shelves: old.shelves.iter().map(|s| (s.epoch, s.live)).collect(),
+            identity: false,
+            copied,
         })
     }
 
@@ -3818,8 +3935,7 @@ pub fn prepare_glyph_batch(
     let mut new_outlines: Vec<(GlyphOutlineKey, Option<Arc<ResolvedOutline>>)> =
         Vec::with_capacity(miss_indices.len());
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-    let use_parallel =
-        pool.is_some() && (miss_indices.len() >= 8 || cells.len() >= 12);
+    let use_parallel = pool.is_some() && (miss_indices.len() >= 8 || cells.len() >= 12);
     #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
     let use_parallel = false;
 
@@ -5428,5 +5544,62 @@ mod tests {
         assert!(atlas.slot_keys.capacity() >= INITIAL_SHELF_CAPACITY);
         assert!(atlas.bucket_counts.capacity() >= INITIAL_SHELF_CAPACITY);
         assert!(atlas.bucket_next.capacity() >= INITIAL_SHELF_CAPACITY);
+    }
+
+    #[test]
+    fn shrink_check_pacing_runs_every_64_ticks() {
+        let Some((device, _queue)) = device_and_queue() else {
+            return;
+        };
+        let mut atlas = Atlas::new(&device, 16 * 1024 * 1024);
+        for _ in 0..128 {
+            assert!(
+                !atlas.should_check_shrink(),
+                "single-page atlas never checks shrink"
+            );
+        }
+        atlas.pages = 2;
+        for i in 1..=128 {
+            assert_eq!(atlas.should_check_shrink(), i % 64 == 0);
+        }
+    }
+
+    #[test]
+    fn pure_page_append_relocate_preserves_existing_coords_with_single_blit() {
+        let Some((device, _queue)) = device_and_queue() else {
+            return;
+        };
+        let mut atlas = Atlas::new(&device, 16 * 1024 * 1024);
+        atlas.ensure_storage(&device);
+        let mut writes = CellWrites::default();
+        let mask = MaskCell {
+            device: [0.0, 0.0],
+            atlas: [0.0, 0.0],
+            size: [16.0, 16.0],
+            rect: [0.0, 0.0, 16.0, 16.0],
+            slot: 0,
+        };
+        assert!(
+            atlas
+                .place_mask(42, mask, 16, 16, vec![255; 16 * 16], &mut writes)
+                .is_some()
+        );
+        let (before_atlas, before_rect) = {
+            let m = atlas.mask(42).expect("placed mask");
+            (m.atlas, m.rect)
+        };
+        let old_pages = atlas.pages;
+        let old_size = atlas.size;
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let relocation = atlas
+            .relocate(&device, &mut encoder, old_size, old_pages + 1)
+            .expect("page append relocate");
+        assert!(relocation.is_identity());
+        assert!(relocation.has_copies());
+        assert_eq!(atlas.pages, old_pages + 1);
+        assert_eq!(atlas.size, old_size);
+        let after = atlas.mask(42).expect("mask survives page append");
+        assert_eq!(after.atlas, before_atlas);
+        assert_eq!(after.rect, before_rect);
     }
 }

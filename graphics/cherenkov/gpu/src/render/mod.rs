@@ -94,15 +94,16 @@ struct ExportPool(core::convert::Infallible);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Bound {
     Engine(PipelineKind, ShaderVariant),
-    /// A coverage-order pass's partial-phase pipeline, from the cell
-    /// module (`true`) for GPU-routed ranges or the simple one.
-    Coverage(bool),
+    /// A coverage-order pass's partial-phase pipeline: its phase (plain,
+    /// analytic, or dedicated shadow-only) and whether it uses the cell
+    /// module (`true`) for GPU-routed ranges.
+    Coverage(CoveragePhase, bool),
     External,
     /// The projective composite, source-over or replace.
     Projective(bool),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum CoveragePhase {
     Opaque = 0,
     Partial = 1,
@@ -8442,6 +8443,7 @@ impl GpuRenderer {
             lowered.mask_patches = std::mem::take(&mut lowering.mask_patches);
             lowered.pending = std::mem::take(&mut lowering.pending);
             lowered.path_arena = std::mem::take(&mut lowering.path_arena);
+            lowered.has_volatile_glyphs = lowering.has_volatile_glyphs;
             result
         };
         if result.is_ok() && (surf.promotes || surf.window.is_some() || surf.ranges.is_some()) {
@@ -8793,15 +8795,17 @@ impl GpuRenderer {
             Self::discard_unapplied(pending, results);
             return false;
         };
-        for (surf, result) in pending.iter_mut().zip(results.iter()) {
-            let Ok(lowered) = result else {
-                continue;
-            };
-            Self::remap_surface(&relocation, surf, lowered);
+        if !relocation.is_identity() {
+            for (surf, result) in pending.iter_mut().zip(results.iter()) {
+                let Ok(lowered) = result else {
+                    continue;
+                };
+                Self::remap_surface(&relocation, surf, lowered);
+            }
         }
         // An atlas that migrated no cells — the empty-atlas grow —
         // recorded no copies, so there is nothing to submit.
-        if relocation.moved() > 0 {
+        if relocation.has_copies() {
             #[cfg(all(unix, not(target_vendor = "apple")))]
             let _submit = self.submit_lock.lock().expect("submit guard");
             self.queue.submit([encoder.finish()]);
@@ -8947,7 +8951,7 @@ impl GpuRenderer {
             // commit and are remapped by `remap_surface`. Only surfaces that
             // realized picture tiles this frame can have overwritten emissions,
             // so picture-free commits skip this extra frame-instance pass.
-            if lowered.realize.iter().any(|r| r.picture.is_some()) {
+            if lowered.has_volatile_glyphs || lowered.realize.iter().any(|r| r.picture.is_some()) {
                 let cell_pending = lowered.cell_patches.iter().map(|&(inst, ..)| inst as usize);
                 let mut hint = None;
                 for inst in Self::placed(surf.frame.instances.iter(), cell_pending) {
@@ -10437,7 +10441,7 @@ impl GpuRenderer {
             }
         }
         #[cfg(target_os = "android")]
-        {
+        if surf.promotes {
             surf.part_damage.resize_with(surf.plan.parts(), || {
                 cherenkov::damage::Region::new(surf.size)
             });
@@ -10729,7 +10733,9 @@ impl GpuRenderer {
                 )
                 .map_err(|e| RenderError::Render(format!("tile composition: {e}")))?;
                 #[cfg(target_os = "android")]
-                if let (Target::Part(part), first, region) = written {
+                if surf.promotes
+                    && let (Target::Part(part), first, region) = written
+                {
                     for [x, y, w, h] in
                         repaint::Scissors::new(surf.draw_demand.pass(first), region).rectangles()
                     {
@@ -10853,7 +10859,8 @@ impl GpuRenderer {
                 });
             }
             #[cfg(target_os = "android")]
-            if let Target::Part(part) = pass.target
+            if surf.promotes
+                && let Target::Part(part) = pass.target
                 && (pass.clear.is_some() || !pass.ranges.is_empty())
             {
                 for [x, y, w, h] in
@@ -11217,12 +11224,19 @@ impl GpuRenderer {
             let target_view = view.clone();
             #[cfg(all(unix, not(target_vendor = "apple")))]
             let target_size = (texture.width(), texture.height());
-            let partial_phase = if pass.ranges.iter().any(|r| r.variant == ShaderVariant::Shadow) {
-                CoveragePhase::PartialShadow
-            } else if pass.has_analytic_path {
+            let simple_partial_phase = if pass.has_analytic_path {
                 CoveragePhase::PartialAnalytic
             } else {
                 CoveragePhase::Partial
+            };
+            let initial_partial_phase = if pass
+                .ranges
+                .first()
+                .is_some_and(|r| r.gpu.is_none() && r.variant == ShaderVariant::Shadow)
+            {
+                CoveragePhase::PartialShadow
+            } else {
+                simple_partial_phase
             };
             if coverage_order {
                 let mut gpu_module = false;
@@ -11286,8 +11300,14 @@ impl GpuRenderer {
                             oi += 1;
                             end = pass.ranges[oi].instances.end;
                         }
+                        let opaque_verts = if pass.vertex_flags & lower::PASS_OPAQUE_POLYGON != 0 {
+                            0..8
+                        } else {
+                            0..4
+                        };
                         scissors.draw(&mut render_pass, |raster| {
-                            raster.draw(0..8, (inst_base + start)..(inst_base + end));
+                            raster
+                                .draw(opaque_verts.clone(), (inst_base + start)..(inst_base + end));
                         });
                     }
                     stats.draws += raster_draws;
@@ -11322,7 +11342,7 @@ impl GpuRenderer {
                     &mut self.coverage_pipelines,
                     &factory,
                     target_format,
-                    partial_phase,
+                    initial_partial_phase,
                     false,
                 )?);
                 render_pass
@@ -11401,11 +11421,23 @@ impl GpuRenderer {
             // External ranges bind a slot's group-1 over the external
             // pipeline; an engine range after one must rebind its pipeline.
             let mut pipeline = if coverage_order {
-                Bound::Coverage(false)
+                Bound::Coverage(initial_partial_phase, false)
             } else if inline_clear.is_some() {
                 Bound::Engine(PipelineKind::Replace, ShaderVariant::Simple)
             } else {
                 Bound::Engine(PipelineKind::SrcOver, ShaderVariant::Simple)
+            };
+            // Track the currently bound group-1 key so consecutive coverage
+            // ranges sharing `(None, None, None, None)` skip redundant
+            // HashMap lookups and `set_bind_group(1)` calls.
+            let mut bound_bind1 = if (coverage_order || inline_clear.is_some())
+                && resolve_draw
+                    .as_ref()
+                    .is_none_or(|draw| draw.staged.is_some())
+            {
+                Some((None, None, None, None))
+            } else {
+                None
             };
             let backdrop_slot = scratch_backdrop.then(|| format_slot(target_format));
             if replayable {
@@ -11541,6 +11573,7 @@ impl GpuRenderer {
                         &self.dummy_view,
                     );
                     render_pass.set_bind_group(1, bind, &[]);
+                    bound_bind1 = None;
                     scissors.draw(&mut render_pass, |raster| {
                         raster.draw(
                             0..6,
@@ -11703,6 +11736,7 @@ impl GpuRenderer {
                     }
                     render_pass.set_bind_group(0, &self.bind0, &[offset]);
                     pipeline = Bound::Engine(PipelineKind::SrcOver, ShaderVariant::Simple);
+                    bound_bind1 = None;
                     ri = end;
                     continue;
                 }
@@ -11745,6 +11779,7 @@ impl GpuRenderer {
                         &self.dummy_uint_view,
                     );
                     render_pass.set_bind_group(1, bind, &[]);
+                    bound_bind1 = None;
                     scissors.draw(&mut render_pass, |raster| {
                         raster.draw(
                             0..6,
@@ -11774,7 +11809,15 @@ impl GpuRenderer {
                     )));
                 }
                 let want = if coverage_order {
-                    Bound::Coverage(range.gpu.is_some())
+                    let gpu = range.gpu.is_some();
+                    let phase = if gpu {
+                        CoveragePhase::Partial
+                    } else if range.variant == ShaderVariant::Shadow {
+                        CoveragePhase::PartialShadow
+                    } else {
+                        simple_partial_phase
+                    };
+                    Bound::Coverage(phase, gpu)
                 } else {
                     Bound::Engine(range.pipeline, range.module())
                 };
@@ -11782,15 +11825,11 @@ impl GpuRenderer {
                     pipeline = want;
                     stats.pipeline_switches += 1;
                     let pipe = match pipeline {
-                        Bound::Coverage(gpu) => coverage_pipeline(
+                        Bound::Coverage(phase, gpu) => coverage_pipeline(
                             &mut self.coverage_pipelines,
                             &factory,
                             target_format,
-                            if gpu {
-                                CoveragePhase::Partial
-                            } else {
-                                partial_phase
-                            },
+                            phase,
                             gpu,
                         )?,
                         Bound::External | Bound::Projective(_) => {
@@ -11913,43 +11952,49 @@ impl GpuRenderer {
                     other => other,
                 });
                 let key = (source, backdrop_slot, range.image.clone(), range.mask);
-                let bind = match surf.binds1.entry(key) {
-                    std::collections::hash_map::Entry::Occupied(e) => &*e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        stats.bind_groups_created += 1;
-                        let backdrop = backdrop_slot
-                            .and_then(|slot| surf.backdrop[slot].as_ref().map(|b| &b.view));
-                        &*e.insert(make_bind1(
-                            &self.device,
-                            &self.group1,
-                            &self.dummy_view,
-                            source.map(|s| match s {
-                                Source::Scratch(i) => &surf.scratch[&i].view,
-                                Source::Backdrop { group, region } => surf.backdrop_groups[&group]
-                                    .captures[region as usize]
-                                    .sample_view(),
-                                Source::Projected(_) => {
-                                    unreachable!("local images draw with the projective pipeline")
-                                }
-                            }),
-                            backdrop,
-                            range.image.as_ref().map(|image| {
-                                image_view(
-                                    image,
-                                    &self.images,
-                                    &self.bitmaps,
-                                    &surf.shader_textures,
-                                )
-                            }),
-                            range.mask.map(|k| {
-                                self.atlas
-                                    .mask_texture_view(k)
-                                    .expect("mask texture stored before encode")
-                            }),
-                        ))
-                    }
-                };
-                render_pass.set_bind_group(1, bind, &[]);
+                if bound_bind1.as_ref() != Some(&key) {
+                    let bind = match surf.binds1.entry(key.clone()) {
+                        std::collections::hash_map::Entry::Occupied(e) => &*e.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            stats.bind_groups_created += 1;
+                            let backdrop = backdrop_slot
+                                .and_then(|slot| surf.backdrop[slot].as_ref().map(|b| &b.view));
+                            &*e.insert(make_bind1(
+                                &self.device,
+                                &self.group1,
+                                &self.dummy_view,
+                                source.map(|s| match s {
+                                    Source::Scratch(i) => &surf.scratch[&i].view,
+                                    Source::Backdrop { group, region } => {
+                                        surf.backdrop_groups[&group].captures[region as usize]
+                                            .sample_view()
+                                    }
+                                    Source::Projected(_) => {
+                                        unreachable!(
+                                            "local images draw with the projective pipeline"
+                                        )
+                                    }
+                                }),
+                                backdrop,
+                                range.image.as_ref().map(|image| {
+                                    image_view(
+                                        image,
+                                        &self.images,
+                                        &self.bitmaps,
+                                        &surf.shader_textures,
+                                    )
+                                }),
+                                range.mask.map(|k| {
+                                    self.atlas
+                                        .mask_texture_view(k)
+                                        .expect("mask texture stored before encode")
+                                }),
+                            ))
+                        }
+                    };
+                    render_pass.set_bind_group(1, bind, &[]);
+                    bound_bind1 = Some(key);
+                }
                 if let Some(g) = range.gpu {
                     if coverage_order {
                         scissors.draw(&mut render_pass, |raster| {
@@ -11969,21 +12014,32 @@ impl GpuRenderer {
                         });
                     }
                 } else if coverage_order {
+                    let variant = range.variant;
                     let start = range.instances.start;
                     let mut end = range.instances.end;
                     while ri + 1 < pass.ranges.len()
                         && pass.ranges[ri + 1].gpu.is_none()
+                        && pass.ranges[ri + 1].variant == variant
                         && pass.ranges[ri + 1].instances.start == end
                     {
                         ri += 1;
                         end = pass.ranges[ri].instances.end;
                     }
-                    if matches!(
-                        partial_phase,
-                        CoveragePhase::PartialAnalytic | CoveragePhase::PartialShadow
-                    ) {
+                    if variant == ShaderVariant::Shadow {
                         scissors.draw(&mut render_pass, |raster| {
-                            raster.draw(0..8, (inst_base + start)..(inst_base + end));
+                            raster.draw(0..4, (inst_base + start)..(inst_base + end));
+                        });
+                    } else if matches!(simple_partial_phase, CoveragePhase::PartialAnalytic) {
+                        let analytic_verts = if pass.vertex_flags & lower::PASS_OUTSET_HULL != 0 {
+                            0..8
+                        } else {
+                            0..4
+                        };
+                        scissors.draw(&mut render_pass, |raster| {
+                            raster.draw(
+                                analytic_verts.clone(),
+                                (inst_base + start)..(inst_base + end),
+                            );
                         });
                     } else {
                         // Four vertex shader runs per quad, but the indices
@@ -13861,6 +13917,7 @@ mod tests {
             tier_ranges: [0..0, 0..0],
             has_opaque_interior: false,
             has_analytic_path: false,
+            vertex_flags: 0,
         });
         // Part(1) clears to transparent black ([0.0; 4]) and paints nothing:
         // painted region stays empty.
@@ -13876,6 +13933,7 @@ mod tests {
             tier_ranges: [0..0, 0..0],
             has_opaque_interior: false,
             has_analytic_path: false,
+            vertex_flags: 0,
         });
         // Part(2) clears to transparent black and draws two disjoint items.
         frame.passes.push(lower::Pass {
@@ -13898,6 +13956,7 @@ mod tests {
             tier_ranges: [0..0, 0..0],
             has_opaque_interior: false,
             has_analytic_path: false,
+            vertex_flags: 0,
         });
         let mut painted = vec![
             cherenkov::damage::Region::new((300, 400)),

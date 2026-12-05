@@ -241,6 +241,7 @@ impl Commands {
     fn begin(&mut self, frame: &Frame, version: &impl Fn(&DrawRange) -> u64) {
         self.pending = true;
         self.prepared.clear();
+        self.prepared.reserve(frame.commands.len());
         if !self.previous_map.is_empty() {
             self.previous_map.clear();
         }
@@ -376,11 +377,7 @@ impl Commands {
                         && command.bounds[1] < command.bounds[3]
                         && instances[0].meta[3] & (FLAG_HAS_CLIP << 24) == 0
                     {
-                        super::lower::union_region(
-                            std::iter::once(command.bounds),
-                            extent.0,
-                            extent.1,
-                        )
+                        bounds_to_u32_rect(command.bounds, extent.0, extent.1)
                     } else {
                         super::lower::union_region(
                             instances
@@ -455,10 +452,8 @@ impl Commands {
                             {
                                 if !self.pass_full[pass] {
                                     add(&mut self.regions[pass], prev.footprint.bounds);
-                                    if region_covers(
-                                        &self.regions[pass],
-                                        frame.passes[pass].region,
-                                    ) {
+                                    if region_covers(&self.regions[pass], frame.passes[pass].region)
+                                    {
                                         self.pass_full[pass] = true;
                                         partial_passes -= 1;
                                     }
@@ -472,18 +467,15 @@ impl Commands {
                                 && prev.key.op == key.op
                             {
                                 let before = prev.footprint;
-                                self.last_order[pass] =
-                                    self.last_order[pass].max(before.order + 1);
+                                self.last_order[pass] = self.last_order[pass].max(before.order + 1);
                                 if !self.pass_full[pass]
                                     && (before.bounds != footprint.bounds
                                         || before.signature != footprint.signature)
                                 {
                                     add(&mut self.regions[pass], footprint.bounds);
                                     add(&mut self.regions[pass], before.bounds);
-                                    if region_covers(
-                                        &self.regions[pass],
-                                        frame.passes[pass].region,
-                                    ) {
+                                    if region_covers(&self.regions[pass], frame.passes[pass].region)
+                                    {
                                         self.pass_full[pass] = true;
                                         partial_passes -= 1;
                                     }
@@ -931,6 +923,28 @@ fn coalesce_overlapping(boxes: &mut [[u32; 4]], len: &mut usize) {
         if !merged {
             return;
         }
+    }
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "clamped non-negative surface coordinates fit u32"
+)]
+fn bounds_to_u32_rect(b: [f32; 4], width: u32, height: u32) -> [u32; 4] {
+    if !b[0].is_finite() || !b[1].is_finite() || !b[2].is_finite() || !b[3].is_finite() {
+        return [0, 0, 0, 0];
+    }
+    let x0 = (b[0] - 1.0).floor().clamp(0.0, width as f32) as u32;
+    let y0 = (b[1] - 1.0).floor().clamp(0.0, height as f32) as u32;
+    let x1 = (b[2] + 1.0).ceil().clamp(0.0, width as f32) as u32;
+    let y1 = (b[3] + 1.0).ceil().clamp(0.0, height as f32) as u32;
+    if x1 <= x0 || y1 <= y0 {
+        [0, 0, 0, 0]
+    } else {
+        [x0, y0, x1 - x0, y1 - y0]
     }
 }
 
