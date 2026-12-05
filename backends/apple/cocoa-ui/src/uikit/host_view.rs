@@ -146,6 +146,9 @@ pub struct HostViewIvars {
     /// `SwiftUI` `.accessibilityElement(children: .combine)` semantics for the
     /// `Button` element a tappable host becomes (water-rs/waterui#2975).
     combines_accessibility_children: Cell<bool>,
+    /// Whether `.a11y_children(ExcludeDescendants)` suppresses child
+    /// accessibility elements on this host while keeping the host visible.
+    excludes_accessibility_children: Cell<bool>,
     /// One-way ghost mark: a retired host and its subtree are pure visuals —
     /// outside hit testing, accessibility and focus. Not a handler slot, so
     /// `clear_handlers` cannot revoke it.
@@ -213,6 +216,10 @@ impl fmt::Debug for HostViewIvars {
             .field(
                 "combines_accessibility_children",
                 &self.combines_accessibility_children.get(),
+            )
+            .field(
+                "excludes_accessibility_children",
+                &self.excludes_accessibility_children.get(),
             )
             .finish_non_exhaustive()
     }
@@ -676,6 +683,7 @@ define_class!(
                 }
                 if !self.ivars().custom_accessibility_children.borrow().is_empty()
                     && !self.ivars().combines_accessibility_children.get()
+                    && !self.ivars().excludes_accessibility_children.get()
                     && !self.accessibilityElementsHidden(self.mtm())
                 {
                     return false;
@@ -692,6 +700,7 @@ define_class!(
             guarded("HostView accessibilityElements", || {
                 if self.ivars().retired.get()
                     || self.ivars().combines_accessibility_children.get()
+                    || self.ivars().excludes_accessibility_children.get()
                     || self.accessibilityElementsHidden(self.mtm())
                 {
                     return None;
@@ -1212,6 +1221,12 @@ impl HostView {
     /// keep needing elements of their own.
     pub fn set_combines_accessibility_children(&self, combines: bool) {
         self.ivars().combines_accessibility_children.set(combines);
+    }
+
+    /// Suppresses custom child accessibility elements on this host while
+    /// preserving the host itself as an accessibility leaf.
+    pub fn set_excludes_accessibility_children(&self, excludes: bool) {
+        self.ivars().excludes_accessibility_children.set(excludes);
     }
 
     /// Whether this host currently exposes custom child accessibility elements.
