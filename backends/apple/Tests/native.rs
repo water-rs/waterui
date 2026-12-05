@@ -6665,16 +6665,19 @@ mod capture_order {
         ]
     }
 
-    /// The GPU child: a `MeshGradient` whose four corners are all
-    /// [`CHILD`] — a GPU surface of one solid colour.
+    /// The GPU child: a static `ShaderPaintView` filling its surface with
+    /// [`CHILD`] in linear Display P3 — a real `GpuSurface` leaf of one solid
+    /// colour matching `native_child()`.
     fn gpu_child() -> AnyView {
-        use waterui::graphics::gradient::MeshGradient;
-        use waterui::reactive::constant;
-        AnyView::new(MeshGradient::new(
-            2,
-            2,
-            constant(vec![Color::new(Working(CHILD)); 4]),
-        ))
+        let [r, g, b, a] = CHILD.components;
+        let wgsl = format!(
+            "@fragment fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{ \
+             _ = uv; return vec4<f32>({r:?}, {g:?}, {b:?}, {a:?}); }}"
+        );
+        AnyView::new(
+            waterui::graphics::ShaderPaintView::new(wgsl)
+                .expect("solid working-color WGSL validates"),
+        )
     }
 
     /// The GPU child's native stand-in: a [`CHILD`] colour view.
@@ -17747,10 +17750,7 @@ mod transition {
     /// frozen-frame trials arm.
     #[cfg(feature = "gpu_surface")]
     pub fn gpu_picture() -> impl waterui_backend_core::View {
-        waterui::graphics::ShaderPaintView::new(include_str!(
-            "../../../components/visual/graphics/src/gradient/flowing.wgsl"
-        ))
-        .expect("flowing.wgsl validates")
+        waterui::graphics::gradient::FlowingGradient::new().speed(0.0)
     }
 
     /// A blurred label mounts the `FilteredView` GPU filter chain.

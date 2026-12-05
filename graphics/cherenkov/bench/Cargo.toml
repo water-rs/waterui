@@ -150,3 +150,6 @@ required-features = ["cherenkov"]
 [[example]]
 name = "gamut_gpu_sweep"
 required-features = ["cherenkov"]
+
+[dev-dependencies]
+cherenkov = { path = "..", features = ["testing"] }

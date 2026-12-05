@@ -370,7 +370,7 @@ mod tests {
             .expect("image asset resolves with ResourceContext in env");
         assert_eq!(
             resolved.snapshot(),
-            Url::from_file_path_str("/app/assets/hero.png")
+            Url::from_file_path(Path::new("/app/assets").join("hero.png"))
         );
 
         let selected = Binding::container(hero);
@@ -381,12 +381,12 @@ mod tests {
             .expect("reactive image asset resolves with ResourceContext in env");
         assert_eq!(
             reactive.snapshot(),
-            Url::from_file_path_str("/app/assets/hero.png")
+            Url::from_file_path(Path::new("/app/assets").join("hero.png"))
         );
         selected.set(ImageAsset::new(Bundle::new("cards"), "alt.png"));
         assert_eq!(
             reactive.snapshot(),
-            Url::from_file_path_str("/app/assets/cards/alt.png")
+            Url::from_file_path(Path::new("/app/assets").join("cards").join("alt.png"))
         );
     }
 
@@ -405,7 +405,7 @@ mod tests {
             .expect("video asset resolves with ResourceContext in env");
         assert_eq!(
             *item.source(),
-            Url::from_file_path_str("/app/assets/intro.mp4")
+            Url::from_file_path(Path::new("/app/assets").join("intro.mp4"))
         );
     }
 }

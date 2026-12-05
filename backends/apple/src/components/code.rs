@@ -76,7 +76,6 @@ fn header_env(env: &Environment) -> Environment {
 
 fn copy_env(env: &Environment) -> Environment {
     let mut scoped = env.clone();
-    install_font_signal::<Body>(&mut scoped, Font::from(Caption).resolve(env));
     Plugin::install(ForegroundOverride::new(Color::new(Accent)), &mut scoped);
     scoped
 }
@@ -305,14 +304,16 @@ pub fn realize_code_config(config: CodeConfig, ctx: &RenderContext<'_>) -> Nativ
 
     let scoped_copy_env = copy_env(ctx.env());
     let copy_config = config.clone();
-    let mounted_copy =
-        ctx.with_env(&scoped_copy_env)
-            .render(button("Copy").style(ButtonStyle::Borderless).action(
-                move |env: Environment| {
+    let mounted_copy = ctx
+        .with_env(&scoped_copy_env)
+        .render(
+            button(text("Copy").font(Caption))
+                .style(ButtonStyle::Borderless)
+                .action(move |env: Environment| {
                     copy_config.copy_to_clipboard(&env);
-                },
-            ))
-            .mount(host_view);
+                }),
+        )
+        .mount(host_view);
 
     let scoped_body_env = body_env(ctx.env());
     let highlighted = config.highlighted(ctx.env());
