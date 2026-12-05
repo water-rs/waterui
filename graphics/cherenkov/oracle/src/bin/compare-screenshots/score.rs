@@ -204,12 +204,67 @@ struct Aligned {
     error: Vec<f64>,
 }
 
+#[cfg(test)]
 pub fn compare(
     reference: &F32Image,
     actual: &F32Image,
     shift_radius: u32,
     block_px: Option<NonZeroU32>,
 ) -> Result<(Score, Heatmap), Error> {
+    let (score, heatmap) = compare_with_heatmap(reference, actual, shift_radius, block_px, true)?;
+    Ok((score, heatmap.expect("heatmap requested for compare()")))
+}
+
+fn identical_result(
+    reference: &F32Image,
+    shift_radius: u32,
+    block_px: Option<NonZeroU32>,
+    include_heatmap: bool,
+) -> (Score, Option<Heatmap>) {
+    let hdr = is_hdr_image(reference);
+    let score = Score {
+        metric: if hdr {
+            Metric::HdrFlip
+        } else {
+            Metric::LdrFlip
+        },
+        flip_alpha_comparison: "max-over-black-and-white",
+        shift_radius_px: shift_radius,
+        flip_shift_px: [0, 0],
+        flip_mean: 0.0,
+        flip_max: 0.0,
+        max_local_error: 0.0,
+        max_block_flip_mean: block_px.map(|_| 0.0),
+        flip_block_px: block_px,
+        pixels_per_degree: DEFAULT_PPD,
+        hdr_flip_exposure_ev: if hdr {
+            HDR_EXPOSURES.to_vec()
+        } else {
+            Vec::new()
+        },
+    };
+    let heatmap = include_heatmap.then(|| {
+        let zero = metrics::heat_map(&[0.0])[0];
+        let count = (reference.width as usize) * (reference.height as usize);
+        let mut rgb = Vec::with_capacity(count * 3);
+        for _ in 0..count {
+            rgb.extend_from_slice(&zero);
+        }
+        Heatmap {
+            width: reference.width,
+            height: reference.height,
+            rgb,
+        }
+    });
+    (score, heatmap)
+}
+
+fn validate_dimensions(
+    reference: &F32Image,
+    actual: &F32Image,
+    shift_radius: u32,
+    block_px: Option<NonZeroU32>,
+) -> Result<(), Error> {
     if (reference.width, reference.height) != (actual.width, actual.height) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -233,6 +288,30 @@ pub fn compare(
             ),
         )
         .into());
+    }
+    Ok(())
+}
+
+pub fn compare_with_heatmap(
+    reference: &F32Image,
+    actual: &F32Image,
+    shift_radius: u32,
+    block_px: Option<NonZeroU32>,
+    include_heatmap: bool,
+) -> Result<(Score, Option<Heatmap>), Error> {
+    validate_dimensions(reference, actual, shift_radius, block_px)?;
+    if reference.pixels == actual.pixels
+        && reference
+            .pixels
+            .iter()
+            .all(|p| p.iter().all(|c| c.is_finite()))
+    {
+        return Ok(identical_result(
+            reference,
+            shift_radius,
+            block_px,
+            include_heatmap,
+        ));
     }
     let width = reference.width as usize;
     let height = reference.height as usize;
@@ -287,15 +366,36 @@ pub fn compare(
             Vec::new()
         },
     };
-    let heatmap = Heatmap {
-        width: u32::try_from(best.overlap.width)?,
-        height: u32::try_from(best.overlap.height)?,
-        rgb: metrics::heat_map(&best.error)
-            .into_iter()
-            .flatten()
-            .collect(),
+    let heatmap = if include_heatmap {
+        Some(Heatmap {
+            width: u32::try_from(best.overlap.width)?,
+            height: u32::try_from(best.overlap.height)?,
+            rgb: metrics::heat_map(&best.error)
+                .into_iter()
+                .flatten()
+                .collect(),
+        })
+    } else {
+        None
     };
     Ok((score, heatmap))
+}
+
+fn is_hdr_image(image: &F32Image) -> bool {
+    let has_alpha = image.pixels.iter().any(|pixel| pixel[3] < 1.0);
+    if has_alpha {
+        image.pixels.iter().any(|pixel| {
+            let background = 1.0 - f64::from(pixel[3]);
+            [pixel[0], pixel[1], pixel[2]]
+                .into_iter()
+                .any(|c| f64::from(c) + background > 1.0)
+        })
+    } else {
+        image
+            .pixels
+            .iter()
+            .any(|pixel| pixel[0] > 1.0 || pixel[1] > 1.0 || pixel[2] > 1.0)
+    }
 }
 
 /// Both images' FLIP features, and whether HDR-FLIP measures them.
@@ -461,9 +561,18 @@ mod tests {
     fn hdr_on_either_side_selects_hdr_flip() {
         let reference = solid(1.0);
         let actual = solid(4.0);
-        let score = score(&reference, &actual, &RouteLimits::ORACLE);
-        assert!(matches!(score.metric, Metric::HdrFlip));
-        assert!(!RouteLimits::ORACLE.accepts(&score), "{score:?}");
+        let result = score(&reference, &actual, &RouteLimits::ORACLE);
+        assert!(matches!(result.metric, Metric::HdrFlip));
+        assert!(!RouteLimits::ORACLE.accepts(&result), "{result:?}");
+
+        let identical_hdr = score(&actual, &actual, &RouteLimits::ORACLE);
+        assert!(matches!(identical_hdr.metric, Metric::HdrFlip));
+        assert_eq!(identical_hdr.flip_mean, 0.0);
+        assert_eq!(identical_hdr.max_local_error, 0.0);
+        assert!(
+            RouteLimits::ORACLE.accepts(&identical_hdr),
+            "{identical_hdr:?}"
+        );
     }
 
     #[test]

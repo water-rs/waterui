@@ -48,6 +48,9 @@ struct Compare {
     /// Record a comparison without treating its score as acceptance.
     #[arg(long)]
     record: bool,
+    /// Skip heatmap generation and PNG output (used by settle polling).
+    #[arg(long)]
+    no_heatmap: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -134,8 +137,16 @@ fn gate(args: Compare, limits: impl Limits) -> Result<ExitCode, Error> {
         ),
         (Some(_), None) => unreachable!("clap requires --scale for limits that judge blocks"),
     };
-    let (score, heatmap) = score::compare(&reference, &actual, limits.shift_radius(), block_px)?;
-    metrics::write_heatmap(&heatmap.rgb, heatmap.width, heatmap.height, &args.heatmap)?;
+    let (score, heatmap) = score::compare_with_heatmap(
+        &reference,
+        &actual,
+        limits.shift_radius(),
+        block_px,
+        !args.no_heatmap,
+    )?;
+    if let Some(heatmap) = heatmap {
+        metrics::write_heatmap(&heatmap.rgb, heatmap.width, heatmap.height, &args.heatmap)?;
+    }
     let within_tolerance = limits.accepts(&score);
     emit(&Comparison {
         platform: args.platform,
@@ -201,5 +212,16 @@ mod tests {
         assert!(Args::try_parse_from(args.iter().copied()).is_err());
         args.extend(["--scale", "3"]);
         assert!(Args::try_parse_from(args.iter().copied()).is_ok());
+    }
+
+    #[test]
+    fn no_heatmap_flag_is_accepted() {
+        let mut args = compare_args();
+        args.push("--no-heatmap");
+        let parsed = Args::try_parse_from(args).unwrap();
+        let Command::Compare(compare) = parsed.command else {
+            panic!("compare subcommand expected");
+        };
+        assert!(compare.no_heatmap);
     }
 }
