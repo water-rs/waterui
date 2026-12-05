@@ -1627,6 +1627,24 @@ enum PendingOrigin {
     None,
 }
 
+fn timestamp_staging_from(
+    device: &wgpu::Device,
+    query_capacity: u32,
+    query_staging: &mut Vec<wgpu::Buffer>,
+) -> wgpu::Buffer {
+    let size = u64::from(query_capacity) * 8;
+    query_staging.retain(|buffer| buffer.size() >= size);
+    query_staging.pop().unwrap_or_else(|| {
+        diag::create(device, "timestamp staging", size);
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("timestamp staging"),
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+    })
+}
+
 /// A frame owns its query range until its samples have been resolved and read.
 /// Resolving is encoded only after the draw completion callback fires: on
 /// newer Apple GPUs an earlier Metal blit resolve can see incomplete end
@@ -5533,7 +5551,7 @@ impl GpuRenderer {
         let instant = frame.time.instant();
         let origin = *self.origin.get_or_insert(instant);
         self.frame_count += 1;
-        self.drain_timestamps();
+        self.drain_timestamps_inner(false);
         self.plane_only.clear();
         let t_prepare = Instant::now();
         let prepared = self.prepare_plane_content(frame)?;
@@ -5570,6 +5588,7 @@ impl GpuRenderer {
         }
         dirty.truncate(full);
         if dirty.is_empty() {
+            self.drain_timestamps();
             diag::set_phase("present");
             return self.present_windows(frame);
         }
@@ -5721,7 +5740,7 @@ impl GpuRenderer {
         let instant = frame.time.instant();
         let origin = *self.origin.get_or_insert(instant);
         self.frame_count += 1;
-        self.drain_timestamps();
+        self.drain_timestamps_inner(false);
         self.filters.poll_preparing(&self.pipeline_cache);
         #[cfg(all(unix, not(target_vendor = "apple")))]
         self.flush_native_releases();
@@ -5761,6 +5780,7 @@ impl GpuRenderer {
         }
         dirty.truncate(full);
         if dirty.is_empty() {
+            self.drain_timestamps();
             if self.filters.has_preparing() {
                 stats.filters_pending = self.count_pending_filters(frame.surfaces);
             }
@@ -8648,9 +8668,10 @@ impl GpuRenderer {
         // the commit's work scales with what changed, not what stays
         // retained (#119).
         let mut touches_len = 0usize;
-        // `plan` also decides whether a paged atlas may release pages
-        // (#211), so only a single-page atlas takes the strict path.
-        let plan_dbg = if self.atlas.pages() == 1 && self.atlas.fits_strict(&rasters) {
+        // `plan` also decides whether a paged atlas may release pages (#211);
+        // pace those shrink probes so steady-state paged frames still take the
+        // strict fast path without scanning retained emissions every frame.
+        let plan_dbg = if !self.atlas.should_check_shrink() && self.atlas.fits_strict(&rasters) {
             self.atlas.begin_commit(&[]);
             "fits"
         } else {
@@ -9188,6 +9209,10 @@ impl GpuRenderer {
                     diag::atlas_cell(&self.device, (0, 0, 0, 0));
                 }
                 Ok(out)
+            }
+            PendingRaster::GlyphOutline { key, outline } => {
+                self.atlas.cache_outline(key, outline);
+                Ok(PendingOrigin::None)
             }
             PendingRaster::Path { key, emit, cells } => {
                 self.atlas
@@ -12401,8 +12426,54 @@ impl GpuRenderer {
                     }
                 }
             }
+            let resolved_ts = if self
+                .pending_queries
+                .front()
+                .is_some_and(|pending| pending.complete.load(Ordering::Acquire) != 0)
+            {
+                let pending = self.pending_queries.pop_front().expect("checked above");
+                let staging = timestamp_staging_from(
+                    &self.device,
+                    self.query_capacity,
+                    &mut self.query_staging,
+                );
+                let buf = self
+                    .query_buffer
+                    .as_ref()
+                    .expect("timing has a resolve buffer");
+                encoder.resolve_query_set(
+                    &pending.query_set,
+                    pending.base..pending.base + pending.count,
+                    buf,
+                    0,
+                );
+                encoder.copy_buffer_to_buffer(buf, 0, &staging, 0, u64::from(pending.count) * 8);
+                Some((pending, staging))
+            } else {
+                None
+            };
             buffers.push(encoder.finish());
             let submission = self.queue.submit(buffers);
+            if let Some((pending, staging)) = resolved_ts {
+                tracing::trace!(
+                    frame = pending.frame.get(),
+                    count = pending.count,
+                    ?submission,
+                    "timestamps resolved inline on frame encoder"
+                );
+                self.pending_timestamps.push_back(PendingTimestamps {
+                    query_set: pending.query_set,
+                    query_base: pending.base,
+                    query_capacity: pending.capacity,
+                    frame: pending.frame,
+                    submission: submission.clone(),
+                    staging,
+                    count: pending.count,
+                    meta: pending.meta,
+                    map_requested: false,
+                    ready: Arc::new(AtomicU8::new(0)),
+                });
+            }
             #[cfg(target_vendor = "apple")]
             if let Some((event, value, releases)) = apple_release_signal {
                 use objc2::runtime::ProtocolObject;
@@ -12770,31 +12841,37 @@ impl GpuRenderer {
     }
 
     fn timestamp_staging(&mut self) -> wgpu::Buffer {
-        let size = u64::from(self.query_capacity) * 8;
-        self.query_staging.retain(|buffer| buffer.size() >= size);
-        self.query_staging.pop().unwrap_or_else(|| {
-            diag::create(&self.device, "timestamp staging", size);
-            self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("timestamp staging"),
-                size,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            })
-        })
+        timestamp_staging_from(&self.device, self.query_capacity, &mut self.query_staging)
     }
 
     /// Reads back every pending frame's resolved timestamps whose copy
     /// has landed, oldest first — submissions complete in order, so the
     /// first unfinished one ends the drain. Never blocks.
     fn drain_timestamps(&mut self) {
+        self.drain_timestamps_inner(true);
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "drains pending query completion and mapped timestamp buffers in one non-blocking pass"
+    )]
+    fn drain_timestamps_inner(&mut self, submit_queries: bool) {
         if !self.pending_queries.is_empty() {
-            // Poll dispatches completion callbacks; it never waits for GPU idle.
-            let _ = self.device.poll(wgpu::PollType::Poll);
-            diag::poll(&self.device, false);
-            while self
+            if self
                 .pending_queries
                 .front()
-                .is_some_and(|pending| pending.complete.load(Ordering::Acquire) != 0)
+                .is_some_and(|pending| pending.complete.load(Ordering::Acquire) == 0)
+            {
+                // Poll dispatches completion callbacks; it never waits for GPU idle.
+                let _ = self.device.poll(wgpu::PollType::Poll);
+                diag::poll(&self.device, false);
+            }
+            let keep = usize::from(!submit_queries);
+            while self.pending_queries.len() > keep
+                && self
+                    .pending_queries
+                    .front()
+                    .is_some_and(|pending| pending.complete.load(Ordering::Acquire) != 0)
             {
                 let pending = self.pending_queries.pop_front().expect("checked above");
                 self.resolve_timestamps(pending);
@@ -12802,17 +12879,21 @@ impl GpuRenderer {
         }
         let period = f64::from(self.queue.get_timestamp_period());
         while let Some(pending) = self.pending_timestamps.front_mut() {
-            pending.request_map();
-            diag::map(
-                &self.device,
-                "timestamp staging",
-                u64::from(pending.count) * 8,
-            );
-            if self.device.poll(wgpu::PollType::Poll).is_err() {
-                break;
+            if !pending.map_requested {
+                pending.request_map();
+                diag::map(
+                    &self.device,
+                    "timestamp staging",
+                    u64::from(pending.count) * 8,
+                );
             }
-            diag::poll(&self.device, false);
-            match pending.ready.load(Ordering::Relaxed) {
+            if pending.ready.load(Ordering::Acquire) == 0 {
+                if self.device.poll(wgpu::PollType::Poll).is_err() {
+                    break;
+                }
+                diag::poll(&self.device, false);
+            }
+            match pending.ready.load(Ordering::Acquire) {
                 // A failed map drops the frame's timing instead of
                 // blocking every later drain.
                 2 => {

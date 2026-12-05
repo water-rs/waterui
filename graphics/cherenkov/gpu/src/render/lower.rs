@@ -6220,9 +6220,11 @@ impl<'a> Lowering<'a> {
                 {
                     continue;
                 }
-                let outline = *outline_index.entry(key.outline_key()).or_insert_with(|| {
+                let outline_key = key.outline_key();
+                let outline = *outline_index.entry(outline_key).or_insert_with(|| {
                     let idx = outlines.len();
                     outlines.push(glyph::GlyphOutlineJob {
+                        key: outline_key,
                         data: &font.data,
                         index: font.index,
                         units_per_em: font.units_per_em,
@@ -6244,6 +6246,7 @@ impl<'a> Lowering<'a> {
             return Ok(());
         }
         let batch = glyph::prepare_glyph_batch(
+            glyphs.atlas,
             &outlines,
             &cells,
             #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
@@ -6280,9 +6283,11 @@ impl<'a> Lowering<'a> {
             {
                 continue;
             }
-            let outline = *outline_index.entry(key.outline_key()).or_insert_with(|| {
+            let outline_key = key.outline_key();
+            let outline = *outline_index.entry(outline_key).or_insert_with(|| {
                 let idx = outlines.len();
                 outlines.push(glyph::GlyphOutlineJob {
+                    key: outline_key,
                     data: &font.data,
                     index: font.index,
                     units_per_em: font.units_per_em,
@@ -6303,6 +6308,7 @@ impl<'a> Lowering<'a> {
             return Ok(());
         }
         let batch = glyph::prepare_glyph_batch(
+            glyphs.atlas,
             &outlines,
             &cells,
             #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
@@ -6316,11 +6322,11 @@ impl<'a> Lowering<'a> {
     /// admitted key in `self.anchor_scratch.pending_glyphs`.
     #[cold]
     #[inline(never)]
-    fn admit_glyph_batch(&mut self, batch: Vec<PendingRaster>) {
-        self.glyphs += u32::try_from(batch.len()).expect("pending glyph count fits u32");
-        self.pending.reserve(batch.len());
-        self.anchor_scratch.pending_glyphs.reserve(batch.len());
-        for raster in batch {
+    fn admit_glyph_batch(&mut self, batch: glyph::PreparedGlyphBatch) {
+        self.glyphs += u32::try_from(batch.cells.len()).expect("pending glyph count fits u32");
+        self.pending.reserve(batch.cells.len() + batch.outlines.len());
+        self.anchor_scratch.pending_glyphs.reserve(batch.cells.len());
+        for raster in batch.cells {
             let PendingRaster::Glyph { key, .. } = &raster else {
                 unreachable!("glyph batch contains only glyph rasters");
             };
@@ -6328,6 +6334,10 @@ impl<'a> Lowering<'a> {
             let idx = u32::try_from(self.pending.len()).expect("pending count fits u32");
             self.pending.push(raster);
             self.anchor_scratch.pending_glyphs.insert(key, idx);
+        }
+        for (key, outline) in batch.outlines {
+            self.pending
+                .push(PendingRaster::GlyphOutline { key, outline });
         }
     }
 
