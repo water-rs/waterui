@@ -80,6 +80,33 @@ fn find<T: cocoa_ui::objc2::DowncastTarget>(
     None
 }
 
+#[cfg(target_os = "ios")]
+fn render_with(
+    view: impl waterui::View,
+    configure: impl FnOnce(&mut waterui_backend_core::Environment),
+) -> waterui_apple::contract::NativeLeaf {
+    let mtm = mtm();
+    let mut env = waterui_apple::native_test_support::render_environment();
+    configure(&mut env);
+    waterui_apple::dispatch::render(waterui::AnyView::new(view), &env, mtm)
+}
+
+#[cfg(target_os = "ios")]
+fn collect_buttons(
+    root: &cocoa_ui::PlatformView,
+    out: &mut Vec<cocoa_ui::Retained<cocoa_ui::uikit::button::CocoaUiButton>>,
+) {
+    use cocoa_ui::objc2::Message;
+    use cocoa_ui::uikit::button::CocoaUiButton;
+
+    for sub in view::subviews(root) {
+        if let Some(button) = sub.downcast_ref::<CocoaUiButton>() {
+            out.push(Message::retain(button));
+        }
+        collect_buttons(&sub, out);
+    }
+}
+
 /// Every `native_app` case: trials that need a running `UIApplication`.
 #[cfg(target_os = "ios")]
 fn trials() -> Vec<libtest_mimic::Trial> {
@@ -92,6 +119,9 @@ fn trials() -> Vec<libtest_mimic::Trial> {
     trials.extend(list_spacing::trials());
     trials.extend(capture_regions::trials());
     trials.extend(text_selection_ios::trials());
+    trials.extend(control_actions::trials());
+    #[cfg(feature = "highlight")]
+    trials.extend(control_actions::code_trials());
     #[cfg(feature = "gpu_surface")]
     trials.extend(capture_scale::trials());
     trials
@@ -2695,5 +2725,581 @@ mod capture_regions {
                 "a capture window has no regions: the host's safe rect is its bounds"
             );
         });
+    }
+}
+
+/// Cases exercising `UIControl::sendActionsForControlEvents:` on `UIKit`, which
+/// routes through `UIApplication.sharedApplication.sendAction(_:to:from:for:)`
+/// and is a no-op outside a live `UIApplication`.
+#[cfg(target_os = "ios")]
+mod control_actions {
+    use core::cell::{Cell, RefCell};
+    use core::future::Future;
+    use core::pin::Pin;
+    use core::task::{Context, Poll, Waker};
+    use std::rc::Rc;
+
+    use cocoa_ui::objc2::rc::autoreleasepool;
+    use cocoa_ui::objc2_ui_kit::{
+        NSObjectUIAccessibility as _, NSObjectUIAccessibilityAction as _, UIButton,
+        UIControlEvents, UINavigationController,
+    };
+    use cocoa_ui::uikit::button::CocoaUiButton;
+    use cocoa_ui::uikit::view_controller::owning_controller;
+    use cocoa_ui::{PlatformView, Retained, view};
+    use nami::{Binding, Signal as _, SignalExt as _, binding};
+    use waterui::accessibility::AccessibilityChildren;
+    use waterui::component::button::button;
+    use waterui::component::toggle::Toggle;
+    use waterui::component::{hstack, text, vstack};
+    use waterui::metadata::anchored_overlay::{AnchoredOverlay, Dismissal};
+    use waterui::navigation::{NavigationLink, NavigationPath, NavigationStack, NavigationView};
+    use waterui::{Dismiss, State, ViewExt as _};
+    use waterui_apple::native_test_support::{drain_main_queue, pump_main_until, render};
+
+    use super::{collect_buttons, mtm, render_with, scene_window};
+
+    pub fn trials() -> Vec<libtest_mimic::Trial> {
+        vec![
+            libtest_mimic::Trial::test(
+                "resolve::mixed_checkbox_renders_mixed_and_activates_to_on",
+                || {
+                    mixed_checkbox_renders_mixed_and_activates_to_on();
+                    Ok(())
+                },
+            ),
+            libtest_mimic::Trial::test(
+                "async_button_pending::disables_button_and_reports_busy_while_in_flight",
+                || {
+                    disables_button_and_reports_busy_while_in_flight();
+                    Ok(())
+                },
+            ),
+            libtest_mimic::Trial::test(
+                "a11y_combine::forwards_single_and_multiple_descendant_actions",
+                || {
+                    forwards_single_and_multiple_descendant_actions();
+                    Ok(())
+                },
+            ),
+            libtest_mimic::Trial::test(
+                "dismiss::navigation_root_has_no_dismiss_and_pushed_pages_pop_on_dismiss",
+                || {
+                    navigation_root_has_no_dismiss_and_pushed_pages_pop_on_dismiss();
+                    Ok(())
+                },
+            ),
+            libtest_mimic::Trial::test(
+                "dismiss::navigation_closure_link_pushed_page_pops_on_dismiss",
+                || {
+                    navigation_closure_link_pushed_page_pops_on_dismiss();
+                    Ok(())
+                },
+            ),
+            libtest_mimic::Trial::test(
+                "dismiss::navigation_root_preserves_enclosing_dismiss_while_pushed_page_pops",
+                || {
+                    navigation_root_preserves_enclosing_dismiss_while_pushed_page_pops();
+                    Ok(())
+                },
+            ),
+            libtest_mimic::Trial::test(
+                "dismiss::anchored_overlay_dismiss_closes_overlay_and_shadows_pushed_page",
+                || {
+                    anchored_overlay_dismiss_closes_overlay_and_shadows_pushed_page();
+                    Ok(())
+                },
+            ),
+        ]
+    }
+
+    #[cfg(feature = "highlight")]
+    pub fn code_trials() -> Vec<libtest_mimic::Trial> {
+        vec![libtest_mimic::Trial::test(
+            "code::native_copy_button_invokes_on_copied",
+            || {
+                native_copy_button_invokes_on_copied();
+                Ok(())
+            },
+        )]
+    }
+
+    fn mixed_checkbox_renders_mixed_and_activates_to_on() {
+        let items = Binding::container([true, false, false]);
+        let all = Binding::mapping(
+            &items,
+            |list| list.iter().all(|&done| done),
+            |source, on| source.set([on, on, on]),
+        );
+        let some_but_not_all = items
+            .map(|list| list.iter().any(|&done| done) && !list.iter().all(|&done| done))
+            .computed();
+
+        let leaf = render(
+            Toggle::new("Select all", &all)
+                .checkbox()
+                .mixed(some_but_not_all.clone()),
+        );
+        let subviews = view::subviews(leaf.view());
+        assert_eq!(subviews.len(), 2, "checkbox row holds label and control");
+        let mtm = mtm();
+        let button = subviews[1]
+            .downcast_ref::<UIButton>()
+            .expect("UIKit checkbox control is a UIButton");
+        assert!(!button.isSelected(), "mixed checkbox is not selected");
+        assert_eq!(
+            button.accessibilityValue(mtm).map(|v| v.to_string()),
+            Some("Mixed".to_owned()),
+            "mixed checkbox announces accessibilityValue Mixed"
+        );
+
+        button.sendActionsForControlEvents(UIControlEvents::PrimaryActionTriggered);
+        assert!(
+            all.snapshot(),
+            "tapping a mixed checkbox must resolve binding to true"
+        );
+        assert!(!some_but_not_all.snapshot());
+        assert!(button.isSelected());
+        assert_eq!(button.accessibilityValue(mtm), None);
+
+        items.set([false, true, false]);
+        assert!(!button.isSelected());
+        assert_eq!(
+            button.accessibilityValue(mtm).map(|v| v.to_string()),
+            Some("Mixed".to_owned())
+        );
+    }
+
+    struct Gate {
+        ready: Cell<bool>,
+        waker: RefCell<Option<Waker>>,
+    }
+
+    impl Gate {
+        fn new() -> Rc<Self> {
+            Rc::new(Self {
+                ready: Cell::new(false),
+                waker: RefCell::new(None),
+            })
+        }
+
+        fn complete(&self) {
+            self.ready.set(true);
+            if let Some(waker) = self.waker.borrow_mut().take() {
+                waker.wake();
+            }
+        }
+    }
+
+    struct Wait(Rc<Gate>);
+
+    impl Future for Wait {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            if self.0.ready.get() {
+                Poll::Ready(())
+            } else {
+                *self.0.waker.borrow_mut() = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+
+    fn disables_button_and_reports_busy_while_in_flight() {
+        let saving = binding(false);
+        let calls = Rc::new(Cell::new(0u32));
+        let gate = Gate::new();
+
+        let calls_action = Rc::clone(&calls);
+        let gate_action = Rc::clone(&gate);
+        let leaf = render(
+            button("Save")
+                .action_async(move || {
+                    calls_action.set(calls_action.get() + 1);
+                    let g = Rc::clone(&gate_action);
+                    async move {
+                        Wait(g).await;
+                    }
+                })
+                .pending(&saving),
+        );
+        let mut buttons = Vec::new();
+        collect_buttons(leaf.view(), &mut buttons);
+        let native_button = buttons
+            .into_iter()
+            .next()
+            .expect("button leaf must mount a native button");
+
+        let mtm = mtm();
+        assert!(native_button.isEnabled());
+        assert_eq!(native_button.accessibilityHint(mtm), None);
+
+        native_button.sendActionsForControlEvents(UIControlEvents::TouchUpInside);
+        native_button.sendActionsForControlEvents(UIControlEvents::TouchUpInside);
+        assert!(
+            drain_main_queue(mtm),
+            "main queue must drain pending state watchers"
+        );
+        assert_eq!(calls.get(), 1, "rapid double-tap must run once");
+        assert!(saving.snapshot());
+
+        assert!(
+            !native_button.isEnabled(),
+            "UIKit button must disable while async action is pending"
+        );
+        assert_eq!(
+            native_button.accessibilityHint(mtm).map(|s| s.to_string()),
+            Some(String::from("Busy")),
+            "UIKit button must report Busy hint while pending"
+        );
+
+        gate.complete();
+        assert!(
+            drain_main_queue(mtm),
+            "main queue must drain completion and watcher updates"
+        );
+        assert!(!saving.snapshot());
+        assert!(native_button.isEnabled());
+        assert_eq!(native_button.accessibilityHint(mtm), None);
+    }
+
+    #[cfg(feature = "highlight")]
+    fn native_copy_button_invokes_on_copied() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use waterui::graphics::color::WorkingColor;
+        use waterui::widget::code::code;
+
+        let copied = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&copied);
+        let leaf = render_with(
+            code("rust", "let x = 1;").on_copied(move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }),
+            |env| {
+                waterui::theme::install_color_signal::<waterui::theme::color::Border>(
+                    env,
+                    binding(WorkingColor::BLACK).computed(),
+                );
+            },
+        );
+        let mut buttons = Vec::new();
+        collect_buttons(leaf.view(), &mut buttons);
+        let button = buttons
+            .into_iter()
+            .next()
+            .expect("code block must mount a native Copy button");
+        button.sendActionsForControlEvents(UIControlEvents::TouchUpInside);
+        assert_eq!(
+            copied.load(Ordering::SeqCst),
+            1,
+            "activating native Copy button must invoke OnCopied"
+        );
+    }
+
+    fn forwards_single_and_multiple_descendant_actions() {
+        let single_pressed = Rc::new(Cell::new(0u32));
+        let single_leaf = render({
+            let single_pressed = Rc::clone(&single_pressed);
+            hstack((
+                text("Notifications"),
+                button("Enable").action(move || single_pressed.set(single_pressed.get() + 1)),
+            ))
+            .a11y_children(AccessibilityChildren::Combine)
+        });
+
+        let replied = Rc::new(Cell::new(0u32));
+        let archived = Rc::new(Cell::new(0u32));
+        let multi_leaf = render({
+            let replied = Rc::clone(&replied);
+            let archived = Rc::clone(&archived);
+            hstack((
+                text("Alice"),
+                button("Reply").action(move || replied.set(replied.get() + 1)),
+                button("Archive").action(move || archived.set(archived.get() + 1)),
+            ))
+            .a11y_children(AccessibilityChildren::Combine)
+        });
+
+        let mtm = mtm();
+        let single_view = single_leaf.view();
+        assert_eq!(
+            single_view.accessibilityLabel(mtm).map(|s| s.to_string()),
+            Some(String::from("Notifications, Enable"))
+        );
+        assert!(single_view.accessibilityActivate(mtm));
+        assert_eq!(single_pressed.get(), 1);
+
+        let multi_view = multi_leaf.view();
+        assert_eq!(
+            multi_view.accessibilityLabel(mtm).map(|s| s.to_string()),
+            Some(String::from("Alice, Reply, Archive"))
+        );
+        let actions = multi_view
+            .accessibilityCustomActions(mtm)
+            .expect("multi-button combined host must expose custom actions");
+        let names: Vec<String> = actions.iter().map(|a| a.name().to_string()).collect();
+        assert_eq!(names, vec![String::from("Reply"), String::from("Archive")]);
+        for action in &actions {
+            // SAFETY: `actionHandler` returns the action's handler block pointer.
+            let handler = unsafe { action.actionHandler() };
+            assert!(
+                !handler.is_null(),
+                "custom action must carry a handler block"
+            );
+            // SAFETY: `handler` is a valid non-null block owned by `action`.
+            let result = unsafe { (*handler).call((core::ptr::NonNull::from(&*action),)) };
+            assert!(result.as_bool());
+        }
+        assert_eq!(replied.get(), 1);
+        assert_eq!(archived.get(), 1);
+    }
+
+    fn click_button(button: &CocoaUiButton) {
+        button.sendActionsForControlEvents(UIControlEvents::TouchUpInside);
+    }
+
+    fn find_nav_controller(root: &PlatformView) -> Retained<UINavigationController> {
+        fn search(view: &PlatformView) -> Option<Retained<UINavigationController>> {
+            if let Some(controller) = owning_controller(view) {
+                if let Ok(nav) = controller.clone().downcast() {
+                    return Some(nav);
+                }
+                if let Some(nav) = controller.navigationController() {
+                    return Some(nav);
+                }
+            }
+            view::subviews(view)
+                .into_iter()
+                .find_map(|sub| search(&sub))
+        }
+
+        search(root).expect("NavigationStack mounts a UINavigationController")
+    }
+
+    fn navigation_root_has_no_dismiss_and_pushed_pages_pop_on_dismiss() {
+        let root_had_dismiss = Rc::new(Cell::new(None::<bool>));
+        let root_probe = Rc::clone(&root_had_dismiss);
+        let path = NavigationPath::<i32>::new();
+        let stack_path = path.clone();
+
+        let rendered = render(
+            NavigationStack::with_path(
+                stack_path,
+                NavigationView::new(
+                    "Root",
+                    button("Probe Root").action(move |dismiss: Option<Dismiss>| {
+                        root_probe.set(Some(dismiss.is_some()));
+                    }),
+                ),
+            )
+            .destination(|_route: i32| {
+                NavigationView::new(
+                    "Detail",
+                    button("Dismiss Detail").action(|dismiss: Dismiss| dismiss.dismiss()),
+                )
+            }),
+        );
+
+        let mut root_buttons = Vec::new();
+        collect_buttons(rendered.view(), &mut root_buttons);
+        assert_eq!(root_buttons.len(), 1);
+        click_button(&root_buttons[0]);
+        assert_eq!(
+            root_had_dismiss.get(),
+            Some(false),
+            "root NavigationStack page must not receive a stack Dismiss"
+        );
+
+        autoreleasepool(|_| path.push(1));
+
+        let nav = find_nav_controller(rendered.view());
+        assert!(
+            pump_main_until(2.0, || nav.viewControllers().count() == 2),
+            "pushing onto NavigationPath must push a UIViewController"
+        );
+        let top = nav.topViewController().expect("top pushed controller");
+        let top_view = top.view().expect("pushed controller view");
+        let mut buttons = Vec::new();
+        collect_buttons(&top_view, &mut buttons);
+        assert_eq!(buttons.len(), 1);
+        let detail_button = buttons.into_iter().next().unwrap();
+
+        autoreleasepool(|_| click_button(&detail_button));
+        assert!(
+            pump_main_until(2.0, || path.is_empty()),
+            "Dismiss on path-pushed page must pop NavigationPath"
+        );
+        assert!(
+            pump_main_until(2.0, || nav.viewControllers().count() == 1),
+            "iOS UINavigationController must return to root controller"
+        );
+    }
+
+    fn navigation_closure_link_pushed_page_pops_on_dismiss() {
+        let rendered = render(NavigationStack::new(NavigationView::new(
+            "Root",
+            NavigationLink::new("Push Closure Page", || {
+                NavigationView::new(
+                    "Closure Page",
+                    button("Dismiss Closure Page").action(|dismiss: Dismiss| dismiss.dismiss()),
+                )
+            }),
+        )));
+
+        let mut root_buttons = Vec::new();
+        collect_buttons(rendered.view(), &mut root_buttons);
+        assert_eq!(root_buttons.len(), 1);
+        autoreleasepool(|_| click_button(&root_buttons[0]));
+
+        let nav = find_nav_controller(rendered.view());
+        assert!(
+            pump_main_until(2.0, || nav.viewControllers().count() == 2),
+            "NavigationLink must push closure controller"
+        );
+        let top_view = nav
+            .topViewController()
+            .and_then(|c| c.view())
+            .expect("top controller view");
+        let mut detail_buttons = Vec::new();
+        collect_buttons(&top_view, &mut detail_buttons);
+        assert_eq!(detail_buttons.len(), 1);
+        autoreleasepool(|_| click_button(&detail_buttons[0]));
+        assert!(
+            pump_main_until(2.0, || nav.viewControllers().count() == 1),
+            "Dismiss on closure-pushed page must pop back to root"
+        );
+    }
+
+    fn navigation_root_preserves_enclosing_dismiss_while_pushed_page_pops() {
+        let outer_dismissed = Rc::new(Cell::new(0usize));
+        let outer_counter = Rc::clone(&outer_dismissed);
+        let path = NavigationPath::from(vec![1_i32]);
+        let stack_path = path.clone();
+
+        let rendered = render_with(
+            NavigationStack::with_path(
+                stack_path,
+                NavigationView::new(
+                    "Root",
+                    button("Dismiss Outer").action(|dismiss: Dismiss| dismiss.dismiss()),
+                ),
+            )
+            .destination(|_route: i32| {
+                NavigationView::new(
+                    "Detail",
+                    button("Pop Pushed").action(|dismiss: Dismiss| dismiss.dismiss()),
+                )
+            }),
+            |env| {
+                env.insert(State(Dismiss::new(move || {
+                    outer_counter.set(outer_counter.get() + 1);
+                })));
+            },
+        );
+
+        let nav = find_nav_controller(rendered.view());
+        let controllers = nav.viewControllers();
+        assert_eq!(controllers.count(), 2);
+        let top_view = controllers
+            .objectAtIndex(1)
+            .view()
+            .expect("pushed controller view");
+        let mut pushed_buttons = Vec::new();
+        collect_buttons(&top_view, &mut pushed_buttons);
+        assert_eq!(pushed_buttons.len(), 1);
+        autoreleasepool(|_| click_button(&pushed_buttons[0]));
+        assert!(
+            pump_main_until(2.0, || path.is_empty()
+                && nav.viewControllers().count() == 1),
+            "Dismiss on pushed page must pop without invoking outer Dismiss"
+        );
+        assert_eq!(outer_dismissed.get(), 0);
+
+        let root_view = nav
+            .viewControllers()
+            .objectAtIndex(0)
+            .view()
+            .expect("root controller view");
+        let mut root_buttons = Vec::new();
+        collect_buttons(&root_view, &mut root_buttons);
+        assert_eq!(root_buttons.len(), 1);
+        autoreleasepool(|_| click_button(&root_buttons[0]));
+        assert_eq!(
+            outer_dismissed.get(),
+            1,
+            "Dismiss on root page must invoke enclosing Dismiss"
+        );
+    }
+
+    fn anchored_overlay_dismiss_closes_overlay_and_shadows_pushed_page() {
+        let overlay_open = binding(true);
+        let overlay_for_view = overlay_open.clone();
+        let path = NavigationPath::from(vec![1_i32]);
+        let stack_path = path.clone();
+
+        let rendered = render(
+            NavigationStack::with_path(stack_path, NavigationView::new("Root", text("Root")))
+                .destination(move |_| {
+                    let overlay_open = overlay_for_view.clone();
+                    NavigationView::new(
+                        "Detail",
+                        vstack((
+                            button("Pop Page").action(|dismiss: Dismiss| dismiss.dismiss()),
+                            text("Anchor").anchored_overlay(
+                                AnchoredOverlay::new(&overlay_open, || {
+                                    button("Close Overlay")
+                                        .action(|dismiss: Dismiss| dismiss.dismiss())
+                                })
+                                .dismissal(Dismissal::Manual),
+                            ),
+                        )),
+                    )
+                }),
+        );
+
+        let window = scene_window(mtm(), rendered.view());
+        let window_view: &PlatformView = &window;
+        let find_overlay_button = || {
+            view::subviews(window_view).into_iter().find_map(|sub| {
+                if std::ptr::eq(&raw const *sub, std::ptr::from_ref(rendered.view())) {
+                    return None;
+                }
+                let mut buttons = Vec::new();
+                collect_buttons(&sub, &mut buttons);
+                buttons.into_iter().next()
+            })
+        };
+        assert!(
+            pump_main_until(2.0, || autoreleasepool(|_| find_overlay_button().is_some())),
+            "AnchoredOverlay must present its button in passthrough host"
+        );
+        let overlay_btn = autoreleasepool(|_| find_overlay_button().unwrap());
+        autoreleasepool(|_| click_button(&overlay_btn));
+        assert!(
+            pump_main_until(2.0, || !overlay_open.snapshot()),
+            "Dismiss inside AnchoredOverlay must close it"
+        );
+        assert_eq!(
+            path.len(),
+            1,
+            "closing AnchoredOverlay must not pop enclosing NavigationStack page"
+        );
+
+        let nav = find_nav_controller(rendered.view());
+        let top_view = nav
+            .topViewController()
+            .and_then(|c| c.view())
+            .expect("pushed controller view");
+        let mut pushed_buttons = Vec::new();
+        collect_buttons(&top_view, &mut pushed_buttons);
+        assert_eq!(pushed_buttons.len(), 1);
+        autoreleasepool(|_| click_button(&pushed_buttons[0]));
+        assert!(
+            pump_main_until(2.0, || path.is_empty()),
+            "Dismiss on pushed page must pop the stack after overlay closes"
+        );
+        drop(window);
     }
 }
