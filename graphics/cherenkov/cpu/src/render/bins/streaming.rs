@@ -57,8 +57,27 @@ impl FrameIndex {
         None
     }
 
-    pub const fn rebuild(&mut self, _items: &[Item], height: usize) {
+    pub const fn rebuild(&mut self, _items: &[Item], _width: usize, height: usize) {
         self.height = height;
+    }
+
+    pub fn band_is_empty(&self, band: usize, items: &[Item]) -> bool {
+        self.items(band, items).next().is_none()
+    }
+
+    #[expect(clippy::unused_self, reason = "same interface as the indexed strategy")]
+    pub const fn frame_work(&self) -> Option<usize> {
+        None
+    }
+
+    #[expect(clippy::unused_self, reason = "same interface as the indexed strategy")]
+    pub const fn band_x_bounds(&self, _band: usize, w: usize) -> (usize, usize) {
+        (0, w)
+    }
+
+    #[expect(clippy::unused_self, reason = "same interface as the indexed strategy")]
+    pub const fn band_is_direct_f16(&self, _band: usize) -> bool {
+        false
     }
 
     pub fn items<'a>(&self, band: usize, items: &'a [Item]) -> Selection<'a> {

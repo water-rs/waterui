@@ -1,12 +1,11 @@
 //! The glyph mask cache and mask rasterization.
 
-use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
 use cherenkov::GlyphRun;
 use cherenkov::kurbo::{Affine, PathEl, Point, Vec2};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHasher};
 use skrifa::MetadataProvider;
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::raw::TableProvider;
@@ -55,6 +54,27 @@ pub struct GlyphMask {
 
 /// A resolved glyph mask awaiting the band pass.
 pub type GlyphSlot = Arc<OnceLock<Arc<GlyphMask>>>;
+
+/// Reference to a glyph mask: resolved directly on cache hit without
+/// `OnceLock` allocation, or populated asynchronously during `resolve_glyphs`.
+#[derive(Clone, Debug)]
+pub enum GlyphMaskRef {
+    /// Already present in [`GlyphCache`] during lowering.
+    Ready(Arc<GlyphMask>),
+    /// Miss queued for parallel rasterization before the band pass.
+    Pending(GlyphSlot),
+}
+
+impl GlyphMaskRef {
+    /// Returns the resolved mask if available.
+    #[inline]
+    pub fn get(&self) -> Option<&Arc<GlyphMask>> {
+        match self {
+            Self::Ready(mask) => Some(mask),
+            Self::Pending(slot) => slot.get(),
+        }
+    }
+}
 
 /// The glyph mask cache: keyed masks plus byte accounting against the
 /// CPU budget.
@@ -270,29 +290,89 @@ pub fn ink_bounds(
     Ok(device.map(|device| transform.inverse().transform_rect_bbox(device)))
 }
 
-/// The cache key for a glyph at a quantized device position — the same
-/// key the GPU slice computes.
+/// Quantizes a device-space glyph origin `(x, y)` onto the 1/4-pixel subpixel
+/// grid, matching industry subpixel glyph strike granularity (≤ 1/8 px shift).
+/// Returns `((ix, iy), (fx, fy))` with integer `(ix, iy)` and
+/// `fx, fy ∈ {0.0, 0.25, 0.5, 0.75}`.
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "quantized subpixel fractions are exact quarter-pixel values in [0, 0.75]"
+)]
+pub fn quantize_position(x: f64, y: f64) -> ((f64, f64), (f32, f32)) {
+    const BINS: f64 = 4.0;
+    const INV_BINS: f64 = 0.25;
+    let qx = x.mul_add(BINS, 0.5).floor();
+    let qy = y.mul_add(BINS, 0.5).floor();
+    let ix = (qx * INV_BINS).floor();
+    let iy = (qy * INV_BINS).floor();
+    let fx = (ix.mul_add(-BINS, qx) * INV_BINS) as f32;
+    let fy = (iy.mul_add(-BINS, qy) * INV_BINS) as f32;
+    ((ix, iy), (fx, fy))
+}
+
+/// Canonicalizes a glyph run's `(size, transform)` into a cache key's
+/// `(size_bits, matrix)` pair. Pure positive uniform scale folds into
+/// `size_bits` at 1/64th-pixel strike granularity with an identity 2×2.
+#[inline]
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "size is a small non-negative value"
+    reason = "effective font size in 1/64 px fits u32"
 )]
-pub fn glyph_key(run: &GlyphRun, glyph: u32, subpixel: (f32, f32), transform: Affine) -> GlyphKey {
-    let mut hasher = DefaultHasher::new();
-    run.coords.hash(&mut hasher);
+pub fn canonical_glyph_scale(size: f32, transform: Affine) -> (u32, [u32; 4], Option<f64>) {
     let [a, b, c, d, ..] = transform.as_coeffs();
-    GlyphKey {
-        font: run.font.raw(),
-        glyph,
-        size_bits: (run.size * 64.0).round() as u32,
-        subpixel: u64::from(subpixel.0.to_bits()) | (u64::from(subpixel.1.to_bits()) << 32),
-        matrix: [
+    if a.to_bits() == d.to_bits() && b == 0.0 && c == 0.0 && a > 0.0 && a.is_finite() {
+        let scaled = (f64::from(size) * a * 64.0).round();
+        if scaled >= 0.0 && scaled <= f64::from(u32::MAX) {
+            let size_bits = scaled as u32;
+            return (
+                size_bits,
+                [1.0f32.to_bits(), 0, 0, 1.0f32.to_bits()],
+                Some(f64::from(size_bits) / 64.0),
+            );
+        }
+    }
+    (
+        (size * 64.0).round() as u32,
+        [
             (a as f32).to_bits(),
             (b as f32).to_bits(),
             (c as f32).to_bits(),
             (d as f32).to_bits(),
         ],
-        coords_hash: hasher.finish(),
+        None,
+    )
+}
+
+impl GlyphKey {
+    /// Change just the glyph and quantized subpixel position; run identity stays exact.
+    #[inline]
+    pub const fn at(mut self, glyph: u32, subpixel: (f32, f32)) -> Self {
+        self.glyph = glyph;
+        self.subpixel = (subpixel.0.to_bits() as u64) | ((subpixel.1.to_bits() as u64) << 32);
+        self
+    }
+}
+
+/// The cache key for a glyph at a quantized device position — matching
+/// the GPU slice's canonical scale and subpixel key.
+pub fn glyph_key(run: &GlyphRun, glyph: u32, subpixel: (f32, f32), transform: Affine) -> GlyphKey {
+    let coords_hash = if run.coords.is_empty() {
+        0
+    } else {
+        let mut hasher = FxHasher::default();
+        run.coords.hash(&mut hasher);
+        hasher.finish()
+    };
+    let (size_bits, matrix, _) = canonical_glyph_scale(run.size, transform);
+    GlyphKey {
+        font: run.font.raw(),
+        glyph,
+        size_bits,
+        subpixel: u64::from(subpixel.0.to_bits()) | (u64::from(subpixel.1.to_bits()) << 32),
+        matrix,
+        coords_hash,
     }
 }
 
@@ -523,17 +603,27 @@ pub fn rasterize_mask_with_scratch(
         return empty();
     }
     // Font units to device pixels: y flips, scale is size per em, then
-    // the run's transform's linear part.
-    let scale = f64::from(req.size) / f64::from(upem);
-    let [a, b, c, d] = req.matrix;
-    let m = Affine::new([
-        f64::from(a),
-        f64::from(b),
-        f64::from(c),
-        f64::from(d),
-        0.0,
-        0.0,
-    ]) * Affine::scale_non_uniform(scale, -scale);
+    // the run's transform's linear part — matching `canonical_glyph_scale`.
+    let upem_f64 = f64::from(upem);
+    let (scale, m) = req.effective_size.map_or_else(
+        || {
+            let s = f64::from(req.size) / upem_f64;
+            let [a, b, c, d] = req.matrix;
+            let m = Affine::new([
+                f64::from(a),
+                f64::from(b),
+                f64::from(c),
+                f64::from(d),
+                0.0,
+                0.0,
+            ]) * Affine::scale_non_uniform(s, -s);
+            (s, m)
+        },
+        |effective_size| {
+            let s = effective_size / upem_f64;
+            (s, Affine::scale_non_uniform(s, -s))
+        },
+    );
     let (fx, fy) = req.subpixel;
     let offset = Vec2::new(f64::from(fx), f64::from(fy));
     scratch.edges.clear();

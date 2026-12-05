@@ -1,9 +1,14 @@
 //! Incremental winding compilation, independent of pixel rows and placement.
 //!
-//! An indexed treap carries winding sums and visibility. Adjacent pairs own
-//! one indexed crossing event each; endpoint and crossing batches update only
-//! changed prefixes. The output references original lines, never rounded x
-//! intersections, and coalesces intervals until their visibility changes.
+//! A cache-resident sorted active edge list carries winding sums and visibility.
+//! Adaptive `f64`-filtered exact `i128` predicates resolve almost all ordering
+//! and crossing checks in a few floating-point instructions while falling back
+//! to exact `i128` arithmetic whenever values lie within the error bound.
+//! Adjacent pairs own one indexed crossing event each; crossings update only
+//! the swapped pair in O(1), and endpoint batches refresh only the touched
+//! prefix until incoming winding matches. The output references original lines,
+//! never rounded x intersections, and coalesces intervals until their
+//! visibility changes.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
@@ -28,24 +33,71 @@ struct Line {
     y: i64,
     dx: i64,
     dy: i64,
+    x_f64: f64,
+    y_f64: f64,
+    slope: f64,
+}
+
+/// Binary GCD (Stein's algorithm) on non-negative integers, avoiding integer
+/// division instructions.
+#[inline]
+const fn binary_gcd(mut u: u64, mut v: u64) -> u64 {
+    if u == 0 {
+        return v;
+    }
+    if v == 0 {
+        return u;
+    }
+    let shift = (u | v).trailing_zeros();
+    u >>= u.trailing_zeros();
+    loop {
+        v >>= v.trailing_zeros();
+        if u > v {
+            std::mem::swap(&mut u, &mut v);
+        }
+        v -= u;
+        if v == 0 {
+            return u << shift;
+        }
+    }
 }
 
 impl Line {
-    const fn of(e: IntegerEdge) -> (Self, i32) {
+    #[inline]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "f64 values serve only as a conservative filter ahead of exact i128 predicates"
+    )]
+    fn of(e: IntegerEdge) -> (Self, i32) {
         let (x, y, dx, dy, sign) = if e.y0 < e.y1 {
             (e.x0, e.y0, e.x1 - e.x0, e.y1 - e.y0, 1)
         } else {
             (e.x1, e.y1, e.x0 - e.x1, e.y0 - e.y1, -1)
         };
-        (Self { x, y, dx, dy }, sign)
+        let x_f64 = x as f64;
+        let y_f64 = y as f64;
+        let slope = dx as f64 / dy as f64;
+        (
+            Self {
+                x,
+                y,
+                dx,
+                dy,
+                x_f64,
+                y_f64,
+                slope,
+            },
+            sign,
+        )
     }
 
+    #[inline]
     fn key(self) -> (i64, i64, i128) {
-        let (mut a, mut b) = (self.dx.abs(), self.dy);
-        while b != 0 {
-            (a, b) = (b, a % b);
+        if self.dx == 0 {
+            return (0, 1, i128::from(self.x));
         }
-        let (dx, dy) = (self.dx / a, self.dy / a);
+        let g = binary_gcd(self.dx.unsigned_abs(), self.dy.unsigned_abs()).cast_signed();
+        let (dx, dy) = (self.dx / g, self.dy / g);
         (
             dx,
             dy,
@@ -53,8 +105,10 @@ impl Line {
         )
     }
 
-    /// Order immediately before y+1, including every crossing floored to y.
-    fn compare(self, other: Self, y: i64) -> Ordering {
+    /// Exact `i128` order immediately before `y + 1`.
+    #[cold]
+    #[inline(never)]
+    fn compare_exact(self, other: Self, y: i64) -> Ordering {
         let (ad, bd) = (i128::from(self.dy), i128::from(other.dy));
         let (ax, bx) = (i128::from(self.dx), i128::from(other.dx));
         let distance = i128::from(self.x - other.x) * ad * bd
@@ -63,14 +117,30 @@ impl Line {
         distance.cmp(&0).then_with(|| (bx * ad).cmp(&(ax * bd)))
     }
 
-    /// Exact floored crossing ordinate of `self` (left) and `other` (right) if
-    /// it falls in `[y, y_limit)`. Avoids `i128::div_euclid` whenever the
-    /// crossing lies outside `[y, y_limit)`.
+    /// Order immediately before y+1, including every crossing floored to y.
     #[inline]
-    fn crossing_in_range(self, other: Self, y: i64, y_limit: i64) -> Option<i64> {
-        if y >= y_limit {
-            return None;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "f64 filter falls back to exact i128 whenever within conservative tolerance"
+    )]
+    fn compare(self, other: Self, y: i64) -> Ordering {
+        let y1 = (y + 1) as f64;
+        let xa = (y1 - self.y_f64).mul_add(self.slope, self.x_f64);
+        let xb = (y1 - other.y_f64).mul_add(other.slope, other.x_f64);
+        let diff = xa - xb;
+        let tol = (xa.abs() + xb.abs() + self.x_f64.abs() + other.x_f64.abs() + 1.0) * 1e-11;
+        if diff < -tol {
+            return Ordering::Less;
         }
+        if diff > tol {
+            return Ordering::Greater;
+        }
+        self.compare_exact(other, y)
+    }
+
+    /// Exact `i128` crossing ordinate in `[y, y_limit)`.
+    #[inline]
+    fn crossing_in_range_exact(self, other: Self, y: i64, y_limit: i64) -> Option<i64> {
         let (ad, bd) = (i128::from(self.dy), i128::from(other.dy));
         let (ax, bx) = (i128::from(self.dx), i128::from(other.dx));
         let denominator = ax * bd - bx * ad;
@@ -79,17 +149,46 @@ impl Line {
         }
         let numerator = i128::from(other.x - self.x) * ad * bd + i128::from(self.y) * ax * bd
             - i128::from(other.y) * bx * ad;
-        // floor(numerator / denominator) in [y, y_limit) iff numerator in
-        // [y * denominator, y_limit * denominator) for denominator > 0.
         if numerator < i128::from(y) * denominator || numerator >= i128::from(y_limit) * denominator
         {
             return None;
         }
         Some(i64::try_from(numerator.div_euclid(denominator)).expect("crossing ordinate fits i64"))
     }
+
+    /// Exact floored crossing ordinate of `self` (left) and `other` (right) if
+    /// it falls in `[y, y_limit)`. Uses a conservative `f64` filter to reject
+    /// diverging or non-meeting pairs without `i128` arithmetic.
+    #[inline]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "f64 filter falls back to exact i128 whenever within conservative tolerance"
+    )]
+    fn crossing_in_range(self, other: Self, y: i64, y_limit: i64) -> Option<i64> {
+        if y >= y_limit {
+            return None;
+        }
+        let dslope = self.slope - other.slope;
+        let slope_tol = (self.slope.abs() + other.slope.abs() + 1.0) * 1e-11;
+        if dslope < -slope_tol {
+            return None;
+        }
+        if dslope > slope_tol {
+            let yl = y_limit as f64;
+            let left_lim = (yl - self.y_f64).mul_add(self.slope, self.x_f64);
+            let right_lim = (yl - other.y_f64).mul_add(other.slope, other.x_f64);
+            let lim_tol =
+                (left_lim.abs() + right_lim.abs() + self.x_f64.abs() + other.x_f64.abs() + 1.0)
+                    * 1e-11;
+            if left_lim + lim_tol < right_lim {
+                return None;
+            }
+        }
+        self.crossing_in_range_exact(other, y, y_limit)
+    }
 }
 
-/// A normalized boundary waiting for its top endpoint. Treap state exists
+/// A normalized boundary waiting for its top endpoint. Active state exists
 /// only while the boundary intersects the current sweep ordinate.
 #[derive(Clone, Copy)]
 struct Pending {
@@ -105,19 +204,9 @@ struct Node {
     source: usize,
     bottom: i64,
     weight: i32,
-    left: usize,
-    right: usize,
-    parent: usize,
-    previous: usize,
-    next: usize,
-    priority: u64,
-    count: usize,
-    sum: i32,
-    min: i32,
-    max: i32,
-    visible: usize,
+    pos: usize,
     incoming: i32,
-    dirty: bool,
+    after: i32,
     sign: i32,
     opened: i64,
 }
@@ -138,10 +227,14 @@ impl Events {
         self.keys.clear();
     }
 
+    #[inline]
     fn less(&self, a: usize, b: usize) -> bool {
-        (self.keys[self.heap[a]], self.heap[a]) < (self.keys[self.heap[b]], self.heap[b])
+        let ia = self.heap[a];
+        let ib = self.heap[b];
+        (self.keys[ia], ia) < (self.keys[ib], ib)
     }
 
+    #[inline]
     fn swap(&mut self, a: usize, b: usize) {
         self.heap.swap(a, b);
         self.slots[self.heap[a]] = a;
@@ -172,6 +265,7 @@ impl Events {
         }
     }
 
+    #[inline]
     fn set(&mut self, node: usize, key: Option<i64>) {
         let at = self.slots[node];
         if let Some(key) = key {
@@ -194,6 +288,7 @@ impl Events {
         }
     }
 
+    #[inline]
     fn first(&self) -> Option<(i64, usize)> {
         self.heap.first().map(|&i| (self.keys[i], i))
     }
@@ -203,13 +298,19 @@ impl Events {
 pub struct Sweep {
     nodes: Vec<Node>,
     free: usize,
+    active: Vec<usize>,
     pending: Vec<Pending>,
-    lines: Vec<((i64, i64, i128), usize)>,
+    /// Compact `(slope_bits, buf_idx)` entries for slope-bucketed coincidence detection.
+    lines: Vec<(u64, u32)>,
+    /// Precomputed `(Line, sign, source)` indexed by `buf_idx`.
+    line_buf: Vec<(Line, i32, usize)>,
+    /// Fallback exact canonical keys used only for parallel/coincident buckets.
+    exact_lines: Vec<((i64, i64, i128), usize)>,
     coincident: Vec<(i64, i32, usize)>,
     live: BinaryHeap<Reverse<(i64, usize)>>,
-    endpoints: Vec<(i64, bool, usize)>,
+    /// Packed `(y, (is_top << 31) | pending_idx)` — bottoms (`bit 31 = 0`) sort before tops (`bit 31 = 1`).
+    endpoints: Vec<(i64, u32)>,
     events: Events,
-    root: usize,
     pub output: Vec<Visible>,
 }
 
@@ -230,18 +331,23 @@ impl Sweep {
             })
             .collect()
     }
+
     pub fn heap_bytes(&self) -> usize {
         self.nodes.capacity() * size_of::<Node>()
+            + self.active.capacity() * size_of::<usize>()
             + self.pending.capacity() * size_of::<Pending>()
-            + self.lines.capacity() * size_of::<((i64, i64, i128), usize)>()
+            + self.lines.capacity() * size_of::<(u64, u32)>()
+            + self.line_buf.capacity() * size_of::<(Line, i32, usize)>()
+            + self.exact_lines.capacity() * size_of::<((i64, i64, i128), usize)>()
             + self.coincident.capacity() * size_of::<(i64, i32, usize)>()
             + self.live.capacity() * size_of::<Reverse<(i64, usize)>>()
-            + self.endpoints.capacity() * size_of::<(i64, bool, usize)>()
+            + self.endpoints.capacity() * size_of::<(i64, u32)>()
             + (self.events.heap.capacity() + self.events.slots.capacity()) * size_of::<usize>()
             + self.events.keys.capacity() * size_of::<i64>()
             + self.output.capacity() * size_of::<Visible>()
     }
 
+    #[inline]
     fn add(&mut self, source: usize, top: i64, bottom: i64, weight: i32) {
         self.pending.push(Pending {
             source,
@@ -252,31 +358,17 @@ impl Sweep {
         });
     }
 
-    fn activate(&mut self, pending: usize, edges: &[IntegerEdge]) {
+    #[inline]
+    fn activate(&mut self, pending: usize, edges: &[IntegerEdge]) -> usize {
         let boundary = self.pending[pending];
-        // Keep priorities tied to normalized boundary order, not recycled slots.
-        let mut priority = pending as u64 + 1;
-        priority = (priority ^ (priority >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        priority = (priority ^ (priority >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        priority ^= priority >> 31;
         let node = Node {
             line: Line::of(edges[boundary.source]).0,
             source: boundary.source,
             bottom: boundary.bottom,
             weight: boundary.weight,
-            left: NONE,
-            right: NONE,
-            parent: NONE,
-            previous: NONE,
-            next: NONE,
-            priority,
-            count: 1,
-            sum: boundary.weight,
-            min: boundary.weight.min(0),
-            max: boundary.weight.max(0),
-            visible: 0,
-            incoming: 0,
-            dirty: true,
+            pos: NONE,
+            incoming: i32::MIN,
+            after: i32::MIN,
             sign: 0,
             opened: boundary.top,
         };
@@ -288,58 +380,50 @@ impl Sweep {
             slot
         } else {
             let slot = self.free;
-            self.free = self.nodes[slot].left;
+            self.free = self.nodes[slot].pos;
             self.nodes[slot] = node;
             slot
         };
         self.pending[pending].active = slot;
-        self.insert(slot, boundary.top);
+        self.insert(slot, boundary.top)
     }
 
-    /// Canonical supporting lines merge coincident winding before the sweep.
-    fn normalize(&mut self, edges: &[IntegerEdge]) {
-        self.pending.clear();
-        self.lines.clear();
-        for (i, &edge) in edges.iter().enumerate() {
-            if edge.y0 != edge.y1 {
-                self.lines.push((Line::of(edge).0.key(), i));
-            }
-        }
-        self.lines.sort_unstable();
+    /// Merges coincident intervals from `self.exact_lines` (which holds `(key, buf_idx)`).
+    fn flush_exact_bucket(&mut self, edges: &[IntegerEdge]) {
+        self.exact_lines.sort_unstable();
         let mut first = 0;
-        while first < self.lines.len() {
+        while first < self.exact_lines.len() {
             let mut last = first + 1;
-            while last < self.lines.len() && self.lines[last].0 == self.lines[first].0 {
+            while last < self.exact_lines.len()
+                && self.exact_lines[last].0 == self.exact_lines[first].0
+            {
                 last += 1;
             }
             if last == first + 1 {
-                let source = self.lines[first].1;
+                let buf_idx = self.exact_lines[first].1;
+                let (_, sign, source) = self.line_buf[buf_idx];
                 let edge = edges[source];
-                self.add(
-                    source,
-                    edge.y0.min(edge.y1),
-                    edge.y0.max(edge.y1),
-                    Line::of(edge).1,
-                );
+                self.add(source, edge.top, edge.bottom, sign);
             } else {
                 self.coincident.clear();
                 self.live.clear();
-                for &(_, source) in &self.lines[first..last] {
+                for &(_, buf_idx) in &self.exact_lines[first..last] {
+                    let (_, sign, source) = self.line_buf[buf_idx];
                     let edge = edges[source];
-                    let sign = Line::of(edge).1;
-                    self.coincident.push((edge.y0.min(edge.y1), sign, source));
-                    self.coincident.push((edge.y0.max(edge.y1), -sign, source));
+                    self.coincident.push((edge.top, sign, buf_idx));
+                    self.coincident.push((edge.bottom, -sign, buf_idx));
                 }
                 self.coincident.sort_unstable();
                 let (mut at, mut weight) = (0, 0);
                 while at < self.coincident.len() {
                     let y = self.coincident[at].0;
                     while at < self.coincident.len() && self.coincident[at].0 == y {
-                        let (_, change, source) = self.coincident[at];
+                        let (_, change, buf_idx) = self.coincident[at];
                         weight += change;
+                        let (_, _, source) = self.line_buf[buf_idx];
                         let edge = edges[source];
-                        if y == edge.y0.min(edge.y1) {
-                            self.live.push(Reverse((edge.y0.max(edge.y1), source)));
+                        if y == edge.top {
+                            self.live.push(Reverse((edge.bottom, buf_idx)));
                         }
                         at += 1;
                     }
@@ -347,12 +431,13 @@ impl Sweep {
                         self.live.pop();
                     }
                     if weight != 0 && at < self.coincident.len() {
-                        let source = self
+                        let buf_idx = self
                             .live
                             .peek()
                             .expect("nonzero winding has an active line")
                             .0
                             .1;
+                        let (_, _, source) = self.line_buf[buf_idx];
                         self.add(source, y, self.coincident[at].0, weight);
                     }
                 }
@@ -361,31 +446,127 @@ impl Sweep {
         }
     }
 
+    /// Canonical supporting lines merge coincident winding before the sweep.
+    /// Uses `edge.top..edge.bottom` so clipped strip edges keep their exact
+    /// supporting lines.
+    ///
+    /// When `|dx|, |dy| < 2^52`, IEEE-754 `f64` represents both integers
+    /// exactly and `dx as f64 / dy as f64` is correctly rounded, so any two
+    /// edges with equal exact rational slope share the exact same `f64` bit
+    /// pattern. Sorting `(slope_bits, idx)` avoids `binary_gcd` and `i128`
+    /// completely for all unique-slope and non-coincident parallel pairs.
+    #[expect(clippy::cast_possible_truncation, reason = "strip edge counts fit u32")]
+    fn normalize(&mut self, edges: &[IntegerEdge]) {
+        self.pending.clear();
+        self.lines.clear();
+        self.line_buf.clear();
+        self.exact_lines.clear();
+        let mut overflow = false;
+        for (i, &edge) in edges.iter().enumerate() {
+            if edge.y0 != edge.y1 && edge.top < edge.bottom {
+                let (line, sign) = Line::of(edge);
+                let buf_idx = self.line_buf.len();
+                self.line_buf.push((line, sign, i));
+                if line.dx.unsigned_abs() >= (1u64 << 52) || line.dy.unsigned_abs() >= (1u64 << 52)
+                {
+                    overflow = true;
+                } else {
+                    let slope_bits = if line.dx == 0 { 0.0_f64 } else { line.slope }.to_bits();
+                    self.lines.push((slope_bits, buf_idx as u32));
+                }
+            }
+        }
+        if overflow {
+            self.exact_lines.clear();
+            for (buf_idx, &(line, _, _)) in self.line_buf.iter().enumerate() {
+                self.exact_lines.push((line.key(), buf_idx));
+            }
+            self.flush_exact_bucket(edges);
+            return;
+        }
+        self.lines.sort_unstable();
+        let mut first = 0;
+        while first < self.lines.len() {
+            let slope_bits = self.lines[first].0;
+            let mut last = first + 1;
+            while last < self.lines.len() && self.lines[last].0 == slope_bits {
+                last += 1;
+            }
+            if last == first + 1 {
+                let (_, sign, source) = self.line_buf[self.lines[first].1 as usize];
+                let edge = edges[source];
+                self.add(source, edge.top, edge.bottom, sign);
+            } else if last == first + 2 {
+                let (la, sa, src_a) = self.line_buf[self.lines[first].1 as usize];
+                let (lb, sb, src_b) = self.line_buf[self.lines[first + 1].1 as usize];
+                let same_line = i128::from(la.dx) * i128::from(lb.dy)
+                    == i128::from(lb.dx) * i128::from(la.dy)
+                    && i128::from(lb.x - la.x) * i128::from(la.dy)
+                        == i128::from(lb.y - la.y) * i128::from(la.dx);
+                if same_line {
+                    self.exact_lines.clear();
+                    self.exact_lines
+                        .push((la.key(), self.lines[first].1 as usize));
+                    self.exact_lines
+                        .push((lb.key(), self.lines[first + 1].1 as usize));
+                    self.flush_exact_bucket(edges);
+                } else {
+                    let ea = edges[src_a];
+                    let eb = edges[src_b];
+                    self.add(src_a, ea.top, ea.bottom, sa);
+                    self.add(src_b, eb.top, eb.bottom, sb);
+                }
+            } else {
+                self.exact_lines.clear();
+                for &(_, buf_idx) in &self.lines[first..last] {
+                    let line = self.line_buf[buf_idx as usize].0;
+                    self.exact_lines.push((line.key(), buf_idx as usize));
+                }
+                self.flush_exact_bucket(edges);
+            }
+            first = last;
+        }
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "pending boundary count fits u31"
+    )]
     pub fn compile(&mut self, edges: &[IntegerEdge], rule: FillRule) {
+        const TOP_BIT: u32 = 1 << 31;
+        const IDX_MASK: u32 = !TOP_BIT;
         self.output.clear();
         self.normalize(edges);
+        if self.pending.is_empty() {
+            return;
+        }
         self.endpoints.clear();
+        self.endpoints.reserve(self.pending.len() * 2);
         for (i, node) in self.pending.iter().enumerate() {
-            self.endpoints.push((node.top, true, i));
-            self.endpoints.push((node.bottom, false, i));
+            let idx = i as u32;
+            self.endpoints.push((node.top, idx | TOP_BIT));
+            self.endpoints.push((node.bottom, idx));
         }
         self.endpoints.sort_unstable();
         self.nodes.clear();
+        self.active.clear();
         self.free = NONE;
         self.events.reset();
-        self.root = NONE;
         let mut endpoint = 0;
         while endpoint < self.endpoints.len() || self.events.first().is_some() {
             let end_y = self.endpoints.get(endpoint).map_or(i64::MAX, |e| e.0);
             let y = self.events.first().map_or(end_y, |e| end_y.min(e.0));
+            let mut dirty_min = usize::MAX;
+            let mut dirty_max = 0usize;
             while endpoint < self.endpoints.len()
                 && self.endpoints[endpoint].0 == y
-                && !self.endpoints[endpoint].1
+                && (self.endpoints[endpoint].1 & TOP_BIT) == 0
             {
-                let slot = self.pending[self.endpoints[endpoint].2].active;
-                self.remove(slot, y);
-                // Removal cancels the slot's event and unlinks every neighbor.
-                self.nodes[slot].left = self.free;
+                let slot = self.pending[(self.endpoints[endpoint].1 & IDX_MASK) as usize].active;
+                let pos = self.remove(slot, y);
+                dirty_min = dirty_min.min(pos);
+                dirty_max = dirty_max.max(pos);
+                self.nodes[slot].pos = self.free;
                 self.free = slot;
                 endpoint += 1;
             }
@@ -393,160 +574,58 @@ impl Sweep {
                 if event_y != y {
                     break;
                 }
-                let b = self.nodes[a].next;
                 self.events.set(a, None);
-                self.exchange(a, b, y);
+                let pos = self.exchange(a, y);
+                dirty_min = dirty_min.min(pos);
+                dirty_max = dirty_max.max(pos + 1);
             }
             while endpoint < self.endpoints.len() && self.endpoints[endpoint].0 == y {
-                self.activate(self.endpoints[endpoint].2, edges);
+                let pos = self.activate((self.endpoints[endpoint].1 & IDX_MASK) as usize, edges);
+                if dirty_min != usize::MAX && pos <= dirty_max {
+                    dirty_max += 1;
+                }
+                dirty_min = dirty_min.min(pos);
+                dirty_max = dirty_max.max(pos);
                 endpoint += 1;
             }
-            self.refresh(self.root, 0, y, rule);
-        }
-    }
-
-    fn count(&self, i: usize) -> usize {
-        if i == NONE { 0 } else { self.nodes[i].count }
-    }
-    fn sum(&self, i: usize) -> i32 {
-        if i == NONE { 0 } else { self.nodes[i].sum }
-    }
-
-    fn pull(&mut self, i: usize) {
-        let (l, r, weight) = (
-            self.nodes[i].left,
-            self.nodes[i].right,
-            self.nodes[i].weight,
-        );
-        let prefix = self.sum(l) + weight;
-        let (mut min, mut max) = (prefix.min(0), prefix.max(0));
-        let mut visible = usize::from(self.nodes[i].sign != 0);
-        if l != NONE {
-            min = min.min(self.nodes[l].min);
-            max = max.max(self.nodes[l].max);
-            visible += self.nodes[l].visible;
-            self.nodes[l].parent = i;
-        }
-        if r != NONE {
-            min = min.min(prefix + self.nodes[r].min);
-            max = max.max(prefix + self.nodes[r].max);
-            visible += self.nodes[r].visible;
-            self.nodes[r].parent = i;
-        }
-        let count = 1 + self.count(l) + self.count(r);
-        let sum = prefix + self.sum(r);
-        let node = &mut self.nodes[i];
-        node.count = count;
-        node.sum = sum;
-        node.min = min;
-        node.max = max;
-        node.visible = visible;
-        node.dirty = true;
-    }
-
-    fn merge(&mut self, a: usize, b: usize) -> usize {
-        if a == NONE {
-            return b;
-        }
-        if b == NONE {
-            return a;
-        }
-        if self.nodes[a].priority < self.nodes[b].priority {
-            self.nodes[a].right = self.merge(self.nodes[a].right, b);
-            self.pull(a);
-            a
-        } else {
-            self.nodes[b].left = self.merge(a, self.nodes[b].left);
-            self.pull(b);
-            b
-        }
-    }
-
-    fn split(&mut self, root: usize, count: usize) -> (usize, usize) {
-        if root == NONE {
-            return (NONE, NONE);
-        }
-        let left = self.count(self.nodes[root].left);
-        let (a, b) = if count <= left {
-            let (a, b) = self.split(self.nodes[root].left, count);
-            self.nodes[root].left = b;
-            self.pull(root);
-            (a, root)
-        } else {
-            let (a, b) = self.split(self.nodes[root].right, count - left - 1);
-            self.nodes[root].right = a;
-            self.pull(root);
-            (root, b)
-        };
-        if a != NONE {
-            self.nodes[a].parent = NONE;
-        }
-        if b != NONE {
-            self.nodes[b].parent = NONE;
-        }
-        (a, b)
-    }
-
-    fn rank(&self, mut i: usize) -> usize {
-        let mut rank = self.count(self.nodes[i].left);
-        while self.nodes[i].parent != NONE {
-            let p = self.nodes[i].parent;
-            if self.nodes[p].right == i {
-                rank += self.count(self.nodes[p].left) + 1;
+            if dirty_min < self.active.len() {
+                self.refresh(dirty_min, dirty_max, y, rule);
             }
-            i = p;
         }
-        rank
     }
 
-    fn schedule(&mut self, a: usize, y: i64) {
-        if a == NONE {
-            return;
-        }
-        let b = self.nodes[a].next;
-        let key = if b == NONE {
-            None
-        } else {
+    #[inline]
+    fn schedule_pos(&mut self, pos: usize, y: i64) {
+        let a = self.active[pos];
+        let key = if let Some(&b) = self.active.get(pos + 1) {
             let y_limit = self.nodes[a].bottom.min(self.nodes[b].bottom);
             self.nodes[a]
                 .line
                 .crossing_in_range(self.nodes[b].line, y, y_limit)
+        } else {
+            None
         };
         self.events.set(a, key);
     }
 
-    fn insert(&mut self, i: usize, y: i64) {
-        let (mut cursor, mut rank, mut previous, mut next) = (self.root, 0, NONE, NONE);
-        while cursor != NONE {
-            if self.nodes[i]
-                .line
-                .compare(self.nodes[cursor].line, y)
-                .is_lt()
-            {
-                next = cursor;
-                cursor = self.nodes[cursor].left;
-            } else {
-                previous = cursor;
-                rank += 1 + self.count(self.nodes[cursor].left);
-                cursor = self.nodes[cursor].right;
-            }
+    #[inline]
+    fn insert(&mut self, slot: usize, y: i64) -> usize {
+        let line = self.nodes[slot].line;
+        let pos = self
+            .active
+            .partition_point(|&other| !line.compare(self.nodes[other].line, y).is_lt());
+        self.active.insert(pos, slot);
+        for (offset, &id) in self.active[pos..].iter().enumerate() {
+            self.nodes[id].pos = pos + offset;
         }
-        self.nodes[i].previous = previous;
-        self.nodes[i].next = next;
-        if previous != NONE {
-            self.nodes[previous].next = i;
+        if pos > 0 {
+            self.schedule_pos(pos - 1, y);
         }
-        if next != NONE {
-            self.nodes[next].previous = i;
-        }
-        let (a, b) = self.split(self.root, rank);
-        let a = self.merge(a, i);
-        self.root = self.merge(a, b);
-        self.nodes[self.root].parent = NONE;
-        self.schedule(previous, y);
-        self.schedule(i, y);
+        self.schedule_pos(pos, y);
+        pos
     }
 
+    #[inline]
     fn visibility(&mut self, i: usize, sign: i32, y: i64) {
         let node = &mut self.nodes[i];
         if sign == node.sign {
@@ -564,91 +643,64 @@ impl Sweep {
         node.opened = y;
     }
 
-    fn remove(&mut self, i: usize, y: i64) {
-        self.visibility(i, 0, y);
-        let (previous, next) = (self.nodes[i].previous, self.nodes[i].next);
-        if previous != NONE {
-            self.nodes[previous].next = next;
+    #[inline]
+    fn remove(&mut self, slot: usize, y: i64) -> usize {
+        self.visibility(slot, 0, y);
+        self.events.set(slot, None);
+        let pos = self.nodes[slot].pos;
+        self.active.remove(pos);
+        for (offset, &id) in self.active[pos..].iter().enumerate() {
+            self.nodes[id].pos = pos + offset;
         }
-        if next != NONE {
-            self.nodes[next].previous = previous;
+        if pos > 0 {
+            self.schedule_pos(pos - 1, y);
         }
-        self.events.set(i, None);
-        let rank = self.rank(i);
-        let (a, b) = self.split(self.root, rank);
-        let (_, b) = self.split(b, 1);
-        self.root = self.merge(a, b);
-        if self.root != NONE {
-            self.nodes[self.root].parent = NONE;
-        }
-        self.schedule(previous, y);
+        pos
     }
 
-    fn exchange(&mut self, a: usize, b: usize, y: i64) {
-        let (previous, next) = (self.nodes[a].previous, self.nodes[b].next);
-        let rank = self.rank(a);
-        let (left, rest) = self.split(self.root, rank);
-        let (pair, right) = self.split(rest, 2);
-        let (a, b) = self.split(pair, 1);
-        let middle = self.merge(b, a);
-        let left = self.merge(left, middle);
-        self.root = self.merge(left, right);
-        self.nodes[self.root].parent = NONE;
-        self.nodes[b].previous = previous;
-        self.nodes[b].next = a;
-        self.nodes[a].previous = b;
-        self.nodes[a].next = next;
-        if previous != NONE {
-            self.nodes[previous].next = b;
+    #[inline]
+    fn exchange(&mut self, a: usize, y: i64) -> usize {
+        let pos = self.nodes[a].pos;
+        let b = self.active[pos + 1];
+        self.active.swap(pos, pos + 1);
+        self.nodes[b].pos = pos;
+        self.nodes[a].pos = pos + 1;
+        // Mark the swapped slots' cached incoming winding stale so refresh
+        // always updates both of them.
+        self.nodes[b].incoming = i32::MIN;
+        self.nodes[a].incoming = i32::MIN;
+        if pos > 0 {
+            self.schedule_pos(pos - 1, y);
         }
-        if next != NONE {
-            self.nodes[next].previous = a;
-        }
-        self.schedule(previous, y);
-        self.schedule(b, y);
-        self.schedule(a, y);
+        self.schedule_pos(pos, y);
+        self.schedule_pos(pos + 1, y);
+        pos
     }
 
-    fn refresh(&mut self, i: usize, incoming: i32, y: i64, rule: FillRule) {
-        if i == NONE {
-            return;
-        }
-        let node = &self.nodes[i];
-        if !node.dirty && node.incoming == incoming {
-            return;
-        }
-        if node.visible == 0
-            && rule == FillRule::NonZero
-            && (incoming + node.min > 0 || incoming + node.max < 0)
-        {
-            self.nodes[i].incoming = incoming;
-            self.nodes[i].dirty = false;
-            return;
-        }
-        let (left, right) = (node.left, node.right);
-        let before = incoming + self.sum(left);
-        let after = before + self.nodes[i].weight;
-        self.refresh(left, incoming, y, rule);
-        let inside = |w| match rule {
-            FillRule::NonZero => w != 0,
-            FillRule::EvenOdd => w & 1 != 0,
+    #[inline]
+    fn refresh(&mut self, dirty_min: usize, dirty_max: usize, y: i64, rule: FillRule) {
+        let mut incoming = if dirty_min == 0 {
+            0
+        } else {
+            self.nodes[self.active[dirty_min - 1]].after
         };
-        self.visibility(i, i32::from(inside(after)) - i32::from(inside(before)), y);
-        self.refresh(right, after, y, rule);
-        let visible = usize::from(self.nodes[i].sign != 0)
-            + if left == NONE {
-                0
-            } else {
-                self.nodes[left].visible
+        let len = self.active.len();
+        for p in dirty_min..len {
+            let id = self.active[p];
+            if p > dirty_max && self.nodes[id].incoming == incoming {
+                break;
             }
-            + if right == NONE {
-                0
-            } else {
-                self.nodes[right].visible
+            let weight = self.nodes[id].weight;
+            let after = incoming + weight;
+            self.nodes[id].incoming = incoming;
+            self.nodes[id].after = after;
+            let sign = match rule {
+                FillRule::NonZero => i32::from(after != 0) - i32::from(incoming != 0),
+                FillRule::EvenOdd => i32::from((after & 1) != 0) - i32::from((incoming & 1) != 0),
             };
-        self.nodes[i].visible = visible;
-        self.nodes[i].incoming = incoming;
-        self.nodes[i].dirty = false;
+            self.visibility(id, sign, y);
+            incoming = after;
+        }
     }
 }
 
