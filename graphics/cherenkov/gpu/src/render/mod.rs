@@ -95,9 +95,13 @@ struct ExportPool(core::convert::Infallible);
 enum Bound {
     Engine(PipelineKind, ShaderVariant),
     /// A coverage-order pass's partial-phase pipeline: its phase (plain,
-    /// analytic, or dedicated shadow-only) and whether it uses the cell
+    /// analytic, or combined analytic+shadow) and whether it uses the cell
     /// module (`true`) for GPU-routed ranges.
     Coverage(CoveragePhase, bool),
+    /// A no-depth analytic painter pass (`vs_partial_analytic` + `fs_partial_analytic`):
+    /// `true` when the pass contains `KIND_SHADOW` instances (`ShaderVariant::Shadow`),
+    /// `false` otherwise (`ShaderVariant::Simple`).
+    PainterAnalytic(bool),
     External,
     /// The projective composite, source-over or replace.
     Projective(bool),
@@ -120,6 +124,7 @@ pub const MAX_PASS_INSTANCES: usize = 1 << 21;
 #[derive(Clone, Copy)]
 enum CoveragePass {
     Painter(bool),
+    PainterAnalytic,
     Coverage(CoveragePhase),
 }
 
@@ -129,7 +134,8 @@ impl CoveragePass {
             Self::Painter(_) | Self::Coverage(CoveragePhase::Partial) => {
                 wgpu::PrimitiveTopology::TriangleList
             }
-            Self::Coverage(
+            Self::PainterAnalytic
+            | Self::Coverage(
                 CoveragePhase::Opaque
                 | CoveragePhase::PartialAnalytic
                 | CoveragePhase::PartialShadow,
@@ -144,12 +150,14 @@ impl CoveragePass {
             Self::Coverage(CoveragePhase::Opaque) => 1,
             Self::Coverage(CoveragePhase::Partial) => 2,
             Self::Coverage(CoveragePhase::PartialAnalytic | CoveragePhase::PartialShadow) => 3,
+            Self::PainterAnalytic => 4,
         }
     }
 
     const fn blend(self) -> Option<wgpu::BlendState> {
         match self {
             Self::Painter(false)
+            | Self::PainterAnalytic
             | Self::Coverage(
                 CoveragePhase::Partial
                 | CoveragePhase::PartialAnalytic
@@ -161,7 +169,7 @@ impl CoveragePass {
 
     fn depth(self) -> Option<wgpu::DepthStencilState> {
         match self {
-            Self::Painter(_) => None,
+            Self::Painter(_) | Self::PainterAnalytic => None,
             Self::Coverage(phase) => Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
                 depth_write_enabled: Some(matches!(phase, CoveragePhase::Opaque)),
@@ -365,6 +373,157 @@ fn coverage_order(pass: &lower::Pass) -> bool {
                 && range.image.is_none()
                 && range.mask.is_none()
         })
+}
+
+/// Whether `pass` draws analytic solid paths directly without a coverage
+/// depth attachment (low-overdraw analytic passes such as line charts).
+fn painter_analytic(pass: &lower::Pass) -> bool {
+    !pass.has_opaque_interior
+        && pass.has_analytic_path
+        && matches!(pass.target, Target::Part(_))
+        && !pass.ranges.is_empty()
+        && pass.ranges.iter().all(|range| {
+            range.gpu.is_none()
+                && range.pipeline == PipelineKind::SrcOver
+                && matches!(range.variant, ShaderVariant::Simple | ShaderVariant::Shadow)
+                && range.source.is_none()
+                && range.image.is_none()
+                && range.mask.is_none()
+        })
+}
+
+/// Maps a local `Simple` instance index from `pass.ranges` to its post-hoist
+/// index after all `Shadow` ranges in that pass have been emitted first.
+fn remap_hoisted_simple_index(
+    src_index: u32,
+    ranges: &[lower::DrawRange],
+    hoisted_shadow_count: u32,
+) -> u32 {
+    let mut dst = ranges[0].instances.start + hoisted_shadow_count;
+    for range in ranges {
+        if range.variant != ShaderVariant::Simple {
+            continue;
+        }
+        if src_index < range.instances.end {
+            debug_assert!(src_index >= range.instances.start);
+            return dst + (src_index - range.instances.start);
+        }
+        dst += range.instances.end - range.instances.start;
+    }
+    debug_assert!(
+        false,
+        "KIND_POLYGON source index {src_index} outside hoisted simple ranges"
+    );
+    src_index
+}
+
+fn emit_hoisted_pass_ranges(
+    instances: &[instance::Instance],
+    ranges: &[lower::DrawRange],
+    put: &mut impl FnMut(&[u8]),
+) {
+    for variant in [ShaderVariant::Shadow, ShaderVariant::Simple] {
+        for range in ranges {
+            if range.variant == variant {
+                let s = range.instances.start as usize;
+                let e = range.instances.end as usize;
+                if s < e {
+                    put(bytemuck::cast_slice(&instances[s..e]));
+                }
+            }
+        }
+    }
+}
+
+/// Streams a surface's instance table into `put`, reordering any pass with
+/// `hoisted_shadow_count > 0` on the fly so all `Shadow` ranges precede all
+/// `Simple` ranges without mutating `frame.instances`.
+fn write_surface_instances(frame: &lower::Frame, inst_base: u32, mut put: impl FnMut(&[u8])) {
+    enum SpanKind {
+        HoistedPass,
+        TierRemap,
+    }
+    let mut hoisted_count = 0usize;
+    let mut single_hoisted = 0usize;
+    for (pi, pass) in frame.passes.iter().enumerate() {
+        if coverage_order(pass) && pass.hoisted_shadow_count > 0 {
+            hoisted_count += 1;
+            single_hoisted = pi;
+        }
+    }
+    if hoisted_count == 0 {
+        if !frame.instances.is_empty() {
+            put(bytemuck::cast_slice(&frame.instances));
+        }
+        return;
+    }
+    if hoisted_count == 1
+        && frame.passes[single_hoisted]
+            .tier_ranges
+            .iter()
+            .all(std::ops::Range::is_empty)
+    {
+        let pass = &frame.passes[single_hoisted];
+        let start = pass.ranges[0].instances.start as usize;
+        let end = pass.ranges[pass.ranges.len() - 1].instances.end as usize;
+        if start > 0 {
+            put(bytemuck::cast_slice(&frame.instances[..start]));
+        }
+        emit_hoisted_pass_ranges(&frame.instances, &pass.ranges, &mut put);
+        if end < frame.instances.len() {
+            put(bytemuck::cast_slice(&frame.instances[end..]));
+        }
+        return;
+    }
+    let mut spans: Vec<(usize, usize, usize, SpanKind)> = Vec::new();
+    for (pi, pass) in frame.passes.iter().enumerate() {
+        if !coverage_order(pass) || pass.hoisted_shadow_count == 0 {
+            continue;
+        }
+        let pass_start = pass.ranges[0].instances.start as usize;
+        let pass_end = pass.ranges[pass.ranges.len() - 1].instances.end as usize;
+        spans.push((pass_start, pass_end, pi, SpanKind::HoistedPass));
+        for tier in &pass.tier_ranges {
+            if !tier.is_empty() {
+                spans.push((
+                    tier.start as usize,
+                    tier.end as usize,
+                    pi,
+                    SpanKind::TierRemap,
+                ));
+            }
+        }
+    }
+    spans.sort_unstable_by_key(|&(start, _, _, _)| start);
+    let mut cursor = 0usize;
+    for (start, end, pi, kind) in spans {
+        if cursor < start {
+            put(bytemuck::cast_slice(&frame.instances[cursor..start]));
+        }
+        let pass = &frame.passes[pi];
+        match kind {
+            SpanKind::HoistedPass => {
+                emit_hoisted_pass_ranges(&frame.instances, &pass.ranges, &mut put);
+            }
+            SpanKind::TierRemap => {
+                for inst in &frame.instances[start..end] {
+                    let mut remapped = *inst;
+                    let local = inst.meta[2] - inst_base;
+                    remapped.meta[2] = inst_base
+                        + remap_hoisted_simple_index(
+                            local,
+                            &pass.ranges,
+                            pass.hoisted_shadow_count,
+                        );
+                    put(bytemuck::bytes_of(&remapped));
+                }
+            }
+        }
+        cursor = end;
+    }
+    if cursor < frame.instances.len() {
+        put(bytemuck::cast_slice(&frame.instances[cursor..]));
+    }
 }
 
 /// The `wgpu` format for a [`ScratchFormat`].
@@ -1385,6 +1544,8 @@ pub struct GpuRenderer {
     /// first coverage pass (#170 B3, #49); the cell module's pair, which
     /// GPU-routed ranges draw with, at the first such range.
     coverage_pipelines: FormatCells<[[Option<wgpu::RenderPipeline>; 4]; 2]>,
+    /// `[format slot][has_shadow]` no-depth analytic painter pipelines.
+    painter_analytic_pipelines: FormatCells<[Option<wgpu::RenderPipeline>; 2]>,
     /// The pipeline layout every core and backdrop pipeline shares.
     pipeline_layout: wgpu::PipelineLayout,
     #[cfg(target_vendor = "apple")]
@@ -1545,6 +1706,10 @@ pub struct GpuRenderer {
     frame_submission: Option<wgpu::SubmissionIndex>,
     /// Staging ring for the frame-wide instance, stop and globals uploads.
     uploads: upload::Uploads,
+    /// Direct UMA primary-buffer ring on `IntegratedGpu` when
+    /// `MAPPABLE_PRIMARY_BUFFERS` and storage buffers are available.
+    #[cfg(not(target_arch = "wasm32"))]
+    direct_uploads: Option<upload::DirectUploads>,
     query_buffer: Option<wgpu::Buffer>,
     /// Readback buffers recycled between frames; a frame's resolve owns
     /// one until its samples are read.
@@ -1857,6 +2022,14 @@ fn create_device(
     // Share compilation within this engine even without a persistent cache.
     if supported.contains(wgpu::Features::PIPELINE_CACHE) {
         required |= wgpu::Features::PIPELINE_CACHE;
+    }
+    // On unified-memory integrated GPUs (Apple Silicon Metal, mobile Vulkan),
+    // map primary frame buffers directly so frames skip staging copies and
+    // transfer barriers.
+    if info.device_type == wgpu::DeviceType::IntegratedGpu
+        && supported.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
+    {
+        required |= wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
     }
     let limits = wgpu::Limits::default().or_worse_values_from(&adapter.limits());
     // On Vulkan, device creation is where external-memory, semaphore and
@@ -3011,6 +3184,24 @@ fn coverage_pipeline<'m>(
     Ok(cell.as_ref().expect("coverage pipeline ready"))
 }
 
+fn painter_analytic_pipeline<'m>(
+    pipelines: &'m mut FormatCells<[Option<wgpu::RenderPipeline>; 2]>,
+    factory: &PipelineFactory<'_>,
+    format: wgpu::TextureFormat,
+    has_shadow: bool,
+) -> Result<&'m wgpu::RenderPipeline, RenderError> {
+    let cell = &mut pipelines[format_slot(format)][usize::from(has_shadow)];
+    if cell.is_none() {
+        let variant = if has_shadow {
+            ShaderVariant::Shadow
+        } else {
+            ShaderVariant::Simple
+        };
+        *cell = Some(factory.create(format, CoveragePass::PainterAnalytic, variant)?);
+    }
+    Ok(cell.as_ref().expect("painter analytic pipeline ready"))
+}
+
 /// One instanced-quad pipeline from `external.wgsl` for `format`:
 /// source-over only — an external frame composites like any image.
 fn create_external_pipeline(
@@ -3316,15 +3507,33 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
             Some(&adapter),
             Some(&device),
         )?;
-        let globals = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("globals"),
-            // One 256-byte stride slot: a single pass's Globals entry.
-            size: 256,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let instances = FrameTable::new(&device, "instances", 272 * 16, use_storage);
-        let stops = FrameTable::new(&device, "stops", 32 * 16, use_storage);
+        let initial_instances = size_of::<instance::Instance>() as u64 * 16;
+        let use_direct = use_storage
+            && info.device_type == wgpu::DeviceType::IntegratedGpu
+            && device
+                .features()
+                .contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
+        let (direct_uploads, globals, instances, stops) = if use_direct {
+            let direct = upload::DirectUploads::new(&device, initial_instances, 32 * 16, 256);
+            let (inst_buf, stop_buf, glob_buf) = direct.initial_buffers();
+            (
+                Some(direct),
+                glob_buf,
+                FrameTable::Storage(inst_buf),
+                FrameTable::Storage(stop_buf),
+            )
+        } else {
+            let globals = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("globals"),
+                // One 256-byte stride slot: a single pass's Globals entry.
+                size: 256,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let instances = FrameTable::new(&device, "instances", initial_instances, use_storage);
+            let stops = FrameTable::new(&device, "stops", 32 * 16, use_storage);
+            (None, globals, instances, stops)
+        };
         let quad_indices = quad_index_buffer(&device);
         let image_decode = image_decode_buffer(&device, use_storage);
         diag::create(&device, "globals", globals.size());
@@ -3527,6 +3736,7 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
             queue,
             pipelines,
             coverage_pipelines,
+            painter_analytic_pipelines: Default::default(),
             pipeline_layout,
             #[cfg(target_vendor = "apple")]
             tile_executor: composite::metal::Executor::default(),
@@ -3595,6 +3805,7 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
             pending_queries: VecDeque::new(),
             frame_submission: None,
             uploads: upload::Uploads::default(),
+            direct_uploads,
             query_buffer,
             query_staging: Vec::new(),
             query_capacity,
@@ -3745,7 +3956,12 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let instances = FrameTable::new(&device, "instances", 272 * 16, use_storage);
+    let instances = FrameTable::new(
+        &device,
+        "instances",
+        size_of::<instance::Instance>() as u64 * 16,
+        use_storage,
+    );
     let stops = FrameTable::new(&device, "stops", 32 * 16, use_storage);
     let quad_indices = quad_index_buffer(&device);
     let image_decode = image_decode_buffer(&device, use_storage);
@@ -3898,6 +4114,7 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
         queue,
         pipelines,
         coverage_pipelines,
+        painter_analytic_pipelines: Default::default(),
         pipeline_layout,
         pipeline_cache,
         scratch_format,
@@ -4932,12 +5149,13 @@ impl Renderer for GpuRenderer {
             surf.raster_scratch = path::EmitScratch::new();
         }
         self.uploads = upload::Uploads::default();
+        let initial_instances = size_of::<instance::Instance>() as u64 * 16;
         diag::grow(
             &self.device,
             "instances",
             diag::Class::Buffer,
             self.instances.size(),
-            272 * 16,
+            initial_instances,
             0,
             true,
         );
@@ -4960,15 +5178,38 @@ impl Renderer for GpuRenderer {
             true,
         );
         let use_storage = self.shader_delivery.uses_storage_buffers();
-        self.instances = FrameTable::new(&self.device, "instances", 272 * 16, use_storage);
-        self.stops = FrameTable::new(&self.device, "stops", 32 * 16, use_storage);
-        self.globals = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("globals"),
-            // One 256-byte stride slot: a single pass's Globals entry.
-            size: 256,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(direct) = &mut self.direct_uploads {
+            *direct = upload::DirectUploads::new(&self.device, initial_instances, 32 * 16, 256);
+            let (inst_buf, stop_buf, glob_buf) = direct.initial_buffers();
+            self.instances = FrameTable::Storage(inst_buf);
+            self.stops = FrameTable::Storage(stop_buf);
+            self.globals = glob_buf;
+        } else {
+            self.instances =
+                FrameTable::new(&self.device, "instances", initial_instances, use_storage);
+            self.stops = FrameTable::new(&self.device, "stops", 32 * 16, use_storage);
+            self.globals = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("globals"),
+                // One 256-byte stride slot: a single pass's Globals entry.
+                size: 256,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.instances =
+                FrameTable::new(&self.device, "instances", initial_instances, use_storage);
+            self.stops = FrameTable::new(&self.device, "stops", 32 * 16, use_storage);
+            self.globals = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("globals"),
+                // One 256-byte stride slot: a single pass's Globals entry.
+                size: 256,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
         self.bound_instance_size = self.instances.size();
         self.bound_stop_size = self.stops.size();
         self.bound_globals_size = self.globals.size();
@@ -5698,6 +5939,13 @@ impl GpuRenderer {
                     || surface.promotes
                     || self.exports.contains_key(&sf.id);
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(direct) = &mut self.direct_uploads
+                && direct.has_written()
+                && let Some(submission) = self.frame_submission.clone()
+            {
+                direct.submitted(submission);
+            }
             if result.is_ok() {
                 self.finish_picture_coverage();
             }
@@ -5884,6 +6132,13 @@ impl GpuRenderer {
                     || surface.promotes
                     || self.exports.contains_key(&sf.id);
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(direct) = &mut self.direct_uploads
+                && direct.has_written()
+                && let Some(submission) = self.frame_submission.clone()
+            {
+                direct.submitted(submission);
+            }
             if result.is_ok() {
                 self.finish_picture_coverage();
             }
@@ -5933,6 +6188,9 @@ impl GpuRenderer {
     /// whose layer was detached (and may return) wakes nothing until it is
     /// drawn again.
     fn update_producer_wakes(&mut self) {
+        if self.producers.is_empty() {
+            return;
+        }
         let mut uses: FxHashMap<ProducerId, Vec<cherenkov::CompletionWaker>> = FxHashMap::default();
         for surface in self.surfaces.values() {
             for (id, _) in &surface.frame.content {
@@ -5948,6 +6206,9 @@ impl GpuRenderer {
     }
 
     fn update_filter_activity(&self) {
+        if self.filters.is_empty() {
+            return;
+        }
         // A retained local image keeps the filters its realization ran
         // active: an animating one must make it stale. Each filter's wakes
         // are the surfaces that run it, so a hidden surface's filters wake
@@ -6407,6 +6668,9 @@ impl GpuRenderer {
         }
     }
     fn render_shaders(&mut self, id: SurfaceId, elapsed: f32) -> Result<(), RenderError> {
+        if !self.shaders.has_registrations() {
+            return Ok(());
+        }
         let surface = self.surfaces.get_mut(&id).expect("registered surface");
         if self.shaders.has_registrations() {
             let keys: FxHashSet<_> = surface
@@ -6454,6 +6718,9 @@ impl GpuRenderer {
         dirty: &[&SurfaceFrame<'_>],
         time: FrameTime,
     ) -> Result<(), RenderError> {
+        if self.producers.is_empty() {
+            return Ok(());
+        }
         let mut wanted: FxHashMap<ProducerId, ((u32, u32), f32)> = FxHashMap::default();
         for sf in dirty {
             let surface = self.surfaces.get(&sf.id).expect("registered surface");
@@ -7014,7 +7281,22 @@ impl GpuRenderer {
     }
 
     fn gpu_memory(&self) -> MemoryUsage {
-        let gpu = self.instances.size()
+        #[cfg(not(target_arch = "wasm32"))]
+        let table_bytes = self.direct_uploads.as_ref().map_or_else(
+            || {
+                self.instances.size()
+                    + self.stops.size()
+                    + self.globals.size()
+                    + self.uploads.gpu_bytes()
+            },
+            upload::DirectUploads::gpu_bytes,
+        );
+        #[cfg(target_arch = "wasm32")]
+        let table_bytes = self.instances.size()
+            + self.stops.size()
+            + self.globals.size()
+            + self.uploads.gpu_bytes();
+        let gpu = table_bytes
             // The GPU coverage route's arena, draws and scratch buffers.
             + self.gpu_cov.bytes()
             + self
@@ -7022,10 +7304,7 @@ impl GpuRenderer {
                 .values()
                 .map(planes::SystemPlanes::native_bytes)
                 .sum::<u64>()
-            + self.uploads.gpu_bytes()
-            + self.stops.size()
             + self.image_decode.size()
-            + self.globals.size()
             + self.atlas.gpu_bytes()
             + self.atlas.mask_texture_bytes()
             + self
@@ -7315,6 +7594,12 @@ impl GpuRenderer {
     /// `incoming_pictures` among them fit the picture share; the images
     /// each surface's latest frame composed are required and never evicted.
     fn evict_projective(&mut self, incoming_bytes: u64, incoming_pictures: u64) {
+        if incoming_bytes == 0
+            && incoming_pictures == 0
+            && self.surfaces.values().all(|s| s.projective.is_empty())
+        {
+            return;
+        }
         let available = self.projective_available().saturating_sub(incoming_bytes);
         let mut total = self.projective_bytes();
         let mut pictures: u64 = self
@@ -7546,7 +7831,7 @@ impl GpuRenderer {
                 let start = range.instances.start as usize;
                 let end = range.instances.end as usize;
                 for instance in &frame.instances[start..end] {
-                    let bounds = damage::clipped_bounds(instance);
+                    let bounds = damage::clipped_bounds(instance, &frame.stops);
                     if !bounds.iter().all(|value| value.is_finite())
                         || bounds[2] <= bounds[0]
                         || bounds[3] <= bounds[1]
@@ -7701,8 +7986,21 @@ impl GpuRenderer {
     ) -> Vec<Result<Lowered, RenderError>> {
         let mut results = self.lower_batch(pending, frames, &inputs, prepared);
         loop {
+            let mut has_pictures = false;
+            for result in &results {
+                let Ok(lowered) = result else {
+                    return results;
+                };
+                if lowered.composed.iter().any(|key| key.picture.is_some()) {
+                    has_pictures = true;
+                    break;
+                }
+            }
+            if !has_pictures {
+                break;
+            }
             let mut required = 0_u64;
-            let mut pictures = Vec::new();
+            let mut pictures = Vec::with_capacity(pending.len());
             for (surf, result) in pending.iter().zip(&results) {
                 let mut picture_bytes = 0_u64;
                 let Ok(lowered) = result else {
@@ -7719,9 +8017,6 @@ impl GpuRenderer {
                     }
                 }
                 pictures.push(picture_bytes);
-            }
-            if pictures.iter().all(|bytes| *bytes == 0) {
-                break;
             }
             let resident = self.resident_bytes() + self.gpu_cov.planned_bytes()
                 - self.gpu_cov.bytes()
@@ -7785,11 +8080,6 @@ impl GpuRenderer {
         mut prepared: FxHashMap<SurfaceId, Lowered>,
     ) -> Vec<Result<Lowered, RenderError>> {
         let coverage_options = self.coverage_options();
-        let group_maps: Vec<FxHashMap<u64, BackdropGroupInfo>> = pending
-            .iter()
-            .zip(frames.iter())
-            .map(|(surf, sf)| surf.backdrop_info(&mut self.filters, sf.display.scale as f32))
-            .collect();
         self.ready_planes(frames, pending);
         #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
         let preparation = &self.preparation;
@@ -7797,13 +8087,21 @@ impl GpuRenderer {
         // producers: a rendered producer's content is render-thread
         // state (`!Sync`), and a frame slot is all the lowering
         // reads anyway.
-        let currents: FxHashMap<ProducerId, &external::Slot> = self
-            .producers
-            .iter()
-            .filter_map(|(id, producer)| producer.current().map(|slot| (*id, slot)))
-            .collect();
+        let currents: FxHashMap<ProducerId, &external::Slot> = if self.producers.is_empty() {
+            FxHashMap::default()
+        } else {
+            self.producers
+                .iter()
+                .filter_map(|(id, producer)| producer.current().map(|slot| (*id, slot)))
+                .collect()
+        };
         let producers = &currents;
         let mut results: Vec<Result<Lowered, RenderError>> = if pending.len() > 1 {
+            let group_maps: Vec<FxHashMap<u64, BackdropGroupInfo>> = pending
+                .iter()
+                .zip(frames.iter())
+                .map(|(surf, sf)| surf.backdrop_info(&mut self.filters, sf.display.scale as f32))
+                .collect();
             let coverage_options = (
                 coverage_options
                     .0
@@ -7871,11 +8169,20 @@ impl GpuRenderer {
                 })
                 .collect()
         } else {
+            let empty_groups = FxHashMap::default();
+            let single_groups = pending.first().zip(frames.first()).and_then(|(surf, sf)| {
+                if surf.backdrop_groups.is_empty() {
+                    None
+                } else {
+                    Some(surf.backdrop_info(&mut self.filters, sf.display.scale as f32))
+                }
+            });
+            let groups = single_groups.as_ref().unwrap_or(&empty_groups);
             pending
                 .iter_mut()
                 .zip(frames)
-                .zip(group_maps.iter().zip(inputs).zip(self.ready_sets.iter()))
-                .map(|((surf, frame), ((groups, inputs), ready))| {
+                .zip(inputs.iter().zip(self.ready_sets.iter()))
+                .map(|((surf, frame), (inputs, ready))| {
                     let mut prepared = prepared.remove(&frame.id).unwrap_or_default();
                     Self::lower_content(
                         #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
@@ -8846,6 +9153,9 @@ impl GpuRenderer {
     )]
     fn remap_surface(relocation: &glyph::Relocation, surf: &mut SurfaceState, lowered: &Lowered) {
         for content in surf.layers.values_mut() {
+            if content.is_streaming() {
+                continue;
+            }
             let (_, emissions) = content.retained.prepared();
             for entry in emissions.iter_mut() {
                 let Some(emission) = entry.data.as_ref() else {
@@ -8923,6 +9233,9 @@ impl GpuRenderer {
                 continue;
             };
             for content in surf.layers.values_mut() {
+                if content.is_streaming() {
+                    continue;
+                }
                 let (_, emissions) = content.retained.prepared();
                 for emission in emissions.iter().filter_map(|e| e.data.as_ref()) {
                     // An emission's pending cells carry no atlas
@@ -9119,6 +9432,9 @@ impl GpuRenderer {
             _ => unreachable!("cell patch must reference cell raster"),
         };
         for content in surf.layers.values_mut() {
+            if content.is_streaming() {
+                continue;
+            }
             let (_, emissions) = content.retained.prepared();
             for emission in emissions.iter_mut().filter_map(|e| e.data.as_mut()) {
                 // The emission's atlas references are the shelves it
@@ -9967,16 +10283,25 @@ impl GpuRenderer {
                 |key| key.1 == Some(slot),
             );
         }
-        // Gradient instances index stops absolutely; shift each instance's
-        // first-stop index by this surface's stop base. Only gradient
-        // paints read `meta.z`, so bumping it unconditionally is safe.
+        // Gradient, clip, grad-param, and union instances index stops
+        // absolutely; shift every live stop index by this surface's stop base.
         if stop_base != 0 {
             for inst in &mut surf.frame.instances {
-                inst.meta[2] += stop_base;
+                let kind = inst.meta[0];
+                if kind != instance::KIND_POLYGON && kind != instance::KIND_REGION {
+                    inst.meta[2] += stop_base;
+                }
+                let flags = inst.meta[3] >> 24;
+                if flags & (instance::FLAG_HAS_CLIP | instance::FLAG_HAS_MASK) != 0 {
+                    inst.set_clip_stop(inst.clip_stop() + stop_base);
+                }
+                if instance::has_grad_stop(inst.meta[1]) {
+                    inst.set_grad_stop(inst.grad_stop() + stop_base);
+                }
                 // A union member's `uv[0]` bitcast holds its record run's
                 // base `Stop` index inside the surface's stops section;
                 // shift it into the shared frame buffer's coordinates.
-                if inst.meta[3] >> 24 & instance::FLAG_UNION != 0 {
+                if flags & instance::FLAG_UNION != 0 {
                     inst.uv[0] = f32::from_bits(inst.uv[0].to_bits() + stop_base);
                 }
             }
@@ -10005,7 +10330,7 @@ impl GpuRenderer {
         for range in surf.frame.passes.iter().flat_map(|p| p.tier_ranges.iter()) {
             for index in range.clone() {
                 let inst = &mut surf.frame.instances[usize::try_from(index).unwrap_or(usize::MAX)];
-                inst.grad[0] = f32::from_bits(inst.grad[0].to_bits() + inst_base);
+                inst.meta[2] += inst_base;
             }
         }
         {
@@ -10083,6 +10408,10 @@ impl GpuRenderer {
             );
             self.bound_atlas = atlas.generation();
             self.bound_arena_gen = self.gpu_cov.arena_generation();
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(direct) = &mut self.direct_uploads {
+                direct.invalidate_active_bind0();
+            }
             self.invalidate_painter_replays();
         }
     }
@@ -10179,29 +10508,91 @@ impl GpuRenderer {
         ((instance_bytes, stop_bytes), src, copies)
     }
 
-    /// Fills the acquired staging slot with this frame's uploads, and writes
-    /// texture-backed tables directly through `queue.write_texture`.
+    /// Serializes per-pass `Globals` + `resolve`/`reduce` uniform slots for
+    /// `surfaces` in pass order into `put`.
     #[expect(
         clippy::cast_precision_loss,
         reason = "pixel sizes are well within f32"
     )]
+    fn write_globals_entries<'a>(
+        surfaces: impl IntoIterator<Item = &'a SurfaceState>,
+        mut put: impl FnMut(&[u8]),
+    ) {
+        let mut entry = [0u8; 256];
+        for surf in surfaces {
+            // A staged resolve's draws land in device space; its
+            // parameters follow the globals in the same slot.
+            let globals = surf.frame.passes.iter().map(|pass| {
+                let region = resolve::draw_region(pass);
+                (
+                    lower::globals(
+                        [region[2] as f32, region[3] as f32],
+                        [region[0] as f32, region[1] as f32],
+                        pass.space,
+                    ),
+                    resolve::params(pass),
+                )
+            });
+            let globals = globals.enumerate().map(|(index, (mut g, params))| {
+                if let Some(origin) = surf.composition.attachment_origin(index) {
+                    g.attachment_origin = origin.map(|value| value as f32);
+                }
+                (g, params)
+            });
+            for (g, params) in globals {
+                let g = bytemuck::bytes_of(&g);
+                let params = bytemuck::bytes_of(&params);
+                entry[..g.len()].copy_from_slice(g);
+                entry[g.len()..g.len() + params.len()].copy_from_slice(params);
+                put(&entry);
+            }
+            // The pyramid steps' slots follow the pass slots: one
+            // per reduce, in pass and level order, reading the
+            // level above's spec extent.
+            for &(index, levels) in &surf.frame.reduces {
+                let pass = &surf.frame.passes[index];
+                let group = pass
+                    .capture
+                    .expect("a reduced pass is a capture pass")
+                    .group;
+                let pyramid = surf.backdrop_groups[&group].spec.capture_pyramid();
+                for k in 1..levels {
+                    let dst = (
+                        pass.region[2].div_ceil(1 << k),
+                        pass.region[3].div_ceil(1 << k),
+                    );
+                    let src = (
+                        pass.region[2].div_ceil(1 << (k - 1)),
+                        pass.region[3].div_ceil(1 << (k - 1)),
+                    );
+                    let g = lower::globals([dst.0 as f32, dst.1 as f32], [0.0; 2], pass.space);
+                    let params = reduce::params(src, pyramid);
+                    let g = bytemuck::bytes_of(&g);
+                    let params = bytemuck::bytes_of(&params);
+                    entry[..g.len()].copy_from_slice(g);
+                    entry[g.len()..g.len() + params.len()].copy_from_slice(params);
+                    put(&entry);
+                }
+            }
+        }
+    }
+
+    /// Fills the acquired staging slot with this frame's uploads, and writes
+    /// texture-backed tables directly through `queue.write_texture`.
     fn write_uploads(&mut self, dirty: &[&SurfaceFrame<'_>], size: u64, copies: &[upload::Copy]) {
         diag::upload(&self.device, "frame staging", size, None);
-        let surfaces: Vec<&SurfaceState> = dirty
-            .iter()
-            .filter_map(|sf| self.surfaces.get(&sf.id))
-            .collect();
         if !self.instances.is_storage() {
             let mut dst = 0u64;
-            for surf in &surfaces {
-                let data: &[u8] = bytemuck::cast_slice(&surf.frame.instances);
-                self.instances.write_texture(&self.queue, dst, data);
-                dst += data.len() as u64;
+            for surf in dirty.iter().filter_map(|sf| self.surfaces.get(&sf.id)) {
+                write_surface_instances(&surf.frame, surf.inst_base, |data| {
+                    self.instances.write_texture(&self.queue, dst, data);
+                    dst += data.len() as u64;
+                });
             }
         }
         if !self.stops.is_storage() {
             let mut dst = 0u64;
-            for surf in &surfaces {
+            for surf in dirty.iter().filter_map(|sf| self.surfaces.get(&sf.id)) {
                 let data: &[u8] = bytemuck::cast_slice(&surf.frame.stops);
                 self.stops.write_texture(&self.queue, dst, data);
                 dst += data.len() as u64;
@@ -10212,6 +10603,7 @@ impl GpuRenderer {
         }
         let stage_instances = self.instances.is_storage();
         let stage_stops = self.stops.is_storage();
+        let surfaces = &self.surfaces;
         self.uploads.write(size, copies, |bytes| {
             let mut at = 0;
             let mut put = |data: &[u8]| {
@@ -10219,73 +10611,140 @@ impl GpuRenderer {
                 at += data.len();
             };
             if stage_instances {
-                for surf in &surfaces {
-                    put(bytemuck::cast_slice(&surf.frame.instances));
+                for surf in dirty.iter().filter_map(|sf| surfaces.get(&sf.id)) {
+                    write_surface_instances(&surf.frame, surf.inst_base, &mut put);
                 }
             }
             if stage_stops {
-                for surf in &surfaces {
+                for surf in dirty.iter().filter_map(|sf| surfaces.get(&sf.id)) {
                     put(bytemuck::cast_slice(&surf.frame.stops));
                 }
             }
-            let mut entry = [0u8; 256];
-            for surf in &surfaces {
-                // A staged resolve's draws land in device space; its
-                // parameters follow the globals in the same slot.
-                let globals = surf.frame.passes.iter().map(|pass| {
-                    let region = resolve::draw_region(pass);
-                    (
-                        lower::globals(
-                            [region[2] as f32, region[3] as f32],
-                            [region[0] as f32, region[1] as f32],
-                            pass.space,
-                        ),
-                        resolve::params(pass),
-                    )
-                });
-                let globals = globals.enumerate().map(|(index, (mut g, params))| {
-                    if let Some(origin) = surf.composition.attachment_origin(index) {
-                        g.attachment_origin = origin.map(|value| value as f32);
-                    }
-                    (g, params)
-                });
-                for (g, params) in globals {
-                    let g = bytemuck::bytes_of(&g);
-                    let params = bytemuck::bytes_of(&params);
-                    entry[..g.len()].copy_from_slice(g);
-                    entry[g.len()..g.len() + params.len()].copy_from_slice(params);
-                    put(&entry);
-                }
-                // The pyramid steps' slots follow the pass slots: one
-                // per reduce, in pass and level order, reading the
-                // level above's spec extent.
-                for &(index, levels) in &surf.frame.reduces {
-                    let pass = &surf.frame.passes[index];
-                    let group = pass
-                        .capture
-                        .expect("a reduced pass is a capture pass")
-                        .group;
-                    let pyramid = surf.backdrop_groups[&group].spec.capture_pyramid();
-                    for k in 1..levels {
-                        let dst = (
-                            pass.region[2].div_ceil(1 << k),
-                            pass.region[3].div_ceil(1 << k),
-                        );
-                        let src = (
-                            pass.region[2].div_ceil(1 << (k - 1)),
-                            pass.region[3].div_ceil(1 << (k - 1)),
-                        );
-                        let g = lower::globals([dst.0 as f32, dst.1 as f32], [0.0; 2], pass.space);
-                        let params = reduce::params(src, pyramid);
-                        let g = bytemuck::bytes_of(&g);
-                        let params = bytemuck::bytes_of(&params);
-                        entry[..g.len()].copy_from_slice(g);
-                        entry[g.len()..g.len() + params.len()].copy_from_slice(params);
-                        put(&entry);
-                    }
-                }
-            }
+            Self::write_globals_entries(dirty.iter().filter_map(|sf| surfaces.get(&sf.id)), put);
         });
+    }
+
+    /// Uploads frame tables straight into the active UMA mapped primary-buffer
+    /// ring slot, avoiding staging copies and transfer barriers.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "acquires, grows, writes, and binds the three frame tables in one slot transition"
+    )]
+    fn upload_frame_direct(
+        &mut self,
+        dirty: &[&SurfaceFrame<'_>],
+        stats: &mut FrameStats,
+    ) -> Result<(), RenderError> {
+        let (mut instances, mut stops, mut passes) = (0u64, 0u64, 0u64);
+        for surf in dirty.iter().filter_map(|sf| self.surfaces.get(&sf.id)) {
+            instances += surf.frame.instances.len() as u64;
+            stops += surf.frame.stops.len() as u64;
+            passes += surf.frame.passes.len() as u64 + u64::from(surf.frame.reduce_slots());
+        }
+        let instance_bytes = instances * std::mem::size_of::<instance::Instance>() as u64;
+        let stop_bytes = stops * std::mem::size_of::<instance::Stop>() as u64;
+        let global_bytes = passes * 256;
+        if instance_bytes == 0 && stop_bytes == 0 && global_bytes == 0 {
+            return Ok(());
+        }
+        if self.timestamps && passes > 0 {
+            let coverage_passes = u32::from(self.gpu_cov.has_misses());
+            self.ensure_query_capacity(
+                2 * (u32::try_from(passes).expect("frame pass count fits u32") + coverage_passes),
+            );
+        }
+        let wait_sub = {
+            let direct = self.direct_uploads.as_mut().expect("checked by caller");
+            match direct.acquire(&self.device, instance_bytes, stop_bytes, global_bytes)? {
+                upload::Acquire::Ready => None,
+                upload::Acquire::Wait(submission) => Some(submission),
+            }
+        };
+        if let Some(submission) = wait_sub {
+            let start = Instant::now();
+            self.wait(&submission, "direct upload")?;
+            stats.phases.wait_seconds += start.elapsed().as_secs_f64();
+            self.direct_uploads
+                .as_ref()
+                .expect("checked by caller")
+                .check_mapped()?;
+        }
+        let mut direct = self.direct_uploads.take().expect("checked by caller");
+        direct.ensure_capacities(&self.device, instance_bytes, stop_bytes, global_bytes);
+        diag::upload(
+            &self.device,
+            "frame direct",
+            instance_bytes + stop_bytes + global_bytes,
+            None,
+        );
+        let surfaces = &self.surfaces;
+        direct.write(
+            instance_bytes,
+            stop_bytes,
+            global_bytes,
+            |inst_bytes| {
+                let mut at = 0;
+                for surf in dirty.iter().filter_map(|sf| surfaces.get(&sf.id)) {
+                    write_surface_instances(&surf.frame, surf.inst_base, |data| {
+                        if !data.is_empty() {
+                            inst_bytes.slice(at..at + data.len()).copy_from_slice(data);
+                            at += data.len();
+                        }
+                    });
+                }
+            },
+            |stop_view| {
+                let mut at = 0;
+                for surf in dirty.iter().filter_map(|sf| surfaces.get(&sf.id)) {
+                    let data: &[u8] = bytemuck::cast_slice(&surf.frame.stops);
+                    if !data.is_empty() {
+                        stop_view.slice(at..at + data.len()).copy_from_slice(data);
+                        at += data.len();
+                    }
+                }
+            },
+            |glob_view| {
+                let mut at = 0;
+                Self::write_globals_entries(
+                    dirty.iter().filter_map(|sf| surfaces.get(&sf.id)),
+                    |data| {
+                        glob_view.slice(at..at + data.len()).copy_from_slice(data);
+                        at += data.len();
+                    },
+                );
+            },
+        );
+        let atlas_gen = self.atlas.generation();
+        let arena_gen = self.gpu_cov.arena_generation();
+        let (inst_buf, stop_buf, glob_buf, bind0) =
+            direct.active_bindings(atlas_gen, arena_gen, |inst, stp, glob| {
+                let inst_table = FrameTable::Storage(inst.clone());
+                let stop_table = FrameTable::Storage(stp.clone());
+                make_bind0(
+                    &self.device,
+                    &self.layout0,
+                    &EngineBuffers {
+                        globals: glob,
+                        instances: &inst_table,
+                        stops: &stop_table,
+                        arena: self.gpu_cov.arena().or(self.arena_placeholder.as_ref()),
+                        image_decode: &self.image_decode,
+                    },
+                    &self.atlas,
+                )
+            });
+        self.bound_instance_size = inst_buf.size();
+        self.bound_stop_size = stop_buf.size();
+        self.bound_globals_size = glob_buf.size();
+        self.bound_atlas = atlas_gen;
+        self.bound_arena_gen = arena_gen;
+        self.instances = FrameTable::Storage(inst_buf);
+        self.stops = FrameTable::Storage(stop_buf);
+        self.globals = glob_buf;
+        self.bind0 = bind0;
+        self.direct_uploads = Some(direct);
+        Ok(())
     }
 
     /// Stages the frame's uploads; time spent waiting for a staging slot
@@ -10296,6 +10755,9 @@ impl GpuRenderer {
         dirty: &[&SurfaceFrame<'_>],
         stats: &mut FrameStats,
     ) -> Result<(), RenderError> {
+        if self.direct_uploads.is_some() {
+            return self.upload_frame_direct(dirty, stats);
+        }
         let ((instance_bytes, stop_bytes), size, copies) = self.upload_layout(dirty);
         if instance_bytes == 0 && stop_bytes == 0 && size == 0 {
             return Ok(());
@@ -10824,8 +11286,10 @@ impl GpuRenderer {
             };
             let pass = &surf.frame.passes[i];
             let coverage_order = coverage_order(pass);
+            let painter_analytic = painter_analytic(pass);
             let replayable = !pass.ranges.iter().any(|range| range.gpu.is_some())
                 && !coverage_order
+                && !painter_analytic
                 && !pass.ranges.is_empty()
                 && pass.ranges.iter().all(|range| {
                     range.pipeline == PipelineKind::SrcOver
@@ -11245,15 +11709,20 @@ impl GpuRenderer {
             } else {
                 CoveragePhase::Partial
             };
-            let initial_partial_phase = if pass
-                .ranges
-                .first()
-                .is_some_and(|r| r.gpu.is_none() && r.variant == ShaderVariant::Shadow)
+            let initial_partial_phase = if pass.hoisted_shadow_count > 0
+                || pass
+                    .ranges
+                    .first()
+                    .is_some_and(|r| r.gpu.is_none() && r.variant == ShaderVariant::Shadow)
             {
                 CoveragePhase::PartialShadow
             } else {
                 simple_partial_phase
             };
+            let initial_analytic_shadow = pass
+                .ranges
+                .first()
+                .is_some_and(|r| r.variant == ShaderVariant::Shadow);
             if coverage_order {
                 let mut gpu_module = false;
                 render_pass.set_pipeline(coverage_pipeline(
@@ -11284,50 +11753,71 @@ impl GpuRenderer {
                         )
                     });
                 render_pass.set_bind_group(1, &*bind, &[]);
-                let mut oi = 0;
-                while oi < pass.ranges.len() {
-                    let range = &pass.ranges[oi];
-                    if range.gpu.is_some() != gpu_module {
-                        gpu_module = range.gpu.is_some();
-                        render_pass.set_pipeline(coverage_pipeline(
-                            &mut self.coverage_pipelines,
-                            &factory,
-                            target_format,
-                            CoveragePhase::Opaque,
-                            gpu_module,
-                        )?);
-                        stats.pipeline_switches += 1;
-                    }
-                    if let Some(g) = range.gpu {
-                        scissors.draw(&mut render_pass, |raster| {
-                            raster.draw_indirect(
-                                self.gpu_cov.draws_buffer(),
-                                gpu_cov::GpuCoverage::draw_base(g)
-                                    + u64::from(gpu_cov::ARGS_OPAQUE),
-                            );
-                        });
+                if pass.hoisted_shadow_count > 0 {
+                    let pass_start = pass.ranges[0].instances.start;
+                    let pass_end = pass.ranges[pass.ranges.len() - 1].instances.end;
+                    let split = pass_start + pass.hoisted_shadow_count;
+                    let opaque_verts = if pass.vertex_flags & lower::PASS_OPAQUE_POLYGON != 0 {
+                        0..8
                     } else {
-                        let start = range.instances.start;
-                        let mut end = range.instances.end;
-                        while oi + 1 < pass.ranges.len()
-                            && pass.ranges[oi + 1].gpu.is_none()
-                            && pass.ranges[oi + 1].instances.start == end
-                        {
-                            oi += 1;
-                            end = pass.ranges[oi].instances.end;
-                        }
-                        let opaque_verts = if pass.vertex_flags & lower::PASS_OPAQUE_POLYGON != 0 {
-                            0..8
-                        } else {
-                            0..4
-                        };
-                        scissors.draw(&mut render_pass, |raster| {
-                            raster
-                                .draw(opaque_verts.clone(), (inst_base + start)..(inst_base + end));
-                        });
-                    }
+                        0..4
+                    };
+                    scissors.draw(&mut render_pass, |raster| {
+                        raster.draw(
+                            opaque_verts.clone(),
+                            (inst_base + split)..(inst_base + pass_end),
+                        );
+                    });
                     stats.draws += raster_draws;
-                    oi += 1;
+                } else {
+                    let mut oi = 0;
+                    while oi < pass.ranges.len() {
+                        let range = &pass.ranges[oi];
+                        if range.gpu.is_some() != gpu_module {
+                            gpu_module = range.gpu.is_some();
+                            render_pass.set_pipeline(coverage_pipeline(
+                                &mut self.coverage_pipelines,
+                                &factory,
+                                target_format,
+                                CoveragePhase::Opaque,
+                                gpu_module,
+                            )?);
+                            stats.pipeline_switches += 1;
+                        }
+                        if let Some(g) = range.gpu {
+                            scissors.draw(&mut render_pass, |raster| {
+                                raster.draw_indirect(
+                                    self.gpu_cov.draws_buffer(),
+                                    gpu_cov::GpuCoverage::draw_base(g)
+                                        + u64::from(gpu_cov::ARGS_OPAQUE),
+                                );
+                            });
+                        } else {
+                            let start = range.instances.start;
+                            let mut end = range.instances.end;
+                            while oi + 1 < pass.ranges.len()
+                                && pass.ranges[oi + 1].gpu.is_none()
+                                && pass.ranges[oi + 1].instances.start == end
+                            {
+                                oi += 1;
+                                end = pass.ranges[oi].instances.end;
+                            }
+                            let opaque_verts =
+                                if pass.vertex_flags & lower::PASS_OPAQUE_POLYGON != 0 {
+                                    0..8
+                                } else {
+                                    0..4
+                                };
+                            scissors.draw(&mut render_pass, |raster| {
+                                raster.draw(
+                                    opaque_verts.clone(),
+                                    (inst_base + start)..(inst_base + end),
+                                );
+                            });
+                        }
+                        stats.draws += raster_draws;
+                        oi += 1;
+                    }
                 }
                 // The polygon tiers draw vertex indices past 8, which
                 // the cell-buffer variants read as a GPU-draw join: they
@@ -11365,13 +11855,22 @@ impl GpuRenderer {
                     .set_index_buffer(self.quad_indices.slice(..), wgpu::IndexFormat::Uint16);
                 stats.pipeline_switches += 2;
             } else if inline_clear.is_none() {
-                render_pass.set_pipeline(core_pipeline(
-                    &mut self.pipelines,
-                    &factory,
-                    target_format,
-                    false,
-                    ShaderVariant::Simple,
-                )?);
+                if painter_analytic {
+                    render_pass.set_pipeline(painter_analytic_pipeline(
+                        &mut self.painter_analytic_pipelines,
+                        &factory,
+                        target_format,
+                        initial_analytic_shadow,
+                    )?);
+                } else {
+                    render_pass.set_pipeline(core_pipeline(
+                        &mut self.pipelines,
+                        &factory,
+                        target_format,
+                        false,
+                        ShaderVariant::Simple,
+                    )?);
+                }
             }
             // Region-targeted passes cover only their region; the surface
             // pass the whole target. `in.device` stays in true device
@@ -11440,6 +11939,8 @@ impl GpuRenderer {
                 Bound::Coverage(initial_partial_phase, false)
             } else if inline_clear.is_some() {
                 Bound::Engine(PipelineKind::Replace, ShaderVariant::Simple)
+            } else if painter_analytic {
+                Bound::PainterAnalytic(initial_analytic_shadow)
             } else {
                 Bound::Engine(PipelineKind::SrcOver, ShaderVariant::Simple)
             };
@@ -11555,7 +12056,64 @@ impl GpuRenderer {
                 .expect("pipeline switches fit the instance limit")
                     + 1;
             }
-            let mut ri = if replayable { pass.ranges.len() } else { 0 };
+            let mut ri = if replayable {
+                pass.ranges.len()
+            } else if coverage_order && pass.hoisted_shadow_count > 0 {
+                let pass_start = pass.ranges[0].instances.start;
+                let pass_end = pass.ranges[pass.ranges.len() - 1].instances.end;
+                let split = pass_start + pass.hoisted_shadow_count;
+                if bound_bind1 != Some((None, None, None, None)) {
+                    let bind = surf
+                        .binds1
+                        .entry((None, None, None, None))
+                        .or_insert_with(|| {
+                            stats.bind_groups_created += 1;
+                            make_bind1(
+                                &self.device,
+                                &self.group1,
+                                &self.dummy_view,
+                                None,
+                                None,
+                                None,
+                                None,
+                            )
+                        });
+                    render_pass.set_bind_group(1, &*bind, &[]);
+                }
+                scissors.draw(&mut render_pass, |raster| {
+                    raster.draw(0..4, (inst_base + pass_start)..(inst_base + split));
+                });
+                stats.draws += raster_draws;
+                render_pass.set_pipeline(coverage_pipeline(
+                    &mut self.coverage_pipelines,
+                    &factory,
+                    target_format,
+                    simple_partial_phase,
+                    false,
+                )?);
+                stats.pipeline_switches += 1;
+                if matches!(simple_partial_phase, CoveragePhase::PartialAnalytic) {
+                    let analytic_verts = if pass.vertex_flags & lower::PASS_OUTSET_HULL != 0 {
+                        0..8
+                    } else {
+                        0..4
+                    };
+                    scissors.draw(&mut render_pass, |raster| {
+                        raster.draw(
+                            analytic_verts.clone(),
+                            (inst_base + split)..(inst_base + pass_end),
+                        );
+                    });
+                } else {
+                    scissors.draw(&mut render_pass, |raster| {
+                        raster.draw_indexed(0..6, 0, (inst_base + split)..(inst_base + pass_end));
+                    });
+                }
+                stats.draws += raster_draws;
+                pass.ranges.len()
+            } else {
+                0
+            };
             while ri < pass.ranges.len() {
                 let range = &pass.ranges[ri];
                 stats.draws += raster_draws;
@@ -11834,6 +12392,8 @@ impl GpuRenderer {
                         simple_partial_phase
                     };
                     Bound::Coverage(phase, gpu)
+                } else if painter_analytic {
+                    Bound::PainterAnalytic(range.variant == ShaderVariant::Shadow)
                 } else {
                     Bound::Engine(range.pipeline, range.module())
                 };
@@ -11847,6 +12407,12 @@ impl GpuRenderer {
                             target_format,
                             phase,
                             gpu,
+                        )?,
+                        Bound::PainterAnalytic(has_shadow) => painter_analytic_pipeline(
+                            &mut self.painter_analytic_pipelines,
+                            &factory,
+                            target_format,
+                            has_shadow,
                         )?,
                         Bound::External | Bound::Projective(_) => {
                             unreachable!("a range here wants an engine or coverage pipeline")
@@ -12065,6 +12631,30 @@ impl GpuRenderer {
                             raster.draw_indexed(0..6, 0, (inst_base + start)..(inst_base + end));
                         });
                     }
+                } else if painter_analytic {
+                    let variant = range.variant;
+                    let start = range.instances.start;
+                    let mut end = range.instances.end;
+                    while ri + 1 < pass.ranges.len()
+                        && pass.ranges[ri + 1].variant == variant
+                        && pass.ranges[ri + 1].instances.start == end
+                    {
+                        ri += 1;
+                        end = pass.ranges[ri].instances.end;
+                    }
+                    let analytic_verts = if variant == ShaderVariant::Shadow
+                        || (pass.vertex_flags & lower::PASS_OUTSET_HULL) == 0
+                    {
+                        0..4
+                    } else {
+                        0..8
+                    };
+                    scissors.draw(&mut render_pass, |raster| {
+                        raster.draw(
+                            analytic_verts.clone(),
+                            (inst_base + start)..(inst_base + end),
+                        );
+                    });
                 } else {
                     scissors.draw(&mut render_pass, |raster| {
                         raster.draw(
@@ -12524,8 +13114,13 @@ impl GpuRenderer {
             } else {
                 None
             };
-            buffers.push(encoder.finish());
-            let submission = self.queue.submit(buffers);
+            let finished = encoder.finish();
+            let submission = if buffers.is_empty() {
+                self.queue.submit([finished])
+            } else {
+                buffers.push(finished);
+                self.queue.submit(buffers)
+            };
             if let Some((pending, staging)) = resolved_ts {
                 tracing::trace!(
                     frame = pending.frame.get(),
@@ -12533,7 +13128,7 @@ impl GpuRenderer {
                     ?submission,
                     "timestamps resolved inline on frame encoder"
                 );
-                self.pending_timestamps.push_back(PendingTimestamps {
+                let mut entry = PendingTimestamps {
                     query_set: pending.query_set,
                     query_base: pending.base,
                     query_capacity: pending.capacity,
@@ -12544,7 +13139,14 @@ impl GpuRenderer {
                     meta: pending.meta,
                     map_requested: false,
                     ready: Arc::new(AtomicU8::new(0)),
-                });
+                };
+                entry.request_map();
+                diag::map(
+                    &self.device,
+                    "timestamp staging",
+                    u64::from(entry.count) * 8,
+                );
+                self.pending_timestamps.push_back(entry);
             }
             #[cfg(target_vendor = "apple")]
             if let Some((event, value, releases)) = apple_release_signal {
@@ -12928,6 +13530,10 @@ impl GpuRenderer {
         reason = "drains pending query completion and mapped timestamp buffers in one non-blocking pass"
     )]
     fn drain_timestamps_inner(&mut self, submit_queries: bool) {
+        if self.pending_queries.is_empty() && self.pending_timestamps.is_empty() {
+            return;
+        }
+        let mut polled = false;
         if !self.pending_queries.is_empty() {
             if self
                 .pending_queries
@@ -12937,6 +13543,7 @@ impl GpuRenderer {
                 // Poll dispatches completion callbacks; it never waits for GPU idle.
                 let _ = self.device.poll(wgpu::PollType::Poll);
                 diag::poll(&self.device, false);
+                polled = true;
             }
             let keep = usize::from(!submit_queries);
             while self.pending_queries.len() > keep
@@ -12960,10 +13567,14 @@ impl GpuRenderer {
                 );
             }
             if pending.ready.load(Ordering::Acquire) == 0 {
+                if polled {
+                    break;
+                }
                 if self.device.poll(wgpu::PollType::Poll).is_err() {
                     break;
                 }
                 diag::poll(&self.device, false);
+                polled = true;
             }
             match pending.ready.load(Ordering::Acquire) {
                 // A failed map drops the frame's timing instead of
@@ -13450,6 +14061,7 @@ impl GpuRenderer {
         // Format slots whose simple-module coverage pair a coverage pass
         // draws with and init did not build.
         let mut coverage = FxHashSet::default();
+        let mut analytic = FxHashSet::default();
         for (index, pass) in surface.frame.passes.iter().enumerate() {
             let format = match pass.target {
                 Target::Scratch(_) => {
@@ -13481,6 +14093,10 @@ impl GpuRenderer {
                 if pass.ranges.iter().any(|range| range.gpu.is_some()) {
                     coverage.insert((format_i, true));
                 }
+            } else if painter_analytic(pass) {
+                for range in &pass.ranges {
+                    analytic.insert((format_i, range.variant == ShaderVariant::Shadow));
+                }
             }
             for range in &pass.ranges {
                 let union = range.variant == ShaderVariant::Union;
@@ -13503,6 +14119,10 @@ impl GpuRenderer {
         }
         for (format_i, gpu) in coverage {
             self.prepare_lazy_coverage(format_i, gpu).await?;
+        }
+        for (format_i, has_shadow) in analytic {
+            self.prepare_lazy_painter_analytic(format_i, has_shadow)
+                .await?;
         }
         for (id, union, replace, format_i) in effects {
             self.prepare_lazy_effect(id, union, replace, format_i)
@@ -13704,6 +14324,52 @@ impl GpuRenderer {
                 .map_err(|e| RenderError::Render(e.to_string()))?,
             );
         }
+        Ok(())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[expect(
+        clippy::future_not_send,
+        reason = "the browser engine is single-threaded and its futures run on the page's event loop"
+    )]
+    async fn prepare_lazy_painter_analytic(
+        &mut self,
+        format_i: usize,
+        has_shadow: bool,
+    ) -> Result<(), RenderError> {
+        let cell = &mut self.painter_analytic_pipelines[format_i][usize::from(has_shadow)];
+        if cell.is_some() {
+            return Ok(());
+        }
+        let variant = if has_shadow {
+            variant_index(ShaderVariant::Shadow)
+        } else {
+            variant_index(ShaderVariant::Simple)
+        };
+        let module = self
+            .lazy_modules
+            .entry((variant, format_i))
+            .or_insert_with(|| {
+                self.shader_delivery.engine_programs(
+                    &self.device,
+                    variant,
+                    RENDER_FORMATS[format_i],
+                )
+            });
+        let mode = CoveragePass::PainterAnalytic;
+        *cell = Some(
+            create_pipeline(
+                &self.device,
+                &self.config,
+                &self.pipeline_layout,
+                self.pipeline_cache.handle.as_ref(),
+                &module[mode.program()],
+                RENDER_FORMATS[format_i],
+                mode,
+            )
+            .await
+            .map_err(|e| RenderError::Render(e.to_string()))?,
+        );
         Ok(())
     }
 }
@@ -13934,6 +14600,7 @@ mod tests {
             has_opaque_interior: false,
             has_analytic_path: false,
             vertex_flags: 0,
+            hoisted_shadow_count: 0,
         });
         // Part(1) clears to transparent black ([0.0; 4]) and paints nothing:
         // painted region stays empty.
@@ -13950,6 +14617,7 @@ mod tests {
             has_opaque_interior: false,
             has_analytic_path: false,
             vertex_flags: 0,
+            hoisted_shadow_count: 0,
         });
         // Part(2) clears to transparent black and draws two disjoint items.
         frame.passes.push(lower::Pass {
@@ -13973,6 +14641,7 @@ mod tests {
             has_opaque_interior: false,
             has_analytic_path: false,
             vertex_flags: 0,
+            hoisted_shadow_count: 0,
         });
         let mut painted = vec![
             cherenkov::damage::Region::new((300, 400)),

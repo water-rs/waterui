@@ -21,7 +21,7 @@ pub const KIND_REGION: u32 = 6;
 /// An opaque ellipse interior appended after a coverage-order pass's
 /// painter ranges and drawn only by the opaque phase at the tier's
 /// vertex count. `meta[3]`'s low bits hold the tier code (1: 16 sides,
-/// 2: 32); `grad[0]` bitcast holds the painter instance index the
+/// 2: 32); `meta[2]` holds the painter instance index the
 /// polygon stands for, so its depth tag lands four ulps above it.
 pub const KIND_POLYGON: u32 = 7;
 /// An analytic convex polygon (3 to 8 device-space vertices packed in
@@ -234,9 +234,12 @@ impl From<RoundedBox> for Shape {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct Instance {
-    /// Local-to-device affine: `[a, b, c, d, e, f, 0, 0]`. A
-    /// `PAINT_BACKDROP` span's bounds are device space; its affine is the
-    /// member layer's transform.
+    /// Local-to-device affine in `[0..6]`. A `PAINT_BACKDROP` span's bounds are
+    /// device space; its affine is the member layer's transform.
+    /// `[6]` bitcast holds the `Stop` base index for the 2-stop clip record when
+    /// `FLAG_HAS_CLIP | FLAG_HAS_MASK` is set; `[7]` bitcast holds the `Stop`
+    /// index for the 1-stop `(grad, grad2)` record when `has_grad_stop(paint)`
+    /// is true.
     pub affine: [f32; 8],
     /// Quad rectangle `(x0, y0, x1, y1)`, local space except `KIND_GLYPH`
     /// `KIND_SPAN` and `KIND_REGION`, where it is a device-space rectangle.
@@ -245,11 +248,6 @@ pub struct Instance {
     pub shape: Shape,
     /// The inner shape of an offset stroke.
     pub inner: Shape,
-    /// Device-to-clip-local affine.
-    pub clip_inv: [f32; 8],
-    /// The clip shape. A masked clip is a sharp rect, so `aspect` and
-    /// `exponent` (unused by its SDF) carry the mask cell size.
-    pub clip: Shape,
     /// Straight-alpha working-space colour; `PAINT_TARGET_PREMULTIPLIED`:
     /// premultiplied target-space colour. `PAINT_BACKDROP`: x the
     /// member's recording scale (device pixels per logical pixel), yz the
@@ -257,16 +255,6 @@ pub struct Instance {
     /// the space the pass does not store (`FLAG_BLEND_SRC`); its alpha
     /// stays 0, so a member span is never an opaque span.
     pub color: [f32; 4],
-    /// Linear: start.xy, end.xy. Radial: start centre.xy, end centre.xy.
-    /// Sweep: centre.xy. Image: local→image affine `[a, b, c, d]`.
-    /// `PAINT_TEXTURE`: source region origin.xy. `PAINT_BACKDROP`: the
-    /// capture region's texel origin.xy, the capture scale in z and the
-    /// capture's level count in w.
-    pub grad: [f32; 4],
-    /// Radial: start radius, end radius, identical-circles flag (1 or 0).
-    /// Sweep: start angle, end angle.
-    /// Image: local→image affine `[e, f]` and image `[w, h]`.
-    pub grad2: [f32; 4],
     /// Glyph/cell: atlas cell origin in texels. zw: mask atlas cell origin.
     pub uv: [f32; 4],
     /// x: stroke half width or shadow sigma. y: opacity. zw: mask device
@@ -279,6 +267,7 @@ pub struct Instance {
     /// there). For `PAINT_BACKDROP`: `effect_kind | stop_count<<8 |
     /// flags<<24`.
     /// For `KIND_REGION`, `first_stop` holds the full-column interval instead.
+    /// For `KIND_POLYGON`, `first_stop` holds the source painter instance index.
     pub meta: [u32; 4],
 }
 
@@ -290,16 +279,126 @@ impl Instance {
             bounds: [0.0; 4],
             shape: Shape::rect([0.0; 2]),
             inner: Shape::rect([0.0; 2]),
-            clip_inv: [0.0; 8],
-            clip: Shape::rect([0.0; 2]),
             color: [0.0; 4],
-            grad: [0.0; 4],
-            grad2: [0.0; 4],
             uv: [0.0; 4],
             params: [0.0, 1.0, 0.0, 0.0],
             meta: [kind, PAINT_SOLID, 0, 0],
         }
     }
+
+    /// Sets the six local-to-device affine coefficients while preserving
+    /// the clip/grad stop indices stored in `affine[6..8]`.
+    #[inline]
+    pub const fn set_affine_coeffs(&mut self, coeffs: [f32; 8]) {
+        self.affine[0] = coeffs[0];
+        self.affine[1] = coeffs[1];
+        self.affine[2] = coeffs[2];
+        self.affine[3] = coeffs[3];
+        self.affine[4] = coeffs[4];
+        self.affine[5] = coeffs[5];
+    }
+
+    /// Stores the `Stop` base index for the 2-stop clip record (`clip_inv`, `clip`).
+    #[inline]
+    pub const fn set_clip_stop(&mut self, stop: u32) {
+        self.affine[6] = f32::from_bits(stop);
+    }
+
+    /// Reads the `Stop` base index for the 2-stop clip record.
+    #[inline]
+    pub const fn clip_stop(&self) -> u32 {
+        self.affine[6].to_bits()
+    }
+
+    /// Stores the `Stop` index for the 1-stop `(grad, grad2)` record.
+    #[inline]
+    pub const fn set_grad_stop(&mut self, stop: u32) {
+        self.affine[7] = f32::from_bits(stop);
+    }
+
+    /// Reads the `Stop` index for the 1-stop `(grad, grad2)` record.
+    #[inline]
+    pub const fn grad_stop(&self) -> u32 {
+        self.affine[7].to_bits()
+    }
+}
+
+/// Whether `paint` (`meta[1]`) reads `(grad, grad2)` from `stops[grad_stop]`.
+#[inline]
+pub const fn has_grad_stop(paint: u32) -> bool {
+    matches!(
+        paint & 0xffff,
+        PAINT_LINEAR
+            | PAINT_RADIAL
+            | PAINT_TEXTURE
+            | PAINT_SWEEP
+            | PAINT_IMAGE
+            | PAINT_BACKDROP
+            | PAINT_PROJECTIVE
+    )
+}
+
+/// Packs `(clip_inv, clip)` into two `Stop` records at the end of `stops`
+/// and returns the base index.
+#[inline]
+pub fn push_clip_stops(stops: &mut Vec<Stop>, clip_inv: [f32; 8], clip: Shape) -> u32 {
+    let idx = u32::try_from(stops.len()).expect("stop count fits u32");
+    stops.push(Stop {
+        color: [clip_inv[0], clip_inv[1], clip_inv[2], clip_inv[3]],
+        offset: clip_inv[4],
+        pad: [clip_inv[5], 0.0, 0.0],
+    });
+    stops.push(Stop {
+        color: [clip.half[0], clip.half[1], clip.aspect, clip.exponent],
+        offset: clip.radii[0],
+        pad: [clip.radii[1], clip.radii[2], clip.radii[3]],
+    });
+    idx
+}
+
+/// Unpacks `(clip_inv, clip)` from two `Stop` records starting at `idx`.
+#[inline]
+pub const fn read_clip_stops(stops: &[Stop], idx: u32) -> ([f32; 8], Shape) {
+    let base = idx as usize;
+    let s0 = stops[base];
+    let s1 = stops[base + 1];
+    let clip_inv = [
+        s0.color[0],
+        s0.color[1],
+        s0.color[2],
+        s0.color[3],
+        s0.offset,
+        s0.pad[0],
+        s0.pad[1],
+        s0.pad[2],
+    ];
+    let clip = Shape {
+        half: [s1.color[0], s1.color[1]],
+        aspect: s1.color[2],
+        exponent: s1.color[3],
+        radii: [s1.offset, s1.pad[0], s1.pad[1], s1.pad[2]],
+    };
+    (clip_inv, clip)
+}
+
+/// Packs `(grad, grad2)` into one `Stop` record at the end of `stops`
+/// and returns its index.
+#[inline]
+pub fn push_grad_stop(stops: &mut Vec<Stop>, grad: [f32; 4], grad2: [f32; 4]) -> u32 {
+    let idx = u32::try_from(stops.len()).expect("stop count fits u32");
+    stops.push(Stop {
+        color: grad,
+        offset: grad2[0],
+        pad: [grad2[1], grad2[2], grad2[3]],
+    });
+    idx
+}
+
+/// Unpacks `(grad, grad2)` from one `Stop` record at `idx`.
+#[inline]
+pub const fn read_grad_stop(stops: &[Stop], idx: u32) -> ([f32; 4], [f32; 4]) {
+    let s = stops[idx as usize];
+    (s.color, [s.offset, s.pad[0], s.pad[1], s.pad[2]])
 }
 
 /// One gradient stop, mirroring the WGSL `Stop`.
@@ -348,7 +447,7 @@ mod tests {
 
     #[test]
     fn layouts_match_the_shader() {
-        assert_eq!(size_of::<Instance>(), 272);
+        assert_eq!(size_of::<Instance>(), 176);
         assert_eq!(size_of::<Shape>(), 32);
         assert_eq!(size_of::<Stop>(), 32);
         assert_eq!(size_of::<Globals>(), 32);

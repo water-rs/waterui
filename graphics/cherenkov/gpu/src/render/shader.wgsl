@@ -57,13 +57,19 @@ fn erf_tail(t: f32) -> f32 {
 // backdrop-only
 
 // non-effect
+// Abramowitz & Stegun 7.1.28: `erf(x) ≈ 1 − 1 / P(x)^16` for `x ≥ 0`,
+// `|error| < 3e-7` with pure FMA + reciprocal and zero `exp()` SFU calls.
 fn erf(x: f32) -> f32 {
     let a = abs(x);
     if a >= 4.0 {
         return sign(x);
     }
-    let t = 1.0 / (1.0 + 0.3275911 * a);
-    let y = 1.0 - erf_tail(t) * exp(-a * a);
+    let p = (((((0.0000430638 * a + 0.0002765672) * a + 0.0001520143) * a
+        + 0.0092705272) * a + 0.0422820123) * a + 0.0705230784) * a + 1.0;
+    let p2 = p * p;
+    let p4 = p2 * p2;
+    let p8 = p4 * p4;
+    let y = 1.0 - 1.0 / (p8 * p8);
     return sign(x) * y;
 }
 
@@ -165,17 +171,23 @@ fn shadow(s: Shape, p: vec2<f32>, sigma: f32) -> f32 {
         return 0.0;
     }
     let rmax = max(max(max(s.radii.x, s.radii.y), max(s.radii.z, s.radii.w)), 0.0);
-    // Rows whose corner insets are beyond 4σ of p integrate like straight rows;
+    // Rows whose corner insets are beyond 3σ of p integrate like straight rows;
     // the entire integral is separable and both corner bands are empty.
-    if abs(p.x) <= s.half.x - rmax - 4.0 * sigma {
-        let row = select(
-            0.5 * (erf((s.half.x - p.x) * k) - erf((-s.half.x - p.x) * k)),
-            1.0,
-            (s.half.x - abs(p.x)) * k >= 4.0,
-        );
+    if abs(p.x) <= s.half.x - rmax - three_sigma {
+        var row = 1.0;
+        if (s.half.x - abs(p.x)) * k < 3.0 {
+            row = 0.5 * (erf((s.half.x - p.x) * k) - erf((-s.half.x - p.x) * k));
+        }
         // `erf(3 / sqrt(2)) = 0.9973002039` skips `erf()` on ±3σ-clamped bounds.
-        let erf_hi = select(erf((hi - p.y) * k), 0.9973002039, hi_clamped);
-        let erf_lo = select(erf((lo - p.y) * k), -0.9973002039, lo_clamped);
+        // Use explicit branches because WGSL `select()` evaluates both arms.
+        var erf_hi = 0.9973002039;
+        if !hi_clamped {
+            erf_hi = erf((hi - p.y) * k);
+        }
+        var erf_lo = -0.9973002039;
+        if !lo_clamped {
+            erf_lo = erf((lo - p.y) * k);
+        }
         return clamp(row * 0.5 * (erf_hi - erf_lo), 0.0, 1.0);
     }
     // Rows |y| < band have straight sides: the integral is separable.
@@ -185,8 +197,14 @@ fn shadow(s: Shape, p: vec2<f32>, sigma: f32) -> f32 {
     let yb = min(hi, band);
     if yb > ya {
         let row = 0.5 * (erf((s.half.x - p.x) * k) - erf((-s.half.x - p.x) * k));
-        let erf_yb = select(erf((yb - p.y) * k), 0.9973002039, hi_clamped && yb == hi);
-        let erf_ya = select(erf((ya - p.y) * k), -0.9973002039, lo_clamped && ya == lo);
+        var erf_yb = 0.9973002039;
+        if !(hi_clamped && yb == hi) {
+            erf_yb = erf((yb - p.y) * k);
+        }
+        var erf_ya = -0.9973002039;
+        if !(lo_clamped && ya == lo) {
+            erf_ya = erf((ya - p.y) * k);
+        }
         acc += row * 0.5 * (erf_yb - erf_ya);
     }
     // Corner bands: adaptive Gauss–Legendre over the rows still inside ±3σ.
@@ -205,32 +223,26 @@ fn shadow(s: Shape, p: vec2<f32>, sigma: f32) -> f32 {
         let rl2 = rl * rl;
         let rr2 = rr * rr;
         let valid_radii = rl + rr <= 2.0 * hx;
-        let far_left = valid_radii && (-hx + rl - p.x) * k <= -4.0;
-        let far_right = valid_radii && (hx - rr - p.x) * k >= 4.0;
+        let far_left = valid_radii && (-hx + rl - p.x) * k <= -3.0;
+        let far_right = valid_radii && (hx - rr - p.x) * k >= 3.0;
         let mid = 0.5 * (a + b);
         let hw = 0.5 * (b - a);
-        // Packed Gauss–Legendre (node, weight) pairs: [0..2) = 4-pt,
-        // [2..5) = 6-pt, [5..9) = 8-pt. One call site keeps code size
-        // and register pressure minimal on mobile TBDR GPUs.
-        var gl_x = array<f32, 9>(
-            0.3399810436, 0.8611363116,
-            0.2386191861, 0.6612093865, 0.9324695142,
-            0.1834346425, 0.5255324099, 0.7966664774, 0.9602898565,
-        );
-        var gl_w = array<f32, 9>(
-            0.6521451549, 0.3478548451,
-            0.4679139346, 0.3607615730, 0.1713244924,
-            0.3626837834, 0.3137066459, 0.2223810345, 0.1012285363,
-        );
-        let q_start = select(select(5u, 2u, hw <= 2.0 * sigma), 0u, hw <= sigma);
-        let q_end = select(select(9u, 5u, hw <= 2.0 * sigma), 2u, hw <= sigma);
+        // Adaptive 4-, 6-, or 8-point Gauss–Legendre quadrature with
+        // compile-time constants so mobile TBDR GPUs keep every node in
+        // immediates instead of spilling a dynamically indexed `var` array.
         var sum = 0.0;
-        for (var qi = q_start; qi < q_end; qi = qi + 1u) {
-            sum += corner_pair(
-                hx, yl, yr, rl, rr, rl2, rr2, p, k,
-                far_left, far_right, top, mid, hw,
-                gl_x[qi], gl_w[qi],
-            );
+        if hw <= sigma {
+            sum += corner_pair(hx, yl, yr, rl, rr, rl2, rr2, p, k, far_left, far_right, top, mid, hw, 0.3399810436, 0.6521451549);
+            sum += corner_pair(hx, yl, yr, rl, rr, rl2, rr2, p, k, far_left, far_right, top, mid, hw, 0.8611363116, 0.3478548451);
+        } else if hw <= 2.0 * sigma {
+            sum += corner_pair(hx, yl, yr, rl, rr, rl2, rr2, p, k, far_left, far_right, top, mid, hw, 0.2386191861, 0.4679139346);
+            sum += corner_pair(hx, yl, yr, rl, rr, rl2, rr2, p, k, far_left, far_right, top, mid, hw, 0.6612093865, 0.3607615730);
+            sum += corner_pair(hx, yl, yr, rl, rr, rl2, rr2, p, k, far_left, far_right, top, mid, hw, 0.9324695142, 0.1713244924);
+        } else {
+            sum += corner_pair(hx, yl, yr, rl, rr, rl2, rr2, p, k, far_left, far_right, top, mid, hw, 0.1834346425, 0.3626837834);
+            sum += corner_pair(hx, yl, yr, rl, rr, rl2, rr2, p, k, far_left, far_right, top, mid, hw, 0.5255324099, 0.3137066459);
+            sum += corner_pair(hx, yl, yr, rl, rr, rl2, rr2, p, k, far_left, far_right, top, mid, hw, 0.7966664774, 0.2223810345);
+            sum += corner_pair(hx, yl, yr, rl, rr, rl2, rr2, p, k, far_left, far_right, top, mid, hw, 0.9602898565, 0.1012285363);
         }
         // `0.5 / (sqrt(2*pi) * sigma) * hw = (0.5 / sqrt(pi)) * k * hw`.
         acc += sum * (0.2820947918 * k * hw);
@@ -310,12 +322,13 @@ fn eval_stops(first: u32, count: u32, interp: u32, t: f32) -> vec4<f32> {
 }
 
 fn linear_t(i: u32, p: vec2<f32>) -> f32 {
-    let d = instances[i].grad.zw - instances[i].grad.xy;
+    let g = inst_grad(i);
+    let d = g.zw - g.xy;
     let dd = dot(d, d);
     if dd <= 0.0 {
         return 0.0;
     }
-    return dot(p - instances[i].grad.xy, d) / dd;
+    return dot(p - g.xy, d) / dd;
 }
 
 // Two-point conical gradient parameter, a literal port of the oracle's
@@ -331,12 +344,14 @@ struct RadialParameter {
     side: f32,
 }
 fn radial_t(i: u32, p: vec2<f32>) -> RadialParameter {
-    let c0 = instances[i].grad.xy;
-    let c1 = instances[i].grad.zw;
-    let r0 = instances[i].grad2.x;
-    let r1 = instances[i].grad2.y;
+    let g = inst_grad(i);
+    let g2 = inst_grad2(i);
+    let c0 = g.xy;
+    let c1 = g.zw;
+    let r0 = g2.x;
+    let r1 = g2.y;
     let pd = p - c0;
-    if instances[i].grad2.z != 0.0 {
+    if g2.z != 0.0 {
         return RadialParameter(0.0, true, select(1.0, -1.0, length(pd) <= r0));
     }
     let dc = c1 - c0;
@@ -372,14 +387,15 @@ fn radial_t(i: u32, p: vec2<f32>) -> RadialParameter {
 // Sweep (conic) parameter: the wrapped angle of p - center mapped into
 // [start_angle, end_angle). A literal port of the oracle's sweep_t.
 fn sweep_t(i: u32, p: vec2<f32>) -> f32 {
-    let start = instances[i].grad2.x;
-    var end = instances[i].grad2.y;
+    let g2 = inst_grad2(i);
+    let start = g2.x;
+    var end = g2.y;
     let tau = 6.283185307179586;
     while end <= start {
         end += tau;
     }
     let span = end - start;
-    let c = instances[i].grad.xy;
+    let c = inst_grad(i).xy;
     var theta = angle_of(p.y - c.y, p.x - c.x);
     while theta < start {
         theta += tau;
@@ -465,8 +481,8 @@ fn sample_image_tex(tex: texture_2d<f32>, u: f32, v: f32, w: f32, h: f32, biline
 // sampling<<8 and source conversion flags in bits 12–16. The extends run in image-pixel space, like the oracle's
 // eval_image_paint.
 fn paint_image(i: u32, local: vec2<f32>) -> vec4<f32> {
-    let g = instances[i].grad;
-    let g2 = instances[i].grad2;
+    let g = inst_grad(i);
+    let g2 = inst_grad2(i);
     let q = vec2<f32>(
         g.x * local.x + g.z * local.y + g2.x,
         g.y * local.x + g.w * local.y + g2.y,
@@ -562,7 +578,7 @@ fn paint(i: u32, meta_: vec4<u32>, color: Color, local: vec2<f32>, device: vec2<
         }
         case PAINT_TEXTURE: {
             // `grad.xy` carries the source region's device-space origin.
-            return textureLoad(source, vec2<i32>(floor(device - instances[i].grad.xy)), 0);
+            return textureLoad(source, vec2<i32>(floor(device - inst_grad(i).xy)), 0);
         }
         case PAINT_MESH: {
             return paint_mesh(meta_.z, meta_.w & 0x00ffffffu, point, (meta_.y & 0x20000u) != 0u);
@@ -845,7 +861,7 @@ fn backdrop_field(q: vec2<f32>) -> BackdropField {
         return BackdropField(u.d, u.n, u.w_own);
     }
     // union-stub
-    let own = device_sdf(inst.clip_inv, inst.clip, q);
+    let own = device_sdf(inst_clip_inv(backdrop_member), inst_clip(backdrop_member), q);
     return BackdropField(own.x, own.yz, 1.0);
 }
 
@@ -943,15 +959,17 @@ fn content_effect(px: ContentPixel, params: array<vec4<f32>, 16>) -> vec4<f32> {
 // affine the member layer's local-to-device transform.
 fn paint_backdrop(i: u32, pixel: vec2<f32>) -> vec4<f32> {
     let inst = instances[i];
+    let bg = inst_grad(i);
+    let bg2 = inst_grad2(i);
     // backdrop-only
     backdrop_member = i;
     // backdrop-only
-    backdrop_origin = inst.grad.xy;
+    backdrop_origin = bg.xy;
     // backdrop-only
-    backdrop_scale = inst.grad.z;
-    backdrop_levels = inst.grad.w;
+    backdrop_scale = bg.z;
+    backdrop_levels = bg.w;
     // backdrop-only
-    backdrop_size = inst.grad2.xy;
+    backdrop_size = bg2.xy;
     backdrop_space = select(
         SPACE_LINEAR,
         SPACE_SRGB,
@@ -981,7 +999,7 @@ fn paint_backdrop(i: u32, pixel: vec2<f32>) -> vec4<f32> {
     // lives in its union record — the instance clip then carries the
     // ancestors only — and the shared field replaces both `sdf` and
     // `normal` for every effect kind.
-    let px_size = inst.grad2.zw;
+    let px_size = bg2.zw;
     let px_scale = inst.color.x;
     let px_local = apply_inverse(inst.affine, pixel);
     var px_own_sdf: f32;
@@ -996,7 +1014,7 @@ fn paint_backdrop(i: u32, pixel: vec2<f32>) -> vec4<f32> {
     } else
     // union-stub
     {
-        let own = device_sdf(inst.clip_inv, inst.clip, pixel);
+        let own = device_sdf(inst_clip_inv(i), inst_clip(i), pixel);
         px_own_sdf = own.x;
         px_sdf = own.x;
         px_normal = own.yz;
@@ -1544,9 +1562,9 @@ fn vs_opaque(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -
         inst.bounds.z = x + f32(inst.meta_.z >> 16u);
     }
     if inst.meta_.x == KIND_POLYGON {
-        // An appended interior tier: grad.x bitcast holds the painter
+        // An appended interior tier: meta_.z holds the painter
         // index it stands for, meta_.w its polygon side count.
-        inst_index = bitcast<u32>(inst.grad.x);
+        inst_index = inst.meta_.z;
         tier = inst.meta_.w & 3u;
         inst.meta_.x = KIND_FILL;
     } else if inst.meta_.x == KIND_FILL {
@@ -1637,7 +1655,7 @@ fn vs_opaque(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -
     return OpaqueOut(out.position, out.color.rgb);
 }
 
-fn partial_vertex(vi: u32, ii: u32) -> PartialOut {
+fn partial_vertex_inner(vi: u32, ii: u32, skip_opaque_spans: bool) -> PartialOut {
     var out: VsOut;
     var inst: Instance;
     var depth_index = ii;
@@ -1655,7 +1673,7 @@ fn partial_vertex(vi: u32, ii: u32) -> PartialOut {
     // cell-buffer
     }
     // cell-buffer
-    out.position.z = bitcast<f32>(0x3e000000u + depth_index * 8u);
+    out.position.z = select(0.0, bitcast<f32>(0x3e000000u + depth_index * 8u), skip_opaque_spans);
     let s = inst.shape;
     if inst.meta_.x == KIND_FILL && s.exponent == 2.0 && all(s.radii == vec4<f32>(s.half.x)) {
         let m = inst.affine[0];
@@ -1668,7 +1686,7 @@ fn partial_vertex(vi: u32, ii: u32) -> PartialOut {
         out.affine1.z = max(1.0 - margin, 0.0) * max(1.0 - margin, 0.0);
         out.affine1.w = (1.0 + margin) * (1.0 + margin);
     }
-    if opaque_span(inst) {
+    if skip_opaque_spans && opaque_span(inst) {
         out.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
     let local = select(out.local, out.device - out.cell.xy + cell_texel_origin(out.cell.zw, out.meta_.w), out.meta_.x == KIND_GLYPH);
@@ -1688,16 +1706,11 @@ fn partial_vertex(vi: u32, ii: u32) -> PartialOut {
 
 @vertex
 fn vs_partial(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> PartialOut {
-    return partial_vertex(vi, ii);
+    return partial_vertex_inner(vi, ii, true);
 }
 
-// TriangleStrip (0..8) vertex stage for `CoveragePhase::PartialAnalytic`:
-// emits a tight 1px-outset N-gon for analytic convex polygons (`uv.y & 1024`)
-// and a circumscribed tangent octagon for ellipses, eliminating empty AABB
-// corner fragments before `fs_partial_analytic`.
-@vertex
-fn vs_partial_analytic(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> PartialOut {
-    var out = partial_vertex(vi, ii);
+fn partial_analytic_vertex(vi: u32, ii: u32, skip_opaque_spans: bool) -> PartialOut {
+    var out = partial_vertex_inner(vi, ii, skip_opaque_spans);
     if VARIANT == VARIANT_SHADOW || vi >= 8u {
         return out;
     }
@@ -1748,6 +1761,22 @@ fn vs_partial_analytic(@builtin(vertex_index) vi: u32, @builtin(instance_index) 
         }
     }
     return out;
+}
+
+// TriangleStrip (0..8) vertex stage for `CoveragePhase::PartialAnalytic`:
+// emits a tight 1px-outset N-gon for analytic convex polygons (`uv.y & 1024`)
+// and a circumscribed tangent octagon for ellipses, eliminating empty AABB
+// corner fragments before `fs_partial_analytic`.
+@vertex
+fn vs_partial_analytic(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> PartialOut {
+    return partial_analytic_vertex(vi, ii, true);
+}
+
+// Depth-free painter-order variant of `vs_partial_analytic` that keeps
+// `KIND_SPAN` interiors active instead of delegating them to `vs_opaque`.
+@vertex
+fn vs_painter_analytic(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> PartialOut {
+    return partial_analytic_vertex(vi, ii, false);
 }
 
 @fragment
@@ -1851,7 +1880,7 @@ fn glyph_coverage(in: VsOut) -> f32 {
 fn plain_composite(in: VsOut, cov: f32) -> vec4<f32> {
     let flags = (in.meta_.w >> 24u) & 0xffu;
     let tspace = select(SPACE_LINEAR, SPACE_SRGB, (flags & FLAG_TEX_SRGB) != 0u);
-    let coord = vec2<i32>(floor(in.device - instances[in.instance].grad.xy));
+    let coord = vec2<i32>(floor(in.device - inst_grad(in.instance).xy));
     return move_space(read_composite_source(coord), tspace, globals.space) * cov;
 }
 // non-effect
@@ -2000,7 +2029,7 @@ fn fs_full(fragment: VsOut) -> vec4<f32> {
     if in.meta_.y == PAINT_TEXTURE {
         let mode = (in.meta_.w >> 16u) & 0xffu;
         let tspace = select(SPACE_LINEAR, SPACE_SRGB, (flags & FLAG_TEX_SRGB) != 0u);
-        let coord = vec2<i32>(floor(in.device - instances[i].grad.xy));
+        let coord = vec2<i32>(floor(in.device - inst_grad(i).xy));
         if mode == 0u && (flags & FLAG_BLEND_SRC) == 0u {
             return plain_composite(in, cov);
         }

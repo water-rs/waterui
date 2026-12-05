@@ -8,7 +8,7 @@ fn fs_full(fragment: VsOut) -> vec4<f32> {
         return plain_composite(in, in.params.y);
     }
     let tspace = select(SPACE_LINEAR, SPACE_SRGB, (flags & FLAG_TEX_SRGB) != 0u);
-    let coord = vec2<i32>(floor(in.device - instances[in.instance].grad.xy));
+    let coord = vec2<i32>(floor(in.device - inst_grad(in.instance).xy));
     let cs = read_composite_source(coord) * in.params.y;
     let cb = read_composite_backdrop(coord);
     if cs.a == 0.0 {

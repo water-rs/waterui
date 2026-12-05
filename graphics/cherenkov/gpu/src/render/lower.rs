@@ -33,7 +33,8 @@ use crate::render::instance::{
     FLAG_PICTURE_TILE, FLAG_TEX_SRGB, FLAG_UNION, Globals, Instance, KIND_CONVEX, KIND_FILL,
     KIND_GLYPH, KIND_POLYGON, KIND_POLYLINE, KIND_REGION, KIND_SHADOW, KIND_SPAN, KIND_STROKE_DIST,
     KIND_STROKE_OFFSET, PAINT_BACKDROP, PAINT_IMAGE, PAINT_LINEAR, PAINT_PROJECTIVE, PAINT_RADIAL,
-    PAINT_SOLID, PAINT_SWEEP, PAINT_TEXTURE, Shape, Stop, affine, blend_code,
+    PAINT_SOLID, PAINT_SWEEP, PAINT_TEXTURE, Shape, Stop, affine, blend_code, has_grad_stop,
+    push_clip_stops, push_grad_stop,
 };
 use crate::render::path;
 use crate::render::projective::{LocalKey, Placement};
@@ -233,10 +234,21 @@ pub struct Pass {
     /// Bitmask of 8-vertex strip needs in coverage order: bit 0 = outset hull
     /// (`vs_partial_analytic`), bit 1 = >4-vertex opaque polygon (`vs_opaque`).
     pub vertex_flags: u8,
+    /// When nonzero, all `ShaderVariant::Shadow` ranges in this coverage-order
+    /// pass are pairwise disjoint from every earlier `ShaderVariant::Simple`
+    /// range, so upload emits all `hoisted_shadow_count` shadow instances first
+    /// followed by all simple instances and `encode_surface` draws the partial
+    /// phase in 2 dispatches (pure Shadow + pure Simple) instead of switching
+    /// per card.
+    pub hoisted_shadow_count: u32,
 }
 
 pub const PASS_OUTSET_HULL: u8 = 1;
 pub const PASS_OPAQUE_POLYGON: u8 = 2;
+/// Internal `OpenPass::vertex_flags` bit: pass contains an opaque `KIND_SPAN`.
+const OPEN_HAS_OPAQUE_SPAN: u8 = 4;
+/// Internal `OpenPass::vertex_flags` bit: pass contains a GPU-routed path draw.
+const OPEN_HAS_GPU_PATH: u8 = 8;
 
 /// A backdrop capture's copy source, on a [`Target::Backdrop`] pass.
 #[derive(Clone, Copy, Debug)]
@@ -351,10 +363,13 @@ struct OpenPass {
     /// Whether any instance emitted into this pass has an opaque solid
     /// interior (`KIND_FILL`, `KIND_SPAN`, `KIND_REGION`, or `KIND_CONVEX`).
     has_opaque_interior: bool,
+    /// Accumulated device-space area of opaque solid interiors in this pass.
+    opaque_area: f32,
     /// Whether any instance emitted into this pass is `KIND_CONVEX` or
     /// `KIND_POLYLINE`.
     has_analytic_path: bool,
-    /// Bitmask of `PASS_OUTSET_HULL` / `PASS_OPAQUE_POLYGON`.
+    /// Bitmask of `PASS_OUTSET_HULL`, `PASS_OPAQUE_POLYGON`,
+    /// `OPEN_HAS_OPAQUE_SPAN`, and `OPEN_HAS_GPU_PATH`.
     vertex_flags: u8,
 }
 
@@ -603,12 +618,14 @@ impl Frame {
         };
 
         let inst = &mut self.instances[scope.composite_inst];
+        let grad_stop = inst.grad_stop() as usize;
         match scope.composite {
             FilterScopeComposite::ContentEffect => {
-                inst.grad[0] = placed_origin[0] as f32;
-                inst.grad[1] = placed_origin[1] as f32;
-                inst.grad2[0] = output_size.0 as f32;
-                inst.grad2[1] = output_size.1 as f32;
+                let stop = &mut self.stops[grad_stop];
+                stop.color[0] = placed_origin[0] as f32;
+                stop.color[1] = placed_origin[1] as f32;
+                stop.offset = output_size.0 as f32;
+                stop.pad[0] = output_size.1 as f32;
             }
             FilterScopeComposite::Texture => {
                 inst.bounds = [
@@ -617,8 +634,9 @@ impl Frame {
                     (quad_region[0] + quad_region[2]) as f32,
                     (quad_region[1] + quad_region[3]) as f32,
                 ];
-                inst.grad[0] = placed_origin[0] as f32;
-                inst.grad[1] = placed_origin[1] as f32;
+                let stop = &mut self.stops[grad_stop];
+                stop.color[0] = placed_origin[0] as f32;
+                stop.color[1] = placed_origin[1] as f32;
             }
         }
         quad_region
@@ -863,7 +881,7 @@ const GRADIENT_LINEAR_STOPS: u32 = 8;
     clippy::float_cmp,
     reason = "zero radii identify sharp geometry; a nonzero corner needs the general shader"
 )]
-fn variant_of(inst: &Instance) -> ShaderVariant {
+fn variant_of(inst: &Instance, stops: &[Stop]) -> ShaderVariant {
     let flags = inst.meta[3] >> 24;
     if (flags & FLAG_UNION) != 0 {
         return ShaderVariant::Union;
@@ -884,7 +902,11 @@ fn variant_of(inst: &Instance) -> ShaderVariant {
         }
         if matches!(inst.meta[0], KIND_GLYPH | KIND_SPAN)
             && inst.meta[1] == PAINT_SOLID
-            && inst.clip.radii == [0.0; 4]
+            && ((flags & FLAG_HAS_CLIP) == 0
+                || crate::render::instance::read_clip_stops(stops, inst.clip_stop())
+                    .1
+                    .radii
+                    == [0.0; 4])
         {
             return ShaderVariant::Glyph;
         }
@@ -916,8 +938,8 @@ const fn is_gradient(inst: &Instance) -> bool {
 /// paint the uber-shader does, and its upper-bound search selects the
 /// same stop interval as the linear scan, so interleaved short and long
 /// gradients share one draw instead of switching pipelines per instance.
-fn variant_after(open: ShaderVariant, inst: &Instance) -> ShaderVariant {
-    let variant = variant_of(inst);
+fn variant_after(open: ShaderVariant, inst: &Instance, stops: &[Stop]) -> ShaderVariant {
+    let variant = variant_of(inst, stops);
     if matches!(open, ShaderVariant::LongGradient)
         && matches!(variant, ShaderVariant::Full)
         && is_gradient(inst)
@@ -1012,6 +1034,11 @@ fn cover_strips(b: Rect, c: Cover) -> impl Iterator<Item = Rect> {
 /// A layer's retained content and device output.
 pub struct ContentData {
     pub(crate) retained: cherenkov::lowering::Content<Op, Emission>,
+    /// When a layer is replaced every frame (`replace_streak >= 2`), holds the
+    /// incoming picture directly for single-pass streaming lowering, skipping
+    /// `retained`'s `Vec<Op>` and `Vec<Realization<Emission>>` rebuild.
+    stream: Option<cherenkov::Picture>,
+    stream_rejected: bool,
     pub(crate) storage: EmissionStorage,
     pub(crate) range: Option<super::present::ColorRange>,
     replace_streak: u8,
@@ -1024,6 +1051,8 @@ impl ContentData {
     pub fn new(list: cherenkov::Picture) -> Self {
         Self {
             retained: cherenkov::lowering::Content::new(list),
+            stream: None,
+            stream_rejected: false,
             storage: EmissionStorage::default(),
             range: None,
             replace_streak: 0,
@@ -1033,7 +1062,42 @@ impl ContentData {
         }
     }
 
+    pub(crate) const fn is_streaming(&self) -> bool {
+        self.stream.is_some()
+    }
+
+    pub(crate) fn stream_display_list(&self) -> Option<&cherenkov::DisplayList> {
+        self.stream.as_ref().map(cherenkov::Picture::display_list)
+    }
+
+    pub(crate) fn flush_stream(&mut self) {
+        if let Some(pic) = self.stream.take() {
+            let _ = self.retained.replace(pic);
+        }
+    }
+
     pub fn replace(&mut self, list: cherenkov::Picture) -> cherenkov::Picture {
+        if let Some(prev) = self.stream.as_ref() {
+            let changed = *prev != list;
+            let previous = self.stream.replace(list).expect("checked above");
+            if changed {
+                self.replaced_this_frame = true;
+                self.reset_storage();
+            }
+            return previous;
+        }
+        if !self.stream_rejected && self.replace_streak >= 2 {
+            let empty = cherenkov::Picture::record(|_| {});
+            let (previous, _) = self.retained.replace(empty);
+            self.retained.invalidate();
+            let changed = previous != list;
+            self.stream = Some(list);
+            if changed {
+                self.replaced_this_frame = true;
+                self.reset_storage();
+            }
+            return previous;
+        }
         let (previous, changed) = self.retained.replace(list);
         if changed {
             self.replaced_this_frame = true;
@@ -1045,6 +1109,7 @@ impl ContentData {
     /// Applies a structural edit: the content is lowered again, so its
     /// emitted storage goes as after a replacement.
     pub fn edit(&mut self, edit: cherenkov::Edit) {
+        self.flush_stream();
         self.retained.edit(edit);
         self.reset_storage();
     }
@@ -1089,13 +1154,17 @@ impl ContentData {
                 .sum::<u64>()
     }
 
-    pub fn into_picture(self) -> cherenkov::Picture {
-        self.retained.into_picture()
+    pub fn into_picture(mut self) -> cherenkov::Picture {
+        self.stream
+            .take()
+            .unwrap_or_else(|| self.retained.into_picture())
     }
 
     pub fn picture(list: cherenkov::Picture) -> Self {
         Self {
             retained: cherenkov::lowering::Content::picture(list),
+            stream: None,
+            stream_rejected: false,
             storage: EmissionStorage::default(),
             range: None,
             replace_streak: 0,
@@ -1106,6 +1175,7 @@ impl ContentData {
     }
 
     pub fn update(&mut self, updates: Vec<cherenkov::SlotUpdate>) {
+        self.flush_stream();
         if !updates.is_empty() {
             // A patch can retire realizations — and their geometry
             // digests — without `ops` reporting a changed leaf.
@@ -1116,6 +1186,7 @@ impl ContentData {
     }
 
     pub fn invalidate(&mut self) {
+        self.flush_stream();
         self.retained.invalidate();
         self.range = None;
         self.storage = EmissionStorage::default();
@@ -1139,12 +1210,21 @@ impl ContentData {
         resource: cherenkov::ResourceId,
         text: &cherenkov::TextLayouts,
     ) -> bool {
+        if let Some(pic) = &self.stream {
+            return text.samples(pic.display_list(), resource);
+        }
         self.retained.references(resource, text)
     }
 
     /// Discards the lowering of content that samples image `id`, whose
     /// dimensions changed behind the same id.
     pub fn invalidate_image(&mut self, id: cherenkov::ImageId) {
+        if self.stream.as_ref().is_some_and(|pic| {
+            pic.display_list()
+                .references(cherenkov::ResourceId::Image(id))
+        }) {
+            self.flush_stream();
+        }
         if self.retained.invalidate_image(id) {
             self.range = None;
             self.storage = EmissionStorage::default();
@@ -1724,15 +1804,16 @@ struct InstanceTemplate {
     shape: Shape,
     inner: Shape,
     color: [f32; 4],
-    grad: [f32; 4],
-    grad2: [f32; 4],
+    /// Relative index into the emission's `stops` for `(grad, grad2)`, when
+    /// `has_grad_stop(paint)` is true.
+    grad_stop: u32,
     params: [f32; 2],
     paint: u32,
     packed: u32,
 }
 
 impl InstanceTemplate {
-    fn new(inst: &Instance) -> Self {
+    fn new(inst: &Instance, stop_base: u32) -> Self {
         Self {
             kind: inst.meta[0],
             affine: inst.affine[..6]
@@ -1741,8 +1822,11 @@ impl InstanceTemplate {
             shape: inst.shape,
             inner: inst.inner,
             color: inst.color,
-            grad: inst.grad,
-            grad2: inst.grad2,
+            grad_stop: if has_grad_stop(inst.meta[1]) {
+                inst.grad_stop().saturating_sub(stop_base)
+            } else {
+                0
+            },
             params: [inst.params[0], inst.params[1]],
             paint: inst.meta[1],
             packed: inst.meta[3],
@@ -1778,18 +1862,20 @@ impl RetainedInstance {
             } else {
                 stop_base
             };
+        let grad_stop = if has_grad_stop(template.paint) {
+            f32::from_bits(template.grad_stop + stop_base)
+        } else {
+            BLANK.affine[7]
+        };
         Instance {
-            affine: [a0, a1, a2, a3, a4, a5, BLANK.affine[6], BLANK.affine[7]],
+            affine: [a0, a1, a2, a3, a4, a5, BLANK.affine[6], grad_stop],
             bounds: self.bounds,
             shape: template.shape,
             inner: template.inner,
             color: template.color,
-            grad: template.grad,
-            grad2: template.grad2,
             uv: [u0, u1, BLANK.uv[2], BLANK.uv[3]],
             params: [p0, p1, BLANK.params[2], BLANK.params[3]],
             meta: [self.kind, template.paint, first_stop, template.packed],
-            ..BLANK
         }
     }
 }
@@ -1797,8 +1883,7 @@ impl RetainedInstance {
 /// Per-piece fields of a retained multi-piece analytic `KIND_CONVEX` leaf
 /// (stroked polyline decomposition). Every piece shares one [`InstanceTemplate`]
 /// for paint, opacity, affine, and clip, storing only its bounds, packed device
-/// vertices (`shape`/`inner`), `uv[0..2]`, and stop offset (`92` bytes vs `256`
-/// bytes for a full [`Instance`]).
+/// vertices (`shape`/`inner`), `uv[0..2]`, and stop offset.
 #[derive(Clone, Copy)]
 pub struct RetainedConvex {
     bounds: [f32; 4],
@@ -1814,14 +1899,17 @@ impl RetainedConvex {
         let [a0, a1, a2, a3, a4, a5] = template.affine;
         let [u0, u1] = self.uv;
         let [p0, p1] = template.params;
+        let grad_stop = if has_grad_stop(template.paint) {
+            f32::from_bits(template.grad_stop + stop_base)
+        } else {
+            BLANK.affine[7]
+        };
         Instance {
-            affine: [a0, a1, a2, a3, a4, a5, BLANK.affine[6], BLANK.affine[7]],
+            affine: [a0, a1, a2, a3, a4, a5, BLANK.affine[6], grad_stop],
             bounds: self.bounds,
             shape: self.shape,
             inner: self.inner,
             color: template.color,
-            grad: template.grad,
-            grad2: template.grad2,
             uv: [u0, u1, BLANK.uv[2], BLANK.uv[3]],
             params: [p0, p1, BLANK.params[2], BLANK.params[3]],
             meta: [
@@ -1830,7 +1918,6 @@ impl RetainedConvex {
                 self.first_stop + stop_base,
                 template.packed,
             ],
-            ..BLANK
         }
     }
 }
@@ -2482,6 +2569,10 @@ pub struct Lowering<'a> {
     // their exact bits so signed zero and non-finite inputs retain semantics.
     margin: Option<([u64; 4], f64)>,
     clip: Option<DeviceClip>,
+    /// Cached 2-stop clip record `(stop_index, clip_inv, effective_clip_shape)`
+    /// in `self.frame.stops`, reused across consecutive instances under the
+    /// same clip. Cleared on any frame rollback.
+    clip_stop: Option<(u32, [f32; 8], Shape)>,
     depth: usize,
     glyphs: u32,
     paths: u32,
@@ -2641,6 +2732,7 @@ impl<'a> Lowering<'a> {
             animating: false,
             margin: None,
             clip: None,
+            clip_stop: None,
             mask_key: None,
             mask_pending: None,
             member_outer_clip: None,
@@ -3157,7 +3249,18 @@ impl<'a> Lowering<'a> {
         text: &cherenkov::TextLayouts,
     ) -> Result<bool, RenderError> {
         let mut pictures = false;
+        let auto_route = self.coverage_route == path::CoverageRoute::Automatic;
         for content in caches.values_mut() {
+            if let Some(pic) = content.stream.as_ref() {
+                let list = pic.display_list();
+                if auto_route && can_stream_directly(list.commands(), glyphs.fonts) {
+                    self.commands_lowered +=
+                        u32::try_from(list.len()).expect("command count fits u32");
+                    continue;
+                }
+                content.stream_rejected = true;
+                content.flush_stream();
+            }
             let prepared = content.retained.prepare(
                 &mut super::prepared::Lowerer {
                     fonts: glyphs.fonts,
@@ -3525,6 +3628,7 @@ impl<'a> Lowering<'a> {
             seg_start: instance_index(self.frame.instances.len()),
             maybe_coverage: matches!(target, Target::Part(_)),
             has_opaque_interior: false,
+            opaque_area: 0.0,
             has_analytic_path: false,
             vertex_flags: 0,
         });
@@ -3551,8 +3655,12 @@ impl<'a> Lowering<'a> {
     fn finish_pass_at(&mut self, end: usize) {
         self.end_segment_at(end);
         if let Some(mut open) = self.frame.open.take() {
-            let use_coverage_order = open.maybe_coverage && open.has_opaque_interior;
-            if open.has_analytic_path && !use_coverage_order {
+            let viewport_area = self.width * self.height;
+            let use_coverage_order = open.maybe_coverage
+                && open.has_opaque_interior
+                && ((open.vertex_flags & (OPEN_HAS_GPU_PATH | OPEN_HAS_OPAQUE_SPAN)) != 0
+                    || open.opaque_area >= viewport_area * 0.25);
+            if open.has_analytic_path && !open.maybe_coverage {
                 demote_simple_ranges(&mut open.ranges);
             }
             let mut tier_ranges = [Range::default(), Range::default()];
@@ -3583,9 +3691,12 @@ impl<'a> Lowering<'a> {
                             dst.shape = src.shape;
                             dst.color = src.color;
                             dst.params = src.params;
-                            dst.grad[0] =
-                                f32::from_bits(u32::try_from(src_index).unwrap_or(u32::MAX));
-                            dst.meta = [KIND_POLYGON, PAINT_SOLID, 0, tier + 1];
+                            dst.meta = [
+                                KIND_POLYGON,
+                                PAINT_SOLID,
+                                u32::try_from(src_index).unwrap_or(u32::MAX),
+                                tier + 1,
+                            ];
                             // The polygon covers the octagon this fill would
                             // have drawn; the low bits tell vs_opaque to
                             // skip it.
@@ -3624,6 +3735,12 @@ impl<'a> Lowering<'a> {
                     .reduces
                     .push((self.frame.passes.len(), capture.levels));
             }
+            let hoisted_shadow_count =
+                if use_coverage_order && matches!(open.target, Target::Part(_)) {
+                    compute_hoisted_shadow_count(&open.ranges, &self.frame.instances)
+                } else {
+                    0
+                };
             self.frame.passes.push(Pass {
                 color_range: open.color_range,
                 target: open.target,
@@ -3634,9 +3751,10 @@ impl<'a> Lowering<'a> {
                 backdrop_copy: open.backdrop_copy,
                 capture: open.capture,
                 tier_ranges,
-                has_opaque_interior: open.has_opaque_interior,
+                has_opaque_interior: use_coverage_order,
                 has_analytic_path: open.has_analytic_path,
                 vertex_flags: open.vertex_flags,
+                hoisted_shadow_count,
             });
         }
     }
@@ -3719,7 +3837,7 @@ impl<'a> Lowering<'a> {
         let Some(open) = &self.frame.open else {
             return;
         };
-        let variant = variant_after(open.variant, inst);
+        let variant = variant_after(open.variant, inst, &self.frame.stops);
         if open.variant != variant {
             self.end_segment();
             if let Some(open) = &mut self.frame.open {
@@ -3739,6 +3857,43 @@ impl<'a> Lowering<'a> {
         reason = "exact opacity gate and nonnegative u16 flag bitmask on the per-instance hot path"
     )]
     #[inline(always)]
+    fn accumulate_opaque(open: &mut OpenPass, inst: &Instance, kind: u32) {
+        if inst.meta[1] == PAINT_SOLID && inst.color[3] * inst.params[1] == 1.0 {
+            let bw = (inst.bounds[2] - inst.bounds[0]).max(0.0);
+            let bh = (inst.bounds[3] - inst.bounds[1]).max(0.0);
+            match kind {
+                KIND_SPAN => {
+                    open.has_opaque_interior = true;
+                    open.vertex_flags |= OPEN_HAS_OPAQUE_SPAN;
+                }
+                KIND_FILL => {
+                    open.has_opaque_interior = true;
+                    let det = inst.affine[1]
+                        .mul_add(-inst.affine[2], inst.affine[0] * inst.affine[3])
+                        .abs();
+                    open.opaque_area = (bw * bh).mul_add(det, open.opaque_area);
+                }
+                KIND_REGION => {
+                    open.has_opaque_interior = true;
+                    open.opaque_area = bw.mul_add(bh, open.opaque_area);
+                }
+                KIND_CONVEX if (inst.uv[1] as u32 & 1) != 0 => {
+                    open.has_opaque_interior = true;
+                    open.opaque_area = bw.mul_add(bh, open.opaque_area);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[expect(
+        clippy::float_cmp,
+        clippy::inline_always,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "exact opacity gate and nonnegative u16 flag bitmask on the per-instance hot path"
+    )]
+    #[inline(always)]
     fn record_instance_kind(&mut self, inst: &Instance) {
         if let Some(open) = &mut self.frame.open {
             let kind = inst.meta[0];
@@ -3750,7 +3905,7 @@ impl<'a> Lowering<'a> {
                     open.maybe_coverage = false;
                 } else {
                     let flags = inst.uv[1] as u32;
-                    if (flags & 1024) != 0 {
+                    if inst.uv[0] > 4.0 && (flags & 1024) != 0 {
                         open.vertex_flags |= PASS_OUTSET_HULL;
                     }
                     if inst.uv[0] > 4.0 && (flags & 1) != 0 {
@@ -3763,13 +3918,7 @@ impl<'a> Lowering<'a> {
             {
                 open.vertex_flags |= PASS_OUTSET_HULL | PASS_OPAQUE_POLYGON;
             }
-            if !open.has_opaque_interior
-                && inst.meta[1] == PAINT_SOLID
-                && inst.color[3] * inst.params[1] == 1.0
-                && matches!(kind, KIND_FILL | KIND_SPAN | KIND_REGION | KIND_CONVEX)
-            {
-                open.has_opaque_interior = true;
-            }
+            Self::accumulate_opaque(open, inst, kind);
         }
     }
 
@@ -3792,7 +3941,7 @@ impl<'a> Lowering<'a> {
                     open.maybe_coverage = false;
                 } else {
                     let flags = inst.uv[1] as u32;
-                    if (flags & 1024) != 0 {
+                    if inst.uv[0] > 4.0 && (flags & 1024) != 0 {
                         open.vertex_flags |= PASS_OUTSET_HULL;
                     }
                     if inst.uv[0] > 4.0 && (flags & 1) != 0 {
@@ -3801,13 +3950,7 @@ impl<'a> Lowering<'a> {
                 }
             }
             if open.maybe_coverage {
-                if !open.has_opaque_interior
-                    && inst.meta[1] == PAINT_SOLID
-                    && inst.color[3] * inst.params[1] == 1.0
-                    && matches!(kind, KIND_FILL | KIND_SPAN | KIND_REGION | KIND_CONVEX)
-                {
-                    open.has_opaque_interior = true;
-                }
+                Self::accumulate_opaque(open, inst, kind);
                 if kind == KIND_FILL {
                     if inst.shape.exponent == 2.0 && inst.shape.radii == [inst.shape.half[0]; 4] {
                         open.vertex_flags |= PASS_OUTSET_HULL | PASS_OPAQUE_POLYGON;
@@ -4194,7 +4337,7 @@ impl<'a> Lowering<'a> {
             },
         ));
         self.begin_pass(self.current_target(), None);
-        let mut instance = Self::base(KIND_SPAN, affine(Affine::IDENTITY), self.clip);
+        let mut instance = self.base(KIND_SPAN, affine(Affine::IDENTITY), self.clip);
         let origin = [region[0] as f32 - px as f32, region[1] as f32 - py as f32];
         instance.bounds = [
             origin[0].max(0.0),
@@ -4203,8 +4346,12 @@ impl<'a> Lowering<'a> {
             (origin[1] + region[3] as f32).min(self.height),
         ];
         instance.meta[1] = PAINT_TEXTURE;
-        instance.grad[0] = origin[0];
-        instance.grad[1] = origin[1];
+        let grad_stop = push_grad_stop(
+            &mut self.frame.stops,
+            [origin[0], origin[1], 0.0, 0.0],
+            [0.0; 4],
+        );
+        instance.set_grad_stop(grad_stop);
         if self.scratch_space[scratch] == cherenkov::BlendSpace::SrgbEncoded {
             instance.meta[3] |= FLAG_TEX_SRGB << 24;
         }
@@ -4276,6 +4423,7 @@ impl<'a> Lowering<'a> {
             return Ok(true);
         }
         self.frame.restore(snap);
+        self.clip_stop = None;
         self.cell_patches.truncate(patches.0);
         self.mask_patches.truncate(patches.1);
         self.depth = depth;
@@ -4343,6 +4491,7 @@ impl<'a> Lowering<'a> {
                 has_opaque_interior: open.has_opaque_interior,
                 has_analytic_path: open.has_analytic_path,
                 vertex_flags: open.vertex_flags,
+                hoisted_shadow_count: 0,
             });
         }
         self.begin_pass(outer_target, None);
@@ -4551,9 +4700,9 @@ impl<'a> Lowering<'a> {
             // field replaces its coverage term. The scope tracks it — a
             // value captured earlier could name a mask `mask_pending`
             // no longer holds.
-            Self::base(KIND_SPAN, affine(Affine::IDENTITY), self.member_outer_clip)
+            self.base(KIND_SPAN, affine(Affine::IDENTITY), self.member_outer_clip)
         } else {
-            Self::base(KIND_SPAN, affine(Affine::IDENTITY), self.clip)
+            self.base(KIND_SPAN, affine(Affine::IDENTITY), self.clip)
         };
         inst.bounds = [
             f32_f64(bounds.x0),
@@ -4564,8 +4713,8 @@ impl<'a> Lowering<'a> {
         inst.meta[1] = PAINT_TEXTURE;
         inst.params[1] = 1.0;
         // `grad.xy` carries the capture region's texel origin.
-        inst.grad[0] = rx;
-        inst.grad[1] = ry;
+        let mut grad = [rx, ry, 0.0, 0.0];
+        let mut grad2 = [0.0; 4];
         // A member blending in a space unlike the pass's storage reads
         // the canvas from a copy of its draw rect and writes the result
         // unblended.
@@ -4574,19 +4723,19 @@ impl<'a> Lowering<'a> {
         if effect.is_some() || !scale.is_full() || entry.union.is_some() || explicit {
             inst.meta[1] = super::instance::PAINT_BACKDROP;
             // `grad.z` maps device points onto the capture grid.
-            inst.grad[2] = scale.get();
+            grad[2] = scale.get();
             // `grad.w` is the group's level count for `backdrop_sample_level`.
-            inst.grad[3] = spec.levels().get() as f32;
+            grad[3] = spec.levels().get() as f32;
             // `color.x` is the member's recording scale, `px.scale`.
             inst.color[0] = sample.recording_scale().get();
             // The span's bounds are device space, so its affine is free:
             // it carries the member layer's transform, `px.local`'s
-            // inverse.
-            inst.affine = affine(entry.transform);
+            // inverse (preserving clip_stop/grad_stop in affine[6..8]).
+            inst.set_affine_coeffs(affine(entry.transform));
             // `grad2.xy` is the region's size in texels; `grad2.zw` the
             // member's device size for effect shaders: the unclipped
             // bounds, not the visible intersection.
-            inst.grad2 = [
+            grad2 = [
                 rw,
                 rh,
                 f32_f64(entry.bounds.width()),
@@ -4598,6 +4747,8 @@ impl<'a> Lowering<'a> {
                 inst.meta[3] |= super::instance::EFFECT_SAMPLE;
             }
         }
+        let grad_stop = push_grad_stop(&mut self.frame.stops, grad, grad2);
+        inst.set_grad_stop(grad_stop);
         if let Some(base) = entry.union {
             // `uv.xy` bitcast carries the record run's base and the
             // member's index; `params.x` the member's outer extent.
@@ -4714,13 +4865,17 @@ impl<'a> Lowering<'a> {
         // into a half-covered rim — wrong under a non-Normal blend.
         // Bounds are device-space for spans and the texture paint reads
         // `pixel`, so the affine is irrelevant.
-        let mut inst = Self::base(KIND_SPAN, affine(Affine::IDENTITY), self.clip);
+        let mut inst = self.base(KIND_SPAN, affine(Affine::IDENTITY), self.clip);
         inst.bounds = [rx, ry, rx + rw, ry + rh];
         inst.meta[1] = PAINT_TEXTURE;
         inst.params[1] = opacity;
         // `grad.xy` carries the sampled texture's texel origin.
-        inst.grad[0] = origin[0];
-        inst.grad[1] = origin[1];
+        let grad_stop = push_grad_stop(
+            &mut self.frame.stops,
+            [origin[0], origin[1], 0.0, 0.0],
+            [0.0; 4],
+        );
+        inst.set_grad_stop(grad_stop);
         if src_space == cherenkov::BlendSpace::SrgbEncoded {
             inst.meta[3] |= FLAG_TEX_SRGB << 24;
         }
@@ -4753,18 +4908,34 @@ impl<'a> Lowering<'a> {
     /// A bare instance in `kind` with `clip` applied — callers that do
     /// not pass `self.clip` override the clip state, like the union
     /// member whose instance clip carries only the ancestors.
-    const fn base(kind: u32, local_to_device: [f32; 8], clip: Option<DeviceClip>) -> Instance {
+    #[inline]
+    fn base(&mut self, kind: u32, local_to_device: [f32; 8], clip: Option<DeviceClip>) -> Instance {
         let mut inst = Instance::new(kind);
         inst.affine = local_to_device;
-        Self::apply_clip(&mut inst, clip);
+        self.apply_clip(&mut inst, clip);
         inst
     }
 
+    /// Writes `paint` onto `inst`, pushing a 1-stop `(grad, grad2)` record into
+    /// `self.frame.stops` only when `has_grad_stop(paint.kind)` is true.
+    #[inline]
+    fn apply_paint(&mut self, inst: &mut Instance, paint: &PaintData) {
+        inst.color = paint.color;
+        inst.meta[1] = paint.kind;
+        inst.meta[2] = paint.first_stop;
+        inst.meta[3] |= paint.packed & 0x00ff_ffff;
+        if has_grad_stop(paint.kind) {
+            let idx = push_grad_stop(&mut self.frame.stops, paint.grad, paint.grad2);
+            inst.set_grad_stop(idx);
+        }
+    }
+
     /// Clip state belongs to composition; coverage and glyph atlas UVs remain retained.
-    const fn apply_clip(inst: &mut Instance, clip: Option<DeviceClip>) {
+    #[inline]
+    fn apply_clip(&mut self, inst: &mut Instance, clip: Option<DeviceClip>) {
         if let Some(clip) = clip {
-            inst.clip_inv = affine(clip.inv);
-            inst.clip = clip.shape;
+            let clip_inv = affine(clip.inv);
+            let mut clip_shape = clip.shape;
             inst.meta[3] |= FLAG_HAS_CLIP << 24;
             if let Some(mask) = clip.mask {
                 let cell = mask.cell();
@@ -4773,8 +4944,8 @@ impl<'a> Lowering<'a> {
                 // mask cell size for the shader's out-of-cell guard.
                 inst.params[2] = cell.device[0];
                 inst.params[3] = cell.device[1];
-                inst.clip.aspect = cell.size[0];
-                inst.clip.exponent = cell.size[1];
+                clip_shape.aspect = cell.size[0];
+                clip_shape.exponent = cell.size[1];
                 inst.meta[3] |= FLAG_HAS_MASK << 24;
                 match mask {
                     ClipMask::Cell(cell) => {
@@ -4787,6 +4958,18 @@ impl<'a> Lowering<'a> {
                     ClipMask::Pending(..) => {}
                 }
             }
+            let idx = if let Some((cached, inv, shape)) = self.clip_stop
+                && (cached as usize) + 2 <= self.frame.stops.len()
+                && inv.map(f32::to_bits) == clip_inv.map(f32::to_bits)
+                && bytemuck::bytes_of(&shape) == bytemuck::bytes_of(&clip_shape)
+            {
+                cached
+            } else {
+                let idx = push_clip_stops(&mut self.frame.stops, clip_inv, clip_shape);
+                self.clip_stop = Some((idx, clip_inv, clip_shape));
+                idx
+            };
+            inst.set_clip_stop(idx);
         }
     }
 
@@ -5494,7 +5677,7 @@ impl<'a> Lowering<'a> {
         space: BlendSpace,
         effect: &ContentShaderEffect,
     ) -> Instance {
-        let mut inst = Self::base(KIND_SPAN, affine(layer_transform), Some(member_clip));
+        let mut inst = self.base(KIND_SPAN, affine(layer_transform), Some(member_clip));
         inst.bounds = [
             draw_region[0] as f32,
             draw_region[1] as f32,
@@ -5503,13 +5686,17 @@ impl<'a> Lowering<'a> {
         ];
         inst.meta[1] = PAINT_BACKDROP;
         inst.params[1] = opacity;
-        inst.grad = [scratch_region[0] as f32, scratch_region[1] as f32, 1.0, 1.0];
-        inst.grad2 = [
-            scratch_region[2] as f32,
-            scratch_region[3] as f32,
-            f32_f64(member_bounds.width()),
-            f32_f64(member_bounds.height()),
-        ];
+        let grad_stop = push_grad_stop(
+            &mut self.frame.stops,
+            [scratch_region[0] as f32, scratch_region[1] as f32, 1.0, 1.0],
+            [
+                scratch_region[2] as f32,
+                scratch_region[3] as f32,
+                f32_f64(member_bounds.width()),
+                f32_f64(member_bounds.height()),
+            ],
+        );
+        inst.set_grad_stop(grad_stop);
         inst.color[0] = effect.recording_scale().get();
         let (first, count) = self.push_effect_uniforms(&effect.uniforms);
         inst.meta[2] = first;
@@ -5755,14 +5942,18 @@ impl<'a> Lowering<'a> {
                 open.backdrop_copy = Some([x0, y0, x1 - x0, y1 - y0]);
             }
         }
-        let mut inst = Self::base(KIND_SPAN, affine(Affine::IDENTITY), self.clip);
+        let mut inst = self.base(KIND_SPAN, affine(Affine::IDENTITY), self.clip);
         inst.bounds = [x0 as f32, y0 as f32, x1 as f32, y1 as f32];
         inst.meta[1] = PAINT_PROJECTIVE;
         inst.params[1] = opacity;
         // The homography's evaluation origin and the backdrop's texel
         // origin.
-        inst.grad[0] = x0 as f32;
-        inst.grad[1] = y0 as f32;
+        let grad_stop = push_grad_stop(
+            &mut self.frame.stops,
+            [x0 as f32, y0 as f32, 0.0, 0.0],
+            [0.0; 4],
+        );
+        inst.set_grad_stop(grad_stop);
         inst.meta[2] = self.frame.stops.len() as u32;
         self.frame.stops.extend(placement.record());
         if placement.tile.is_some() {
@@ -5804,47 +5995,61 @@ impl<'a> Lowering<'a> {
             return Ok(());
         }
         if let Some(content) = caches.get_mut(&id) {
-            let (ops, emissions, source) = content.retained.prepared_source();
-            content.storage.retain_gpu_paths(ops);
-            content.storage.compact(emissions);
-            let changed = if ops.len() > 1 {
-                let saved_volatile = self.layer_volatile;
+            if let Some(pic) = content.stream.as_ref() {
                 if std::mem::take(&mut content.replaced_this_frame) {
                     content.replace_streak = content.replace_streak.saturating_add(1);
                 } else {
                     content.replace_streak = 0;
                 }
-                if content.last_transform == Some(self.transform) {
-                    content.transform_streak = 0;
-                } else {
-                    if content.last_transform.is_some() {
-                        content.transform_streak = content.transform_streak.saturating_add(1);
-                    }
-                    content.last_transform = Some(self.transform);
-                }
-                self.layer_volatile = content.replace_streak >= 3 || content.transform_streak >= 3;
-                let result = self.ops(
-                    source,
-                    ops,
-                    emissions,
-                    &mut content.storage,
-                    (id, 0..ops.len()),
-                    glyphs,
-                );
-                self.layer_volatile = saved_volatile;
-                result?
+                content.last_transform = Some(self.transform);
+                let range =
+                    self.stream_commands(id, pic.display_list(), &mut content.storage, glyphs)?;
+                content.range = Some(range);
+                self.layers_composed += 1;
             } else {
-                self.ops(
-                    source,
-                    ops,
-                    emissions,
-                    &mut content.storage,
-                    (id, 0..ops.len()),
-                    glyphs,
-                )?
-            };
-            content.storage.geometry.reconcile(emissions, changed);
-            self.layers_composed += u32::from(changed);
+                let (ops, emissions, source) = content.retained.prepared_source();
+                content.storage.retain_gpu_paths(ops);
+                content.storage.compact(emissions);
+                let changed = if ops.len() > 1 {
+                    let saved_volatile = self.layer_volatile;
+                    if std::mem::take(&mut content.replaced_this_frame) {
+                        content.replace_streak = content.replace_streak.saturating_add(1);
+                    } else {
+                        content.replace_streak = 0;
+                    }
+                    if content.last_transform == Some(self.transform) {
+                        content.transform_streak = 0;
+                    } else {
+                        if content.last_transform.is_some() {
+                            content.transform_streak = content.transform_streak.saturating_add(1);
+                        }
+                        content.last_transform = Some(self.transform);
+                    }
+                    self.layer_volatile =
+                        content.replace_streak >= 3 || content.transform_streak >= 3;
+                    let result = self.ops(
+                        source,
+                        ops,
+                        emissions,
+                        &mut content.storage,
+                        (id, 0..ops.len()),
+                        glyphs,
+                    );
+                    self.layer_volatile = saved_volatile;
+                    result?
+                } else {
+                    self.ops(
+                        source,
+                        ops,
+                        emissions,
+                        &mut content.storage,
+                        (id, 0..ops.len()),
+                        glyphs,
+                    )?
+                };
+                content.storage.geometry.reconcile(emissions, changed);
+                self.layers_composed += u32::from(changed);
+            }
         }
         if let Some(binding) = binding {
             // Every binding of the producer samples its current frame:
@@ -5863,7 +6068,7 @@ impl<'a> Lowering<'a> {
                 );
                 if let Some(boxed) = box_shape(&ShapeData::Rect(bounds))? {
                     let transform = self.transform * boxed.extra;
-                    let mut inst = Self::base(KIND_FILL, affine(transform), self.clip);
+                    let mut inst = self.base(KIND_FILL, affine(transform), self.clip);
                     let margin = self.margin(self.transform);
                     let b = boxed.bounds.inflate(margin, margin);
                     inst.bounds = [f32_f64(b.x0), f32_f64(b.y0), f32_f64(b.x1), f32_f64(b.y1)];
@@ -6649,9 +6854,11 @@ impl<'a> Lowering<'a> {
                 ambient,
                 bounds,
                 sigma_eff,
+                color,
                 ..
             } if self.clip.is_some() => {
-                let margin = sigma_eff.mul_add(3.0, 1.0) + self.margin(self.transform * *ambient);
+                let margin =
+                    shadow_margin(*sigma_eff, *color, self.margin(self.transform * *ambient));
                 let b = bounds.inflate(margin, margin);
                 Some(Self::device_bbox_fast(self.transform * *local, b).inflate(1.0, 1.0))
             }
@@ -6711,8 +6918,18 @@ impl<'a> Lowering<'a> {
             let range = super::content_range::of_op(op, glyphs.images);
             open.color_range = open.color_range.max(range);
         }
-        let cover = self.shadow_cover(op, next);
-        let hit = cache.valid
+        let mut cover_computed = false;
+        let mut cover = None;
+        let may_hit_or_replace = cache.valid
+            && cache.data.as_ref().is_some_and(|e| {
+                e.transform == self.transform
+                    || (e.gpu.is_some() && same_linear(e.transform, self.transform))
+            });
+        if may_hit_or_replace {
+            cover = self.shadow_cover(op, next);
+            cover_computed = true;
+        }
+        let hit = may_hit_or_replace
             && cache.data.as_mut().is_some_and(|e| {
                 e.cover.map(|index| storage.covers[index]) == cover
                     && e.transform == self.transform
@@ -6723,7 +6940,7 @@ impl<'a> Lowering<'a> {
         // A GPU leaf whose layer only translated keeps its emission: the
         // draw is re-placed in place (water-rs/waterui#3081).
         let replaced = !hit
-            && cache.valid
+            && may_hit_or_replace
             && cache.data.as_mut().is_some_and(|e| {
                 e.gpu.is_some()
                     && e.cover.map(|index| storage.covers[index]) == cover
@@ -6767,7 +6984,9 @@ impl<'a> Lowering<'a> {
                 let placed = Self::device_bbox_fast(self.transform * *local, *bounds);
                 let visible = Rect::new(0.0, 0.0, f64::from(self.width), f64::from(self.height));
                 if placed.inflate(2.0, 2.0).intersect(visible).is_zero_area() {
-                    *cache = Realization::default();
+                    if cache.data.is_some() {
+                        *cache = Realization::default();
+                    }
                     self.frame.commands.push(super::damage::Command {
                         instances_end: self.frame.instances.len(),
                         revision: self.frame.revision,
@@ -6775,6 +6994,105 @@ impl<'a> Lowering<'a> {
                     });
                     return Ok(false);
                 }
+            } else if let Op::Shadow {
+                local,
+                ambient,
+                bounds,
+                sigma_eff,
+                color,
+                ..
+            } = op
+                && self.is_surface_pass()
+            {
+                let visible = Rect::new(0.0, 0.0, f64::from(self.width), f64::from(self.height));
+                let aa = self.margin(self.transform * *ambient);
+                let upper = (3.0 * *sigma_eff).max(1.0) + aa;
+                let to_device = self.transform * *local;
+                let offscreen = Self::device_bbox_fast(to_device, bounds.inflate(upper, upper))
+                    .intersect(visible)
+                    .is_zero_area()
+                    || {
+                        let margin = shadow_margin(*sigma_eff, *color, aa);
+                        Self::device_bbox_fast(to_device, bounds.inflate(margin, margin))
+                            .intersect(visible)
+                            .is_zero_area()
+                    };
+                if offscreen {
+                    if cache.data.is_some() {
+                        *cache = Realization::default();
+                    }
+                    self.frame.commands.push(super::damage::Command {
+                        instances_end: self.frame.instances.len(),
+                        revision: self.frame.revision,
+                        bounds: super::damage::UNSET_BOUNDS,
+                    });
+                    return Ok(false);
+                }
+            } else if let Op::Shaped {
+                local,
+                ambient,
+                bounds,
+                extra_margin,
+                ..
+            } = op
+                && self.is_surface_pass()
+            {
+                let margin = extra_margin + self.margin(self.transform * *ambient);
+                let placed =
+                    Self::device_bbox_fast(self.transform * *local, bounds.inflate(margin, margin));
+                let visible = Rect::new(0.0, 0.0, f64::from(self.width), f64::from(self.height));
+                if placed.intersect(visible).is_zero_area() {
+                    if cache.data.is_some() {
+                        *cache = Realization::default();
+                    }
+                    self.frame.commands.push(super::damage::Command {
+                        instances_end: self.frame.instances.len(),
+                        revision: self.frame.revision,
+                        bounds: super::damage::UNSET_BOUNDS,
+                    });
+                    return Ok(false);
+                }
+            } else if let Op::Convex {
+                local,
+                vertices,
+                count,
+                ..
+            } = op
+                && self.is_surface_pass()
+            {
+                let raster = self.transform * *local;
+                let mut min_x = f64::INFINITY;
+                let mut min_y = f64::INFINITY;
+                let mut max_x = f64::NEG_INFINITY;
+                let mut max_y = f64::NEG_INFINITY;
+                for &v in &vertices[..usize::from(*count)] {
+                    let p = raster * v;
+                    min_x = min_x.min(p.x);
+                    min_y = min_y.min(p.y);
+                    max_x = max_x.max(p.x);
+                    max_y = max_y.max(p.y);
+                }
+                let placed = Rect::new(
+                    (min_x - 1.0).floor(),
+                    (min_y - 1.0).floor(),
+                    (max_x + 1.0).ceil(),
+                    (max_y + 1.0).ceil(),
+                );
+                let visible = Rect::new(0.0, 0.0, f64::from(self.width), f64::from(self.height));
+                if placed.intersect(visible).is_zero_area() {
+                    if cache.data.is_some() {
+                        *cache = Realization::default();
+                    }
+                    self.frame.commands.push(super::damage::Command {
+                        instances_end: self.frame.instances.len(),
+                        revision: self.frame.revision,
+                        bounds: super::damage::UNSET_BOUNDS,
+                    });
+                    return Ok(false);
+                }
+            }
+            if !cover_computed {
+                cover = self.shadow_cover(op, next);
             }
             self.command_bounds = super::damage::UNSET_BOUNDS;
             self.realize_leaf(indexed, cover, cache, storage, glyphs, source)?;
@@ -6794,6 +7112,9 @@ impl<'a> Lowering<'a> {
                     bounds: super::damage::UNSET_BOUNDS,
                 });
                 return Ok(false);
+            }
+            if !cover_computed {
+                cover = self.shadow_cover(op, next);
             }
             let needs_clip = placed.map_or_else(
                 || !self.clip_covers_viewport(),
@@ -7061,6 +7382,7 @@ impl<'a> Lowering<'a> {
         self.set_clip(clip);
         result?;
         self.frame.restore(snapshot);
+        self.clip_stop = None;
         self.cell_patches.truncate(first_patch);
         // A GPU draw's pending record is only meaningful with the draw
         // range that rolled back with it; every other pending raster is
@@ -7168,6 +7490,7 @@ impl<'a> Lowering<'a> {
                     .find(|inst| !matches!(inst.meta[0], KIND_SPAN | KIND_REGION))
                     .or_else(|| emitted.first())
                     .unwrap_or(&Instance::new(0)),
+                stop_base,
             ));
             idx
         };
@@ -7182,11 +7505,12 @@ impl<'a> Lowering<'a> {
                 };
                 #[cfg(debug_assertions)]
                 {
-                    let restored = retained.restore(
-                        &storage.templates[template],
-                        inst.meta[2] - retained.first_stop,
-                    );
-                    debug_assert_eq!(bytemuck::bytes_of(&restored), bytemuck::bytes_of(inst));
+                    let restored = retained.restore(&storage.templates[template], stop_base);
+                    let mut expected = *inst;
+                    if inst.meta[2] < stop_base {
+                        expected.meta[2] = stop_base;
+                    }
+                    debug_assert_eq!(bytemuck::bytes_of(&restored), bytemuck::bytes_of(&expected));
                 }
                 retained
             }));
@@ -7206,11 +7530,12 @@ impl<'a> Lowering<'a> {
                 // indices without gradients are unused but preserve their input too.
                 #[cfg(debug_assertions)]
                 {
-                    let restored = retained.restore(
-                        &storage.templates[template],
-                        inst.meta[2] - retained.first_stop,
-                    );
-                    debug_assert_eq!(bytemuck::bytes_of(&restored), bytemuck::bytes_of(inst));
+                    let restored = retained.restore(&storage.templates[template], stop_base);
+                    let mut expected = *inst;
+                    if inst.meta[0] != KIND_REGION && inst.meta[2] < stop_base {
+                        expected.meta[2] = stop_base;
+                    }
+                    debug_assert_eq!(bytemuck::bytes_of(&restored), bytemuck::bytes_of(&expected));
                 }
                 retained
             }));
@@ -7291,7 +7616,7 @@ impl<'a> Lowering<'a> {
             return;
         };
         let mut template = first_piece.restore(&storage.templates[template_idx], offset);
-        Self::apply_clip(&mut template, clip);
+        self.apply_clip(&mut template, clip);
         self.set_variant(&template);
         self.record_instance_kind(&template);
         let first = self.frame.instances.len();
@@ -7307,15 +7632,18 @@ impl<'a> Lowering<'a> {
             inst.uv[1] = piece.uv[1];
             inst.meta[2] = piece.first_stop + offset;
             if piece.uv[0] > 4.0 {
-                has_poly = true;
-            }
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "u16 bitmask"
-            )]
-            if (piece.uv[1] as u32 & 1024) != 0 {
-                has_outset = true;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "u16 bitmask"
+                )]
+                let flags = piece.uv[1] as u32;
+                if (flags & 1) != 0 {
+                    has_poly = true;
+                }
+                if (flags & 1024) != 0 {
+                    has_outset = true;
+                }
             }
             inst
         }));
@@ -7369,7 +7697,7 @@ impl<'a> Lowering<'a> {
             let stored_template = &storage.templates[emission.template];
             let mut template = first.restore(stored_template, offset);
             template.meta[0] = stored_template.kind;
-            Self::apply_clip(&mut template, clip);
+            self.apply_clip(&mut template, clip);
             self.set_variant(&template);
             if let Some(gpu) = &emission.gpu {
                 // The retained anchor re-enters the frame under the
@@ -7405,11 +7733,11 @@ impl<'a> Lowering<'a> {
                 }
                 if has_interior
                     && let Some(open) = &mut self.frame.open
-                    && !open.has_opaque_interior
                     && template.meta[1] == PAINT_SOLID
                     && template.color[3] * template.params[1] == 1.0
                 {
                     open.has_opaque_interior = true;
+                    open.vertex_flags |= OPEN_HAS_OPAQUE_SPAN;
                 }
                 if let Some(pending) = self.mask_pending {
                     self.mask_patches
@@ -7610,7 +7938,8 @@ impl<'a> Lowering<'a> {
                 sigma_eff,
                 color,
             } => {
-                let margin = sigma_eff.mul_add(3.0, 1.0) + self.margin(self.transform * *ambient);
+                let margin =
+                    shadow_margin(*sigma_eff, *color, self.margin(self.transform * *ambient));
                 let b = bounds.inflate(margin, margin);
                 let to_device = self.transform * *local;
                 let device_b = Self::device_bbox_fast(to_device, b);
@@ -7626,7 +7955,7 @@ impl<'a> Lowering<'a> {
                         f32_f64(device_b.y1),
                     ];
                 }
-                let mut inst = Self::base(KIND_SHADOW, affine(to_device), self.clip);
+                let mut inst = self.base(KIND_SHADOW, affine(to_device), self.clip);
                 inst.bounds = [f32_f64(b.x0), f32_f64(b.y0), f32_f64(b.x1), f32_f64(b.y1)];
                 inst.shape = *shape;
                 inst.params[0] = f32_f64(*sigma_eff);
@@ -7842,7 +8171,12 @@ impl<'a> Lowering<'a> {
                 dev[..n].reverse();
             }
         }
-        let mut inst = Self::base(KIND_CONVEX, affine(raster), self.clip);
+        let convex_affine = if matches!(paint, ResolvedPaint::Solid(_)) {
+            [0.0; 8]
+        } else {
+            affine(raster)
+        };
+        let mut inst = self.base(KIND_CONVEX, convex_affine, self.clip);
         inst.bounds = [f32_f64(x0), f32_f64(y0), f32_f64(x1), f32_f64(y1)];
         if self.clip.is_none() {
             self.command_bounds = inst.bounds;
@@ -7858,12 +8192,7 @@ impl<'a> Lowering<'a> {
         } else {
             self.resolved_paint(paint)
         };
-        inst.color = paint_data.color;
-        inst.grad = paint_data.grad;
-        inst.grad2 = paint_data.grad2;
-        inst.meta[1] = paint_data.kind;
-        inst.meta[2] = paint_data.first_stop;
-        inst.meta[3] |= paint_data.packed & 0x00ff_ffff;
+        self.apply_paint(&mut inst, &paint_data);
         if concave_notch {
             // A single-reflex polygon with reflex vertex `r = dev[n - 1]` is
             // star-shaped from `r`: fanning from `r` across `dev[0..n - 1]`
@@ -7913,13 +8242,947 @@ impl<'a> Lowering<'a> {
         )]
         let opaque_solid = paint_data.kind == PAINT_SOLID
             && inst.color[3] * inst.params[1] == 1.0
-            && (max_x - min_x) >= 2.0
-            && (max_y - min_y) >= 2.0;
+            && (max_x - min_x) >= 6.0
+            && (max_y - min_y) >= 6.0;
         let (inset_ok, outset_ok) = convex_hull_flags(&dev[..n], opaque_solid);
         let flags: u16 = u16::from(inset_ok) | (u16::from(outset_ok) << 10);
         inst.uv[1] = f32::from(flags);
         self.push_instance(&inst);
         Ok(())
+    }
+
+    /// Single-pass direct streaming of a flat volatile solid-paint display list
+    /// straight into `self.frame.instances`, bypassing `prepared::Op` and
+    /// `Realization<Emission>` allocations and `glyph::run_bounds` pre-scans.
+    #[expect(
+        clippy::too_many_lines,
+        clippy::float_cmp,
+        reason = "flat leaf dispatcher mirroring prepared::Lowerer + Lowering::realize in one pass"
+    )]
+    fn stream_commands(
+        &mut self,
+        layer: LayerId,
+        source: &cherenkov::DisplayList,
+        storage: &mut EmissionStorage,
+        glyphs: &GlyphContext<'_>,
+    ) -> Result<super::present::ColorRange, RenderError> {
+        let commands = source.commands();
+        let first_command = self.frame.commands.len();
+        let first_instance = self.frame.instances.len();
+        let saved_clip = if self.clip.is_some() && self.clip_covers_viewport() {
+            self.clip.take()
+        } else {
+            None
+        };
+        self.set_image(None);
+        self.frame.instances.reserve(commands.len());
+        self.frame.commands.reserve(commands.len());
+        let mut layer_range = super::present::ColorRange::Standard;
+        let mut transform_stack = [Affine::IDENTITY; 8];
+        let mut transform_depth = 0_usize;
+        let mut st = self.stream_transform();
+        let vis = self.is_surface_pass().then(|| self.visible_rect());
+        let unclipped = self.clip.is_none();
+        let is_src_over = self
+            .frame
+            .open
+            .as_ref()
+            .is_some_and(|o| o.pipeline == PipelineKind::SrcOver);
+        let mut err = None;
+        for (i, cmd) in commands.iter().enumerate() {
+            match cmd {
+                cherenkov::Command::BeginTransform { transform, .. } => {
+                    transform_stack[transform_depth] = self.transform;
+                    transform_depth += 1;
+                    self.transform *= *transform;
+                    st = self.stream_transform();
+                    continue;
+                }
+                cherenkov::Command::End => {
+                    transform_depth -= 1;
+                    self.transform = transform_stack[transform_depth];
+                    st = self.stream_transform();
+                    continue;
+                }
+                _ => {}
+            }
+            self.command_bounds = super::damage::UNSET_BOUNDS;
+            let res: Result<(), RenderError> = match cmd {
+                cherenkov::Command::Fill {
+                    shape,
+                    paint: cherenkov::Paint::Solid(color),
+                } => {
+                    let c = color.components;
+                    let r = super::content_range::working(c, 1.0);
+                    layer_range = layer_range.max(r);
+                    if let Some(open) = &mut self.frame.open
+                        && open.color_range != super::present::ColorRange::HighDynamicRange
+                    {
+                        open.color_range = open.color_range.max(r);
+                    }
+                    match shape {
+                        ShapeData::Path { elements, rule } => {
+                            if unclipped
+                                && self.try_emit_streaming_convex_path(elements, c, &st, vis)
+                            {
+                                Ok(())
+                            } else {
+                                let resolved = ResolvedPaint::Solid(c);
+                                if let Some((verts, count, concave_notch)) =
+                                    super::prepared::extract_convex(elements)
+                                {
+                                    self.emit_convex_analytic(
+                                        Affine::IDENTITY,
+                                        &verts,
+                                        count,
+                                        concave_notch,
+                                        &resolved,
+                                    )
+                                } else {
+                                    let content = path::hash_elements(
+                                        elements,
+                                        match rule {
+                                            FillRule::NonZero => 0,
+                                            FillRule::EvenOdd => 1,
+                                        },
+                                    );
+                                    self.path(
+                                        content,
+                                        *rule,
+                                        (
+                                            || BezPath::from_vec(elements.to_vec()),
+                                            || {
+                                                let slice: &[PathEl] = elements;
+                                                kurbo::Shape::bounding_box(&slice)
+                                            },
+                                        ),
+                                        &resolved,
+                                        glyphs,
+                                        &mut storage.geometry,
+                                    )
+                                    .map(|_| ())
+                                }
+                            }
+                        }
+                        ShapeData::Ellipse(ellipse) if unclipped && is_src_over => {
+                            let (radii, rot) = ellipse.radii_and_rotation();
+                            let (rad_x, rad_y) = (radii.x, radii.y);
+                            if rad_x <= 0.0 || rad_y <= 0.0 {
+                                Ok(())
+                            } else if rot == 0.0 {
+                                let center = ellipse.center();
+                                let [t0, t1, t2, t3, t4, t5] = st.coeffs;
+                                let (center_x, center_y) = if st.axis_aligned {
+                                    (t0.mul_add(center.x, t4), t3.mul_add(center.y, t5))
+                                } else {
+                                    (
+                                        t0.mul_add(center.x, t2.mul_add(center.y, t4)),
+                                        t1.mul_add(center.x, t3.mul_add(center.y, t5)),
+                                    )
+                                };
+                                let bx = rad_x + st.margin;
+                                let by = rad_y + st.margin;
+                                let (rx, ry) = if st.axis_aligned {
+                                    (t0.abs() * bx, t3.abs() * by)
+                                } else {
+                                    (
+                                        t0.abs().mul_add(bx, t2.abs() * by),
+                                        t1.abs().mul_add(bx, t3.abs() * by),
+                                    )
+                                };
+                                let dx0 = center_x - rx;
+                                let dy0 = center_y - ry;
+                                let dx1 = center_x + rx;
+                                let dy1 = center_y + ry;
+                                if vis.is_none_or(|v| {
+                                    dx1 > v.x0 && dx0 < v.x1 && dy1 > v.y0 && dy0 < v.y1
+                                }) {
+                                    self.command_bounds =
+                                        [f32_f64(dx0), f32_f64(dy0), f32_f64(dx1), f32_f64(dy1)];
+                                    let mut inst = self.base(
+                                        KIND_FILL,
+                                        [
+                                            f32_f64(t0),
+                                            f32_f64(t1),
+                                            f32_f64(t2),
+                                            f32_f64(t3),
+                                            f32_f64(center_x),
+                                            f32_f64(center_y),
+                                            0.0,
+                                            0.0,
+                                        ],
+                                        None,
+                                    );
+                                    let bxf = f32_f64(bx);
+                                    let byf = f32_f64(by);
+                                    let af = f32_f64(rad_x);
+                                    inst.bounds = [-bxf, -byf, bxf, byf];
+                                    inst.shape = Shape {
+                                        half: [af, f32_f64(rad_y)],
+                                        aspect: f32_f64(rad_y / rad_x),
+                                        exponent: 2.0,
+                                        radii: [af; 4],
+                                    };
+                                    inst.color = c;
+                                    inst.meta[1] = PAINT_SOLID;
+                                    self.push_instance(&inst);
+                                }
+                                Ok(())
+                            } else {
+                                let paint_data = PaintData {
+                                    kind: PAINT_SOLID,
+                                    color: c,
+                                    ..PaintData::default()
+                                };
+                                match box_shape(shape) {
+                                    Ok(Some(boxed)) => self.shaped(
+                                        &ShapedGeometry {
+                                            kind: KIND_FILL,
+                                            local: boxed.extra,
+                                            ambient: Affine::IDENTITY,
+                                            shape: boxed.shape,
+                                            inner: None,
+                                            bounds: boxed.bounds,
+                                            extra_margin: 0.0,
+                                            param_x: 0.0,
+                                            flags: 0,
+                                        },
+                                        |_| Ok(paint_data),
+                                    ),
+                                    Ok(None) => Ok(()),
+                                    Err(e) => Err(e),
+                                }
+                            }
+                        }
+                        _ => match box_shape(shape) {
+                            Ok(Some(boxed)) => {
+                                let paint_data = PaintData {
+                                    kind: PAINT_SOLID,
+                                    color: c,
+                                    ..PaintData::default()
+                                };
+                                self.shaped(
+                                    &ShapedGeometry {
+                                        kind: KIND_FILL,
+                                        local: boxed.extra,
+                                        ambient: Affine::IDENTITY,
+                                        shape: boxed.shape,
+                                        inner: None,
+                                        bounds: boxed.bounds,
+                                        extra_margin: 0.0,
+                                        param_x: 0.0,
+                                        flags: 0,
+                                    },
+                                    |_| Ok(paint_data),
+                                )
+                            }
+                            Ok(None) => Ok(()),
+                            Err(e) => Err(e),
+                        },
+                    }
+                }
+                cherenkov::Command::Stroke {
+                    shape,
+                    stroke,
+                    paint: cherenkov::Paint::Solid(color),
+                } => {
+                    let c = color.components;
+                    let r = super::content_range::working(c, 1.0);
+                    layer_range = layer_range.max(r);
+                    if let Some(open) = &mut self.frame.open
+                        && open.color_range != super::present::ColorRange::HighDynamicRange
+                    {
+                        open.color_range = open.color_range.max(r);
+                    }
+                    if let Err(e) = cherenkov::lowering::check_dashes(stroke) {
+                        Err(e)
+                    } else {
+                        let hw = stroke.width * 0.5;
+                        match shape {
+                            ShapeData::Line(line)
+                                if stroke.dash_pattern.is_empty()
+                                    && stroke.start_cap == stroke.end_cap =>
+                            {
+                                let span = line.p1 - line.p0;
+                                let len = span.hypot();
+                                if len <= 0.0 || hw <= 0.0 {
+                                    Ok(())
+                                } else if unclipped && is_src_over {
+                                    let mid_x = f64::midpoint(line.p0.x, line.p1.x);
+                                    let mid_y = f64::midpoint(line.p0.y, line.p1.y);
+                                    let inv = len.recip();
+                                    let dx = span.x * inv;
+                                    let dy = span.y * inv;
+                                    let half_x = match stroke.start_cap {
+                                        kurbo::Cap::Butt => len * 0.5,
+                                        _ => len.mul_add(0.5, hw),
+                                    };
+                                    let [t0, t1, t2, t3, t4, t5] = st.coeffs;
+                                    let (a0, a1, a2, a3, a4, a5) = if st.axis_aligned {
+                                        (
+                                            t0 * dx,
+                                            t3 * dy,
+                                            -(t0 * dy),
+                                            t3 * dx,
+                                            t0.mul_add(mid_x, t4),
+                                            t3.mul_add(mid_y, t5),
+                                        )
+                                    } else {
+                                        (
+                                            t0.mul_add(dx, t2 * dy),
+                                            t1.mul_add(dx, t3 * dy),
+                                            t2.mul_add(dx, -(t0 * dy)),
+                                            t3.mul_add(dx, -(t1 * dy)),
+                                            t0.mul_add(mid_x, t2.mul_add(mid_y, t4)),
+                                            t1.mul_add(mid_x, t3.mul_add(mid_y, t5)),
+                                        )
+                                    };
+                                    let bx = half_x + st.margin;
+                                    let by = hw + st.margin;
+                                    let rx = a0.abs().mul_add(bx, a2.abs() * by);
+                                    let ry = a1.abs().mul_add(bx, a3.abs() * by);
+                                    let dx0 = a4 - rx;
+                                    let dy0 = a5 - ry;
+                                    let dx1 = a4 + rx;
+                                    let dy1 = a5 + ry;
+                                    if vis.is_none_or(|v| {
+                                        dx1 > v.x0 && dx0 < v.x1 && dy1 > v.y0 && dy0 < v.y1
+                                    }) {
+                                        self.command_bounds = [
+                                            f32_f64(dx0),
+                                            f32_f64(dy0),
+                                            f32_f64(dx1),
+                                            f32_f64(dy1),
+                                        ];
+                                        let hwf = f32_f64(hw);
+                                        let half = [f32_f64(half_x), hwf];
+                                        let radii = if stroke.start_cap == kurbo::Cap::Round {
+                                            [hwf; 4]
+                                        } else {
+                                            [0.0; 4]
+                                        };
+                                        let mut inst = self.base(
+                                            KIND_FILL,
+                                            [
+                                                f32_f64(a0),
+                                                f32_f64(a1),
+                                                f32_f64(a2),
+                                                f32_f64(a3),
+                                                f32_f64(a4),
+                                                f32_f64(a5),
+                                                0.0,
+                                                0.0,
+                                            ],
+                                            None,
+                                        );
+                                        let bxf = f32_f64(bx);
+                                        let byf = f32_f64(by);
+                                        inst.bounds = [-bxf, -byf, bxf, byf];
+                                        inst.shape = Shape {
+                                            half,
+                                            aspect: 1.0,
+                                            exponent: 2.0,
+                                            radii,
+                                        };
+                                        inst.color = c;
+                                        inst.meta[1] = PAINT_SOLID;
+                                        if a1 == 0.0 && a2 == 0.0 && (rx * ry * 4.0) >= 4096.0 {
+                                            self.push_shaped(
+                                                inst,
+                                                Affine::new([a0, a1, a2, a3, a4, a5]),
+                                                super::prepared::rect_around_origin(half),
+                                                st.margin,
+                                            );
+                                        } else {
+                                            self.push_instance(&inst);
+                                        }
+                                    }
+                                    Ok(())
+                                } else {
+                                    let mid = line.p0 + span * 0.5;
+                                    let inv = len.recip();
+                                    let dx = span.x * inv;
+                                    let dy = span.y * inv;
+                                    let extra = Affine::new([dx, dy, -dy, dx, mid.x, mid.y]);
+                                    let half = match stroke.start_cap {
+                                        kurbo::Cap::Butt => [f32_f64(len * 0.5), f32_f64(hw)],
+                                        _ => [f32_f64(len.mul_add(0.5, hw)), f32_f64(hw)],
+                                    };
+                                    let radii = if stroke.start_cap == kurbo::Cap::Round {
+                                        [f32_f64(hw); 4]
+                                    } else {
+                                        [0.0; 4]
+                                    };
+                                    let paint_data = PaintData {
+                                        kind: PAINT_SOLID,
+                                        color: c,
+                                        ..PaintData::default()
+                                    };
+                                    self.shaped(
+                                        &ShapedGeometry {
+                                            kind: KIND_FILL,
+                                            local: extra,
+                                            ambient: Affine::IDENTITY,
+                                            shape: Shape {
+                                                half,
+                                                aspect: 1.0,
+                                                exponent: 2.0,
+                                                radii,
+                                            },
+                                            inner: None,
+                                            bounds: super::prepared::rect_around_origin(half),
+                                            extra_margin: 0.0,
+                                            param_x: 0.0,
+                                            flags: 0,
+                                        },
+                                        |_| Ok(paint_data),
+                                    )
+                                }
+                            }
+                            ShapeData::Path { elements, .. } => {
+                                if is_src_over
+                                    && self.try_emit_streaming_opaque_polyline(
+                                        elements, stroke, c, &st, vis,
+                                    )
+                                {
+                                    Ok(())
+                                } else if stroke.dash_pattern.is_empty()
+                                    && hw > 0.0
+                                    && hw.is_finite()
+                                    && stroke.miter_limit.is_finite()
+                                    && stroke.miter_limit >= 0.0
+                                    && let Some((verts, count, closed)) =
+                                        super::prepared::extract_polyline(elements)
+                                {
+                                    let resolved = ResolvedPaint::Solid(c);
+                                    self.emit_polyline(
+                                        Affine::IDENTITY,
+                                        &verts,
+                                        count,
+                                        closed,
+                                        hw,
+                                        stroke.miter_limit,
+                                        stroke.start_cap,
+                                        stroke.end_cap,
+                                        stroke.join,
+                                        &resolved,
+                                        glyphs,
+                                        &mut storage.geometry,
+                                    )
+                                    .map(|_| ())
+                                } else {
+                                    let resolved = ResolvedPaint::Solid(c);
+                                    let tolerance =
+                                        path::FLATTEN / self.transform.spectral_norm().max(1e-12);
+                                    let outline = OutlineRef::Stroke { shape, stroke };
+                                    self.path(
+                                        outline.content(tolerance),
+                                        FillRule::NonZero,
+                                        (|| outline.build(tolerance), || outline.bounds()),
+                                        &resolved,
+                                        glyphs,
+                                        &mut storage.geometry,
+                                    )
+                                    .map(|_| ())
+                                }
+                            }
+                            _ => {
+                                let boxed_res = if stroke.dash_pattern.is_empty() {
+                                    box_shape(shape)
+                                } else {
+                                    Ok(None)
+                                };
+                                match boxed_res {
+                                    Err(e) => Err(e),
+                                    Ok(Some(boxed))
+                                        if super::prepared::analytic_join(boxed.shape, stroke) =>
+                                    {
+                                        let paint_data = PaintData {
+                                            kind: PAINT_SOLID,
+                                            color: c,
+                                            ..PaintData::default()
+                                        };
+                                        if super::prepared::shape_is_offsettable(boxed.shape) {
+                                            let mut outer = boxed.shape;
+                                            let hwf = f32_f64(hw);
+                                            outer.half[0] += hwf;
+                                            outer.half[1] += hwf;
+                                            for r in &mut outer.radii {
+                                                if *r > 0.0 {
+                                                    *r += hwf;
+                                                } else if stroke.join == kurbo::Join::Round {
+                                                    *r = hwf;
+                                                }
+                                            }
+                                            let mut inner = boxed.shape;
+                                            let has_inner =
+                                                inner.half[0] > hwf && inner.half[1] > hwf;
+                                            let inner_opt = if has_inner {
+                                                inner.half[0] -= hwf;
+                                                inner.half[1] -= hwf;
+                                                for r in &mut inner.radii {
+                                                    *r = (*r - hwf).max(0.0);
+                                                }
+                                                Some(inner)
+                                            } else {
+                                                None
+                                            };
+                                            let flags = if has_inner { FLAG_HAS_INNER } else { 0 };
+                                            self.shaped(
+                                                &ShapedGeometry {
+                                                    kind: KIND_STROKE_OFFSET,
+                                                    local: boxed.extra,
+                                                    ambient: Affine::IDENTITY,
+                                                    shape: outer,
+                                                    inner: inner_opt,
+                                                    bounds: boxed.bounds,
+                                                    extra_margin: hw,
+                                                    param_x: hwf,
+                                                    flags,
+                                                },
+                                                |_| Ok(paint_data),
+                                            )
+                                        } else {
+                                            self.shaped(
+                                                &ShapedGeometry {
+                                                    kind: KIND_STROKE_DIST,
+                                                    local: boxed.extra,
+                                                    ambient: Affine::IDENTITY,
+                                                    shape: boxed.shape,
+                                                    inner: None,
+                                                    bounds: boxed.bounds,
+                                                    extra_margin: hw,
+                                                    param_x: f32_f64(hw),
+                                                    flags: 0,
+                                                },
+                                                |_| Ok(paint_data),
+                                            )
+                                        }
+                                    }
+                                    Ok(None) if stroke.dash_pattern.is_empty() => Ok(()),
+                                    Ok(_) => {
+                                        let resolved = ResolvedPaint::Solid(c);
+                                        let tolerance = path::FLATTEN
+                                            / self.transform.spectral_norm().max(1e-12);
+                                        let outline = OutlineRef::Stroke { shape, stroke };
+                                        self.path(
+                                            outline.content(tolerance),
+                                            FillRule::NonZero,
+                                            (|| outline.build(tolerance), || outline.bounds()),
+                                            &resolved,
+                                            glyphs,
+                                            &mut storage.geometry,
+                                        )
+                                        .map(|_| ())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                cherenkov::Command::Shadow { shape, shadow } => {
+                    let color_rgba = shadow.color.components;
+                    let color_range = super::content_range::working(color_rgba, 1.0);
+                    layer_range = layer_range.max(color_range);
+                    if let Some(open) = &mut self.frame.open
+                        && open.color_range != super::present::ColorRange::HighDynamicRange
+                    {
+                        open.color_range = open.color_range.max(color_range);
+                    }
+                    match box_shape(shape) {
+                        Err(e) => Err(e),
+                        Ok(None) => Ok(()),
+                        Ok(Some(boxed)) => {
+                            let mut shadow_shape = boxed.shape;
+                            let spread = f32_f64(shadow.spread);
+                            shadow_shape.half[0] += spread;
+                            shadow_shape.half[1] += spread;
+                            if shadow_shape.half[0] > 0.0 && shadow_shape.half[1] > 0.0 {
+                                for rad in &mut shadow_shape.radii {
+                                    if *rad > 0.0 {
+                                        *rad = (*rad + spread).max(0.0);
+                                    }
+                                }
+                                let bounds = super::prepared::rect_around_origin(shadow_shape.half);
+                                let sigma_eff = super::prepared::shadow_sigma(shadow.sigma);
+                                let margin = shadow_margin(sigma_eff, color_rgba, st.margin);
+                                let inflated = bounds.inflate(margin, margin);
+                                let local = Affine::translate(shadow.offset) * boxed.extra;
+                                let to_device = self.transform * local;
+                                let device_b = Self::device_bbox_fast(to_device, inflated);
+                                if !(self.is_surface_pass()
+                                    && device_b.intersect(self.visible_rect()).is_zero_area())
+                                {
+                                    if self.clip.is_none() {
+                                        self.command_bounds = [
+                                            f32_f64(device_b.x0),
+                                            f32_f64(device_b.y0),
+                                            f32_f64(device_b.x1),
+                                            f32_f64(device_b.y1),
+                                        ];
+                                    }
+                                    let cover = match commands.get(i + 1) {
+                                        Some(cherenkov::Command::Fill {
+                                            shape: next_shape,
+                                            paint: cherenkov::Paint::Solid(next_c),
+                                        }) if next_c.components[3] == 1.0 => {
+                                            match box_shape(next_shape).ok().flatten() {
+                                                Some(next_boxed) => {
+                                                    let relative =
+                                                        local.inverse() * next_boxed.extra;
+                                                    let [sx, ky, kx, sy, ox, oy] =
+                                                        relative.as_coeffs();
+                                                    if [sx, ky, kx, sy] == [1.0, 0.0, 0.0, 1.0] {
+                                                        let max_r = f64::from(
+                                                            next_boxed
+                                                                .shape
+                                                                .radii
+                                                                .iter()
+                                                                .copied()
+                                                                .fold(0.0, f32::max),
+                                                        );
+                                                        let cover_margin =
+                                                            self.margin(self.transform) + 1.0;
+                                                        Some(Cover {
+                                                            wide: next_boxed.bounds.inset((
+                                                                -cover_margin,
+                                                                -(max_r + cover_margin),
+                                                            )) + Vec2::new(ox, oy),
+                                                            tall: next_boxed.bounds.inset((
+                                                                -(max_r + cover_margin),
+                                                                -cover_margin,
+                                                            )) + Vec2::new(ox, oy),
+                                                        })
+                                                    } else {
+                                                        None
+                                                    }
+                                                }
+                                                None => None,
+                                            }
+                                        }
+                                        _ => None,
+                                    };
+                                    let mut inst =
+                                        self.base(KIND_SHADOW, affine(to_device), self.clip);
+                                    inst.bounds = [
+                                        f32_f64(inflated.x0),
+                                        f32_f64(inflated.y0),
+                                        f32_f64(inflated.x1),
+                                        f32_f64(inflated.y1),
+                                    ];
+                                    inst.shape = shadow_shape;
+                                    inst.params[0] = f32_f64(sigma_eff);
+                                    inst.color = color_rgba;
+                                    inst.meta[1] = PAINT_SOLID;
+                                    self.push_shadow_quads(&inst, inflated, cover);
+                                }
+                            }
+                            Ok(())
+                        }
+                    }
+                }
+                cherenkov::Command::Glyphs {
+                    run,
+                    paint: cherenkov::Paint::Solid(color),
+                } => {
+                    let c = color.components;
+                    let r = super::content_range::working(c, 1.0);
+                    layer_range = layer_range.max(r);
+                    if let Some(open) = &mut self.frame.open
+                        && open.color_range != super::present::ColorRange::HighDynamicRange
+                    {
+                        open.color_range = open.color_range.max(r);
+                    }
+                    if run.glyphs.is_empty() {
+                        Ok(())
+                    } else {
+                        let before = self.frame.instances.len();
+                        let resolved = ResolvedPaint::Solid(c);
+                        let res = self.glyph_run(run, &resolved, glyphs);
+                        if self.frame.instances.len() > before {
+                            self.has_volatile_glyphs = true;
+                        }
+                        res
+                    }
+                }
+                _ => unreachable!("can_stream_directly filters every command"),
+            };
+            if let Err(e) = res {
+                err = Some(e);
+                break;
+            }
+            self.frame.commands.push(super::damage::Command {
+                instances_end: self.frame.instances.len(),
+                revision: self.frame.revision,
+                bounds: self.command_bounds,
+            });
+        }
+        if saved_clip.is_some() {
+            self.clip = saved_clip;
+        }
+        if transform_depth > 0 {
+            self.transform = transform_stack[0];
+        }
+        if let Some(e) = err {
+            return Err(e);
+        }
+        self.frame
+            .command_sources
+            .push(super::damage::CommandSource {
+                commands: first_command..self.frame.commands.len(),
+                instances: first_instance..self.frame.instances.len(),
+                first_op: 0,
+                root: self.root_target,
+                layer,
+                mask_epoch: self
+                    .clip
+                    .and_then(|clip| clip.mask)
+                    .map(|_| glyphs.live_stamp),
+            });
+        Ok(layer_range)
+    }
+
+    /// Captures transform-derived constants once per `stream_commands` scope
+    /// (and on `BeginTransform`/`End`) so per-command fast paths avoid
+    /// repeating `margin`, `isotropic_scale`, and determinant checks.
+    #[inline]
+    fn stream_transform(&mut self) -> StreamTransform {
+        let coeffs = self.transform.as_coeffs();
+        let [t0, t1, t2, t3, _, _] = coeffs;
+        StreamTransform {
+            coeffs,
+            axis_aligned: t1 == 0.0 && t2 == 0.0,
+            det: t0.mul_add(t3, -(t1 * t2)),
+            iso_scale: isotropic_scale(self.transform),
+            margin: self.margin(self.transform),
+        }
+    }
+
+    /// Single-pass `f32` streaming fast path for unclipped strictly convex
+    /// solid-paint `3..=8`-vertex polygons: transforms into device space,
+    /// culls offscreen polygons immediately, validates strict convexity, and
+    /// computes hull flags without running `extract_convex` + `emit_convex_analytic`.
+    #[inline]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::float_cmp,
+        reason = "single-pass f32 convex polygon streaming fast path with exact unit-opacity check"
+    )]
+    fn try_emit_streaming_convex_path(
+        &mut self,
+        elements: &[PathEl],
+        color: [f32; 4],
+        st: &StreamTransform,
+        vis: Option<Rect>,
+    ) -> bool {
+        if !st.det.is_finite() || st.det.abs() <= 1e-12 || elements.len() < 3 || elements.len() > 11
+        {
+            return false;
+        }
+        let mut iter = elements.iter();
+        let Some(&PathEl::MoveTo(first)) = iter.next() else {
+            return false;
+        };
+        let [t0, t1, t2, t3, t4, t5] = st.coeffs;
+        let map_pt = |p: Point| -> [f32; 2] {
+            if st.axis_aligned {
+                [f32_f64(t0.mul_add(p.x, t4)), f32_f64(t3.mul_add(p.y, t5))]
+            } else {
+                [
+                    f32_f64(t0.mul_add(p.x, t2.mul_add(p.y, t4))),
+                    f32_f64(t1.mul_add(p.x, t3.mul_add(p.y, t5))),
+                ]
+            }
+        };
+        let p0 = map_pt(first);
+        if !p0[0].is_finite() || !p0[1].is_finite() {
+            return false;
+        }
+        let mut dev = [[0.0_f32; 2]; 8];
+        dev[0] = p0;
+        let mut n = 1_usize;
+        let mut closed = false;
+        let mut min_x = p0[0];
+        let mut min_y = p0[1];
+        let mut max_x = p0[0];
+        let mut max_y = p0[1];
+        for &el in iter {
+            if closed {
+                return false;
+            }
+            match el {
+                PathEl::LineTo(p) => {
+                    let dp = map_pt(p);
+                    if !dp[0].is_finite() || !dp[1].is_finite() {
+                        return false;
+                    }
+                    let prev = dev[n - 1];
+                    let dx = dp[0] - prev[0];
+                    let dy = dp[1] - prev[1];
+                    if dx.mul_add(dx, dy * dy) <= 1e-10 {
+                        continue;
+                    }
+                    if n >= 2 {
+                        let fx = dp[0] - dev[0][0];
+                        let fy = dp[1] - dev[0][1];
+                        if fx.mul_add(fx, fy * fy) <= 1e-10 {
+                            continue;
+                        }
+                    }
+                    if n == 8 {
+                        return false;
+                    }
+                    dev[n] = dp;
+                    n += 1;
+                    min_x = min_x.min(dp[0]);
+                    min_y = min_y.min(dp[1]);
+                    max_x = max_x.max(dp[0]);
+                    max_y = max_y.max(dp[1]);
+                }
+                PathEl::ClosePath => closed = true,
+                PathEl::MoveTo(_) | PathEl::QuadTo(..) | PathEl::CurveTo(..) => return false,
+            }
+        }
+        if n >= 2 {
+            let fx = dev[n - 1][0] - dev[0][0];
+            let fy = dev[n - 1][1] - dev[0][1];
+            if fx.mul_add(fx, fy * fy) <= 1e-10 {
+                n -= 1;
+            }
+        }
+        if !(3..=8).contains(&n) {
+            return false;
+        }
+        let x0 = (min_x - 1.0).floor();
+        let y0 = (min_y - 1.0).floor();
+        let x1 = (max_x + 1.0).ceil();
+        let y1 = (max_y + 1.0).ceil();
+        if let Some(v) = vis
+            && (f64::from(x1) <= v.x0
+                || f64::from(x0) >= v.x1
+                || f64::from(y1) <= v.y0
+                || f64::from(y0) >= v.y1)
+        {
+            return true;
+        }
+        let mut area2 = 0.0_f32;
+        let mut pos_count = 0_usize;
+        let mut neg_count = 0_usize;
+        let mut wraps = 0_u32;
+        let mut e1x = dev[1][0] - dev[0][0];
+        let mut e1y = dev[1][1] - dev[0][1];
+        let mut e1_len2 = e1x.mul_add(e1x, e1y * e1y);
+        let mut prev_upper = e1y > 0.0 || (e1y == 0.0 && e1x > 0.0);
+        for k in 0..n {
+            let a = dev[k];
+            let b_idx = if k + 1 == n { 0 } else { k + 1 };
+            let b = dev[b_idx];
+            let c_idx = if b_idx + 1 == n { 0 } else { b_idx + 1 };
+            let c = dev[c_idx];
+            area2 += a[0].mul_add(b[1], -(b[0] * a[1]));
+            let e2x = c[0] - b[0];
+            let e2y = c[1] - b[1];
+            let e2_len2 = e2x.mul_add(e2x, e2y * e2y);
+            let cross = e1x.mul_add(e2y, -(e1y * e2x));
+            let scale = e1_len2 * e2_len2;
+            if scale <= 1e-12 || cross * cross <= 1e-10 * scale {
+                return false;
+            }
+            if cross > 0.0 {
+                pos_count += 1;
+            } else {
+                neg_count += 1;
+            }
+            let next_upper = e2y > 0.0 || (e2y == 0.0 && e2x > 0.0);
+            if next_upper != prev_upper {
+                wraps += 1;
+                prev_upper = next_upper;
+            }
+            e1x = e2x;
+            e1y = e2y;
+            e1_len2 = e2_len2;
+        }
+        if area2.abs() <= 1e-4 || wraps != 2 || (pos_count != n && neg_count != n) {
+            return false;
+        }
+        if neg_count == n {
+            dev[..n].reverse();
+        }
+        let mut inst = self.base(KIND_CONVEX, [0.0; 8], None);
+        inst.bounds = [x0, y0, x1, y1];
+        self.command_bounds = inst.bounds;
+        pack_device_vertices32(&mut inst, &dev[..n]);
+        inst.color = color;
+        inst.meta[1] = PAINT_SOLID;
+        #[expect(clippy::cast_precision_loss, reason = "n is in 3..=8")]
+        {
+            inst.uv[0] = n as f32;
+        }
+        let opaque_solid =
+            color[3] * inst.params[1] == 1.0 && (max_x - min_x) >= 6.0 && (max_y - min_y) >= 6.0;
+        let (inset_ok, outset_ok) = convex_hull_flags32(&dev[..n], opaque_solid);
+        let flags: u16 = u16::from(inset_ok) | (u16::from(outset_ok) << 10);
+        inst.uv[1] = f32::from(flags);
+        self.push_instance(&inst);
+        true
+    }
+
+    /// Single-pass `f32` streaming decomposition of an open opaque solid
+    /// `SrcOver` undashed miter-joined straight polyline (`2..=N` vertices)
+    /// directly from `&[PathEl]` into `KIND_CONVEX` instances.
+    #[inline]
+    #[expect(
+        clippy::float_cmp,
+        reason = "exact unit-opacity check for opaque polyline fast path"
+    )]
+    fn try_emit_streaming_opaque_polyline(
+        &mut self,
+        elements: &[PathEl],
+        stroke: &kurbo::Stroke,
+        color: [f32; 4],
+        st: &StreamTransform,
+        visible_rect: Option<Rect>,
+    ) -> bool {
+        if color[3] != 1.0 {
+            return false;
+        }
+        let Some(scale) = st.iso_scale else {
+            return false;
+        };
+        let mut work_inst = self.base(KIND_CONVEX, [0.0; 8], self.clip);
+        work_inst.color = color;
+        work_inst.meta[1] = PAINT_SOLID;
+        let first_inst = self.frame.instances.len();
+        let Some(bounds) = emit_streaming_opaque_polyline_into(
+            elements,
+            stroke,
+            st.coeffs,
+            st.axis_aligned,
+            scale,
+            visible_rect,
+            &work_inst,
+            &mut self.frame.instances,
+        ) else {
+            return false;
+        };
+        if self.frame.instances.len() > first_inst {
+            self.set_variant(&work_inst);
+            self.record_instance_kind(&work_inst);
+            if self.clip.is_none() {
+                self.command_bounds = bounds;
+            }
+            check_instance_bound(self.frame.instances.len());
+            if let Some(pending) = self.mask_pending {
+                self.mask_patches
+                    .extend((first_inst..self.frame.instances.len()).map(|idx| {
+                        (
+                            u32::try_from(idx).expect("instance count fits u32"),
+                            pending,
+                        )
+                    }));
+            }
+        }
+        true
     }
 
     /// Streams a single-subpath opaque solid `SrcOver` undashed straight
@@ -8095,7 +9358,7 @@ impl<'a> Lowering<'a> {
         if self.clip.is_none() {
             self.command_bounds = [f32_f64(x0), f32_f64(y0), f32_f64(x1), f32_f64(y1)];
         }
-        let mut convex_tpl = Self::base(KIND_CONVEX, affine(raster), self.clip);
+        let mut convex_tpl = self.base(KIND_CONVEX, affine(raster), self.clip);
         convex_tpl.color = *color;
         convex_tpl.meta[1] = PAINT_SOLID;
         let segs = std::mem::take(&mut self.anchor_scratch.polyline_segs);
@@ -8307,8 +9570,8 @@ fn emit_opaque_convex_polyline_slice(
     let num_segs = segs.len();
     let start_round = !closed && matches!(start_cap, kurbo::Cap::Round);
     let end_round = !closed && matches!(end_cap, kurbo::Cap::Round);
-    let check_seg_inset = dev_hw >= 1.5;
-    let check_join_inset = dev_hw >= 2.0;
+    let check_seg_inset = dev_hw >= 4.0;
+    let check_join_inset = dev_hw >= 6.0;
     let ml2 = miter_limit * miter_limit;
     let seg_outside = |s: PolylineSeg| -> bool {
         cull_rect.is_some_and(|r| {
@@ -8659,209 +9922,256 @@ fn emit_opaque_convex_polyline_slice(
         });
 
         if !cur_offscreen {
-            let mut u_minus_lo = if is_open_start && matches!(start_cap, kurbo::Cap::Square) {
-                -dev_hw
+            // Fast path: interior segment whose both joins fused into
+            // adjacent trapezoids (`FusedMiter -> FusedMiter`), with no
+            // round caps and no opaque-interior inset check.
+            if !(check_seg_inset || start_round && k == 0 || end_round && k + 1 == num_segs)
+                && let (
+                    Some(PolylineJoin::FusedMiter {
+                        left_turn: s_left,
+                        d_in: s_din,
+                        inner: s_inner,
+                        miter: s_miter,
+                    }),
+                    Some(PolylineJoin::FusedMiter {
+                        left_turn: e_left,
+                        d_in: e_din,
+                        inner: e_inner,
+                        miter: e_miter,
+                    }),
+                ) = (start_join, end_join)
+            {
+                let (v0, v3, v0_u, u_lo) = if s_left {
+                    (s_miter, s_inner, -s_din, 0.0_f64)
+                } else {
+                    (s_inner, s_miter, s_din, -2.0 * s_din)
+                };
+                let (v1, v2, v1_u) = if e_left {
+                    (e_miter, e_inner, cur_seg.len + e_din)
+                } else {
+                    (e_inner, e_miter, cur_seg.len - e_din)
+                };
+                if v1_u - v0_u > 1e-6 {
+                    let u_hi = cur_seg.len + e_din - v0_u;
+                    work_inst.bounds = [
+                        f32_f64(u_lo - 1.5),
+                        -1.5,
+                        f32_f64(u_hi + 1.5),
+                        f32_f64(2.0_f64.mul_add(dev_hw, 1.5)),
+                    ];
+                    work_inst.uv[0] = 4.0;
+                    // hard_mask = (1 << 3) | (1 << 1) = 10 -> (10 << 1) | 512 = 532.
+                    work_inst.uv[1] = 532.0;
+                    pack_device_quad(&mut work_inst, &[v0, v1, v2, v3]);
+                    instances.push(work_inst);
+                }
             } else {
-                0.0
-            };
-            let mut u_plus_lo = u_minus_lo;
-            let mut u_minus_hi = cur_seg.len
-                + if is_open_end && matches!(end_cap, kurbo::Cap::Square) {
-                    dev_hw
+                let mut u_minus_lo = if is_open_start && matches!(start_cap, kurbo::Cap::Square) {
+                    -dev_hw
                 } else {
                     0.0
                 };
-            let mut u_plus_hi = u_minus_hi;
-            let mut hard_mask = 0_u8;
-            if is_open_start && matches!(start_cap, kurbo::Cap::Round) {
-                hard_mask |= 1 << 3;
-            }
-            if is_open_end && matches!(end_cap, kurbo::Cap::Round) {
-                hard_mask |= 1 << 1;
-            }
-            let mut start_bisected = false;
-            let mut end_bisected = false;
-            match start_join {
-                Some(PolylineJoin::Collinear | PolylineJoin::FusedMiter { .. }) => {
-                    hard_mask |= 1 << 3;
-                }
-                Some(PolylineJoin::Retract {
-                    left_turn, d_in, ..
-                }) => {
-                    hard_mask |= 1 << 3;
-                    if left_turn {
-                        u_plus_lo += d_in;
+                let mut u_plus_lo = u_minus_lo;
+                let mut u_minus_hi = cur_seg.len
+                    + if is_open_end && matches!(end_cap, kurbo::Cap::Square) {
+                        dev_hw
                     } else {
-                        u_minus_lo += d_in;
-                    }
-                }
-                Some(PolylineJoin::Bisect { u_cut, .. }) => {
+                        0.0
+                    };
+                let mut u_plus_hi = u_minus_hi;
+                let mut hard_mask = 0_u8;
+                if is_open_start && matches!(start_cap, kurbo::Cap::Round) {
                     hard_mask |= 1 << 3;
-                    u_minus_lo = u_cut;
-                    u_plus_lo = u_cut;
-                    start_bisected = true;
                 }
-                None => {}
-            }
-            match end_join {
-                Some(PolylineJoin::Collinear | PolylineJoin::FusedMiter { .. }) => {
+                if is_open_end && matches!(end_cap, kurbo::Cap::Round) {
                     hard_mask |= 1 << 1;
                 }
-                Some(PolylineJoin::Retract {
-                    left_turn, d_in, ..
-                }) => {
-                    hard_mask |= 1 << 1;
-                    if left_turn {
-                        u_plus_hi -= d_in;
-                    } else {
-                        u_minus_hi -= d_in;
+                let mut start_bisected = false;
+                let mut end_bisected = false;
+                match start_join {
+                    Some(PolylineJoin::Collinear | PolylineJoin::FusedMiter { .. }) => {
+                        hard_mask |= 1 << 3;
                     }
+                    Some(PolylineJoin::Retract {
+                        left_turn, d_in, ..
+                    }) => {
+                        hard_mask |= 1 << 3;
+                        if left_turn {
+                            u_plus_lo += d_in;
+                        } else {
+                            u_minus_lo += d_in;
+                        }
+                    }
+                    Some(PolylineJoin::Bisect { u_cut, .. }) => {
+                        hard_mask |= 1 << 3;
+                        u_minus_lo = u_cut;
+                        u_plus_lo = u_cut;
+                        start_bisected = true;
+                    }
+                    None => {}
                 }
-                Some(PolylineJoin::Bisect { u_cut, .. }) => {
-                    hard_mask |= 1 << 1;
-                    u_minus_hi = cur_seg.len - u_cut;
-                    u_plus_hi = cur_seg.len - u_cut;
-                    end_bisected = true;
+                match end_join {
+                    Some(PolylineJoin::Collinear | PolylineJoin::FusedMiter { .. }) => {
+                        hard_mask |= 1 << 1;
+                    }
+                    Some(PolylineJoin::Retract {
+                        left_turn, d_in, ..
+                    }) => {
+                        hard_mask |= 1 << 1;
+                        if left_turn {
+                            u_plus_hi -= d_in;
+                        } else {
+                            u_minus_hi -= d_in;
+                        }
+                    }
+                    Some(PolylineJoin::Bisect { u_cut, .. }) => {
+                        hard_mask |= 1 << 1;
+                        u_minus_hi = cur_seg.len - u_cut;
+                        u_plus_hi = cur_seg.len - u_cut;
+                        end_bisected = true;
+                    }
+                    None => {}
                 }
-                None => {}
-            }
 
-            let n_left = Vec2::new(-cur_seg.t.y, cur_seg.t.x);
-            let mut verts = [
-                cur_seg.a + cur_seg.t * u_minus_lo - n_left * dev_hw,
-                cur_seg.a + cur_seg.t * u_minus_hi - n_left * dev_hw,
-                cur_seg.a + cur_seg.t * u_plus_hi + n_left * dev_hw,
-                cur_seg.a + cur_seg.t * u_plus_lo + n_left * dev_hw,
-            ];
-            match start_join {
-                Some(PolylineJoin::Collinear) => {
-                    if let Some(prev) = prev_seg {
-                        let pn = Vec2::new(-prev.t.y, prev.t.x);
-                        verts[0] = prev.a + prev.t * prev.len - pn * dev_hw;
-                        verts[3] = prev.a + prev.t * prev.len + pn * dev_hw;
-                    }
-                }
-                Some(PolylineJoin::FusedMiter {
-                    left_turn,
-                    inner,
-                    miter,
-                }) => {
-                    if left_turn {
-                        verts[0] = miter;
-                        verts[3] = inner;
-                    } else {
-                        verts[0] = inner;
-                        verts[3] = miter;
-                    }
-                }
-                Some(PolylineJoin::Retract {
-                    left_turn, inner, ..
-                }) => {
-                    if left_turn {
-                        verts[3] = inner;
-                    } else {
-                        verts[0] = inner;
-                    }
-                }
-                _ => {}
-            }
-            match end_join {
-                Some(PolylineJoin::FusedMiter {
-                    left_turn,
-                    inner,
-                    miter,
-                }) => {
-                    if left_turn {
-                        verts[1] = miter;
-                        verts[2] = inner;
-                    } else {
-                        verts[1] = inner;
-                        verts[2] = miter;
-                    }
-                }
-                Some(PolylineJoin::Retract {
-                    left_turn, inner, ..
-                }) => {
-                    if left_turn {
-                        verts[2] = inner;
-                    } else {
-                        verts[1] = inner;
-                    }
-                }
-                _ => {}
-            }
-
-            let edge = verts[1] - verts[0];
-            let len = edge.dot(cur_seg.t);
-            if len > 1e-6 {
-                let mut u_lo = 0.0_f64.min((verts[3] - verts[0]).dot(cur_seg.t));
-                let mut u_hi = len.max((verts[2] - verts[0]).dot(cur_seg.t));
-                let v_lo = 0.0_f64;
-                let v_hi = 2.0 * dev_hw;
-                let has_start_cap = start_round && k == 0 && !start_bisected;
-                let has_end_cap = end_round && k + 1 == num_segs && !end_bisected;
-                if has_start_cap {
-                    emitted_start_cap = true;
-                    u_lo -= dev_hw;
-                }
-                if has_end_cap {
-                    emitted_end_cap = true;
-                    u_hi += dev_hw;
-                }
-                let has_retract = matches!(start_join, Some(PolylineJoin::Retract { .. }))
-                    || matches!(end_join, Some(PolylineJoin::Retract { .. }));
-                let is_rect = !has_retract
-                    && !matches!(start_join, Some(PolylineJoin::FusedMiter { .. }))
-                    && !matches!(end_join, Some(PolylineJoin::FusedMiter { .. }));
-                let h_edge = f64::midpoint(cur_seg.t.x.abs(), cur_seg.t.y.abs()) + 0.01;
-                let inset_ok = if !check_seg_inset || len <= 1.5 || dev_hw <= h_edge {
-                    false
-                } else if is_rect {
-                    len > 2.0 * h_edge
-                } else if !has_retract {
-                    // FusedMiter tilts each end seam by at most 30° (cos >= 0.5),
-                    // so the AA inset pulls each end inward by at most 1.35 px.
-                    let len_top = (verts[2] - verts[3]).dot(cur_seg.t);
-                    len > 2.8 && len_top > 2.8
-                } else {
-                    let len_top = (verts[2] - verts[3]).dot(cur_seg.t);
-                    len > 2.0 && len_top > 2.0 && convex_hull_flags(&verts, true).0
-                };
-                let flags: u16 = u16::from(inset_ok)
-                    | (u16::from(hard_mask) << 1)
-                    | 512
-                    | if has_start_cap { 2048 } else { 0 }
-                    | if has_end_cap { 4096 } else { 0 };
-                work_inst.bounds = [
-                    f32_f64(u_lo - 1.5),
-                    f32_f64(v_lo - 1.5),
-                    f32_f64(u_hi + 1.5),
-                    f32_f64(v_hi + 1.5),
+                let n_left = Vec2::new(-cur_seg.t.y, cur_seg.t.x);
+                let mut verts = [
+                    cur_seg.a + cur_seg.t * u_minus_lo - n_left * dev_hw,
+                    cur_seg.a + cur_seg.t * u_minus_hi - n_left * dev_hw,
+                    cur_seg.a + cur_seg.t * u_plus_hi + n_left * dev_hw,
+                    cur_seg.a + cur_seg.t * u_plus_lo + n_left * dev_hw,
                 ];
-                work_inst.uv[0] = 4.0;
-                work_inst.uv[1] = f32::from(flags);
-                if has_start_cap || has_end_cap {
-                    pack_device_vertices(
-                        &mut work_inst,
-                        &[
-                            verts[0],
-                            verts[1],
-                            verts[2],
-                            verts[3],
-                            if has_start_cap {
-                                first_seg.a
-                            } else {
-                                Point::ZERO
-                            },
-                            Point::new(dev_hw, 0.0),
-                            if has_end_cap { cur_seg.b } else { Point::ZERO },
-                        ],
-                    );
-                    instances.push(work_inst);
-                    work_inst.inner = template.inner;
-                } else {
-                    pack_device_quad(&mut work_inst, &verts);
-                    instances.push(work_inst);
+                match start_join {
+                    Some(PolylineJoin::Collinear) => {
+                        if let Some(prev) = prev_seg {
+                            let pn = Vec2::new(-prev.t.y, prev.t.x);
+                            verts[0] = prev.a + prev.t * prev.len - pn * dev_hw;
+                            verts[3] = prev.a + prev.t * prev.len + pn * dev_hw;
+                        }
+                    }
+                    Some(PolylineJoin::FusedMiter {
+                        left_turn,
+                        inner,
+                        miter,
+                        ..
+                    }) => {
+                        if left_turn {
+                            verts[0] = miter;
+                            verts[3] = inner;
+                        } else {
+                            verts[0] = inner;
+                            verts[3] = miter;
+                        }
+                    }
+                    Some(PolylineJoin::Retract {
+                        left_turn, inner, ..
+                    }) => {
+                        if left_turn {
+                            verts[3] = inner;
+                        } else {
+                            verts[0] = inner;
+                        }
+                    }
+                    _ => {}
+                }
+                match end_join {
+                    Some(PolylineJoin::FusedMiter {
+                        left_turn,
+                        inner,
+                        miter,
+                        ..
+                    }) => {
+                        if left_turn {
+                            verts[1] = miter;
+                            verts[2] = inner;
+                        } else {
+                            verts[1] = inner;
+                            verts[2] = miter;
+                        }
+                    }
+                    Some(PolylineJoin::Retract {
+                        left_turn, inner, ..
+                    }) => {
+                        if left_turn {
+                            verts[2] = inner;
+                        } else {
+                            verts[1] = inner;
+                        }
+                    }
+                    _ => {}
+                }
+
+                let edge = verts[1] - verts[0];
+                let len = edge.dot(cur_seg.t);
+                if len > 1e-6 {
+                    let mut u_lo = 0.0_f64.min((verts[3] - verts[0]).dot(cur_seg.t));
+                    let mut u_hi = len.max((verts[2] - verts[0]).dot(cur_seg.t));
+                    let v_lo = 0.0_f64;
+                    let v_hi = 2.0 * dev_hw;
+                    let has_start_cap = start_round && k == 0 && !start_bisected;
+                    let has_end_cap = end_round && k + 1 == num_segs && !end_bisected;
+                    if has_start_cap {
+                        emitted_start_cap = true;
+                        u_lo -= dev_hw;
+                    }
+                    if has_end_cap {
+                        emitted_end_cap = true;
+                        u_hi += dev_hw;
+                    }
+                    let has_retract = matches!(start_join, Some(PolylineJoin::Retract { .. }))
+                        || matches!(end_join, Some(PolylineJoin::Retract { .. }));
+                    let is_rect = !has_retract
+                        && !matches!(start_join, Some(PolylineJoin::FusedMiter { .. }))
+                        && !matches!(end_join, Some(PolylineJoin::FusedMiter { .. }));
+                    let h_edge = f64::midpoint(cur_seg.t.x.abs(), cur_seg.t.y.abs()) + 0.01;
+                    let inset_ok = if !check_seg_inset || len <= 1.5 || dev_hw <= h_edge {
+                        false
+                    } else if is_rect {
+                        len > 2.0 * h_edge
+                    } else if !has_retract {
+                        // FusedMiter tilts each end seam by at most 45° (cos >= 0.0),
+                        // so the AA inset pulls each end inward by at most ~1.5 px.
+                        let len_top = (verts[2] - verts[3]).dot(cur_seg.t);
+                        len > 3.2 && len_top > 3.2
+                    } else {
+                        let len_top = (verts[2] - verts[3]).dot(cur_seg.t);
+                        len > 4.0 && len_top > 4.0 && convex_hull_flags(&verts, true).0
+                    };
+                    let flags: u16 = u16::from(inset_ok)
+                        | (u16::from(hard_mask) << 1)
+                        | 512
+                        | if has_start_cap { 2048 } else { 0 }
+                        | if has_end_cap { 4096 } else { 0 };
+                    work_inst.bounds = [
+                        f32_f64(u_lo - 1.5),
+                        f32_f64(v_lo - 1.5),
+                        f32_f64(u_hi + 1.5),
+                        f32_f64(v_hi + 1.5),
+                    ];
+                    work_inst.uv[0] = 4.0;
+                    work_inst.uv[1] = f32::from(flags);
+                    if has_start_cap || has_end_cap {
+                        pack_device_vertices(
+                            &mut work_inst,
+                            &[
+                                verts[0],
+                                verts[1],
+                                verts[2],
+                                verts[3],
+                                if has_start_cap {
+                                    first_seg.a
+                                } else {
+                                    Point::ZERO
+                                },
+                                Point::new(dev_hw, 0.0),
+                                if has_end_cap { cur_seg.b } else { Point::ZERO },
+                            ],
+                        );
+                        instances.push(work_inst);
+                        work_inst.inner = template.inner;
+                    } else {
+                        pack_device_quad(&mut work_inst, &verts);
+                        instances.push(work_inst);
+                    }
                 }
             }
         }
@@ -9117,13 +10427,8 @@ impl Lowering<'_> {
                             .as_ref()
                             .is_some_and(|o| o.pipeline == PipelineKind::SrcOver);
                     if opaque_src_over {
-                        let mut convex_tpl = Self::base(KIND_CONVEX, affine(raster), self.clip);
-                        convex_tpl.color = paint_data.color;
-                        convex_tpl.grad = paint_data.grad;
-                        convex_tpl.grad2 = paint_data.grad2;
-                        convex_tpl.meta[1] = paint_data.kind;
-                        convex_tpl.meta[2] = paint_data.first_stop;
-                        convex_tpl.meta[3] |= paint_data.packed & 0x00ff_ffff;
+                        let mut convex_tpl = self.base(KIND_CONVEX, affine(raster), self.clip);
+                        self.apply_paint(&mut convex_tpl, &paint_data);
                         if self.emit_opaque_convex_polyline(
                             &dev,
                             n,
@@ -9159,7 +10464,7 @@ impl Lowering<'_> {
                             }
                         }
                     }
-                    let mut inst = Self::base(KIND_POLYLINE, affine(raster), self.clip);
+                    let mut inst = self.base(KIND_POLYLINE, affine(raster), self.clip);
                     pack_device_vertices(&mut inst, &dev[..n]);
                     inst.params[0] = f32_f64(dev_hw);
                     inst.uv[0] = f32_f64(miter_limit);
@@ -9168,12 +10473,7 @@ impl Lowering<'_> {
                         | (cap_code(end_cap) << 6)
                         | (join_code(join) << 8)
                         | (u32::from(closed) << 10);
-                    inst.color = paint_data.color;
-                    inst.grad = paint_data.grad;
-                    inst.grad2 = paint_data.grad2;
-                    inst.meta[1] = paint_data.kind;
-                    inst.meta[2] = paint_data.first_stop;
-                    inst.meta[3] |= paint_data.packed & 0x00ff_ffff;
+                    self.apply_paint(&mut inst, &paint_data);
                     self.set_variant(&inst);
                     self.record_instance_kind(&inst);
                     let first = self.frame.instances.len();
@@ -9519,7 +10819,7 @@ impl Lowering<'_> {
                 f32_f64(device_b.y1),
             ];
         }
-        let mut inst = Self::base(kind, affine(to_device), self.clip);
+        let mut inst = self.base(kind, affine(to_device), self.clip);
         inst.bounds = [f32_f64(b.x0), f32_f64(b.y0), f32_f64(b.x1), f32_f64(b.y1)];
         inst.shape = shape;
         if let Some(inner) = inner {
@@ -9527,12 +10827,8 @@ impl Lowering<'_> {
         }
         inst.params[0] = param_x;
         let paint = paint(self)?;
-        inst.color = paint.color;
-        inst.grad = paint.grad;
-        inst.grad2 = paint.grad2;
-        inst.meta[1] = paint.kind;
-        inst.meta[2] = paint.first_stop;
-        inst.meta[3] |= (paint.packed & 0x00ff_ffff) | (flags << 24);
+        self.apply_paint(&mut inst, &paint);
+        inst.meta[3] |= flags << 24;
         self.push_shaped(inst, to_device, bounds, margin);
         Ok(())
     }
@@ -9575,7 +10871,126 @@ impl Lowering<'_> {
         })
     }
 
+    /// Emit one `KIND_SPAN` interior rect and its 4 surrounding `KIND_FILL` border strips.
+    fn push_span_and_border(
+        &mut self,
+        inst: &mut Instance,
+        span: Rect,
+        inner_local: Rect,
+        outer_local: Rect,
+    ) {
+        inst.meta[0] = KIND_SPAN;
+        inst.bounds = [
+            f32_f64(span.x0),
+            f32_f64(span.y0),
+            f32_f64(span.x1),
+            f32_f64(span.y1),
+        ];
+        self.push_instance(inst);
+        inst.meta[0] = KIND_FILL;
+        for strip in border_strips(outer_local, inner_local)
+            .into_iter()
+            .filter(|r| r.width() > 0.0 && r.height() > 0.0)
+        {
+            inst.bounds = [
+                f32_f64(strip.x0),
+                f32_f64(strip.y0),
+                f32_f64(strip.x1),
+                f32_f64(strip.y1),
+            ];
+            self.push_instance(inst);
+        }
+    }
+
+    /// Cross-shaped `KIND_SPAN` split for circular-corner rounded rectangles.
+    fn try_push_rrect_cross_span(
+        &mut self,
+        inst: &mut Instance,
+        to_device: Affine,
+        bounds: Rect,
+        radius: f64,
+        margin: f64,
+        inv_device_rect: impl Fn(Rect) -> Rect,
+    ) -> bool {
+        let outer_local = bounds.inflate(margin, margin);
+        let snap_in = |r: Rect| Rect::new(r.x0.ceil(), r.y0.ceil(), r.x1.floor(), r.y1.floor());
+        let tall_inner = bounds.inset((-(radius + margin + 1.0), -(margin + 1.0)));
+        let wide_inner = bounds.inset((-(margin + 1.0), -(radius + margin + 1.0)));
+        let tall_span = snap_in(device_rect(to_device, tall_inner));
+        let wide_span = snap_in(device_rect(to_device, wide_inner));
+        let tall_ok = tall_inner.width() > 0.0
+            && tall_inner.height() > 0.0
+            && tall_span.width() > 0.0
+            && tall_span.height() > 0.0;
+        let wide_ok = wide_inner.width() > 0.0
+            && wide_inner.height() > 0.0
+            && wide_span.width() > 0.0
+            && wide_span.height() > 0.0;
+        if tall_ok
+            && wide_ok
+            && wide_span.x0 <= tall_span.x0
+            && tall_span.x1 <= wide_span.x1
+            && tall_span.y0 <= wide_span.y0
+            && wide_span.y1 <= tall_span.y1
+        {
+            let left_wing = Rect::new(wide_span.x0, wide_span.y0, tall_span.x0, wide_span.y1);
+            let right_wing = Rect::new(tall_span.x1, wide_span.y0, wide_span.x1, wide_span.y1);
+            let cross_area = tall_span.area()
+                + if left_wing.width() > 0.0 {
+                    left_wing.area()
+                } else {
+                    0.0
+                }
+                + if right_wing.width() > 0.0 {
+                    right_wing.area()
+                } else {
+                    0.0
+                };
+            if cross_area >= 4096.0 {
+                inst.meta[0] = KIND_SPAN;
+                for span in [tall_span, left_wing, right_wing]
+                    .into_iter()
+                    .filter(|r| r.width() > 0.0 && r.height() > 0.0)
+                {
+                    inst.bounds = [
+                        f32_f64(span.x0),
+                        f32_f64(span.y0),
+                        f32_f64(span.x1),
+                        f32_f64(span.y1),
+                    ];
+                    self.push_instance(inst);
+                }
+                let cover = Cover {
+                    wide: inv_device_rect(wide_span),
+                    tall: inv_device_rect(tall_span),
+                };
+                inst.meta[0] = KIND_FILL;
+                for strip in cover_strips(outer_local, cover) {
+                    inst.bounds = [
+                        f32_f64(strip.x0),
+                        f32_f64(strip.y0),
+                        f32_f64(strip.x1),
+                        f32_f64(strip.y1),
+                    ];
+                    self.push_instance(inst);
+                }
+                return true;
+            }
+        } else if tall_ok && tall_span.area() >= 4096.0 {
+            self.push_span_and_border(inst, tall_span, inv_device_rect(tall_span), outer_local);
+            return true;
+        } else if wide_ok && wide_span.area() >= 4096.0 {
+            self.push_span_and_border(inst, wide_span, inv_device_rect(wide_span), outer_local);
+            return true;
+        }
+        false
+    }
+
     /// Split a large aligned fill into its full-coverage interior and antialiased border.
+    #[expect(
+        clippy::float_cmp,
+        reason = "exact circular-corner shape check (`aspect == 1.0 && exponent == 2.0`)"
+    )]
     fn push_shaped(&mut self, mut inst: Instance, to_device: Affine, bounds: Rect, margin: f64) {
         let [scale_x, skew_y, skew_x, scale_y, offset_x, offset_y] = to_device.as_coeffs();
         if inst.meta[0] != KIND_FILL
@@ -9587,7 +11002,49 @@ impl Lowering<'_> {
             self.push_instance(&inst);
             return;
         }
+        let inv_device_rect = |span: Rect| -> Rect {
+            let (x0, x1) = if scale_x >= 0.0 {
+                (
+                    (span.x0 - offset_x) / scale_x,
+                    (span.x1 - offset_x) / scale_x,
+                )
+            } else {
+                (
+                    (span.x1 - offset_x) / scale_x,
+                    (span.x0 - offset_x) / scale_x,
+                )
+            };
+            let (y0, y1) = if scale_y >= 0.0 {
+                (
+                    (span.y0 - offset_y) / scale_y,
+                    (span.y1 - offset_y) / scale_y,
+                )
+            } else {
+                (
+                    (span.y1 - offset_y) / scale_y,
+                    (span.y0 - offset_y) / scale_y,
+                )
+            };
+            Rect::new(x0, y0, x1, y1)
+        };
+        let outer_local = bounds.inflate(margin, margin);
         let radius = f64::from(inst.shape.radii.iter().copied().fold(0.0, f32::max));
+        let cross_min = 2.0 * (radius + margin + 1.0);
+        if radius > 2.0
+            && inst.shape.aspect == 1.0
+            && inst.shape.exponent == 2.0
+            && (bounds.width() > cross_min || bounds.height() > cross_min)
+            && self.try_push_rrect_cross_span(
+                &mut inst,
+                to_device,
+                bounds,
+                radius,
+                margin,
+                inv_device_rect,
+            )
+        {
+            return;
+        }
         let inner = bounds.inset(-(radius + margin + 1.0));
         let device = device_rect(to_device, inner);
         let span = Rect::new(
@@ -9605,49 +11062,7 @@ impl Lowering<'_> {
             self.push_instance(&inst);
             return;
         }
-        inst.meta[0] = KIND_SPAN;
-        inst.bounds = [
-            f32_f64(span.x0),
-            f32_f64(span.y0),
-            f32_f64(span.x1),
-            f32_f64(span.y1),
-        ];
-        self.push_instance(&inst);
-        let (x0, x1) = if scale_x >= 0.0 {
-            (
-                (span.x0 - offset_x) / scale_x,
-                (span.x1 - offset_x) / scale_x,
-            )
-        } else {
-            (
-                (span.x1 - offset_x) / scale_x,
-                (span.x0 - offset_x) / scale_x,
-            )
-        };
-        let (y0, y1) = if scale_y >= 0.0 {
-            (
-                (span.y0 - offset_y) / scale_y,
-                (span.y1 - offset_y) / scale_y,
-            )
-        } else {
-            (
-                (span.y1 - offset_y) / scale_y,
-                (span.y0 - offset_y) / scale_y,
-            )
-        };
-        inst.meta[0] = KIND_FILL;
-        for strip in border_strips(bounds.inflate(margin, margin), Rect::new(x0, y0, x1, y1))
-            .into_iter()
-            .filter(|r| r.width() > 0.0 && r.height() > 0.0)
-        {
-            inst.bounds = [
-                f32_f64(strip.x0),
-                f32_f64(strip.y0),
-                f32_f64(strip.x1),
-                f32_f64(strip.y1),
-            ];
-            self.push_instance(&inst);
-        }
+        self.push_span_and_border(&mut inst, span, inv_device_rect(span), outer_local);
     }
 
     /// Pushes `inst` either as one quad or, when the shadow's local
@@ -9844,13 +11259,8 @@ impl Lowering<'_> {
         let paint = shader_data
             .copied()
             .unwrap_or_else(|| self.resolved_paint(paint));
-        let mut template = Self::base(KIND_SPAN, affine(self.transform), self.clip);
-        template.color = paint.color;
-        template.grad = paint.grad;
-        template.grad2 = paint.grad2;
-        template.meta[1] = paint.kind;
-        template.meta[2] = paint.first_stop;
-        template.meta[3] |= paint.packed & 0x00ff_ffff;
+        let mut template = self.base(KIND_SPAN, affine(self.transform), self.clip);
+        self.apply_paint(&mut template, &paint);
         self.replay_quads(
             &template,
             emit.spans.iter().map(|rect| (*rect, [0.0; 2], 0)),
@@ -10037,6 +11447,7 @@ impl Lowering<'_> {
         if let Some(open) = &mut self.frame.open {
             open.seg_start = index + 1;
             open.has_opaque_interior = true;
+            open.vertex_flags |= OPEN_HAS_GPU_PATH;
         }
         let pending = u32::try_from(self.pending.len()).expect("pending count fits u32");
         if self.gpu_draws != 0 {
@@ -10057,13 +11468,8 @@ impl Lowering<'_> {
         let paint = shader_data
             .copied()
             .unwrap_or_else(|| self.resolved_paint(paint));
-        let mut template = Self::base(KIND_SPAN, affine(self.transform), self.clip);
-        template.color = paint.color;
-        template.grad = paint.grad;
-        template.grad2 = paint.grad2;
-        template.meta[1] = paint.kind;
-        template.meta[2] = paint.first_stop;
-        template.meta[3] |= paint.packed & 0x00ff_ffff;
+        let mut template = self.base(KIND_SPAN, affine(self.transform), self.clip);
+        self.apply_paint(&mut template, &paint);
         template
     }
 
@@ -10128,11 +11534,7 @@ impl Lowering<'_> {
                     ],
                     shape: template.shape,
                     inner: template.inner,
-                    clip_inv: template.clip_inv,
-                    clip: template.clip,
                     color: template.color,
-                    grad: template.grad,
-                    grad2: template.grad2,
                     uv: [u0, u1, template.uv[2], template.uv[3]],
                     params: template.params,
                     meta: if interior != 0 && solid {
@@ -10147,6 +11549,7 @@ impl Lowering<'_> {
             && let Some(open) = &mut self.frame.open
         {
             open.has_opaque_interior = true;
+            open.vertex_flags |= OPEN_HAS_OPAQUE_SPAN;
         }
         if let Some(pending) = self.mask_pending {
             self.mask_patches.extend(
@@ -10334,11 +11737,8 @@ impl Lowering<'_> {
             self.transform,
         )?;
         for (entry, pending, rect) in entries {
-            let mut inst = Self::base(KIND_GLYPH, affine(self.transform), self.clip);
-            inst.grad = data.grad;
-            inst.grad2 = data.grad2;
-            inst.meta[1] = data.kind;
-            inst.meta[3] |= data.packed;
+            let mut inst = self.base(KIND_GLYPH, affine(self.transform), self.clip);
+            self.apply_paint(&mut inst, &data);
             inst.bounds = [
                 f32_f64(rect.x0),
                 f32_f64(rect.y0),
@@ -10360,7 +11760,7 @@ impl Lowering<'_> {
     /// glyph.
     #[expect(
         clippy::too_many_lines,
-        reason = "inlines axis-aligned glyph quantization and y-bin caching in the hot loop"
+        reason = "inlined axis-aligned subpixel quantization and strike L1 lookup on the glyph hot path"
     )]
     fn glyph_run(
         &mut self,
@@ -10368,6 +11768,7 @@ impl Lowering<'_> {
         paint: &ResolvedPaint,
         glyphs: &GlyphContext<'_>,
     ) -> Result<(), RenderError> {
+        const FRAC_BINS: [f32; 4] = [0.0, 0.25, 0.5, 0.75];
         let font = glyphs
             .fonts
             .get(&run.font.raw())
@@ -10376,7 +11777,13 @@ impl Lowering<'_> {
             return self.shader_glyph_run(run, shader, glyphs, font);
         }
         let base_key = glyph_key(run, 0, (0.0, 0.0), self.transform);
-        let mut inst = Self::base(KIND_GLYPH, affine(self.transform), self.clip);
+        let strike = glyphs.atlas.strike(&base_key);
+        let glyph_affine = if matches!(paint, ResolvedPaint::Solid(_)) {
+            [0.0; 8]
+        } else {
+            affine(self.transform)
+        };
+        let mut inst = self.base(KIND_GLYPH, glyph_affine, self.clip);
         let mut inst_ready = false;
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
@@ -10387,59 +11794,85 @@ impl Lowering<'_> {
         self.frame.instances.reserve(run.glyphs.len());
         let [sx, ky, kx, sy, tx, ty] = self.transform.as_coeffs();
         let axis_aligned = ky == 0.0 && kx == 0.0;
+        let sx4 = sx * 4.0;
+        let tx4 = tx.mul_add(4.0, 0.5);
+        let sy4 = sy * 4.0;
+        let ty4 = ty.mul_add(4.0, 0.5);
         let mut last_gy = f32::NAN;
         let mut cached_int_y = 0.0_f64;
-        let mut cached_frac_y = 0.0_f32;
+        let mut cached_fy_bin = 0_u8;
         for (idx, glyph) in run.glyphs.iter().enumerate() {
-            let ((ix, iy), fraction) = if axis_aligned {
-                let ox = sx.mul_add(f64::from(glyph.x), tx);
-                let qx = ox.mul_add(4.0, 0.5).floor();
-                let ix = (qx * 0.25).floor();
+            let ((ix, iy), bin) = if axis_aligned {
+                let qx = sx4.mul_add(f64::from(glyph.x), tx4).floor();
                 #[expect(
                     clippy::cast_possible_truncation,
-                    reason = "quantized subpixel bin is one of 0.0, 0.25, 0.5, 0.75"
+                    clippy::cast_precision_loss,
+                    clippy::cast_sign_loss,
+                    reason = "pixel glyph coordinates fit i64/f64 exact integer range and (& 3) is 0..=3"
                 )]
-                let fx = (ix.mul_add(-4.0, qx) * 0.25) as f32;
+                let (ix, fx_bin) = if qx.is_finite() && qx.abs() < 4.5e15 {
+                    let qxi = qx as i64;
+                    ((qxi >> 2) as f64, (qxi & 3) as u8)
+                } else {
+                    let ix = (qx * 0.25).floor();
+                    let fx = ix.mul_add(-4.0, qx) as i64;
+                    (ix, (fx & 3) as u8)
+                };
                 if glyph.y.to_bits() != last_gy.to_bits() {
-                    let oy = sy.mul_add(f64::from(glyph.y), ty);
-                    let qy = oy.mul_add(4.0, 0.5).floor();
-                    cached_int_y = (qy * 0.25).floor();
+                    let qy = sy4.mul_add(f64::from(glyph.y), ty4).floor();
                     #[expect(
                         clippy::cast_possible_truncation,
-                        reason = "quantized subpixel bin is one of 0.0, 0.25, 0.5, 0.75"
+                        clippy::cast_precision_loss,
+                        clippy::cast_sign_loss,
+                        reason = "pixel glyph coordinates fit i64/f64 exact integer range and (& 3) is 0..=3"
                     )]
-                    {
-                        cached_frac_y = (cached_int_y.mul_add(-4.0, qy) * 0.25) as f32;
+                    if qy.is_finite() && qy.abs() < 4.5e15 {
+                        let qyi = qy as i64;
+                        cached_int_y = (qyi >> 2) as f64;
+                        cached_fy_bin = (qyi & 3) as u8;
+                    } else {
+                        cached_int_y = (qy * 0.25).floor();
+                        cached_fy_bin = (cached_int_y.mul_add(-4.0, qy) as i64 & 3) as u8;
                     }
                     last_gy = glyph.y;
                 }
-                ((ix, cached_int_y), (fx, cached_frac_y))
+                ((ix, cached_int_y), (fx_bin << 2) | cached_fy_bin)
             } else {
                 let o = self.transform * Point::new(f64::from(glyph.x), f64::from(glyph.y));
-                glyph::quantize_position(o.x, o.y)
+                let (int_pos, (fx, fy)) = glyph::quantize_position(o.x, o.y);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "quantized subpixel fractions are in {0.0, 0.25, 0.5, 0.75}"
+                )]
+                let bin = (((fx * 4.0) as u8) << 2) | ((fy * 4.0) as u8);
+                (int_pos, bin)
             };
-            let key = base_key.at(glyph.id, fraction);
-            let (entry, pending) = if let Some(entry) = glyphs.atlas.get(&key) {
+            let (entry, pending) = if let Some(entry) = strike.and_then(|s| s.get(glyph.id, bin)) {
                 (entry, None)
-            } else if let Some(&pending) = self.anchor_scratch.pending_glyphs.get(&key) {
-                (self.pending_glyph_entry(pending), Some(pending))
             } else {
-                self.run_misses |= 2;
-                self.prepare_run_glyphs(run, font, base_key, idx, glyphs)?;
-                let pending = self.anchor_scratch.pending_glyphs[&key];
-                (self.pending_glyph_entry(pending), Some(pending))
+                let fraction = (
+                    FRAC_BINS[usize::from(bin >> 2)],
+                    FRAC_BINS[usize::from(bin & 3)],
+                );
+                let key = base_key.at(glyph.id, fraction);
+                if let Some(entry) = glyphs.atlas.get(&key) {
+                    (entry, None)
+                } else if let Some(&pending) = self.anchor_scratch.pending_glyphs.get(&key) {
+                    (self.pending_glyph_entry(pending), Some(pending))
+                } else {
+                    self.run_misses |= 2;
+                    self.prepare_run_glyphs(run, font, base_key, idx, glyphs)?;
+                    let pending = self.anchor_scratch.pending_glyphs[&key];
+                    (self.pending_glyph_entry(pending), Some(pending))
+                }
             };
             if entry.w == 0 || entry.h == 0 {
                 continue;
             }
             if !inst_ready {
                 let data = self.resolved_paint(paint);
-                inst.color = data.color;
-                inst.grad = data.grad;
-                inst.grad2 = data.grad2;
-                inst.meta[1] = data.kind;
-                inst.meta[2] = data.first_stop;
-                inst.meta[3] |= data.packed & 0x00ff_ffff;
+                self.apply_paint(&mut inst, &data);
                 self.set_variant(&inst);
                 self.record_instance_kind(&inst);
                 inst_ready = true;
@@ -10812,7 +12245,137 @@ const fn pack_device_tri(inst: &mut Instance, verts: &[Point; 3]) {
 
 /// Packs up to 8 device-space vertices inline into `inst.shape` and
 /// `inst.inner`, matching `unpack_verts` in `shader.wgsl`.
+#[derive(Clone, Copy)]
+struct StreamTransform {
+    coeffs: [f64; 6],
+    axis_aligned: bool,
+    det: f64,
+    iso_scale: Option<f64>,
+    margin: f64,
+}
+
 #[inline]
+fn pack_device_vertices32(inst: &mut Instance, verts: &[[f32; 2]]) {
+    let v = |i: usize| -> [f32; 2] { verts.get(i).copied().unwrap_or([0.0, 0.0]) };
+    let [v0x, v0y] = v(0);
+    let [v1x, v1y] = v(1);
+    let [v2x, v2y] = v(2);
+    let [v3x, v3y] = v(3);
+    let [v4x, v4y] = v(4);
+    let [v5x, v5y] = v(5);
+    let [v6x, v6y] = v(6);
+    let [v7x, v7y] = v(7);
+    inst.shape = Shape {
+        half: [v0x, v0y],
+        aspect: v1x,
+        exponent: v1y,
+        radii: [v2x, v2y, v3x, v3y],
+    };
+    inst.inner = Shape {
+        half: [v4x, v4y],
+        aspect: v5x,
+        exponent: v5y,
+        radii: [v6x, v6y, v7x, v7y],
+    };
+}
+
+#[inline]
+fn convex_hull_flags32(dev: &[[f32; 2]], check_inset: bool) -> (bool, bool) {
+    let n = dev.len();
+    if !(3..=8).contains(&n) {
+        return (false, false);
+    }
+    if !check_inset {
+        let mut e0x = dev[0][0] - dev[n - 1][0];
+        let mut e0y = dev[0][1] - dev[n - 1][1];
+        let mut len2_0 = e0x.mul_add(e0x, e0y * e0y);
+        if len2_0 <= 1e-10 {
+            return (false, false);
+        }
+        for k in 0..n {
+            let next = if k + 1 == n { 0 } else { k + 1 };
+            let e1x = dev[next][0] - dev[k][0];
+            let e1y = dev[next][1] - dev[k][1];
+            let len2_1 = e1x.mul_add(e1x, e1y * e1y);
+            if len2_1 <= 1e-10 {
+                return (false, false);
+            }
+            let cross = e0x.mul_add(e1y, -(e0y * e1x));
+            if cross <= 0.0 || cross * cross <= 0.0025 * (len2_0 * len2_1) {
+                return (false, false);
+            }
+            e0x = e1x;
+            e0y = e1y;
+            len2_0 = len2_1;
+        }
+        return (false, true);
+    }
+    let mut nx = [0.0_f32; 8];
+    let mut ny = [0.0_f32; 8];
+    let mut rhs = [0.0_f32; 8];
+    let mut ex = [0.0_f32; 8];
+    let mut ey = [0.0_f32; 8];
+    for k in 0..n {
+        let next = if k + 1 == n { 0 } else { k + 1 };
+        let dx = dev[next][0] - dev[k][0];
+        let dy = dev[next][1] - dev[k][1];
+        let len2 = dx.mul_add(dx, dy * dy);
+        if len2 <= 1e-10 {
+            return (false, false);
+        }
+        let inv_len = len2.sqrt().recip();
+        let nkx = dy * inv_len;
+        let nky = -dx * inv_len;
+        ex[k] = dx;
+        ey[k] = dy;
+        nx[k] = nkx;
+        ny[k] = nky;
+        let h = 0.5_f32.mul_add(nkx.abs() + nky.abs(), 0.01);
+        rhs[k] = nkx.mul_add(dev[k][0], nky * dev[k][1]) - h;
+    }
+    let mut num_x = [0.0_f32; 8];
+    let mut num_y = [0.0_f32; 8];
+    let mut det = [0.0_f32; 8];
+    let mut inset_ok = true;
+    let mut outset_ok = true;
+    for k in 0..n {
+        let prev = if k == 0 { n - 1 } else { k - 1 };
+        let n0x = nx[prev];
+        let n0y = ny[prev];
+        let n1x = nx[k];
+        let n1y = ny[k];
+        let d = n0x.mul_add(n1y, -(n0y * n1x));
+        if d <= 0.05 {
+            outset_ok = false;
+        }
+        if inset_ok {
+            if d <= 1e-4 {
+                inset_ok = false;
+            } else {
+                let r0 = rhs[prev];
+                let r1 = rhs[k];
+                det[k] = d;
+                num_x[k] = r0.mul_add(n1y, -(n0y * r1));
+                num_y[k] = n0x.mul_add(r1, -(r0 * n1x));
+            }
+        }
+    }
+    if inset_ok {
+        for k in 0..n {
+            let next = if k + 1 == n { 0 } else { k + 1 };
+            let dk = det[k];
+            let dn = det[next];
+            let ix = num_x[next].mul_add(dk, -(num_x[k] * dn));
+            let iy = num_y[next].mul_add(dk, -(num_y[k] * dn));
+            if ix.mul_add(ex[k], iy * ey[k]) <= 0.0 {
+                inset_ok = false;
+                break;
+            }
+        }
+    }
+    (inset_ok, outset_ok)
+}
+
 fn pack_device_vertices(inst: &mut Instance, verts: &[Point]) {
     let v = |i: usize| -> [f32; 2] {
         verts
@@ -10873,31 +12436,41 @@ fn convex_hull_flags(dev: &[Point], check_inset: bool) -> (bool, bool) {
         }
         return (false, true);
     }
-    let mut normals = [Vec2::ZERO; 8];
-    let mut rhs = [0.0_f64; 8];
+    let mut nx = [0.0_f32; 8];
+    let mut ny = [0.0_f32; 8];
+    let mut rhs = [0.0_f32; 8];
+    let mut ex = [0.0_f32; 8];
+    let mut ey = [0.0_f32; 8];
     for k in 0..n {
         let next = if k + 1 == n { 0 } else { k + 1 };
-        let e = dev[next] - dev[k];
-        let len2 = e.hypot2();
+        let dx = f32_f64(dev[next].x - dev[k].x);
+        let dy = f32_f64(dev[next].y - dev[k].y);
+        let len2 = dx.mul_add(dx, dy * dy);
         if len2 <= 1e-10 {
             return (false, false);
         }
         let inv_len = len2.sqrt().recip();
-        let nor = Vec2::new(e.y * inv_len, -e.x * inv_len);
-        normals[k] = nor;
-        if check_inset {
-            let h = f64::midpoint(nor.x.abs(), nor.y.abs()) + 0.01;
-            rhs[k] = nor.x.mul_add(dev[k].x, nor.y * dev[k].y) - h;
-        }
+        let nkx = dy * inv_len;
+        let nky = -dx * inv_len;
+        ex[k] = dx;
+        ey[k] = dy;
+        nx[k] = nkx;
+        ny[k] = nky;
+        let h = 0.5_f32.mul_add(nkx.abs() + nky.abs(), 0.01);
+        rhs[k] = nkx.mul_add(f32_f64(dev[k].x), nky * f32_f64(dev[k].y)) - h;
     }
-    let mut inset = [Point::ZERO; 8];
-    let mut inset_ok = check_inset;
+    let mut num_x = [0.0_f32; 8];
+    let mut num_y = [0.0_f32; 8];
+    let mut det = [0.0_f32; 8];
+    let mut inset_ok = true;
     let mut outset_ok = true;
     for k in 0..n {
         let prev = if k == 0 { n - 1 } else { k - 1 };
-        let n0 = normals[prev];
-        let n1 = normals[k];
-        let d = n0.x.mul_add(n1.y, -(n0.y * n1.x));
+        let n0x = nx[prev];
+        let n0y = ny[prev];
+        let n1x = nx[k];
+        let n1y = ny[k];
+        let d = n0x.mul_add(n1y, -(n0y * n1x));
         if d <= 0.05 {
             outset_ok = false;
         }
@@ -10905,20 +12478,24 @@ fn convex_hull_flags(dev: &[Point], check_inset: bool) -> (bool, bool) {
             if d <= 1e-4 {
                 inset_ok = false;
             } else {
-                let inv_d = d.recip();
                 let r0 = rhs[prev];
                 let r1 = rhs[k];
-                inset[k] = Point::new(
-                    r0.mul_add(n1.y, -(n0.y * r1)) * inv_d,
-                    n0.x.mul_add(r1, -(r0 * n1.x)) * inv_d,
-                );
+                det[k] = d;
+                num_x[k] = r0.mul_add(n1y, -(n0y * r1));
+                num_y[k] = n0x.mul_add(r1, -(r0 * n1x));
             }
         }
     }
     if inset_ok {
+        // Since `det[k] > 0` and `det[next] > 0`, cross-multiplying tests
+        // `(inset[next] - inset[k]).dot(edge) > 0` without any per-vertex division.
         for k in 0..n {
             let next = if k + 1 == n { 0 } else { k + 1 };
-            if (inset[next] - inset[k]).dot(dev[next] - dev[k]) <= 0.0 {
+            let dk = det[k];
+            let dn = det[next];
+            let ix = num_x[next].mul_add(dk, -(num_x[k] * dn));
+            let iy = num_y[next].mul_add(dk, -(num_y[k] * dn));
+            if ix.mul_add(ex[k], iy * ey[k]) <= 0.0 {
                 inset_ok = false;
                 break;
             }
@@ -10982,11 +12559,12 @@ struct PolylineSeg {
 enum PolylineJoin {
     /// Near-collinear continuation (`1 + cos(a) > 1e-4` and `|sin(a)| <= 1e-5`).
     Collinear,
-    /// Gentle retracted miter join (`<= 20°`, within miter limit) fused
+    /// Gentle retracted miter join (`<= 90°`, within miter limit) fused
     /// directly into the two adjacent segment trapezoids along the exact
     /// bisector seam `(miter, inner)`, avoiding a separate join instance.
     FusedMiter {
         left_turn: bool,
+        d_in: f64,
         inner: Point,
         miter: Point,
     },
@@ -11006,6 +12584,1203 @@ enum PolylineJoin {
     },
 }
 
+/// Whether `commands` is a flat list of solid-paint leaf operations that can
+/// stream directly into instances without building `prepared::Op` or
+/// `Realization<Emission>` tables.
+fn can_stream_directly(commands: &[cherenkov::Command], fonts: &FxHashMap<u64, FontData>) -> bool {
+    if commands.len() <= 1 {
+        return false;
+    }
+    let mut depth = 0_usize;
+    let mut leaves = 0_usize;
+    for cmd in commands {
+        match cmd {
+            cherenkov::Command::BeginTransform { .. } => {
+                if depth >= 8 {
+                    return false;
+                }
+                depth += 1;
+            }
+            cherenkov::Command::End => {
+                let Some(prev) = depth.checked_sub(1) else {
+                    return false;
+                };
+                depth = prev;
+            }
+            cherenkov::Command::Fill {
+                shape,
+                paint: cherenkov::Paint::Solid(_),
+            } => {
+                if let ShapeData::Path { elements, .. } = shape
+                    && elements.len() > 10
+                {
+                    return false;
+                }
+                leaves += 1;
+            }
+            cherenkov::Command::Stroke {
+                shape,
+                stroke,
+                paint: cherenkov::Paint::Solid(_),
+            } => {
+                if let ShapeData::Path { elements, .. } = shape
+                    && elements.len() > 10
+                    && !(stroke.dash_pattern.is_empty()
+                        && matches!(stroke.join, kurbo::Join::Miter)
+                        && matches!(elements.first(), Some(PathEl::MoveTo(_)))
+                        && !matches!(elements.last(), Some(PathEl::ClosePath)))
+                {
+                    return false;
+                }
+                leaves += 1;
+            }
+            cherenkov::Command::Shadow {
+                shape: ShapeData::Rect(_) | ShapeData::RoundedRect(_) | ShapeData::Circle(_),
+                shadow,
+            } => {
+                if !(shadow.sigma.is_finite()
+                    && shadow.sigma >= 0.0
+                    && shadow.offset.x.is_finite()
+                    && shadow.offset.y.is_finite()
+                    && shadow.spread.is_finite())
+                {
+                    return false;
+                }
+                leaves += 1;
+            }
+            cherenkov::Command::Glyphs {
+                run,
+                paint: cherenkov::Paint::Solid(_),
+            } => {
+                if !(matches!(run.style, cherenkov::GlyphStyle::Fill)
+                    && fonts
+                        .get(&run.font.raw())
+                        .is_some_and(|font| !font.has_colr && !font.has_bitmap)
+                    && run.glyphs.iter().all(|g| g.transform.is_none()))
+                {
+                    return false;
+                }
+                leaves += 1;
+            }
+            _ => return false,
+        }
+    }
+    depth == 0 && leaves > 1
+}
+
+#[derive(Clone, Copy)]
+struct Seg32 {
+    a: [f32; 2],
+    b: [f32; 2],
+    t: [f32; 2],
+    len: f32,
+}
+
+#[derive(Clone, Copy)]
+enum StreamJoin32 {
+    Collinear,
+    FusedMiter {
+        left_turn: bool,
+        d_in: f32,
+        inner: [f32; 2],
+        miter: [f32; 2],
+    },
+    Retract {
+        left_turn: bool,
+        cos_a: f32,
+        d_in: f32,
+        inner: [f32; 2],
+    },
+    Bisect {
+        left_turn: bool,
+        foldback: bool,
+        cos_a: f32,
+        u_cut: f32,
+    },
+}
+
+#[inline]
+fn classify_stream_join32(
+    prev: Seg32,
+    prev_is_open_start: bool,
+    cur: Seg32,
+    cur_is_open_end: bool,
+    dev_hw: f32,
+    can_fuse_miter: bool,
+    ml2: f32,
+) -> StreamJoin32 {
+    let cross = prev.t[0].mul_add(cur.t[1], -(prev.t[1] * cur.t[0]));
+    let cos_a = prev.t[0].mul_add(cur.t[0], prev.t[1] * cur.t[1]);
+    let denom = 1.0 + cos_a;
+    let foldback = denom <= 1e-4;
+    if !foldback && cross.abs() <= 1e-5 {
+        return StreamJoin32::Collinear;
+    }
+    let left_turn = cross >= 0.0;
+    let inv = if foldback {
+        f32::INFINITY
+    } else {
+        dev_hw / denom
+    };
+    let d_in = if foldback {
+        f32::INFINITY
+    } else {
+        inv * cross.abs()
+    };
+    if !foldback && d_in < 0.49 * prev.len.min(cur.len) {
+        let sgn = if left_turn { -1.0_f32 } else { 1.0_f32 };
+        let ox = (-prev.t[1] - cur.t[1]) * (sgn * inv);
+        let oy = (prev.t[0] + cur.t[0]) * (sgn * inv);
+        let inner = [cur.a[0] - ox, cur.a[1] - oy];
+        if can_fuse_miter && cos_a >= 0.0 && 2.0 <= ml2 * denom {
+            return StreamJoin32::FusedMiter {
+                left_turn,
+                d_in,
+                inner,
+                miter: [cur.a[0] + ox, cur.a[1] + oy],
+            };
+        }
+        return StreamJoin32::Retract {
+            left_turn,
+            cos_a,
+            d_in,
+            inner,
+        };
+    }
+    let max_prev = if prev_is_open_start {
+        prev.len
+    } else {
+        0.49 * prev.len
+    };
+    let max_cur = if cur_is_open_end {
+        cur.len
+    } else {
+        0.49 * cur.len
+    };
+    StreamJoin32::Bisect {
+        left_turn,
+        foldback,
+        cos_a,
+        u_cut: max_prev.min(max_cur).min(d_in),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StreamStroke32 {
+    hw: f32,
+    ml2: f32,
+    start_cap: kurbo::Cap,
+    end_cap: kurbo::Cap,
+    base_inner: Shape,
+}
+
+#[derive(Clone, Copy)]
+struct StreamSegCtx32 {
+    prev: Option<Seg32>,
+    cur: Seg32,
+    s_join: Option<StreamJoin32>,
+    e_join: Option<StreamJoin32>,
+    is_open_start: bool,
+    is_open_end: bool,
+}
+
+#[inline]
+const fn pack_quad32(inst: &mut Instance, v: [[f32; 2]; 4]) {
+    inst.shape = Shape {
+        half: v[0],
+        aspect: v[1][0],
+        exponent: v[1][1],
+        radii: [v[2][0], v[2][1], v[3][0], v[3][1]],
+    };
+}
+
+#[inline]
+fn seg32_outside(s: Seg32, cull_rect: Option<[f32; 4]>) -> bool {
+    cull_rect.is_some_and(|[x0, y0, x1, y1]| {
+        (s.a[0] < x0 && s.b[0] < x0)
+            || (s.a[0] > x1 && s.b[0] > x1)
+            || (s.a[1] < y0 && s.b[1] < y0)
+            || (s.a[1] > y1 && s.b[1] > y1)
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn emit_oriented_quad32(
+    instances: &mut Vec<Instance>,
+    inst: &mut Instance,
+    st: StreamStroke32,
+    v: [[f32; 2]; 4],
+    mask_and_cap: (u16, u16),
+    caps: (Option<[f32; 2]>, Option<[f32; 2]>),
+) {
+    let (mask, cap_flags) = mask_and_cap;
+    let (cap_start, cap_end) = caps;
+    let ex = v[1][0] - v[0][0];
+    let ey = v[1][1] - v[0][1];
+    let len2 = ex.mul_add(ex, ey * ey);
+    if len2 <= 1e-12 {
+        return;
+    }
+    let len = len2.sqrt();
+    let inv = len.recip();
+    let tx = ex * inv;
+    let ty = ey * inv;
+    let nx = -ty;
+    let ny = tx;
+    let mut u_lo = 0.0_f32;
+    let mut u_hi = len;
+    let mut v_lo = 0.0_f32;
+    let mut v_hi = 0.0_f32;
+    for pt in &v[1..] {
+        let dx = pt[0] - v[0][0];
+        let dy = pt[1] - v[0][1];
+        let pu = dx.mul_add(tx, dy * ty);
+        let pv = dx.mul_add(nx, dy * ny);
+        u_lo = u_lo.min(pu);
+        u_hi = u_hi.max(pu);
+        v_lo = v_lo.min(pv);
+        v_hi = v_hi.max(pv);
+    }
+    if cap_start.is_some() {
+        u_lo -= st.hw;
+    }
+    if cap_end.is_some() {
+        u_hi += st.hw;
+    }
+    pack_quad32(inst, v);
+    inst.bounds = [u_lo - 1.5, v_lo - 1.5, u_hi + 1.5, v_hi + 1.5];
+    let flags: u16 = (mask << 1) | 512 | cap_flags;
+    inst.uv[0] = 4.0;
+    inst.uv[1] = f32::from(flags);
+    if cap_start.is_some() || cap_end.is_some() {
+        inst.inner = Shape {
+            half: cap_start.unwrap_or([0.0, 0.0]),
+            aspect: st.hw,
+            exponent: 0.0,
+            radii: [
+                cap_end.map_or(0.0, |c| c[0]),
+                cap_end.map_or(0.0, |c| c[1]),
+                0.0,
+                0.0,
+            ],
+        };
+        instances.push(*inst);
+        inst.inner = st.base_inner;
+    } else {
+        instances.push(*inst);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles exact Retract and Bisect miter/bevel join geometry in f32"
+)]
+fn emit_stream_join32(
+    instances: &mut Vec<Instance>,
+    work_inst: &mut Instance,
+    st: StreamStroke32,
+    prev: Seg32,
+    cur: Seg32,
+    end_flags: u8,
+    sj: StreamJoin32,
+) {
+    let hw32 = st.hw;
+    let ml2_f32 = st.ml2;
+    let prev_is_open_start = (end_flags & 1) != 0;
+    let is_open_end = (end_flags & 2) != 0;
+    match sj {
+        StreamJoin32::Retract {
+            left_turn,
+            cos_a,
+            inner,
+            ..
+        } => {
+            let sgn = if left_turn { -1.0_f32 } else { 1.0_f32 };
+            let o0x = -prev.t[1] * sgn;
+            let o0y = prev.t[0] * sgn;
+            let o1x = -cur.t[1] * sgn;
+            let o1y = cur.t[0] * sgn;
+            let b0 = [o0x.mul_add(hw32, cur.a[0]), o0y.mul_add(hw32, cur.a[1])];
+            let b1 = [o1x.mul_add(hw32, cur.a[0]), o1y.mul_add(hw32, cur.a[1])];
+            if 2.0 > ml2_f32 * (1.0 + cos_a) {
+                let verts = if left_turn {
+                    [inner, b0, b1]
+                } else {
+                    [inner, b1, b0]
+                };
+                work_inst.shape = Shape {
+                    half: verts[0],
+                    aspect: verts[1][0],
+                    exponent: verts[1][1],
+                    radii: [verts[2][0], verts[2][1], 0.0, 0.0],
+                };
+                let x0 = verts[0][0].min(verts[1][0]).min(verts[2][0]);
+                let y0 = verts[0][1].min(verts[1][1]).min(verts[2][1]);
+                let x1 = verts[0][0].max(verts[1][0]).max(verts[2][0]);
+                let y1 = verts[0][1].max(verts[1][1]).max(verts[2][1]);
+                work_inst.bounds = [
+                    (x0 - 1.5).floor(),
+                    (y0 - 1.5).floor(),
+                    (x1 + 1.5).ceil(),
+                    (y1 + 1.5).ceil(),
+                ];
+                work_inst.uv[0] = 3.0;
+                work_inst.uv[1] = 10.0;
+            } else {
+                let inv = hw32 / (1.0 + cos_a);
+                let miter = [
+                    (o0x + o1x).mul_add(inv, cur.a[0]),
+                    (o0y + o1y).mul_add(inv, cur.a[1]),
+                ];
+                let verts = if left_turn {
+                    [inner, b0, miter, b1]
+                } else {
+                    [inner, b1, miter, b0]
+                };
+                pack_quad32(work_inst, verts);
+                let x0 = verts[0][0]
+                    .min(verts[1][0])
+                    .min(verts[2][0])
+                    .min(verts[3][0]);
+                let y0 = verts[0][1]
+                    .min(verts[1][1])
+                    .min(verts[2][1])
+                    .min(verts[3][1]);
+                let x1 = verts[0][0]
+                    .max(verts[1][0])
+                    .max(verts[2][0])
+                    .max(verts[3][0]);
+                let y1 = verts[0][1]
+                    .max(verts[1][1])
+                    .max(verts[2][1])
+                    .max(verts[3][1]);
+                work_inst.bounds = [
+                    (x0 - 1.5).floor(),
+                    (y0 - 1.5).floor(),
+                    (x1 + 1.5).ceil(),
+                    (y1 + 1.5).ceil(),
+                ];
+                work_inst.uv[0] = 4.0;
+                work_inst.uv[1] = 18.0;
+            }
+            instances.push(*work_inst);
+        }
+        StreamJoin32::Bisect {
+            left_turn,
+            foldback,
+            cos_a,
+            u_cut,
+        } => {
+            let sgn = if left_turn { -1.0_f32 } else { 1.0_f32 };
+            let o0x = -prev.t[1] * sgn;
+            let o0y = prev.t[0] * sgn;
+            let o1x = -cur.t[1] * sgn;
+            let o1y = cur.t[0] * sgn;
+            let sum = [cur.t[0] - prev.t[0], cur.t[1] - prev.t[1]];
+            let sum_len = sum[0].hypot(sum[1]);
+            let b_in = if sum_len > 1e-6 {
+                let inv = sum_len.recip();
+                [sum[0] * inv, sum[1] * inv]
+            } else {
+                [-prev.t[0], -prev.t[1]]
+            };
+            let cos_phi = ((-prev.t[0]).mul_add(b_in[0], (-prev.t[1]) * b_in[1])).max(1e-6);
+            let pend_d = u_cut / cos_phi;
+            let p_end = [
+                b_in[0].mul_add(pend_d, cur.a[0]),
+                b_in[1].mul_add(pend_d, cur.a[1]),
+            ];
+            let c0 = [
+                prev.t[0].mul_add(-u_cut, cur.a[0]),
+                prev.t[1].mul_add(-u_cut, cur.a[1]),
+            ];
+            let c1 = [
+                cur.t[0].mul_add(u_cut, cur.a[0]),
+                cur.t[1].mul_add(u_cut, cur.a[1]),
+            ];
+            let b0 = [o0x.mul_add(hw32, cur.a[0]), o0y.mul_add(hw32, cur.a[1])];
+            let a0 = [o0x.mul_add(hw32, c0[0]), o0y.mul_add(hw32, c0[1])];
+            let b1 = [o1x.mul_add(hw32, cur.a[0]), o1y.mul_add(hw32, cur.a[1])];
+            let a1 = [o1x.mul_add(hw32, c1[0]), o1y.mul_add(hw32, c1[1])];
+            let s_cap = (u_cut * 0.5).min(hw32.max(2.0));
+            let js_d = s_cap / cos_phi;
+            let js = [
+                b_in[0].mul_add(js_d, cur.a[0]),
+                b_in[1].mul_add(js_d, cur.a[1]),
+            ];
+            let b0s = [
+                prev.t[0].mul_add(-s_cap, b0[0]),
+                prev.t[1].mul_add(-s_cap, b0[1]),
+            ];
+            let b1s = [
+                cur.t[0].mul_add(s_cap, b1[0]),
+                cur.t[1].mul_add(s_cap, b1[1]),
+            ];
+            let prev_cut_hard = prev.len - u_cut > 1e-6
+                || !prev_is_open_start
+                || !matches!(st.start_cap, kurbo::Cap::Butt);
+            let j_cut_hard =
+                cur.len - u_cut > 1e-6 || !is_open_end || !matches!(st.end_cap, kurbo::Cap::Butt);
+            let (v_prev, m_prev, v_j, m_j) = if left_turn {
+                (
+                    [a0, b0s, js, p_end],
+                    (1 << 1) | (1 << 2) | (u16::from(prev_cut_hard) << 3),
+                    [b1s, a1, p_end, js],
+                    (u16::from(j_cut_hard) << 1) | (1 << 2) | (1 << 3),
+                )
+            } else {
+                (
+                    [b0s, a0, p_end, js],
+                    (u16::from(prev_cut_hard) << 1) | (1 << 2) | (1 << 3),
+                    [a1, b1s, js, p_end],
+                    (1 << 1) | (1 << 2) | (u16::from(j_cut_hard) << 3),
+                )
+            };
+            emit_oriented_quad32(instances, work_inst, st, v_prev, (m_prev, 0), (None, None));
+            emit_oriented_quad32(instances, work_inst, st, v_j, (m_j, 0), (None, None));
+            if foldback || 2.0 > ml2_f32 * (1.0 + cos_a) {
+                let verts = if left_turn {
+                    [js, b0s, b0, b1, b1s]
+                } else {
+                    [js, b1s, b1, b0, b0s]
+                };
+                pack_quad32(work_inst, [verts[0], verts[1], verts[2], verts[3]]);
+                work_inst.inner.half = verts[4];
+                let mut x0 = verts[0][0];
+                let mut y0 = verts[0][1];
+                let mut x1 = x0;
+                let mut y1 = y0;
+                for p in &verts[1..] {
+                    x0 = x0.min(p[0]);
+                    y0 = y0.min(p[1]);
+                    x1 = x1.max(p[0]);
+                    y1 = y1.max(p[1]);
+                }
+                work_inst.bounds = [
+                    (x0 - 1.5).floor(),
+                    (y0 - 1.5).floor(),
+                    (x1 + 1.5).ceil(),
+                    (y1 + 1.5).ceil(),
+                ];
+                work_inst.uv[0] = 5.0;
+                work_inst.uv[1] = 34.0;
+                instances.push(*work_inst);
+                work_inst.inner = st.base_inner;
+            } else {
+                let inv = hw32 / (1.0 + cos_a);
+                let miter = [
+                    (o0x + o1x).mul_add(inv, cur.a[0]),
+                    (o0y + o1y).mul_add(inv, cur.a[1]),
+                ];
+                let verts = if left_turn {
+                    [js, b0s, miter, b1s]
+                } else {
+                    [js, b1s, miter, b0s]
+                };
+                pack_quad32(work_inst, verts);
+                let x0 = verts[0][0]
+                    .min(verts[1][0])
+                    .min(verts[2][0])
+                    .min(verts[3][0]);
+                let y0 = verts[0][1]
+                    .min(verts[1][1])
+                    .min(verts[2][1])
+                    .min(verts[3][1]);
+                let x1 = verts[0][0]
+                    .max(verts[1][0])
+                    .max(verts[2][0])
+                    .max(verts[3][0]);
+                let y1 = verts[0][1]
+                    .max(verts[1][1])
+                    .max(verts[2][1])
+                    .max(verts[3][1]);
+                work_inst.bounds = [
+                    (x0 - 1.5).floor(),
+                    (y0 - 1.5).floor(),
+                    (x1 + 1.5).ceil(),
+                    (y1 + 1.5).ceil(),
+                ];
+                work_inst.uv[0] = 4.0;
+                work_inst.uv[1] = 18.0;
+                instances.push(*work_inst);
+            }
+        }
+        StreamJoin32::Collinear | StreamJoin32::FusedMiter { .. } => {}
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles open caps, collinear, retract, and bisect endpoints for one segment in f32"
+)]
+fn emit_stream_general_seg32(
+    instances: &mut Vec<Instance>,
+    work_inst: &mut Instance,
+    st: StreamStroke32,
+    ctx: StreamSegCtx32,
+) -> (bool, bool) {
+    let hw32 = st.hw;
+    let cur = ctx.cur;
+    let mut u_minus_lo = if ctx.is_open_start && matches!(st.start_cap, kurbo::Cap::Square) {
+        -hw32
+    } else {
+        0.0_f32
+    };
+    let mut u_plus_lo = u_minus_lo;
+    let mut u_minus_hi = cur.len
+        + if ctx.is_open_end && matches!(st.end_cap, kurbo::Cap::Square) {
+            hw32
+        } else {
+            0.0_f32
+        };
+    let mut u_plus_hi = u_minus_hi;
+    let mut hard_mask = 0_u16;
+    let mut start_bisected = false;
+    let mut end_bisected = false;
+    match ctx.s_join {
+        Some(StreamJoin32::Collinear) => {
+            hard_mask |= 1 << 3;
+        }
+        Some(StreamJoin32::FusedMiter {
+            left_turn, d_in, ..
+        }) => {
+            hard_mask |= 1 << 3;
+            if left_turn {
+                u_minus_lo = -d_in;
+                u_plus_lo = d_in;
+            } else {
+                u_minus_lo = d_in;
+                u_plus_lo = -d_in;
+            }
+        }
+        Some(StreamJoin32::Retract {
+            left_turn, d_in, ..
+        }) => {
+            hard_mask |= 1 << 3;
+            if left_turn {
+                u_plus_lo += d_in;
+            } else {
+                u_minus_lo += d_in;
+            }
+        }
+        Some(StreamJoin32::Bisect { u_cut, .. }) => {
+            hard_mask |= 1 << 3;
+            u_minus_lo = u_cut;
+            u_plus_lo = u_cut;
+            start_bisected = true;
+        }
+        None => {}
+    }
+    match ctx.e_join {
+        Some(StreamJoin32::Collinear) => {
+            hard_mask |= 1 << 1;
+        }
+        Some(StreamJoin32::FusedMiter {
+            left_turn, d_in, ..
+        }) => {
+            hard_mask |= 1 << 1;
+            if left_turn {
+                u_minus_hi = cur.len + d_in;
+                u_plus_hi = cur.len - d_in;
+            } else {
+                u_minus_hi = cur.len - d_in;
+                u_plus_hi = cur.len + d_in;
+            }
+        }
+        Some(StreamJoin32::Retract {
+            left_turn, d_in, ..
+        }) => {
+            hard_mask |= 1 << 1;
+            if left_turn {
+                u_plus_hi -= d_in;
+            } else {
+                u_minus_hi -= d_in;
+            }
+        }
+        Some(StreamJoin32::Bisect { u_cut, .. }) => {
+            hard_mask |= 1 << 1;
+            u_minus_hi = cur.len - u_cut;
+            u_plus_hi = cur.len - u_cut;
+            end_bisected = true;
+        }
+        None => {}
+    }
+    let nx = -cur.t[1];
+    let ny = cur.t[0];
+    let mut verts = [
+        [
+            nx.mul_add(-hw32, cur.t[0].mul_add(u_minus_lo, cur.a[0])),
+            ny.mul_add(-hw32, cur.t[1].mul_add(u_minus_lo, cur.a[1])),
+        ],
+        [
+            nx.mul_add(-hw32, cur.t[0].mul_add(u_minus_hi, cur.a[0])),
+            ny.mul_add(-hw32, cur.t[1].mul_add(u_minus_hi, cur.a[1])),
+        ],
+        [
+            nx.mul_add(hw32, cur.t[0].mul_add(u_plus_hi, cur.a[0])),
+            ny.mul_add(hw32, cur.t[1].mul_add(u_plus_hi, cur.a[1])),
+        ],
+        [
+            nx.mul_add(hw32, cur.t[0].mul_add(u_plus_lo, cur.a[0])),
+            ny.mul_add(hw32, cur.t[1].mul_add(u_plus_lo, cur.a[1])),
+        ],
+    ];
+    match ctx.s_join {
+        Some(StreamJoin32::Collinear) => {
+            if let Some(prev) = ctx.prev {
+                let pnx = -prev.t[1];
+                let pny = prev.t[0];
+                verts[0] = [pnx.mul_add(-hw32, prev.b[0]), pny.mul_add(-hw32, prev.b[1])];
+                verts[3] = [pnx.mul_add(hw32, prev.b[0]), pny.mul_add(hw32, prev.b[1])];
+            }
+        }
+        Some(StreamJoin32::FusedMiter {
+            left_turn,
+            inner,
+            miter,
+            ..
+        }) => {
+            if left_turn {
+                verts[0] = miter;
+                verts[3] = inner;
+            } else {
+                verts[0] = inner;
+                verts[3] = miter;
+            }
+        }
+        Some(StreamJoin32::Retract {
+            left_turn, inner, ..
+        }) => {
+            if left_turn {
+                verts[3] = inner;
+            } else {
+                verts[0] = inner;
+            }
+        }
+        _ => {}
+    }
+    match ctx.e_join {
+        Some(StreamJoin32::FusedMiter {
+            left_turn,
+            inner,
+            miter,
+            ..
+        }) => {
+            if left_turn {
+                verts[1] = miter;
+                verts[2] = inner;
+            } else {
+                verts[1] = inner;
+                verts[2] = miter;
+            }
+        }
+        Some(StreamJoin32::Retract {
+            left_turn, inner, ..
+        }) => {
+            if left_turn {
+                verts[2] = inner;
+            } else {
+                verts[1] = inner;
+            }
+        }
+        _ => {}
+    }
+    if u_minus_hi - u_minus_lo > 1e-6 && u_plus_hi - u_plus_lo > 1e-6 {
+        let fuse_start =
+            ctx.is_open_start && matches!(st.start_cap, kurbo::Cap::Round) && !start_bisected;
+        let fuse_end = ctx.is_open_end && matches!(st.end_cap, kurbo::Cap::Round) && !end_bisected;
+        let mut u_lo = (u_plus_lo - u_minus_lo).min(0.0);
+        let mut u_hi = u_minus_hi.max(u_plus_hi) - u_minus_lo;
+        let mut cap_flags = 0_u16;
+        if fuse_start {
+            hard_mask |= 1 << 3;
+            cap_flags |= 2048;
+            u_lo -= hw32;
+        }
+        if fuse_end {
+            hard_mask |= 1 << 1;
+            cap_flags |= 4096;
+            u_hi += hw32;
+        }
+        pack_quad32(work_inst, verts);
+        work_inst.bounds = [u_lo - 1.5, -1.5, u_hi + 1.5, 2.0_f32.mul_add(hw32, 1.5)];
+        work_inst.uv[0] = 4.0;
+        work_inst.uv[1] = f32::from((hard_mask << 1) | 512 | cap_flags);
+        if fuse_start || fuse_end {
+            work_inst.inner = Shape {
+                half: if fuse_start { cur.a } else { [0.0, 0.0] },
+                aspect: hw32,
+                exponent: 0.0,
+                radii: [
+                    if fuse_end { cur.b[0] } else { 0.0 },
+                    if fuse_end { cur.b[1] } else { 0.0 },
+                    0.0,
+                    0.0,
+                ],
+            };
+            instances.push(*work_inst);
+            work_inst.inner = st.base_inner;
+        } else {
+            instances.push(*work_inst);
+        }
+        return (fuse_start, fuse_end);
+    }
+    (false, false)
+}
+
+#[inline]
+fn emit_stream_one_seg32(
+    instances: &mut Vec<Instance>,
+    work_inst: &mut Instance,
+    st: StreamStroke32,
+    ctx: StreamSegCtx32,
+    cull_rect: Option<[f32; 4]>,
+    prev_is_open_start: bool,
+) -> (bool, bool) {
+    let cur_offscreen = seg32_outside(ctx.cur, cull_rect);
+    if let (Some(prev), Some(sj @ (StreamJoin32::Retract { .. } | StreamJoin32::Bisect { .. }))) =
+        (ctx.prev, ctx.s_join)
+        && (!cur_offscreen || !seg32_outside(prev, cull_rect))
+    {
+        let end_flags = u8::from(prev_is_open_start) | (u8::from(ctx.is_open_end) << 1);
+        emit_stream_join32(instances, work_inst, st, prev, ctx.cur, end_flags, sj);
+    }
+    if cur_offscreen {
+        return (false, false);
+    }
+    if let (
+        Some(StreamJoin32::FusedMiter {
+            left_turn: s_left,
+            d_in: s_din,
+            inner: s_inner,
+            miter: s_miter,
+        }),
+        Some(StreamJoin32::FusedMiter {
+            left_turn: e_left,
+            d_in: e_din,
+            inner: e_inner,
+            miter: e_miter,
+        }),
+    ) = (ctx.s_join, ctx.e_join)
+    {
+        let (v0, v3, v0_u, u_lo) = if s_left {
+            (s_miter, s_inner, -s_din, 0.0_f32)
+        } else {
+            (s_inner, s_miter, s_din, -2.0 * s_din)
+        };
+        let (v1, v2, v1_u) = if e_left {
+            (e_miter, e_inner, ctx.cur.len + e_din)
+        } else {
+            (e_inner, e_miter, ctx.cur.len - e_din)
+        };
+        if v1_u - v0_u > 1e-6 {
+            let u_hi = ctx.cur.len + e_din - v0_u;
+            work_inst.bounds = [u_lo - 1.5, -1.5, u_hi + 1.5, 2.0_f32.mul_add(st.hw, 1.5)];
+            work_inst.uv[0] = 4.0;
+            work_inst.uv[1] = 532.0;
+            pack_quad32(work_inst, [v0, v1, v2, v3]);
+            instances.push(*work_inst);
+        }
+        return (false, false);
+    }
+    emit_stream_general_seg32(instances, work_inst, st, ctx)
+}
+
+#[cold]
+#[inline(never)]
+fn emit_stream_round_cap32(
+    instances: &mut Vec<Instance>,
+    work_inst: &mut Instance,
+    hw32: f32,
+    seg: Seg32,
+    is_end: bool,
+) {
+    let c = if is_end { seg.b } else { seg.a };
+    let nx = -seg.t[1];
+    let ny = seg.t[0];
+    let pad = hw32 + 1.5;
+    let sgn = if is_end { 1.0_f32 } else { -1.0_f32 };
+    work_inst.shape = Shape {
+        half: c,
+        aspect: hw32,
+        exponent: 0.0,
+        radii: [
+            nx.mul_add(sgn * hw32, c[0]),
+            ny.mul_add(sgn * hw32, c[1]),
+            nx.mul_add(-sgn * hw32, c[0]),
+            ny.mul_add(-sgn * hw32, c[1]),
+        ],
+    };
+    work_inst.bounds = [
+        (c[0] - pad).floor(),
+        (c[1] - pad).floor(),
+        (c[0] + pad).ceil(),
+        (c[1] + pad).ceil(),
+    ];
+    work_inst.uv[0] = 1.0;
+    work_inst.uv[1] = 0.0;
+    instances.push(*work_inst);
+}
+
+#[expect(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    reason = "single-pass zero-alloc f32 streaming polyline emitter"
+)]
+fn emit_streaming_opaque_polyline_into(
+    elements: &[PathEl],
+    stroke: &kurbo::Stroke,
+    coeffs: [f64; 6],
+    axis_aligned: bool,
+    scale: f64,
+    visible_rect: Option<Rect>,
+    template: &Instance,
+    instances: &mut Vec<Instance>,
+) -> Option<[f32; 4]> {
+    if !stroke.dash_pattern.is_empty()
+        || !matches!(stroke.join, kurbo::Join::Miter)
+        || elements.len() < 2
+        || matches!(elements.last(), Some(PathEl::ClosePath))
+    {
+        return None;
+    }
+    let hw = stroke.width * 0.5;
+    if !hw.is_finite() || hw <= 0.0 || !stroke.miter_limit.is_finite() || stroke.miter_limit < 0.0 {
+        return None;
+    }
+    let dev_hw = hw * scale;
+    if !dev_hw.is_finite() || dev_hw <= 0.0 || dev_hw >= 16.0 {
+        return None;
+    }
+    let &PathEl::MoveTo(first_pt) = elements.first()? else {
+        return None;
+    };
+    let [m0, m1, m2, m3, m4, m5] = coeffs;
+    let map_pt = |p: Point| -> [f32; 2] {
+        if axis_aligned {
+            [f32_f64(m0.mul_add(p.x, m4)), f32_f64(m3.mul_add(p.y, m5))]
+        } else {
+            [
+                f32_f64(m0.mul_add(p.x, m2.mul_add(p.y, m4))),
+                f32_f64(m1.mul_add(p.x, m3.mul_add(p.y, m5))),
+            ]
+        }
+    };
+    let first_dp = map_pt(first_pt);
+    if !first_dp[0].is_finite() || !first_dp[1].is_finite() {
+        return None;
+    }
+    let max_segs = elements.len() - 1;
+    if instances.len() + max_segs * 4 + 2 > MAX_PASS_INSTANCES {
+        return None;
+    }
+    let hw32 = f32_f64(dev_hw);
+    let ml2_f32 = f32_f64(stroke.miter_limit * stroke.miter_limit);
+    let can_fuse_miter = stroke.miter_limit >= 1.0;
+    let start_round = matches!(stroke.start_cap, kurbo::Cap::Round);
+    let end_round = matches!(stroke.end_cap, kurbo::Cap::Round);
+    let cull_pad = dev_hw * stroke.miter_limit.max(std::f64::consts::SQRT_2);
+    let pad32 = f32_f64(cull_pad + 1.5);
+    let st = StreamStroke32 {
+        hw: hw32,
+        ml2: ml2_f32,
+        start_cap: stroke.start_cap,
+        end_cap: stroke.end_cap,
+        base_inner: template.inner,
+    };
+
+    let cull_rect = visible_rect.map(|vis| {
+        let r = vis.inflate(cull_pad + 1.5, cull_pad + 1.5);
+        [f32_f64(r.x0), f32_f64(r.y0), f32_f64(r.x1), f32_f64(r.y1)]
+    });
+    let first_inst = instances.len();
+    let mut work_inst = *template;
+    let mut prev_pt = first_dp;
+    let mut min_x = first_dp[0];
+    let mut min_y = first_dp[1];
+    let mut max_x = first_dp[0];
+    let mut max_y = first_dp[1];
+    let mut first_seg: Option<Seg32> = None;
+    let mut prev_seg: Option<Seg32> = None;
+    let mut cur_seg: Option<Seg32> = None;
+    let mut seg_idx = 0_usize;
+    let mut start_join: Option<StreamJoin32> = None;
+    let mut emitted_start_cap = !start_round;
+    let mut emitted_end_cap = !end_round;
+    if max_segs >= 4 {
+        instances.reserve(max_segs + (max_segs >> 2) + 4);
+    }
+    let last_el_idx = elements.len() - 1;
+    for (el_offset, &el) in elements[1..].iter().enumerate() {
+        let PathEl::LineTo(p) = el else {
+            instances.truncate(first_inst);
+            return None;
+        };
+        let dp = map_pt(p);
+        let abx = dp[0] - prev_pt[0];
+        let aby = dp[1] - prev_pt[1];
+        let len2 = abx.mul_add(abx, aby * aby);
+        if len2 <= 1e-8 || !len2.is_finite() {
+            if !dp[0].is_finite() || !dp[1].is_finite() || !len2.is_finite() {
+                instances.truncate(first_inst);
+                return None;
+            }
+            continue;
+        }
+        let len = len2.sqrt();
+        let inv = len.recip();
+        let next = Seg32 {
+            a: prev_pt,
+            b: dp,
+            t: [abx * inv, aby * inv],
+            len,
+        };
+        prev_pt = dp;
+        min_x = min_x.min(dp[0]);
+        min_y = min_y.min(dp[1]);
+        max_x = max_x.max(dp[0]);
+        max_y = max_y.max(dp[1]);
+        if let Some(cur) = cur_seg {
+            let end_join = Some(classify_stream_join32(
+                cur,
+                seg_idx == 0,
+                next,
+                el_offset + 1 == last_el_idx,
+                hw32,
+                can_fuse_miter,
+                ml2_f32,
+            ));
+            let (fs, fe) = emit_stream_one_seg32(
+                instances,
+                &mut work_inst,
+                st,
+                StreamSegCtx32 {
+                    prev: prev_seg,
+                    cur,
+                    s_join: start_join,
+                    e_join: end_join,
+                    is_open_start: seg_idx == 0,
+                    is_open_end: false,
+                },
+                cull_rect,
+                seg_idx == 1,
+            );
+            emitted_start_cap |= fs;
+            emitted_end_cap |= fe;
+            prev_seg = Some(cur);
+            cur_seg = Some(next);
+            start_join = end_join;
+            seg_idx += 1;
+        } else {
+            first_seg = Some(next);
+            cur_seg = Some(next);
+        }
+    }
+    let Some(last) = cur_seg else {
+        instances.truncate(first_inst);
+        return None;
+    };
+    let (fs, fe) = emit_stream_one_seg32(
+        instances,
+        &mut work_inst,
+        st,
+        StreamSegCtx32 {
+            prev: prev_seg,
+            cur: last,
+            s_join: start_join,
+            e_join: None,
+            is_open_start: seg_idx == 0,
+            is_open_end: true,
+        },
+        cull_rect,
+        seg_idx == 1,
+    );
+    emitted_start_cap |= fs;
+    emitted_end_cap |= fe;
+    if !emitted_start_cap
+        && let Some(fs) = first_seg
+        && !seg32_outside(fs, cull_rect)
+    {
+        emit_stream_round_cap32(instances, &mut work_inst, hw32, fs, false);
+    }
+    if !emitted_end_cap && !seg32_outside(last, cull_rect) {
+        emit_stream_round_cap32(instances, &mut work_inst, hw32, last, true);
+    }
+    Some([
+        (min_x - pad32).floor(),
+        (min_y - pad32).floor(),
+        (max_x + pad32).ceil(),
+        (max_y + pad32).ceil(),
+    ])
+}
+
+/// Number of standard deviations needed for a shadow of opacity `alpha`
+/// to reach the same `0.00135` premultiplied tail cutoff that `3.0σ` gives
+/// at full opacity (`0.5 * erfc(3 / sqrt(2)) ≈ 0.00135`).
+#[inline]
+fn shadow_tail_sigmas(alpha: f32) -> f64 {
+    let a = f64::from(alpha.clamp(0.0, 1.0));
+    if a >= 0.99 {
+        return 3.0;
+    }
+    if a <= 0.0027 {
+        return 0.0;
+    }
+    let target = 0.00135 / a;
+    let k = (-2.0 * (target * (2.5 * (2.0 * std::f64::consts::PI).sqrt())).ln())
+        .max(0.0)
+        .sqrt();
+    k.clamp(1.25, 3.0)
+}
+
+/// Peak channel magnitude of a premultiplied shadow color so HDR / wide-gamut
+/// shadows keep full `3.0σ` support while SDR low-alpha shadows tighten cleanly.
+#[inline]
+const fn shadow_tail_intensity(color: [f32; 4]) -> f32 {
+    color[0]
+        .abs()
+        .max(color[1].abs())
+        .max(color[2].abs())
+        .max(color[3].abs())
+}
+
+#[inline]
+fn shadow_margin(sigma_eff: f64, color: [f32; 4], aa_margin: f64) -> f64 {
+    let intensity = shadow_tail_intensity(color);
+    let k = shadow_tail_sigmas(intensity);
+    if sigma_eff >= 1.0 && intensity <= 1.0 {
+        sigma_eff.mul_add(k, 0.5)
+    } else {
+        (sigma_eff * k).max(1.0) + aa_margin
+    }
+}
+
+/// Tight device-space AABB of pixels where `inst` can produce non-zero
+/// coverage, used to verify exact commutativity of shadow range hoisting.
+#[inline]
+#[expect(clippy::cast_possible_truncation, reason = "f32 shadow sigma reach")]
+fn coverage_support_bbox(inst: &Instance, cached_alpha: &mut (u32, f32)) -> [f32; 4] {
+    let kind = inst.meta[0];
+    if inst.affine[1] == 0.0 && inst.affine[2] == 0.0 {
+        if kind == KIND_FILL {
+            let cx = inst.affine[4];
+            let cy = inst.affine[5];
+            let rx = inst.affine[0].abs().mul_add(inst.shape.half[0], 0.5);
+            let ry = inst.affine[3].abs().mul_add(inst.shape.half[1], 0.5);
+            return [cx - rx, cy - ry, cx + rx, cy + ry];
+        }
+        if kind == KIND_SHADOW {
+            let cx = inst.affine[4];
+            let cy = inst.affine[5];
+            let intensity = shadow_tail_intensity(inst.color) * inst.params[1].abs();
+            let bits = intensity.to_bits();
+            let k = if bits == cached_alpha.0 {
+                cached_alpha.1
+            } else {
+                let v = shadow_tail_sigmas(intensity) as f32;
+                *cached_alpha = (bits, v);
+                v
+            };
+            let sx = inst.affine[0].abs();
+            let sy = inst.affine[3].abs();
+            let rx = sx * inst.params[0].mul_add(k, inst.shape.half[0]);
+            let ry = sy * inst.params[0].mul_add(k, inst.shape.half[1]);
+            let db = device_bbox(inst);
+            return [
+                db[0].max(cx - rx),
+                db[1].max(cy - ry),
+                db[2].min(cx + rx),
+                db[3].min(cy + ry),
+            ];
+        }
+    }
+    device_bbox(inst)
+}
+
+/// Checks whether a coverage-order pass with interleaved `Shadow` and `Simple`
+/// ranges can hoist every `Shadow` range ahead of every `Simple` range without
+/// changing a single pixel's blend order (`∀ j < k: support(S_k) ∩ support(P_j) = ∅`).
+fn compute_hoisted_shadow_count(ranges: &[DrawRange], instances: &[Instance]) -> u32 {
+    if ranges.len() < 4 {
+        return 0;
+    }
+    let mut expected_start = ranges[0].instances.start;
+    let mut shadow_count = 0_u32;
+    let mut simple_count = 0_u32;
+    let mut simple_union = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    let mut simple_bboxes: Vec<[f32; 4]> = Vec::new();
+    let mut cached_alpha = (u32::MAX, 3.0_f32);
+    for r in ranges {
+        if r.gpu.is_some()
+            || r.source.is_some()
+            || r.image.is_some()
+            || r.mask.is_some()
+            || r.pipeline != PipelineKind::SrcOver
+            || r.instances.start != expected_start
+            || !matches!(r.variant, ShaderVariant::Simple | ShaderVariant::Shadow)
+        {
+            return 0;
+        }
+        expected_start = r.instances.end;
+        let slice = &instances[r.instances.start as usize..r.instances.end as usize];
+        if slice.is_empty() {
+            continue;
+        }
+        let mut bbox = [
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for inst in slice {
+            let b = coverage_support_bbox(inst, &mut cached_alpha);
+            if !b.iter().all(|v| v.is_finite()) {
+                return 0;
+            }
+            bbox[0] = bbox[0].min(b[0]);
+            bbox[1] = bbox[1].min(b[1]);
+            bbox[2] = bbox[2].max(b[2]);
+            bbox[3] = bbox[3].max(b[3]);
+        }
+        if r.variant == ShaderVariant::Shadow {
+            if bbox[0] < simple_union[2]
+                && bbox[2] > simple_union[0]
+                && bbox[1] < simple_union[3]
+                && bbox[3] > simple_union[1]
+            {
+                for sb in &simple_bboxes {
+                    if bbox[0] < sb[2] && bbox[2] > sb[0] && bbox[1] < sb[3] && bbox[3] > sb[1] {
+                        return 0;
+                    }
+                }
+            }
+            shadow_count = shadow_count.saturating_add(r.instances.end - r.instances.start);
+        } else {
+            simple_union[0] = simple_union[0].min(bbox[0]);
+            simple_union[1] = simple_union[1].min(bbox[1]);
+            simple_union[2] = simple_union[2].max(bbox[2]);
+            simple_union[3] = simple_union[3].max(bbox[3]);
+            simple_bboxes.push(bbox);
+            simple_count = simple_count.saturating_add(r.instances.end - r.instances.start);
+        }
+    }
+    if shadow_count > 0 && simple_count > 0 {
+        shadow_count
+    } else {
+        0
+    }
+}
+
 /// Classifies the join between `prev` and `cur` from their tangents and lengths alone.
 #[inline]
 fn classify_polyline_join(
@@ -11017,9 +13792,9 @@ fn classify_polyline_join(
     can_fuse_miter: bool,
     ml2: f64,
 ) -> PolylineJoin {
-    // cos(60°): miter corners up to 60° whose outer edges extend along the
+    // cos(90°): miter corners up to 90° whose outer edges extend along the
     // exact bisector `(miter, inner)` without needing a separate join instance.
-    const FUSED_MITER_MIN_COS: f64 = 0.5;
+    const FUSED_MITER_MIN_COS: f64 = 0.0;
 
     let t0 = prev.t;
     let t1 = cur.t;
@@ -11049,6 +13824,7 @@ fn classify_polyline_join(
         if can_fuse_miter && cos_a >= FUSED_MITER_MIN_COS && 2.0 <= ml2 * (1.0 + cos_a) {
             return PolylineJoin::FusedMiter {
                 left_turn,
+                d_in,
                 inner,
                 miter: cur.a + offset,
             };
@@ -12112,14 +14888,14 @@ mod tests {
         let mut open = ShaderVariant::Simple;
         let mut ranges = 0;
         for instance in [2, 128, 8, 9, 2].map(gradient) {
-            let variant = variant_after(open, &instance);
+            let variant = variant_after(open, &instance, &[]);
             ranges += usize::from(variant != open);
             open = variant;
         }
         assert_eq!((open, ranges), (ShaderVariant::LongGradient, 2));
-        assert_eq!(variant_after(open, &image), ShaderVariant::Full);
+        assert_eq!(variant_after(open, &image, &[]), ShaderVariant::Full);
         assert_eq!(
-            variant_after(ShaderVariant::Full, &gradient(2)),
+            variant_after(ShaderVariant::Full, &gradient(2), &[]),
             ShaderVariant::Full
         );
     }
@@ -13172,7 +15948,11 @@ mod tests {
             .filter(|p| p.target == Target::Scratch(0))
             .flat_map(|p| &p.ranges)
             .flat_map(|r| &frame.instances[r.instances.start as usize..r.instances.end as usize])
-            .map(|inst| (inst.clip_inv, bytemuck::bytes_of(&inst.clip).to_vec()))
+            .map(|inst| {
+                let (clip_inv, clip) =
+                    crate::render::instance::read_clip_stops(&frame.stops, inst.clip_stop());
+                (clip_inv, bytemuck::bytes_of(&clip).to_vec())
+            })
             .collect::<Vec<_>>();
         assert_eq!(clips.len(), 4);
         assert!(clips.iter().all(|clip| *clip == clips[0]), "{clips:?}");
@@ -13531,6 +16311,7 @@ mod tests {
             has_opaque_interior: false,
             has_analytic_path: false,
             vertex_flags: 0,
+            hoisted_shadow_count: 0,
         };
         let mut frame = Frame {
             instances: vec![
@@ -13624,9 +16405,14 @@ mod tests {
 
         let mut draw_inst = Instance::new(KIND_SPAN);
         draw_inst.bounds = [60.0, 60.0, 72.0, 72.0];
-        let composite_inst = Instance::new(KIND_SPAN);
+        let mut composite_inst = Instance::new(KIND_SPAN);
+        composite_inst.meta[1] = PAINT_TEXTURE;
+        let mut stops = Vec::new();
+        let grad_stop = push_grad_stop(&mut stops, [0.0; 4], [0.0; 4]);
+        composite_inst.set_grad_stop(grad_stop);
         let mut frame = Frame {
             instances: vec![draw_inst, composite_inst],
+            stops,
             passes: vec![
                 Pass {
                     color_range: ColorRange::Standard,
@@ -13649,6 +16435,7 @@ mod tests {
                     has_opaque_interior: false,
                     has_analytic_path: false,
                     vertex_flags: 0,
+                    hoisted_shadow_count: 0,
                 },
                 Pass {
                     color_range: ColorRange::Standard,
@@ -13671,6 +16458,7 @@ mod tests {
                     has_opaque_interior: false,
                     has_analytic_path: false,
                     vertex_flags: 0,
+                    hoisted_shadow_count: 0,
                 },
             ],
             filter_scopes: vec![FilterScope {
@@ -13696,7 +16484,10 @@ mod tests {
         assert_eq!(frame.passes[0].region, [59, 59, 14, 14]);
         assert_eq!(frame.filter_output_size(0), Some((28, 28)));
         assert_eq!(frame.instances[1].bounds, [59.0, 59.0, 87.0, 87.0]);
-        assert_eq!(frame.instances[1].grad[..2], [59.0, 59.0]);
+        assert_eq!(
+            frame.stops[frame.instances[1].grad_stop() as usize].color[..2],
+            [59.0, 59.0]
+        );
     }
 
     fn lower_clipped_root(device: &wgpu::Device, clip_rect: Rect, content: ContentData) -> Frame {
@@ -13824,5 +16615,185 @@ mod tests {
             0,
             "straddling leaf keeps clip"
         );
+    }
+
+    #[test]
+    fn shadow_tail_preserves_hdr_and_tightens_low_alpha_sdr() {
+        let sdr = shadow_tail_sigmas(shadow_tail_intensity([0.0, 0.0, 0.0, 0.22]));
+        assert!(
+            (2.4..2.7).contains(&sdr),
+            "expected tightened SDR tail sigmas for alpha=0.22, got {sdr}"
+        );
+        let hdr = shadow_tail_sigmas(shadow_tail_intensity([2.5, 0.5, 0.2, 0.25]));
+        assert!(
+            (hdr - 3.0).abs() < 1e-12,
+            "HDR premultiplied channel > 1 must keep full 3.0 sigma reach, got {hdr}"
+        );
+        let opaque = shadow_tail_sigmas(shadow_tail_intensity([0.0, 0.0, 0.0, 1.0]));
+        assert!((opaque - 3.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn hoisted_shadow_count_hoists_disjoint_cards_and_rejects_overlap() {
+        use cherenkov::{Draw as _, Picture, Shadow};
+        let Some((device, _queue)) = device_and_queue() else {
+            return;
+        };
+        let shadow = Shadow {
+            offset: kurbo::Vec2::new(0.0, 3.0),
+            sigma: 4.0,
+            spread: 0.0,
+            color: WorkingColor::new([0.0, 0.0, 0.0, 0.22]),
+        };
+        // Two well-separated cards: card 1's shadow is strictly below card 0.
+        let disjoint = ContentData::new(Picture::record(|c| {
+            for i in 0..3 {
+                let y = f64::from(i).mul_add(40.0, 10.0);
+                let card = kurbo::RoundedRect::new(8.0, y, 120.0, y + 28.0, 6.0);
+                c.shadow(card, shadow);
+                c.fill(card, WorkingColor::WHITE);
+            }
+        }));
+        let frame = lower_clipped_root(&device, Rect::new(0.0, 0.0, 128.0, 128.0), disjoint);
+        assert!(
+            frame.passes[0].hoisted_shadow_count > 0,
+            "disjoint card stack must hoist shadow ranges"
+        );
+
+        // Overlapping cards: card 1's shadow overlaps card 0, so hoisting must abort.
+        let overlapping = ContentData::new(Picture::record(|c| {
+            for i in 0..3 {
+                let y = f64::from(i).mul_add(16.0, 10.0);
+                let card = kurbo::RoundedRect::new(8.0, y, 120.0, y + 28.0, 6.0);
+                c.shadow(card, shadow);
+                c.fill(card, WorkingColor::WHITE);
+            }
+        }));
+        let overlap_frame =
+            lower_clipped_root(&device, Rect::new(0.0, 0.0, 128.0, 128.0), overlapping);
+        assert_eq!(
+            overlap_frame.passes[0].hoisted_shadow_count, 0,
+            "overlapping shadow must never be hoisted ahead of earlier fills"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end streaming vs retained test"
+    )]
+    fn streaming_lowering_matches_retained_on_map_and_chart_primitives() {
+        use cherenkov::{Draw as _, Picture};
+        let Some((device, _queue)) = device_and_queue() else {
+            return;
+        };
+        let make_pic = |dx: f64| {
+            Picture::record(|c| {
+                c.fill(
+                    kurbo::Ellipse::new((40.0 + dx, 40.0), (18.0, 12.0), 0.0),
+                    WorkingColor::new([0.2, 0.5, 0.8, 1.0]),
+                );
+                c.stroke(
+                    kurbo::Line::new((10.0 + dx, 15.0), (90.0 + dx, 55.0)),
+                    kurbo::Stroke::new(3.0).with_caps(kurbo::Cap::Round),
+                    WorkingColor::new([0.8, 0.2, 0.3, 1.0]),
+                );
+                let mut poly = BezPath::new();
+                poly.move_to((60.0 + dx, 60.0));
+                poly.line_to((100.0 + dx, 65.0));
+                poly.line_to((95.0 + dx, 105.0));
+                poly.line_to((55.0 + dx, 95.0));
+                poly.close_path();
+                c.fill(poly, WorkingColor::new([0.3, 0.7, 0.4, 1.0]));
+                let mut road = BezPath::new();
+                road.move_to((12.0 + dx, 90.0));
+                road.line_to((40.0 + dx, 80.0));
+                road.line_to((70.0 + dx, 110.0));
+                road.line_to((115.0 + dx, 95.0));
+                c.stroke(
+                    road,
+                    kurbo::Stroke::new(2.5).with_caps(kurbo::Cap::Round),
+                    WorkingColor::new([0.1, 0.2, 0.9, 1.0]),
+                );
+            })
+        };
+        let atlas = Atlas::new(&device, u64::MAX);
+        let fonts = FxHashMap::default();
+        let images = FxHashMap::default();
+        let bitmaps = FxHashMap::default();
+        let content_map = FxHashMap::default();
+        let glyphs = GlyphContext {
+            atlas: &atlas,
+            live_stamp: atlas.live_stamp(),
+            fonts: &fonts,
+            images: &images,
+            bitmaps: &bitmaps,
+            content: &content_map,
+        };
+        let text = cherenkov::TextLayouts::default();
+        let root = LayerId::new(1);
+        let tree = tree_of(&[root], &[(None, root)]);
+        let mut caches = FxHashMap::default();
+        caches.insert(root, ContentData::new(make_pic(0.0)));
+
+        let run_frame = |caches: &mut FxHashMap<LayerId, ContentData>| {
+            let mut frame = Frame::default();
+            let mut anchor_scratch = AnchorScratch::default();
+            let mut raster_scratch = path::EmitScratch::new();
+            let mut lowering = Lowering::new(
+                &mut frame,
+                (128, 128),
+                &mut anchor_scratch,
+                &mut raster_scratch,
+                Some(test_limit()),
+            );
+            lowering.prepare(caches, &glyphs, &text).expect("prepared");
+            lowering
+                .run(
+                    &tree,
+                    caches,
+                    (WorkingColor::BLACK, cherenkov::BlendSpace::Linear),
+                    &glyphs,
+                    &FxHashMap::default(),
+                    FxHashMap::default(),
+                    &plan(&[], false),
+                )
+                .expect("lowered");
+            frame
+        };
+
+        let retained = run_frame(&mut caches);
+        for step in [1.0, 2.0, 3.0, 0.0] {
+            caches
+                .get_mut(&root)
+                .expect("root content")
+                .replace(make_pic(step));
+            let _ = run_frame(&mut caches);
+        }
+        assert!(
+            caches[&root].stream.is_some(),
+            "repeated replacements must enter direct streaming path"
+        );
+        let streamed = run_frame(&mut caches);
+        assert_eq!(
+            retained.instances.len(),
+            streamed.instances.len(),
+            "streamed lowering must emit the same instance count as retained lowering"
+        );
+        for (idx, (a, b)) in retained
+            .instances
+            .iter()
+            .zip(&streamed.instances)
+            .enumerate()
+        {
+            assert_eq!(a.meta, b.meta, "instance {idx} meta mismatch");
+            assert_eq!(a.color, b.color, "instance {idx} color mismatch");
+            for (c, (&va, &vb)) in a.bounds.iter().zip(&b.bounds).enumerate() {
+                assert!(
+                    (va - vb).abs() <= 1e-3,
+                    "instance {idx} bounds[{c}] mismatch: retained={va} streamed={vb}"
+                );
+            }
+        }
     }
 }

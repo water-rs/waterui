@@ -63,12 +63,12 @@ VsOut tile_input(TileInput v, metal::float4 position, constant Globals& globals)
     return { fs_full(tile_input(v, position, globals), globals, instances, stops, atlas, mask_tex) };
 #elif defined(TILE_GLYPH)
 #define TILE_SHADE \
-    return { fs_full(tile_input(v, position, globals), globals, instances, atlas, mask_tex) };
+    return { fs_full(tile_input(v, position, globals), globals, instances, stops, atlas, mask_tex) };
 #elif defined(TILE_COMPOSITE_SOURCE_OVER)
 #define TILE_SHADE \
     metal::float4 source_pixel = metal::float4(src); \
     metal::float4 destination_pixel = metal::float4(dst); \
-    return { fs_full(tile_input(v, position, globals), globals, instances, source_pixel, destination_pixel) };
+    return { fs_full(tile_input(v, position, globals), globals, instances, stops, source_pixel, destination_pixel) };
 #else
 #define TILE_SHADE \
     metal::float2 backdrop_origin = {}, backdrop_size = {}; \

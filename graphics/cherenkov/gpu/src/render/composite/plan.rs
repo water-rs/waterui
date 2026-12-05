@@ -1647,7 +1647,16 @@ pub(super) fn corresponds(frame: &Frame, range: &DrawRange, region: [u32; 4]) ->
     frame.instances[range.instances.start as usize..range.instances.end as usize]
         .iter()
         .all(|instance| {
-            instance.grad[..2] == [x, y]
+            let grad_xy = if crate::render::instance::has_grad_stop(instance.meta[1]) {
+                frame
+                    .stops
+                    .get(instance.grad_stop() as usize)
+                    .map_or([0.0, 0.0], |s| [s.color[0], s.color[1]])
+            } else {
+                [0.0, 0.0]
+            };
+            grad_xy[0].to_bits() == x.to_bits()
+                && grad_xy[1].to_bits() == y.to_bits()
                 && instance.bounds[0] >= x
                 && instance.bounds[1] >= y
                 && instance.bounds[2] <= x + width

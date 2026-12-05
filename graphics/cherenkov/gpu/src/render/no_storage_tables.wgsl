@@ -2,7 +2,7 @@
 @group(0) @binding(2) var stops_tex: texture_2d<u32>;
 
 fn load_inst_u(i: u32, k: u32) -> vec4<u32> {
-    let v = i * 17u + k;
+    let v = i * 11u + k;
     return textureLoad(instances_tex, vec2<i32>(i32(v & 1023u), i32(v >> 10u)), 0);
 }
 
@@ -26,14 +26,10 @@ fn load_instance(i: u32) -> Instance {
         load_inst_f(i, 2u),
         load_inst_shape(i, 3u),
         load_inst_shape(i, 5u),
-        load_inst_affine(i, 7u),
-        load_inst_shape(i, 9u),
-        load_inst_f(i, 11u),
-        load_inst_f(i, 12u),
-        load_inst_f(i, 13u),
-        load_inst_f(i, 14u),
-        load_inst_f(i, 15u),
-        load_inst_u(i, 16u),
+        load_inst_f(i, 7u),
+        load_inst_f(i, 8u),
+        load_inst_f(i, 9u),
+        load_inst_u(i, 10u),
     );
 }
 

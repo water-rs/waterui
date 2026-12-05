@@ -134,7 +134,7 @@ impl Cache {
                 .flat_map(|range| {
                     &frame.instances[range.instances.start as usize..range.instances.end as usize]
                 })
-                .map(sample_key)
+                .map(|inst| sample_key(inst, &frame.stops))
         };
         let track_footprints = matches!(
             limits,
@@ -186,10 +186,21 @@ fn placement(pass: &Pass, extended_range: bool, filter_output: Option<(u32, u32)
     }
 }
 
-const fn sample_key(instance: &crate::render::instance::Instance) -> [u32; 6] {
+const fn sample_key(
+    instance: &crate::render::instance::Instance,
+    stops: &[crate::render::instance::Stop],
+) -> [u32; 6] {
+    let idx = instance.grad_stop() as usize;
+    let (gx, gy) = if crate::render::instance::has_grad_stop(instance.meta[1]) && idx < stops.len()
+    {
+        let s = stops[idx];
+        (s.color[0], s.color[1])
+    } else {
+        (0.0, 0.0)
+    };
     [
-        instance.grad[0].to_bits(),
-        instance.grad[1].to_bits(),
+        gx.to_bits(),
+        gy.to_bits(),
         instance.bounds[0].to_bits(),
         instance.bounds[1].to_bits(),
         instance.bounds[2].to_bits(),

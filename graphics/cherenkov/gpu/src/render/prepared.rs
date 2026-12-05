@@ -61,7 +61,7 @@ pub fn box_shape(shape: &ShapeData) -> Result<Option<Boxed>, RenderError> {
     }
 }
 
-fn rect_around_origin(half: [f32; 2]) -> Rect {
+pub(super) fn rect_around_origin(half: [f32; 2]) -> Rect {
     Rect::new(
         -f64::from(half[0]),
         -f64::from(half[1]),
@@ -72,7 +72,7 @@ fn rect_around_origin(half: [f32; 2]) -> Rect {
 
 /// The blur sigma the shader integrates against, modelling the oracle's
 /// pixel-area sampling: `sqrt(sigma² + 1/12)` for a positive sigma.
-fn shadow_sigma(sigma: f64) -> f64 {
+pub(super) fn shadow_sigma(sigma: f64) -> f64 {
     if sigma > 0.0 {
         sigma.mul_add(sigma, 1.0 / 12.0).sqrt()
     } else {
@@ -83,7 +83,7 @@ fn shadow_sigma(sigma: f64) -> f64 {
 /// Exact `2.0`/`1.0` comparisons: these fields only ever hold the constants
 /// [`box_shape`] assigns.
 #[expect(clippy::float_cmp)]
-fn shape_is_offsettable(shape: Shape) -> bool {
+pub(super) fn shape_is_offsettable(shape: Shape) -> bool {
     shape.exponent == 2.0 && shape.aspect == 1.0
 }
 
@@ -98,7 +98,7 @@ fn shape_is_offsettable(shape: Shape) -> bool {
 /// which the offset kernel can express. A sharp corner of a non-offsettable
 /// shape (superelliptical, or elliptical with aspect ≠ 1) is drawn by the
 /// distance kernel, which only produces the round join.
-fn analytic_join(shape: Shape, stroke: &kurbo::Stroke) -> bool {
+pub(super) fn analytic_join(shape: Shape, stroke: &kurbo::Stroke) -> bool {
     let sharp = shape.radii.iter().any(|&r| r <= 0.0);
     if !sharp {
         return true;
@@ -1033,7 +1033,7 @@ fn is_strictly_convex_positive(pts: &[Point]) -> bool {
     clippy::too_many_lines,
     reason = "single-pass vertex extraction, convexity validation, and single-reflex notch orientation"
 )]
-fn extract_convex(elements: &[PathEl]) -> Option<([Point; 8], u8, bool)> {
+pub(super) fn extract_convex(elements: &[PathEl]) -> Option<([Point; 8], u8, bool)> {
     let mut iter = elements.iter();
     let &PathEl::MoveTo(first) = iter.next()? else {
         return None;
@@ -1169,7 +1169,7 @@ fn extract_convex(elements: &[PathEl]) -> Option<([Point; 8], u8, bool)> {
 /// Extracts a single-subpath straight polyline of `2..=8` vertices.
 /// Returns `None` for curves, multiple subpaths, degenerate zero-length
 /// subpaths, non-finite coordinates, or more than 8 vertices.
-fn extract_polyline(elements: &[PathEl]) -> Option<([Point; 8], u8, bool)> {
+pub(super) fn extract_polyline(elements: &[PathEl]) -> Option<([Point; 8], u8, bool)> {
     let mut iter = elements.iter();
     let &PathEl::MoveTo(first) = iter.next()? else {
         return None;

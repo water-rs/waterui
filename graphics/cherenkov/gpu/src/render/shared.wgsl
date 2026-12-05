@@ -109,29 +109,23 @@ struct Shape {
 struct Instance {
     // local -> device, kurbo coefficient order [a, b, c, d, e, f]:
     // x' = a x + c y + e ; y' = b x + d y + f.
+    // affine[1].z bitcast holds the 2-stop clip record base index in `stops`;
+    // affine[1].w bitcast holds the 1-stop (grad, grad2) record index in `stops`.
     affine: array<vec4<f32>, 2>,
     // Quad rectangle (x0, y0, x1, y1). Local space, except KIND_GLYPH and
     // KIND_SPAN where it is the device-space atlas cell rectangle.
     bounds: vec4<f32>,
     shape: Shape,
     inner: Shape,
-    // device -> clip-local affine, same coefficient order.
-    clip_inv: array<vec4<f32>, 2>,
-    // The clip shape; for a masked clip (always a sharp rect) `aspect` and
-    // `exponent` — unread by its SDF — carry the mask cell size.
-    clip: Shape,
     // Straight-alpha working-space colour (solid paint, glyph, shadow).
     color: vec4<f32>,
-    // Linear: start.xy, end.xy. Radial: start centre.xy, end centre.xy.
-    grad: vec4<f32>,
-    // Radial: start radius, end radius.
-    grad2: vec4<f32>,
     // Glyph/cell: atlas cell origin (x, y) in texels. zw: mask atlas origin.
     uv: vec4<f32>,
     // x: stroke half width (STROKE_DIST) or shadow sigma. y: opacity.
     // zw: mask device origin.
     params: vec4<f32>,
-    // x: kind, y: paint, z: first stop index, w: stops | interp << 16 | extend << 20 | flags << 24
+    // x: kind, y: paint, z: first stop index (or source index for KIND_POLYGON),
+    // w: stops | interp << 16 | extend << 20 | flags << 24
     meta_: vec4<u32>,
 }
 
@@ -188,6 +182,29 @@ struct VsOut {
     // A GPU-routed buffer cell's texel word address in the coverage
     // arena; zero for every other draw.
     @location(11) @interpolate(flat) cell_texel: u32,
+}
+
+fn inst_clip_inv(i: u32) -> array<vec4<f32>, 2> {
+    let s = bitcast<u32>(instances[i].affine[1].z);
+    let r = stops[s];
+    return array<vec4<f32>, 2>(r.color, vec4<f32>(r.offset, r.pad0, r.pad1, r.pad2));
+}
+
+fn inst_clip(i: u32) -> Shape {
+    let s = bitcast<u32>(instances[i].affine[1].z) + 1u;
+    let r = stops[s];
+    return Shape(r.color.xy, r.color.z, r.color.w, vec4<f32>(r.offset, r.pad0, r.pad1, r.pad2));
+}
+
+fn inst_grad(i: u32) -> vec4<f32> {
+    let s = bitcast<u32>(instances[i].affine[1].w);
+    return stops[s].color;
+}
+
+fn inst_grad2(i: u32) -> vec4<f32> {
+    let s = bitcast<u32>(instances[i].affine[1].w);
+    let r = stops[s];
+    return vec4<f32>(r.offset, r.pad0, r.pad1, r.pad2);
 }
 
 // The angle of the vector (x, y) in [-pi, pi], the range of the oracle's
@@ -928,8 +945,8 @@ fn shape_coverage(s: Shape, p: vec2<f32>, m: array<vec4<f32>, 2>, specialize_qua
 // the SDF gradient.
 fn clip_planes(in: VsOut) -> ShapePlanes {
     let i = in.instance;
-    let s = instances[i].clip;
-    let ci = instances[i].clip_inv;
+    let s = inst_clip(i);
+    let ci = inst_clip_inv(i);
     let pc = apply(ci, in.device);
     let sample = sdf_sample(s, pc, false);
     let right = pc.x > 0.0;
@@ -946,8 +963,8 @@ fn clip_planes(in: VsOut) -> ShapePlanes {
 
 fn clip_sample_planes(in: VsOut, pc: vec2<f32>, sample: DistanceSample, sharp: bool) -> ShapePlanes {
     var out: ShapePlanes;
-    let ci = instances[in.instance].clip_inv;
-    let s = instances[in.instance].clip;
+    let ci = inst_clip_inv(in.instance);
+    let s = inst_clip(in.instance);
     let g = sample.gradient;
     let sgn = select(vec2<f32>(-1.0), vec2<f32>(1.0), pc >= vec2<f32>(0.0));
     let a = abs(pc) - s.half;
@@ -984,7 +1001,8 @@ fn mask_coverage(in: VsOut) -> f32 {
     // Mask texel for this device pixel; texels outside the cell
     // contribute zero coverage.
     let mp = floor(in.device) - in.params.zw;
-    let msize = vec2<f32>(instances[i].clip.aspect, instances[i].clip.exponent);
+    let clip = inst_clip(i);
+    let msize = vec2<f32>(clip.aspect, clip.exponent);
     let inside = all(mp >= vec2<f32>(0.0)) && all(mp < msize);
     var m: f32;
     if (flags & FLAG_MASK_TEXTURE) != 0u {
@@ -1000,7 +1018,7 @@ fn mask_coverage(in: VsOut) -> f32 {
 // fs_full's own evaluation verbatim.
 fn clip_sample_coverage(in: VsOut, sample: DistanceSample) -> f32 {
     let g = sample.gradient;
-    let ci = instances[in.instance].clip_inv;
+    let ci = inst_clip_inv(in.instance);
     let dg = vec2<f32>(ci[0].x * g.x + ci[0].y * g.y, ci[0].z * g.x + ci[0].w * g.y);
     return coverage_dir(sample.distance, dg, 1.0, g.w > 0.0, g.z);
 }
@@ -1010,8 +1028,8 @@ fn clip_mask_coverage(in: VsOut) -> f32 {
     let flags = (in.meta_.w >> 24u) & 0xffu;
     var cov = 1.0;
     if (flags & FLAG_HAS_CLIP) != 0u {
-        let pc = apply(instances[i].clip_inv, in.device);
-        cov = clip_sample_coverage(in, sdf_sample(instances[i].clip, pc, false));
+        let pc = apply(inst_clip_inv(i), in.device);
+        cov = clip_sample_coverage(in, sdf_sample(inst_clip(i), pc, false));
     }
     return cov * mask_coverage(in);
 }

@@ -219,6 +219,124 @@ pub struct GlyphOutlineKey {
     coords_hash: u64,
 }
 
+/// Run-constant glyph strike identity: [`GlyphKey`] without glyph index or
+/// subpixel bin, used to amortize hash lookups across a [`GlyphRun`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StrikeKey {
+    font: u64,
+    size_bits: u32,
+    matrix: [u32; 4],
+    coords_hash: u64,
+}
+
+const STRIKE_L1_LEN: usize = 512;
+const STRIKE_L1_MASK: usize = STRIKE_L1_LEN - 1;
+const MAX_STRIKE_CACHES: usize = 64;
+const STRIKE_PROMOTE_THRESHOLD: u8 = 8;
+
+/// Direct-mapped per-strike L1 glyph cache (`512` slots, ~12 KiB).
+///
+/// Horizontal text with up to 128 distinct glyphs × 4 x-subpixel bins maps
+/// collision-free, turning per-glyph lookups into a single array load.
+pub struct StrikeCache {
+    slots: Box<[(u64, Entry); STRIKE_L1_LEN]>,
+}
+
+enum StrikeSlot {
+    Counting(u8),
+    Cached(StrikeCache),
+}
+
+impl StrikeCache {
+    fn new() -> Self {
+        Self {
+            slots: vec![(0, Entry::default()); STRIKE_L1_LEN]
+                .into_boxed_slice()
+                .try_into()
+                .expect("strike cache length matches STRIKE_L1_LEN"),
+        }
+    }
+
+    #[inline]
+    const fn tag(glyph: u32, bin: u8) -> u64 {
+        1 | ((glyph as u64) << 5) | ((bin as u64) << 1)
+    }
+
+    #[inline]
+    const fn index(glyph: u32, bin: u8) -> usize {
+        (((glyph as usize) << 2) ^ ((bin >> 2) as usize) ^ (((bin & 3) as usize) * 131))
+            & STRIKE_L1_MASK
+    }
+
+    /// Looks up `(glyph, bin)` where `bin = (fx_bin << 2) | fy_bin`.
+    #[expect(
+        clippy::inline_always,
+        reason = "per-glyph hot-loop lookup replacing full GlyphKey hash map probe"
+    )]
+    #[inline(always)]
+    pub fn get(&self, glyph: u32, bin: u8) -> Option<Entry> {
+        let slot = self.slots[Self::index(glyph, bin)];
+        if slot.0 == Self::tag(glyph, bin) {
+            Some(slot.1)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, glyph: u32, bin: u8, entry: Entry) {
+        self.slots[Self::index(glyph, bin)] = (Self::tag(glyph, bin), entry);
+    }
+
+    #[inline]
+    fn remove(&mut self, glyph: u32, bin: u8) {
+        let idx = Self::index(glyph, bin);
+        if self.slots[idx].0 == Self::tag(glyph, bin) {
+            self.slots[idx].0 = 0;
+        }
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "low 32 bits intentionally hold fx f32 bits; high 32 bits hold fy f32 bits"
+)]
+#[inline]
+const fn subpixel_bin_from_bits(subpixel: u64) -> Option<u8> {
+    const B0: u32 = 0.0_f32.to_bits();
+    const B1: u32 = 0.25_f32.to_bits();
+    const B2: u32 = 0.5_f32.to_bits();
+    const B3: u32 = 0.75_f32.to_bits();
+    let fx = match subpixel as u32 {
+        B0 => 0u8,
+        B1 => 1,
+        B2 => 2,
+        B3 => 3,
+        _ => return None,
+    };
+    let fy = match (subpixel >> 32) as u32 {
+        B0 => 0u8,
+        B1 => 1,
+        B2 => 2,
+        B3 => 3,
+        _ => return None,
+    };
+    Some((fx << 2) | fy)
+}
+
+impl GlyphKey {
+    /// Run-constant strike key for L1 cache lookup.
+    #[inline]
+    pub const fn strike_key(&self) -> StrikeKey {
+        StrikeKey {
+            font: self.font,
+            size_bits: self.size_bits,
+            matrix: self.matrix,
+            coords_hash: self.coords_hash,
+        }
+    }
+}
+
 impl GlyphKey {
     /// Change just the glyph and subpixel position; run identity stays exact.
     pub fn at(mut self, glyph: u32, subpixel: (f32, f32)) -> Self {
@@ -971,6 +1089,10 @@ pub struct Atlas {
     outlines: rustc_hash::FxHashMap<GlyphOutlineKey, Option<Arc<ResolvedOutline>>>,
     /// Approximate heap bytes owned by `outlines`.
     outline_bytes: u64,
+    /// Direct-mapped per-strike L1 caches for O(1) run-amortized glyph lookups.
+    strikes: rustc_hash::FxHashMap<StrikeKey, StrikeSlot>,
+    /// Heap bytes owned by promoted [`StrikeCache`] tables.
+    strike_bytes: u64,
     /// Commit counter used to pace shrink probes on paged atlases (`pages > 1`)
     /// so steady-state frames still take the strict fast path.
     shrink_cooldown: u8,
@@ -1057,6 +1179,8 @@ impl Atlas {
             plan_all: Vec::new(),
             outlines: rustc_hash::FxHashMap::default(),
             outline_bytes: 0,
+            strikes: rustc_hash::FxHashMap::default(),
+            strike_bytes: 0,
             shrink_cooldown: 0,
         }
     }
@@ -1142,7 +1266,72 @@ impl Atlas {
     pub const fn cpu_bytes(&self) -> u64 {
         self.cpu_bytes
             + self.outline_bytes
+            + self.strike_bytes
             + (self.shelf_rows.capacity() * std::mem::size_of::<Option<NonZeroU32>>()) as u64
+    }
+
+    #[inline]
+    fn insert_strike(&mut self, key: GlyphKey, entry: Entry) {
+        let Some(bin) = subpixel_bin_from_bits(key.subpixel) else {
+            return;
+        };
+        let sk = key.strike_key();
+        if !self.strikes.contains_key(&sk) && self.strikes.len() >= MAX_STRIKE_CACHES {
+            self.strikes.clear();
+            self.strike_bytes = 0;
+        }
+        let promote = match self.strikes.entry(sk) {
+            std::collections::hash_map::Entry::Occupied(mut occ) => match occ.get_mut() {
+                StrikeSlot::Cached(cache) => {
+                    cache.insert(key.glyph, bin, entry);
+                    false
+                }
+                StrikeSlot::Counting(count) => {
+                    *count = count.saturating_add(1);
+                    *count >= STRIKE_PROMOTE_THRESHOLD
+                }
+            },
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                vac.insert(StrikeSlot::Counting(1));
+                false
+            }
+        };
+        if promote {
+            let mut cache = StrikeCache::new();
+            for (&k, cached) in &self.map {
+                if k.strike_key() == sk
+                    && let Some(b) = subpixel_bin_from_bits(k.subpixel)
+                {
+                    cache.insert(k.glyph, b, cached.entry);
+                }
+            }
+            cache.insert(key.glyph, bin, entry);
+            self.strikes.insert(sk, StrikeSlot::Cached(cache));
+            self.strike_bytes += (STRIKE_L1_LEN * size_of::<(u64, Entry)>()) as u64;
+        }
+    }
+
+    #[inline]
+    fn remove_strike(&mut self, key: GlyphKey) {
+        let Some(bin) = subpixel_bin_from_bits(key.subpixel) else {
+            return;
+        };
+        if let Some(StrikeSlot::Cached(cache)) = self.strikes.get_mut(&key.strike_key()) {
+            cache.remove(key.glyph, bin);
+        }
+    }
+
+    fn rebuild_strikes(&mut self) {
+        self.strikes.clear();
+        self.strike_bytes = 0;
+        let entries: Vec<(GlyphKey, Entry)> = self
+            .map
+            .iter()
+            .map(|(&key, cached)| (key, cached.entry))
+            .collect();
+        for (key, entry) in entries {
+            self.insert_strike(key, entry);
+        }
     }
 
     /// Cached subpixel-independent resolved glyph outline, if present.
@@ -1208,6 +1397,18 @@ impl Atlas {
             self.slot_keys[slot].remove(&hk);
             self.cpu_bytes = self.cpu_bytes.saturating_sub(bytes + LIVE_ENTRY_BYTES);
         }
+        self.strikes.retain(|key, slot| {
+            if key.font == font {
+                if matches!(slot, StrikeSlot::Cached(_)) {
+                    self.strike_bytes = self
+                        .strike_bytes
+                        .saturating_sub((STRIKE_L1_LEN * size_of::<(u64, Entry)>()) as u64);
+                }
+                false
+            } else {
+                true
+            }
+        });
         self.outlines.retain(|key, outline| {
             if key.font == font {
                 let bytes = outline.as_ref().map_or(0, |o| {
@@ -1231,6 +1432,8 @@ impl Atlas {
             .checked_add(1)
             .expect("atlas generation overflow");
         self.map.clear();
+        self.strikes.clear();
+        self.strike_bytes = 0;
         self.paths.clear();
         self.emit_slots.clear();
         self.slot_holes.clear();
@@ -2133,6 +2336,7 @@ impl Atlas {
                     shelf: None,
                 },
             );
+            self.insert_strike(key, Entry::default());
             return Some(((0, 0), None));
         }
         let (cx, cy, slot) = self.alloc(w, h)?;
@@ -2154,6 +2358,7 @@ impl Atlas {
                 shelf: Some(cell_shelf),
             },
         );
+        self.insert_strike(key, entry);
         self.live.insert(
             hk,
             LiveEntry {
@@ -2665,6 +2870,7 @@ impl Atlas {
                 }
             }
         }
+        self.rebuild_strikes();
         // Rebuild `emit_slots`, `slot_keys`, `live` and `cpu_bytes`
         // against the new layout — the same accounting `place_*` runs.
         self.emit_slots.clear();
@@ -2943,6 +3149,7 @@ impl Atlas {
             match live.kind {
                 LiveKind::Glyph(key) => {
                     if let Some(cached) = self.map.remove(&key) {
+                        self.remove_strike(key);
                         bytes += u64::from(cached.entry.w) * u64::from(cached.entry.h)
                             + LIVE_ENTRY_BYTES;
                     }
@@ -4325,6 +4532,15 @@ pub fn glyph_key(
 impl Atlas {
     pub fn get(&self, key: &GlyphKey) -> Option<Entry> {
         self.map.get(key).map(|cached| cached.entry)
+    }
+
+    /// Direct-mapped L1 cache for all glyphs sharing `base_key`'s strike.
+    #[inline]
+    pub fn strike(&self, base_key: &GlyphKey) -> Option<&StrikeCache> {
+        match self.strikes.get(&base_key.strike_key()) {
+            Some(StrikeSlot::Cached(cache)) => Some(cache),
+            _ => None,
+        }
     }
 }
 

@@ -224,3 +224,269 @@ impl Uploads {
         self.current = (self.current + 1) % self.slots.len();
     }
 }
+
+/// Direct UMA primary-buffer ring (`MAPPABLE_PRIMARY_BUFFERS` on
+/// `IntegratedGpu`): writes `instances`, `stops`, and `globals` straight into
+/// mapped `STORAGE | MAP_WRITE` / `UNIFORM | MAP_WRITE` buffers, eliminating
+/// per-frame staging copies, blit encoders, and transfer barriers.
+#[cfg(not(target_arch = "wasm32"))]
+const BIT_INSTANCES: u8 = 1 << 0;
+#[cfg(not(target_arch = "wasm32"))]
+const BIT_STOPS: u8 = 1 << 1;
+#[cfg(not(target_arch = "wasm32"))]
+const BIT_GLOBALS: u8 = 1 << 2;
+#[cfg(not(target_arch = "wasm32"))]
+const ALL_MAPPED: u8 = BIT_INSTANCES | BIT_STOPS | BIT_GLOBALS;
+#[cfg(not(target_arch = "wasm32"))]
+const MAP_FAILED: u8 = 1 << 7;
+
+#[cfg(not(target_arch = "wasm32"))]
+struct DirectSlot {
+    instances: wgpu::Buffer,
+    stops: wgpu::Buffer,
+    globals: wgpu::Buffer,
+    bind0: Option<wgpu::BindGroup>,
+    bound_atlas: u64,
+    bound_arena_gen: u64,
+    mapped: Arc<AtomicU8>,
+    written: bool,
+    submission: Option<wgpu::SubmissionIndex>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl DirectSlot {
+    fn make_storage(device: &wgpu::Device, label: &'static str, size: u64) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::MAP_WRITE,
+            mapped_at_creation: true,
+        })
+    }
+
+    fn make_uniform(device: &wgpu::Device, label: &'static str, size: u64) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::MAP_WRITE,
+            mapped_at_creation: true,
+        })
+    }
+
+    fn new(device: &wgpu::Device, inst_size: u64, stop_size: u64, glob_size: u64) -> Self {
+        Self {
+            instances: Self::make_storage(device, "instances (direct)", inst_size),
+            stops: Self::make_storage(device, "stops (direct)", stop_size),
+            globals: Self::make_uniform(device, "globals (direct)", glob_size),
+            bind0: None,
+            bound_atlas: u64::MAX,
+            bound_arena_gen: u64::MAX,
+            mapped: Arc::new(AtomicU8::new(ALL_MAPPED)),
+            written: false,
+            submission: None,
+        }
+    }
+}
+
+/// 2-slot ring of directly mappable primary frame buffers on UMA adapters.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct DirectUploads {
+    slots: [DirectSlot; SLOTS],
+    current: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl DirectUploads {
+    pub fn new(device: &wgpu::Device, inst_size: u64, stop_size: u64, glob_size: u64) -> Self {
+        Self {
+            slots: std::array::from_fn(|_| {
+                DirectSlot::new(device, inst_size, stop_size, glob_size)
+            }),
+            current: 0,
+        }
+    }
+
+    pub fn initial_buffers(&self) -> (wgpu::Buffer, wgpu::Buffer, wgpu::Buffer) {
+        let s = &self.slots[0];
+        (s.instances.clone(), s.stops.clone(), s.globals.clone())
+    }
+
+    pub fn gpu_bytes(&self) -> u64 {
+        self.slots
+            .iter()
+            .map(|s| s.instances.size() + s.stops.size() + s.globals.size())
+            .sum()
+    }
+
+    pub const fn has_written(&self) -> bool {
+        self.slots[self.current].written
+    }
+
+    pub fn acquire(
+        &mut self,
+        device: &wgpu::Device,
+        inst_needed: u64,
+        stop_needed: u64,
+        glob_needed: u64,
+    ) -> Result<Acquire, RenderError> {
+        let slot = &mut self.slots[self.current];
+        if slot.written {
+            // A previous frame wrote/unmapped without submitting: replace slot buffers.
+            let isz = slot.instances.size().max(inst_needed.next_power_of_two());
+            let ssz = slot.stops.size().max(stop_needed.next_power_of_two());
+            let gsz = slot.globals.size().max(glob_needed.next_power_of_two());
+            *slot = DirectSlot::new(device, isz, ssz, gsz);
+            return Ok(Acquire::Ready);
+        }
+        let m = slot.mapped.load(Ordering::Acquire);
+        if (m & MAP_FAILED) != 0 {
+            return Err(RenderError::Render("direct upload: the map failed".into()));
+        }
+        if (m & ALL_MAPPED) != ALL_MAPPED {
+            let _ = device.poll(wgpu::PollType::Poll);
+            let m = slot.mapped.load(Ordering::Acquire);
+            if (m & MAP_FAILED) != 0 {
+                return Err(RenderError::Render("direct upload: the map failed".into()));
+            }
+            if (m & ALL_MAPPED) != ALL_MAPPED {
+                let submission = slot
+                    .submission
+                    .clone()
+                    .expect("a pending direct upload slot was submitted");
+                return Ok(Acquire::Wait(submission));
+            }
+        }
+        Ok(Acquire::Ready)
+    }
+
+    pub fn check_mapped(&self) -> Result<(), RenderError> {
+        let m = self.slots[self.current].mapped.load(Ordering::Acquire);
+        if (m & MAP_FAILED) != 0 {
+            return Err(RenderError::Render("direct upload: the map failed".into()));
+        }
+        if (m & ALL_MAPPED) != ALL_MAPPED {
+            return Err(RenderError::Render(
+                "direct upload: the map callback did not run after the wait".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn ensure_capacities(
+        &mut self,
+        device: &wgpu::Device,
+        inst_needed: u64,
+        stop_needed: u64,
+        glob_needed: u64,
+    ) {
+        let slot = &mut self.slots[self.current];
+        if inst_needed > slot.instances.size() {
+            let next = inst_needed.next_power_of_two();
+            slot.instances = DirectSlot::make_storage(device, "instances (direct)", next);
+            slot.bind0 = None;
+        }
+        if stop_needed > slot.stops.size() {
+            let next = stop_needed.next_power_of_two();
+            slot.stops = DirectSlot::make_storage(device, "stops (direct)", next);
+            slot.bind0 = None;
+        }
+        if glob_needed > slot.globals.size() {
+            let next = glob_needed.next_power_of_two();
+            slot.globals = DirectSlot::make_uniform(device, "globals (direct)", next);
+            slot.bind0 = None;
+        }
+    }
+
+    pub fn write(
+        &mut self,
+        inst_size: u64,
+        stop_size: u64,
+        glob_size: u64,
+        fill_inst: impl FnOnce(&mut wgpu::BufferViewMut),
+        fill_stop: impl FnOnce(&mut wgpu::BufferViewMut),
+        fill_glob: impl FnOnce(&mut wgpu::BufferViewMut),
+    ) {
+        let slot = &mut self.slots[self.current];
+        if inst_size > 0 {
+            let mut view = slot
+                .instances
+                .slice(..inst_size)
+                .get_mapped_range_mut()
+                .expect("direct instances buffer mapped");
+            fill_inst(&mut view);
+        }
+        slot.instances.unmap();
+        if stop_size > 0 {
+            let mut view = slot
+                .stops
+                .slice(..stop_size)
+                .get_mapped_range_mut()
+                .expect("direct stops buffer mapped");
+            fill_stop(&mut view);
+        }
+        slot.stops.unmap();
+        if glob_size > 0 {
+            let mut view = slot
+                .globals
+                .slice(..glob_size)
+                .get_mapped_range_mut()
+                .expect("direct globals buffer mapped");
+            fill_glob(&mut view);
+        }
+        slot.globals.unmap();
+        slot.mapped.store(0, Ordering::Release);
+        slot.written = true;
+    }
+
+    pub fn active_bindings(
+        &mut self,
+        atlas_gen: u64,
+        arena_gen: u64,
+        build: impl FnOnce(&wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer) -> wgpu::BindGroup,
+    ) -> (wgpu::Buffer, wgpu::Buffer, wgpu::Buffer, wgpu::BindGroup) {
+        let slot = &mut self.slots[self.current];
+        if slot.bind0.is_none()
+            || slot.bound_atlas != atlas_gen
+            || slot.bound_arena_gen != arena_gen
+        {
+            slot.bind0 = Some(build(&slot.instances, &slot.stops, &slot.globals));
+            slot.bound_atlas = atlas_gen;
+            slot.bound_arena_gen = arena_gen;
+        }
+        (
+            slot.instances.clone(),
+            slot.stops.clone(),
+            slot.globals.clone(),
+            slot.bind0.as_ref().expect("filled above").clone(),
+        )
+    }
+
+    pub fn invalidate_active_bind0(&mut self) {
+        self.slots[self.current].bind0 = None;
+    }
+
+    pub fn submitted(&mut self, submission: wgpu::SubmissionIndex) {
+        let slot = &mut self.slots[self.current];
+        if !slot.written {
+            return;
+        }
+        slot.written = false;
+        slot.submission = Some(submission);
+        slot.mapped.store(0, Ordering::Release);
+        for (buf, bit) in [
+            (&slot.instances, BIT_INSTANCES),
+            (&slot.stops, BIT_STOPS),
+            (&slot.globals, BIT_GLOBALS),
+        ] {
+            let mapped = Arc::clone(&slot.mapped);
+            buf.slice(..)
+                .map_async(wgpu::MapMode::Write, move |result| {
+                    mapped.fetch_or(
+                        if result.is_ok() { bit } else { MAP_FAILED },
+                        Ordering::Release,
+                    );
+                });
+        }
+        self.current = (self.current + 1) % SLOTS;
+    }
+}

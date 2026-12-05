@@ -16,7 +16,7 @@ use rustc_hash::{FxHashMap, FxHasher};
 use super::{
     instance::{
         FLAG_HAS_CLIP, FLAG_HAS_INNER, FLAG_HAS_MASK, Instance, KIND_CONVEX, KIND_POLYGON,
-        KIND_REGION, PAINT_SOLID, Shape,
+        KIND_REGION, Shape, Stop, has_grad_stop, read_clip_stops, read_grad_stop,
     },
     lower::{DrawRange, Frame, Target},
 };
@@ -214,10 +214,20 @@ impl Commands {
 
     #[cfg(test)]
     pub fn update(&mut self, frame: &Frame) {
-        self.update_resources(frame, |_| 0);
+        self.update_resources_inner(frame, |_| 0, false);
     }
 
     pub fn update_resources(&mut self, frame: &Frame, version: impl Fn(&DrawRange) -> u64) {
+        let single_clear = frame.passes.len() == 1 && frame.passes[0].clear.is_some();
+        self.update_resources_inner(frame, version, single_clear);
+    }
+
+    fn update_resources_inner(
+        &mut self,
+        frame: &Frame,
+        version: impl Fn(&DrawRange) -> u64,
+        single_clear_quarter: bool,
+    ) {
         self.begin(frame, &version);
         for (index, now) in self.states.iter().enumerate() {
             let before = self
@@ -235,7 +245,7 @@ impl Commands {
                 .zip(&frame.passes)
                 .map(|(region, pass)| region_covers(region, pass.region)),
         );
-        self.collect_and_diff(frame);
+        self.collect_and_diff(frame, single_clear_quarter);
     }
 
     fn begin(&mut self, frame: &Frame, version: &impl Fn(&DrawRange) -> u64) {
@@ -289,7 +299,23 @@ impl Commands {
         clippy::too_many_lines,
         reason = "streaming aligned/merge-join fast path with exact lazy-map fallback for structural edits"
     )]
-    fn collect_and_diff(&mut self, frame: &Frame) {
+    fn collect_and_diff(&mut self, frame: &Frame, single_clear_quarter: bool) {
+        let quarter_area = if single_clear_quarter {
+            let r = frame.passes[0].region;
+            u64::from(r[2]).saturating_mul(u64::from(r[3]))
+        } else {
+            0
+        };
+        let is_full_now = |region: &mut Region, pass_region: [u32; 4]| -> bool {
+            if region_covers(region, pass_region) {
+                return true;
+            }
+            if single_clear_quarter && region.pixel_area().saturating_mul(4) >= quarter_area {
+                region.mark_full();
+                return true;
+            }
+            false
+        };
         let unique_sources = sources_are_disjoint(&frame.command_sources);
         let first_frame_unique = self.previous.is_empty() && unique_sources;
         let mut partial_passes = self.pass_full.iter().filter(|&&full| !full).count();
@@ -382,7 +408,7 @@ impl Commands {
                         super::lower::union_region(
                             instances
                                 .iter()
-                                .map(clipped_bounds)
+                                .map(|inst| clipped_bounds(inst, &frame.stops))
                                 .filter(|bounds| bounds[0] < bounds[2] && bounds[1] < bounds[3]),
                             extent.0,
                             extent.1,
@@ -391,7 +417,7 @@ impl Commands {
                     let mut footprint = Footprint {
                         order,
                         bounds,
-                        signature: signature(command, source, &instances[0], binding),
+                        signature: signature(command, source, &instances[0], &frame.stops, binding),
                     };
                     // Fold any adjacent spans for the same `(key, pass)` right
                     // here so split-range leaves still match `previous` linearly.
@@ -410,12 +436,13 @@ impl Commands {
                         let nbounds = super::lower::union_region(
                             ninst
                                 .iter()
-                                .map(clipped_bounds)
+                                .map(|inst| clipped_bounds(inst, &frame.stops))
                                 .filter(|bounds| bounds[0] < bounds[2] && bounds[1] < bounds[3]),
                             extent.0,
                             extent.1,
                         );
-                        let nsig = signature(command, source, &ninst[0], next_binding);
+                        let nsig =
+                            signature(command, source, &ninst[0], &frame.stops, next_binding);
                         footprint.bounds = cover(footprint.bounds, nbounds);
                         footprint.signature = footprint.signature.rotate_left(7) ^ nsig;
                     }
@@ -431,7 +458,7 @@ impl Commands {
                         if first_frame_unique {
                             if !self.pass_full[pass] {
                                 add(&mut self.regions[pass], footprint.bounds);
-                                if region_covers(&self.regions[pass], frame.passes[pass].region) {
+                                if is_full_now(&mut self.regions[pass], frame.passes[pass].region) {
                                     self.pass_full[pass] = true;
                                     partial_passes -= 1;
                                 }
@@ -452,8 +479,10 @@ impl Commands {
                             {
                                 if !self.pass_full[pass] {
                                     add(&mut self.regions[pass], prev.footprint.bounds);
-                                    if region_covers(&self.regions[pass], frame.passes[pass].region)
-                                    {
+                                    if is_full_now(
+                                        &mut self.regions[pass],
+                                        frame.passes[pass].region,
+                                    ) {
                                         self.pass_full[pass] = true;
                                         partial_passes -= 1;
                                     }
@@ -474,8 +503,10 @@ impl Commands {
                                 {
                                     add(&mut self.regions[pass], footprint.bounds);
                                     add(&mut self.regions[pass], before.bounds);
-                                    if region_covers(&self.regions[pass], frame.passes[pass].region)
-                                    {
+                                    if is_full_now(
+                                        &mut self.regions[pass],
+                                        frame.passes[pass].region,
+                                    ) {
                                         self.pass_full[pass] = true;
                                         partial_passes -= 1;
                                     }
@@ -483,7 +514,7 @@ impl Commands {
                                 prev_cursor += 1;
                             } else if !self.pass_full[pass] {
                                 add(&mut self.regions[pass], footprint.bounds);
-                                if region_covers(&self.regions[pass], frame.passes[pass].region) {
+                                if is_full_now(&mut self.regions[pass], frame.passes[pass].region) {
                                     self.pass_full[pass] = true;
                                     partial_passes -= 1;
                                 }
@@ -515,7 +546,7 @@ impl Commands {
                             {
                                 add(&mut self.regions[pass], footprint.bounds);
                                 add(&mut self.regions[pass], before.bounds);
-                                if region_covers(&self.regions[pass], frame.passes[pass].region) {
+                                if is_full_now(&mut self.regions[pass], frame.passes[pass].region) {
                                     self.pass_full[pass] = true;
                                     partial_passes -= 1;
                                 }
@@ -670,7 +701,7 @@ impl Commands {
         let bounds = super::lower::union_region(
             frame.instances[range.instances.start as usize..range.instances.end as usize]
                 .iter()
-                .map(clipped_bounds),
+                .map(|inst| clipped_bounds(inst, &frame.stops)),
             extent.0,
             extent.1,
         );
@@ -937,10 +968,16 @@ fn bounds_to_u32_rect(b: [f32; 4], width: u32, height: u32) -> [u32; 4] {
     if !b[0].is_finite() || !b[1].is_finite() || !b[2].is_finite() || !b[3].is_finite() {
         return [0, 0, 0, 0];
     }
-    let x0 = (b[0] - 1.0).floor().clamp(0.0, width as f32) as u32;
-    let y0 = (b[1] - 1.0).floor().clamp(0.0, height as f32) as u32;
-    let x1 = (b[2] + 1.0).ceil().clamp(0.0, width as f32) as u32;
-    let y1 = (b[3] + 1.0).ceil().clamp(0.0, height as f32) as u32;
+    let wf = width as f32;
+    let hf = height as f32;
+    let x0 = (b[0] - 1.0).clamp(0.0, wf) as u32;
+    let y0 = (b[1] - 1.0).clamp(0.0, hf) as u32;
+    let rx1 = (b[2] + 1.0).clamp(0.0, wf);
+    let ry1 = (b[3] + 1.0).clamp(0.0, hf);
+    let tx1 = rx1 as u32;
+    let ty1 = ry1 as u32;
+    let x1 = (tx1 + u32::from(rx1 > tx1 as f32)).min(width);
+    let y1 = (ty1 + u32::from(ry1 > ty1 as f32)).min(height);
     if x1 <= x0 || y1 <= y0 {
         [0, 0, 0, 0]
     } else {
@@ -1006,16 +1043,24 @@ fn hash_shape(hash: &mut FxHasher, s: &Shape) {
 }
 
 #[inline]
-fn signature(command: &Command, source: &CommandSource, instance: &Instance, binding: u64) -> u64 {
+fn signature(
+    command: &Command,
+    source: &CommandSource,
+    instance: &Instance,
+    stops: &[Stop],
+    binding: u64,
+) -> u64 {
     let mut hash = FxHasher::default();
     hash.write_u64(binding);
     hash.write_u64(command.revision);
-    source.mask_epoch.hash(&mut hash);
+    if let Some(epoch) = source.mask_epoch {
+        hash.write_u64(epoch ^ 0x9e37_79b9_7f4a_7c15);
+    }
     let kind = instance.meta[0];
     let paint = instance.meta[1];
     // Frame-local gradient offsets are allocation addresses, not paint.
     // Paint and geometry changes advance the retained emission revision.
-    let meta2 = if kind == KIND_REGION {
+    let meta2 = if kind == KIND_REGION || kind == KIND_POLYGON {
         instance.meta[2]
     } else {
         0
@@ -1023,27 +1068,44 @@ fn signature(command: &Command, source: &CommandSource, instance: &Instance, bin
     let meta3 = instance.meta[3];
     hash.write_u64(u64::from(kind) | (u64::from(paint) << 32));
     hash.write_u64(u64::from(meta2) | (u64::from(meta3) << 32));
-    hash_f32_pair(&mut hash, instance.affine[0], instance.affine[1]);
-    hash_f32_pair(&mut hash, instance.affine[2], instance.affine[3]);
-    hash_f32_pair(&mut hash, instance.affine[4], instance.affine[5]);
-    hash_f32x4(&mut hash, instance.bounds);
-    hash_shape(&mut hash, &instance.shape);
-    hash_f32x4(&mut hash, instance.color);
-    hash_f32x4(&mut hash, instance.uv);
-    hash_f32x4(&mut hash, instance.params);
+    // Instance is 176 bytes (22 u64 words):
+    // words 0..3 = affine[0..6]; word 3 = affine[6..8] (frame-local stop indices, skipped);
+    // words 4..6 = bounds; words 6..10 = shape; words 10..14 = inner;
+    // words 14..20 = color, uv, params; words 20..22 = meta (hashed above).
+    let words: &[u64] = bytemuck::cast_slice(std::slice::from_ref(instance));
+    hash.write_u64(words[0]);
+    hash.write_u64(words[1]);
+    hash.write_u64(words[2]);
+    hash.write_u64(words[4]);
+    hash.write_u64(words[5]);
+    hash.write_u64(words[6]);
+    hash.write_u64(words[7]);
+    hash.write_u64(words[8]);
+    hash.write_u64(words[9]);
     let flags = meta3 >> 24;
     if flags & FLAG_HAS_INNER != 0 || kind >= KIND_CONVEX {
-        hash_shape(&mut hash, &instance.inner);
+        hash.write_u64(words[10]);
+        hash.write_u64(words[11]);
+        hash.write_u64(words[12]);
+        hash.write_u64(words[13]);
     }
+    hash.write_u64(words[14]);
+    hash.write_u64(words[15]);
+    hash.write_u64(words[16]);
+    hash.write_u64(words[17]);
+    hash.write_u64(words[18]);
+    hash.write_u64(words[19]);
     if flags & (FLAG_HAS_CLIP | FLAG_HAS_MASK) != 0 {
-        hash_f32_pair(&mut hash, instance.clip_inv[0], instance.clip_inv[1]);
-        hash_f32_pair(&mut hash, instance.clip_inv[2], instance.clip_inv[3]);
-        hash_f32_pair(&mut hash, instance.clip_inv[4], instance.clip_inv[5]);
-        hash_shape(&mut hash, &instance.clip);
+        let (clip_inv, clip) = read_clip_stops(stops, instance.clip_stop());
+        hash_f32_pair(&mut hash, clip_inv[0], clip_inv[1]);
+        hash_f32_pair(&mut hash, clip_inv[2], clip_inv[3]);
+        hash_f32_pair(&mut hash, clip_inv[4], clip_inv[5]);
+        hash_shape(&mut hash, &clip);
     }
-    if paint != PAINT_SOLID || kind == KIND_POLYGON {
-        hash_f32x4(&mut hash, instance.grad);
-        hash_f32x4(&mut hash, instance.grad2);
+    if has_grad_stop(paint) {
+        let (grad, grad2) = read_grad_stop(stops, instance.grad_stop());
+        hash_f32x4(&mut hash, grad);
+        hash_f32x4(&mut hash, grad2);
     }
     hash.finish()
 }
@@ -1052,13 +1114,14 @@ fn signature(command: &Command, source: &CommandSource, instance: &Instance, bin
     clippy::cast_possible_truncation,
     reason = "GPU bounds are f32; clip math uses f64 before returning to that representation"
 )]
-pub(super) fn clipped_bounds(instance: &Instance) -> [f32; 4] {
+pub(super) fn clipped_bounds(instance: &Instance, stops: &[Stop]) -> [f32; 4] {
     let bounds = super::lower::device_bbox(instance);
     if instance.meta[3] & (FLAG_HAS_CLIP << 24) == 0 {
         return bounds;
     }
-    let [xx, yx, xy, yy, tx, ty, _, _] = instance.clip_inv.map(f64::from);
-    let [half_x, half_y] = instance.clip.half.map(f64::from);
+    let (clip_inv, clip_shape) = read_clip_stops(stops, instance.clip_stop());
+    let [xx, yx, xy, yy, tx, ty, _, _] = clip_inv.map(f64::from);
+    let [half_x, half_y] = clip_shape.half.map(f64::from);
     let clip = Affine::new([xx, yx, xy, yy, tx, ty])
         .inverse()
         .transform_rect_bbox(Rect::new(-half_x, -half_y, half_x, half_y));
