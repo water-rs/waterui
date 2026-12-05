@@ -1882,7 +1882,7 @@ impl HeadlessRuntime {
     /// example's byte-identical layout check.
     #[cfg(feature = "frame-profile")]
     #[must_use]
-    pub const fn layout_signature(&self) -> Option<u64> {
+    pub fn layout_signature(&self) -> Option<u64> {
         self.inner.runtime.renderer.layout_signature()
     }
 

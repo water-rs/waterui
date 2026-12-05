@@ -191,7 +191,7 @@ fn run_font_metric_signals_wake_relayout_and_redraw() {
 fn run_font_face_signals_wake_relayout_and_redraw() {
     let weight = Binding::container(FontWeight::Normal);
     let bold = Binding::bool(false);
-    let family = Binding::container(FontFamily::from("sans-serif"));
+    let family = Binding::container(FontFamily::from("Roboto"));
 
     let make_view = {
         let weight = weight.clone();
@@ -248,9 +248,9 @@ fn run_font_face_signals_wake_relayout_and_redraw() {
         reference_snapshot(test_environment(), AnyViewBuilder::new(make_view.clone()))
     );
 
-    // Family change (`sans-serif` -> `monospace`) wakes, re-layouts, and redraws.
+    // Family change (`Roboto` -> `Inter`) wakes, re-layouts, and redraws.
     settle(&mut runtime, &mut at);
-    family.set(FontFamily::from("monospace"));
+    family.set(FontFamily::from("Inter"));
     assert_layout_wakeup(
         &mut runtime,
         &mut at,
