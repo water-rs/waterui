@@ -551,6 +551,9 @@ const SPACE_CONVERT_METALLIB: &[u8] = &[];
 const HEADROOM_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/headroom.metallib"));
 #[cfg(target_os = "android")]
 const HEADROOM_METALLIB: &[u8] = &[];
+#[cfg(target_vendor = "apple")]
+const COVERAGE_NOWG_METALLIB: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/coverage_nowg.metallib"));
 
 macro_rules! precise_engine {
     ($name:literal, $entry:ident) => {
@@ -1053,6 +1056,44 @@ impl ShaderDelivery {
             .unwrap_or_else(|_| unreachable!("programs::SPACE_CONVERT has two programs"))
     }
 
+    #[cfg(target_vendor = "apple")]
+    fn coverage_programs_metallib(device: &wgpu::Device) -> Vec<ComputeProgram> {
+        // SAFETY: `COVERAGE_NOWG_METALLIB` is precompiled from the
+        // zero-workgroup subset of `coverage.wgsl` + `stroke.wgsl` with
+        // wgpu-hal's exact Metal argument slots.
+        let nowg_module = unsafe {
+            device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
+                label: Some("gpu coverage (metallib)"),
+                entry_points: Cow::Borrowed(entries::COVERAGE_NOWG),
+                metallib: Some(Cow::Borrowed(COVERAGE_NOWG_METALLIB)),
+                ..wgpu::ShaderModuleDescriptorPassthrough::default()
+            })
+        };
+        let wg_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gpu coverage (wgsl)"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(COVERAGE.wgsl)),
+        });
+        COVERAGE
+            .programs
+            .iter()
+            .map(|program| {
+                let Program::Compute { entry, layout } = *program else {
+                    unreachable!("programs::COVERAGE is compute only");
+                };
+                let in_nowg = entries::COVERAGE_NOWG.iter().any(|ep| ep.name == entry);
+                ComputeProgram {
+                    module: if in_nowg {
+                        nowg_module.clone()
+                    } else {
+                        wg_module.clone()
+                    },
+                    entry,
+                    layout,
+                }
+            })
+            .collect()
+    }
+
     /// The GPU coverage kernels (issue #2543), in `programs::COVERAGE`
     /// order.
     #[must_use]
@@ -1062,9 +1103,14 @@ impl ShaderDelivery {
             Program::Compute { entry, layout } => (entry, layout),
             Program::Render { .. } => unreachable!("programs::COVERAGE is compute only"),
         };
-        // TODO(water-rs/waterui#5446): route `COVERAGE` back through
-        // `Self::Metallib` once upstream wgpu ships gfx-rs/wgpu#10800
-        // (threadgroup-memory sizes for `var<workgroup>` Metal passthrough).
+        // On Metal, route every zero-workgroup coverage entry through the
+        // precompiled passthrough `.metallib` (zero bounds checks / loop
+        // bounding), keeping only `var<workgroup>` entries on WGSL until
+        // upstream wgpu ships gfx-rs/wgpu#10800 (water-rs/waterui#5446).
+        #[cfg(target_vendor = "apple")]
+        if self == Self::Metallib {
+            return Self::coverage_programs_metallib(device);
+        }
         let delivery = match self {
             Self::Metallib => Self::Wgsl,
             other => other,

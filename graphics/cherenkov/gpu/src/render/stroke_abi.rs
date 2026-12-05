@@ -40,8 +40,6 @@ pub const SLOT_FS: u32 = 0;
 pub const SLOT_BS: u32 = 1;
 pub const SLOT_FE: u32 = 2;
 pub const SLOT_BE: u32 = 3;
-/// u32 words of vertex scratch per slot: local xy, device xy.
-pub const SLOT_WORDS: u32 = 4;
 /// Largest offset chord count of one CURVE piece side.
 pub const N_OFF_MAX: u32 = 32;
 /// Largest number of Gauss-Legendre sub-intervals of one dashed CURVE piece.

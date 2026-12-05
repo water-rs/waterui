@@ -81,7 +81,7 @@ fn miter_point(p0: vec2<f32>, tp: vec2<f32>, t0: vec2<f32>, d: f32) -> vec2<f32>
 fn curve_c0(r: StrokeRecord) -> vec2<f32> { return bitcast<vec2<f32>>(r.c.xy); }
 fn curve_c1(r: StrokeRecord) -> vec2<f32> { return bitcast<vec2<f32>>(r.c.zw); }
 
-// ---- vertex scratch -------------------------------------------------------
+// ---- vertex evaluation ----------------------------------------------------
 
 // A piece-end vertex: the point in user space and under the path's raster.
 struct Vtx {
@@ -93,28 +93,17 @@ fn make_vertex(pi: u32, local: vec2<f32>) -> Vtx {
     return Vtx(local, xf(pi, local));
 }
 
-// Slot `rel` of record `i` lives at `coverage[(SLOTS * i + slot) * SLOT_WORDS]`:
-// local xy, then device xy. Every vertex two chains share is written once by
-// `stroke_vertices` and only read afterwards, so contours close bit-exactly.
-fn slot_word(pi: u32, rel: u32) -> u32 {
-    return (paths[pi].stroke_base * SLOTS + rel) * SLOT_WORDS;
-}
-
-fn put_vertex(pi: u32, rel: u32, local: vec2<f32>) {
-    let w = slot_word(pi, rel);
-    let device = xf(pi, local);
-    coverage[w] = bitcast<u32>(local.x);
-    coverage[w + 1u] = bitcast<u32>(local.y);
-    coverage[w + 2u] = bitcast<u32>(device.x);
-    coverage[w + 3u] = bitcast<u32>(device.y);
-}
-
+// Evaluates vertex slot `rel` of path `pi` directly from its owning stroke
+// record: `rel = owner_rel * SLOTS + kind` where kind is FS(0)/BS(1)/FE(2)/BE(3).
+// Every consumer evaluates the identical pure f32 expression on the same record
+// words, so contours close bit-exactly without a vertex scratch pass or buffer.
 fn vertex(pi: u32, rel: u32) -> Vtx {
-    let w = slot_word(pi, rel);
-    return Vtx(
-        vec2<f32>(bitcast<f32>(coverage[w]), bitcast<f32>(coverage[w + 1u])),
-        vec2<f32>(bitcast<f32>(coverage[w + 2u]), bitcast<f32>(coverage[w + 3u])),
-    );
+    let rec_idx = paths[pi].stroke_base + (rel >> 2u);
+    let kind = rel & 3u;
+    let hw = paths[pi].half_width;
+    let d = select(-hw, hw, (kind & 1u) != 0u);
+    let pq = bitcast<vec4<f32>>(strokes[rec_idx * 6u + select(3u, 4u, kind >= 2u)]);
+    return make_vertex(pi, offset_point(pq.xy, pq.zw, d));
 }
 
 // The end vertices of a record: its own slots, except a JOIN_ONLY piece,
@@ -158,28 +147,6 @@ fn chain_local(c: ptr<function, Chain>, local: vec2<f32>) {
     chain_to(c, xf((*c).pi, local));
 }
 
-// ---- vertices -------------------------------------------------------------
-
-// One invocation per record: the vertices it owns (section 5.2).
-@compute @workgroup_size(64)
-fn stroke_vertices(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = invocation(gid);
-    if i >= params.stroke_total { return; }
-    let r = load_record(i);
-    let pi = r.head.z;
-    let hw = paths[pi].half_width;
-    let rel = i - paths[pi].stroke_base;
-    let owns_start = join_code(r) != JOIN_SHARED && (r.head.x & CLOSE) == 0u;
-    if owns_start {
-        put_vertex(pi, rel * SLOTS + SLOT_FS, offset_point(r.p.xy, r.p.zw, -hw));
-        put_vertex(pi, rel * SLOTS + SLOT_BS, offset_point(r.p.xy, r.p.zw, hw));
-    }
-    if piece_kind(r) != PIECE_JOIN_ONLY {
-        put_vertex(pi, rel * SLOTS + SLOT_FE, offset_point(r.q.xy, r.q.zw, -hw));
-        put_vertex(pi, rel * SLOTS + SLOT_BE, offset_point(r.q.xy, r.q.zw, hw));
-    }
-}
-
 // ---- emission -------------------------------------------------------------
 
 fn start_cap(pi: u32) -> u32 { return paths[pi].cap_word & 3u; }
@@ -206,11 +173,9 @@ fn has_join(r: StrokeRecord) -> bool { return join_code(r) >= JOIN_BEVEL; }
 // One side of the record's join, from the previous record's end vertex to this
 // record's start vertex (kurbo `do_join`, decided in f32). Both sides take the
 // same chord count whichever way the kernel decides.
-fn emit_join_side(c: ptr<function, Chain>, r: StrokeRecord, tp: vec2<f32>, bwd: bool) {
+fn emit_join_side(c: ptr<function, Chain>, r: StrokeRecord, tp: vec2<f32>, bwd: bool, prev: Vtx, cur: Vtx) {
     let pi = (*c).pi;
     let code = join_code(r);
-    let prev = vertex(pi, select(r.link.x, r.link.y, bwd));
-    let cur = vertex(pi, select(r.link.z, r.link.w, bwd));
     if code == JOIN_BEVEL {
         chain_to(c, cur.device);
         return;
@@ -255,10 +220,10 @@ fn emit_join_side(c: ptr<function, Chain>, r: StrokeRecord, tp: vec2<f32>, bwd: 
     chain_to(c, cur.device);
 }
 
-fn write_join(pi: u32, out: u32, r: StrokeRecord, tp: vec2<f32>, bwd: bool) -> u32 {
-    let src = vertex(pi, select(r.link.x, r.link.y, bwd));
-    var c = chain_start(pi, out, src.device, bwd);
-    emit_join_side(&c, r, tp, bwd);
+fn write_join(pi: u32, out: u32, r: StrokeRecord, tp: vec2<f32>, bwd: bool, cur: Vtx) -> u32 {
+    let prev = vertex(pi, select(r.link.x, r.link.y, bwd));
+    var c = chain_start(pi, out, prev.device, bwd);
+    emit_join_side(&c, r, tp, bwd, prev, cur);
     return c.out;
 }
 
@@ -323,11 +288,23 @@ fn stroke_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
     if is_dashed(pi) { return; }
     let rel = i - paths[pi].stroke_base;
     let kind = piece_kind(r);
-    let ends = end_slots(r, rel);
-    let fs = vertex(pi, r.link.z);
-    let bs = vertex(pi, r.link.w);
-    let fe = vertex(pi, ends.x);
-    let be = vertex(pi, ends.y);
+    let hw = paths[pi].half_width;
+    let owns_start = join_code(r) != JOIN_SHARED && (r.head.x & CLOSE) == 0u;
+    var fs: Vtx;
+    var bs: Vtx;
+    if owns_start {
+        fs = make_vertex(pi, offset_point(r.p.xy, r.p.zw, -hw));
+        bs = make_vertex(pi, offset_point(r.p.xy, r.p.zw, hw));
+    } else {
+        fs = vertex(pi, r.link.z);
+        bs = vertex(pi, r.link.w);
+    }
+    var fe = fs;
+    var be = bs;
+    if kind != PIECE_JOIN_ONLY {
+        fe = make_vertex(pi, offset_point(r.q.xy, r.q.zw, -hw));
+        be = make_vertex(pi, offset_point(r.q.xy, r.q.zw, hw));
+    }
     let n = r.aux.x >> 16u;
     let joined = has_join(r);
     var tp = vec2<f32>(0.0);
@@ -336,24 +313,13 @@ fn stroke_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (r.head.x & CAP_START) != 0u {
         out = write_cap(pi, out, start_cap(pi), bs, fs, r.p.xy);
     }
-    if joined { out = write_join(pi, out, r, tp, false); }
+    if joined { out = write_join(pi, out, r, tp, false, fs); }
     if kind != PIECE_JOIN_ONLY { out = write_offset(pi, out, r, false, 0.0, 1.0, n, fs, fe); }
-    if joined { out = write_join(pi, out, r, tp, true); }
+    if joined { out = write_join(pi, out, r, tp, true, bs); }
     if kind != PIECE_JOIN_ONLY { out = write_offset(pi, out, r, true, 0.0, 1.0, n, bs, be); }
     if (r.head.x & CAP_END) != 0u {
         out = write_cap(pi, out, end_cap(pi), fe, be, r.q.xy);
     }
-}
-
-// One invocation per undashed record: bins its chords.
-@compute @workgroup_size(64)
-fn bin_strokes(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = invocation(gid);
-    if i >= params.stroke_total { return; }
-    let head = strokes[i * 6u];
-    let pi = head.z;
-    if is_dashed(pi) { return; }
-    bin_segments(pi, paths[pi].seg_base + head.w, head.y);
 }
 
 // ---- fixed point and arc length -------------------------------------------
@@ -971,17 +937,17 @@ fn dash_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (flags & FRAG_JOIN) != 0u { join_n = 2u * join_chords(r); }
     let n = (chords - join_n - cap_s - cap_e) / 2u;
 
-    // A shared joint (a record that continues the previous piece smoothly)
-    // takes no join chords, though the dash runs through it.
-    if (flags & FRAG_JOIN) != 0u && has_join(r) {
-        let tp = end_tangent(i - 1u);
-        out = write_join(pi, out, r, tp, false);
-        out = write_join(pi, out, r, tp, true);
-    }
     // The dash's end vertices: the record's own slots at its ends, otherwise
     // computed once here.
     var sf = vertex(pi, r.link.z);
     var sb = vertex(pi, r.link.w);
+    // A shared joint (a record that continues the previous piece smoothly)
+    // takes no join chords, though the dash runs through it.
+    if (flags & FRAG_JOIN) != 0u && has_join(r) {
+        let tp = end_tangent(i - 1u);
+        out = write_join(pi, out, r, tp, false, sf);
+        out = write_join(pi, out, r, tp, true, sb);
+    }
     var start_centre = r.p.xy;
     if ta != 0.0 {
         let fr = frame_at(r, ta);
