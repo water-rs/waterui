@@ -272,11 +272,10 @@ if [[ "${platform}" == "ios" ]]; then
   # Rebooting is the deterministic way to guarantee SpringBoard is frontmost
   # for the first launch; every launch afterwards inherits that clean state.
   xcrun simctl shutdown "${SIMULATOR_UDID}" >/dev/null 2>&1 || true
-  if ! xcrun simctl boot "${SIMULATOR_UDID}" >/dev/null 2>&1; then
+  if ! "${workspace}/.github/scripts/boot-ios-simulator.sh" "${SIMULATOR_UDID}"; then
     echo "::error::Failed to boot simulator ${SIMULATOR_UDID} for a clean launch state."
     exit 1
   fi
-  xcrun simctl bootstatus "${SIMULATOR_UDID}" -b
 
   # A screenshot command still running this long is mid-stall, not slow —
   # a healthy answer lands in ~0.5 s. The sampler fires inside the command

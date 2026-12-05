@@ -62,8 +62,9 @@ sim_diag() {
     echo "sim-diag[$1]: ${simulator_udid} is not listed" >&2
 }
 
-# Boot if needed and wait for it to be ready; a no-op when already booted.
-xcrun simctl bootstatus "${simulator_udid}" -b
+# Boot if needed and verify it actually reached Booted (simctl bootstatus -b can
+# return 0 on Status=4294967295 while leaving the device Shutdown).
+"${repo_root}/.github/scripts/boot-ios-simulator.sh" "${simulator_udid}"
 
 # Resolve the CLI under test explicitly: WATER_BIN wins over PATH, and the
 # resolved path is logged, so an older install (e.g. `~/.cargo/bin/water`
@@ -142,6 +143,7 @@ if [[ "${example}" != "none" ]]; then
   # `waterui_first_paint_ms` marker only from this launch's pid, fails on a
   # stream loss or a 30 s marker deadline, and terminates the app on every
   # path. A returned pid alone never counts as having rendered.
+  "${repo_root}/.github/scripts/boot-ios-simulator.sh" "${simulator_udid}"
   sim_diag before-install
   xcrun simctl install "${simulator_udid}" "${app_path}"
   bundle_id="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "${app_path}/Info.plist")"

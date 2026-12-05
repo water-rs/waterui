@@ -781,7 +781,7 @@ jobs:
           runtime_identifier="$(./.github/scripts/select-ios-simulator.sh --runtime-for-device "${device_type}")"
           simulator_udid="$(xcrun simctl create waterui-ios-device-tests "${device_type}" "${runtime_identifier}")"
           echo "SIMULATOR_UDID=${simulator_udid}" >> "${GITHUB_ENV}"
-          xcrun simctl bootstatus "${simulator_udid}" -b
+          ./.github/scripts/boot-ios-simulator.sh "${simulator_udid}"
 
       - name: Run packaged-app and native iOS tests
         env:
