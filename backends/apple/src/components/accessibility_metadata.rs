@@ -755,6 +755,9 @@ pub fn realize_accessibility_children_metadata(
             {
                 use cocoa_ui::objc2_ui_kit::NSObjectUIAccessibility as _;
                 target.setIsAccessibilityElement(true, ctx.mtm());
+                if let Some(host) = target.downcast_ref::<cocoa_ui::uikit::HostView>() {
+                    host.set_excludes_accessibility_children(true);
+                }
                 for subview in view::subviews(&target) {
                     view::hide_from_accessibility(&subview);
                 }

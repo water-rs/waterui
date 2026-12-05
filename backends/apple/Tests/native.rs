@@ -23269,8 +23269,16 @@ mod canvas_accessibility_children {
         }
         #[cfg(target_os = "ios")]
         {
+            use cocoa_ui::objc2::msg_send;
+            use cocoa_ui::objc2::runtime::AnyObject;
+
             let mtm = mtm();
-            assert!(excluded.view().accessibilityElementsHidden(mtm));
+            assert!(excluded.view().isAccessibilityElement(mtm));
+            // SAFETY: `accessibilityElements` is a standard `UIAccessibilityContainer` selector on `UIView`.
+            let elements: Option<
+                cocoa_ui::objc2::rc::Retained<cocoa_ui::objc2_foundation::NSArray<AnyObject>>,
+            > = unsafe { msg_send![excluded.view(), accessibilityElements] };
+            assert_eq!(elements.map_or(0, |items| items.len()), 0);
         }
     }
 }
