@@ -67,6 +67,15 @@ fn session() -> Result<Option<Session>, Box<dyn std::error::Error>> {
         Err(EngineError::Backend(_)) => return Ok(None),
         Err(err) => return Err(err.into()),
     };
+    let (probe, _) = target((SIZE, SIZE));
+    match engine.surface(probe.pool(1), || {}) {
+        Ok(surface) => drop(surface),
+        Err(cherenkov::SurfaceError::UnsupportedTarget(reason)) => {
+            eprintln!("dmabuf: {reason}; skipping");
+            return Ok(None);
+        }
+        Err(err) => return Err(err.into()),
+    }
     Ok(Some((engine, shared, import)))
 }
 

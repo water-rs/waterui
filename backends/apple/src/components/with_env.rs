@@ -129,7 +129,8 @@ pub fn realize_environment_metadata(
         waterui_accessibility::AccessibilityGeometry,
         waterui_accessibility::AccessibilityStateSignal,
     );
-    let child = ctx.with_env(&env).realize(metadata.content);
+    let mut child = ctx.with_env(&env).realize(metadata.content);
+    let transition = child.take_transition();
     // A handler around this wrapper resolves in the scope of the whole
     // env-only chain below it, so it sees every `.state(..)` install in
     // its own modifier chain.
@@ -168,6 +169,9 @@ pub fn realize_environment_metadata(
             state: Rc::clone(&state),
         },
     );
+    if let Some(claim) = transition {
+        leaf.set_transition(claim);
+    }
     leaf.set_handler_env(handler_env);
 
     #[cfg(target_os = "ios")]

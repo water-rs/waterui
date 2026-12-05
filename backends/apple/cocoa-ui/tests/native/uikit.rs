@@ -746,7 +746,7 @@ struct EventClient {
 
 impl TextInputClient for EventClient {
     fn is_editing(&self) -> bool {
-        false
+        true
     }
 
     fn traits(&self) -> TextInputTraits {

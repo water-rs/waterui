@@ -17020,7 +17020,11 @@ mod transition {
             items.insert(0, Row { id: 4 });
         });
         assert!(
-            pump_main_until(2.0, || member_frames(&container).len() == 3),
+            pump_main_until(2.0, || {
+                autoreleasepool(|_| view::layout_immediately(leaf.view()));
+                let members = member_frames(&container);
+                members.len() == 3 && members.iter().all(|m| m.2.size.height > 0.0)
+            }),
             "the inserted member joins"
         );
         let members = members_by_origin(&container);
@@ -17084,7 +17088,11 @@ mod transition {
             items.insert(1, Row { id: 2 });
         });
         assert!(
-            pump_main_until(2.0, || member_frames(&container).len() == 4),
+            pump_main_until(2.0, || {
+                autoreleasepool(|_| view::layout_immediately(leaf.view()));
+                let members = member_frames(&container);
+                members.len() == 4 && members.iter().all(|m| m.2.size.height > 0.0)
+            }),
             "the reinserted member joins beside the ghost"
         );
         let members = member_frames(&container);
@@ -17217,7 +17225,11 @@ mod transition {
             items.insert(0, Row { id: 0 });
         });
         assert!(
-            pump_main_until(2.0, || member_frames(&container).len() == 4),
+            pump_main_until(2.0, || {
+                autoreleasepool(|_| view::layout_immediately(leaf.view()));
+                let members = member_frames(&container);
+                members.len() == 4 && members.iter().all(|m| m.2.size.height > 0.0)
+            }),
             "the inserted member joins"
         );
         // The subviews are the paint order, back to front; a vertical
@@ -18956,7 +18968,7 @@ mod transform_modifiers {
             mount(label("coming").rotation_from(Angle::degrees(30.0), Anchor::new(0.25, 0.75)));
         assert_survives_display_and_resize(
             &wrapper,
-            CATransform3D::new_rotation(30f64.to_radians(), 0.0, 0.0, 1.0),
+            CATransform3D::new_rotation(f64::from(30.0_f32.to_radians()), 0.0, 0.0, 1.0),
             Point::new(0.25, 0.75),
             Rect::new(0.0, 0.0, 400.0, 300.0),
         );

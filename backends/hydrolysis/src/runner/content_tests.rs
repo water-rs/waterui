@@ -146,10 +146,40 @@ impl Capture {
         env: Environment,
         family_resolution: FontFamilyResolution,
     ) -> Self {
+        Self::start_in_on_painter(
+            &crate::platform::OffscreenPainter::for_tests(),
+            view,
+            content_deadline,
+            env,
+            family_resolution,
+        )
+    }
+
+    #[cfg(all(hydrolysis_gpu_video, hydrolysis_gpu_painter))]
+    fn start_gpu(view: impl View, content_deadline: Duration) -> Self {
+        let painter = crate::platform::OffscreenPainter::from(
+            crate::platform::OffscreenGpuContext::for_tests(),
+        );
+        Self::start_in_on_painter(
+            &painter,
+            view,
+            content_deadline,
+            capture_environment(),
+            FontFamilyResolution::Lenient,
+        )
+    }
+
+    fn start_in_on_painter(
+        painter: &crate::platform::OffscreenPainter,
+        view: impl View,
+        content_deadline: Duration,
+        env: Environment,
+        family_resolution: FontFamilyResolution,
+    ) -> Self {
         let executor = HeadlessMainThreadExecutor::thread_shared();
         let _ = executor_core::try_init_local_executor(executor.clone());
         let renderer = HydrolysisOffscreenRenderer::on_painter(
-            &crate::platform::OffscreenPainter::for_tests(),
+            painter,
             Rc::new(MinimalTestTheme::default()),
             family_resolution,
         );
@@ -537,60 +567,20 @@ mod video_capture_tests {
         mp4_box(kind, &full)
     }
 
-    /// Baseline profile (66), `constraint_set0|1` (0xC0), level 1.0 (10),
-    /// 1x1 macroblock (16x16), `frame_mbs_only=1`.
-    const TEST_H264_SPS: [u8; 6] = [0x67, 0x42, 0xC0, 0x0A, 0xFB, 0x88];
-    /// CAVLC, 1 slice group, zero QP offsets.
-    const TEST_H264_PPS: [u8; 4] = [0x68, 0xCE, 0x38, 0x80];
+    /// `av1C` (`AV1CodecConfigurationRecord`) for 16x16 Main profile 8-bit 4:2:0.
+    const TEST_AV1_CONFIG: [u8; 12] = [129, 0, 12, 0, 10, 6, 24, 12, 255, 251, 0, 128];
+    /// 1-frame 16x16 bright-green (`Y=149, Cb=43, Cr=21`) AV1 OBU keyframe (sequence header + frame).
+    const TEST_AV1_SAMPLE: [u8; 30] = [
+        10, 6, 24, 12, 255, 251, 0, 128, 50, 20, 18, 128, 0, 0, 64, 0, 0, 0, 0, 87, 174, 45, 13,
+        186, 255, 219, 127, 31, 218, 176,
+    ];
     /// Unity 3x3 transformation matrix in ISO BMFF fixed-point representation.
     const UNITY_MATRIX: [u32; 9] = [0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000];
 
-    fn synthetic_green_avc_sample() -> Vec<u8> {
-        // IDR slice header + mb_type=25 (I_PCM) + 2 alignment zero bits.
-        const IDR_HEADER: [u8; 5] = [0x65, 0x88, 0x84, 0x08, 0x68];
+    fn synthetic_av1_sample_table(sample_size: u32, sample_offset: u32) -> Vec<u8> {
+        let av1_config_box = mp4_box(*b"av1C", &TEST_AV1_CONFIG);
 
-        let mut idr = Vec::with_capacity(IDR_HEADER.len() + 256 + 64 + 64 + 1);
-        idr.extend_from_slice(&IDR_HEADER);
-        // Bright green in limited-range YCbCr: Y=149, Cb=43, Cr=21.
-        idr.resize(idr.len() + 256, 149);
-        idr.resize(idr.len() + 64, 43);
-        idr.resize(idr.len() + 64, 21);
-        idr.push(0x80); // rbsp_stop_one_bit
-
-        let mut sample = Vec::with_capacity(4 + idr.len());
-        sample.extend_from_slice(
-            &u32::try_from(idr.len())
-                .expect("IDR fits in u32")
-                .to_be_bytes(),
-        );
-        sample.extend_from_slice(&idr);
-        sample
-    }
-
-    fn synthetic_avc_sample_table(sample_size: u32, sample_offset: u32) -> Vec<u8> {
-        let mut config_bytes = Vec::with_capacity(11 + TEST_H264_SPS.len() + TEST_H264_PPS.len());
-        config_bytes.push(1); // configurationVersion
-        config_bytes.push(TEST_H264_SPS[1]); // AVCProfileIndication
-        config_bytes.push(TEST_H264_SPS[2]); // profile_compatibility
-        config_bytes.push(TEST_H264_SPS[3]); // AVCLevelIndication
-        config_bytes.push(0xFF); // 4-byte NAL length prefix
-        config_bytes.push(0xE1); // 1 SPS
-        config_bytes.extend_from_slice(
-            &u16::try_from(TEST_H264_SPS.len())
-                .expect("SPS length fits in u16")
-                .to_be_bytes(),
-        );
-        config_bytes.extend_from_slice(&TEST_H264_SPS);
-        config_bytes.push(1); // 1 PPS
-        config_bytes.extend_from_slice(
-            &u16::try_from(TEST_H264_PPS.len())
-                .expect("PPS length fits in u16")
-                .to_be_bytes(),
-        );
-        config_bytes.extend_from_slice(&TEST_H264_PPS);
-        let avc_config_box = mp4_box(*b"avcC", &config_bytes);
-
-        let mut visual_entry_bytes = Vec::with_capacity(78 + avc_config_box.len());
+        let mut visual_entry_bytes = Vec::with_capacity(78 + av1_config_box.len());
         visual_entry_bytes.extend_from_slice(&[0_u8; 6]); // reserved
         visual_entry_bytes.extend_from_slice(&1_u16.to_be_bytes()); // data_reference_index
         visual_entry_bytes.extend_from_slice(&[0_u8; 16]); // pre_defined + reserved
@@ -603,8 +593,8 @@ mod video_capture_tests {
         visual_entry_bytes.extend_from_slice(&[0_u8; 32]); // compressorname
         visual_entry_bytes.extend_from_slice(&0x0018_u16.to_be_bytes()); // depth 24
         visual_entry_bytes.extend_from_slice(&(-1_i16).to_be_bytes()); // pre_defined -1
-        visual_entry_bytes.extend_from_slice(&avc_config_box);
-        let visual_entry_box = mp4_box(*b"avc1", &visual_entry_bytes);
+        visual_entry_bytes.extend_from_slice(&av1_config_box);
+        let visual_entry_box = mp4_box(*b"av01", &visual_entry_bytes);
 
         let mut description_bytes = Vec::with_capacity(4 + visual_entry_box.len());
         description_bytes.extend_from_slice(&1_u32.to_be_bytes());
@@ -658,16 +648,16 @@ mod video_capture_tests {
         mp4_box(*b"stbl", &table_body)
     }
 
-    /// Synthesizes a 1-frame 16x16 H.264 Baseline `I_PCM` solid-green MP4 at
-    /// runtime so video capture tests require no committed binary fixtures or
-    /// external encoders.
+    /// Synthesizes a 1-frame 16x16 AV1 solid-green MP4 at runtime so video
+    /// capture tests decode via the cross-platform `rav1d` software decoder
+    /// with no committed binary fixtures or external encoders.
     fn synthetic_green_mp4() -> Vec<u8> {
-        let sample = synthetic_green_avc_sample();
+        let sample = TEST_AV1_SAMPLE;
 
         let mut ftyp_body = Vec::with_capacity(24);
         ftyp_body.extend_from_slice(b"isom");
         ftyp_body.extend_from_slice(&0_u32.to_be_bytes());
-        for brand in [b"isom", b"iso2", b"avc1", b"mp41"] {
+        for brand in [b"isom", b"iso2", b"av01", b"mp41"] {
             ftyp_body.extend_from_slice(brand);
         }
         let ftyp = mp4_box(*b"ftyp", &ftyp_body);
@@ -730,7 +720,7 @@ mod video_capture_tests {
         dref_bytes.extend_from_slice(&1_u32.to_be_bytes());
         dref_bytes.extend_from_slice(&url_entry);
         let data_info = mp4_box(*b"dinf", &full_box(*b"dref", 0, 0, &dref_bytes));
-        let sample_table = synthetic_avc_sample_table(sample_size, sample_offset);
+        let sample_table = synthetic_av1_sample_table(sample_size, sample_offset);
 
         let mut minf_body = Vec::new();
         for atom in [&video_media_header, &data_info, &sample_table] {
@@ -781,7 +771,7 @@ mod video_capture_tests {
     #[test]
     fn a_capture_waits_for_a_video_first_frame() {
         let (_dir, url) = write_green_mp4();
-        let rendered = Capture::start(video(url).size(64.0, 32.0), Duration::from_secs(15))
+        let rendered = Capture::start_gpu(video(url).size(64.0, 32.0), Duration::from_secs(15))
             .finish()
             .expect("capture must wait for Video's first decoded frame and rasterize it");
         assert_eq!((rendered.width(), rendered.height()), (64, 32));
@@ -797,7 +787,7 @@ mod video_capture_tests {
         let view = VideoPlayer::new(PlaybackSession::new(Playlist::single(url)))
             .show_controls(false)
             .size(64.0, 32.0);
-        let rendered = Capture::start(view, Duration::from_secs(15))
+        let rendered = Capture::start_gpu(view, Duration::from_secs(15))
             .finish()
             .expect("capture must wait for VideoPlayer's first decoded frame and rasterize it");
         assert_eq!((rendered.width(), rendered.height()), (64, 32));
@@ -815,7 +805,7 @@ mod video_capture_tests {
         let expected_detail = url.as_str().to_owned();
 
         let Err(error) =
-            Capture::start(video(url).size(64.0, 32.0), Duration::from_secs(15)).finish()
+            Capture::start_gpu(video(url).size(64.0, 32.0), Duration::from_secs(15)).finish()
         else {
             panic!("a missing Video source must fail the capture");
         };
@@ -842,7 +832,7 @@ mod video_capture_tests {
         let view = VideoPlayer::new(PlaybackSession::new(Playlist::single(url)))
             .show_controls(false)
             .size(64.0, 32.0);
-        let Err(error) = Capture::start(view, Duration::from_secs(15)).finish() else {
+        let Err(error) = Capture::start_gpu(view, Duration::from_secs(15)).finish() else {
             panic!("a missing VideoPlayer source must fail the capture");
         };
         assert!(
@@ -866,7 +856,7 @@ mod video_capture_tests {
         let url: Url = raw_url.parse().expect("stalling URL parses");
 
         let Err(error) =
-            Capture::start(video(url).size(64.0, 32.0), Duration::from_millis(150)).finish()
+            Capture::start_gpu(video(url).size(64.0, 32.0), Duration::from_millis(150)).finish()
         else {
             panic!("a stalled Video source must fail at the content deadline");
         };
@@ -895,7 +885,8 @@ mod video_capture_tests {
         let env: Environment = capture_environment().extending(ledger.clone());
         let shown = Binding::bool(true);
         let watched = shown.clone();
-        let mut runtime = crate::runner::HeadlessRuntime::new_for_tests(
+        let mut runtime = crate::runner::HeadlessRuntime::new_for_tests_on_context(
+            crate::platform::OffscreenGpuContext::for_tests(),
             env,
             move || {
                 let url = url.clone();

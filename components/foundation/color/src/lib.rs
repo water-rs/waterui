@@ -127,7 +127,14 @@ impl Color {
             }
         }
 
-        Self::new(ReactiveColor(source.into_signal().computed()))
+        let signal = source.into_signal();
+        // Constant signals (including theme tokens like `MutedForeground` via `From`)
+        // have no observable state: unwrap directly instead of wrapping in `flatten_signal`,
+        // preserving the inner resolvable's `SignalIdentity` (e.g. AppKit label slots).
+        if signal.identity().is_none() {
+            return signal.snapshot();
+        }
+        Self::new(ReactiveColor(signal.computed()))
     }
 }
 

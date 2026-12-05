@@ -152,27 +152,46 @@ struct MarkdownTwin: View {
         }
     }
 
-    // code.rs: VStack(Leading, 8) of the header row and the highlighted source,
-    // padding 14 on every edge over the SurfaceVariant fill. The highlight
-    // chunks keep the fence's trailing newline, so the rendered text carries a
-    // closing empty line.
+    // code.rs: native rounded surface (cornerRadius 12, Border 0.5pt) with a
+    // Caption bold MutedForeground header + Borderless Caption Accent Copy
+    // button over Body.monospaced() highlighted source and 14pt inner padding.
+    // The highlight chunks keep the fence's trailing newline, so the rendered
+    // text carries a closing empty line.
     private func codeBlock(_ lang: String, _ spans: [(String, CodeSpanColor)]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text(lang).bold().foregroundStyle(.secondary)
+                Text(lang).font(.caption).bold().foregroundStyle(.secondary)
                 Spacer(minLength: 0)
-                Text("Copy").foregroundStyle(.blue)
+                Button("Copy") {}
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .foregroundStyle(Color.accentColor)
             }
             Text(spans.reduce(into: AttributedString()) { result, span in
                 var part = AttributedString(span.0)
                 part.foregroundColor = span.1.color
                 result.append(part)
             })
-            .font(.system(size: 14, design: .monospaced))
+            .font(.body.monospaced())
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(14)
-        .background(codeSurface)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(codeSurface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(codeBorder, lineWidth: 0.5)
+        )
+    }
+
+    private var codeBorder: Color {
+        #if os(iOS)
+            Color(uiColor: .separator)
+        #else
+            Color(nsColor: .separatorColor)
+        #endif
     }
 
     /// The example's inline code: WaterUI's `inline_code_style`

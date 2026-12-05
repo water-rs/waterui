@@ -133,7 +133,8 @@ struct BuildContext {
 
 /// Run the build command.
 pub async fn run(shell: &Shell, args: Args) -> Result<()> {
-    let Some(context) = prepare_build_context(shell, &args).await? else {
+    // `prepare_build_context` crosses clippy's `large_futures` threshold (16 KiB) on Windows.
+    let Some(context) = Box::pin(prepare_build_context(shell, &args)).await? else {
         return Ok(());
     };
     print_build_header(

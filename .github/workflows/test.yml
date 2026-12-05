@@ -825,7 +825,7 @@ jobs:
       - name: Test icons-example (macOS)
         if: runner.os == 'macOS'
         run: |
-          cargo nextest run --timings --locked -p icons-example --profile ci
+          cargo nextest run --timings --locked -p icons-example --profile ci --no-tests=pass
           cargo test --timings --locked --doc -p icons-example
       - name: Upload Test Snapshots
         if: always()

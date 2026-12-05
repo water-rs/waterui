@@ -1586,10 +1586,10 @@ mod platform {
 mod platform {
     #[allow(clippy::wildcard_imports)]
     use super::*;
-    use objc2::ClassType;
     use objc2::runtime::AnyClass;
+    use objc2::{ClassType, extern_class, extern_conformance};
     use objc2_foundation::NSObject;
-    use objc2_ui_kit::{UIView, UIViewController};
+    use objc2_ui_kit::{UIResponder, UIView, UIViewController};
 
     type PipHandler = Rc<dyn Fn(PipEvent)>;
 
@@ -1655,9 +1655,26 @@ mod platform {
         }
     );
 
+    #[link(name = "AVKit", kind = "framework")]
+    unsafe extern "C" {}
+
+    extern_class!(
+        // SAFETY: `AVPlayerViewController` is `AVKit`'s `UIViewController`
+        // subclass on every supported iOS target.
+        #[unsafe(super(UIViewController, UIResponder, NSObject))]
+        #[name = "AVPlayerViewController"]
+        #[thread_kind = MainThreadOnly]
+        #[derive(Debug)]
+        struct AVPlayerViewController;
+    );
+
+    extern_conformance!(
+        // SAFETY: `NSObjectProtocol` asks nothing of the class.
+        unsafe impl NSObjectProtocol for AVPlayerViewController {}
+    );
+
     fn player_view_controller_class() -> &'static AnyClass {
-        AnyClass::get(c"AVPlayerViewController")
-            .expect("AVKit is available on every supported platform")
+        AVPlayerViewController::class()
     }
 
     /// `AVPlayerViewController`-backed controls surface. The controller is
