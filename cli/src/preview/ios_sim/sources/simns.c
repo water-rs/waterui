@@ -335,7 +335,45 @@ static void load_daemon_plist(const char *path) {
 }
 
 static void load_daemons(void) {
+    const char *list = getenv("WATERUI_SIMNS_DAEMONS");
+    if (!list) {
+        list = "com.apple.notifyd";
+    }
+    if (strcmp(list, "none") == 0) {
+        return;
+    }
+
     const char *dirs[2] = { "/System/Library/LaunchDaemons", "/System/Library/LaunchAgents" };
+
+    // Fast path: most launchd plists are named `<label>.plist`; load each
+    // allowlisted label directly instead of parsing hundreds of unrelated plists.
+    int all_found = 1;
+    char *copy = strdup(list);
+    if (copy) {
+        char *saveptr = NULL;
+        for (char *tok = strtok_r(copy, ",", &saveptr); tok; tok = strtok_r(NULL, ",", &saveptr)) {
+            if (!tok[0]) {
+                continue;
+            }
+            int found = 0;
+            for (int i = 0; i < 2 && !found; i++) {
+                char file[2048];
+                snprintf(file, sizeof(file), "%s%s/%s.plist", gRoot, dirs[i], tok);
+                if (access(file, R_OK) == 0) {
+                    load_daemon_plist(file);
+                    found = 1;
+                }
+            }
+            if (!found) {
+                all_found = 0;
+            }
+        }
+        free(copy);
+        if (all_found) {
+            return;
+        }
+    }
+
     for (int i = 0; i < 2; i++) {
         char dir[1024];
         snprintf(dir, sizeof(dir), "%s%s", gRoot, dirs[i]);
@@ -533,8 +571,10 @@ static void stop_daemons(void) {
             alive++;
         }
     }
-    for (int t = 0; alive && t < 20; t++) {
-        usleep(50000);
+    for (int t = 0; alive && t < 500; t++) {
+        if (t > 0) {
+            usleep(1000);
+        }
         alive = 0;
         for (daemon_t *d = gDaemons; d; d = d->next) {
             if (d->pid > 0) {
@@ -689,6 +729,34 @@ static void handle_ctl(mach_msg_header_t *h) {
         case WATERUI_SIMNS_MSG_READY:
             gReady = 1;
             break;
+        case WATERUI_SIMNS_MSG_ADOPT_NS: {
+            waterui_simns_port_msg_t *m = (waterui_simns_port_msg_t *)h;
+            mach_port_t p = m->port.name;
+            if (p) {
+                mach_port_t me = mach_task_self();
+                ns_t *n = calloc(1, sizeof(*n));
+                n->port = p;
+                pthread_mutex_lock(&gLock);
+                n->next = gApps;
+                gApps = n;
+                pthread_mutex_unlock(&gLock);
+                mach_port_move_member(me, p, gSet);
+                mach_port_t prev = MACH_PORT_NULL;
+                mach_port_request_notification(
+                    me,
+                    p,
+                    MACH_NOTIFY_NO_SENDERS,
+                    1,
+                    p,
+                    MACH_MSG_TYPE_MAKE_SEND_ONCE,
+                    &prev
+                );
+                if (prev) {
+                    mach_port_deallocate(me, prev);
+                }
+            }
+            break;
+        }
         case WATERUI_SIMNS_MSG_NEW_NS: {
             mach_port_t me = mach_task_self();
             mach_port_t p = MACH_PORT_NULL;
@@ -814,29 +882,6 @@ int main(int argc, char **argv) {
     mach_port_move_member(me, gReturned, gSet);
     mach_port_allocate(me, MACH_PORT_RIGHT_PORT_SET, &gIdle);
 
-    pthread_t serve_thread;
-    pthread_create(&serve_thread, NULL, serve, NULL);
-    pthread_t idle_thread;
-    pthread_create(&idle_thread, NULL, idle_watch, NULL);
-
-    mach_port_array_t ports = NULL;
-    mach_msg_type_number_t count = 0;
-    if (mach_ports_lookup(me, &ports, &count) == KERN_SUCCESS && count > 0 && ports[0]) {
-        waterui_simns_port_msg_t hello = {0};
-        hello.h.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0) | MACH_MSGH_BITS_COMPLEX;
-        hello.h.msgh_size = sizeof(hello);
-        hello.h.msgh_remote_port = ports[0];
-        hello.h.msgh_id = WATERUI_SIMNS_MSG_HELLO;
-        hello.b.msgh_descriptor_count = 1;
-        hello.port.name = gCtl;
-        hello.port.disposition = MACH_MSG_TYPE_MAKE_SEND;
-        hello.port.type = MACH_MSG_PORT_DESCRIPTOR;
-        mach_msg(&hello.h, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof(hello), 0, 0, 1000, 0);
-        for (int waited = 0; waited < 5000 && !gReady; waited += 10) {
-            usleep(10000);
-        }
-    }
-
     int envc = 0;
     while (environ[envc]) {
         envc++;
@@ -856,6 +901,26 @@ int main(int argc, char **argv) {
     gChildEnv[k++] = "XPC_FLAGS=0x0";
     gRoot = getenv("SIMULATOR_ROOT") ? getenv("SIMULATOR_ROOT") : "";
     load_daemons();
+
+    pthread_t serve_thread;
+    pthread_create(&serve_thread, NULL, serve, NULL);
+    pthread_t idle_thread;
+    pthread_create(&idle_thread, NULL, idle_watch, NULL);
+
+    mach_port_array_t ports = NULL;
+    mach_msg_type_number_t count = 0;
+    if (mach_ports_lookup(me, &ports, &count) == KERN_SUCCESS && count > 0 && ports[0]) {
+        waterui_simns_port_msg_t hello = {0};
+        hello.h.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0) | MACH_MSGH_BITS_COMPLEX;
+        hello.h.msgh_size = sizeof(hello);
+        hello.h.msgh_remote_port = ports[0];
+        hello.h.msgh_id = WATERUI_SIMNS_MSG_HELLO;
+        hello.b.msgh_descriptor_count = 1;
+        hello.port.name = gCtl;
+        hello.port.disposition = MACH_MSG_TYPE_MAKE_SEND;
+        hello.port.type = MACH_MSG_PORT_DESCRIPTOR;
+        mach_msg(&hello.h, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof(hello), 0, 0, 1000, 0);
+    }
 
     signal(SIGTERM, on_term);
     signal(SIGINT, on_term);

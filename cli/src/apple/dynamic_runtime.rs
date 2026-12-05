@@ -153,7 +153,7 @@ pub async fn install_name(path: &Path) -> Result<String> {
     .await
 }
 
-async fn linked_libraries(path: &Path) -> Result<Vec<String>> {
+pub async fn linked_libraries(path: &Path) -> Result<Vec<String>> {
     let path = path.to_path_buf();
     smol::unblock(move || {
         recorded_linked_libraries(&path).wrap_err_with(|| {

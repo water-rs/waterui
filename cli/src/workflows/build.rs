@@ -530,8 +530,9 @@ impl RustDynamicLibraries {
             .find(|name| needed_library_matches(name, "waterui_dylib"))
         {
             Some(name) => {
-                let source = needed_library_source(
+                let source = resolve_needed_waterui_source(
                     name,
+                    reported,
                     &[deps_dir.clone(), lib_dir.clone()],
                     &built.artifact,
                 )?;
@@ -891,6 +892,22 @@ fn is_rust_standard_library(recorded_name: &str) -> bool {
         return false;
     };
     stem.strip_prefix("lib").unwrap_or(stem).starts_with("std-")
+}
+
+/// Prefer Cargo's reported `waterui-dylib` output when its file name already
+/// matches the recorded dependency name so stale `deps/` files left behind by
+/// relocated `build.build-dir` builds cannot shadow the fresh uplift.
+fn resolve_needed_waterui_source(
+    needed_name: &str,
+    reported: PathBuf,
+    search_dirs: &[PathBuf],
+    artifact: &Path,
+) -> eyre::Result<PathBuf> {
+    let file_name = needed_file_name(needed_name);
+    if reported.file_name() == Some(OsStr::new(file_name)) && reported.is_file() {
+        return Ok(reported);
+    }
+    needed_library_source(needed_name, search_dirs, artifact)
 }
 
 /// The build output a recorded needed library name resolves to: the file of
@@ -6083,5 +6100,40 @@ mod tests {
             }
             assert!(directory.path().join("keep.dll").exists());
         });
+    }
+
+    #[test]
+    fn waterui_dylib_resolution_prefers_reported_uplift_over_stale_deps() {
+        let dir = tempdir().expect("tempdir");
+        let profile_dir = dir.path().join("debug");
+        let deps_dir = profile_dir.join("deps");
+        std::fs::create_dir_all(&deps_dir).unwrap();
+        let stale_deps = deps_dir.join("libwaterui_dylib.dylib");
+        let fresh_uplift = profile_dir.join("libwaterui_dylib.dylib");
+        let hashed_deps = deps_dir.join("libwaterui_dylib-abc123.dylib");
+        std::fs::write(&stale_deps, b"stale").unwrap();
+        std::fs::write(&fresh_uplift, b"fresh").unwrap();
+        std::fs::write(&hashed_deps, b"hashed").unwrap();
+        let artifact = profile_dir.join("preview");
+
+        // When LC_LOAD_DYLIB matches Cargo's reported unhashed uplift, do not pick stale deps/.
+        let resolved = super::resolve_needed_waterui_source(
+            "@rpath/libwaterui_dylib.dylib",
+            fresh_uplift.clone(),
+            &[deps_dir.clone(), profile_dir.clone()],
+            &artifact,
+        )
+        .unwrap();
+        assert_eq!(resolved, fresh_uplift);
+
+        // When LC_LOAD_DYLIB names a hashed dylib in deps/, resolve it from deps/.
+        let resolved_hashed = super::resolve_needed_waterui_source(
+            "@rpath/libwaterui_dylib-abc123.dylib",
+            fresh_uplift,
+            &[deps_dir, profile_dir],
+            &artifact,
+        )
+        .unwrap();
+        assert_eq!(resolved_hashed, hashed_deps);
     }
 }

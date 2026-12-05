@@ -50,8 +50,9 @@ pub async fn run_ios_sim_preview(host: &Host, launch: IosSimPreviewLaunch<'_>) -
 
     use crate::utils::command;
 
-    let runtime = runtime::discover_ios_sim_runtime(host).await?;
-    let helpers = cache::ensure_helpers(host, &runtime).await?;
+    let toolchain = runtime::discover_ios_sim_toolchain(host).await?;
+    let helpers = cache::ensure_helpers(host, &toolchain).await?;
+    let runtime = &toolchain.runtime;
 
     let container = Builder::new()
         .prefix("waterui-ios-sim-")
