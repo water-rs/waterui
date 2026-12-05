@@ -1029,6 +1029,10 @@ fn is_strictly_convex_positive(pts: &[Point]) -> bool {
 /// Returns `None` for curves, multiple subpaths, self-intersections, star
 /// polygons, multi-reflex polygons, non-finite coordinates, or more than 8
 /// vertices.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass vertex extraction, convexity validation, and single-reflex notch orientation"
+)]
 fn extract_convex(elements: &[PathEl]) -> Option<([Point; 8], u8, bool)> {
     let mut iter = elements.iter();
     let &PathEl::MoveTo(first) = iter.next()? else {
@@ -1080,18 +1084,20 @@ fn extract_convex(elements: &[PathEl]) -> Option<([Point; 8], u8, bool)> {
     let mut last_pos = 0usize;
     let mut last_neg = 0usize;
     let mut wraps = 0u32;
-    let first_e = pts[1] - pts[0];
-    let mut prev_upper = first_e.y > 0.0 || (first_e.y == 0.0 && first_e.x > 0.0);
+    let mut e1 = pts[1] - pts[0];
+    let mut e1_len2 = e1.hypot2();
+    let mut prev_upper = e1.y > 0.0 || (e1.y == 0.0 && e1.x > 0.0);
     for i in 0..len {
         let a = pts[i];
-        let b_idx = (i + 1) % len;
+        let b_idx = if i + 1 == len { 0 } else { i + 1 };
         let b = pts[b_idx];
-        let c = pts[(i + 2) % len];
+        let c_idx = if b_idx + 1 == len { 0 } else { b_idx + 1 };
+        let c = pts[c_idx];
         area2 += f64::mul_add(b.x, -a.y, a.x * b.y);
-        let e1 = b - a;
         let e2 = c - b;
+        let e2_len2 = e2.hypot2();
         let cross = e1.cross(e2);
-        let scale = e1.hypot2() * e2.hypot2();
+        let scale = e1_len2 * e2_len2;
         if scale <= 1e-18 || cross * cross <= 1e-12 * scale {
             return None;
         }
@@ -1107,6 +1113,8 @@ fn extract_convex(elements: &[PathEl]) -> Option<([Point; 8], u8, bool)> {
             wraps += 1;
             prev_upper = next_upper;
         }
+        e1 = e2;
+        e1_len2 = e2_len2;
     }
     if area2.abs() <= 1e-6 {
         return None;
@@ -1234,7 +1242,10 @@ impl Lowerer<'_> {
                     count,
                     concave_notch,
                     rule: *rule,
-                    paint: resolve(paint, Affine::IDENTITY, self.images)?,
+                    paint: match paint {
+                        Paint::Solid(c) => ResolvedPaint::Solid(c.components),
+                        _ => resolve(paint, Affine::IDENTITY, self.images)?,
+                    },
                 });
                 return Ok(());
             }
@@ -1362,7 +1373,10 @@ impl Lowerer<'_> {
                     start_cap: stroke.start_cap,
                     end_cap: stroke.end_cap,
                     join: stroke.join,
-                    paint: resolve(paint, Affine::IDENTITY, self.images)?,
+                    paint: match paint {
+                        Paint::Solid(c) => ResolvedPaint::Solid(c.components),
+                        _ => resolve(paint, Affine::IDENTITY, self.images)?,
+                    },
                 });
                 return Ok(());
             }
@@ -1522,7 +1536,6 @@ impl Lowerer<'_> {
         shadow: &cherenkov::Shadow,
         ops: &mut Vec<Op>,
     ) -> Result<(), RenderError> {
-        cherenkov::lowering::shadow::check_sigma(shadow.sigma)?;
         cherenkov::lowering::shadow::check_sigma(shadow.sigma)?;
         let boxed = match shape {
             // A line has no fillable silhouette to capture.

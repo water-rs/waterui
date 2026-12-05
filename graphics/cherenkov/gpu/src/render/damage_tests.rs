@@ -24,6 +24,7 @@ fn frame(items: &[(usize, f32)]) -> Frame {
         frame.commands.push(Command {
             instances_end: start + 1,
             revision: 1,
+            bounds: UNSET_BOUNDS,
         });
     }
     frame.passes.push(Pass {
@@ -343,6 +344,7 @@ fn non_overlapping_scattered_changes_stay_within_scissor_budget() {
             scene.commands.push(Command {
                 instances_end: start + 1,
                 revision: 1,
+                bounds: UNSET_BOUNDS,
             });
         }
     }

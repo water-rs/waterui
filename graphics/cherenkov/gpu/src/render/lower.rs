@@ -1006,6 +1006,10 @@ pub struct ContentData {
     pub(crate) retained: cherenkov::lowering::Content<Op, Emission>,
     pub(crate) storage: EmissionStorage,
     pub(crate) range: Option<super::present::ColorRange>,
+    replace_streak: u8,
+    replaced_this_frame: bool,
+    transform_streak: u8,
+    last_transform: Option<Affine>,
 }
 
 impl ContentData {
@@ -1014,12 +1018,17 @@ impl ContentData {
             retained: cherenkov::lowering::Content::new(list),
             storage: EmissionStorage::default(),
             range: None,
+            replace_streak: 0,
+            replaced_this_frame: true,
+            transform_streak: 0,
+            last_transform: None,
         }
     }
 
     pub fn replace(&mut self, list: cherenkov::Picture) -> cherenkov::Picture {
         let (previous, changed) = self.retained.replace(list);
         if changed {
+            self.replaced_this_frame = true;
             self.reset_storage();
         }
         previous
@@ -1081,6 +1090,10 @@ impl ContentData {
             retained: cherenkov::lowering::Content::picture(list),
             storage: EmissionStorage::default(),
             range: None,
+            replace_streak: 0,
+            replaced_this_frame: false,
+            transform_streak: 0,
+            last_transform: None,
         }
     }
 
@@ -2274,6 +2287,9 @@ pub(super) struct AnchorScratch {
     /// Glyph keys admitted during the current lowering, before atlas commit,
     /// so repeated misses within the same frame reuse one pending raster.
     pending_glyphs: FxHashMap<glyph::GlyphKey, u32>,
+    /// Reusable device-space segment buffer for long analytic polylines so
+    /// validation and emission run in a single transform/sqrt pass.
+    polyline_segs: Vec<PolylineSeg>,
     /// Reusable per-worker scratch, texel staging and output slots for parallel
     /// CPU path emission in [`prepare_geometry_batch`].
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
@@ -2288,6 +2304,7 @@ impl AnchorScratch {
         self.links.clear();
         self.hidden.clear();
         self.pending_glyphs.clear();
+        self.polyline_segs.clear();
     }
 
     /// Collects `groups`' anchor layers into the scratch `clear` emptied.
@@ -2311,7 +2328,8 @@ impl AnchorScratch {
             + self.pos.capacity() * size_of::<(LayerId, (Option<LayerId>, usize))>()
             + self.members.capacity() * size_of::<(u64, Option<LayerId>, usize)>()
             + self.links.capacity() * size_of::<(LayerId, u64)>()
-            + self.pending_glyphs.capacity() * size_of::<(glyph::GlyphKey, u32)>()) as u64
+            + self.pending_glyphs.capacity() * size_of::<(glyph::GlyphKey, u32)>()
+            + self.polyline_segs.capacity() * size_of::<PolylineSeg>()) as u64
             + self.hidden.heap_bytes()
             + emit_worker_bytes
     }
@@ -2570,6 +2588,13 @@ pub struct Lowering<'a> {
     /// Conservative cumulative GPU coverage arena bytes queued once more than
     /// one GPU draw is active (water-rs/waterui#5450).
     gpu_arena_bytes: u64,
+    /// Optional precomputed unclipped device-space bounds for the leaf
+    /// currently being realized, forwarded to [`super::damage::Command`].
+    command_bounds: [f32; 4],
+    /// Whether the currently lowered layer has been replaced or re-transformed
+    /// for several consecutive frames, so pure analytic solid leaves skip
+    /// writing throwaway entries into `EmissionStorage`.
+    layer_volatile: bool,
     pub(crate) coverage_route: path::CoverageRoute,
 }
 
@@ -2636,6 +2661,8 @@ impl<'a> Lowering<'a> {
             compute,
             gpu_draws: 0,
             gpu_arena_bytes: 0,
+            command_bounds: super::damage::UNSET_BOUNDS,
+            layer_volatile: false,
             coverage_route: path::CoverageRoute::Automatic,
         }
     }
@@ -5727,17 +5754,34 @@ impl<'a> Lowering<'a> {
             return Ok(());
         }
         if let Some(content) = caches.get_mut(&id) {
+            if std::mem::take(&mut content.replaced_this_frame) {
+                content.replace_streak = content.replace_streak.saturating_add(1);
+            } else {
+                content.replace_streak = 0;
+            }
+            if content.last_transform == Some(self.transform) {
+                content.transform_streak = 0;
+            } else {
+                if content.last_transform.is_some() {
+                    content.transform_streak = content.transform_streak.saturating_add(1);
+                }
+                content.last_transform = Some(self.transform);
+            }
+            let saved_volatile = self.layer_volatile;
+            self.layer_volatile = content.replace_streak >= 3 || content.transform_streak >= 3;
             let (ops, emissions, source) = content.retained.prepared_source();
             content.storage.retain_gpu_paths(ops);
             content.storage.compact(emissions);
-            let changed = self.ops(
+            let result = self.ops(
                 source,
                 ops,
                 emissions,
                 &mut content.storage,
                 (id, 0..ops.len()),
                 glyphs,
-            )?;
+            );
+            self.layer_volatile = saved_volatile;
+            let changed = result?;
             content.storage.geometry.reconcile(emissions, changed);
             self.layers_composed += u32::from(changed);
         }
@@ -6531,6 +6575,10 @@ impl<'a> Lowering<'a> {
     /// under a clip the range is rolled back and the retained copy is
     /// composed under it like a hit, because draw ranges segment on the
     /// clipped instances' shader variant.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "retains, culls, clips, and records precomputed bounds for one leaf command"
+    )]
     fn leaf(
         &mut self,
         indexed: (usize, &Op),
@@ -6577,6 +6625,7 @@ impl<'a> Lowering<'a> {
                     self.frame.commands.push(super::damage::Command {
                         instances_end: self.frame.instances.len(),
                         revision: self.frame.revision,
+                        bounds: super::damage::UNSET_BOUNDS,
                     });
                     return Ok(false);
                 }
@@ -6606,10 +6655,12 @@ impl<'a> Lowering<'a> {
                     self.frame.commands.push(super::damage::Command {
                         instances_end: self.frame.instances.len(),
                         revision: self.frame.revision,
+                        bounds: super::damage::UNSET_BOUNDS,
                     });
                     return Ok(false);
                 }
             }
+            self.command_bounds = super::damage::UNSET_BOUNDS;
             self.realize_leaf(indexed, cover, cache, storage, glyphs, source)?;
             (true, self.frame.revision)
         } else {
@@ -6624,6 +6675,7 @@ impl<'a> Lowering<'a> {
                 self.frame.commands.push(super::damage::Command {
                     instances_end: self.frame.instances.len(),
                     revision: self.frame.revision,
+                    bounds: super::damage::UNSET_BOUNDS,
                 });
                 return Ok(false);
             }
@@ -6634,6 +6686,7 @@ impl<'a> Lowering<'a> {
             // GPU leaves retain like CPU leaves (water-rs/waterui#3081): the
             // anchor instance and its coverage draw record live on the
             // emission; the coverage entry itself survives by placement key.
+            self.command_bounds = super::damage::UNSET_BOUNDS;
             if needs_clip {
                 self.realize_clipped_leaf(indexed, cover, cache, storage, glyphs, source)?;
             } else {
@@ -6649,9 +6702,15 @@ impl<'a> Lowering<'a> {
             }
             (true, self.frame.revision)
         };
+        let bounds = if hit || replaced {
+            super::damage::UNSET_BOUNDS
+        } else {
+            self.command_bounds
+        };
         self.frame.commands.push(super::damage::Command {
             instances_end: self.frame.instances.len(),
             revision,
+            bounds,
         });
         Ok(changed)
     }
@@ -6878,8 +6937,11 @@ impl<'a> Lowering<'a> {
         let first_patch = self.cell_patches.len();
         let first_pending = self.pending.len();
         let clip = self.clip;
+        let saved_volatile = self.layer_volatile;
+        self.layer_volatile = false;
         self.set_clip(None);
         let result = self.realize_leaf(indexed, cover, cache, storage, glyphs, source);
+        self.layer_volatile = saved_volatile;
         self.set_clip(clip);
         result?;
         self.frame.restore(snapshot);
@@ -6948,12 +7010,31 @@ impl<'a> Lowering<'a> {
         };
         self.transform = transform;
         let geometry = realized?;
+        let emitted = &self.frame.instances[first_instance..];
+        let pure_analytic = matches!(
+            op,
+            Op::Shaped { .. } | Op::Shadow { .. } | Op::Convex { .. }
+        ) || (emitted_path && first_pending == self.pending.len())
+            || (matches!(op, Op::Polyline { .. })
+                && emitted
+                    .first()
+                    .is_none_or(|inst| matches!(inst.meta[0], KIND_CONVEX | KIND_POLYLINE)));
+        if self.layer_volatile
+            && pure_analytic
+            && geometry.is_none()
+            && first_epatch == self.emission_patches.len()
+            && first_pending == self.pending.len()
+            && first_stop == self.frame.stops.len()
+            && self.frame.open.as_ref().is_none_or(|o| o.image.is_none())
+        {
+            cache.data = None;
+            return Ok(());
+        }
         let stop_base = u32::try_from(first_stop).expect("stop count fits u32");
         let instance_base = u32::try_from(first_instance).expect("instance count fits u32");
         let retained_instance = storage.instances.len();
         let retained_full = storage.full_instances.len();
         let retained_stop = storage.stops.len();
-        let emitted = &self.frame.instances[first_instance..];
         let heterogeneous =
             emitted.len() > 1 && emitted.iter().any(|inst| inst.meta[0] == KIND_CONVEX);
         let template = if emitted.is_empty() {
@@ -7390,12 +7471,19 @@ impl<'a> Lowering<'a> {
                 let margin = sigma_eff.mul_add(3.0, 1.0) + self.margin(self.transform * *ambient);
                 let b = bounds.inflate(margin, margin);
                 let to_device = self.transform * *local;
+                let device_b = Self::device_bbox_fast(to_device, b);
                 if self.is_surface_pass()
-                    && Self::device_bbox_fast(to_device, b)
-                        .intersect(self.visible_rect())
-                        .is_zero_area()
+                    && device_b.intersect(self.visible_rect()).is_zero_area()
                 {
                     return Ok(None);
+                }
+                if self.clip.is_none() {
+                    self.command_bounds = [
+                        f32_f64(device_b.x0),
+                        f32_f64(device_b.y0),
+                        f32_f64(device_b.x1),
+                        f32_f64(device_b.y1),
+                    ];
                 }
                 let mut inst = Self::base(KIND_SHADOW, affine(to_device), self.clip);
                 inst.bounds = [f32_f64(b.x0), f32_f64(b.y0), f32_f64(b.x1), f32_f64(b.y1)];
@@ -7515,6 +7603,7 @@ impl<'a> Lowering<'a> {
     /// is forced for differential route testing.
     #[expect(
         clippy::too_many_arguments,
+        clippy::too_many_lines,
         reason = "mirrors the unpacked Op::Convex fields without allocating"
     )]
     fn emit_convex(
@@ -7594,6 +7683,9 @@ impl<'a> Lowering<'a> {
         }
         let mut inst = Self::base(KIND_CONVEX, affine(raster), self.clip);
         inst.bounds = [f32_f64(x0), f32_f64(y0), f32_f64(x1), f32_f64(y1)];
+        if self.clip.is_none() {
+            self.command_bounds = inst.bounds;
+        }
         pack_device_vertices(&mut inst, &dev[..n]);
         inst.uv[0] = f32::from(count);
         let paint_data = if let ResolvedPaint::Shader(shader) = paint {
@@ -7618,8 +7710,11 @@ impl<'a> Lowering<'a> {
             clippy::float_cmp,
             reason = "exact unit-opacity test avoids libm fmaf on non-FMA targets"
         )]
-        let opaque_solid =
-            !concave_notch && paint_data.kind == PAINT_SOLID && inst.color[3] * inst.params[1] == 1.0;
+        let opaque_solid = !concave_notch
+            && paint_data.kind == PAINT_SOLID
+            && inst.color[3] * inst.params[1] == 1.0
+            && (max_x - min_x) >= 2.0
+            && (max_y - min_y) >= 2.0;
         let outer_n = if concave_notch { n - 1 } else { n };
         let (inset_ok, outset_ok) = convex_hull_flags(&dev[..outer_n], opaque_solid);
         let flags: u16 =
@@ -7703,9 +7798,11 @@ impl<'a> Lowering<'a> {
         let mut min_y = first_dp.y;
         let mut max_x = first_dp.x;
         let mut max_y = first_dp.y;
-        let mut num_segs = 0usize;
         let mut closed = false;
-        let mut last_endpoints = None;
+        self.anchor_scratch.polyline_segs.clear();
+        self.anchor_scratch
+            .polyline_segs
+            .reserve(elements.len().saturating_sub(1));
         for &el in &elements[1..] {
             if closed {
                 return false;
@@ -7724,9 +7821,15 @@ impl<'a> Lowering<'a> {
                     if len2 <= 1e-8 {
                         continue;
                     }
-                    last_endpoints = Some((prev_dp, dp));
+                    let len = len2.sqrt();
+                    let inv_len = len.recip();
+                    self.anchor_scratch.polyline_segs.push(PolylineSeg {
+                        a: prev_dp,
+                        b: dp,
+                        t: Vec2::new(ab.x * inv_len, ab.y * inv_len),
+                        len,
+                    });
                     prev_dp = dp;
-                    num_segs += 1;
                     min_x = min_x.min(dp.x);
                     min_y = min_y.min(dp.y);
                     max_x = max_x.max(dp.x);
@@ -7738,8 +7841,6 @@ impl<'a> Lowering<'a> {
                 PathEl::MoveTo(_) | PathEl::QuadTo(..) | PathEl::CurveTo(..) => return false,
             }
         }
-        let mut close_target = None;
-        let mut last_seg = None;
         if closed {
             let ab = first_dp - prev_dp;
             let len2 = ab.hypot2();
@@ -7747,27 +7848,22 @@ impl<'a> Lowering<'a> {
                 return false;
             }
             if len2 > 1e-8 {
-                last_endpoints = Some((prev_dp, first_dp));
-                close_target = Some(first_dp);
-                num_segs += 1;
-            }
-            if num_segs < 3 {
-                return false;
-            }
-            if let Some((a, b)) = last_endpoints {
-                let d = b - a;
-                let len = d.hypot();
+                let len = len2.sqrt();
                 let inv_len = len.recip();
-                last_seg = Some(PolylineSeg {
-                    a,
-                    b,
-                    t: Vec2::new(d.x * inv_len, d.y * inv_len),
+                self.anchor_scratch.polyline_segs.push(PolylineSeg {
+                    a: prev_dp,
+                    b: first_dp,
+                    t: Vec2::new(ab.x * inv_len, ab.y * inv_len),
                     len,
                 });
             }
-        } else if num_segs == 0 {
+            if self.anchor_scratch.polyline_segs.len() < 3 {
+                return false;
+            }
+        } else if self.anchor_scratch.polyline_segs.is_empty() {
             return false;
         }
+        let num_segs = self.anchor_scratch.polyline_segs.len();
         let cull_pad = dev_hw
             * if matches!(stroke.join, kurbo::Join::Miter) {
                 stroke.miter_limit.max(std::f64::consts::SQRT_2)
@@ -7783,39 +7879,44 @@ impl<'a> Lowering<'a> {
         let y0 = (min_y - cull_pad - 1.5).floor();
         let x1 = (max_x + cull_pad + 1.5).ceil();
         let y1 = (max_y + cull_pad + 1.5).ceil();
-        if self.is_surface_pass()
-            && Rect::new(x0, y0, x1, y1)
-                .intersect(self.visible_rect())
-                .is_zero_area()
-        {
-            return true;
+        let mut cull_rect = None;
+        if self.is_surface_pass() {
+            let vis = self.visible_rect();
+            if Rect::new(x0, y0, x1, y1).intersect(vis).is_zero_area() {
+                return true;
+            }
+            if x0 < vis.x0 || y0 < vis.y0 || x1 > vis.x1 || y1 > vis.y1 {
+                cull_rect = Some(vis.inflate(cull_pad + 1.5, cull_pad + 1.5));
+            }
         }
         // Keep well within MAX_PASS_INSTANCES (worst case: 1 segment + 1 join +
         // 2 bisector quads per segment + 2 standalone round caps).
         if self.frame.instances.len() + num_segs * 4 + 2 > MAX_PASS_INSTANCES {
             return false;
         }
+        if self.clip.is_none() {
+            self.command_bounds = [f32_f64(x0), f32_f64(y0), f32_f64(x1), f32_f64(y1)];
+        }
         let mut convex_tpl = Self::base(KIND_CONVEX, affine(raster), self.clip);
         convex_tpl.color = *color;
         convex_tpl.meta[1] = PAINT_SOLID;
-        let segs = PathPolylineSegs {
-            rest: &elements[1..],
-            raster,
-            prev: first_dp,
-            close_target,
-        };
-        self.emit_opaque_convex_polyline_stream(
-            segs,
+        let segs = std::mem::take(&mut self.anchor_scratch.polyline_segs);
+        let last_seg = closed.then(|| segs[segs.len() - 1]);
+        let ok = self.emit_opaque_convex_polyline_stream(
+            segs.iter().copied(),
             num_segs,
             closed,
-            closed.then(|| last_seg.expect("closed polyline has at least 3 segments")),
+            last_seg,
             dev_hw,
             stroke.miter_limit,
             stroke.start_cap,
             stroke.end_cap,
             stroke.join,
             &convex_tpl,
-        )
+            cull_rect,
+        );
+        self.anchor_scratch.polyline_segs = segs;
+        ok
     }
 
     /// Decomposes an opaque solid `SrcOver` undashed polyline into disjoint
@@ -7864,6 +7965,7 @@ impl<'a> Lowering<'a> {
             end_cap,
             join,
             template,
+            None,
         )
     }
 
@@ -7887,6 +7989,7 @@ impl<'a> Lowering<'a> {
         end_cap: kurbo::Cap,
         join: kurbo::Join,
         template: &Instance,
+        cull_rect: Option<Rect>,
     ) -> bool {
         if matches!(join, kurbo::Join::Round) && dev_hw < 0.5 {
             return false;
@@ -7906,44 +8009,53 @@ impl<'a> Lowering<'a> {
         let check_seg_inset = dev_hw >= 1.5;
         let check_join_inset = dev_hw >= 2.0;
         let ml2 = miter_limit * miter_limit;
-
-        let emit_oriented_quad = |instances: &mut Vec<Instance>, verts: [Point; 4], mask: u8| {
-            let edge = verts[1] - verts[0];
-            let len = edge.hypot();
-            if len <= 1e-6 {
-                return;
-            }
-            let tan = edge * len.recip();
-            let nor = Vec2::new(-tan.y, tan.x);
-            let mut u_lo = 0.0_f64;
-            let mut u_hi = len;
-            let mut v_lo = 0.0_f64;
-            let mut v_hi = 0.0_f64;
-            for &pt in &verts[1..] {
-                let delta = pt - verts[0];
-                let proj_u = delta.dot(tan);
-                let proj_v = delta.dot(nor);
-                u_lo = u_lo.min(proj_u);
-                u_hi = u_hi.max(proj_u);
-                v_lo = v_lo.min(proj_v);
-                v_hi = v_hi.max(proj_v);
-            }
-            let mut inst = *template;
-            pack_device_vertices(&mut inst, &verts);
-            inst.bounds = [
-                f32_f64(u_lo - 1.5),
-                f32_f64(v_lo - 1.5),
-                f32_f64(u_hi + 1.5),
-                f32_f64(v_hi + 1.5),
-            ];
-            let inset_ok = check_seg_inset && convex_hull_flags(&verts, true).0;
-            let flags: u16 = u16::from(inset_ok) | (u16::from(mask) << 1) | 512;
-            inst.uv[0] = 4.0;
-            inst.uv[1] = f32::from(flags);
-            instances.push(inst);
+        let seg_outside = |s: PolylineSeg| -> bool {
+            cull_rect.is_some_and(|r| {
+                (s.a.x < r.x0 && s.b.x < r.x0)
+                    || (s.a.x > r.x1 && s.b.x > r.x1)
+                    || (s.a.y < r.y0 && s.b.y < r.y0)
+                    || (s.a.y > r.y1 && s.b.y > r.y1)
+            })
         };
 
+        let emit_oriented_quad =
+            |instances: &mut Vec<Instance>, inst: &mut Instance, verts: [Point; 4], mask: u8| {
+                let edge = verts[1] - verts[0];
+                let len = edge.hypot();
+                if len <= 1e-6 {
+                    return;
+                }
+                let tan = edge * len.recip();
+                let nor = Vec2::new(-tan.y, tan.x);
+                let mut u_lo = 0.0_f64;
+                let mut u_hi = len;
+                let mut v_lo = 0.0_f64;
+                let mut v_hi = 0.0_f64;
+                for &pt in &verts[1..] {
+                    let delta = pt - verts[0];
+                    let proj_u = delta.dot(tan);
+                    let proj_v = delta.dot(nor);
+                    u_lo = u_lo.min(proj_u);
+                    u_hi = u_hi.max(proj_u);
+                    v_lo = v_lo.min(proj_v);
+                    v_hi = v_hi.max(proj_v);
+                }
+                pack_device_quad(inst, &verts);
+                inst.bounds = [
+                    f32_f64(u_lo - 1.5),
+                    f32_f64(v_lo - 1.5),
+                    f32_f64(u_hi + 1.5),
+                    f32_f64(v_hi + 1.5),
+                ];
+                let inset_ok = check_seg_inset && len > 2.0 && convex_hull_flags(&verts, true).0;
+                let flags: u16 = u16::from(inset_ok) | (u16::from(mask) << 1) | 512;
+                inst.uv[0] = 4.0;
+                inst.uv[1] = f32::from(flags);
+                instances.push(*inst);
+            };
+
         let emit_join = |instances: &mut Vec<Instance>,
+                         inst: &mut Instance,
                          prev: PolylineSeg,
                          prev_is_open_start: bool,
                          cur: PolylineSeg,
@@ -8023,17 +8135,13 @@ impl<'a> Lowering<'a> {
                         (1 << 1) | (1 << 2) | (u8::from(j_cut_hard) << 3),
                     )
                 };
-                emit_oriented_quad(instances, v_prev, m_prev);
-                emit_oriented_quad(instances, v_j, m_j);
+                emit_oriented_quad(instances, inst, v_prev, m_prev);
+                emit_oriented_quad(instances, inst, v_j, m_j);
                 if foldback && matches!(join, kurbo::Join::Round) {
                     let c = cur.a;
                     let pad = dev_hw + 1.5;
-                    let mut inst = *template;
                     let (first_b, second_b) = if left_turn { (b1, b0) } else { (b0, b1) };
-                    pack_device_vertices(
-                        &mut inst,
-                        &[c, Point::new(dev_hw, 0.0), first_b, second_b],
-                    );
+                    pack_device_quad(inst, &[c, Point::new(dev_hw, 0.0), first_b, second_b]);
                     inst.bounds = [
                         f32_f64((c.x - pad).floor()),
                         f32_f64((c.y - pad).floor()),
@@ -8042,7 +8150,7 @@ impl<'a> Lowering<'a> {
                     ];
                     inst.uv[0] = 1.0;
                     inst.uv[1] = 0.0;
-                    instances.push(inst);
+                    instances.push(*inst);
                     return;
                 }
             }
@@ -8069,11 +8177,10 @@ impl<'a> Lowering<'a> {
                     }
                 },
             );
-            let mut inst = *template;
             if matches!(join, kurbo::Join::Round) {
                 let (first_b, second_b) = if left_turn { (b0, b1) } else { (b1, b0) };
                 let verts = [cur.a, Point::new(dev_hw, 0.0), inner, first_b, second_b];
-                pack_device_vertices(&mut inst, &verts);
+                pack_device_vertices(inst, &verts);
                 let pad = dev_hw + 1.5;
                 let x0 = (cur.a.x - pad).min(inner.x - 1.5).floor();
                 let y0 = (cur.a.y - pad).min(inner.y - 1.5).floor();
@@ -8082,46 +8189,68 @@ impl<'a> Lowering<'a> {
                 inst.bounds = [f32_f64(x0), f32_f64(y0), f32_f64(x1), f32_f64(y1)];
                 inst.uv[0] = 2.0;
                 inst.uv[1] = 0.0;
-            } else if foldback || matches!(join, kurbo::Join::Bevel) || 2.0 > ml2 * (1.0 + cos_a) {
-                let (verts_buf, count, mask): ([Point; 5], u8, u16) =
-                    if let Some((js, b0s, b1s)) = bisect_shift {
-                        let v = if left_turn {
-                            [js, b0s, b0, b1, b1s]
-                        } else {
-                            [js, b1s, b1, b0, b0s]
-                        };
-                        (v, 5, (1 << 0) | (1 << 4))
+                instances.push(*inst);
+                inst.inner = template.inner;
+                return;
+            }
+            if foldback || matches!(join, kurbo::Join::Bevel) || 2.0 > ml2 * (1.0 + cos_a) {
+                if let Some((js, b0s, b1s)) = bisect_shift {
+                    let verts = if left_turn {
+                        [js, b0s, b0, b1, b1s]
                     } else {
-                        let v = if left_turn {
-                            [inner, b0, b1, Point::ZERO, Point::ZERO]
-                        } else {
-                            [inner, b1, b0, Point::ZERO, Point::ZERO]
-                        };
-                        (v, 3, (1 << 0) | (1 << 2))
+                        [js, b1s, b1, b0, b0s]
                     };
-                let verts = &verts_buf[..usize::from(count)];
-                pack_device_vertices(&mut inst, verts);
-                let (mut x0, mut y0, mut x1, mut y1) = (
-                    f64::INFINITY,
-                    f64::INFINITY,
-                    f64::NEG_INFINITY,
-                    f64::NEG_INFINITY,
-                );
-                for &p in verts {
-                    x0 = x0.min(p.x);
-                    y0 = y0.min(p.y);
-                    x1 = x1.max(p.x);
-                    y1 = y1.max(p.y);
+                    pack_device_vertices(inst, &verts);
+                    let (mut x0, mut y0, mut x1, mut y1) = (
+                        verts[0].x, verts[0].y, verts[0].x, verts[0].y,
+                    );
+                    for &p in &verts[1..] {
+                        x0 = x0.min(p.x);
+                        y0 = y0.min(p.y);
+                        x1 = x1.max(p.x);
+                        y1 = y1.max(p.y);
+                    }
+                    inst.bounds = [
+                        f32_f64((x0 - 1.5).floor()),
+                        f32_f64((y0 - 1.5).floor()),
+                        f32_f64((x1 + 1.5).ceil()),
+                        f32_f64((y1 + 1.5).ceil()),
+                    ];
+                    let inset_ok = !foldback
+                        && check_join_inset
+                        && (b1 - b0).hypot2() > 4.0
+                        && convex_hull_flags(&verts, true).0;
+                    let mask: u16 = (1 << 0) | (1 << 4);
+                    inst.uv[0] = 5.0;
+                    inst.uv[1] = f32::from(u16::from(inset_ok) | (mask << 1));
+                    instances.push(*inst);
+                    inst.inner = template.inner;
+                } else {
+                    let verts = if left_turn {
+                        [inner, b0, b1]
+                    } else {
+                        [inner, b1, b0]
+                    };
+                    pack_device_tri(inst, &verts);
+                    let x0 = verts[0].x.min(verts[1].x).min(verts[2].x);
+                    let y0 = verts[0].y.min(verts[1].y).min(verts[2].y);
+                    let x1 = verts[0].x.max(verts[1].x).max(verts[2].x);
+                    let y1 = verts[0].y.max(verts[1].y).max(verts[2].y);
+                    inst.bounds = [
+                        f32_f64((x0 - 1.5).floor()),
+                        f32_f64((y0 - 1.5).floor()),
+                        f32_f64((x1 + 1.5).ceil()),
+                        f32_f64((y1 + 1.5).ceil()),
+                    ];
+                    let inset_ok = !foldback
+                        && check_join_inset
+                        && (b1 - b0).hypot2() > 4.0
+                        && convex_hull_flags(&verts, true).0;
+                    let mask: u16 = (1 << 0) | (1 << 2);
+                    inst.uv[0] = 3.0;
+                    inst.uv[1] = f32::from(u16::from(inset_ok) | (mask << 1));
+                    instances.push(*inst);
                 }
-                inst.bounds = [
-                    f32_f64((x0 - 1.5).floor()),
-                    f32_f64((y0 - 1.5).floor()),
-                    f32_f64((x1 + 1.5).ceil()),
-                    f32_f64((y1 + 1.5).ceil()),
-                ];
-                let inset_ok = !foldback && check_join_inset && convex_hull_flags(verts, true).0;
-                inst.uv[0] = f32::from(count);
-                inst.uv[1] = f32::from(u16::from(inset_ok) | (mask << 1));
             } else {
                 let miter = cur.a + (o0 + o1) * inv;
                 let (verts, mask): ([Point; 4], u16) = if let Some((js, b0s, b1s)) = bisect_shift {
@@ -8143,30 +8272,24 @@ impl<'a> Lowering<'a> {
                     };
                     (v, (1 << 0) | (1 << 3))
                 };
-                pack_device_vertices(&mut inst, &verts);
-                let (mut x0, mut y0, mut x1, mut y1) = (
-                    f64::INFINITY,
-                    f64::INFINITY,
-                    f64::NEG_INFINITY,
-                    f64::NEG_INFINITY,
-                );
-                for &p in &verts {
-                    x0 = x0.min(p.x);
-                    y0 = y0.min(p.y);
-                    x1 = x1.max(p.x);
-                    y1 = y1.max(p.y);
-                }
+                pack_device_quad(inst, &verts);
+                let x0 = verts[0].x.min(verts[1].x).min(verts[2].x).min(verts[3].x);
+                let y0 = verts[0].y.min(verts[1].y).min(verts[2].y).min(verts[3].y);
+                let x1 = verts[0].x.max(verts[1].x).max(verts[2].x).max(verts[3].x);
+                let y1 = verts[0].y.max(verts[1].y).max(verts[2].y).max(verts[3].y);
                 inst.bounds = [
                     f32_f64((x0 - 1.5).floor()),
                     f32_f64((y0 - 1.5).floor()),
                     f32_f64((x1 + 1.5).ceil()),
                     f32_f64((y1 + 1.5).ceil()),
                 ];
-                let inset_ok = check_join_inset && convex_hull_flags(&verts, true).0;
+                let inset_ok = check_join_inset
+                    && (b1 - b0).hypot2() > 4.0
+                    && convex_hull_flags(&verts, true).0;
                 inst.uv[0] = 4.0;
                 inst.uv[1] = f32::from(u16::from(inset_ok) | (mask << 1));
+                instances.push(*inst);
             }
-            instances.push(inst);
         };
 
         let can_fuse_miter = matches!(join, kurbo::Join::Miter);
@@ -8179,13 +8302,18 @@ impl<'a> Lowering<'a> {
             .map(|p| classify_polyline_join(p, false, cur_seg, false, dev_hw, can_fuse_miter, ml2));
         let mut start_join = first_join;
         let mut last_seg = cur_seg;
+        let mut work_inst = *template;
 
         for k in 0..num_segs {
             let is_open_start = !closed && k == 0;
             let is_open_end = !closed && k + 1 == num_segs;
-            if let (Some(prev), Some(sj)) = (prev_seg, start_join) {
+            let cur_offscreen = seg_outside(cur_seg);
+            if let (Some(prev), Some(sj)) = (prev_seg, start_join)
+                && (!cur_offscreen || !seg_outside(prev))
+            {
                 emit_join(
                     &mut self.frame.instances,
+                    &mut work_inst,
                     prev,
                     !closed && k == 1,
                     cur_seg,
@@ -8209,191 +8337,208 @@ impl<'a> Lowering<'a> {
                 })
             };
 
-            let mut u_minus_lo = if is_open_start && matches!(start_cap, kurbo::Cap::Square) {
-                -dev_hw
-            } else {
-                0.0
-            };
-            let mut u_plus_lo = u_minus_lo;
-            let mut u_minus_hi = cur_seg.len
-                + if is_open_end && matches!(end_cap, kurbo::Cap::Square) {
-                    dev_hw
+            if !cur_offscreen {
+                let mut u_minus_lo = if is_open_start && matches!(start_cap, kurbo::Cap::Square) {
+                    -dev_hw
                 } else {
                     0.0
                 };
-            let mut u_plus_hi = u_minus_hi;
-            let mut hard_mask = 0_u8;
-            if is_open_start && matches!(start_cap, kurbo::Cap::Round) {
-                hard_mask |= 1 << 3;
-            }
-            if is_open_end && matches!(end_cap, kurbo::Cap::Round) {
-                hard_mask |= 1 << 1;
-            }
-            let mut start_bisected = false;
-            let mut end_bisected = false;
-            match start_join {
-                Some(PolylineJoin::Collinear | PolylineJoin::FusedMiter { .. }) => {
-                    hard_mask |= 1 << 3;
-                }
-                Some(PolylineJoin::Retract {
-                    left_turn, d_in, ..
-                }) => {
-                    hard_mask |= 1 << 3;
-                    if left_turn {
-                        u_plus_lo += d_in;
+                let mut u_plus_lo = u_minus_lo;
+                let mut u_minus_hi = cur_seg.len
+                    + if is_open_end && matches!(end_cap, kurbo::Cap::Square) {
+                        dev_hw
                     } else {
-                        u_minus_lo += d_in;
-                    }
-                }
-                Some(PolylineJoin::Bisect { u_cut, .. }) => {
+                        0.0
+                    };
+                let mut u_plus_hi = u_minus_hi;
+                let mut hard_mask = 0_u8;
+                if is_open_start && matches!(start_cap, kurbo::Cap::Round) {
                     hard_mask |= 1 << 3;
-                    u_minus_lo = u_cut;
-                    u_plus_lo = u_cut;
-                    start_bisected = true;
                 }
-                None => {}
-            }
-            match end_join {
-                Some(PolylineJoin::Collinear | PolylineJoin::FusedMiter { .. }) => {
+                if is_open_end && matches!(end_cap, kurbo::Cap::Round) {
                     hard_mask |= 1 << 1;
                 }
-                Some(PolylineJoin::Retract {
-                    left_turn, d_in, ..
-                }) => {
-                    hard_mask |= 1 << 1;
-                    if left_turn {
-                        u_plus_hi -= d_in;
-                    } else {
-                        u_minus_hi -= d_in;
+                let mut start_bisected = false;
+                let mut end_bisected = false;
+                match start_join {
+                    Some(PolylineJoin::Collinear | PolylineJoin::FusedMiter { .. }) => {
+                        hard_mask |= 1 << 3;
                     }
+                    Some(PolylineJoin::Retract {
+                        left_turn, d_in, ..
+                    }) => {
+                        hard_mask |= 1 << 3;
+                        if left_turn {
+                            u_plus_lo += d_in;
+                        } else {
+                            u_minus_lo += d_in;
+                        }
+                    }
+                    Some(PolylineJoin::Bisect { u_cut, .. }) => {
+                        hard_mask |= 1 << 3;
+                        u_minus_lo = u_cut;
+                        u_plus_lo = u_cut;
+                        start_bisected = true;
+                    }
+                    None => {}
                 }
-                Some(PolylineJoin::Bisect { u_cut, .. }) => {
-                    hard_mask |= 1 << 1;
-                    u_minus_hi = cur_seg.len - u_cut;
-                    u_plus_hi = cur_seg.len - u_cut;
-                    end_bisected = true;
+                match end_join {
+                    Some(PolylineJoin::Collinear | PolylineJoin::FusedMiter { .. }) => {
+                        hard_mask |= 1 << 1;
+                    }
+                    Some(PolylineJoin::Retract {
+                        left_turn, d_in, ..
+                    }) => {
+                        hard_mask |= 1 << 1;
+                        if left_turn {
+                            u_plus_hi -= d_in;
+                        } else {
+                            u_minus_hi -= d_in;
+                        }
+                    }
+                    Some(PolylineJoin::Bisect { u_cut, .. }) => {
+                        hard_mask |= 1 << 1;
+                        u_minus_hi = cur_seg.len - u_cut;
+                        u_plus_hi = cur_seg.len - u_cut;
+                        end_bisected = true;
+                    }
+                    None => {}
                 }
-                None => {}
-            }
 
-            let n_left = Vec2::new(-cur_seg.t.y, cur_seg.t.x);
-            let mut verts = [
-                cur_seg.a + cur_seg.t * u_minus_lo - n_left * dev_hw,
-                cur_seg.a + cur_seg.t * u_minus_hi - n_left * dev_hw,
-                cur_seg.a + cur_seg.t * u_plus_hi + n_left * dev_hw,
-                cur_seg.a + cur_seg.t * u_plus_lo + n_left * dev_hw,
-            ];
-            match start_join {
-                Some(PolylineJoin::Collinear) => {
-                    if let Some(prev) = prev_seg {
-                        let pn = Vec2::new(-prev.t.y, prev.t.x);
-                        verts[0] = prev.a + prev.t * prev.len - pn * dev_hw;
-                        verts[3] = prev.a + prev.t * prev.len + pn * dev_hw;
-                    }
-                }
-                Some(PolylineJoin::FusedMiter {
-                    left_turn,
-                    inner,
-                    miter,
-                }) => {
-                    if left_turn {
-                        verts[0] = miter;
-                        verts[3] = inner;
-                    } else {
-                        verts[0] = inner;
-                        verts[3] = miter;
-                    }
-                }
-                Some(PolylineJoin::Retract {
-                    left_turn, inner, ..
-                }) => {
-                    if left_turn {
-                        verts[3] = inner;
-                    } else {
-                        verts[0] = inner;
-                    }
-                }
-                _ => {}
-            }
-            match end_join {
-                Some(PolylineJoin::FusedMiter {
-                    left_turn,
-                    inner,
-                    miter,
-                }) => {
-                    if left_turn {
-                        verts[1] = miter;
-                        verts[2] = inner;
-                    } else {
-                        verts[1] = inner;
-                        verts[2] = miter;
-                    }
-                }
-                Some(PolylineJoin::Retract {
-                    left_turn, inner, ..
-                }) => {
-                    if left_turn {
-                        verts[2] = inner;
-                    } else {
-                        verts[1] = inner;
-                    }
-                }
-                _ => {}
-            }
-
-            let edge = verts[1] - verts[0];
-            let len = edge.dot(cur_seg.t);
-            if len > 1e-6 {
-                let mut u_lo = 0.0_f64.min((verts[3] - verts[0]).dot(cur_seg.t));
-                let mut u_hi = len.max((verts[2] - verts[0]).dot(cur_seg.t));
-                let v_lo = 0.0_f64;
-                let v_hi = 2.0 * dev_hw;
-                let has_start_cap = start_round && k == 0 && !start_bisected;
-                let has_end_cap = end_round && k + 1 == num_segs && !end_bisected;
-                if has_start_cap {
-                    emitted_start_cap = true;
-                    u_lo -= dev_hw;
-                }
-                if has_end_cap {
-                    emitted_end_cap = true;
-                    u_hi += dev_hw;
-                }
-                let mut inst = *template;
-                if has_start_cap || has_end_cap {
-                    pack_device_vertices(
-                        &mut inst,
-                        &[
-                            verts[0],
-                            verts[1],
-                            verts[2],
-                            verts[3],
-                            if has_start_cap {
-                                first_seg.a
-                            } else {
-                                Point::ZERO
-                            },
-                            Point::new(dev_hw, 0.0),
-                            if has_end_cap { cur_seg.b } else { Point::ZERO },
-                        ],
-                    );
-                } else {
-                    pack_device_vertices(&mut inst, &verts);
-                }
-                inst.bounds = [
-                    f32_f64(u_lo - 1.5),
-                    f32_f64(v_lo - 1.5),
-                    f32_f64(u_hi + 1.5),
-                    f32_f64(v_hi + 1.5),
+                let n_left = Vec2::new(-cur_seg.t.y, cur_seg.t.x);
+                let mut verts = [
+                    cur_seg.a + cur_seg.t * u_minus_lo - n_left * dev_hw,
+                    cur_seg.a + cur_seg.t * u_minus_hi - n_left * dev_hw,
+                    cur_seg.a + cur_seg.t * u_plus_hi + n_left * dev_hw,
+                    cur_seg.a + cur_seg.t * u_plus_lo + n_left * dev_hw,
                 ];
-                let inset_ok = check_seg_inset && convex_hull_flags(&verts, true).0;
-                let flags: u16 = u16::from(inset_ok)
-                    | (u16::from(hard_mask) << 1)
-                    | 512
-                    | if has_start_cap { 2048 } else { 0 }
-                    | if has_end_cap { 4096 } else { 0 };
-                inst.uv[0] = 4.0;
-                inst.uv[1] = f32::from(flags);
-                self.frame.instances.push(inst);
+                match start_join {
+                    Some(PolylineJoin::Collinear) => {
+                        if let Some(prev) = prev_seg {
+                            let pn = Vec2::new(-prev.t.y, prev.t.x);
+                            verts[0] = prev.a + prev.t * prev.len - pn * dev_hw;
+                            verts[3] = prev.a + prev.t * prev.len + pn * dev_hw;
+                        }
+                    }
+                    Some(PolylineJoin::FusedMiter {
+                        left_turn,
+                        inner,
+                        miter,
+                    }) => {
+                        if left_turn {
+                            verts[0] = miter;
+                            verts[3] = inner;
+                        } else {
+                            verts[0] = inner;
+                            verts[3] = miter;
+                        }
+                    }
+                    Some(PolylineJoin::Retract {
+                        left_turn, inner, ..
+                    }) => {
+                        if left_turn {
+                            verts[3] = inner;
+                        } else {
+                            verts[0] = inner;
+                        }
+                    }
+                    _ => {}
+                }
+                match end_join {
+                    Some(PolylineJoin::FusedMiter {
+                        left_turn,
+                        inner,
+                        miter,
+                    }) => {
+                        if left_turn {
+                            verts[1] = miter;
+                            verts[2] = inner;
+                        } else {
+                            verts[1] = inner;
+                            verts[2] = miter;
+                        }
+                    }
+                    Some(PolylineJoin::Retract {
+                        left_turn, inner, ..
+                    }) => {
+                        if left_turn {
+                            verts[2] = inner;
+                        } else {
+                            verts[1] = inner;
+                        }
+                    }
+                    _ => {}
+                }
+
+                let edge = verts[1] - verts[0];
+                let len = edge.dot(cur_seg.t);
+                if len > 1e-6 {
+                    let mut u_lo = 0.0_f64.min((verts[3] - verts[0]).dot(cur_seg.t));
+                    let mut u_hi = len.max((verts[2] - verts[0]).dot(cur_seg.t));
+                    let v_lo = 0.0_f64;
+                    let v_hi = 2.0 * dev_hw;
+                    let has_start_cap = start_round && k == 0 && !start_bisected;
+                    let has_end_cap = end_round && k + 1 == num_segs && !end_bisected;
+                    if has_start_cap {
+                        emitted_start_cap = true;
+                        u_lo -= dev_hw;
+                    }
+                    if has_end_cap {
+                        emitted_end_cap = true;
+                        u_hi += dev_hw;
+                    }
+                    let is_rect = !matches!(
+                        start_join,
+                        Some(PolylineJoin::Retract { .. } | PolylineJoin::FusedMiter { .. })
+                    ) && !matches!(
+                        end_join,
+                        Some(PolylineJoin::Retract { .. } | PolylineJoin::FusedMiter { .. })
+                    );
+                    let inset_ok = if !check_seg_inset || len <= 1.5 {
+                        false
+                    } else if is_rect {
+                        let h = f64::midpoint(cur_seg.t.x.abs(), cur_seg.t.y.abs()) + 0.01;
+                        dev_hw > h && len > 2.0 * h
+                    } else {
+                        convex_hull_flags(&verts, true).0
+                    };
+                    let flags: u16 = u16::from(inset_ok)
+                        | (u16::from(hard_mask) << 1)
+                        | 512
+                        | if has_start_cap { 2048 } else { 0 }
+                        | if has_end_cap { 4096 } else { 0 };
+                    work_inst.bounds = [
+                        f32_f64(u_lo - 1.5),
+                        f32_f64(v_lo - 1.5),
+                        f32_f64(u_hi + 1.5),
+                        f32_f64(v_hi + 1.5),
+                    ];
+                    work_inst.uv[0] = 4.0;
+                    work_inst.uv[1] = f32::from(flags);
+                    if has_start_cap || has_end_cap {
+                        pack_device_vertices(
+                            &mut work_inst,
+                            &[
+                                verts[0],
+                                verts[1],
+                                verts[2],
+                                verts[3],
+                                if has_start_cap {
+                                    first_seg.a
+                                } else {
+                                    Point::ZERO
+                                },
+                                Point::new(dev_hw, 0.0),
+                                if has_end_cap { cur_seg.b } else { Point::ZERO },
+                            ],
+                        );
+                        self.frame.instances.push(work_inst);
+                        work_inst.inner = template.inner;
+                    } else {
+                        pack_device_quad(&mut work_inst, &verts);
+                        self.frame.instances.push(work_inst);
+                    }
+                }
             }
 
             last_seg = cur_seg;
@@ -8405,14 +8550,13 @@ impl<'a> Lowering<'a> {
             }
         }
 
-        if !emitted_start_cap {
+        if !emitted_start_cap && !seg_outside(first_seg) {
             let c = first_seg.a;
             let t = first_seg.t;
             let n_left = Vec2::new(-t.y, t.x);
             let pad = dev_hw + 1.5;
-            let mut inst = *template;
-            pack_device_vertices(
-                &mut inst,
+            pack_device_quad(
+                &mut work_inst,
                 &[
                     c,
                     Point::new(dev_hw, 0.0),
@@ -8420,24 +8564,23 @@ impl<'a> Lowering<'a> {
                     c + n_left * dev_hw,
                 ],
             );
-            inst.bounds = [
+            work_inst.bounds = [
                 f32_f64((c.x - pad).floor()),
                 f32_f64((c.y - pad).floor()),
                 f32_f64((c.x + pad).ceil()),
                 f32_f64((c.y + pad).ceil()),
             ];
-            inst.uv[0] = 1.0;
-            inst.uv[1] = 0.0;
-            self.frame.instances.push(inst);
+            work_inst.uv[0] = 1.0;
+            work_inst.uv[1] = 0.0;
+            self.frame.instances.push(work_inst);
         }
-        if !emitted_end_cap {
+        if !emitted_end_cap && !seg_outside(last_seg) {
             let c = last_seg.b;
             let t = last_seg.t;
             let n_left = Vec2::new(-t.y, t.x);
             let pad = dev_hw + 1.5;
-            let mut inst = *template;
-            pack_device_vertices(
-                &mut inst,
+            pack_device_quad(
+                &mut work_inst,
                 &[
                     c,
                     Point::new(dev_hw, 0.0),
@@ -8445,15 +8588,15 @@ impl<'a> Lowering<'a> {
                     c - n_left * dev_hw,
                 ],
             );
-            inst.bounds = [
+            work_inst.bounds = [
                 f32_f64((c.x - pad).floor()),
                 f32_f64((c.y - pad).floor()),
                 f32_f64((c.x + pad).ceil()),
                 f32_f64((c.y + pad).ceil()),
             ];
-            inst.uv[0] = 1.0;
-            inst.uv[1] = 0.0;
-            self.frame.instances.push(inst);
+            work_inst.uv[0] = 1.0;
+            work_inst.uv[1] = 0.0;
+            self.frame.instances.push(work_inst);
         }
         check_instance_bound(self.frame.instances.len());
         if let Some(pending) = self.mask_pending {
@@ -8501,6 +8644,10 @@ impl<'a> Lowering<'a> {
             if dev_hw.is_finite() && dev_hw > 0.0 {
                 let mut dev = [Point::ZERO; 8];
                 let mut valid = true;
+                let mut min_x = f64::INFINITY;
+                let mut min_y = f64::INFINITY;
+                let mut max_x = f64::NEG_INFINITY;
+                let mut max_y = f64::NEG_INFINITY;
                 for (dst, &src) in dev[..n].iter_mut().zip(&vertices[..n]) {
                     let p = raster * src;
                     if !p.x.is_finite() || !p.y.is_finite() {
@@ -8508,6 +8655,33 @@ impl<'a> Lowering<'a> {
                         break;
                     }
                     *dst = p;
+                    min_x = min_x.min(p.x);
+                    min_y = min_y.min(p.y);
+                    max_x = max_x.max(p.x);
+                    max_y = max_y.max(p.y);
+                }
+                let cull_pad = dev_hw
+                    * if matches!(join, kurbo::Join::Miter) {
+                        miter_limit.max(std::f64::consts::SQRT_2)
+                    } else if !closed
+                        && (matches!(start_cap, kurbo::Cap::Square)
+                            || matches!(end_cap, kurbo::Cap::Square))
+                    {
+                        std::f64::consts::SQRT_2
+                    } else {
+                        1.0
+                    };
+                let x0 = (min_x - cull_pad - 1.5).floor();
+                let y0 = (min_y - cull_pad - 1.5).floor();
+                let x1 = (max_x + cull_pad + 1.5).ceil();
+                let y1 = (max_y + cull_pad + 1.5).ceil();
+                if valid
+                    && self.is_surface_pass()
+                    && Rect::new(x0, y0, x1, y1)
+                        .intersect(self.visible_rect())
+                        .is_zero_area()
+                {
+                    return Ok(None);
                 }
                 let num_segs = if closed { n } else { n - 1 };
                 let mut tangents = [Vec2::ZERO; 8];
@@ -8528,37 +8702,9 @@ impl<'a> Lowering<'a> {
                     }
                 }
                 if valid {
-                    let cull_pad = dev_hw
-                        * if matches!(join, kurbo::Join::Miter) {
-                            miter_limit.max(std::f64::consts::SQRT_2)
-                        } else if !closed
-                            && (matches!(start_cap, kurbo::Cap::Square)
-                                || matches!(end_cap, kurbo::Cap::Square))
-                        {
-                            std::f64::consts::SQRT_2
-                        } else {
-                            1.0
-                        };
-                    let mut min_x = f64::INFINITY;
-                    let mut min_y = f64::INFINITY;
-                    let mut max_x = f64::NEG_INFINITY;
-                    let mut max_y = f64::NEG_INFINITY;
-                    for &p in &dev[..n] {
-                        min_x = min_x.min(p.x - cull_pad);
-                        min_y = min_y.min(p.y - cull_pad);
-                        max_x = max_x.max(p.x + cull_pad);
-                        max_y = max_y.max(p.y + cull_pad);
-                    }
-                    let x0 = (min_x - 1.5).floor();
-                    let y0 = (min_y - 1.5).floor();
-                    let x1 = (max_x + 1.5).ceil();
-                    let y1 = (max_y + 1.5).ceil();
-                    if self.is_surface_pass()
-                        && Rect::new(x0, y0, x1, y1)
-                            .intersect(self.visible_rect())
-                            .is_zero_area()
-                    {
-                        return Ok(None);
+                    if self.clip.is_none() {
+                        self.command_bounds =
+                            [f32_f64(x0), f32_f64(y0), f32_f64(x1), f32_f64(y1)];
                     }
                     let paint_data = self.resolved_paint(paint);
                     let opaque_src_over = paint_data.kind == PAINT_SOLID
@@ -8999,12 +9145,19 @@ impl<'a> Lowering<'a> {
             return Ok(());
         }
         let to_device = self.transform * local;
+        let device_b = Self::device_bbox_fast(to_device, b);
         if self.is_surface_pass()
-            && Self::device_bbox_fast(to_device, b)
-                .intersect(self.visible_rect())
-                .is_zero_area()
+            && device_b.intersect(self.visible_rect()).is_zero_area()
         {
             return Ok(());
+        }
+        if self.clip.is_none() {
+            self.command_bounds = [
+                f32_f64(device_b.x0),
+                f32_f64(device_b.y0),
+                f32_f64(device_b.x1),
+                f32_f64(device_b.y1),
+            ];
         }
         let mut inst = Self::base(kind, affine(to_device), self.clip);
         inst.bounds = [f32_f64(b.x0), f32_f64(b.y0), f32_f64(b.x1), f32_f64(b.y1)];
@@ -9859,7 +10012,12 @@ impl<'a> Lowering<'a> {
             return self.shader_glyph_run(run, shader, glyphs, font);
         }
         let base_key = glyph_key(run, 0, (0.0, 0.0), self.transform);
-        let mut template: Option<Instance> = None;
+        let mut inst = Instance::new(KIND_GLYPH);
+        let mut inst_ready = false;
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
         let first = self.frame.instances.len();
         check_instance_bound(first + run.glyphs.len());
         self.frame.instances.reserve(run.glyphs.len());
@@ -9880,10 +10038,8 @@ impl<'a> Lowering<'a> {
             if entry.w == 0 || entry.h == 0 {
                 continue;
             }
-            let mut inst = if let Some(t) = template {
-                t
-            } else {
-                let mut inst = Self::base(KIND_GLYPH, affine(self.transform), self.clip);
+            if !inst_ready {
+                inst = Self::base(KIND_GLYPH, affine(self.transform), self.clip);
                 let data = self.resolved_paint(paint);
                 inst.color = data.color;
                 inst.grad = data.grad;
@@ -9893,13 +10049,19 @@ impl<'a> Lowering<'a> {
                 inst.meta[3] |= data.packed & 0x00ff_ffff;
                 self.set_variant(&inst);
                 self.record_instance_kind(&inst);
-                template = Some(inst);
-                inst
-            };
+                inst_ready = true;
+            }
             let x0 = f32_f64(ix + f64::from(entry.left));
             let y0 = f32_f64(iy + f64::from(entry.top));
-            inst.bounds = [x0, y0, x0 + f32::from(entry.w), y0 + f32::from(entry.h)];
-            inst.uv = [f32::from(entry.x), f32::from(entry.y), 0.0, 0.0];
+            let x1 = x0 + f32::from(entry.w);
+            let y1 = y0 + f32::from(entry.h);
+            min_x = min_x.min(x0);
+            min_y = min_y.min(y0);
+            max_x = max_x.max(x1);
+            max_y = max_y.max(y1);
+            inst.bounds = [x0, y0, x1, y1];
+            inst.uv[0] = f32::from(entry.x);
+            inst.uv[1] = f32::from(entry.y);
             let inst_idx = instance_index(self.frame.instances.len());
             self.frame.instances.push(inst);
             if let Some(pending) = pending {
@@ -9907,6 +10069,9 @@ impl<'a> Lowering<'a> {
                 self.emission_patches.push(patch);
                 self.cell_patches.push(patch);
             }
+        }
+        if inst_ready && self.clip.is_none() {
+            self.command_bounds = [min_x, min_y, max_x, max_y];
         }
         if let Some(pending) = self.mask_pending
             && self.frame.instances.len() > first
@@ -10225,6 +10390,33 @@ pub const fn space_code(space: cherenkov::BlendSpace) -> u32 {
     }
 }
 
+/// Packs 4 device-space vertices into `inst.shape` without touching `inst.inner`.
+#[inline]
+const fn pack_device_quad(inst: &mut Instance, verts: &[Point; 4]) {
+    inst.shape = Shape {
+        half: [f32_f64(verts[0].x), f32_f64(verts[0].y)],
+        aspect: f32_f64(verts[1].x),
+        exponent: f32_f64(verts[1].y),
+        radii: [
+            f32_f64(verts[2].x),
+            f32_f64(verts[2].y),
+            f32_f64(verts[3].x),
+            f32_f64(verts[3].y),
+        ],
+    };
+}
+
+/// Packs 3 device-space vertices into `inst.shape` without touching `inst.inner`.
+#[inline]
+const fn pack_device_tri(inst: &mut Instance, verts: &[Point; 3]) {
+    inst.shape = Shape {
+        half: [f32_f64(verts[0].x), f32_f64(verts[0].y)],
+        aspect: f32_f64(verts[1].x),
+        exponent: f32_f64(verts[1].y),
+        radii: [f32_f64(verts[2].x), f32_f64(verts[2].y), 0.0, 0.0],
+    };
+}
+
 /// Packs up to 8 device-space vertices inline into `inst.shape` and
 /// `inst.inner`, matching `unpack_verts` in `shader.wgsl`.
 #[inline]
@@ -10265,6 +10457,28 @@ fn convex_hull_flags(dev: &[Point], check_inset: bool) -> (bool, bool) {
     let n = dev.len();
     if !(3..=8).contains(&n) {
         return (false, false);
+    }
+    if !check_inset {
+        let mut e0 = dev[0] - dev[n - 1];
+        let mut len2_0 = e0.hypot2();
+        if len2_0 <= 1e-10 {
+            return (false, false);
+        }
+        for k in 0..n {
+            let next = if k + 1 == n { 0 } else { k + 1 };
+            let e1 = dev[next] - dev[k];
+            let len2_1 = e1.hypot2();
+            if len2_1 <= 1e-10 {
+                return (false, false);
+            }
+            let cross = e0.cross(e1);
+            if cross <= 0.0 || cross * cross <= 0.0025 * (len2_0 * len2_1) {
+                return (false, false);
+            }
+            e0 = e1;
+            len2_0 = len2_1;
+        }
+        return (false, true);
     }
     let mut normals = [Vec2::ZERO; 8];
     let mut rhs = [0.0_f64; 8];
@@ -10473,62 +10687,6 @@ fn classify_polyline_join(
     }
 }
 
-/// Zero-allocation streaming iterator of device-space segments over a
-/// pre-validated single-subpath straight `PathEl` slice.
-struct PathPolylineSegs<'a> {
-    rest: &'a [PathEl],
-    raster: Affine,
-    prev: Point,
-    close_target: Option<Point>,
-}
-
-impl Iterator for PathPolylineSegs<'_> {
-    type Item = PolylineSeg;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        while let Some((&el, tail)) = self.rest.split_first() {
-            self.rest = tail;
-            match el {
-                PathEl::LineTo(p) => {
-                    let dp = self.raster * p;
-                    let ab = dp - self.prev;
-                    let len2 = ab.hypot2();
-                    if len2 <= 1e-8 {
-                        continue;
-                    }
-                    let len = len2.sqrt();
-                    let inv_len = len.recip();
-                    let a = self.prev;
-                    self.prev = dp;
-                    return Some(PolylineSeg {
-                        a,
-                        b: dp,
-                        t: Vec2::new(ab.x * inv_len, ab.y * inv_len),
-                        len,
-                    });
-                }
-                PathEl::ClosePath => break,
-                PathEl::MoveTo(_) | PathEl::QuadTo(..) | PathEl::CurveTo(..) => {
-                    unreachable!("pre-validated single-subpath straight polyline")
-                }
-            }
-        }
-        let target = self.close_target.take()?;
-        let ab = target - self.prev;
-        let len = ab.hypot();
-        let inv_len = len.recip();
-        let a = self.prev;
-        self.prev = target;
-        Some(PolylineSeg {
-            a,
-            b: target,
-            t: Vec2::new(ab.x * inv_len, ab.y * inv_len),
-            len,
-        })
-    }
-}
-
 #[inline]
 const fn unpack_device_vertex(inst: &Instance, idx: u32) -> [f32; 2] {
     match idx {
@@ -10553,8 +10711,7 @@ fn demote_simple_ranges(ranges: &mut [DrawRange]) {
     }
 }
 
-#[cold]
-#[inline(never)]
+#[inline]
 fn analytic_device_bbox(inst: &Instance) -> [f32; 4] {
     if inst.meta[0] == KIND_POLYLINE {
         #[expect(
