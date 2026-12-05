@@ -2426,10 +2426,10 @@ mod tabs {
     /// surface.
     fn scroll_views_in(view: &PlatformView) -> Vec<Retained<UIScrollView>> {
         let mut found = Vec::new();
+        if let Some(scroll) = view.downcast_ref::<UIScrollView>() {
+            found.push(scroll.into());
+        }
         for sub in view::subviews(view) {
-            if let Some(scroll) = sub.downcast_ref::<UIScrollView>() {
-                found.push(scroll.into());
-            }
             found.extend(scroll_views_in(&sub));
         }
         found
