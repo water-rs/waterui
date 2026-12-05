@@ -14,7 +14,10 @@ use cherenkov::{
 use rustc_hash::{FxHashMap, FxHasher};
 
 use super::{
-    instance::{FLAG_HAS_CLIP, Instance, KIND_REGION},
+    instance::{
+        FLAG_HAS_CLIP, FLAG_HAS_INNER, FLAG_HAS_MASK, Instance, KIND_CONVEX, KIND_POLYGON,
+        KIND_REGION, PAINT_SOLID, Shape,
+    },
     lower::{DrawRange, Frame, Target},
 };
 
@@ -36,10 +39,16 @@ pub struct CommandSource {
     pub mask_epoch: Option<u64>,
 }
 
+/// Sentinel indicating a [`Command`] did not record precomputed device bounds.
+pub const UNSET_BOUNDS: [f32; 4] = [f32::INFINITY, 0.0, f32::NEG_INFINITY, 0.0];
+
 pub struct Command {
     /// Starts at the source start or the preceding command end.
     pub instances_end: usize,
     pub revision: u64,
+    /// Optional precomputed unclipped device-space bounds `[x0, y0, x1, y1]`
+    /// covering all instances emitted by this command. Unset when `bounds[0] > bounds[2]`.
+    pub bounds: [f32; 4],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -72,6 +81,8 @@ pub struct Commands {
     regions: Vec<Region>,
     last_order: Vec<usize>,
     pending: bool,
+    previous_single_stream: bool,
+    prepared_single_stream: bool,
     correspondence: Correspondence,
 }
 
@@ -159,6 +170,7 @@ impl Commands {
         self.previous.clear();
         self.previous_targets.clear();
         self.previous_states.clear();
+        self.previous_single_stream = false;
         self.pending = false;
     }
 
@@ -229,8 +241,13 @@ impl Commands {
     fn begin(&mut self, frame: &Frame, version: &impl Fn(&DrawRange) -> u64) {
         self.pending = true;
         self.prepared.clear();
-        self.previous_map.clear();
-        self.prepared_map.clear();
+        self.prepared.reserve(frame.commands.len());
+        if !self.previous_map.is_empty() {
+            self.previous_map.clear();
+        }
+        if !self.prepared_map.is_empty() {
+            self.prepared_map.clear();
+        }
         self.last_order.clear();
         self.last_order.resize(frame.passes.len(), 0);
         self.targets.clear();
@@ -270,16 +287,60 @@ impl Commands {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "streaming aligned fast path with exact lazy-map fallback for structural edits"
+        reason = "streaming aligned/merge-join fast path with exact lazy-map fallback for structural edits"
     )]
     fn collect_and_diff(&mut self, frame: &Frame) {
+        let unique_sources = sources_are_disjoint(&frame.command_sources);
+        let first_frame_unique = self.previous.is_empty() && unique_sources;
+        let mut partial_passes = self.pass_full.iter().filter(|&&full| !full).count();
+        let mut skip_maps = false;
+        let mut all_sources_single_pass = unique_sources;
+
         let mut prev_cursor = 0_usize;
         let mut aligned = true;
         for source in &frame.command_sources {
+            let source_op_end = source.first_op + source.commands.len();
             let mut first_instance = source.instances.start;
             let mut span_cursor = self
                 .spans
                 .partition_point(|(span, _, _)| span.end <= first_instance);
+            let mut src_pass: Option<usize> = None;
+            let mut src_single_pass = true;
+            for (span, pass, _) in &self.spans[span_cursor..] {
+                if span.start >= source.instances.end {
+                    break;
+                }
+                if let Some(p) = src_pass {
+                    if p != *pass {
+                        src_single_pass = false;
+                        break;
+                    }
+                } else {
+                    src_pass = Some(*pass);
+                }
+            }
+            if !src_single_pass {
+                all_sources_single_pass = false;
+            }
+            let merge_stream = if aligned
+                && !first_frame_unique
+                && !skip_maps
+                && self.previous_single_stream
+                && unique_sources
+                && src_single_pass
+                && let Some(sp) = src_pass
+                && let Some(old_pass) = self.correspondence.before(sp)
+                && self.previous.get(prev_cursor).is_some_and(|prev| {
+                    prev.pass == old_pass
+                        && prev.key.root == source.root
+                        && prev.key.layer == source.layer
+                        && prev.key.op >= source.first_op
+                        && prev.key.op < source_op_end
+                }) {
+                Some((sp, old_pass))
+            } else {
+                None
+            };
             for (offset, command) in frame.commands[source.commands.clone()].iter().enumerate() {
                 let command_instances = first_instance..command.instances_end;
                 first_instance = command.instances_end;
@@ -310,16 +371,26 @@ impl Commands {
                     }
                     let instances = &frame.instances[start..end];
                     let extent = self.regions[pass].extent();
-                    let mut footprint = Footprint {
-                        order,
-                        bounds: super::lower::union_region(
+                    let bounds = if start == command_instances.start
+                        && end == command_instances.end
+                        && command.bounds[0] < command.bounds[2]
+                        && command.bounds[1] < command.bounds[3]
+                        && instances[0].meta[3] & (FLAG_HAS_CLIP << 24) == 0
+                    {
+                        bounds_to_u32_rect(command.bounds, extent.0, extent.1)
+                    } else {
+                        super::lower::union_region(
                             instances
                                 .iter()
                                 .map(clipped_bounds)
                                 .filter(|bounds| bounds[0] < bounds[2] && bounds[1] < bounds[3]),
                             extent.0,
                             extent.1,
-                        ),
+                        )
+                    };
+                    let mut footprint = Footprint {
+                        order,
+                        bounds,
                         signature: signature(command, source, &instances[0], binding),
                     };
                     // Fold any adjacent spans for the same `(key, pass)` right
@@ -348,7 +419,82 @@ impl Commands {
                         footprint.bounds = cover(footprint.bounds, nbounds);
                         footprint.signature = footprint.signature.rotate_left(7) ^ nsig;
                     }
+                    if skip_maps {
+                        self.prepared.push(Entry {
+                            key,
+                            pass,
+                            footprint,
+                        });
+                        continue;
+                    }
                     if aligned {
+                        if first_frame_unique {
+                            if !self.pass_full[pass] {
+                                add(&mut self.regions[pass], footprint.bounds);
+                                if region_covers(&self.regions[pass], frame.passes[pass].region) {
+                                    self.pass_full[pass] = true;
+                                    partial_passes -= 1;
+                                }
+                            }
+                            self.prepared.push(Entry {
+                                key,
+                                pass,
+                                footprint,
+                            });
+                            continue;
+                        }
+                        if let Some((_, old_pass)) = merge_stream {
+                            while let Some(prev) = self.previous.get(prev_cursor)
+                                && prev.pass == old_pass
+                                && prev.key.root == source.root
+                                && prev.key.layer == source.layer
+                                && prev.key.op < key.op
+                            {
+                                if !self.pass_full[pass] {
+                                    add(&mut self.regions[pass], prev.footprint.bounds);
+                                    if region_covers(&self.regions[pass], frame.passes[pass].region)
+                                    {
+                                        self.pass_full[pass] = true;
+                                        partial_passes -= 1;
+                                    }
+                                }
+                                prev_cursor += 1;
+                            }
+                            if let Some(prev) = self.previous.get(prev_cursor)
+                                && prev.pass == old_pass
+                                && prev.key.root == source.root
+                                && prev.key.layer == source.layer
+                                && prev.key.op == key.op
+                            {
+                                let before = prev.footprint;
+                                self.last_order[pass] = self.last_order[pass].max(before.order + 1);
+                                if !self.pass_full[pass]
+                                    && (before.bounds != footprint.bounds
+                                        || before.signature != footprint.signature)
+                                {
+                                    add(&mut self.regions[pass], footprint.bounds);
+                                    add(&mut self.regions[pass], before.bounds);
+                                    if region_covers(&self.regions[pass], frame.passes[pass].region)
+                                    {
+                                        self.pass_full[pass] = true;
+                                        partial_passes -= 1;
+                                    }
+                                }
+                                prev_cursor += 1;
+                            } else if !self.pass_full[pass] {
+                                add(&mut self.regions[pass], footprint.bounds);
+                                if region_covers(&self.regions[pass], frame.passes[pass].region) {
+                                    self.pass_full[pass] = true;
+                                    partial_passes -= 1;
+                                }
+                            }
+                            self.prepared.push(Entry {
+                                key,
+                                pass,
+                                footprint,
+                            });
+                            continue;
+                        }
                         let expected_before = self.correspondence.before(pass);
                         if let Some(prev) = self.previous.get(prev_cursor)
                             && expected_before == Some(prev.pass)
@@ -357,7 +503,10 @@ impl Commands {
                             let before = prev.footprint;
                             if before.order + 1 < self.last_order[pass] {
                                 self.regions[pass].mark_full();
-                                self.pass_full[pass] = true;
+                                if !self.pass_full[pass] {
+                                    self.pass_full[pass] = true;
+                                    partial_passes -= 1;
+                                }
                             }
                             self.last_order[pass] = self.last_order[pass].max(before.order + 1);
                             if !self.pass_full[pass]
@@ -368,6 +517,7 @@ impl Commands {
                                 add(&mut self.regions[pass], before.bounds);
                                 if region_covers(&self.regions[pass], frame.passes[pass].region) {
                                     self.pass_full[pass] = true;
+                                    partial_passes -= 1;
                                 }
                             }
                             self.prepared.push(Entry {
@@ -378,10 +528,19 @@ impl Commands {
                             prev_cursor += 1;
                             continue;
                         }
+                        aligned = false;
+                        if partial_passes == 0 && unique_sources {
+                            skip_maps = true;
+                            self.prepared.push(Entry {
+                                key,
+                                pass,
+                                footprint,
+                            });
+                            continue;
+                        }
                         // Structural edit, insertion, deletion, or first frame:
                         // materialize the lookup tables lazily from the entries
                         // already processed and finish with exact general diffing.
-                        aligned = false;
                         self.previous_map.reserve(self.previous.len());
                         for (i, entry) in self.previous.iter().enumerate() {
                             self.previous_map.insert((entry.key, entry.pass), i);
@@ -404,7 +563,10 @@ impl Commands {
                         let before = self.previous[prev_idx].footprint;
                         if before.order + 1 < self.last_order[pass] {
                             self.regions[pass].mark_full();
-                            self.pass_full[pass] = true;
+                            if !self.pass_full[pass] {
+                                self.pass_full[pass] = true;
+                                partial_passes -= 1;
+                            }
                         }
                         self.last_order[pass] = self.last_order[pass].max(before.order + 1);
                     }
@@ -423,6 +585,27 @@ impl Commands {
                     }
                 }
             }
+            if let Some((sp, old_pass)) = merge_stream {
+                while let Some(prev) = self.previous.get(prev_cursor)
+                    && prev.pass == old_pass
+                    && prev.key.root == source.root
+                    && prev.key.layer == source.layer
+                    && prev.key.op < source_op_end
+                {
+                    if !self.pass_full[sp] {
+                        add(&mut self.regions[sp], prev.footprint.bounds);
+                        if region_covers(&self.regions[sp], frame.passes[sp].region) {
+                            self.pass_full[sp] = true;
+                            partial_passes -= 1;
+                        }
+                    }
+                    prev_cursor += 1;
+                }
+            }
+        }
+        self.prepared_single_stream = all_sources_single_pass;
+        if skip_maps {
+            return;
         }
         if aligned {
             // Any trailing entries in `previous` were removed this frame.
@@ -501,6 +684,7 @@ impl Commands {
         std::mem::swap(&mut self.previous, &mut self.prepared);
         std::mem::swap(&mut self.previous_targets, &mut self.targets);
         std::mem::swap(&mut self.previous_states, &mut self.states);
+        self.previous_single_stream = self.prepared_single_stream;
     }
 }
 
@@ -646,10 +830,31 @@ pub(in crate::render) fn add(region: &mut Region, bounds: [u32; 4]) {
     if width == 0 || height == 0 || region_covers(region, bounds) {
         return;
     }
+    let existing = region.rectangles();
+    if existing.len() == MAX_SCISSORS {
+        let mut boxes = [[0_u32; 4]; MAX_SCISSORS + 1];
+        for (slot, rect) in boxes.iter_mut().zip(existing) {
+            *slot = rect.xywh().into();
+        }
+        boxes[MAX_SCISSORS] = bounds;
+        let mut len = MAX_SCISSORS + 1;
+        reduce_boxes(&mut boxes, &mut len);
+        region.clear();
+        for &[bx, by, bw, bh] in &boxes[..len] {
+            region.add(bx, by, bw, bh);
+        }
+        return;
+    }
     region.add(x, y, width, height);
     if region.rectangles().len() <= MAX_SCISSORS {
         return;
     }
+    collapse_overflow(region);
+}
+
+#[cold]
+#[inline(never)]
+fn collapse_overflow(region: &mut Region) {
     let mut boxes = [[0_u32; 4]; 32];
     let rects = region.rectangles();
     let mut len = if rects.len() <= boxes.len() {
@@ -665,11 +870,19 @@ pub(in crate::render) fn add(region: &mut Region, bounds: [u32; 4]) {
         boxes[0] = all;
         1
     };
-    coalesce_overlapping(&mut boxes, &mut len);
-    while len > MAX_SCISSORS {
+    reduce_boxes(&mut boxes, &mut len);
+    region.clear();
+    for &[bx, by, bw, bh] in &boxes[..len] {
+        region.add(bx, by, bw, bh);
+    }
+}
+
+fn reduce_boxes(boxes: &mut [[u32; 4]], len: &mut usize) {
+    coalesce_overlapping(boxes, len);
+    while *len > MAX_SCISSORS {
         let mut best = (0, 1, u64::MAX);
-        for i in 0..len {
-            for j in (i + 1)..len {
+        for i in 0..*len {
+            for j in (i + 1)..*len {
                 let joined = cover(boxes[i], boxes[j]);
                 let waste =
                     box_area(joined).saturating_sub(box_area(boxes[i]) + box_area(boxes[j]));
@@ -679,13 +892,9 @@ pub(in crate::render) fn add(region: &mut Region, bounds: [u32; 4]) {
             }
         }
         boxes[best.0] = cover(boxes[best.0], boxes[best.1]);
-        len -= 1;
-        boxes[best.1] = boxes[len];
-        coalesce_overlapping(&mut boxes, &mut len);
-    }
-    region.clear();
-    for &[bx, by, bw, bh] in &boxes[..len] {
-        region.add(bx, by, bw, bh);
+        *len -= 1;
+        boxes[best.1] = boxes[*len];
+        coalesce_overlapping(boxes, len);
     }
 }
 
@@ -697,7 +906,7 @@ const fn boxes_overlap(a: [u32; 4], b: [u32; 4]) -> bool {
     a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
 }
 
-fn coalesce_overlapping(boxes: &mut [[u32; 4]; 32], len: &mut usize) {
+fn coalesce_overlapping(boxes: &mut [[u32; 4]], len: &mut usize) {
     loop {
         let mut merged = false;
         'pair: for i in 0..*len {
@@ -714,6 +923,28 @@ fn coalesce_overlapping(boxes: &mut [[u32; 4]; 32], len: &mut usize) {
         if !merged {
             return;
         }
+    }
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "clamped non-negative surface coordinates fit u32"
+)]
+fn bounds_to_u32_rect(b: [f32; 4], width: u32, height: u32) -> [u32; 4] {
+    if !b[0].is_finite() || !b[1].is_finite() || !b[2].is_finite() || !b[3].is_finite() {
+        return [0, 0, 0, 0];
+    }
+    let x0 = (b[0] - 1.0).floor().clamp(0.0, width as f32) as u32;
+    let y0 = (b[1] - 1.0).floor().clamp(0.0, height as f32) as u32;
+    let x1 = (b[2] + 1.0).ceil().clamp(0.0, width as f32) as u32;
+    let y1 = (b[3] + 1.0).ceil().clamp(0.0, height as f32) as u32;
+    if x1 <= x0 || y1 <= y0 {
+        [0, 0, 0, 0]
+    } else {
+        [x0, y0, x1 - x0, y1 - y0]
     }
 }
 
@@ -734,18 +965,86 @@ pub(super) fn cover(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
     ]
 }
 
+fn sources_are_disjoint(sources: &[CommandSource]) -> bool {
+    if sources.len() <= 1 {
+        return true;
+    }
+    if sources.len() > 32 {
+        return false;
+    }
+    for i in 0..sources.len() {
+        let a = &sources[i];
+        let a_end = a.first_op + a.commands.len();
+        for b in &sources[i + 1..] {
+            if a.root == b.root && a.layer == b.layer {
+                let b_end = b.first_op + b.commands.len();
+                if a.first_op < b_end && b.first_op < a_end {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+#[inline]
+fn hash_f32_pair(hash: &mut FxHasher, a: f32, b: f32) {
+    hash.write_u64(u64::from(a.to_bits()) | (u64::from(b.to_bits()) << 32));
+}
+
+#[inline]
+fn hash_f32x4(hash: &mut FxHasher, v: [f32; 4]) {
+    hash_f32_pair(hash, v[0], v[1]);
+    hash_f32_pair(hash, v[2], v[3]);
+}
+
+#[inline]
+fn hash_shape(hash: &mut FxHasher, s: &Shape) {
+    hash_f32_pair(hash, s.half[0], s.half[1]);
+    hash_f32_pair(hash, s.aspect, s.exponent);
+    hash_f32x4(hash, s.radii);
+}
+
+#[inline]
 fn signature(command: &Command, source: &CommandSource, instance: &Instance, binding: u64) -> u64 {
     let mut hash = FxHasher::default();
-    binding.hash(&mut hash);
-    command.revision.hash(&mut hash);
+    hash.write_u64(binding);
+    hash.write_u64(command.revision);
     source.mask_epoch.hash(&mut hash);
-    let mut template = *instance;
+    let kind = instance.meta[0];
+    let paint = instance.meta[1];
     // Frame-local gradient offsets are allocation addresses, not paint.
     // Paint and geometry changes advance the retained emission revision.
-    if template.meta[0] != KIND_REGION {
-        template.meta[2] = 0;
+    let meta2 = if kind == KIND_REGION {
+        instance.meta[2]
+    } else {
+        0
+    };
+    let meta3 = instance.meta[3];
+    hash.write_u64(u64::from(kind) | (u64::from(paint) << 32));
+    hash.write_u64(u64::from(meta2) | (u64::from(meta3) << 32));
+    hash_f32_pair(&mut hash, instance.affine[0], instance.affine[1]);
+    hash_f32_pair(&mut hash, instance.affine[2], instance.affine[3]);
+    hash_f32_pair(&mut hash, instance.affine[4], instance.affine[5]);
+    hash_f32x4(&mut hash, instance.bounds);
+    hash_shape(&mut hash, &instance.shape);
+    hash_f32x4(&mut hash, instance.color);
+    hash_f32x4(&mut hash, instance.uv);
+    hash_f32x4(&mut hash, instance.params);
+    let flags = meta3 >> 24;
+    if flags & FLAG_HAS_INNER != 0 || kind >= KIND_CONVEX {
+        hash_shape(&mut hash, &instance.inner);
     }
-    hash.write(bytemuck::bytes_of(&template));
+    if flags & (FLAG_HAS_CLIP | FLAG_HAS_MASK) != 0 {
+        hash_f32_pair(&mut hash, instance.clip_inv[0], instance.clip_inv[1]);
+        hash_f32_pair(&mut hash, instance.clip_inv[2], instance.clip_inv[3]);
+        hash_f32_pair(&mut hash, instance.clip_inv[4], instance.clip_inv[5]);
+        hash_shape(&mut hash, &instance.clip);
+    }
+    if paint != PAINT_SOLID || kind == KIND_POLYGON {
+        hash_f32x4(&mut hash, instance.grad);
+        hash_f32x4(&mut hash, instance.grad2);
+    }
     hash.finish()
 }
 

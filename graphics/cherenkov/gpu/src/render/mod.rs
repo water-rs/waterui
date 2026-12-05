@@ -94,19 +94,21 @@ struct ExportPool(core::convert::Infallible);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Bound {
     Engine(PipelineKind, ShaderVariant),
-    /// A coverage-order pass's partial-phase pipeline, from the cell
-    /// module (`true`) for GPU-routed ranges or the simple one.
-    Coverage(bool),
+    /// A coverage-order pass's partial-phase pipeline: its phase (plain,
+    /// analytic, or dedicated shadow-only) and whether it uses the cell
+    /// module (`true`) for GPU-routed ranges.
+    Coverage(CoveragePhase, bool),
     External,
     /// The projective composite, source-over or replace.
     Projective(bool),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum CoveragePhase {
     Opaque = 0,
     Partial = 1,
     PartialAnalytic = 2,
+    PartialShadow = 3,
 }
 
 /// The instance-index bound a coverage-order pass may assign: `shader.wgsl`
@@ -127,9 +129,11 @@ impl CoveragePass {
             Self::Painter(_) | Self::Coverage(CoveragePhase::Partial) => {
                 wgpu::PrimitiveTopology::TriangleList
             }
-            Self::Coverage(CoveragePhase::Opaque | CoveragePhase::PartialAnalytic) => {
-                wgpu::PrimitiveTopology::TriangleStrip
-            }
+            Self::Coverage(
+                CoveragePhase::Opaque
+                | CoveragePhase::PartialAnalytic
+                | CoveragePhase::PartialShadow,
+            ) => wgpu::PrimitiveTopology::TriangleStrip,
         }
     }
 
@@ -139,16 +143,18 @@ impl CoveragePass {
             Self::Painter(_) => 0,
             Self::Coverage(CoveragePhase::Opaque) => 1,
             Self::Coverage(CoveragePhase::Partial) => 2,
-            Self::Coverage(CoveragePhase::PartialAnalytic) => 3,
+            Self::Coverage(CoveragePhase::PartialAnalytic | CoveragePhase::PartialShadow) => 3,
         }
     }
 
     const fn blend(self) -> Option<wgpu::BlendState> {
         match self {
             Self::Painter(false)
-            | Self::Coverage(CoveragePhase::Partial | CoveragePhase::PartialAnalytic) => {
-                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING)
-            }
+            | Self::Coverage(
+                CoveragePhase::Partial
+                | CoveragePhase::PartialAnalytic
+                | CoveragePhase::PartialShadow,
+            ) => Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             Self::Painter(true) | Self::Coverage(CoveragePhase::Opaque) => None,
         }
     }
@@ -354,7 +360,7 @@ fn coverage_order(pass: &lower::Pass) -> bool {
         && !pass.ranges.is_empty()
         && pass.ranges.iter().all(|range| {
             range.pipeline == PipelineKind::SrcOver
-                && range.variant == ShaderVariant::Simple
+                && matches!(range.variant, ShaderVariant::Simple | ShaderVariant::Shadow)
                 && range.source.is_none()
                 && range.image.is_none()
                 && range.mask.is_none()
@@ -1378,7 +1384,7 @@ pub struct GpuRenderer {
     /// `core_pipelines_eager()` (always, on wasm), else created at the
     /// first coverage pass (#170 B3, #49); the cell module's pair, which
     /// GPU-routed ranges draw with, at the first such range.
-    coverage_pipelines: FormatCells<[[Option<wgpu::RenderPipeline>; 3]; 2]>,
+    coverage_pipelines: FormatCells<[[Option<wgpu::RenderPipeline>; 4]; 2]>,
     /// The pipeline layout every core and backdrop pipeline shares.
     pipeline_layout: wgpu::PipelineLayout,
     #[cfg(target_vendor = "apple")]
@@ -1620,6 +1626,24 @@ enum PendingOrigin {
     Gpu(u32),
     /// A COLR cache insert; no instance patch.
     None,
+}
+
+fn timestamp_staging_from(
+    device: &wgpu::Device,
+    query_capacity: u32,
+    query_staging: &mut Vec<wgpu::Buffer>,
+) -> wgpu::Buffer {
+    let size = u64::from(query_capacity) * 8;
+    query_staging.retain(|buffer| buffer.size() >= size);
+    query_staging.pop().unwrap_or_else(|| {
+        diag::create(device, "timestamp staging", size);
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("timestamp staging"),
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+    })
 }
 
 /// A frame owns its query range until its samples have been resolved and read.
@@ -2967,7 +2991,7 @@ fn core_pipeline<'m>(
 /// `format` — the same cell policy as `core_pipeline`: an empty cell is
 /// created at the first coverage pass that needs it (#170 B3, #49).
 fn coverage_pipeline<'m>(
-    pipelines: &'m mut FormatCells<[[Option<wgpu::RenderPipeline>; 3]; 2]>,
+    pipelines: &'m mut FormatCells<[[Option<wgpu::RenderPipeline>; 4]; 2]>,
     factory: &PipelineFactory<'_>,
     format: wgpu::TextureFormat,
     phase: CoveragePhase,
@@ -2975,15 +2999,14 @@ fn coverage_pipeline<'m>(
 ) -> Result<&'m wgpu::RenderPipeline, RenderError> {
     let cell = &mut pipelines[format_slot(format)][usize::from(gpu)][phase as usize];
     if cell.is_none() {
-        *cell = Some(factory.create(
-            format,
-            CoveragePass::Coverage(phase),
-            if gpu {
-                ShaderVariant::Cell
-            } else {
-                ShaderVariant::Simple
-            },
-        )?);
+        let variant = if gpu {
+            ShaderVariant::Cell
+        } else if matches!(phase, CoveragePhase::PartialShadow) {
+            ShaderVariant::Shadow
+        } else {
+            ShaderVariant::Simple
+        };
+        *cell = Some(factory.create(format, CoveragePass::Coverage(phase), variant)?);
     }
     Ok(cell.as_ref().expect("coverage pipeline ready"))
 }
@@ -3213,7 +3236,7 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
             std::array::from_fn(|_| std::array::from_fn(|_| None::<wgpu::RenderPipeline>))
         });
         let mut coverage_pipelines =
-            FormatCells::<[[Option<wgpu::RenderPipeline>; 3]; 2]>::default();
+            FormatCells::<[[Option<wgpu::RenderPipeline>; 4]; 2]>::default();
         // The closed core set, deduplicated by format slot: when the
         // working and scratch formats coincide every cell lands in one
         // slot and the later iteration's `is_none` skips its duplicates
@@ -3706,9 +3729,9 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
         .await?,
     )
     .map(Some);
-    let mut coverage_pipelines = FormatCells::<[[Option<wgpu::RenderPipeline>; 3]; 2]>::default();
+    let mut coverage_pipelines = FormatCells::<[[Option<wgpu::RenderPipeline>; 4]; 2]>::default();
     let [opaque_pipe, partial_pipe] = simple_coverage;
-    coverage_pipelines[format_slot(WORKING_FORMAT)][0] = [opaque_pipe, partial_pipe, None];
+    coverage_pipelines[format_slot(WORKING_FORMAT)][0] = [opaque_pipe, partial_pipe, None, None];
     fire_probe(
         &config,
         CreationPhase::CorePipelines,
@@ -5529,7 +5552,7 @@ impl GpuRenderer {
         let instant = frame.time.instant();
         let origin = *self.origin.get_or_insert(instant);
         self.frame_count += 1;
-        self.drain_timestamps();
+        self.drain_timestamps_inner(false);
         self.plane_only.clear();
         let t_prepare = Instant::now();
         let prepared = self.prepare_plane_content(frame)?;
@@ -5566,6 +5589,7 @@ impl GpuRenderer {
         }
         dirty.truncate(full);
         if dirty.is_empty() {
+            self.drain_timestamps();
             diag::set_phase("present");
             return self.present_windows(frame);
         }
@@ -5717,7 +5741,7 @@ impl GpuRenderer {
         let instant = frame.time.instant();
         let origin = *self.origin.get_or_insert(instant);
         self.frame_count += 1;
-        self.drain_timestamps();
+        self.drain_timestamps_inner(false);
         self.filters.poll_preparing(&self.pipeline_cache);
         #[cfg(all(unix, not(target_vendor = "apple")))]
         self.flush_native_releases();
@@ -5757,6 +5781,7 @@ impl GpuRenderer {
         }
         dirty.truncate(full);
         if dirty.is_empty() {
+            self.drain_timestamps();
             if self.filters.has_preparing() {
                 stats.filters_pending = self.count_pending_filters(frame.surfaces);
             }
@@ -8308,13 +8333,21 @@ impl GpuRenderer {
     ) -> Result<(), RenderError> {
         surf.frame.reset();
         surf.plan_dirty = false;
-        let mut candidates = FxHashMap::default();
-        surf.plan = if surf.promotes {
+        if surf.promotes {
+            let mut candidates = FxHashMap::default();
             plane_candidates(surf, frame.tree, resources.producers, &mut candidates);
-            planes::plan::<planes::Platform>(frame.tree, frame.storage_space, &candidates, ready)
-        } else {
-            planes::Plan::default()
-        };
+            surf.plan = planes::plan::<planes::Platform>(
+                frame.tree,
+                frame.storage_space,
+                &candidates,
+                ready,
+            );
+        } else if !surf.plan.planes.is_empty()
+            || !surf.plan.rejected.is_empty()
+            || !surf.plan.unplaced.is_empty()
+        {
+            surf.plan = planes::Plan::default();
+        }
         if let Some((layer, reason)) = Self::unplaced(surf, frame.tree) {
             surf.plan_dirty = true;
             return Err(RenderError::Unplaceable { layer, reason });
@@ -8327,9 +8360,13 @@ impl GpuRenderer {
                 tracing::debug!(target: "cherenkov::planes", layer = ?layer, decision = ?why, "plane decision");
             }
         }
-        surf.plane_stamp = frame
-            .tree
-            .composition_stamp(|layer| surf.plan.planes.iter().any(|plane| plane.layer == layer));
+        surf.plane_stamp = if surf.plan.planes.is_empty() {
+            0
+        } else {
+            frame.tree.composition_stamp(|layer| {
+                surf.plan.planes.iter().any(|plane| plane.layer == layer)
+            })
+        };
         surf.plane_clear = frame.clear;
         surf.plane_size = frame.size;
         surf.storage_space = frame.storage_space;
@@ -8418,15 +8455,20 @@ impl GpuRenderer {
             lowered.mask_patches = std::mem::take(&mut lowering.mask_patches);
             lowered.pending = std::mem::take(&mut lowering.pending);
             lowered.path_arena = std::mem::take(&mut lowering.path_arena);
+            lowered.has_volatile_glyphs = lowering.has_volatile_glyphs;
             result
         };
         if result.is_ok() && (surf.promotes || surf.window.is_some() || surf.ranges.is_some()) {
             surf.classify_parts(frame, &mut layers, resources.images);
         }
         surf.layers = layers;
-        surf.frame.content.sort_unstable_by_key(|(id, _)| id.raw());
-        surf.frame.external.sort_unstable_by_key(|id| id.raw());
-        surf.frame.external.dedup();
+        if surf.frame.content.len() > 1 {
+            surf.frame.content.sort_unstable_by_key(|(id, _)| id.raw());
+        }
+        if surf.frame.external.len() > 1 {
+            surf.frame.external.sort_unstable_by_key(|id| id.raw());
+            surf.frame.external.dedup();
+        }
         result
     }
 
@@ -8644,9 +8686,10 @@ impl GpuRenderer {
         // the commit's work scales with what changed, not what stays
         // retained (#119).
         let mut touches_len = 0usize;
-        // `plan` also decides whether a paged atlas may release pages
-        // (#211), so only a single-page atlas takes the strict path.
-        let plan_dbg = if self.atlas.pages() == 1 && self.atlas.fits_strict(&rasters) {
+        // `plan` also decides whether a paged atlas may release pages (#211);
+        // pace those shrink probes so steady-state paged frames still take the
+        // strict fast path without scanning retained emissions every frame.
+        let plan_dbg = if !self.atlas.should_check_shrink() && self.atlas.fits_strict(&rasters) {
             self.atlas.begin_commit(&[]);
             "fits"
         } else {
@@ -8768,15 +8811,17 @@ impl GpuRenderer {
             Self::discard_unapplied(pending, results);
             return false;
         };
-        for (surf, result) in pending.iter_mut().zip(results.iter()) {
-            let Ok(lowered) = result else {
-                continue;
-            };
-            Self::remap_surface(&relocation, surf, lowered);
+        if !relocation.is_identity() {
+            for (surf, result) in pending.iter_mut().zip(results.iter()) {
+                let Ok(lowered) = result else {
+                    continue;
+                };
+                Self::remap_surface(&relocation, surf, lowered);
+            }
         }
         // An atlas that migrated no cells — the empty-atlas grow —
         // recorded no copies, so there is nothing to submit.
-        if relocation.moved() > 0 {
+        if relocation.has_copies() {
             #[cfg(all(unix, not(target_vendor = "apple")))]
             let _submit = self.submit_lock.lock().expect("submit guard");
             self.queue.submit([encoder.finish()]);
@@ -8922,7 +8967,7 @@ impl GpuRenderer {
             // commit and are remapped by `remap_surface`. Only surfaces that
             // realized picture tiles this frame can have overwritten emissions,
             // so picture-free commits skip this extra frame-instance pass.
-            if lowered.realize.iter().any(|r| r.picture.is_some()) {
+            if lowered.has_volatile_glyphs || lowered.realize.iter().any(|r| r.picture.is_some()) {
                 let cell_pending = lowered.cell_patches.iter().map(|&(inst, ..)| inst as usize);
                 let mut hint = None;
                 for inst in Self::placed(surf.frame.instances.iter(), cell_pending) {
@@ -9184,6 +9229,10 @@ impl GpuRenderer {
                     diag::atlas_cell(&self.device, (0, 0, 0, 0));
                 }
                 Ok(out)
+            }
+            PendingRaster::GlyphOutline { key, outline } => {
+                self.atlas.cache_outline(key, outline);
+                Ok(PendingOrigin::None)
             }
             PendingRaster::Path { key, emit, cells } => {
                 self.atlas
@@ -10408,7 +10457,7 @@ impl GpuRenderer {
             }
         }
         #[cfg(target_os = "android")]
-        {
+        if surf.promotes {
             surf.part_damage.resize_with(surf.plan.parts(), || {
                 cherenkov::damage::Region::new(surf.size)
             });
@@ -10700,7 +10749,9 @@ impl GpuRenderer {
                 )
                 .map_err(|e| RenderError::Render(format!("tile composition: {e}")))?;
                 #[cfg(target_os = "android")]
-                if let (Target::Part(part), first, region) = written {
+                if surf.promotes
+                    && let (Target::Part(part), first, region) = written
+                {
                     for [x, y, w, h] in
                         repaint::Scissors::new(surf.draw_demand.pass(first), region).rectangles()
                     {
@@ -10824,7 +10875,8 @@ impl GpuRenderer {
                 });
             }
             #[cfg(target_os = "android")]
-            if let Target::Part(part) = pass.target
+            if surf.promotes
+                && let Target::Part(part) = pass.target
                 && (pass.clear.is_some() || !pass.ranges.is_empty())
             {
                 for [x, y, w, h] in
@@ -11188,10 +11240,19 @@ impl GpuRenderer {
             let target_view = view.clone();
             #[cfg(all(unix, not(target_vendor = "apple")))]
             let target_size = (texture.width(), texture.height());
-            let partial_phase = if pass.has_analytic_path {
+            let simple_partial_phase = if pass.has_analytic_path {
                 CoveragePhase::PartialAnalytic
             } else {
                 CoveragePhase::Partial
+            };
+            let initial_partial_phase = if pass
+                .ranges
+                .first()
+                .is_some_and(|r| r.gpu.is_none() && r.variant == ShaderVariant::Shadow)
+            {
+                CoveragePhase::PartialShadow
+            } else {
+                simple_partial_phase
             };
             if coverage_order {
                 let mut gpu_module = false;
@@ -11223,7 +11284,9 @@ impl GpuRenderer {
                         )
                     });
                 render_pass.set_bind_group(1, &*bind, &[]);
-                for range in &pass.ranges {
+                let mut oi = 0;
+                while oi < pass.ranges.len() {
+                    let range = &pass.ranges[oi];
                     if range.gpu.is_some() != gpu_module {
                         gpu_module = range.gpu.is_some();
                         render_pass.set_pipeline(coverage_pipeline(
@@ -11244,15 +11307,27 @@ impl GpuRenderer {
                             );
                         });
                     } else {
+                        let start = range.instances.start;
+                        let mut end = range.instances.end;
+                        while oi + 1 < pass.ranges.len()
+                            && pass.ranges[oi + 1].gpu.is_none()
+                            && pass.ranges[oi + 1].instances.start == end
+                        {
+                            oi += 1;
+                            end = pass.ranges[oi].instances.end;
+                        }
+                        let opaque_verts = if pass.vertex_flags & lower::PASS_OPAQUE_POLYGON != 0 {
+                            0..8
+                        } else {
+                            0..4
+                        };
                         scissors.draw(&mut render_pass, |raster| {
-                            raster.draw(
-                                0..8,
-                                (inst_base + range.instances.start)
-                                    ..(inst_base + range.instances.end),
-                            );
+                            raster
+                                .draw(opaque_verts.clone(), (inst_base + start)..(inst_base + end));
                         });
                     }
                     stats.draws += raster_draws;
+                    oi += 1;
                 }
                 // The polygon tiers draw vertex indices past 8, which
                 // the cell-buffer variants read as a GPU-draw join: they
@@ -11283,7 +11358,7 @@ impl GpuRenderer {
                     &mut self.coverage_pipelines,
                     &factory,
                     target_format,
-                    partial_phase,
+                    initial_partial_phase,
                     false,
                 )?);
                 render_pass
@@ -11362,11 +11437,23 @@ impl GpuRenderer {
             // External ranges bind a slot's group-1 over the external
             // pipeline; an engine range after one must rebind its pipeline.
             let mut pipeline = if coverage_order {
-                Bound::Coverage(false)
+                Bound::Coverage(initial_partial_phase, false)
             } else if inline_clear.is_some() {
                 Bound::Engine(PipelineKind::Replace, ShaderVariant::Simple)
             } else {
                 Bound::Engine(PipelineKind::SrcOver, ShaderVariant::Simple)
+            };
+            // Track the currently bound group-1 key so consecutive coverage
+            // ranges sharing `(None, None, None, None)` skip redundant
+            // HashMap lookups and `set_bind_group(1)` calls.
+            let mut bound_bind1 = if (coverage_order || inline_clear.is_some())
+                && resolve_draw
+                    .as_ref()
+                    .is_none_or(|draw| draw.staged.is_some())
+            {
+                Some((None, None, None, None))
+            } else {
+                None
             };
             let backdrop_slot = scratch_backdrop.then(|| format_slot(target_format));
             if replayable {
@@ -11502,6 +11589,7 @@ impl GpuRenderer {
                         &self.dummy_view,
                     );
                     render_pass.set_bind_group(1, bind, &[]);
+                    bound_bind1 = None;
                     scissors.draw(&mut render_pass, |raster| {
                         raster.draw(
                             0..6,
@@ -11664,6 +11752,7 @@ impl GpuRenderer {
                     }
                     render_pass.set_bind_group(0, &self.bind0, &[offset]);
                     pipeline = Bound::Engine(PipelineKind::SrcOver, ShaderVariant::Simple);
+                    bound_bind1 = None;
                     ri = end;
                     continue;
                 }
@@ -11706,6 +11795,7 @@ impl GpuRenderer {
                         &self.dummy_uint_view,
                     );
                     render_pass.set_bind_group(1, bind, &[]);
+                    bound_bind1 = None;
                     scissors.draw(&mut render_pass, |raster| {
                         raster.draw(
                             0..6,
@@ -11735,7 +11825,15 @@ impl GpuRenderer {
                     )));
                 }
                 let want = if coverage_order {
-                    Bound::Coverage(range.gpu.is_some())
+                    let gpu = range.gpu.is_some();
+                    let phase = if gpu {
+                        CoveragePhase::Partial
+                    } else if range.variant == ShaderVariant::Shadow {
+                        CoveragePhase::PartialShadow
+                    } else {
+                        simple_partial_phase
+                    };
+                    Bound::Coverage(phase, gpu)
                 } else {
                     Bound::Engine(range.pipeline, range.module())
                 };
@@ -11743,15 +11841,11 @@ impl GpuRenderer {
                     pipeline = want;
                     stats.pipeline_switches += 1;
                     let pipe = match pipeline {
-                        Bound::Coverage(gpu) => coverage_pipeline(
+                        Bound::Coverage(phase, gpu) => coverage_pipeline(
                             &mut self.coverage_pipelines,
                             &factory,
                             target_format,
-                            if gpu {
-                                CoveragePhase::Partial
-                            } else {
-                                partial_phase
-                            },
+                            phase,
                             gpu,
                         )?,
                         Bound::External | Bound::Projective(_) => {
@@ -11874,43 +11968,49 @@ impl GpuRenderer {
                     other => other,
                 });
                 let key = (source, backdrop_slot, range.image.clone(), range.mask);
-                let bind = match surf.binds1.entry(key) {
-                    std::collections::hash_map::Entry::Occupied(e) => &*e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        stats.bind_groups_created += 1;
-                        let backdrop = backdrop_slot
-                            .and_then(|slot| surf.backdrop[slot].as_ref().map(|b| &b.view));
-                        &*e.insert(make_bind1(
-                            &self.device,
-                            &self.group1,
-                            &self.dummy_view,
-                            source.map(|s| match s {
-                                Source::Scratch(i) => &surf.scratch[&i].view,
-                                Source::Backdrop { group, region } => surf.backdrop_groups[&group]
-                                    .captures[region as usize]
-                                    .sample_view(),
-                                Source::Projected(_) => {
-                                    unreachable!("local images draw with the projective pipeline")
-                                }
-                            }),
-                            backdrop,
-                            range.image.as_ref().map(|image| {
-                                image_view(
-                                    image,
-                                    &self.images,
-                                    &self.bitmaps,
-                                    &surf.shader_textures,
-                                )
-                            }),
-                            range.mask.map(|k| {
-                                self.atlas
-                                    .mask_texture_view(k)
-                                    .expect("mask texture stored before encode")
-                            }),
-                        ))
-                    }
-                };
-                render_pass.set_bind_group(1, bind, &[]);
+                if bound_bind1.as_ref() != Some(&key) {
+                    let bind = match surf.binds1.entry(key.clone()) {
+                        std::collections::hash_map::Entry::Occupied(e) => &*e.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            stats.bind_groups_created += 1;
+                            let backdrop = backdrop_slot
+                                .and_then(|slot| surf.backdrop[slot].as_ref().map(|b| &b.view));
+                            &*e.insert(make_bind1(
+                                &self.device,
+                                &self.group1,
+                                &self.dummy_view,
+                                source.map(|s| match s {
+                                    Source::Scratch(i) => &surf.scratch[&i].view,
+                                    Source::Backdrop { group, region } => {
+                                        surf.backdrop_groups[&group].captures[region as usize]
+                                            .sample_view()
+                                    }
+                                    Source::Projected(_) => {
+                                        unreachable!(
+                                            "local images draw with the projective pipeline"
+                                        )
+                                    }
+                                }),
+                                backdrop,
+                                range.image.as_ref().map(|image| {
+                                    image_view(
+                                        image,
+                                        &self.images,
+                                        &self.bitmaps,
+                                        &surf.shader_textures,
+                                    )
+                                }),
+                                range.mask.map(|k| {
+                                    self.atlas
+                                        .mask_texture_view(k)
+                                        .expect("mask texture stored before encode")
+                                }),
+                            ))
+                        }
+                    };
+                    render_pass.set_bind_group(1, bind, &[]);
+                    bound_bind1 = Some(key);
+                }
                 if let Some(g) = range.gpu {
                     if coverage_order {
                         scissors.draw(&mut render_pass, |raster| {
@@ -11930,12 +12030,31 @@ impl GpuRenderer {
                         });
                     }
                 } else if coverage_order {
-                    if matches!(partial_phase, CoveragePhase::PartialAnalytic) {
+                    let variant = range.variant;
+                    let start = range.instances.start;
+                    let mut end = range.instances.end;
+                    while ri + 1 < pass.ranges.len()
+                        && pass.ranges[ri + 1].gpu.is_none()
+                        && pass.ranges[ri + 1].variant == variant
+                        && pass.ranges[ri + 1].instances.start == end
+                    {
+                        ri += 1;
+                        end = pass.ranges[ri].instances.end;
+                    }
+                    if variant == ShaderVariant::Shadow {
+                        scissors.draw(&mut render_pass, |raster| {
+                            raster.draw(0..4, (inst_base + start)..(inst_base + end));
+                        });
+                    } else if matches!(simple_partial_phase, CoveragePhase::PartialAnalytic) {
+                        let analytic_verts = if pass.vertex_flags & lower::PASS_OUTSET_HULL != 0 {
+                            0..8
+                        } else {
+                            0..4
+                        };
                         scissors.draw(&mut render_pass, |raster| {
                             raster.draw(
-                                0..8,
-                                (inst_base + range.instances.start)
-                                    ..(inst_base + range.instances.end),
+                                analytic_verts.clone(),
+                                (inst_base + start)..(inst_base + end),
                             );
                         });
                     } else {
@@ -11943,12 +12062,7 @@ impl GpuRenderer {
                         // submit the painter path's exact ordered triangles —
                         // required for bit-identical rasterization.
                         scissors.draw(&mut render_pass, |raster| {
-                            raster.draw_indexed(
-                                0..6,
-                                0,
-                                (inst_base + range.instances.start)
-                                    ..(inst_base + range.instances.end),
-                            );
+                            raster.draw_indexed(0..6, 0, (inst_base + start)..(inst_base + end));
                         });
                     }
                 } else {
@@ -12384,8 +12498,54 @@ impl GpuRenderer {
                     }
                 }
             }
+            let resolved_ts = if self
+                .pending_queries
+                .front()
+                .is_some_and(|pending| pending.complete.load(Ordering::Acquire) != 0)
+            {
+                let pending = self.pending_queries.pop_front().expect("checked above");
+                let staging = timestamp_staging_from(
+                    &self.device,
+                    self.query_capacity,
+                    &mut self.query_staging,
+                );
+                let buf = self
+                    .query_buffer
+                    .as_ref()
+                    .expect("timing has a resolve buffer");
+                encoder.resolve_query_set(
+                    &pending.query_set,
+                    pending.base..pending.base + pending.count,
+                    buf,
+                    0,
+                );
+                encoder.copy_buffer_to_buffer(buf, 0, &staging, 0, u64::from(pending.count) * 8);
+                Some((pending, staging))
+            } else {
+                None
+            };
             buffers.push(encoder.finish());
             let submission = self.queue.submit(buffers);
+            if let Some((pending, staging)) = resolved_ts {
+                tracing::trace!(
+                    frame = pending.frame.get(),
+                    count = pending.count,
+                    ?submission,
+                    "timestamps resolved inline on frame encoder"
+                );
+                self.pending_timestamps.push_back(PendingTimestamps {
+                    query_set: pending.query_set,
+                    query_base: pending.base,
+                    query_capacity: pending.capacity,
+                    frame: pending.frame,
+                    submission: submission.clone(),
+                    staging,
+                    count: pending.count,
+                    meta: pending.meta,
+                    map_requested: false,
+                    ready: Arc::new(AtomicU8::new(0)),
+                });
+            }
             #[cfg(target_vendor = "apple")]
             if let Some((event, value, releases)) = apple_release_signal {
                 use objc2::runtime::ProtocolObject;
@@ -12753,31 +12913,37 @@ impl GpuRenderer {
     }
 
     fn timestamp_staging(&mut self) -> wgpu::Buffer {
-        let size = u64::from(self.query_capacity) * 8;
-        self.query_staging.retain(|buffer| buffer.size() >= size);
-        self.query_staging.pop().unwrap_or_else(|| {
-            diag::create(&self.device, "timestamp staging", size);
-            self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("timestamp staging"),
-                size,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            })
-        })
+        timestamp_staging_from(&self.device, self.query_capacity, &mut self.query_staging)
     }
 
     /// Reads back every pending frame's resolved timestamps whose copy
     /// has landed, oldest first — submissions complete in order, so the
     /// first unfinished one ends the drain. Never blocks.
     fn drain_timestamps(&mut self) {
+        self.drain_timestamps_inner(true);
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "drains pending query completion and mapped timestamp buffers in one non-blocking pass"
+    )]
+    fn drain_timestamps_inner(&mut self, submit_queries: bool) {
         if !self.pending_queries.is_empty() {
-            // Poll dispatches completion callbacks; it never waits for GPU idle.
-            let _ = self.device.poll(wgpu::PollType::Poll);
-            diag::poll(&self.device, false);
-            while self
+            if self
                 .pending_queries
                 .front()
-                .is_some_and(|pending| pending.complete.load(Ordering::Acquire) != 0)
+                .is_some_and(|pending| pending.complete.load(Ordering::Acquire) == 0)
+            {
+                // Poll dispatches completion callbacks; it never waits for GPU idle.
+                let _ = self.device.poll(wgpu::PollType::Poll);
+                diag::poll(&self.device, false);
+            }
+            let keep = usize::from(!submit_queries);
+            while self.pending_queries.len() > keep
+                && self
+                    .pending_queries
+                    .front()
+                    .is_some_and(|pending| pending.complete.load(Ordering::Acquire) != 0)
             {
                 let pending = self.pending_queries.pop_front().expect("checked above");
                 self.resolve_timestamps(pending);
@@ -12785,17 +12951,21 @@ impl GpuRenderer {
         }
         let period = f64::from(self.queue.get_timestamp_period());
         while let Some(pending) = self.pending_timestamps.front_mut() {
-            pending.request_map();
-            diag::map(
-                &self.device,
-                "timestamp staging",
-                u64::from(pending.count) * 8,
-            );
-            if self.device.poll(wgpu::PollType::Poll).is_err() {
-                break;
+            if !pending.map_requested {
+                pending.request_map();
+                diag::map(
+                    &self.device,
+                    "timestamp staging",
+                    u64::from(pending.count) * 8,
+                );
             }
-            diag::poll(&self.device, false);
-            match pending.ready.load(Ordering::Relaxed) {
+            if pending.ready.load(Ordering::Acquire) == 0 {
+                if self.device.poll(wgpu::PollType::Poll).is_err() {
+                    break;
+                }
+                diag::poll(&self.device, false);
+            }
+            match pending.ready.load(Ordering::Acquire) {
                 // A failed map drops the frame's timing instead of
                 // blocking every later drain.
                 2 => {
@@ -13496,26 +13666,29 @@ impl GpuRenderer {
         {
             return Ok(());
         }
-        let variant = variant_index(if gpu {
-            ShaderVariant::Cell
-        } else {
-            ShaderVariant::Simple
-        });
-        let module = self
-            .lazy_modules
-            .entry((variant, format_i))
-            .or_insert_with(|| {
-                self.shader_delivery.engine_programs(
-                    &self.device,
-                    variant,
-                    RENDER_FORMATS[format_i],
-                )
-            });
         for phase in [
             CoveragePhase::Opaque,
             CoveragePhase::Partial,
             CoveragePhase::PartialAnalytic,
+            CoveragePhase::PartialShadow,
         ] {
+            let phase_variant = if gpu {
+                variant_index(ShaderVariant::Cell)
+            } else if matches!(phase, CoveragePhase::PartialShadow) {
+                variant_index(ShaderVariant::Shadow)
+            } else {
+                variant_index(ShaderVariant::Simple)
+            };
+            let module = self
+                .lazy_modules
+                .entry((phase_variant, format_i))
+                .or_insert_with(|| {
+                    self.shader_delivery.engine_programs(
+                        &self.device,
+                        phase_variant,
+                        RENDER_FORMATS[format_i],
+                    )
+                });
             let mode = CoveragePass::Coverage(phase);
             self.coverage_pipelines[format_i][usize::from(gpu)][phase as usize] = Some(
                 create_pipeline(
@@ -13760,6 +13933,7 @@ mod tests {
             tier_ranges: [0..0, 0..0],
             has_opaque_interior: false,
             has_analytic_path: false,
+            vertex_flags: 0,
         });
         // Part(1) clears to transparent black ([0.0; 4]) and paints nothing:
         // painted region stays empty.
@@ -13775,6 +13949,7 @@ mod tests {
             tier_ranges: [0..0, 0..0],
             has_opaque_interior: false,
             has_analytic_path: false,
+            vertex_flags: 0,
         });
         // Part(2) clears to transparent black and draws two disjoint items.
         frame.passes.push(lower::Pass {
@@ -13797,6 +13972,7 @@ mod tests {
             tier_ranges: [0..0, 0..0],
             has_opaque_interior: false,
             has_analytic_path: false,
+            vertex_flags: 0,
         });
         let mut painted = vec![
             cherenkov::damage::Region::new((300, 400)),
