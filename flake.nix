@@ -68,7 +68,40 @@
             pkgs.pipewire
             pkgs.systemdLibs
             pkgs.fontconfig
+            pkgs.glib
+            pkgs.pango
+            pkgs.gdk-pixbuf
             pkgs.gtk4
+          ];
+
+          cefRuntimeLibs = [
+            pkgs.glib
+            pkgs.nss
+            pkgs.nspr
+            pkgs.atk
+            pkgs.at-spi2-atk
+            pkgs.at-spi2-core
+            pkgs.libdrm
+            pkgs.expat
+            pkgs.libxkbcommon
+            pkgs.libgbm
+            pkgs.gtk3
+            pkgs.pango
+            pkgs.cairo
+            pkgs.alsa-lib
+            pkgs.dbus
+            pkgs.cups
+            pkgs.libGL
+            pkgs.udev
+            pkgs.systemdLibs
+            pkgs.libxcb
+            pkgs.libx11
+            pkgs.libxcomposite
+            pkgs.libxdamage
+            pkgs.libxext
+            pkgs.libxfixes
+            pkgs.libxrandr
+            pkgs.libxshmfence
           ];
 
           doctorLibs = [
@@ -192,6 +225,11 @@
               pkgs.xorg-server
               pkgs.xauth
             ];
+          };
+
+          extra-cef = pkgs.mkShellNoCC {
+            packages = cefRuntimeLibs;
+            WATERUI_CEF_LIBRARY_PATH = lib.makeLibraryPath cefRuntimeLibs;
           };
         }
       );

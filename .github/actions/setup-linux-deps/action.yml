@@ -29,7 +29,7 @@ inputs:
   extra:
     description: >
       Space-separated optional capabilities to add on top of `profile`:
-      `valgrind`, `freetype`, `libclang`, `xvfb`.
+      `valgrind`, `freetype`, `libclang`, `xvfb`, `cef`.
     required: false
     default: ""
 
@@ -75,11 +75,11 @@ runs:
           read -ra extras <<< "${INPUT_EXTRA}"
           for cap in "${extras[@]}"; do
             case "${cap}" in
-              valgrind|freetype|libclang|xvfb)
+              valgrind|freetype|libclang|xvfb|cef)
                 shells+=("extra-${cap}")
                 ;;
               *)
-                echo "::error::Unknown setup-linux-deps extra capability '${cap}' (expected: valgrind, freetype, libclang, xvfb)"
+                echo "::error::Unknown setup-linux-deps extra capability '${cap}' (expected: valgrind, freetype, libclang, xvfb, cef)"
                 exit 1
                 ;;
             esac
@@ -179,6 +179,7 @@ runs:
                 "WGPU_BACKEND",
                 "GALLIUM_OVERRIDE_CPU_CAPS",
                 "CC_x86_64_unknown_linux_musl",
+                "WATERUI_CEF_LIBRARY_PATH",
             ):
                 val = exported(key)
                 if val:
@@ -378,6 +379,20 @@ runs:
                 command -v xvfb-run
                 command -v Xvfb
                 command -v xauth
+                ;;
+              cef)
+                test -n "${WATERUI_CEF_LIBRARY_PATH:-}"
+                for needed in libglib-2.0.so.0 libnss3.so; do
+                  found=0
+                  IFS=: read -ra cef_dirs <<< "${WATERUI_CEF_LIBRARY_PATH}"
+                  for dir in "${cef_dirs[@]}"; do
+                    if [ -f "$dir/$needed" ]; then
+                      found=1
+                      break
+                    fi
+                  done
+                  test "$found" = 1
+                done
                 ;;
             esac
           done
