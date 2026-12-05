@@ -107,6 +107,7 @@ pub const COVERAGE: &[Program] = &[
     argument_kernel("prepare_cells"),
     argument_kernel("prepare_dispatch"),
     kernel("radix_count"),
+    kernel("radix_scan_single"),
     kernel("radix_scan_blocks"),
     kernel("radix_prefix"),
     kernel("radix_scatter"),
@@ -120,7 +121,6 @@ pub const COVERAGE: &[Program] = &[
     kernel("integrate"),
     kernel("classify"),
     kernel("fill_cells"),
-    kernel("emit_counts"),
     // The compute stroker (water-rs/waterui#2544).
     kernel("stroke_vertices"),
     kernel("stroke_emit"),

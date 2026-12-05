@@ -394,30 +394,45 @@ fn clip_cell(s: vec4<f32>, rect: vec4<f32>, col: u32, row: u32) -> vec4<f32> {
     return clipped - vec4<f32>(origin, origin);
 }
 
+var<workgroup> frag_scan: array<u32, 64>;
+var<workgroup> frag_base: u32;
+
 // Each fragment is stored solely as a (key, payload) sort pair (8 bytes):
 //   key     = ((grid_base + strip * grid_w + col) << 2) | (row & 3)
 //   payload = segment | (crossing_code << 30)  (0 = none, 1 = +1, 2 = -1)
-// Each invocation batches up to 4 consecutive bins into a single global atomic
-// reservation with zero workgroup memory or barriers.
+// One invocation per bin loads its segment once and aggregates the workgroup's
+// `work.fragment_count` reservation into a single global atomicAdd per 64 bins
+// without private array spills.
 @compute @workgroup_size(64)
-fn fragment_bins(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn fragment_bins(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) lane: u32,
+) {
     let bin_total = atomicLoad(&work.bin_count);
-    let base_bin = invocation(gid) * 4u;
-    if base_bin >= bin_total { return; }
-    let end_bin = min(base_bin + 4u, bin_total);
+    let bin_idx = invocation(gid);
+    let has_bin = bin_idx < bin_total;
+    var pi = 0u;
+    var segment = 0u;
+    var strip = 0u;
+    var rect = vec4<f32>(0.0);
+    var ab = vec4<f32>(0.0);
+    var row_end = 0u;
+    var min_y = 0.0;
+    var max_y = 0.0;
+    var max_col = 0u;
     var total = 0u;
-    for (var bin_idx = base_bin; bin_idx < end_bin; bin_idx += 1u) {
+    if has_bin {
         let base = params.bin_base + bin_idx * 3u;
-        let pi = coverage[base];
-        let segment = coverage[base + 1u];
-        let strip = coverage[base + 2u];
+        pi = coverage[base];
+        segment = coverage[base + 1u];
+        strip = coverage[base + 2u];
         let s = segments[segment];
-        let rect = grid_rect(pi);
-        let ab = vec4<f32>(s.xy - rect.xy, s.zw - rect.xy);
-        let row_end = min(strip * 4u + 4u, u32(rect.w));
-        let min_y = min(ab.y, ab.w);
-        let max_y = max(ab.y, ab.w);
-        let max_col = u32(rect.z) - 1u;
+        rect = grid_rect(pi);
+        ab = vec4<f32>(s.xy - rect.xy, s.zw - rect.xy);
+        row_end = min(strip * 4u + 4u, u32(rect.w));
+        min_y = min(ab.y, ab.w);
+        max_y = max(ab.y, ab.w);
+        max_col = u32(rect.z) - 1u;
         for (var row = strip * 4u; row < row_end; row += 1u) {
             let y = f32(row);
             if max_y < y || min_y >= y + 1.0 { continue; }
@@ -435,64 +450,65 @@ fn fragment_bins(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
     }
-    var node = 0u;
-    if total > 0u {
-        node = atomicAdd(&work.fragment_count, total);
+    frag_scan[lane] = total;
+    workgroupBarrier();
+    if lane == 0u {
+        var acc = 0u;
+        for (var k = 0u; k < 64u; k += 1u) {
+            let c = frag_scan[k];
+            frag_scan[k] = acc;
+            acc += c;
+        }
+        if acc > 0u {
+            frag_base = atomicAdd(&work.fragment_count, acc);
+        } else {
+            frag_base = 0u;
+        }
     }
-    for (var bin_idx = base_bin; bin_idx < end_bin; bin_idx += 1u) {
-        let base = params.bin_base + bin_idx * 3u;
-        let pi = coverage[base];
-        let segment = coverage[base + 1u];
-        let strip = coverage[base + 2u];
-        let s = segments[segment];
-        let rect = grid_rect(pi);
-        let ab = vec4<f32>(s.xy - rect.xy, s.zw - rect.xy);
-        let a = ab.xy;
-        let b = ab.zw;
-        let d = b - a;
-        let row_end = min(strip * 4u + 4u, u32(rect.w));
-        let min_y = min(a.y, b.y);
-        let max_y = max(a.y, b.y);
-        let max_col = u32(rect.z) - 1u;
-        let strip_key_base = paths[pi].grid_base + strip * paths[pi].grid_w;
-        let crossing = bitcast<u32>(select(-1i, 1i, d.y > 0.0));
-        let crossing_code = select(2u, 1u, d.y > 0.0);
+    workgroupBarrier();
+    if !has_bin { return; }
+    var node = frag_base + frag_scan[lane];
+    let a = ab.xy;
+    let b = ab.zw;
+    let d = b - a;
+    let strip_key_base = paths[pi].grid_base + strip * paths[pi].grid_w;
+    let crossing = bitcast<u32>(select(-1i, 1i, d.y > 0.0));
+    let crossing_code = select(2u, 1u, d.y > 0.0);
 
-        for (var row = strip * 4u; row < row_end; row += 1u) {
-            let y = f32(row);
-            // The edge's directed crossing of this row's top boundary belongs
-            // to the cell whose fragment leaves the boundary into the row
-            // (water-rs/waterui#3158).
-            let crosses = y >= min_y && y < max_y;
-            var claimed = !crosses;
-            if max_y < y || min_y >= y + 1.0 { continue; }
-            let piece = clip_piece(ab, vec2<f32>(0.0, y), vec2<f32>(rect.z, y + 1.0));
-            if piece.x != -2.0 {
-                let first = min(u32(floor(min(piece.x, piece.z))), max_col);
-                let last = min(u32(floor(max(piece.x, piece.z))), max_col);
-                let row_bits = row & 3u;
-                for (var col = first; col <= last; col += 1u) {
-                    let origin = vec2<f32>(f32(col), y);
-                    let clipped = clip_piece(piece, origin, origin + vec2<f32>(1.0));
-                    if clipped.x == -2.0 { continue; }
-                    let local = clipped - vec4<f32>(origin, origin);
-                    let owns = !claimed && local.y != local.w && (local.y == 0.0 || local.w == 0.0);
-                    claimed = claimed || owns;
-                    let key = ((strip_key_base + col) << 2u) | row_bits;
-                    let payload = segment | (select(0u, crossing_code, owns) << 30u);
-                    coverage[params.sort_a + node * 2u] = key;
-                    coverage[params.sort_a + node * 2u + 1u] = payload;
-                    node += 1u;
-                }
+    for (var row = strip * 4u; row < row_end; row += 1u) {
+        let y = f32(row);
+        // The edge's directed crossing of this row's top boundary belongs
+        // to the cell whose fragment leaves the boundary into the row
+        // (water-rs/waterui#3158).
+        let crosses = y >= min_y && y < max_y;
+        var claimed = !crosses;
+        if max_y < y || min_y >= y + 1.0 { continue; }
+        let piece = clip_piece(ab, vec2<f32>(0.0, y), vec2<f32>(rect.z, y + 1.0));
+        if piece.x != -2.0 {
+            let first = min(u32(floor(min(piece.x, piece.z))), max_col);
+            let last = min(u32(floor(max(piece.x, piece.z))), max_col);
+            let row_bits = row & 3u;
+            for (var col = first; col <= last; col += 1u) {
+                let origin = vec2<f32>(f32(col), y);
+                let clipped = clip_piece(piece, origin, origin + vec2<f32>(1.0));
+                if clipped.x == -2.0 { continue; }
+                let local = clipped - vec4<f32>(origin, origin);
+                let owns = !claimed && local.y != local.w && (local.y == 0.0 || local.w == 0.0);
+                claimed = claimed || owns;
+                let key = ((strip_key_base + col) << 2u) | row_bits;
+                let payload = segment | (select(0u, crossing_code, owns) << 30u);
+                coverage[params.sort_a + node * 2u] = key;
+                coverage[params.sort_a + node * 2u + 1u] = payload;
+                node += 1u;
             }
-            if !claimed {
-                let reverse = a.x > b.x || (a.x == b.x && a.y > b.y);
-                let origin = select(a, b, reverse);
-                let direction = select(d, -d, reverse);
-                let x = origin.x + direction.x * ((y - origin.y) / direction.y);
-                if x < 0.0 || (piece.x != -2.0 && min(piece.x, piece.z) == 0.0) {
-                    atomicAdd(&work.words[paths[pi].row_base + row], crossing);
-                }
+        }
+        if !claimed {
+            let reverse = a.x > b.x || (a.x == b.x && a.y > b.y);
+            let origin = select(a, b, reverse);
+            let direction = select(d, -d, reverse);
+            let x = origin.x + direction.x * ((y - origin.y) / direction.y);
+            if x < 0.0 || (piece.x != -2.0 && min(piece.x, piece.z) == 0.0) {
+                atomicAdd(&work.words[paths[pi].row_base + row], crossing);
             }
         }
     }
@@ -672,31 +688,31 @@ fn write_dispatch_args(base: u32, count: u32) {
 }
 
 // The counters bound execution; reserved capacities only determine storage.
-//   args[0..3]  (byte  0): fragment_bins (WG 64, 4 bins per invocation)
-//   args[3..6]  (byte 12): radix_count / radix_scatter / link_groups /
-//                          integrate_edges / integrate (WG 64 over fragments)
-//   args[6..9]  (byte 24): radix_scan_blocks (blocks * 16 WGs)
-//   args[9..12] (byte 36): fill_cells (written by prepare_cells)
+//   args[0..3]   (byte  0): fragment_bins (WG 64, 1 bin per invocation)
+//   args[3..6]   (byte 12): radix_count / radix_scatter / link_groups /
+//                           integrate_edges / integrate (WG 64 over fragments)
+//   args[6..9]   (byte 24): radix_scan_blocks (4 blocks of 64 tiles per WG)
+//   args[9..12]  (byte 36): fill_cells (written by prepare_cells, 16 instances/WG)
+//   args[12..15] (byte 48): dash_emit / bin_dashes (written by dash_args)
 @compute @workgroup_size(64)
 fn prepare_dispatch(@builtin(local_invocation_index) lane: u32) {
     if lane >= 3u { return; }
     let fragments = atomicLoad(&work.fragment_count);
     if lane == 0u {
-        write_dispatch_args(0u, (atomicLoad(&work.bin_count) + 3u) / 4u);
+        write_dispatch_args(0u, atomicLoad(&work.bin_count));
     } else if lane == 1u {
         work.fragments = fragments;
         write_dispatch_args(3u, fragments);
     } else {
         let groups = (fragments + 63u) / 64u;
         let blocks = (groups + 63u) / 64u;
-        write_workgroup_args(6u, blocks * 16u);
+        write_workgroup_args(6u, (blocks + 3u) / 4u);
     }
 }
 
-// ---- key-bit-bounded 4-bit radix sort (448 B workgroup memory total) -------
+// ---- key-bit-bounded 4-bit radix sort (128 B / 64 B / 0 B per kernel) ------
 
 var<workgroup> radix_masks: array<atomic<u32>, 32>;
-var<workgroup> radix_sums: array<u32, 64>;
 var<workgroup> radix_totals: array<u32, 16>;
 
 @compute @workgroup_size(64)
@@ -725,72 +741,83 @@ fn radix_count(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_inv
     }
 }
 
+// Single-dispatch 16-lane scan for batches up to 512 radix tiles (32,768
+// fragments): scans per-tile counts in coalesced 64-byte cache lines and
+// writes global bucket starts in one workgroup.
+@compute @workgroup_size(16)
+fn radix_scan_single(@builtin(local_invocation_index) d: u32) {
+    let n = fragment_count();
+    let groups = (n + 63u) / 64u;
+    let counts_base = params.histogram + groups * 32u;
+    var sum = 0u;
+    if n != 0u {
+        for (var g = 0u; g < groups; g += 1u) {
+            let index = counts_base + g * 16u + d;
+            let count = coverage[index];
+            coverage[index] = sum;
+            sum += count;
+        }
+    }
+    radix_totals[d] = sum;
+    workgroupBarrier();
+    if n != 0u {
+        let blocks = (groups + 63u) / 64u;
+        let block_base = counts_base + groups * 16u;
+        for (var b = 0u; b < blocks; b += 1u) {
+            coverage[block_base + b * 16u + d] = 0u;
+        }
+        var start = 0u;
+        for (var k = 0u; k < d; k += 1u) { start += radix_totals[k]; }
+        coverage[block_base + blocks * 16u + d] = start;
+    }
+}
+
+// Zero workgroup memory and zero barriers: four 16-lane sub-warps per 64-lane
+// workgroup each scan one 64-tile block across all 16 digits with coalesced
+// 64-byte cache-line accesses.
 @compute @workgroup_size(64)
 fn radix_scan_blocks(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let n = fragment_count();
     let groups = (n + 63u) / 64u;
     let blocks = (groups + 63u) / 64u;
-    let idx = wg.x + wg.y * 256u;
-    let in_bounds = idx < blocks * 16u;
-    let digit = idx & 15u;
-    let block = idx >> 4u;
-    let g = block * 64u + lane;
+    let block = (wg.x + wg.y * 256u) * 4u + (lane >> 4u);
+    if block >= blocks { return; }
+    let d = lane & 15u;
     let counts_base = params.histogram + groups * 32u;
-    var c = 0u;
-    if in_bounds && g < groups { c = coverage[counts_base + g * 16u + digit]; }
-    radix_sums[lane] = c;
-    workgroupBarrier();
-    // 8 lanes scan 8-element chunks in parallel (2 barriers total vs 12 for Hillis-Steele).
-    if lane < 8u {
-        let start = lane * 8u;
-        var acc = 0u;
-        for (var k = 0u; k < 8u; k += 1u) {
-            acc += radix_sums[start + k];
-            radix_sums[start + k] = acc;
-        }
-        radix_totals[lane] = acc;
+    let g_start = block * 64u;
+    let g_end = min(g_start + 64u, groups);
+    var sum = 0u;
+    for (var g = g_start; g < g_end; g += 1u) {
+        let index = counts_base + g * 16u + d;
+        let count = coverage[index];
+        coverage[index] = sum;
+        sum += count;
     }
-    workgroupBarrier();
-    if !in_bounds { return; }
-    let chunk = lane >> 3u;
-    var chunk_pre = 0u;
-    for (var q = 0u; q < chunk; q += 1u) {
-        chunk_pre += radix_totals[q];
-    }
-    var intra_excl = 0u;
-    if (lane & 7u) != 0u { intra_excl = radix_sums[lane - 1u]; }
-    if g < groups {
-        coverage[counts_base + g * 16u + digit] = chunk_pre + intra_excl;
-    }
-    if lane == 63u {
-        let block_base = counts_base + groups * 16u;
-        coverage[block_base + block * 16u + digit] = chunk_pre + radix_sums[63u];
-    }
+    let block_base = counts_base + groups * 16u;
+    coverage[block_base + block * 16u + d] = sum;
 }
 
-@compute @workgroup_size(64)
-fn radix_prefix(@builtin(local_invocation_index) lane: u32) {
+@compute @workgroup_size(16)
+fn radix_prefix(@builtin(local_invocation_index) d: u32) {
     let n = fragment_count();
     let groups = (n + 63u) / 64u;
     let blocks = (groups + 63u) / 64u;
     let block_base = params.histogram + groups * 48u;
-    if n != 0u && lane < 16u {
-        var sum = 0u;
+    var sum = 0u;
+    if n != 0u {
         for (var block = 0u; block < blocks; block += 1u) {
-            let index = block_base + block * 16u + lane;
+            let index = block_base + block * 16u + d;
             let count = coverage[index];
             coverage[index] = sum;
             sum += count;
         }
-        radix_totals[lane] = sum;
     }
+    radix_totals[d] = sum;
     workgroupBarrier();
-    if n != 0u && lane < 16u {
+    if n != 0u {
         var start = 0u;
-        for (var d = 0u; d < lane; d += 1u) {
-            start += radix_totals[d];
-        }
-        coverage[block_base + blocks * 16u + lane] = start;
+        for (var k = 0u; k < d; k += 1u) { start += radix_totals[k]; }
+        coverage[block_base + blocks * 16u + d] = start;
     }
 }
 
@@ -1335,23 +1362,33 @@ fn emit_cell_atomic(pi: u32, rect: vec4<f32>, x0: u32, x1: u32, y0: u32, y1: u32
     emit_geometry(pi, slot, b, tex_off, interior);
 }
 
-// Compact the per-path instance counts into a dispatch domain. Geometry
-// stays in each path's reserved range; only the workgroup indices are packed.
+// Compact the per-path instance counts into a dispatch domain and finalize
+// each path's block header words in the same pass. `fill_cells` runs 16
+// instances per 64-lane workgroup (4 lanes per instance).
 @compute @workgroup_size(64)
 fn prepare_cells(@builtin(local_invocation_index) lane: u32) {
     if lane != 0u { return; }
     var total = 0u;
     for (var pi = 0u; pi < params.path_count; pi += 1u) {
+        let count = atomicLoad(&paths[pi].atom[4]);
+        let header = paths[pi].inst_base - 4u;
+        arena[header] = count;
+        arena[header + 1u] = count;
+        arena[header + 2u] = atomicLoad(&paths[pi].atom[6]);
         atomicStore(&paths[pi].atom[7], total);
-        total += atomicLoad(&paths[pi].atom[4]) - atomicLoad(&paths[pi].atom[5]);
+        total += count - atomicLoad(&paths[pi].atom[5]);
     }
-    write_workgroup_args(9u, total);
+    write_workgroup_args(9u, (total + 15u) / 16u);
 }
 
-// One workgroup per emitted instance. Spans return without writing texels.
+// Sixteen emitted instances per 64-lane workgroup (4 lanes per instance):
+// for every 4-row strip cell each lane fills roughly one row with one
+// `lower_bound`, avoiding idle lanes on narrow cells and serialization on wide
+// ones. Spans return without writing texels.
 @compute @workgroup_size(64)
-fn fill_cells(@builtin(workgroup_id) gid: vec3<u32>, @builtin(local_invocation_index) lane_index: u32) {
-    let i = gid.x + gid.y * 256u;
+fn fill_cells(@builtin(workgroup_id) gid: vec3<u32>, @builtin(local_invocation_index) local_lane: u32) {
+    let i = (gid.x + gid.y * 256u) * 16u + (local_lane >> 2u);
+    let lane_index = local_lane & 3u;
     var lo = 0u;
     var hi = params.path_count;
     while lo + 1u < hi {
@@ -1379,13 +1416,11 @@ fn fill_cells(@builtin(workgroup_id) gid: vec3<u32>, @builtin(local_invocation_i
     let words = (stored_width * ch + 3u) / 4u;
     let n = fragment_count();
     let rule = paths[pi].rule;
-    // Each lane walks a contiguous range so adjacent writes reuse the sparse
-    // cursor without traversing columns assigned to other lanes.
     var previous_row = 0xffffffffu;
     var index = 0u;
     var winding = 0u;
     var key0 = 0u;
-    let words_per_lane = (words + 63u) / 64u;
+    let words_per_lane = (words + 3u) / 4u;
     let first_word = lane_index * words_per_lane;
     let last_word = min(first_word + words_per_lane, words);
     for (var word = first_word; word < last_word; word += 1u) {
@@ -1424,24 +1459,4 @@ fn fill_cells(@builtin(workgroup_id) gid: vec3<u32>, @builtin(local_invocation_i
         }
         arena[tex + word] = packed;
     }
-}
-
-// ---- block headers ---------------------------------------------------------
-
-// One invocation per path: the block's count word supplies the frame's
-// per-draw indirect records through the prologue's 4-byte copies
-// (water-rs/waterui#3081). The header's next two words are the counters a
-// following row slice of the entry starts from — its first instance and
-// its texel words (water-rs/waterui#4108).
-@compute @workgroup_size(64)
-fn emit_counts(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if invocation(gid) >= params.path_count {
-        return;
-    }
-    let pi = invocation(gid);
-    let header = paths[pi].inst_base - 4u;
-    let count = atomicLoad(&paths[pi].atom[4]);
-    arena[header] = count;
-    arena[header + 1u] = count;
-    arena[header + 2u] = atomicLoad(&paths[pi].atom[6]);
 }

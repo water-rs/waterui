@@ -70,10 +70,12 @@ pub const ARGS_PARTIAL: u32 = 16;
 pub const ARGS_NORMAL: u32 = 36;
 /// The kernel workgroup size `coverage.wgsl` declares.
 const WORKGROUP: u32 = 64;
-/// Fragments processed per 4-bit radix sort workgroup.
+/// Fragments processed per 4-bit radix sort 64-lane workgroup.
 const RADIX_TILE: u32 = 64;
-/// Radix tiles scanned by one `radix_scan_blocks` workgroup.
+/// Radix tiles scanned by one `radix_scan_blocks` 16-lane sub-warp.
 const RADIX_SCAN_BLOCK: u32 = 64;
+/// Maximum radix tiles handled by the single-dispatch `radix_scan_single` kernel.
+const RADIX_SINGLE_SCAN_MAX_GROUPS: u32 = 512;
 /// Radix digits per 4-bit pass.
 const RADIX_BUCKETS: u32 = 16;
 /// u32 words per boundary `(strip, col)` group: `end`, 4 winding words, and
@@ -226,6 +228,7 @@ struct Pipes {
     prepare_dispatch: wgpu::ComputePipeline,
     prepare_cells: wgpu::ComputePipeline,
     radix_count: wgpu::ComputePipeline,
+    radix_scan_single: wgpu::ComputePipeline,
     radix_scan_blocks: wgpu::ComputePipeline,
     radix_prefix: wgpu::ComputePipeline,
     radix_scatter: wgpu::ComputePipeline,
@@ -239,7 +242,6 @@ struct Pipes {
     integrate_edges: wgpu::ComputePipeline,
     classify: wgpu::ComputePipeline,
     fill_cells: wgpu::ComputePipeline,
-    emit_counts: wgpu::ComputePipeline,
     strokes: Option<StrokePipes>,
     dashes: Option<DashPipes>,
 }
@@ -1551,7 +1553,7 @@ impl GpuCoverage {
     /// Record the frame's coverage prologue on the encoder — a pending
     /// compaction's copies, the miss dispatch that fills each new
     /// block, then one 4-byte copy per phase record feeding the count
-    /// words `emit_counts` wrote. A frame whose draws are all hits
+    /// words `prepare_cells` wrote. A frame whose draws are all hits
     /// records no compute at all. Idempotent per frame.
     pub fn record_prologue(
         &mut self,
@@ -1606,7 +1608,7 @@ impl GpuCoverage {
         let draws_buffer = self.draws_buffer.clone().expect("draws buffer");
         queue.write_buffer(&draws_buffer, 0, bytemuck::cast_slice(&self.draw_args));
         // Each phase's instance count is the block's count word,
-        // finalized only once `emit_counts` ran.
+        // finalized once `prepare_cells` ran.
         for (index, draw) in self.draws.iter().enumerate() {
             let count_word = u64::from(self.entries[&draw.key].base) * 4;
             let record = index as u64 * u64::from(ARGS_WORDS) * 4;
@@ -1873,7 +1875,7 @@ impl GpuCoverage {
         encoder.clear_buffer(&buffers.work, 0, Some(work_header_bytes));
         let arena = self.arena.buffer().expect("coverage arena sized");
         // A continuing slice's counters start where its predecessor's
-        // `emit_counts`, in an earlier batch of this encoder, left them in
+        // `prepare_cells`, in an earlier batch of this encoder, left them in
         // the block header (water-rs/waterui#4108).
         for (index, path) in self.paths[batch.start..batch.end].iter().enumerate() {
             if path[CONTINUES_WORD] != 0 {
@@ -1955,8 +1957,10 @@ impl GpuCoverage {
                 pass.dispatch_workgroups(groups.min(256), groups.div_ceil(256), 1);
             };
             pass.set_bind_group(0, &bind, &[0]);
-            pass.set_pipeline(&pipes.flatten);
-            dispatch(&mut pass, params[0]);
+            if batch.element_total > 0 {
+                pass.set_pipeline(&pipes.flatten);
+                dispatch(&mut pass, params[0]);
+            }
             if stroke_total > 0 {
                 let pipes = pipes.strokes.as_ref().expect("stroke pipelines prepared");
                 pass.set_pipeline(&pipes.stroke_vertices);
@@ -2020,13 +2024,18 @@ impl GpuCoverage {
             pass.set_bind_group(0, &args_bind, &[0]);
             pass.set_pipeline(&pipes.prepare_dispatch);
             pass.dispatch_workgroups(1, 1, 1);
+            let single_scan = batch.totals.fragments <= RADIX_TILE * RADIX_SINGLE_SCAN_MAX_GROUPS;
             for radix_pass in 0..radix_pass_count {
                 pass.set_bind_group(0, &bind, &[radix_pass * PARAMS_STRIDE]);
                 pass.set_pipeline(&pipes.radix_count);
                 pass.dispatch_workgroups_indirect(&buffers.args, 12);
-                pass.set_pipeline(&pipes.radix_scan_blocks);
-                pass.dispatch_workgroups_indirect(&buffers.args, 24);
-                pass.set_pipeline(&pipes.radix_prefix);
+                if single_scan {
+                    pass.set_pipeline(&pipes.radix_scan_single);
+                } else {
+                    pass.set_pipeline(&pipes.radix_scan_blocks);
+                    pass.dispatch_workgroups_indirect(&buffers.args, 24);
+                    pass.set_pipeline(&pipes.radix_prefix);
+                }
                 pass.dispatch_workgroups(1, 1, 1);
                 pass.set_pipeline(&pipes.radix_scatter);
                 pass.dispatch_workgroups_indirect(&buffers.args, 12);
@@ -2050,11 +2059,6 @@ impl GpuCoverage {
             pass.set_bind_group(0, &bind, &[0]);
             pass.set_pipeline(&pipes.fill_cells);
             pass.dispatch_workgroups_indirect(&buffers.args, 36);
-            pass.set_pipeline(&pipes.emit_counts);
-            dispatch(
-                &mut pass,
-                u32::try_from(batch.end - batch.start).expect("coverage capacity fits u32"),
-            );
         }
     }
 
@@ -2116,6 +2120,7 @@ impl GpuCoverage {
             prepare_dispatch: make("prepare_dispatch"),
             prepare_cells: make("prepare_cells"),
             radix_count: make("radix_count"),
+            radix_scan_single: make("radix_scan_single"),
             radix_scan_blocks: make("radix_scan_blocks"),
             radix_prefix: make("radix_prefix"),
             radix_scatter: make("radix_scatter"),
@@ -2129,7 +2134,6 @@ impl GpuCoverage {
             integrate_edges: make("integrate_edges"),
             classify: make("classify"),
             fill_cells: make("fill_cells"),
-            emit_counts: make("emit_counts"),
             strokes: None,
             dashes: None,
         });
@@ -4625,5 +4629,65 @@ mod tests {
         let grown = grown_size(Some(non_16_aligned), non_16_aligned + 16, limit);
         assert_eq!(grown % wgpu::COPY_BUFFER_ALIGNMENT, 0);
         assert_eq!(grown, 38_235_752);
+    }
+
+    #[test]
+    fn fill_cells_packs_all_widths_and_two_level_radix_threshold_holds() {
+        let Some((device, queue, delivery)) = delivery_device() else {
+            return;
+        };
+        // Narrow and unaligned strip cells (widths 1..=7 and 13 across 1..=4
+        // rows on a > 32px canvas so `classify` emits 4-row strip cells rather
+        // than the <= 32x32 box fast path) exercise every byte-packing branch
+        // in `fill_cells`.
+        for width in [1_u32, 2, 3, 4, 5, 6, 7, 13] {
+            for height in [1_u32, 2, 3, 4] {
+                let w = f64::from(width);
+                let h = f64::from(height);
+                let path = crate::render::path::prepare_gpu(
+                    &[
+                        PathEl::MoveTo(Point::new(10.25, 4.0)),
+                        PathEl::LineTo(Point::new(10.25 + w, 4.0)),
+                        PathEl::LineTo(Point::new(10.25 + w, 4.0 + h)),
+                        PathEl::LineTo(Point::new(10.25, 4.0 + h)),
+                        PathEl::ClosePath,
+                    ],
+                    Affine::IDENTITY,
+                    (128.0, 64.0),
+                );
+                let draw = GpuDraw::new(901, 0, Affine::IDENTITY, path, (128, 64));
+                let mut frame = uncapped(&device);
+                frame.begin_frame(Instant::now());
+                frame.draw(&draw, true).expect("rect fits");
+                let limit = frame.limit.bytes;
+                let (images, _) =
+                    coverage_blocks(&mut frame, (&device, &queue, delivery), &[draw], limit);
+                let image = &images[0];
+                for dy in 0..4_u32 {
+                    let y = (4 + dy) as usize;
+                    let left = image.pixels[y * image.width as usize + 10][0];
+                    let right = image.pixels[y * image.width as usize + 10 + width as usize][0];
+                    if dy < height {
+                        assert!(
+                            (left - 0.75).abs() <= 2.0 / 255.0,
+                            "w={width} h={height} dy={dy}: left={left}"
+                        );
+                        assert!(
+                            (right - 0.25).abs() <= 2.0 / 255.0,
+                            "w={width} h={height} dy={dy}: right={right}"
+                        );
+                    } else {
+                        assert_eq!(left, 0.0, "w={width} h={height} dy={dy}: outside y");
+                    }
+                }
+            }
+        }
+        // Verify road_paths()[0] exceeds the single-scan threshold so existing
+        // road-network oracle tests cover the two-level `radix_scan_blocks` +
+        // `radix_prefix` path alongside single-scan scenes.
+        assert!(
+            road_paths()[0].bound.fragments > (RADIX_TILE * RADIX_SINGLE_SCAN_MAX_GROUPS) as usize,
+            "road_paths()[0] exercises two-level radix scan"
+        );
     }
 }
