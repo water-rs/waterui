@@ -1049,8 +1049,13 @@ impl GpuCoverage {
         let (next, totals) = if self.batch.start == self.batch.end {
             slice.solo
         } else {
-            let append = path_rows(prepared, &slice.inputs, &slice.bound, self.batch.totals)
+            let append = u32::try_from(slice.bound.segments)
                 .ok()
+                .and_then(|s| self.batch.seg_total.checked_add(s))
+                .filter(|&s| s < MAX_BATCH_SEGMENTS)
+                .and_then(|_| {
+                    path_rows(prepared, &slice.inputs, &slice.bound, self.batch.totals).ok()
+                })
                 .and_then(|(rows, totals)| {
                     let mut next = self.batch.bound;
                     next.add(&rows);
@@ -1100,7 +1105,6 @@ impl GpuCoverage {
         } = *slice;
         let totals = self.place(prepared, slice, continues);
         let elem_base = self.batch.element_total;
-        let grid_base = self.batch.totals.columns;
         let [xx, yx, xy, yy, tx, ty] = raster.as_coeffs();
         let mut words = [0u32; PATH_WORDS];
         // atom[0..3]: bbox ordered-bits +inf/-inf seeds (the kernel's
@@ -1114,7 +1118,6 @@ impl GpuCoverage {
         words[9] = u32::try_from(inputs.elements).expect("elements fit u32");
         words[10] = self.batch.seg_total;
         words[11] = u32::try_from(bound.segments).expect("segments fit u32");
-        words[12] = grid_base;
         words[13] = texel_base;
         words[14] = base + BLOCK_HEADER_WORDS;
         words[15] = rule;
@@ -2307,7 +2310,12 @@ impl BatchPlan {
         let strokes_bytes = (u64::from(batch.stroke_total) * u64::from(RECORD_WORDS)
             + u64::from(batch.dash_table_words))
             * 4;
-        let work_bytes = batch.totals.work_words() * 4;
+        let work_words = u64::from(WORK_HEADER_WORDS)
+            + u64::from(batch.row_total)
+            + u64::from(batch.totals.tiles.div_ceil(32))
+            + u64::from(batch.totals.tiles) * 5
+            + u64::from(batch.totals.fragments / 3);
+        let work_bytes = work_words * 4;
         [
             scratch_bytes,
             u64::from(batch.element_total) * 48,
@@ -2320,8 +2328,8 @@ impl BatchPlan {
     }
 
     fn new(batch: Batch) -> Self {
+        let row_total = batch.row_total;
         let FrameTotals {
-            rows: row_total,
             strips: strip_total,
             tiles: tile_total,
             fragments,
@@ -2497,22 +2505,18 @@ impl CoverageLimit {
 /// `buffers.coverage` and `buffers.work`.
 #[derive(Clone, Copy, Default)]
 struct FrameTotals {
-    paths: u32,
-    segments: u32,
-    rows: u32,
     fragments: u32,
-    columns: u32,
     strips: u32,
     tiles: u32,
     bins: u32,
-    uses_bins: bool,
-    stroke_total: u32,
     dash_total: u32,
     stage_total: u32,
     list_total: u32,
+    uses_bins: bool,
 }
 
 impl FrameTotals {
+    #[inline]
     const fn stroke_end_words(self) -> u64 {
         if self.dash_total == 0 {
             return 0;
@@ -2528,6 +2532,7 @@ impl FrameTotals {
     /// fragment nodes (`6 * fragments`) + tail shared by strip bins (`3 * bins`)
     /// and post-fragment buffers (`active_tiles`, `complex_pix`). Monotone in
     /// every field.
+    #[inline]
     const fn coverage_words(self) -> u64 {
         let active_tile_cap = if self.tiles < self.fragments {
             self.tiles as u64
@@ -2548,20 +2553,6 @@ impl FrameTotals {
             post_bin
         };
         self.stroke_end_words() + self.fragments as u64 * NODE_WORDS as u64 + tail
-    }
-
-    /// Total `buffers.work` words: header + `row_winding` + `tile_nonempty` +
-    /// `tile_delta` (4 words/tile) + `tile_head` (1 word/tile) + `complex_area`
-    /// (`fragments / 3`). Monotone in every field.
-    const fn work_words(self) -> u64 {
-        if self.rows == 0 && self.tiles == 0 {
-            return 0;
-        }
-        WORK_HEADER_WORDS as u64
-            + self.rows as u64
-            + self.tiles.div_ceil(32) as u64
-            + self.tiles as u64 * 5
-            + self.fragments as u64 / 3
     }
 }
 
@@ -2594,15 +2585,17 @@ fn path_rows(
             "GPU coverage width exceeds token range",
         ));
     }
+    let key_range = || RenderError::Unsupported("GPU coverage key range exceeds u32");
+    if bound.segments >= MAX_BATCH_SEGMENTS as usize {
+        return Err(key_range());
+    }
     let rows = bound.grid_h;
     let strips = bound.grid_h.div_ceil(crate::render::path::STRIP_H);
     let to64 = |n: usize| u64::try_from(n).expect("bound fits u64");
-    let key_range = || RenderError::Unsupported("GPU coverage key range exceeds u32");
     let tiles = strips * bound.grid_w.div_ceil(TILE_W as usize);
-    let records = u32::try_from(inputs.records).map_err(|_| key_range())?;
     let (dash_records, stage, list) = if path.dash.is_some() {
         (
-            records,
+            u32::try_from(inputs.records).map_err(|_| key_range())?,
             u32::try_from(inputs.stage).map_err(|_| key_range())?,
             u32::try_from(inputs.dash_fragments()).map_err(|_| key_range())?,
         )
@@ -2612,16 +2605,6 @@ fn path_rows(
     let path_uses_bins =
         path.dash.is_some() || bound.bins > bound.segments.saturating_mul(DIRECT_BIN_RATIO);
     let after = FrameTotals {
-        paths: before.paths.checked_add(1).ok_or_else(key_range)?,
-        segments: u32::try_from(bound.segments)
-            .ok()
-            .and_then(|s| before.segments.checked_add(s))
-            .filter(|&s| s < MAX_BATCH_SEGMENTS)
-            .ok_or_else(key_range)?,
-        rows: u32::try_from(rows)
-            .ok()
-            .and_then(|r| before.rows.checked_add(r))
-            .ok_or_else(key_range)?,
         fragments: u32::try_from(bound.fragments)
             .ok()
             .and_then(|fragments| before.fragments.checked_add(fragments))
@@ -2629,21 +2612,11 @@ fn path_rows(
             .ok_or(RenderError::Unsupported(
                 "GPU coverage fragment bound exceeds u32 addressing",
             ))?,
-        columns: u32::try_from(bound.grid_w * strips)
-            .ok()
-            .and_then(|columns| before.columns.checked_add(columns))
-            .filter(|&columns| columns <= u32::MAX / 4)
-            .ok_or_else(key_range)?,
         strips: before.strips + u32::try_from(strips).map_err(|_| key_range())?,
         tiles: before.tiles + u32::try_from(tiles).map_err(|_| key_range())?,
         bins: u32::try_from(bound.bins)
             .ok()
             .and_then(|bins| before.bins.checked_add(bins))
-            .ok_or_else(key_range)?,
-        uses_bins: before.uses_bins || path_uses_bins,
-        stroke_total: before
-            .stroke_total
-            .checked_add(records)
             .ok_or_else(key_range)?,
         dash_total: before
             .dash_total
@@ -2654,15 +2627,19 @@ fn path_rows(
             .checked_add(stage)
             .ok_or_else(key_range)?,
         list_total: before.list_total.checked_add(list).ok_or_else(key_range)?,
+        uses_bins: before.uses_bins || path_uses_bins,
     };
     let arena = block_bytes(bound);
     let before_words = before.coverage_words();
-    let before_work = before.work_words();
+    let work_words = to64(rows)
+        + u64::from(after.tiles.div_ceil(32) - before.tiles.div_ceil(32))
+        + to64(tiles) * 5
+        + u64::from(after.fragments / 3 - before.fragments / 3);
     let mut bounds = BufferBounds {
         elements: to64(inputs.elements) * (std::mem::size_of::<GpuElement>() as u64),
         segments: to64(bound.segments) * 16,
         scratch: (after.coverage_words() - before_words) * 4,
-        work: (after.work_words() - before_work) * 4,
+        work: work_words * 4,
         paths: (PATH_WORDS as u64) * 4,
         arena,
         unbound: u64::from(ARGS_WORDS) * 4,
