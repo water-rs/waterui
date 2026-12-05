@@ -60,7 +60,6 @@ record_dir="${RECORD_DIR:-${workspace}/e2e-baselines}"
 record="${RECORD:-0}"
 prebuilt_dir="${PREBUILT_DIR:-}"
 reference_dir="${workspace}/backends/apple/Tests/E2EReference"
-command_deadline="${workspace}/.github/scripts/run-with-deadline.py"
 receipts_file="${logs_dir}/command-receipts-${platform}-${shard_index}.jsonl"
 
 if [[ "${platform}" != "ios" && "${platform}" != "macos" ]]; then
@@ -253,6 +252,17 @@ collect_simulator_stall_diagnostics() {
   echo "::notice::${label}: simulator stall diagnostics written to ${diag} (uploaded with e2e-logs)."
 }
 
+# Compile the deadline supervisor before any iOS/macOS setup so Homebrew Python
+# startup overhead cannot burn the settle or diagnostic budgets under load.
+swift_tools_dir="$(mktemp -d "${TMPDIR:-/tmp}/e2e-swift-tools.XXXXXX")"
+trap 'rm -rf "${swift_tools_dir}"' EXIT
+if ! swiftc -O -o "${swift_tools_dir}/run-with-deadline" \
+     "${workspace}/.github/scripts/run-with-deadline.swift"; then
+  echo "::error::Failed to compile run-with-deadline.swift."
+  exit 1
+fi
+command_deadline="${swift_tools_dir}/run-with-deadline"
+
 if [[ "${platform}" == "ios" ]]; then
   # A `simctl launch` opens the app over whatever is currently frontmost, and
   # iOS answers with the status-bar "back to <app>" breadcrumb — pixels the
@@ -329,7 +339,7 @@ if [[ "${platform}" == "ios" ]]; then
         # The wedged `simctl` itself goes first: on a 30 s scoped capture the
         # bound may kill it while service stacks are still being collected.
         # Anchored on the path separator so only the simctl process matches,
-        # not the run-with-deadline.py supervisor whose argv carries the same
+        # not the run-with-deadline supervisor whose argv carries the same
         # words after `-- xcrun simctl io`.
         for p in $(pgrep -f "/simctl io .* screenshot"); do
           echo "--- sample ${p} ---"
@@ -412,11 +422,8 @@ if [[ "${platform}" == "ios" ]]; then
 fi
 
 # Compile the macOS launch/window helpers once per job, not per capture poll.
-swift_tools_dir="$(mktemp -d "${TMPDIR:-/tmp}/e2e-swift-tools.XXXXXX")"
 if [[ "${platform}" == "ios" ]]; then
   trap 'rm -rf "${swift_tools_dir}"; xcrun simctl status_bar "${SIMULATOR_UDID}" clear >/dev/null 2>&1 || true' EXIT
-else
-  trap 'rm -rf "${swift_tools_dir}"' EXIT
 fi
 if [[ "${platform}" == "macos" ]]; then
   if ! swiftc -O -o "${swift_tools_dir}/window-id" \
