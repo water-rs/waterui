@@ -1021,7 +1021,11 @@ fn compile(
         return;
     }
     if spirv {
-        write_spirv(out_dir, spec, &module, &info);
+        if spec.name == "coverage" {
+            write_coverage_spirv_per_entry(out_dir, spec, &module);
+        } else {
+            write_spirv(out_dir, spec, &module, &info);
+        }
     }
     if spec.metal {
         write_metal(out_dir, spec, &module, apple);
@@ -1094,6 +1098,62 @@ fn binding_map(spec: &Spec, module: &naga::Module) -> spv::BindingMap {
             )
         })
         .collect()
+}
+
+/// Emits one compacted SPIR-V module per compute entry point in `coverage`, so
+/// entry points without `var<workgroup>` (such as `link_groups`, `integrate`,
+/// `classify`, `fill_cells`) carry zero module-global `OpVariable Workgroup`
+/// declarations and do not pay Mali's per-workgroup shared-memory occupancy
+/// penalty for the radix/scan kernels.
+fn write_coverage_spirv_per_entry(out_dir: &Path, spec: &Spec, module: &naga::Module) {
+    use std::fmt::Write as _;
+    let mut table = String::from("pub const COVERAGE_PER_ENTRY: &[(&str, &[u8])] = &[\n");
+    for program in spec.programs {
+        let programs::Program::Compute { entry, .. } = *program else {
+            unreachable!("programs::COVERAGE is compute only");
+        };
+        let mut single = module.clone();
+        single.entry_points.retain(|ep| ep.name == entry);
+        naga::compact::compact(&mut single, naga::compact::KeepUnused::No);
+        let single_info = Validator::new(ValidationFlags::all(), capabilities::ENGINE_CAPABILITIES)
+            .validate(&single)
+            .unwrap_or_else(|e| {
+                panic!("coverage/{entry}: compacted WGSL validation failed: {e:?}")
+            });
+        let options = spv::Options {
+            lang_version: (1, 0),
+            flags: cherenkov_shader::SPIRV_WRITER_FLAGS,
+            fake_missing_bindings: false,
+            binding_map: binding_map(spec, &single),
+            capabilities: None,
+            bounds_check_policies: UNCHECKED,
+            zero_initialize_workgroup_memory: spv::ZeroInitializeWorkgroupMemoryMode::Native,
+            force_loop_bounding: false,
+            ray_query_initialization_tracking: false,
+            trace_ray_argument_validation: false,
+            emit_int_div_checks: true,
+            use_storage_input_output_16: false,
+            debug_info: None,
+            task_dispatch_limits: None,
+            mesh_shader_primitive_indices_clamp: false,
+        };
+        let mut writer = spv::Writer::new(&options)
+            .unwrap_or_else(|e| panic!("coverage/{entry}: SPIR-V writer failed: {e:?}"));
+        let mut words = Vec::new();
+        writer
+            .write(&single, &single_info, None, &None, &mut words)
+            .unwrap_or_else(|e| panic!("coverage/{entry}: SPIR-V emission failed: {e:?}"));
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let filename = format!("coverage_{entry}.spv");
+        std::fs::write(out_dir.join(&filename), bytes).unwrap();
+        writeln!(
+            table,
+            "    (\"{entry}\", include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{filename}\"))),"
+        )
+        .unwrap();
+    }
+    table.push_str("];\n");
+    std::fs::write(out_dir.join("coverage_spirv.rs"), table).unwrap();
 }
 
 fn write_spirv(out_dir: &Path, spec: &Spec, module: &naga::Module, info: &naga::valid::ModuleInfo) {

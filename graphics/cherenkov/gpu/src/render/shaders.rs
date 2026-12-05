@@ -425,8 +425,9 @@ pub mod spirv {
     pub const SHADOW: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shadow.spv"));
     /// The space fragment plus `space_convert.wgsl`.
     pub const SPACE_CONVERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/space_convert.spv"));
-    /// The stroke ABI prelude, `coverage.wgsl` and `stroke.wgsl`.
-    pub const COVERAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/coverage.spv"));
+    // Per-entry compacted SPIR-V modules for `coverage.wgsl` + `stroke.wgsl`.
+    include!(concat!(env!("OUT_DIR"), "/coverage_spirv.rs"));
+    pub const COVERAGE: &[u8] = &[];
     /// `external_native.spv` — the Vulkan native module: `vs_main`,
     /// `fs_external` and `fs_external_format`, with the external-format
     /// pair merged into a combined sampled image by the build's
@@ -1068,6 +1069,40 @@ impl ShaderDelivery {
             Self::Metallib => Self::Wgsl,
             other => other,
         };
+        #[cfg(cherenkov_spirv)]
+        if delivery == Self::Spirv {
+            return COVERAGE
+                .programs
+                .iter()
+                .zip(spirv::COVERAGE_PER_ENTRY)
+                .map(|(program, &(spv_entry, bytes))| {
+                    let (entry, layout) = compute(program);
+                    debug_assert_eq!(entry, spv_entry);
+                    let pos = COVERAGE
+                        .entries
+                        .iter()
+                        .position(|ep| ep.name == entry)
+                        .unwrap_or_else(|| unreachable!("coverage entry point metadata"));
+                    // SAFETY: `bytes` is compacted per-entry naga SPIR-V embedded
+                    // at build time, matching the single entry's pipeline layout.
+                    let module = unsafe {
+                        device.create_shader_module_passthrough(
+                            wgpu::ShaderModuleDescriptorPassthrough {
+                                label: Some(entry),
+                                entry_points: Cow::Borrowed(&COVERAGE.entries[pos..=pos]),
+                                spirv: Some(words(bytes)),
+                                ..wgpu::ShaderModuleDescriptorPassthrough::default()
+                            },
+                        )
+                    };
+                    ComputeProgram {
+                        module,
+                        entry,
+                        layout,
+                    }
+                })
+                .collect();
+        }
         match delivery.load(device, label, &COVERAGE) {
             Loaded::Shared(module) => COVERAGE
                 .programs
