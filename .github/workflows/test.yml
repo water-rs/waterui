@@ -692,8 +692,32 @@ jobs:
         env:
           MACOSX_DEPLOYMENT_TARGET: "27.0"
         run: cargo nextest run --timings --locked -p hydrolysis --features all-controls,accessibility,testing,frame-profile,gpu,cpu,inspector-signals,hwui,video-gpu,map-gpu,video,web,webview-system --profile ci
+      - name: Resolve CEF dependency version
+        id: cef-version
+        run: |
+          version="$(awk '/^name = "cef-dll-sys"$/{getline; gsub(/^version = "|"/, ""); print; exit}' Cargo.lock)"
+          test -n "${version}"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+      - name: Restore macOS CEF cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/cef-cache
+          key: cef-macos-${{ runner.arch }}-${{ steps.cef-version.outputs.version }}
+      - name: Build tests (hydrolysis, webview-cef)
+        env:
+          CEF_PATH: ${{ runner.temp }}/cef-cache
+          MACOSX_DEPLOYMENT_TARGET: "27.0"
+        run: |
+          for attempt in 1 2 3; do
+            if cargo nextest run --no-run --timings --locked -p hydrolysis --features all-controls,accessibility,testing,gpu,webview-cef --profile ci; then
+              exit 0
+            fi
+            sleep $((attempt * 5))
+          done
+          exit 1
       - name: Test (hydrolysis, webview-cef)
         env:
+          CEF_PATH: ${{ runner.temp }}/cef-cache
           MACOSX_DEPLOYMENT_TARGET: "27.0"
         run: cargo nextest run --timings --locked -p hydrolysis --features all-controls,accessibility,testing,gpu,webview-cef --profile ci
       - name: Test (waterui-core, every stable feature)
