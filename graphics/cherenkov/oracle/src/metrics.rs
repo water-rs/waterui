@@ -75,7 +75,7 @@ fn xyz_to_cielab(xyz: [f64; 3]) -> [f64; 3] {
     ];
     for c in &mut v {
         *c = if *c > delta_cube {
-            c.powf(1.0 / 3.0)
+            c.cbrt()
         } else {
             factor.mul_add(*c, term)
         };

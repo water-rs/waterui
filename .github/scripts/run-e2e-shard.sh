@@ -472,7 +472,7 @@ macos_capture_args=(
 # simulator finishes its post-boot work (#4083), so a fixed per-command bound
 # killed healthy captures. A hung screenshot is still killed at the shared
 # deadline and fails the example there.
-COMMAND_BOUND_S=30
+COMMAND_BOUND_S=45
 capture_frame() {
   local target="$1"
   local deadline_at="$2"
@@ -600,7 +600,7 @@ capture_settled() {
           --max-seconds "${COMMAND_BOUND_S}" \
           -- "${compare_tool}" \
              compare "${anchor}" "${target}" "${shots_dir}/.settle-diff.png" \
-             "${comparison_args[@]}" \
+             --no-heatmap "${comparison_args[@]}" \
              >/dev/null || compare_rc=$?
         # Only a comparison that ran to completion may steer the anchors:
         # exit 0 = frames agree within FLIP tolerance, exit 1 = a completed
