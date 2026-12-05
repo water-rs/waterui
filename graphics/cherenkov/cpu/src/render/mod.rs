@@ -1476,19 +1476,38 @@ impl RasterRenderer {
             parsed.insert(req.font, (font_ref, upem));
         }
         let pool = &self.pool;
-        let masks: Vec<(glyph::GlyphKey, std::sync::Arc<glyph::GlyphMask>)> = pool.install(|| {
-            unique
-                .par_iter()
-                .map_init(glyph::GlyphScratch::default, |scratch, req| {
-                    let (font_ref, upem) = &parsed[&req.font];
-                    let mask = std::sync::Arc::new(glyph::rasterize_mask_with_scratch(
-                        font_ref, *upem, req, scratch,
-                    ));
-                    let _ = req.slot.set(mask.clone());
-                    (req.key, mask)
+        let masks: Vec<(glyph::GlyphKey, std::sync::Arc<glyph::GlyphMask>)> =
+            if unique.len() >= 8 && pool.current_num_threads() > 1 {
+                pool.install(|| {
+                    unique
+                        .par_iter()
+                        .map_init(glyph::GlyphScratch::default, |scratch, req| {
+                            let (font_ref, upem) = &parsed[&req.font];
+                            let mask = std::sync::Arc::new(glyph::rasterize_mask_with_scratch(
+                                font_ref, *upem, req, scratch,
+                            ));
+                            let _ = req.slot.set(mask.clone());
+                            (req.key, mask)
+                        })
+                        .collect()
                 })
-                .collect()
-        });
+            } else {
+                let mut scratch = glyph::GlyphScratch::default();
+                unique
+                    .iter()
+                    .map(|req| {
+                        let (font_ref, upem) = &parsed[&req.font];
+                        let mask = std::sync::Arc::new(glyph::rasterize_mask_with_scratch(
+                            font_ref,
+                            *upem,
+                            req,
+                            &mut scratch,
+                        ));
+                        let _ = req.slot.set(mask.clone());
+                        (req.key, mask)
+                    })
+                    .collect()
+            };
         for (index, slot) in extras {
             let _ = slot.set(masks[index].1.clone());
         }

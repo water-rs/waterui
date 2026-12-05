@@ -95,6 +95,11 @@ impl FrameIndex {
                         paint: crate::render::paint::PaintData::Solid(c),
                         clip,
                         ..
+                    }
+                    | Item::GlyphRun {
+                        paint: crate::render::paint::PaintData::Solid(c),
+                        clip,
+                        ..
                     } if matches!(
                         clip.as_deref(),
                         None | Some(crate::render::lower::ClipMask::Rect(_))
@@ -173,7 +178,7 @@ impl FrameIndex {
             } else if (flags & BAND_GLYPH_ONLY) != 0 {
                 1 + c / 16
             } else if (flags & BAND_DIRECT_F16) != 0 {
-                3 + c + usize::from((flags & BAND_HAS_LONG_POLY) != 0) * 4
+                3 + c + usize::from((flags & BAND_HAS_LONG_POLY) != 0) * 6
             } else {
                 16 + c * 4
             };
@@ -216,6 +221,14 @@ impl FrameIndex {
     /// storage without an intermediate `f32` band buffer or `store_f16` pass.
     pub fn band_is_direct_f16(&self, b: usize) -> bool {
         (self.band_flags[b] & BAND_DIRECT_F16) != 0 && self.item_off[b] < self.item_off[b + 1]
+    }
+
+    /// True iff every item touching band `b` is a solid-colour direct-`f16` glyph
+    /// or glyph run (with optional rect clip).
+    pub fn band_is_glyph_only(&self, b: usize) -> bool {
+        (self.band_flags[b] & (BAND_DIRECT_F16 | BAND_GLYPH_ONLY))
+            == (BAND_DIRECT_F16 | BAND_GLYPH_ONLY)
+            && self.item_off[b] < self.item_off[b + 1]
     }
 
     /// The original item indices to run for band `b`: every structural

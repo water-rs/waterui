@@ -56,7 +56,8 @@ pub(super) fn item_rows(item: &Item, h: usize) -> (usize, usize) {
         | Item::Capsule { bbox, .. }
         | Item::ConvexPoly { bbox, .. }
         | Item::Polyline { bbox, .. }
-        | Item::LongPolyline { bbox, .. } => (bbox.y0 as usize, (bbox.y1 as usize).min(h)),
+        | Item::LongPolyline { bbox, .. }
+        | Item::GlyphRun { bbox, .. } => (bbox.y0 as usize, (bbox.y1 as usize).min(h)),
         Item::Rect { rect, .. } => (
             (rect[1].floor() as i64).clamp(0, h as i64) as usize,
             (rect[3].ceil() as i64).clamp(0, h as i64) as usize,
@@ -98,9 +99,8 @@ pub(super) fn item_cols(item: &Item, w: usize) -> (usize, usize) {
         | Item::Capsule { bbox, .. }
         | Item::ConvexPoly { bbox, .. }
         | Item::Polyline { bbox, .. }
-        | Item::LongPolyline { bbox, .. } => {
-            (usize::from(bbox.x0).min(w), usize::from(bbox.x1).min(w))
-        }
+        | Item::LongPolyline { bbox, .. }
+        | Item::GlyphRun { bbox, .. } => (usize::from(bbox.x0).min(w), usize::from(bbox.x1).min(w)),
         Item::Rect { rect, .. } => (
             (rect[0].floor() as i64).clamp(0, w as i64) as usize,
             (rect[2].ceil() as i64).clamp(0, w as i64) as usize,

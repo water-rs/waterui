@@ -156,6 +156,17 @@ impl PartialEq for ClipMask {
 /// A clip shared by items; cheap to clone.
 pub type ClipRef = Arc<ClipMask>;
 
+/// One positioned, already-rasterized glyph mask inside an [`Item::GlyphRun`].
+#[derive(Clone, Debug)]
+pub struct PlacedGlyph {
+    /// Cached glyph coverage mask.
+    pub mask: Arc<crate::render::glyph::GlyphMask>,
+    /// Integer device origin (x).
+    pub x: i32,
+    /// Integer device origin (y).
+    pub y: i32,
+}
+
 /// One rasterization item of a lowered frame.
 #[derive(Clone)]
 pub enum Item {
@@ -249,11 +260,14 @@ pub enum Item {
         clip: Option<ClipRef>,
     },
     /// A solid-colour undashed open polyline stroke (`>= 9` vertices) under a
-    /// similarity transform, pre-bucketed into per-band convex pieces and discs
-    /// for exact 4-subrow union shading without `topology::Sweep` or `EdgeTiles`.
+    /// similarity transform, pre-bucketed in linear space into convex pieces
+    /// and discs for exact 4-subrow union shading without `topology::Sweep`
+    /// or `EdgeTiles`. Reused across translations via [`GeometryCache`].
     LongPolyline {
-        /// Pre-bucketed convex pieces and round cap/join discs.
+        /// Pre-bucketed convex pieces and round cap/join discs in linear space.
         data: Arc<LongPolyline>,
+        /// Device-space translation `[ox, oy]` added to linear-space coordinates.
+        offset: [f32; 2],
         /// Clamped device-space bounding box.
         bbox: DrawBox,
         /// Premultiplied linear solid colour.
@@ -277,7 +291,7 @@ pub enum Item {
         /// The clip in force.
         clip: Option<ClipRef>,
     },
-    /// A rasterized glyph mask instance.
+    /// A single rasterized glyph mask instance (or pending cache miss).
     Glyph {
         /// The resolved or pending glyph mask.
         mask: crate::render::glyph::GlyphMaskRef,
@@ -285,6 +299,18 @@ pub enum Item {
         x: i32,
         /// The glyph's integer device origin (y).
         y: i32,
+        /// The paint evaluator.
+        paint: PaintData,
+        /// The clip in force.
+        clip: Option<ClipRef>,
+    },
+    /// A contiguous run of already-cached glyph masks sharing paint and clip,
+    /// binned and shaded as one item to avoid per-glyph item/bin/refcount overhead.
+    GlyphRun {
+        /// Positioned resolved masks in paint order.
+        glyphs: Arc<[PlacedGlyph]>,
+        /// Clamped device-space bounding box across all glyphs in the run.
+        bbox: DrawBox,
         /// The paint evaluator.
         paint: PaintData,
         /// The clip in force.
@@ -2366,8 +2392,12 @@ fn offer(offers: &mut Offers<'_>, op: &Op, data: &DeviceData<EmitItems>) {
         } => (local, shape, Some(stroke)),
         _ => return,
     };
-    if let [Item::Draw { edges, .. }] = data.output.as_slice() {
-        offers.offer(shape, stroke, data.transform * *local, edges);
+    match data.output.as_slice() {
+        [Item::Draw { edges, .. }] => offers.offer(shape, stroke, data.transform * *local, edges),
+        [Item::LongPolyline { data: poly, .. }] => {
+            offers.offer_long_polyline(shape, stroke, data.transform * *local, poly);
+        }
+        _ => {}
     }
 }
 
@@ -2496,7 +2526,7 @@ fn analytic_capsule(
         return None;
     }
     let r = 0.5 * stroke.width * s0.sqrt();
-    if r < 0.5 || !r.is_finite() {
+    if r < 0.25 || !r.is_finite() {
         return None;
     }
     let mut p0 = transform * line.p0;
@@ -2507,10 +2537,11 @@ fn analytic_capsule(
     }
     let dx = p1.x - p0.x;
     let dy = p1.y - p0.y;
-    let len = dx.hypot(dy);
-    if len <= 1e-6 || !len.is_finite() {
+    let len_sq = dx.mul_add(dx, dy * dy);
+    if len_sq <= 1e-12 || !len_sq.is_finite() {
         return None;
     }
+    let len = len_sq.sqrt();
     let tx = dx / len;
     let ty = dy / len;
     let mut r0 = false;
@@ -2544,27 +2575,33 @@ fn analytic_capsule(
 
 /// One convex polygon piece (segment rectangle or outer join wedge) of a
 /// [`LongPolyline`], with up to 4 non-horizontal edges `(y0, y1, x0, slope)`.
+/// Unused slots hold `(INFINITY, NEG_INFINITY, 0.0, 0.0)` so shading evaluates
+/// all 4 lanes unconditionally without branching on a runtime edge count.
 #[derive(Clone, Copy, Debug)]
 pub struct PolyPiece {
-    pub y_lo: f32,
-    pub y_hi: f32,
-    pub n_edges: u8,
     pub edges: [(f32, f32, f32, f32); 4],
 }
 
 /// Row height of each [`LongPolyline`] spatial bucket (4 rows = 1/4 of a band).
 pub const LONG_POLY_BUCKET_H: usize = 4;
 
-/// Pre-bucketed analytic open polyline stroke (`>= 9` vertices) for exact
-/// 4-subrow set-union shading without `topology::Sweep` or `EdgeTiles`.
+/// Pre-bucketed analytic open polyline stroke (`>= 9` vertices) in linear-only
+/// transform space for exact 4-subrow set-union shading without `topology::Sweep`
+/// or `EdgeTiles`. Reused across translations via [`GeometryCache`].
 #[derive(Clone, Debug)]
 pub struct LongPolyline {
+    /// Separate `[y_lo, y_hi]` vertical bounds per piece (8 bytes each) for
+    /// dense L1-cache row rejection before touching `pieces`.
+    pub piece_y: Vec<[f32; 2]>,
     pub pieces: Vec<PolyPiece>,
     pub discs: Vec<[f32; 2]>,
     pub radius: f32,
-    pub band_base: u16,
+    /// Linear-space bounding box `[x0, y0, x1, y1]`.
+    pub bounds: [f32; 4],
+    /// Signed first 4-row bucket index in linear space (`floor(y0) >> 2`).
+    pub band_base: i32,
     pub band_off: Vec<u32>,
-    /// Piece indices per band: `< pieces.len()` indexes `pieces`, otherwise
+    /// Piece indices per bucket: `< pieces.len()` indexes `pieces`, otherwise
     /// `idx - pieces.len()` indexes `discs`.
     pub band_ids: Vec<u32>,
 }
@@ -2572,6 +2609,7 @@ pub struct LongPolyline {
 impl LongPolyline {
     pub const fn heap_bytes(&self) -> u64 {
         (size_of::<Self>()
+            + self.piece_y.capacity() * size_of::<[f32; 2]>()
             + self.pieces.capacity() * size_of::<PolyPiece>()
             + self.discs.capacity() * size_of::<[f32; 2]>()
             + self.band_off.capacity() * size_of::<u32>()
@@ -2593,9 +2631,10 @@ struct AnalyticPolyline {
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
+    clippy::imprecise_flops,
     clippy::many_single_char_names,
     clippy::too_many_lines,
-    reason = "vertex count is at most 8, miter_limit is clamped to [0, 255], and polyline extraction is one pass"
+    reason = "vertex count is at most 8, bounded device coordinates need no hypot scaling, and polyline extraction is one pass"
 )]
 fn analytic_polyline(
     shape: &ShapeData,
@@ -2623,7 +2662,7 @@ fn analytic_polyline(
         return None;
     }
     let r = 0.5 * stroke.width * s0.sqrt();
-    if r < 0.5 || !r.is_finite() {
+    if r < 0.25 || !r.is_finite() {
         return None;
     }
     let PathEl::MoveTo(first) = elements[0] else {
@@ -2644,7 +2683,9 @@ fn analytic_polyline(
         if !dp.x.is_finite() || !dp.y.is_finite() || dp.x.abs() > 32768.0 || dp.y.abs() > 32768.0 {
             return None;
         }
-        if (dp.x - pts[n - 1].x).hypot(dp.y - pts[n - 1].y) > 1e-6 {
+        let ddx = dp.x - pts[n - 1].x;
+        let ddy = dp.y - pts[n - 1].y;
+        if ddx.mul_add(ddx, ddy * ddy) > 1e-12 {
             pts[n] = dp;
             n += 1;
         }
@@ -2687,8 +2728,8 @@ fn analytic_polyline(
         for i in 1..n - 1 {
             let da = pts[i] - pts[i - 1];
             let db = pts[i + 1] - pts[i];
-            let la = da.hypot();
-            let lb = db.hypot();
+            let la = da.x.mul_add(da.x, da.y * da.y).sqrt();
+            let lb = db.x.mul_add(db.x, db.y * db.y).sqrt();
             let u = da * (1.0 / la);
             let v = db * (1.0 / lb);
             let dot = f64::mul_add(u.y, v.y, u.x * v.x);
@@ -2722,23 +2763,27 @@ fn analytic_polyline(
 /// (`9..=65535` vertices) under a similarity transform with `radius >= 0.5 px`.
 #[expect(
     clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::many_single_char_names,
     clippy::too_many_lines,
-    reason = "device coordinates fit f32 and surface band/piece counts fit u16/u32"
+    reason = "device coordinates fit f32 and surface band/piece counts fit u16/i32/u32"
 )]
 fn analytic_long_polyline(
+    geometry: &GeometryCache,
     shape: &ShapeData,
     stroke: &kurbo::Stroke,
     transform: Affine,
     width: usize,
     height: usize,
-) -> Option<(Arc<LongPolyline>, DrawBox)> {
+) -> Option<(Arc<LongPolyline>, [f32; 2], DrawBox)> {
     struct PendingSeg {
         a: [f32; 2],
         b: [f32; 2],
         t: (f32, f32),
         n: (f32, f32),
+        s_long: f32,
+        s_cap: f32,
     }
     let ShapeData::Path { elements, .. } = shape else {
         return None;
@@ -2753,7 +2798,22 @@ fn analytic_long_polyline(
     {
         return None;
     }
-    let [a, b, c, d, _, _] = transform.as_coeffs();
+    let [a, b, c, d, e, f] = transform.as_coeffs();
+    if !e.is_finite() || !f.is_finite() || e.abs() > 32768.0 || f.abs() > 32768.0 {
+        return None;
+    }
+    let offset = [e as f32, f as f32];
+    if let Some(cached) = geometry.resolve_long_polyline(shape, stroke, transform) {
+        let bbox = draw_box_f32(
+            cached.bounds[0] + offset[0],
+            cached.bounds[1] + offset[1],
+            cached.bounds[2] + offset[0],
+            cached.bounds[3] + offset[1],
+            width,
+            height,
+        );
+        return Some((cached, offset, bbox));
+    }
     let s0 = f64::mul_add(b, b, a * a);
     let s1 = f64::mul_add(d, d, c * c);
     let dot_t = f64::mul_add(b, d, a * c);
@@ -2767,8 +2827,15 @@ fn analytic_long_polyline(
     let PathEl::MoveTo(first) = elements[0] else {
         return None;
     };
-    let p0 = transform * first;
-    if !p0.x.is_finite() || !p0.y.is_finite() || p0.x.abs() > 32768.0 || p0.y.abs() > 32768.0 {
+    let linear = Affine::new([a, b, c, d, 0.0, 0.0]);
+    let p0 = linear * first;
+    if !p0.x.is_finite()
+        || !p0.y.is_finite()
+        || p0.x.abs() > 32768.0
+        || p0.y.abs() > 32768.0
+        || (p0.x + e).abs() > 32768.0
+        || (p0.y + f).abs() > 32768.0
+    {
         return None;
     }
     let r = r_f64 as f32;
@@ -2780,11 +2847,13 @@ fn analytic_long_polyline(
     };
 
     let m_est = elements.len().saturating_sub(1);
-    let mut pieces: Vec<PolyPiece> = Vec::with_capacity(if stroke.join == kurbo::Join::Round {
+    let cap_est = if stroke.join == kurbo::Join::Round {
         m_est
     } else {
         m_est * 2
-    });
+    };
+    let mut piece_y: Vec<[f32; 2]> = Vec::with_capacity(cap_est);
+    let mut pieces: Vec<PolyPiece> = Vec::with_capacity(cap_est);
     let mut discs: Vec<[f32; 2]> = if stroke.join == kurbo::Join::Round {
         Vec::with_capacity(m_est + 1)
     } else {
@@ -2797,51 +2866,105 @@ fn analytic_long_polyline(
         f32::NEG_INFINITY,
     ];
 
-    let push_poly = |pieces: &mut Vec<PolyPiece>, bounds: &mut [f32; 4], poly: &[(f32, f32)]| {
-        let mut y_lo = f32::INFINITY;
-        let mut y_hi = f32::NEG_INFINITY;
-        for &(px, py) in poly {
-            bounds[0] = bounds[0].min(px);
-            bounds[1] = bounds[1].min(py);
-            bounds[2] = bounds[2].max(px);
-            bounds[3] = bounds[3].max(py);
-            y_lo = y_lo.min(py);
-            y_hi = y_hi.max(py);
-        }
-        let mut edges = [(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32); 4];
+    let push_bevel = |piece_y: &mut Vec<[f32; 2]>,
+                      pieces: &mut Vec<PolyPiece>,
+                      bounds: &mut [f32; 4],
+                      p0: (f32, f32),
+                      p1: (f32, f32),
+                      p2: (f32, f32),
+                      s_cap_a: f32,
+                      s_cap_b: f32| {
+        let x_lo = p0.0.min(p1.0).min(p2.0);
+        let x_hi = p0.0.max(p1.0).max(p2.0);
+        let y_lo = p0.1.min(p1.1).min(p2.1);
+        let y_hi = p0.1.max(p1.1).max(p2.1);
+        bounds[0] = bounds[0].min(x_lo);
+        bounds[1] = bounds[1].min(y_lo);
+        bounds[2] = bounds[2].max(x_hi);
+        bounds[3] = bounds[3].max(y_hi);
+        let mut edges = [(f32::INFINITY, f32::NEG_INFINITY, 0.0_f32, 0.0_f32); 4];
         let mut ne = 0usize;
-        let len = poly.len();
-        for k in 0..len {
-            let (ax, ay) = poly[k];
-            let (bx, by) = poly[(k + 1) % len];
-            if ay < by {
-                edges[ne] = (ay, by, ax, (bx - ax) / (by - ay));
+        if p0.1 < p1.1 {
+            edges[ne] = (p0.1, p1.1, p0.0, s_cap_a);
+            ne += 1;
+        } else if p1.1 < p0.1 {
+            edges[ne] = (p1.1, p0.1, p1.0, s_cap_a);
+            ne += 1;
+        }
+        if p1.1 < p2.1 {
+            edges[ne] = (p1.1, p2.1, p1.0, (p2.0 - p1.0) / (p2.1 - p1.1));
+            ne += 1;
+        } else if p2.1 < p1.1 {
+            edges[ne] = (p2.1, p1.1, p2.0, (p1.0 - p2.0) / (p1.1 - p2.1));
+            ne += 1;
+        }
+        if p2.1 < p0.1 {
+            edges[ne] = (p2.1, p0.1, p2.0, s_cap_b);
+            ne += 1;
+        } else if p0.1 < p2.1 {
+            edges[ne] = (p0.1, p2.1, p0.0, s_cap_b);
+            ne += 1;
+        }
+        if ne >= 2 {
+            piece_y.push([y_lo, y_hi]);
+            pieces.push(PolyPiece { edges });
+        }
+    };
+
+    // Zero-division miter quad: edges follow `s_cap_a`, `s_long_a`, `s_long_b`, `s_cap_b`.
+    let push_miter = |piece_y: &mut Vec<[f32; 2]>,
+                      pieces: &mut Vec<PolyPiece>,
+                      bounds: &mut [f32; 4],
+                      v0: (f32, f32),
+                      v1: (f32, f32),
+                      v2: (f32, f32),
+                      v3: (f32, f32),
+                      s_cap_a: f32,
+                      s_long_a: f32,
+                      s_long_b: f32,
+                      s_cap_b: f32| {
+        let x_lo = v0.0.min(v1.0).min(v2.0).min(v3.0);
+        let x_hi = v0.0.max(v1.0).max(v2.0).max(v3.0);
+        let y_lo = v0.1.min(v1.1).min(v2.1).min(v3.1);
+        let y_hi = v0.1.max(v1.1).max(v2.1).max(v3.1);
+        bounds[0] = bounds[0].min(x_lo);
+        bounds[1] = bounds[1].min(y_lo);
+        bounds[2] = bounds[2].max(x_hi);
+        bounds[3] = bounds[3].max(y_hi);
+        let mut edges = [(f32::INFINITY, f32::NEG_INFINITY, 0.0_f32, 0.0_f32); 4];
+        let mut ne = 0usize;
+        for (a_pt, b_pt, slope) in [
+            (v0, v1, s_cap_a),
+            (v1, v2, s_long_a),
+            (v2, v3, s_long_b),
+            (v3, v0, s_cap_b),
+        ] {
+            if a_pt.1 < b_pt.1 {
+                edges[ne] = (a_pt.1, b_pt.1, a_pt.0, slope);
                 ne += 1;
-            } else if by < ay {
-                edges[ne] = (by, ay, bx, (ax - bx) / (ay - by));
+            } else if b_pt.1 < a_pt.1 {
+                edges[ne] = (b_pt.1, a_pt.1, b_pt.0, slope);
                 ne += 1;
             }
         }
         if ne >= 2 {
-            pieces.push(PolyPiece {
-                y_lo,
-                y_hi,
-                n_edges: ne as u8,
-                edges,
-            });
+            piece_y.push([y_lo, y_hi]);
+            pieces.push(PolyPiece { edges });
         }
     };
 
-    // Fast path for oriented segment rectangles: opposite sides share slopes,
-    // cutting per-segment divisions in half (at most 2 instead of 4).
-    let push_rect = |pieces: &mut Vec<PolyPiece>,
+    // Fast path for oriented segment rectangles using precomputed `(s_long, s_cap)`.
+    let push_rect = |piece_y: &mut Vec<[f32; 2]>,
+                     pieces: &mut Vec<PolyPiece>,
                      bounds: &mut [f32; 4],
                      ax: f32,
                      ay: f32,
                      bx: f32,
                      by: f32,
                      nx: f32,
-                     ny: f32| {
+                     ny: f32,
+                     s_long: f32,
+                     s_cap: f32| {
         let p00 = (ax + nx, ay + ny);
         let p10 = (bx + nx, by + ny);
         let p11 = (bx - nx, by - ny);
@@ -2854,11 +2977,9 @@ fn analytic_long_polyline(
         bounds[1] = bounds[1].min(y_lo);
         bounds[2] = bounds[2].max(x_hi);
         bounds[3] = bounds[3].max(y_hi);
-        let mut edges = [(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32); 4];
+        let mut edges = [(f32::INFINITY, f32::NEG_INFINITY, 0.0_f32, 0.0_f32); 4];
         let mut ne = 0usize;
-        let dy_long = by - ay;
-        if dy_long != 0.0 {
-            let s_long = (bx - ax) / dy_long;
+        if (ay - by).abs() > 0.0 {
             if p00.1 < p10.1 {
                 edges[ne] = (p00.1, p10.1, p00.0, s_long);
                 edges[ne + 1] = (p01.1, p11.1, p01.0, s_long);
@@ -2869,7 +2990,6 @@ fn analytic_long_polyline(
             ne += 2;
         }
         if ny != 0.0 {
-            let s_cap = nx / ny;
             if p00.1 < p01.1 {
                 edges[ne] = (p00.1, p01.1, p00.0, s_cap);
                 edges[ne + 1] = (p10.1, p11.1, p10.0, s_cap);
@@ -2880,12 +3000,8 @@ fn analytic_long_polyline(
             ne += 2;
         }
         if ne >= 2 {
-            pieces.push(PolyPiece {
-                y_lo,
-                y_hi,
-                n_edges: ne as u8,
-                edges,
-            });
+            piece_y.push([y_lo, y_hi]);
+            pieces.push(PolyPiece { edges });
         }
     };
 
@@ -2898,7 +3014,7 @@ fn analytic_long_polyline(
         discs.push(first_pt);
     }
 
-    let mut prev_f64 = p0;
+    let [af, bf, cf, df] = [a as f32, b as f32, c as f32, d as f32];
     let mut prev_pt = first_pt;
     let mut seg_count = 0usize;
     let mut pending: Option<PendingSeg> = None;
@@ -2907,28 +3023,41 @@ fn analytic_long_polyline(
         let PathEl::LineTo(p) = *el else {
             return None;
         };
-        let dp = transform * p;
-        if !dp.x.is_finite() || !dp.y.is_finite() || dp.x.abs() > 32768.0 || dp.y.abs() > 32768.0 {
+        let sx = p.x as f32;
+        let sy = p.y as f32;
+        let cur_x = af.mul_add(sx, cf * sy);
+        let cur_y = bf.mul_add(sx, df * sy);
+        if !cur_x.is_finite()
+            || !cur_y.is_finite()
+            || cur_x.abs() > 32768.0
+            || cur_y.abs() > 32768.0
+            || (cur_x + offset[0]).abs() > 32768.0
+            || (cur_y + offset[1]).abs() > 32768.0
+        {
             return None;
         }
-        let ddx = dp.x - prev_f64.x;
-        let ddy = dp.y - prev_f64.y;
+        let ddx = cur_x - prev_pt[0];
+        let ddy = cur_y - prev_pt[1];
         let len_sq = ddx.mul_add(ddx, ddy * ddy);
         if len_sq <= 1e-12 {
             continue;
         }
-        let cur_pt = [dp.x as f32, dp.y as f32];
-        let inv = (1.0 / len_sq.sqrt()) as f32;
-        let tx = (ddx as f32) * inv;
-        let ty = (ddy as f32) * inv;
+        let cur_pt = [cur_x, cur_y];
+        let inv = 1.0 / len_sq.sqrt();
+        let tx = ddx * inv;
+        let ty = ddy * inv;
         let nx = -ty * r;
         let ny = tx * r;
+        let s_long = if ddy == 0.0 { 0.0 } else { ddx / ddy };
+        let s_cap = if ddx == 0.0 { 0.0 } else { -ddy / ddx };
 
         if let Some(PendingSeg {
             a: pa,
             b: pb,
             t: (ux, uy),
             n: (nax0, nay0),
+            s_long: s_long_a,
+            s_cap: s_cap_a,
         }) = pending
         {
             let mut ax = pa[0];
@@ -2937,7 +3066,19 @@ fn analytic_long_polyline(
                 ax = ux.mul_add(-r, ax);
                 ay = uy.mul_add(-r, ay);
             }
-            push_rect(&mut pieces, &mut bounds, ax, ay, pb[0], pb[1], nax0, nay0);
+            push_rect(
+                &mut piece_y,
+                &mut pieces,
+                &mut bounds,
+                ax,
+                ay,
+                pb[0],
+                pb[1],
+                nax0,
+                nay0,
+                s_long_a,
+                s_cap_a,
+            );
             let [px, py] = pb;
             match stroke.join {
                 kurbo::Join::Round => {
@@ -2962,21 +3103,29 @@ fn analytic_long_polyline(
                             let inv_d = 1.0 / denom;
                             let mx = (nax + nbx).mul_add(inv_d, px);
                             let my = (nay + nby).mul_add(inv_d, py);
-                            push_poly(
+                            push_miter(
+                                &mut piece_y,
                                 &mut pieces,
                                 &mut bounds,
-                                &[
-                                    (px, py),
-                                    (px + nax, py + nay),
-                                    (mx, my),
-                                    (px + nbx, py + nby),
-                                ],
+                                (px, py),
+                                (px + nax, py + nay),
+                                (mx, my),
+                                (px + nbx, py + nby),
+                                s_cap_a,
+                                s_long_a,
+                                s_long,
+                                s_cap,
                             );
                         } else {
-                            push_poly(
+                            push_bevel(
+                                &mut piece_y,
                                 &mut pieces,
                                 &mut bounds,
-                                &[(px, py), (px + nax, py + nay), (px + nbx, py + nby)],
+                                (px, py),
+                                (px + nax, py + nay),
+                                (px + nbx, py + nby),
+                                s_cap_a,
+                                s_cap,
                             );
                         }
                     }
@@ -2988,8 +3137,9 @@ fn analytic_long_polyline(
             b: cur_pt,
             t: (tx, ty),
             n: (nx, ny),
+            s_long,
+            s_cap,
         });
-        prev_f64 = dp;
         prev_pt = cur_pt;
         seg_count += 1;
     }
@@ -3002,6 +3152,8 @@ fn analytic_long_polyline(
         b: pb,
         t: (tx, ty),
         n: (nx, ny),
+        s_long,
+        s_cap,
     }) = pending
     {
         let mut bx = pb[0];
@@ -3010,7 +3162,19 @@ fn analytic_long_polyline(
             bx = tx.mul_add(r, bx);
             by = ty.mul_add(r, by);
         }
-        push_rect(&mut pieces, &mut bounds, pa[0], pa[1], bx, by, nx, ny);
+        push_rect(
+            &mut piece_y,
+            &mut pieces,
+            &mut bounds,
+            pa[0],
+            pa[1],
+            bx,
+            by,
+            nx,
+            ny,
+            s_long,
+            s_cap,
+        );
         if stroke.end_cap == kurbo::Cap::Round {
             bounds[0] = bounds[0].min(pb[0] - r);
             bounds[1] = bounds[1].min(pb[1] - r);
@@ -3020,44 +3184,55 @@ fn analytic_long_polyline(
         }
     }
 
-    let bbox = draw_box_f32(bounds[0], bounds[1], bounds[2], bounds[3], width, height);
-    if bbox.x0 >= bbox.x1 || bbox.y0 >= bbox.y1 {
+    let bbox = draw_box_f32(
+        bounds[0] + offset[0],
+        bounds[1] + offset[1],
+        bounds[2] + offset[0],
+        bounds[3] + offset[1],
+        width,
+        height,
+    );
+    let bucket_shift = LONG_POLY_BUCKET_H.trailing_zeros();
+    let bucket_mask = (LONG_POLY_BUCKET_H as i32) - 1;
+    let y_lo_i = bounds[1].floor() as i32;
+    let y_hi_i = bounds[3].ceil() as i32;
+    let band_base = y_lo_i >> bucket_shift;
+    let band_end = (y_hi_i + bucket_mask) >> bucket_shift;
+    if band_end <= band_base {
         return Some((
             Arc::new(LongPolyline {
+                piece_y: Vec::new(),
                 pieces: Vec::new(),
                 discs: Vec::new(),
                 radius: r,
+                bounds,
                 band_base: 0,
                 band_off: vec![0],
                 band_ids: Vec::new(),
             }),
+            offset,
             bbox,
         ));
     }
-
-    let band_h = LONG_POLY_BUCKET_H;
-    let band_base = usize::from(bbox.y0) / band_h;
-    let band_end = usize::from(bbox.y1).div_ceil(band_h);
-    let n_bands = band_end - band_base;
+    let n_bands = usize::try_from(band_end - band_base).ok()?;
+    if n_bands > 16384 {
+        return None;
+    }
     let mut counts = vec![0u32; n_bands];
-    let y_clamp_lo = f32::from(bbox.y0);
-    let y_clamp_hi = f32::from(bbox.y1);
+    let n_bands_i = n_bands as i32;
     let band_range = |lo: f32, hi: f32| -> Option<(usize, usize)> {
-        if hi <= y_clamp_lo || lo >= y_clamp_hi {
-            return None;
-        }
-        let r0 = (lo.floor() as i32).clamp(i32::from(bbox.y0), i32::from(bbox.y1)) as usize;
-        let r1 = (hi.ceil() as i32).clamp(i32::from(bbox.y0), i32::from(bbox.y1)) as usize;
+        let r0 = lo.floor() as i32;
+        let r1 = hi.ceil() as i32;
         if r0 >= r1 {
             return None;
         }
-        let b0 = (r0 / band_h).saturating_sub(band_base);
-        let b1 = (r1.div_ceil(band_h).saturating_sub(band_base)).min(n_bands);
+        let b0 = ((r0 >> bucket_shift) - band_base).clamp(0, n_bands_i) as usize;
+        let b1 = (((r1 + bucket_mask) >> bucket_shift) - band_base).clamp(0, n_bands_i) as usize;
         (b0 < b1).then_some((b0, b1))
     };
 
-    for pc in &pieces {
-        if let Some((b0, b1)) = band_range(pc.y_lo, pc.y_hi) {
+    for &[y_lo, y_hi] in &piece_y {
+        if let Some((b0, b1)) = band_range(y_lo, y_hi) {
             for c in &mut counts[b0..b1] {
                 *c += 1;
             }
@@ -3078,8 +3253,8 @@ fn analytic_long_polyline(
         band_off.push(total);
     }
     let mut band_ids = vec![0u32; total as usize];
-    for (idx, pc) in pieces.iter().enumerate() {
-        if let Some((b0, b1)) = band_range(pc.y_lo, pc.y_hi) {
+    for (idx, &[y_lo, y_hi]) in piece_y.iter().enumerate() {
+        if let Some((b0, b1)) = band_range(y_lo, y_hi) {
             for b in b0..b1 {
                 let pos = (band_off[b + 1] - counts[b]) as usize;
                 band_ids[pos] = idx as u32;
@@ -3100,13 +3275,16 @@ fn analytic_long_polyline(
 
     Some((
         Arc::new(LongPolyline {
+            piece_y,
             pieces,
             discs,
             radius: r,
-            band_base: band_base as u16,
+            bounds,
+            band_base,
             band_off,
             band_ids,
         }),
+        offset,
         bbox,
     ))
 }
@@ -5213,12 +5391,18 @@ impl<'a, 'b> Lowering<'a, 'b> {
                         cache.valid = true;
                         return Ok(true);
                     }
-                    if let Some((data, bbox)) =
-                        analytic_long_polyline(shape, stroke, transform, self.width, self.height)
-                    {
+                    if let Some((data, offset, bbox)) = analytic_long_polyline(
+                        self.geometry,
+                        shape,
+                        stroke,
+                        transform,
+                        self.width,
+                        self.height,
+                    ) {
                         if bbox.x0 < bbox.x1 && bbox.y0 < bbox.y1 {
                             let item = Item::LongPolyline {
                                 data,
+                                offset,
                                 bbox,
                                 color: *color,
                                 clip: self.clip.clone(),
@@ -5308,12 +5492,17 @@ impl<'a, 'b> Lowering<'a, 'b> {
                     emitted,
                     self.height,
                 );
-                let mut item_vec = items.into_vec();
-                item_vec.reserve(emitted.len());
-                item_vec.extend_from_slice(emitted);
-                cache.data = Some(Emission::Draw(
-                    self.device_data(EmitItems::from_vec(item_vec)),
-                ));
+                let stored = match emitted {
+                    [] => EmitItems::Empty,
+                    [single] => EmitItems::One(single.clone()),
+                    many => {
+                        let mut item_vec = items.into_vec();
+                        item_vec.reserve(many.len());
+                        item_vec.extend_from_slice(many);
+                        EmitItems::from_vec(item_vec)
+                    }
+                };
+                cache.data = Some(Emission::Draw(self.device_data(stored)));
                 cache.valid = true;
                 return Ok(true);
             }
@@ -5637,12 +5826,18 @@ impl<'a, 'b> Lowering<'a, 'b> {
                 }
                 return;
             }
-            if let Some((data, bbox)) =
-                analytic_long_polyline(shape, stroke, transform, self.width, self.height)
-            {
+            if let Some((data, offset, bbox)) = analytic_long_polyline(
+                self.geometry,
+                shape,
+                stroke,
+                transform,
+                self.width,
+                self.height,
+            ) {
                 if bbox.x0 < bbox.x1 && bbox.y0 < bbox.y1 {
                     self.items.push(Item::LongPolyline {
                         data,
+                        offset,
                         bbox,
                         color: *color,
                         clip: self.clip.clone(),
@@ -5886,8 +6081,10 @@ impl<'a, 'b> Lowering<'a, 'b> {
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_possible_wrap,
+        clippy::cast_sign_loss,
         clippy::many_single_char_names,
-        reason = "glyph device coordinates and surface dimensions fit i32/i64 on a real surface"
+        clippy::too_many_lines,
+        reason = "glyph device coordinates and surface dimensions fit u16/i32/i64 on a real surface"
     )]
     fn glyph_run(&mut self, run: &GlyphRun, paint: &PaintData) -> Result<(), RenderError> {
         if matches!(run.style, GlyphStyle::Stroke(_)) {
@@ -5909,6 +6106,46 @@ impl<'a, 'b> Lowering<'a, 'b> {
         let base_key = crate::render::glyph::glyph_key(run, 0, (0.0, 0.0), self.transform);
         let coords = run.coords.clone();
         let (surf_w, surf_h) = (self.width as i64, self.height as i64);
+        let mut ready: Vec<PlacedGlyph> = Vec::new();
+        let mut bounds = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
+        let flush_ready = |items: &mut Vec<Item>,
+                           ready: &mut Vec<PlacedGlyph>,
+                           bounds: &mut (i64, i64, i64, i64),
+                           paint: &PaintData,
+                           clip: &Option<ClipRef>| {
+            if ready.is_empty() {
+                return;
+            }
+            if ready.len() == 1 {
+                let g = ready.pop().expect("non-empty ready list");
+                items.push(Item::Glyph {
+                    mask: crate::render::glyph::GlyphMaskRef::Ready(g.mask),
+                    x: g.x,
+                    y: g.y,
+                    paint: paint.clone(),
+                    clip: clip.clone(),
+                });
+            } else {
+                let bbox = DrawBox {
+                    x0: bounds.0.clamp(0, surf_w) as u16,
+                    y0: bounds.1.clamp(0, surf_h) as u16,
+                    x1: bounds.2.clamp(0, surf_w) as u16,
+                    y1: bounds.3.clamp(0, surf_h) as u16,
+                };
+                if bbox.x0 < bbox.x1 && bbox.y0 < bbox.y1 {
+                    let glyphs: Arc<[PlacedGlyph]> = std::mem::take(ready).into();
+                    items.push(Item::GlyphRun {
+                        glyphs,
+                        bbox,
+                        paint: paint.clone(),
+                        clip: clip.clone(),
+                    });
+                } else {
+                    ready.clear();
+                }
+            }
+            *bounds = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
+        };
         for glyph in run.glyphs.iter() {
             if glyph.transform.is_some() {
                 return Err(RenderError::Unsupported("glyph-transform"));
@@ -5924,22 +6161,22 @@ impl<'a, 'b> Lowering<'a, 'b> {
                 }
                 let mx0 = i64::from(x) + i64::from(mask.left);
                 let my0 = i64::from(y) + i64::from(mask.top);
-                if mx0 + i64::from(mask.w) <= 0
-                    || my0 + i64::from(mask.h) <= 0
-                    || mx0 >= surf_w
-                    || my0 >= surf_h
-                {
+                let mx1 = mx0 + i64::from(mask.w);
+                let my1 = my0 + i64::from(mask.h);
+                if mx1 <= 0 || my1 <= 0 || mx0 >= surf_w || my0 >= surf_h {
                     continue;
                 }
-                self.items.push(Item::Glyph {
-                    mask: crate::render::glyph::GlyphMaskRef::Ready(mask),
-                    x,
-                    y,
-                    paint: paint.clone(),
-                    clip: self.clip.clone(),
-                });
+                if ready.is_empty() && run.glyphs.len() > 1 {
+                    ready.reserve(run.glyphs.len());
+                }
+                bounds.0 = bounds.0.min(mx0);
+                bounds.1 = bounds.1.min(my0);
+                bounds.2 = bounds.2.max(mx1);
+                bounds.3 = bounds.3.max(my1);
+                ready.push(PlacedGlyph { mask, x, y });
                 continue;
             }
+            flush_ready(self.items, &mut ready, &mut bounds, &paint, &self.clip);
             let slot: crate::render::glyph::GlyphSlot =
                 std::sync::Arc::new(std::sync::OnceLock::new());
             self.glyphs.push(GlyphReq {
@@ -5961,6 +6198,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
                 clip: self.clip.clone(),
             });
         }
+        flush_ready(self.items, &mut ready, &mut bounds, &paint, &self.clip);
         Ok(())
     }
 }

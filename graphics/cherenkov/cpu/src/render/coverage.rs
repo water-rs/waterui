@@ -30,6 +30,9 @@ pub enum Overlap {
 pub trait Source: Copy {
     fn check_len(self, len: usize);
     fn at(self, i: usize) -> f32;
+    fn full(self) -> bool {
+        false
+    }
     fn uniform(self) -> Option<f32> {
         None
     }
@@ -67,6 +70,13 @@ impl Source for Uniform {
     fn check_len(self, _: usize) {}
     fn at(self, _: usize) -> f32 {
         self.0
+    }
+    #[expect(
+        clippy::float_cmp,
+        reason = "exact full coverage enables direct stores"
+    )]
+    fn full(self) -> bool {
+        self.0 == 1.0
     }
     fn uniform(self) -> Option<f32> {
         Some(self.0)
@@ -375,7 +385,8 @@ impl RowCells {
     #[expect(
         clippy::cast_precision_loss,
         clippy::inline_always,
-        reason = "integer cover is at most a row height; must inline into Compiler::rows under dispatched SIMD"
+        clippy::suboptimal_flops,
+        reason = "integer cover is at most a row height; power-of-two scaling avoids libm fmaf on baseline x86_64"
     )]
     #[inline(always)]
     fn read(&mut self, mut emit: impl FnMut(Range<usize>, Run<'_>)) {
@@ -422,7 +433,7 @@ impl RowCells {
                 let cell = &mut cells[end];
                 cover += cell.cover;
                 cell.cover = 0;
-                cell.partial = fold((cover as f32).mul_add(1.0 / 65536.0, cell.partial));
+                cell.partial = fold((cover as f32) * (1.0 / 65536.0) + cell.partial);
                 end += 1;
                 next = next_bit(&mut word, &mut bits);
                 if next != Some(end) {
@@ -462,7 +473,8 @@ impl RowCells {
     #[expect(
         clippy::cast_precision_loss,
         clippy::inline_always,
-        reason = "integer cover is at most a row height; must inline under dispatched SIMD"
+        clippy::suboptimal_flops,
+        reason = "integer cover is at most a row height; power-of-two scaling avoids libm fmaf on baseline x86_64"
     )]
     #[inline(always)]
     fn read_single<C: ?Sized>(
@@ -520,10 +532,7 @@ impl RowCells {
             cell.cover = 0;
             cell.partial = 0.0;
             if x < width {
-                let cov = (cover as f32)
-                    .mul_add(1.0 / 65536.0, partial)
-                    .abs()
-                    .min(1.0);
+                let cov = ((cover as f32) * (1.0 / 65536.0) + partial).abs().min(1.0);
                 if cov > 0.0 {
                     emit_pixel(ctx, x, cov);
                 }

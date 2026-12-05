@@ -87,6 +87,16 @@ fn item_bytes(item: &Item) -> u64 {
         | Item::Silhouette { paint, clip, .. } => {
             paint_data_bytes(paint) + clip.as_deref().map_or(0, clip_bytes)
         }
+        Item::GlyphRun {
+            glyphs,
+            paint,
+            clip,
+            ..
+        } => {
+            (glyphs.len() * size_of::<super::lower::PlacedGlyph>()) as u64
+                + paint_data_bytes(paint)
+                + clip.as_deref().map_or(0, clip_bytes)
+        }
         Item::LongPolyline { data, clip, .. } => {
             data.heap_bytes() + clip.as_deref().map_or(0, clip_bytes)
         }

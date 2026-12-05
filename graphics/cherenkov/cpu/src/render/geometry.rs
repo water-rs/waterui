@@ -32,6 +32,12 @@ use rustc_hash::{FxHashMap, FxHasher};
 
 use super::tiles::{CompileMode, EdgeScratch, EdgeTiles, Fixed};
 
+/// Retained compiled geometry stored in [`GeometryCache`].
+enum CachedGeom {
+    Edges(EdgeTiles),
+    LongPolyline(Arc<super::lower::LongPolyline>),
+}
+
 /// One offered draw: its key's span in the frame's word arena, its path
 /// elements when it is one, and its compiled boundaries. About 48 bytes, so an insert or a
 /// rehash move is a constant-size copy that never calls memcpy.
@@ -41,7 +47,7 @@ struct Entry {
     /// The shape's path elements; a path compares by element, so its
     /// contents stay out of the arena.
     path: Option<Arc<[PathEl]>>,
-    edges: EdgeTiles,
+    geom: CachedGeom,
 }
 
 /// Retained draw geometry offered for the current frame, by content hash. A
@@ -105,9 +111,11 @@ impl GeometryCache {
             let hash = key.digest();
             if let Some(&slot) = self.index.get(&hash) {
                 let entry = &self.entries[slot as usize];
-                if entry.matches(&key, &self.words) {
+                if let CachedGeom::Edges(edges) = &entry.geom
+                    && entry.matches(&key, &self.words)
+                {
                     return Some(Resolved {
-                        edges: entry.edges.clone(),
+                        edges: edges.clone(),
                     });
                 }
             }
@@ -116,6 +124,29 @@ impl GeometryCache {
         Some(Resolved {
             edges: EdgeTiles::compile_scratch_edges(scratch, mode, pool),
         })
+    }
+
+    /// Reuses an offered [`LongPolyline`](super::lower::LongPolyline) whose
+    /// shape, stroke, and linear transform match bit for bit.
+    pub fn resolve_long_polyline(
+        &self,
+        shape: &ShapeData,
+        stroke: &kurbo::Stroke,
+        transform: Affine,
+    ) -> Option<Arc<super::lower::LongPolyline>> {
+        if !self.may_contain_linear(transform) {
+            return None;
+        }
+        let key = Key::new(shape, Some(stroke), transform)?;
+        let hash = key.digest();
+        let &slot = self.index.get(&hash)?;
+        let entry = &self.entries[slot as usize];
+        if let CachedGeom::LongPolyline(poly) = &entry.geom
+            && entry.matches(&key, &self.words)
+        {
+            return Some(Arc::clone(poly));
+        }
+        None
     }
 
     /// Starts offering the draws of a content of `n` ops.
@@ -147,8 +178,14 @@ impl GeometryCache {
             + self.entries.capacity() * size_of::<Entry>();
         let mut bytes = (table + self.words.capacity() * size_of::<u64>()) as u64;
         for entry in &self.entries {
-            if entry.edges.strong_count() == 1 {
-                bytes += entry.edges.heap_bytes();
+            match &entry.geom {
+                CachedGeom::Edges(edges) if edges.strong_count() == 1 => {
+                    bytes += edges.heap_bytes();
+                }
+                CachedGeom::LongPolyline(poly) if Arc::strong_count(poly) == 1 => {
+                    bytes += poly.heap_bytes();
+                }
+                CachedGeom::Edges(_) | CachedGeom::LongPolyline(_) => {}
             }
             if let Some(elements) = &entry.path
                 && Arc::strong_count(elements) == 1
@@ -161,15 +198,12 @@ impl GeometryCache {
 }
 
 impl Offers<'_> {
-    /// Offers the frame edges of a draw of `shape` under `transform`
-    /// (stroked by `stroke` when set) whose realization is being dropped,
-    /// for the rest of the frame.
-    pub fn offer(
+    fn insert(
         &mut self,
         shape: &ShapeData,
         stroke: Option<&kurbo::Stroke>,
         transform: Affine,
-        edges: &EdgeTiles,
+        geom: CachedGeom,
     ) {
         let Some(key) = Key::new(shape, stroke, transform) else {
             return;
@@ -198,7 +232,7 @@ impl Offers<'_> {
         let entry = Entry {
             key: (start, len),
             path,
-            edges: edges.clone(),
+            geom,
         };
         if let Some(&slot) = self.cache.index.get(&hash) {
             self.cache.entries[slot as usize] = entry;
@@ -207,6 +241,36 @@ impl Offers<'_> {
             self.cache.entries.push(entry);
             self.cache.index.insert(hash, slot);
         }
+    }
+
+    /// Offers the frame edges of a draw of `shape` under `transform`
+    /// (stroked by `stroke` when set) whose realization is being dropped,
+    /// for the rest of the frame.
+    pub fn offer(
+        &mut self,
+        shape: &ShapeData,
+        stroke: Option<&kurbo::Stroke>,
+        transform: Affine,
+        edges: &EdgeTiles,
+    ) {
+        self.insert(shape, stroke, transform, CachedGeom::Edges(edges.clone()));
+    }
+
+    /// Offers a pre-bucketed long-polyline stroke whose realization is being
+    /// dropped, for reuse across translations with the same linear transform.
+    pub fn offer_long_polyline(
+        &mut self,
+        shape: &ShapeData,
+        stroke: Option<&kurbo::Stroke>,
+        transform: Affine,
+        poly: &Arc<super::lower::LongPolyline>,
+    ) {
+        self.insert(
+            shape,
+            stroke,
+            transform,
+            CachedGeom::LongPolyline(Arc::clone(poly)),
+        );
     }
 }
 

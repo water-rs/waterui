@@ -80,6 +80,11 @@ impl FrameIndex {
         false
     }
 
+    #[expect(clippy::unused_self, reason = "same interface as the indexed strategy")]
+    pub const fn band_is_glyph_only(&self, _band: usize) -> bool {
+        false
+    }
+
     pub fn items<'a>(&self, band: usize, items: &'a [Item]) -> Selection<'a> {
         self.items_after(band, items, 0)
     }

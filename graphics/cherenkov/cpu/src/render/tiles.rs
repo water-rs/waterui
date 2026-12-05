@@ -589,14 +589,13 @@ impl EdgeTiles {
             bounds[3] = bounds[3].max(e.y0.max(e.y1));
         }
         if let Some(rule) = rule {
-            if let Some(pool) = pool
-                && scratch.decoded.len() >= 256
-                && pool.current_num_threads() > 1
-                && let Some(built) = Self::build_parallel_strips(
+            if scratch.decoded.len() >= 256
+                && let Some(built) = Self::build_strips(
                     &scratch.decoded,
                     rule,
                     bounds,
                     &mut scratch.ends,
+                    &mut scratch.sweep,
                     pool,
                 )
             {
@@ -653,17 +652,30 @@ impl EdgeTiles {
     /// along whole-pixel row cuts so each horizontal strip has zero incoming
     /// winding at `-∞` and runs independently on `pool`. Clipped edges keep
     /// their exact supporting `IntegerEdge` lines.
-    fn build_parallel_strips(
+    #[expect(
+        clippy::too_many_lines,
+        reason = "strip partitioning, dispatch, and single-threaded sweep share one pass"
+    )]
+    fn build_strips(
         decoded: &[IntegerEdge],
         rule: cherenkov::FillRule,
         bounds: [i64; 4],
         ends: &mut Vec<i64>,
-        pool: &rayon::ThreadPool,
+        reuse_sweep: &mut super::topology::Sweep,
+        pool: Option<&rayon::ThreadPool>,
     ) -> Option<Self> {
-        let threads = pool.current_num_threads();
-        // Match the worker count so every worker executes one balanced wave
-        // instead of leaving idle cores on a trailing partial wave.
-        let target_strips = threads.min(decoded.len() / 256).max(2);
+        let parallel = pool.filter(|p| p.current_num_threads() > 1);
+        let target_strips = if let Some(pool) = parallel {
+            let threads = pool.current_num_threads();
+            threads
+                .max(decoded.len() / 512)
+                .min(decoded.len() / 256)
+                .clamp(2, 64)
+        } else if decoded.len() >= 1024 {
+            (decoded.len() / 512).clamp(2, 64)
+        } else {
+            return None;
+        };
         let step = (decoded.len() / 256).max(1);
         let mut samples: Vec<i64> = decoded.iter().step_by(step).map(|e| e.top).collect();
         samples.sort_unstable();
@@ -712,36 +724,61 @@ impl EdgeTiles {
                 }
             }
         }
-        let mut parts: Vec<Vec<Boundary>> = (0..num_strips).map(|_| Vec::new()).collect();
-        let compile_one = |strip: &[IntegerEdge], out: &mut Vec<Boundary>| {
-            if strip.is_empty() {
-                return;
+        if let Some(pool) = parallel {
+            let mut parts: Vec<Vec<Boundary>> = (0..num_strips).map(|_| Vec::new()).collect();
+            let compile_one = |strip: &[IntegerEdge], out: &mut Vec<Boundary>| {
+                if strip.is_empty() {
+                    return;
+                }
+                let mut sc = StripScratch::default();
+                out.reserve(strip.len());
+                compile_strip_decomposed(strip, rule, &mut sc, out);
+                out.sort_unstable_by_key(|b| b.top());
+            };
+            pool.in_place_scope(|scope| {
+                let mut part_iter = parts.iter_mut();
+                let mut strip_iter = strips.iter();
+                let first_part = part_iter.next();
+                let first_strip = strip_iter.next();
+                for (part, strip) in part_iter.zip(strip_iter) {
+                    scope.spawn(move |_| compile_one(strip, part));
+                }
+                if let (Some(part), Some(strip)) = (first_part, first_strip) {
+                    compile_one(strip, part);
+                }
+            });
+            let total: usize = parts.iter().map(Vec::len).sum();
+            Some(Self::finish_exact(
+                total,
+                parts.into_iter().flat_map(Vec::into_iter),
+                ends,
+                bounds,
+                true,
+            ))
+        } else {
+            let mut out = Vec::with_capacity(decoded.len());
+            let mut sc = StripScratch {
+                sweep: std::mem::take(reuse_sweep),
+                ..StripScratch::default()
+            };
+            for strip in &strips {
+                if strip.is_empty() {
+                    continue;
+                }
+                let start = out.len();
+                compile_strip_decomposed(strip, rule, &mut sc, &mut out);
+                out[start..].sort_unstable_by_key(|b| b.top());
             }
-            let mut sc = StripScratch::default();
-            out.reserve(strip.len());
-            compile_strip_decomposed(strip, rule, &mut sc, out);
-            out.sort_unstable_by_key(|b| b.top());
-        };
-        pool.in_place_scope(|scope| {
-            let mut part_iter = parts.iter_mut();
-            let mut strip_iter = strips.iter();
-            let first_part = part_iter.next();
-            let first_strip = strip_iter.next();
-            for (part, strip) in part_iter.zip(strip_iter) {
-                scope.spawn(move |_| compile_one(strip, part));
-            }
-            if let (Some(part), Some(strip)) = (first_part, first_strip) {
-                compile_one(strip, part);
-            }
-        });
-        let total: usize = parts.iter().map(Vec::len).sum();
-        Some(Self::finish_exact(
-            total,
-            parts.into_iter().flat_map(Vec::into_iter),
-            ends,
-            bounds,
-            true,
-        ))
+            *reuse_sweep = sc.sweep;
+            let total = out.len();
+            Some(Self::finish_exact(
+                total,
+                out.into_iter(),
+                ends,
+                bounds,
+                true,
+            ))
+        }
     }
 
     fn finish_exact(
