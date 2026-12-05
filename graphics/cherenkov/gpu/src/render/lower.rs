@@ -335,6 +335,9 @@ pub struct Frame {
     /// coverage order. One buffer for the frame: passes close in
     /// emission order, so an entry always belongs to the open pass.
     tier_scratch: Vec<u32>,
+    /// Reusable scratch buffer for `compute_hoisted_shadow_count` so shadow
+    /// hoisting never allocates per frame.
+    hoist_simple_bboxes: Vec<[f32; 4]>,
     open: Option<OpenPass>,
 }
 
@@ -2569,10 +2572,10 @@ pub struct Lowering<'a> {
     // their exact bits so signed zero and non-finite inputs retain semantics.
     margin: Option<([u64; 4], f64)>,
     clip: Option<DeviceClip>,
-    /// Cached 2-stop clip record `(stop_index, clip_inv, effective_clip_shape)`
-    /// in `self.frame.stops`, reused across consecutive instances under the
-    /// same clip. Cleared on any frame rollback.
-    clip_stop: Option<(u32, [f32; 8], Shape)>,
+    /// Cached 2-stop clip record base index in `self.frame.stops`, reused
+    /// across consecutive instances under the same clip. Cleared on any frame
+    /// rollback.
+    clip_stop: Option<u32>,
     depth: usize,
     glyphs: u32,
     paths: u32,
@@ -3645,7 +3648,8 @@ impl<'a> Lowering<'a> {
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "surface size is a small positive float"
+        clippy::too_many_lines,
+        reason = "surface size is a small positive float; single pass-finalization routine"
     )]
     #[expect(
         clippy::inline_always,
@@ -3735,12 +3739,18 @@ impl<'a> Lowering<'a> {
                     .reduces
                     .push((self.frame.passes.len(), capture.levels));
             }
-            let hoisted_shadow_count =
-                if use_coverage_order && matches!(open.target, Target::Part(_)) {
-                    compute_hoisted_shadow_count(&open.ranges, &self.frame.instances)
-                } else {
-                    0
-                };
+            let hoisted_shadow_count = if use_coverage_order
+                && open.ranges.len() >= 4
+                && matches!(open.target, Target::Part(_))
+            {
+                compute_hoisted_shadow_count(
+                    &open.ranges,
+                    &self.frame.instances,
+                    &mut self.frame.hoist_simple_bboxes,
+                )
+            } else {
+                0
+            };
             self.frame.passes.push(Pass {
                 color_range: open.color_range,
                 target: open.target,
@@ -3854,13 +3864,13 @@ impl<'a> Lowering<'a> {
         clippy::inline_always,
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "exact opacity gate and nonnegative u16 flag bitmask on the per-instance hot path"
+        clippy::suboptimal_flops,
+        reason = "exact opacity gate, nonnegative u16 flag bitmask, and no libm fmaf on baseline x86-64"
     )]
     #[inline(always)]
     fn accumulate_opaque(open: &mut OpenPass, inst: &Instance, kind: u32) {
         if inst.meta[1] == PAINT_SOLID && inst.color[3] * inst.params[1] == 1.0 {
-            let bw = (inst.bounds[2] - inst.bounds[0]).max(0.0);
-            let bh = (inst.bounds[3] - inst.bounds[1]).max(0.0);
+            let need_area = (open.vertex_flags & (OPEN_HAS_GPU_PATH | OPEN_HAS_OPAQUE_SPAN)) == 0;
             match kind {
                 KIND_SPAN => {
                     open.has_opaque_interior = true;
@@ -3868,18 +3878,30 @@ impl<'a> Lowering<'a> {
                 }
                 KIND_FILL => {
                     open.has_opaque_interior = true;
-                    let det = inst.affine[1]
-                        .mul_add(-inst.affine[2], inst.affine[0] * inst.affine[3])
-                        .abs();
-                    open.opaque_area = (bw * bh).mul_add(det, open.opaque_area);
+                    if need_area {
+                        let bw = (inst.bounds[2] - inst.bounds[0]).max(0.0);
+                        let bh = (inst.bounds[3] - inst.bounds[1]).max(0.0);
+                        let det = (inst.affine[0] * inst.affine[3]
+                            - inst.affine[1] * inst.affine[2])
+                            .abs();
+                        open.opaque_area += bw * bh * det;
+                    }
                 }
                 KIND_REGION => {
                     open.has_opaque_interior = true;
-                    open.opaque_area = bw.mul_add(bh, open.opaque_area);
+                    if need_area {
+                        let bw = (inst.bounds[2] - inst.bounds[0]).max(0.0);
+                        let bh = (inst.bounds[3] - inst.bounds[1]).max(0.0);
+                        open.opaque_area += bw * bh;
+                    }
                 }
                 KIND_CONVEX if (inst.uv[1] as u32 & 1) != 0 => {
                     open.has_opaque_interior = true;
-                    open.opaque_area = bw.mul_add(bh, open.opaque_area);
+                    if need_area {
+                        let bw = (inst.bounds[2] - inst.bounds[0]).max(0.0);
+                        let bh = (inst.bounds[3] - inst.bounds[1]).max(0.0);
+                        open.opaque_area += bw * bh;
+                    }
                 }
                 _ => {}
             }
@@ -4934,43 +4956,52 @@ impl<'a> Lowering<'a> {
     #[inline]
     fn apply_clip(&mut self, inst: &mut Instance, clip: Option<DeviceClip>) {
         if let Some(clip) = clip {
-            let clip_inv = affine(clip.inv);
-            let mut clip_shape = clip.shape;
-            inst.meta[3] |= FLAG_HAS_CLIP << 24;
-            if let Some(mask) = clip.mask {
-                let cell = mask.cell();
-                // A masked clip's shape is always a sharp rect, so
-                // `aspect`/`exponent` — never read by its SDF — carry the
-                // mask cell size for the shader's out-of-cell guard.
-                inst.params[2] = cell.device[0];
-                inst.params[3] = cell.device[1];
-                clip_shape.aspect = cell.size[0];
-                clip_shape.exponent = cell.size[1];
-                inst.meta[3] |= FLAG_HAS_MASK << 24;
-                match mask {
-                    ClipMask::Cell(cell) => {
-                        inst.uv[2] = cell.atlas[0];
-                        inst.uv[3] = cell.atlas[1];
-                    }
-                    ClipMask::Texture(..) => {
-                        inst.meta[3] |= FLAG_MASK_TEXTURE << 24;
-                    }
-                    ClipMask::Pending(..) => {}
-                }
-            }
-            let idx = if let Some((cached, inv, shape)) = self.clip_stop
-                && (cached as usize) + 2 <= self.frame.stops.len()
-                && inv.map(f32::to_bits) == clip_inv.map(f32::to_bits)
-                && bytemuck::bytes_of(&shape) == bytemuck::bytes_of(&clip_shape)
-            {
-                cached
-            } else {
-                let idx = push_clip_stops(&mut self.frame.stops, clip_inv, clip_shape);
-                self.clip_stop = Some((idx, clip_inv, clip_shape));
-                idx
-            };
-            inst.set_clip_stop(idx);
+            self.apply_some_clip(inst, clip);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_some_clip(&mut self, inst: &mut Instance, clip: DeviceClip) {
+        let clip_inv = affine(clip.inv);
+        let mut clip_shape = clip.shape;
+        inst.meta[3] |= FLAG_HAS_CLIP << 24;
+        if let Some(mask) = clip.mask {
+            let cell = mask.cell();
+            // A masked clip's shape is always a sharp rect, so
+            // `aspect`/`exponent` — never read by its SDF — carry the
+            // mask cell size for the shader's out-of-cell guard.
+            inst.params[2] = cell.device[0];
+            inst.params[3] = cell.device[1];
+            clip_shape.aspect = cell.size[0];
+            clip_shape.exponent = cell.size[1];
+            inst.meta[3] |= FLAG_HAS_MASK << 24;
+            match mask {
+                ClipMask::Cell(cell) => {
+                    inst.uv[2] = cell.atlas[0];
+                    inst.uv[3] = cell.atlas[1];
+                }
+                ClipMask::Texture(..) => {
+                    inst.meta[3] |= FLAG_MASK_TEXTURE << 24;
+                }
+                ClipMask::Pending(..) => {}
+            }
+        }
+        let idx = if let Some(cached) = self.clip_stop
+            && (cached as usize) + 2 <= self.frame.stops.len()
+            && {
+                let (inv, shape) =
+                    crate::render::instance::read_clip_stops(&self.frame.stops, cached);
+                inv.map(f32::to_bits) == clip_inv.map(f32::to_bits)
+                    && bytemuck::bytes_of(&shape) == bytemuck::bytes_of(&clip_shape)
+            } {
+            cached
+        } else {
+            let idx = push_clip_stops(&mut self.frame.stops, clip_inv, clip_shape);
+            self.clip_stop = Some(idx);
+            idx
+        };
+        inst.set_clip_stop(idx);
     }
 
     /// Applies `clip` around `body`, merging axis-aligned rects and
@@ -6584,6 +6615,98 @@ impl<'a> Lowering<'a> {
         Ok(())
     }
 
+    /// On the first glyph cache miss while streaming a volatile layer, collect
+    /// every missing glyph across the current run (from `start`) and all
+    /// remaining `Command::Glyphs` in `tail` into one `prepare_glyph_batch`
+    /// call so streaming never allocates a separate batch per glyph run.
+    #[cold]
+    #[inline(never)]
+    fn prepare_stream_glyphs_from(
+        &mut self,
+        tail: &[cherenkov::Command],
+        start_glyph: usize,
+        transform_stack: &[Affine],
+        glyphs: &GlyphContext<'_>,
+    ) -> Result<(), RenderError> {
+        let mut outline_index: FxHashMap<glyph::GlyphOutlineKey, usize> = FxHashMap::default();
+        let mut outlines: Vec<glyph::GlyphOutlineJob<'_>> = Vec::new();
+        let mut seen_cells: rustc_hash::FxHashSet<glyph::GlyphKey> =
+            rustc_hash::FxHashSet::default();
+        let mut cells: Vec<glyph::GlyphCellJob> = Vec::new();
+        let mut stack = [Affine::IDENTITY; 8];
+        let mut depth = transform_stack.len();
+        stack[..depth].copy_from_slice(transform_stack);
+        let mut cur_transform = self.transform;
+        for (idx, cmd) in tail.iter().enumerate() {
+            match cmd {
+                cherenkov::Command::BeginTransform { transform, .. } => {
+                    stack[depth] = cur_transform;
+                    depth += 1;
+                    cur_transform *= *transform;
+                }
+                cherenkov::Command::End => {
+                    depth -= 1;
+                    cur_transform = stack[depth];
+                }
+                cherenkov::Command::Glyphs { run, .. } if !run.glyphs.is_empty() => {
+                    let Some(font) = glyphs.fonts.get(&run.font.raw()) else {
+                        continue;
+                    };
+                    let base_key = glyph_key(run, 0, (0.0, 0.0), cur_transform);
+                    let slice = if idx == 0 {
+                        &run.glyphs[start_glyph..]
+                    } else {
+                        &run.glyphs[..]
+                    };
+                    for g in slice {
+                        let o = cur_transform * Point::new(f64::from(g.x), f64::from(g.y));
+                        let (_, subpixel) = glyph::quantize_position(o.x, o.y);
+                        let key = base_key.at(g.id, subpixel);
+                        if glyphs.atlas.get(&key).is_some()
+                            || self.anchor_scratch.pending_glyphs.contains_key(&key)
+                            || !seen_cells.insert(key)
+                        {
+                            continue;
+                        }
+                        let outline_key = key.outline_key();
+                        let outline = *outline_index.entry(outline_key).or_insert_with(|| {
+                            let i = outlines.len();
+                            outlines.push(glyph::GlyphOutlineJob {
+                                key: outline_key,
+                                data: &font.data,
+                                index: font.index,
+                                units_per_em: font.units_per_em,
+                                glyph_id: g.id,
+                                size: run.size,
+                                transform: cur_transform,
+                                coords: &run.coords,
+                            });
+                            i
+                        });
+                        cells.push(glyph::GlyphCellJob {
+                            key,
+                            outline,
+                            subpixel,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        if cells.is_empty() {
+            return Ok(());
+        }
+        let batch = glyph::prepare_glyph_batch(
+            glyphs.atlas,
+            &outlines,
+            &cells,
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            self.preparation,
+        )?;
+        self.admit_glyph_batch(batch);
+        Ok(())
+    }
+
     /// Appends a prepared glyph batch to `self.pending` and indexes every
     /// admitted key in `self.anchor_scratch.pending_glyphs`.
     #[cold]
@@ -6920,32 +7043,38 @@ impl<'a> Lowering<'a> {
         }
         let mut cover_computed = false;
         let mut cover = None;
-        let may_hit_or_replace = cache.valid
-            && cache.data.as_ref().is_some_and(|e| {
-                e.transform == self.transform
-                    || (e.gpu.is_some() && same_linear(e.transform, self.transform))
-            });
-        if may_hit_or_replace {
-            cover = self.shadow_cover(op, next);
-            cover_computed = true;
-        }
-        let hit = may_hit_or_replace
+        let is_shadow = matches!(op, Op::Shadow { .. });
+        let hit = cache.valid
             && cache.data.as_mut().is_some_and(|e| {
+                if e.transform != self.transform
+                    || e.size.map(f32::to_bits) != [self.width, self.height].map(f32::to_bits)
+                {
+                    return false;
+                }
+                if is_shadow && !cover_computed {
+                    cover = self.shadow_cover(op, next);
+                    cover_computed = true;
+                }
                 e.cover.map(|index| storage.covers[index]) == cover
-                    && e.transform == self.transform
-                    && e.size.map(f32::to_bits) == [self.width, self.height].map(f32::to_bits)
                     && (e.live_stamp == glyphs.live_stamp || e.stale_live(glyphs.atlas, storage))
                     && self.retained_gpu_fits(e.gpu.as_deref())
             });
         // A GPU leaf whose layer only translated keeps its emission: the
         // draw is re-placed in place (water-rs/waterui#3081).
         let replaced = !hit
-            && may_hit_or_replace
+            && cache.valid
             && cache.data.as_mut().is_some_and(|e| {
-                e.gpu.is_some()
-                    && e.cover.map(|index| storage.covers[index]) == cover
-                    && same_linear(e.transform, self.transform)
-                    && e.size.map(f32::to_bits) == [self.width, self.height].map(f32::to_bits)
+                if e.gpu.is_none()
+                    || !same_linear(e.transform, self.transform)
+                    || e.size.map(f32::to_bits) != [self.width, self.height].map(f32::to_bits)
+                {
+                    return false;
+                }
+                if is_shadow && !cover_computed {
+                    cover = self.shadow_cover(op, next);
+                    cover_computed = true;
+                }
+                e.cover.map(|index| storage.covers[index]) == cover
                     && (e.live_stamp == glyphs.live_stamp || e.stale_live(glyphs.atlas, storage))
                     && self.replace_gpu_leaf(op, e, storage)
             });
@@ -6994,15 +7123,16 @@ impl<'a> Lowering<'a> {
                     });
                     return Ok(false);
                 }
-            } else if let Op::Shadow {
-                local,
-                ambient,
-                bounds,
-                sigma_eff,
-                color,
-                ..
-            } = op
+            } else if self.layer_volatile
                 && self.is_surface_pass()
+                && let Op::Shadow {
+                    local,
+                    ambient,
+                    bounds,
+                    sigma_eff,
+                    color,
+                    ..
+                } = op
             {
                 let visible = Rect::new(0.0, 0.0, f64::from(self.width), f64::from(self.height));
                 let aa = self.margin(self.transform * *ambient);
@@ -7028,14 +7158,15 @@ impl<'a> Lowering<'a> {
                     });
                     return Ok(false);
                 }
-            } else if let Op::Shaped {
-                local,
-                ambient,
-                bounds,
-                extra_margin,
-                ..
-            } = op
+            } else if self.layer_volatile
                 && self.is_surface_pass()
+                && let Op::Shaped {
+                    local,
+                    ambient,
+                    bounds,
+                    extra_margin,
+                    ..
+                } = op
             {
                 let margin = extra_margin + self.margin(self.transform * *ambient);
                 let placed =
@@ -7052,13 +7183,14 @@ impl<'a> Lowering<'a> {
                     });
                     return Ok(false);
                 }
-            } else if let Op::Convex {
-                local,
-                vertices,
-                count,
-                ..
-            } = op
+            } else if self.layer_volatile
                 && self.is_surface_pass()
+                && let Op::Convex {
+                    local,
+                    vertices,
+                    count,
+                    ..
+                } = op
             {
                 let raster = self.transform * *local;
                 let mut min_x = f64::INFINITY;
@@ -8898,7 +9030,12 @@ impl<'a> Lowering<'a> {
                     } else {
                         let before = self.frame.instances.len();
                         let resolved = ResolvedPaint::Solid(c);
-                        let res = self.glyph_run(run, &resolved, glyphs);
+                        let res = self.glyph_run_inner(
+                            run,
+                            &resolved,
+                            glyphs,
+                            Some((&commands[i..], &transform_stack[..transform_depth])),
+                        );
                         if self.frame.instances.len() > before {
                             self.has_volatile_glyphs = true;
                         }
@@ -10902,95 +11039,7 @@ impl Lowering<'_> {
         }
     }
 
-    /// Cross-shaped `KIND_SPAN` split for circular-corner rounded rectangles.
-    fn try_push_rrect_cross_span(
-        &mut self,
-        inst: &mut Instance,
-        to_device: Affine,
-        bounds: Rect,
-        radius: f64,
-        margin: f64,
-        inv_device_rect: impl Fn(Rect) -> Rect,
-    ) -> bool {
-        let outer_local = bounds.inflate(margin, margin);
-        let snap_in = |r: Rect| Rect::new(r.x0.ceil(), r.y0.ceil(), r.x1.floor(), r.y1.floor());
-        let tall_inner = bounds.inset((-(radius + margin + 1.0), -(margin + 1.0)));
-        let wide_inner = bounds.inset((-(margin + 1.0), -(radius + margin + 1.0)));
-        let tall_span = snap_in(device_rect(to_device, tall_inner));
-        let wide_span = snap_in(device_rect(to_device, wide_inner));
-        let tall_ok = tall_inner.width() > 0.0
-            && tall_inner.height() > 0.0
-            && tall_span.width() > 0.0
-            && tall_span.height() > 0.0;
-        let wide_ok = wide_inner.width() > 0.0
-            && wide_inner.height() > 0.0
-            && wide_span.width() > 0.0
-            && wide_span.height() > 0.0;
-        if tall_ok
-            && wide_ok
-            && wide_span.x0 <= tall_span.x0
-            && tall_span.x1 <= wide_span.x1
-            && tall_span.y0 <= wide_span.y0
-            && wide_span.y1 <= tall_span.y1
-        {
-            let left_wing = Rect::new(wide_span.x0, wide_span.y0, tall_span.x0, wide_span.y1);
-            let right_wing = Rect::new(tall_span.x1, wide_span.y0, wide_span.x1, wide_span.y1);
-            let cross_area = tall_span.area()
-                + if left_wing.width() > 0.0 {
-                    left_wing.area()
-                } else {
-                    0.0
-                }
-                + if right_wing.width() > 0.0 {
-                    right_wing.area()
-                } else {
-                    0.0
-                };
-            if cross_area >= 4096.0 {
-                inst.meta[0] = KIND_SPAN;
-                for span in [tall_span, left_wing, right_wing]
-                    .into_iter()
-                    .filter(|r| r.width() > 0.0 && r.height() > 0.0)
-                {
-                    inst.bounds = [
-                        f32_f64(span.x0),
-                        f32_f64(span.y0),
-                        f32_f64(span.x1),
-                        f32_f64(span.y1),
-                    ];
-                    self.push_instance(inst);
-                }
-                let cover = Cover {
-                    wide: inv_device_rect(wide_span),
-                    tall: inv_device_rect(tall_span),
-                };
-                inst.meta[0] = KIND_FILL;
-                for strip in cover_strips(outer_local, cover) {
-                    inst.bounds = [
-                        f32_f64(strip.x0),
-                        f32_f64(strip.y0),
-                        f32_f64(strip.x1),
-                        f32_f64(strip.y1),
-                    ];
-                    self.push_instance(inst);
-                }
-                return true;
-            }
-        } else if tall_ok && tall_span.area() >= 4096.0 {
-            self.push_span_and_border(inst, tall_span, inv_device_rect(tall_span), outer_local);
-            return true;
-        } else if wide_ok && wide_span.area() >= 4096.0 {
-            self.push_span_and_border(inst, wide_span, inv_device_rect(wide_span), outer_local);
-            return true;
-        }
-        false
-    }
-
     /// Split a large aligned fill into its full-coverage interior and antialiased border.
-    #[expect(
-        clippy::float_cmp,
-        reason = "exact circular-corner shape check (`aspect == 1.0 && exponent == 2.0`)"
-    )]
     fn push_shaped(&mut self, mut inst: Instance, to_device: Affine, bounds: Rect, margin: f64) {
         let [scale_x, skew_y, skew_x, scale_y, offset_x, offset_y] = to_device.as_coeffs();
         if inst.meta[0] != KIND_FILL
@@ -11002,49 +11051,7 @@ impl Lowering<'_> {
             self.push_instance(&inst);
             return;
         }
-        let inv_device_rect = |span: Rect| -> Rect {
-            let (x0, x1) = if scale_x >= 0.0 {
-                (
-                    (span.x0 - offset_x) / scale_x,
-                    (span.x1 - offset_x) / scale_x,
-                )
-            } else {
-                (
-                    (span.x1 - offset_x) / scale_x,
-                    (span.x0 - offset_x) / scale_x,
-                )
-            };
-            let (y0, y1) = if scale_y >= 0.0 {
-                (
-                    (span.y0 - offset_y) / scale_y,
-                    (span.y1 - offset_y) / scale_y,
-                )
-            } else {
-                (
-                    (span.y1 - offset_y) / scale_y,
-                    (span.y0 - offset_y) / scale_y,
-                )
-            };
-            Rect::new(x0, y0, x1, y1)
-        };
-        let outer_local = bounds.inflate(margin, margin);
         let radius = f64::from(inst.shape.radii.iter().copied().fold(0.0, f32::max));
-        let cross_min = 2.0 * (radius + margin + 1.0);
-        if radius > 2.0
-            && inst.shape.aspect == 1.0
-            && inst.shape.exponent == 2.0
-            && (bounds.width() > cross_min || bounds.height() > cross_min)
-            && self.try_push_rrect_cross_span(
-                &mut inst,
-                to_device,
-                bounds,
-                radius,
-                margin,
-                inv_device_rect,
-            )
-        {
-            return;
-        }
         let inner = bounds.inset(-(radius + margin + 1.0));
         let device = device_rect(to_device, inner);
         let span = Rect::new(
@@ -11062,7 +11069,34 @@ impl Lowering<'_> {
             self.push_instance(&inst);
             return;
         }
-        self.push_span_and_border(&mut inst, span, inv_device_rect(span), outer_local);
+        let (x0, x1) = if scale_x >= 0.0 {
+            (
+                (span.x0 - offset_x) / scale_x,
+                (span.x1 - offset_x) / scale_x,
+            )
+        } else {
+            (
+                (span.x1 - offset_x) / scale_x,
+                (span.x0 - offset_x) / scale_x,
+            )
+        };
+        let (y0, y1) = if scale_y >= 0.0 {
+            (
+                (span.y0 - offset_y) / scale_y,
+                (span.y1 - offset_y) / scale_y,
+            )
+        } else {
+            (
+                (span.y1 - offset_y) / scale_y,
+                (span.y0 - offset_y) / scale_y,
+            )
+        };
+        self.push_span_and_border(
+            &mut inst,
+            span,
+            Rect::new(x0, y0, x1, y1),
+            bounds.inflate(margin, margin),
+        );
     }
 
     /// Pushes `inst` either as one quad or, when the shadow's local
@@ -11072,6 +11106,7 @@ impl Lowering<'_> {
     /// changes no pixels — the strips' bounds only bound rasterization.
     /// An opacity below 1 disables the split: a translucent group would
     /// composite each strip separately.
+    #[inline]
     #[expect(clippy::float_cmp, reason = "the split is exact only at full opacity")]
     fn push_shadow_quads(&mut self, inst: &Instance, b: Rect, covered: Option<Cover>) {
         let mut inst = *inst;
@@ -11758,15 +11793,26 @@ impl Lowering<'_> {
 
     /// `Glyphs`: rasterize missing atlas entries and emit one quad per
     /// glyph.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "inlined axis-aligned subpixel quantization and strike L1 lookup on the glyph hot path"
-    )]
     fn glyph_run(
         &mut self,
         run: &GlyphRun,
         paint: &ResolvedPaint,
         glyphs: &GlyphContext<'_>,
+    ) -> Result<(), RenderError> {
+        self.glyph_run_inner(run, paint, glyphs, None)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        clippy::suboptimal_flops,
+        reason = "inlined axis-aligned subpixel quantization and strike L1 lookup; avoiding libm fma on baseline x86-64"
+    )]
+    fn glyph_run_inner(
+        &mut self,
+        run: &GlyphRun,
+        paint: &ResolvedPaint,
+        glyphs: &GlyphContext<'_>,
+        stream_tail: Option<(&[cherenkov::Command], &[Affine])>,
     ) -> Result<(), RenderError> {
         const FRAC_BINS: [f32; 4] = [0.0, 0.25, 0.5, 0.75];
         let font = glyphs
@@ -11795,15 +11841,15 @@ impl Lowering<'_> {
         let [sx, ky, kx, sy, tx, ty] = self.transform.as_coeffs();
         let axis_aligned = ky == 0.0 && kx == 0.0;
         let sx4 = sx * 4.0;
-        let tx4 = tx.mul_add(4.0, 0.5);
+        let tx4 = tx * 4.0 + 0.5;
         let sy4 = sy * 4.0;
-        let ty4 = ty.mul_add(4.0, 0.5);
+        let ty4 = ty * 4.0 + 0.5;
         let mut last_gy = f32::NAN;
         let mut cached_int_y = 0.0_f64;
         let mut cached_fy_bin = 0_u8;
         for (idx, glyph) in run.glyphs.iter().enumerate() {
             let ((ix, iy), bin) = if axis_aligned {
-                let qx = sx4.mul_add(f64::from(glyph.x), tx4).floor();
+                let qx = (sx4 * f64::from(glyph.x) + tx4).floor();
                 #[expect(
                     clippy::cast_possible_truncation,
                     clippy::cast_precision_loss,
@@ -11815,11 +11861,11 @@ impl Lowering<'_> {
                     ((qxi >> 2) as f64, (qxi & 3) as u8)
                 } else {
                     let ix = (qx * 0.25).floor();
-                    let fx = ix.mul_add(-4.0, qx) as i64;
+                    let fx = (qx - ix * 4.0) as i64;
                     (ix, (fx & 3) as u8)
                 };
                 if glyph.y.to_bits() != last_gy.to_bits() {
-                    let qy = sy4.mul_add(f64::from(glyph.y), ty4).floor();
+                    let qy = (sy4 * f64::from(glyph.y) + ty4).floor();
                     #[expect(
                         clippy::cast_possible_truncation,
                         clippy::cast_precision_loss,
@@ -11832,7 +11878,7 @@ impl Lowering<'_> {
                         cached_fy_bin = (qyi & 3) as u8;
                     } else {
                         cached_int_y = (qy * 0.25).floor();
-                        cached_fy_bin = (cached_int_y.mul_add(-4.0, qy) as i64 & 3) as u8;
+                        cached_fy_bin = ((qy - cached_int_y * 4.0) as i64 & 3) as u8;
                     }
                     last_gy = glyph.y;
                 }
@@ -11862,7 +11908,11 @@ impl Lowering<'_> {
                     (self.pending_glyph_entry(pending), Some(pending))
                 } else {
                     self.run_misses |= 2;
-                    self.prepare_run_glyphs(run, font, base_key, idx, glyphs)?;
+                    if let Some((tail, tstack)) = stream_tail {
+                        self.prepare_stream_glyphs_from(tail, idx, tstack, glyphs)?;
+                    } else {
+                        self.prepare_run_glyphs(run, font, base_key, idx, glyphs)?;
+                    }
                     let pending = self.anchor_scratch.pending_glyphs[&key];
                     (self.pending_glyph_entry(pending), Some(pending))
                 }
@@ -12700,6 +12750,10 @@ enum StreamJoin32 {
 }
 
 #[inline]
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "mul_add calls libm fmaf on baseline x86-64 without +fma"
+)]
 fn classify_stream_join32(
     prev: Seg32,
     prev_is_open_start: bool,
@@ -12709,8 +12763,8 @@ fn classify_stream_join32(
     can_fuse_miter: bool,
     ml2: f32,
 ) -> StreamJoin32 {
-    let cross = prev.t[0].mul_add(cur.t[1], -(prev.t[1] * cur.t[0]));
-    let cos_a = prev.t[0].mul_add(cur.t[0], prev.t[1] * cur.t[1]);
+    let cross = prev.t[0] * cur.t[1] - prev.t[1] * cur.t[0];
+    let cos_a = prev.t[0] * cur.t[0] + prev.t[1] * cur.t[1];
     let denom = 1.0 + cos_a;
     let foldback = denom <= 1e-4;
     if !foldback && cross.abs() <= 1e-5 {
@@ -13334,6 +13388,10 @@ fn emit_stream_general_seg32(
 }
 
 #[inline]
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "mul_add calls libm fmaf on baseline x86-64 without +fma"
+)]
 fn emit_stream_one_seg32(
     instances: &mut Vec<Instance>,
     work_inst: &mut Instance,
@@ -13380,7 +13438,7 @@ fn emit_stream_one_seg32(
         };
         if v1_u - v0_u > 1e-6 {
             let u_hi = ctx.cur.len + e_din - v0_u;
-            work_inst.bounds = [u_lo - 1.5, -1.5, u_hi + 1.5, 2.0_f32.mul_add(st.hw, 1.5)];
+            work_inst.bounds = [u_lo - 1.5, -1.5, u_hi + 1.5, 2.0 * st.hw + 1.5];
             work_inst.uv[0] = 4.0;
             work_inst.uv[1] = 532.0;
             pack_quad32(work_inst, [v0, v1, v2, v3]);
@@ -13430,7 +13488,8 @@ fn emit_stream_round_cap32(
 #[expect(
     clippy::too_many_lines,
     clippy::too_many_arguments,
-    reason = "single-pass zero-alloc f32 streaming polyline emitter"
+    clippy::suboptimal_flops,
+    reason = "single-pass zero-alloc f32 streaming polyline emitter; avoiding libm fmaf on baseline x86-64"
 )]
 fn emit_streaming_opaque_polyline_into(
     elements: &[PathEl],
@@ -13463,11 +13522,11 @@ fn emit_streaming_opaque_polyline_into(
     let [m0, m1, m2, m3, m4, m5] = coeffs;
     let map_pt = |p: Point| -> [f32; 2] {
         if axis_aligned {
-            [f32_f64(m0.mul_add(p.x, m4)), f32_f64(m3.mul_add(p.y, m5))]
+            [f32_f64(m0 * p.x + m4), f32_f64(m3 * p.y + m5)]
         } else {
             [
-                f32_f64(m0.mul_add(p.x, m2.mul_add(p.y, m4))),
-                f32_f64(m1.mul_add(p.x, m3.mul_add(p.y, m5))),
+                f32_f64(m0 * p.x + m2 * p.y + m4),
+                f32_f64(m1 * p.x + m3 * p.y + m5),
             ]
         }
     };
@@ -13524,7 +13583,7 @@ fn emit_streaming_opaque_polyline_into(
         let dp = map_pt(p);
         let abx = dp[0] - prev_pt[0];
         let aby = dp[1] - prev_pt[1];
-        let len2 = abx.mul_add(abx, aby * aby);
+        let len2 = abx * abx + aby * aby;
         if len2 <= 1e-8 || !len2.is_finite() {
             if !dp[0].is_finite() || !dp[1].is_finite() || !len2.is_finite() {
                 instances.truncate(first_inst);
@@ -13650,11 +13709,15 @@ const fn shadow_tail_intensity(color: [f32; 4]) -> f32 {
 }
 
 #[inline]
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "mul_add calls libm fma on baseline x86-64 without +fma"
+)]
 fn shadow_margin(sigma_eff: f64, color: [f32; 4], aa_margin: f64) -> f64 {
     let intensity = shadow_tail_intensity(color);
     let k = shadow_tail_sigmas(intensity);
     if sigma_eff >= 1.0 && intensity <= 1.0 {
-        sigma_eff.mul_add(k, 0.5)
+        sigma_eff * k + 0.5
     } else {
         (sigma_eff * k).max(1.0) + aa_margin
     }
@@ -13663,18 +13726,27 @@ fn shadow_margin(sigma_eff: f64, color: [f32; 4], aa_margin: f64) -> f64 {
 /// Tight device-space AABB of pixels where `inst` can produce non-zero
 /// coverage, used to verify exact commutativity of shadow range hoisting.
 #[inline]
-#[expect(clippy::cast_possible_truncation, reason = "f32 shadow sigma reach")]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::suboptimal_flops,
+    reason = "f32 shadow sigma reach and avoiding libm fmaf on baseline x86-64"
+)]
 fn coverage_support_bbox(inst: &Instance, cached_alpha: &mut (u32, f32)) -> [f32; 4] {
     let kind = inst.meta[0];
+    if kind == KIND_GLYPH || kind == KIND_SPAN {
+        return inst.bounds;
+    }
     if inst.affine[1] == 0.0 && inst.affine[2] == 0.0 {
         if kind == KIND_FILL {
             let cx = inst.affine[4];
             let cy = inst.affine[5];
-            let rx = inst.affine[0].abs().mul_add(inst.shape.half[0], 0.5);
-            let ry = inst.affine[3].abs().mul_add(inst.shape.half[1], 0.5);
+            let rx = inst.affine[0].abs() * inst.shape.half[0] + 0.5;
+            let ry = inst.affine[3].abs() * inst.shape.half[1] + 0.5;
             return [cx - rx, cy - ry, cx + rx, cy + ry];
         }
         if kind == KIND_SHADOW {
+            let a = inst.affine[0];
+            let d = inst.affine[3];
             let cx = inst.affine[4];
             let cy = inst.affine[5];
             let intensity = shadow_tail_intensity(inst.color) * inst.params[1].abs();
@@ -13686,16 +13758,17 @@ fn coverage_support_bbox(inst: &Instance, cached_alpha: &mut (u32, f32)) -> [f32
                 *cached_alpha = (bits, v);
                 v
             };
-            let sx = inst.affine[0].abs();
-            let sy = inst.affine[3].abs();
-            let rx = sx * inst.params[0].mul_add(k, inst.shape.half[0]);
-            let ry = sy * inst.params[0].mul_add(k, inst.shape.half[1]);
-            let db = device_bbox(inst);
+            let rx = a.abs() * (inst.params[0] * k + inst.shape.half[0]);
+            let ry = d.abs() * (inst.params[0] * k + inst.shape.half[1]);
+            let x0 = a * inst.bounds[0] + cx;
+            let x1 = a * inst.bounds[2] + cx;
+            let y0 = d * inst.bounds[1] + cy;
+            let y1 = d * inst.bounds[3] + cy;
             return [
-                db[0].max(cx - rx),
-                db[1].max(cy - ry),
-                db[2].min(cx + rx),
-                db[3].min(cy + ry),
+                x0.min(x1).max(cx - rx),
+                y0.min(y1).max(cy - ry),
+                x0.max(x1).min(cx + rx),
+                y0.max(y1).min(cy + ry),
             ];
         }
     }
@@ -13705,8 +13778,12 @@ fn coverage_support_bbox(inst: &Instance, cached_alpha: &mut (u32, f32)) -> [f32
 /// Checks whether a coverage-order pass with interleaved `Shadow` and `Simple`
 /// ranges can hoist every `Shadow` range ahead of every `Simple` range without
 /// changing a single pixel's blend order (`∀ j < k: support(S_k) ∩ support(P_j) = ∅`).
-fn compute_hoisted_shadow_count(ranges: &[DrawRange], instances: &[Instance]) -> u32 {
-    if ranges.len() < 4 {
+fn compute_hoisted_shadow_count(
+    ranges: &[DrawRange],
+    instances: &[Instance],
+    simple_bboxes: &mut Vec<[f32; 4]>,
+) -> u32 {
+    if ranges.len() < 4 || !ranges.iter().any(|r| r.variant == ShaderVariant::Shadow) {
         return 0;
     }
     let mut expected_start = ranges[0].instances.start;
@@ -13718,7 +13795,7 @@ fn compute_hoisted_shadow_count(ranges: &[DrawRange], instances: &[Instance]) ->
         f32::NEG_INFINITY,
         f32::NEG_INFINITY,
     ];
-    let mut simple_bboxes: Vec<[f32; 4]> = Vec::new();
+    simple_bboxes.clear();
     let mut cached_alpha = (u32::MAX, 3.0_f32);
     for r in ranges {
         if r.gpu.is_some()
@@ -13758,7 +13835,7 @@ fn compute_hoisted_shadow_count(ranges: &[DrawRange], instances: &[Instance]) ->
                 && bbox[1] < simple_union[3]
                 && bbox[3] > simple_union[1]
             {
-                for sb in &simple_bboxes {
+                for sb in simple_bboxes.iter() {
                     if bbox[0] < sb[2] && bbox[2] > sb[0] && bbox[1] < sb[3] && bbox[3] > sb[1] {
                         return 0;
                     }

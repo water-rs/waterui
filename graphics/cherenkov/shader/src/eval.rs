@@ -851,6 +851,7 @@ fn math(fun: MathFunction, first: &Value, second: Option<&Value>, third: Option<
             )
         }
         MathFunction::Sqrt => unary(f32::sqrt),
+        MathFunction::InverseSqrt => unary(|value| 1.0 / value.sqrt()),
         MathFunction::Floor => unary(f32::floor),
         MathFunction::Fract => unary(f32::fract),
         MathFunction::Saturate => unary(|value| value.clamp(0.0, 1.0)),
