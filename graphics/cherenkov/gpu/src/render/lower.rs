@@ -3459,13 +3459,23 @@ impl<'a> Lowering<'a> {
         match self.local {
             Some((root, local)) if root == id => (
                 local,
-                if matches!(self.root_target, Target::Plane(_)) {
+                if matches!(self.root_target, Target::Plane(_))
+                    || (node.scroll_offset.x == 0.0 && node.scroll_offset.y == 0.0)
+                {
                     local
                 } else {
                     local * Affine::translate(-node.scroll_offset)
                 },
             ),
-            _ => (parent * node.transform, parent * node.content_transform()),
+            _ => {
+                let t = parent * node.transform;
+                let c = if node.scroll_offset.x == 0.0 && node.scroll_offset.y == 0.0 {
+                    t
+                } else {
+                    t * Affine::translate(-node.scroll_offset)
+                };
+                (t, c)
+            }
         }
     }
 
@@ -14046,6 +14056,10 @@ fn analytic_device_bbox(inst: &Instance) -> [f32; 4] {
     reason = "a..f are the conventional affine coefficient names"
 )]
 #[inline]
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "mul_add calls libm fmaf on baseline x86-64 without +fma"
+)]
 pub(super) fn device_bbox(inst: &Instance) -> [f32; 4] {
     let kind = inst.meta[0];
     if kind >= KIND_GLYPH {
@@ -14057,6 +14071,13 @@ pub(super) fn device_bbox(inst: &Instance) -> [f32; 4] {
         }
     }
     let [a, b, c, d, e, f, _, _] = inst.affine;
+    if b == 0.0 && c == 0.0 {
+        let x0 = a * inst.bounds[0] + e;
+        let x1 = a * inst.bounds[2] + e;
+        let y0 = d * inst.bounds[1] + f;
+        let y1 = d * inst.bounds[3] + f;
+        return [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)];
+    }
     let mut min = [f32::INFINITY; 2];
     let mut max = [f32::NEG_INFINITY; 2];
     for (x, y) in [
@@ -14065,8 +14086,8 @@ pub(super) fn device_bbox(inst: &Instance) -> [f32; 4] {
         (inst.bounds[0], inst.bounds[3]),
         (inst.bounds[2], inst.bounds[3]),
     ] {
-        let dx = a.mul_add(x, c.mul_add(y, e));
-        let dy = b.mul_add(x, d.mul_add(y, f));
+        let dx = a * x + c * y + e;
+        let dy = b * x + d * y + f;
         min[0] = min[0].min(dx);
         min[1] = min[1].min(dy);
         max[0] = max[0].max(dx);
