@@ -47,31 +47,25 @@ pub(super) struct CompositionTree {
 impl CompositionTree {
     fn new(gpu: &EngineGpuContext, hwnd: HWND) -> Result<Self, GpuUnavailable> {
         let generation = gpu.gpu.generation();
-        let device = generation.gpu_context().shared_device.device.clone();
-        // SAFETY: the window-handle ownership, COM object lifetimes, and output-pointer validity are upheld by the surrounding Win32 host contract.
-        let hal = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }.ok_or_else(|| {
-            GpuUnavailable::Output {
+        let adapter_info = generation.gpu_context().shared_device.adapter.get_info();
+        if adapter_info.backend != wgpu::Backend::Dx12 {
+            return Err(GpuUnavailable::Output {
                 context: CONTEXT,
-                adapter: generation
-                    .gpu_context()
-                    .shared_device
-                    .adapter
-                    .get_info()
-                    .name,
+                adapter: adapter_info.name,
                 reason: "the selected adapter is not the DX12 backend".to_owned(),
-            }
-        })?;
-        let raw = hal.raw_device();
+            });
+        }
+        // DCompositionCreateDevice2 only accepts `None` or an object
+        // implementing `IDXGIDevice` / `ID2D1Device`. `ID3D12Device` implements
+        // neither and fails with `E_NOINTERFACE`; for DX12 swap-chain
+        // presentation via `IDCompositionVisual::SetContent`, Win32 requires
+        // passing `None`.
         let dcomp: IDCompositionDesktopDevice =
-            // SAFETY: the window-handle ownership, COM object lifetimes, and output-pointer validity are upheld by the surrounding Win32 host contract.
-            unsafe { DCompositionCreateDevice2(raw) }.map_err(|error| GpuUnavailable::Output {
+            // SAFETY: `DCompositionCreateDevice2(None)` requires no rendering
+            // device pointer when visuals host DXGI composition swap chains.
+            unsafe { DCompositionCreateDevice2(None) }.map_err(|error| GpuUnavailable::Output {
                 context: CONTEXT,
-                adapter: generation
-                    .gpu_context()
-                    .shared_device
-                    .adapter
-                    .get_info()
-                    .name,
+                adapter: adapter_info.name.clone(),
                 reason: format!("DCompositionCreateDevice2 failed: {error}"),
             })?;
         // SAFETY: the window-handle ownership, COM object lifetimes, and output-pointer validity are upheld by the surrounding Win32 host contract.
