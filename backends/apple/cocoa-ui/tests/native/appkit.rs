@@ -2379,7 +2379,9 @@ fn render_server_captures_glass_and_orientation_without_windows() {
         "bottom-left pixel must be green (top-down orientation), got {bottom_px:?}"
     );
 
-    // Count active blue glass fill and bright white glyph pixels inside the button rect.
+    // Count active blue glass fill and bright vibrant-white glyph pixels inside the button rect.
+    // On macOS 27, Liquid Glass composites prominent button titles with cool-white vibrancy
+    // over `systemBlueColor()`, so glyph cores sit around R >= 180, G >= 200, B >= 220.
     let mut glass_blue = 0usize;
     let mut white_glyph = 0usize;
     for y in 36..104 {
@@ -2388,7 +2390,7 @@ fn render_server_captures_glass_and_orientation_without_windows() {
             if a >= 200 && b >= 180 && g >= 70 && r <= 100 {
                 glass_blue += 1;
             }
-            if a >= 200 && r >= 220 && g >= 220 && b >= 220 {
+            if a >= 200 && r >= 180 && g >= 200 && b >= 220 {
                 white_glyph += 1;
             }
         }

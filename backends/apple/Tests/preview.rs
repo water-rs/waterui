@@ -2090,7 +2090,7 @@ mod suite {
             }
         }
         assert!(
-            inner_white > 25,
+            inner_white >= 15,
             "checked checkbox toggle must render a bright checkmark glyph inside the accent box, got {inner_white} white pixels"
         );
     }

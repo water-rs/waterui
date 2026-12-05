@@ -141,7 +141,7 @@ mod imp {
     pub struct WindowHost {
         window: Rc<cocoa_ui::appkit::Window>,
         host: Retained<HostView>,
-        _keepalive: KeepAlive,
+        keepalive: KeepAlive,
     }
 
     impl WindowHost {
@@ -416,7 +416,11 @@ mod imp {
         mtm: MainThreadMarker,
     ) -> WindowHost {
         let (toolbar, declaration) = declaration.take_toolbar();
-        realize_window(&declaration, toolbar, env, mtm, StateWiring::OneShot)
+        let mut host = realize_window(&declaration, toolbar, env, mtm, StateWiring::OneShot);
+        // `close_gate` holds only a `WeakCloseRequest` to `declaration`'s close
+        // machine, so `declaration` must live as long as the realized window host.
+        host.keepalive.keep(declaration);
+        host
     }
 
     #[expect(
@@ -721,7 +725,7 @@ mod imp {
         WindowHost {
             window,
             host,
-            _keepalive: keepalive,
+            keepalive,
         }
     }
 
