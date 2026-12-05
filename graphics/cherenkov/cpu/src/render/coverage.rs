@@ -139,8 +139,6 @@ struct RowCells {
     touched: Table<u64>,
     width: usize,
     next: usize,
-    min_word: usize,
-    max_word: usize,
     changed: bool,
 }
 
@@ -156,8 +154,6 @@ impl RowCells {
             self.touched.resize(words, 0);
         }
         self.changed = false;
-        self.min_word = usize::MAX;
-        self.max_word = 0;
     }
 
     #[inline(always)]
@@ -166,15 +162,7 @@ impl RowCells {
         reason = "hot single-cell deposit called for every boundary row"
     )]
     fn touch(&mut self, x: usize) -> &mut Cell {
-        let word = x >> 6;
-        let bit = 1u64 << (x & 63);
-        self.touched[word] |= bit;
-        if word < self.min_word {
-            self.min_word = word;
-        }
-        if word > self.max_word {
-            self.max_word = word;
-        }
+        self.touched[x >> 6] |= 1u64 << (x & 63);
         &mut self.cells[x]
     }
 
@@ -190,22 +178,9 @@ impl RowCells {
         let shift = x & 63;
         if shift < 63 {
             self.touched[word] |= 3u64 << shift;
-            if word < self.min_word {
-                self.min_word = word;
-            }
-            if word > self.max_word {
-                self.max_word = word;
-            }
         } else {
             self.touched[word] |= 1u64 << 63;
-            let next_word = word + 1;
-            self.touched[next_word] |= 1u64;
-            if word < self.min_word {
-                self.min_word = word;
-            }
-            if next_word > self.max_word {
-                self.max_word = next_word;
-            }
+            self.touched[word + 1] |= 1u64;
         }
         let cells = &mut *self.cells;
         cells[x].partial += partial_delta;
@@ -217,7 +192,6 @@ impl RowCells {
         clippy::cast_sign_loss,
         clippy::cast_possible_wrap,
         clippy::cast_precision_loss,
-        clippy::suboptimal_flops,
         clippy::inline_always,
         reason = "surface-clamped column; power-of-two scaling is exact and must stay inlined across prepare/prepare_boundaries"
     )]
@@ -230,9 +204,11 @@ impl RowCells {
         if fraction == 0 {
             self.touch(column).cover += height;
         } else {
-            self.touch(column).partial +=
-                (i64::from(height) * (ONE - fraction)) as f32 * (1.0 / 4_294_967_296.0);
-            self.touch(column + 1).cover += height;
+            self.touch_pair(
+                column,
+                (i64::from(height) * (ONE - fraction)) as f32 * (1.0 / 4_294_967_296.0),
+                height,
+            );
         }
     }
 
@@ -248,12 +224,6 @@ impl RowCells {
         }
         let w0 = lo >> 6;
         let w1 = (hi - 1) >> 6;
-        if w0 < self.min_word {
-            self.min_word = w0;
-        }
-        if w1 > self.max_word {
-            self.max_word = w1;
-        }
         let m0 = !0u64 << (lo & 63);
         let m1 = !0u64 >> (63 - ((hi - 1) & 63));
         if w0 == w1 {
@@ -272,7 +242,8 @@ impl RowCells {
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_precision_loss,
-        reason = "columns are clamped to the surface; area is rounded once to f32"
+        clippy::suboptimal_flops,
+        reason = "columns are clamped to the surface; area is rounded once to f32 and avoids libm fma on baseline x86_64"
     )]
     #[expect(
         clippy::inline_always,
@@ -304,8 +275,8 @@ impl RowCells {
         // surface width fits u16, so it fits usize on supported targets.
         let start = unsafe { left.max(0.0).to_int_unchecked::<usize>() } >> 16;
         if left >= 0.0 && right <= (start + 1) as f64 * 65536.0 {
-            let twice_area = f64::from(signed_height)
-                * ((2.0 * (start as f64 + 1.0)).mul_add(65536.0, -xt) - xb);
+            let twice_area =
+                f64::from(signed_height) * (2.0 * (start as f64 + 1.0) * 65536.0 - xt - xb);
             self.touch_pair(
                 start,
                 twice_area as f32 * (1.0 / 8_589_934_592.0),
@@ -323,11 +294,11 @@ impl RowCells {
         };
         if left >= 0.0 && right <= (start + 2) as f64 * 65536.0 && start + 1 < self.width {
             let triangle = scale * (0.5 / 65536.0);
-            let wl = ((start + 1) as f64).mul_add(65536.0, -left);
-            let wr = ((start + 1) as f64).mul_add(-65536.0, right);
+            let wl = (start + 1) as f64 * 65536.0 - left;
+            let wr = right - (start + 1) as f64 * 65536.0;
             self.touch(start).partial += (wl * wl * triangle) as f32;
             self.touch(start + 1).partial +=
-                (wr * wr).mul_add(-triangle, f64::from(signed_height) * (1.0 / 65536.0)) as f32;
+                (f64::from(signed_height) * (1.0 / 65536.0) - wr * wr * triangle) as f32;
             self.touch(start + 2).cover += signed_height;
             return;
         }
@@ -390,22 +361,19 @@ impl RowCells {
     )]
     #[inline(always)]
     fn read(&mut self, mut emit: impl FnMut(Range<usize>, Run<'_>)) {
-        if self.min_word > self.max_word {
+        let words = (self.width + 1).div_ceil(64).min(self.touched.len());
+        if words == 0 {
             return;
         }
-        let end_word = self.max_word;
-        let mut word = self.min_word;
-        self.min_word = usize::MAX;
-        self.max_word = 0;
-
         let touched = &mut *self.touched;
         let cells = &mut *self.cells;
-        let mut bits = touched[word];
-        touched[word] = 0;
+        let mut word = 0usize;
+        let mut bits = touched[0];
+        touched[0] = 0;
         let mut next_bit = |word: &mut usize, bits: &mut u64| -> Option<usize> {
             while *bits == 0 {
                 *word += 1;
-                if *word > end_word {
+                if *word >= words {
                     return None;
                 }
                 *bits = touched[*word];
@@ -483,18 +451,15 @@ impl RowCells {
         mut emit_uniform: impl FnMut(&mut C, Range<usize>, f32),
         mut emit_pixel: impl FnMut(&mut C, usize, f32),
     ) {
-        if self.min_word > self.max_word {
+        let words = (self.width + 1).div_ceil(64).min(self.touched.len());
+        if words == 0 {
             return;
         }
-        let end_word = self.max_word;
-        let mut word = self.min_word;
-        self.min_word = usize::MAX;
-        self.max_word = 0;
-
         let touched = &mut *self.touched;
         let cells = &mut *self.cells;
-        let mut bits = touched[word];
-        touched[word] = 0;
+        let mut word = 0usize;
+        let mut bits = touched[0];
+        touched[0] = 0;
         let width = self.width;
         let mut cover = 0i32;
         let mut previous = 0usize;
@@ -502,7 +467,7 @@ impl RowCells {
         loop {
             while bits == 0 {
                 word += 1;
-                if word > end_word {
+                if word >= words {
                     if cover != 0 && previous < width {
                         let constant = (cover as f32 * (1.0 / 65536.0)).abs().min(1.0);
                         if constant > 0.0 {
@@ -697,8 +662,6 @@ impl Compiler {
         for cells in &mut self.cells[..rows.len()] {
             cells.width = width;
             cells.changed = false;
-            cells.min_word = usize::MAX;
-            cells.max_word = 0;
         }
         let [ox, oy] = offset.units();
         let top = rows.start as i64 * ONE;

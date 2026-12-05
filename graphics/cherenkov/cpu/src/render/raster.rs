@@ -2339,27 +2339,27 @@ pub fn composite_solid<S: Simd, C: Source>(
     }
 }
 
-/// Stores four identical solid pixels directly using register-held 128-bit SIMD
-/// vectors (plain `stp q, q` on aarch64, avoiding both `st4` and stack reloads).
+/// Stores four identical solid pixels from precomputed channel planes.
+/// This opaque-only store keeps the interleaved SIMD instruction without
+/// transposing the ordinary composition or conversion paths.
 #[expect(
     clippy::inline_always,
     reason = "compiled under the dispatched CPU level"
 )]
 #[inline(always)]
-fn store_solid_block<S: Simd>(stored: f32x4<S>, pixels: &mut [[f32; 4]; 4]) {
-    let px = stored.to_array();
-    pixels[0] = px;
-    pixels[1] = px;
-    pixels[2] = px;
-    pixels[3] = px;
+fn store_solid_block<S: Simd>(planes: [f32x4<S>; 4], pixels: &mut [[f32; 4]; 4]) {
+    // SAFETY: `[[f32; 4]; 4]` is layout-identical to `[f32; 16]`.
+    f32x4::store_four_interleaved(planes, unsafe {
+        &mut *pixels.as_mut_ptr().cast::<[f32; 16]>()
+    });
 }
 
 /// `composite_solid`'s per-space loop; see it for the contract.
 #[expect(clippy::float_cmp, reason = "full coverage is the exact value 1.0")]
 #[expect(
     clippy::inline_always,
-    clippy::too_many_lines,
-    reason = "compiled under the dispatched CPU level with fast paths for full and uniform coverage"
+    clippy::suboptimal_flops,
+    reason = "compiled under the dispatched CPU level; avoids libm fmaf on baseline x86_64"
 )]
 #[inline(always)]
 fn composite_solid_in<S: Simd, C: Source, const CLIPPED: bool>(
@@ -2372,21 +2372,24 @@ fn composite_solid_in<S: Simd, C: Source, const CLIPPED: bool>(
     // The conversion keeps alpha, so `stored` is opaque exactly when the
     // paint colour is.
     let opaque = stored[3] == 1.0;
+    let stored_planes = [
+        simd.splat_f32x4(stored[0]),
+        simd.splat_f32x4(stored[1]),
+        simd.splat_f32x4(stored[2]),
+        simd.splat_f32x4(stored[3]),
+    ];
     if !CLIPPED && opaque && cov.full() {
         let (groups, tail) = dst.as_chunks_mut::<4>();
         for group in groups {
-            group[0] = stored;
-            group[1] = stored;
-            group[2] = stored;
-            group[3] = stored;
+            store_solid_block(stored_planes, group);
         }
         for pixel in tail {
             *pixel = stored;
         }
         return;
     }
-    let stored_vec = f32x4::load_array(simd, stored);
     if !CLIPPED && cov.full() {
+        let stored_vec = f32x4::load_array(simd, stored);
         let inv = simd.splat_f32x4(1.0 - stored[3]);
         let (groups, tail) = dst.as_chunks_mut::<4>();
         for group in groups {
@@ -2410,8 +2413,9 @@ fn composite_solid_in<S: Simd, C: Source, const CLIPPED: bool>(
         return;
     }
     if !CLIPPED && let Some(u) = cov.uniform() {
+        let stored_vec = f32x4::load_array(simd, stored);
         let scaled = simd.mul_f32x4(stored_vec, simd.splat_f32x4(u));
-        let inv = simd.splat_f32x4(stored[3].mul_add(-u, 1.0));
+        let inv = simd.splat_f32x4(1.0 - stored[3] * u);
         let (groups, tail) = dst.as_chunks_mut::<4>();
         for group in groups {
             for pixel in group.iter_mut() {
@@ -2427,7 +2431,6 @@ fn composite_solid_in<S: Simd, C: Source, const CLIPPED: bool>(
         }
         return;
     }
-    let sa = stored[3];
     let count = dst.len();
     let mut pos = 0;
     while pos < count {
@@ -2438,43 +2441,21 @@ fn composite_solid_in<S: Simd, C: Source, const CLIPPED: bool>(
             }
             let (groups, tail) = dst[start..pos].as_chunks_mut::<4>();
             for group in groups {
-                store_solid_block(stored_vec, group);
+                store_solid_block(stored_planes, group);
             }
             for pixel in tail {
                 *pixel = stored;
             }
-        } else if !CLIPPED {
-            if pos + 4 <= count {
-                for lane in 0..4 {
-                    let i = pos + lane;
-                    let k = cov.at(i);
-                    let scaled = simd.mul_f32x4(stored_vec, simd.splat_f32x4(k));
-                    let inv = simd.splat_f32x4(sa.mul_add(-k, 1.0));
-                    dst[i] = simd
-                        .add_f32x4(scaled, simd.mul_f32x4(f32x4::load_array(simd, dst[i]), inv))
-                        .to_array();
-                }
-                pos += 4;
-            } else {
-                let k = cov.at(pos);
-                let scaled = simd.mul_f32x4(stored_vec, simd.splat_f32x4(k));
-                let inv = simd.splat_f32x4(sa.mul_add(-k, 1.0));
-                dst[pos] = simd
-                    .add_f32x4(
-                        scaled,
-                        simd.mul_f32x4(f32x4::load_array(simd, dst[pos]), inv),
-                    )
-                    .to_array();
-                pos += 1;
-            }
         } else if pos + 4 <= count {
             for lane in 0..4 {
                 let i = pos + lane;
-                blend_packed::<S, false>(simd, &mut dst[i], stored, cov.at(i), clip.at(i));
+                let cc = if CLIPPED { clip.at(i) } else { 1.0 };
+                blend_packed::<S, false>(simd, &mut dst[i], stored, cov.at(i), cc);
             }
             pos += 4;
         } else {
-            blend_packed::<S, false>(simd, &mut dst[pos], stored, cov.at(pos), clip.at(pos));
+            let cc = if CLIPPED { clip.at(pos) } else { 1.0 };
+            blend_packed::<S, false>(simd, &mut dst[pos], stored, cov.at(pos), cc);
             pos += 1;
         }
     }
@@ -2766,10 +2747,15 @@ fn fill_solid_band(level: fearless_simd::Level, slice: &mut [[f32; 4]], color: [
             return;
         }
         cherenkov_simd::dispatch!(level, simd => {
-            let v = f32x4::load_array(simd, color);
+            let planes = [
+                simd.splat_f32x4(color[0]),
+                simd.splat_f32x4(color[1]),
+                simd.splat_f32x4(color[2]),
+                simd.splat_f32x4(color[3]),
+            ];
             let (groups, tail) = slice.as_chunks_mut::<4>();
             for group in groups {
-                store_solid_block(v, group);
+                store_solid_block(planes, group);
             }
             for pixel in tail {
                 *pixel = color;
@@ -5786,7 +5772,8 @@ impl PixelTarget for [f32; 4] {
     #[expect(
         clippy::inline_always,
         clippy::float_cmp,
-        reason = "compiled under dispatched SIMD level; exact 1.0 enables direct store"
+        clippy::suboptimal_flops,
+        reason = "compiled under dispatched SIMD level; exact 1.0 enables direct store and avoids libm fmaf on baseline x86_64"
     )]
     #[inline(always)]
     fn blend_one<S: Simd>(
@@ -5803,7 +5790,7 @@ impl PixelTarget for [f32; 4] {
             *self = stored;
         } else {
             let scaled = simd.mul_f32x4(stored_vec, simd.splat_f32x4(cov));
-            let inv = simd.splat_f32x4(sa.mul_add(-cov, 1.0));
+            let inv = simd.splat_f32x4(1.0 - sa * cov);
             *self = simd
                 .add_f32x4(scaled, simd.mul_f32x4(f32x4::load_array(simd, *self), inv))
                 .to_array();
@@ -5889,7 +5876,8 @@ impl PixelTarget for [half::f16; 4] {
     #[expect(
         clippy::inline_always,
         clippy::float_cmp,
-        reason = "compiled under dispatched SIMD level; exact 1.0 enables direct store"
+        clippy::suboptimal_flops,
+        reason = "compiled under dispatched SIMD level; exact 1.0 enables direct store and avoids libm fmaf on baseline x86_64"
     )]
     #[inline(always)]
     fn blend_one<S: Simd>(
@@ -5906,7 +5894,7 @@ impl PixelTarget for [half::f16; 4] {
             *self = stored;
             return;
         }
-        let inv_s = sa.mul_add(-cov, 1.0);
+        let inv_s = 1.0 - sa * cov;
         #[cfg(target_arch = "aarch64")]
         {
             let _ = (simd, stored_vec);
@@ -5976,7 +5964,8 @@ impl PixelTarget for [half::f16; 4] {
     #[expect(
         clippy::inline_always,
         clippy::float_cmp,
-        reason = "compiled under dispatched SIMD level; exact 1.0 enables direct store"
+        clippy::suboptimal_flops,
+        reason = "compiled under dispatched SIMD level; exact 1.0 enables direct store and avoids libm fmaf on baseline x86_64"
     )]
     #[inline(always)]
     fn composite_uniform<S: Simd>(
@@ -5998,7 +5987,7 @@ impl PixelTarget for [half::f16; 4] {
             }
         } else {
             let scaled = simd.mul_f32x4(stored_vec, simd.splat_f32x4(cov)).to_array();
-            blend_f16_uniform(simd, dst, &scaled, sa.mul_add(-cov, 1.0));
+            blend_f16_uniform(simd, dst, &scaled, 1.0 - sa * cov);
         }
     }
 
@@ -6038,15 +6027,21 @@ fn fill_full_span<S: Simd>(
     inv_a: f32x4<S>,
 ) {
     if opaque {
+        let stored = stored_vec.to_array();
         let (blocks, tail) = dst.as_chunks_mut::<4>();
-        for block in blocks {
-            store_solid_block(stored_vec, block);
-        }
-        if !tail.is_empty() {
-            let stored = stored_vec.to_array();
-            for p in tail {
-                *p = stored;
+        if !blocks.is_empty() {
+            let planes = [
+                simd.splat_f32x4(stored[0]),
+                simd.splat_f32x4(stored[1]),
+                simd.splat_f32x4(stored[2]),
+                simd.splat_f32x4(stored[3]),
+            ];
+            for block in blocks {
+                store_solid_block(planes, block);
             }
+        }
+        for p in tail {
+            *p = stored;
         }
     } else {
         for p in dst.iter_mut() {
