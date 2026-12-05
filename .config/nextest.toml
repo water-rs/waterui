@@ -258,6 +258,21 @@ test-group = 'system-pasteboard'
 filter = 'package(cocoa-ui) and test(/input_view::.*paste/)'
 test-group = 'system-pasteboard'
 
+# Framework-building `waterui-cli` ignored tests each spawn a nested `cargo`
+# build across all CPU cores into an isolated target directory. Running
+# multiple nested builds concurrently saturates 4-core CI runners and causes
+# `stow-rustc-wrapper` to hit its daemon timeout on `sqlx::pool::acquire`.
+[test-groups.cli-cargo-build]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = 'package(waterui-cli) and (binary(widget_declarations) or test(reads_include_web_mount_meta_from_built_rlib) or test(apple_release_metadata_retention) or test(create_template_web) or test(release_build_stages_include_bundle_mounts))'
+test-group = 'cli-cargo-build'
+
+[[profile.ci.overrides]]
+filter = 'package(waterui-cli) and (binary(widget_declarations) or test(reads_include_web_mount_meta_from_built_rlib) or test(apple_release_metadata_retention) or test(create_template_web) or test(release_build_stages_include_bundle_mounts))'
+test-group = 'cli-cargo-build'
+
 # The pinned, hash-verified generators, one per uncommitted asset a suite
 # needs. `uv run` reads each script's inline metadata the same way CI does.
 [scripts.setup.test-fonts]

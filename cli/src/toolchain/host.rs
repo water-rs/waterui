@@ -447,21 +447,24 @@ impl Host {
     }
 
     /// A host whose environment carries no Cargo target-directory override:
-    /// `CARGO_TARGET_DIR` and `CARGO_BUILD_TARGET_DIR` — the
-    /// `build.target-dir` config key's environment spelling — are both
-    /// removed.
+    /// `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`, `CARGO_BUILD_BUILD_DIR`,
+    /// and an enclosing test binary's `OUT_DIR` are removed.
     ///
     /// Test fixtures cloning the real environment strip these so every
     /// `cargo` a test spawns builds into a directory the test owns: under
     /// the inherited override a fixture's `cargo build` writes — and a
     /// `cargo clean` deletes — the developer's own build directory
-    /// (water-rs/waterui#3098). The real CLI keeps honoring the override,
-    /// so this stays a fixture-construction choice rather than a behavior
-    /// of [`Host::current`].
+    /// (water-rs/waterui#3098), and an inherited `OUT_DIR` from the test
+    /// crate's own build script causes `stow` to reject child plan requests as
+    /// outside the fixture's target directory. The real CLI keeps honoring the
+    /// override, so this stays a fixture-construction choice rather than a
+    /// behavior of [`Host::current`].
     #[must_use]
     pub fn without_cargo_target_dir(&self) -> Self {
         self.without_env("CARGO_TARGET_DIR")
             .without_env("CARGO_BUILD_TARGET_DIR")
+            .without_env("CARGO_BUILD_BUILD_DIR")
+            .without_env("OUT_DIR")
     }
 
     /// A host whose environment carries no Apple deployment target: every
