@@ -85,6 +85,8 @@ pub(super) fn of_op(op: &Op, images: &FxHashMap<u64, GpuImage>) -> ColorRange {
     match op {
         Op::Shaped { paint: source, .. }
         | Op::Path { paint: source, .. }
+        | Op::Convex { paint: source, .. }
+        | Op::Polyline { paint: source, .. }
         | Op::Glyphs { paint: source, .. } => paint(source, images),
         Op::Shadow { color, .. } => working(*color, 1.0),
         Op::BeginIsolate {

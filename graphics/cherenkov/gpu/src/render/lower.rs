@@ -30,10 +30,10 @@ use crate::render::gpu_cov::CoverageLimit;
 use crate::render::instance::{
     BLEND_CODE_SHIFT, EFFECT_CONTENT, ELLIPSE_TIER16_MIN_AREA, ELLIPSE_TIER32_MIN_AREA,
     FLAG_BLEND_SRC, FLAG_HAS_CLIP, FLAG_HAS_INNER, FLAG_HAS_MASK, FLAG_MASK_TEXTURE,
-    FLAG_PICTURE_TILE, FLAG_TEX_SRGB, FLAG_UNION, Globals, Instance, KIND_FILL, KIND_GLYPH,
-    KIND_POLYGON, KIND_REGION, KIND_SHADOW, KIND_SPAN, KIND_STROKE_DIST, KIND_STROKE_OFFSET,
-    PAINT_BACKDROP, PAINT_IMAGE, PAINT_LINEAR, PAINT_PROJECTIVE, PAINT_RADIAL, PAINT_SOLID,
-    PAINT_SWEEP, PAINT_TEXTURE, Shape, Stop, affine, blend_code,
+    FLAG_PICTURE_TILE, FLAG_TEX_SRGB, FLAG_UNION, Globals, Instance, KIND_CONVEX, KIND_FILL,
+    KIND_GLYPH, KIND_POLYGON, KIND_POLYLINE, KIND_REGION, KIND_SHADOW, KIND_SPAN, KIND_STROKE_DIST,
+    KIND_STROKE_OFFSET, PAINT_BACKDROP, PAINT_IMAGE, PAINT_LINEAR, PAINT_PROJECTIVE, PAINT_RADIAL,
+    PAINT_SOLID, PAINT_SWEEP, PAINT_TEXTURE, Shape, Stop, affine, blend_code,
 };
 use crate::render::path;
 use crate::render::projective::{LocalKey, Placement};
@@ -222,6 +222,14 @@ pub struct Pass {
     /// coverage order; the opaque phase draws them at the tier's vertex
     /// count after the painter ranges.
     pub tier_ranges: [Range<u32>; 2],
+    /// Whether this pass contains at least one opaque solid interior eligible
+    /// for early-Z depth prepass (`coverage_order`). Passes with only glyphs
+    /// or translucent draws skip the depth attachment and opaque phase.
+    pub has_opaque_interior: bool,
+    /// Whether this pass contains analytic [`KIND_CONVEX`] or [`KIND_POLYLINE`]
+    /// draws that read instance vertices from storage (requiring `fs_partial`
+    /// in coverage order or `fs_full` otherwise, never `fs_simple`).
+    pub has_analytic_path: bool,
 }
 
 /// A backdrop capture's copy source, on a [`Target::Backdrop`] pass.
@@ -334,6 +342,12 @@ struct OpenPass {
     /// with no bound source, image or mask. Only such a pass scans its
     /// instances for interior tiers at close.
     maybe_coverage: bool,
+    /// Whether any instance emitted into this pass has an opaque solid
+    /// interior (`KIND_FILL`, `KIND_SPAN`, `KIND_REGION`, or `KIND_CONVEX`).
+    has_opaque_interior: bool,
+    /// Whether any instance emitted into this pass is `KIND_CONVEX` or
+    /// `KIND_POLYLINE`.
+    has_analytic_path: bool,
 }
 
 /// A rollback point for [`Frame::restore`] (used by speculative
@@ -1022,6 +1036,7 @@ impl ContentData {
     fn reset_storage(&mut self) {
         self.range = None;
         self.storage.instances.clear();
+        self.storage.full_instances.clear();
         self.storage.stops.clear();
         self.storage.templates.clear();
         self.storage.covers.clear();
@@ -1036,6 +1051,7 @@ impl ContentData {
         (self.storage.templates.capacity() * size_of::<InstanceTemplate>()
             + self.storage.covers.capacity() * size_of::<Cover>()
             + self.storage.instances.capacity() * size_of::<RetainedInstance>()
+            + self.storage.full_instances.capacity() * size_of::<Instance>()
             + self.storage.stops.capacity() * size_of::<Stop>()
             + self.storage.refs.capacity() * size_of::<(u32, u64)>()
             + self.storage.gpu_paths.capacity() * std::mem::size_of::<(usize, PreparedGpu)>()
@@ -1132,6 +1148,9 @@ pub struct EmissionStorage {
     templates: Vec<InstanceTemplate>,
     covers: Vec<Cover>,
     pub(crate) instances: Vec<RetainedInstance>,
+    /// Full instances for multi-piece analytic leaves whose pieces carry
+    /// distinct per-instance vertices (`KIND_CONVEX` stroke decomposition).
+    full_instances: Vec<Instance>,
     stops: Vec<Stop>,
     /// `(shelf slot, band epoch)` atlas references every retained
     /// emission samples, addressed by `Emission::refs` ranges.
@@ -1321,27 +1340,43 @@ struct PathPrepJob<'a> {
     tolerance: f64,
 }
 
-/// In-place slot mutated by [`prepare_geometry_batch`] from `Pending` to `Done`,
-/// avoiding per-worker output `Vec` allocations and post-join sorting.
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-enum PreparedSlot<'a> {
-    Pending(PathPrepJob<'a>),
-    Done(NonZeroU64, GeometryEntry, Option<PreparedPathEmit>),
-    Empty,
+type EmittedItem = (NonZeroU64, GeometryEntry, Option<PreparedPathEmit>);
+
+/// Reusable per-worker scratch, texel arena, and emitted outputs for
+/// work-stealing parallel CPU path emission in [`prepare_geometry_batch`].
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+struct EmitWorker {
+    scratch: path::EmitScratch,
+    texels: Vec<u8>,
+    outputs: Vec<(usize, Option<EmittedItem>)>,
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+impl EmitWorker {
+    const fn new() -> Self {
+        Self {
+            scratch: path::EmitScratch::new(),
+            texels: Vec::new(),
+            outputs: Vec::new(),
+        }
+    }
+
+    const fn heap_bytes(&self) -> u64 {
+        self.scratch.heap_bytes()
+            + self.texels.capacity() as u64
+            + (self.outputs.capacity() * size_of::<(usize, Option<EmittedItem>)>()) as u64
+    }
 }
 
 /// Output of [`prepare_geometry_batch`]: either resolve-only geometry entries
 /// for small batches (preserving sequential emission into the warm surface
-/// scratch), or in-place emitted slots paired with the active worker texel
-/// buffers in [`AnchorScratch::emit_workers`].
+/// scratch), or dynamically work-stolen emitted results stored across the
+/// active workers in [`AnchorScratch::emit_workers`].
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-enum PreparedBatch<'a> {
+enum PreparedBatch {
     Resolved(Vec<(NonZeroU64, GeometryEntry)>),
-    Emitted {
-        slots: Vec<PreparedSlot<'a>>,
-        chunk_size: usize,
-        active: usize,
-    },
+    Emitted { active: usize },
 }
 
 /// Minimum missing-path batch size before [`prepare_geometry_batch`] runs
@@ -1411,9 +1446,10 @@ fn prepare_emitted_job(
 fn prepare_geometry_batch<'a>(
     jobs: FxHashMap<GeometryKey, (usize, NonZeroU64, OutlineRef<'a>, path::Placement, f64)>,
     surface: (f64, f64),
-    workers: &mut Vec<(path::EmitScratch, Vec<u8>)>,
-) -> Result<PreparedBatch<'a>, RenderError> {
+    workers: &mut Vec<EmitWorker>,
+) -> Result<PreparedBatch, RenderError> {
     use rayon::prelude::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     if jobs.len() < PARALLEL_EMIT_MIN {
         let entries = jobs
             .into_par_iter()
@@ -1437,49 +1473,48 @@ fn prepare_geometry_batch<'a>(
         return Ok(PreparedBatch::Resolved(entries));
     }
     let count = jobs.len();
-    let n_workers = rayon::current_num_threads().clamp(1, count);
-    let chunk_size = count.div_ceil(n_workers);
-    let active = count.div_ceil(chunk_size);
+    let active = rayon::current_num_threads().clamp(1, count);
     while workers.len() < active {
-        workers.push((path::EmitScratch::new(), Vec::new()));
+        workers.push(EmitWorker::new());
     }
-    let mut slots: Vec<PreparedSlot<'a>> = jobs
+    let mut ordered: Vec<PathPrepJob<'a>> = jobs
         .into_iter()
-        .map(|(key, (index, digest, outline, placement, tolerance))| {
-            PreparedSlot::Pending(PathPrepJob {
+        .map(
+            |(key, (index, digest, outline, placement, tolerance))| PathPrepJob {
                 index,
                 key,
                 digest,
                 outline,
                 placement,
                 tolerance,
-            })
-        })
+            },
+        )
         .collect();
-    slots.sort_unstable_by_key(|slot| match slot {
-        PreparedSlot::Pending(job) => job.index,
-        _ => usize::MAX,
-    });
-    slots
-        .par_chunks_mut(chunk_size)
-        .zip(workers[..active].par_iter_mut())
-        .try_for_each(|(slice, (scratch, texels))| -> Result<(), RenderError> {
-            texels.clear();
-            for slot in slice {
-                let PreparedSlot::Pending(job) = std::mem::replace(slot, PreparedSlot::Empty)
-                else {
-                    unreachable!("every slot starts pending");
-                };
-                let (digest, entry, emitted) = prepare_emitted_job(&job, surface, scratch, texels)?;
-                *slot = PreparedSlot::Done(digest, entry, emitted);
+    ordered.sort_unstable_by_key(|job| job.index);
+    // Fine-grained dynamic work-stealing eliminates static-chunk stragglers
+    // across heterogeneous cores or uneven path complexities without any
+    // core-class discrimination.
+    let batch = (count / (active * 4)).clamp(1, 8);
+    let cursor = AtomicUsize::new(0);
+    let ordered_ref = ordered.as_slice();
+    workers[..active].par_iter_mut().try_for_each(|worker| {
+        worker.texels.clear();
+        worker.outputs.clear();
+        loop {
+            let start = cursor.fetch_add(batch, Ordering::Relaxed);
+            if start >= ordered_ref.len() {
+                break;
             }
-            Ok(())
-        })?;
-    Ok(PreparedBatch::Emitted {
-        slots,
-        chunk_size,
-        active,
-    })
+            let end = (start + batch).min(ordered_ref.len());
+            for (offset, job) in ordered_ref[start..end].iter().enumerate() {
+                let item =
+                    prepare_emitted_job(job, surface, &mut worker.scratch, &mut worker.texels)?;
+                worker.outputs.push((start + offset, Some(item)));
+            }
+        }
+        Ok(())
+    })?;
+    Ok(PreparedBatch::Emitted { active })
 }
 
 /// A content's retained CPU-route path geometry
@@ -1587,19 +1622,21 @@ impl EmissionStorage {
         if self.templates.is_empty() {
             return;
         }
-        let (instances, stops, templates, covers, refs) = emissions
+        let (instances, full_instances, stops, templates, covers, refs) = emissions
             .iter()
             .filter_map(|e| e.data.as_ref())
-            .fold((0, 0, 0, 0, 0), |(i, s, t, c, r), e| {
+            .fold((0, 0, 0, 0, 0, 0), |(i, f, s, t, c, r), e| {
                 (
                     i + e.instances.len(),
+                    f + e.full_instances.len(),
                     s + e.stops.len(),
-                    t + 1,
+                    t + usize::from(e.template != NO_TEMPLATE),
                     c + usize::from(e.cover.is_some()),
                     r + e.refs_len(),
                 )
             });
         if self.instances.len() <= instances * 2
+            && self.full_instances.len() <= full_instances * 2
             && self.stops.len() <= stops * 2
             && self.templates.len() <= templates * 2
             && self.covers.len() <= covers * 2
@@ -1614,12 +1651,15 @@ impl EmissionStorage {
             templates: Vec::with_capacity(templates),
             covers: Vec::with_capacity(covers),
             instances: Vec::with_capacity(instances),
+            full_instances: Vec::with_capacity(full_instances),
             stops: Vec::with_capacity(stops),
             refs: Vec::with_capacity(refs),
         };
         for e in emissions.iter_mut().filter_map(|e| e.data.as_mut()) {
-            storage.templates.push(self.templates[e.template]);
-            e.template = storage.templates.len() - 1;
+            if e.template != NO_TEMPLATE {
+                storage.templates.push(self.templates[e.template]);
+                e.template = storage.templates.len() - 1;
+            }
             if let Some(cover) = &mut e.cover {
                 storage.covers.push(self.covers[*cover]);
                 *cover = storage.covers.len() - 1;
@@ -1629,6 +1669,11 @@ impl EmissionStorage {
                 .instances
                 .extend_from_slice(&self.instances[e.instances.clone()]);
             e.instances = first..storage.instances.len();
+            let first_full = storage.full_instances.len();
+            storage
+                .full_instances
+                .extend_from_slice(&self.full_instances[e.full_instances.clone()]);
+            e.full_instances = first_full..storage.full_instances.len();
             let first = storage.stops.len();
             storage
                 .stops
@@ -1745,6 +1790,9 @@ fn same_linear(a: Affine, b: Affine) -> bool {
     [a0, a1, a2, a3] == [b0, b1, b2, b3]
 }
 
+/// Sentinel `Emission::template` for culled leaves that emitted zero instances.
+const NO_TEMPLATE: usize = usize::MAX;
+
 /// Per-operation device output under its sampled placement.
 pub struct Emission {
     /// The lowering revision that changed this geometry or paint, including
@@ -1769,6 +1817,7 @@ pub struct Emission {
     transform: Affine,
     size: [f32; 2],
     pub(crate) instances: Range<usize>,
+    full_instances: Range<usize>,
     stops: Range<usize>,
     image: Option<ImageSource>,
     /// A GPU-routed leaf's coverage draw record — the placement key and
@@ -2183,10 +2232,10 @@ pub(super) struct AnchorScratch {
     /// Glyph keys admitted during the current lowering, before atlas commit,
     /// so repeated misses within the same frame reuse one pending raster.
     pending_glyphs: FxHashMap<glyph::GlyphKey, u32>,
-    /// Reusable per-worker scratch and texel staging for parallel CPU path
-    /// emission in [`prepare_geometry_batch`].
+    /// Reusable per-worker scratch, texel staging and output slots for parallel
+    /// CPU path emission in [`prepare_geometry_batch`].
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-    emit_workers: Vec<(path::EmitScratch, Vec<u8>)>,
+    emit_workers: Vec<EmitWorker>,
 }
 
 impl AnchorScratch {
@@ -2211,9 +2260,9 @@ impl AnchorScratch {
         let emit_worker_bytes: u64 = self
             .emit_workers
             .iter()
-            .map(|(scratch, texels)| scratch.heap_bytes() + texels.capacity() as u64)
+            .map(EmitWorker::heap_bytes)
             .sum::<u64>()
-            + (self.emit_workers.capacity() * size_of::<(path::EmitScratch, Vec<u8>)>()) as u64;
+            + (self.emit_workers.capacity() * size_of::<EmitWorker>()) as u64;
         #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
         let emit_worker_bytes = 0u64;
         (self.refs.capacity() * size_of::<LayerId>()
@@ -3387,6 +3436,8 @@ impl<'a> Lowering<'a> {
             ranges: Vec::new(),
             seg_start: instance_index(self.frame.instances.len()),
             maybe_coverage: matches!(target, Target::Part(_)),
+            has_opaque_interior: false,
+            has_analytic_path: false,
         });
         // Any replaced pass ended without its entries; drop them.
         self.frame.tier_scratch.clear();
@@ -3410,48 +3461,55 @@ impl<'a> Lowering<'a> {
     #[inline(always)]
     fn finish_pass_at(&mut self, end: usize) {
         self.end_segment_at(end);
-        if let Some(open) = self.frame.open.take() {
+        if let Some(mut open) = self.frame.open.take() {
+            let use_coverage_order = open.maybe_coverage && open.has_opaque_interior;
+            if open.has_analytic_path && !use_coverage_order {
+                demote_simple_ranges(&mut open.ranges);
+            }
             let mut tier_ranges = [Range::default(), Range::default()];
             // Entries at or past `end` belong to a speculative batch's
             // inner pass (promote_isolation), finalized separately on a
             // scratch target that never draws in coverage order.
-            let end_index = instance_index(end);
-            let mut entries = std::mem::take(&mut self.frame.tier_scratch);
-            let cut = entries
-                .iter()
-                .position(|&entry| (entry & 0x3fff_ffff) >= end_index)
-                .unwrap_or(entries.len());
-            if cut != 0 && open.maybe_coverage {
-                for tier in 0u32..2 {
-                    let start = instance_index(self.frame.instances.len());
-                    for &entry in &entries[..cut] {
-                        if entry >> 30 != tier + 1 {
-                            continue;
+            if !self.frame.tier_scratch.is_empty() {
+                let end_index = instance_index(end);
+                let mut entries = std::mem::take(&mut self.frame.tier_scratch);
+                let cut = entries
+                    .iter()
+                    .position(|&entry| (entry & 0x3fff_ffff) >= end_index)
+                    .unwrap_or(entries.len());
+                if cut != 0 && use_coverage_order {
+                    for tier in 0u32..2 {
+                        let start = instance_index(self.frame.instances.len());
+                        for &entry in &entries[..cut] {
+                            if entry >> 30 != tier + 1 {
+                                continue;
+                            }
+                            let src_index = (entry & 0x3fff_ffff) as usize;
+                            let index = self.frame.instances.len();
+                            self.frame.instances.push(Instance::new(KIND_POLYGON));
+                            let (head, tail) = self.frame.instances.split_at_mut(index);
+                            let (src, dst) = (&mut head[src_index], &mut tail[0]);
+                            dst.affine = src.affine;
+                            dst.bounds = src.bounds;
+                            dst.shape = src.shape;
+                            dst.color = src.color;
+                            dst.params = src.params;
+                            dst.grad[0] =
+                                f32::from_bits(u32::try_from(src_index).unwrap_or(u32::MAX));
+                            dst.meta = [KIND_POLYGON, PAINT_SOLID, 0, tier + 1];
+                            // The polygon covers the octagon this fill would
+                            // have drawn; the low bits tell vs_opaque to
+                            // skip it.
+                            src.meta[3] |= tier + 1;
                         }
-                        let src_index = (entry & 0x3fff_ffff) as usize;
-                        let index = self.frame.instances.len();
-                        self.frame.instances.push(Instance::new(KIND_POLYGON));
-                        let (head, tail) = self.frame.instances.split_at_mut(index);
-                        let (src, dst) = (&mut head[src_index], &mut tail[0]);
-                        dst.affine = src.affine;
-                        dst.bounds = src.bounds;
-                        dst.shape = src.shape;
-                        dst.color = src.color;
-                        dst.params = src.params;
-                        dst.grad[0] = f32::from_bits(u32::try_from(src_index).unwrap_or(u32::MAX));
-                        dst.meta = [KIND_POLYGON, PAINT_SOLID, 0, tier + 1];
-                        // The polygon covers the octagon this fill would
-                        // have drawn; the low bits tell vs_opaque to
-                        // skip it.
-                        src.meta[3] |= tier + 1;
+                        tier_ranges[usize::try_from(tier).unwrap_or(usize::MAX)] =
+                            start..instance_index(self.frame.instances.len());
                     }
-                    tier_ranges[usize::try_from(tier).unwrap_or(usize::MAX)] =
-                        start..instance_index(self.frame.instances.len());
+                    check_instance_bound(self.frame.instances.len());
                 }
-                check_instance_bound(self.frame.instances.len());
+                entries.clear();
+                self.frame.tier_scratch = entries;
             }
-            entries.clear();
-            self.frame.tier_scratch = entries;
             let region = match open.target {
                 Target::Part(_) | Target::Projected(_) | Target::Plane(_) => {
                     [0, 0, self.width as u32, self.height as u32]
@@ -3487,6 +3545,8 @@ impl<'a> Lowering<'a> {
                 backdrop_copy: open.backdrop_copy,
                 capture: open.capture,
                 tier_ranges,
+                has_opaque_interior: open.has_opaque_interior,
+                has_analytic_path: open.has_analytic_path,
             });
         }
     }
@@ -3578,20 +3638,69 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    /// Tracks whether the open pass carries opaque solid interiors (for
+    /// `coverage_order`) or analytic convex/polyline instances (which read
+    /// vertices from instance storage and must not use `fs_simple`).
+    #[expect(
+        clippy::float_cmp,
+        clippy::inline_always,
+        reason = "exact opacity gate on the per-instance hot path"
+    )]
+    #[inline(always)]
+    fn record_instance_kind(&mut self, inst: &Instance) {
+        if let Some(open) = &mut self.frame.open {
+            let kind = inst.meta[0];
+            if kind >= KIND_CONVEX {
+                open.has_analytic_path = true;
+                if kind == KIND_POLYLINE {
+                    // Non-opaque or stub polylines use `polyline_coverage` in
+                    // `fs_full` so `fs_partial_analytic` stays register-light.
+                    open.maybe_coverage = false;
+                }
+            }
+            if !open.has_opaque_interior
+                && inst.meta[1] == PAINT_SOLID
+                && inst.color[3] * inst.params[1] == 1.0
+                && matches!(kind, KIND_FILL | KIND_SPAN | KIND_REGION | KIND_CONVEX)
+            {
+                open.has_opaque_interior = true;
+            }
+        }
+    }
+
     /// Emits `inst` into the current draw range, segmenting on its
     /// specialised fragment variant. Under a pending clip mask the
     /// instance's `uv.zw` is patched after the mask is stored.
+    #[expect(
+        clippy::float_cmp,
+        reason = "exact unit-opacity test avoids libm fmaf on non-FMA targets"
+    )]
     fn push_instance(&mut self, inst: &Instance) {
         self.set_variant(inst);
-        if inst.meta[0] == KIND_FILL
-            && let Some(open) = &self.frame.open
-            && open.maybe_coverage
-        {
-            let tier = interior_tier(inst);
-            if tier != 0 {
-                self.frame
-                    .tier_scratch
-                    .push(instance_index(self.frame.instances.len()) | (tier << 30));
+        if let Some(open) = &mut self.frame.open {
+            let kind = inst.meta[0];
+            if kind >= KIND_CONVEX {
+                open.has_analytic_path = true;
+                if kind == KIND_POLYLINE {
+                    open.maybe_coverage = false;
+                }
+            }
+            if open.maybe_coverage {
+                if !open.has_opaque_interior
+                    && inst.meta[1] == PAINT_SOLID
+                    && inst.color[3] * inst.params[1] == 1.0
+                    && matches!(kind, KIND_FILL | KIND_SPAN | KIND_REGION | KIND_CONVEX)
+                {
+                    open.has_opaque_interior = true;
+                }
+                if kind == KIND_FILL {
+                    let tier = interior_tier(inst);
+                    if tier != 0 {
+                        self.frame
+                            .tier_scratch
+                            .push(instance_index(self.frame.instances.len()) | (tier << 30));
+                    }
+                }
             }
         }
         self.frame.instances.push(*inst);
@@ -4089,6 +4198,13 @@ impl<'a> Lowering<'a> {
             self.height as u32,
         );
         if region[2] != 0 && region[3] != 0 {
+            if open.has_analytic_path {
+                for range in &mut open.ranges {
+                    if range.variant == ShaderVariant::Simple {
+                        range.variant = ShaderVariant::Full;
+                    }
+                }
+            }
             // The promoted pass stores the parent's space: the batch's
             // members drew as if into the enclosing level.
             if self.scratch_space.len() <= self.depth {
@@ -4106,6 +4222,8 @@ impl<'a> Lowering<'a> {
                 backdrop_copy: None,
                 capture: None,
                 tier_ranges: [Range::default(), Range::default()],
+                has_opaque_interior: open.has_opaque_interior,
+                has_analytic_path: open.has_analytic_path,
             });
         }
         self.begin_pass(outer_target, None);
@@ -5860,11 +5978,7 @@ impl<'a> Lowering<'a> {
         let workers = &mut self.anchor_scratch.emit_workers;
         match pool.install(|| prepare_geometry_batch(jobs, surface, workers))? {
             PreparedBatch::Resolved(entries) => storage.geometry.entries.extend(entries),
-            PreparedBatch::Emitted {
-                slots,
-                chunk_size,
-                active,
-            } => self.admit_prepared_paths(slots, chunk_size, active, storage),
+            PreparedBatch::Emitted { active } => self.admit_prepared_paths(active, storage),
         }
         Ok(())
     }
@@ -5872,55 +5986,84 @@ impl<'a> Lowering<'a> {
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     #[cold]
     #[inline(never)]
-    fn admit_prepared_paths(
-        &mut self,
-        mut slots: Vec<PreparedSlot<'_>>,
-        chunk_size: usize,
-        active: usize,
-        storage: &mut EmissionStorage,
-    ) {
+    fn admit_prepared_paths(&mut self, active: usize, storage: &mut EmissionStorage) {
         let total_texels: usize = self.anchor_scratch.emit_workers[..active]
             .iter()
-            .map(|(_, texels)| texels.len())
+            .map(|w| w.texels.len())
             .sum();
         self.path_arena.reserve(total_texels);
-        for (slice, (_, texels)) in slots
-            .chunks_mut(chunk_size)
-            .zip(&self.anchor_scratch.emit_workers[..active])
-        {
-            let base = self.path_arena.len();
-            self.path_arena.extend_from_slice(texels);
-            for slot in slice {
-                let PreparedSlot::Done(digest, entry, emitted) =
-                    std::mem::replace(slot, PreparedSlot::Empty)
-                else {
-                    unreachable!("every slot finished in prepare_geometry_batch");
-                };
-                storage.geometry.entries.insert(digest, entry);
-                if let Some(PreparedPathEmit {
-                    key: path_key,
-                    emit,
-                    mut cells,
-                }) = emitted
-                    && !self.pending_paths.contains_key(&path_key)
+        let mut bases = [0usize; 64];
+        let mut heap_bases = Vec::new();
+        let bases_slice: &mut [usize] = if active <= bases.len() {
+            &mut bases[..active]
+        } else {
+            heap_bases.resize(active, 0);
+            &mut heap_bases
+        };
+        for (w, base_slot) in bases_slice.iter_mut().enumerate() {
+            *base_slot = self.path_arena.len();
+            self.path_arena
+                .extend_from_slice(&self.anchor_scratch.emit_workers[w].texels);
+        }
+        // Each worker claimed strictly increasing index ranges, so every
+        // worker's `outputs` is already sorted by slot index. Drain in slot
+        // order across workers for deterministic pending admission.
+        let mut cursors = [0usize; 64];
+        let mut heap_cursors = Vec::new();
+        let cursor_slice: &mut [usize] = if active <= cursors.len() {
+            &mut cursors[..active]
+        } else {
+            heap_cursors.resize(active, 0);
+            &mut heap_cursors
+        };
+        loop {
+            let mut next_worker = None;
+            let mut next_slot = usize::MAX;
+            for (w, &cur) in cursor_slice.iter().enumerate() {
+                let outputs = &self.anchor_scratch.emit_workers[w].outputs;
+                if let Some((slot_idx, ..)) = outputs.get(cur)
+                    && *slot_idx < next_slot
                 {
-                    if base > 0 {
-                        for (_, _, range) in &mut cells {
-                            range.start += base;
-                            range.end += base;
-                        }
-                    }
-                    let pending =
-                        u32::try_from(self.pending.len()).expect("pending count fits u32");
-                    self.pending.push(PendingRaster::Path {
-                        key: path_key,
-                        emit,
-                        cells,
-                    });
-                    self.pending_paths.insert(path_key, pending);
-                    self.paths += 1;
+                    next_slot = *slot_idx;
+                    next_worker = Some(w);
                 }
             }
+            let Some(w) = next_worker else {
+                break;
+            };
+            let cur = cursor_slice[w];
+            cursor_slice[w] = cur + 1;
+            let base = bases_slice[w];
+            let (digest, entry, emitted) = self.anchor_scratch.emit_workers[w].outputs[cur]
+                .1
+                .take()
+                .expect("each work-stolen slot is admitted once");
+            storage.geometry.entries.insert(digest, entry);
+            if let Some(PreparedPathEmit {
+                key: path_key,
+                emit,
+                mut cells,
+            }) = emitted
+                && !self.pending_paths.contains_key(&path_key)
+            {
+                if base > 0 {
+                    for (_, _, range) in &mut cells {
+                        range.start += base;
+                        range.end += base;
+                    }
+                }
+                let pending = u32::try_from(self.pending.len()).expect("pending count fits u32");
+                self.pending.push(PendingRaster::Path {
+                    key: path_key,
+                    emit,
+                    cells,
+                });
+                self.pending_paths.insert(path_key, pending);
+                self.paths += 1;
+            }
+        }
+        for worker in &mut self.anchor_scratch.emit_workers[..active] {
+            worker.outputs.clear();
         }
     }
 
@@ -5942,6 +6085,7 @@ impl<'a> Lowering<'a> {
         let mut seen_cells: rustc_hash::FxHashSet<glyph::GlyphKey> =
             rustc_hash::FxHashSet::default();
         let mut cells: Vec<glyph::GlyphCellJob> = Vec::new();
+        let visible = self.visible_rect();
         for (op, emission) in ops.iter().zip(emissions) {
             if matches!(
                 op,
@@ -5953,7 +6097,10 @@ impl<'a> Lowering<'a> {
             ) {
                 break;
             }
-            let Op::Glyphs { local, run, .. } = op else {
+            let Op::Glyphs {
+                local, bounds, run, ..
+            } = op
+            else {
                 continue;
             };
             if emission.valid
@@ -5964,11 +6111,18 @@ impl<'a> Lowering<'a> {
             {
                 continue;
             }
+            let run_transform = self.transform * *local;
+            if Self::device_bbox_fast(run_transform, *bounds)
+                .inflate(2.0, 2.0)
+                .intersect(visible)
+                .is_zero_area()
+            {
+                continue;
+            }
             let run = run.get(source);
             let Some(font) = glyphs.fonts.get(&run.font.raw()) else {
                 continue;
             };
-            let run_transform = self.transform * *local;
             let base_key = glyph_key(run, 0, (0.0, 0.0), run_transform);
             for g in run.glyphs.iter() {
                 let o = run_transform * Point::new(f64::from(g.x), f64::from(g.y));
@@ -6228,7 +6382,17 @@ impl<'a> Lowering<'a> {
 
     /// Active visible rectangle in device space: the target viewport
     /// intersected with any active axis-aligned clip rectangle.
+    /// Whether the currently open pass targets a surface part directly (as
+    /// opposed to an offscreen scratch/filter/projected target whose filter
+    /// apron may read outside `[0, width] × [0, height]`).
     #[inline]
+    fn is_surface_pass(&self) -> bool {
+        self.frame
+            .open
+            .as_ref()
+            .is_some_and(|o| matches!(o.target, Target::Part(_)))
+    }
+
     fn visible_rect(&self) -> Rect {
         let viewport = Rect::new(0.0, 0.0, f64::from(self.width), f64::from(self.height));
         self.clip
@@ -6288,6 +6452,28 @@ impl<'a> Lowering<'a> {
                 let margin = sigma_eff.mul_add(3.0, 1.0) + self.margin(self.transform * *ambient);
                 let b = bounds.inflate(margin, margin);
                 Some(Self::device_bbox_fast(self.transform * *local, b).inflate(1.0, 1.0))
+            }
+            Op::Convex {
+                local,
+                vertices,
+                count,
+                ..
+            } if self.clip.is_some() => {
+                let bounds = super::prepared::vertices_bounds(&vertices[..usize::from(*count)]);
+                Some(Self::device_bbox_fast(self.transform * *local, bounds).inflate(2.0, 2.0))
+            }
+            Op::Polyline {
+                local,
+                vertices,
+                count,
+                hw,
+                miter_limit,
+                ..
+            } if self.clip.is_some() => {
+                let pad = hw * miter_limit.max(std::f64::consts::SQRT_2);
+                let bounds = super::prepared::vertices_bounds(&vertices[..usize::from(*count)])
+                    .inflate(pad, pad);
+                Some(Self::device_bbox_fast(self.transform * *local, bounds).inflate(2.0, 2.0))
             }
             _ => None,
         }
@@ -6675,6 +6861,10 @@ impl<'a> Lowering<'a> {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "retains both uniform-template and heterogeneous multi-piece leaf emissions in one pass"
+    )]
     fn realize_leaf(
         &mut self,
         indexed: (usize, &Op),
@@ -6711,18 +6901,34 @@ impl<'a> Lowering<'a> {
         let stop_base = u32::try_from(first_stop).expect("stop count fits u32");
         let instance_base = u32::try_from(first_instance).expect("instance count fits u32");
         let retained_instance = storage.instances.len();
+        let retained_full = storage.full_instances.len();
         let retained_stop = storage.stops.len();
-        let template = storage.templates.len();
-        storage.templates.push(InstanceTemplate::new(
-            self.frame.instances[first_instance..]
-                .iter()
-                .find(|inst| !matches!(inst.meta[0], KIND_SPAN | KIND_REGION))
-                .or_else(|| self.frame.instances.get(first_instance))
-                .unwrap_or(&Instance::new(0)),
-        ));
-        storage
-            .instances
-            .extend(self.frame.instances[first_instance..].iter().map(|inst| {
+        let emitted = &self.frame.instances[first_instance..];
+        let heterogeneous =
+            emitted.len() > 1 && emitted.iter().any(|inst| inst.meta[0] == KIND_CONVEX);
+        let template = if emitted.is_empty() || heterogeneous {
+            NO_TEMPLATE
+        } else {
+            let idx = storage.templates.len();
+            storage.templates.push(InstanceTemplate::new(
+                emitted
+                    .iter()
+                    .find(|inst| !matches!(inst.meta[0], KIND_SPAN | KIND_REGION))
+                    .or_else(|| emitted.first())
+                    .unwrap_or(&Instance::new(0)),
+            ));
+            idx
+        };
+        if heterogeneous {
+            storage.full_instances.extend(emitted.iter().map(|inst| {
+                let mut stored = *inst;
+                if stored.meta[0] != KIND_REGION {
+                    stored.meta[2] = stored.meta[2].saturating_sub(stop_base);
+                }
+                stored
+            }));
+        } else {
+            storage.instances.extend(emitted.iter().map(|inst| {
                 let retained = RetainedInstance {
                     bounds: inst.bounds,
                     uv: [inst.uv[0], inst.uv[1]],
@@ -6735,13 +6941,17 @@ impl<'a> Lowering<'a> {
                 };
                 // Keep this invariant checked as new leaf emitters are added. Stop
                 // indices without gradients are unused but preserve their input too.
-                let restored = retained.restore(
-                    &storage.templates[template],
-                    inst.meta[2] - retained.first_stop,
-                );
-                debug_assert_eq!(bytemuck::bytes_of(&restored), bytemuck::bytes_of(inst));
+                #[cfg(debug_assertions)]
+                {
+                    let restored = retained.restore(
+                        &storage.templates[template],
+                        inst.meta[2] - retained.first_stop,
+                    );
+                    debug_assert_eq!(bytemuck::bytes_of(&restored), bytemuck::bytes_of(inst));
+                }
                 retained
             }));
+        }
         storage
             .stops
             .extend_from_slice(&self.frame.stops[first_stop..]);
@@ -6771,6 +6981,7 @@ impl<'a> Lowering<'a> {
             size: [self.width, self.height],
             geometry,
             instances: retained_instance..storage.instances.len(),
+            full_instances: retained_full..storage.full_instances.len(),
             stops: retained_stop..storage.stops.len(),
             image: self
                 .frame
@@ -6802,8 +7013,43 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn compose_full_instances(
+        &mut self,
+        range: Range<usize>,
+        offset: u32,
+        storage: &EmissionStorage,
+        clip: Option<DeviceClip>,
+    ) {
+        let full = &storage.full_instances[range];
+        let first = self.frame.instances.len();
+        check_instance_bound(first + full.len());
+        self.frame.instances.reserve(full.len());
+        for source in full {
+            let mut inst = *source;
+            if inst.meta[0] != KIND_REGION {
+                inst.meta[2] += offset;
+            }
+            Self::apply_clip(&mut inst, clip);
+            self.set_variant(&inst);
+            self.record_instance_kind(&inst);
+            self.frame.instances.push(inst);
+        }
+        if let Some(pending) = self.mask_pending {
+            self.mask_patches.extend(
+                (first..self.frame.instances.len())
+                    .map(|i| (u32::try_from(i).expect("instance count fits u32"), pending)),
+            );
+        }
+    }
+
     /// Emits a retained leaf's instances and stops into this frame under
     /// `clip`, rebasing its stop and pending-cell indices.
+    #[expect(
+        clippy::float_cmp,
+        reason = "exact unit-opacity test avoids libm fmaf on non-FMA targets"
+    )]
     fn compose(
         &mut self,
         emission: &Emission,
@@ -6816,6 +7062,9 @@ impl<'a> Lowering<'a> {
             .extend_from_slice(&storage.stops[emission.stops.clone()]);
         self.set_image(emission.image.clone());
         let instance_base = instance_index(self.frame.instances.len());
+        if !emission.full_instances.is_empty() {
+            self.compose_full_instances(emission.full_instances.clone(), offset, storage, clip);
+        }
         let retained = &storage.instances[emission.instances.clone()];
         if let Some(first) = retained.first() {
             // The boundary geometry selects the batch's shader: its full
@@ -6831,15 +7080,20 @@ impl<'a> Lowering<'a> {
                 // — or regenerates it after an eviction (#3081).
                 self.push_gpu_draw(&template, Arc::clone(gpu));
             } else {
+                self.record_instance_kind(&template);
                 let first = self.frame.instances.len();
                 check_instance_bound(first + retained.len());
                 self.frame
                     .instances
                     .resize(first + retained.len(), template);
+                let mut has_interior = false;
                 for (inst, source) in self.frame.instances[first..].iter_mut().zip(retained) {
                     inst.bounds = source.bounds;
                     inst.uv[..2].copy_from_slice(&source.uv);
                     inst.meta[0] = source.kind;
+                    if matches!(source.kind, KIND_SPAN | KIND_REGION) {
+                        has_interior = true;
+                    }
                     inst.meta[2] = source.first_stop
                         + if source.kind == KIND_REGION {
                             0
@@ -6851,6 +7105,14 @@ impl<'a> Lowering<'a> {
                             || matches!(source.kind, KIND_SPAN | KIND_REGION),
                         "a retained leaf has one boundary geometry and optional interior spans or regions"
                     );
+                }
+                if has_interior
+                    && let Some(open) = &mut self.frame.open
+                    && !open.has_opaque_interior
+                    && template.meta[1] == PAINT_SOLID
+                    && template.color[3] * template.params[1] == 1.0
+                {
+                    open.has_opaque_interior = true;
                 }
                 if let Some(pending) = self.mask_pending {
                     self.mask_patches
@@ -7005,6 +7267,10 @@ impl<'a> Lowering<'a> {
     /// digest for a CPU-route path draw — the emission carries it for
     /// the next reconciliation to mark; other leaves and GPU-route
     /// paths return `None`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single flat dispatch across every prepared Op variant"
+    )]
     fn realize(
         &mut self,
         op: &Op,
@@ -7056,6 +7322,42 @@ impl<'a> Lowering<'a> {
                 inst.color = *color;
                 inst.meta[1] = PAINT_SOLID;
                 self.push_shadow_quads(&inst, b, cover);
+            }
+            Op::Convex {
+                local,
+                vertices,
+                count,
+                rule,
+                paint,
+            } => {
+                return self.emit_convex(*local, vertices, *count, *rule, paint, glyphs, geometry);
+            }
+            Op::Polyline {
+                local,
+                vertices,
+                count,
+                closed,
+                hw,
+                miter_limit,
+                start_cap,
+                end_cap,
+                join,
+                paint,
+            } => {
+                return self.emit_polyline(
+                    *local,
+                    vertices,
+                    *count,
+                    *closed,
+                    *hw,
+                    *miter_limit,
+                    *start_cap,
+                    *end_cap,
+                    *join,
+                    paint,
+                    glyphs,
+                    geometry,
+                );
             }
             Op::Path {
                 local,
@@ -7113,6 +7415,1029 @@ impl<'a> Lowering<'a> {
             _ => unreachable!("scope is composed, never realized as a leaf"),
         }
         Ok(None)
+    }
+
+    /// Emits an analytic convex polygon (`KIND_CONVEX`) with `3..=6` vertices,
+    /// bypassing CPU rasterization and atlas cell allocation completely.
+    /// Falls back to `self.path` when an explicit coverage route (`Gpu`/`Sweep`)
+    /// is forced for differential route testing.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the unpacked Op::Convex fields without allocating"
+    )]
+    fn emit_convex(
+        &mut self,
+        local: Affine,
+        vertices: &[Point; 8],
+        count: u8,
+        rule: FillRule,
+        paint: &ResolvedPaint,
+        glyphs: &GlyphContext<'_>,
+        geometry: &mut GeometryCache,
+    ) -> Result<Option<NonZeroU64>, RenderError> {
+        let n = usize::from(count);
+        let raster = self.transform * local;
+        if self.coverage_route != path::CoverageRoute::Automatic {
+            self.transform = raster;
+            let mut bez = BezPath::with_capacity(n + 1);
+            bez.move_to(vertices[0]);
+            for &p in &vertices[1..n] {
+                bez.line_to(p);
+            }
+            bez.close_path();
+            let tag = match rule {
+                FillRule::NonZero => 0,
+                FillRule::EvenOdd => 1,
+            };
+            let content = path::hash_elements(bez.elements(), tag);
+            let local_bounds = super::prepared::vertices_bounds(&vertices[..n]);
+            return self.path(
+                content,
+                rule,
+                (|| bez, || local_bounds),
+                paint,
+                glyphs,
+                geometry,
+            );
+        }
+        let [c0, c1, c2, c3, ..] = raster.as_coeffs();
+        let det = c0.mul_add(c3, -(c1 * c2));
+        if !det.is_finite() || det.abs() <= 1e-12 {
+            return Ok(None);
+        }
+        let mut dev = [Point::ZERO; 8];
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for (dst, &src) in dev[..n].iter_mut().zip(&vertices[..n]) {
+            let p = raster * src;
+            if !p.x.is_finite() || !p.y.is_finite() {
+                return Ok(None);
+            }
+            *dst = p;
+            min_x = min_x.min(p.x);
+            min_y = min_y.min(p.y);
+            max_x = max_x.max(p.x);
+            max_y = max_y.max(p.y);
+        }
+        let x0 = (min_x - 1.0).floor();
+        let y0 = (min_y - 1.0).floor();
+        let x1 = (max_x + 1.0).ceil();
+        let y1 = (max_y + 1.0).ceil();
+        if self.is_surface_pass()
+            && Rect::new(x0, y0, x1, y1)
+                .intersect(self.visible_rect())
+                .is_zero_area()
+        {
+            return Ok(None);
+        }
+        if det < 0.0 {
+            dev[..n].reverse();
+        }
+        let mut inst = Self::base(KIND_CONVEX, affine(raster), self.clip);
+        inst.bounds = [f32_f64(x0), f32_f64(y0), f32_f64(x1), f32_f64(y1)];
+        pack_device_vertices(&mut inst, &dev[..n]);
+        inst.uv[0] = f32::from(count);
+        let paint_data = if let ResolvedPaint::Shader(shader) = paint {
+            self.shader_paint(
+                shader,
+                super::prepared::vertices_bounds(&vertices[..n]),
+                raster,
+            )?
+        } else {
+            self.resolved_paint(paint)
+        };
+        inst.color = paint_data.color;
+        inst.grad = paint_data.grad;
+        inst.grad2 = paint_data.grad2;
+        inst.meta[1] = paint_data.kind;
+        inst.meta[2] = paint_data.first_stop;
+        inst.meta[3] |= paint_data.packed & 0x00ff_ffff;
+        // Check whether the AA-inset polygon (`vs_opaque`) is non-empty and
+        // preserves every edge orientation so `vs_opaque` can emit each vertex
+        // in O(1) with zero loops or local arrays.
+        #[expect(
+            clippy::float_cmp,
+            reason = "exact unit-opacity test avoids libm fmaf on non-FMA targets"
+        )]
+        let opaque_solid = paint_data.kind == PAINT_SOLID && inst.color[3] * inst.params[1] == 1.0;
+        let (inset_ok, outset_ok) = convex_hull_flags(&dev[..n], opaque_solid);
+        let flags: u16 = u16::from(inset_ok) | (u16::from(outset_ok) << 10);
+        inst.uv[1] = f32::from(flags);
+        self.push_instance(&inst);
+        Ok(None)
+    }
+
+    /// Decomposes an opaque solid `SrcOver` undashed polyline into disjoint
+    /// analytic `KIND_CONVEX` pieces (oriented segment quads, bevel/miter join
+    /// wedges, and half-plane-clipped round caps/joins) so every piece runs on
+    /// the register-light `fs_partial_analytic` pipeline with zero `KIND_POLYLINE`
+    /// loop overhead. Returns `false` if a near-180° foldback, hairpin stub, or
+    /// sub-pixel round join requires falling back to `KIND_POLYLINE`.
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "exact bit-for-bit vertex-snapped convex decomposition of opaque polylines"
+    )]
+    fn emit_opaque_convex_polyline(
+        &mut self,
+        dev: &[Point; 8],
+        n: usize,
+        closed: bool,
+        tangents: &[Vec2; 8],
+        seg_lens: &[f64; 8],
+        dev_hw: f64,
+        miter_limit: f64,
+        start_cap: kurbo::Cap,
+        end_cap: kurbo::Cap,
+        join: kurbo::Join,
+        template: &Instance,
+    ) -> bool {
+        if matches!(join, kurbo::Join::Round) && dev_hw < 0.5 {
+            return false;
+        }
+        let num_segs = if closed { n } else { n - 1 };
+        let first_j = usize::from(!closed);
+        let end_j = if closed { n } else { n - 1 };
+        let mut u_minus_lo = [0.0_f64; 8];
+        let mut u_plus_lo = [0.0_f64; 8];
+        let mut u_minus_hi = [0.0_f64; 8];
+        let mut u_plus_hi = [0.0_f64; 8];
+        let mut hard_mask = [0_u8; 8];
+        for k in 0..num_segs {
+            let lo = if !closed && k == 0 && matches!(start_cap, kurbo::Cap::Square) {
+                -dev_hw
+            } else {
+                0.0
+            };
+            let hi = seg_lens[k]
+                + if !closed && k + 1 == num_segs && matches!(end_cap, kurbo::Cap::Square) {
+                    dev_hw
+                } else {
+                    0.0
+                };
+            u_minus_lo[k] = lo;
+            u_plus_lo[k] = lo;
+            u_minus_hi[k] = hi;
+            u_plus_hi[k] = hi;
+            if !closed && k == 0 && matches!(start_cap, kurbo::Cap::Round) {
+                hard_mask[k] |= 1 << 3;
+            }
+            if !closed && k + 1 == num_segs && matches!(end_cap, kurbo::Cap::Round) {
+                hard_mask[k] |= 1 << 1;
+            }
+        }
+        let mut retract = [false; 8];
+        let mut need_bisect = [false; 8];
+        let mut any_bisect = false;
+        for j in first_j..end_j {
+            let prev = if j == 0 { num_segs - 1 } else { j - 1 };
+            let t0 = tangents[prev];
+            let t1 = tangents[j];
+            let cross = t0.cross(t1);
+            let cos_a = t0.dot(t1);
+            if 1.0 + cos_a <= 1e-4 {
+                need_bisect[j] = true;
+                any_bisect = true;
+                continue;
+            }
+            hard_mask[prev] |= 1 << 1;
+            hard_mask[j] |= 1 << 3;
+            if cross.abs() > 1e-5 {
+                let d_in = dev_hw * cross.abs() / (1.0 + cos_a);
+                if d_in < 0.49 * seg_lens[prev].min(seg_lens[j]) {
+                    retract[j] = true;
+                    if cross > 0.0 {
+                        u_plus_hi[prev] -= d_in;
+                        u_plus_lo[j] += d_in;
+                    } else {
+                        u_minus_hi[prev] -= d_in;
+                        u_minus_lo[j] += d_in;
+                    }
+                } else {
+                    need_bisect[j] = true;
+                    any_bisect = true;
+                }
+            }
+        }
+        let mut bisect_cut = [0.0_f64; 8];
+        let mut seg_end_bisected = [false; 8];
+        let mut seg_start_bisected = [false; 8];
+        if any_bisect {
+            for j in first_j..end_j {
+                if !need_bisect[j] {
+                    continue;
+                }
+                let prev = if j == 0 { num_segs - 1 } else { j - 1 };
+                let t0 = tangents[prev];
+                let t1 = tangents[j];
+                let cross = t0.cross(t1);
+                let cos_a = t0.dot(t1);
+                let d_in = if 1.0 + cos_a <= 1e-4 {
+                    f64::INFINITY
+                } else {
+                    dev_hw * cross.abs() / (1.0 + cos_a)
+                };
+                // Leave at least 51% of any segment with a join at its far end
+                // so a retracted inner corner (`< 0.49 * seg_len`) never
+                // collapses `verts[0]..verts[1]` to zero length.
+                let max_prev = if !closed && prev == 0 {
+                    seg_lens[0]
+                } else {
+                    0.49 * seg_lens[prev]
+                };
+                let max_j = if !closed && j + 1 == num_segs {
+                    seg_lens[j]
+                } else {
+                    0.49 * seg_lens[j]
+                };
+                let u_cut = max_prev.min(max_j).min(d_in);
+                bisect_cut[j] = u_cut;
+                seg_end_bisected[prev] = true;
+                seg_start_bisected[j] = true;
+                let rem_prev = seg_lens[prev] - u_cut;
+                u_minus_hi[prev] = rem_prev;
+                u_plus_hi[prev] = rem_prev;
+                hard_mask[prev] |= 1 << 1;
+                u_minus_lo[j] = u_cut;
+                u_plus_lo[j] = u_cut;
+                hard_mask[j] |= 1 << 3;
+            }
+        }
+        let mut seg_v = [[Point::ZERO; 4]; 8];
+        for k in 0..num_segs {
+            let a = dev[k];
+            let t = tangents[k];
+            let n_left = Vec2::new(-t.y, t.x);
+            seg_v[k][0] = a + t * u_minus_lo[k] - n_left * dev_hw;
+            seg_v[k][1] = a + t * u_minus_hi[k] - n_left * dev_hw;
+            seg_v[k][2] = a + t * u_plus_hi[k] + n_left * dev_hw;
+            seg_v[k][3] = a + t * u_plus_lo[k] + n_left * dev_hw;
+        }
+        let start_round = !closed && matches!(start_cap, kurbo::Cap::Round);
+        let end_round = !closed && matches!(end_cap, kurbo::Cap::Round);
+        // Reserve worst-case piece count (segments + joins; start/end round
+        // caps pack directly into the first/last segment's unused `inner`
+        // vertex slots unless a bisector split consumes the full segment).
+        let max_total = if any_bisect {
+            num_segs + (end_j - first_j) * 3 + 2
+        } else {
+            num_segs + (end_j - first_j)
+        };
+        self.set_variant(template);
+        self.record_instance_kind(template);
+        let first = self.frame.instances.len();
+        check_instance_bound(first + max_total);
+        self.frame.instances.reserve(max_total);
+        let check_seg_inset = dev_hw >= 1.5;
+        let emit_oriented_quad = |instances: &mut Vec<Instance>, verts: [Point; 4], mask: u8| {
+            let edge = verts[1] - verts[0];
+            let len = edge.hypot();
+            if len <= 1e-6 {
+                return;
+            }
+            let tan = edge * len.recip();
+            let nor = Vec2::new(-tan.y, tan.x);
+            let mut u_lo = 0.0_f64;
+            let mut u_hi = len;
+            let mut v_lo = 0.0_f64;
+            let mut v_hi = 0.0_f64;
+            for &pt in &verts[1..] {
+                let delta = pt - verts[0];
+                let proj_u = delta.dot(tan);
+                let proj_v = delta.dot(nor);
+                u_lo = u_lo.min(proj_u);
+                u_hi = u_hi.max(proj_u);
+                v_lo = v_lo.min(proj_v);
+                v_hi = v_hi.max(proj_v);
+            }
+            let mut inst = *template;
+            pack_device_vertices(&mut inst, &verts);
+            inst.bounds = [
+                f32_f64(u_lo - 1.5),
+                f32_f64(v_lo - 1.5),
+                f32_f64(u_hi + 1.5),
+                f32_f64(v_hi + 1.5),
+            ];
+            let inset_ok = check_seg_inset && convex_hull_flags(&verts, true).0;
+            let flags: u16 = u16::from(inset_ok) | (u16::from(mask) << 1) | 512;
+            inst.uv[0] = 4.0;
+            inst.uv[1] = f32::from(flags);
+            instances.push(inst);
+        };
+        // Snap shared inner/collinear join vertices and emit join pieces in place.
+        let ml2 = miter_limit * miter_limit;
+        let check_join_inset = dev_hw >= 2.0;
+        for j in first_j..end_j {
+            let prev = if j == 0 { num_segs - 1 } else { j - 1 };
+            let t0 = tangents[prev];
+            let t1 = tangents[j];
+            let cross = t0.cross(t1);
+            let cos_a = t0.dot(t1);
+            let foldback = 1.0 + cos_a <= 1e-4;
+            if !foldback && cross.abs() <= 1e-5 {
+                seg_v[j][0] = seg_v[prev][1];
+                seg_v[j][3] = seg_v[prev][2];
+                continue;
+            }
+            let left_turn = cross >= 0.0;
+            let sgn = if left_turn { -1.0 } else { 1.0 };
+            let n0 = Vec2::new(-t0.y, t0.x);
+            let n1 = Vec2::new(-t1.y, t1.x);
+            let o0 = n0 * sgn;
+            let o1 = n1 * sgn;
+            let mut bisect_shift = None;
+            if need_bisect[j] {
+                let u_cut = bisect_cut[j];
+                let sum = -t0 + t1;
+                let sum_len = sum.hypot();
+                let b_in = if sum_len > 1e-9 {
+                    sum * sum_len.recip()
+                } else {
+                    -t0
+                };
+                let cos_phi = (-t0).dot(b_in).max(1e-6);
+                let p_end = dev[j] + b_in * (u_cut / cos_phi);
+                let c0 = dev[j] - t0 * u_cut;
+                let c1 = dev[j] + t1 * u_cut;
+                let b0 = dev[j] + o0 * dev_hw;
+                let a0 = c0 + o0 * dev_hw;
+                let b1 = dev[j] + o1 * dev_hw;
+                let a1 = c1 + o1 * dev_hw;
+                // For non-round joins on hairpins, pulling the segment/join
+                // seam back by `s_cap` along both segments lets the join
+                // polygon carry both outer segment edges around `b0` and `b1`,
+                // eliminating the acute bevel needle leak past `b0`/`b1`.
+                let (j_seam, b0_seam, b1_seam) = if matches!(join, kurbo::Join::Round) {
+                    (dev[j], b0, b1)
+                } else {
+                    let s_cap = (u_cut * 0.5).min(dev_hw.max(2.0));
+                    let js = dev[j] + b_in * (s_cap / cos_phi);
+                    let b0s = b0 - t0 * s_cap;
+                    let b1s = b1 + t1 * s_cap;
+                    bisect_shift = Some((js, b0s, b1s));
+                    (js, b0s, b1s)
+                };
+                let prev_cut_hard = seg_lens[prev] - u_cut > 1e-6
+                    || closed
+                    || prev > 0
+                    || !matches!(start_cap, kurbo::Cap::Butt);
+                let j_cut_hard = seg_lens[j] - u_cut > 1e-6
+                    || closed
+                    || j + 1 < num_segs
+                    || !matches!(end_cap, kurbo::Cap::Butt);
+                let (v_prev, m_prev, v_j, m_j) = if left_turn {
+                    (
+                        [a0, b0_seam, j_seam, p_end],
+                        (1 << 1) | (1 << 2) | (u8::from(prev_cut_hard) << 3),
+                        [b1_seam, a1, p_end, j_seam],
+                        (u8::from(j_cut_hard) << 1) | (1 << 2) | (1 << 3),
+                    )
+                } else {
+                    (
+                        [b0_seam, a0, p_end, j_seam],
+                        (u8::from(prev_cut_hard) << 1) | (1 << 2) | (1 << 3),
+                        [a1, b1_seam, j_seam, p_end],
+                        (1 << 1) | (1 << 2) | (u8::from(j_cut_hard) << 3),
+                    )
+                };
+                emit_oriented_quad(&mut self.frame.instances, v_prev, m_prev);
+                emit_oriented_quad(&mut self.frame.instances, v_j, m_j);
+                if foldback && matches!(join, kurbo::Join::Round) {
+                    let c = dev[j];
+                    let pad = dev_hw + 1.5;
+                    let mut inst = *template;
+                    let (first_b, second_b) = if left_turn { (b1, b0) } else { (b0, b1) };
+                    pack_device_vertices(
+                        &mut inst,
+                        &[c, Point::new(dev_hw, 0.0), first_b, second_b],
+                    );
+                    inst.bounds = [
+                        f32_f64((c.x - pad).floor()),
+                        f32_f64((c.y - pad).floor()),
+                        f32_f64((c.x + pad).ceil()),
+                        f32_f64((c.y + pad).ceil()),
+                    ];
+                    inst.uv[0] = 1.0;
+                    inst.uv[1] = 0.0;
+                    self.frame.instances.push(inst);
+                    continue;
+                }
+            }
+            let inv = if foldback {
+                0.0
+            } else {
+                dev_hw / (1.0 + cos_a)
+            };
+            let (inner, b0, b1) = if retract[j] {
+                let inner = dev[j] - (o0 + o1) * inv;
+                let (b0, b1) = if left_turn {
+                    seg_v[prev][2] = inner;
+                    seg_v[j][3] = inner;
+                    (seg_v[prev][1], seg_v[j][0])
+                } else {
+                    seg_v[prev][1] = inner;
+                    seg_v[j][0] = inner;
+                    (seg_v[prev][2], seg_v[j][3])
+                };
+                (inner, b0, b1)
+            } else {
+                (dev[j], dev[j] + o0 * dev_hw, dev[j] + o1 * dev_hw)
+            };
+            let mut inst = *template;
+            if matches!(join, kurbo::Join::Round) {
+                let (first_b, second_b) = if left_turn { (b0, b1) } else { (b1, b0) };
+                let verts = [dev[j], Point::new(dev_hw, 0.0), inner, first_b, second_b];
+                pack_device_vertices(&mut inst, &verts);
+                let pad = dev_hw + 1.5;
+                let x0 = (dev[j].x - pad).min(inner.x - 1.5).floor();
+                let y0 = (dev[j].y - pad).min(inner.y - 1.5).floor();
+                let x1 = (dev[j].x + pad).max(inner.x + 1.5).ceil();
+                let y1 = (dev[j].y + pad).max(inner.y + 1.5).ceil();
+                inst.bounds = [f32_f64(x0), f32_f64(y0), f32_f64(x1), f32_f64(y1)];
+                inst.uv[0] = 2.0;
+                inst.uv[1] = 0.0;
+            } else if foldback || matches!(join, kurbo::Join::Bevel) || 2.0 > ml2 * (1.0 + cos_a) {
+                let (verts_buf, count, mask): ([Point; 5], u8, u16) =
+                    if let Some((js, b0s, b1s)) = bisect_shift {
+                        let v = if left_turn {
+                            [js, b0s, b0, b1, b1s]
+                        } else {
+                            [js, b1s, b1, b0, b0s]
+                        };
+                        (v, 5, (1 << 0) | (1 << 4))
+                    } else {
+                        let v = if left_turn {
+                            [inner, b0, b1, Point::ZERO, Point::ZERO]
+                        } else {
+                            [inner, b1, b0, Point::ZERO, Point::ZERO]
+                        };
+                        (v, 3, (1 << 0) | (1 << 2))
+                    };
+                let verts = &verts_buf[..usize::from(count)];
+                pack_device_vertices(&mut inst, verts);
+                let (mut x0, mut y0, mut x1, mut y1) = (
+                    f64::INFINITY,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
+                );
+                for &p in verts {
+                    x0 = x0.min(p.x);
+                    y0 = y0.min(p.y);
+                    x1 = x1.max(p.x);
+                    y1 = y1.max(p.y);
+                }
+                inst.bounds = [
+                    f32_f64((x0 - 1.5).floor()),
+                    f32_f64((y0 - 1.5).floor()),
+                    f32_f64((x1 + 1.5).ceil()),
+                    f32_f64((y1 + 1.5).ceil()),
+                ];
+                let inset_ok = !foldback && check_join_inset && convex_hull_flags(verts, true).0;
+                inst.uv[0] = f32::from(count);
+                inst.uv[1] = f32::from(u16::from(inset_ok) | (mask << 1));
+            } else {
+                let miter = dev[j] + (o0 + o1) * inv;
+                let (verts_buf, count, mask): ([Point; 6], u8, u16) =
+                    if let Some((js, b0s, b1s)) = bisect_shift {
+                        let v = if left_turn {
+                            [js, b0s, b0, miter, b1, b1s]
+                        } else {
+                            [js, b1s, b1, miter, b0, b0s]
+                        };
+                        (v, 6, (1 << 0) | (1 << 5))
+                    } else {
+                        let v = if left_turn {
+                            [inner, b0, miter, b1, Point::ZERO, Point::ZERO]
+                        } else {
+                            [inner, b1, miter, b0, Point::ZERO, Point::ZERO]
+                        };
+                        (v, 4, (1 << 0) | (1 << 3))
+                    };
+                let verts = &verts_buf[..usize::from(count)];
+                pack_device_vertices(&mut inst, verts);
+                let (mut x0, mut y0, mut x1, mut y1) = (
+                    f64::INFINITY,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
+                );
+                for &p in verts {
+                    x0 = x0.min(p.x);
+                    y0 = y0.min(p.y);
+                    x1 = x1.max(p.x);
+                    y1 = y1.max(p.y);
+                }
+                inst.bounds = [
+                    f32_f64((x0 - 1.5).floor()),
+                    f32_f64((y0 - 1.5).floor()),
+                    f32_f64((x1 + 1.5).ceil()),
+                    f32_f64((y1 + 1.5).ceil()),
+                ];
+                let inset_ok = check_join_inset && convex_hull_flags(verts, true).0;
+                inst.uv[0] = f32::from(count);
+                inst.uv[1] = f32::from(u16::from(inset_ok) | (mask << 1));
+            }
+            self.frame.instances.push(inst);
+        }
+        let mut emitted_start_cap = !start_round;
+        let mut emitted_end_cap = !end_round;
+        for k in 0..num_segs {
+            let verts = seg_v[k];
+            let edge = verts[1] - verts[0];
+            let len = edge.hypot();
+            if len <= 1e-6 {
+                continue;
+            }
+            let tan = edge * len.recip();
+            let nor = Vec2::new(-tan.y, tan.x);
+            let mut u_lo = 0.0_f64;
+            let mut u_hi = len;
+            let mut v_lo = 0.0_f64;
+            let mut v_hi = 0.0_f64;
+            for &pt in &verts[1..] {
+                let delta = pt - verts[0];
+                let proj_u = delta.dot(tan);
+                let proj_v = delta.dot(nor);
+                u_lo = u_lo.min(proj_u);
+                u_hi = u_hi.max(proj_u);
+                v_lo = v_lo.min(proj_v);
+                v_hi = v_hi.max(proj_v);
+            }
+            let has_start_cap = start_round && k == 0 && !seg_start_bisected[k];
+            let has_end_cap = end_round && k + 1 == num_segs && !seg_end_bisected[k];
+            if has_start_cap {
+                emitted_start_cap = true;
+                u_lo -= dev_hw;
+            }
+            if has_end_cap {
+                emitted_end_cap = true;
+                u_hi += dev_hw;
+            }
+            let mut inst = *template;
+            if has_start_cap || has_end_cap {
+                pack_device_vertices(
+                    &mut inst,
+                    &[
+                        verts[0],
+                        verts[1],
+                        verts[2],
+                        verts[3],
+                        if has_start_cap { dev[0] } else { Point::ZERO },
+                        Point::new(dev_hw, 0.0),
+                        if has_end_cap { dev[n - 1] } else { Point::ZERO },
+                    ],
+                );
+            } else {
+                pack_device_vertices(&mut inst, &verts);
+            }
+            inst.bounds = [
+                f32_f64(u_lo - 1.5),
+                f32_f64(v_lo - 1.5),
+                f32_f64(u_hi + 1.5),
+                f32_f64(v_hi + 1.5),
+            ];
+            let inset_ok = check_seg_inset && convex_hull_flags(&verts, true).0;
+            let flags: u16 = u16::from(inset_ok)
+                | (u16::from(hard_mask[k]) << 1)
+                | 512
+                | if has_start_cap { 2048 } else { 0 }
+                | if has_end_cap { 4096 } else { 0 };
+            inst.uv[0] = 4.0;
+            inst.uv[1] = f32::from(flags);
+            self.frame.instances.push(inst);
+        }
+        if !emitted_start_cap {
+            let c = dev[0];
+            let t = tangents[0];
+            let n_left = Vec2::new(-t.y, t.x);
+            let pad = dev_hw + 1.5;
+            let mut inst = *template;
+            pack_device_vertices(
+                &mut inst,
+                &[
+                    c,
+                    Point::new(dev_hw, 0.0),
+                    c - n_left * dev_hw,
+                    c + n_left * dev_hw,
+                ],
+            );
+            inst.bounds = [
+                f32_f64((c.x - pad).floor()),
+                f32_f64((c.y - pad).floor()),
+                f32_f64((c.x + pad).ceil()),
+                f32_f64((c.y + pad).ceil()),
+            ];
+            inst.uv[0] = 1.0;
+            inst.uv[1] = 0.0;
+            self.frame.instances.push(inst);
+        }
+        if !emitted_end_cap {
+            let c = dev[n - 1];
+            let t = tangents[num_segs - 1];
+            let n_left = Vec2::new(-t.y, t.x);
+            let pad = dev_hw + 1.5;
+            let mut inst = *template;
+            pack_device_vertices(
+                &mut inst,
+                &[
+                    c,
+                    Point::new(dev_hw, 0.0),
+                    c + n_left * dev_hw,
+                    c - n_left * dev_hw,
+                ],
+            );
+            inst.bounds = [
+                f32_f64((c.x - pad).floor()),
+                f32_f64((c.y - pad).floor()),
+                f32_f64((c.x + pad).ceil()),
+                f32_f64((c.y + pad).ceil()),
+            ];
+            inst.uv[0] = 1.0;
+            inst.uv[1] = 0.0;
+            self.frame.instances.push(inst);
+        }
+        if let Some(pending) = self.mask_pending {
+            self.mask_patches.extend(
+                (first..self.frame.instances.len())
+                    .map(|i| (u32::try_from(i).expect("instance count fits u32"), pending)),
+            );
+        }
+        true
+    }
+
+    /// Emits an analytic stroked polyline (`KIND_POLYLINE`) with `2..=8`
+    /// vertices under an isotropic transform, bypassing `kurbo::stroke`
+    /// expansion, planar winding resolution, and CPU atlas rasterization.
+    /// Falls back to the general stroke path on anisotropic/sheared transforms,
+    /// shader paints, or forced non-automatic coverage routes.
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "mirrors the unpacked Op::Polyline fields and tight miter-aware bbox computation"
+    )]
+    fn emit_polyline(
+        &mut self,
+        local: Affine,
+        vertices: &[Point; 8],
+        count: u8,
+        closed: bool,
+        hw: f64,
+        miter_limit: f64,
+        start_cap: kurbo::Cap,
+        end_cap: kurbo::Cap,
+        join: kurbo::Join,
+        paint: &ResolvedPaint,
+        glyphs: &GlyphContext<'_>,
+        geometry: &mut GeometryCache,
+    ) -> Result<Option<NonZeroU64>, RenderError> {
+        let n = usize::from(count);
+        let raster = self.transform * local;
+        let iso = isotropic_scale(raster);
+        let fallback = self.coverage_route != path::CoverageRoute::Automatic
+            || matches!(paint, ResolvedPaint::Shader(_))
+            || iso.is_none();
+        if !fallback && let Some(scale) = iso {
+            let dev_hw = hw * scale;
+            if dev_hw.is_finite() && dev_hw > 0.0 {
+                let mut dev = [Point::ZERO; 8];
+                let mut valid = true;
+                for (dst, &src) in dev[..n].iter_mut().zip(&vertices[..n]) {
+                    let p = raster * src;
+                    if !p.x.is_finite() || !p.y.is_finite() {
+                        valid = false;
+                        break;
+                    }
+                    *dst = p;
+                }
+                let num_segs = if closed { n } else { n - 1 };
+                let mut tangents = [Vec2::ZERO; 8];
+                let mut seg_lens = [0.0_f64; 8];
+                if valid {
+                    for i in 0..num_segs {
+                        let next = if i + 1 == n { 0 } else { i + 1 };
+                        let ab = dev[next] - dev[i];
+                        let len2 = ab.hypot2();
+                        if !len2.is_finite() || len2 <= 1e-8 {
+                            valid = false;
+                            break;
+                        }
+                        let len = len2.sqrt();
+                        seg_lens[i] = len;
+                        let inv_len = len.recip();
+                        tangents[i] = Vec2::new(ab.x * inv_len, ab.y * inv_len);
+                    }
+                }
+                if valid {
+                    let cull_pad = dev_hw
+                        * if matches!(join, kurbo::Join::Miter) {
+                            miter_limit.max(std::f64::consts::SQRT_2)
+                        } else if !closed
+                            && (matches!(start_cap, kurbo::Cap::Square)
+                                || matches!(end_cap, kurbo::Cap::Square))
+                        {
+                            std::f64::consts::SQRT_2
+                        } else {
+                            1.0
+                        };
+                    let mut min_x = f64::INFINITY;
+                    let mut min_y = f64::INFINITY;
+                    let mut max_x = f64::NEG_INFINITY;
+                    let mut max_y = f64::NEG_INFINITY;
+                    for &p in &dev[..n] {
+                        min_x = min_x.min(p.x - cull_pad);
+                        min_y = min_y.min(p.y - cull_pad);
+                        max_x = max_x.max(p.x + cull_pad);
+                        max_y = max_y.max(p.y + cull_pad);
+                    }
+                    let x0 = (min_x - 1.5).floor();
+                    let y0 = (min_y - 1.5).floor();
+                    let x1 = (max_x + 1.5).ceil();
+                    let y1 = (max_y + 1.5).ceil();
+                    if self.is_surface_pass()
+                        && Rect::new(x0, y0, x1, y1)
+                            .intersect(self.visible_rect())
+                            .is_zero_area()
+                    {
+                        return Ok(None);
+                    }
+                    let paint_data = self.resolved_paint(paint);
+                    let opaque_src_over = paint_data.kind == PAINT_SOLID
+                        && (paint_data.color[3] - 1.0).abs() == 0.0
+                        && self
+                            .frame
+                            .open
+                            .as_ref()
+                            .is_some_and(|o| o.pipeline == PipelineKind::SrcOver);
+                    if opaque_src_over {
+                        let mut convex_tpl = Self::base(KIND_CONVEX, affine(raster), self.clip);
+                        convex_tpl.color = paint_data.color;
+                        convex_tpl.grad = paint_data.grad;
+                        convex_tpl.grad2 = paint_data.grad2;
+                        convex_tpl.meta[1] = paint_data.kind;
+                        convex_tpl.meta[2] = paint_data.first_stop;
+                        convex_tpl.meta[3] |= paint_data.packed & 0x00ff_ffff;
+                        if self.emit_opaque_convex_polyline(
+                            &dev,
+                            n,
+                            closed,
+                            &tangents,
+                            &seg_lens,
+                            dev_hw,
+                            miter_limit,
+                            start_cap,
+                            end_cap,
+                            join,
+                            &convex_tpl,
+                        ) {
+                            return Ok(None);
+                        }
+                    }
+                    let mut join_radii = [dev_hw; 8];
+                    if matches!(join, kurbo::Join::Miter) {
+                        let ml2 = miter_limit * miter_limit;
+                        let first_j = usize::from(!closed);
+                        let end_j = if closed { n } else { n - 1 };
+                        for j in first_j..end_j {
+                            let prev = if j == 0 { num_segs - 1 } else { j - 1 };
+                            let t0 = tangents[prev];
+                            let t1 = tangents[j];
+                            let cross = t0.cross(t1);
+                            let cos_a = t0.dot(t1);
+                            if cross.abs() > 1e-5
+                                && 1.0 + cos_a > 1e-6
+                                && 2.0 <= ml2 * (1.0 + cos_a)
+                            {
+                                join_radii[prev] = dev_hw * (2.0 / (1.0 + cos_a)).sqrt();
+                            }
+                        }
+                    }
+                    let mut inst = Self::base(KIND_POLYLINE, affine(raster), self.clip);
+                    pack_device_vertices(&mut inst, &dev[..n]);
+                    inst.params[0] = f32_f64(dev_hw);
+                    inst.uv[0] = f32_f64(miter_limit);
+                    let base_flags: u32 = u32::from(count)
+                        | (cap_code(start_cap) << 4)
+                        | (cap_code(end_cap) << 6)
+                        | (join_code(join) << 8)
+                        | (u32::from(closed) << 10);
+                    inst.color = paint_data.color;
+                    inst.grad = paint_data.grad;
+                    inst.grad2 = paint_data.grad2;
+                    inst.meta[1] = paint_data.kind;
+                    inst.meta[2] = paint_data.first_stop;
+                    inst.meta[3] |= paint_data.packed & 0x00ff_ffff;
+                    self.set_variant(&inst);
+                    self.record_instance_kind(&inst);
+                    let first = self.frame.instances.len();
+                    check_instance_bound(first + num_segs);
+                    self.frame.instances.reserve(num_segs);
+                    let base_margin = dev_hw + 1.5;
+                    let join_clear = |t_adj: Vec2, t_self: Vec2, jr: f64, l_adj: f64| -> f64 {
+                        let cos_a = t_adj.dot(t_self);
+                        if cos_a >= 0.0 {
+                            return jr + 0.85;
+                        }
+                        let sin_a = t_adj.cross(t_self).abs();
+                        if sin_a < 1e-4 {
+                            return l_adj + dev_hw + 1.0;
+                        }
+                        let u_sep = (dev_hw + 0.85) * (1.0 - cos_a) / sin_a;
+                        let u_end = l_adj.mul_add(-cos_a, dev_hw) + 0.85;
+                        (jr + 0.85).max(u_sep.min(u_end))
+                    };
+                    for k in 0..num_segs {
+                        let lo_ext = if !closed && k == 0 && matches!(start_cap, kurbo::Cap::Square)
+                        {
+                            dev_hw
+                        } else {
+                            0.0
+                        };
+                        let hi_ext = if !closed
+                            && k + 1 == num_segs
+                            && matches!(end_cap, kurbo::Cap::Square)
+                        {
+                            dev_hw
+                        } else {
+                            0.0
+                        };
+                        let lo_u = -(lo_ext + base_margin);
+                        let mut hi_u = seg_lens[k] + hi_ext + base_margin;
+                        if matches!(join, kurbo::Join::Miter) && (closed || k + 1 < num_segs) {
+                            // A miter tip lies on this segment's outer offset line
+                            // (`|perp| == dev_hw`), so it extends only axially past
+                            // `seg_lens[k]` by `sqrt(r² - hw²)` and never widens `side`.
+                            let jr = join_radii[k];
+                            let miter_u = jr.mul_add(jr, -(dev_hw * dev_hw)).max(0.0).sqrt();
+                            hi_u = hi_u.max(seg_lens[k] + miter_u + 1.5);
+                        }
+                        inst.bounds = [
+                            f32_f64(lo_u),
+                            f32_f64(-base_margin),
+                            f32_f64(hi_u),
+                            f32_f64(base_margin),
+                        ];
+                        let mut fast_bits = 0_u32;
+                        let mut safe_lo = if !closed && k == 0 {
+                            if matches!(start_cap, kurbo::Cap::Butt) {
+                                0.85
+                            } else {
+                                dev_hw + 0.85
+                            }
+                        } else {
+                            let prev = if k == 0 { num_segs - 1 } else { k - 1 };
+                            join_clear(
+                                tangents[prev],
+                                tangents[k],
+                                join_radii[prev],
+                                seg_lens[prev],
+                            )
+                        };
+                        let mut safe_hi = seg_lens[k]
+                            - if !closed && k + 1 == num_segs {
+                                if matches!(end_cap, kurbo::Cap::Butt) {
+                                    0.85
+                                } else {
+                                    dev_hw + 0.85
+                                }
+                            } else {
+                                let next = if k + 1 == num_segs { 0 } else { k + 1 };
+                                join_clear(
+                                    tangents[next],
+                                    tangents[k],
+                                    join_radii[k],
+                                    seg_lens[next],
+                                )
+                            };
+                        if safe_lo < safe_hi && num_segs >= 3 {
+                            let prev = if k == 0 {
+                                if closed { num_segs - 1 } else { usize::MAX }
+                            } else {
+                                k - 1
+                            };
+                            let next = if k + 1 == num_segs {
+                                if closed { 0 } else { usize::MAX }
+                            } else {
+                                k + 1
+                            };
+                            let tk = tangents[k];
+                            let nk = Vec2::new(-tk.y, tk.x);
+                            let ak = dev[k];
+                            let pad_v = dev_hw.mul_add(2.0, 2.0);
+                            for m in 0..num_segs {
+                                if m == k || m == prev || m == next {
+                                    continue;
+                                }
+                                let m_next = if m + 1 == n { 0 } else { m + 1 };
+                                let p0 = dev[m] - ak;
+                                let p1 = dev[m_next] - ak;
+                                let v0 = p0.dot(nk);
+                                let v1 = p1.dot(nk);
+                                if v0.max(v1) < -pad_v || v0.min(v1) > pad_v {
+                                    continue;
+                                }
+                                let u0 = p0.dot(tk);
+                                let u1 = p1.dot(tk);
+                                let u_min = u0.min(u1) - pad_v;
+                                let u_max = u0.max(u1) + pad_v;
+                                if u_max <= safe_lo || u_min >= safe_hi {
+                                    continue;
+                                }
+                                if u_min <= safe_lo && u_max < safe_hi {
+                                    safe_lo = u_max;
+                                } else if u_max >= safe_hi && u_min > safe_lo {
+                                    safe_hi = u_min;
+                                } else {
+                                    safe_lo = seg_lens[k] + 1.0;
+                                    break;
+                                }
+                            }
+                        }
+                        let pad_lo = safe_lo;
+                        let pad_hi = seg_lens[k] - safe_hi;
+                        let lo_step = (pad_lo * 0.5).ceil();
+                        let hi_step = (pad_hi * 0.5).ceil();
+                        if lo_step.is_finite()
+                            && hi_step.is_finite()
+                            && lo_step <= 15.0
+                            && hi_step <= 15.0
+                            && (lo_step + hi_step) * 2.0 < seg_lens[k]
+                        {
+                            #[expect(
+                                clippy::cast_possible_truncation,
+                                clippy::cast_sign_loss,
+                                reason = "4-bit step values are finite in [1.0, 15.0]"
+                            )]
+                            {
+                                let lo4 = (lo_step.max(1.0) as u32).min(15);
+                                let hi4 = (hi_step.max(1.0) as u32).min(15);
+                                fast_bits = 32768 | (lo4 << 16) | (hi4 << 20);
+                            }
+                        }
+                        #[expect(
+                            clippy::cast_precision_loss,
+                            clippy::cast_possible_truncation,
+                            reason = "24-bit integer fits losslessly in f32 mantissa"
+                        )]
+                        {
+                            inst.uv[1] =
+                                (base_flags | 2048 | fast_bits | ((k as u32) << 12)) as f32;
+                        }
+                        self.frame.instances.push(inst);
+                    }
+                    if let Some(pending) = self.mask_pending {
+                        self.mask_patches.extend(
+                            (first..self.frame.instances.len())
+                                .map(|i| (instance_index(i), pending)),
+                        );
+                    }
+                    return Ok(None);
+                }
+            }
+        }
+        // Cold fallback: reconstruct ShapeData::Path + Stroke and route through
+        // the general stroke pipeline.
+        self.transform = raster;
+        let mut elements = Vec::with_capacity(n + usize::from(closed));
+        elements.push(PathEl::MoveTo(vertices[0]));
+        for &p in &vertices[1..n] {
+            elements.push(PathEl::LineTo(p));
+        }
+        if closed {
+            elements.push(PathEl::ClosePath);
+        }
+        let shape = ShapeData::Path {
+            elements: elements.into(),
+            rule: FillRule::NonZero,
+        };
+        let stroke = kurbo::Stroke::new(hw * 2.0)
+            .with_join(join)
+            .with_miter_limit(miter_limit)
+            .with_start_cap(start_cap)
+            .with_end_cap(end_cap);
+        let tolerance = path::FLATTEN / self.transform.spectral_norm().max(1e-12);
+        if self.compute.is_some()
+            && self.coverage_route == path::CoverageRoute::Gpu
+            && !matches!(paint, ResolvedPaint::Shader(_))
+        {
+            return self
+                .stroke_gpu(FillRule::NonZero, &shape, &stroke, paint, tolerance)
+                .map(|()| None);
+        }
+        let outline = OutlineRef::Stroke {
+            shape: &shape,
+            stroke: &stroke,
+        };
+        self.path(
+            outline.content(tolerance),
+            FillRule::NonZero,
+            (|| outline.build(tolerance), || outline.bounds()),
+            paint,
+            glyphs,
+            geometry,
+        )
     }
 
     /// The forced GPU route of a stroke: the compute stroker consumes the
@@ -7276,7 +8601,15 @@ impl<'a> Lowering<'a> {
         if b.width() <= 0.0 || b.height() <= 0.0 {
             return Ok(());
         }
-        let mut inst = Self::base(kind, affine(self.transform * local), self.clip);
+        let to_device = self.transform * local;
+        if self.is_surface_pass()
+            && Self::device_bbox_fast(to_device, b)
+                .intersect(self.visible_rect())
+                .is_zero_area()
+        {
+            return Ok(());
+        }
+        let mut inst = Self::base(kind, affine(to_device), self.clip);
         inst.bounds = [f32_f64(b.x0), f32_f64(b.y0), f32_f64(b.x1), f32_f64(b.y1)];
         inst.shape = shape;
         if let Some(inner) = inner {
@@ -7290,7 +8623,7 @@ impl<'a> Lowering<'a> {
         inst.meta[1] = paint.kind;
         inst.meta[2] = paint.first_stop;
         inst.meta[3] |= (paint.packed & 0x00ff_ffff) | (flags << 24);
-        self.push_shaped(inst, self.transform * local, bounds, margin);
+        self.push_shaped(inst, to_device, bounds, margin);
         Ok(())
     }
 
@@ -7709,7 +9042,10 @@ impl<'a> Lowering<'a> {
         emission: &mut Emission,
         storage: &mut EmissionStorage,
     ) -> bool {
-        let Op::Path { local, paint, .. } = op else {
+        let (Op::Path { local, paint, .. }
+        | Op::Convex { local, paint, .. }
+        | Op::Polyline { local, paint, .. }) = op
+        else {
             unreachable!("only a path leaf emits a GPU draw")
         };
         if matches!(paint, ResolvedPaint::Shader(_)) {
@@ -7790,6 +9126,7 @@ impl<'a> Lowering<'a> {
         }
         if let Some(open) = &mut self.frame.open {
             open.seg_start = index + 1;
+            open.has_opaque_interior = true;
         }
         let pending = u32::try_from(self.pending.len()).expect("pending count fits u32");
         if self.gpu_draws != 0 {
@@ -7859,31 +9196,48 @@ impl<'a> Lowering<'a> {
         let first = self.frame.instances.len();
         check_instance_bound(first + quads.len());
         let solid = template.meta[1] == PAINT_SOLID;
+        #[expect(
+            clippy::float_cmp,
+            reason = "exact unit-opacity test avoids libm fmaf on non-FMA targets"
+        )]
+        let opaque_solid = solid && template.color[3] * template.params[1] == 1.0;
+        let mut has_interior = template.meta[0] == KIND_SPAN;
         self.frame
             .instances
-            .extend(quads.map(|(rect, [u0, u1], interior)| Instance {
-                affine: template.affine,
-                bounds: [
-                    f32_f64(f64::from(rect[0]) + offset.x),
-                    f32_f64(f64::from(rect[1]) + offset.y),
-                    f32_f64(f64::from(rect[2]) + offset.x),
-                    f32_f64(f64::from(rect[3]) + offset.y),
-                ],
-                shape: template.shape,
-                inner: template.inner,
-                clip_inv: template.clip_inv,
-                clip: template.clip,
-                color: template.color,
-                grad: template.grad,
-                grad2: template.grad2,
-                uv: [u0, u1, template.uv[2], template.uv[3]],
-                params: template.params,
-                meta: if interior != 0 && solid {
-                    [KIND_REGION, template.meta[1], interior, template.meta[3]]
-                } else {
-                    template.meta
-                },
+            .extend(quads.map(|(rect, [u0, u1], interior)| {
+                if interior != 0 && solid {
+                    has_interior = true;
+                }
+                Instance {
+                    affine: template.affine,
+                    bounds: [
+                        f32_f64(f64::from(rect[0]) + offset.x),
+                        f32_f64(f64::from(rect[1]) + offset.y),
+                        f32_f64(f64::from(rect[2]) + offset.x),
+                        f32_f64(f64::from(rect[3]) + offset.y),
+                    ],
+                    shape: template.shape,
+                    inner: template.inner,
+                    clip_inv: template.clip_inv,
+                    clip: template.clip,
+                    color: template.color,
+                    grad: template.grad,
+                    grad2: template.grad2,
+                    uv: [u0, u1, template.uv[2], template.uv[3]],
+                    params: template.params,
+                    meta: if interior != 0 && solid {
+                        [KIND_REGION, template.meta[1], interior, template.meta[3]]
+                    } else {
+                        template.meta
+                    },
+                }
             }));
+        if opaque_solid
+            && has_interior
+            && let Some(open) = &mut self.frame.open
+        {
+            open.has_opaque_interior = true;
+        }
         if let Some(pending) = self.mask_pending {
             self.mask_patches.extend(
                 (first..self.frame.instances.len())
@@ -8108,7 +9462,10 @@ impl<'a> Lowering<'a> {
             return self.shader_glyph_run(run, shader, glyphs, font);
         }
         let base_key = glyph_key(run, 0, (0.0, 0.0), self.transform);
-        let mut template = None;
+        let mut template: Option<Instance> = None;
+        let first = self.frame.instances.len();
+        check_instance_bound(first + run.glyphs.len());
+        self.frame.instances.reserve(run.glyphs.len());
         for (idx, glyph) in run.glyphs.iter().enumerate() {
             let o = self.transform * Point::new(f64::from(glyph.x), f64::from(glyph.y));
             let ((ix, iy), fraction) = glyph::quantize_position(o.x, o.y);
@@ -8126,7 +9483,9 @@ impl<'a> Lowering<'a> {
             if entry.w == 0 || entry.h == 0 {
                 continue;
             }
-            let mut inst = *template.get_or_insert_with(|| {
+            let mut inst = if let Some(t) = template {
+                t
+            } else {
                 let mut inst = Self::base(KIND_GLYPH, affine(self.transform), self.clip);
                 let data = self.resolved_paint(paint);
                 inst.color = data.color;
@@ -8135,18 +9494,28 @@ impl<'a> Lowering<'a> {
                 inst.meta[1] = data.kind;
                 inst.meta[2] = data.first_stop;
                 inst.meta[3] |= data.packed & 0x00ff_ffff;
+                self.set_variant(&inst);
+                self.record_instance_kind(&inst);
+                template = Some(inst);
                 inst
-            });
+            };
             let x0 = f32_f64(ix + f64::from(entry.left));
             let y0 = f32_f64(iy + f64::from(entry.top));
             inst.bounds = [x0, y0, x0 + f32::from(entry.w), y0 + f32::from(entry.h)];
             inst.uv = [f32::from(entry.x), f32::from(entry.y), 0.0, 0.0];
-            self.push_instance(&inst);
+            let inst_idx = instance_index(self.frame.instances.len());
+            self.frame.instances.push(inst);
             if let Some(pending) = pending {
-                let patch = (instance_index(self.frame.instances.len() - 1), pending, 0);
+                let patch = (inst_idx, pending, 0);
                 self.emission_patches.push(patch);
                 self.cell_patches.push(patch);
             }
+        }
+        if let Some(pending) = self.mask_pending
+            && self.frame.instances.len() > first
+        {
+            self.mask_patches
+                .extend((first..self.frame.instances.len()).map(|i| (instance_index(i), pending)));
         }
         Ok(())
     }
@@ -8459,15 +9828,249 @@ pub const fn space_code(space: cherenkov::BlendSpace) -> u32 {
     }
 }
 
+/// Packs up to 8 device-space vertices inline into `inst.shape` and
+/// `inst.inner`, matching `unpack_verts` in `shader.wgsl`.
+#[inline]
+fn pack_device_vertices(inst: &mut Instance, verts: &[Point]) {
+    let v = |i: usize| -> [f32; 2] {
+        verts
+            .get(i)
+            .map_or([0.0, 0.0], |p| [f32_f64(p.x), f32_f64(p.y)])
+    };
+    let [v0x, v0y] = v(0);
+    let [v1x, v1y] = v(1);
+    let [v2x, v2y] = v(2);
+    let [v3x, v3y] = v(3);
+    let [v4x, v4y] = v(4);
+    let [v5x, v5y] = v(5);
+    let [v6x, v6y] = v(6);
+    let [v7x, v7y] = v(7);
+    inst.shape = Shape {
+        half: [v0x, v0y],
+        aspect: v1x,
+        exponent: v1y,
+        radii: [v2x, v2y, v3x, v3y],
+    };
+    inst.inner = Shape {
+        half: [v4x, v4y],
+        aspect: v5x,
+        exponent: v5y,
+        radii: [v6x, v6y, v7x, v7y],
+    };
+}
+
+/// Checks whether the AA-inset polygon (`vs_opaque`) and the 1px-outset
+/// convex hull (`vs_partial_analytic`) of a positive-area convex polygon
+/// (`3..=8` device-space vertices) are both well-conditioned and can be
+/// emitted in O(1) per vertex with zero loops or local arrays.
+#[inline]
+fn convex_hull_flags(dev: &[Point], check_inset: bool) -> (bool, bool) {
+    let n = dev.len();
+    if !(3..=8).contains(&n) {
+        return (false, false);
+    }
+    let mut normals = [Vec2::ZERO; 8];
+    let mut rhs = [0.0_f64; 8];
+    for k in 0..n {
+        let next = if k + 1 == n { 0 } else { k + 1 };
+        let e = dev[next] - dev[k];
+        let len2 = e.hypot2();
+        if len2 <= 1e-10 {
+            return (false, false);
+        }
+        let inv_len = len2.sqrt().recip();
+        let nor = Vec2::new(e.y * inv_len, -e.x * inv_len);
+        normals[k] = nor;
+        if check_inset {
+            let h = f64::midpoint(nor.x.abs(), nor.y.abs()) + 0.01;
+            rhs[k] = nor.x.mul_add(dev[k].x, nor.y * dev[k].y) - h;
+        }
+    }
+    let mut inset = [Point::ZERO; 8];
+    let mut inset_ok = check_inset;
+    let mut outset_ok = true;
+    for k in 0..n {
+        let prev = if k == 0 { n - 1 } else { k - 1 };
+        let n0 = normals[prev];
+        let n1 = normals[k];
+        let d = n0.x.mul_add(n1.y, -(n0.y * n1.x));
+        if d <= 0.05 {
+            outset_ok = false;
+        }
+        if inset_ok {
+            if d <= 1e-4 {
+                inset_ok = false;
+            } else {
+                let inv_d = d.recip();
+                let r0 = rhs[prev];
+                let r1 = rhs[k];
+                inset[k] = Point::new(
+                    r0.mul_add(n1.y, -(n0.y * r1)) * inv_d,
+                    n0.x.mul_add(r1, -(r0 * n1.x)) * inv_d,
+                );
+            }
+        }
+    }
+    if inset_ok {
+        for k in 0..n {
+            let next = if k + 1 == n { 0 } else { k + 1 };
+            if (inset[next] - inset[k]).dot(dev[next] - dev[k]) <= 0.0 {
+                inset_ok = false;
+                break;
+            }
+        }
+    }
+    (inset_ok, outset_ok)
+}
+
+/// Returns the uniform scale factor if `aff` is a similarity transform
+/// (uniform scale, rotation, reflection, translation) with finite positive
+/// scale; `None` for shear, anisotropic scale, or degeneracy.
+#[inline]
+fn isotropic_scale(aff: Affine) -> Option<f64> {
+    let [a, b, c, d, ..] = aff.as_coeffs();
+    let s0 = a.mul_add(a, b * b);
+    let s1 = c.mul_add(c, d * d);
+    if !s0.is_finite() || !s1.is_finite() || s0 <= 1e-18 || s1 <= 1e-18 {
+        return None;
+    }
+    let ortho = a.mul_add(c, b * d);
+    let max_s = s0.max(s1);
+    if (s0 - s1).abs() > 1e-5 * max_s || ortho.abs() > 1e-5 * max_s {
+        return None;
+    }
+    Some(s0.sqrt())
+}
+
+const fn cap_code(cap: kurbo::Cap) -> u32 {
+    match cap {
+        kurbo::Cap::Butt => 0,
+        kurbo::Cap::Round => 1,
+        kurbo::Cap::Square => 2,
+    }
+}
+
+const fn join_code(join: kurbo::Join) -> u32 {
+    match join {
+        kurbo::Join::Bevel => 0,
+        kurbo::Join::Miter => 1,
+        kurbo::Join::Round => 2,
+    }
+}
+
+#[inline]
+const fn unpack_device_vertex(inst: &Instance, idx: u32) -> [f32; 2] {
+    match idx {
+        0 => inst.shape.half,
+        1 => [inst.shape.aspect, inst.shape.exponent],
+        2 => [inst.shape.radii[0], inst.shape.radii[1]],
+        3 => [inst.shape.radii[2], inst.shape.radii[3]],
+        4 => inst.inner.half,
+        5 => [inst.inner.aspect, inst.inner.exponent],
+        6 => [inst.inner.radii[0], inst.inner.radii[1]],
+        _ => [inst.inner.radii[2], inst.inner.radii[3]],
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn demote_simple_ranges(ranges: &mut [DrawRange]) {
+    for range in ranges {
+        if range.variant == ShaderVariant::Simple {
+            range.variant = ShaderVariant::Full;
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn analytic_device_bbox(inst: &Instance) -> [f32; 4] {
+    if inst.meta[0] == KIND_POLYLINE {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "uv[1] holds a 24-bit non-negative flags integer"
+        )]
+        let flags = inst.uv[1] as u32;
+        if (flags & 2048) != 0 {
+            let n = flags & 15;
+            let k = (flags >> 12) & 7;
+            let a = unpack_device_vertex(inst, k);
+            let b = unpack_device_vertex(inst, if k + 1 == n { 0 } else { k + 1 });
+            // Conservative device-space AABB around segment `a..b` using the
+            // quad's maximum axial/transverse margin (including miter tip reach).
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            let seg_len = dx.hypot(dy);
+            let pad = inst.bounds[3]
+                .max(-inst.bounds[0])
+                .max(inst.bounds[2] - seg_len);
+            return [
+                a[0].min(b[0]) - pad,
+                a[1].min(b[1]) - pad,
+                a[0].max(b[0]) + pad,
+                a[1].max(b[1]) + pad,
+            ];
+        }
+        return inst.bounds;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "uv[1] holds a 13-bit non-negative flags integer"
+    )]
+    let flags = inst.uv[1] as u32;
+    if (flags & 512) != 0 {
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for k in 0..4 {
+            let v = unpack_device_vertex(inst, k);
+            min_x = min_x.min(v[0]);
+            min_y = min_y.min(v[1]);
+            max_x = max_x.max(v[0]);
+            max_y = max_y.max(v[1]);
+        }
+        if (flags & (2048 | 4096)) != 0 {
+            let r = unpack_device_vertex(inst, 5)[0];
+            if (flags & 2048) != 0 {
+                let c = unpack_device_vertex(inst, 4);
+                min_x = min_x.min(c[0] - r);
+                min_y = min_y.min(c[1] - r);
+                max_x = max_x.max(c[0] + r);
+                max_y = max_y.max(c[1] + r);
+            }
+            if (flags & 4096) != 0 {
+                let c = unpack_device_vertex(inst, 6);
+                min_x = min_x.min(c[0] - r);
+                min_y = min_y.min(c[1] - r);
+                max_x = max_x.max(c[0] + r);
+                max_y = max_y.max(c[1] + r);
+            }
+        }
+        return [min_x - 1.5, min_y - 1.5, max_x + 1.5, max_y + 1.5];
+    }
+    inst.bounds
+}
+
 /// An instance's device-space bounds: `bounds` transformed by `affine`,
-/// unless the kind is already device space (`KIND_GLYPH`, `KIND_SPAN`).
+/// unless the kind is already device space (`KIND_GLYPH`, `KIND_SPAN`,
+/// `KIND_REGION`, `KIND_CONVEX`, `KIND_POLYLINE`).
 #[expect(
     clippy::many_single_char_names,
     reason = "a..f are the conventional affine coefficient names"
 )]
+#[inline]
 pub(super) fn device_bbox(inst: &Instance) -> [f32; 4] {
-    if matches!(inst.meta[0], KIND_GLYPH | KIND_SPAN | KIND_REGION) {
-        return inst.bounds;
+    let kind = inst.meta[0];
+    if kind >= KIND_GLYPH {
+        if kind <= KIND_REGION {
+            return inst.bounds;
+        }
+        if kind >= KIND_CONVEX {
+            return analytic_device_bbox(inst);
+        }
     }
     let [a, b, c, d, e, f, _, _] = inst.affine;
     let mut min = [f32::INFINITY; 2];
@@ -10797,6 +12400,8 @@ mod tests {
             backdrop_copy: None,
             capture: None,
             tier_ranges: [Range::default(), Range::default()],
+            has_opaque_interior: false,
+            has_analytic_path: false,
         };
         let mut frame = Frame {
             instances: vec![
@@ -10844,6 +12449,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "self-contained filter-output scope test with local Effect stub"
+    )]
     fn resolve_filter_outputs_respects_scope_extent_past_surface_size() {
         use super::super::present::ColorRange;
         use core::future::{Future, ready};
@@ -10908,6 +12517,8 @@ mod tests {
                     backdrop_copy: None,
                     capture: None,
                     tier_ranges: [Range::default(), Range::default()],
+                    has_opaque_interior: false,
+                    has_analytic_path: false,
                 },
                 Pass {
                     color_range: ColorRange::Standard,
@@ -10927,6 +12538,8 @@ mod tests {
                     backdrop_copy: None,
                     capture: None,
                     tier_ranges: [Range::default(), Range::default()],
+                    has_opaque_interior: false,
+                    has_analytic_path: false,
                 },
             ],
             filter_scopes: vec![FilterScope {

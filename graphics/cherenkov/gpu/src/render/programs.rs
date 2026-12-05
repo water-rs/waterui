@@ -55,12 +55,13 @@ const fn render(vertex: &'static str, fragment: &'static str) -> Program {
     Program::Render { vertex, fragment }
 }
 
-/// The engine `VARIANT` modules: the painter and the two coverage
-/// phases, in `CoveragePass` order.
-pub const ENGINE: &[Program; 3] = &[
+/// The engine `VARIANT` modules: the painter and the coverage phases, in
+/// `CoveragePass` order.
+pub const ENGINE: &[Program; 4] = &[
     render("vs_main", "fs_main"),
     render("vs_opaque", "fs_opaque"),
     render("vs_partial", "fs_partial"),
+    render("vs_partial_analytic", "fs_partial_analytic"),
 ];
 
 /// The present, mip, resolve and reduce modules' single program.

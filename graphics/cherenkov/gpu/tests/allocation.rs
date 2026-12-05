@@ -85,13 +85,21 @@ fn atlas_cell_texels(events: &[AllocEvent]) -> u64 {
         .sum()
 }
 
-/// A closed polygonal path, so the fills rasterize into atlas cells
-/// instead of taking the analytic rect fast path.
+/// A closed polygonal path whose first edge is a degenerate quadratic curve,
+/// so the fills rasterize into atlas cells instead of taking the analytic rect
+/// or convex-polygon fast paths while preserving the exact same geometry.
 fn polygon(points: &[(f64, f64)]) -> BezPath {
     let mut path = BezPath::new();
     path.move_to(points[0]);
-    for &p in &points[1..] {
-        path.line_to(p);
+    if let Some(&second) = points.get(1) {
+        let mid = (
+            f64::midpoint(points[0].0, second.0),
+            f64::midpoint(points[0].1, second.1),
+        );
+        path.quad_to(mid, second);
+        for &p in &points[2..] {
+            path.line_to(p);
+        }
     }
     path.close_path();
     path

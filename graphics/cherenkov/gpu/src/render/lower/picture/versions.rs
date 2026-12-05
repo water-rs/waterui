@@ -24,6 +24,8 @@ impl Versions {
                     *ambient = inverse * *ambient;
                 }
                 Op::Path { local, .. }
+                | Op::Convex { local, .. }
+                | Op::Polyline { local, .. }
                 | Op::Glyphs { local, .. }
                 | Op::BitmapGlyph { local, .. }
                 | Op::BeginClip { local, .. }
@@ -75,7 +77,9 @@ impl Versions {
 fn op_bytes(op: &Op) -> u64 {
     use cherenkov::lowering::memory::{glyph_run_bytes, shape_bytes};
     let (paint, geometry) = match op {
-        Op::Shaped { paint, .. } => (Some(paint), 0),
+        Op::Shaped { paint, .. } | Op::Convex { paint, .. } | Op::Polyline { paint, .. } => {
+            (Some(paint), 0)
+        }
         Op::Path { paint, outline, .. } => (
             Some(paint),
             match outline {

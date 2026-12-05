@@ -2,7 +2,6 @@
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::collections::hash_map::DefaultHasher;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::ops::Range;
@@ -1532,20 +1531,27 @@ impl Atlas {
                     .iter()
                     .map(|&(w, h)| (u64::from(w) + u64::from(2 * PAD)) * u64::from(band(h)))
                     .sum();
-                let mut candidates: Vec<(u32, u32)> = Vec::new();
+                let mut candidates = [(0u32, 0u32); 32];
+                let mut candidate_count = 0usize;
                 let mut size = ATLAS_START;
                 while size <= self.size {
-                    if u64::from(size) * u64::from(size) < area {
-                        candidates.push((size, 1));
+                    if u64::from(size) * u64::from(size) < area
+                        && candidate_count < candidates.len()
+                    {
+                        candidates[candidate_count] = (size, 1);
+                        candidate_count += 1;
                     }
                     size = size.saturating_mul(2);
                 }
                 for pages in 2..self.pages {
-                    if u64::from(self.cap) * u64::from(self.cap) * u64::from(pages) < area {
-                        candidates.push((self.cap, pages));
+                    if u64::from(self.cap) * u64::from(self.cap) * u64::from(pages) < area
+                        && candidate_count < candidates.len()
+                    {
+                        candidates[candidate_count] = (self.cap, pages);
+                        candidate_count += 1;
                     }
                 }
-                for (size, pages) in candidates {
+                for &(size, pages) in &candidates[..candidate_count] {
                     if minimum_area > u64::from(size) * u64::from(size) * u64::from(pages) {
                         continue;
                     }
@@ -3709,7 +3715,7 @@ pub fn prepare_glyph_batch(
 ) -> Result<Vec<PendingRaster>, RenderError> {
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     if let Some(pool) = pool
-        && (outlines.len() >= 2 || cells.len() >= 4)
+        && (outlines.len() >= 16 || cells.len() >= 24)
     {
         use rayon::prelude::*;
         let resolved: Vec<Option<ResolvedOutline>> = pool.install(|| {
@@ -4049,8 +4055,13 @@ pub fn glyph_key(
     subpixel: (f32, f32),
     transform: Affine,
 ) -> GlyphKey {
-    let mut hasher = DefaultHasher::new();
-    run.coords.hash(&mut hasher);
+    let coords_hash = if run.coords.is_empty() {
+        0
+    } else {
+        let mut hasher = rustc_hash::FxHasher::default();
+        run.coords.hash(&mut hasher);
+        hasher.finish()
+    };
     let (size_bits, matrix, _) = canonical_glyph_scale(run.size, transform);
     GlyphKey {
         font: run.font.raw(),
@@ -4058,7 +4069,7 @@ pub fn glyph_key(
         size_bits,
         subpixel: u64::from(subpixel.0.to_bits()) | (u64::from(subpixel.1.to_bits()) << 32),
         matrix,
-        coords_hash: hasher.finish(),
+        coords_hash,
     }
 }
 
@@ -4072,6 +4083,7 @@ impl Atlas {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::hash::DefaultHasher;
     #[test]
     fn a_run_key_keeps_exact_identity_at_each_glyph_position() {
         let mut run = cherenkov::GlyphRun {

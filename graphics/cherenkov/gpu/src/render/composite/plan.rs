@@ -1600,7 +1600,7 @@ pub(super) fn dense_coverage_pass(pass: &super::super::lower::Pass) -> bool {
     if !super::super::coverage_order(pass) {
         return false;
     }
-    if pass.tier_ranges.iter().any(|range| !range.is_empty()) {
+    if pass.has_analytic_path || pass.tier_ranges.iter().any(|range| !range.is_empty()) {
         return true;
     }
     let instances: usize = pass.ranges.iter().map(|range| range.instances.len()).sum();

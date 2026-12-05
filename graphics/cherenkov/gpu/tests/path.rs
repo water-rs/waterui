@@ -147,7 +147,9 @@ fn a_dashed_circle_stroke_has_gaps() -> Result<(), Box<dyn std::error::Error>> {
 fn overhang() -> BezPath {
     let mut path = BezPath::new();
     path.move_to((-100.0, -100.0));
-    path.line_to((40.0, -100.0));
+    // Degenerate quadratic edge keeps the exact 140x140 square while routing
+    // through general path rasterization so picture tile rasterization is exercised.
+    path.quad_to((-30.0, -100.0), (40.0, -100.0));
     path.line_to((40.0, 40.0));
     path.line_to((-100.0, 40.0));
     path.close_path();

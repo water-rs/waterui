@@ -56,7 +56,7 @@ pub struct ComputeProgram {
 
 /// The engine module's programs, in `CoveragePass::program` order: the
 /// painter, then the opaque and partial coverage phases.
-pub type EnginePrograms = [RenderProgram; 3];
+pub type EnginePrograms = [RenderProgram; 4];
 
 /// The painter program of `module`, a checked WGSL effect module holding
 /// `vs_main` and `fs_main`.
@@ -988,7 +988,7 @@ impl ShaderDelivery {
         };
         self.render_programs(device, "cherenkov", &modules[variant])
             .try_into()
-            .unwrap_or_else(|_| unreachable!("programs::ENGINE has three programs"))
+            .unwrap_or_else(|_| unreachable!("programs::ENGINE has four programs"))
     }
 
     /// The present program.

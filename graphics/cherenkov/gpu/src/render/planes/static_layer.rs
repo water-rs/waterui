@@ -179,6 +179,10 @@ fn glyph_bounds(
     Ok(bounds.unwrap_or(Rect::ZERO))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "single flat match across every prepared Op variant"
+)]
 fn bounds(
     space: Affine,
     ops: &[Op],
@@ -220,6 +224,53 @@ fn bounds(
                     return Ok(None);
                 }
                 (*local, outline.get(list).bounds())
+            }
+            Op::Convex {
+                local,
+                vertices,
+                count,
+                paint,
+                ..
+            } => {
+                if matches!(paint, ResolvedPaint::Shader(_)) {
+                    return Ok(None);
+                }
+                (
+                    *local,
+                    super::super::prepared::vertices_bounds(&vertices[..usize::from(*count)]),
+                )
+            }
+            Op::Polyline {
+                local,
+                vertices,
+                count,
+                hw,
+                miter_limit,
+                start_cap,
+                end_cap,
+                join,
+                paint,
+                ..
+            } => {
+                if matches!(paint, ResolvedPaint::Shader(_)) {
+                    return Ok(None);
+                }
+                let cap = if *start_cap == kurbo::Cap::Square || *end_cap == kurbo::Cap::Square {
+                    std::f64::consts::SQRT_2
+                } else {
+                    1.0
+                };
+                let join_scale = if *join == kurbo::Join::Miter {
+                    miter_limit.max(1.0)
+                } else {
+                    1.0
+                };
+                let margin = hw.abs() * cap.max(join_scale);
+                (
+                    *local,
+                    super::super::prepared::vertices_bounds(&vertices[..usize::from(*count)])
+                        .inflate(margin, margin),
+                )
             }
             Op::Glyphs {
                 local, run, paint, ..

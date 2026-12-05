@@ -57,6 +57,8 @@ const KIND_GLYPH: u32 = 4u;         // coverage from the glyph atlas
 const KIND_SPAN: u32 = 5u;          // a full-coverage device-space run
 const KIND_REGION: u32 = 6u;        // atlas cell with a retained full interval
 const KIND_POLYGON: u32 = 7u;       // appended opaque interior tier (opaque phase only)
+const KIND_CONVEX: u32 = 8u;        // analytic convex polygon (3..=8 device vertices in shape+inner)
+const KIND_POLYLINE: u32 = 9u;      // analytic stroked polyline (2..=8 device vertices in shape+inner)
 
 const PAINT_SOLID: u32 = 0u;
 const PAINT_LINEAR: u32 = 1u;
@@ -314,6 +316,21 @@ fn quad_vertex(vi: u32, ii: u32) -> VsOut {
     return instance_vertex(vi, ii, instances[ii]);
 }
 
+// Reads vertex `idx` (0..8) directly from storage `instances[i]` without
+// copying the 320-byte Instance struct by value onto the GPU stack.
+fn get_vert(i: u32, idx: u32) -> vec2<f32> {
+    switch idx {
+        case 0u: { return instances[i].shape.half; }
+        case 1u: { return vec2<f32>(instances[i].shape.aspect, instances[i].shape.exponent); }
+        case 2u: { return instances[i].shape.radii.xy; }
+        case 3u: { return instances[i].shape.radii.zw; }
+        case 4u: { return instances[i].inner.half; }
+        case 5u: { return vec2<f32>(instances[i].inner.aspect, instances[i].inner.exponent); }
+        case 6u: { return instances[i].inner.radii.xy; }
+        default: { return instances[i].inner.radii.zw; }
+    }
+}
+
 fn instance_vertex(vi: u32, ii: u32, inst: Instance) -> VsOut {
     // Two triangles: 0 1 2, 2 1 3 over the corners (x0,y0) (x1,y0) (x0,y1) (x1,y1).
     let corner = array<u32, 6>(0u, 1u, 2u, 2u, 1u, 3u)[vi];
@@ -321,7 +338,26 @@ fn instance_vertex(vi: u32, ii: u32, inst: Instance) -> VsOut {
     let sy = f32(corner >> 1u);
     let p = vec2<f32>(mix(inst.bounds.x, inst.bounds.z, sx), mix(inst.bounds.y, inst.bounds.w, sy));
     var out: VsOut;
-    if inst.meta_.x >= KIND_GLYPH {
+    if inst.meta_.x == KIND_POLYLINE && (u32(inst.uv.y) & 2048u) != 0u {
+        let flags = u32(inst.uv.y);
+        let n = flags & 15u;
+        let k = (flags >> 12u) & 7u;
+        let a = get_vert(ii, k);
+        let b = get_vert(ii, select(k + 1u, 0u, k + 1u == n));
+        let ab = b - a;
+        let tan = ab * inverseSqrt(max(dot(ab, ab), 1e-12));
+        let nor = vec2<f32>(-tan.y, tan.x);
+        out.device = a + tan * p.x + nor * p.y;
+        out.local = p;
+    } else if inst.meta_.x == KIND_CONVEX && (u32(inst.uv.y) & 512u) != 0u {
+        let v0 = get_vert(ii, 0u);
+        let v1 = get_vert(ii, 1u);
+        let e = v1 - v0;
+        let tan = e * inverseSqrt(max(dot(e, e), 1e-12));
+        let nor = vec2<f32>(-tan.y, tan.x);
+        out.device = v0 + tan * p.x + nor * p.y;
+        out.local = p;
+    } else if inst.meta_.x >= KIND_GLYPH {
         out.device = p;
         out.local = vec2<f32>(0.0);
     } else {
