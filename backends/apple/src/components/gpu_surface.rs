@@ -465,6 +465,117 @@ fn deliver_resize(state: &SurfaceState, logical: kurbo::Size, scale: f64) {
     }
 }
 
+/// The negotiated dynamic range once presentation geometry has been prepared.
+///
+/// An SDR renderer target has no extended range to present, so HDR
+/// presentation exists only with an HDR renderer target; the presentation
+/// pixel format follows directly from the renderer range and cannot diverge
+/// from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfiguredRange {
+    /// SDR renderer target (`BGRA8Unorm_sRGB`) and SDR presentation.
+    Standard,
+    /// HDR renderer target (`RGBA16Float`), presenting at `presentation`.
+    High {
+        presentation: cocoa_ui::dynamic_range::DynamicRange,
+    },
+}
+
+impl ConfiguredRange {
+    const fn presentation(self) -> cocoa_ui::dynamic_range::DynamicRange {
+        match self {
+            Self::Standard => cocoa_ui::dynamic_range::DynamicRange::Standard,
+            Self::High { presentation } => presentation,
+        }
+    }
+
+    const fn pixel_format(self) -> MTLPixelFormat {
+        match self {
+            Self::Standard => MTLPixelFormat::BGRA8Unorm_sRGB,
+            Self::High { .. } => MTLPixelFormat::RGBA16Float,
+        }
+    }
+
+    /// Resolves the next range from the currently latched configuration, the
+    /// view's explicit HDR preference (if any), and the window's requested
+    /// range. Once the renderer range latches on the first presentation, wgpu
+    /// keeps that format across attach cycles.
+    const fn resolve(
+        current: Option<Self>,
+        explicit: Option<cocoa_ui::dynamic_range::DynamicRange>,
+        requested: cocoa_ui::dynamic_range::DynamicRange,
+    ) -> Self {
+        let renderer = match current {
+            Some(Self::Standard) => cocoa_ui::dynamic_range::DynamicRange::Standard,
+            Some(Self::High { .. }) => cocoa_ui::dynamic_range::DynamicRange::High,
+            None => match explicit {
+                Some(mode) => mode,
+                None => requested,
+            },
+        };
+        match renderer {
+            cocoa_ui::dynamic_range::DynamicRange::Standard => Self::Standard,
+            cocoa_ui::dynamic_range::DynamicRange::High => Self::High {
+                presentation: requested,
+            },
+        }
+    }
+}
+
+/// The surface's explicit HDR preference and its currently configured range.
+struct DynamicRangeState {
+    explicit: Option<cocoa_ui::dynamic_range::DynamicRange>,
+    configured: Cell<Option<ConfiguredRange>>,
+}
+
+impl DynamicRangeState {
+    const fn new(explicit: Option<cocoa_ui::dynamic_range::DynamicRange>) -> Self {
+        Self {
+            explicit,
+            configured: Cell::new(None),
+        }
+    }
+
+    fn resolve(&self, view: &Retained<SurfaceView>) -> ConfiguredRange {
+        let requested = self
+            .explicit
+            .unwrap_or_else(|| cocoa_ui::dynamic_range::require_inherited(view.as_platform_view()));
+        ConfiguredRange::resolve(self.configured.get(), self.explicit, requested)
+    }
+
+    fn pixel_format(&self) -> Option<MTLPixelFormat> {
+        self.configured.get().map(ConfiguredRange::pixel_format)
+    }
+}
+
+/// The surface's resolved geometry — logical extent, backing scale and
+/// physical pixel size stay paired so width and height are either both
+/// non-zero or both absent.
+#[derive(Clone, Copy, Debug)]
+struct SurfaceGeometry {
+    scale: f64,
+    logical: kurbo::Size,
+    pixels: Option<(NonZeroU32, NonZeroU32)>,
+}
+
+impl Default for SurfaceGeometry {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            logical: kurbo::Size::ZERO,
+            pixels: None,
+        }
+    }
+}
+
+/// The proposal and resulting measurement from the last layout pass, paired so
+/// invalidation checks always compare against the proposal that produced them.
+#[derive(Clone, Copy, Debug)]
+struct LastMeasurement {
+    proposal: ProposalSize,
+    size: Size,
+}
+
 /// Everything the leaf owns for one mounted hosted view — the
 /// `WuiGpuSurfaceState` equivalent, plus the presentation resources the
 /// Swift side split across its own files.
@@ -474,11 +585,10 @@ struct SurfaceState {
     /// The environment's shared presentation-time anchor — the display
     /// link's target timestamp maps through it onto the engine's clock.
     presentation_time: Rc<PresentationTime>,
-    /// The presentation lifecycle's independent axes: which epoch owns
-    /// the drawable path and whether a capture scope routes redraws.
-    /// The third axis — a parked wait or settled failure gating
-    /// recovery — is `park`: events land in any order, so each axis
-    /// reads alone, whatever the order of events.
+    /// The presentation lifecycle: attach epoch, external-capture ownership,
+    /// content dirty flag and capture-suppression depth. The recovery/failure
+    /// wait lives in `park` (shared with `filtered`); events land in any
+    /// order and each transition lives on `Presentation`.
     presentation: RefCell<Presentation>,
     /// The parked wait on a context publication — `Parked` after device
     /// loss or `Failed` after a typed frame failure. While it stands the
@@ -498,48 +608,19 @@ struct SurfaceState {
     /// The waker the renderer's creation and frames resolve through: it
     /// hops to the main queue and takes the pipeline's next step there.
     frame_waker: std::task::Waker,
-    /// Physical size the presentation buffers are configured at.
-    current_width: Cell<u32>,
-    /// Physical size the presentation buffers are configured at.
-    current_height: Cell<u32>,
     /// Redraw handle the content and external producers wake the host
     /// through.
     redraw_handle: RedrawHandle,
     /// Whether the hosted view takes its own input — captured once at
     /// creation, since `wants_input_events` is a registration-time question.
     wants_input_events: bool,
-    /// Whether the content asked for a frame since the last render —
-    /// content-scope like `bound`: set by any redraw wake, cleared by
-    /// the render that answers it, alive across presentation transitions.
-    dirty: Cell<bool>,
     /// Visibility last reported to the hosted view and its engine renderer.
     visible: Cell<bool>,
-    /// Outstanding capture-suppression scopes — the presentation layer is
-    /// hidden while nonzero (`beginCaptureSuppression`). The layer is the
-    /// view's, not the presentation state's, so this stays a plain field.
-    capture_suppression: Cell<u32>,
-    /// External-render scopes the mount's teardown orphaned: a capture's
-    /// `SurfaceRegistration` ends its external rendering on the frame's
-    /// settle or the map's part — on the main queue, possibly after the
-    /// mount is gone and `Presentation::detached` cleared the scope. The
-    /// teardown records how many ends are still owed so a late settle
-    /// closes quietly; an end beyond the count is still unbalanced.
-    orphaned_external_scopes: Cell<u32>,
-    /// The explicit HDR preference `resolved_hdr_preference` produced.
-    explicit_range: Option<cocoa_ui::dynamic_range::DynamicRange>,
-    /// `rendererDynamicRange`'s latch: wgpu keeps the negotiated format
-    /// across attach cycles, so the first answer stands.
-    latched_renderer_range: Cell<Option<cocoa_ui::dynamic_range::DynamicRange>>,
-    /// The presentation range `applyDynamicRange` was last run with.
-    configured_range: Cell<Option<cocoa_ui::dynamic_range::DynamicRange>>,
-    /// The format the presented surfaces carry — `configureDynamicRange`'s
-    /// answer; `capturePixelFormat` reads it.
-    presentation_format: Cell<Option<MTLPixelFormat>>,
-    /// The scale the current bounds were last resolved at.
-    current_scale: Cell<f64>,
-    /// The surface's logical size at `current_scale` — the on-screen
-    /// content rectangle, not the pixel size read back through the scale.
-    current_logical: Cell<kurbo::Size>,
+    /// Dynamic range preference, latched renderer format and configured
+    /// presentation range.
+    range: DynamicRangeState,
+    /// Logical extent, backing scale and physical pixel size.
+    geometry: Cell<SurfaceGeometry>,
     /// The `Resize` the content was last told of.
     delivered_resize: DeliveredResize,
     /// Wakers of tasks waiting on the first presented frame.
@@ -552,11 +633,8 @@ struct SurfaceState {
     /// enclosing scroll viewports and the owning window/scene lifecycle,
     /// rebound together and fully detached on drop (#1545).
     visibility_watch: RefCell<Option<cocoa_ui::visibility::VisibilityWatch>>,
-    /// The proposal the surface was last measured under.
-    last_proposal: Cell<Option<ProposalSize>>,
-    /// The last measurement the renderer answered — reused while setup
-    /// owns the semantic renderer (`deferredMeasurementInvalidation`).
-    last_resolved_size: RefCell<Option<Size>>,
+    /// The proposal and resolved size from the last layout measurement.
+    measurement: Cell<Option<LastMeasurement>>,
     /// Armed by `SnapshotDemand` at render: the last presented frame's
     /// frozen copy for a transition's retirement hand-off (§2.1). `None`
     /// for an unarmed surface — its drawables stay framebuffer-only.
@@ -567,19 +645,21 @@ struct SurfaceState {
     content_rate: Cell<Option<FrameRate>>,
 }
 
-/// The presentation lifecycle: the drawable-path epoch and the open
-/// external-render scope. Two independent facts about one surface —
-/// events land in any order (a failure during a capture, a publication
-/// during a capture, a capture over a parked wait), so each axis is
-/// read and written on its own; the wait itself is `SurfaceState::park`.
+/// The presentation lifecycle of one mounted GPU surface: the drawable-path
+/// epoch, external-capture ownership, content redraw demand and presentation
+/// layer suppression.
 struct Presentation {
     /// Who owns the drawable path right now.
     epoch: Epoch,
-    /// Capture-owned rendering: the enclosing capture's redraw and the
-    /// open scopes. Independent of the epoch — a mid-capture settle
-    /// lands on the park without disturbing the scope, and the scope's
-    /// balance check never inspects a hold.
-    capture: Option<External>,
+    /// External-capture ownership: inactive, active capture scopes, or
+    /// orphaned scopes left behind by unmount.
+    capture: CaptureScope,
+    /// Whether the content asked for a frame since the last render —
+    /// content-scope: set by any redraw wake, cleared by the render that
+    /// answers it, alive across detach/reattach.
+    dirty: bool,
+    /// Outstanding capture-suppression scopes hiding the presentation layer.
+    suppression: u32,
 }
 
 /// The drawable-path epoch.
@@ -609,39 +689,101 @@ struct Attached {
     _vote_listener: Option<VoteListener>,
 }
 
-/// The demand bits an attach epoch owns — everything the link's next
-/// update answers, reset by detach because the epoch dies with it.
+/// First-paint progress within one attach epoch.
+///
+/// Once a real `PresentedFrame` receipt lands, first-paint reveal demand
+/// cannot be re-armed in the same epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirstPaint {
+    /// No on-screen frame has presented in this attach epoch yet.
+    /// When `reveal_owed` is true, the first frame draws through an alpha-0
+    /// reveal window exactly once.
+    Pending { reveal_owed: bool },
+    /// At least one on-screen `PresentedFrame` receipt has landed.
+    Presented,
+}
+
+/// The demand an attach epoch owns — everything the link's next update
+/// answers, reset by detach because the epoch dies with it.
 struct Demand {
     /// A frame asked for while one could not be drawn — owed, not
     /// dropped; the next link update answers it.
-    frame_owed: Cell<bool>,
-    /// The attach-time first frame a window's reveal waits on: it draws
-    /// through the visibility gate exactly once so a window ordered at
-    /// alpha 0 still receives its first presented frame. Cleared by the
-    /// `PresentedFrame` receipt.
-    first_paint_owed: Cell<bool>,
+    frame_owed: bool,
+    /// First-paint progress for this attach epoch.
+    first_paint: FirstPaint,
     /// Continuous render demand — `keepRedrawing`.
-    keep_redrawing: Cell<bool>,
-    /// Whether one on-screen frame landed this attach epoch —
-    /// first-paint readiness credits only a real `PresentedFrame`.
-    presented_once: Cell<bool>,
+    keep_redrawing: bool,
 }
 
 impl Demand {
     /// An attach epoch fresh from `attach`: the first frame is owed.
-    const fn new(first_paint: bool) -> Self {
+    const fn new(reveal_owed: bool) -> Self {
         Self {
-            frame_owed: Cell::new(true),
-            first_paint_owed: Cell::new(first_paint),
-            keep_redrawing: Cell::new(false),
-            presented_once: Cell::new(false),
+            frame_owed: true,
+            first_paint: FirstPaint::Pending { reveal_owed },
+            keep_redrawing: false,
         }
     }
 
-    /// Whether the link must run at all — any of the demand kinds.
-    const fn any(&self, dirty: bool) -> bool {
-        self.keep_redrawing.get() || self.frame_owed.get() || self.first_paint_owed.get() || dirty
+    const fn first_paint_owed(&self) -> bool {
+        matches!(self.first_paint, FirstPaint::Pending { reveal_owed: true })
     }
+
+    const fn has_presented(&self) -> bool {
+        matches!(self.first_paint, FirstPaint::Presented)
+    }
+
+    const fn arm_first_paint(&mut self) {
+        if let FirstPaint::Pending { reveal_owed } = &mut self.first_paint {
+            *reveal_owed = true;
+        }
+        self.frame_owed = true;
+    }
+
+    const fn record_presented(&mut self) {
+        self.first_paint = FirstPaint::Presented;
+    }
+
+    /// Whether the link must run at all — any of the demand kinds.
+    const fn has_work(&self, dirty: bool) -> bool {
+        self.keep_redrawing || self.frame_owed || self.first_paint_owed() || dirty
+    }
+}
+
+/// External-capture ownership over the surface.
+enum CaptureScope {
+    /// Onscreen presentation owns the surface.
+    Inactive,
+    /// One or more nested capture scopes own rendering.
+    Active(External),
+    /// The surface unmounted while `NonZeroU32` capture scopes were still
+    /// open; late `end_external_rendering` calls drain this count quietly,
+    /// and an end beyond it is still unbalanced.
+    Orphaned(NonZeroU32),
+}
+
+/// Outcome of closing one external-rendering scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndExternal {
+    /// A nested scope closed; an outer capture scope still owns rendering.
+    Nested,
+    /// The outermost scope closed; onscreen presentation may resume.
+    Closed,
+    /// A late end after unmount drained one orphaned scope.
+    OrphanedDrained,
+    /// No scope was open or orphaned.
+    Unbalanced,
+}
+
+/// Outcome of closing one capture-suppression scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndSuppression {
+    /// Suppression remains active.
+    StillSuppressed,
+    /// The last suppression scope closed; unhide the presentation layer.
+    Show,
+    /// No suppression scope was open.
+    Unbalanced,
 }
 
 /// Capture-owned rendering: `hook` receives this surface's redraw
@@ -663,37 +805,38 @@ struct External {
     /// enclosing capture opens its scope. The completion wake then finds
     /// the step already taken, so whoever observes the step settle pays
     /// the debt: the wake, or the pass that composites it.
-    owes_redraw: Cell<bool>,
+    owes_redraw: bool,
 }
 
 impl External {
     /// A pass of this scope deferred on the pipeline's in-flight step: the
     /// step's settle owes the scope a redraw, whichever pass observes it.
-    fn owe_redraw(&self) {
-        self.owes_redraw.set(true);
+    const fn owe_redraw(&mut self) {
+        self.owes_redraw = true;
     }
 
     /// Whether a deferred pass is still owed a redraw — cleared, since the
     /// caller sends it.
-    const fn take_owed_redraw(&self) -> bool {
-        self.owes_redraw.replace(false)
+    const fn take_owed_redraw(&mut self) -> bool {
+        core::mem::replace(&mut self.owes_redraw, false)
     }
 
     /// The hook a redraw request fires: any redraw the scope receives is
     /// the retry every deferred pass waits on, so it pays the owed one.
-    fn redraw(&self) -> Rc<dyn Fn()> {
-        self.owes_redraw.set(false);
+    fn redraw(&mut self) -> Rc<dyn Fn()> {
+        self.owes_redraw = false;
         self.hook.clone()
     }
 }
 
 impl Presentation {
-    /// A surface with no presentation at all — the mount-time state and
-    /// the teardown write.
+    /// A surface with no presentation at all — the mount-time state.
     const fn detached() -> Self {
         Self {
             epoch: Epoch::Detached,
-            capture: None,
+            capture: CaptureScope::Inactive,
+            dirty: false,
+            suppression: 0,
         }
     }
 
@@ -713,24 +856,260 @@ impl Presentation {
         }
     }
 
-    /// The enclosing capture's redraw contract while a scope is open.
-    const fn external(&self) -> Option<&External> {
-        self.capture.as_ref()
+    const fn is_detached(&self) -> bool {
+        matches!(self.epoch, Epoch::Detached)
+    }
+
+    const fn is_externally_driven(&self) -> bool {
+        matches!(self.capture, CaptureScope::Active(_))
+    }
+
+    const fn external_mut(&mut self) -> Option<&mut External> {
+        match &mut self.capture {
+            CaptureScope::Active(external) => Some(external),
+            CaptureScope::Inactive | CaptureScope::Orphaned(_) => None,
+        }
+    }
+
+    fn can_attach(&self, park: &PublicationPark) -> bool {
+        self.is_detached() && !self.is_externally_driven() && !park.is_held()
+    }
+
+    fn attach(&mut self, attached: Attached) {
+        debug_assert!(
+            self.is_detached() && !self.is_externally_driven(),
+            "attach only ever opens on a free surface"
+        );
+        self.epoch = Epoch::Attached(attached);
     }
 
     /// Ends the attach epoch: the presenter, link and demand drop back
-    /// to `Detached`; an open capture scope and a parked wait are
+    /// to `Detached`; an open capture scope, dirty bit and parked wait are
     /// untouched.
     fn detach(&mut self) {
         self.epoch = Epoch::Detached;
+    }
+
+    /// Unmounts the presentation: detaches the epoch, clears dirty demand,
+    /// and transitions any open capture scope to `Orphaned` while returning
+    /// its redraw hook so the caller can wake the capture outside any borrow.
+    fn teardown(&mut self) -> Option<Rc<dyn Fn()>> {
+        self.epoch = Epoch::Detached;
+        self.dirty = false;
+        match core::mem::replace(&mut self.capture, CaptureScope::Inactive) {
+            CaptureScope::Active(external) => {
+                self.capture = CaptureScope::Orphaned(external.depth);
+                Some(external.hook)
+            }
+            other => {
+                self.capture = other;
+                None
+            }
+        }
+    }
+
+    const fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    const fn clear_dirty(&mut self) {
+        self.dirty = false;
+    }
+
+    const fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    const fn owe_frame(&mut self) {
+        if let Some(attached) = self.attached_mut() {
+            attached.demand.frame_owed = true;
+        }
+    }
+
+    const fn clear_frame_owed(&mut self) {
+        if let Some(attached) = self.attached_mut() {
+            attached.demand.frame_owed = false;
+        }
+    }
+
+    const fn set_keep_redrawing(&mut self, keep: bool) {
+        if let Some(attached) = self.attached_mut() {
+            attached.demand.keep_redrawing = keep;
+        }
+    }
+
+    const fn arm_first_paint(&mut self) {
+        if let Some(attached) = self.attached_mut() {
+            attached.demand.arm_first_paint();
+        }
+    }
+
+    const fn record_presented(&mut self) {
+        if let Some(attached) = self.attached_mut() {
+            attached.demand.record_presented();
+        }
+    }
+
+    const fn first_paint_owed(&self) -> bool {
+        match self.attached() {
+            Some(attached) => attached.demand.first_paint_owed(),
+            None => false,
+        }
+    }
+
+    const fn has_presented(&self) -> bool {
+        match self.attached() {
+            Some(attached) => attached.demand.has_presented(),
+            None => false,
+        }
+    }
+
+    fn pause_link(&self) {
+        if let Some(attached) = self.attached() {
+            attached.presenter.set_paused(true);
+        }
+    }
+
+    fn pause_and_stop_redrawing(&mut self) {
+        if let Some(attached) = self.attached_mut() {
+            attached.demand.keep_redrawing = false;
+            attached.presenter.set_paused(true);
+        }
+    }
+
+    /// Whether the presentation state itself allows onscreen presentation
+    /// (free of capture scopes, recovery/failure holds and layer suppression).
+    fn is_onscreen_attach_eligible(&self, park: &PublicationPark) -> bool {
+        !self.is_externally_driven()
+            && !park.is_held()
+            && self.suppression == 0
+            && self.attached().is_some()
+    }
+
+    /// Synchronizes the attached display link's paused state from the single
+    /// demand predicate.
+    fn sync_link_paused(
+        &self,
+        park: &PublicationPark,
+        device_healthy: bool,
+        pipeline_awaiting: bool,
+        can_render: bool,
+    ) {
+        if let Epoch::Attached(attached) = &self.epoch {
+            let run = !self.is_externally_driven()
+                && !park.is_held()
+                && device_healthy
+                && !pipeline_awaiting
+                && can_render
+                && attached.demand.has_work(self.dirty);
+            attached.presenter.set_paused(!run);
+        }
+    }
+
+    fn external_redraw(&mut self) -> Option<Rc<dyn Fn()>> {
+        self.external_mut().map(External::redraw)
+    }
+
+    const fn owe_external_redraw(&mut self) {
+        if let Some(external) = self.external_mut() {
+            external.owe_redraw();
+        }
+    }
+
+    const fn take_external_owed_redraw(&mut self) -> bool {
+        match self.external_mut() {
+            Some(external) => external.take_owed_redraw(),
+            None => false,
+        }
+    }
+
+    /// Opens an external-capture scope. Returns `true` when transitioning from
+    /// `Inactive` to `Active` (caller discards any in-flight pipeline frame
+    /// and syncs visibility).
+    fn begin_external(&mut self, hook: Rc<dyn Fn()>) -> bool {
+        match &mut self.capture {
+            CaptureScope::Active(external) => {
+                // A nested scope only deepens the existing capture — the
+                // redraw contract is the outermost scope's.
+                external.depth = external
+                    .depth
+                    .checked_add(1)
+                    .expect("external rendering depth overflowed NonZeroU32");
+                false
+            }
+            CaptureScope::Orphaned(depth) => {
+                waterui_core::contract_violation!(
+                    "GpuSurface external rendering opened after teardown; deepening orphaned count"
+                );
+                *depth = depth
+                    .checked_add(1)
+                    .expect("orphaned external rendering depth overflowed NonZeroU32");
+                false
+            }
+            CaptureScope::Inactive => {
+                // The capture owns rendering now: the link is paused and
+                // continuous demand stops — the epoch resumes as left when the
+                // last scope ends, whatever a mid-scope settle landed.
+                self.pause_and_stop_redrawing();
+                self.capture = CaptureScope::Active(External {
+                    hook,
+                    depth: NonZeroU32::MIN,
+                    owes_redraw: false,
+                });
+                true
+            }
+        }
+    }
+
+    /// Closes one external-capture scope.
+    fn end_external(&mut self) -> EndExternal {
+        match &mut self.capture {
+            CaptureScope::Active(external) => {
+                if let Some(remaining) = NonZeroU32::new(external.depth.get() - 1) {
+                    external.depth = remaining;
+                    EndExternal::Nested
+                } else {
+                    self.capture = CaptureScope::Inactive;
+                    EndExternal::Closed
+                }
+            }
+            CaptureScope::Orphaned(depth) => {
+                if let Some(remaining) = NonZeroU32::new(depth.get() - 1) {
+                    *depth = remaining;
+                } else {
+                    self.capture = CaptureScope::Inactive;
+                }
+                EndExternal::OrphanedDrained
+            }
+            CaptureScope::Inactive => EndExternal::Unbalanced,
+        }
+    }
+
+    /// Opens one capture-suppression scope. Returns `true` when transitioning
+    /// from 0 to 1 (caller hides the presentation layer).
+    const fn begin_suppression(&mut self) -> bool {
+        self.suppression += 1;
+        self.suppression == 1
+    }
+
+    /// Closes one capture-suppression scope.
+    const fn end_suppression(&mut self) -> EndSuppression {
+        if self.suppression == 0 {
+            return EndSuppression::Unbalanced;
+        }
+        self.suppression -= 1;
+        if self.suppression == 0 {
+            EndSuppression::Show
+        } else {
+            EndSuppression::StillSuppressed
+        }
     }
 }
 
 impl core::fmt::Debug for SurfaceState {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SurfaceState")
-            .field("current_width", &self.current_width)
-            .field("current_height", &self.current_height)
+            .field("geometry", &self.geometry.get())
             .finish_non_exhaustive()
     }
 }
@@ -799,27 +1178,17 @@ impl SurfaceState {
             view: RefCell::new(view),
             pipeline: RefCell::new(pipeline),
             frame_waker,
-            current_width: Cell::new(0),
-            current_height: Cell::new(0),
             redraw_handle,
             wants_input_events,
-            dirty: Cell::new(false),
             visible: Cell::new(false),
-            capture_suppression: Cell::new(0),
-            orphaned_external_scopes: Cell::new(0),
-            explicit_range,
-            latched_renderer_range: Cell::new(None),
-            configured_range: Cell::new(None),
-            presentation_format: Cell::new(None),
-            current_scale: Cell::new(1.0),
-            current_logical: Cell::new(kurbo::Size::ZERO),
+            range: DynamicRangeState::new(explicit_range),
+            geometry: Cell::new(SurfaceGeometry::default()),
             delivered_resize: DeliveredResize::default(),
             ready_waiters: RefCell::new(Vec::new()),
             needs_a11y_refresh: Cell::new(true),
             a11y_watchers: RefCell::new(None),
             visibility_watch: RefCell::new(None),
-            last_proposal: Cell::new(None),
-            last_resolved_size: RefCell::new(None),
+            measurement: Cell::new(None),
             armed: env
                 .get::<crate::transition::SnapshotDemand>()
                 .map(|_| Rc::new(crate::frozen_frame::FrozenFrameSlot::new())),
@@ -890,14 +1259,15 @@ impl SurfaceState {
                 Step::Awaiting => Produced::Awaiting,
                 Step::Ready => {
                     let next = pipeline.composite(texture, display);
-                    let needs_redraw = next != Next::Idle || self.dirty.get();
+                    let dirty = self.presentation.borrow().is_dirty();
+                    let needs_redraw = next != Next::Idle || dirty;
                     let next_rate = match &next {
                         Next::At { rate, .. } => Some(*rate),
                         Next::Idle => None,
                     };
                     let vote = combine(
                         combine(pipeline.rate_vote(), next_rate),
-                        self.dirty.get().then_some(FrameRate::FAST),
+                        dirty.then_some(FrameRate::FAST),
                     );
                     self.content_rate.set(vote);
                     if needs_redraw && matches!(pipelining, Pipelining::Continuous) {
@@ -913,7 +1283,7 @@ impl SurfaceState {
     /// content's redraw requests until now are answered, and the view's
     /// per-frame hook runs.
     fn begin_frame(&self) {
-        self.dirty.set(false);
+        self.presentation.borrow_mut().clear_dirty();
         self.view.borrow().before_frame();
     }
 }
@@ -1065,11 +1435,8 @@ fn render_to_metal_texture(
     // The surface's own geometry, never one read back from this frame's
     // pixels: a drawable issued before a resize or a capture's texture must
     // not tell the content it shrank back.
-    deliver_resize(
-        state,
-        state.current_logical.get(),
-        state.current_scale.get(),
-    );
+    let geometry = state.geometry.get();
+    deliver_resize(state, geometry.logical, geometry.scale);
     let Some(format) = metal_texture_format(&metal_texture) else {
         return Ok(FrameRender::Unwritten);
     };
@@ -1138,9 +1505,7 @@ fn fail_external_frame(
 /// Scheduling the replay is the caller's job: a capture redraw, a
 /// publication wake or `update_presentation_demand` each owns a channel.
 fn owe_frame(state: &Rc<SurfaceState>) {
-    if let Some(attached) = state.presentation.borrow_mut().attached_mut() {
-        attached.demand.frame_owed.set(true);
-    }
+    state.presentation.borrow_mut().owe_frame();
 }
 
 /// Owe the frame and re-evaluate the surface's scheduling — the arm's own
@@ -1151,15 +1516,9 @@ fn owe_and_reschedule(state: &Rc<SurfaceState>, view: &Retained<SurfaceView>) {
     update_presentation_demand(state, view);
 }
 
-/// The external arm's answer to a frame that came out unproduced
-/// because the scene mounted or invalidated after the produced batch:
-/// the target carries no pixels, so the frame stays owed through the
-/// surface's own demand — the next production re-renders it — and the
-/// caller's completion defers rather than stamping unwritten content as
-/// this surface's frame. The replay runs through a redraw request:
-/// `update_presentation_demand` is a no-op while the capture scope owns
-/// the surface's work, while `handle_redraw_request` fires the
-/// enclosing capture's `redraw` and re-renders the deferred frame.
+/// The external arm's answer to an unwritten target (e.g. a format contract
+/// violation in a release build): the target carries no pixels, so the frame
+/// stays owed and the capture retries through the surface's redraw channel.
 fn defer_unwritten_external_frame(state: &Rc<SurfaceState>) {
     owe_frame(state);
     state.redraw_handle.request_redraw();
@@ -1179,54 +1538,31 @@ fn park_unrenderable_frame(
     park_for_publication(state, view, generation);
 }
 
-/// The onscreen arm's answer to a frame that came out unproduced: the
-/// target carries no pixels — the drawable drops without submitting
-/// or presenting — and the frame stays owed through the surface's own
-/// demand, mirroring the external path's [`defer_unwritten_external_frame`].
+/// The onscreen arm's answer to an unwritten target: the drawable drops
+/// without submitting or presenting and the frame stays owed.
 fn defer_unwritten_drawable_frame(state: &Rc<SurfaceState>, view: &Retained<SurfaceView>) {
     owe_and_reschedule(state, view);
 }
 
 // MARK: - Presentation lifecycle (WuiGpuSurface + WuiSurfacePresentation)
 
-/// The renderer's latched target range — `rendererDynamicRange`.
-fn renderer_dynamic_range(
-    state: &SurfaceState,
-    presentation: cocoa_ui::dynamic_range::DynamicRange,
-) -> cocoa_ui::dynamic_range::DynamicRange {
-    if let Some(latched) = state.latched_renderer_range.get() {
-        return latched;
-    }
-    let mode = state.explicit_range.unwrap_or(presentation);
-    state.latched_renderer_range.set(Some(mode));
-    mode
-}
-
-/// Applies `presentation` to the view and settles the pixel format the
-/// frames are rendered and composited in — `configureDynamicRange`.
+/// Applies `range` to the view and its persistent `CAMetalLayer` —
+/// `configureDynamicRange`.
 fn configure_dynamic_range(
     state: &SurfaceState,
     view: &Retained<SurfaceView>,
-    presentation: cocoa_ui::dynamic_range::DynamicRange,
-    renderer: cocoa_ui::dynamic_range::DynamicRange,
+    range: ConfiguredRange,
 ) {
-    if state.configured_range.get() == Some(presentation) {
+    if state.range.configured.get() == Some(range) {
         return;
     }
     debug_assert!(
-        state.presentation.borrow().attached().is_none(),
+        state.presentation.borrow().is_detached(),
         "GpuSurface dynamic range cannot change while attached"
     );
-    debug_assert!(
-        presentation == cocoa_ui::dynamic_range::DynamicRange::Standard
-            || renderer == cocoa_ui::dynamic_range::DynamicRange::High,
-        "an HDR presentation requires an HDR-capable renderer target"
-    );
+    let presentation = range.presentation();
+    let format = range.pixel_format();
     cocoa_ui::dynamic_range::apply_to_view(presentation, view.as_platform_view());
-    let format = match renderer {
-        cocoa_ui::dynamic_range::DynamicRange::High => MTLPixelFormat::RGBA16Float,
-        cocoa_ui::dynamic_range::DynamicRange::Standard => MTLPixelFormat::BGRA8Unorm_sRGB,
-    };
     // The view's persistent `CAMetalLayer` carries the presentation
     // contract — the negotiated pixel format, the surface colour space and
     // the EDR flag — whether or not a presenter is attached; every presenter
@@ -1238,8 +1574,7 @@ fn configure_dynamic_range(
     layer.setWantsExtendedDynamicRangeContent(
         presentation == cocoa_ui::dynamic_range::DynamicRange::High,
     );
-    state.presentation_format.set(Some(format));
-    state.configured_range.set(Some(presentation));
+    state.range.configured.set(Some(range));
 }
 
 /// Whether this surface's window can put a frame in front of someone —
@@ -1287,14 +1622,14 @@ fn can_render_frame(view: &Retained<SurfaceView>, first_paint_owed: bool) -> boo
 /// onscreen presentation visibility (including an active first-paint
 /// participant whose first paint is still owed) governs it.
 fn content_visible(state: &SurfaceState, view: &Retained<SurfaceView>) -> bool {
-    let slot = state.presentation.borrow();
-    if slot.capture.is_some() {
-        return true;
-    }
-    let first_paint_owed = slot
-        .attached()
-        .is_some_and(|attached| attached.demand.first_paint_owed.get());
-    can_render_frame(view, first_paint_owed)
+    let (externally_driven, first_paint_owed) = {
+        let presentation = state.presentation.borrow();
+        (
+            presentation.is_externally_driven(),
+            presentation.first_paint_owed(),
+        )
+    };
+    externally_driven || can_render_frame(view, first_paint_owed)
 }
 
 /// Synchronizes the GPU-content visibility contract (`on_frame` hooks and
@@ -1329,7 +1664,7 @@ fn update_presentation_frame(state: &SurfaceState, view: &Retained<SurfaceView>)
     let frame = view.presentation_frame();
     cocoa_ui::core_animation::without_animation(|| {
         cocoa_ui::core_animation::set_frame(&layer, frame);
-        cocoa_ui::core_animation::set_contents_scale(&layer, state.current_scale.get());
+        cocoa_ui::core_animation::set_contents_scale(&layer, state.geometry.get().scale);
     });
 }
 
@@ -1341,8 +1676,10 @@ fn initialize_gpu(state: &Rc<SurfaceState>, view: &Retained<SurfaceView>) {
         // drops rather than carry a zero size beside a configured
         // drawable path — restored bounds re-enter through `attach`
         // below.
-        state.current_width.set(0);
-        state.current_height.set(0);
+        let mut geometry = state.geometry.get();
+        geometry.logical = kurbo::Size::ZERO;
+        geometry.pixels = None;
+        state.geometry.set(geometry);
         detach_if_attached(state);
         sync_visibility(state, view);
         return;
@@ -1358,15 +1695,8 @@ fn initialize_gpu(state: &Rc<SurfaceState>, view: &Retained<SurfaceView>) {
     // that never came. A `Detached` epoch under an open capture scope or
     // a parked wait does not re-enter through this door: the scope's or
     // the wait's own contract resumes it.
-    if !can_present_now(view) {
+    if !can_present_now(view) || !state.presentation.borrow().can_attach(&state.park) {
         return;
-    }
-    {
-        let slot = state.presentation.borrow();
-        if !matches!(slot.epoch, Epoch::Detached) || slot.capture.is_some() || state.park.is_held()
-        {
-            return;
-        }
     }
     attach(state, view);
 }
@@ -1385,47 +1715,46 @@ fn prepare_presentation(
     scale: f64,
 ) -> bool {
     let bounds = view.content_rect().size;
-    if bounds.width <= 0.0 || bounds.height <= 0.0 {
+    if bounds.width <= 0.0 || bounds.height <= 0.0 || scale <= 0.0 {
         return false;
     }
 
-    let requested = state
-        .explicit_range
-        .unwrap_or_else(|| cocoa_ui::dynamic_range::require_inherited(view.as_platform_view()));
-    let renderer = renderer_dynamic_range(state, requested);
-    // An SDR renderer target has no extended range to present, so a surface
-    // that latched SDR stays SDR even once its window reaches an HDR display.
-    let presentation = if renderer == cocoa_ui::dynamic_range::DynamicRange::Standard {
-        cocoa_ui::dynamic_range::DynamicRange::Standard
-    } else {
-        requested
-    };
-    if state.configured_range.get() != Some(presentation) {
+    let range = state.range.resolve(view);
+    if state.range.configured.get() != Some(range) {
         detach_if_attached(state);
-        configure_dynamic_range(state, view, presentation, renderer);
+        configure_dynamic_range(state, view, range);
     }
 
-    state.current_scale.set(scale);
     let logical = kurbo::Size::new(bounds.width, bounds.height);
-    state.current_logical.set(logical);
+    // Device pixels round up: a positive sub-pixel bound still covers a
+    // real pixel row, never a truncated zero.
+    let Some(width) = NonZeroU32::new((bounds.width * scale).ceil() as u32) else {
+        return false;
+    };
+    let Some(height) = NonZeroU32::new((bounds.height * scale).ceil() as u32) else {
+        return false;
+    };
+    let pixels = Some((width, height));
+    let size_changed = state.geometry.get().pixels != pixels;
+    state.geometry.set(SurfaceGeometry {
+        scale,
+        logical,
+        pixels,
+    });
     // Ahead of any frame at this geometry: the surface's first frame and
     // every later one at a changed size or scale find the content told.
     deliver_resize(state, logical, scale);
-    // Device pixels round up: a positive sub-pixel bound still covers a
-    // real pixel row, never a truncated zero.
-    let width = (bounds.width * scale).ceil() as u32;
-    let height = (bounds.height * scale).ceil() as u32;
-    let size_changed = state.current_width.get() != width || state.current_height.get() != height;
-    state.current_width.set(width);
-    state.current_height.set(height);
-    if size_changed && let Some(attached) = state.presentation.borrow_mut().attached_mut() {
-        attached.demand.keep_redrawing.set(true);
+    if size_changed {
+        state.presentation.borrow_mut().set_keep_redrawing(true);
     }
     update_presentation_frame(state, view);
     if let Some(attached) = state.presentation.borrow().attached() {
         attached
             .presenter
-            .set_drawable_size(cocoa_ui::metal_presenter::drawable_size(width, height));
+            .set_drawable_size(cocoa_ui::metal_presenter::drawable_size(
+                width.get(),
+                height.get(),
+            ));
     }
     true
 }
@@ -1448,15 +1777,14 @@ fn apply_presenter_rate(state: &SurfaceState, view: &PlatformView) {
 /// first frame — the link's next update answers it.
 fn attach(state: &Rc<SurfaceState>, view: &Retained<SurfaceView>) {
     debug_assert!(
-        matches!(
-            *state.presentation.borrow(),
-            Presentation {
-                epoch: Epoch::Detached,
-                capture: None,
-            }
-        ) && !state.park.is_held(),
+        state.presentation.borrow().can_attach(&state.park),
         "attach only ever opens on a free surface"
     );
+    let (width, height) = state
+        .geometry
+        .get()
+        .pixels
+        .expect("attach runs only after prepare_presentation resolves non-zero pixel bounds");
     let layer = view.presentation_layer();
     let weak = Rc::downgrade(state);
     let frame_view = view.clone();
@@ -1477,8 +1805,8 @@ fn attach(state: &Rc<SurfaceState>, view: &Retained<SurfaceView>) {
     let device = crate::gpu_runtime::raw_metal_device(&context);
     presenter.set_device(&device);
     presenter.set_drawable_size(cocoa_ui::metal_presenter::drawable_size(
-        state.current_width.get(),
-        state.current_height.get(),
+        width.get(),
+        height.get(),
     ));
     let vote_listener = state.window_votes.as_ref().map(|votes| {
         let state = Rc::downgrade(state);
@@ -1495,7 +1823,7 @@ fn attach(state: &Rc<SurfaceState>, view: &Retained<SurfaceView>) {
     // a first-paint participant owes the reveal: a surface mounted behind
     // hidden or zero-alpha ancestors parks until it is shown.
     let first_paint = participates_in_first_paint(view);
-    state.presentation.borrow_mut().epoch = Epoch::Attached(Attached {
+    state.presentation.borrow_mut().attach(Attached {
         presenter,
         context,
         demand: Demand::new(first_paint),
@@ -1523,16 +1851,13 @@ fn detach_if_attached(state: &SurfaceState) {
 /// the clock and replays an owed frame — `updateDisplayLinkState`.
 fn update_presentation_demand(state: &Rc<SurfaceState>, view: &Retained<SurfaceView>) {
     sync_visibility(state, view);
-    {
-        let slot = state.presentation.borrow();
-        if slot.capture.is_some() || state.park.is_held() {
-            // A capture scope or a parked wait owns the surface's work
-            // right now — the attach door and the link demand are theirs
-            // to reopen, never this call's.
-            return;
-        }
+    if state.presentation.borrow().is_externally_driven() || state.park.is_held() {
+        // A capture scope or a parked wait owns the surface's work
+        // right now — the attach door and the link demand are theirs
+        // to reopen, never this call's.
+        return;
     }
-    if matches!(state.presentation.borrow().epoch, Epoch::Detached) && can_present_now(view) {
+    if state.presentation.borrow().is_detached() && can_present_now(view) {
         initialize_gpu(state, view);
         sync_visibility(state, view);
     }
@@ -1542,14 +1867,16 @@ fn update_presentation_demand(state: &Rc<SurfaceState>, view: &Retained<SurfaceV
     // While the renderer is created or its frame is in flight the link
     // stays paused: the completion waker, not a tick, asks for the next
     // step.
-    let slot = state.presentation.borrow();
-    if let Epoch::Attached(attached) = &slot.epoch {
-        let demand = state.runtime.context().device_lost_reason().is_none()
-            && !state.pipeline.borrow().awaiting()
-            && can_render_frame(view, attached.demand.first_paint_owed.get())
-            && attached.demand.any(state.dirty.get());
-        attached.presenter.set_paused(!demand);
-    }
+    let device_healthy = state.runtime.context().device_lost_reason().is_none();
+    let pipeline_awaiting = state.pipeline.borrow().awaiting();
+    let first_paint_owed = state.presentation.borrow().first_paint_owed();
+    let can_render = can_render_frame(view, first_paint_owed);
+    state.presentation.borrow().sync_link_paused(
+        &state.park,
+        device_healthy,
+        pipeline_awaiting,
+        can_render,
+    );
 }
 
 /// Rebinds the presenter to a newly published context generation even
@@ -1587,7 +1914,7 @@ fn publication_replay(
         if let Some(state) = weak.upgrade() {
             // A capture scope open over the hold is asked for the owed
             // frame through the enclosing capture's redraw contract.
-            let replay = state.presentation.borrow().external().map(External::redraw);
+            let replay = state.presentation.borrow_mut().external_redraw();
             if let Some(redraw) = replay {
                 redraw();
             } else {
@@ -1628,9 +1955,7 @@ fn park_for_publication(state: &Rc<SurfaceState>, view: &Retained<SurfaceView>, 
         || {
             // A live link is paused — a stale delivery still arriving
             // drops its drawable in `render_drawable`.
-            if let Some(attached) = state.presentation.borrow_mut().attached_mut() {
-                attached.presenter.set_paused(true);
-            }
+            state.presentation.borrow().pause_link();
         },
         publication_replay(state, view),
         publication_unavailable(state, view),
@@ -1646,8 +1971,8 @@ enum DrawableUse {
     /// Released unwritten while the renderer is created or its frame is
     /// in flight; the frame stays owed.
     Awaiting,
-    /// Released unwritten because the produced frame carried no content
-    /// for this surface; the frame stays owed.
+    /// Released unwritten because the target failed the format contract;
+    /// the frame stays owed.
     Unwritten,
     /// A produced frame composited into it, submitted for presentation.
     Submitted,
@@ -1660,18 +1985,18 @@ fn render_drawable(
     frame: DrawableFrame,
 ) -> DrawableUse {
     let external_redraw = {
-        let slot = state.presentation.borrow();
-        if let Some(external) = &slot.capture {
+        let mut presentation = state.presentation.borrow_mut();
+        if let Some(redraw) = presentation.external_redraw() {
             // Capture-owned surfaces present nowhere themselves: the
             // delivered drawable is released unpresented and the redraw
             // goes to the enclosing capture — cloned out so the callback
             // cannot re-enter a live borrow.
-            Some(external.redraw())
+            Some(redraw)
         } else {
             // A stale delivery — the link kept a queued update across a
             // detach, a failure settle or a device-loss park: release the
             // drawable's lease silently.
-            if state.park.is_held() || matches!(slot.epoch, Epoch::Detached) {
+            if state.park.is_held() || presentation.is_detached() {
                 return DrawableUse::Released;
             }
             None
@@ -1682,11 +2007,7 @@ fn render_drawable(
         redraw();
         return DrawableUse::Released;
     }
-    let first_paint_pending = state
-        .presentation
-        .borrow()
-        .attached()
-        .is_some_and(|attached| attached.demand.first_paint_owed.get());
+    let first_paint_pending = state.presentation.borrow().first_paint_owed();
     if !can_render_frame(view, first_paint_pending) {
         owe_frame(state);
         sync_visibility(state, view);
@@ -1701,9 +2022,7 @@ fn render_drawable(
 
     // This drawable answers the work that was owed before submission.
     // A redraw arriving during its GPU work records fresh demand independently.
-    if let Some(attached) = state.presentation.borrow_mut().attached_mut() {
-        attached.demand.frame_owed.set(false);
-    }
+    state.presentation.borrow_mut().clear_frame_owed();
     let (width, height) = frame.drawable_size();
     let target_time = state.presentation_time.map(frame.target_time());
     let outcome = match render_to_metal_texture(
@@ -1713,7 +2032,7 @@ fn render_drawable(
         frame.texture(),
         width,
         height,
-        state.current_scale.get(),
+        state.geometry.get().scale,
         target_time,
         Pipelining::Continuous,
     ) {
@@ -1746,9 +2065,10 @@ fn render_drawable(
         } => (needs_redraw, imported),
     };
 
-    if let Some(attached) = state.presentation.borrow_mut().attached_mut() {
-        attached.demand.keep_redrawing.set(needs_redraw);
-    }
+    state
+        .presentation
+        .borrow_mut()
+        .set_keep_redrawing(needs_redraw);
     apply_presenter_rate(state, view.as_platform_view());
     publish_content_accessibility(state, view);
     update_presentation_demand(state, view);
@@ -1902,15 +2222,14 @@ fn settle_frame_completion(
     // A frame may only present on a free `Attached` epoch: a capture
     // scope or a parked wait already owns the redraw or the recovery,
     // so this completion owes the frame back instead of presenting.
-    let presentable = {
-        let slot = state.presentation.borrow();
-        slot.capture.is_none()
-            && !state.park.is_held()
-            && matches!(&slot.epoch, Epoch::Attached(attached)
-                if state.capture_suppression.get() == 0
-                    && can_present_now(view)
-                    && can_render_frame(view, attached.demand.first_paint_owed.get()))
+    let (eligible, first_paint_owed) = {
+        let presentation = state.presentation.borrow();
+        (
+            presentation.is_onscreen_attach_eligible(&state.park),
+            presentation.first_paint_owed(),
+        )
     };
+    let presentable = eligible && can_present_now(view) && can_render_frame(view, first_paint_owed);
     if !presentable {
         settle_copy(frozen);
         owe_and_reschedule(state, view);
@@ -1921,10 +2240,7 @@ fn settle_frame_completion(
         // A presented frame makes this generation productive —
         // the runtime's unproductive-loss detector keys on it.
         submitted_context.note_frame_presented();
-        if let Some(attached) = state.presentation.borrow_mut().attached_mut() {
-            attached.demand.first_paint_owed.set(false);
-            attached.demand.presented_once.set(true);
-        }
+        state.presentation.borrow_mut().record_presented();
         // The frame's pixels reached the screen — the copy becomes the
         // surface's frozen frame.
         if let (Some(armed), Some(copy)) = (state.armed.as_ref(), frozen) {
@@ -1971,10 +2287,7 @@ fn settle_failed(
         || {
             // A failure supersedes a park — the parked wait is replaced
             // by the failed one, cancelling the previous task.
-            if let Some(attached) = state.presentation.borrow_mut().attached_mut() {
-                attached.demand.keep_redrawing.set(false);
-                attached.presenter.set_paused(true);
-            }
+            state.presentation.borrow_mut().pause_and_stop_redrawing();
         },
         publication_replay(state, view),
         publication_unavailable(state, view),
@@ -2000,7 +2313,7 @@ fn settle_failed(
     // the retry reads the terminal `Failed` the hold now answers. It goes
     // through the surface's own redraw channel, never the hook directly:
     // the settle can run inside the capture's own submission.
-    if state.presentation.borrow().external().is_some() {
+    if state.presentation.borrow().is_externally_driven() {
         state.redraw_handle.request_redraw();
     }
 }
@@ -2008,12 +2321,12 @@ fn settle_failed(
 /// `handleRedrawRequest`: the redraw waker's main-queue body — republishes
 /// accessibility, re-measures against the last proposal, then renders.
 fn handle_redraw_request(state: &Rc<SurfaceState>, view: &Retained<SurfaceView>) {
-    state.dirty.set(true);
+    state.presentation.borrow_mut().mark_dirty();
     state.needs_a11y_refresh.set(true);
     if take_measurement_invalidation(state) {
         crate::invalidation::invalidate_layout_hierarchy(view.as_platform_view());
     }
-    let external_redraw = state.presentation.borrow().external().map(External::redraw);
+    let external_redraw = state.presentation.borrow_mut().external_redraw();
     if let Some(redraw) = external_redraw {
         redraw();
     } else {
@@ -2045,7 +2358,7 @@ fn handle_frame_completion(state: &Rc<SurfaceState>, view: &Retained<SurfaceView
         core::task::Poll::Pending | core::task::Poll::Ready(Ok(false)) => {}
         core::task::Poll::Ready(Err(error)) => settle_failed(state, view, generation, error),
         core::task::Poll::Ready(Ok(true)) => {
-            let external_redraw = state.presentation.borrow().external().map(External::redraw);
+            let external_redraw = state.presentation.borrow_mut().external_redraw();
             if let Some(redraw) = external_redraw {
                 redraw();
             } else {
@@ -2058,16 +2371,16 @@ fn handle_frame_completion(state: &Rc<SurfaceState>, view: &Retained<SurfaceView
 /// Whether the host laid this surface out with a measurement the renderer no
 /// longer gives — `takeMeasurementInvalidation`.
 fn take_measurement_invalidation(state: &SurfaceState) -> bool {
-    let Some(proposal) = state.last_proposal.get() else {
+    let Some(last) = state.measurement.get() else {
         return false;
     };
-    let measured = state.view.borrow().measure(proposal);
-    let changed = state
-        .last_resolved_size
-        .borrow()
-        .is_some_and(|last| last != measured.size);
+    let measured = state.view.borrow().measure(last.proposal);
+    let changed = last.size != measured.size;
     if changed {
-        *state.last_resolved_size.borrow_mut() = Some(measured.size);
+        state.measurement.set(Some(LastMeasurement {
+            proposal: last.proposal,
+            size: measured.size,
+        }));
     }
     changed
 }
@@ -2150,13 +2463,11 @@ fn install_input(
             }
             // The event's frame request rides the same coalescing as a redraw
             // request.
-            let external_redraw = state.presentation.borrow().external().map(External::redraw);
+            let external_redraw = state.presentation.borrow_mut().external_redraw();
             if let Some(redraw) = external_redraw {
                 redraw();
             } else {
-                if let Some(attached) = state.presentation.borrow_mut().attached_mut() {
-                    attached.demand.keep_redrawing.set(true);
-                }
+                state.presentation.borrow_mut().set_keep_redrawing(true);
                 update_presentation_demand(&state, &host);
             }
         })
@@ -2202,11 +2513,7 @@ impl Capturable {
     /// Whether one on-screen frame has landed — readiness comes only from a
     /// `PresentedFrame` receipt, never from an offscreen capture completion.
     fn presented(&self) -> bool {
-        self.state
-            .presentation
-            .borrow()
-            .attached()
-            .is_some_and(|attached| attached.demand.presented_once.get())
+        self.state.presentation.borrow().has_presented()
     }
 
     /// Whether this surface gates its window's first-paint readiness —
@@ -2224,10 +2531,7 @@ impl Capturable {
         }
         cocoa_ui::view::layout_immediately(self.view.as_platform_view());
         self.state.ready_waiters.borrow_mut().push(waker);
-        if let Some(attached) = self.state.presentation.borrow_mut().attached_mut() {
-            attached.demand.first_paint_owed.set(true);
-        }
-        owe_frame(&self.state);
+        self.state.presentation.borrow_mut().arm_first_paint();
         update_presentation_demand(&self.state, &self.view);
     }
 }
@@ -2246,82 +2550,48 @@ impl cocoa_ui::capture::CapturableSurface for Capturable {
     }
 
     fn begin_capture_suppression(&self) {
-        let count = self.state.capture_suppression.get() + 1;
-        self.state.capture_suppression.set(count);
-        if count == 1 {
+        if self.state.presentation.borrow_mut().begin_suppression() {
             set_presentation_hidden(&self.view, true);
         }
     }
 
     fn end_capture_suppression(&self) {
-        let count = self.state.capture_suppression.get();
-        if count == 0 {
-            waterui_core::contract_violation!(
-                "GpuSurface capture suppression scopes are unbalanced; the end is ignored"
-            );
-            return;
-        }
-        self.state.capture_suppression.set(count - 1);
-        if count == 1 {
-            set_presentation_hidden(&self.view, false);
+        match self.state.presentation.borrow_mut().end_suppression() {
+            EndSuppression::StillSuppressed => {}
+            EndSuppression::Show => set_presentation_hidden(&self.view, false),
+            EndSuppression::Unbalanced => {
+                waterui_core::contract_violation!(
+                    "GpuSurface capture suppression scopes are unbalanced; the end is ignored"
+                );
+            }
         }
     }
 
     fn begin_external_rendering(&self, on_redraw: Rc<dyn Fn()>) {
-        let mut slot = self.state.presentation.borrow_mut();
-        if let Some(external) = &mut slot.capture {
-            // A nested scope only deepens the existing capture — the
-            // redraw contract is the outermost scope's.
-            external.depth = external
-                .depth
-                .checked_add(1)
-                .expect("external rendering depth overflowed NonZeroU32");
+        let opened = self
+            .state
+            .presentation
+            .borrow_mut()
+            .begin_external(on_redraw);
+        if !opened {
             return;
-        }
-        // The capture owns rendering now: the link is paused and
-        // continuous demand stops — the epoch resumes exactly as left
-        // when the last scope ends, whatever a mid-scope settle landed.
-        if let Some(attached) = slot.attached_mut() {
-            attached.demand.keep_redrawing.set(false);
-            attached.presenter.set_paused(true);
         }
         // A frame the link submitted ahead was begun at a display update's
         // time; the capture's frames are begun at its own instant.
         self.state.pipeline.borrow_mut().discard_frame();
-        slot.capture = Some(External {
-            hook: on_redraw,
-            depth: NonZeroU32::MIN,
-            owes_redraw: Cell::new(false),
-        });
-        drop(slot);
         sync_visibility(&self.state, &self.view);
     }
 
     fn end_external_rendering(&self, resume: bool) {
-        {
-            let mut slot = self.state.presentation.borrow_mut();
-            if let Some(external) = &mut slot.capture {
-                if let Some(remaining) = NonZeroU32::new(external.depth.get() - 1) {
-                    external.depth = remaining;
-                    return;
-                }
-                slot.capture = None;
-            } else {
-                // The mount may be gone while a still-settling capture's
-                // registration still owes this end — teardown recorded the
-                // scopes it orphaned, so the late settle closes quietly.
-                // Nothing resumes on a dead surface, and an end beyond the
-                // recorded count is the unbalance the assert names.
-                let orphaned = self.state.orphaned_external_scopes.get();
-                if orphaned == 0 {
-                    waterui_core::contract_violation!(
-                        "GpuSurface external rendering scopes are unbalanced; the end is ignored"
-                    );
-                    return;
-                }
-                self.state.orphaned_external_scopes.set(orphaned - 1);
+        match self.state.presentation.borrow_mut().end_external() {
+            EndExternal::Nested | EndExternal::OrphanedDrained => return,
+            EndExternal::Unbalanced => {
+                waterui_core::contract_violation!(
+                    "GpuSurface external rendering scopes are unbalanced; the end is ignored"
+                );
                 return;
             }
+            EndExternal::Closed => {}
         }
         sync_visibility(&self.state, &self.view);
         if resume {
@@ -2409,7 +2679,7 @@ impl cocoa_ui::capture::CapturableSurface for Capturable {
             texture,
             width,
             height,
-            self.state.current_scale.get(),
+            self.state.geometry.get().scale,
             target_time,
             Pipelining::PerTarget,
         ) {
@@ -2436,9 +2706,7 @@ impl cocoa_ui::capture::CapturableSurface for Capturable {
                 // step's settle owes the enclosing capture the redraw
                 // that composites it — paid by the completion wake, or by
                 // another pass of the scope that takes the step first.
-                if let Some(external) = self.state.presentation.borrow().external() {
-                    external.owe_redraw();
-                }
+                self.state.presentation.borrow_mut().owe_external_redraw();
                 completion(Err(cocoa_ui::capture::CaptureError::Deferred));
                 return;
             }
@@ -2457,9 +2725,8 @@ impl cocoa_ui::capture::CapturableSurface for Capturable {
         if self
             .state
             .presentation
-            .borrow()
-            .external()
-            .is_some_and(External::take_owed_redraw)
+            .borrow_mut()
+            .take_external_owed_redraw()
         {
             self.state.redraw_handle.request_redraw();
         }
@@ -2557,7 +2824,7 @@ fn submit_external_marker(
 /// dynamic range is configured is a contract violation of the capture
 /// pipeline; the standard-range format is used.
 fn state_format(state: &SurfaceState) -> MTLPixelFormat {
-    state.presentation_format.get().unwrap_or_else(|| {
+    state.range.pixel_format().unwrap_or_else(|| {
         waterui_core::contract_violation!(
             "GpuSurface must have a configured dynamic range before external capture; \
              the standard-range format is used"
@@ -2640,22 +2907,10 @@ impl Drop for MountGuard {
     fn drop(&mut self) {
         // An open external-render scope outlives the mount: the capture's
         // registration ends it on a later settle or map part, on this same
-        // queue, after the presentation reset below has cleared the scope.
-        // Recording the orphaned depth keeps that late end quiet — and
-        // still counted, so an end nobody is owed stays a panic.
-        let open_scope = self
-            .state
-            .presentation
-            .borrow()
-            .capture
-            .as_ref()
-            .map(|external| (external.depth.get(), external.redraw()));
-        if let Some((orphaned, _)) = &open_scope {
-            self.state
-                .orphaned_external_scopes
-                .set(self.state.orphaned_external_scopes.get() + orphaned);
-        }
-        *self.state.presentation.borrow_mut() = Presentation::detached();
+        // queue. `teardown` detaches the epoch, transitions any open scope to
+        // `CaptureScope::Orphaned(depth)` so late ends drain quietly while
+        // still catching unbalanced ends, and hands back the hook to wake.
+        let open_redraw = self.state.presentation.borrow_mut().teardown();
         self.state.park.clear();
         self.state.visibility_watch.borrow_mut().take();
         self.state.visible.set(false);
@@ -2674,7 +2929,7 @@ impl Drop for MountGuard {
         // The capture holding that scope has lost content it may have
         // deferred on: this surface can never redraw again, so its
         // departure is the wake the capture's retry waits for.
-        if let Some((_, redraw)) = open_scope {
+        if let Some(redraw) = open_redraw {
             redraw();
         }
     }
@@ -2742,9 +2997,11 @@ impl SubView for SurfaceSubView {
     }
 
     fn measure(&self, proposal: ProposalSize) -> ViewDimensions {
-        self.state.last_proposal.set(Some(proposal));
         let measured = self.state.view.borrow().measure(proposal);
-        *self.state.last_resolved_size.borrow_mut() = Some(measured.size);
+        self.state.measurement.set(Some(LastMeasurement {
+            proposal,
+            size: measured.size,
+        }));
         measured
     }
 
@@ -2859,20 +3116,18 @@ fn wire_view_handlers(platform_view: &Retained<SurfaceView>, state: &Rc<SurfaceS
         let state = state.clone();
         let view = platform_view.clone();
         move || {
-            let Some(window) = cocoa_ui::view::window(view.as_platform_view()) else {
+            if cocoa_ui::view::window(view.as_platform_view()).is_none() {
                 detach_if_attached(&state);
                 sync_visibility(&state, &view);
                 complete_ready(&state);
-                if let Some(attached) = state.presentation.borrow_mut().attached_mut() {
-                    attached.demand.keep_redrawing.set(false);
-                }
                 state.visibility_watch.borrow_mut().take();
                 return;
-            };
-            if let Some(scale) = view.backing_scale() {
-                state.current_scale.set(scale);
             }
-            let _ = window;
+            if let Some(scale) = view.backing_scale() {
+                let mut geometry = state.geometry.get();
+                geometry.scale = scale;
+                state.geometry.set(geometry);
+            }
             update_presentation_frame(&state, &view);
             refresh_visibility_watch(&state, &view);
             update_presentation_demand(&state, &view);
@@ -2898,7 +3153,9 @@ fn wire_view_handlers(platform_view: &Retained<SurfaceView>, state: &Rc<SurfaceS
                     return;
                 }
                 if let Some(scale) = view.backing_scale() {
-                    state.current_scale.set(scale);
+                    let mut geometry = state.geometry.get();
+                    geometry.scale = scale;
+                    state.geometry.set(geometry);
                 }
                 initialize_gpu(&state, &view);
                 update_presentation_demand(&state, &view);
@@ -2956,8 +3213,7 @@ pub mod native_test {
     use super::{
         Capturable, DrawableFrame, DrawableUse, GpuRuntime, HostedError, MainThreadMarker,
         NativeLeaf, PresentationTime, Rc, RefCell, Retained, SurfaceState, SurfaceView,
-        build_surface_parts, defer_unwritten_external_frame, park_for_publication, render_drawable,
-        settle_failed, wgpu,
+        build_surface_parts, park_for_publication, render_drawable, settle_failed, wgpu,
     };
     use crate::apple_content::{AppleContent, AppleMount, AppleView};
     use crate::contract::RenderContext;
@@ -3212,12 +3468,6 @@ pub mod native_test {
             }
         }
 
-        /// Issues one real drawable frame through `render_drawable`
-        /// itself at the given media timestamp.
-        pub fn deliver_frame(&self, media_time: f64) -> bool {
-            self.deliver(media_time).is_some()
-        }
-
         fn deliver(&self, media_time: f64) -> Option<DrawableUse> {
             use cocoa_ui::objc2_core_foundation::CGSize;
             use cocoa_ui::objc2_quartz_core::CAMetalLayer;
@@ -3267,20 +3517,6 @@ pub mod native_test {
                 .is_some_and(|attached| attached.presenter.is_paused())
         }
 
-        /// Whether the attached epoch still owes a frame.
-        pub fn frame_owed(&self) -> bool {
-            self.state
-                .presentation
-                .borrow()
-                .attached()
-                .is_some_and(|attached| attached.demand.frame_owed.get())
-        }
-
-        /// Drives the production `defer_unwritten_external_frame`.
-        pub fn defer_external_frame(&self) {
-            defer_unwritten_external_frame(&self.state);
-        }
-
         /// The surface's own platform view, retained — for fixtures that
         /// mount this surface as a child inside another leaf (the
         /// filtered-leaf trials place it in the filtered host's hidden
@@ -3289,29 +3525,11 @@ pub mod native_test {
             cocoa_ui::view::retain_base(self.view.as_platform_view())
         }
 
-        /// Whether the surface accepted a real `PresentedFrame` receipt.
+        /// Whether the surface accepted a real `PresentedFrame` receipt,
+        /// read through `CapturableSurface::has_presented_frame`.
         pub fn frame_presented(&self) -> bool {
-            self.state
-                .presentation
-                .borrow()
-                .attached()
-                .is_some_and(|attached| attached.demand.presented_once.get())
-        }
-
-        /// The attached presenter's layer pixel format — the format every
-        /// drawable it issues is allocated in.
-        pub fn presenter_pixel_format(&self) -> Option<objc2_metal::MTLPixelFormat> {
-            self.state
-                .presentation
-                .borrow()
-                .attached()
-                .map(|attached| attached.presenter.layer().pixelFormat())
-        }
-
-        /// The surface's declared presentation format, through the real
-        /// `CapturableSurface::capture_pixel_format`.
-        pub fn capture_pixel_format(&self) -> objc2_metal::MTLPixelFormat {
-            cocoa_ui::capture::CapturableSurface::capture_pixel_format(&*self.capturable)
+            use cocoa_ui::capture::CapturableSurface;
+            self.capturable.has_presented_frame()
         }
 
         /// Registers a waiter through the real
@@ -3351,38 +3569,34 @@ pub mod native_test {
         }
 
         /// Attaches through the production door: the presentable fixture
-        /// window, then `initialize_gpu` building the real `MetalPresenter`
-        /// — the same path a layout drives on a live mount. No run-loop
-        /// turn runs after the attach, so the first frame is still owed
-        /// when this returns.
+        /// window, then a layout pass building the real `MetalPresenter`.
+        /// No run-loop turn runs after the attach, so the first frame is
+        /// still owed when this returns.
         ///
         /// # Panics
         ///
         /// When the attach door does not install the presentation epoch.
         pub fn ensure_attached(&self) {
             self.ensure_fixture_window();
-            self.initialize_gpu();
+            self.layout();
             assert!(
                 self.state.presentation.borrow().attached().is_some(),
                 "the attach door installs the Attached epoch"
             );
         }
 
-        /// Sets the view's frame and runs the layout pass that follows it,
-        /// which commits the response `initialize_gpu` computes the
-        /// drawable extent from.
+        /// Sets the view's frame and runs the layout pass that follows it.
         pub fn set_view_frame(&self, width: f64, height: f64) {
             cocoa_ui::view::set_frame(
                 self.view.as_platform_view(),
                 cocoa_ui::Rect::new(0.0, 0.0, width, height),
             );
-            cocoa_ui::view::layout_immediately(self.view.as_platform_view());
+            self.layout();
         }
 
-        /// Drives the production `initialize_gpu` — the geometry and
-        /// deferred-allocation door a layout or backing change runs.
-        pub fn initialize_gpu(&self) {
-            super::initialize_gpu(&self.state, &self.view);
+        /// Runs a real platform layout pass on the mounted surface view.
+        pub fn layout(&self) {
+            cocoa_ui::view::layout_immediately(self.view.as_platform_view());
         }
 
         /// The context generation the runtime currently publishes — the
@@ -3469,14 +3683,7 @@ pub mod native_test {
             cocoa_ui::view::bounds(self.view.as_platform_view()).size
         }
 
-        /// Where the surface draws — its committed response — what
-        /// `initialize_gpu` sizes the drawable from.
-        pub fn content_rect(&self) -> cocoa_ui::geometry::Rect {
-            self.view.content_rect()
-        }
-
-        /// The view's backing scale — the factor `initialize_gpu`
-        /// converts bounds with.
+        /// The view's backing scale — the factor layout converts bounds with.
         pub fn backing_scale(&self) -> Option<f64> {
             self.view.backing_scale()
         }
@@ -3520,9 +3727,19 @@ pub mod native_test {
             }
         }
 
-        /// One external-capture frame — see
-        /// [`render_capture_frame`](Self::render_capture_frame).
-        fn render_capture_once(
+        /// Performs a single external-capture pass without retrying
+        /// deferrals, returning the capture completion's raw outcome.
+        ///
+        /// # Errors
+        ///
+        /// [`cocoa_ui::capture::CaptureError`] when the capture defers,
+        /// fails, or encounters a lost context.
+        ///
+        /// # Panics
+        ///
+        /// When the surface refuses the render target or the completion
+        /// never lands.
+        pub fn render_capture_once(
             &self,
             width: u32,
             height: u32,
@@ -3639,6 +3856,146 @@ pub mod native_test {
             let size = attached.presenter.layer().drawableSize();
             Some((size.width.max(0.0) as u32, size.height.max(0.0) as u32))
         }
+    }
+}
+
+#[cfg(test)]
+mod presentation_state_tests {
+    use alloc::rc::Rc;
+    use core::cell::Cell;
+
+    use cocoa_ui::dynamic_range::DynamicRange;
+    use objc2_metal::MTLPixelFormat;
+
+    use super::{ConfiguredRange, Demand, EndExternal, EndSuppression, Presentation};
+
+    #[test]
+    fn configured_range_latches_renderer_and_derives_format() {
+        // Explicit SDR stays SDR even if HDR is requested.
+        let sdr = ConfiguredRange::resolve(None, Some(DynamicRange::Standard), DynamicRange::High);
+        assert_eq!(sdr, ConfiguredRange::Standard);
+        assert_eq!(sdr.presentation(), DynamicRange::Standard);
+        assert_eq!(sdr.pixel_format(), MTLPixelFormat::BGRA8Unorm_sRGB);
+
+        // Inherited SDR latches SDR renderer; moving to an HDR display stays SDR.
+        let standard = ConfiguredRange::resolve(None, None, DynamicRange::Standard);
+        assert_eq!(standard, ConfiguredRange::Standard);
+        assert_eq!(
+            ConfiguredRange::resolve(Some(standard), None, DynamicRange::High),
+            ConfiguredRange::Standard
+        );
+
+        // Inherited HDR latches HDR renderer (RGBA16Float); moving to an SDR
+        // display lowers presentation to SDR while keeping RGBA16Float, and
+        // moving back to HDR restores HDR presentation.
+        let high = ConfiguredRange::resolve(None, None, DynamicRange::High);
+        assert_eq!(
+            high,
+            ConfiguredRange::High {
+                presentation: DynamicRange::High,
+            }
+        );
+        assert_eq!(high.pixel_format(), MTLPixelFormat::RGBA16Float);
+
+        let moved_to_sdr = ConfiguredRange::resolve(Some(high), None, DynamicRange::Standard);
+        assert_eq!(
+            moved_to_sdr,
+            ConfiguredRange::High {
+                presentation: DynamicRange::Standard,
+            }
+        );
+        assert_eq!(moved_to_sdr.presentation(), DynamicRange::Standard);
+        assert_eq!(moved_to_sdr.pixel_format(), MTLPixelFormat::RGBA16Float);
+
+        let back_to_hdr = ConfiguredRange::resolve(Some(moved_to_sdr), None, DynamicRange::High);
+        assert_eq!(back_to_hdr, high);
+    }
+
+    #[test]
+    fn demand_first_paint_transitions_monotonically_to_presented() {
+        let mut demand = Demand::new(false);
+        assert!(demand.has_work(false), "fresh epoch owes its first frame");
+        assert!(!demand.first_paint_owed());
+        assert!(!demand.has_presented());
+
+        demand.frame_owed = false;
+        assert!(!demand.has_work(false));
+        assert!(demand.has_work(true), "dirty flag drives link demand");
+
+        demand.arm_first_paint();
+        assert!(demand.first_paint_owed());
+        assert!(demand.has_work(false));
+
+        demand.record_presented();
+        assert!(demand.has_presented());
+        assert!(!demand.first_paint_owed());
+
+        // Once presented, arming first paint cannot un-present or re-arm reveal.
+        demand.arm_first_paint();
+        assert!(demand.has_presented());
+        assert!(!demand.first_paint_owed());
+    }
+
+    #[test]
+    fn external_capture_nesting_teardown_and_orphaned_draining() {
+        let mut presentation = Presentation::detached();
+        let wakes = Rc::new(Cell::new(0_u32));
+        let hook = Rc::new({
+            let wakes = Rc::clone(&wakes);
+            move || wakes.set(wakes.get() + 1)
+        });
+
+        assert_eq!(presentation.end_external(), EndExternal::Unbalanced);
+        assert!(presentation.begin_external(hook.clone()));
+        assert!(!presentation.begin_external(hook));
+        assert!(presentation.is_externally_driven());
+
+        presentation.owe_external_redraw();
+        assert!(presentation.take_external_owed_redraw());
+        assert!(!presentation.take_external_owed_redraw());
+
+        presentation.owe_external_redraw();
+        let redraw = presentation
+            .external_redraw()
+            .expect("active scope supplies its redraw hook");
+        assert!(
+            !presentation.take_external_owed_redraw(),
+            "taking the redraw hook pays any owed redraw"
+        );
+        redraw();
+        assert_eq!(wakes.get(), 1);
+
+        // Teardown turns the 2 nested scopes into Orphaned(2) and returns the wake hook once.
+        let teardown_hook = presentation
+            .teardown()
+            .expect("teardown returns the open capture's hook");
+        assert!(!presentation.is_externally_driven());
+        teardown_hook();
+        assert_eq!(wakes.get(), 2);
+
+        assert_eq!(presentation.end_external(), EndExternal::OrphanedDrained);
+        assert_eq!(presentation.end_external(), EndExternal::OrphanedDrained);
+        assert_eq!(presentation.end_external(), EndExternal::Unbalanced);
+    }
+
+    #[test]
+    fn suppression_scopes_balance_and_dirty_survives_detach() {
+        let mut presentation = Presentation::detached();
+        assert_eq!(presentation.end_suppression(), EndSuppression::Unbalanced);
+        assert!(presentation.begin_suppression());
+        assert!(!presentation.begin_suppression());
+        assert_eq!(
+            presentation.end_suppression(),
+            EndSuppression::StillSuppressed
+        );
+        assert_eq!(presentation.end_suppression(), EndSuppression::Show);
+        assert_eq!(presentation.end_suppression(), EndSuppression::Unbalanced);
+
+        presentation.mark_dirty();
+        presentation.detach();
+        assert!(presentation.is_dirty(), "dirty survives detach");
+        let _ = presentation.teardown();
+        assert!(!presentation.is_dirty(), "teardown clears dirty");
     }
 }
 

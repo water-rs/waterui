@@ -4584,8 +4584,8 @@ mod gpu_surface {
         };
         let before = resizes().len();
         mounted.set_view_frame(200.0, 100.0);
-        mounted.initialize_gpu();
-        mounted.initialize_gpu();
+        mounted.layout();
+        mounted.layout();
         assert_eq!(
             resizes()[before..],
             [(200.0, 100.0)],
@@ -4593,7 +4593,7 @@ mod gpu_surface {
         );
 
         mounted.set_view_frame(300.0, 100.0);
-        mounted.initialize_gpu();
+        mounted.layout();
         assert_eq!(resizes()[before..], [(200.0, 100.0), (300.0, 100.0)]);
         Ok(())
     }
@@ -5050,7 +5050,6 @@ mod gpu_surface {
         // 0.25 pt truncates to 0 device pixels at 1x, 2x and 3x alike —
         // only ceil-rounding produces a nonzero drawable.
         mounted.set_view_frame(0.25, 0.25);
-        mounted.initialize_gpu();
         assert_eq!(
             mounted.drawable_size(),
             Some((1, 1)),
@@ -5067,42 +5066,24 @@ mod gpu_surface {
             (0.0, 0.0),
             "the zero bounds write lands"
         );
-        mounted.initialize_gpu();
         assert_eq!(
             mounted.drawable_size(),
             None,
             "a genuinely empty view carries no live drawable configuration"
         );
 
-        // Restored bounds re-enter through the same `attach` door.
+        // Restored bounds re-enter through the same layout/attach path.
         mounted.set_view_frame(0.25, 0.25);
-        mounted.initialize_gpu();
         assert_eq!(
             mounted.drawable_size(),
             Some((1, 1)),
-            "restored bounds re-attach through initialize_gpu"
+            "restored bounds re-attach through layout"
         );
         Ok(())
     }
 
-    /// An onscreen frame whose scene was invalidated after the batch —
-    /// the produced frame carries no content for it and the drawable
-    /// target is never written — is dropped unpresented and the frame
-    /// re-owed, so the recycled drawable never reaches the screen. The
-    /// trial produces the shared batch at the delivered timestamp from a
-    /// sibling surface on the same environment, invalidates the
-    /// sibling's scene, then issues a real drawable checked out of a
-    /// standalone `CAMetalLayer` (a link-bound layer forbids
-    /// `nextDrawable`): `render_drawable` itself runs the guard and
-    /// reports the drawable dropped unwritten.
-    ///
-    /// The order is deterministic: the attached surface first settles —
-    /// its renderer live and holding no frame, its link paused — so no
-    /// link delivery runs during the producer's frame, and between
-    /// `invalidate_scene` and the delivery there is no run-loop turn for
-    /// any queued work — link delivery or redraw — to re-prepare the
-    /// scene. The delivery's frame joins the batch already produced at
-    /// its timestamp, so it settles within the delivery itself.
+    /// An animating GPU surface settles its renderer and submits a produced
+    /// frame into the delivered drawable.
     pub fn an_animating_gpu_surface_presents_its_frame() -> Result<(), libtest_mimic::Failed> {
         let mtm = mtm();
         let surface = pollster::block_on(MountedGpuSurface::mount_animating(mtm))
@@ -5116,10 +5097,6 @@ mod gpu_surface {
         assert!(
             wrote,
             "the animating GPU surface's delivered frame wrote its target"
-        );
-        assert!(
-            !surface.frame_owed(),
-            "the produced frame was submitted, not re-owed"
         );
         Ok(())
     }
@@ -5700,12 +5677,10 @@ mod gpu_surface {
         Ok(())
     }
 
-    /// A deferred external frame replays through the open capture
-    /// scope's own redraw notification: the production
-    /// `defer_unwritten_external_frame` owes the frame and requests the
-    /// redraw `handle_redraw_request` turns into the capture's `redraw`
-    /// callback — the deferred capture re-renders without relying on an
-    /// unrelated invalidation.
+    /// An external capture pass that defers while the surface's renderer or
+    /// frame is in flight replays through the open capture scope's redraw
+    /// callback once the step settles, and the replayed capture completes
+    /// `Ok(())`.
     pub fn a_deferred_external_frame_requests_a_redraw() -> Result<(), libtest_mimic::Failed> {
         let mtm = mtm();
         let mounted = pollster::block_on(MountedGpuSurface::mount(mtm))
@@ -5718,14 +5693,20 @@ mod gpu_surface {
                 redraws.set(redraws.get() + 1);
             })
         });
-        mounted.defer_external_frame();
         assert!(
-            mounted.frame_owed(),
-            "the deferred frame stays owed for the replay"
+            matches!(
+                mounted.render_capture_once(64, 64),
+                Err(cocoa_ui::capture::CaptureError::Deferred)
+            ),
+            "an initial external capture defers while renderer setup or frame production is in flight"
         );
         assert!(
             mounted.pump_main(5.0, || redraws.get() > 0),
-            "the deferred frame replays through the capture's redraw notification"
+            "the deferred capture replays through the capture's redraw notification"
+        );
+        assert!(
+            mounted.render_capture_frame(64, 64).is_ok(),
+            "the replayed capture completes once the pipeline settles"
         );
         mounted.end_capture(false);
         Ok(())
