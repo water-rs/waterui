@@ -137,6 +137,12 @@ impl Complexity {
         }
     }
 
+    /// Whether the path has zero curve verbs and its element count fits the
+    /// streaming analytic polyline bound (`2..=max_elements`).
+    pub const fn straight_polyline_candidate(self, max_elements: usize) -> bool {
+        matches!(self.elements, Some((elements, 0)) if elements >= 2 && elements <= max_elements)
+    }
+
     #[expect(
         clippy::cast_precision_loss,
         reason = "a conservative workload estimate, not a buffer size"

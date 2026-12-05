@@ -323,3 +323,156 @@ fn retained_polyline_replay_under_clip_matches_fresh_render()
     Ok(())
 }
 }
+
+fn waveform_polyline(count: usize, x0: f64, width: f64, cy: f64, amp: f64) -> BezPath {
+    let mut path = BezPath::with_capacity(count);
+    let step = width / f64::from(u32::try_from(count - 1).expect("count fits u32"));
+    for i in 0..count {
+        let fi = f64::from(u32::try_from(i).expect("index fits u32"));
+        let x = fi.mul_add(step, x0);
+        let t = fi * 0.01;
+        let wave = 0.2_f64.mul_add(
+            (17.3 * t).sin(),
+            0.3_f64.mul_add((3.1 * t).cos(), 0.5 * t.sin()),
+        );
+        let y = amp.mul_add(-wave, cy);
+        if i == 0 {
+            path.move_to((x, y));
+        } else {
+            path.line_to((x, y));
+        }
+    }
+    path
+}
+
+split_test! {
+fn streaming_long_polylines_match_general_path_route()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Some(engine) = wait!(engine())? else {
+        return Ok(());
+    };
+    let draw = |general: bool| {
+        move |c: &mut cherenkov::Recorder| {
+            let wrap = |p: BezPath| if general { as_general_path(&p) } else { p };
+            // 512-vertex chart-density open polyline with gentle fused miters,
+            // sharp retracted miters, and bisector-split acute turns.
+            c.stroke(
+                wrap(waveform_polyline(512, 10.0, 236.0, 48.0, 32.0)),
+                Stroke::new(2.5)
+                    .with_caps(Cap::Butt)
+                    .with_join(Join::Miter)
+                    .with_miter_limit(4.0),
+                OPAQUE_CORAL,
+            );
+            // 36-vertex open polyline with round caps and round joins.
+            c.stroke(
+                wrap(waveform_polyline(36, 14.0, 228.0, 114.0, 22.0)),
+                Stroke::new(5.0).with_caps(Cap::Round).with_join(Join::Round),
+                OPAQUE_TEAL,
+            );
+            // 32-vertex closed scalloped loop with bevel joins (including
+            // duplicate consecutive vertex to exercise degenerate skipping).
+            let mut closed = BezPath::new();
+            for i in 0u32..32 {
+                let a = std::f64::consts::TAU * f64::from(i) / 32.0;
+                let r: f64 = if i % 2 == 0 { 32.0 } else { 20.0 };
+                let p = Point::new(r.mul_add(a.cos(), 56.0), r.mul_add(a.sin(), 188.0));
+                if i == 0 {
+                    closed.move_to(p);
+                } else {
+                    closed.line_to(p);
+                    if i == 7 {
+                        closed.line_to(p);
+                    }
+                }
+            }
+            closed.close_path();
+            c.stroke(
+                wrap(closed),
+                Stroke::new(3.5).with_join(Join::Bevel),
+                OPAQUE_CORAL,
+            );
+            // Translucent 24-vertex long polyline (must fall back to general
+            // coverage route for single-pass union coverage).
+            c.stroke(
+                wrap(waveform_polyline(24, 116.0, 120.0, 174.0, 20.0)),
+                Stroke::new(5.0).with_caps(Cap::Square).with_join(Join::Miter),
+                TRANSLUCENT_GOLD,
+            );
+            // Non-isotropic sheared 20-vertex long polyline (must fall back).
+            c.transform(
+                Fixed(Affine::new([1.3, 0.25, 0.0, 0.65, 118.0, 212.0])),
+                |c| {
+                    c.stroke(
+                        wrap(waveform_polyline(20, 0.0, 88.0, 0.0, 14.0)),
+                        Stroke::new(3.5).with_caps(Cap::Butt).with_join(Join::Miter),
+                        OPAQUE_TEAL,
+                    );
+                },
+            );
+        }
+    };
+    let actual = wait!(render(&engine, (256, 256), draw(false)))?;
+    let expected = wait!(render(&engine, (256, 256), draw(true)))?;
+    assert_images_match(&image(&actual), &image(&expected));
+    // Also verify a 2,000-vertex waveform at chart resolution matches the
+    // general path route cleanly.
+    let chart_wave = |general: bool| {
+        move |c: &mut cherenkov::Recorder| {
+            let p = waveform_polyline(2000, 20.0, 920.0, 64.0, 48.0);
+            c.stroke(
+                if general { as_general_path(&p) } else { p },
+                Stroke::new(2.5)
+                    .with_caps(Cap::Butt)
+                    .with_join(Join::Miter)
+                    .with_miter_limit(4.0),
+                OPAQUE_CORAL,
+            );
+        }
+    };
+    let actual_2k = wait!(render(&engine, (960, 128), chart_wave(false)))?;
+    let expected_2k = wait!(render(&engine, (960, 128), chart_wave(true)))?;
+    assert_images_match(&image(&actual_2k), &image(&expected_2k));
+    Ok(())
+}
+}
+
+split_test! {
+fn retained_long_polyline_replay_under_clip_matches_fresh_render()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Some(engine) = wait!(engine())? else {
+        return Ok(());
+    };
+    let surface = wait!(engine.surface(Offscreen::new((160, 160), OffscreenFormat::LinearF16), || {}))?;
+    surface.clear_color(CLEAR);
+    let layer = surface.layer();
+    let wave = waveform_polyline(256, 12.0, 136.0, 80.0, 48.0);
+    surface.update(|tx| {
+        tx[surface.root()].push(&layer);
+        tx[&layer].content(surface.record(|c| {
+            c.stroke(
+                wave.clone(),
+                Stroke::new(3.0).with_caps(Cap::Butt).with_join(Join::Miter),
+                OPAQUE_CORAL,
+            );
+        }));
+    });
+    wait!(engine.render(cherenkov::FrameTime::now()))?;
+    surface.update(|tx| {
+        tx[&layer].clip(Rect::new(28.0, 32.0, 132.0, 128.0));
+    });
+    wait!(engine.render(cherenkov::FrameTime::now()))?;
+    let replayed = wait!(surface.readback())?;
+    let fresh = wait!(render(&engine, (160, 160), |c| {
+        c.clip(Rect::new(28.0, 32.0, 132.0, 128.0), |c| {
+            c.stroke(
+                wave,
+                Stroke::new(3.0).with_caps(Cap::Butt).with_join(Join::Miter),
+                OPAQUE_CORAL,
+            );
+        });
+    }))?;
+    assert_images_match(&image(&replayed), &image(&fresh));
+    Ok(())
+}
+}
