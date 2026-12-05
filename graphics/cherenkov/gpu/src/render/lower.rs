@@ -5822,8 +5822,7 @@ impl<'a> Lowering<'a> {
                     }
                     content.last_transform = Some(self.transform);
                 }
-                self.layer_volatile =
-                    content.replace_streak >= 3 || content.transform_streak >= 3;
+                self.layer_volatile = content.replace_streak >= 3 || content.transform_streak >= 3;
             }
             content.storage.retain_gpu_paths(ops);
             content.storage.compact(emissions);
