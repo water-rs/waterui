@@ -623,6 +623,10 @@ impl Registry {
 
     /// Sets each filter's and backdrop chain's wakes to the surfaces whose
     /// last frames ran it; an entry no frame ran wakes nothing.
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.backdrops.is_empty()
+    }
+
     pub(super) fn set_surfaces(
         &self,
         uses: &FxHashMap<u64, Vec<CompletionWaker>>,

@@ -54,11 +54,18 @@ impl Boundary {
 }
 
 pub const fn leaves(count: usize) -> usize {
-    count.div_ceil(BLOCK).next_power_of_two()
+    if count <= BLOCK * 2 {
+        0
+    } else {
+        count.div_ceil(BLOCK).next_power_of_two()
+    }
 }
 
 /// The interval tree and boundary payload share the owner's u64 allocation.
 pub fn tree(words: &mut [Word], boundaries: &[Boundary]) {
+    if words.is_empty() {
+        return;
+    }
     let leaves = words.len() / 2;
     words.fill(i64::MIN.cast_unsigned());
     for (i, block) in boundaries.chunks(BLOCK).enumerate() {
@@ -77,6 +84,7 @@ pub fn tree(words: &mut [Word], boundaries: &[Boundary]) {
     }
 }
 
+#[inline]
 pub fn visit(
     boundaries: &[Boundary],
     tree: &[Word],
@@ -84,7 +92,44 @@ pub fn visit(
     bottom: i64,
     mut emit: impl FnMut(Boundary),
 ) {
-    if boundaries.is_empty() || boundaries[0].top() >= bottom || tree[1].cast_signed() <= top {
+    if boundaries.is_empty() || boundaries[0].top() >= bottom {
+        return;
+    }
+    if boundaries.len() <= BLOCK * 2 {
+        for b in boundaries {
+            if b.top() >= bottom {
+                break;
+            }
+            if b.bottom > top {
+                emit(*b);
+            }
+        }
+        return;
+    }
+    if tree[1].cast_signed() <= top {
+        return;
+    }
+    if boundaries.len() <= BLOCK * 8 {
+        let leaves = tree.len() / 2;
+        let num_blocks = boundaries.len().div_ceil(BLOCK);
+        for blk in 0..num_blocks {
+            let start = blk * BLOCK;
+            if boundaries[start].top() >= bottom {
+                break;
+            }
+            if tree[leaves + blk].cast_signed() <= top {
+                continue;
+            }
+            let end = (start + BLOCK).min(boundaries.len());
+            for b in &boundaries[start..end] {
+                if b.top() >= bottom {
+                    return;
+                }
+                if b.bottom > top {
+                    emit(*b);
+                }
+            }
+        }
         return;
     }
     let end = if boundaries[boundaries.len() - 1].top() < bottom {
@@ -130,12 +175,14 @@ fn visit_node(
 /// Maximum vertical intervals a translated 16-row band can intersect.
 pub fn vertical_capacity(boundaries: &[Boundary], ends: &mut Vec<i64>) -> (usize, usize) {
     ends.clear();
-    ends.extend(
-        boundaries
-            .iter()
-            .filter(|b| b.slope == 0.0)
-            .map(|b| b.bottom),
-    );
+    for b in boundaries {
+        if b.slope == 0.0 {
+            ends.push(b.bottom);
+        }
+    }
+    if ends.is_empty() {
+        return (0, 0);
+    }
     ends.sort_unstable();
     let (mut started, mut ended, mut peak) = (0, 0, 0);
     for b in boundaries.iter().filter(|b| b.slope == 0.0) {

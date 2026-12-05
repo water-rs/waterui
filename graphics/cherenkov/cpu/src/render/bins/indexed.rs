@@ -1,6 +1,6 @@
 //! Whole-frame bins for desktop and mobile rasterization.
 
-use super::item_rows;
+use super::{item_cols, item_rows};
 use crate::render::lower::Item;
 use crate::render::raster::BAND_H;
 use std::ops::Range;
@@ -18,6 +18,17 @@ fn rows_bands((y0, y1): (usize, usize), bands: usize) -> Range<usize> {
     (y0 / BAND_H).min(bands)..y1.div_ceil(BAND_H).min(bands)
 }
 
+const BAND_DIRECT_F16: u8 = 1 << 0;
+const BAND_GLYPH_ONLY: u8 = 1 << 1;
+const BAND_HAS_LONG_POLY: u8 = 1 << 2;
+
+/// True iff `color` is finite and comfortably within `f16` normal range with
+/// unit-interval alpha, so direct `f16` blending matches `f32` band shading.
+#[inline]
+fn f16_safe_color(color: [f32; 4]) -> bool {
+    color.iter().all(|v| v.is_finite() && v.abs() <= 64.0) && color[3] >= 0.0 && color[3] <= 1.0
+}
+
 /// Per-band item bins, rebuilt in renderer-owned reusable storage.
 #[derive(Default)]
 pub struct FrameIndex {
@@ -31,6 +42,14 @@ pub struct FrameIndex {
     /// counting writes it up, the scatter reads it back down to zero,
     /// so it never needs a clearing pass.
     counts: Vec<usize>,
+    /// Conservative horizontal `[x0, x1)` active pixel extent per band.
+    band_x: Vec<(u16, u16)>,
+    /// Per-band capability/complexity flags (`BAND_DIRECT_F16`, `BAND_GLYPH_ONLY`,
+    /// `BAND_HAS_LONG_POLY`).
+    band_flags: Vec<u8>,
+    /// Coarse work estimate across all bands, used to size parallel task count
+    /// and batch claims so light frames avoid excessive thread synchronization.
+    frame_work: usize,
     verticals: Option<[usize; 2]>,
 }
 
@@ -40,10 +59,15 @@ impl FrameIndex {
         self.verticals.map(|counts| counts[usize::from(windowed)])
     }
 
-    /// Rebuilds the bins for `items` over the band grid of an `h`-row
+    /// Rebuilds the bins for `items` over the band grid of a `w × h`
     /// surface. Called once per `render_bands*` before the parallel
     /// band pass reads the tables.
-    pub fn rebuild(&mut self, items: &[Item], h: usize) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::too_many_lines,
+        reason = "surface widths fit u16 (MAX_SURFACE <= 16384); single pass counts, classifies and scatters"
+    )]
+    pub fn rebuild(&mut self, items: &[Item], w: usize, h: usize) {
         let bands = h.div_ceil(BAND_H);
         self.bands = bands;
         debug_assert!(self.counts.iter().all(|&c| c == 0));
@@ -51,11 +75,82 @@ impl FrameIndex {
         // the active prefix and all-zero on entry (the tail stayed
         // zero from the last scatter).
         self.counts.resize(self.counts.len().max(bands), 0);
+        self.band_x.resize(bands, (u16::MAX, 0));
+        self.band_x[..bands].fill((u16::MAX, 0));
+        self.band_flags
+            .resize(bands, BAND_DIRECT_F16 | BAND_GLYPH_ONLY);
+        self.band_flags[..bands].fill(BAND_DIRECT_F16 | BAND_GLYPH_ONLY);
         self.verticals = None;
-        // One item walk: per-band counts and vertical scratch bounds.
+        // One item walk: per-band counts, horizontal bounds, flags, and vertical scratch bounds.
         for item in items {
-            for b in rows_bands(item_rows(item, h), bands) {
-                self.counts[b] += 1;
+            let range = rows_bands(item_rows(item, h), bands);
+            if !range.is_empty() {
+                let (cx0, cx1) = item_cols(item, w);
+                let (x0, x1) = (
+                    cx0.min(u16::MAX as usize) as u16,
+                    cx1.min(u16::MAX as usize) as u16,
+                );
+                let (direct_f16, solid_glyph, long_poly) = match item {
+                    Item::Glyph {
+                        paint: crate::render::paint::PaintData::Solid(c),
+                        clip,
+                        ..
+                    } if matches!(
+                        clip.as_deref(),
+                        None | Some(crate::render::lower::ClipMask::Rect(_))
+                    ) && f16_safe_color(*c) =>
+                    {
+                        (true, true, false)
+                    }
+                    Item::Rect {
+                        paint: crate::render::paint::PaintData::Solid(c),
+                        clip,
+                        ..
+                    }
+                    | Item::Draw {
+                        paint: crate::render::paint::PaintData::Solid(c),
+                        clip,
+                        ..
+                    } if matches!(
+                        clip.as_deref(),
+                        None | Some(crate::render::lower::ClipMask::Rect(_))
+                    ) && f16_safe_color(*c) =>
+                    {
+                        (true, false, false)
+                    }
+                    Item::Ellipse { color, clip, .. }
+                    | Item::Capsule { color, clip, .. }
+                    | Item::ConvexPoly { color, clip, .. }
+                    | Item::Polyline { color, clip, .. }
+                        if matches!(
+                            clip.as_deref(),
+                            None | Some(crate::render::lower::ClipMask::Rect(_))
+                        ) && f16_safe_color(*color) =>
+                    {
+                        (true, false, false)
+                    }
+                    Item::LongPolyline { color, clip, .. }
+                        if matches!(
+                            clip.as_deref(),
+                            None | Some(crate::render::lower::ClipMask::Rect(_))
+                        ) && f16_safe_color(*color) =>
+                    {
+                        (true, false, true)
+                    }
+                    _ => (false, false, false),
+                };
+                let clear_mask = (u8::from(!direct_f16) * BAND_DIRECT_F16)
+                    | (u8::from(!solid_glyph) * BAND_GLYPH_ONLY);
+                let set_mask = u8::from(long_poly) * BAND_HAS_LONG_POLY;
+                for b in range {
+                    self.counts[b] += 1;
+                    self.band_flags[b] = (self.band_flags[b] & !clear_mask) | set_mask;
+                    if x0 < x1 {
+                        let bx = &mut self.band_x[b];
+                        bx.0 = bx.0.min(x0);
+                        bx.1 = bx.1.max(x1);
+                    }
+                }
             }
             if let Item::Draw { edges, .. } = item {
                 let verticals = self.verticals.get_or_insert([0; 2]);
@@ -68,10 +163,22 @@ impl FrameIndex {
         self.item_off.resize(bands + 1, 0);
         self.item_off[0] = 0;
         let mut total = 0;
+        let mut work = 0usize;
         for (b, &c) in self.counts[..bands].iter().enumerate() {
             total += c;
             self.item_off[b + 1] = total;
+            let flags = self.band_flags[b];
+            work += if c == 0 {
+                1
+            } else if (flags & BAND_GLYPH_ONLY) != 0 {
+                1 + c / 16
+            } else if (flags & BAND_DIRECT_F16) != 0 {
+                3 + c + usize::from((flags & BAND_HAS_LONG_POLY) != 0) * 4
+            } else {
+                16 + c * 4
+            };
         }
+        self.frame_work = work;
         self.item_pool.resize(total, 0);
         // Scatter at `item_off[b+1] − counts[b]` — the band's end minus
         // its remaining count — filling each slice forward from its
@@ -83,6 +190,32 @@ impl FrameIndex {
                 self.counts[b] -= 1;
             }
         }
+    }
+
+    /// Coarse frame-wide shading work estimate across all bands.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the streaming strategy returns None for the same interface"
+    )]
+    pub const fn frame_work(&self) -> Option<usize> {
+        Some(self.frame_work)
+    }
+
+    /// Conservative active horizontal pixel range `[x0, x1)` for band `b`.
+    /// Returns `(0, 0)` when no item writes pixels in band `b`.
+    pub fn band_x_bounds(&self, b: usize, w: usize) -> (usize, usize) {
+        let (x0, x1) = self.band_x[b];
+        if x0 >= x1 {
+            (0, 0)
+        } else {
+            (usize::from(x0).min(w), usize::from(x1).min(w))
+        }
+    }
+
+    /// True iff every item touching band `b` can shade directly into linear `f16`
+    /// storage without an intermediate `f32` band buffer or `store_f16` pass.
+    pub fn band_is_direct_f16(&self, b: usize) -> bool {
+        (self.band_flags[b] & BAND_DIRECT_F16) != 0 && self.item_off[b] < self.item_off[b + 1]
     }
 
     /// The original item indices to run for band `b`: every structural
@@ -114,6 +247,10 @@ impl FrameIndex {
         out.truncate(start + tail);
     }
 
+    pub fn band_is_empty(&self, b: usize, _items: &[Item]) -> bool {
+        self.item_off[b] == self.item_off[b + 1]
+    }
+
     pub fn items<'a>(&'a self, b: usize, _items: &'a [Item]) -> Selection<'a> {
         self.band(b).iter().copied()
     }
@@ -133,6 +270,8 @@ impl FrameIndex {
 
     pub const fn heap_bytes(&self) -> u64 {
         ((self.item_off.capacity() + self.item_pool.capacity() + self.counts.capacity())
-            * size_of::<usize>()) as u64
+            * size_of::<usize>()
+            + self.band_x.capacity() * size_of::<(u16, u16)>()
+            + self.band_flags.capacity()) as u64
     }
 }

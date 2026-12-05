@@ -35,7 +35,7 @@ use cherenkov::{OffscreenFormat, RenderError};
 #[cfg(feature = "shaders")]
 use cherenkov_shader::lanes::{Host, ImageOp, LANES, Lanes, Mask};
 use cherenkov_simd::math::{exp4, ln4};
-use fearless_simd::{Select, Simd, SimdBase, SimdInterleaved, f32x4};
+use fearless_simd::{Select, Simd, SimdBase, SimdFloat, SimdInterleaved, f32x4};
 use filtrate_core::space::{
     P3_TO_SRGB, SRGB_ENCODED_BREAK, SRGB_GAMMA, SRGB_INVERSE_GAMMA, SRGB_LINEAR_BREAK, SRGB_OFFSET,
     SRGB_SCALE, SRGB_SLOPE, SRGB_TO_P3,
@@ -57,27 +57,20 @@ pub const SAMPLE_MARGIN: usize = 1;
 /// stack-resident buffer.
 const SPAN_CHUNK: usize = 64;
 
-/// One job's reusable raster and filter buffers.
+/// One worker's reusable raster and filter buffers.
 ///
-/// Created once per raster task, at most one task per worker, for the
-/// duration of a pass. Each task dynamically claims whole bands;
-/// buffers are single-owner, never locked, and nothing is retained after the
-/// pass.
-///
-/// The transient pixel bound is `workers × (band + Σ filter windows at the
-/// deepest nesting)`, where each filter window is `w × (bh + 2·apron)`.
-pub struct Scratch<'a> {
-    /// Sparse compiler storage, reused across bands.
+/// Retained across frames on the renderer (at most one per worker) so workers
+/// reuse their L2-hot band buffer and coverage compiler without per-frame
+/// `mmap`/`munmap` and TLB shootdowns. Excess filter/capture buffers and
+/// query-scratch charges are released at the end of every pass.
+pub struct Scratch {
+    /// Sparse compiler storage, reused across bands and frames.
     coverage: Compiler,
     /// Isolation-stack colour buffers currently in use.
     stack: Vec<Plane>,
     buffers: Buffers,
     /// This band's captured backdrops, by group id.
     captures: Captures,
-    /// The frame's transient-memory meter; charged query scratch is
-    /// released when this scratch is dropped — mid-call on a recycled
-    /// worker or at the call's end.
-    meter: Option<&'a FrameMeter>,
 }
 
 struct Buffers {
@@ -96,6 +89,10 @@ struct Buffers {
     sel_charge: Vec<usize>,
     /// `sel_items`'s own allocation, charged at capacity.
     sel_items_charge: usize,
+    /// Reusable per-worker scratch for [`Band::long_polyline`].
+    poly_raw: [Vec<(f32, f32)>; 4],
+    /// Reusable zeroed per-column coverage accumulator for [`Band::long_polyline`].
+    poly_cov: Vec<f32>,
 }
 
 struct BandScratch<'a> {
@@ -547,15 +544,11 @@ impl Meter {
     }
 }
 
-impl<'a> Scratch<'a> {
+impl Scratch {
     /// An empty working set; buffers grow to band size on first use.
-    pub fn new(meter: Option<&'a FrameMeter>, width: usize, edges: Option<usize>) -> Self {
-        let mut coverage = Compiler::default();
-        if let Some(edges) = edges {
-            coverage.reserve(width, edges, BAND_H);
-        }
+    pub fn new() -> Self {
         Self {
-            coverage,
+            coverage: Compiler::default(),
             stack: Vec::new(),
             buffers: Buffers {
                 free: Vec::new(),
@@ -566,30 +559,53 @@ impl<'a> Scratch<'a> {
                 sel_items: Vec::new(),
                 sel_charge: Vec::new(),
                 sel_items_charge: 0,
+                poly_raw: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+                poly_cov: Vec::new(),
             },
             captures: Captures::default(),
-            meter,
         }
     }
-}
 
-impl Drop for Scratch<'_> {
-    /// Releases the charged query-scratch capacity: the pooled
-    /// selections plus all retained bookkeeping heap (the slot Vec and
-    /// the charge table itself). Bytes leave `query_live` here, at the
-    /// buffers' actual destruction — including mid-call worker
-    /// recycling — not at the call's end.
-    fn drop(&mut self) {
-        if let Some(m) = self.meter {
+    /// Ensures the coverage compiler can hold `width` columns and `edges`
+    /// verticals for the upcoming pass.
+    fn prepare(&mut self, width: usize, edges: Option<usize>) {
+        if let Some(edges) = edges {
+            self.coverage.reserve(width, edges, BAND_H);
+        }
+    }
+
+    /// Releases per-pass query/clip meter charges and drops transient excess
+    /// filter/capture buffers while keeping one band-sized pixel buffer warm.
+    fn finish_pass(&mut self, meter: Option<&FrameMeter>, max_band_pixels: usize) {
+        self.captures.clear();
+        self.stack.clear();
+        // Keep at most one standard band buffer warm across frames; drop any
+        // larger filter-window or extra isolation buffers.
+        self.buffers
+            .free
+            .retain(|v| v.capacity() <= max_band_pixels * 2);
+        self.buffers.free.truncate(1);
+        self.buffers.coverage.clear();
+        self.buffers.clips = Vec::new();
+        self.buffers.sel_items = Vec::new();
+        if let Some(m) = meter {
             let bytes = (self.buffers.sel_items_charge
                 + self.buffers.sel_charge.iter().sum::<usize>() * size_of::<usize>())
                 as u64
                 + self.buffers.clip_charge;
-            m.query_live
-                .fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
-            m.clip_live
-                .fetch_sub(self.buffers.clip_charge, Ordering::Relaxed);
+            if bytes > 0 {
+                m.query_live
+                    .fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
+            }
+            if self.buffers.clip_charge > 0 {
+                m.clip_live
+                    .fetch_sub(self.buffers.clip_charge, Ordering::Relaxed);
+            }
         }
+        self.buffers.sel_charge = Vec::new();
+        self.buffers.sel_items_charge = 0;
+        self.buffers.clip_charge = 0;
+        self.buffers.meter = Meter::default();
     }
 }
 
@@ -742,12 +758,8 @@ fn shadow_src(color: &[f32; 4], cov: f32, cc: f32) -> [f32; 4] {
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    reason = "pixel indices and band offsets are far below 2^24"
-)]
-#[expect(
-    clippy::option_if_let_else,
-    reason = "a map_or closure inside the vectorize body is compiled without \
-              the dispatched level's target features"
+    clippy::too_many_lines,
+    reason = "pixel indices and band offsets are far below 2^24; vectorized interior and edge loops stay together"
 )]
 #[expect(
     clippy::inline_always,
@@ -777,6 +789,8 @@ fn shadow_run<S: Simd>(
     let x_in_hi = usize::try_from((cx + run.xrm - margin + 0.5).floor() as i32 + 1)
         .unwrap_or(0)
         .clamp(x_in_lo, cx_hi);
+    let stored_vec = f32x4::load_array(simd, *stored);
+    let sa = stored[3];
     for (from, to) in [(cx_lo, x_in_lo), (x_in_hi, cx_hi)] {
         let mut x = from;
         while x < to {
@@ -805,41 +819,79 @@ fn shadow_run<S: Simd>(
                 sides,
                 integrals,
             );
-            for (i, (y, _)) in run.rows().enumerate() {
-                for (j, cov) in run
-                    .coverage4(simd, i, integrals)
-                    .to_array()
-                    .into_iter()
-                    .enumerate()
-                    .take(lanes)
-                {
-                    if cov <= 0.0 {
-                        continue;
+            if clip_mask.is_none() {
+                for (i, (y, _)) in run.rows().enumerate() {
+                    let row = &mut dst[y * w + x..y * w + x + lanes];
+                    let covs = run.coverage4(simd, i, integrals).to_array();
+                    for j in 0..lanes {
+                        let cov = covs[j];
+                        if cov <= 0.0 {
+                            continue;
+                        }
+                        let c = cov.min(1.0);
+                        let scaled = simd.mul_f32x4(stored_vec, simd.splat_f32x4(c));
+                        let inv = simd.splat_f32x4(sa.mul_add(-c, 1.0));
+                        row[j] = simd
+                            .add_f32x4(scaled, simd.mul_f32x4(f32x4::load_array(simd, row[j]), inv))
+                            .to_array();
                     }
-                    let x = x + j;
-                    let cc = match clip_mask {
-                        Some(m) => clip_cov(Some(m), w, x, y0 + y),
-                        None => 1.0,
-                    };
-                    if cc <= 0.0 {
-                        continue;
+                }
+            } else {
+                for (i, (y, _)) in run.rows().enumerate() {
+                    for (j, cov) in run
+                        .coverage4(simd, i, integrals)
+                        .to_array()
+                        .into_iter()
+                        .enumerate()
+                        .take(lanes)
+                    {
+                        if cov <= 0.0 {
+                            continue;
+                        }
+                        let x = x + j;
+                        let cc = clip_cov(clip_mask, w, x, y0 + y);
+                        if cc <= 0.0 {
+                            continue;
+                        }
+                        dst[y * w + x] = src_over(dst[y * w + x], shadow_src(stored, cov, cc));
                     }
-                    dst[y * w + x] = src_over(dst[y * w + x], shadow_src(stored, cov, cc));
                 }
             }
             x += 4;
         }
     }
-    for (y, s) in run.rows() {
-        for x in x_in_lo..x_in_hi {
-            let cc = match clip_mask {
-                Some(m) => clip_cov(Some(m), w, x, y0 + y),
-                None => 1.0,
-            };
-            if cc <= 0.0 {
+    if clip_mask.is_none() {
+        for (y, s) in run.rows() {
+            let cov = s.clamp(0.0, 1.0);
+            if cov <= 0.0 {
                 continue;
             }
-            dst[y * w + x] = src_over(dst[y * w + x], shadow_src(stored, s, cc));
+            let scaled = simd.mul_f32x4(stored_vec, simd.splat_f32x4(cov));
+            let inv = simd.splat_f32x4(sa.mul_add(-cov, 1.0));
+            let row = &mut dst[y * w + x_in_lo..y * w + x_in_hi];
+            let (groups, tail) = row.as_chunks_mut::<4>();
+            for group in groups {
+                for p in group.iter_mut() {
+                    *p = simd
+                        .add_f32x4(scaled, simd.mul_f32x4(f32x4::load_array(simd, *p), inv))
+                        .to_array();
+                }
+            }
+            for p in tail {
+                *p = simd
+                    .add_f32x4(scaled, simd.mul_f32x4(f32x4::load_array(simd, *p), inv))
+                    .to_array();
+            }
+        }
+    } else {
+        for (y, s) in run.rows() {
+            for x in x_in_lo..x_in_hi {
+                let cc = clip_cov(clip_mask, w, x, y0 + y);
+                if cc <= 0.0 {
+                    continue;
+                }
+                dst[y * w + x] = src_over(dst[y * w + x], shadow_src(stored, s, cc));
+            }
         }
     }
 }
@@ -2239,19 +2291,19 @@ pub fn composite_solid<S: Simd, C: Source>(
     }
 }
 
-/// Stores four identical solid pixels from precomputed channel planes.
-/// This opaque-only store keeps the interleaved SIMD instruction without
-/// transposing the ordinary composition or conversion paths.
+/// Stores four identical solid pixels directly using register-held 128-bit SIMD
+/// vectors (plain `stp q, q` on aarch64, avoiding both `st4` and stack reloads).
 #[expect(
     clippy::inline_always,
     reason = "compiled under the dispatched CPU level"
 )]
 #[inline(always)]
-fn store_solid_block<S: Simd>(planes: [f32x4<S>; 4], pixels: &mut [[f32; 4]; 4]) {
-    // SAFETY: `[[f32; 4]; 4]` is layout-identical to `[f32; 16]`.
-    f32x4::store_four_interleaved(planes, unsafe {
-        &mut *pixels.as_mut_ptr().cast::<[f32; 16]>()
-    });
+fn store_solid_block<S: Simd>(stored: f32x4<S>, pixels: &mut [[f32; 4]; 4]) {
+    let px = stored.to_array();
+    pixels[0] = px;
+    pixels[1] = px;
+    pixels[2] = px;
+    pixels[3] = px;
 }
 
 /// `composite_solid`'s per-space loop; see it for the contract.
@@ -2271,22 +2323,36 @@ fn composite_solid_in<S: Simd, C: Source, const CLIPPED: bool>(
     // The conversion keeps alpha, so `stored` is opaque exactly when the
     // paint colour is.
     let opaque = stored[3] == 1.0;
-    let stored_planes = [
-        simd.splat_f32x4(stored[0]),
-        simd.splat_f32x4(stored[1]),
-        simd.splat_f32x4(stored[2]),
-        simd.splat_f32x4(stored[3]),
-    ];
-    if opaque && cov.full() && !CLIPPED {
+    let stored_vec = f32x4::load_array(simd, stored);
+    if !CLIPPED && let Some(u) = cov.uniform() {
+        if opaque && u == 1.0 {
+            let (groups, tail) = dst.as_chunks_mut::<4>();
+            for group in groups {
+                store_solid_block(stored_vec, group);
+            }
+            for pixel in tail {
+                *pixel = stored;
+            }
+            return;
+        }
+        let scaled = simd.mul_f32x4(stored_vec, simd.splat_f32x4(u));
+        let inv = simd.splat_f32x4(stored[3].mul_add(-u, 1.0));
         let (groups, tail) = dst.as_chunks_mut::<4>();
         for group in groups {
-            store_solid_block(stored_planes, group);
+            for pixel in group.iter_mut() {
+                *pixel = simd
+                    .add_f32x4(scaled, simd.mul_f32x4(f32x4::load_array(simd, *pixel), inv))
+                    .to_array();
+            }
         }
         for pixel in tail {
-            *pixel = stored;
+            *pixel = simd
+                .add_f32x4(scaled, simd.mul_f32x4(f32x4::load_array(simd, *pixel), inv))
+                .to_array();
         }
         return;
     }
+    let sa = stored[3];
     let count = dst.len();
     let mut pos = 0;
     while pos < count {
@@ -2297,21 +2363,43 @@ fn composite_solid_in<S: Simd, C: Source, const CLIPPED: bool>(
             }
             let (groups, tail) = dst[start..pos].as_chunks_mut::<4>();
             for group in groups {
-                store_solid_block(stored_planes, group);
+                store_solid_block(stored_vec, group);
             }
             for pixel in tail {
                 *pixel = stored;
             }
+        } else if !CLIPPED {
+            if pos + 4 <= count {
+                for lane in 0..4 {
+                    let i = pos + lane;
+                    let k = cov.at(i);
+                    let scaled = simd.mul_f32x4(stored_vec, simd.splat_f32x4(k));
+                    let inv = simd.splat_f32x4(sa.mul_add(-k, 1.0));
+                    dst[i] = simd
+                        .add_f32x4(scaled, simd.mul_f32x4(f32x4::load_array(simd, dst[i]), inv))
+                        .to_array();
+                }
+                pos += 4;
+            } else {
+                let k = cov.at(pos);
+                let scaled = simd.mul_f32x4(stored_vec, simd.splat_f32x4(k));
+                let inv = simd.splat_f32x4(sa.mul_add(-k, 1.0));
+                dst[pos] = simd
+                    .add_f32x4(
+                        scaled,
+                        simd.mul_f32x4(f32x4::load_array(simd, dst[pos]), inv),
+                    )
+                    .to_array();
+                pos += 1;
+            }
         } else if pos + 4 <= count {
             for lane in 0..4 {
                 let i = pos + lane;
-                let cc = if CLIPPED { clip.at(i) } else { 1.0 };
-                blend_packed::<S, false>(simd, &mut dst[i], stored, cov.at(i), cc);
+                blend_packed::<S, false>(simd, &mut dst[i], stored, cov.at(i), clip.at(i));
             }
             pos += 4;
         } else {
-            let cc = if CLIPPED { clip.at(pos) } else { 1.0 };
-            blend_packed::<S, false>(simd, &mut dst[pos], stored, cov.at(pos), cc);
+            blend_packed::<S, false>(simd, &mut dst[pos], stored, cov.at(pos), clip.at(pos));
             pos += 1;
         }
     }
@@ -2468,7 +2556,17 @@ fn stats(items: &[Item]) -> (u32, u32) {
     let (mut draws, mut edges) = (0_u32, 0_u32);
 
     for item in items {
-        if matches!(item, Item::Silhouette { .. } | Item::Project(_)) {
+        if matches!(
+            item,
+            Item::Rect { .. }
+                | Item::Ellipse { .. }
+                | Item::Capsule { .. }
+                | Item::ConvexPoly { .. }
+                | Item::Polyline { .. }
+                | Item::LongPolyline { .. }
+                | Item::Silhouette { .. }
+                | Item::Project(_)
+        ) {
             draws += 1;
         }
         if let Item::Draw { edges: e, .. } = item {
@@ -2554,28 +2652,55 @@ impl Background {
     }
 }
 
-/// Fills a band buffer with a constant colour using wide SIMD stores for
-/// non-zero backgrounds and `slice::fill` for all-zero clears.
+/// Fills a band buffer with a constant colour using wide sequential SIMD
+/// stores (`stp q0, q0` on `aarch64` so LLVM never de-vectorizes `[f32; 4]`
+/// fills into scalar 64-byte-strided GPR pairs).
 fn fill_solid_band(level: fearless_simd::Level, slice: &mut [[f32; 4]], color: [f32; 4]) {
-    if color.map(f32::to_bits) == [0; 4] {
-        slice.fill([0.0; 4]);
-        return;
-    }
-    cherenkov_simd::dispatch!(level, simd => {
-        let planes = [
-            simd.splat_f32x4(color[0]),
-            simd.splat_f32x4(color[1]),
-            simd.splat_f32x4(color[2]),
-            simd.splat_f32x4(color[3]),
-        ];
-        let (groups, tail) = slice.as_chunks_mut::<4>();
-        for group in groups {
-            store_solid_block(planes, group);
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = level;
+        let blocks = slice.len() / 4;
+        if blocks > 0 {
+            let dst_ptr = slice.as_mut_ptr();
+            // SAFETY: `slice` holds at least `blocks * 4` `[f32; 4]` pixels (`blocks * 64` bytes).
+            // `ldr q0` and `stp q0, q0` are mandatory ARMv8.0-A NEON instructions.
+            unsafe {
+                std::arch::asm!(
+                    "ldr q0, [{col}]",
+                    "2:",
+                    "stp q0, q0, [{dst}], #32",
+                    "stp q0, q0, [{dst}], #32",
+                    "subs {n}, {n}, #1",
+                    "b.ne 2b",
+                    col = in(reg) color.as_ptr(),
+                    dst = inout(reg) dst_ptr => _,
+                    n = inout(reg) blocks => _,
+                    out("v0") _,
+                    options(nostack),
+                );
+            }
         }
-        for pixel in tail {
+        for pixel in &mut slice[blocks * 4..] {
             *pixel = color;
         }
-    });
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        if color.map(f32::to_bits) == [0; 4] {
+            slice.fill([0.0; 4]);
+            return;
+        }
+        cherenkov_simd::dispatch!(level, simd => {
+            let v = f32x4::load_array(simd, color);
+            let (groups, tail) = slice.as_chunks_mut::<4>();
+            for group in groups {
+                store_solid_block(v, group);
+            }
+            for pixel in tail {
+                *pixel = color;
+            }
+        });
+    }
 }
 
 /// Shades one band of `slice` rows (`w * bh` pixels, cleared first),
@@ -2607,17 +2732,20 @@ fn shade(
     w: usize,
     y0: usize,
     h: usize,
-    scratch: &mut Scratch<'_>,
+    scratch: &mut Scratch,
     peak: Option<&std::sync::atomic::AtomicU64>,
     has_backdrop: bool,
     meter: Option<&FrameMeter>,
+    precleared: bool,
 ) -> Result<(), cherenkov::RenderError> {
     let bh = slice.len() / w;
     for (_, capture) in scratch.captures.drain() {
         scratch.buffers.give_color(capture.buf);
     }
     scratch.buffers.meter.reset();
-    fill_solid_band(level, slice, background.color);
+    if !precleared {
+        fill_solid_band(level, slice, background.color);
+    }
     let surface = (y0, y0 + bh);
     // A surface that used no backdrop group cannot contain a `Capture`,
     // so the scan is skipped outright.
@@ -2963,17 +3091,28 @@ impl<'a, T> BandQueue<'a, T> {
         }
     }
 
+    fn claim_batch(&self, batch: usize) -> Option<Range<usize>> {
+        let step = batch.max(1);
+        let mut end = 0usize;
+        let start = self
+            .next
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                if next < self.count {
+                    end = next.saturating_add(step).min(self.count);
+                    Some(end)
+                } else {
+                    None
+                }
+            })
+            .ok()?;
+        Some(start..end)
+    }
+
     #[expect(
         clippy::mut_from_ref,
         reason = "unique atomic claims partition the exclusively borrowed output"
     )]
-    fn claim(&self) -> Option<(usize, &mut [T])> {
-        let ordinal = self
-            .next
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
-                (next < self.count).then(|| next + 1)
-            })
-            .ok()?;
+    fn band_at(&self, ordinal: usize) -> (usize, &mut [T]) {
         let index = self.selected.map_or(ordinal, |selected| {
             let mut remaining = ordinal;
             for rect in selected.rectangles() {
@@ -2987,49 +3126,130 @@ impl<'a, T> BandQueue<'a, T> {
         });
         let start = index * self.chunk_len.get();
         let len = self.chunk_len.get().min(self.len - start);
-        // SAFETY: try_update claims each ordinal exactly once. The selected
-        // region contains disjoint bands within this output, so mapping an
-        // ordinal to its band preserves uniqueness and keeps start < len.
-        // The exclusive input borrow and this queue borrow keep the
-        // allocation alive for the result.
+        // SAFETY: claim_batch hands each ordinal to at most one caller. The
+        // selected region contains disjoint bands within this output, so
+        // mapping an ordinal to its band preserves uniqueness and keeps
+        // start < len. The exclusive input borrow and this queue borrow keep
+        // the allocation alive for the result.
         let band = unsafe { std::slice::from_raw_parts_mut(self.output.add(start), len) };
-        Some((index, band))
+        (index, band)
+    }
+
+    #[cfg(test)]
+    fn claim(&self) -> Option<(usize, &mut [T])> {
+        self.claim_batch(1).map(|range| self.band_at(range.start))
     }
 }
 
-/// Runs at most min(bands, workers) tasks, each reusing one stack-owned
-/// Scratch. A claim transfers one band without copying output or allocating.
-/// The transient pixel bound is workers × (band + Σ filter windows at the
-/// deepest nesting), with each window sized w × (bh + 2·apron).
+/// Runs at most min(bands, workers) tasks, each reusing one retained
+/// [`Scratch`] from `scratches`. A claim transfers one or more bands without
+/// copying output or allocating. The calling thread runs alongside `tasks - 1`
+/// pool workers via `in_place_scope` so it never parks on a handoff condvar.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "band dispatch context travels together"
+)]
 fn for_each_band<T: Send>(
+    pool: &rayon::ThreadPool,
+    scratches: &mut Vec<Scratch>,
     output: &mut [T],
     w: usize,
     h: usize,
     edges: Option<usize>,
+    frame_work: Option<usize>,
     meter: &FrameMeter,
     selected: Option<&cherenkov::damage::Region>,
-    shade_band: impl Fn(usize, &mut [T], &mut Scratch<'_>) -> Result<(), cherenkov::RenderError> + Sync,
+    shade_band: impl Fn(usize, &mut [T], &mut Scratch) -> Result<(), cherenkov::RenderError> + Sync,
 ) -> Result<(), cherenkov::RenderError> {
+    // Size active workers to frame work so light, bandwidth-bound frames avoid
+    // excessive thread wakeups, post-join spin contention, and atomic bounces.
+    const WORK_PER_WORKER: usize = 180;
     if output.is_empty() || h == 0 {
         return Ok(());
     }
     let chunk_len =
         NonZeroUsize::new(w * h.min(BAND_H)).expect("non-empty raster output has non-zero width");
+    let max_band_pixels = chunk_len.get();
     let queue = BandQueue::new(output, chunk_len, selected);
-    let tasks = queue.count.min(rayon::current_num_threads());
-    (0..tasks).into_par_iter().try_for_each(|_| {
-        let Some((mut index, mut band)) = queue.claim() else {
-            return Ok(());
-        };
-        let mut scratch = Scratch::new(Some(meter), w, edges);
-        loop {
-            shade_band(index * BAND_H, band, &mut scratch)?;
-            match queue.claim() {
-                Some(next) => (index, band) = next,
-                None => return Ok(()),
+    let max_workers = queue.count.min(pool.current_num_threads()).max(1);
+    let tasks = frame_work.map_or(max_workers, |work| {
+        work.div_ceil(WORK_PER_WORKER).clamp(1, max_workers)
+    });
+    let batch = if tasks > 1 && frame_work.is_some_and(|work| work < 1500) {
+        (queue.count / (tasks * 6)).clamp(1, 4)
+    } else {
+        1
+    };
+    while scratches.len() < tasks {
+        scratches.push(Scratch::new());
+    }
+    if tasks <= 1 {
+        let scratch = &mut scratches[0];
+        scratch.prepare(w, edges);
+        let mut res = Ok(());
+        while let Some(range) = queue.claim_batch(batch) {
+            for ordinal in range {
+                let (index, band) = queue.band_at(ordinal);
+                if let Err(err) = shade_band(index * BAND_H, band, scratch) {
+                    res = Err(err);
+                    break;
+                }
+            }
+            if res.is_err() {
+                break;
             }
         }
-    })
+        scratch.finish_pass(Some(meter), max_band_pixels);
+        return res;
+    }
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let first_err: std::sync::Mutex<Option<cherenkov::RenderError>> = std::sync::Mutex::new(None);
+    let run_worker = |scratch: &mut Scratch| {
+        let Some(mut range) = queue.claim_batch(batch) else {
+            return;
+        };
+        scratch.prepare(w, edges);
+        'outer: loop {
+            for ordinal in range {
+                if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                    break 'outer;
+                }
+                let (index, band) = queue.band_at(ordinal);
+                if let Err(err) = shade_band(index * BAND_H, band, scratch) {
+                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let mut slot = first_err
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if slot.is_none() {
+                        *slot = Some(err);
+                    }
+                    drop(slot);
+                    break 'outer;
+                }
+            }
+            match queue.claim_batch(batch) {
+                Some(next) => range = next,
+                None => break,
+            }
+        }
+        scratch.finish_pass(Some(meter), max_band_pixels);
+    };
+    pool.in_place_scope(|scope| {
+        let Some((first, rest)) = scratches[..tasks].split_first_mut() else {
+            return;
+        };
+        for scratch in rest {
+            scope.spawn(|_| run_worker(scratch));
+        }
+        run_worker(first);
+    });
+    if let Some(err) = first_err
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Rasterizes the whole surface's items into `fb`, dynamically claiming
@@ -3040,6 +3260,8 @@ fn for_each_band<T: Send>(
     reason = "the band context travels together"
 )]
 pub fn render_bands(
+    pool: &rayon::ThreadPool,
+    scratches: &mut Vec<Scratch>,
     level: fearless_simd::Level,
     items: &[Item],
     index: &mut FrameIndex,
@@ -3052,20 +3274,35 @@ pub fn render_bands(
     meter: &mut FrameMeter,
     selected: Option<&cherenkov::damage::Region>,
 ) -> Result<(u32, u32), cherenkov::RenderError> {
-    index.rebuild(items, h);
+    index.rebuild(items, w, h);
     meter.record_index(index.heap_bytes());
     let meter = &*meter;
     let index = &*index;
     let stats = stats(items);
     let background = Background::new(level, items, clear, has_backdrop);
+    let empty_color = if background.space == cherenkov::BlendSpace::Linear {
+        background.color
+    } else {
+        let mut px = [background.color];
+        cherenkov_simd::dispatch!(level, simd => convert_span(
+            simd, &mut px, background.space, cherenkov::BlendSpace::Linear));
+        px[0]
+    };
     for_each_band(
+        pool,
+        scratches,
         fb,
         w,
         h,
         index.coverage_capacity(has_backdrop),
+        index.frame_work(),
         meter,
         selected,
         |y0, band, scratch| {
+            if !has_backdrop && index.band_is_empty(y0 / BAND_H, items) {
+                fill_solid_band(level, band, empty_color);
+                return Ok(());
+            }
             shade(
                 level,
                 items,
@@ -3079,19 +3316,352 @@ pub fn render_bands(
                 peak,
                 has_backdrop,
                 Some(meter),
+                false,
             )
         },
     )?;
     Ok(stats)
 }
 
+/// Blends a band consisting exclusively of solid-colour direct-`f16` items
+/// (with optional rect clips) directly onto `out_slice` in linear `f16`
+/// storage, avoiding full-band `f32` clearing and `store_f16` conversion
+/// while blending every covered pixel in full `f32` precision.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::float_cmp,
+    clippy::too_many_lines,
+    reason = "coordinates and band dimensions fit i32/usize; exact 1.0 enables direct stores"
+)]
+fn shade_direct_f16(
+    level: fearless_simd::Level,
+    items: &[Item],
+    indices: impl Iterator<Item = usize>,
+    out_slice: &mut [[half::f16; 4]],
+    w: usize,
+    y0: usize,
+    scratch: &mut Scratch,
+) {
+    let bh = out_slice.len() / w;
+    let acc = &mut scratch.coverage;
+    let buffers = &mut scratch.buffers;
+    cherenkov_simd::dispatch!(level, simd => {
+        const INV_255: f32 = 1.0 / 255.0;
+        let space = cherenkov::BlendSpace::Linear;
+        for idx in indices {
+            match &items[idx] {
+                Item::Glyph {
+                    mask: mask_ref,
+                    x: ox,
+                    y: oy,
+                    paint: PaintData::Solid(color),
+                    clip,
+                } => {
+                    let Some(mask) = mask_ref.get() else {
+                        continue;
+                    };
+                    let mx0 = *ox + mask.left;
+                    let my0 = *oy + mask.top;
+                    let mut x_lo = usize::try_from(mx0.max(0)).unwrap_or(0).min(w);
+                    let mut x_hi = usize::try_from((i64::from(mx0) + i64::from(mask.w)).max(0))
+                        .unwrap_or(0)
+                        .min(w);
+                    let y_end = y0 + bh;
+                    let mut y_lo = usize::try_from(my0.max(0))
+                        .unwrap_or(0)
+                        .max(y0)
+                        .min(y_end)
+                        - y0;
+                    let mut y_hi = usize::try_from((i64::from(my0) + i64::from(mask.h)).max(0))
+                        .unwrap_or(0)
+                        .max(y0)
+                        .min(y_end)
+                        - y0;
+                    if let Some(ClipMask::Rect(rect)) = clip.as_deref() {
+                        x_lo = x_lo.max(rect.x0.max(0) as usize);
+                        x_hi = x_hi.min(rect.x1.max(0) as usize);
+                        let ry0 = (rect.y0.max(0) as usize).saturating_sub(y0);
+                        let ry1 = (rect.y1.max(0) as usize).saturating_sub(y0);
+                        y_lo = y_lo.max(ry0);
+                        y_hi = y_hi.min(ry1);
+                    }
+                    if x_lo >= x_hi || y_lo >= y_hi {
+                        continue;
+                    }
+                    let stored = *color;
+                    let stored_vec = f32x4::load_array(simd, stored);
+                    let stored_f16 = <[half::f16; 4] as PixelTarget>::pack_stored(stored);
+                    let stored_unit = simd.mul_f32x4(stored_vec, simd.splat_f32x4(INV_255));
+                    let stored_unit_arr = stored_unit.to_array();
+                    let sa_unit = stored[3] * INV_255;
+                    let opaque = stored[3] == 1.0;
+                    let mw = mask.w as usize;
+                    let m_lo = usize::try_from(x_lo as i32 - mx0).unwrap_or(0);
+                    let span_len = x_hi - x_lo;
+                    let cov_all = &mask.cov;
+                    for y in y_lo..y_hi {
+                        let py = y0 + y;
+                        let m_row = usize::try_from(py as i32 - my0).unwrap_or(0) * mw + m_lo;
+                        let cov = &cov_all[m_row..m_row + span_len];
+                        let dst_row = &mut out_slice[y * w + x_lo..y * w + x_hi];
+                        let (cov_chunks, cov_rem) = cov.as_chunks::<4>();
+                        let (dst_chunks, dst_rem) = dst_row.as_chunks_mut::<4>();
+                        for (&cc, dd) in cov_chunks.iter().zip(dst_chunks.iter_mut()) {
+                            let pack = u32::from_ne_bytes(cc);
+                            if pack == 0 {
+                                continue;
+                            }
+                            if opaque && pack == u32::MAX {
+                                *dd = [stored_f16; 4];
+                                continue;
+                            }
+                            #[cfg(target_arch = "aarch64")]
+                            {
+                                let ones = 1.0_f32;
+                                // SAFETY: `dd` is 32 bytes (4 × [f16; 4]) and `stored_unit_arr` is
+                                // 16 bytes (4 × f32); all instructions are mandatory ARMv8.0-A NEON.
+                                // When a lane has coverage 0, `inv = 1.0` and `cf = 0.0`, preserving
+                                // normal finite `f16` destination pixels bit-for-bit.
+                                unsafe {
+                                    std::arch::asm!(
+                                        "fmov s6, {pack:w}",
+                                        "uxtl v6.8h, v6.8b",
+                                        "uxtl v6.4s, v6.4h",
+                                        "ucvtf v6.4s, v6.4s",
+                                        "dup v7.4s, {ones:v}.s[0]",
+                                        "dup v2.4s, {sau:v}.s[0]",
+                                        "fmls v7.4s, v6.4s, v2.4s",
+                                        "ldp q0, q1, [{dst}]",
+                                        "ldr q2, [{su}]",
+                                        "fcvtl  v3.4s, v0.4h",
+                                        "fcvtl2 v4.4s, v0.8h",
+                                        "fcvtl  v5.4s, v1.4h",
+                                        "fcvtl2 v0.4s, v1.8h",
+                                        "fmul v3.4s, v3.4s, v7.s[0]",
+                                        "fmul v4.4s, v4.4s, v7.s[1]",
+                                        "fmul v5.4s, v5.4s, v7.s[2]",
+                                        "fmul v0.4s, v0.4s, v7.s[3]",
+                                        "fmla v3.4s, v2.4s, v6.s[0]",
+                                        "fmla v4.4s, v2.4s, v6.s[1]",
+                                        "fmla v5.4s, v2.4s, v6.s[2]",
+                                        "fmla v0.4s, v2.4s, v6.s[3]",
+                                        "fcvtn  v1.4h, v3.4s",
+                                        "fcvtn2 v1.8h, v4.4s",
+                                        "fcvtn  v3.4h, v5.4s",
+                                        "fcvtn2 v3.8h, v0.4s",
+                                        "stp q1, q3, [{dst}]",
+                                        dst = in(reg) dd.as_mut_ptr(),
+                                        su = in(reg) stored_unit_arr.as_ptr(),
+                                        pack = in(reg) pack,
+                                        ones = in(vreg) ones,
+                                        sau = in(vreg) sa_unit,
+                                        out("v0") _,
+                                        out("v1") _,
+                                        out("v2") _,
+                                        out("v3") _,
+                                        out("v4") _,
+                                        out("v5") _,
+                                        out("v6") _,
+                                        out("v7") _,
+                                        options(nostack),
+                                    );
+                                }
+                            }
+                            #[cfg(not(target_arch = "aarch64"))]
+                            for j in 0..4 {
+                                let c = cc[j];
+                                if c != 0 {
+                                    if opaque && c == 255 {
+                                        dd[j] = stored_f16;
+                                    } else {
+                                        dd[j].blend_one(
+                                            simd,
+                                            stored_f16,
+                                            &stored_unit_arr,
+                                            stored_unit,
+                                            sa_unit,
+                                            false,
+                                            f32::from(c),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        for (&c, d) in cov_rem.iter().zip(dst_rem.iter_mut()) {
+                            if c != 0 {
+                                if opaque && c == 255 {
+                                    *d = stored_f16;
+                                } else {
+                                    d.blend_one(
+                                        simd,
+                                        stored_f16,
+                                        &stored_unit_arr,
+                                        stored_unit,
+                                        sa_unit,
+                                        false,
+                                        f32::from(c),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                Item::Rect {
+                    rect,
+                    paint: PaintData::Solid(color),
+                    clip,
+                } => {
+                    let clip_rect = match clip.as_deref() {
+                        Some(ClipMask::Rect(r)) => Some(*r),
+                        _ => None,
+                    };
+                    shade_rect_solid(simd, out_slice, w, y0, *rect, *color, space, clip_rect);
+                }
+                Item::Ellipse {
+                    ellipse,
+                    bbox,
+                    color,
+                    clip,
+                } => {
+                    let clip_rect = match clip.as_deref() {
+                        Some(ClipMask::Rect(r)) => Some(*r),
+                        _ => None,
+                    };
+                    shade_ellipse_solid(
+                        simd, out_slice, w, y0, *ellipse, *bbox, *color, space, clip_rect,
+                    );
+                }
+                Item::Capsule {
+                    ends,
+                    radius,
+                    round_caps,
+                    bbox,
+                    color,
+                    clip,
+                } => {
+                    let clip_rect = match clip.as_deref() {
+                        Some(ClipMask::Rect(r)) => Some(*r),
+                        _ => None,
+                    };
+                    shade_capsule_solid(
+                        simd,
+                        out_slice,
+                        w,
+                        y0,
+                        *ends,
+                        *radius,
+                        *round_caps,
+                        *bbox,
+                        *color,
+                        space,
+                        clip_rect,
+                    );
+                }
+                Item::ConvexPoly {
+                    verts,
+                    count,
+                    bbox,
+                    color,
+                    clip,
+                } => {
+                    let clip_rect = match clip.as_deref() {
+                        Some(ClipMask::Rect(r)) => Some(*r),
+                        _ => None,
+                    };
+                    shade_convex_poly_solid(
+                        simd, out_slice, w, y0, verts, *count, *bbox, *color, space, clip_rect,
+                    );
+                }
+                Item::Polyline {
+                    verts,
+                    radius,
+                    flags,
+                    miter_8_8,
+                    bbox,
+                    color,
+                    clip,
+                } => {
+                    let clip_rect = match clip.as_deref() {
+                        Some(ClipMask::Rect(r)) => Some(*r),
+                        _ => None,
+                    };
+                    let count = (*flags & 0xF) as u8;
+                    let caps = [((*flags >> 4) & 3) as u8, ((*flags >> 6) & 3) as u8];
+                    let join = ((*flags >> 8) & 3) as u8;
+                    let miter_limit = f32::from(*miter_8_8) * (1.0 / 256.0);
+                    shade_polyline_solid(
+                        simd,
+                        out_slice,
+                        w,
+                        y0,
+                        verts,
+                        count,
+                        *radius,
+                        caps,
+                        join,
+                        miter_limit,
+                        *bbox,
+                        *color,
+                        space,
+                        clip_rect,
+                    );
+                }
+                Item::LongPolyline {
+                    data,
+                    bbox,
+                    color,
+                    clip,
+                } => {
+                    let clip_rect = match clip.as_deref() {
+                        Some(ClipMask::Rect(r)) => Some(*r),
+                        _ => None,
+                    };
+                    shade_long_polyline_solid(
+                        simd, out_slice, w, y0, buffers, data, *bbox, *color, space, clip_rect,
+                    );
+                }
+                Item::Draw {
+                    edges,
+                    offset,
+                    bbox,
+                    paint: PaintData::Solid(color),
+                    clip,
+                } => {
+                    let clip_rect = match clip.as_deref() {
+                        Some(ClipMask::Rect(r)) => Some(*r),
+                        _ => None,
+                    };
+                    shade_draw_solid(
+                        simd,
+                        acc,
+                        out_slice,
+                        w,
+                        y0,
+                        (edges, *offset),
+                        *bbox,
+                        *color,
+                        space,
+                        clip_rect,
+                    );
+                }
+                _ => {}
+            }
+        }
+    });
+}
+
 /// Rasterizes into `out`, converting each finished band to `f16`. Shading
 /// runs at full `f32`; the store rounds once, at the output boundary.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the band context travels together"
+    clippy::too_many_lines,
+    reason = "the band context and sparse-X f16 fast path travel together"
 )]
 pub fn render_bands_f16(
+    pool: &rayon::ThreadPool,
+    scratches: &mut Vec<Scratch>,
     level: fearless_simd::Level,
     items: &[Item],
     index: &mut FrameIndex,
@@ -3104,20 +3674,106 @@ pub fn render_bands_f16(
     meter: &mut FrameMeter,
     selected: Option<&cherenkov::damage::Region>,
 ) -> Result<(u32, u32), cherenkov::RenderError> {
-    index.rebuild(items, h);
+    index.rebuild(items, w, h);
     meter.record_index(index.heap_bytes());
     let meter = &*meter;
     let index = &*index;
     let stats = stats(items);
     let background = Background::new(level, items, clear, has_backdrop);
+    let empty_color = if background.space == cherenkov::BlendSpace::Linear {
+        background.color
+    } else {
+        let mut px = [background.color];
+        cherenkov_simd::dispatch!(level, simd => convert_span(
+            simd, &mut px, background.space, cherenkov::BlendSpace::Linear));
+        px[0]
+    };
+    let mut empty_f16 = [[half::f16::ZERO; 4]];
+    store_f16(&mut empty_f16, &[empty_color]);
+    let empty_f16 = empty_f16[0];
+    let linear_bg = background.space == cherenkov::BlendSpace::Linear;
     for_each_band(
+        pool,
+        scratches,
         out,
         w,
         h,
         index.coverage_capacity(has_backdrop),
+        index.frame_work(),
         meter,
         selected,
         |y0, out_slice, scratch| {
+            let b = y0 / BAND_H;
+            if !has_backdrop && index.band_is_empty(b, items) {
+                fill_f16_band(out_slice, empty_f16);
+                return Ok(());
+            }
+            if !has_backdrop && linear_bg {
+                if index.band_is_direct_f16(b) {
+                    fill_f16_band(out_slice, empty_f16);
+                    shade_direct_f16(
+                        level,
+                        items,
+                        index.items(b, items),
+                        out_slice,
+                        w,
+                        y0,
+                        scratch,
+                    );
+                    return Ok(());
+                }
+                let (bx0, bx1) = index.band_x_bounds(b, w);
+                if bx0 >= bx1 {
+                    fill_f16_band(out_slice, empty_f16);
+                    return Ok(());
+                }
+                let ax0 = bx0 & !7;
+                let ax1 = bx1.next_multiple_of(8).min(w);
+                if ax1 - ax0 <= (w * 3) / 4 {
+                    let bh = out_slice.len() / w;
+                    let mut band_px = scratch.buffers.take_color_dirty(out_slice.len());
+                    for r in 0..bh {
+                        let row = r * w;
+                        fill_solid_band(
+                            level,
+                            &mut band_px[row + ax0..row + ax1],
+                            background.color,
+                        );
+                    }
+                    let result = shade(
+                        level,
+                        items,
+                        index,
+                        background,
+                        &mut band_px,
+                        w,
+                        y0,
+                        h,
+                        scratch,
+                        peak,
+                        false,
+                        Some(meter),
+                        true,
+                    );
+                    if result.is_ok() {
+                        for r in 0..bh {
+                            let row = r * w;
+                            if ax0 > 0 {
+                                fill_f16_band(&mut out_slice[row..row + ax0], empty_f16);
+                            }
+                            store_f16(
+                                &mut out_slice[row + ax0..row + ax1],
+                                &band_px[row + ax0..row + ax1],
+                            );
+                            if ax1 < w {
+                                fill_f16_band(&mut out_slice[row + ax1..row + w], empty_f16);
+                            }
+                        }
+                    }
+                    scratch.buffers.give_color(band_px);
+                    return result;
+                }
+            }
             let mut band_px = scratch.buffers.take_color_dirty(out_slice.len());
             let result = shade(
                 level,
@@ -3132,6 +3788,7 @@ pub fn render_bands_f16(
                 peak,
                 has_backdrop,
                 Some(meter),
+                false,
             );
             if result.is_ok() {
                 store_f16(out_slice, &band_px);
@@ -3152,6 +3809,7 @@ pub fn render_bands_f16(
     reason = "the band context travels together"
 )]
 pub fn render_bands_stream(
+    scratches: &mut Vec<Scratch>,
     level: fearless_simd::Level,
     items: &[Item],
     clear: ([f32; 4], cherenkov::BlendSpace),
@@ -3169,8 +3827,13 @@ pub fn render_bands_stream(
     let (w, h) = size;
     meter.record_index(index.heap_bytes());
     let meter = &*meter;
-    let mut scratch = Scratch::new(Some(meter), w, index.coverage_capacity(has_backdrop));
-    let mut band_px = scratch.buffers.take_color_dirty(w * h.min(BAND_H));
+    if scratches.is_empty() {
+        scratches.push(Scratch::new());
+    }
+    let scratch = &mut scratches[0];
+    scratch.prepare(w, index.coverage_capacity(has_backdrop));
+    let band_len = w * h.min(BAND_H);
+    let mut band_px = scratch.buffers.take_color_dirty(band_len);
     let mut y0 = 0;
     while y0 < h {
         let bh = (h - y0).min(BAND_H);
@@ -3183,12 +3846,14 @@ pub fn render_bands_stream(
             w,
             y0,
             h,
-            &mut scratch,
+            scratch,
             peak,
             has_backdrop,
             Some(meter),
+            false,
         ) {
             scratch.buffers.give_color(band_px);
+            scratch.finish_pass(Some(meter), band_len);
             return Err(error);
         }
         let y = u32::try_from(y0).unwrap_or(u32::MAX);
@@ -3213,8 +3878,7 @@ pub fn render_bands_stream(
         y0 += bh;
     }
     scratch.buffers.give_color(band_px);
-    // `scratch`'s Drop releases the charged query capacity.
-    drop(scratch);
+    scratch.finish_pass(Some(meter), band_len);
     debug_assert_eq!(
         meter.query_live.load(std::sync::atomic::Ordering::Relaxed),
         0
@@ -3222,12 +3886,195 @@ pub fn render_bands_stream(
     Ok(stats)
 }
 
-/// Converts `src` to `f16` over `dst` with one slice conversion: `half`'s
-/// arch dispatch vectorizes the store where the target has f16 conversion
-/// hardware, and each element rounds exactly as `f16::from_f32` does.
+/// Fills an `f16` output band buffer directly with a constant pixel colour.
+/// On non-Apple `aarch64`, uses non-temporal 64-byte stores (`stnp`) to avoid
+/// read-for-ownership DRAM traffic when the frame exceeds the last-level cache;
+/// on Apple Silicon, uses cached `stp` to stay resident in the SLC.
+fn fill_f16_band(dst: &mut [[half::f16; 4]], color: [half::f16; 4]) {
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    {
+        let blocks = dst.len() / 8;
+        if blocks > 0 {
+            let dst_ptr = dst.as_mut_ptr();
+            // SAFETY: `dst` holds at least `blocks * 8` `[f16; 4]` pixels (`blocks * 64` bytes).
+            // `ld1r` and `stnp` are mandatory ARMv8.0-A NEON instructions.
+            unsafe {
+                std::arch::asm!(
+                    "ld1r {{v0.2d}}, [{col}]",
+                    "2:",
+                    "stnp q0, q0, [{dst}]",
+                    "stnp q0, q0, [{dst}, #32]",
+                    "add {dst}, {dst}, #64",
+                    "subs {n}, {n}, #1",
+                    "b.ne 2b",
+                    col = in(reg) color.as_ptr(),
+                    dst = inout(reg) dst_ptr => _,
+                    n = inout(reg) blocks => _,
+                    out("v0") _,
+                    options(nostack),
+                );
+            }
+        }
+        for pixel in &mut dst[blocks * 8..] {
+            *pixel = color;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+    {
+        fill_f16_span(dst, color);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        fill_f16_span(dst, color);
+    }
+}
+
+/// Fills an `f16` shape span with cached NEON stores (`stp`), keeping the
+/// written pixels hot in L1/L2 for subsequent overlapping primitives.
+#[inline]
+fn fill_f16_span(dst: &mut [[half::f16; 4]], color: [half::f16; 4]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let blocks = dst.len() / 8;
+        if blocks > 0 {
+            let dst_ptr = dst.as_mut_ptr();
+            // SAFETY: `dst` holds at least `blocks * 8` `[f16; 4]` pixels (`blocks * 64` bytes).
+            // `ld1r` and `stp` are mandatory ARMv8.0-A NEON instructions.
+            unsafe {
+                std::arch::asm!(
+                    "ld1r {{v0.2d}}, [{col}]",
+                    "2:",
+                    "stp q0, q0, [{dst}], #32",
+                    "stp q0, q0, [{dst}], #32",
+                    "subs {n}, {n}, #1",
+                    "b.ne 2b",
+                    col = in(reg) color.as_ptr(),
+                    dst = inout(reg) dst_ptr => _,
+                    n = inout(reg) blocks => _,
+                    out("v0") _,
+                    options(nostack),
+                );
+            }
+        }
+        for pixel in &mut dst[blocks * 8..] {
+            *pixel = color;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let (groups, tail) = dst.as_chunks_mut::<4>();
+        for group in groups {
+            group[0] = color;
+            group[1] = color;
+            group[2] = color;
+            group[3] = color;
+        }
+        for pixel in tail {
+            *pixel = color;
+        }
+    }
+}
+
+/// Converts `src` to `f16` over `dst` with wide SIMD stores: on `aarch64`,
+/// unrolls 8 pixels per 64-byte cache line with baseline ARMv8.0-A NEON
+/// `fcvtn` + `fcvtn2` and `ldp`/`stp` (or `stnp` on non-Apple `aarch64` to
+/// eliminate DRAM RFO reads); on other targets, delegates to `half`.
 fn store_f16(dst: &mut [[half::f16; 4]], src: &[[f32; 4]]) {
-    dst.as_flattened_mut()
-        .convert_from_f32_slice(src.as_flattened());
+    assert_eq!(dst.len(), src.len(), "store_f16 slice length mismatch");
+    #[cfg(target_arch = "aarch64")]
+    {
+        let blocks8 = dst.len() / 8;
+        let off = if blocks8 > 0 {
+            let src_ptr = src.as_ptr();
+            let dst_ptr = dst.as_mut_ptr();
+            #[cfg(target_vendor = "apple")]
+            // SAFETY: `dst` and `src` are disjoint live slices with at least `blocks8 * 8`
+            // elements (`blocks8 * 128` bytes of f32 and `blocks8 * 64` bytes of f16).
+            // `ldp`, `fcvtn`, `fcvtn2`, and `stp` are mandatory ARMv8.0-A NEON instructions.
+            unsafe {
+                std::arch::asm!(
+                    "2:",
+                    "ldp q0, q1, [{src}], #32",
+                    "ldp q2, q3, [{src}], #32",
+                    "fcvtn  v0.4h, v0.4s",
+                    "fcvtn2 v0.8h, v1.4s",
+                    "fcvtn  v2.4h, v2.4s",
+                    "fcvtn2 v2.8h, v3.4s",
+                    "ldp q4, q5, [{src}], #32",
+                    "ldp q6, q7, [{src}], #32",
+                    "fcvtn  v4.4h, v4.4s",
+                    "fcvtn2 v4.8h, v5.4s",
+                    "fcvtn  v6.4h, v6.4s",
+                    "fcvtn2 v6.8h, v7.4s",
+                    "stp q0, q2, [{dst}], #32",
+                    "stp q4, q6, [{dst}], #32",
+                    "subs {n}, {n}, #1",
+                    "b.ne 2b",
+                    src = inout(reg) src_ptr => _,
+                    dst = inout(reg) dst_ptr => _,
+                    n = inout(reg) blocks8 => _,
+                    out("v0") _,
+                    out("v1") _,
+                    out("v2") _,
+                    out("v3") _,
+                    out("v4") _,
+                    out("v5") _,
+                    out("v6") _,
+                    out("v7") _,
+                    options(nostack),
+                );
+            }
+            #[cfg(not(target_vendor = "apple"))]
+            // SAFETY: Same disjoint live-slice bounds as above; `stnp` is ARMv8.0-A NEON.
+            unsafe {
+                std::arch::asm!(
+                    "2:",
+                    "ldp q0, q1, [{src}], #32",
+                    "ldp q2, q3, [{src}], #32",
+                    "fcvtn  v0.4h, v0.4s",
+                    "fcvtn2 v0.8h, v1.4s",
+                    "fcvtn  v2.4h, v2.4s",
+                    "fcvtn2 v2.8h, v3.4s",
+                    "ldp q4, q5, [{src}], #32",
+                    "ldp q6, q7, [{src}], #32",
+                    "fcvtn  v4.4h, v4.4s",
+                    "fcvtn2 v4.8h, v5.4s",
+                    "fcvtn  v6.4h, v6.4s",
+                    "fcvtn2 v6.8h, v7.4s",
+                    "stnp q0, q2, [{dst}]",
+                    "stnp q4, q6, [{dst}, #32]",
+                    "add {dst}, {dst}, #64",
+                    "subs {n}, {n}, #1",
+                    "b.ne 2b",
+                    src = inout(reg) src_ptr => _,
+                    dst = inout(reg) dst_ptr => _,
+                    n = inout(reg) blocks8 => _,
+                    out("v0") _,
+                    out("v1") _,
+                    out("v2") _,
+                    out("v3") _,
+                    out("v4") _,
+                    out("v5") _,
+                    out("v6") _,
+                    out("v7") _,
+                    options(nostack),
+                );
+            }
+            blocks8 * 8
+        } else {
+            0
+        };
+        if off < dst.len() {
+            dst[off..]
+                .as_flattened_mut()
+                .convert_from_f32_slice(src[off..].as_flattened());
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        dst.as_flattened_mut()
+            .convert_from_f32_slice(src.as_flattened());
+    }
 }
 
 const fn slice_len(w: usize, bh: usize) -> usize {
@@ -3323,6 +4170,118 @@ fn run<S: Simd>(
                     paint,
                     clip.as_ref(),
                 );
+            }
+            Item::Rect { rect, paint, clip } => {
+                let clip = clips.prepare(
+                    clip.as_ref(),
+                    band.y0..band.y0 + bh,
+                    band.w,
+                    acc,
+                    ctx.meter.map(|m| (&mut buffers.clip_charge, m)),
+                );
+                band.rect(simd, stack, *rect, paint, clip.as_ref());
+            }
+            Item::Ellipse {
+                ellipse,
+                bbox,
+                color,
+                clip,
+            } => {
+                let clip = clips.prepare(
+                    clip.as_ref(),
+                    band.y0..band.y0 + bh,
+                    band.w,
+                    acc,
+                    ctx.meter.map(|m| (&mut buffers.clip_charge, m)),
+                );
+                band.ellipse(simd, stack, *ellipse, *bbox, *color, clip.as_ref());
+            }
+            Item::Capsule {
+                ends,
+                radius,
+                round_caps,
+                bbox,
+                color,
+                clip,
+            } => {
+                let clip = clips.prepare(
+                    clip.as_ref(),
+                    band.y0..band.y0 + bh,
+                    band.w,
+                    acc,
+                    ctx.meter.map(|m| (&mut buffers.clip_charge, m)),
+                );
+                band.capsule(
+                    simd,
+                    stack,
+                    *ends,
+                    *radius,
+                    *round_caps,
+                    *bbox,
+                    *color,
+                    clip.as_ref(),
+                );
+            }
+            Item::ConvexPoly {
+                verts,
+                count,
+                bbox,
+                color,
+                clip,
+            } => {
+                let clip = clips.prepare(
+                    clip.as_ref(),
+                    band.y0..band.y0 + bh,
+                    band.w,
+                    acc,
+                    ctx.meter.map(|m| (&mut buffers.clip_charge, m)),
+                );
+                band.convex_poly(simd, stack, verts, *count, *bbox, *color, clip.as_ref());
+            }
+            Item::Polyline {
+                verts,
+                radius,
+                flags,
+                miter_8_8,
+                bbox,
+                color,
+                clip,
+            } => {
+                let clip = clips.prepare(
+                    clip.as_ref(),
+                    band.y0..band.y0 + bh,
+                    band.w,
+                    acc,
+                    ctx.meter.map(|m| (&mut buffers.clip_charge, m)),
+                );
+                band.polyline(
+                    simd,
+                    stack,
+                    verts,
+                    (*flags & 0xF) as u8,
+                    *radius,
+                    [((*flags >> 4) & 3) as u8, ((*flags >> 6) & 3) as u8],
+                    ((*flags >> 8) & 3) as u8,
+                    f32::from(*miter_8_8) * (1.0 / 256.0),
+                    *bbox,
+                    *color,
+                    clip.as_ref(),
+                );
+            }
+            Item::LongPolyline {
+                data,
+                bbox,
+                color,
+                clip,
+            } => {
+                let clip = clips.prepare(
+                    clip.as_ref(),
+                    band.y0..band.y0 + bh,
+                    band.w,
+                    acc,
+                    ctx.meter.map(|m| (&mut buffers.clip_charge, m)),
+                );
+                band.long_polyline(simd, stack, buffers, data, *bbox, *color, clip.as_ref());
             }
             Item::PushIsolate { space } => stack.push(Plane {
                 buf: buffers.take_color(slice_len(band.w, bh)),
@@ -3627,7 +4586,7 @@ fn run<S: Simd>(
                 );
             }
             Item::Glyph {
-                slot,
+                mask,
                 x,
                 y,
                 paint,
@@ -3635,7 +4594,7 @@ fn run<S: Simd>(
             } => band.glyph(
                 simd,
                 stack,
-                slot,
+                mask,
                 *x,
                 *y,
                 paint,
@@ -4122,12 +5081,2660 @@ struct Band<'a> {
     space: cherenkov::BlendSpace,
 }
 
+/// Target pixel storage (`[f32; 4]` band buffer or direct `[half::f16; 4]`
+/// output) for solid-colour analytic shape and coverage shading.
+trait PixelTarget: Copy {
+    type Stored: Copy;
+
+    fn pack_stored(linear: [f32; 4]) -> Self::Stored;
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "precomputed solid-colour blend registers"
+    )]
+    fn blend_one<S: Simd>(
+        &mut self,
+        simd: S,
+        stored: Self::Stored,
+        stored_arr: &[f32; 4],
+        stored_vec: f32x4<S>,
+        sa: f32,
+        opaque: bool,
+        cov: f32,
+    );
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "precomputed solid-colour span registers"
+    )]
+    fn fill_full_span<S: Simd>(
+        simd: S,
+        dst: &mut [Self],
+        stored: Self::Stored,
+        stored_arr: &[f32; 4],
+        stored_vec: f32x4<S>,
+        opaque: bool,
+        inv_s: f32,
+        inv_a: f32x4<S>,
+    );
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "precomputed solid-colour span registers"
+    )]
+    fn composite_uniform<S: Simd>(
+        simd: S,
+        dst: &mut [Self],
+        cov: f32,
+        stored: Self::Stored,
+        stored_arr: &[f32; 4],
+        stored_vec: f32x4<S>,
+        sa: f32,
+        opaque: bool,
+        inv_a: f32x4<S>,
+    );
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "precomputed solid-colour span registers"
+    )]
+    fn composite_source<S: Simd, C: Source>(
+        simd: S,
+        dst: &mut [Self],
+        cov: C,
+        stored: Self::Stored,
+        stored_arr: &[f32; 4],
+        stored_vec: f32x4<S>,
+        sa: f32,
+        opaque: bool,
+    );
+}
+
+/// Blends `dst[i] = scaled + dst[i] * inv` over an `f16` span in full `f32`
+/// precision, processing 2 pixels (16 bytes) per iteration on `aarch64`.
+#[inline]
+fn blend_f16_uniform<S: Simd>(
+    simd: S,
+    dst: &mut [[half::f16; 4]],
+    scaled_arr: &[f32; 4],
+    inv_s: f32,
+) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = simd;
+        let pairs = dst.len() / 2;
+        if pairs > 0 {
+            let dst_ptr = dst.as_mut_ptr();
+            // SAFETY: `dst` holds at least `pairs * 2` `[f16; 4]` pixels (`pairs * 16` bytes)
+            // and `scaled_arr` is 16 bytes (4 × f32); all instructions are ARMv8.0-A NEON.
+            unsafe {
+                std::arch::asm!(
+                    "ldr q1, [{sc}]",
+                    "dup v2.4s, {inv:v}.s[0]",
+                    "2:",
+                    "ldr q0, [{dst}]",
+                    "fcvtl  v3.4s, v0.4h",
+                    "fcvtl2 v4.4s, v0.8h",
+                    "fmul v3.4s, v3.4s, v2.4s",
+                    "fmul v4.4s, v4.4s, v2.4s",
+                    "fadd v3.4s, v3.4s, v1.4s",
+                    "fadd v4.4s, v4.4s, v1.4s",
+                    "fcvtn  v0.4h, v3.4s",
+                    "fcvtn2 v0.8h, v4.4s",
+                    "str q0, [{dst}], #16",
+                    "subs {n}, {n}, #1",
+                    "b.ne 2b",
+                    sc = in(reg) scaled_arr.as_ptr(),
+                    inv = in(vreg) inv_s,
+                    dst = inout(reg) dst_ptr => _,
+                    n = inout(reg) pairs => _,
+                    out("v0") _,
+                    out("v1") _,
+                    out("v2") _,
+                    out("v3") _,
+                    out("v4") _,
+                    options(nostack),
+                );
+            }
+        }
+        if let Some(p) = dst.get_mut(pairs * 2) {
+            // SAFETY: `p` is 8 bytes (4 × f16) and `scaled_arr` is 16 bytes (4 × f32).
+            unsafe {
+                std::arch::asm!(
+                    "ldr d0, [{dst}]",
+                    "ldr q1, [{sc}]",
+                    "fcvtl v0.4s, v0.4h",
+                    "dup v2.4s, {inv:v}.s[0]",
+                    "fmul v0.4s, v0.4s, v2.4s",
+                    "fadd v0.4s, v0.4s, v1.4s",
+                    "fcvtn v0.4h, v0.4s",
+                    "str d0, [{dst}]",
+                    dst = in(reg) p.as_mut_ptr(),
+                    sc = in(reg) scaled_arr.as_ptr(),
+                    inv = in(vreg) inv_s,
+                    out("v0") _,
+                    out("v1") _,
+                    out("v2") _,
+                    options(nostack),
+                );
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let scaled_vec = f32x4::load_array(simd, *scaled_arr);
+        let inv_vec = simd.splat_f32x4(inv_s);
+        for p in dst.iter_mut() {
+            let d = f32x4::load_array(
+                simd,
+                [
+                    f32::from(p[0]),
+                    f32::from(p[1]),
+                    f32::from(p[2]),
+                    f32::from(p[3]),
+                ],
+            );
+            let arr = simd
+                .add_f32x4(scaled_vec, simd.mul_f32x4(d, inv_vec))
+                .to_array();
+            *p = [
+                half::f16::from_f32(arr[0]),
+                half::f16::from_f32(arr[1]),
+                half::f16::from_f32(arr[2]),
+                half::f16::from_f32(arr[3]),
+            ];
+        }
+    }
+}
+
+impl PixelTarget for [f32; 4] {
+    type Stored = [f32; 4];
+
+    #[inline]
+    fn pack_stored(linear: [f32; 4]) -> Self::Stored {
+        linear
+    }
+
+    #[expect(
+        clippy::inline_always,
+        clippy::float_cmp,
+        reason = "compiled under dispatched SIMD level; exact 1.0 enables direct store"
+    )]
+    #[inline(always)]
+    fn blend_one<S: Simd>(
+        &mut self,
+        simd: S,
+        stored: Self::Stored,
+        _stored_arr: &[f32; 4],
+        stored_vec: f32x4<S>,
+        sa: f32,
+        opaque: bool,
+        cov: f32,
+    ) {
+        if opaque && cov == 1.0 {
+            *self = stored;
+        } else {
+            let scaled = simd.mul_f32x4(stored_vec, simd.splat_f32x4(cov));
+            let inv = simd.splat_f32x4(sa.mul_add(-cov, 1.0));
+            *self = simd
+                .add_f32x4(scaled, simd.mul_f32x4(f32x4::load_array(simd, *self), inv))
+                .to_array();
+        }
+    }
+
+    #[expect(clippy::inline_always, reason = "compiled under dispatched SIMD level")]
+    #[inline(always)]
+    fn fill_full_span<S: Simd>(
+        simd: S,
+        dst: &mut [Self],
+        _stored: Self::Stored,
+        _stored_arr: &[f32; 4],
+        stored_vec: f32x4<S>,
+        opaque: bool,
+        _inv_s: f32,
+        inv_a: f32x4<S>,
+    ) {
+        fill_full_span(simd, dst, stored_vec, opaque, inv_a);
+    }
+
+    #[expect(
+        clippy::inline_always,
+        clippy::float_cmp,
+        reason = "compiled under dispatched SIMD level; exact 1.0 enables direct store"
+    )]
+    #[inline(always)]
+    fn composite_uniform<S: Simd>(
+        simd: S,
+        dst: &mut [Self],
+        cov: f32,
+        _stored: Self::Stored,
+        stored_arr: &[f32; 4],
+        stored_vec: f32x4<S>,
+        _sa: f32,
+        opaque: bool,
+        inv_a: f32x4<S>,
+    ) {
+        if cov == 1.0 {
+            fill_full_span(simd, dst, stored_vec, opaque, inv_a);
+        } else {
+            let full_clip = ClipRun::new(None, dst.len(), 0, 0);
+            composite_solid_in::<S, _, false>(
+                simd,
+                dst,
+                super::coverage::Uniform(cov),
+                full_clip,
+                *stored_arr,
+            );
+        }
+    }
+
+    #[expect(clippy::inline_always, reason = "compiled under dispatched SIMD level")]
+    #[inline(always)]
+    fn composite_source<S: Simd, C: Source>(
+        simd: S,
+        dst: &mut [Self],
+        cov: C,
+        _stored: Self::Stored,
+        stored_arr: &[f32; 4],
+        _stored_vec: f32x4<S>,
+        _sa: f32,
+        _opaque: bool,
+    ) {
+        let full_clip = ClipRun::new(None, dst.len(), 0, 0);
+        composite_solid_in::<S, C, false>(simd, dst, cov, full_clip, *stored_arr);
+    }
+}
+
+impl PixelTarget for [half::f16; 4] {
+    type Stored = [half::f16; 4];
+
+    #[inline]
+    fn pack_stored(linear: [f32; 4]) -> Self::Stored {
+        [
+            half::f16::from_f32(linear[0]),
+            half::f16::from_f32(linear[1]),
+            half::f16::from_f32(linear[2]),
+            half::f16::from_f32(linear[3]),
+        ]
+    }
+
+    #[expect(
+        clippy::inline_always,
+        clippy::float_cmp,
+        reason = "compiled under dispatched SIMD level; exact 1.0 enables direct store"
+    )]
+    #[inline(always)]
+    fn blend_one<S: Simd>(
+        &mut self,
+        simd: S,
+        stored: Self::Stored,
+        stored_arr: &[f32; 4],
+        stored_vec: f32x4<S>,
+        sa: f32,
+        opaque: bool,
+        cov: f32,
+    ) {
+        if opaque && cov == 1.0 {
+            *self = stored;
+            return;
+        }
+        let inv_s = sa.mul_add(-cov, 1.0);
+        #[cfg(target_arch = "aarch64")]
+        {
+            let _ = (simd, stored_vec);
+            // SAFETY: `self` is 8 bytes (4 × f16) and `stored_arr` is 16 bytes (4 × f32);
+            // `fcvtl`, `dup`, `fmul`, `fmla`, `fcvtn` are mandatory ARMv8.0-A NEON instructions.
+            unsafe {
+                std::arch::asm!(
+                    "ldr d0, [{dst}]",
+                    "ldr q1, [{st}]",
+                    "fcvtl v0.4s, v0.4h",
+                    "dup v2.4s, {cov:v}.s[0]",
+                    "dup v3.4s, {inv:v}.s[0]",
+                    "fmul v0.4s, v0.4s, v3.4s",
+                    "fmla v0.4s, v1.4s, v2.4s",
+                    "fcvtn v0.4h, v0.4s",
+                    "str d0, [{dst}]",
+                    dst = in(reg) self.as_mut_ptr(),
+                    st = in(reg) stored_arr.as_ptr(),
+                    cov = in(vreg) cov,
+                    inv = in(vreg) inv_s,
+                    out("v0") _,
+                    out("v1") _,
+                    out("v2") _,
+                    out("v3") _,
+                    options(nostack),
+                );
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let _ = stored_arr;
+            let scaled = simd.mul_f32x4(stored_vec, simd.splat_f32x4(cov));
+            let inv = simd.splat_f32x4(inv_s);
+            let d = f32x4::load_array(
+                simd,
+                [
+                    f32::from(self[0]),
+                    f32::from(self[1]),
+                    f32::from(self[2]),
+                    f32::from(self[3]),
+                ],
+            );
+            let arr = simd.add_f32x4(scaled, simd.mul_f32x4(d, inv)).to_array();
+            *self = Self::pack_stored(arr);
+        }
+    }
+
+    #[expect(clippy::inline_always, reason = "compiled under dispatched SIMD level")]
+    #[inline(always)]
+    fn fill_full_span<S: Simd>(
+        simd: S,
+        dst: &mut [Self],
+        stored: Self::Stored,
+        stored_arr: &[f32; 4],
+        _stored_vec: f32x4<S>,
+        opaque: bool,
+        inv_s: f32,
+        _inv_a: f32x4<S>,
+    ) {
+        if opaque {
+            fill_f16_span(dst, stored);
+        } else {
+            blend_f16_uniform(simd, dst, stored_arr, inv_s);
+        }
+    }
+
+    #[expect(
+        clippy::inline_always,
+        clippy::float_cmp,
+        reason = "compiled under dispatched SIMD level; exact 1.0 enables direct store"
+    )]
+    #[inline(always)]
+    fn composite_uniform<S: Simd>(
+        simd: S,
+        dst: &mut [Self],
+        cov: f32,
+        stored: Self::Stored,
+        stored_arr: &[f32; 4],
+        stored_vec: f32x4<S>,
+        sa: f32,
+        opaque: bool,
+        _inv_a: f32x4<S>,
+    ) {
+        if cov == 1.0 {
+            if opaque {
+                fill_f16_span(dst, stored);
+            } else {
+                blend_f16_uniform(simd, dst, stored_arr, 1.0 - sa);
+            }
+        } else {
+            let scaled = simd.mul_f32x4(stored_vec, simd.splat_f32x4(cov)).to_array();
+            blend_f16_uniform(simd, dst, &scaled, sa.mul_add(-cov, 1.0));
+        }
+    }
+
+    #[expect(clippy::inline_always, reason = "compiled under dispatched SIMD level")]
+    #[inline(always)]
+    fn composite_source<S: Simd, C: Source>(
+        simd: S,
+        dst: &mut [Self],
+        cov: C,
+        stored: Self::Stored,
+        stored_arr: &[f32; 4],
+        stored_vec: f32x4<S>,
+        sa: f32,
+        opaque: bool,
+    ) {
+        for (i, p) in dst.iter_mut().enumerate() {
+            let c = cov.at(i);
+            if c > 0.0 {
+                p.blend_one(simd, stored, stored_arr, stored_vec, sa, opaque, c);
+            }
+        }
+    }
+}
+
+/// Fills a full-coverage (`cov = 1.0`) solid span using a register-held SIMD
+/// vector directly, avoiding per-row `composite_solid_in` dispatch overhead.
+#[expect(
+    clippy::inline_always,
+    reason = "compiled under the dispatched CPU level inside analytic shape loops"
+)]
+#[inline(always)]
+fn fill_full_span<S: Simd>(
+    simd: S,
+    dst: &mut [[f32; 4]],
+    stored_vec: f32x4<S>,
+    opaque: bool,
+    inv_a: f32x4<S>,
+) {
+    if opaque {
+        let (blocks, tail) = dst.as_chunks_mut::<4>();
+        for block in blocks {
+            store_solid_block(stored_vec, block);
+        }
+        if !tail.is_empty() {
+            let stored = stored_vec.to_array();
+            for p in tail {
+                *p = stored;
+            }
+        }
+    } else {
+        for p in dst.iter_mut() {
+            *p = simd
+                .add_f32x4(
+                    stored_vec,
+                    simd.mul_f32x4(f32x4::load_array(simd, *p), inv_a),
+                )
+                .to_array();
+        }
+    }
+}
+
+/// Horizontal overlap coverage of pixel `[px, px + 1]` against 4 sub-row
+/// intervals `[xl, xr]` held in SIMD lanes (empty sub-rows satisfy `xl >= xr`).
+#[expect(
+    clippy::inline_always,
+    reason = "compiled under the dispatched CPU level inside analytic shape loops"
+)]
+#[inline(always)]
+fn subrow4_cov<S: Simd>(simd: S, px: f32, xl: f32x4<S>, xr: f32x4<S>) -> f32 {
+    let p0 = f32x4::splat(simd, px);
+    let p1 = f32x4::splat(simd, px + 1.0);
+    let zero = f32x4::splat(simd, 0.0);
+    let ov = (p1.min(xr) - p0.max(xl)).max(zero).to_array();
+    (ov[0] + ov[1] + ov[2] + ov[3]) * 0.25
+}
+
+/// Shades a single 4-subrow span `(xl, xr)` (with `xl >= xr` on empty sub-rows)
+/// into `row_dst[clip_x0..clip_x1]`, using `P::fill_full_span` for interior
+/// pixels and 4-lane SIMD overlap for left/right AA edge pixels.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::too_many_arguments,
+    clippy::inline_always,
+    reason = "clamped surface pixel indices fit usize/i32 and f32; compiled under dispatched SIMD level"
+)]
+#[inline(always)]
+fn shade_subrow4_span<S: Simd, P: PixelTarget>(
+    simd: S,
+    row_dst: &mut [P],
+    xl: f32x4<S>,
+    xr: f32x4<S>,
+    clip_x0: usize,
+    clip_x1: usize,
+    packed: P::Stored,
+    stored: &[f32; 4],
+    stored_vec: f32x4<S>,
+    sa: f32,
+    opaque: bool,
+    inv_a: f32x4<S>,
+) {
+    let la = xl.to_array();
+    let ra = xr.to_array();
+    let mut min_l = f32::INFINITY;
+    let mut max_r = f32::NEG_INFINITY;
+    let mut max_l = f32::NEG_INFINITY;
+    let mut min_r = f32::INFINITY;
+    let mut active = 0u32;
+    for k in 0..4 {
+        if ra[k] > la[k] {
+            min_l = min_l.min(la[k]);
+            max_r = max_r.max(ra[k]);
+            max_l = max_l.max(la[k]);
+            min_r = min_r.min(ra[k]);
+            active += 1;
+        }
+    }
+    if active == 0 {
+        return;
+    }
+    let x_lo = (min_l.floor() as i32).clamp(clip_x0 as i32, clip_x1 as i32) as usize;
+    let x_hi = (max_r.ceil() as i32).clamp(x_lo as i32, clip_x1 as i32) as usize;
+    let (in_lo, in_hi) = if active == 4 && max_l < min_r {
+        let a = (max_l.ceil() as i32).clamp(x_lo as i32, x_hi as i32) as usize;
+        let b = (min_r.floor() as i32).clamp(a as i32, x_hi as i32) as usize;
+        (a, b)
+    } else {
+        (x_hi, x_hi)
+    };
+    for (off, p) in row_dst[x_lo..in_lo].iter_mut().enumerate() {
+        let px = x_lo + off;
+        let cov = subrow4_cov(simd, px as f32, xl, xr);
+        if cov > 0.0 {
+            p.blend_one(simd, packed, stored, stored_vec, sa, opaque, cov);
+        }
+    }
+    if in_lo < in_hi {
+        P::fill_full_span(
+            simd,
+            &mut row_dst[in_lo..in_hi],
+            packed,
+            stored,
+            stored_vec,
+            opaque,
+            1.0 - sa,
+            inv_a,
+        );
+    }
+    for (off, p) in row_dst[in_hi..x_hi].iter_mut().enumerate() {
+        let px = in_hi + off;
+        let cov = subrow4_cov(simd, px as f32, xl, xr);
+        if cov > 0.0 {
+            p.blend_one(simd, packed, stored, stored_vec, sa, opaque, cov);
+        }
+    }
+}
+
+/// Exact area of `{(x, t) ∈ [px, px + 1] × [0, 1] : x >= lerp(x0, x1, t)}`,
+/// where `lo = x0.min(x1)` and `hi = x0.max(x1)`.
+#[expect(
+    clippy::inline_always,
+    reason = "compiled under the dispatched CPU level inside analytic shape loops"
+)]
+#[inline(always)]
+fn area_right_of_edge(px: f32, lo: f32, hi: f32) -> f32 {
+    if px >= hi {
+        return 1.0;
+    }
+    if px + 1.0 <= lo {
+        return 0.0;
+    }
+    let w = hi - lo;
+    if w <= 1e-6 {
+        return (px + 1.0 - f32::midpoint(lo, hi)).clamp(0.0, 1.0);
+    }
+    let u0 = (px - lo).clamp(0.0, w);
+    let u1 = (px + 1.0 - lo).clamp(0.0, w);
+    ((px + 1.0 - lo) - f32::midpoint(u0, u1)).mul_add(u1 - u0, u0) / w
+}
+
+/// Analytically shades a solid-colour axis-aligned rectangle `[x0, y0, x1, y1]`
+/// into `dst` (either `[f32; 4]` or direct `[half::f16; 4]`).
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::float_cmp,
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "clamped surface pixel indices fit usize and f32; exact 1.0 enables direct stores"
+)]
+#[inline(never)]
+fn shade_rect_solid<S: Simd, P: PixelTarget>(
+    simd: S,
+    dst: &mut [P],
+    w: usize,
+    band_y0: usize,
+    rect: [f32; 4],
+    color: [f32; 4],
+    space: cherenkov::BlendSpace,
+    clip_rect: Option<IRect>,
+) {
+    let bh = dst.len() / w;
+    let [mut rx0, mut ry0, mut rx1, mut ry1] = rect;
+    if let Some(cr) = clip_rect {
+        rx0 = rx0.max(cr.x0.max(0) as f32);
+        ry0 = ry0.max(cr.y0.max(0) as f32);
+        rx1 = rx1.min(cr.x1.max(0) as f32);
+        ry1 = ry1.min(cr.y1.max(0) as f32);
+    }
+    rx0 = rx0.clamp(0.0, w as f32);
+    rx1 = rx1.clamp(0.0, w as f32);
+    let band_y0_f = band_y0 as f32;
+    let band_y1_f = (band_y0 + bh) as f32;
+    ry0 = ry0.clamp(band_y0_f, band_y1_f);
+    ry1 = ry1.clamp(band_y0_f, band_y1_f);
+    if rx0 >= rx1 || ry0 >= ry1 {
+        return;
+    }
+    let y_start = ry0.floor() as usize;
+    let y_end = (ry1.ceil() as usize).min(band_y0 + bh);
+    let x_start = rx0.floor() as usize;
+    let x_end = (rx1.ceil() as usize).min(w);
+    if y_start >= y_end || x_start >= x_end {
+        return;
+    }
+    let single_col = x_start + 1 == x_end;
+    let left_frac = if single_col {
+        rx1 - rx0
+    } else if rx0 > x_start as f32 {
+        (x_start + 1) as f32 - rx0
+    } else {
+        0.0
+    };
+    let right_frac = if !single_col && rx1 < x_end as f32 {
+        rx1 - (x_end - 1) as f32
+    } else {
+        0.0
+    };
+    let mid_x0 = if left_frac > 0.0 {
+        x_start + 1
+    } else {
+        x_start
+    };
+    let mid_x1 = if right_frac > 0.0 { x_end - 1 } else { x_end };
+    simd.vectorize(
+        #[inline(always)]
+        move || {
+            let stored = if space == cherenkov::BlendSpace::SrgbEncoded {
+                convert_packed::<S, true>(simd, color)
+            } else {
+                color
+            };
+            let packed = P::pack_stored(stored);
+            let stored_vec = f32x4::load_array(simd, stored);
+            let sa = stored[3];
+            let opaque = sa == 1.0;
+            let inv_a = simd.splat_f32x4(1.0 - sa);
+            for py in y_start..y_end {
+                let row_cov = ((py + 1) as f32).min(ry1) - (py as f32).max(ry0);
+                if row_cov <= 0.0 {
+                    continue;
+                }
+                let row_off = (py - band_y0) * w;
+                if single_col {
+                    dst[row_off + x_start].blend_one(
+                        simd,
+                        packed,
+                        &stored,
+                        stored_vec,
+                        sa,
+                        opaque,
+                        row_cov * left_frac,
+                    );
+                } else {
+                    if left_frac > 0.0 {
+                        dst[row_off + x_start].blend_one(
+                            simd,
+                            packed,
+                            &stored,
+                            stored_vec,
+                            sa,
+                            opaque,
+                            row_cov * left_frac,
+                        );
+                    }
+                    if mid_x0 < mid_x1 {
+                        P::composite_uniform(
+                            simd,
+                            &mut dst[row_off + mid_x0..row_off + mid_x1],
+                            row_cov,
+                            packed,
+                            &stored,
+                            stored_vec,
+                            sa,
+                            opaque,
+                            inv_a,
+                        );
+                    }
+                    if right_frac > 0.0 {
+                        dst[row_off + x_end - 1].blend_one(
+                            simd,
+                            packed,
+                            &stored,
+                            stored_vec,
+                            sa,
+                            opaque,
+                            row_cov * right_frac,
+                        );
+                    }
+                }
+            }
+        },
+    );
+}
+
+/// Analytically shades a solid-colour axis-aligned ellipse `[cx, cy, rx, ry]`
+/// into `dst` (either `[f32; 4]` or direct `[half::f16; 4]`).
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::float_cmp,
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "clamped surface pixel indices fit usize/i32 and f32; exact 1.0 enables direct stores"
+)]
+#[inline(never)]
+fn shade_ellipse_solid<S: Simd, P: PixelTarget>(
+    simd: S,
+    dst: &mut [P],
+    w: usize,
+    band_y0: usize,
+    ellipse: [f32; 4],
+    bbox: crate::render::lower::DrawBox,
+    color: [f32; 4],
+    space: cherenkov::BlendSpace,
+    clip_rect: Option<IRect>,
+) {
+    let bh = dst.len() / w;
+    let mut y_start = usize::from(bbox.y0).max(band_y0);
+    let mut y_end = usize::from(bbox.y1).min(band_y0 + bh);
+    let mut clip_x0 = usize::from(bbox.x0).min(w);
+    let mut clip_x1 = usize::from(bbox.x1).min(w);
+    if let Some(rect) = clip_rect {
+        y_start = y_start.max(rect.y0.max(0) as usize);
+        y_end = y_end.min(rect.y1.max(0) as usize);
+        clip_x0 = clip_x0.max(rect.x0.max(0) as usize).min(w);
+        clip_x1 = clip_x1.min(rect.x1.max(0) as usize).min(w);
+    }
+    if y_start >= y_end || clip_x0 >= clip_x1 {
+        return;
+    }
+    let [cx, cy, rx, ry] = ellipse;
+    let inv_ry = 1.0 / ry;
+    simd.vectorize(
+        #[inline(always)]
+        move || {
+            let stored = if space == cherenkov::BlendSpace::SrgbEncoded {
+                convert_packed::<S, true>(simd, color)
+            } else {
+                color
+            };
+            let packed = P::pack_stored(stored);
+            let stored_vec = f32x4::load_array(simd, stored);
+            let sa = stored[3];
+            let opaque = sa == 1.0;
+            let inv_a = simd.splat_f32x4(1.0 - sa);
+            let sub4 = f32x4::load_array(simd, [0.125, 0.375, 0.625, 0.875]);
+            let center_x = f32x4::splat(simd, cx);
+            let center_y = f32x4::splat(simd, cy);
+            let rad_x = f32x4::splat(simd, rx);
+            let inv_ry_v = f32x4::splat(simd, inv_ry);
+            let zero = f32x4::splat(simd, 0.0);
+            let one = f32x4::splat(simd, 1.0);
+            let mut cached_y = usize::MAX;
+            let mut cached_dx = 0.0_f32;
+            for py in y_start..y_end {
+                let row_off = (py - band_y0) * w;
+                let pyf = py as f32;
+                let dy0 = (pyf - cy) * inv_ry;
+                let dy1 = (pyf + 1.0 - cy) * inv_ry;
+                if dy0 * dy1 > 0.0 && dy0.abs() < 0.999 && dy1.abs() < 0.999 {
+                    let dx0 = if cached_y == py {
+                        cached_dx
+                    } else {
+                        rx * dy0.mul_add(-dy0, 1.0).max(0.0).sqrt()
+                    };
+                    let dx1 = rx * dy1.mul_add(-dy1, 1.0).max(0.0).sqrt();
+                    cached_y = py + 1;
+                    cached_dx = dx1;
+                    let (dx_lo, dx_hi) = if dx0 < dx1 { (dx0, dx1) } else { (dx1, dx0) };
+                    let l0 = cx - dx_hi;
+                    let l1 = cx - dx_lo;
+                    let r0 = cx + dx_lo;
+                    let r1 = cx + dx_hi;
+                    let lf0 = l0.floor();
+                    let rf0 = r0.floor();
+                    if l1 <= lf0 + 1.0 && r1 <= rf0 + 1.0 {
+                        let pl = lf0 as i32;
+                        let pr = rf0 as i32;
+                        if pl == pr {
+                            if pl >= clip_x0 as i32 && pl < clip_x1 as i32 {
+                                let cov = (dx_lo + dx_hi).min(1.0);
+                                if cov > 0.0 {
+                                    dst[row_off + pl as usize].blend_one(
+                                        simd, packed, &stored, stored_vec, sa, opaque, cov,
+                                    );
+                                }
+                            }
+                        } else {
+                            if pl >= clip_x0 as i32 && pl < clip_x1 as i32 {
+                                let cov = ((pl + 1) as f32 - f32::midpoint(l0, l1)).clamp(0.0, 1.0);
+                                if cov > 0.0 {
+                                    dst[row_off + pl as usize].blend_one(
+                                        simd, packed, &stored, stored_vec, sa, opaque, cov,
+                                    );
+                                }
+                            }
+                            let in_lo = (pl + 1).max(clip_x0 as i32).min(clip_x1 as i32) as usize;
+                            let in_hi = pr.max(in_lo as i32).min(clip_x1 as i32) as usize;
+                            if in_lo < in_hi {
+                                P::fill_full_span(
+                                    simd,
+                                    &mut dst[row_off + in_lo..row_off + in_hi],
+                                    packed,
+                                    &stored,
+                                    stored_vec,
+                                    opaque,
+                                    1.0 - sa,
+                                    inv_a,
+                                );
+                            }
+                            if pr >= clip_x0 as i32 && pr < clip_x1 as i32 {
+                                let cov = (f32::midpoint(r0, r1) - pr as f32).clamp(0.0, 1.0);
+                                if cov > 0.0 {
+                                    dst[row_off + pr as usize].blend_one(
+                                        simd, packed, &stored, stored_vec, sa, opaque, cov,
+                                    );
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+                let ys = f32x4::splat(simd, pyf) + sub4;
+                let dy = (ys - center_y) * inv_ry_v;
+                let rad2 = (one - dy * dy).max(zero);
+                let dx = rad_x * rad2.sqrt();
+                shade_subrow4_span(
+                    simd,
+                    &mut dst[row_off..row_off + w],
+                    center_x - dx,
+                    center_x + dx,
+                    clip_x0,
+                    clip_x1,
+                    packed,
+                    &stored,
+                    stored_vec,
+                    sa,
+                    opaque,
+                    inv_a,
+                );
+            }
+        },
+    );
+}
+
+/// Analytically shades a solid-colour undashed line stroke (oriented rect with
+/// optional round caps) into `dst` (either `[f32; 4]` or direct `[half::f16; 4]`).
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::float_cmp,
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "clamped surface pixel indices fit usize/i32 and f32; exact 1.0 enables direct stores"
+)]
+#[inline(never)]
+fn shade_capsule_solid<S: Simd, P: PixelTarget>(
+    simd: S,
+    dst: &mut [P],
+    w: usize,
+    band_y0: usize,
+    ends: [f32; 4],
+    radius: f32,
+    round_caps: [bool; 2],
+    bbox: crate::render::lower::DrawBox,
+    color: [f32; 4],
+    space: cherenkov::BlendSpace,
+    clip_rect: Option<IRect>,
+) {
+    let bh = dst.len() / w;
+    let mut y_start = usize::from(bbox.y0).max(band_y0);
+    let mut y_end = usize::from(bbox.y1).min(band_y0 + bh);
+    let mut clip_x0 = usize::from(bbox.x0).min(w);
+    let mut clip_x1 = usize::from(bbox.x1).min(w);
+    if let Some(rect) = clip_rect {
+        y_start = y_start.max(rect.y0.max(0) as usize);
+        y_end = y_end.min(rect.y1.max(0) as usize);
+        clip_x0 = clip_x0.max(rect.x0.max(0) as usize).min(w);
+        clip_x1 = clip_x1.min(rect.x1.max(0) as usize).min(w);
+    }
+    if y_start >= y_end || clip_x0 >= clip_x1 {
+        return;
+    }
+    let [mut x0, mut y0_e, mut x1, mut y1_e] = ends;
+    let mut round_caps = round_caps;
+    if y0_e > y1_e {
+        std::mem::swap(&mut x0, &mut x1);
+        std::mem::swap(&mut y0_e, &mut y1_e);
+        round_caps.swap(0, 1);
+    }
+    let dx = x1 - x0;
+    let dy = y1_e - y0_e;
+    let len = dx.hypot(dy);
+    if len <= 1e-6 {
+        return;
+    }
+    let inv_len = 1.0 / len;
+    let nx = -(dy * inv_len) * radius;
+    let ny = (dx * inv_len) * radius;
+    let corners = [
+        (x0 + nx, y0_e + ny),
+        (x0 - nx, y0_e - ny),
+        (x1 - nx, y1_e - ny),
+        (x1 + nx, y1_e + ny),
+    ];
+    let mut rect_edges = [(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32); 4];
+    let mut n_edges = 0usize;
+    for i in 0..4 {
+        let (ax, ay) = corners[i];
+        let (bx, by) = corners[(i + 1) & 3];
+        if ay < by {
+            rect_edges[n_edges] = (ay, by, ax, (bx - ax) / (by - ay));
+            n_edges += 1;
+        } else if by < ay {
+            rect_edges[n_edges] = (by, ay, bx, (ax - bx) / (ay - by));
+            n_edges += 1;
+        }
+    }
+    let r2 = radius * radius;
+    let body_y0 = corners[0].1.max(corners[1].1).max(if round_caps[0] {
+        y0_e + radius
+    } else {
+        f32::NEG_INFINITY
+    });
+    let body_y1 = corners[2].1.min(corners[3].1).min(if round_caps[1] {
+        y1_e - radius
+    } else {
+        f32::INFINITY
+    });
+    simd.vectorize(
+        #[inline(always)]
+        move || {
+            let stored = if space == cherenkov::BlendSpace::SrgbEncoded {
+                convert_packed::<S, true>(simd, color)
+            } else {
+                color
+            };
+            let packed = P::pack_stored(stored);
+            let stored_vec = f32x4::load_array(simd, stored);
+            let sa = stored[3];
+            let opaque = sa == 1.0;
+            let inv_a = simd.splat_f32x4(1.0 - sa);
+            let sub4 = f32x4::load_array(simd, [0.125, 0.375, 0.625, 0.875]);
+            let inf_v = f32x4::splat(simd, f32::INFINITY);
+            let neg_inf_v = f32x4::splat(simd, f32::NEG_INFINITY);
+            let zero = f32x4::splat(simd, 0.0);
+            let r2_v = f32x4::splat(simd, r2);
+            let x0_v = f32x4::splat(simd, x0);
+            let y0_v = f32x4::splat(simd, y0_e);
+            let x1_v = f32x4::splat(simd, x1);
+            let y1_v = f32x4::splat(simd, y1_e);
+            for py in y_start..y_end {
+                let row_off = (py - band_y0) * w;
+                let pyf = py as f32;
+                if pyf >= body_y0 && pyf + 1.0 <= body_y1 {
+                    let y_mid = pyf + 0.5;
+                    let mut left_e = None;
+                    let mut right_e = None;
+                    for &(ey0, ey1, ex0, slope) in &rect_edges[..n_edges] {
+                        if y_mid >= ey0 && y_mid < ey1 {
+                            let xm = (y_mid - ey0).mul_add(slope, ex0);
+                            let xt = (pyf - ey0).mul_add(slope, ex0);
+                            let xb = (pyf + 1.0 - ey0).mul_add(slope, ex0);
+                            match left_e {
+                                None => left_e = Some((xm, xt.min(xb), xt.max(xb))),
+                                Some((lm, l0, l1)) => {
+                                    if xm < lm {
+                                        right_e = Some((l0, l1));
+                                        left_e = Some((xm, xt.min(xb), xt.max(xb)));
+                                    } else {
+                                        right_e = Some((xt.min(xb), xt.max(xb)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let (Some((_, l0, l1)), Some((r0, r1))) = (left_e, right_e) {
+                        let x_lo =
+                            (l0.floor() as i32).clamp(clip_x0 as i32, clip_x1 as i32) as usize;
+                        let x_hi = (r1.ceil() as i32).clamp(x_lo as i32, clip_x1 as i32) as usize;
+                        let in_lo = (l1.ceil() as i32).clamp(x_lo as i32, x_hi as i32) as usize;
+                        let in_hi = (r0.floor() as i32).clamp(in_lo as i32, x_hi as i32) as usize;
+                        if l1 <= r0 {
+                            for px in x_lo..in_lo {
+                                let cov = area_right_of_edge(px as f32, l0, l1);
+                                if cov > 0.0 {
+                                    dst[row_off + px].blend_one(
+                                        simd, packed, &stored, stored_vec, sa, opaque, cov,
+                                    );
+                                }
+                            }
+                            if in_lo < in_hi {
+                                P::fill_full_span(
+                                    simd,
+                                    &mut dst[row_off + in_lo..row_off + in_hi],
+                                    packed,
+                                    &stored,
+                                    stored_vec,
+                                    opaque,
+                                    1.0 - sa,
+                                    inv_a,
+                                );
+                            }
+                            for px in in_hi..x_hi {
+                                let cov = 1.0 - area_right_of_edge(px as f32, r0, r1);
+                                if cov > 0.0 {
+                                    dst[row_off + px].blend_one(
+                                        simd, packed, &stored, stored_vec, sa, opaque, cov,
+                                    );
+                                }
+                            }
+                        } else {
+                            for px in x_lo..x_hi {
+                                let pxf = px as f32;
+                                let cov = (area_right_of_edge(pxf, l0, l1)
+                                    - area_right_of_edge(pxf, r0, r1))
+                                .clamp(0.0, 1.0);
+                                if cov > 0.0 {
+                                    dst[row_off + px].blend_one(
+                                        simd, packed, &stored, stored_vec, sa, opaque, cov,
+                                    );
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+                let ys = f32x4::splat(simd, pyf) + sub4;
+                let mut xl = inf_v;
+                let mut xr = neg_inf_v;
+                for &(ey0, ey1, ex0, slope) in &rect_edges[..n_edges] {
+                    let ey0_v = f32x4::splat(simd, ey0);
+                    let ey1_v = f32x4::splat(simd, ey1);
+                    let hit = ys.simd_ge(ey0_v) & ys.simd_lt(ey1_v);
+                    let xh =
+                        (ys - ey0_v).mul_add(f32x4::splat(simd, slope), f32x4::splat(simd, ex0));
+                    xl = hit.select(xl.min(xh), xl);
+                    xr = hit.select(xr.max(xh), xr);
+                }
+                if round_caps[0] {
+                    let d = ys - y0_v;
+                    let rem = r2_v - d * d;
+                    let hit = rem.simd_gt(zero);
+                    let hw = rem.max(zero).sqrt();
+                    xl = hit.select(xl.min(x0_v - hw), xl);
+                    xr = hit.select(xr.max(x0_v + hw), xr);
+                }
+                if round_caps[1] {
+                    let d = ys - y1_v;
+                    let rem = r2_v - d * d;
+                    let hit = rem.simd_gt(zero);
+                    let hw = rem.max(zero).sqrt();
+                    xl = hit.select(xl.min(x1_v - hw), xl);
+                    xr = hit.select(xr.max(x1_v + hw), xr);
+                }
+                shade_subrow4_span(
+                    simd,
+                    &mut dst[row_off..row_off + w],
+                    xl,
+                    xr,
+                    clip_x0,
+                    clip_x1,
+                    packed,
+                    &stored,
+                    stored_vec,
+                    sa,
+                    opaque,
+                    inv_a,
+                );
+            }
+        },
+    );
+}
+
+/// Analytically shades a solid-colour simple convex polygon (`3..=8` vertices)
+/// into `dst` (either `[f32; 4]` or direct `[half::f16; 4]`).
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::float_cmp,
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "clamped surface pixel indices fit usize/i32 and f32; exact 1.0 enables direct stores"
+)]
+#[inline(never)]
+fn shade_convex_poly_solid<S: Simd, P: PixelTarget>(
+    simd: S,
+    dst: &mut [P],
+    w: usize,
+    band_y0: usize,
+    verts: &[[f32; 2]; 8],
+    count: u8,
+    bbox: crate::render::lower::DrawBox,
+    color: [f32; 4],
+    space: cherenkov::BlendSpace,
+    clip_rect: Option<IRect>,
+) {
+    let bh = dst.len() / w;
+    let mut y_start = usize::from(bbox.y0).max(band_y0);
+    let mut y_end = usize::from(bbox.y1).min(band_y0 + bh);
+    let mut clip_x0 = usize::from(bbox.x0).min(w);
+    let mut clip_x1 = usize::from(bbox.x1).min(w);
+    if let Some(rect) = clip_rect {
+        y_start = y_start.max(rect.y0.max(0) as usize);
+        y_end = y_end.min(rect.y1.max(0) as usize);
+        clip_x0 = clip_x0.max(rect.x0.max(0) as usize).min(w);
+        clip_x1 = clip_x1.min(rect.x1.max(0) as usize).min(w);
+    }
+    if y_start >= y_end || clip_x0 >= clip_x1 {
+        return;
+    }
+    let n = usize::from(count);
+    let mut edges = [(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32); 8];
+    let mut n_edges = 0usize;
+    let mut vert_ys = [0.0_f32; 8];
+    for i in 0..n {
+        vert_ys[i] = verts[i][1];
+        let [ax, ay] = verts[i];
+        let [bx, by] = verts[(i + 1) % n];
+        if ay < by {
+            edges[n_edges] = (ay, by, ax, (bx - ax) / (by - ay));
+            n_edges += 1;
+        } else if by < ay {
+            edges[n_edges] = (by, ay, bx, (ax - bx) / (ay - by));
+            n_edges += 1;
+        }
+    }
+    simd.vectorize(
+        #[inline(always)]
+        move || {
+            let stored = if space == cherenkov::BlendSpace::SrgbEncoded {
+                convert_packed::<S, true>(simd, color)
+            } else {
+                color
+            };
+            let packed = P::pack_stored(stored);
+            let stored_vec = f32x4::load_array(simd, stored);
+            let sa = stored[3];
+            let opaque = sa == 1.0;
+            let inv_a = simd.splat_f32x4(1.0 - sa);
+            let sub4 = f32x4::load_array(simd, [0.125, 0.375, 0.625, 0.875]);
+            let inf_v = f32x4::splat(simd, f32::INFINITY);
+            let neg_inf_v = f32x4::splat(simd, f32::NEG_INFINITY);
+            for py in y_start..y_end {
+                let row_off = (py - band_y0) * w;
+                let pyf = py as f32;
+                let py1 = pyf + 1.0;
+                let mut has_interior_vert = false;
+                for &vy in &vert_ys[..n] {
+                    if vy > pyf && vy < py1 {
+                        has_interior_vert = true;
+                        break;
+                    }
+                }
+                if !has_interior_vert {
+                    let y_mid = pyf + 0.5;
+                    let mut left_e = None;
+                    let mut right_e = None;
+                    for &(ey0, ey1, ex0, slope) in &edges[..n_edges] {
+                        if y_mid >= ey0 && y_mid < ey1 {
+                            let xm = (y_mid - ey0).mul_add(slope, ex0);
+                            let xt = (pyf - ey0).mul_add(slope, ex0);
+                            let xb = (py1 - ey0).mul_add(slope, ex0);
+                            match left_e {
+                                None => left_e = Some((xm, xt.min(xb), xt.max(xb))),
+                                Some((lm, l0, l1)) => {
+                                    if xm < lm {
+                                        right_e = Some((l0, l1));
+                                        left_e = Some((xm, xt.min(xb), xt.max(xb)));
+                                    } else {
+                                        right_e = Some((xt.min(xb), xt.max(xb)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let (Some((_, l0, l1)), Some((r0, r1))) = (left_e, right_e) {
+                        let x_lo =
+                            (l0.floor() as i32).clamp(clip_x0 as i32, clip_x1 as i32) as usize;
+                        let x_hi = (r1.ceil() as i32).clamp(x_lo as i32, clip_x1 as i32) as usize;
+                        let in_lo = (l1.ceil() as i32).clamp(x_lo as i32, x_hi as i32) as usize;
+                        let in_hi = (r0.floor() as i32).clamp(in_lo as i32, x_hi as i32) as usize;
+                        if l1 <= r0 {
+                            for px in x_lo..in_lo {
+                                let cov = area_right_of_edge(px as f32, l0, l1);
+                                if cov > 0.0 {
+                                    dst[row_off + px].blend_one(
+                                        simd, packed, &stored, stored_vec, sa, opaque, cov,
+                                    );
+                                }
+                            }
+                            if in_lo < in_hi {
+                                P::fill_full_span(
+                                    simd,
+                                    &mut dst[row_off + in_lo..row_off + in_hi],
+                                    packed,
+                                    &stored,
+                                    stored_vec,
+                                    opaque,
+                                    1.0 - sa,
+                                    inv_a,
+                                );
+                            }
+                            for px in in_hi..x_hi {
+                                let cov = 1.0 - area_right_of_edge(px as f32, r0, r1);
+                                if cov > 0.0 {
+                                    dst[row_off + px].blend_one(
+                                        simd, packed, &stored, stored_vec, sa, opaque, cov,
+                                    );
+                                }
+                            }
+                        } else {
+                            for px in x_lo..x_hi {
+                                let pxf = px as f32;
+                                let cov = (area_right_of_edge(pxf, l0, l1)
+                                    - area_right_of_edge(pxf, r0, r1))
+                                .clamp(0.0, 1.0);
+                                if cov > 0.0 {
+                                    dst[row_off + px].blend_one(
+                                        simd, packed, &stored, stored_vec, sa, opaque, cov,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let ys = f32x4::splat(simd, pyf) + sub4;
+                let mut xl = inf_v;
+                let mut xr = neg_inf_v;
+                for &(ey0, ey1, ex0, slope) in &edges[..n_edges] {
+                    let ey0_v = f32x4::splat(simd, ey0);
+                    let ey1_v = f32x4::splat(simd, ey1);
+                    let hit = ys.simd_ge(ey0_v) & ys.simd_lt(ey1_v);
+                    let xh =
+                        (ys - ey0_v).mul_add(f32x4::splat(simd, slope), f32x4::splat(simd, ex0));
+                    xl = hit.select(xl.min(xh), xl);
+                    xr = hit.select(xr.max(xh), xr);
+                }
+                shade_subrow4_span(
+                    simd,
+                    &mut dst[row_off..row_off + w],
+                    xl,
+                    xr,
+                    clip_x0,
+                    clip_x1,
+                    packed,
+                    &stored,
+                    stored_vec,
+                    sa,
+                    opaque,
+                    inv_a,
+                );
+            }
+        },
+    );
+}
+
+/// Analytically shades a solid-colour undashed open polyline stroke (`3..=8`
+/// vertices) into `dst` (either `[f32; 4]` or direct `[half::f16; 4]`).
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::float_cmp,
+    clippy::many_single_char_names,
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "clamped surface pixel indices fit usize/i32 and f32; exact 1.0 enables direct stores"
+)]
+#[inline(never)]
+fn shade_polyline_solid<S: Simd, P: PixelTarget>(
+    simd: S,
+    dst: &mut [P],
+    w: usize,
+    band_y0: usize,
+    verts: &[[f32; 2]; 8],
+    count: u8,
+    radius: f32,
+    caps: [u8; 2],
+    join: u8,
+    miter_limit: f32,
+    bbox: crate::render::lower::DrawBox,
+    color: [f32; 4],
+    space: cherenkov::BlendSpace,
+    clip_rect: Option<IRect>,
+) {
+    #[derive(Clone, Copy)]
+    struct Piece {
+        body_y0: f32,
+        body_y1: f32,
+        n_edges: u8,
+        edges: [(f32, f32, f32, f32); 4],
+    }
+    let bh = dst.len() / w;
+    let mut y_start = usize::from(bbox.y0).max(band_y0);
+    let mut y_end = usize::from(bbox.y1).min(band_y0 + bh);
+    let mut clip_x0 = usize::from(bbox.x0).min(w);
+    let mut clip_x1 = usize::from(bbox.x1).min(w);
+    if let Some(rect) = clip_rect {
+        y_start = y_start.max(rect.y0.max(0) as usize);
+        y_end = y_end.min(rect.y1.max(0) as usize);
+        clip_x0 = clip_x0.max(rect.x0.max(0) as usize).min(w);
+        clip_x1 = clip_x1.min(rect.x1.max(0) as usize).min(w);
+    }
+    if y_start >= y_end || clip_x0 >= clip_x1 {
+        return;
+    }
+    let n = usize::from(count);
+    let m = n - 1;
+    let band_lo = y_start as f32;
+    let band_hi = y_end as f32;
+    let join_pad = if join == 0 {
+        radius * miter_limit.clamp(1.5, 16.0)
+    } else {
+        radius * 1.5
+    };
+
+    let mut need_seg = [false; 7];
+    let mut seg_in_band = [false; 7];
+    let mut any_in_band = false;
+    let seg_pad = if caps[0] == 1 || caps[1] == 1 {
+        radius * std::f32::consts::SQRT_2
+    } else {
+        radius
+    };
+    for i in 0..m {
+        let ay = verts[i][1];
+        let by = verts[i + 1][1];
+        if ay.max(by) + seg_pad > band_lo && ay.min(by) - seg_pad < band_hi {
+            seg_in_band[i] = true;
+            need_seg[i] = true;
+            any_in_band = true;
+        }
+    }
+    for i in 1..m {
+        let py = verts[i][1];
+        if py + join_pad > band_lo && py - join_pad < band_hi {
+            need_seg[i - 1] = true;
+            need_seg[i] = true;
+            any_in_band = true;
+        }
+    }
+    if !any_in_band {
+        return;
+    }
+
+    let mut seg_t = [(0.0_f32, 0.0_f32); 7];
+    let mut seg_n = [(0.0_f32, 0.0_f32); 7];
+    for i in 0..m {
+        if !need_seg[i] {
+            continue;
+        }
+        let dx = verts[i + 1][0] - verts[i][0];
+        let dy = verts[i + 1][1] - verts[i][1];
+        let len = dx.hypot(dy);
+        let inv = if len > 1e-6 { 1.0 / len } else { 0.0 };
+        let tx = dx * inv;
+        let ty = dy * inv;
+        seg_t[i] = (tx, ty);
+        seg_n[i] = (-ty * radius, tx * radius);
+    }
+
+    let mut pieces = [const { MaybeUninit::<Piece>::uninit() }; 13];
+    let mut piece_y = [(0.0_f32, 0.0_f32); 13];
+    let mut n_pieces = 0usize;
+    let push_poly = |pieces: &mut [MaybeUninit<Piece>; 13],
+                     piece_y: &mut [(f32, f32); 13],
+                     n_pieces: &mut usize,
+                     pts: &[(f32, f32)],
+                     body_range: (f32, f32)| {
+        let mut y_lo = f32::INFINITY;
+        let mut y_hi = f32::NEG_INFINITY;
+        for &(_, y) in pts {
+            y_lo = y_lo.min(y);
+            y_hi = y_hi.max(y);
+        }
+        if y_hi <= band_lo || y_lo >= band_hi {
+            return;
+        }
+        let mut edges = [(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32); 4];
+        let mut ne = 0usize;
+        let len = pts.len();
+        for i in 0..len {
+            let (ax, ay) = pts[i];
+            let (bx, by) = pts[(i + 1) % len];
+            if ay < by {
+                edges[ne] = (ay, by, ax, (bx - ax) / (by - ay));
+                ne += 1;
+            } else if by < ay {
+                edges[ne] = (by, ay, bx, (ax - bx) / (ay - by));
+                ne += 1;
+            }
+        }
+        if ne >= 2 {
+            piece_y[*n_pieces] = (y_lo, y_hi);
+            pieces[*n_pieces].write(Piece {
+                body_y0: body_range.0,
+                body_y1: body_range.1,
+                n_edges: ne as u8,
+                edges,
+            });
+            *n_pieces += 1;
+        }
+    };
+
+    let mut discs = [(0.0_f32, 0.0_f32); 8];
+    let mut n_discs = 0usize;
+    if caps[0] == 2 && verts[0][1] + radius > band_lo && verts[0][1] - radius < band_hi {
+        discs[n_discs] = verts[0].into();
+        n_discs += 1;
+    }
+    if caps[1] == 2 && verts[m][1] + radius > band_lo && verts[m][1] - radius < band_hi {
+        discs[n_discs] = verts[m].into();
+        n_discs += 1;
+    }
+
+    let miter_thresh = if miter_limit > 0.0 {
+        2.0 / (miter_limit * miter_limit)
+    } else {
+        f32::INFINITY
+    };
+    for i in 0..m {
+        if seg_in_band[i] {
+            let (tx, ty) = seg_t[i];
+            let (nx, ny) = seg_n[i];
+            let mut ax = verts[i][0];
+            let mut ay = verts[i][1];
+            let mut bx = verts[i + 1][0];
+            let mut by = verts[i + 1][1];
+            if i == 0 && caps[0] == 1 {
+                ax = f32::mul_add(tx, -radius, ax);
+                ay = f32::mul_add(ty, -radius, ay);
+            }
+            if i + 1 == m && caps[1] == 1 {
+                bx = f32::mul_add(tx, radius, bx);
+                by = f32::mul_add(ty, radius, by);
+            }
+            let (c0, c1, c2, c3) = if ay <= by {
+                (
+                    (ax + nx, ay + ny),
+                    (ax - nx, ay - ny),
+                    (bx - nx, by - ny),
+                    (bx + nx, by + ny),
+                )
+            } else {
+                (
+                    (bx + nx, by + ny),
+                    (bx - nx, by - ny),
+                    (ax - nx, ay - ny),
+                    (ax + nx, ay + ny),
+                )
+            };
+            let body_y0 = c0.1.max(c1.1);
+            let body_y1 = c2.1.min(c3.1);
+            push_poly(
+                &mut pieces,
+                &mut piece_y,
+                &mut n_pieces,
+                &[c0, c1, c2, c3],
+                (body_y0, body_y1),
+            );
+        }
+        let jv = i + 1;
+        if jv < m {
+            let [px, py] = verts[jv];
+            if py + join_pad <= band_lo || py - join_pad >= band_hi {
+                continue;
+            }
+            if join == 2 {
+                if py + radius > band_lo && py - radius < band_hi {
+                    discs[n_discs] = (px, py);
+                    n_discs += 1;
+                }
+                continue;
+            }
+            let (ux, uy) = seg_t[jv - 1];
+            let (vx, vy) = seg_t[jv];
+            let cross = f32::mul_add(uy, -vx, ux * vy);
+            if cross.abs() <= 1e-6 {
+                continue;
+            }
+            let (nax, nay) = seg_n[jv - 1];
+            let (nbx, nby) = seg_n[jv];
+            let s = if cross < 0.0 { 1.0_f32 } else { -1.0_f32 };
+            let pa = (f32::mul_add(s, nax, px), f32::mul_add(s, nay, py));
+            let pb = (f32::mul_add(s, nbx, px), f32::mul_add(s, nby, py));
+            let dot = f32::mul_add(uy, vy, ux * vx);
+            let denom = 1.0 + dot;
+            if join == 0 && denom >= miter_thresh && denom > 1e-6 {
+                let inv = s / denom;
+                let apex = (
+                    f32::mul_add(nax + nbx, inv, px),
+                    f32::mul_add(nay + nby, inv, py),
+                );
+                push_poly(
+                    &mut pieces,
+                    &mut piece_y,
+                    &mut n_pieces,
+                    &[(px, py), pa, apex, pb],
+                    (f32::INFINITY, f32::NEG_INFINITY),
+                );
+            } else {
+                push_poly(
+                    &mut pieces,
+                    &mut piece_y,
+                    &mut n_pieces,
+                    &[(px, py), pa, pb],
+                    (f32::INFINITY, f32::NEG_INFINITY),
+                );
+            }
+        }
+    }
+    if n_pieces == 0 && n_discs == 0 {
+        return;
+    }
+    // SAFETY: `pieces[..n_pieces]` were all initialized via `.write(...)` above.
+    let active_pieces: &[Piece] =
+        unsafe { std::slice::from_raw_parts(pieces.as_ptr().cast::<Piece>(), n_pieces) };
+    let active_piece_y = &piece_y[..n_pieces];
+    let active_discs = &discs[..n_discs];
+
+    let r2 = radius * radius;
+    simd.vectorize(
+        #[inline(always)]
+        move || {
+            let stored = if space == cherenkov::BlendSpace::SrgbEncoded {
+                convert_packed::<S, true>(simd, color)
+            } else {
+                color
+            };
+            let packed = P::pack_stored(stored);
+            let stored_vec = f32x4::load_array(simd, stored);
+            let sa = stored[3];
+            let opaque = sa == 1.0;
+            let inv_a = simd.splat_f32x4(1.0 - sa);
+            let sub4 = f32x4::load_array(simd, [0.125, 0.375, 0.625, 0.875]);
+            let inf_v = f32x4::splat(simd, f32::INFINITY);
+            let neg_inf_v = f32x4::splat(simd, f32::NEG_INFINITY);
+            let zero = f32x4::splat(simd, 0.0);
+            let r2_v = f32x4::splat(simd, r2);
+            let mut piece_a = [const { MaybeUninit::<[f32; 4]>::uninit() }; 21];
+            let mut piece_b = [const { MaybeUninit::<[f32; 4]>::uninit() }; 21];
+            let mut spans = [[const { MaybeUninit::<(f32, f32)>::uninit() }; 21]; 4];
+            let mut raw = [const { MaybeUninit::<(f32, f32)>::uninit() }; 21];
+            let mut pranges = [const { MaybeUninit::<(usize, usize)>::uninit() }; 32];
+            let mut merged = [const { MaybeUninit::<(usize, usize)>::uninit() }; 32];
+
+            for py in y_start..y_end {
+                let row_off = (py - band_y0) * w;
+                let pyf = py as f32;
+                let py1 = pyf + 1.0;
+
+                let mut has_disc = false;
+                for &(_, dy) in active_discs {
+                    if dy + radius > pyf && dy - radius < py1 {
+                        has_disc = true;
+                        break;
+                    }
+                }
+                let mut row_pieces = [0u8; 13];
+                let mut nrp = 0usize;
+                let mut all_body = !has_disc;
+                for (idx, &(y_lo, y_hi)) in active_piece_y.iter().enumerate() {
+                    if y_hi > pyf && y_lo < py1 {
+                        row_pieces[nrp] = idx as u8;
+                        nrp += 1;
+                        if all_body {
+                            let pc = &active_pieces[idx];
+                            if pyf < pc.body_y0 || py1 > pc.body_y1 {
+                                all_body = false;
+                            }
+                        }
+                    }
+                }
+                if nrp == 0 && !has_disc {
+                    continue;
+                }
+
+                if all_body && (1..=4).contains(&nrp) {
+                    let y_mid = pyf + 0.5;
+                    let mut legs = [(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32); 4];
+                    let mut n_legs = 0usize;
+                    let mut ok = true;
+                    for &pidx in &row_pieces[..nrp] {
+                        let pc = &active_pieces[usize::from(pidx)];
+                        let mut left_e = None;
+                        let mut right_e = None;
+                        for &(ey0, ey1, ex0, slope) in &pc.edges[..usize::from(pc.n_edges)] {
+                            if y_mid >= ey0 && y_mid < ey1 {
+                                let xm = (y_mid - ey0).mul_add(slope, ex0);
+                                let xt = (pyf - ey0).mul_add(slope, ex0);
+                                let xb = (py1 - ey0).mul_add(slope, ex0);
+                                match left_e {
+                                    None => left_e = Some((xm, xt.min(xb), xt.max(xb))),
+                                    Some((lm, l0, l1)) => {
+                                        if xm < lm {
+                                            right_e = Some((l0, l1));
+                                            left_e = Some((xm, xt.min(xb), xt.max(xb)));
+                                        } else {
+                                            right_e = Some((xt.min(xb), xt.max(xb)));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let (Some((_, l0, l1)), Some((r0, r1))) = (left_e, right_e) {
+                            legs[n_legs] = (l0, l1, r0, r1);
+                            n_legs += 1;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok && n_legs == nrp {
+                        if n_legs > 1 {
+                            for i in 1..n_legs {
+                                let key = legs[i];
+                                let mut j = i;
+                                while j > 0 && legs[j - 1].0 > key.0 {
+                                    legs[j] = legs[j - 1];
+                                    j -= 1;
+                                }
+                                legs[j] = key;
+                            }
+                            for i in 1..n_legs {
+                                if legs[i - 1].3.ceil() > legs[i].0.floor() {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok {
+                            for &(l0, l1, r0, r1) in &legs[..n_legs] {
+                                let x_lo = (l0.floor() as i32).clamp(clip_x0 as i32, clip_x1 as i32)
+                                    as usize;
+                                let x_hi =
+                                    (r1.ceil() as i32).clamp(x_lo as i32, clip_x1 as i32) as usize;
+                                let in_lo =
+                                    (l1.ceil() as i32).clamp(x_lo as i32, x_hi as i32) as usize;
+                                let in_hi =
+                                    (r0.floor() as i32).clamp(in_lo as i32, x_hi as i32) as usize;
+                                if l1 <= r0 {
+                                    for px in x_lo..in_lo {
+                                        let cov = area_right_of_edge(px as f32, l0, l1);
+                                        if cov > 0.0 {
+                                            dst[row_off + px].blend_one(
+                                                simd, packed, &stored, stored_vec, sa, opaque, cov,
+                                            );
+                                        }
+                                    }
+                                    if in_lo < in_hi {
+                                        P::fill_full_span(
+                                            simd,
+                                            &mut dst[row_off + in_lo..row_off + in_hi],
+                                            packed,
+                                            &stored,
+                                            stored_vec,
+                                            opaque,
+                                            1.0 - sa,
+                                            inv_a,
+                                        );
+                                    }
+                                    for px in in_hi..x_hi {
+                                        let cov = 1.0 - area_right_of_edge(px as f32, r0, r1);
+                                        if cov > 0.0 {
+                                            dst[row_off + px].blend_one(
+                                                simd, packed, &stored, stored_vec, sa, opaque, cov,
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    for px in x_lo..x_hi {
+                                        let pxf = px as f32;
+                                        let cov = (area_right_of_edge(pxf, l0, l1)
+                                            - area_right_of_edge(pxf, r0, r1))
+                                        .clamp(0.0, 1.0);
+                                        if cov > 0.0 {
+                                            dst[row_off + px].blend_one(
+                                                simd, packed, &stored, stored_vec, sa, opaque, cov,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+
+                let ys = f32x4::splat(simd, pyf) + sub4;
+                let mut np = 0usize;
+                let mut u_a = inf_v;
+                let mut u_b = neg_inf_v;
+                let mut all_connected = true;
+                for &pidx in &row_pieces[..nrp] {
+                    let pc = &active_pieces[usize::from(pidx)];
+                    let mut pa = inf_v;
+                    let mut pb = neg_inf_v;
+                    for &(ey0, ey1, ex0, slope) in &pc.edges[..usize::from(pc.n_edges)] {
+                        let ey0_v = f32x4::splat(simd, ey0);
+                        let ey1_v = f32x4::splat(simd, ey1);
+                        let hit = ys.simd_ge(ey0_v) & ys.simd_lt(ey1_v);
+                        let xh = (ys - ey0_v)
+                            .mul_add(f32x4::splat(simd, slope), f32x4::splat(simd, ex0));
+                        pa = hit.select(pa.min(xh), pa);
+                        pb = hit.select(pb.max(xh), pb);
+                    }
+                    if np == 0 {
+                        u_a = pa;
+                        u_b = pb;
+                    } else if all_connected {
+                        let ok =
+                            u_a.simd_ge(u_b) | pa.simd_ge(pb) | (pa.simd_le(u_b) & u_a.simd_le(pb));
+                        let m: [i32; 4] = ok.into();
+                        if (m[0] & m[1] & m[2] & m[3]) != 0 {
+                            u_a = u_a.min(pa);
+                            u_b = u_b.max(pb);
+                        } else {
+                            all_connected = false;
+                        }
+                    }
+                    piece_a[np].write(pa.to_array());
+                    piece_b[np].write(pb.to_array());
+                    np += 1;
+                }
+                if has_disc {
+                    for &(dx, dy) in active_discs {
+                        if dy + radius <= pyf || dy - radius >= py1 {
+                            continue;
+                        }
+                        let d = ys - f32x4::splat(simd, dy);
+                        let rem = r2_v - d * d;
+                        let hit = rem.simd_gt(zero);
+                        let hw = rem.max(zero).sqrt();
+                        let dx_v = f32x4::splat(simd, dx);
+                        let pa = hit.select(dx_v - hw, inf_v);
+                        let pb = hit.select(dx_v + hw, neg_inf_v);
+                        if np == 0 {
+                            u_a = pa;
+                            u_b = pb;
+                        } else if all_connected {
+                            let ok = u_a.simd_ge(u_b)
+                                | pa.simd_ge(pb)
+                                | (pa.simd_le(u_b) & u_a.simd_le(pb));
+                            let m: [i32; 4] = ok.into();
+                            if (m[0] & m[1] & m[2] & m[3]) != 0 {
+                                u_a = u_a.min(pa);
+                                u_b = u_b.max(pb);
+                            } else {
+                                all_connected = false;
+                            }
+                        }
+                        piece_a[np].write(pa.to_array());
+                        piece_b[np].write(pb.to_array());
+                        np += 1;
+                    }
+                }
+                if np == 0 {
+                    continue;
+                }
+                if all_connected {
+                    shade_subrow4_span(
+                        simd,
+                        &mut dst[row_off..row_off + w],
+                        u_a,
+                        u_b,
+                        clip_x0,
+                        clip_x1,
+                        packed,
+                        &stored,
+                        stored_vec,
+                        sa,
+                        opaque,
+                        inv_a,
+                    );
+                    continue;
+                }
+
+                // SAFETY: `piece_a[0..np]` and `piece_b[0..np]` were written
+                // in lockstep in the piece and disc loops above.
+                let left_spans =
+                    unsafe { std::slice::from_raw_parts(piece_a.as_ptr().cast::<[f32; 4]>(), np) };
+                // SAFETY: Same initialization guarantee as `left_spans`.
+                let right_spans =
+                    unsafe { std::slice::from_raw_parts(piece_b.as_ptr().cast::<[f32; 4]>(), np) };
+                let mut n_spans = [0usize; 4];
+                let mut max_spans = 0usize;
+                let mut total_spans = 0usize;
+                for k in 0..4 {
+                    let mut nr = 0usize;
+                    for idx in 0..np {
+                        let a = left_spans[idx][k];
+                        let b = right_spans[idx][k];
+                        if a < b {
+                            raw[nr].write((a, b));
+                            nr += 1;
+                        }
+                    }
+                    if nr == 0 {
+                        continue;
+                    }
+                    // SAFETY: `raw[0..nr]` were initialized in the loop above.
+                    let raw_s = unsafe {
+                        std::slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<(f32, f32)>(), nr)
+                    };
+                    if nr == 1 {
+                        spans[k][0].write(raw_s[0]);
+                        n_spans[k] = 1;
+                    } else {
+                        for i in 1..nr {
+                            let key = raw_s[i];
+                            let mut j = i;
+                            while j > 0 && raw_s[j - 1].0 > key.0 {
+                                raw_s[j] = raw_s[j - 1];
+                                j -= 1;
+                            }
+                            raw_s[j] = key;
+                        }
+                        let mut cur = raw_s[0];
+                        let mut out_n = 0usize;
+                        for &(a, b) in &raw_s[1..nr] {
+                            if a <= cur.1 {
+                                cur.1 = cur.1.max(b);
+                            } else {
+                                spans[k][out_n].write(cur);
+                                out_n += 1;
+                                cur = (a, b);
+                            }
+                        }
+                        spans[k][out_n].write(cur);
+                        out_n += 1;
+                        n_spans[k] = out_n;
+                    }
+                    max_spans = max_spans.max(n_spans[k]);
+                    total_spans += n_spans[k];
+                }
+                if total_spans == 0 {
+                    continue;
+                }
+                if max_spans == 1 {
+                    let mut la = [f32::INFINITY; 4];
+                    let mut ra = [f32::NEG_INFINITY; 4];
+                    for k in 0..4 {
+                        if n_spans[k] == 1 {
+                            // SAFETY: `n_spans[k] == 1`, so `spans[k][0]` was written above.
+                            let (a, b) = unsafe { spans[k][0].assume_init() };
+                            la[k] = a;
+                            ra[k] = b;
+                        }
+                    }
+                    shade_subrow4_span(
+                        simd,
+                        &mut dst[row_off..row_off + w],
+                        f32x4::load_array(simd, la),
+                        f32x4::load_array(simd, ra),
+                        clip_x0,
+                        clip_x1,
+                        packed,
+                        &stored,
+                        stored_vec,
+                        sa,
+                        opaque,
+                        inv_a,
+                    );
+                    continue;
+                }
+                if max_spans == 2 {
+                    let mut l0 = [f32::INFINITY; 4];
+                    let mut r0 = [f32::NEG_INFINITY; 4];
+                    let mut l1 = [f32::INFINITY; 4];
+                    let mut r1 = [f32::NEG_INFINITY; 4];
+                    let mut max_r0 = f32::NEG_INFINITY;
+                    let mut min_l1 = f32::INFINITY;
+                    let mut two_legs = true;
+                    for k in 0..4 {
+                        if n_spans[k] == 2 {
+                            // SAFETY: `n_spans[k] == 2`, so `spans[k][0..2]` were written above.
+                            let (a0, b0) = unsafe { spans[k][0].assume_init() };
+                            // SAFETY: `n_spans[k] == 2`, so `spans[k][1]` was written above.
+                            let (a1, b1) = unsafe { spans[k][1].assume_init() };
+                            l0[k] = a0;
+                            r0[k] = b0;
+                            l1[k] = a1;
+                            r1[k] = b1;
+                            max_r0 = max_r0.max(b0);
+                            min_l1 = min_l1.min(a1);
+                        } else if n_spans[k] == 1 {
+                            two_legs = false;
+                            break;
+                        }
+                    }
+                    if two_legs && max_r0.ceil() <= min_l1.floor() {
+                        shade_subrow4_span(
+                            simd,
+                            &mut dst[row_off..row_off + w],
+                            f32x4::load_array(simd, l0),
+                            f32x4::load_array(simd, r0),
+                            clip_x0,
+                            clip_x1,
+                            packed,
+                            &stored,
+                            stored_vec,
+                            sa,
+                            opaque,
+                            inv_a,
+                        );
+                        shade_subrow4_span(
+                            simd,
+                            &mut dst[row_off..row_off + w],
+                            f32x4::load_array(simd, l1),
+                            f32x4::load_array(simd, r1),
+                            clip_x0,
+                            clip_x1,
+                            packed,
+                            &stored,
+                            stored_vec,
+                            sa,
+                            opaque,
+                            inv_a,
+                        );
+                        continue;
+                    }
+                }
+                let mut npr = 0usize;
+                for k in 0..4 {
+                    // SAFETY: `spans[k][0..n_spans[k]]` were initialized above.
+                    let sk = unsafe {
+                        std::slice::from_raw_parts(
+                            spans[k].as_ptr().cast::<(f32, f32)>(),
+                            n_spans[k],
+                        )
+                    };
+                    for &(a, b) in sk {
+                        let lo = (a.floor() as i32).clamp(clip_x0 as i32, clip_x1 as i32) as usize;
+                        let hi = (b.ceil() as i32).clamp(lo as i32, clip_x1 as i32) as usize;
+                        if lo < hi && npr < 32 {
+                            pranges[npr].write((lo, hi));
+                            npr += 1;
+                        }
+                    }
+                }
+                if npr == 0 {
+                    continue;
+                }
+                // SAFETY: `pranges[0..npr]` were initialized in the loop above.
+                let pr = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        pranges.as_mut_ptr().cast::<(usize, usize)>(),
+                        npr,
+                    )
+                };
+                for i in 1..npr {
+                    let key = pr[i];
+                    let mut j = i;
+                    while j > 0 && pr[j - 1].0 > key.0 {
+                        pr[j] = pr[j - 1];
+                        j -= 1;
+                    }
+                    pr[j] = key;
+                }
+                let mut nm = 0usize;
+                let mut cur = pr[0];
+                for &(lo, hi) in &pr[1..npr] {
+                    if lo <= cur.1 {
+                        cur.1 = cur.1.max(hi);
+                    } else {
+                        merged[nm].write(cur);
+                        nm += 1;
+                        cur = (lo, hi);
+                    }
+                }
+                merged[nm].write(cur);
+                nm += 1;
+                // SAFETY: `merged[0..nm]` were initialized in the merge loop above.
+                let mg = unsafe {
+                    std::slice::from_raw_parts(merged.as_ptr().cast::<(usize, usize)>(), nm)
+                };
+                for &(lo, hi) in mg {
+                    for px in lo..hi {
+                        let pxf = px as f32;
+                        let px1 = pxf + 1.0;
+                        let mut sum = 0.0_f32;
+                        for k in 0..4 {
+                            // SAFETY: `spans[k][0..n_spans[k]]` were initialized above.
+                            let sk = unsafe {
+                                std::slice::from_raw_parts(
+                                    spans[k].as_ptr().cast::<(f32, f32)>(),
+                                    n_spans[k],
+                                )
+                            };
+                            for &(a, b) in sk {
+                                if a >= px1 {
+                                    break;
+                                }
+                                if b > pxf {
+                                    let hi_x = if px1 < b { px1 } else { b };
+                                    let lo_x = if pxf > a { pxf } else { a };
+                                    sum += hi_x - lo_x;
+                                }
+                            }
+                        }
+                        let cov = if sum < 4.0 { sum * 0.25 } else { 1.0 };
+                        if cov > 0.0 {
+                            dst[row_off + px]
+                                .blend_one(simd, packed, &stored, stored_vec, sa, opaque, cov);
+                        }
+                    }
+                }
+            }
+        },
+    );
+}
+
+/// Analytically shades a pre-bucketed arbitrary-length solid open polyline
+/// stroke (`>= 9` vertices) into `dst` (either `[f32; 4]` or direct
+/// `[half::f16; 4]`).
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::float_cmp,
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "clamped surface pixel indices fit usize and f32; exact 1.0 enables direct stores"
+)]
+#[inline(never)]
+fn shade_long_polyline_solid<S: Simd, P: PixelTarget>(
+    simd: S,
+    dst: &mut [P],
+    w: usize,
+    band_y0: usize,
+    buffers: &mut Buffers,
+    data: &crate::render::lower::LongPolyline,
+    bbox: crate::render::lower::DrawBox,
+    color: [f32; 4],
+    space: cherenkov::BlendSpace,
+    clip_rect: Option<IRect>,
+) {
+    let bh = dst.len() / w;
+    let mut y_start = usize::from(bbox.y0).max(band_y0);
+    let mut y_end = usize::from(bbox.y1).min(band_y0 + bh);
+    let mut clip_x0 = usize::from(bbox.x0).min(w);
+    let mut clip_x1 = usize::from(bbox.x1).min(w);
+    if let Some(rect) = clip_rect {
+        y_start = y_start.max(rect.y0.max(0) as usize);
+        y_end = y_end.min(rect.y1.max(0) as usize);
+        clip_x0 = clip_x0.max(rect.x0.max(0) as usize).min(w);
+        clip_x1 = clip_x1.min(rect.x1.max(0) as usize).min(w);
+    }
+    if y_start >= y_end || clip_x0 >= clip_x1 {
+        return;
+    }
+    let n_bands = data.band_off.len().saturating_sub(1);
+    if n_bands == 0 {
+        return;
+    }
+    let bucket_h = crate::render::lower::LONG_POLY_BUCKET_H;
+    let b_base = usize::from(data.band_base);
+    let b_lo = (y_start / bucket_h).max(b_base);
+    let b_hi = y_end.div_ceil(bucket_h).min(b_base + n_bands);
+    if b_lo >= b_hi {
+        return;
+    }
+    let pieces = &data.pieces;
+    let discs = &data.discs;
+    let n_pieces = pieces.len();
+    let radius = data.radius;
+    let r2 = radius * radius;
+    let span_w = clip_x1 - clip_x0;
+    if buffers.poly_cov.len() < span_w {
+        buffers.poly_cov.resize(span_w, 0.0);
+    }
+    let raw = &mut buffers.poly_raw;
+    let cov_buf = &mut buffers.poly_cov[..span_w];
+    simd.vectorize(
+        #[inline(always)]
+        move || {
+            let stored = if space == cherenkov::BlendSpace::SrgbEncoded {
+                convert_packed::<S, true>(simd, color)
+            } else {
+                color
+            };
+            let packed = P::pack_stored(stored);
+            let stored_vec = f32x4::load_array(simd, stored);
+            let sa = stored[3];
+            let opaque = sa == 1.0;
+            let sub4 = f32x4::load_array(simd, [0.125, 0.375, 0.625, 0.875]);
+            let inf_v = f32x4::splat(simd, f32::INFINITY);
+            let neg_inf_v = f32x4::splat(simd, f32::NEG_INFINITY);
+            let zero = f32x4::splat(simd, 0.0);
+            let r2_v = f32x4::splat(simd, r2);
+            let clip_lo_f = clip_x0 as f32;
+            let clip_hi_f = clip_x1 as f32;
+            for b in b_lo..b_hi {
+                let rel = b - b_base;
+                let ids =
+                    &data.band_ids[data.band_off[rel] as usize..data.band_off[rel + 1] as usize];
+                if ids.is_empty() {
+                    continue;
+                }
+                let row_lo = y_start.max(b * bucket_h);
+                let row_hi = y_end.min((b + 1) * bucket_h);
+                for py in row_lo..row_hi {
+                    let pyf = py as f32;
+                    let py1 = pyf + 1.0;
+                    let ys = f32x4::splat(simd, pyf) + sub4;
+                    for r in raw.iter_mut() {
+                        r.clear();
+                    }
+                    for &pid in ids {
+                        let idx = pid as usize;
+                        if idx < n_pieces {
+                            let pc = &pieces[idx];
+                            if pc.y_hi <= pyf || pc.y_lo >= py1 {
+                                continue;
+                            }
+                            let mut xl = inf_v;
+                            let mut xr = neg_inf_v;
+                            for &(ey0, ey1, ex0, slope) in &pc.edges[..usize::from(pc.n_edges)] {
+                                let ey0_v = f32x4::splat(simd, ey0);
+                                let ey1_v = f32x4::splat(simd, ey1);
+                                let hit = ys.simd_ge(ey0_v) & ys.simd_lt(ey1_v);
+                                let xh = (ys - ey0_v)
+                                    .mul_add(f32x4::splat(simd, slope), f32x4::splat(simd, ex0));
+                                xl = hit.select(xl.min(xh), xl);
+                                xr = hit.select(xr.max(xh), xr);
+                            }
+                            let la = xl.to_array();
+                            let ra = xr.to_array();
+                            for k in 0..4 {
+                                if la[k] < ra[k] {
+                                    raw[k].push((la[k], ra[k]));
+                                }
+                            }
+                        } else {
+                            let [dx, dy_c] = discs[idx - n_pieces];
+                            if dy_c + radius <= pyf || dy_c - radius >= py1 {
+                                continue;
+                            }
+                            let dd = ys - f32x4::splat(simd, dy_c);
+                            let rem = r2_v - dd * dd;
+                            let hit = rem.simd_gt(zero);
+                            let hw = rem.max(zero).sqrt();
+                            let cx_v = f32x4::splat(simd, dx);
+                            let la = hit.select(cx_v - hw, inf_v).to_array();
+                            let ra = hit.select(cx_v + hw, neg_inf_v).to_array();
+                            for k in 0..4 {
+                                if la[k] < ra[k] {
+                                    raw[k].push((la[k], ra[k]));
+                                }
+                            }
+                        }
+                    }
+                    // Track dirty 16-pixel blocks in a stack bitset (16 × u64 covers
+                    // up to 16,384 px = MAX_SURFACE) so sparse curves skip empty columns.
+                    let mut dirty = [0u64; 16];
+                    let n_words = span_w.div_ceil(16 * 64).min(16);
+                    let mut any_dirty = false;
+                    for r in raw.iter_mut() {
+                        if r.is_empty() {
+                            continue;
+                        }
+                        if r.len() > 1 {
+                            r.sort_unstable_by(|u, v| u.0.total_cmp(&v.0));
+                        }
+                        let mut cur = r[0];
+                        let mut accumulate = |a: f32, b: f32| {
+                            let ca = a.max(clip_lo_f);
+                            let cb = b.min(clip_hi_f);
+                            if ca >= cb {
+                                return;
+                            }
+                            let p0 = (ca.floor() as usize).saturating_sub(clip_x0);
+                            let p1 = ((cb.ceil() as usize).saturating_sub(clip_x0)).min(span_w);
+                            if p0 >= p1 {
+                                return;
+                            }
+                            any_dirty = true;
+                            let blk0 = p0 >> 4;
+                            let blk1 = (p1 - 1) >> 4;
+                            for blk in blk0..=blk1 {
+                                let word = blk >> 6;
+                                if word < dirty.len() {
+                                    dirty[word] |= 1u64 << (blk & 63);
+                                }
+                            }
+                            let p0_x = (clip_x0 + p0) as f32;
+                            if p0 + 1 == p1 {
+                                cov_buf[p0] = (cb - ca).mul_add(0.25, cov_buf[p0]);
+                            } else {
+                                cov_buf[p0] = (p0_x + 1.0 - ca).mul_add(0.25, cov_buf[p0]);
+                                for c in &mut cov_buf[p0 + 1..p1 - 1] {
+                                    *c += 0.25;
+                                }
+                                let last_x = (clip_x0 + p1 - 1) as f32;
+                                cov_buf[p1 - 1] = (cb - last_x).mul_add(0.25, cov_buf[p1 - 1]);
+                            }
+                        };
+                        for &(a, b) in &r[1..] {
+                            if a <= cur.1 {
+                                cur.1 = cur.1.max(b);
+                            } else {
+                                accumulate(cur.0, cur.1);
+                                cur = (a, b);
+                            }
+                        }
+                        accumulate(cur.0, cur.1);
+                    }
+                    if any_dirty {
+                        let row_dst = &mut dst[(py - band_y0) * w + clip_x0..];
+                        for (wi, &word_val) in dirty[..n_words].iter().enumerate() {
+                            let mut bits = word_val;
+                            while bits != 0 {
+                                let bit = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                let start = (wi * 64 + bit) << 4;
+                                let end = (start + 16).min(span_w);
+                                for rel_px in start..end {
+                                    let cov = cov_buf[rel_px];
+                                    if cov > 0.0 {
+                                        cov_buf[rel_px] = 0.0;
+                                        let c = cov.min(1.0);
+                                        row_dst[rel_px].blend_one(
+                                            simd, packed, &stored, stored_vec, sa, opaque, c,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    );
+}
+
+/// Shades a solid-colour edge-tiled draw into `dst` (either `[f32; 4]` or
+/// direct `[half::f16; 4]`) using fused coverage accumulation.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::float_cmp,
+    clippy::too_many_arguments,
+    reason = "surface dimensions fit u16/i32 and exact 1.0 enables direct stores"
+)]
+#[inline(never)]
+fn shade_draw_solid<S: Simd, P: PixelTarget>(
+    simd: S,
+    acc: &mut Compiler,
+    dst: &mut [P],
+    w: usize,
+    band_y0: usize,
+    (edges, offset): (&EdgeTiles, super::tiles::Fixed),
+    bbox: crate::render::lower::DrawBox,
+    color: [f32; 4],
+    space: cherenkov::BlendSpace,
+    clip_rect: Option<IRect>,
+) {
+    let bh = dst.len() / w;
+    let mut first = usize::from(bbox.y0).max(band_y0);
+    let mut last = usize::from(bbox.y1).min(band_y0 + bh);
+    let mut draw_x0 = usize::from(bbox.x0).min(w);
+    let mut draw_x1 = usize::from(bbox.x1).min(w);
+    if let Some(rect) = clip_rect {
+        first = first.max(rect.y0.max(0) as usize);
+        last = last.min(rect.y1.max(0) as usize);
+        draw_x0 = draw_x0.max(rect.x0.max(0) as usize).min(w);
+        draw_x1 = draw_x1.min(rect.x1.max(0) as usize).min(w);
+    }
+    if first >= last || draw_x0 >= draw_x1 {
+        return;
+    }
+    let local_w = draw_x1 - draw_x0;
+    let local_offset = offset.shift_x(-(draw_x0 as i32));
+    acc.prepare(edges, local_offset, first..last, local_w);
+    simd.vectorize(
+        #[inline(always)]
+        move || {
+            let stored = if space == cherenkov::BlendSpace::SrgbEncoded {
+                convert_packed::<S, true>(simd, color)
+            } else {
+                color
+            };
+            let packed = P::pack_stored(stored);
+            let stored_vec = f32x4::load_array(simd, stored);
+            let sa = stored[3];
+            let opaque = sa == 1.0;
+            let inv_a = simd.splat_f32x4(1.0 - sa);
+            let row_base = (first - band_y0) * w + draw_x0;
+            acc.rows_fused(
+                last - first,
+                dst,
+                #[inline(always)]
+                |dst, y, range, constant| {
+                    let base = row_base + y * w;
+                    P::composite_uniform(
+                        simd,
+                        &mut dst[base + range.start..base + range.end],
+                        constant,
+                        packed,
+                        &stored,
+                        stored_vec,
+                        sa,
+                        opaque,
+                        inv_a,
+                    );
+                },
+                #[inline(always)]
+                |dst, y, x, cov| {
+                    dst[row_base + y * w + x]
+                        .blend_one(simd, packed, &stored, stored_vec, sa, opaque, cov);
+                },
+                #[inline(always)]
+                |dst, y, range, run| {
+                    let base = row_base + y * w;
+                    let row_dst = &mut dst[base + range.start..base + range.end];
+                    match run {
+                        Run::Uniform(c) => P::composite_uniform(
+                            simd, row_dst, c.0, packed, &stored, stored_vec, sa, opaque, inv_a,
+                        ),
+                        Run::Samples(c) => P::composite_source(
+                            simd, row_dst, c, packed, &stored, stored_vec, sa, opaque,
+                        ),
+                        Run::Slice(c) => P::composite_source(
+                            simd, row_dst, c, packed, &stored, stored_vec, sa, opaque,
+                        ),
+                    }
+                },
+            );
+        },
+    );
+}
+
 impl Band<'_> {
+    /// Analytically shades an axis-aligned rectangle `[x0, y0, x1, y1]` into
+    /// the top isolation buffer without edge integration or row bitset scans.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        clippy::too_many_lines,
+        reason = "clamped surface pixel indices fit usize and f32; solid and general paint paths stay together"
+    )]
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(
+        not(debug_assertions),
+        expect(
+            clippy::inline_always,
+            reason = "compiled under the dispatched CPU level so mul_add is one instruction"
+        ),
+        inline(always)
+    )]
+    fn rect<S: Simd>(
+        &mut self,
+        simd: S,
+        stack: &mut Vec<Plane>,
+        rect: [f32; 4],
+        paint: &PaintData,
+        clip: Option<&ClipCoverage<'_>>,
+    ) {
+        if let PaintData::Solid(color) = paint
+            && matches!(clip, None | Some(ClipCoverage::Rect(_)))
+        {
+            let clip_rect = match clip {
+                Some(ClipCoverage::Rect(cr)) => Some(*cr),
+                _ => None,
+            };
+            let (dst, space) = top(&mut *self.fb, self.space, stack.as_mut_slice());
+            shade_rect_solid(simd, dst, self.w, self.y0, rect, *color, space, clip_rect);
+            return;
+        }
+        let bh = self.fb.len() / self.w;
+        let [mut rx0, mut ry0, mut rx1, mut ry1] = rect;
+        let active_clip = if let Some(ClipCoverage::Rect(cr)) = clip {
+            rx0 = rx0.max(cr.x0.max(0) as f32);
+            ry0 = ry0.max(cr.y0.max(0) as f32);
+            rx1 = rx1.min(cr.x1.max(0) as f32);
+            ry1 = ry1.min(cr.y1.max(0) as f32);
+            None
+        } else {
+            clip
+        };
+        rx0 = rx0.clamp(0.0, self.w as f32);
+        rx1 = rx1.clamp(0.0, self.w as f32);
+        let band_y0 = self.y0 as f32;
+        let band_y1 = (self.y0 + bh) as f32;
+        ry0 = ry0.clamp(band_y0, band_y1);
+        ry1 = ry1.clamp(band_y0, band_y1);
+        if rx0 >= rx1 || ry0 >= ry1 {
+            return;
+        }
+        let y_start = ry0.floor() as usize;
+        let y_end = (ry1.ceil() as usize).min(self.y0 + bh);
+        let x_start = rx0.floor() as usize;
+        let x_end = (rx1.ceil() as usize).min(self.w);
+        if y_start >= y_end || x_start >= x_end {
+            return;
+        }
+        let (dst, space) = top(&mut *self.fb, self.space, stack.as_mut_slice());
+        let single_col = x_start + 1 == x_end;
+        let left_frac = if single_col {
+            rx1 - rx0
+        } else if rx0 > x_start as f32 {
+            (x_start + 1) as f32 - rx0
+        } else {
+            0.0
+        };
+        let right_frac = if !single_col && rx1 < x_end as f32 {
+            rx1 - (x_end - 1) as f32
+        } else {
+            0.0
+        };
+        let mid_x0 = if left_frac > 0.0 {
+            x_start + 1
+        } else {
+            x_start
+        };
+        let mid_x1 = if right_frac > 0.0 { x_end - 1 } else { x_end };
+        let mut src = [const { MaybeUninit::<[f32; 4]>::uninit() }; SPAN_CHUNK];
+        for py in y_start..y_end {
+            let row_cov = ((py + 1) as f32).min(ry1) - (py as f32).max(ry0);
+            if row_cov <= 0.0 {
+                continue;
+            }
+            let row_off = (py - self.y0) * self.w;
+            let row_dst = &mut dst[row_off..row_off + self.w];
+            if single_col {
+                shade_run(
+                    simd,
+                    row_dst,
+                    Run::Uniform(super::coverage::Uniform(row_cov * left_frac)),
+                    x_start..x_start + 1,
+                    py,
+                    self.w,
+                    paint,
+                    active_clip,
+                    space,
+                    &mut src,
+                );
+            } else {
+                if left_frac > 0.0 {
+                    shade_run(
+                        simd,
+                        row_dst,
+                        Run::Uniform(super::coverage::Uniform(row_cov * left_frac)),
+                        x_start..x_start + 1,
+                        py,
+                        self.w,
+                        paint,
+                        active_clip,
+                        space,
+                        &mut src,
+                    );
+                }
+                if mid_x0 < mid_x1 {
+                    shade_run(
+                        simd,
+                        row_dst,
+                        Run::Uniform(super::coverage::Uniform(row_cov)),
+                        mid_x0..mid_x1,
+                        py,
+                        self.w,
+                        paint,
+                        active_clip,
+                        space,
+                        &mut src,
+                    );
+                }
+                if right_frac > 0.0 {
+                    shade_run(
+                        simd,
+                        row_dst,
+                        Run::Uniform(super::coverage::Uniform(row_cov * right_frac)),
+                        x_end - 1..x_end,
+                        py,
+                        self.w,
+                        paint,
+                        active_clip,
+                        space,
+                        &mut src,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Analytically shades a solid-colour axis-aligned ellipse `[cx, cy, rx, ry]`
+    /// directly into the top isolation buffer without `EdgeTiles` or `Compiler`.
+    fn ellipse<S: Simd>(
+        &mut self,
+        simd: S,
+        stack: &mut Vec<Plane>,
+        ellipse: [f32; 4],
+        bbox: crate::render::lower::DrawBox,
+        color: [f32; 4],
+        clip: Option<&ClipCoverage<'_>>,
+    ) {
+        let clip_rect = match clip {
+            Some(ClipCoverage::Rect(rect)) => Some(*rect),
+            _ => None,
+        };
+        let (dst, space) = top(&mut *self.fb, self.space, stack.as_mut_slice());
+        shade_ellipse_solid(
+            simd, dst, self.w, self.y0, ellipse, bbox, color, space, clip_rect,
+        );
+    }
+
+    /// Analytically shades a solid-colour undashed line stroke (oriented rect
+    /// with optional round caps) directly into the top isolation buffer.
+    #[expect(clippy::too_many_arguments, reason = "analytic capsule parameters")]
+    fn capsule<S: Simd>(
+        &mut self,
+        simd: S,
+        stack: &mut Vec<Plane>,
+        ends: [f32; 4],
+        radius: f32,
+        round_caps: [bool; 2],
+        bbox: crate::render::lower::DrawBox,
+        color: [f32; 4],
+        clip: Option<&ClipCoverage<'_>>,
+    ) {
+        let clip_rect = match clip {
+            Some(ClipCoverage::Rect(rect)) => Some(*rect),
+            _ => None,
+        };
+        let (dst, space) = top(&mut *self.fb, self.space, stack.as_mut_slice());
+        shade_capsule_solid(
+            simd, dst, self.w, self.y0, ends, radius, round_caps, bbox, color, space, clip_rect,
+        );
+    }
+
+    /// Analytically shades a solid-colour simple convex polygon (`3..=8`
+    /// vertices) directly into the top isolation buffer without `EdgeTiles` or
+    /// `Compiler`.
+    #[expect(clippy::too_many_arguments, reason = "analytic polygon parameters")]
+    fn convex_poly<S: Simd>(
+        &mut self,
+        simd: S,
+        stack: &mut Vec<Plane>,
+        verts: &[[f32; 2]; 8],
+        count: u8,
+        bbox: crate::render::lower::DrawBox,
+        color: [f32; 4],
+        clip: Option<&ClipCoverage<'_>>,
+    ) {
+        let clip_rect = match clip {
+            Some(ClipCoverage::Rect(rect)) => Some(*rect),
+            _ => None,
+        };
+        let (dst, space) = top(&mut *self.fb, self.space, stack.as_mut_slice());
+        shade_convex_poly_solid(
+            simd, dst, self.w, self.y0, verts, count, bbox, color, space, clip_rect,
+        );
+    }
+
+    /// Analytically shades a solid-colour undashed open polyline stroke (`3..=8`
+    /// vertices) as the exact set union of its segment rectangles, outer join
+    /// wedges/discs, and caps without `EdgeTiles`, `Sweep`, or `Compiler`.
+    #[expect(clippy::too_many_arguments, reason = "analytic polyline parameters")]
+    fn polyline<S: Simd>(
+        &mut self,
+        simd: S,
+        stack: &mut Vec<Plane>,
+        verts: &[[f32; 2]; 8],
+        count: u8,
+        radius: f32,
+        caps: [u8; 2],
+        join: u8,
+        miter_limit: f32,
+        bbox: crate::render::lower::DrawBox,
+        color: [f32; 4],
+        clip: Option<&ClipCoverage<'_>>,
+    ) {
+        let clip_rect = match clip {
+            Some(ClipCoverage::Rect(rect)) => Some(*rect),
+            _ => None,
+        };
+        let (dst, space) = top(&mut *self.fb, self.space, stack.as_mut_slice());
+        shade_polyline_solid(
+            simd,
+            dst,
+            self.w,
+            self.y0,
+            verts,
+            count,
+            radius,
+            caps,
+            join,
+            miter_limit,
+            bbox,
+            color,
+            space,
+            clip_rect,
+        );
+    }
+
+    /// Analytically shades a pre-bucketed arbitrary-length solid open polyline
+    /// stroke (`>= 9` vertices) by computing the exact 4-subrow set union of
+    /// its band-local convex pieces and round cap/join discs.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "analytic long-polyline parameters"
+    )]
+    fn long_polyline<S: Simd>(
+        &mut self,
+        simd: S,
+        stack: &mut Vec<Plane>,
+        buffers: &mut Buffers,
+        data: &crate::render::lower::LongPolyline,
+        bbox: crate::render::lower::DrawBox,
+        color: [f32; 4],
+        clip: Option<&ClipCoverage<'_>>,
+    ) {
+        let clip_rect = match clip {
+            Some(ClipCoverage::Rect(rect)) => Some(*rect),
+            _ => None,
+        };
+        let (dst, space) = top(&mut *self.fb, self.space, stack.as_mut_slice());
+        shade_long_polyline_solid(
+            simd, dst, self.w, self.y0, buffers, data, bbox, color, space, clip_rect,
+        );
+    }
+
     /// Queries and rasterizes one draw's visible boundaries, placed at
     /// `offset`, into the top isolation buffer.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the draw context travels together"
+        clippy::cast_sign_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        reason = "the draw context travels together; surface dimensions fit u16/i32"
     )]
     #[cfg_attr(debug_assertions, inline(never))]
     #[cfg_attr(
@@ -4148,13 +7755,45 @@ impl Band<'_> {
         paint: &PaintData,
         clip: Option<&ClipCoverage<'_>>,
     ) {
-        let bh = self.fb.len() / self.w;
-        let first = usize::from(bbox.y0).max(self.y0);
-        let last = usize::from(bbox.y1).min(self.y0 + bh);
-        if first >= last {
+        if let PaintData::Solid(color) = paint
+            && matches!(clip, None | Some(ClipCoverage::Rect(_)))
+        {
+            let clip_rect = match clip {
+                Some(ClipCoverage::Rect(rect)) => Some(*rect),
+                _ => None,
+            };
+            let (dst, space) = top(&mut *self.fb, self.space, stack.as_mut_slice());
+            shade_draw_solid(
+                simd,
+                acc,
+                dst,
+                self.w,
+                self.y0,
+                (edges, offset),
+                bbox,
+                *color,
+                space,
+                clip_rect,
+            );
             return;
         }
-        acc.prepare(edges, offset, first..last, self.w);
+        let bh = self.fb.len() / self.w;
+        let mut first = usize::from(bbox.y0).max(self.y0);
+        let mut last = usize::from(bbox.y1).min(self.y0 + bh);
+        let mut draw_x0 = usize::from(bbox.x0).min(self.w);
+        let mut draw_x1 = usize::from(bbox.x1).min(self.w);
+        if let Some(ClipCoverage::Rect(rect)) = clip {
+            first = first.max(rect.y0.max(0) as usize);
+            last = last.min(rect.y1.max(0) as usize);
+            draw_x0 = draw_x0.max(rect.x0.max(0) as usize).min(self.w);
+            draw_x1 = draw_x1.min(rect.x1.max(0) as usize).min(self.w);
+        }
+        if first >= last || draw_x0 >= draw_x1 {
+            return;
+        }
+        let local_w = draw_x1 - draw_x0;
+        let local_offset = offset.shift_x(-(draw_x0 as i32));
+        acc.prepare(edges, local_offset, first..last, local_w);
         let (dst, space) = top(&mut *self.fb, self.space, stack.as_mut_slice());
         let mut src = [const { MaybeUninit::<[f32; 4]>::uninit() }; SPAN_CHUNK];
         acc.rows(last - first, |y, range, run| {
@@ -4164,7 +7803,7 @@ impl Band<'_> {
                 simd,
                 &mut dst[row..row + self.w],
                 run,
-                range,
+                range.start + draw_x0..range.end + draw_x0,
                 py,
                 self.w,
                 paint,
@@ -4629,13 +8268,19 @@ impl Band<'_> {
     /// Rasterizes one glyph mask instance: `mask` rows intersecting the
     /// band composite `paint * mask * clipcov`.
     #[expect(
+        clippy::float_cmp,
+        reason = "opaque solid fast store tests exact alpha == 1.0"
+    )]
+    #[expect(
         clippy::cast_possible_wrap,
         clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
         reason = "mask coordinates and pixel indices are small"
     )]
     #[expect(
         clippy::too_many_arguments,
-        reason = "the glyph context travels together"
+        clippy::too_many_lines,
+        reason = "the glyph context travels together; solid fast path and general paint path stay together"
     )]
     #[cfg_attr(debug_assertions, inline(never))]
     #[cfg_attr(
@@ -4650,19 +8295,98 @@ impl Band<'_> {
         &mut self,
         simd: S,
         stack: &mut Vec<Plane>,
-        slot: &std::sync::OnceLock<std::sync::Arc<crate::render::glyph::GlyphMask>>,
+        mask_ref: &crate::render::glyph::GlyphMaskRef,
         ox: i32,
         oy: i32,
         paint: &PaintData,
         clip: Option<&ClipCoverage<'_>>,
     ) {
-        let Some(mask) = slot.get() else { return };
+        let Some(mask) = mask_ref.get() else { return };
         let (mx0, my0) = (ox + mask.left, oy + mask.top);
         let Some((x_range, y_range)) = self.mask_bounds(mx0, my0, mask.w, mask.h) else {
             return;
         };
-        let (x_lo, x_hi) = (x_range.start, x_range.end);
         let (dst, space) = top(&mut *self.fb, self.space, stack.as_mut_slice());
+        // Fast path for solid-colour text with no non-rect clip (the dominant case):
+        // hoist colour space conversion, rect clipping, and SIMD vectorization once
+        // per glyph instead of per tiny non-zero scanline run.
+        if let PaintData::Solid(color) = paint
+            && matches!(clip, None | Some(ClipCoverage::Rect(_)))
+        {
+            let (mut x_lo, mut x_hi) = (x_range.start, x_range.end);
+            let (mut y_lo, mut y_hi) = (y_range.start, y_range.end);
+            if let Some(ClipCoverage::Rect(rect)) = clip {
+                x_lo = x_lo.max(rect.x0.max(0) as usize);
+                x_hi = x_hi.min(rect.x1.max(0) as usize);
+                let ry0 = (rect.y0.max(0) as usize).saturating_sub(self.y0);
+                let ry1 = (rect.y1.max(0) as usize).saturating_sub(self.y0);
+                y_lo = y_lo.max(ry0);
+                y_hi = y_hi.min(ry1);
+                if x_lo >= x_hi || y_lo >= y_hi {
+                    return;
+                }
+            }
+            let color = *color;
+            let w = self.w;
+            let y0 = self.y0;
+            let mw = mask.w as usize;
+            let m_lo = usize::try_from(x_lo as i32 - mx0).unwrap_or(0);
+            let span_len = x_hi - x_lo;
+            let cov_all = &mask.cov;
+            simd.vectorize(
+                #[inline(always)]
+                move || {
+                    const INV_255: f32 = 1.0 / 255.0;
+                    let stored = if space == cherenkov::BlendSpace::SrgbEncoded {
+                        convert_packed::<S, true>(simd, color)
+                    } else {
+                        color
+                    };
+                    let stored_vec = f32x4::load_array(simd, stored);
+                    let stored_unit = simd.mul_f32x4(stored_vec, simd.splat_f32x4(INV_255));
+                    let sa_unit = stored[3] * INV_255;
+                    let opaque = stored[3] == 1.0;
+                    for y in y_lo..y_hi {
+                        let py = y0 + y;
+                        let m_row = usize::try_from(py as i32 - my0).unwrap_or(0) * mw + m_lo;
+                        let cov = &cov_all[m_row..m_row + span_len];
+                        let dst_row = &mut dst[y * w + x_lo..y * w + x_hi];
+                        let mut i = 0;
+                        while i < span_len {
+                            if i + 4 <= span_len
+                                && u32::from_ne_bytes([cov[i], cov[i + 1], cov[i + 2], cov[i + 3]])
+                                    == 0
+                            {
+                                i += 4;
+                                continue;
+                            }
+                            let m = cov[i];
+                            if m != 0 {
+                                if m == 255 && opaque {
+                                    dst_row[i] = stored;
+                                } else {
+                                    let mf = f32::from(m);
+                                    let scaled = simd.mul_f32x4(stored_unit, simd.splat_f32x4(mf));
+                                    let inv = simd.splat_f32x4(sa_unit.mul_add(-mf, 1.0));
+                                    dst_row[i] = simd
+                                        .add_f32x4(
+                                            scaled,
+                                            simd.mul_f32x4(
+                                                f32x4::load_array(simd, dst_row[i]),
+                                                inv,
+                                            ),
+                                        )
+                                        .to_array();
+                                }
+                            }
+                            i += 1;
+                        }
+                    }
+                },
+            );
+            return;
+        }
+        let (x_lo, x_hi) = (x_range.start, x_range.end);
         let mut src = [const { MaybeUninit::<[f32; 4]>::uninit() }; SPAN_CHUNK];
         let m_lo = usize::try_from(x_lo as i32 - mx0).unwrap_or(0);
         for y in y_range {
