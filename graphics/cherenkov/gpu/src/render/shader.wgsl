@@ -1073,6 +1073,330 @@ fn fs_simple(in: VsOut, classified: bool) -> vec4<f32> {
     return vec4<f32>(in.color * ColorScalar(cov));
 }
 
+struct ConvexEval {
+    cov: f32,
+    nplanes: u32,
+    p0: vec3<f32>,
+    p1: vec3<f32>,
+}
+
+// Bit-for-bit antisymmetric half-plane cut for shared internal edges between
+// adjacent opaque stroke pieces. Sorting the two endpoints lexicographically
+// ensures `v0 -> v1` and `v1 -> v0` evaluate the identical `lo`, `hi`, `cn`
+// and `cd` in IEEE-754 f32, partitioning every pixel center with zero pinholes
+// and zero double-blending.
+fn hard_cut_reject(v0: vec2<f32>, v1: vec2<f32>, p: vec2<f32>) -> bool {
+    let swap = v1.y < v0.y || (v1.y == v0.y && v1.x < v0.x);
+    let lo = select(v0, v1, swap);
+    let hi = select(v1, v0, swap);
+    let ce = hi - lo;
+    let cn = vec2<f32>(ce.y, -ce.x);
+    let cd = dot(cn, p - lo);
+    return select(cd >= 0.0, cd < 0.0, swap);
+}
+
+// Exact analytical pixel-area coverage of a convex polygon (`n = 3..=8`
+// vertices oriented with positive signed area in device space), a half-plane-
+// clipped round stroke cap (`n = 1`), or a wedge-clipped round stroke join
+// (`n = 2`). Runs in one flat loop with zero local arrays and zero nested loops
+// so `fs_partial_analytic` stays register-light. Bits 1..=8 of `uv.y` mark
+// internal shared cut edges using `hard_cut_reject`.
+fn convex_eval(inst_idx: u32, p: vec2<f32>) -> ConvexEval {
+    let n = u32(instances[inst_idx].uv.x);
+    let flags = u32(instances[inst_idx].uv.y);
+    let hard_mask = (flags >> 1u) & 255u;
+    var out = ConvexEval(0.0, 0u, vec3<f32>(0.0), vec3<f32>(0.0));
+    var v0 = instances[inst_idx].shape.half;
+    if n <= 2u {
+        let r = get_vert(inst_idx, 1u).x;
+        let v2 = get_vert(inst_idx, 2u);
+        let v3 = get_vert(inst_idx, 3u);
+        if hard_cut_reject(v2, v3, p) {
+            return out;
+        }
+        let rel = p - v0;
+        if n == 2u {
+            let v4 = get_vert(inst_idx, 4u);
+            if hard_cut_reject(v4, v2, p) {
+                return out;
+            }
+            let bis = (v3 - v0) + (v4 - v0);
+            if dot(rel, bis) <= 0.0 {
+                out.cov = 1.0;
+                return out;
+            }
+        }
+        let dist = length(rel);
+        let d = dist - r;
+        let nor = select(vec2<f32>(1.0, 0.0), rel / dist, dist > 1e-6);
+        var cov = coverage_dir(d, nor, 1.0, false, r);
+        if n == 1u && r < 0.75 {
+            cov = max(cov - coverage_dir(d + 2.0 * r, nor, 1.0, false, 0.0), 0.0);
+        }
+        out.cov = cov;
+        out.nplanes = 3u;
+        return out;
+    }
+    var cov_prod = 1.0;
+    for (var k = 0u; k < n; k = k + 1u) {
+        let v1 = get_vert(inst_idx, select(k + 1u, 0u, k + 1u == n));
+        if (hard_mask & (1u << k)) != 0u {
+            if hard_cut_reject(v0, v1, p) {
+                if (k == 3u && (flags & 2048u) != 0u) || (k == 1u && (flags & 4096u) != 0u) {
+                    let c = get_vert(inst_idx, select(6u, 4u, k == 3u));
+                    let r = get_vert(inst_idx, 5u).x;
+                    let rel = p - c;
+                    let dist = length(rel);
+                    let d = dist - r;
+                    let nor = select(vec2<f32>(1.0, 0.0), rel / dist, dist > 1e-6);
+                    var cov = coverage_dir(d, nor, 1.0, false, r);
+                    if r < 0.75 {
+                        cov = max(cov - coverage_dir(d + 2.0 * r, nor, 1.0, false, 0.0), 0.0);
+                    }
+                    out.cov = cov;
+                    out.nplanes = 3u;
+                    return out;
+                }
+                out.nplanes = 0u;
+                out.cov = 0.0;
+                return out;
+            }
+        } else {
+            let e = v1 - v0;
+            let len2 = dot(e, e);
+            if len2 > 1e-12 {
+                let normal = vec2<f32>(e.y, -e.x) * inverseSqrt(len2);
+                let d = dot(normal, p - v0);
+                let h = 0.5 * (abs(normal.x) + abs(normal.y));
+                if d >= h {
+                    out.nplanes = 0u;
+                    out.cov = 0.0;
+                    return out;
+                }
+                if d > -h {
+                    let pl = vec3<f32>(d, normal);
+                    if out.nplanes == 0u {
+                        out.p0 = pl;
+                    } else if out.nplanes == 1u {
+                        out.p1 = pl;
+                    } else {
+                        if out.nplanes == 2u {
+                            cov_prod = corner_coverage(
+                                vec2<f32>(out.p0.x, out.p1.x),
+                                out.p0.yz,
+                                out.p1.yz,
+                                1.0,
+                            );
+                        }
+                        cov_prod = cov_prod * coverage_dir(d, normal, 1.0, false, 0.0);
+                    }
+                    out.nplanes = out.nplanes + 1u;
+                }
+            }
+        }
+        v0 = v1;
+    }
+    if out.nplanes == 0u {
+        out.cov = 1.0;
+    } else if out.nplanes == 1u {
+        out.cov = coverage_dir(out.p0.x, out.p0.yz, 1.0, false, 0.0);
+    } else if out.nplanes == 2u {
+        out.cov = corner_coverage(
+            vec2<f32>(out.p0.x, out.p1.x),
+            out.p0.yz,
+            out.p1.yz,
+            1.0,
+        );
+    } else {
+        out.cov = cov_prod;
+    }
+    return out;
+}
+
+// Exact analytical coverage of a stroked polyline (2..=8 device-space vertices,
+// isotropic transform). Straight interior pixels away from joins/caps/crossings
+// exit in O(1) with zero loops; join, cap, and crossing pixels evaluate the
+// single-pass union signed distance with lowest-index segment ownership so every
+// pixel is shaded once with zero seams and zero subpixel sampling loops.
+fn polyline_coverage(inst_idx: u32, p: vec2<f32>) -> f32 {
+    let hw = instances[inst_idx].params.x;
+    let flags = u32(instances[inst_idx].uv.y);
+    let n = flags & 15u;
+    let is_seg_quad = (flags & 2048u) != 0u;
+    let seg_k = (flags >> 12u) & 7u;
+    const PX_RAD: f32 = 0.71;
+
+    if (flags & 32768u) != 0u {
+        let ak = get_vert(inst_idx, seg_k);
+        let bk = get_vert(inst_idx, select(seg_k + 1u, 0u, seg_k + 1u == n));
+        let abk = bk - ak;
+        let len2_k = max(dot(abk, abk), 1e-12);
+        let inv_lk = inverseSqrt(len2_k);
+        let len_k = len2_k * inv_lk;
+        let tk = abk * inv_lk;
+        let pak = p - ak;
+        let uk = dot(pak, tk);
+        let pad_lo = f32(((flags >> 16u) & 15u) * 2u);
+        let pad_hi = f32(((flags >> 20u) & 15u) * 2u);
+        if uk >= pad_lo && uk <= len_k - pad_hi {
+            let nk = vec2<f32>(-tk.y, tk.x);
+            let vk = dot(pak, nk);
+            if abs(vk) >= hw + PX_RAD {
+                return 0.0;
+            }
+            if hw > PX_RAD && abs(vk) <= hw - PX_RAD {
+                return 1.0;
+            }
+            let cov = coverage_dir(vk - hw, nk, 1.0, false, 0.0)
+                - coverage_dir(vk + hw, nk, 1.0, false, 0.0);
+            return clamp(cov, 0.0, 1.0);
+        }
+    }
+
+    let miter_limit = instances[inst_idx].uv.x;
+    let start_cap = (flags >> 4u) & 3u;
+    let end_cap = (flags >> 6u) & 3u;
+    let join_style = (flags >> 8u) & 3u;
+    let closed = ((flags >> 10u) & 1u) != 0u;
+    let num_segs = select(n - 1u, n, closed);
+    let ml2 = miter_limit * miter_limit;
+    let seg_reach = hw + PX_RAD;
+    let seg_reach2 = seg_reach * seg_reach;
+    let join_reach = hw * select(1.0, max(miter_limit, 1.0), join_style == 1u) + PX_RAD;
+    let join_reach2 = join_reach * join_reach;
+
+    var in_own_domain = !is_seg_quad;
+    var d_min = 1e30;
+    var a = instances[inst_idx].shape.half;
+    for (var i = 0u; i < num_segs; i = i + 1u) {
+        let b = get_vert(inst_idx, select(i + 1u, 0u, i + 1u == n));
+        let ab = b - a;
+        let len2 = max(dot(ab, ab), 1e-12);
+        let pa = p - a;
+        let lo_sq = !closed && i == 0u && start_cap == 2u;
+        let hi_sq = !closed && i + 1u == num_segs && end_cap == 2u;
+        var t = dot(pa, ab) / len2;
+        if lo_sq || hi_sq {
+            let ext_t = hw * inverseSqrt(len2);
+            t = clamp(t, select(0.0, -ext_t, lo_sq), select(1.0, 1.0 + ext_t, hi_sq));
+        } else {
+            t = clamp(t, 0.0, 1.0);
+        }
+        let diff = pa - ab * t;
+        let d2 = dot(diff, diff);
+        if d2 <= seg_reach2 {
+            let inv_len = inverseSqrt(len2);
+            let len = len2 * inv_len;
+            let tan = ab * inv_len;
+            let proj = dot(pa, tan);
+            let perp = abs(pa.x * (-tan.y) + pa.y * tan.x);
+            let lo = select(0.0, -hw, lo_sq);
+            let hi = select(len, len + hw, hi_sq);
+            let q = vec2<f32>(max(lo - proj, proj - hi), perp - hw);
+            var d_seg = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0);
+            if !closed && i == 0u && start_cap == 1u {
+                d_seg = min(d_seg, length(pa) - hw);
+            }
+            if !closed && i + 1u == num_segs && end_cap == 1u {
+                d_seg = min(d_seg, length(p - b) - hw);
+            }
+            if is_seg_quad && d_seg <= PX_RAD {
+                if i < seg_k {
+                    return 0.0;
+                }
+                if i == seg_k {
+                    in_own_domain = true;
+                }
+            }
+            d_min = min(d_min, d_seg);
+        }
+        a = b;
+    }
+
+    let first_j = select(1u, 0u, closed);
+    let end_j = select(n - 1u, n, closed);
+    for (var j = first_j; j < end_j; j = j + 1u) {
+        let vj = get_vert(inst_idx, j);
+        let rel = p - vj;
+        let d2_j = dot(rel, rel);
+        if d2_j <= join_reach2 {
+            let owner_seg = select(j - 1u, num_segs - 1u, j == 0u);
+            if join_style == 2u {
+                let d_rnd = sqrt(d2_j) - hw;
+                if is_seg_quad && d_rnd <= PX_RAD {
+                    if owner_seg < seg_k {
+                        return 0.0;
+                    }
+                    if owner_seg == seg_k {
+                        in_own_domain = true;
+                    }
+                }
+                d_min = min(d_min, d_rnd);
+            } else {
+                let e0 = vj - get_vert(inst_idx, select(j - 1u, n - 1u, j == 0u));
+                let e1 = get_vert(inst_idx, select(j + 1u, 0u, j + 1u == n)) - vj;
+                let l2_0 = max(dot(e0, e0), 1e-12);
+                let l2_1 = max(dot(e1, e1), 1e-12);
+                let il0 = inverseSqrt(l2_0);
+                let il1 = inverseSqrt(l2_1);
+                let len0 = l2_0 * il0;
+                let len1 = l2_1 * il1;
+                let t0 = e0 * il0;
+                let t1 = e1 * il1;
+                let cross = t0.x * t1.y - t0.y * t1.x;
+                let r_seam = min(hw, min(len0, len1));
+                if abs(cross) > 1e-5 {
+                    let cos_a = dot(t0, t1);
+                    let is_bevel = join_style == 0u || (2.0 > ml2 * (1.0 + cos_a));
+                    let sgn = select(1.0, -1.0, cross > 0.0);
+                    let o0 = vec2<f32>(-t0.y, t0.x) * sgn;
+                    let o1 = vec2<f32>(-t1.y, t1.x) * sgn;
+                    let bis = o0 + o1;
+                    let inv_bis = inverseSqrt(max(dot(bis, bis), 1e-12));
+                    let h0 = -dot(rel, t0);
+                    let h1 = dot(rel, t1);
+                    let h_in = -dot(rel, bis) * inv_bis;
+                    let h2 = dot(rel, o0) - hw;
+                    let h3 = dot(rel, o1) - hw;
+                    let base_h = max(max(h0, h1), h_in);
+                    var outer_join_d: f32;
+                    if is_bevel {
+                        let h4 = dot(rel, bis) * inv_bis - hw * sqrt(max(0.5 * (1.0 + cos_a), 0.0));
+                        outer_join_d = max(max(h2, h3), h4);
+                    } else {
+                        let miter_tip = bis * (hw / max(1.0 + cos_a, 1e-6));
+                        outer_join_d = select(max(h2, h3), length(rel - miter_tip), h2 > 0.0 && h3 > 0.0);
+                    }
+                    let d_j = max(base_h, outer_join_d);
+                    let inner_d = min(-dot(rel, o0) - hw, -dot(rel, o1) - hw);
+                    let d_seam = max(outer_join_d, max(inner_d, sqrt(d2_j) - r_seam));
+                    let d_join = min(d_j, d_seam);
+                    if is_seg_quad && d_join <= PX_RAD {
+                        if owner_seg < seg_k {
+                            return 0.0;
+                        }
+                        if owner_seg == seg_k {
+                            in_own_domain = true;
+                        }
+                    }
+                    d_min = min(d_min, d_join);
+                } else if dot(t0, t1) > 0.0 {
+                    let perp_j = abs(rel.x * (-t0.y) + rel.y * t0.x) - hw;
+                    d_min = min(d_min, max(perp_j, sqrt(d2_j) - r_seam));
+                }
+            }
+        }
+    }
+
+    if !in_own_domain || d_min >= 0.5 {
+        return 0.0;
+    }
+    if d_min <= -0.5 {
+        return 1.0;
+    }
+    return clamp(0.5 - d_min, 0.0, 1.0) - clamp(0.5 - (d_min + 2.0 * hw), 0.0, 1.0);
+}
+
 // Retained path spans already describe full coverage. Their opacity is
 // uniform over the primitive, so the vertex stage can select them without
 // fragment discard (which would prevent early hidden-surface removal).
@@ -1154,6 +1478,31 @@ fn vs_opaque(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -
     }
     let corner = array<u32, 4>(0u, 1u, 2u, 5u)[min(corner_vi, 3u)];
     var out = instance_vertex(corner, inst_index, inst);
+    var convex_ok = false;
+    if inst.meta_.x == KIND_CONVEX && inst.color.a * inst.params.y == 1.0 && (u32(inst.uv.y) & 1u) != 0u {
+        let n = u32(inst.uv.x);
+        let vi_c = min(corner_vi, n - 1u);
+        let k = select((n - vi_c / 2u) % n, (vi_c + 1u) / 2u, (vi_c & 1u) == 1u);
+        let prev = select(k - 1u, n - 1u, k == 0u);
+        let next = select(k + 1u, 0u, k + 1u == n);
+        let vp = get_vert(inst_index, prev);
+        let vc = get_vert(inst_index, k);
+        let vn = get_vert(inst_index, next);
+        let e0 = vc - vp;
+        let e1 = vn - vc;
+        let n0 = vec2<f32>(e0.y, -e0.x) * inverseSqrt(dot(e0, e0));
+        let n1 = vec2<f32>(e1.y, -e1.x) * inverseSqrt(dot(e1, e1));
+        let r0 = dot(n0, vp) - (0.5 * (abs(n0.x) + abs(n0.y)) + 0.01);
+        let r1 = dot(n1, vc) - (0.5 * (abs(n1.x) + abs(n1.y)) + 0.01);
+        let det = n0.x * n1.y - n0.y * n1.x;
+        let p_in = vec2<f32>(
+            (r0 * n1.y - n0.y * r1) / det,
+            (n0.x * r1 - r0 * n1.x) / det,
+        );
+        let ndc = (p_in - globals.origin) / globals.size * 2.0 - 1.0;
+        out.position = vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0);
+        convex_ok = true;
+    }
     if ellipse {
         var ndc: vec2<f32>;
         if tier == 0u {
@@ -1186,16 +1535,16 @@ fn vs_opaque(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -
     // render/mod.rs's MAX_PASS_INSTANCES enforces the bound.
     out.position.z = bitcast<f32>(0x3e000000u + inst_index * 8u + select(0u, 4u, tier != 0u));
     if inst.color.a * inst.params.y != 1.0
-        || (inst.meta_.x != KIND_SPAN && inst.meta_.x != KIND_FILL && inst.meta_.x != KIND_REGION)
+        || (inst.meta_.x != KIND_SPAN && inst.meta_.x != KIND_FILL && inst.meta_.x != KIND_REGION && inst.meta_.x != KIND_CONVEX)
         || any(inst.bounds.xy >= inst.bounds.zw)
-        || promoted {
+        || promoted
+        || (inst.meta_.x == KIND_CONVEX && !convex_ok) {
         out.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
     return OpaqueOut(out.position, out.color.rgb);
 }
 
-@vertex
-fn vs_partial(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> PartialOut {
+fn partial_vertex(vi: u32, ii: u32) -> PartialOut {
     var out: VsOut;
     var inst: Instance;
     var depth_index = ii;
@@ -1244,14 +1593,74 @@ fn vs_partial(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) 
     );
 }
 
+@vertex
+fn vs_partial(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> PartialOut {
+    return partial_vertex(vi, ii);
+}
+
+// TriangleStrip (0..8) vertex stage for `CoveragePhase::PartialAnalytic`:
+// emits a tight 1px-outset N-gon for analytic convex polygons (`uv.y & 1024`)
+// and a circumscribed tangent octagon for ellipses, eliminating empty AABB
+// corner fragments before `fs_partial_analytic`.
+@vertex
+fn vs_partial_analytic(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> PartialOut {
+    var out = partial_vertex(vi, ii);
+    if vi >= 8u {
+        return out;
+    }
+    let inst = instances[ii];
+    if inst.meta_.x == KIND_CONVEX && (u32(inst.uv.y) & 1024u) != 0u {
+        let n = u32(inst.uv.x);
+        let vi_c = min(vi, n - 1u);
+        let k = select((n - vi_c / 2u) % n, (vi_c + 1u) / 2u, (vi_c & 1u) == 1u);
+        let prev = select(k - 1u, n - 1u, k == 0u);
+        let next = select(k + 1u, 0u, k + 1u == n);
+        let vp = get_vert(ii, prev);
+        let vc = get_vert(ii, k);
+        let vn = get_vert(ii, next);
+        let e0 = vc - vp;
+        let e1 = vn - vc;
+        let n0 = vec2<f32>(e0.y, -e0.x) * inverseSqrt(dot(e0, e0));
+        let n1 = vec2<f32>(e1.y, -e1.x) * inverseSqrt(dot(e1, e1));
+        let r0 = dot(n0, vp) + (0.5 * (abs(n0.x) + abs(n0.y)) + 0.02);
+        let r1 = dot(n1, vc) + (0.5 * (abs(n1.x) + abs(n1.y)) + 0.02);
+        let det = n0.x * n1.y - n0.y * n1.x;
+        let p_out = vec2<f32>(
+            (r0 * n1.y - n0.y * r1) / det,
+            (n0.x * r1 - r0 * n1.x) / det,
+        );
+        let ndc = (p_out - globals.origin) / globals.size * 2.0 - 1.0;
+        out.position = vec4<f32>(ndc.x, -ndc.y, out.position.z, 1.0);
+    } else if inst.meta_.x == KIND_FILL && inst.shape.exponent == 2.0 && all(inst.shape.radii == vec4<f32>(inst.shape.half.x)) {
+        let m = inst.affine[0];
+        let det = abs(m.x * m.w - m.y * m.z);
+        if det > 1e-12 {
+            let margin = vec2<f32>(abs(m.w) + abs(m.z), abs(m.y) + abs(m.x)) / det + vec2<f32>(0.02);
+            let t = 0.41421356; // tan(pi / 8) = sqrt(2) - 1
+            let oct = array<vec2<f32>, 8>(
+                vec2<f32>(1.0, t), vec2<f32>(t, 1.0),
+                vec2<f32>(-t, 1.0), vec2<f32>(-1.0, t),
+                vec2<f32>(-1.0, -t), vec2<f32>(-t, -1.0),
+                vec2<f32>(t, -1.0), vec2<f32>(1.0, -t),
+            );
+            let index = array<u32, 8>(0u, 1u, 7u, 2u, 6u, 3u, 5u, 4u)[vi];
+            let p = oct[index] * (inst.shape.half + margin);
+            let ndc = (apply(inst.affine, p) - globals.origin) / globals.size * 2.0 - 1.0;
+            out.local = p;
+            out.position = vec4<f32>(ndc.x, -ndc.y, out.position.z, 1.0);
+        }
+    }
+    return out;
+}
+
 @fragment
 fn fs_opaque(in: OpaqueOut) -> @location(0) vec4<f32> {
     return vec4<f32>(vec3<f32>(in.color), 1.0);
 }
 
-@fragment
-fn fs_partial(in: PartialOut) -> @location(0) vec4<f32> {
-    let inst = instances[in.instance];
+fn partial_body(in: PartialOut) -> vec4<f32> {
+    let i = in.instance;
+    let inst = instances[i];
     var data: VsOut;
     data.local = in.local;
     var kind = inst.meta_.x;
@@ -1259,11 +1668,11 @@ fn fs_partial(in: PartialOut) -> @location(0) vec4<f32> {
     // A buffer cell's origin, interior run and flag arrive as varyings:
     // `in.instance` is the draw's anchor, which carries none of the
     // stamps compute wrote per emitted instance (water-rs/waterui#3081).
+    kind = in.cell_meta.x;
     data.cell = in.cell;
     data.cell_texel = in.cell_texel;
     data.shape_a = vec4<f32>(in.interior, 0.0, 0.0);
     data.meta_.w = in.cell_meta.y;
-    kind = in.cell_meta.x;
     // cell-buffer
     data.meta_.x = select(kind, KIND_GLYPH, kind == KIND_REGION);
     data.color = vertex_solid_color(inst);
@@ -1277,6 +1686,26 @@ fn fs_partial(in: PartialOut) -> @location(0) vec4<f32> {
     }
     data.affine1 = vec4<f32>(0.0, 0.0, in.coverage);
     return fs_simple(data, true);
+}
+
+@fragment
+fn fs_partial(in: PartialOut) -> @location(0) vec4<f32> {
+    return partial_body(in);
+}
+
+@fragment
+fn fs_partial_analytic(in: PartialOut) -> @location(0) vec4<f32> {
+    let i = in.instance;
+    var kind = instances[i].meta_.x;
+    // cell-buffer
+    kind = in.cell_meta.x;
+    // cell-buffer
+    if kind == KIND_CONVEX {
+        let p = in.position.xy + globals.attachment_origin;
+        let cov = clamp(convex_eval(i, p).cov, 0.0, 1.0) * instances[i].params.y;
+        return vec4<f32>(premultiplied_in_space(instances[i].color, globals.space) * ColorScalar(cov));
+    }
+    return partial_body(in);
 }
 
 // The shadow kernel plus the same opacity/solid-colour tail.
@@ -1366,6 +1795,26 @@ fn fs_full(fragment: VsOut) -> vec4<f32> {
         }
         case KIND_SPAN: {
             cov = 1.0;
+        }
+        case KIND_CONVEX: {
+            let res = convex_eval(i, in.device);
+            cov = res.cov;
+            if res.nplanes == 0u && res.cov > 0.0 {
+                nplanes = 0u;
+            } else if res.nplanes == 1u {
+                planes[0] = res.p0;
+                nplanes = 1u;
+            } else if res.nplanes == 2u {
+                planes[0] = res.p0;
+                planes[1] = res.p1;
+                nplanes = 2u;
+            } else {
+                joint = false;
+            }
+        }
+        case KIND_POLYLINE: {
+            cov = polyline_coverage(i, in.device);
+            joint = false;
         }
         default: {
             evaluate_shape = true;

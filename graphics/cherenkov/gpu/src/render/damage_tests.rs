@@ -44,6 +44,8 @@ fn frame(items: &[(usize, f32)]) -> Frame {
         backdrop_copy: None,
         capture: None,
         tier_ranges: [Range::default(), Range::default()],
+        has_opaque_interior: true,
+        has_analytic_path: false,
     });
     frame
 }

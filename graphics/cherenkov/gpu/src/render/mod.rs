@@ -106,6 +106,7 @@ enum Bound {
 enum CoveragePhase {
     Opaque = 0,
     Partial = 1,
+    PartialAnalytic = 2,
 }
 
 /// The instance-index bound a coverage-order pass may assign: `shader.wgsl`
@@ -126,7 +127,9 @@ impl CoveragePass {
             Self::Painter(_) | Self::Coverage(CoveragePhase::Partial) => {
                 wgpu::PrimitiveTopology::TriangleList
             }
-            Self::Coverage(CoveragePhase::Opaque) => wgpu::PrimitiveTopology::TriangleStrip,
+            Self::Coverage(CoveragePhase::Opaque | CoveragePhase::PartialAnalytic) => {
+                wgpu::PrimitiveTopology::TriangleStrip
+            }
         }
     }
 
@@ -136,12 +139,14 @@ impl CoveragePass {
             Self::Painter(_) => 0,
             Self::Coverage(CoveragePhase::Opaque) => 1,
             Self::Coverage(CoveragePhase::Partial) => 2,
+            Self::Coverage(CoveragePhase::PartialAnalytic) => 3,
         }
     }
 
     const fn blend(self) -> Option<wgpu::BlendState> {
         match self {
-            Self::Painter(false) | Self::Coverage(CoveragePhase::Partial) => {
+            Self::Painter(false)
+            | Self::Coverage(CoveragePhase::Partial | CoveragePhase::PartialAnalytic) => {
                 Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING)
             }
             Self::Painter(true) | Self::Coverage(CoveragePhase::Opaque) => None,
@@ -341,9 +346,11 @@ fn decode_texels(
 }
 
 /// Whether `pass` draws in coverage order: a surface pass of plain
-/// source-over fills, front to back against the coverage depth.
+/// source-over fills with at least one opaque interior, front to back
+/// against the coverage depth.
 fn coverage_order(pass: &lower::Pass) -> bool {
-    matches!(pass.target, Target::Part(_))
+    pass.has_opaque_interior
+        && matches!(pass.target, Target::Part(_))
         && !pass.ranges.is_empty()
         && pass.ranges.iter().all(|range| {
             range.pipeline == PipelineKind::SrcOver
@@ -1371,7 +1378,7 @@ pub struct GpuRenderer {
     /// `core_pipelines_eager()` (always, on wasm), else created at the
     /// first coverage pass (#170 B3, #49); the cell module's pair, which
     /// GPU-routed ranges draw with, at the first such range.
-    coverage_pipelines: FormatCells<[[Option<wgpu::RenderPipeline>; 2]; 2]>,
+    coverage_pipelines: FormatCells<[[Option<wgpu::RenderPipeline>; 3]; 2]>,
     /// The pipeline layout every core and backdrop pipeline shares.
     pipeline_layout: wgpu::PipelineLayout,
     #[cfg(target_vendor = "apple")]
@@ -2960,7 +2967,7 @@ fn core_pipeline<'m>(
 /// `format` — the same cell policy as `core_pipeline`: an empty cell is
 /// created at the first coverage pass that needs it (#170 B3, #49).
 fn coverage_pipeline<'m>(
-    pipelines: &'m mut FormatCells<[[Option<wgpu::RenderPipeline>; 2]; 2]>,
+    pipelines: &'m mut FormatCells<[[Option<wgpu::RenderPipeline>; 3]; 2]>,
     factory: &PipelineFactory<'_>,
     format: wgpu::TextureFormat,
     phase: CoveragePhase,
@@ -3206,7 +3213,7 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
             std::array::from_fn(|_| std::array::from_fn(|_| None::<wgpu::RenderPipeline>))
         });
         let mut coverage_pipelines =
-            FormatCells::<[[Option<wgpu::RenderPipeline>; 2]; 2]>::default();
+            FormatCells::<[[Option<wgpu::RenderPipeline>; 3]; 2]>::default();
         // The closed core set, deduplicated by format slot: when the
         // working and scratch formats coincide every cell lands in one
         // slot and the later iteration's `is_none` skips its duplicates
@@ -3699,8 +3706,9 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
         .await?,
     )
     .map(Some);
-    let mut coverage_pipelines = FormatCells::<[[Option<wgpu::RenderPipeline>; 2]; 2]>::default();
-    coverage_pipelines[format_slot(WORKING_FORMAT)][0] = simple_coverage;
+    let mut coverage_pipelines = FormatCells::<[[Option<wgpu::RenderPipeline>; 3]; 2]>::default();
+    let [opaque_pipe, partial_pipe] = simple_coverage;
+    coverage_pipelines[format_slot(WORKING_FORMAT)][0] = [opaque_pipe, partial_pipe, None];
     fire_probe(
         &config,
         CreationPhase::CorePipelines,
@@ -9498,10 +9506,10 @@ impl GpuRenderer {
                     .find(|pass| pass.target == target)
                     .is_some_and(|pass| pass.clear.is_some());
                 let area = u64::from(pass_region[2]) * u64::from(pass_region[3]);
-                // Partial clear runs a load+store clear pass plus a load+store
-                // content pass (4 attachment transfers over the damaged area),
-                // whereas hardware LoadOp::Clear writes the target once with no
-                // attachment load. Past 1/4 of the target, full clear wins.
+                // Partial clear runs a load+store pass plus `N` scissored
+                // replays of the scene's geometry, whereas hardware
+                // LoadOp::Clear writes the target once with no attachment load.
+                // Past 1/4 of the target, full clear wins.
                 if clears_target && changed.pixel_area().saturating_mul(4) >= area {
                     damage::add(required, pass_region);
                 } else {
@@ -10440,44 +10448,75 @@ impl GpuRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("frame"),
             });
-        // The frame's first submission carries every dirty surface's
-        // uploads on its own encoder, queued ahead of the passes that
-        // consume them: the staging slot's map — and the wait the next
-        // acquire takes — then covers only the copy work itself, never
-        // this frame's rendering.
+        // When this surface has no external video frames (no external
+        // semaphore/event pokes), record staging copies directly at the head
+        // of the frame's command encoder so the whole frame submits as one
+        // GPU command buffer with zero inter-buffer scheduling bubble.
+        let inline_upload = surf.frame.external.is_empty() && !needs_external;
         let uploads = self.uploads.take_copies();
-        let upload_buffer = uploads.map(|(staging, copies)| {
-            let mut upload_encoder =
-                self.device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("upload staging"),
-                    });
-            for copy in &copies {
-                match copy.dest {
-                    upload::Dest::Instances => self.instances.copy_from_staging(
-                        &mut upload_encoder,
-                        &staging,
-                        copy.src,
-                        copy.dst,
-                        copy.size,
-                    ),
-                    upload::Dest::Stops => self.stops.copy_from_staging(
-                        &mut upload_encoder,
-                        &staging,
-                        copy.src,
-                        copy.dst,
-                        copy.size,
-                    ),
-                    upload::Dest::Globals => upload_encoder.copy_buffer_to_buffer(
-                        &staging,
-                        copy.src,
-                        &self.globals,
-                        copy.dst,
-                        copy.size,
-                    ),
+        let mut upload_inline = false;
+        let upload_buffer = uploads.and_then(|(staging, copies)| {
+            if inline_upload {
+                for copy in &copies {
+                    match copy.dest {
+                        upload::Dest::Instances => self.instances.copy_from_staging(
+                            &mut encoder,
+                            &staging,
+                            copy.src,
+                            copy.dst,
+                            copy.size,
+                        ),
+                        upload::Dest::Stops => self.stops.copy_from_staging(
+                            &mut encoder,
+                            &staging,
+                            copy.src,
+                            copy.dst,
+                            copy.size,
+                        ),
+                        upload::Dest::Globals => encoder.copy_buffer_to_buffer(
+                            &staging,
+                            copy.src,
+                            &self.globals,
+                            copy.dst,
+                            copy.size,
+                        ),
+                    }
                 }
+                upload_inline = true;
+                None
+            } else {
+                let mut upload_encoder =
+                    self.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("upload staging"),
+                        });
+                for copy in &copies {
+                    match copy.dest {
+                        upload::Dest::Instances => self.instances.copy_from_staging(
+                            &mut upload_encoder,
+                            &staging,
+                            copy.src,
+                            copy.dst,
+                            copy.size,
+                        ),
+                        upload::Dest::Stops => self.stops.copy_from_staging(
+                            &mut upload_encoder,
+                            &staging,
+                            copy.src,
+                            copy.dst,
+                            copy.size,
+                        ),
+                        upload::Dest::Globals => upload_encoder.copy_buffer_to_buffer(
+                            &staging,
+                            copy.src,
+                            &self.globals,
+                            copy.dst,
+                            copy.size,
+                        ),
+                    }
+                }
+                Some(upload_encoder.finish())
             }
-            upload_encoder.finish()
         });
         // Group-1 bind groups persist across frames, keyed by
         // (source scratch, backdrop-needed, image, mask texture); the
@@ -10936,6 +10975,8 @@ impl GpuRenderer {
             let view = view.clone();
             let (texture, view) = (&texture, &view);
             let partial_clear = surf.repaint_clears.instance(i);
+            let separate_clear = partial_clear.filter(|_| coverage_order);
+            let inline_clear = partial_clear.filter(|_| !coverage_order);
             let load = match pass.clear.filter(|_| partial_clear.is_none()) {
                 Some([red, green, blue, alpha]) => wgpu::LoadOp::Clear(wgpu::Color {
                     r: f64::from(red),
@@ -10966,7 +11007,7 @@ impl GpuRenderer {
             let native_run = false;
             let begin_index = self.query_base + 2 * pass_index;
             let in_pass_begin =
-                (!self.pass_start_on_encoder && partial_clear.is_none()).then_some(begin_index);
+                (!self.pass_start_on_encoder && separate_clear.is_none()).then_some(begin_index);
             let in_pass_end = (!native_run).then_some(begin_index + 1);
             let timestamp_writes = self
                 .query_set
@@ -11058,7 +11099,7 @@ impl GpuRenderer {
             {
                 encoder.write_timestamp(query_set, begin_index);
             }
-            if let Some(instance) = partial_clear {
+            if let Some(instance) = separate_clear {
                 let bind1 = surf
                     .binds1
                     .entry((None, None, None, None))
@@ -11147,6 +11188,11 @@ impl GpuRenderer {
             let target_view = view.clone();
             #[cfg(all(unix, not(target_vendor = "apple")))]
             let target_size = (texture.width(), texture.height());
+            let partial_phase = if pass.has_analytic_path {
+                CoveragePhase::PartialAnalytic
+            } else {
+                CoveragePhase::Partial
+            };
             if coverage_order {
                 let mut gpu_module = false;
                 render_pass.set_pipeline(coverage_pipeline(
@@ -11237,13 +11283,13 @@ impl GpuRenderer {
                     &mut self.coverage_pipelines,
                     &factory,
                     target_format,
-                    CoveragePhase::Partial,
+                    partial_phase,
                     false,
                 )?);
                 render_pass
                     .set_index_buffer(self.quad_indices.slice(..), wgpu::IndexFormat::Uint16);
                 stats.pipeline_switches += 2;
-            } else {
+            } else if inline_clear.is_none() {
                 render_pass.set_pipeline(core_pipeline(
                     &mut self.pipelines,
                     &factory,
@@ -11280,10 +11326,45 @@ impl GpuRenderer {
                 );
             }
             render_pass.set_bind_group(0, &self.bind0, &[offset]);
+            if let Some(clear_instance) = inline_clear {
+                let clear_bind1 =
+                    surf.binds1
+                        .entry((None, None, None, None))
+                        .or_insert_with(|| {
+                            stats.bind_groups_created += 1;
+                            make_bind1(
+                                &self.device,
+                                &self.group1,
+                                &self.dummy_view,
+                                None,
+                                None,
+                                None,
+                                None,
+                            )
+                        });
+                render_pass.set_pipeline(core_pipeline(
+                    &mut self.pipelines,
+                    &factory,
+                    target_format,
+                    true,
+                    ShaderVariant::Simple,
+                )?);
+                render_pass.set_bind_group(1, &*clear_bind1, &[]);
+                scissors.draw(&mut render_pass, |raster| {
+                    raster.draw(
+                        0..6,
+                        (inst_base + clear_instance)..(inst_base + clear_instance + 1),
+                    );
+                });
+                stats.draws += raster_draws;
+                stats.pipeline_switches += 1;
+            }
             // External ranges bind a slot's group-1 over the external
             // pipeline; an engine range after one must rebind its pipeline.
             let mut pipeline = if coverage_order {
                 Bound::Coverage(false)
+            } else if inline_clear.is_some() {
+                Bound::Engine(PipelineKind::Replace, ShaderVariant::Simple)
             } else {
                 Bound::Engine(PipelineKind::SrcOver, ShaderVariant::Simple)
             };
@@ -11666,7 +11747,11 @@ impl GpuRenderer {
                             &mut self.coverage_pipelines,
                             &factory,
                             target_format,
-                            CoveragePhase::Partial,
+                            if gpu {
+                                CoveragePhase::Partial
+                            } else {
+                                partial_phase
+                            },
                             gpu,
                         )?,
                         Bound::External | Bound::Projective(_) => {
@@ -11845,16 +11930,27 @@ impl GpuRenderer {
                         });
                     }
                 } else if coverage_order {
-                    // Four vertex shader runs per quad, but the indices
-                    // submit the painter path's exact ordered triangles —
-                    // required for bit-identical rasterization.
-                    scissors.draw(&mut render_pass, |raster| {
-                        raster.draw_indexed(
-                            0..6,
-                            0,
-                            (inst_base + range.instances.start)..(inst_base + range.instances.end),
-                        );
-                    });
+                    if matches!(partial_phase, CoveragePhase::PartialAnalytic) {
+                        scissors.draw(&mut render_pass, |raster| {
+                            raster.draw(
+                                0..8,
+                                (inst_base + range.instances.start)
+                                    ..(inst_base + range.instances.end),
+                            );
+                        });
+                    } else {
+                        // Four vertex shader runs per quad, but the indices
+                        // submit the painter path's exact ordered triangles —
+                        // required for bit-identical rasterization.
+                        scissors.draw(&mut render_pass, |raster| {
+                            raster.draw_indexed(
+                                0..6,
+                                0,
+                                (inst_base + range.instances.start)
+                                    ..(inst_base + range.instances.end),
+                            );
+                        });
+                    }
                 } else {
                     scissors.draw(&mut render_pass, |raster| {
                         raster.draw(
@@ -12233,16 +12329,34 @@ impl GpuRenderer {
         let submission = {
             #[cfg(all(unix, not(target_vendor = "apple")))]
             let _submit = self.submit_lock.lock().expect("submit guard");
-            // The staging copies precede every other submission this
-            // frame — including the external-frame semaphore pokes they
-            // must not consume — so the upload slot's map resolves as
-            // soon as the copies retire instead of after the passes.
-            let upload_submission = upload_buffer.map(|buffer| {
-                let submission = self.queue.submit([buffer]);
-                track_submission(&self.queue, &self.tracker);
-                diag::submit(&self.device, &self.queue, "upload staging");
-                submission
-            });
+            #[cfg(target_vendor = "apple")]
+            let has_external_sync = apple_release_signal.is_some();
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            let has_external_sync = self
+                .native
+                .as_ref()
+                .is_some_and(|native| !native.staged.is_empty() || !native.releases.is_empty());
+            #[cfg(not(unix))]
+            let has_external_sync = false;
+            // When external semaphore/event pokes attach to the frame submit,
+            // submit staging copies separately so they do not consume those
+            // pokes. Otherwise coalesce staging into the single frame submit
+            // to avoid an extra queue submission and GPU queue bubble per frame.
+            let mut upload_bundled = upload_inline;
+            let upload_submission = if has_external_sync {
+                upload_buffer.map(|buffer| {
+                    let submission = self.queue.submit([buffer]);
+                    track_submission(&self.queue, &self.tracker);
+                    diag::submit(&self.device, &self.queue, "upload staging");
+                    submission
+                })
+            } else {
+                if let Some(buffer) = upload_buffer {
+                    buffers.insert(0, buffer);
+                    upload_bundled = true;
+                }
+                None
+            };
             #[cfg(target_vendor = "apple")]
             if let Some((event, value, _)) = &apple_release_signal {
                 // SAFETY: `self.queue` is a Metal queue; the signal attaches
@@ -12372,6 +12486,11 @@ impl GpuRenderer {
                     }
                 });
             }
+            let upload_submission = if upload_bundled {
+                Some(submission.clone())
+            } else {
+                upload_submission
+            };
             (upload_submission, submission)
         };
         let (upload_submission, submission) = submission;
@@ -13392,7 +13511,11 @@ impl GpuRenderer {
                     RENDER_FORMATS[format_i],
                 )
             });
-        for phase in [CoveragePhase::Opaque, CoveragePhase::Partial] {
+        for phase in [
+            CoveragePhase::Opaque,
+            CoveragePhase::Partial,
+            CoveragePhase::PartialAnalytic,
+        ] {
             let mode = CoveragePass::Coverage(phase);
             self.coverage_pipelines[format_i][usize::from(gpu)][phase as usize] = Some(
                 create_pipeline(
@@ -13635,6 +13758,8 @@ mod tests {
             backdrop_copy: None,
             capture: None,
             tier_ranges: [0..0, 0..0],
+            has_opaque_interior: false,
+            has_analytic_path: false,
         });
         // Part(1) clears to transparent black ([0.0; 4]) and paints nothing:
         // painted region stays empty.
@@ -13648,6 +13773,8 @@ mod tests {
             backdrop_copy: None,
             capture: None,
             tier_ranges: [0..0, 0..0],
+            has_opaque_interior: false,
+            has_analytic_path: false,
         });
         // Part(2) clears to transparent black and draws two disjoint items.
         frame.passes.push(lower::Pass {
@@ -13668,6 +13795,8 @@ mod tests {
             backdrop_copy: None,
             capture: None,
             tier_ranges: [0..0, 0..0],
+            has_opaque_interior: false,
+            has_analytic_path: false,
         });
         let mut painted = vec![
             cherenkov::damage::Region::new((300, 400)),

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 
-use cherenkov::kurbo::{Affine, Line, PathEl, Rect};
+use cherenkov::kurbo::{Affine, Cap, Join, Line, PathEl, Point, Rect};
 use cherenkov::lowering::rounded_box::{BoxForm, box_form};
 use cherenkov::{
     BlendMode, BlendSpace, Command, Extend, FillRule, ImageId, ImagePattern, Interpolation, Paint,
@@ -737,6 +737,45 @@ pub enum Op {
         /// The resolved paint (identity local space — device pixels).
         paint: ResolvedPaint,
     },
+    /// A strictly convex polygon fill (3..=8 local vertices oriented with
+    /// positive signed area) rendered analytically on the GPU without CPU
+    /// rasterization or atlas cells.
+    Convex {
+        /// The ambient transform.
+        local: Affine,
+        /// Local vertices (`vertices[..count as usize]`), positive signed area.
+        vertices: [Point; 8],
+        /// Vertex count in `3..=8`.
+        count: u8,
+        /// Original fill rule (used only by explicit non-automatic routes).
+        rule: FillRule,
+        /// The resolved paint (identity local space).
+        paint: ResolvedPaint,
+    },
+    /// An undashed stroked polyline (2..=8 local vertices) rendered
+    /// analytically on the GPU under isotropic transforms.
+    Polyline {
+        /// The ambient transform.
+        local: Affine,
+        /// Local vertices (`vertices[..count as usize]`).
+        vertices: [Point; 8],
+        /// Vertex count in `2..=8`.
+        count: u8,
+        /// Whether the polyline closes from the last vertex back to the first.
+        closed: bool,
+        /// Stroke half-width in local units.
+        hw: f64,
+        /// Miter limit.
+        miter_limit: f64,
+        /// Start cap style.
+        start_cap: Cap,
+        /// End cap style.
+        end_cap: Cap,
+        /// Join style.
+        join: Join,
+        /// The resolved paint (identity local space).
+        paint: ResolvedPaint,
+    },
     /// A glyph run with the COLR glyphs already expanded into their
     /// picture ops at their placements.
     Glyphs {
@@ -934,9 +973,165 @@ impl cherenkov::lowering::Compiler for Lowerer<'_> {
     }
 }
 
+/// Bounding box of a non-empty slice of local polygon or polyline vertices.
+#[inline]
+pub(super) fn vertices_bounds(vertices: &[Point]) -> Rect {
+    let mut b = Rect::new(f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    for &p in vertices {
+        b = b.union_pt(p);
+    }
+    b
+}
+
+/// Extracts a strictly convex polygon of `3..=8` vertices oriented with
+/// positive signed area (so `(v[i+1] - v[i]) × (v[i+2] - v[i+1]) > 0`).
+/// Returns `None` for curves, multiple subpaths, self-intersections, star
+/// polygons, non-finite coordinates, or more than 8 vertices.
+fn extract_convex(elements: &[PathEl]) -> Option<([Point; 8], u8)> {
+    let mut iter = elements.iter();
+    let &PathEl::MoveTo(first) = iter.next()? else {
+        return None;
+    };
+    if !first.x.is_finite() || !first.y.is_finite() {
+        return None;
+    }
+    let mut pts = [Point::ZERO; 8];
+    pts[0] = first;
+    let mut len = 1usize;
+    let mut closed = false;
+    for &el in iter {
+        if closed {
+            return None;
+        }
+        match el {
+            PathEl::LineTo(p) => {
+                if !p.x.is_finite() || !p.y.is_finite() {
+                    return None;
+                }
+                if (p - pts[len - 1]).hypot2() <= 1e-18 {
+                    continue;
+                }
+                if len >= 2 && (p - pts[0]).hypot2() <= 1e-18 {
+                    continue;
+                }
+                if len == 8 {
+                    return None;
+                }
+                pts[len] = p;
+                len += 1;
+            }
+            PathEl::ClosePath => {
+                closed = true;
+            }
+            PathEl::MoveTo(_) | PathEl::QuadTo(..) | PathEl::CurveTo(..) => return None,
+        }
+    }
+    if len >= 2 && (pts[len - 1] - pts[0]).hypot2() <= 1e-18 {
+        len -= 1;
+    }
+    if !(3..=8).contains(&len) {
+        return None;
+    }
+    // Establish orientation from the first non-degenerate turn and verify that
+    // every turn has the same strict sign and winds exactly once around the
+    // origin (rejecting concave polygons, collinearities and star polygons in O(n)).
+    let mut sign = 0.0_f64;
+    let mut area2 = 0.0_f64;
+    let mut wraps = 0u32;
+    let mut prev_upper = false;
+    for i in 0..len {
+        let a = pts[i];
+        let b = pts[(i + 1) % len];
+        let c = pts[(i + 2) % len];
+        area2 += f64::mul_add(b.x, -a.y, a.x * b.y);
+        let e1 = b - a;
+        let e2 = c - b;
+        let cross = e1.cross(e2);
+        let scale = e1.hypot2() * e2.hypot2();
+        if scale <= 1e-18 || cross * cross <= 1e-12 * scale {
+            return None;
+        }
+        if sign == 0.0 {
+            sign = cross.signum();
+            prev_upper = e1.y > 0.0 || (e1.y == 0.0 && e1.x > 0.0);
+        } else if cross * sign <= 0.0 {
+            return None;
+        }
+        let next_upper = e2.y > 0.0 || (e2.y == 0.0 && e2.x > 0.0);
+        if next_upper != prev_upper {
+            wraps += 1;
+            prev_upper = next_upper;
+        }
+    }
+    if area2.abs() <= 1e-6 || wraps != 2 {
+        return None;
+    }
+    if sign < 0.0 {
+        pts[..len].reverse();
+    }
+    #[expect(clippy::cast_possible_truncation, reason = "len is in 3..=8")]
+    Some((pts, len as u8))
+}
+
+/// Extracts a single-subpath straight polyline of `2..=8` vertices.
+/// Returns `None` for curves, multiple subpaths, degenerate zero-length
+/// subpaths, non-finite coordinates, or more than 8 vertices.
+fn extract_polyline(elements: &[PathEl]) -> Option<([Point; 8], u8, bool)> {
+    let mut iter = elements.iter();
+    let &PathEl::MoveTo(first) = iter.next()? else {
+        return None;
+    };
+    if !first.x.is_finite() || !first.y.is_finite() {
+        return None;
+    }
+    let mut pts = [Point::ZERO; 8];
+    pts[0] = first;
+    let mut len = 1usize;
+    let mut closed = false;
+    for &el in iter {
+        if closed {
+            return None;
+        }
+        match el {
+            PathEl::LineTo(p) => {
+                if !p.x.is_finite() || !p.y.is_finite() {
+                    return None;
+                }
+                if (p - pts[len - 1]).hypot2() <= 1e-18 {
+                    continue;
+                }
+                if len == 8 {
+                    return None;
+                }
+                pts[len] = p;
+                len += 1;
+            }
+            PathEl::ClosePath => {
+                closed = true;
+            }
+            PathEl::MoveTo(_) | PathEl::QuadTo(..) | PathEl::CurveTo(..) => return None,
+        }
+    }
+    if closed {
+        if len >= 2 && (pts[len - 1] - pts[0]).hypot2() <= 1e-18 {
+            len -= 1;
+        }
+        if !(3..=8).contains(&len) {
+            return None;
+        }
+        if (pts[len - 1] - pts[0]).hypot2() <= 1e-18 {
+            return None;
+        }
+    } else if !(2..=8).contains(&len) {
+        return None;
+    }
+    #[expect(clippy::cast_possible_truncation, reason = "len is in 2..=8")]
+    Some((pts, len as u8, closed))
+}
+
 impl Lowerer<'_> {
-    /// `Fill`: a shaped quad; a path goes through the coverage
-    /// rasterizer.
+    /// `Fill`: a shaped quad; a strictly convex 3..=8-gon goes directly to
+    /// the analytic GPU polygon kernel; other paths go through coverage.
     #[inline]
     fn fill(
         &self,
@@ -947,6 +1142,16 @@ impl Lowerer<'_> {
         source: Option<usize>,
     ) -> Result<(), RenderError> {
         if let ShapeData::Path { elements, rule } = shape {
+            if let Some((vertices, count)) = extract_convex(elements) {
+                ops.push(Op::Convex {
+                    local: ambient,
+                    vertices,
+                    count,
+                    rule: *rule,
+                    paint: resolve(paint, Affine::IDENTITY, self.images)?,
+                });
+                return Ok(());
+            }
             ops.push(Op::Path {
                 local: ambient,
                 rule: *rule,
@@ -976,7 +1181,10 @@ impl Lowerer<'_> {
             inner: None,
             bounds: boxed.bounds,
             extra_margin: 0.0,
-            paint: resolve(paint, boxed.extra.inverse(), self.images)?,
+            paint: match paint {
+                Paint::Solid(c) => ResolvedPaint::Solid(c.components),
+                _ => resolve(paint, boxed.extra.inverse(), self.images)?,
+            },
             param_x: 0.0,
             flags: 0,
         });
@@ -1015,6 +1223,10 @@ impl Lowerer<'_> {
     /// strokes for continuous corners and ellipses, a box fast path for
     /// lines; paths and dashed strokes become `Outline::Stroke`.
     #[inline]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "classifies every stroke shape into analytic fast paths or general Outline::Stroke"
+    )]
     fn stroke(
         &self,
         ambient: Affine,
@@ -1036,6 +1248,38 @@ impl Lowerer<'_> {
             },
         };
         if general {
+            if let ShapeData::Path { elements, .. } = shape
+                && stroke.dash_pattern.is_empty()
+                && hw > 0.0
+                && hw.is_finite()
+                && stroke.miter_limit.is_finite()
+                && stroke.miter_limit >= 0.0
+                && let Some((vertices, count, closed)) = extract_polyline(elements)
+            {
+                if count == 2 && !closed && stroke.start_cap == stroke.end_cap {
+                    return self.stroke_line(
+                        ambient,
+                        &kurbo::Line::new(vertices[0], vertices[1]),
+                        hw,
+                        stroke,
+                        paint,
+                        ops,
+                    );
+                }
+                ops.push(Op::Polyline {
+                    local: ambient,
+                    vertices,
+                    count,
+                    closed,
+                    hw,
+                    miter_limit: stroke.miter_limit,
+                    start_cap: stroke.start_cap,
+                    end_cap: stroke.end_cap,
+                    join: stroke.join,
+                    paint: resolve(paint, Affine::IDENTITY, self.images)?,
+                });
+                return Ok(());
+            }
             ops.push(Op::Path {
                 local: ambient,
                 rule: FillRule::NonZero,
@@ -1174,7 +1418,10 @@ impl Lowerer<'_> {
             inner: None,
             bounds: boxed.bounds,
             extra_margin: 0.0,
-            paint: resolve(paint, boxed.extra.inverse(), self.images)?,
+            paint: match paint {
+                Paint::Solid(c) => ResolvedPaint::Solid(c.components),
+                _ => resolve(paint, boxed.extra.inverse(), self.images)?,
+            },
             param_x: 0.0,
             flags: 0,
         });

@@ -49,10 +49,21 @@ struct Footprint {
     signature: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Entry {
+    key: Key,
+    pass: usize,
+    footprint: Footprint,
+}
+
 #[derive(Default)]
 pub struct Commands {
-    previous: FxHashMap<(Key, usize), Footprint>,
-    prepared: FxHashMap<(Key, usize), Footprint>,
+    previous: Vec<Entry>,
+    prepared: Vec<Entry>,
+    previous_map: FxHashMap<(Key, usize), usize>,
+    prepared_map: FxHashMap<(Key, usize), usize>,
+    matched: Vec<bool>,
+    pass_full: Vec<bool>,
     previous_targets: Vec<Target>,
     previous_states: Vec<Option<u64>>,
     states: Vec<Option<u64>>,
@@ -163,8 +174,11 @@ impl Commands {
     }
 
     pub fn bytes(&self) -> u64 {
-        ((self.previous.capacity() + self.prepared.capacity())
-            * size_of::<((Key, usize), Footprint)>()
+        ((self.previous.capacity() + self.prepared.capacity()) * size_of::<Entry>()
+            + (self.previous_map.capacity() + self.prepared_map.capacity())
+                * size_of::<((Key, usize), usize)>()
+            + self.matched.capacity() * size_of::<bool>()
+            + self.pass_full.capacity() * size_of::<bool>()
             + (self.previous_targets.capacity() + self.targets.capacity()) * size_of::<Target>()
             + (self.previous_states.capacity() + self.states.capacity()) * size_of::<Option<u64>>()
             + self.spans.capacity() * size_of::<(Range<usize>, usize, u64)>()
@@ -193,7 +207,6 @@ impl Commands {
 
     pub fn update_resources(&mut self, frame: &Frame, version: impl Fn(&DrawRange) -> u64) {
         self.begin(frame, &version);
-        self.collect(frame);
         for (index, now) in self.states.iter().enumerate() {
             let before = self
                 .correspondence
@@ -203,30 +216,21 @@ impl Commands {
                 add(&mut self.regions[index], frame.passes[index].region);
             }
         }
-        for (key, now) in &self.prepared {
-            let before = self
-                .correspondence
-                .before(key.1)
-                .and_then(|index| self.previous.get(&(key.0, index)));
-            if before.is_none_or(|old| old.bounds != now.bounds || old.signature != now.signature) {
-                add(&mut self.regions[key.1], now.bounds);
-                if let Some(before) = before {
-                    add(&mut self.regions[key.1], before.bounds);
-                }
-            }
-        }
-        for (key, before) in &self.previous {
-            if let Some(index) = self.correspondence.after(key.1)
-                && !self.prepared.contains_key(&(key.0, index))
-            {
-                add(&mut self.regions[index], before.bounds);
-            }
-        }
+        self.pass_full.clear();
+        self.pass_full.extend(
+            self.regions
+                .iter()
+                .zip(&frame.passes)
+                .map(|(region, pass)| region_covers(region, pass.region)),
+        );
+        self.collect_and_diff(frame);
     }
 
     fn begin(&mut self, frame: &Frame, version: &impl Fn(&DrawRange) -> u64) {
         self.pending = true;
         self.prepared.clear();
+        self.previous_map.clear();
+        self.prepared_map.clear();
         self.last_order.clear();
         self.last_order.resize(frame.passes.len(), 0);
         self.targets.clear();
@@ -264,32 +268,49 @@ impl Commands {
         }
     }
 
-    fn collect(&mut self, frame: &Frame) {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "streaming aligned fast path with exact lazy-map fallback for structural edits"
+    )]
+    fn collect_and_diff(&mut self, frame: &Frame) {
+        let mut prev_cursor = 0_usize;
+        let mut aligned = true;
         for source in &frame.command_sources {
             let mut first_instance = source.instances.start;
+            let mut span_cursor = self
+                .spans
+                .partition_point(|(span, _, _)| span.end <= first_instance);
             for (offset, command) in frame.commands[source.commands.clone()].iter().enumerate() {
                 let command_instances = first_instance..command.instances_end;
                 first_instance = command.instances_end;
+                if command_instances.is_empty() {
+                    continue;
+                }
                 let order = source.commands.start + offset;
                 let key = Key {
                     root: source.root,
                     layer: source.layer,
                     op: source.first_op + offset,
                 };
-                let start = self
-                    .spans
-                    .partition_point(|(span, _, _)| span.end <= command_instances.start);
-                for (span, pass, binding) in self.spans[start..]
-                    .iter()
-                    .take_while(|(span, _, _)| span.start < command_instances.end)
+                while span_cursor < self.spans.len()
+                    && self.spans[span_cursor].0.end <= command_instances.start
                 {
-                    let instances = &frame.instances[span.start.max(command_instances.start)
-                        ..span.end.min(command_instances.end)];
-                    if instances.is_empty() {
+                    span_cursor += 1;
+                }
+                let mut span_idx = span_cursor;
+                while span_idx < self.spans.len()
+                    && self.spans[span_idx].0.start < command_instances.end
+                {
+                    let (ref span, pass, binding) = self.spans[span_idx];
+                    let start = span.start.max(command_instances.start);
+                    let end = span.end.min(command_instances.end);
+                    span_idx += 1;
+                    if start >= end {
                         continue;
                     }
-                    let extent = self.regions[*pass].extent();
-                    let footprint = Footprint {
+                    let instances = &frame.instances[start..end];
+                    let extent = self.regions[pass].extent();
+                    let mut footprint = Footprint {
                         order,
                         bounds: super::lower::union_region(
                             instances
@@ -299,30 +320,159 @@ impl Commands {
                             extent.0,
                             extent.1,
                         ),
-                        signature: signature(command, source, &instances[0], *binding),
+                        signature: signature(command, source, &instances[0], binding),
                     };
-                    if let Some(before) = self
-                        .correspondence
-                        .before(*pass)
-                        .and_then(|index| self.previous.get(&(key, index)))
+                    // Fold any adjacent spans for the same `(key, pass)` right
+                    // here so split-range leaves still match `previous` linearly.
+                    while span_idx < self.spans.len()
+                        && self.spans[span_idx].0.start < command_instances.end
+                        && self.spans[span_idx].1 == pass
                     {
-                        if before.order + 1 < self.last_order[*pass] {
-                            // Reordering changes overlap even when each command's
-                            // own pixels are unchanged. Insertions/removals alone
-                            // preserve the relative order of surviving commands.
-                            self.regions[*pass].mark_full();
+                        let (ref next_span, _, next_binding) = self.spans[span_idx];
+                        let nstart = next_span.start.max(command_instances.start);
+                        let nend = next_span.end.min(command_instances.end);
+                        span_idx += 1;
+                        if nstart >= nend {
+                            continue;
                         }
-                        self.last_order[*pass] = self.last_order[*pass].max(before.order + 1);
+                        let ninst = &frame.instances[nstart..nend];
+                        let nbounds = super::lower::union_region(
+                            ninst
+                                .iter()
+                                .map(clipped_bounds)
+                                .filter(|bounds| bounds[0] < bounds[2] && bounds[1] < bounds[3]),
+                            extent.0,
+                            extent.1,
+                        );
+                        let nsig = signature(command, source, &ninst[0], next_binding);
+                        footprint.bounds = cover(footprint.bounds, nbounds);
+                        footprint.signature = footprint.signature.rotate_left(7) ^ nsig;
                     }
-                    self.prepared
-                        .entry((key, *pass))
-                        .and_modify(|old| {
-                            old.bounds = cover(old.bounds, footprint.bounds);
-                            // One leaf can split across shader/raster ranges. Fold all
-                            // templates in their emission order, not just the first.
-                            old.signature = old.signature.rotate_left(7) ^ footprint.signature;
-                        })
-                        .or_insert(footprint);
+                    if aligned {
+                        let expected_before = self.correspondence.before(pass);
+                        if let Some(prev) = self.previous.get(prev_cursor)
+                            && expected_before == Some(prev.pass)
+                            && prev.key == key
+                        {
+                            let before = prev.footprint;
+                            if before.order + 1 < self.last_order[pass] {
+                                self.regions[pass].mark_full();
+                                self.pass_full[pass] = true;
+                            }
+                            self.last_order[pass] = self.last_order[pass].max(before.order + 1);
+                            if !self.pass_full[pass]
+                                && (before.bounds != footprint.bounds
+                                    || before.signature != footprint.signature)
+                            {
+                                add(&mut self.regions[pass], footprint.bounds);
+                                add(&mut self.regions[pass], before.bounds);
+                                if region_covers(&self.regions[pass], frame.passes[pass].region) {
+                                    self.pass_full[pass] = true;
+                                }
+                            }
+                            self.prepared.push(Entry {
+                                key,
+                                pass,
+                                footprint,
+                            });
+                            prev_cursor += 1;
+                            continue;
+                        }
+                        // Structural edit, insertion, deletion, or first frame:
+                        // materialize the lookup tables lazily from the entries
+                        // already processed and finish with exact general diffing.
+                        aligned = false;
+                        self.previous_map.reserve(self.previous.len());
+                        for (i, entry) in self.previous.iter().enumerate() {
+                            self.previous_map.insert((entry.key, entry.pass), i);
+                        }
+                        self.prepared_map.reserve(self.prepared.len() + 16);
+                        for (i, entry) in self.prepared.iter().enumerate() {
+                            self.prepared_map.insert((entry.key, entry.pass), i);
+                        }
+                        self.matched.clear();
+                        self.matched.resize(self.previous.len(), false);
+                        for slot in &mut self.matched[..prev_cursor] {
+                            *slot = true;
+                        }
+                    }
+                    if let Some(&prev_idx) = self
+                        .correspondence
+                        .before(pass)
+                        .and_then(|old_pass| self.previous_map.get(&(key, old_pass)))
+                    {
+                        let before = self.previous[prev_idx].footprint;
+                        if before.order + 1 < self.last_order[pass] {
+                            self.regions[pass].mark_full();
+                            self.pass_full[pass] = true;
+                        }
+                        self.last_order[pass] = self.last_order[pass].max(before.order + 1);
+                    }
+                    if let Some(&idx) = self.prepared_map.get(&(key, pass)) {
+                        let old = &mut self.prepared[idx].footprint;
+                        old.bounds = cover(old.bounds, footprint.bounds);
+                        old.signature = old.signature.rotate_left(7) ^ footprint.signature;
+                    } else {
+                        let idx = self.prepared.len();
+                        self.prepared.push(Entry {
+                            key,
+                            pass,
+                            footprint,
+                        });
+                        self.prepared_map.insert((key, pass), idx);
+                    }
+                }
+            }
+        }
+        if aligned {
+            // Any trailing entries in `previous` were removed this frame.
+            for prev in &self.previous[prev_cursor..] {
+                if let Some(index) = self.correspondence.after(prev.pass)
+                    && !self.pass_full[index]
+                {
+                    add(&mut self.regions[index], prev.footprint.bounds);
+                    if region_covers(&self.regions[index], frame.passes[index].region) {
+                        self.pass_full[index] = true;
+                    }
+                }
+            }
+            return;
+        }
+        // General fallback diff for entries after divergence (and any folded
+        // earlier entries whose key reappeared later in the frame).
+        for entry in &self.prepared {
+            let pass = entry.pass;
+            let prev_idx = self
+                .correspondence
+                .before(pass)
+                .and_then(|old_pass| self.previous_map.get(&(entry.key, old_pass)).copied());
+            if let Some(idx) = prev_idx {
+                self.matched[idx] = true;
+            }
+            if self.pass_full[pass] {
+                continue;
+            }
+            let before = prev_idx.map(|idx| self.previous[idx].footprint);
+            if before.is_none_or(|old| {
+                old.bounds != entry.footprint.bounds || old.signature != entry.footprint.signature
+            }) {
+                add(&mut self.regions[pass], entry.footprint.bounds);
+                if let Some(before) = before {
+                    add(&mut self.regions[pass], before.bounds);
+                }
+                if region_covers(&self.regions[pass], frame.passes[pass].region) {
+                    self.pass_full[pass] = true;
+                }
+            }
+        }
+        for (i, prev) in self.previous.iter().enumerate() {
+            if !self.matched[i]
+                && let Some(index) = self.correspondence.after(prev.pass)
+                && !self.pass_full[index]
+            {
+                add(&mut self.regions[index], prev.footprint.bounds);
+                if region_covers(&self.regions[index], frame.passes[index].region) {
+                    self.pass_full[index] = true;
                 }
             }
         }
@@ -475,11 +625,27 @@ fn range_state(range: &DrawRange, version: u64) -> u64 {
 
 pub(in crate::render) const MAX_SCISSORS: usize = 4;
 
+fn region_covers(region: &Region, bounds: [u32; 4]) -> bool {
+    let [x, y, width, height] = bounds;
+    if width == 0 || height == 0 {
+        return true;
+    }
+    let x1 = x.saturating_add(width);
+    let y1 = y.saturating_add(height);
+    region.rectangles().iter().any(|rect| {
+        let [rx, ry, rw, rh]: [u32; 4] = rect.xywh().into();
+        rx <= x && ry <= y && rx.saturating_add(rw) >= x1 && ry.saturating_add(rh) >= y1
+    })
+}
+
 /// Preserve up to `MAX_SCISSORS` disjoint damage rectangles so distant local
 /// updates skip the clean gap between them without replaying a pass's geometry
 /// across an unbounded scissor list on scattered edits.
 pub(in crate::render) fn add(region: &mut Region, bounds: [u32; 4]) {
     let [x, y, width, height] = bounds;
+    if width == 0 || height == 0 || region_covers(region, bounds) {
+        return;
+    }
     region.add(x, y, width, height);
     if region.rectangles().len() <= MAX_SCISSORS {
         return;

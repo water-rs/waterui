@@ -24,6 +24,13 @@ pub const KIND_REGION: u32 = 6;
 /// 2: 32); `grad[0]` bitcast holds the painter instance index the
 /// polygon stands for, so its depth tag lands four ulps above it.
 pub const KIND_POLYGON: u32 = 7;
+/// An analytic convex polygon (3 to 8 device-space vertices packed in
+/// `shape` and `inner`, vertex count in `uv[0]`, positive signed area).
+pub const KIND_CONVEX: u32 = 8;
+/// An analytic stroked polyline (2 to 8 device-space vertices packed in
+/// `shape` and `inner`, device half-width in `params[0]`, miter limit in
+/// `uv[0]`, packed vertex/cap/join/closed flags in `uv[1]`).
+pub const KIND_POLYLINE: u32 = 9;
 
 /// A single colour.
 pub const PAINT_SOLID: u32 = 0;
