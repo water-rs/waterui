@@ -5806,22 +5806,25 @@ impl<'a> Lowering<'a> {
             return Ok(());
         }
         if let Some(content) = caches.get_mut(&id) {
-            if std::mem::take(&mut content.replaced_this_frame) {
-                content.replace_streak = content.replace_streak.saturating_add(1);
-            } else {
-                content.replace_streak = 0;
-            }
-            if content.last_transform == Some(self.transform) {
-                content.transform_streak = 0;
-            } else {
-                if content.last_transform.is_some() {
-                    content.transform_streak = content.transform_streak.saturating_add(1);
-                }
-                content.last_transform = Some(self.transform);
-            }
-            let saved_volatile = self.layer_volatile;
-            self.layer_volatile = content.replace_streak >= 3 || content.transform_streak >= 3;
             let (ops, emissions, source) = content.retained.prepared_source();
+            let saved_volatile = self.layer_volatile;
+            if ops.len() > 1 {
+                if std::mem::take(&mut content.replaced_this_frame) {
+                    content.replace_streak = content.replace_streak.saturating_add(1);
+                } else {
+                    content.replace_streak = 0;
+                }
+                if content.last_transform == Some(self.transform) {
+                    content.transform_streak = 0;
+                } else {
+                    if content.last_transform.is_some() {
+                        content.transform_streak = content.transform_streak.saturating_add(1);
+                    }
+                    content.last_transform = Some(self.transform);
+                }
+                self.layer_volatile =
+                    content.replace_streak >= 3 || content.transform_streak >= 3;
+            }
             content.storage.retain_gpu_paths(ops);
             content.storage.compact(emissions);
             let result = self.ops(
@@ -6435,63 +6438,76 @@ impl<'a> Lowering<'a> {
         self.run_misses = 0;
         let first_command = self.frame.commands.len();
         let first_instance = self.frame.instances.len();
-        // Hoist full-viewport unmasked rect clips out of the per-op loop so
+        // Hoist full-viewport unmasked rect clips out of multi-op loops so
         // leaves bypass redundant `leaf_device_bbox` + `clip_redundant_for`
         // work while preserving exact clipping semantics.
-        let saved_clip = if self.clip.is_some() && self.clip_covers_viewport() {
-            self.clip.take()
-        } else {
-            None
-        };
+        let saved_clip =
+            if range.end - range.start > 1 && self.clip.is_some() && self.clip_covers_viewport() {
+                self.clip.take()
+            } else {
+                None
+            };
         let mut i = range.start;
         let mut changed = false;
-        let run_res: Result<(), RenderError> = (|| {
-            while i < range.end {
-                let op = &ops[i];
-                let cache = &mut emissions[i];
-                if matches!(
-                    op,
-                    Op::BeginPicture { .. }
-                        | Op::BeginClip { .. }
-                        | Op::BeginIsolate { .. }
-                        | Op::BeginShadow { .. }
-                        | Op::End
-                ) {
+        let mut err = None;
+        while i < range.end {
+            let op = &ops[i];
+            let cache = &mut emissions[i];
+            if matches!(
+                op,
+                Op::BeginPicture { .. }
+                    | Op::BeginClip { .. }
+                    | Op::BeginIsolate { .. }
+                    | Op::BeginShadow { .. }
+                    | Op::End
+            ) {
+                break;
+            }
+            match self.leaf((i, op), ops.get(i + 1), cache, storage, glyphs, source) {
+                Ok(c) => changed |= c,
+                Err(e) => {
+                    err = Some(e);
                     break;
                 }
-                changed |= self.leaf((i, op), ops.get(i + 1), cache, storage, glyphs, source)?;
-                i += 1;
-                if self.run_misses != 0 {
-                    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-                    if !prepared && (self.run_misses & 1) != 0 {
-                        self.prepare_paths(
-                            source,
-                            &ops[i..range.end],
-                            &emissions[i..range.end],
-                            storage,
-                            glyphs,
-                        )?;
-                        prepared = true;
-                        self.run_misses &= !1;
+            }
+            i += 1;
+            if self.run_misses != 0 {
+                #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+                if !prepared && (self.run_misses & 1) != 0 {
+                    if let Err(e) = self.prepare_paths(
+                        source,
+                        &ops[i..range.end],
+                        &emissions[i..range.end],
+                        storage,
+                        glyphs,
+                    ) {
+                        err = Some(e);
+                        break;
                     }
-                    if !glyphs_prepared && (self.run_misses & 2) != 0 {
-                        self.prepare_glyphs(
-                            source,
-                            &ops[i..range.end],
-                            &emissions[i..range.end],
-                            glyphs,
-                        )?;
-                        glyphs_prepared = true;
-                        self.run_misses &= !2;
+                    prepared = true;
+                    self.run_misses &= !1;
+                }
+                if !glyphs_prepared && (self.run_misses & 2) != 0 {
+                    if let Err(e) = self.prepare_glyphs(
+                        source,
+                        &ops[i..range.end],
+                        &emissions[i..range.end],
+                        glyphs,
+                    ) {
+                        err = Some(e);
+                        break;
                     }
+                    glyphs_prepared = true;
+                    self.run_misses &= !2;
                 }
             }
-            Ok(())
-        })();
+        }
         if saved_clip.is_some() {
             self.clip = saved_clip;
         }
-        run_res?;
+        if let Some(e) = err {
+            return Err(e);
+        }
         self.frame
             .command_sources
             .push(super::damage::CommandSource {
