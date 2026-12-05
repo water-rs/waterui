@@ -57,6 +57,14 @@ impl Fixed {
     pub fn units(self) -> [i64; 2] {
         [0, 1].map(|i| (i64::from(self.whole[i]) << 16) + i64::from(self.fraction[i]))
     }
+
+    /// Shifts the whole-pixel X placement by `dx_px` without changing the
+    /// subpixel fraction.
+    #[inline]
+    pub const fn shift_x(mut self, dx_px: i32) -> Self {
+        self.whole[0] = self.whole[0].saturating_add(dx_px);
+        self
+    }
 }
 
 /// An edge in placement units. Widening precedes the shift so every
@@ -143,6 +151,10 @@ pub struct EdgeTiles {
 /// Realization scratch, released at the frame boundary.
 #[derive(Default)]
 pub struct EdgeScratch {
+    pub(crate) pts: Vec<cherenkov::kurbo::Point>,
+    pub(crate) verts: Vec<cherenkov::kurbo::Point>,
+    pub(crate) segs: Vec<(cherenkov::kurbo::Vec2, cherenkov::kurbo::Vec2, f64)>,
+    pub(crate) edges: Vec<Edge>,
     decoded: Vec<IntegerEdge>,
     ends: Vec<i64>,
     sweep: super::topology::Sweep,
@@ -160,7 +172,12 @@ impl std::fmt::Debug for EdgeScratch {
 
 impl EdgeScratch {
     pub(crate) fn heap_bytes(&self) -> u64 {
-        (self.decoded.capacity() * size_of::<IntegerEdge>()
+        (self.pts.capacity() * size_of::<cherenkov::kurbo::Point>()
+            + self.verts.capacity() * size_of::<cherenkov::kurbo::Point>()
+            + self.segs.capacity()
+                * size_of::<(cherenkov::kurbo::Vec2, cherenkov::kurbo::Vec2, f64)>()
+            + self.edges.capacity() * size_of::<Edge>()
+            + self.decoded.capacity() * size_of::<IntegerEdge>()
             + self.ends.capacity() * size_of::<i64>()
             + self.sweep.heap_bytes()) as u64
     }
@@ -281,31 +298,289 @@ fn split(e: &Edge, mut emit: impl FnMut(i16, i16, QEdge)) {
     }
 }
 
+/// Fast single-tile quantization + fallback to multi-tile [`split`].
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "tile indices far under 2^52 become f64 origins exactly"
+)]
+#[inline]
+fn push_quantized(out: &mut Vec<IntegerEdge>, e: &Edge) {
+    let (x0, y0) = (f64::from(e.x0), f64::from(e.y0));
+    let (x1, y1) = (f64::from(e.x1), f64::from(e.y1));
+    let (txi, tyi) = tile_index(x0, y0);
+    let (tx, ty) = (txi as f64 * TILE, tyi as f64 * TILE);
+    let (ex, ey) = (x1 - tx, y1 - ty);
+    if (-TILE..=TILE).contains(&ex) && (-TILE..=TILE).contains(&ey) {
+        let qy0 = quantize(y0 - ty);
+        let qy1 = quantize(ey);
+        if qy0 != qy1 {
+            match (i16::try_from(txi), i16::try_from(tyi)) {
+                (Ok(txi), Ok(tyi)) => {
+                    let ox = i32::from(txi) * TILE_UNITS;
+                    let oy = i32::from(tyi) * TILE_UNITS;
+                    let qx0 = quantize(x0 - tx);
+                    let qx1 = quantize(ex);
+                    out.push(IntegerEdge::new(
+                        i64::from(ox + i32::from(qx0)) << 8,
+                        i64::from(oy + i32::from(qy0)) << 8,
+                        i64::from(ox + i32::from(qx1)) << 8,
+                        i64::from(oy + i32::from(qy1)) << 8,
+                    ));
+                }
+                _ => contract_violation!(
+                    "frame-space tile index ({txi}, {tyi}) exceeds ±32767; \
+                     the edge piece is dropped"
+                ),
+            }
+        }
+        return;
+    }
+    split(e, |tx, ty, q| {
+        out.push(decode_scalar(
+            [i32::from(tx) * TILE_UNITS, i32::from(ty) * TILE_UNITS],
+            q.word(),
+        ));
+    });
+}
+
+/// Conservative `[x_min, x_max]` interval of a clipped `IntegerEdge` over
+/// `[e.top, e.bottom)`, widened by 4 subpixel units (`~6e-5 px`) to absorb
+/// `f64` endpoint rounding without merging genuinely separated stroke edges.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "edge coordinates fit f64 and widening by 4 subpixels guarantees conservative containment"
+)]
+#[inline]
+fn edge_x_span(e: IntegerEdge) -> (f64, f64) {
+    const PAD: f64 = 4.0;
+    let dy = (e.y1 - e.y0) as f64;
+    let slope = (e.x1 - e.x0) as f64 / dy;
+    let xt = ((e.top - e.y0) as f64).mul_add(slope, e.x0 as f64);
+    let xb = ((e.bottom - e.y0) as f64).mul_add(slope, e.x0 as f64);
+    (xt.min(xb) - PAD, xt.max(xb) + PAD)
+}
+
+/// Checks whether a set of edges clipped to `[lo, hi)` has zero net winding
+/// across ALL `y ∈ [lo, hi)` (exact conservation of winding — handles dropped
+/// horizontal edges rigorously).
+fn is_winding_balanced(edges: &[IntegerEdge], scratch: &mut Vec<(i64, i32)>) -> bool {
+    scratch.clear();
+    for &e in edges {
+        let sign = if e.y0 < e.y1 { 1_i32 } else { -1_i32 };
+        scratch.push((e.top, sign));
+        scratch.push((e.bottom, -sign));
+    }
+    scratch.sort_unstable_by_key(|&(y, _)| y);
+    let mut running = 0_i32;
+    let mut i = 0;
+    while i < scratch.len() {
+        let y = scratch[i].0;
+        while i < scratch.len() && scratch[i].0 == y {
+            running += scratch[i].1;
+            i += 1;
+        }
+        if running != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Exact non-crossing check for a 2-edge winding-balanced component (`NonZero`
+/// or `EvenOdd`): if both edges share `[top, bottom)`, have opposite signs, and
+/// do not cross or coincide in `[top, bottom)`, emit them directly without
+/// running `Sweep`.
+#[inline]
+fn try_emit_pair(a: IntegerEdge, b: IntegerEdge, out: &mut Vec<Boundary>) -> bool {
+    if a.top != b.top || a.bottom != b.bottom {
+        return false;
+    }
+    let sa = if a.y0 < a.y1 { 1_i32 } else { -1_i32 };
+    let sb = if b.y0 < b.y1 { 1_i32 } else { -1_i32 };
+    if sa + sb != 0 {
+        return false;
+    }
+    // Check strict separation at both `top` and `bottom` in exact i128:
+    // x_a(y) - x_b(y) has the same non-zero sign at top and bottom => no crossing.
+    let (ax, ay, adx, ady) = if a.y0 < a.y1 {
+        (a.x0, a.y0, a.x1 - a.x0, a.y1 - a.y0)
+    } else {
+        (a.x1, a.y1, a.x0 - a.x1, a.y0 - a.y1)
+    };
+    let (bx, by, bdx, bdy) = if b.y0 < b.y1 {
+        (b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0)
+    } else {
+        (b.x1, b.y1, b.x0 - b.x1, b.y0 - b.y1)
+    };
+    let (ad, bd) = (i128::from(ady), i128::from(bdy));
+    let (adx, bdx) = (i128::from(adx), i128::from(bdx));
+    let diff_at = |y: i64| -> i128 {
+        i128::from(ax - bx) * ad * bd + i128::from(y - ay) * adx * bd
+            - i128::from(y - by) * bdx * ad
+    };
+    let d_top = diff_at(a.top);
+    let d_bot = diff_at(a.bottom);
+    // Strict same sign (or one endpoint touches while the other is strictly separated).
+    let separated = (d_top > 0 && d_bot >= 0)
+        || (d_top >= 0 && d_bot > 0)
+        || (d_top < 0 && d_bot <= 0)
+        || (d_top <= 0 && d_bot < 0);
+    if !separated {
+        return false;
+    }
+    let a_is_left = d_top < 0 || d_bot < 0;
+    // Leftmost boundary transitions 0 -> ±1 (sign +1), rightmost transitions ±1 -> 0 (sign -1).
+    let (left, right) = if a_is_left { (a, b) } else { (b, a) };
+    let emit_dir = |mut e: IntegerEdge, positive: bool, out: &mut Vec<Boundary>| {
+        if (e.y0 < e.y1) != positive {
+            std::mem::swap(&mut e.x0, &mut e.x1);
+            std::mem::swap(&mut e.y0, &mut e.y1);
+        }
+        out.push(Boundary::new(e));
+    };
+    emit_dir(left, true, out);
+    emit_dir(right, false, out);
+    true
+}
+
+/// How `EdgeTiles::compile_scratch_edges` resolves winding for `scratch.edges`.
+#[derive(Clone, Copy, Debug)]
+pub enum CompileMode {
+    /// Edges are already provably disjoint; skip both disjointness proof and sweep.
+    Disjoint,
+    /// Run the fast disjointness proof on small edge sets before sweeping.
+    Check(cherenkov::FillRule),
+    /// Known to self-overlap; skip the disjointness proof and sweep directly.
+    Sweep(cherenkov::FillRule),
+}
+
+#[derive(Default)]
+struct StripScratch {
+    sweep: super::topology::Sweep,
+    keyed: Vec<(f32, f32, u32)>,
+    group: Vec<IntegerEdge>,
+    bal: Vec<(i64, i32)>,
+}
+
+/// Compiles one horizontal strip using exact winding-balanced X-component
+/// decomposition: disjoint X-intervals with zero net winding across the strip
+/// run independently with tiny active sets, and non-crossing 2-edge strips
+/// bypass `Sweep` completely.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "strip edge counts fit u32; f32 bounds carry conservative padding"
+)]
+fn compile_strip_decomposed(
+    strip: &[IntegerEdge],
+    rule: cherenkov::FillRule,
+    sc: &mut StripScratch,
+    out: &mut Vec<Boundary>,
+) {
+    if strip.len() < 16 {
+        sc.sweep.compile(strip, rule);
+        for visible in &sc.sweep.output {
+            let mut e = strip[visible.source];
+            if (e.y0 < e.y1) != (visible.sign > 0) {
+                std::mem::swap(&mut e.x0, &mut e.x1);
+                std::mem::swap(&mut e.y0, &mut e.y1);
+            }
+            e.top = visible.top;
+            e.bottom = visible.bottom;
+            out.push(Boundary::new(e));
+        }
+        return;
+    }
+    sc.keyed.clear();
+    sc.keyed.reserve(strip.len());
+    for (i, &e) in strip.iter().enumerate() {
+        let (xmin, xmax) = edge_x_span(e);
+        // Conservative f32 ULP padding (~1/4096 px) guarantees overlapping f64
+        // spans stay grouped while keeping the sort key at 12 bytes.
+        let lo = (xmin - 16.0) as f32;
+        let hi = (xmax + 16.0) as f32;
+        sc.keyed.push((lo, hi, i as u32));
+    }
+    sc.keyed.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut idx = 0;
+    while idx < sc.keyed.len() {
+        sc.group.clear();
+        loop {
+            let mut cur_max = sc.keyed[idx].1;
+            sc.group.push(strip[sc.keyed[idx].2 as usize]);
+            idx += 1;
+            while idx < sc.keyed.len() && sc.keyed[idx].0 <= cur_max {
+                cur_max = cur_max.max(sc.keyed[idx].1);
+                sc.group.push(strip[sc.keyed[idx].2 as usize]);
+                idx += 1;
+            }
+            if idx == sc.keyed.len() || is_winding_balanced(&sc.group, &mut sc.bal) {
+                break;
+            }
+        }
+        if sc.group.len() == 2 && try_emit_pair(sc.group[0], sc.group[1], out) {
+            continue;
+        }
+        sc.sweep.compile(&sc.group, rule);
+        for visible in &sc.sweep.output {
+            let mut e = sc.group[visible.source];
+            if (e.y0 < e.y1) != (visible.sign > 0) {
+                std::mem::swap(&mut e.x0, &mut e.x1);
+                std::mem::swap(&mut e.y0, &mut e.y1);
+            }
+            e.top = visible.top;
+            e.bottom = visible.bottom;
+            out.push(Boundary::new(e));
+        }
+    }
+}
+
 impl EdgeTiles {
+    #[cfg(test)]
     pub fn compile(scratch: &mut EdgeScratch, edges: &[Edge], rule: cherenkov::FillRule) -> Self {
-        let rule = (!cherenkov::lowering::proves_disjoint(edges)).then_some(rule);
-        Self::build(scratch, edges.iter().copied(), rule)
+        scratch.edges.clear();
+        scratch.edges.extend_from_slice(edges);
+        Self::compile_scratch_edges(scratch, CompileMode::Check(rule), None)
+    }
+
+    /// Compiles `scratch.edges` directly without copying into a separate slice.
+    pub fn compile_scratch_edges(
+        scratch: &mut EdgeScratch,
+        mode: CompileMode,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Self {
+        // Only run the full disjointness proof on small edge sets; large
+        // non-convex paths / stroked polylines almost always self-overlap at
+        // joins, where the proof pays a full sweep only to return false.
+        let rule = match mode {
+            CompileMode::Disjoint => None,
+            CompileMode::Sweep(r) => Some(r),
+            CompileMode::Check(r) => {
+                let disjoint = scratch.edges.len() < 128
+                    && cherenkov::lowering::proves_disjoint(&scratch.edges);
+                (!disjoint).then_some(r)
+            }
+        };
+        scratch.decoded.clear();
+        for e in &scratch.edges {
+            push_quantized(&mut scratch.decoded, e);
+        }
+        Self::build_decoded(scratch, rule, pool)
     }
 
     #[cfg(test)]
     pub fn new(scratch: &mut EdgeScratch, edges: impl Iterator<Item = Edge>) -> Self {
-        Self::build(scratch, edges, None)
-    }
-
-    fn build(
-        scratch: &mut EdgeScratch,
-        edges: impl Iterator<Item = Edge>,
-        rule: Option<cherenkov::FillRule>,
-    ) -> Self {
         scratch.decoded.clear();
         for e in edges {
-            split(&e, |tx, ty, q| {
-                scratch.decoded.push(decode_scalar(
-                    [i32::from(tx) * TILE_UNITS, i32::from(ty) * TILE_UNITS],
-                    q.word(),
-                ));
-            });
+            push_quantized(&mut scratch.decoded, &e);
         }
+        Self::build_decoded(scratch, None, None)
+    }
+
+    fn build_decoded(
+        scratch: &mut EdgeScratch,
+        rule: Option<cherenkov::FillRule>,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Self {
         let mut bounds = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
         for e in &scratch.decoded {
             bounds[0] = bounds[0].min(e.x0.min(e.x1));
@@ -314,8 +589,39 @@ impl EdgeTiles {
             bounds[3] = bounds[3].max(e.y0.max(e.y1));
         }
         if let Some(rule) = rule {
+            if let Some(pool) = pool.filter(|p| p.current_num_threads() > 1)
+                && scratch.decoded.len() >= 256
+                && let Some(built) = Self::build_parallel_strips(
+                    &scratch.decoded,
+                    rule,
+                    bounds,
+                    &mut scratch.ends,
+                    pool,
+                )
+            {
+                return built;
+            }
+            if (256..4096).contains(&scratch.decoded.len()) {
+                let mut out = Vec::with_capacity(scratch.decoded.len());
+                let mut sc = StripScratch {
+                    sweep: std::mem::take(&mut scratch.sweep),
+                    ..StripScratch::default()
+                };
+                compile_strip_decomposed(&scratch.decoded, rule, &mut sc, &mut out);
+                scratch.sweep = sc.sweep;
+                let total = out.len();
+                return Self::finish_exact(
+                    total,
+                    out.into_iter(),
+                    &mut scratch.ends,
+                    bounds,
+                    false,
+                );
+            }
             scratch.sweep.compile(&scratch.decoded, rule);
-            Self::finish(
+            let total = scratch.sweep.output.len();
+            Self::finish_exact(
+                total,
                 scratch.sweep.output.iter().map(|visible| {
                     let mut e = scratch.decoded[visible.source];
                     if (e.y0 < e.y1) != (visible.sign > 0) {
@@ -328,13 +634,160 @@ impl EdgeTiles {
                 }),
                 &mut scratch.ends,
                 bounds,
+                false,
             )
         } else {
-            Self::finish(
+            let total = scratch.decoded.len();
+            Self::finish_exact(
+                total,
                 scratch.decoded.iter().copied().map(Boundary::new),
                 &mut scratch.ends,
                 bounds,
+                false,
             )
+        }
+    }
+
+    /// Exact parallel Y-strip winding compilation: partitions the vertical span
+    /// along whole-pixel row cuts so each horizontal strip has zero incoming
+    /// winding at `-∞` and runs independently on `pool`. Clipped edges keep
+    /// their exact supporting `IntegerEdge` lines.
+    fn build_parallel_strips(
+        decoded: &[IntegerEdge],
+        rule: cherenkov::FillRule,
+        bounds: [i64; 4],
+        ends: &mut Vec<i64>,
+        pool: &rayon::ThreadPool,
+    ) -> Option<Self> {
+        let threads = pool.current_num_threads();
+        let target_strips = threads
+            .max(decoded.len() / 512)
+            .min(decoded.len() / 256)
+            .clamp(2, 64);
+        let step = (decoded.len() / 256).max(1);
+        let mut samples: Vec<i64> = decoded.iter().step_by(step).map(|e| e.top).collect();
+        samples.sort_unstable();
+        let y_min = bounds[1];
+        let y_max = bounds[3];
+        let mut cuts: Vec<i64> = Vec::with_capacity(target_strips + 1);
+        cuts.push(y_min);
+        for s in 1..target_strips {
+            let raw = samples[s * samples.len() / target_strips];
+            let cut = (raw >> 16) << 16;
+            if cut > *cuts.last().unwrap() && cut < y_max {
+                cuts.push(cut);
+            }
+        }
+        cuts.push(y_max);
+        let num_strips = cuts.len() - 1;
+        if num_strips < 2 {
+            return None;
+        }
+        let est = (decoded.len() / num_strips).saturating_add(64);
+        let mut strips: Vec<Vec<IntegerEdge>> =
+            (0..num_strips).map(|_| Vec::with_capacity(est)).collect();
+        let mut prev_s = 0usize;
+        for &e in decoded {
+            let first = if e.top >= cuts[prev_s] && e.top < cuts[prev_s + 1] {
+                prev_s
+            } else {
+                let f = cuts
+                    .partition_point(|&c| c <= e.top)
+                    .saturating_sub(1)
+                    .min(num_strips - 1);
+                prev_s = f;
+                f
+            };
+            for s in first..num_strips {
+                let lo = cuts[s];
+                if lo >= e.bottom {
+                    break;
+                }
+                let hi = cuts[s + 1];
+                let mut clipped = e;
+                clipped.top = e.top.max(lo);
+                clipped.bottom = e.bottom.min(hi);
+                if clipped.top < clipped.bottom {
+                    strips[s].push(clipped);
+                }
+            }
+        }
+        let mut parts: Vec<Vec<Boundary>> = (0..num_strips).map(|_| Vec::new()).collect();
+        let compile_one = |strip: &[IntegerEdge], out: &mut Vec<Boundary>| {
+            if strip.is_empty() {
+                return;
+            }
+            let mut sc = StripScratch::default();
+            out.reserve(strip.len());
+            compile_strip_decomposed(strip, rule, &mut sc, out);
+            out.sort_unstable_by_key(|b| b.top());
+        };
+        pool.in_place_scope(|scope| {
+            let mut part_iter = parts.iter_mut();
+            let mut strip_iter = strips.iter();
+            let first_part = part_iter.next();
+            let first_strip = strip_iter.next();
+            for (part, strip) in part_iter.zip(strip_iter) {
+                scope.spawn(move |_| compile_one(strip, part));
+            }
+            if let (Some(part), Some(strip)) = (first_part, first_strip) {
+                compile_one(strip, part);
+            }
+        });
+        let total: usize = parts.iter().map(Vec::len).sum();
+        Some(Self::finish_exact(
+            total,
+            parts.into_iter().flat_map(Vec::into_iter),
+            ends,
+            bounds,
+            true,
+        ))
+    }
+
+    fn finish_exact(
+        count: usize,
+        mut prepared: impl Iterator<Item = Boundary>,
+        ends: &mut Vec<i64>,
+        bounds: [i64; 4],
+        presorted: bool,
+    ) -> Self {
+        let nodes = intervals::leaves(count) * 2;
+        let mut words = Arc::<[Word]>::new_uninit_slice(HEAD + count * 4 + nodes);
+        let out = Arc::get_mut(&mut words).expect("fresh allocation");
+        let (head, data) = out.split_at_mut(HEAD);
+        let (payload, tree) = data.split_at_mut(count * 4);
+        head[0].write(u64::try_from(count).expect("boundary count fits u64"));
+        for (slot, value) in head[2..].iter_mut().zip(bounds) {
+            slot.write(value.cast_unsigned());
+        }
+        for slot in payload.as_chunks_mut::<4>().0 {
+            let boundary = prepared.next().expect("exact boundary count");
+            for (word, value) in slot.iter_mut().zip(boundary.words()) {
+                word.write(value);
+            }
+        }
+        // SAFETY: Every `Boundary` slot in `payload` was initialized above,
+        // `Boundary` is `#[repr(transparent)]` over `[Word; 4]`, and `tree`
+        // points to `nodes` properly aligned `Word`s initialized by
+        // `intervals::tree`.
+        unsafe {
+            let prepared =
+                std::slice::from_raw_parts_mut(payload.as_mut_ptr().cast::<Boundary>(), count);
+            if !presorted {
+                prepared.sort_unstable_by_key(|b| b.top());
+            }
+            let (band, window) = intervals::vertical_capacity(prepared, ends);
+            head[1].write(
+                u64::from(u32::try_from(band).expect("band count fits u32"))
+                    | u64::from(u32::try_from(window).expect("interval count fits u32")) << 32,
+            );
+            let tree = std::slice::from_raw_parts_mut(tree.as_mut_ptr().cast::<Word>(), nodes);
+            intervals::tree(tree, prepared);
+        }
+        Self {
+            // SAFETY: `head`, `tree`, and `payload` partition `words` and all
+            // three slices were fully initialized above.
+            words: unsafe { words.assume_init() },
         }
     }
 
@@ -412,7 +865,11 @@ impl EdgeTiles {
         unsafe { std::slice::from_raw_parts(self.words.as_ptr().add(HEAD).cast(), self.len()) }
     }
 
+    #[inline]
     pub fn visit(&self, top: i64, bottom: i64, emit: impl FnMut(Boundary)) {
+        if self.bounds()[3] <= top {
+            return;
+        }
         intervals::visit(
             self.boundaries(),
             &self.words[HEAD + self.len() * 4..],

@@ -28,24 +28,71 @@ struct Line {
     y: i64,
     dx: i64,
     dy: i64,
+    x_f64: f64,
+    y_f64: f64,
+    slope: f64,
+}
+
+/// Binary GCD (Stein's algorithm) on non-negative integers, avoiding integer
+/// division instructions.
+#[inline]
+const fn binary_gcd(mut u: u64, mut v: u64) -> u64 {
+    if u == 0 {
+        return v;
+    }
+    if v == 0 {
+        return u;
+    }
+    let shift = (u | v).trailing_zeros();
+    u >>= u.trailing_zeros();
+    loop {
+        v >>= v.trailing_zeros();
+        if u > v {
+            std::mem::swap(&mut u, &mut v);
+        }
+        v -= u;
+        if v == 0 {
+            return u << shift;
+        }
+    }
 }
 
 impl Line {
-    const fn of(e: IntegerEdge) -> (Self, i32) {
+    #[inline]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "f64 values serve only as a conservative filter ahead of exact i128 predicates"
+    )]
+    fn of(e: IntegerEdge) -> (Self, i32) {
         let (x, y, dx, dy, sign) = if e.y0 < e.y1 {
             (e.x0, e.y0, e.x1 - e.x0, e.y1 - e.y0, 1)
         } else {
             (e.x1, e.y1, e.x0 - e.x1, e.y0 - e.y1, -1)
         };
-        (Self { x, y, dx, dy }, sign)
+        let x_f64 = x as f64;
+        let y_f64 = y as f64;
+        let slope = dx as f64 / dy as f64;
+        (
+            Self {
+                x,
+                y,
+                dx,
+                dy,
+                x_f64,
+                y_f64,
+                slope,
+            },
+            sign,
+        )
     }
 
+    #[inline]
     fn key(self) -> (i64, i64, i128) {
-        let (mut a, mut b) = (self.dx.abs(), self.dy);
-        while b != 0 {
-            (a, b) = (b, a % b);
+        if self.dx == 0 {
+            return (0, 1, i128::from(self.x));
         }
-        let (dx, dy) = (self.dx / a, self.dy / a);
+        let g = binary_gcd(self.dx.unsigned_abs(), self.dy.unsigned_abs()).cast_signed();
+        let (dx, dy) = (self.dx / g, self.dy / g);
         (
             dx,
             dy,
@@ -53,8 +100,10 @@ impl Line {
         )
     }
 
-    /// Order immediately before y+1, including every crossing floored to y.
-    fn compare(self, other: Self, y: i64) -> Ordering {
+    /// Exact `i128` order immediately before `y + 1`.
+    #[cold]
+    #[inline(never)]
+    fn compare_exact(self, other: Self, y: i64) -> Ordering {
         let (ad, bd) = (i128::from(self.dy), i128::from(other.dy));
         let (ax, bx) = (i128::from(self.dx), i128::from(other.dx));
         let distance = i128::from(self.x - other.x) * ad * bd
@@ -63,14 +112,31 @@ impl Line {
         distance.cmp(&0).then_with(|| (bx * ad).cmp(&(ax * bd)))
     }
 
-    /// Exact floored crossing ordinate of `self` (left) and `other` (right) if
-    /// it falls in `[y, y_limit)`. Avoids `i128::div_euclid` whenever the
-    /// crossing lies outside `[y, y_limit)`.
+    /// Order immediately before y+1, including every crossing floored to y.
     #[inline]
-    fn crossing_in_range(self, other: Self, y: i64, y_limit: i64) -> Option<i64> {
-        if y >= y_limit {
-            return None;
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::suboptimal_flops,
+        reason = "f64 filter falls back to exact i128 on boundary; avoid fma@PLT on targets without FMA"
+    )]
+    fn compare(self, other: Self, y: i64) -> Ordering {
+        let y1 = (y + 1) as f64;
+        let xa = (y1 - self.y_f64) * self.slope + self.x_f64;
+        let xb = (y1 - other.y_f64) * other.slope + other.x_f64;
+        let diff = xa - xb;
+        let tol = (xa.abs() + xb.abs() + self.x_f64.abs() + other.x_f64.abs() + 1.0) * 1e-11;
+        if diff < -tol {
+            return Ordering::Less;
         }
+        if diff > tol {
+            return Ordering::Greater;
+        }
+        self.compare_exact(other, y)
+    }
+
+    /// Exact `i128` crossing ordinate in `[y, y_limit)`.
+    #[inline]
+    fn crossing_in_range_exact(self, other: Self, y: i64, y_limit: i64) -> Option<i64> {
         let (ad, bd) = (i128::from(self.dy), i128::from(other.dy));
         let (ax, bx) = (i128::from(self.dx), i128::from(other.dx));
         let denominator = ax * bd - bx * ad;
@@ -86,6 +152,38 @@ impl Line {
             return None;
         }
         Some(i64::try_from(numerator.div_euclid(denominator)).expect("crossing ordinate fits i64"))
+    }
+
+    /// Exact floored crossing ordinate of `self` (left) and `other` (right) if
+    /// it falls in `[y, y_limit)`. Uses a conservative `f64` filter to reject
+    /// diverging or non-meeting pairs without `i128` arithmetic.
+    #[inline]
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::suboptimal_flops,
+        reason = "f64 filter falls back to exact i128 on boundary; avoid fma@PLT on targets without FMA"
+    )]
+    fn crossing_in_range(self, other: Self, y: i64, y_limit: i64) -> Option<i64> {
+        if y >= y_limit {
+            return None;
+        }
+        let dslope = self.slope - other.slope;
+        let slope_tol = (self.slope.abs() + other.slope.abs() + 1.0) * 1e-11;
+        if dslope < -slope_tol {
+            return None;
+        }
+        if dslope > slope_tol {
+            let yl = y_limit as f64;
+            let left_lim = (yl - self.y_f64) * self.slope + self.x_f64;
+            let right_lim = (yl - other.y_f64) * other.slope + other.x_f64;
+            let lim_tol =
+                (left_lim.abs() + right_lim.abs() + self.x_f64.abs() + other.x_f64.abs() + 1.0)
+                    * 1e-11;
+            if left_lim + lim_tol < right_lim {
+                return None;
+            }
+        }
+        self.crossing_in_range_exact(other, y, y_limit)
     }
 }
 

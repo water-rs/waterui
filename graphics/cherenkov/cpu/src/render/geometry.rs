@@ -26,12 +26,17 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use arrayvec::ArrayVec;
+use cherenkov::ShapeData;
 use cherenkov::kurbo::{self, Affine, BezPath, PathEl, Point, Vec2};
-use cherenkov::{FillRule, ShapeData};
 use rustc_hash::{FxHashMap, FxHasher};
 
-use super::raster::Edge;
-use super::tiles::{EdgeScratch, EdgeTiles, Fixed};
+use super::tiles::{CompileMode, EdgeScratch, EdgeTiles, Fixed};
+
+/// Retained compiled geometry stored in [`GeometryCache`].
+enum CachedGeom {
+    Edges(EdgeTiles),
+    LongPolyline(Arc<super::lower::LongPolyline>),
+}
 
 /// One offered draw: its key's span in the frame's word arena, its path
 /// elements when it is one, and its compiled boundaries. About 48 bytes, so an insert or a
@@ -42,7 +47,7 @@ struct Entry {
     /// The shape's path elements; a path compares by element, so its
     /// contents stay out of the arena.
     path: Option<Arc<[PathEl]>>,
-    edges: EdgeTiles,
+    geom: CachedGeom,
 }
 
 /// Retained draw geometry offered for the current frame, by content hash. A
@@ -51,9 +56,15 @@ struct Entry {
 /// that lives exactly as long as the table.
 #[derive(Default)]
 pub struct GeometryCache {
-    entries: FxHashMap<u64, Entry>,
+    index: FxHashMap<u64, u32>,
+    entries: Vec<Entry>,
     /// The frame's key-word arena; every entry's `key` spans into it.
     words: Vec<u64>,
+    /// Single offered linear transform when all entries share one (`None` if
+    /// empty; `mixed = true` if entries have distinct linear parts). Lets
+    /// zoomed/drifted frames reject misses in O(1) without hashing paths.
+    single_linear: Option<[u64; 4]>,
+    mixed_linear: bool,
 }
 
 /// The offers of one content about to be dropped. The table and the key-word
@@ -77,30 +88,65 @@ impl GeometryCache {
     /// reused; otherwise `flatten` produces the flattened frame edges and
     /// their rule, topology is compiled and the retained form is built
     /// in `scratch`. `None` means the shape has no area.
+    #[inline]
+    fn may_contain_linear(&self, transform: Affine) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        self.mixed_linear || self.single_linear == Some(linear_bits(transform))
+    }
+
     pub fn resolve(
         &self,
         shape: &ShapeData,
         stroke: Option<&kurbo::Stroke>,
         transform: Affine,
         scratch: &mut EdgeScratch,
-        flatten: impl FnOnce() -> Option<(Vec<Edge>, FillRule)>,
+        pool: Option<&rayon::ThreadPool>,
+        flatten: impl FnOnce(&mut EdgeScratch) -> Option<CompileMode>,
     ) -> Option<Resolved> {
-        if !self.entries.is_empty()
+        if self.may_contain_linear(transform)
             && let Some(key) = Key::new(shape, stroke, transform)
         {
             let hash = key.digest();
-            if let Some(entry) = self.entries.get(&hash)
-                && entry.matches(&key, &self.words)
-            {
-                return Some(Resolved {
-                    edges: entry.edges.clone(),
-                });
+            if let Some(&slot) = self.index.get(&hash) {
+                let entry = &self.entries[slot as usize];
+                if let CachedGeom::Edges(edges) = &entry.geom
+                    && entry.matches(&key, &self.words)
+                {
+                    return Some(Resolved {
+                        edges: edges.clone(),
+                    });
+                }
             }
         }
-        let (edges, rule) = flatten()?;
+        let mode = flatten(scratch)?;
         Some(Resolved {
-            edges: EdgeTiles::compile(scratch, &edges, rule),
+            edges: EdgeTiles::compile_scratch_edges(scratch, mode, pool),
         })
+    }
+
+    /// Reuses an offered [`LongPolyline`](super::lower::LongPolyline) whose
+    /// shape, stroke, and linear transform match bit for bit.
+    pub fn resolve_long_polyline(
+        &self,
+        shape: &ShapeData,
+        stroke: &kurbo::Stroke,
+        transform: Affine,
+    ) -> Option<Arc<super::lower::LongPolyline>> {
+        if !self.may_contain_linear(transform) {
+            return None;
+        }
+        let key = Key::new(shape, Some(stroke), transform)?;
+        let hash = key.digest();
+        let &slot = self.index.get(&hash)?;
+        let entry = &self.entries[slot as usize];
+        if let CachedGeom::LongPolyline(poly) = &entry.geom
+            && entry.matches(&key, &self.words)
+        {
+            return Some(Arc::clone(poly));
+        }
+        None
     }
 
     /// Starts offering the draws of a content of `n` ops.
@@ -111,26 +157,35 @@ impl GeometryCache {
         }
     }
 
-    /// Drops the frame's table: geometry not taken by now is not reused.
+    /// Drops the frame's table after lowering completes.
     pub fn finish_frame(&mut self) {
-        self.entries = FxHashMap::default();
-        self.words = Vec::new();
+        self.clear();
     }
 
     /// Drops every entry and the table itself.
     pub fn clear(&mut self) {
-        self.entries = FxHashMap::default();
+        self.index = FxHashMap::default();
+        self.entries = Vec::new();
         self.words = Vec::new();
+        self.single_linear = None;
+        self.mixed_linear = false;
     }
 
     /// Heap bytes the table holds, and any edges or path elements only an
     /// entry still references. Zero between frames.
     pub fn bytes(&self) -> u64 {
-        let table = self.entries.capacity() * (size_of::<(u64, Entry)>() + size_of::<u8>());
+        let table = self.index.capacity() * (size_of::<(u64, u32)>() + size_of::<u8>())
+            + self.entries.capacity() * size_of::<Entry>();
         let mut bytes = (table + self.words.capacity() * size_of::<u64>()) as u64;
-        for entry in self.entries.values() {
-            if entry.edges.strong_count() == 1 {
-                bytes += entry.edges.heap_bytes();
+        for entry in &self.entries {
+            match &entry.geom {
+                CachedGeom::Edges(edges) if edges.strong_count() == 1 => {
+                    bytes += edges.heap_bytes();
+                }
+                CachedGeom::LongPolyline(poly) if Arc::strong_count(poly) == 1 => {
+                    bytes += poly.heap_bytes();
+                }
+                CachedGeom::Edges(_) | CachedGeom::LongPolyline(_) => {}
             }
             if let Some(elements) = &entry.path
                 && Arc::strong_count(elements) == 1
@@ -143,21 +198,19 @@ impl GeometryCache {
 }
 
 impl Offers<'_> {
-    /// Offers the frame edges of a draw of `shape` under `transform`
-    /// (stroked by `stroke` when set) whose realization is being dropped,
-    /// for the rest of the frame.
-    pub fn offer(
+    fn insert(
         &mut self,
         shape: &ShapeData,
         stroke: Option<&kurbo::Stroke>,
         transform: Affine,
-        edges: &EdgeTiles,
+        geom: CachedGeom,
     ) {
         let Some(key) = Key::new(shape, stroke, transform) else {
             return;
         };
         if self.reserve != 0 {
             let n = std::mem::take(&mut self.reserve);
+            self.cache.index.reserve(n);
             self.cache.entries.reserve(n);
             self.cache.words.reserve(n.saturating_mul(16));
         }
@@ -168,13 +221,55 @@ impl Offers<'_> {
             ShapeData::Path { elements, .. } => Some(elements.clone()),
             _ => None,
         };
-        self.cache.entries.insert(
-            key.digest(),
-            Entry {
-                key: (start, len),
-                path,
-                edges: edges.clone(),
-            },
+        if !self.cache.mixed_linear {
+            match self.cache.single_linear {
+                None => self.cache.single_linear = Some(key.linear),
+                Some(prev) if prev != key.linear => self.cache.mixed_linear = true,
+                Some(_) => {}
+            }
+        }
+        let hash = key.digest();
+        let entry = Entry {
+            key: (start, len),
+            path,
+            geom,
+        };
+        if let Some(&slot) = self.cache.index.get(&hash) {
+            self.cache.entries[slot as usize] = entry;
+        } else {
+            let slot = u32::try_from(self.cache.entries.len()).expect("entry count fits u32");
+            self.cache.entries.push(entry);
+            self.cache.index.insert(hash, slot);
+        }
+    }
+
+    /// Offers the frame edges of a draw of `shape` under `transform`
+    /// (stroked by `stroke` when set) whose realization is being dropped,
+    /// for the rest of the frame.
+    pub fn offer(
+        &mut self,
+        shape: &ShapeData,
+        stroke: Option<&kurbo::Stroke>,
+        transform: Affine,
+        edges: &EdgeTiles,
+    ) {
+        self.insert(shape, stroke, transform, CachedGeom::Edges(edges.clone()));
+    }
+
+    /// Offers a pre-bucketed long-polyline stroke whose realization is being
+    /// dropped, for reuse across translations with the same linear transform.
+    pub fn offer_long_polyline(
+        &mut self,
+        shape: &ShapeData,
+        stroke: Option<&kurbo::Stroke>,
+        transform: Affine,
+        poly: &Arc<super::lower::LongPolyline>,
+    ) {
+        self.insert(
+            shape,
+            stroke,
+            transform,
+            CachedGeom::LongPolyline(Arc::clone(poly)),
         );
     }
 }
@@ -233,6 +328,19 @@ impl Frame {
     /// An anchored `path` mapped into the frame.
     pub fn map(&self, path: BezPath) -> BezPath {
         self.map * path
+    }
+
+    /// Maps a content-space point directly into the frame.
+    #[inline]
+    pub fn map_point(&self, p: Point) -> Point {
+        self.map * (p - self.corner)
+    }
+
+    /// Maps a content-space displacement vector by the frame's linear part.
+    #[inline]
+    pub fn map_vec(&self, vec: Vec2) -> Vec2 {
+        let [a, b, c, d, _, _] = self.map.as_coeffs();
+        Vec2::new(a.mul_add(vec.x, c * vec.y), b.mul_add(vec.x, d * vec.y))
     }
 }
 

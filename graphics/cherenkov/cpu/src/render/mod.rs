@@ -121,8 +121,10 @@ impl SurfaceState {
     /// groups whose animation wakes this surface, and whether an animated
     /// shader paint drew.
     fn record_uses(&mut self, used: projective::Used) {
-        self.filters = used.filters.into_iter().collect();
-        self.groups = used.groups.into_iter().collect();
+        self.filters.clear();
+        self.filters.extend(used.filters);
+        self.groups.clear();
+        self.groups.extend(used.groups);
         self.animated_shaders = used.animated;
     }
 
@@ -203,6 +205,13 @@ pub struct RasterRenderer {
     /// index itself — a by-value move of the struct is a `memcpy` call
     /// every frame. `None` only while a surface render holds it.
     band_index: Option<Box<bins::FrameIndex>>,
+    /// Per-worker band scratch buffers retained across frames so workers
+    /// reuse their L2-hot band buffer and coverage compiler without per-frame
+    /// `mmap`/`munmap` and TLB shootdowns.
+    worker_scratches: Vec<raster::Scratch>,
+    /// Reusable lowered item buffer for `render_surface`, retained across frames
+    /// to avoid per-frame large `Vec<Item>` allocation/deallocation.
+    render_items: Vec<lower::Item>,
 }
 
 impl std::fmt::Debug for RasterRenderer {
@@ -262,6 +271,8 @@ pub fn init(config: &RasterConfig) -> Result<(RasterRenderer, RasterInfo), Engin
                     image_replacements: 0,
                     frame_count: 0,
                     band_index: Some(Box::default()),
+                    worker_scratches: Vec::new(),
+                    render_items: Vec::new(),
                 },
                 info,
             )
@@ -809,6 +820,10 @@ impl Renderer for RasterRenderer {
             self.bitmap_cache.clear();
             self.geometry.clear();
             self.band_index = Some(Box::default());
+            self.worker_scratches.clear();
+            self.worker_scratches.shrink_to_fit();
+            self.render_items.clear();
+            self.render_items.shrink_to_fit();
             for surface in self.surfaces.values_mut() {
                 for content in surface.layers.values_mut() {
                     content.trim();
@@ -858,14 +873,16 @@ impl RasterRenderer {
                 result?;
             }
         }
-        let (used, used_groups) = self.filter_uses();
         self.evict_projective();
         self.geometry.finish_frame();
         self.edge_scratch.clear();
-        self.filters.finish_frame(&used, &used_groups);
+        if !self.filters.is_empty() {
+            let (used, used_groups) = self.filter_uses();
+            self.filters.finish_frame(&used, &used_groups);
+            self.update_filter_wakes();
+        }
         #[cfg(feature = "shaders")]
         self.shader_paints.finish_frame();
-        self.update_filter_wakes();
         // Every visible surface whose filter or backdrop group still
         // runs asks for the next frame on its own entry — the animated
         // backdrop names the surface it draws into.
@@ -946,7 +963,8 @@ impl RasterRenderer {
     /// phase to `stats.phases`.
     #[expect(
         clippy::many_single_char_names,
-        reason = "w/h and r/g/b/a are the natural names"
+        clippy::too_many_lines,
+        reason = "w/h and r/g/b/a are the natural names; surface lowering, damage, and output dispatch stay together"
     )]
     fn render_surface(
         &mut self,
@@ -970,8 +988,9 @@ impl RasterRenderer {
         let mut frame_mem = bins::FrameMeter::default();
         let (projected, mut used) =
             self.realize_projective(sf, frame, stats, index, &mut frame_mem)?;
-        let mut items: Vec<Item> = Vec::new();
-        let glyph_reqs = self.lower_items(
+        let mut items = std::mem::take(&mut self.render_items);
+        items.clear();
+        let lowered = self.lower_items(
             sf,
             &mut items,
             size,
@@ -979,55 +998,73 @@ impl RasterRenderer {
             stats,
             (None, projected),
             &mut used,
-        )?;
+        );
+        let (glyph_reqs, has_scopes) = match lowered {
+            Ok(pair) => pair,
+            Err(err) => {
+                items.clear();
+                self.render_items = items;
+                return Err(err);
+            }
+        };
         let Some(surf) = self.surfaces.get_mut(&id) else {
+            items.clear();
+            self.render_items = items;
             return Ok(());
         };
         surf.record_uses(used);
         let (w, h) = (surf.size.0 as usize, surf.size.1 as usize);
         let [r, g, b, a] = sf.clear.components;
         let clear = ([r * a, g * a, b * a, a], sf.storage_space);
-        surf.damage
-            .prepare(&items, h, clear, self.image_replacements, filter_changed);
+        surf.damage.prepare(
+            &items,
+            h,
+            clear,
+            self.image_replacements,
+            filter_changed,
+            has_scopes,
+        );
         let pool = &self.pool;
         let level = self.level;
+        let scratches = &mut self.worker_scratches;
         let peak = std::sync::atomic::AtomicU64::new(0);
         let has_backdrop = !surf.groups.is_empty();
         let shade_at = cherenkov::Instant::now();
-        let (draws, edges) = match &mut surf.output {
-            Output::F32(fb) => pool.install(|| {
-                raster::render_bands(
-                    level,
-                    &items,
-                    index,
-                    clear,
-                    fb,
-                    w,
-                    h,
-                    Some(&peak),
-                    has_backdrop,
-                    &mut frame_mem,
-                    Some(surf.damage.bands()),
-                )
-            })?,
-            Output::F16(out) => pool.install(|| {
-                raster::render_bands_f16(
-                    level,
-                    &items,
-                    index,
-                    clear,
-                    out,
-                    w,
-                    h,
-                    Some(&peak),
-                    has_backdrop,
-                    &mut frame_mem,
-                    Some(surf.damage.bands()),
-                )
-            })?,
+        let raster_res = match &mut surf.output {
+            Output::F32(fb) => raster::render_bands(
+                pool,
+                scratches,
+                level,
+                &items,
+                index,
+                clear,
+                fb,
+                w,
+                h,
+                Some(&peak),
+                has_backdrop,
+                &mut frame_mem,
+                Some(surf.damage.bands()),
+            ),
+            Output::F16(out) => raster::render_bands_f16(
+                pool,
+                scratches,
+                level,
+                &items,
+                index,
+                clear,
+                out,
+                w,
+                h,
+                Some(&peak),
+                has_backdrop,
+                &mut frame_mem,
+                Some(surf.damage.bands()),
+            ),
             Output::Stream { format, sink, emit } => {
-                pool.install(|| index.rebuild(&items, h));
+                index.rebuild(&items, w, h);
                 raster::render_bands_stream(
+                    scratches,
                     level,
                     &items,
                     clear,
@@ -1039,8 +1076,15 @@ impl RasterRenderer {
                     has_backdrop,
                     index,
                     &mut frame_mem,
-                )?
+                )
             }
+        };
+        let item_count = items.len();
+        items.clear();
+        self.render_items = items;
+        let (draws, edges) = raster_res?;
+        let Some(surf) = self.surfaces.get_mut(&id) else {
+            return Ok(());
         };
         surf.damage.commit();
         stats.phases.shade_seconds += shade_at.elapsed().as_secs_f64();
@@ -1052,7 +1096,7 @@ impl RasterRenderer {
             lower_s = stats.phases.lower_seconds - phases.lower_seconds,
             glyph_s = stats.phases.glyph_seconds - phases.glyph_seconds,
             shade_s = stats.phases.shade_seconds - phases.shade_seconds,
-            items = items.len(), glyphs = glyph_reqs,
+            items = item_count, glyphs = glyph_reqs,
             index_bytes = index.heap_bytes(),
             query_peak = frame_mem.query_peak.load(std::sync::atomic::Ordering::Relaxed),
             index_query_peak = frame_mem.peak.load(std::sync::atomic::Ordering::Relaxed),
@@ -1085,16 +1129,17 @@ impl RasterRenderer {
             FxHashMap<LayerId, projective::Placed>,
         ),
         used: &mut projective::Used,
-    ) -> Result<usize, RenderError> {
+    ) -> Result<(usize, bool), RenderError> {
         let lower_at = cherenkov::Instant::now();
         let id = sf.id;
         let glyph_reqs;
         let glyphs_rasterized;
+        let has_scopes;
         // Lowering borrows the layer caches; the surface borrow ends
         // before glyph resolution touches `self.fonts`/`self.glyph_cache`.
         let lowered = {
             let Some(surf) = self.surfaces.get_mut(&id) else {
-                return Ok(0);
+                return Ok((0, false));
             };
             let mut caches = std::mem::take(&mut surf.layers);
             let mut lowering = Lowering::new(
@@ -1103,6 +1148,7 @@ impl RasterRenderer {
                 Some(&mut self.filters),
                 frame,
                 &mut self.fonts,
+                &self.glyph_cache,
                 &self.bitmap_fonts,
                 (
                     &mut self.bitmap_cache,
@@ -1135,6 +1181,7 @@ impl RasterRenderer {
                 }
             }
             glyphs_rasterized = lowering.glyphs_rasterized;
+            has_scopes = lowering.has_scopes;
             stats.glyphs_rasterized += glyphs_rasterized;
             stats.commands_lowered += lowering.commands_lowered;
             stats.layers_composed += lowering.layers_composed;
@@ -1158,7 +1205,7 @@ impl RasterRenderer {
         stats.phases.lower_seconds += glyph_at.duration_since(lower_at).as_secs_f64();
         self.resolve_glyphs(&glyph_reqs)?;
         stats.phases.glyph_seconds += glyph_at.elapsed().as_secs_f64();
-        Ok(glyph_reqs.len())
+        Ok((glyph_reqs.len(), has_scopes))
     }
 
     /// Realizes every visible projective layer's local image, innermost
@@ -1233,22 +1280,22 @@ impl RasterRenderer {
                 let (w, h) = (layout.size.0 as usize, layout.size.1 as usize);
                 let mut base = vec![[0.0_f32; 4]; w * h];
                 let has_backdrop = !local_used.groups.is_empty();
-                let (draws, edges) = self.pool.install(|| {
-                    raster::render_bands(
-                        self.level,
-                        &items,
-                        index,
-                        // A local image stores the linear working space.
-                        ([0.0; 4], cherenkov::BlendSpace::Linear),
-                        &mut base,
-                        w,
-                        h,
-                        None,
-                        has_backdrop,
-                        meter,
-                        None,
-                    )
-                })?;
+                let (draws, edges) = raster::render_bands(
+                    &self.pool,
+                    &mut self.worker_scratches,
+                    self.level,
+                    &items,
+                    index,
+                    // A local image stores the linear working space.
+                    ([0.0; 4], cherenkov::BlendSpace::Linear),
+                    &mut base,
+                    w,
+                    h,
+                    None,
+                    has_backdrop,
+                    meter,
+                    None,
+                )?;
                 stats.draws += draws;
                 stats.instances += edges;
                 stats.passes += u32::try_from(h.div_ceil(raster::BAND_H)).unwrap_or(u32::MAX);
@@ -1378,6 +1425,9 @@ impl RasterRenderer {
     fn resolve_glyphs(&mut self, reqs: &[lower::GlyphReq]) -> Result<(), RenderError> {
         use rayon::prelude::*;
         use skrifa::raw::TableProvider as _;
+        if reqs.is_empty() {
+            return Ok(());
+        }
         let mut missing = Vec::new();
         for req in reqs {
             if let Some(mask) = self.glyph_cache.get(&req.key) {
@@ -1426,19 +1476,38 @@ impl RasterRenderer {
             parsed.insert(req.font, (font_ref, upem));
         }
         let pool = &self.pool;
-        let masks: Vec<(glyph::GlyphKey, std::sync::Arc<glyph::GlyphMask>)> = pool.install(|| {
-            unique
-                .par_iter()
-                .map_init(glyph::GlyphScratch::default, |scratch, req| {
-                    let (font_ref, upem) = &parsed[&req.font];
-                    let mask = std::sync::Arc::new(glyph::rasterize_mask_with_scratch(
-                        font_ref, *upem, req, scratch,
-                    ));
-                    let _ = req.slot.set(mask.clone());
-                    (req.key, mask)
+        let masks: Vec<(glyph::GlyphKey, std::sync::Arc<glyph::GlyphMask>)> =
+            if unique.len() >= 8 && pool.current_num_threads() > 1 {
+                pool.install(|| {
+                    unique
+                        .par_iter()
+                        .map_init(glyph::GlyphScratch::default, |scratch, req| {
+                            let (font_ref, upem) = &parsed[&req.font];
+                            let mask = std::sync::Arc::new(glyph::rasterize_mask_with_scratch(
+                                font_ref, *upem, req, scratch,
+                            ));
+                            let _ = req.slot.set(mask.clone());
+                            (req.key, mask)
+                        })
+                        .collect()
                 })
-                .collect()
-        });
+            } else {
+                let mut scratch = glyph::GlyphScratch::default();
+                unique
+                    .iter()
+                    .map(|req| {
+                        let (font_ref, upem) = &parsed[&req.font];
+                        let mask = std::sync::Arc::new(glyph::rasterize_mask_with_scratch(
+                            font_ref,
+                            *upem,
+                            req,
+                            &mut scratch,
+                        ));
+                        let _ = req.slot.set(mask.clone());
+                        (req.key, mask)
+                    })
+                    .collect()
+            };
         for (index, slot) in extras {
             let _ = slot.set(masks[index].1.clone());
         }

@@ -113,6 +113,7 @@ impl Damage {
         (clear, storage): ([f32; 4], cherenkov::BlendSpace),
         images: u64,
         animated: bool,
+        has_scopes: bool,
     ) {
         self.pending = (clear.map(f32::to_bits), storage, images);
         // Footprints update in place. Until rasterization commits, neither
@@ -131,7 +132,13 @@ impl Damage {
         }
         self.generation += 1;
         self.stack.clear();
-        let apron = self.dependencies(items, h);
+        let apron = if has_scopes {
+            self.dependencies(items, h)
+        } else {
+            self.filter_aprons.clear();
+            self.captures.clear();
+            0
+        };
         // Layers arrive in postorder. Consume child aggregates and only scan
         // the gaps between them: every item is visited once, regardless of
         // the tree's depth.
@@ -324,10 +331,10 @@ mod tests {
         let size = (37, u32::try_from(height).expect("test height fits u32"));
         let clear = ([0.0; 4], cherenkov::BlendSpace::Linear);
         let mut damage = Damage::default();
-        damage.prepare(&[], height, clear, 0, false);
+        damage.prepare(&[], height, clear, 0, false, false);
         assert_eq!(damage.pixels(size), u64::from(size.0) * u64::from(size.1));
         damage.commit();
-        damage.prepare(&[], height, clear, 0, false);
+        damage.prepare(&[], height, clear, 0, false, false);
         assert_eq!(damage.pixels(size), 0);
     }
 }

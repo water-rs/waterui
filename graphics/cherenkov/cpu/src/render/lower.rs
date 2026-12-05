@@ -27,7 +27,7 @@ use super::shader::{ContentProgram, PARAM_SLOTS};
 use crate::names;
 use crate::render::paint::PaintData;
 use crate::render::raster::{Edge, coverage_mask};
-use crate::render::tiles::{EdgeScratch, EdgeTiles, Fixed, IntegerEdge};
+use crate::render::tiles::{CompileMode, EdgeScratch, EdgeTiles, Fixed, IntegerEdge};
 
 /// Curve-to-path and stroke tolerance in device pixels.
 pub const FLATTEN_TOL: f64 = 0.02;
@@ -156,6 +156,17 @@ impl PartialEq for ClipMask {
 /// A clip shared by items; cheap to clone.
 pub type ClipRef = Arc<ClipMask>;
 
+/// One positioned, already-rasterized glyph mask inside an [`Item::GlyphRun`].
+#[derive(Clone, Debug)]
+pub struct PlacedGlyph {
+    /// Cached glyph coverage mask.
+    pub mask: Arc<crate::render::glyph::GlyphMask>,
+    /// Integer device origin (x).
+    pub x: i32,
+    /// Integer device origin (y).
+    pub y: i32,
+}
+
 /// One rasterization item of a lowered frame.
 #[derive(Clone)]
 pub enum Item {
@@ -175,6 +186,95 @@ pub enum Item {
         /// The clip in force.
         clip: Option<ClipRef>,
     },
+    /// An axis-aligned device-space rectangle `[x0, y0, x1, y1]`, shaded
+    /// analytically without edge compilation or coverage accumulation.
+    Rect {
+        /// Device-space bounds `[x0, y0, x1, y1]` with `x0 < x1` and `y0 < y1`.
+        rect: [f32; 4],
+        /// The paint evaluator.
+        paint: PaintData,
+        /// The clip in force (never `ClipMask::Geometry` touching the rect).
+        clip: Option<ClipRef>,
+    },
+    /// An axis-aligned device-space ellipse `[cx, cy, rx, ry]` with solid colour,
+    /// shaded analytically without edge compilation or coverage accumulation.
+    Ellipse {
+        /// `[cx, cy, rx, ry]` in device pixels (`rx > 0`, `ry > 0`).
+        ellipse: [f32; 4],
+        /// Clamped device-space bounding box.
+        bbox: DrawBox,
+        /// Premultiplied linear solid colour.
+        color: [f32; 4],
+        /// The clip in force (never `ClipMask::Geometry`).
+        clip: Option<ClipRef>,
+    },
+    /// A solid-colour undashed line stroke `[x0, y0, x1, y1]` of half-width
+    /// `radius`, shaded analytically without edge compilation or coverage
+    /// accumulation.
+    Capsule {
+        /// Endpoints `[x0, y0, x1, y1]` ordered with `y0 <= y1`.
+        ends: [f32; 4],
+        /// Device-space stroke half-width.
+        radius: f32,
+        /// Whether start (low-y) and end (high-y) caps are round (false = butt;
+        /// square caps are pre-extended along the segment tangent).
+        round_caps: [bool; 2],
+        /// Clamped device-space bounding box.
+        bbox: DrawBox,
+        /// Premultiplied linear solid colour.
+        color: [f32; 4],
+        /// The clip in force (never `ClipMask::Geometry`).
+        clip: Option<ClipRef>,
+    },
+    /// A solid-colour simple convex polygon of 3–8 vertices in device space,
+    /// shaded analytically without edge compilation or coverage accumulation.
+    ConvexPoly {
+        /// Device-space vertices (`verts[..count as usize]`).
+        verts: [[f32; 2]; 8],
+        /// Vertex count (`3..=8`).
+        count: u8,
+        /// Clamped device-space bounding box.
+        bbox: DrawBox,
+        /// Premultiplied linear solid colour.
+        color: [f32; 4],
+        /// The clip in force (never `ClipMask::Geometry`).
+        clip: Option<ClipRef>,
+    },
+    /// A solid-colour undashed open polyline stroke (`3..=8` vertices) under a
+    /// similarity transform, shaded analytically as the exact set union of its
+    /// segment rectangles, joins, and caps without `EdgeTiles` or `Compiler`.
+    Polyline {
+        /// Device-space polyline vertices (`verts[..count as usize]`).
+        verts: [[f32; 2]; 8],
+        /// Device-space half stroke width (`>= 0.5`).
+        radius: f32,
+        /// Packed `count (bits 0..4) | start_cap (4..6) | end_cap (6..8) | join (8..10)`.
+        flags: u16,
+        /// Fixed-point 8.8 `miter_limit` (`miter_limit * 256.0`).
+        miter_8_8: u16,
+        /// Clamped device-space bounding box.
+        bbox: DrawBox,
+        /// Premultiplied linear solid colour.
+        color: [f32; 4],
+        /// The clip in force (never `ClipMask::Geometry`).
+        clip: Option<ClipRef>,
+    },
+    /// A solid-colour undashed open polyline stroke (`>= 9` vertices) under a
+    /// similarity transform, pre-bucketed in linear space into convex pieces
+    /// and discs for exact 4-subrow union shading without `topology::Sweep`
+    /// or `EdgeTiles`. Reused across translations via [`GeometryCache`].
+    LongPolyline {
+        /// Pre-bucketed convex pieces and round cap/join discs in linear space.
+        data: Arc<LongPolyline>,
+        /// Device-space translation `[ox, oy]` added to linear-space coordinates.
+        offset: [f32; 2],
+        /// Clamped device-space bounding box.
+        bbox: DrawBox,
+        /// Premultiplied linear solid colour.
+        color: [f32; 4],
+        /// The clip in force (never `ClipMask::Geometry`).
+        clip: Option<ClipRef>,
+    },
     /// A Gaussian-blurred, axis-aligned rounded box.
     Shadow {
         /// The device-space axis-aligned rounded box half extents and
@@ -191,14 +291,26 @@ pub enum Item {
         /// The clip in force.
         clip: Option<ClipRef>,
     },
-    /// A rasterized glyph mask instance.
+    /// A single rasterized glyph mask instance (or pending cache miss).
     Glyph {
-        /// The mask slot, filled before the band pass.
-        slot: crate::render::glyph::GlyphSlot,
+        /// The resolved or pending glyph mask.
+        mask: crate::render::glyph::GlyphMaskRef,
         /// The glyph's integer device origin (x).
         x: i32,
         /// The glyph's integer device origin (y).
         y: i32,
+        /// The paint evaluator.
+        paint: PaintData,
+        /// The clip in force.
+        clip: Option<ClipRef>,
+    },
+    /// A contiguous run of already-cached glyph masks sharing paint and clip,
+    /// binned and shaded as one item to avoid per-glyph item/bin/refcount overhead.
+    GlyphRun {
+        /// Positioned resolved masks in paint order.
+        glyphs: Arc<[PlacedGlyph]>,
+        /// Clamped device-space bounding box across all glyphs in the run.
+        bbox: DrawBox,
         /// The paint evaluator.
         paint: PaintData,
         /// The clip in force.
@@ -529,10 +641,80 @@ pub(super) type FrameFilter = (Arc<dyn Erased + Send + Sync>, Arc<[f32]>);
 /// A layer's retained content and device output.
 pub type ContentData = cherenkov::lowering::Content<Op, Emission>;
 
+/// Inline-1 item storage for `Emission::Draw`: eliminates per-draw heap
+/// allocation for the common 0- or 1-item draw leaves while keeping `Vec`
+/// backing for multi-item glyph runs.
+#[derive(Default)]
+pub enum EmitItems {
+    #[default]
+    Empty,
+    One(Item),
+    Many(Vec<Item>),
+}
+
+impl EmitItems {
+    #[inline]
+    pub const fn as_slice(&self) -> &[Item] {
+        match self {
+            Self::Empty => &[],
+            Self::One(item) => std::slice::from_ref(item),
+            Self::Many(items) => items.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        match self {
+            Self::Many(items) => items.clear(),
+            _ => *self = Self::Empty,
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, item: Item) {
+        match self {
+            Self::Empty => *self = Self::One(item),
+            Self::One(_) => {
+                let Self::One(prev) = std::mem::take(self) else {
+                    unreachable!();
+                };
+                *self = Self::Many(vec![prev, item]);
+            }
+            Self::Many(items) => items.push(item),
+        }
+    }
+
+    #[inline]
+    fn into_vec(self) -> Vec<Item> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::One(item) => vec![item],
+            Self::Many(items) => items,
+        }
+    }
+
+    #[inline]
+    fn from_vec(mut items: Vec<Item>) -> Self {
+        match items.len() {
+            0 => Self::Empty,
+            1 => Self::One(items.pop().unwrap()),
+            _ => Self::Many(items),
+        }
+    }
+
+    #[inline]
+    pub const fn vec_heap_bytes(&self) -> u64 {
+        match self {
+            Self::Empty | Self::One(_) => 0,
+            Self::Many(items) => (items.capacity() * size_of::<Item>()) as u64,
+        }
+    }
+}
+
 /// Per-operation device output under its sampled placement.
 pub enum Emission {
     /// Rasterization items of a drawing operation.
-    Draw(DeviceData<Vec<Item>>),
+    Draw(DeviceData<EmitItems>),
     /// Combined coverage of a clipping operation; None clips everything away.
     Clip(DeviceData<Option<ClipRef>>),
 }
@@ -575,6 +757,9 @@ pub struct GlyphReq {
     pub glyph_id: u32,
     /// The run's size.
     pub size: f32,
+    /// Canonical uniform-scale effective size (`size_bits / 64.0`), when the
+    /// transform's linear part is a pure positive uniform scale.
+    pub effective_size: Option<f64>,
     /// The quantized subpixel offset of the glyph origin.
     pub subpixel: (f32, f32),
     /// The device transform's 2x2 as f32.
@@ -824,6 +1009,7 @@ pub struct Lowering<'a, 'b> {
     pub glyphs: Vec<GlyphReq>,
     pub glyphs_rasterized: u32,
     fonts: &'b mut FxHashMap<u64, super::font::Font>,
+    glyph_cache: &'b super::glyph::GlyphCache,
     bitmap_fonts: &'b FxHashMap<u64, Arc<super::bitmap::BitmapFont>>,
     bitmap_cache: &'b mut super::bitmap::BitmapCache,
     geometry: &'b mut GeometryCache,
@@ -864,6 +1050,9 @@ pub struct Lowering<'a, 'b> {
     pub commands_lowered: u32,
     /// Content layers composed this frame.
     pub layers_composed: u32,
+    /// True iff this lowering emitted any filter, content-effect, or backdrop
+    /// capture scope item (`PushFilter`, `PushContentEffect`, `Capture`).
+    pub has_scopes: bool,
     /// The layer this lowering starts at: the tree root for a surface, or
     /// a projective layer rendering its local image, with the transform
     /// that replaces its placement (layer space to texels).
@@ -1278,6 +1467,712 @@ fn intersection_tiles(segments: &[intersect::Segment]) -> EdgeTiles {
     EdgeTiles::from_boundaries(&intersection_boundaries(segments))
 }
 
+/// Appends directed non-horizontal edges connecting `pts` as a closed polygon
+/// into `edges` (clearing `edges` first).
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::float_cmp,
+    reason = "geometry is f32; horizontal edges carry no area"
+)]
+fn write_polygon_edges(pts: &[Point], edges: &mut Vec<Edge>) {
+    edges.clear();
+    let n = pts.len();
+    if n < 3 {
+        return;
+    }
+    edges.reserve(n);
+    let mut prev = pts[n - 1];
+    for &p in pts {
+        let y0 = prev.y as f32;
+        let y1 = p.y as f32;
+        if y0 != y1 {
+            edges.push(Edge {
+                x0: prev.x as f32,
+                y0,
+                x1: p.x as f32,
+                y1,
+            });
+        }
+        prev = p;
+    }
+}
+
+/// Number of equal-angle chords needed to approximate an arc of angle `sweep`
+/// and maximum radius `r_max` within `FLATTEN_TOL`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped positive segment count fits usize"
+)]
+#[inline]
+fn arc_steps(r_max: f64, sweep: f64) -> usize {
+    if r_max <= FLATTEN_TOL {
+        return 4;
+    }
+    let cos_half = (1.0 - FLATTEN_TOL / r_max).clamp(-1.0, 1.0);
+    let max_step = 2.0 * cos_half.acos();
+    if max_step <= 1e-6 || !max_step.is_finite() {
+        return 64;
+    }
+    ((sweep / max_step).ceil() as usize).max(4)
+}
+
+/// Direct convex polygon edges for an ellipse `c + u*cos(t) + v*sin(t)` in frame space.
+#[expect(clippy::cast_precision_loss, reason = "step count is a small integer")]
+fn write_ellipse_edges(
+    fc: Point,
+    fu: cherenkov::kurbo::Vec2,
+    fv: cherenkov::kurbo::Vec2,
+    scratch: &mut EdgeScratch,
+) {
+    scratch.edges.clear();
+    let r_max = fu.hypot().max(fv.hypot());
+    if r_max <= 0.0 || !r_max.is_finite() {
+        return;
+    }
+    let n = arc_steps(r_max, std::f64::consts::TAU).max(8);
+    let step = std::f64::consts::TAU / n as f64;
+    let (sin_d, cos_d) = step.sin_cos();
+    scratch.pts.clear();
+    scratch.pts.reserve(n);
+    let (mut c, mut s) = (1.0_f64, 0.0_f64);
+    for _ in 0..n {
+        scratch.pts.push(Point::new(
+            fv.x.mul_add(s, fu.x.mul_add(c, fc.x)),
+            fv.y.mul_add(s, fu.y.mul_add(c, fc.y)),
+        ));
+        let nc = f64::mul_add(s, -sin_d, c * cos_d);
+        let ns = f64::mul_add(c, sin_d, s * cos_d);
+        c = nc;
+        s = ns;
+    }
+    write_polygon_edges(&scratch.pts, &mut scratch.edges);
+}
+
+/// Appends a quarter-ellipse arc from `a0` to `a1` (`c + u*cos + v*sin`) to `pts`.
+#[expect(clippy::cast_precision_loss, reason = "step count is a small integer")]
+fn push_quarter_arc(
+    pts: &mut Vec<Point>,
+    fc: Point,
+    fu: cherenkov::kurbo::Vec2,
+    fv: cherenkov::kurbo::Vec2,
+    start_angle: f64,
+    steps: usize,
+) {
+    let step = std::f64::consts::FRAC_PI_2 / steps as f64;
+    let (sin_d, cos_d) = step.sin_cos();
+    let (mut s, mut c) = start_angle.sin_cos();
+    for k in 0..=steps {
+        pts.push(Point::new(
+            fv.x.mul_add(s, fu.x.mul_add(c, fc.x)),
+            fv.y.mul_add(s, fu.y.mul_add(c, fc.y)),
+        ));
+        if k < steps {
+            let nc = f64::mul_add(s, -sin_d, c * cos_d);
+            let ns = f64::mul_add(c, sin_d, s * cos_d);
+            c = nc;
+            s = ns;
+        }
+    }
+}
+
+/// Direct convex polygon edges for a `RoundedRect` in frame space.
+fn write_rounded_rect_edges(
+    rr: kurbo::RoundedRect,
+    frame: &Frame,
+    scratch: &mut EdgeScratch,
+) -> bool {
+    let r = rr.rect().abs();
+    let w = r.width();
+    let h = r.height();
+    if w <= 0.0 || h <= 0.0 {
+        return false;
+    }
+    let limit = (w * 0.5).min(h * 0.5);
+    let rad = rr.radii();
+    let tl = rad.top_left.clamp(0.0, limit);
+    let tr = rad.top_right.clamp(0.0, limit);
+    let br = rad.bottom_right.clamp(0.0, limit);
+    let bl = rad.bottom_left.clamp(0.0, limit);
+    let ex = frame.map_vec(cherenkov::kurbo::Vec2::new(1.0, 0.0));
+    let ey = frame.map_vec(cherenkov::kurbo::Vec2::new(0.0, 1.0));
+    let scale = ex.hypot().max(ey.hypot());
+    scratch.pts.clear();
+    let corners = [
+        (
+            Point::new(r.x0 + tl, r.y0 + tl),
+            tl,
+            std::f64::consts::PI,
+            Point::new(r.x0, r.y0),
+        ),
+        (
+            Point::new(r.x1 - tr, r.y0 + tr),
+            tr,
+            -std::f64::consts::FRAC_PI_2,
+            Point::new(r.x1, r.y0),
+        ),
+        (
+            Point::new(r.x1 - br, r.y1 - br),
+            br,
+            0.0,
+            Point::new(r.x1, r.y1),
+        ),
+        (
+            Point::new(r.x0 + bl, r.y1 - bl),
+            bl,
+            std::f64::consts::FRAC_PI_2,
+            Point::new(r.x0, r.y1),
+        ),
+    ];
+    for (center, radius, start_angle, corner_pt) in corners {
+        if radius > 0.0 {
+            let steps = arc_steps(radius * scale, std::f64::consts::FRAC_PI_2);
+            push_quarter_arc(
+                &mut scratch.pts,
+                frame.map_point(center),
+                ex * radius,
+                ey * radius,
+                start_angle,
+                steps,
+            );
+        } else {
+            scratch.pts.push(frame.map_point(corner_pt));
+        }
+    }
+    write_polygon_edges(&scratch.pts, &mut scratch.edges);
+    true
+}
+
+/// Direct convex polygon edges for an undashed `Line` stroke in frame space.
+#[expect(clippy::cast_precision_loss, reason = "step count is a small integer")]
+fn write_line_stroke_edges(
+    line: kurbo::Line,
+    stroke: &kurbo::Stroke,
+    frame: &Frame,
+    scratch: &mut EdgeScratch,
+) -> bool {
+    if !stroke.dash_pattern.is_empty() || stroke.width <= 0.0 {
+        return false;
+    }
+    let dx = line.p1.x - line.p0.x;
+    let dy = line.p1.y - line.p0.y;
+    let len = dx.hypot(dy);
+    if len <= 1e-12 || !len.is_finite() {
+        return false;
+    }
+    let hw = stroke.width * 0.5;
+    let tx = dx / len * hw;
+    let ty = dy / len * hw;
+    let nx = -ty;
+    let ny = tx;
+    let ft = frame.map_vec(cherenkov::kurbo::Vec2::new(tx, ty));
+    let fn_ = frame.map_vec(cherenkov::kurbo::Vec2::new(nx, ny));
+    let fp0 = frame.map_point(line.p0);
+    let fp1 = frame.map_point(line.p1);
+    scratch.pts.clear();
+    match stroke.start_cap {
+        kurbo::Cap::Butt => {
+            scratch.pts.push(fp0 - fn_);
+            scratch.pts.push(fp0 + fn_);
+        }
+        kurbo::Cap::Square => {
+            scratch.pts.push(fp0 - fn_ - ft);
+            scratch.pts.push(fp0 + fn_ - ft);
+        }
+        kurbo::Cap::Round => {
+            let r_max = ft.hypot().max(fn_.hypot());
+            let steps = arc_steps(r_max, std::f64::consts::PI);
+            let step = std::f64::consts::PI / steps as f64;
+            let (sin_d, cos_d) = step.sin_cos();
+            let (mut c, mut s) = (1.0_f64, 0.0_f64);
+            for k in 0..=steps {
+                scratch.pts.push(Point::new(
+                    ft.x.mul_add(-s, fn_.x.mul_add(-c, fp0.x)),
+                    ft.y.mul_add(-s, fn_.y.mul_add(-c, fp0.y)),
+                ));
+                if k < steps {
+                    let nc = f64::mul_add(s, -sin_d, c * cos_d);
+                    let ns = f64::mul_add(c, sin_d, s * cos_d);
+                    c = nc;
+                    s = ns;
+                }
+            }
+        }
+    }
+    match stroke.end_cap {
+        kurbo::Cap::Butt => {
+            scratch.pts.push(fp1 + fn_);
+            scratch.pts.push(fp1 - fn_);
+        }
+        kurbo::Cap::Square => {
+            scratch.pts.push(fp1 + fn_ + ft);
+            scratch.pts.push(fp1 - fn_ + ft);
+        }
+        kurbo::Cap::Round => {
+            let r_max = ft.hypot().max(fn_.hypot());
+            let steps = arc_steps(r_max, std::f64::consts::PI);
+            let step = std::f64::consts::PI / steps as f64;
+            let (sin_d, cos_d) = step.sin_cos();
+            let (mut c, mut s) = (1.0_f64, 0.0_f64);
+            for k in 0..=steps {
+                scratch.pts.push(Point::new(
+                    ft.x.mul_add(s, fn_.x.mul_add(c, fp1.x)),
+                    ft.y.mul_add(s, fn_.y.mul_add(c, fp1.y)),
+                ));
+                if k < steps {
+                    let nc = f64::mul_add(s, -sin_d, c * cos_d);
+                    let ns = f64::mul_add(c, sin_d, s * cos_d);
+                    c = nc;
+                    s = ns;
+                }
+            }
+        }
+    }
+    write_polygon_edges(&scratch.pts, &mut scratch.edges);
+    true
+}
+
+/// Direct outline builder for an undashed open single-subpath polyline
+/// (`MoveTo` followed solely by `LineTo`s), writing directly into
+/// `scratch.edges` without `BezPath` or `kurbo::stroke` allocation.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::too_many_lines,
+    clippy::many_single_char_names,
+    reason = "step counts are small integers and stroke join/cap emission is one linear geometric pass"
+)]
+fn write_polyline_stroke_edges(
+    elements: &[PathEl],
+    stroke: &kurbo::Stroke,
+    frame: &Frame,
+    scratch: &mut EdgeScratch,
+) -> Option<CompileMode> {
+    if !stroke.dash_pattern.is_empty()
+        || stroke.width <= 0.0
+        || !stroke.width.is_finite()
+        || elements.len() < 2
+    {
+        return None;
+    }
+    let PathEl::MoveTo(p0) = elements[0] else {
+        return None;
+    };
+    if !p0.x.is_finite() || !p0.y.is_finite() {
+        return None;
+    }
+    // Check pure open polyline and collect non-degenerate consecutive vertices.
+    scratch.verts.clear();
+    scratch.verts.push(p0);
+    for el in &elements[1..] {
+        let PathEl::LineTo(p) = *el else {
+            return None;
+        };
+        if !p.x.is_finite() || !p.y.is_finite() {
+            return None;
+        }
+        let prev = *scratch.verts.last().unwrap();
+        if (p.x - prev.x).hypot(p.y - prev.y) > 1e-9 {
+            scratch.verts.push(p);
+        }
+    }
+    if scratch.verts.len() < 2 {
+        return None;
+    }
+    if scratch.verts.len() == 2 {
+        let line = kurbo::Line::new(scratch.verts[0], scratch.verts[1]);
+        if write_line_stroke_edges(line, stroke, frame, scratch) {
+            return Some(CompileMode::Disjoint);
+        }
+        return None;
+    }
+
+    let hw = stroke.width * 0.5;
+    let m = scratch.verts.len() - 1;
+    scratch.segs.clear();
+    scratch.segs.reserve(m);
+    for i in 0..m {
+        let d = scratch.verts[i + 1] - scratch.verts[i];
+        let len = d.hypot();
+        let inv = 1.0 / len;
+        let t = cherenkov::kurbo::Vec2::new(d.x * inv, d.y * inv);
+        let n = cherenkov::kurbo::Vec2::new(-t.y * hw, t.x * hw);
+        scratch.segs.push((t, n, len));
+    }
+    let verts = &scratch.verts;
+    let segs = &scratch.segs;
+
+    let ex = frame.map_vec(cherenkov::kurbo::Vec2::new(1.0, 0.0));
+    let ey = frame.map_vec(cherenkov::kurbo::Vec2::new(0.0, 1.0));
+    let r_dev = hw * ex.hypot().max(ey.hypot());
+    let miter_thresh = if stroke.miter_limit > 0.0 {
+        2.0 / (stroke.miter_limit * stroke.miter_limit)
+    } else {
+        f64::INFINITY
+    };
+
+    let push_arc = |pts: &mut Vec<Point>,
+                    center: Point,
+                    v0: cherenkov::kurbo::Vec2,
+                    v1: cherenkov::kurbo::Vec2,
+                    ccw_sign: f64| {
+        let dot = v0.y.mul_add(v1.y, v0.x * v1.x) / (hw * hw);
+        let angle = dot.clamp(-1.0, 1.0).acos();
+        if angle <= 1e-6 {
+            pts.push(frame.map_point(center + v0));
+            return;
+        }
+        let steps = arc_steps(r_dev, angle);
+        let step = ccw_sign * angle / steps as f64;
+        let (sin_d, cos_d) = step.sin_cos();
+        let (mut vx, mut vy) = (v0.x, v0.y);
+        for k in 0..=steps {
+            pts.push(frame.map_point(Point::new(center.x + vx, center.y + vy)));
+            if k < steps {
+                let nx = f64::mul_add(vy, -sin_d, vx * cos_d);
+                let ny = f64::mul_add(vx, sin_d, vy * cos_d);
+                vx = nx;
+                vy = ny;
+            }
+        }
+    };
+
+    scratch.pts.clear();
+    scratch.pts.reserve(verts.len() * 4 + 32);
+
+    // 1. Start cap at verts[0]: from -n0 around to +n0.
+    let (t0, n0, _) = segs[0];
+    let ts0 = t0 * hw;
+    match stroke.start_cap {
+        kurbo::Cap::Butt => {
+            scratch.pts.push(frame.map_point(verts[0] - n0));
+            scratch.pts.push(frame.map_point(verts[0] + n0));
+        }
+        kurbo::Cap::Square => {
+            scratch.pts.push(frame.map_point(verts[0] - n0 - ts0));
+            scratch.pts.push(frame.map_point(verts[0] + n0 - ts0));
+        }
+        kurbo::Cap::Round => {
+            let steps = arc_steps(r_dev, std::f64::consts::PI);
+            let step = std::f64::consts::PI / steps as f64;
+            let (sin_d, cos_d) = step.sin_cos();
+            let (mut c, mut s) = (1.0_f64, 0.0_f64);
+            for k in 0..=steps {
+                let p = Point::new(
+                    ts0.x.mul_add(-s, f64::mul_add(n0.x, -c, verts[0].x)),
+                    ts0.y.mul_add(-s, f64::mul_add(n0.y, -c, verts[0].y)),
+                );
+                scratch.pts.push(frame.map_point(p));
+                if k < steps {
+                    let nc = f64::mul_add(s, -sin_d, c * cos_d);
+                    let ns = f64::mul_add(c, sin_d, s * cos_d);
+                    c = nc;
+                    s = ns;
+                }
+            }
+        }
+    }
+
+    let mut had_fold = false;
+    let mut max_outer_reach = hw * 1.5;
+
+    // 2. Forward (left, +n) chain across interior vertices 1..m.
+    for i in 1..m {
+        let p = verts[i];
+        let (u, na, len_a) = segs[i - 1];
+        let (v, nb, len_b) = segs[i];
+        let cross = f64::mul_add(u.y, -v.x, u.x * v.y);
+        let dot = f64::mul_add(u.y, v.y, u.x * v.x);
+        let denom = 1.0 + dot;
+        if cross < -1e-12 {
+            // Left side is OUTER.
+            match stroke.join {
+                kurbo::Join::Miter if denom >= miter_thresh && denom > 1e-12 => {
+                    let offset = (na + nb) * (1.0 / denom);
+                    max_outer_reach = max_outer_reach.max(offset.hypot());
+                    let miter = p + offset;
+                    scratch.pts.push(frame.map_point(miter));
+                }
+                kurbo::Join::Miter | kurbo::Join::Bevel => {
+                    scratch.pts.push(frame.map_point(p + na));
+                    scratch.pts.push(frame.map_point(p + nb));
+                }
+                kurbo::Join::Round => {
+                    push_arc(&mut scratch.pts, p, na, nb, -1.0);
+                }
+            }
+        } else if cross > 1e-12 {
+            // Left side is INNER: use clean inner miter when strictly inside both segments,
+            // otherwise bevel through vertex `p` for exact NonZero winding.
+            let pull = if denom > 1e-6 {
+                hw * cross / denom
+            } else {
+                f64::INFINITY
+            };
+            if pull < 0.45 * len_a && pull < 0.45 * len_b {
+                let inner = p + (na + nb) * (1.0 / denom);
+                scratch.pts.push(frame.map_point(inner));
+            } else {
+                had_fold = true;
+                scratch.pts.push(frame.map_point(p + na));
+                scratch.pts.push(frame.map_point(p));
+                scratch.pts.push(frame.map_point(p + nb));
+            }
+        } else if dot < 0.0 {
+            had_fold = true;
+            // 180-degree reversal.
+            match stroke.join {
+                kurbo::Join::Round => {
+                    let steps = arc_steps(r_dev, std::f64::consts::PI);
+                    let step = std::f64::consts::PI / steps as f64;
+                    let (sin_d, cos_d) = step.sin_cos();
+                    let tsu = u * hw;
+                    let (mut c, mut s) = (1.0_f64, 0.0_f64);
+                    for k in 0..=steps {
+                        let pt = Point::new(
+                            tsu.x.mul_add(s, f64::mul_add(na.x, c, p.x)),
+                            tsu.y.mul_add(s, f64::mul_add(na.y, c, p.y)),
+                        );
+                        scratch.pts.push(frame.map_point(pt));
+                        if k < steps {
+                            let nc = f64::mul_add(s, -sin_d, c * cos_d);
+                            let ns = f64::mul_add(c, sin_d, s * cos_d);
+                            c = nc;
+                            s = ns;
+                        }
+                    }
+                }
+                kurbo::Join::Miter | kurbo::Join::Bevel => {
+                    scratch.pts.push(frame.map_point(p + na));
+                    scratch.pts.push(frame.map_point(p + nb));
+                }
+            }
+        }
+    }
+
+    // 3. End cap at verts[m]: from +n_{m-1} around to -n_{m-1}.
+    let (tm, nm, _) = segs[m - 1];
+    let tsm = tm * hw;
+    match stroke.end_cap {
+        kurbo::Cap::Butt => {
+            scratch.pts.push(frame.map_point(verts[m] + nm));
+            scratch.pts.push(frame.map_point(verts[m] - nm));
+        }
+        kurbo::Cap::Square => {
+            scratch.pts.push(frame.map_point(verts[m] + nm + tsm));
+            scratch.pts.push(frame.map_point(verts[m] - nm + tsm));
+        }
+        kurbo::Cap::Round => {
+            let steps = arc_steps(r_dev, std::f64::consts::PI);
+            let step = std::f64::consts::PI / steps as f64;
+            let (sin_d, cos_d) = step.sin_cos();
+            let (mut c, mut s) = (1.0_f64, 0.0_f64);
+            for k in 0..=steps {
+                let p = Point::new(
+                    tsm.x.mul_add(s, f64::mul_add(nm.x, c, verts[m].x)),
+                    tsm.y.mul_add(s, f64::mul_add(nm.y, c, verts[m].y)),
+                );
+                scratch.pts.push(frame.map_point(p));
+                if k < steps {
+                    let nc = f64::mul_add(s, -sin_d, c * cos_d);
+                    let ns = f64::mul_add(c, sin_d, s * cos_d);
+                    c = nc;
+                    s = ns;
+                }
+            }
+        }
+    }
+
+    // 4. Backward (right, -n) chain across interior vertices (1..m).rev().
+    for i in (1..m).rev() {
+        let p = verts[i];
+        let (u, na, len_a) = segs[i - 1];
+        let (v, nb, len_b) = segs[i];
+        let cross = f64::mul_add(u.y, -v.x, u.x * v.y);
+        let dot = f64::mul_add(u.y, v.y, u.x * v.x);
+        let denom = 1.0 + dot;
+        if cross > 1e-12 {
+            // Right side is OUTER.
+            match stroke.join {
+                kurbo::Join::Miter if denom >= miter_thresh && denom > 1e-12 => {
+                    let offset = (na + nb) * (1.0 / denom);
+                    max_outer_reach = max_outer_reach.max(offset.hypot());
+                    let miter = p - offset;
+                    scratch.pts.push(frame.map_point(miter));
+                }
+                kurbo::Join::Miter | kurbo::Join::Bevel => {
+                    scratch.pts.push(frame.map_point(p - nb));
+                    scratch.pts.push(frame.map_point(p - na));
+                }
+                kurbo::Join::Round => {
+                    push_arc(&mut scratch.pts, p, -nb, -na, -1.0);
+                }
+            }
+        } else if cross < -1e-12 {
+            // Right side is INNER.
+            let pull = if denom > 1e-6 {
+                hw * (-cross) / denom
+            } else {
+                f64::INFINITY
+            };
+            if pull < 0.45 * len_a && pull < 0.45 * len_b {
+                let inner = p - (na + nb) * (1.0 / denom);
+                scratch.pts.push(frame.map_point(inner));
+            } else {
+                had_fold = true;
+                scratch.pts.push(frame.map_point(p - nb));
+                scratch.pts.push(frame.map_point(p));
+                scratch.pts.push(frame.map_point(p - na));
+            }
+        } else if dot < 0.0 {
+            had_fold = true;
+            scratch.pts.push(frame.map_point(p - nb));
+            scratch.pts.push(frame.map_point(p - na));
+        }
+    }
+
+    write_polygon_edges(&scratch.pts, &mut scratch.edges);
+
+    if had_fold {
+        return Some(CompileMode::Sweep(FillRule::NonZero));
+    }
+    // Geometric disjointness proof for small open polylines: when every inner
+    // join stayed strictly un-folded (pull < 0.45 * len on both sides, so
+    // adjacent trimmed ribbons meet only along their angle bisector), every
+    // segment is well-separated from caps in device space, and all non-adjacent
+    // inflated segment AABBs are strictly disjoint, the outline is guaranteed
+    // simple without running disjoint::Sweep or topology::Sweep.
+    if m <= 16 && r_dev >= 0.05 {
+        let reach = max_outer_reach + 1e-3;
+        let min_dev_len = 2.0f64.mul_add(r_dev, 0.5);
+        let mut boxes = [[0.0_f64; 4]; 16];
+        let mut ok = true;
+        for i in 0..m {
+            let a = verts[i];
+            let b = verts[i + 1];
+            let (_, _, len) = segs[i];
+            if len <= 3.0 * hw || (frame.map_point(b) - frame.map_point(a)).hypot() < min_dev_len {
+                ok = false;
+                break;
+            }
+            if i > 0 {
+                let (u, _, len_a) = segs[i - 1];
+                let (v, _, len_b) = segs[i];
+                let dot = f64::mul_add(u.y, v.y, u.x * v.x);
+                if dot < 0.0 {
+                    let cross_abs = f64::mul_add(u.y, -v.x, u.x * v.y).abs();
+                    if len_a.min(len_b) * cross_abs <= 2.5 * hw {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            boxes[i] = [
+                a.x.min(b.x) - reach,
+                a.y.min(b.y) - reach,
+                a.x.max(b.x) + reach,
+                a.y.max(b.y) + reach,
+            ];
+        }
+        if ok {
+            'pairs: for i in 0..m {
+                let a = boxes[i];
+                for b in &boxes[(i + 2).min(m)..m] {
+                    if a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3] {
+                        ok = false;
+                        break 'pairs;
+                    }
+                }
+            }
+        }
+        if ok {
+            return Some(CompileMode::Disjoint);
+        }
+    }
+    Some(CompileMode::Check(FillRule::NonZero))
+}
+
+/// Fast path for a single-subpath polygon (`MoveTo` + `LineTo`s + optional
+/// `ClosePath`), writing directly into `scratch.edges`.
+/// Returns `Some(is_simple_convex)` on match.
+fn write_simple_polygon_fill(
+    elements: &[PathEl],
+    frame: &Frame,
+    scratch: &mut EdgeScratch,
+) -> Option<bool> {
+    let PathEl::MoveTo(first) = *elements.first()? else {
+        return None;
+    };
+    scratch.pts.clear();
+    scratch.pts.push(frame.map_point(first));
+    for (idx, el) in elements.iter().enumerate().skip(1) {
+        match *el {
+            PathEl::LineTo(p) => {
+                let fp = frame.map_point(p);
+                if scratch.pts.last() != Some(&fp) {
+                    scratch.pts.push(fp);
+                }
+            }
+            PathEl::ClosePath if idx + 1 == elements.len() => {}
+            _ => return None,
+        }
+    }
+    if scratch.pts.len() > 1 && scratch.pts.last() == scratch.pts.first() {
+        scratch.pts.pop();
+    }
+    if scratch.pts.len() < 3 {
+        scratch.edges.clear();
+        return Some(true);
+    }
+    let pts = &scratch.pts;
+    let n = pts.len();
+    let mut sign = 0_i8;
+    let mut convex = true;
+    let mut y_reversals = 0_u32;
+    let mut prev_dy_sign = 0_i8;
+    let mut first_dy_sign = 0_i8;
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        let c = pts[(i + 2) % n];
+        let cross = (b.y - a.y).mul_add(-(c.x - b.x), (b.x - a.x) * (c.y - b.y));
+        if cross > 0.0 {
+            if sign < 0 {
+                convex = false;
+                break;
+            }
+            sign = 1;
+        } else if cross < 0.0 {
+            if sign > 0 {
+                convex = false;
+                break;
+            }
+            sign = -1;
+        }
+        let dy = b.y - a.y;
+        let dy_sign = if dy > 0.0 {
+            1_i8
+        } else if dy < 0.0 {
+            -1_i8
+        } else {
+            0_i8
+        };
+        if dy_sign != 0 {
+            if first_dy_sign == 0 {
+                first_dy_sign = dy_sign;
+            } else if prev_dy_sign != 0 && dy_sign != prev_dy_sign {
+                y_reversals += 1;
+            }
+            prev_dy_sign = dy_sign;
+        }
+    }
+    if first_dy_sign != 0 && prev_dy_sign != 0 && first_dy_sign != prev_dy_sign {
+        y_reversals += 1;
+    }
+    let is_convex = convex && sign != 0 && y_reversals == 2;
+    write_polygon_edges(&scratch.pts, &mut scratch.edges);
+    Some(is_convex)
+}
+
 /// Fill construction shared by single-threaded and parallel geometry lowering.
 fn compile_fill(
     geometry: &GeometryCache,
@@ -1285,15 +2180,78 @@ fn compile_fill(
     shape: &ShapeData,
     transform: Affine,
     frame: &Frame,
+    pool: Option<&rayon::ThreadPool>,
 ) -> Option<Resolved> {
-    geometry.resolve(shape, None, transform, scratch, || {
-        let tol_u = FLATTEN_TOL / transform.spectral_norm().max(1e-12);
-        let (path, rule) = shape_outline(shape, tol_u)?;
-        Some((
-            flatten_edges(frame.map(frame.anchored(path)), FLATTEN_TOL),
-            rule,
-        ))
-    })
+    geometry.resolve(
+        shape,
+        None,
+        transform,
+        scratch,
+        pool,
+        |scratch| match shape {
+            ShapeData::Rect(r) => {
+                let r = r.abs();
+                if r.width() <= 0.0 || r.height() <= 0.0 {
+                    return None;
+                }
+                let pts = [
+                    frame.map_point(Point::new(r.x0, r.y0)),
+                    frame.map_point(Point::new(r.x1, r.y0)),
+                    frame.map_point(Point::new(r.x1, r.y1)),
+                    frame.map_point(Point::new(r.x0, r.y1)),
+                ];
+                write_polygon_edges(&pts, &mut scratch.edges);
+                Some(CompileMode::Disjoint)
+            }
+            ShapeData::Circle(c) => {
+                if c.radius <= 0.0 || !c.radius.is_finite() {
+                    return None;
+                }
+                let fc = frame.map_point(c.center);
+                let fu = frame.map_vec(cherenkov::kurbo::Vec2::new(c.radius, 0.0));
+                let fv = frame.map_vec(cherenkov::kurbo::Vec2::new(0.0, c.radius));
+                write_ellipse_edges(fc, fu, fv, scratch);
+                Some(CompileMode::Disjoint)
+            }
+            ShapeData::Ellipse(e) => {
+                let (radii, rot) = e.radii_and_rotation();
+                if radii.x <= 0.0 || radii.y <= 0.0 {
+                    return None;
+                }
+                let (sr, cr) = rot.sin_cos();
+                let fc = frame.map_point(e.center());
+                let fu = frame.map_vec(cherenkov::kurbo::Vec2::new(radii.x * cr, radii.x * sr));
+                let fv = frame.map_vec(cherenkov::kurbo::Vec2::new(-radii.y * sr, radii.y * cr));
+                write_ellipse_edges(fc, fu, fv, scratch);
+                Some(CompileMode::Disjoint)
+            }
+            ShapeData::RoundedRect(rr) => {
+                if !write_rounded_rect_edges(*rr, frame, scratch) {
+                    return None;
+                }
+                Some(CompileMode::Disjoint)
+            }
+            ShapeData::Path { elements, rule } => {
+                if let Some(is_convex) = write_simple_polygon_fill(elements, frame, scratch) {
+                    return Some(if is_convex {
+                        CompileMode::Disjoint
+                    } else {
+                        CompileMode::Check(*rule)
+                    });
+                }
+                let tol_u = FLATTEN_TOL / transform.spectral_norm().max(1e-12);
+                let (path, rule) = shape_outline(shape, tol_u)?;
+                scratch.edges = flatten_edges(frame.map(frame.anchored(path)), FLATTEN_TOL);
+                Some(CompileMode::Check(rule))
+            }
+            _ => {
+                let tol_u = FLATTEN_TOL / transform.spectral_norm().max(1e-12);
+                let (path, rule) = shape_outline(shape, tol_u)?;
+                scratch.edges = flatten_edges(frame.map(frame.anchored(path)), FLATTEN_TOL);
+                Some(CompileMode::Check(rule))
+            }
+        },
+    )
 }
 
 /// Stroke construction shared by realization and geometry-change benchmarks.
@@ -1304,9 +2262,22 @@ fn compile_stroke(
     stroke: &kurbo::Stroke,
     transform: Affine,
     frame: &Frame,
+    pool: Option<&rayon::ThreadPool>,
 ) -> Option<Resolved> {
-    geometry.resolve(shape, Some(stroke), transform, scratch, || {
-        draw_boundary(shape, Some(stroke), transform, frame)
+    geometry.resolve(shape, Some(stroke), transform, scratch, pool, |scratch| {
+        if let ShapeData::Line(line) = shape
+            && write_line_stroke_edges(*line, stroke, frame, scratch)
+        {
+            return Some(CompileMode::Disjoint);
+        }
+        if let ShapeData::Path { elements, .. } = shape
+            && let Some(mode) = write_polyline_stroke_edges(elements, stroke, frame, scratch)
+        {
+            return Some(mode);
+        }
+        let (edges, rule) = draw_boundary(shape, Some(stroke), transform, frame)?;
+        scratch.edges = edges;
+        Some(CompileMode::Check(rule))
     })
 }
 
@@ -1370,6 +2341,7 @@ impl GeometryChange {
             &stroke,
             Affine::IDENTITY,
             &frame,
+            None,
         )
         .expect("benchmark stroke has an outline")
         .edges;
@@ -1395,6 +2367,7 @@ impl GeometryChange {
             &self.stroke,
             transform,
             &frame,
+            None,
         )
         .expect("benchmark stroke has an outline")
         .edges;
@@ -1404,7 +2377,7 @@ impl GeometryChange {
 
 /// Offers a draw's geometry before its realization is dropped: a fill
 /// or a stroke realized as one draw.
-fn offer(offers: &mut Offers<'_>, op: &Op, data: &DeviceData<Vec<Item>>) {
+fn offer(offers: &mut Offers<'_>, op: &Op, data: &DeviceData<EmitItems>) {
     // Intersected draws hold device geometry, not reusable frame geometry.
     if matches!(data.clip.as_deref(), Some(ClipMask::Geometry { .. })) {
         return;
@@ -1419,8 +2392,12 @@ fn offer(offers: &mut Offers<'_>, op: &Op, data: &DeviceData<Vec<Item>>) {
         } => (local, shape, Some(stroke)),
         _ => return,
     };
-    if let [Item::Draw { edges, .. }] = data.output.as_slice() {
-        offers.offer(shape, stroke, data.transform * *local, edges);
+    match data.output.as_slice() {
+        [Item::Draw { edges, .. }] => offers.offer(shape, stroke, data.transform * *local, edges),
+        [Item::LongPolyline { data: poly, .. }] => {
+            offers.offer_long_polyline(shape, stroke, data.transform * *local, poly);
+        }
+        _ => {}
     }
 }
 
@@ -1469,6 +2446,965 @@ fn bbox_of(edges: &EdgeTiles, offset: super::tiles::Fixed, w: usize, h: usize) -
 fn axis_aligned(transform: Affine) -> bool {
     let [c0, c1, c2, c3, _, _] = transform.as_coeffs();
     (c1 == 0.0 && c2 == 0.0) || (c0 == 0.0 && c3 == 0.0)
+}
+
+/// Extracts device-space `[cx, cy, rx, ry]` for an axis-aligned `Circle` or
+/// `Ellipse` under an axis-aligned transform.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "device-space ellipse coordinates fit f32"
+)]
+fn analytic_ellipse(shape: &ShapeData, transform: Affine) -> Option<[f32; 4]> {
+    if !axis_aligned(transform) {
+        return None;
+    }
+    let [c0, c1, c2, c3, _, _] = transform.as_coeffs();
+    let (center, rad_x, rad_y) = match shape {
+        ShapeData::Circle(c) => {
+            if c.radius <= 0.0 || !c.radius.is_finite() {
+                return None;
+            }
+            (c.center, c.radius, c.radius)
+        }
+        ShapeData::Ellipse(e) => {
+            let (radii, rot) = e.radii_and_rotation();
+            if radii.x <= 0.0 || radii.y <= 0.0 || !radii.x.is_finite() || !radii.y.is_finite() {
+                return None;
+            }
+            let (sr, cr) = rot.sin_cos();
+            if sr.abs() <= 1e-6 {
+                (e.center(), radii.x, radii.y)
+            } else if cr.abs() <= 1e-6 {
+                (e.center(), radii.y, radii.x)
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    let dc = transform * center;
+    let (rx, ry) = if c1 == 0.0 && c2 == 0.0 {
+        (rad_x * c0.abs(), rad_y * c3.abs())
+    } else {
+        (rad_y * c2.abs(), rad_x * c1.abs())
+    };
+    if rx <= 0.0
+        || ry <= 0.0
+        || !dc.x.is_finite()
+        || !dc.y.is_finite()
+        || !rx.is_finite()
+        || !ry.is_finite()
+    {
+        return None;
+    }
+    Some([dc.x as f32, dc.y as f32, rx as f32, ry as f32])
+}
+
+/// Extracts device-space capsule `([x0, y0, x1, y1], radius, [round_lo, round_hi])`
+/// for an undashed `Line` stroke under a similarity transform (`radius >= 0.5 px`).
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::many_single_char_names,
+    reason = "device-space capsule coordinates fit f32 and affine coefficients use standard names"
+)]
+fn analytic_capsule(
+    shape: &ShapeData,
+    stroke: &kurbo::Stroke,
+    transform: Affine,
+) -> Option<([f32; 4], f32, [bool; 2])> {
+    let ShapeData::Line(line) = shape else {
+        return None;
+    };
+    if !stroke.dash_pattern.is_empty() || stroke.width <= 0.0 || !stroke.width.is_finite() {
+        return None;
+    }
+    let [a, b, c, d, _, _] = transform.as_coeffs();
+    let s0 = f64::mul_add(b, b, a * a);
+    let s1 = f64::mul_add(d, d, c * c);
+    let dot = f64::mul_add(b, d, a * c);
+    if (s0 - s1).abs() > 1e-6 * s0.max(s1).max(1.0) || dot.abs() > 1e-6 * s0.max(1.0) {
+        return None;
+    }
+    let r = 0.5 * stroke.width * s0.sqrt();
+    if r < 0.25 || !r.is_finite() {
+        return None;
+    }
+    let mut p0 = transform * line.p0;
+    let mut p1 = transform * line.p1;
+    if p0.x.abs() > 32768.0 || p0.y.abs() > 32768.0 || p1.x.abs() > 32768.0 || p1.y.abs() > 32768.0
+    {
+        return None;
+    }
+    let dx = p1.x - p0.x;
+    let dy = p1.y - p0.y;
+    let len_sq = dx.mul_add(dx, dy * dy);
+    if len_sq <= 1e-12 || !len_sq.is_finite() {
+        return None;
+    }
+    let len = len_sq.sqrt();
+    let tx = dx / len;
+    let ty = dy / len;
+    let mut r0 = false;
+    let mut r1 = false;
+    match stroke.start_cap {
+        kurbo::Cap::Butt => {}
+        kurbo::Cap::Square => {
+            p0.x = tx.mul_add(-r, p0.x);
+            p0.y = ty.mul_add(-r, p0.y);
+        }
+        kurbo::Cap::Round => r0 = true,
+    }
+    match stroke.end_cap {
+        kurbo::Cap::Butt => {}
+        kurbo::Cap::Square => {
+            p1.x = tx.mul_add(r, p1.x);
+            p1.y = ty.mul_add(r, p1.y);
+        }
+        kurbo::Cap::Round => r1 = true,
+    }
+    if p0.y > p1.y {
+        std::mem::swap(&mut p0, &mut p1);
+        std::mem::swap(&mut r0, &mut r1);
+    }
+    Some((
+        [p0.x as f32, p0.y as f32, p1.x as f32, p1.y as f32],
+        r as f32,
+        [r0, r1],
+    ))
+}
+
+/// One convex polygon piece (segment rectangle or outer join wedge) of a
+/// [`LongPolyline`], with up to 4 non-horizontal edges `(y0, y1, x0, slope)`.
+/// Unused slots hold `(INFINITY, NEG_INFINITY, 0.0, 0.0)` so shading evaluates
+/// all 4 lanes unconditionally without branching on a runtime edge count.
+#[derive(Clone, Copy, Debug)]
+pub struct PolyPiece {
+    pub edges: [(f32, f32, f32, f32); 4],
+}
+
+/// Row height of each [`LongPolyline`] spatial bucket (4 rows = 1/4 of a band).
+pub const LONG_POLY_BUCKET_H: usize = 4;
+
+/// Pre-bucketed analytic open polyline stroke (`>= 9` vertices) in linear-only
+/// transform space for exact 4-subrow set-union shading without `topology::Sweep`
+/// or `EdgeTiles`. Reused across translations via [`GeometryCache`].
+#[derive(Clone, Debug)]
+pub struct LongPolyline {
+    /// Separate `[y_lo, y_hi]` vertical bounds per piece (8 bytes each) for
+    /// dense L1-cache row rejection before touching `pieces`.
+    pub piece_y: Vec<[f32; 2]>,
+    pub pieces: Vec<PolyPiece>,
+    pub discs: Vec<[f32; 2]>,
+    pub radius: f32,
+    /// Linear-space bounding box `[x0, y0, x1, y1]`.
+    pub bounds: [f32; 4],
+    /// Signed first 4-row bucket index in linear space (`floor(y0) >> 2`).
+    pub band_base: i32,
+    pub band_off: Vec<u32>,
+    /// Piece indices per bucket: `< pieces.len()` indexes `pieces`, otherwise
+    /// `idx - pieces.len()` indexes `discs`.
+    pub band_ids: Vec<u32>,
+}
+
+impl LongPolyline {
+    pub const fn heap_bytes(&self) -> u64 {
+        (size_of::<Self>()
+            + self.piece_y.capacity() * size_of::<[f32; 2]>()
+            + self.pieces.capacity() * size_of::<PolyPiece>()
+            + self.discs.capacity() * size_of::<[f32; 2]>()
+            + self.band_off.capacity() * size_of::<u32>()
+            + self.band_ids.capacity() * size_of::<u32>()) as u64
+    }
+}
+
+/// Parameters for an analytically shaded solid open polyline stroke (`3..=8` vertices).
+struct AnalyticPolyline {
+    verts: [[f32; 2]; 8],
+    radius: f32,
+    flags: u16,
+    miter_8_8: u16,
+    bounds: [f32; 4],
+}
+
+/// Extracts device-space geometry for an undashed open polyline stroke (`3..=8`
+/// vertices) under a similarity transform with device half-width `>= 0.5`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::imprecise_flops,
+    clippy::many_single_char_names,
+    clippy::too_many_lines,
+    reason = "vertex count is at most 8, bounded device coordinates need no hypot scaling, and polyline extraction is one pass"
+)]
+fn analytic_polyline(
+    shape: &ShapeData,
+    stroke: &kurbo::Stroke,
+    transform: Affine,
+) -> Option<AnalyticPolyline> {
+    let ShapeData::Path { elements, .. } = shape else {
+        return None;
+    };
+    if !stroke.dash_pattern.is_empty()
+        || stroke.width <= 0.0
+        || !stroke.width.is_finite()
+        || (stroke.join == kurbo::Join::Miter
+            && (!stroke.miter_limit.is_finite() || stroke.miter_limit > 255.0))
+        || elements.len() < 3
+        || elements.len() > 8
+    {
+        return None;
+    }
+    let [a, b, c, d, _, _] = transform.as_coeffs();
+    let s0 = f64::mul_add(b, b, a * a);
+    let s1 = f64::mul_add(d, d, c * c);
+    let dot_t = f64::mul_add(b, d, a * c);
+    if (s0 - s1).abs() > 1e-6 * s0.max(s1).max(1.0) || dot_t.abs() > 1e-6 * s0.max(1.0) {
+        return None;
+    }
+    let r = 0.5 * stroke.width * s0.sqrt();
+    if r < 0.25 || !r.is_finite() {
+        return None;
+    }
+    let PathEl::MoveTo(first) = elements[0] else {
+        return None;
+    };
+    let p0 = transform * first;
+    if !p0.x.is_finite() || !p0.y.is_finite() || p0.x.abs() > 32768.0 || p0.y.abs() > 32768.0 {
+        return None;
+    }
+    let mut pts = [Point::ZERO; 8];
+    pts[0] = p0;
+    let mut n = 1usize;
+    for el in &elements[1..] {
+        let PathEl::LineTo(p) = *el else {
+            return None;
+        };
+        let dp = transform * p;
+        if !dp.x.is_finite() || !dp.y.is_finite() || dp.x.abs() > 32768.0 || dp.y.abs() > 32768.0 {
+            return None;
+        }
+        let ddx = dp.x - pts[n - 1].x;
+        let ddy = dp.y - pts[n - 1].y;
+        if ddx.mul_add(ddx, ddy * ddy) > 1e-12 {
+            pts[n] = dp;
+            n += 1;
+        }
+    }
+    if n < 3 {
+        return None;
+    }
+    let cap_code = |cap: kurbo::Cap| match cap {
+        kurbo::Cap::Butt => 0u8,
+        kurbo::Cap::Square => 1u8,
+        kurbo::Cap::Round => 2u8,
+    };
+    let caps = [cap_code(stroke.start_cap), cap_code(stroke.end_cap)];
+    let join = match stroke.join {
+        kurbo::Join::Miter => 0u8,
+        kurbo::Join::Bevel => 1u8,
+        kurbo::Join::Round => 2u8,
+    };
+    let miter_limit = stroke.miter_limit;
+    let pad = if caps[0] == 1 || caps[1] == 1 {
+        r * std::f64::consts::SQRT_2
+    } else {
+        r
+    };
+    let mut x0 = f64::INFINITY;
+    let mut y0 = f64::INFINITY;
+    let mut x1 = f64::NEG_INFINITY;
+    let mut y1 = f64::NEG_INFINITY;
+    let mut verts = [[0.0_f32; 2]; 8];
+    for i in 0..n {
+        let p = pts[i];
+        verts[i] = [p.x as f32, p.y as f32];
+        x0 = x0.min(p.x - pad);
+        y0 = y0.min(p.y - pad);
+        x1 = x1.max(p.x + pad);
+        y1 = y1.max(p.y + pad);
+    }
+    if join == 0 && miter_limit > 0.0 && miter_limit.is_finite() {
+        let miter_thresh = 2.0 / (miter_limit * miter_limit);
+        for i in 1..n - 1 {
+            let da = pts[i] - pts[i - 1];
+            let db = pts[i + 1] - pts[i];
+            let la = da.x.mul_add(da.x, da.y * da.y).sqrt();
+            let lb = db.x.mul_add(db.x, db.y * db.y).sqrt();
+            let u = da * (1.0 / la);
+            let v = db * (1.0 / lb);
+            let dot = f64::mul_add(u.y, v.y, u.x * v.x);
+            let denom = 1.0 + dot;
+            if denom >= miter_thresh && denom > 1e-12 {
+                let na = cherenkov::kurbo::Vec2::new(-u.y * r, u.x * r);
+                let nb = cherenkov::kurbo::Vec2::new(-v.y * r, v.x * r);
+                let cross = f64::mul_add(u.y, -v.x, u.x * v.y);
+                let s = if cross < 0.0 { 1.0 } else { -1.0 };
+                let apex = pts[i] + (na + nb) * (s / denom);
+                x0 = x0.min(apex.x);
+                y0 = y0.min(apex.y);
+                x1 = x1.max(apex.x);
+                y1 = y1.max(apex.y);
+            }
+        }
+    }
+    let flags =
+        (n as u16) | (u16::from(caps[0]) << 4) | (u16::from(caps[1]) << 6) | (u16::from(join) << 8);
+    let miter_8_8 = (miter_limit.clamp(0.0, 255.0) * 256.0).round() as u16;
+    Some(AnalyticPolyline {
+        verts,
+        radius: r as f32,
+        flags,
+        miter_8_8,
+        bounds: [x0 as f32, y0 as f32, x1 as f32, y1 as f32],
+    })
+}
+
+/// Builds a pre-bucketed [`LongPolyline`] for an undashed open polyline stroke
+/// (`9..=65535` vertices) under a similarity transform with `radius >= 0.5 px`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::many_single_char_names,
+    clippy::too_many_lines,
+    reason = "device coordinates fit f32 and surface band/piece counts fit u16/i32/u32"
+)]
+fn analytic_long_polyline(
+    geometry: &GeometryCache,
+    shape: &ShapeData,
+    stroke: &kurbo::Stroke,
+    transform: Affine,
+    width: usize,
+    height: usize,
+) -> Option<(Arc<LongPolyline>, [f32; 2], DrawBox)> {
+    struct PendingSeg {
+        a: [f32; 2],
+        b: [f32; 2],
+        t: (f32, f32),
+        n: (f32, f32),
+        s_long: f32,
+        s_cap: f32,
+    }
+    let ShapeData::Path { elements, .. } = shape else {
+        return None;
+    };
+    if !stroke.dash_pattern.is_empty()
+        || stroke.width <= 0.0
+        || !stroke.width.is_finite()
+        || (stroke.join == kurbo::Join::Miter
+            && (!stroke.miter_limit.is_finite() || stroke.miter_limit > 255.0))
+        || elements.len() < 9
+        || elements.len() > 65535
+    {
+        return None;
+    }
+    let [a, b, c, d, e, f] = transform.as_coeffs();
+    if !e.is_finite() || !f.is_finite() || e.abs() > 32768.0 || f.abs() > 32768.0 {
+        return None;
+    }
+    let offset = [e as f32, f as f32];
+    if let Some(cached) = geometry.resolve_long_polyline(shape, stroke, transform) {
+        let bbox = draw_box_f32(
+            cached.bounds[0] + offset[0],
+            cached.bounds[1] + offset[1],
+            cached.bounds[2] + offset[0],
+            cached.bounds[3] + offset[1],
+            width,
+            height,
+        );
+        return Some((cached, offset, bbox));
+    }
+    let s0 = f64::mul_add(b, b, a * a);
+    let s1 = f64::mul_add(d, d, c * c);
+    let dot_t = f64::mul_add(b, d, a * c);
+    if (s0 - s1).abs() > 1e-6 * s0.max(s1).max(1.0) || dot_t.abs() > 1e-6 * s0.max(1.0) {
+        return None;
+    }
+    let r_f64 = 0.5 * stroke.width * s0.sqrt();
+    if r_f64 < 0.5 || !r_f64.is_finite() {
+        return None;
+    }
+    let PathEl::MoveTo(first) = elements[0] else {
+        return None;
+    };
+    let linear = Affine::new([a, b, c, d, 0.0, 0.0]);
+    let p0 = linear * first;
+    if !p0.x.is_finite()
+        || !p0.y.is_finite()
+        || p0.x.abs() > 32768.0
+        || p0.y.abs() > 32768.0
+        || (p0.x + e).abs() > 32768.0
+        || (p0.y + f).abs() > 32768.0
+    {
+        return None;
+    }
+    let r = r_f64 as f32;
+    let miter_limit = stroke.miter_limit as f32;
+    let miter_thresh = if miter_limit > 0.0 {
+        2.0 / (miter_limit * miter_limit)
+    } else {
+        f32::INFINITY
+    };
+
+    let m_est = elements.len().saturating_sub(1);
+    let cap_est = if stroke.join == kurbo::Join::Round {
+        m_est
+    } else {
+        m_est * 2
+    };
+    let mut piece_y: Vec<[f32; 2]> = Vec::with_capacity(cap_est);
+    let mut pieces: Vec<PolyPiece> = Vec::with_capacity(cap_est);
+    let mut discs: Vec<[f32; 2]> = if stroke.join == kurbo::Join::Round {
+        Vec::with_capacity(m_est + 1)
+    } else {
+        Vec::new()
+    };
+    let mut bounds = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
+
+    let push_bevel = |piece_y: &mut Vec<[f32; 2]>,
+                      pieces: &mut Vec<PolyPiece>,
+                      bounds: &mut [f32; 4],
+                      p0: (f32, f32),
+                      p1: (f32, f32),
+                      p2: (f32, f32),
+                      s_cap_a: f32,
+                      s_cap_b: f32| {
+        let x_lo = p0.0.min(p1.0).min(p2.0);
+        let x_hi = p0.0.max(p1.0).max(p2.0);
+        let y_lo = p0.1.min(p1.1).min(p2.1);
+        let y_hi = p0.1.max(p1.1).max(p2.1);
+        bounds[0] = bounds[0].min(x_lo);
+        bounds[1] = bounds[1].min(y_lo);
+        bounds[2] = bounds[2].max(x_hi);
+        bounds[3] = bounds[3].max(y_hi);
+        let mut edges = [(f32::INFINITY, f32::NEG_INFINITY, 0.0_f32, 0.0_f32); 4];
+        let mut ne = 0usize;
+        if p0.1 < p1.1 {
+            edges[ne] = (p0.1, p1.1, p0.0, s_cap_a);
+            ne += 1;
+        } else if p1.1 < p0.1 {
+            edges[ne] = (p1.1, p0.1, p1.0, s_cap_a);
+            ne += 1;
+        }
+        if p1.1 < p2.1 {
+            edges[ne] = (p1.1, p2.1, p1.0, (p2.0 - p1.0) / (p2.1 - p1.1));
+            ne += 1;
+        } else if p2.1 < p1.1 {
+            edges[ne] = (p2.1, p1.1, p2.0, (p1.0 - p2.0) / (p1.1 - p2.1));
+            ne += 1;
+        }
+        if p2.1 < p0.1 {
+            edges[ne] = (p2.1, p0.1, p2.0, s_cap_b);
+            ne += 1;
+        } else if p0.1 < p2.1 {
+            edges[ne] = (p0.1, p2.1, p0.0, s_cap_b);
+            ne += 1;
+        }
+        if ne >= 2 {
+            piece_y.push([y_lo, y_hi]);
+            pieces.push(PolyPiece { edges });
+        }
+    };
+
+    // Zero-division miter quad: edges follow `s_cap_a`, `s_long_a`, `s_long_b`, `s_cap_b`.
+    let push_miter = |piece_y: &mut Vec<[f32; 2]>,
+                      pieces: &mut Vec<PolyPiece>,
+                      bounds: &mut [f32; 4],
+                      v0: (f32, f32),
+                      v1: (f32, f32),
+                      v2: (f32, f32),
+                      v3: (f32, f32),
+                      s_cap_a: f32,
+                      s_long_a: f32,
+                      s_long_b: f32,
+                      s_cap_b: f32| {
+        let x_lo = v0.0.min(v1.0).min(v2.0).min(v3.0);
+        let x_hi = v0.0.max(v1.0).max(v2.0).max(v3.0);
+        let y_lo = v0.1.min(v1.1).min(v2.1).min(v3.1);
+        let y_hi = v0.1.max(v1.1).max(v2.1).max(v3.1);
+        bounds[0] = bounds[0].min(x_lo);
+        bounds[1] = bounds[1].min(y_lo);
+        bounds[2] = bounds[2].max(x_hi);
+        bounds[3] = bounds[3].max(y_hi);
+        let mut edges = [(f32::INFINITY, f32::NEG_INFINITY, 0.0_f32, 0.0_f32); 4];
+        let mut ne = 0usize;
+        for (a_pt, b_pt, slope) in [
+            (v0, v1, s_cap_a),
+            (v1, v2, s_long_a),
+            (v2, v3, s_long_b),
+            (v3, v0, s_cap_b),
+        ] {
+            if a_pt.1 < b_pt.1 {
+                edges[ne] = (a_pt.1, b_pt.1, a_pt.0, slope);
+                ne += 1;
+            } else if b_pt.1 < a_pt.1 {
+                edges[ne] = (b_pt.1, a_pt.1, b_pt.0, slope);
+                ne += 1;
+            }
+        }
+        if ne >= 2 {
+            piece_y.push([y_lo, y_hi]);
+            pieces.push(PolyPiece { edges });
+        }
+    };
+
+    // Fast path for oriented segment rectangles using precomputed `(s_long, s_cap)`.
+    let push_rect = |piece_y: &mut Vec<[f32; 2]>,
+                     pieces: &mut Vec<PolyPiece>,
+                     bounds: &mut [f32; 4],
+                     ax: f32,
+                     ay: f32,
+                     bx: f32,
+                     by: f32,
+                     nx: f32,
+                     ny: f32,
+                     s_long: f32,
+                     s_cap: f32| {
+        let p00 = (ax + nx, ay + ny);
+        let p10 = (bx + nx, by + ny);
+        let p11 = (bx - nx, by - ny);
+        let p01 = (ax - nx, ay - ny);
+        let x_lo = p00.0.min(p10.0).min(p11.0).min(p01.0);
+        let x_hi = p00.0.max(p10.0).max(p11.0).max(p01.0);
+        let y_lo = p00.1.min(p10.1).min(p11.1).min(p01.1);
+        let y_hi = p00.1.max(p10.1).max(p11.1).max(p01.1);
+        bounds[0] = bounds[0].min(x_lo);
+        bounds[1] = bounds[1].min(y_lo);
+        bounds[2] = bounds[2].max(x_hi);
+        bounds[3] = bounds[3].max(y_hi);
+        let mut edges = [(f32::INFINITY, f32::NEG_INFINITY, 0.0_f32, 0.0_f32); 4];
+        let mut ne = 0usize;
+        if (ay - by).abs() > 0.0 {
+            if p00.1 < p10.1 {
+                edges[ne] = (p00.1, p10.1, p00.0, s_long);
+                edges[ne + 1] = (p01.1, p11.1, p01.0, s_long);
+            } else {
+                edges[ne] = (p10.1, p00.1, p10.0, s_long);
+                edges[ne + 1] = (p11.1, p01.1, p11.0, s_long);
+            }
+            ne += 2;
+        }
+        if ny != 0.0 {
+            if p00.1 < p01.1 {
+                edges[ne] = (p00.1, p01.1, p00.0, s_cap);
+                edges[ne + 1] = (p10.1, p11.1, p10.0, s_cap);
+            } else {
+                edges[ne] = (p01.1, p00.1, p01.0, s_cap);
+                edges[ne + 1] = (p11.1, p10.1, p11.0, s_cap);
+            }
+            ne += 2;
+        }
+        if ne >= 2 {
+            piece_y.push([y_lo, y_hi]);
+            pieces.push(PolyPiece { edges });
+        }
+    };
+
+    let first_pt = [p0.x as f32, p0.y as f32];
+    if stroke.start_cap == kurbo::Cap::Round {
+        bounds[0] = bounds[0].min(first_pt[0] - r);
+        bounds[1] = bounds[1].min(first_pt[1] - r);
+        bounds[2] = bounds[2].max(first_pt[0] + r);
+        bounds[3] = bounds[3].max(first_pt[1] + r);
+        discs.push(first_pt);
+    }
+
+    let [af, bf, cf, df] = [a as f32, b as f32, c as f32, d as f32];
+    let mut prev_pt = first_pt;
+    let mut seg_count = 0usize;
+    let mut pending: Option<PendingSeg> = None;
+
+    for el in &elements[1..] {
+        let PathEl::LineTo(p) = *el else {
+            return None;
+        };
+        let sx = p.x as f32;
+        let sy = p.y as f32;
+        let cur_x = af.mul_add(sx, cf * sy);
+        let cur_y = bf.mul_add(sx, df * sy);
+        if !cur_x.is_finite()
+            || !cur_y.is_finite()
+            || cur_x.abs() > 32768.0
+            || cur_y.abs() > 32768.0
+            || (cur_x + offset[0]).abs() > 32768.0
+            || (cur_y + offset[1]).abs() > 32768.0
+        {
+            return None;
+        }
+        let ddx = cur_x - prev_pt[0];
+        let ddy = cur_y - prev_pt[1];
+        let len_sq = ddx.mul_add(ddx, ddy * ddy);
+        if len_sq <= 1e-12 {
+            continue;
+        }
+        let cur_pt = [cur_x, cur_y];
+        let inv = 1.0 / len_sq.sqrt();
+        let tx = ddx * inv;
+        let ty = ddy * inv;
+        let nx = -ty * r;
+        let ny = tx * r;
+        let s_long = if ddy == 0.0 { 0.0 } else { ddx / ddy };
+        let s_cap = if ddx == 0.0 { 0.0 } else { -ddy / ddx };
+
+        if let Some(PendingSeg {
+            a: pa,
+            b: pb,
+            t: (ux, uy),
+            n: (nax0, nay0),
+            s_long: s_long_a,
+            s_cap: s_cap_a,
+        }) = pending
+        {
+            let mut ax = pa[0];
+            let mut ay = pa[1];
+            if seg_count == 1 && stroke.start_cap == kurbo::Cap::Square {
+                ax = ux.mul_add(-r, ax);
+                ay = uy.mul_add(-r, ay);
+            }
+            push_rect(
+                &mut piece_y,
+                &mut pieces,
+                &mut bounds,
+                ax,
+                ay,
+                pb[0],
+                pb[1],
+                nax0,
+                nay0,
+                s_long_a,
+                s_cap_a,
+            );
+            let [px, py] = pb;
+            match stroke.join {
+                kurbo::Join::Round => {
+                    bounds[0] = bounds[0].min(px - r);
+                    bounds[1] = bounds[1].min(py - r);
+                    bounds[2] = bounds[2].max(px + r);
+                    bounds[3] = bounds[3].max(py + r);
+                    discs.push([px, py]);
+                }
+                kurbo::Join::Bevel | kurbo::Join::Miter => {
+                    let cross = ux.mul_add(ty, -(uy * tx));
+                    if cross.abs() > 1e-6 {
+                        let s = if cross < 0.0 { 1.0_f32 } else { -1.0_f32 };
+                        let (nax, nay) = (nax0 * s, nay0 * s);
+                        let (nbx, nby) = (nx * s, ny * s);
+                        let dot = ux.mul_add(tx, uy * ty);
+                        let denom = 1.0 + dot;
+                        if stroke.join == kurbo::Join::Miter
+                            && denom >= miter_thresh
+                            && denom > 1e-6
+                        {
+                            let inv_d = 1.0 / denom;
+                            let mx = (nax + nbx).mul_add(inv_d, px);
+                            let my = (nay + nby).mul_add(inv_d, py);
+                            push_miter(
+                                &mut piece_y,
+                                &mut pieces,
+                                &mut bounds,
+                                (px, py),
+                                (px + nax, py + nay),
+                                (mx, my),
+                                (px + nbx, py + nby),
+                                s_cap_a,
+                                s_long_a,
+                                s_long,
+                                s_cap,
+                            );
+                        } else {
+                            push_bevel(
+                                &mut piece_y,
+                                &mut pieces,
+                                &mut bounds,
+                                (px, py),
+                                (px + nax, py + nay),
+                                (px + nbx, py + nby),
+                                s_cap_a,
+                                s_cap,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        pending = Some(PendingSeg {
+            a: prev_pt,
+            b: cur_pt,
+            t: (tx, ty),
+            n: (nx, ny),
+            s_long,
+            s_cap,
+        });
+        prev_pt = cur_pt;
+        seg_count += 1;
+    }
+
+    if seg_count < 2 {
+        return None;
+    }
+    if let Some(PendingSeg {
+        a: pa,
+        b: pb,
+        t: (tx, ty),
+        n: (nx, ny),
+        s_long,
+        s_cap,
+    }) = pending
+    {
+        let mut bx = pb[0];
+        let mut by = pb[1];
+        if stroke.end_cap == kurbo::Cap::Square {
+            bx = tx.mul_add(r, bx);
+            by = ty.mul_add(r, by);
+        }
+        push_rect(
+            &mut piece_y,
+            &mut pieces,
+            &mut bounds,
+            pa[0],
+            pa[1],
+            bx,
+            by,
+            nx,
+            ny,
+            s_long,
+            s_cap,
+        );
+        if stroke.end_cap == kurbo::Cap::Round {
+            bounds[0] = bounds[0].min(pb[0] - r);
+            bounds[1] = bounds[1].min(pb[1] - r);
+            bounds[2] = bounds[2].max(pb[0] + r);
+            bounds[3] = bounds[3].max(pb[1] + r);
+            discs.push(pb);
+        }
+    }
+
+    let bbox = draw_box_f32(
+        bounds[0] + offset[0],
+        bounds[1] + offset[1],
+        bounds[2] + offset[0],
+        bounds[3] + offset[1],
+        width,
+        height,
+    );
+    let bucket_shift = LONG_POLY_BUCKET_H.trailing_zeros();
+    let bucket_mask = (LONG_POLY_BUCKET_H as i32) - 1;
+    let y_lo_i = bounds[1].floor() as i32;
+    let y_hi_i = bounds[3].ceil() as i32;
+    let band_base = y_lo_i >> bucket_shift;
+    let band_end = (y_hi_i + bucket_mask) >> bucket_shift;
+    if band_end <= band_base {
+        return Some((
+            Arc::new(LongPolyline {
+                piece_y: Vec::new(),
+                pieces: Vec::new(),
+                discs: Vec::new(),
+                radius: r,
+                bounds,
+                band_base: 0,
+                band_off: vec![0],
+                band_ids: Vec::new(),
+            }),
+            offset,
+            bbox,
+        ));
+    }
+    let n_bands = usize::try_from(band_end - band_base).ok()?;
+    if n_bands > 16384 {
+        return None;
+    }
+    let mut counts = vec![0u32; n_bands];
+    let n_bands_i = n_bands as i32;
+    let band_range = |lo: f32, hi: f32| -> Option<(usize, usize)> {
+        let r0 = lo.floor() as i32;
+        let r1 = hi.ceil() as i32;
+        if r0 >= r1 {
+            return None;
+        }
+        let b0 = ((r0 >> bucket_shift) - band_base).clamp(0, n_bands_i) as usize;
+        let b1 = (((r1 + bucket_mask) >> bucket_shift) - band_base).clamp(0, n_bands_i) as usize;
+        (b0 < b1).then_some((b0, b1))
+    };
+
+    for &[y_lo, y_hi] in &piece_y {
+        if let Some((b0, b1)) = band_range(y_lo, y_hi) {
+            for c in &mut counts[b0..b1] {
+                *c += 1;
+            }
+        }
+    }
+    for d in &discs {
+        if let Some((b0, b1)) = band_range(d[1] - r, d[1] + r) {
+            for c in &mut counts[b0..b1] {
+                *c += 1;
+            }
+        }
+    }
+    let mut band_off = Vec::with_capacity(n_bands + 1);
+    band_off.push(0u32);
+    let mut total = 0u32;
+    for &c in &counts {
+        total += c;
+        band_off.push(total);
+    }
+    let mut band_ids = vec![0u32; total as usize];
+    for (idx, &[y_lo, y_hi]) in piece_y.iter().enumerate() {
+        if let Some((b0, b1)) = band_range(y_lo, y_hi) {
+            for b in b0..b1 {
+                let pos = (band_off[b + 1] - counts[b]) as usize;
+                band_ids[pos] = idx as u32;
+                counts[b] -= 1;
+            }
+        }
+    }
+    let disc_base = pieces.len() as u32;
+    for (idx, d) in discs.iter().enumerate() {
+        if let Some((b0, b1)) = band_range(d[1] - r, d[1] + r) {
+            for b in b0..b1 {
+                let pos = (band_off[b + 1] - counts[b]) as usize;
+                band_ids[pos] = disc_base + idx as u32;
+                counts[b] -= 1;
+            }
+        }
+    }
+
+    Some((
+        Arc::new(LongPolyline {
+            piece_y,
+            pieces,
+            discs,
+            radius: r,
+            bounds,
+            band_base,
+            band_off,
+            band_ids,
+        }),
+        offset,
+        bbox,
+    ))
+}
+
+/// Extracts device-space vertices for a simple convex polygon (`3..=8` vertices)
+/// from `ShapeData::Path`, allowing analytic shading without `EdgeTiles`.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "vertex count is at most 8 and device coordinates fit f32"
+)]
+fn analytic_convex_poly(shape: &ShapeData, transform: Affine) -> Option<([[f32; 2]; 8], u8)> {
+    let ShapeData::Path { elements, .. } = shape else {
+        return None;
+    };
+    if elements.len() < 3 || elements.len() > 10 {
+        return None;
+    }
+    let PathEl::MoveTo(first) = elements[0] else {
+        return None;
+    };
+    let mut pts = [Point::ZERO; 8];
+    let p0 = transform * first;
+    if !p0.x.is_finite() || !p0.y.is_finite() || p0.x.abs() > 32768.0 || p0.y.abs() > 32768.0 {
+        return None;
+    }
+    pts[0] = p0;
+    let mut n = 1usize;
+    for (idx, el) in elements.iter().enumerate().skip(1) {
+        match *el {
+            PathEl::LineTo(p) => {
+                let dp = transform * p;
+                if !dp.x.is_finite()
+                    || !dp.y.is_finite()
+                    || dp.x.abs() > 32768.0
+                    || dp.y.abs() > 32768.0
+                {
+                    return None;
+                }
+                if dp != pts[n - 1] {
+                    if n >= 8 {
+                        return None;
+                    }
+                    pts[n] = dp;
+                    n += 1;
+                }
+            }
+            PathEl::ClosePath if idx + 1 == elements.len() => {}
+            _ => return None,
+        }
+    }
+    if n > 1 && pts[n - 1] == pts[0] {
+        n -= 1;
+    }
+    if n < 3 {
+        return None;
+    }
+    let mut sign = 0_i8;
+    let mut y_reversals = 0_u32;
+    let mut prev_dy_sign = 0_i8;
+    let mut first_dy_sign = 0_i8;
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        let c = pts[(i + 2) % n];
+        let cross = f64::mul_add(b.y - a.y, -(c.x - b.x), (b.x - a.x) * (c.y - b.y));
+        if cross > 0.0 {
+            if sign < 0 {
+                return None;
+            }
+            sign = 1;
+        } else if cross < 0.0 {
+            if sign > 0 {
+                return None;
+            }
+            sign = -1;
+        }
+        let dy = b.y - a.y;
+        let dy_sign = if dy > 0.0 {
+            1
+        } else if dy < 0.0 {
+            -1
+        } else {
+            0
+        };
+        if dy_sign != 0 {
+            if first_dy_sign == 0 {
+                first_dy_sign = dy_sign;
+            } else if dy_sign != prev_dy_sign {
+                y_reversals += 1;
+            }
+            prev_dy_sign = dy_sign;
+        }
+    }
+    if first_dy_sign != 0 && prev_dy_sign != first_dy_sign {
+        y_reversals += 1;
+    }
+    if sign == 0 || y_reversals != 2 {
+        return None;
+    }
+    let mut out = [[0.0_f32; 2]; 8];
+    for i in 0..n {
+        out[i] = [pts[i].x as f32, pts[i].y as f32];
+    }
+    Some((out, n as u8))
+}
+
+/// Clamps a device-space float bounding box to a `DrawBox`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "clamped surface pixel bounds fit u16"
+)]
+const fn draw_box_f32(x0: f32, y0: f32, x1: f32, y1: f32, w: usize, h: usize) -> DrawBox {
+    DrawBox {
+        x0: x0.floor().clamp(0.0, w as f32) as u16,
+        y0: y0.floor().clamp(0.0, h as f32) as u16,
+        x1: x1.ceil().clamp(0.0, w as f32) as u16,
+        y1: y1.ceil().clamp(0.0, h as f32) as u16,
+    }
 }
 
 /// The device-space rectangle of a rect under an axis-aligned transform.
@@ -1540,6 +3476,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
         filters: Option<&'a mut Registry>,
         frame: FrameId,
         fonts: &'b mut FxHashMap<u64, super::font::Font>,
+        glyph_cache: &'b super::glyph::GlyphCache,
         bitmap_fonts: &'b FxHashMap<u64, Arc<super::bitmap::BitmapFont>>,
         (bitmap_cache, geometry, edge_scratch): (
             &'b mut super::bitmap::BitmapCache,
@@ -1563,6 +3500,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
             glyphs: Vec::new(),
             glyphs_rasterized: 0,
             fonts,
+            glyph_cache,
             bitmap_fonts,
             bitmap_cache,
             geometry,
@@ -1582,6 +3520,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
             plan_order: 0,
             commands_lowered: 0,
             layers_composed: 0,
+            has_scopes: false,
             local: None,
             projected: FxHashMap::default(),
             level,
@@ -2413,6 +4352,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
         let push = self.items.len();
         // The scope stores its declared space: members composite in it
         // and the filter sees the result.
+        self.has_scopes = true;
         self.items.push(Item::PushFilter {
             end: 0,
             apron,
@@ -2546,6 +4486,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
             }
             let composite_clip = s.clip.clone();
             let push = s.items.len();
+            s.has_scopes = true;
             s.items.push(Item::PushContentEffect {
                 end: 0,
                 apron,
@@ -2847,6 +4788,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
             let filter = plan.filter.clone();
             let displaced = plan.members.values().any(|member| member.reach > 0.0);
             let flatten = self.iso_kinds.iter().rev().take_while(|&&k| k).count();
+            self.has_scopes = true;
             self.items.push(Item::Capture(Box::new(CaptureItem {
                 group: gid,
                 scale: spec.scale(),
@@ -2967,17 +4909,91 @@ impl<'a, 'b> Lowering<'a, 'b> {
     /// in parallel across `self.pool`. Returns empty when the pool has one
     /// worker or fewer than two uncached geometry ops exist, adding zero
     /// overhead on single-threaded and cache-hit frames.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "parallel precompile dispatch filters and compiles fills/strokes in one pass"
+    )]
     fn precompile_geometry(&self, ops: &[Op], emissions: &[Realization<Emission>]) -> Precompiled {
-        use rayon::prelude::*;
         if self.pool.current_num_threads() <= 1 || ops.len() < 2 {
             return Precompiled::default();
         }
         let layer_transform = self.transform;
         let mut jobs: Vec<usize> = Vec::new();
+        let mut work = 0usize;
+        let no_geom_clip = !matches!(self.clip.as_deref(), Some(ClipMask::Geometry { .. }));
         for (i, (op, cache)) in ops.iter().zip(emissions).enumerate() {
-            if !matches!(op, Op::Fill { .. } | Op::Stroke { .. }) {
-                continue;
-            }
+            let weight = match op {
+                Op::Fill {
+                    local,
+                    shape,
+                    paint,
+                } => {
+                    // Cheap O(1) filter for shapes `leaf()` realizes analytically
+                    // so we never evaluate `analytic_*` twice per draw.
+                    if no_geom_clip {
+                        match shape {
+                            ShapeData::Rect(_) if axis_aligned(layer_transform * *local) => {
+                                continue;
+                            }
+                            ShapeData::Circle(_) | ShapeData::Ellipse(_)
+                                if matches!(paint, PaintData::Solid(_)) =>
+                            {
+                                continue;
+                            }
+                            ShapeData::Path { elements, .. }
+                                if matches!(paint, PaintData::Solid(_))
+                                    && elements.len() <= 10
+                                    && elements.iter().all(|e| {
+                                        matches!(
+                                            e,
+                                            PathEl::MoveTo(_)
+                                                | PathEl::LineTo(_)
+                                                | PathEl::ClosePath
+                                        )
+                                    }) =>
+                            {
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    match shape {
+                        ShapeData::Path { elements, .. } => elements.len().max(4),
+                        _ => 2,
+                    }
+                }
+                Op::Stroke {
+                    shape,
+                    stroke,
+                    paint,
+                    ..
+                } => {
+                    if no_geom_clip
+                        && matches!(paint, PaintData::Solid(_))
+                        && stroke.dash_pattern.is_empty()
+                    {
+                        match shape {
+                            ShapeData::Line(_) => continue,
+                            ShapeData::Path { elements, .. }
+                                if elements.len() <= 65535
+                                    && matches!(elements.first(), Some(PathEl::MoveTo(_)))
+                                    && elements[1..]
+                                        .iter()
+                                        .all(|e| matches!(e, PathEl::LineTo(_))) =>
+                            {
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    match shape {
+                        ShapeData::Line(_) => 1,
+                        ShapeData::Path { elements, .. } => elements.len().max(4),
+                        _ => 4,
+                    }
+                }
+                _ => continue,
+            };
             if cache.valid
                 && let Some(Emission::Draw(data)) = &cache.data
             {
@@ -2992,36 +5008,69 @@ impl<'a, 'b> Lowering<'a, 'b> {
                 }
             }
             jobs.push(i);
+            work += weight;
         }
-        if jobs.len() < 2 {
+        if jobs.len() < 2 || work < 80 {
             return Precompiled::default();
         }
         let geometry = &*self.geometry;
-        let entries: Vec<(usize, Option<Resolved>)> = self.pool.install(|| {
-            jobs.par_iter()
-                .map_init(EdgeScratch::default, |scratch, &idx| {
-                    let resolved = match &ops[idx] {
-                        Op::Fill { local, shape, .. } => {
-                            let transform = layer_transform * *local;
-                            let frame = Frame::new(shape, None, transform);
-                            compile_fill(geometry, scratch, shape, transform, &frame)
-                        }
-                        Op::Stroke {
-                            local,
+        let pool = self.pool;
+        let tasks = jobs.len().min(pool.current_num_threads()).max(1);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let mut buckets: Vec<Vec<(usize, Option<Resolved>)>> =
+            (0..tasks).map(|_| Vec::new()).collect();
+        let jobs_ref = &jobs;
+        let next_ref = &next;
+        let run_worker = |out: &mut Vec<(usize, Option<Resolved>)>| {
+            let mut scratch = EdgeScratch::default();
+            loop {
+                let slot = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&idx) = jobs_ref.get(slot) else {
+                    break;
+                };
+                let resolved = match &ops[idx] {
+                    Op::Fill { local, shape, .. } => {
+                        let transform = layer_transform * *local;
+                        let frame = Frame::new(shape, None, transform);
+                        compile_fill(geometry, &mut scratch, shape, transform, &frame, Some(pool))
+                    }
+                    Op::Stroke {
+                        local,
+                        shape,
+                        stroke,
+                        ..
+                    } => {
+                        let transform = layer_transform * *local;
+                        let frame = Frame::new(shape, Some(stroke), transform);
+                        compile_stroke(
+                            geometry,
+                            &mut scratch,
                             shape,
                             stroke,
-                            ..
-                        } => {
-                            let transform = layer_transform * *local;
-                            let frame = Frame::new(shape, Some(stroke), transform);
-                            compile_stroke(geometry, scratch, shape, stroke, transform, &frame)
-                        }
-                        _ => unreachable!("precompile_geometry collects only Fill and Stroke ops"),
-                    };
-                    (idx, resolved)
-                })
-                .collect()
+                            transform,
+                            &frame,
+                            Some(pool),
+                        )
+                    }
+                    _ => unreachable!("precompile_geometry collects only Fill and Stroke ops"),
+                };
+                out.push((idx, resolved));
+            }
+        };
+        pool.in_place_scope(|scope| {
+            let Some((first, rest)) = buckets.split_first_mut() else {
+                return;
+            };
+            for bucket in rest {
+                scope.spawn(|_| run_worker(bucket));
+            }
+            run_worker(first);
         });
+        let mut entries = Vec::with_capacity(jobs.len());
+        for bucket in buckets {
+            entries.extend(bucket);
+        }
+        entries.sort_unstable_by_key(|(idx, _)| *idx);
         Precompiled { entries, cursor: 0 }
     }
 
@@ -3035,6 +5084,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
     ) -> Result<(), RenderError> {
         if let Some(content) = caches.get_mut(&id) {
             let (ops, emissions) = content.prepared();
+            self.items.reserve(ops.len());
             let mut precompiled = self.precompile_geometry(ops, emissions);
             let changed = self.ops(ops, emissions, 0, ops.len(), &mut precompiled)?;
             self.layers_composed += u32::from(changed);
@@ -3152,6 +5202,10 @@ impl<'a, 'b> Lowering<'a, 'b> {
     /// changes. A fill or stroke whose new placement keeps the linear part
     /// — a translation, a new clip or surface size — keeps its frame
     /// geometry and is only placed again.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "leaf handles draw cache reuse, analytic fast paths, and geometry lowering in one place"
+    )]
     fn leaf(
         &mut self,
         op: &Op,
@@ -3162,14 +5216,14 @@ impl<'a, 'b> Lowering<'a, 'b> {
             && let Some(Emission::Draw(data)) = &cache.data
             && self.placement_matches(data)
         {
-            self.items.extend_from_slice(&data.output);
+            self.items.extend_from_slice(data.output.as_slice());
             return Ok(false);
         }
         if let Some(Emission::Draw(data)) = &cache.data {
             super::damage::record_rows(
                 &mut self.damage_rows,
                 &mut self.content_damage,
-                &data.output,
+                data.output.as_slice(),
                 self.height,
             );
         } else {
@@ -3192,17 +5246,276 @@ impl<'a, 'b> Lowering<'a, 'b> {
                 };
                 (data.output, carried)
             }
-            None => (Vec::new(), precompiled),
+            None => (EmitItems::Empty, precompiled),
             Some(Emission::Clip(_)) => unreachable!("structural changes replace the cache layout"),
         };
         items.clear();
+        // Fast path for analytic solid Ellipse & Capsule leaves without geometry
+        // clip: bypasses constructing a child `Lowering` + `AnchorScratch`.
+        if !matches!(self.clip.as_deref(), Some(ClipMask::Geometry { .. })) {
+            match op {
+                Op::Fill {
+                    local,
+                    shape,
+                    paint: PaintData::Solid(color),
+                } => {
+                    let transform = self.transform * *local;
+                    if let Some(ellipse) = analytic_ellipse(shape, transform) {
+                        let bbox = draw_box_f32(
+                            ellipse[0] - ellipse[2],
+                            ellipse[1] - ellipse[3],
+                            ellipse[0] + ellipse[2],
+                            ellipse[1] + ellipse[3],
+                            self.width,
+                            self.height,
+                        );
+                        if bbox.x0 < bbox.x1 && bbox.y0 < bbox.y1 {
+                            let item = Item::Ellipse {
+                                ellipse,
+                                bbox,
+                                color: *color,
+                                clip: self.clip.clone(),
+                            };
+                            self.items.push(item.clone());
+                            items.push(item);
+                        }
+                        super::damage::record_rows(
+                            &mut self.damage_rows,
+                            &mut self.content_damage,
+                            items.as_slice(),
+                            self.height,
+                        );
+                        cache.data = Some(Emission::Draw(self.device_data(items)));
+                        cache.valid = true;
+                        return Ok(true);
+                    }
+                    if let Some((verts, count)) = analytic_convex_poly(shape, transform) {
+                        let (mut x0, mut y0, mut x1, mut y1) = (
+                            f32::INFINITY,
+                            f32::INFINITY,
+                            f32::NEG_INFINITY,
+                            f32::NEG_INFINITY,
+                        );
+                        for &[vx, vy] in &verts[..usize::from(count)] {
+                            x0 = x0.min(vx);
+                            y0 = y0.min(vy);
+                            x1 = x1.max(vx);
+                            y1 = y1.max(vy);
+                        }
+                        let bbox = draw_box_f32(x0, y0, x1, y1, self.width, self.height);
+                        if bbox.x0 < bbox.x1 && bbox.y0 < bbox.y1 {
+                            let item = Item::ConvexPoly {
+                                verts,
+                                count,
+                                bbox,
+                                color: *color,
+                                clip: self.clip.clone(),
+                            };
+                            self.items.push(item.clone());
+                            items.push(item);
+                        }
+                        super::damage::record_rows(
+                            &mut self.damage_rows,
+                            &mut self.content_damage,
+                            items.as_slice(),
+                            self.height,
+                        );
+                        cache.data = Some(Emission::Draw(self.device_data(items)));
+                        cache.valid = true;
+                        return Ok(true);
+                    }
+                }
+                Op::Stroke {
+                    local,
+                    shape,
+                    stroke,
+                    paint: PaintData::Solid(color),
+                } => {
+                    let transform = self.transform * *local;
+                    if let Some((ends, radius, round_caps)) =
+                        analytic_capsule(shape, stroke, transform)
+                    {
+                        let bbox = draw_box_f32(
+                            ends[0].min(ends[2]) - radius,
+                            ends[1] - radius,
+                            ends[0].max(ends[2]) + radius,
+                            ends[3] + radius,
+                            self.width,
+                            self.height,
+                        );
+                        if bbox.x0 < bbox.x1 && bbox.y0 < bbox.y1 {
+                            let item = Item::Capsule {
+                                ends,
+                                radius,
+                                round_caps,
+                                bbox,
+                                color: *color,
+                                clip: self.clip.clone(),
+                            };
+                            self.items.push(item.clone());
+                            items.push(item);
+                        }
+                        super::damage::record_rows(
+                            &mut self.damage_rows,
+                            &mut self.content_damage,
+                            items.as_slice(),
+                            self.height,
+                        );
+                        cache.data = Some(Emission::Draw(self.device_data(items)));
+                        cache.valid = true;
+                        return Ok(true);
+                    }
+                    if let Some(poly) = analytic_polyline(shape, stroke, transform) {
+                        let [x0, y0, x1, y1] = poly.bounds;
+                        let bbox = draw_box_f32(x0, y0, x1, y1, self.width, self.height);
+                        if bbox.x0 < bbox.x1 && bbox.y0 < bbox.y1 {
+                            let item = Item::Polyline {
+                                verts: poly.verts,
+                                radius: poly.radius,
+                                flags: poly.flags,
+                                miter_8_8: poly.miter_8_8,
+                                bbox,
+                                color: *color,
+                                clip: self.clip.clone(),
+                            };
+                            self.items.push(item.clone());
+                            items.push(item);
+                        }
+                        super::damage::record_rows(
+                            &mut self.damage_rows,
+                            &mut self.content_damage,
+                            items.as_slice(),
+                            self.height,
+                        );
+                        cache.data = Some(Emission::Draw(self.device_data(items)));
+                        cache.valid = true;
+                        return Ok(true);
+                    }
+                    if let Some((data, offset, bbox)) = analytic_long_polyline(
+                        self.geometry,
+                        shape,
+                        stroke,
+                        transform,
+                        self.width,
+                        self.height,
+                    ) {
+                        if bbox.x0 < bbox.x1 && bbox.y0 < bbox.y1 {
+                            let item = Item::LongPolyline {
+                                data,
+                                offset,
+                                bbox,
+                                color: *color,
+                                clip: self.clip.clone(),
+                            };
+                            self.items.push(item.clone());
+                            items.push(item);
+                        }
+                        super::damage::record_rows(
+                            &mut self.damage_rows,
+                            &mut self.content_damage,
+                            items.as_slice(),
+                            self.height,
+                        );
+                        cache.data = Some(Emission::Draw(self.device_data(items)));
+                        cache.valid = true;
+                        return Ok(true);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Fast path for precompiled/carried solid Fill & Stroke leaves without
+        // geometry clip: bypasses constructing a child `Lowering` + `AnchorScratch`.
+        if let GeometryInput::Ready(resolved) = &carried
+            && !matches!(self.clip.as_deref(), Some(ClipMask::Geometry { .. }))
+            && let Some((local, shape, stroke, color)) = match op {
+                Op::Fill {
+                    local,
+                    shape,
+                    paint: PaintData::Solid(c),
+                } => Some((local, shape, None, *c)),
+                Op::Stroke {
+                    local,
+                    shape,
+                    stroke,
+                    paint: PaintData::Solid(c),
+                } => Some((local, shape, Some(stroke), *c)),
+                _ => None,
+            }
+        {
+            if let Some(resolved) = resolved {
+                let transform = self.transform * *local;
+                let frame = Frame::new(shape, stroke, transform);
+                let offset = frame.offset;
+                let bbox = bbox_of(&resolved.edges, offset, self.width, self.height);
+                if bbox.x0 < bbox.x1 && bbox.y0 < bbox.y1 {
+                    let item = Item::Draw {
+                        edges: resolved.edges.clone(),
+                        offset,
+                        bbox,
+                        paint: PaintData::Solid(color),
+                        clip: self.clip.clone(),
+                    };
+                    self.items.push(item.clone());
+                    items.push(item);
+                }
+            }
+            super::damage::record_rows(
+                &mut self.damage_rows,
+                &mut self.content_damage,
+                items.as_slice(),
+                self.height,
+            );
+            cache.data = Some(Emission::Draw(self.device_data(items)));
+            cache.valid = true;
+            return Ok(true);
+        }
+        // Fast path for non-shader glyph runs: emits directly into `self.items`
+        // without constructing a child `Lowering` or `AnchorScratch` per run.
+        if let Op::Glyphs { local, run, paint } = op {
+            #[cfg(feature = "shaders")]
+            let no_shader = !paint.has_shader();
+            #[cfg(not(feature = "shaders"))]
+            let no_shader = true;
+            if no_shader {
+                let start = self.items.len();
+                self.items.reserve(run.glyphs.len());
+                let saved = self.transform;
+                self.transform = saved * *local;
+                let res = self.glyph_run(run, paint);
+                self.transform = saved;
+                res?;
+                let emitted = &self.items[start..];
+                super::damage::record_rows(
+                    &mut self.damage_rows,
+                    &mut self.content_damage,
+                    emitted,
+                    self.height,
+                );
+                let stored = match emitted {
+                    [] => EmitItems::Empty,
+                    [single] => EmitItems::One(single.clone()),
+                    many => {
+                        let mut item_vec = items.into_vec();
+                        item_vec.reserve(many.len());
+                        item_vec.extend_from_slice(many);
+                        EmitItems::from_vec(item_vec)
+                    }
+                };
+                cache.data = Some(Emission::Draw(self.device_data(stored)));
+                cache.valid = true;
+                return Ok(true);
+            }
+        }
+        let mut item_vec = items.into_vec();
         let mut anchor_scratch = AnchorScratch::default();
         let mut compose = Lowering::new(
-            (&mut items, &mut anchor_scratch),
+            (&mut item_vec, &mut anchor_scratch),
             (0, 0),
             None,
             FrameId::new(0),
             &mut *self.fonts,
+            self.glyph_cache,
             self.bitmap_fonts,
             (
                 &mut *self.bitmap_cache,
@@ -3233,14 +5546,16 @@ impl<'a, 'b> Lowering<'a, 'b> {
         {
             self.animated_shaders |= compose.animated_shaders;
         }
-        self.items.extend_from_slice(&items);
+        self.items.extend_from_slice(&item_vec);
         super::damage::record_rows(
             &mut self.damage_rows,
             &mut self.content_damage,
-            &items,
+            &item_vec,
             self.height,
         );
-        cache.data = Some(Emission::Draw(self.device_data(items)));
+        cache.data = Some(Emission::Draw(
+            self.device_data(EmitItems::from_vec(item_vec)),
+        ));
         cache.valid = reusable;
         Ok(true)
     }
@@ -3359,16 +5674,101 @@ impl<'a, 'b> Lowering<'a, 'b> {
         self.shaded(paint, || bounds)
     }
 
-    /// `Fill`: a flattened polygon of edges in the shape's frame, placed in
+    /// `Fill`: an axis-aligned unclipped rect emits [`Item::Rect`] directly;
+    /// otherwise a flattened polygon of edges in the shape's frame, placed in
     /// device space. `carried` replaces flattening and resolving.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        reason = "clamped device rect coordinates fit f32"
+    )]
     fn fill(&mut self, shape: &ShapeData, paint: &PaintData, carried: GeometryInput) {
         let transform = self.transform;
+        if let ShapeData::Rect(r) = shape
+            && axis_aligned(transform)
+            && !matches!(self.clip.as_deref(), Some(ClipMask::Geometry { .. }))
+        {
+            let dr = device_rect(transform, r.abs());
+            let (w, h) = (self.width as f64, self.height as f64);
+            let x0 = dr.x0.clamp(0.0, w);
+            let y0 = dr.y0.clamp(0.0, h);
+            let x1 = dr.x1.clamp(0.0, w);
+            let y1 = dr.y1.clamp(0.0, h);
+            if x0 < x1 && y0 < y1 {
+                let paint = if matches!(paint, PaintData::Solid(_)) {
+                    paint.clone()
+                } else {
+                    paint.transformed(transform.inverse())
+                };
+                self.items.push(Item::Rect {
+                    rect: [x0 as f32, y0 as f32, x1 as f32, y1 as f32],
+                    paint,
+                    clip: self.clip.clone(),
+                });
+            }
+            return;
+        }
+        if let PaintData::Solid(color) = paint
+            && !matches!(self.clip.as_deref(), Some(ClipMask::Geometry { .. }))
+            && let Some(ellipse) = analytic_ellipse(shape, transform)
+        {
+            let bbox = draw_box_f32(
+                ellipse[0] - ellipse[2],
+                ellipse[1] - ellipse[3],
+                ellipse[0] + ellipse[2],
+                ellipse[1] + ellipse[3],
+                self.width,
+                self.height,
+            );
+            if bbox.x0 < bbox.x1 && bbox.y0 < bbox.y1 {
+                self.items.push(Item::Ellipse {
+                    ellipse,
+                    bbox,
+                    color: *color,
+                    clip: self.clip.clone(),
+                });
+            }
+            return;
+        }
+        if let PaintData::Solid(color) = paint
+            && !matches!(self.clip.as_deref(), Some(ClipMask::Geometry { .. }))
+            && let Some((verts, count)) = analytic_convex_poly(shape, transform)
+        {
+            let (mut x0, mut y0, mut x1, mut y1) = (
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+            );
+            for &[vx, vy] in &verts[..usize::from(count)] {
+                x0 = x0.min(vx);
+                y0 = y0.min(vy);
+                x1 = x1.max(vx);
+                y1 = y1.max(vy);
+            }
+            let bbox = draw_box_f32(x0, y0, x1, y1, self.width, self.height);
+            if bbox.x0 < bbox.x1 && bbox.y0 < bbox.y1 {
+                self.items.push(Item::ConvexPoly {
+                    verts,
+                    count,
+                    bbox,
+                    color: *color,
+                    clip: self.clip.clone(),
+                });
+            }
+            return;
+        }
         let frame = Frame::new(shape, None, transform);
         let resolved = match carried {
             GeometryInput::Ready(resolved) => resolved,
-            GeometryInput::Compile => {
-                compile_fill(self.geometry, self.edge_scratch, shape, transform, &frame)
-            }
+            GeometryInput::Compile => compile_fill(
+                self.geometry,
+                self.edge_scratch,
+                shape,
+                transform,
+                &frame,
+                Some(self.pool),
+            ),
         };
         self.place(&frame, resolved, paint, true, || {
             draw_boundary(shape, None, transform, &frame)
@@ -3386,6 +5786,66 @@ impl<'a, 'b> Lowering<'a, 'b> {
         carried: GeometryInput,
     ) {
         let transform = self.transform;
+        if let PaintData::Solid(color) = paint
+            && !matches!(self.clip.as_deref(), Some(ClipMask::Geometry { .. }))
+        {
+            if let Some((ends, radius, round_caps)) = analytic_capsule(shape, stroke, transform) {
+                let bbox = draw_box_f32(
+                    ends[0].min(ends[2]) - radius,
+                    ends[1] - radius,
+                    ends[0].max(ends[2]) + radius,
+                    ends[3] + radius,
+                    self.width,
+                    self.height,
+                );
+                if bbox.x0 < bbox.x1 && bbox.y0 < bbox.y1 {
+                    self.items.push(Item::Capsule {
+                        ends,
+                        radius,
+                        round_caps,
+                        bbox,
+                        color: *color,
+                        clip: self.clip.clone(),
+                    });
+                }
+                return;
+            }
+            if let Some(poly) = analytic_polyline(shape, stroke, transform) {
+                let [x0, y0, x1, y1] = poly.bounds;
+                let bbox = draw_box_f32(x0, y0, x1, y1, self.width, self.height);
+                if bbox.x0 < bbox.x1 && bbox.y0 < bbox.y1 {
+                    self.items.push(Item::Polyline {
+                        verts: poly.verts,
+                        radius: poly.radius,
+                        flags: poly.flags,
+                        miter_8_8: poly.miter_8_8,
+                        bbox,
+                        color: *color,
+                        clip: self.clip.clone(),
+                    });
+                }
+                return;
+            }
+            if let Some((data, offset, bbox)) = analytic_long_polyline(
+                self.geometry,
+                shape,
+                stroke,
+                transform,
+                self.width,
+                self.height,
+            ) {
+                if bbox.x0 < bbox.x1 && bbox.y0 < bbox.y1 {
+                    self.items.push(Item::LongPolyline {
+                        data,
+                        offset,
+                        bbox,
+                        color: *color,
+                        clip: self.clip.clone(),
+                    });
+                }
+                return;
+            }
+        }
         let frame = Frame::new(shape, Some(stroke), transform);
         let resolved = match carried {
             GeometryInput::Ready(resolved) => resolved,
@@ -3396,6 +5856,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
                 stroke,
                 transform,
                 &frame,
+                Some(self.pool),
             ),
         };
         self.place(&frame, resolved, paint, false, || {
@@ -3420,7 +5881,11 @@ impl<'a, 'b> Lowering<'a, 'b> {
         if edges.is_empty() {
             return;
         }
-        let paint = paint.transformed(self.transform.inverse());
+        let paint = if matches!(paint, PaintData::Solid(_)) {
+            paint.clone()
+        } else {
+            paint.transformed(self.transform.inverse())
+        };
         let mut offset = frame.offset;
         let clip = match self.clip.as_deref() {
             Some(ClipMask::Geometry { operands, .. }) => {
@@ -3615,8 +6080,11 @@ impl<'a, 'b> Lowering<'a, 'b> {
     /// pass; the slot is filled by then.
     #[expect(
         clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_sign_loss,
         clippy::many_single_char_names,
-        reason = "glyph device coordinates fit i32 on a real surface"
+        clippy::too_many_lines,
+        reason = "glyph device coordinates and surface dimensions fit u16/i32/i64 on a real surface"
     )]
     fn glyph_run(&mut self, run: &GlyphRun, paint: &PaintData) -> Result<(), RenderError> {
         if matches!(run.style, GlyphStyle::Stroke(_)) {
@@ -3626,19 +6094,89 @@ impl<'a, 'b> Lowering<'a, 'b> {
         let shaded = self.shaded_glyphs(run, paint)?;
         #[cfg(feature = "shaders")]
         let paint = &*shaded;
-        let paint = paint.transformed(self.transform.inverse());
+        let paint = if matches!(paint, PaintData::Solid(_)) {
+            paint.clone()
+        } else {
+            paint.transformed(self.transform.inverse())
+        };
         let [a, b, c, d, ..] = self.transform.as_coeffs();
         let matrix = [a as f32, b as f32, c as f32, d as f32];
+        let (_, _, effective_size) =
+            crate::render::glyph::canonical_glyph_scale(run.size, self.transform);
+        let base_key = crate::render::glyph::glyph_key(run, 0, (0.0, 0.0), self.transform);
         let coords = run.coords.clone();
+        let (surf_w, surf_h) = (self.width as i64, self.height as i64);
+        let mut ready: Vec<PlacedGlyph> = Vec::new();
+        let mut bounds = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
+        let flush_ready = |items: &mut Vec<Item>,
+                           ready: &mut Vec<PlacedGlyph>,
+                           bounds: &mut (i64, i64, i64, i64),
+                           paint: &PaintData,
+                           clip: &Option<ClipRef>| {
+            if ready.is_empty() {
+                return;
+            }
+            if ready.len() == 1 {
+                let g = ready.pop().expect("non-empty ready list");
+                items.push(Item::Glyph {
+                    mask: crate::render::glyph::GlyphMaskRef::Ready(g.mask),
+                    x: g.x,
+                    y: g.y,
+                    paint: paint.clone(),
+                    clip: clip.clone(),
+                });
+            } else {
+                let bbox = DrawBox {
+                    x0: bounds.0.clamp(0, surf_w) as u16,
+                    y0: bounds.1.clamp(0, surf_h) as u16,
+                    x1: bounds.2.clamp(0, surf_w) as u16,
+                    y1: bounds.3.clamp(0, surf_h) as u16,
+                };
+                if bbox.x0 < bbox.x1 && bbox.y0 < bbox.y1 {
+                    let glyphs: Arc<[PlacedGlyph]> = std::mem::take(ready).into();
+                    items.push(Item::GlyphRun {
+                        glyphs,
+                        bbox,
+                        paint: paint.clone(),
+                        clip: clip.clone(),
+                    });
+                } else {
+                    ready.clear();
+                }
+            }
+            *bounds = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
+        };
         for glyph in run.glyphs.iter() {
             if glyph.transform.is_some() {
                 return Err(RenderError::Unsupported("glyph-transform"));
             }
             let o = self.transform * Point::new(f64::from(glyph.x), f64::from(glyph.y));
-            let (ix, iy) = (o.x.floor(), o.y.floor());
-            let (fx, fy) = (o.x - ix, o.y - iy);
-            let subpixel = (fx as f32, fy as f32);
-            let key = crate::render::glyph::glyph_key(run, glyph.id, subpixel, self.transform);
+            let ((ix, iy), subpixel) = crate::render::glyph::quantize_position(o.x, o.y);
+            let key = base_key.at(glyph.id, subpixel);
+            let x = ix as i32;
+            let y = iy as i32;
+            if let Some(mask) = self.glyph_cache.get(&key) {
+                if mask.w == 0 || mask.h == 0 {
+                    continue;
+                }
+                let mx0 = i64::from(x) + i64::from(mask.left);
+                let my0 = i64::from(y) + i64::from(mask.top);
+                let mx1 = mx0 + i64::from(mask.w);
+                let my1 = my0 + i64::from(mask.h);
+                if mx1 <= 0 || my1 <= 0 || mx0 >= surf_w || my0 >= surf_h {
+                    continue;
+                }
+                if ready.is_empty() && run.glyphs.len() > 1 {
+                    ready.reserve(run.glyphs.len());
+                }
+                bounds.0 = bounds.0.min(mx0);
+                bounds.1 = bounds.1.min(my0);
+                bounds.2 = bounds.2.max(mx1);
+                bounds.3 = bounds.3.max(my1);
+                ready.push(PlacedGlyph { mask, x, y });
+                continue;
+            }
+            flush_ready(self.items, &mut ready, &mut bounds, &paint, &self.clip);
             let slot: crate::render::glyph::GlyphSlot =
                 std::sync::Arc::new(std::sync::OnceLock::new());
             self.glyphs.push(GlyphReq {
@@ -3646,19 +6184,21 @@ impl<'a, 'b> Lowering<'a, 'b> {
                 font: run.font.raw(),
                 glyph_id: glyph.id,
                 size: run.size,
+                effective_size,
                 subpixel,
                 matrix,
                 coords: coords.clone(),
                 slot: slot.clone(),
             });
             self.items.push(Item::Glyph {
-                slot,
-                x: ix as i32,
-                y: iy as i32,
+                mask: crate::render::glyph::GlyphMaskRef::Pending(slot),
+                x,
+                y,
                 paint: paint.clone(),
                 clip: self.clip.clone(),
             });
         }
+        flush_ready(self.items, &mut ready, &mut bounds, &paint, &self.clip);
         Ok(())
     }
 }
@@ -3673,6 +6213,7 @@ pub fn silhouette_bytes(content: &ContentData) -> u64 {
                 return 0;
             };
             data.output
+                .as_slice()
                 .iter()
                 .filter_map(|item| {
                     let Item::Silhouette { mask, .. } = item else {
@@ -3703,7 +6244,7 @@ mod tests {
         path.move_to((6.0, 50.0));
         path.line_to((30.0, 10.0));
         path.line_to((34.0, 58.0));
-        path.line_to((58.0, 12.0));
+        path.quad_to((46.0, 35.0), (58.0, 12.0));
         path.apply_affine(Affine::translate(at));
         Op::Stroke {
             local: Affine::IDENTITY,
@@ -3742,6 +6283,7 @@ mod tests {
     ) -> (EdgeTiles, super::super::tiles::Fixed, super::DrawBox) {
         let (mut items, mut scratch) = (Vec::new(), AnchorScratch::default());
         let (mut fonts, bitmap_fonts) = (FxHashMap::default(), FxHashMap::default());
+        let glyph_cache = crate::render::glyph::GlyphCache::default();
         let (mut bitmaps, mut geometry) = (BitmapCache::new(0), GeometryCache::default());
         let mut edge_scratch = crate::render::tiles::EdgeScratch::default();
         let pool = rayon::ThreadPoolBuilder::new()
@@ -3754,6 +6296,7 @@ mod tests {
             None,
             FrameId::new(0),
             &mut fonts,
+            &glyph_cache,
             &bitmap_fonts,
             (&mut bitmaps, &mut geometry, &mut edge_scratch),
             cherenkov_simd::detect(),
@@ -3890,6 +6433,7 @@ mod tests {
         let lower = |centre: (f64, f64)| {
             let (mut items, mut scratch) = (Vec::new(), AnchorScratch::default());
             let (mut fonts, bitmap_fonts) = (FxHashMap::default(), FxHashMap::default());
+            let glyph_cache = crate::render::glyph::GlyphCache::default();
             let (mut bitmaps, mut geometry) = (BitmapCache::new(0), GeometryCache::default());
             let mut edge_scratch = crate::render::tiles::EdgeScratch::default();
             let pool = rayon::ThreadPoolBuilder::new()
@@ -3902,6 +6446,7 @@ mod tests {
                 None,
                 FrameId::new(0),
                 &mut fonts,
+                &glyph_cache,
                 &bitmap_fonts,
                 (&mut bitmaps, &mut geometry, &mut edge_scratch),
                 cherenkov_simd::detect(),
@@ -3942,6 +6487,7 @@ mod tests {
         let run_with = |threads: usize| -> Vec<Vec<[u64; 5]>> {
             let (mut items, mut scratch) = (Vec::new(), AnchorScratch::default());
             let (mut fonts, bitmap_fonts) = (FxHashMap::default(), FxHashMap::default());
+            let glyph_cache = crate::render::glyph::GlyphCache::default();
             let (mut bitmaps, mut geometry) = (BitmapCache::new(0), GeometryCache::default());
             let mut edge_scratch = crate::render::tiles::EdgeScratch::default();
             let pool = rayon::ThreadPoolBuilder::new()
@@ -3956,6 +6502,7 @@ mod tests {
                 None,
                 FrameId::new(0),
                 &mut fonts,
+                &glyph_cache,
                 &bitmap_fonts,
                 (&mut bitmaps, &mut geometry, &mut edge_scratch),
                 cherenkov_simd::detect(),

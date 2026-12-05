@@ -30,7 +30,12 @@ pub enum Overlap {
 pub trait Source: Copy {
     fn check_len(self, len: usize);
     fn at(self, i: usize) -> f32;
-    fn full(self) -> bool;
+    fn full(self) -> bool {
+        false
+    }
+    fn uniform(self) -> Option<f32> {
+        None
+    }
     fn slice(self, range: Range<usize>) -> Self;
 }
 
@@ -40,9 +45,6 @@ impl Source for &[f32] {
     }
     fn at(self, i: usize) -> f32 {
         self[i]
-    }
-    fn full(self) -> bool {
-        false
     }
     fn slice(self, range: Range<usize>) -> Self {
         &self[range]
@@ -55,9 +57,6 @@ impl Source for &[u8] {
     }
     fn at(self, i: usize) -> f32 {
         f32::from(self[i]) * (1.0 / 255.0)
-    }
-    fn full(self) -> bool {
-        false
     }
     fn slice(self, range: Range<usize>) -> Self {
         &self[range]
@@ -79,6 +78,9 @@ impl Source for Uniform {
     fn full(self) -> bool {
         self.0 == 1.0
     }
+    fn uniform(self) -> Option<f32> {
+        Some(self.0)
+    }
     fn slice(self, _: Range<usize>) -> Self {
         self
     }
@@ -99,9 +101,6 @@ impl Source for Samples<'_> {
     }
     fn at(self, i: usize) -> f32 {
         self.0[i].partial
-    }
-    fn full(self) -> bool {
-        false
     }
     fn slice(self, range: Range<usize>) -> Self {
         Self(&self.0[range])
@@ -144,21 +143,48 @@ struct RowCells {
 }
 
 impl RowCells {
+    #[inline]
     fn resize(&mut self, width: usize) {
         self.width = width;
-        self.cells
-            .resize((width + 1).max(self.cells.len()), Cell::default());
-        self.touched
-            .resize((width + 1).div_ceil(64).max(self.touched.len()), 0);
+        if self.cells.len() <= width {
+            self.cells.resize(width + 1, Cell::default());
+        }
+        let words = (width + 1).div_ceil(64);
+        if self.touched.len() < words {
+            self.touched.resize(words, 0);
+        }
         self.changed = false;
     }
 
-    #[inline]
+    #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "hot single-cell deposit called for every boundary row"
+    )]
     fn touch(&mut self, x: usize) -> &mut Cell {
-        let word = x / 64;
-        let bit = 1u64 << (x % 64);
-        self.touched[word] |= bit;
+        self.touched[x >> 6] |= 1u64 << (x & 63);
         &mut self.cells[x]
+    }
+
+    /// Marks adjacent columns `x` and `x + 1` in one bitset update when both
+    /// live in the same 64-bit word (98.4% of single-pixel trapezoids).
+    #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "fuses paired bitset updates in the hottest boundary path"
+    )]
+    fn touch_pair(&mut self, x: usize, partial_delta: f32, cover_delta: i32) {
+        let word = x >> 6;
+        let shift = x & 63;
+        if shift < 63 {
+            self.touched[word] |= 3u64 << shift;
+        } else {
+            self.touched[word] |= 1u64 << 63;
+            self.touched[word + 1] |= 1u64;
+        }
+        let cells = &mut *self.cells;
+        cells[x].partial += partial_delta;
+        cells[x + 1].cover += cover_delta;
     }
 
     /// A vertical integer line has no slope or clipped ramp to integrate.
@@ -166,7 +192,6 @@ impl RowCells {
         clippy::cast_sign_loss,
         clippy::cast_possible_wrap,
         clippy::cast_precision_loss,
-        clippy::suboptimal_flops,
         clippy::inline_always,
         reason = "surface-clamped column; power-of-two scaling is exact and must stay inlined across prepare/prepare_boundaries"
     )]
@@ -179,27 +204,61 @@ impl RowCells {
         if fraction == 0 {
             self.touch(column).cover += height;
         } else {
-            self.touch(column).partial +=
-                (i64::from(height) * (ONE - fraction)) as f32 * (1.0 / 4_294_967_296.0);
-            self.touch(column + 1).cover += height;
+            self.touch_pair(
+                column,
+                (i64::from(height) * (ONE - fraction)) as f32 * (1.0 / 4_294_967_296.0),
+                height,
+            );
         }
     }
 
     /// Integral of the area to the right of a boundary. Only crossed
+    #[expect(
+        clippy::inline_always,
+        reason = "hot range bitset update for multi-column ramps"
+    )]
+    #[inline(always)]
+    fn mark_range(&mut self, lo: usize, hi: usize) {
+        if lo >= hi {
+            return;
+        }
+        let w0 = lo >> 6;
+        let w1 = (hi - 1) >> 6;
+        let m0 = !0u64 << (lo & 63);
+        let m1 = !0u64 >> (63 - ((hi - 1) & 63));
+        if w0 == w1 {
+            self.touched[w0] |= m0 & m1;
+        } else {
+            self.touched[w0] |= m0;
+            for w in (w0 + 1)..w1 {
+                self.touched[w] = !0u64;
+            }
+            self.touched[w1] |= m1;
+        }
+    }
+
     /// columns receive fractions; every column beyond it receives exact
     /// integer height through one carry event.
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_precision_loss,
         clippy::suboptimal_flops,
-        reason = "columns are clamped to the surface; area is rounded once to f32"
+        reason = "columns are clamped to the surface; area is rounded once to f32 and avoids libm fma on baseline x86_64"
     )]
     #[expect(
         clippy::inline_always,
         reason = "keep the single-pixel path in the decoder; the multi-column integral stays out of line"
     )]
     #[inline(always)]
-    fn boundary(&mut self, sign: i32, height: i32, xt: f64, xb: f64) {
+    fn boundary(
+        &mut self,
+        sign: i32,
+        height: i32,
+        xt: f64,
+        xb: f64,
+        slope: f64,
+        signed_inv_slope: &mut f64,
+    ) {
         let (left, right) = (xt.min(xb), xt.max(xb));
         let signed_height = sign * height;
         if right <= 0.0 {
@@ -210,19 +269,40 @@ impl RowCells {
             self.touch(self.width).cover += signed_height;
             return;
         }
-        // Most retained intervals fit a single pixel. Their trapezoid
-        // needs neither the general ramp nor an upper-column conversion.
+        // Most retained intervals fit a single pixel. Their trapezoid needs
+        // no division or upper-column conversion.
         // SAFETY: max(left, 0) is finite and in [0, width*65536); the
         // surface width fits u16, so it fits usize on supported targets.
         let start = unsafe { left.max(0.0).to_int_unchecked::<usize>() } >> 16;
         if left >= 0.0 && right <= (start + 1) as f64 * 65536.0 {
             let twice_area =
                 f64::from(signed_height) * (2.0 * (start as f64 + 1.0) * 65536.0 - xt - xb);
-            self.touch(start).partial += twice_area as f32 * (1.0 / 8_589_934_592.0);
-            self.touch(start + 1).cover += signed_height;
+            self.touch_pair(
+                start,
+                twice_area as f32 * (1.0 / 8_589_934_592.0),
+                signed_height,
+            );
             return;
         }
-        self.ramp(signed_height, left, right, start);
+        // Compute `sign / (65536 * |slope|)` lazily once per multi-column edge.
+        let scale = if *signed_inv_slope == 0.0 {
+            let s = f64::from(sign) / (65536.0 * slope.abs());
+            *signed_inv_slope = s;
+            s
+        } else {
+            *signed_inv_slope
+        };
+        if left >= 0.0 && right <= (start + 2) as f64 * 65536.0 && start + 1 < self.width {
+            let triangle = scale * (0.5 / 65536.0);
+            let wl = (start + 1) as f64 * 65536.0 - left;
+            let wr = right - (start + 1) as f64 * 65536.0;
+            self.touch(start).partial += (wl * wl * triangle) as f32;
+            self.touch(start + 1).partial +=
+                (f64::from(signed_height) * (1.0 / 65536.0) - wr * wr * triangle) as f32;
+            self.touch(start + 2).cover += signed_height;
+            return;
+        }
+        self.ramp(signed_height, left, right, start, scale);
     }
 
     /// Only the two end columns need triangles. Interior samples form
@@ -235,96 +315,194 @@ impl RowCells {
         reason = "columns are surface-clamped; power-of-two scaling is exact"
     )]
     #[inline(never)]
-    fn ramp(&mut self, signed_height: i32, left: f64, right: f64, start: usize) {
-        let end_px = (right / 65536.0).min(self.width as f64);
+    fn ramp(
+        &mut self,
+        signed_height: i32,
+        left: f64,
+        right: f64,
+        start: usize,
+        signed_inv_slope: f64,
+    ) {
+        let end_px = (right * (1.0 / 65536.0)).min(self.width as f64);
         let end = end_px as usize + usize::from(end_px > (end_px as usize) as f64);
-        let scale = f64::from(signed_height) / (65536.0 * (right - left));
+        let scale = signed_inv_slope;
         let triangle = scale * (0.5 / 65536.0);
+        self.mark_range(start, end + 1);
+        let cells = &mut *self.cells;
         let mut first = start;
         if left >= 0.0 {
             let width = (start + 1) as f64 * 65536.0 - left;
-            self.touch(start).partial += (width * width * triangle) as f32;
+            cells[start].partial += (width * width * triangle) as f32;
             first += 1;
         }
         let mut last = end;
         if right < end as f64 * 65536.0 {
             last -= 1;
             let width = right - last as f64 * 65536.0;
-            self.touch(last).partial +=
-                (f64::from(signed_height) / 65536.0 - width * width * triangle) as f32;
+            cells[last].partial +=
+                (f64::from(signed_height) * (1.0 / 65536.0) - width * width * triangle) as f32;
         }
-        let mut area = ((first as f64 + 0.5) * 65536.0 - left) * scale;
-        let step = 65536.0 * scale;
-        for x in first..last {
-            self.touch(x).partial += area as f32;
-            area += step;
-        }
-        self.touch(end).cover += signed_height;
-    }
-
-    fn next(&mut self, word: &mut usize) -> Option<usize> {
-        while *word < (self.width + 1).div_ceil(64) {
-            let bits = self.touched[*word];
-            if bits != 0 {
-                let bit = bits.trailing_zeros() as usize;
-                self.touched[*word] = bits & (bits - 1);
-                return Some(*word * 64 + bit);
+        if first < last {
+            let mut area = ((first as f64 + 0.5) * 65536.0 - left) * scale;
+            let step = 65536.0 * scale;
+            for cell in &mut cells[first..last] {
+                cell.partial += area as f32;
+                area += step;
             }
-            *word += 1;
         }
-        None
+        cells[end].cover += signed_height;
     }
 
     #[expect(
         clippy::cast_precision_loss,
-        reason = "integer cover is at most a row height after winding resolution"
+        clippy::inline_always,
+        clippy::suboptimal_flops,
+        reason = "integer cover is at most a row height; power-of-two scaling avoids libm fmaf on baseline x86_64"
     )]
+    #[inline(always)]
     fn read(&mut self, mut emit: impl FnMut(Range<usize>, Run<'_>)) {
+        let words = (self.width + 1).div_ceil(64).min(self.touched.len());
+        if words == 0 {
+            return;
+        }
+        let touched = &mut *self.touched;
+        let cells = &mut *self.cells;
+        let mut word = 0usize;
+        let mut bits = touched[0];
+        touched[0] = 0;
+        let mut next_bit = |word: &mut usize, bits: &mut u64| -> Option<usize> {
+            while *bits == 0 {
+                *word += 1;
+                if *word >= words {
+                    return None;
+                }
+                *bits = touched[*word];
+                touched[*word] = 0;
+            }
+            let bit = bits.trailing_zeros() as usize;
+            *bits &= *bits - 1;
+            Some((*word << 6) + bit)
+        };
+
         let fold = |v: f32| v.abs().min(1.0);
-        let mut word = 0;
-        let mut next = self.next(&mut word);
+        let mut next = next_bit(&mut word, &mut bits);
         let mut cover = 0i32;
         let mut previous = 0;
+        let width = self.width;
         while let Some(start) = next {
-            let constant = fold(cover as f32 / 65536.0);
-            if previous < start && constant > 0.0 {
-                emit(
-                    previous..start.min(self.width),
-                    Run::Uniform(Uniform(constant)),
-                );
+            if cover != 0 && previous < start {
+                let constant = fold(cover as f32 * (1.0 / 65536.0));
+                if constant > 0.0 {
+                    emit(previous..start.min(width), Run::Uniform(Uniform(constant)));
+                }
             }
             let mut end = start;
             loop {
-                cover += self.cells[end].cover;
-                self.cells[end].cover = 0;
-                self.cells[end].partial = fold(cover as f32 / 65536.0 + self.cells[end].partial);
+                let cell = &mut cells[end];
+                cover += cell.cover;
+                cell.cover = 0;
+                cell.partial = fold((cover as f32) * (1.0 / 65536.0) + cell.partial);
                 end += 1;
-                next = self.next(&mut word);
+                next = next_bit(&mut word, &mut bits);
                 if next != Some(end) {
                     break;
                 }
             }
+            let limit = end.min(width);
             let mut x = start;
-            while x < end.min(self.width) {
-                while x < end.min(self.width) && self.cells[x].partial <= 0.0 {
+            while x < limit {
+                while x < limit && cells[x].partial <= 0.0 {
                     x += 1;
                 }
                 let first = x;
-                while x < end.min(self.width) && self.cells[x].partial > 0.0 {
+                while x < limit && cells[x].partial > 0.0 {
                     x += 1;
                 }
                 if first < x {
-                    emit(first..x, Run::Samples(Samples(&self.cells[first..x])));
+                    emit(first..x, Run::Samples(Samples(&cells[first..x])));
                 }
             }
-            for cell in &mut self.cells[start..end] {
+            for cell in &mut cells[start..end] {
                 cell.partial = 0.0;
             }
             previous = end;
         }
-        let constant = fold(cover as f32 / 65536.0);
-        if previous < self.width && constant > 0.0 {
-            emit(previous..self.width, Run::Uniform(Uniform(constant)));
+        if cover != 0 && previous < width {
+            let constant = fold(cover as f32 * (1.0 / 65536.0));
+            if constant > 0.0 {
+                emit(previous..width, Run::Uniform(Uniform(constant)));
+            }
+        }
+    }
+
+    /// Single-pass fused consumer for a non-repeated row: folds, clears, and
+    /// emits uniform runs and individual positive AA pixels directly from
+    /// registers without intermediate writes or re-scans of `cells`.
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::inline_always,
+        clippy::suboptimal_flops,
+        reason = "integer cover is at most a row height; power-of-two scaling avoids libm fmaf on baseline x86_64"
+    )]
+    #[inline(always)]
+    fn read_single<C: ?Sized>(
+        &mut self,
+        ctx: &mut C,
+        mut emit_uniform: impl FnMut(&mut C, Range<usize>, f32),
+        mut emit_pixel: impl FnMut(&mut C, usize, f32),
+    ) {
+        let words = (self.width + 1).div_ceil(64).min(self.touched.len());
+        if words == 0 {
+            return;
+        }
+        let touched = &mut *self.touched;
+        let cells = &mut *self.cells;
+        let mut word = 0usize;
+        let mut bits = touched[0];
+        touched[0] = 0;
+        let width = self.width;
+        let mut cover = 0i32;
+        let mut previous = 0usize;
+
+        loop {
+            while bits == 0 {
+                word += 1;
+                if word >= words {
+                    if cover != 0 && previous < width {
+                        let constant = (cover as f32 * (1.0 / 65536.0)).abs().min(1.0);
+                        if constant > 0.0 {
+                            emit_uniform(ctx, previous..width, constant);
+                        }
+                    }
+                    return;
+                }
+                bits = touched[word];
+                touched[word] = 0;
+            }
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let x = (word << 6) + bit;
+            if cover != 0 && previous < x {
+                let constant = (cover as f32 * (1.0 / 65536.0)).abs().min(1.0);
+                if constant > 0.0 {
+                    let end = x.min(width);
+                    if previous < end {
+                        emit_uniform(ctx, previous..end, constant);
+                    }
+                }
+            }
+            let cell = &mut cells[x];
+            cover += cell.cover;
+            let partial = cell.partial;
+            cell.cover = 0;
+            cell.partial = 0.0;
+            if x < width {
+                let cov = ((cover as f32) * (1.0 / 65536.0) + partial).abs().min(1.0);
+                if cov > 0.0 {
+                    emit_pixel(ctx, x, cov);
+                }
+            }
+            previous = x + 1;
         }
     }
 }
@@ -345,6 +523,7 @@ pub struct Compiler {
     width: usize,
     height: usize,
     edges: usize,
+    initialized_rows: usize,
     cells: Table<RowCells>,
     #[cfg(not(feature = "bounded-bins"))]
     verticals: Table<Vertical>,
@@ -395,6 +574,7 @@ impl Compiler {
         self.width = self.width.max(width);
         self.height = self.height.max(height);
         self.edges = self.edges.max(edges);
+        self.initialized_rows = 0;
         let row = self.width + 1;
         let words = |count: usize, size: usize| (count * size).div_ceil(8);
         let len = words(self.edges, size_of::<Vertical>())
@@ -457,6 +637,7 @@ impl Compiler {
         clippy::cast_sign_loss,
         clippy::suboptimal_flops,
         clippy::inline_always,
+        clippy::too_many_lines,
         reason = "surface dimensions fit u16; inlines cleanly into prepare/prepare_boundaries with zero dispatch overhead"
     )]
     #[inline(always)]
@@ -471,8 +652,16 @@ impl Compiler {
         self.reserve(width, vertical_capacity, rows.len());
         #[cfg(not(feature = "bounded-bins"))]
         self.verticals.clear();
+        if self.initialized_rows < rows.len() {
+            let cap_width = self.width;
+            for cells in &mut self.cells[self.initialized_rows..rows.len()] {
+                cells.resize(cap_width);
+            }
+            self.initialized_rows = rows.len();
+        }
         for cells in &mut self.cells[..rows.len()] {
-            cells.resize(width);
+            cells.width = width;
+            cells.changed = false;
         }
         let [ox, oy] = offset.units();
         let top = rows.start as i64 * ONE;
@@ -482,7 +671,7 @@ impl Compiler {
             let yb = (edge.bottom + oy).min(bottom);
             let dir = edge.sign();
             let x = edge.x + ox as f64;
-            let mut row = ((ya - top) / ONE) as usize;
+            let mut row = ((ya - top) >> 16) as usize;
             let mut a = ya;
             if edge.slope == 0.0 {
                 if x >= width as f64 * 65536.0 {
@@ -496,18 +685,33 @@ impl Compiler {
                     sign: dir,
                 });
                 for y in [ya, ya + ONE - 1, yb, yb + ONE - 1] {
-                    let row = ((y - top) / ONE) as usize;
+                    let row = ((y - top) >> 16) as usize;
                     if row < rows.len() {
                         self.cells[row].changed = true;
                     }
                 }
             } else {
                 let mut xt = (ya - oy - edge.top()) as f64 * edge.slope + x;
+                let dx_row = 65536.0 * edge.slope;
+                let mut signed_inv_slope = 0.0_f64;
                 while a < yb {
-                    let b = (top + (row + 1) as i64 * ONE).min(yb);
-                    let xb = (b - a) as f64 * edge.slope + xt;
+                    let row_end = top + (row + 1) as i64 * ONE;
+                    let b = row_end.min(yb);
+                    let dy = b - a;
+                    let xb = if dy == ONE {
+                        xt + dx_row
+                    } else {
+                        dy as f64 * edge.slope + xt
+                    };
                     self.cells[row].changed = true;
-                    self.cells[row].boundary(dir, (b - a) as i32, xt, xb);
+                    self.cells[row].boundary(
+                        dir,
+                        dy as i32,
+                        xt,
+                        xb,
+                        edge.slope,
+                        &mut signed_inv_slope,
+                    );
                     row += 1;
                     a = b;
                     xt = xb;
@@ -525,7 +729,7 @@ impl Compiler {
             }
         }
         let mut deposit = |edge: &Vertical| {
-            let mut row = ((edge.top - top) / ONE) as usize;
+            let mut row = ((edge.top - top) >> 16) as usize;
             let mut a = edge.top;
             while a < edge.bottom {
                 let b = (top + (row + 1) as i64 * ONE).min(edge.bottom);
@@ -551,15 +755,64 @@ impl Compiler {
         });
     }
 
+    #[expect(
+        clippy::inline_always,
+        reason = "allows callers inside simd.vectorize to keep dispatched target features"
+    )]
+    #[inline(always)]
     pub fn rows(&mut self, height: usize, mut emit: impl FnMut(usize, Range<usize>, Run<'_>)) {
         let mut row = 0;
         while row < height {
             let next = self.cells[row].next;
-            self.cells[row].read(|range, run| {
-                for y in row..next {
-                    emit(y, range.clone(), run);
-                }
-            });
+            self.cells[row].read(
+                #[inline(always)]
+                |range, run| {
+                    for y in row..next {
+                        emit(y, range.clone(), run);
+                    }
+                },
+            );
+            row = next;
+        }
+    }
+
+    /// Fused solid-paint row consumer: single-row spans stream directly out of
+    /// `RowCells::read_single` without intermediate writes, while multi-row
+    /// vertical-only repeats reuse the evaluated row across `row..next`.
+    #[expect(
+        clippy::inline_always,
+        reason = "allows callers inside simd.vectorize to keep dispatched target features"
+    )]
+    #[inline(always)]
+    pub fn rows_fused<C: ?Sized>(
+        &mut self,
+        height: usize,
+        ctx: &mut C,
+        mut emit_uniform: impl FnMut(&mut C, usize, Range<usize>, f32),
+        mut emit_pixel: impl FnMut(&mut C, usize, usize, f32),
+        mut emit_run: impl FnMut(&mut C, usize, Range<usize>, Run<'_>),
+    ) {
+        let mut row = 0;
+        while row < height {
+            let next = self.cells[row].next;
+            if next == row + 1 {
+                self.cells[row].read_single(
+                    ctx,
+                    #[inline(always)]
+                    |ctx, range, constant| emit_uniform(ctx, row, range, constant),
+                    #[inline(always)]
+                    |ctx, x, cov| emit_pixel(ctx, row, x, cov),
+                );
+            } else {
+                self.cells[row].read(
+                    #[inline(always)]
+                    |range, run| {
+                        for y in row..next {
+                            emit_run(ctx, y, range.clone(), run);
+                        }
+                    },
+                );
+            }
             row = next;
         }
     }
@@ -583,17 +836,23 @@ pub mod testing {
             let cells = &mut compiler.cells[0];
             cells.resize(width);
             for x in (0..width).step_by(64) {
+                let mut inv = 0.0;
                 cells.boundary(
                     1,
                     65536,
                     (x as f64 + 0.25) * 65536.0,
                     (x as f64 + 0.75) * 65536.0,
+                    0.5,
+                    &mut inv,
                 );
+                let mut inv0 = 0.0;
                 cells.boundary(
                     -1,
                     65536,
                     ((x + 48).min(width) as f64) * 65536.0,
                     ((x + 48).min(width) as f64) * 65536.0,
+                    0.0,
+                    &mut inv0,
                 );
             }
             Self(compiler)
