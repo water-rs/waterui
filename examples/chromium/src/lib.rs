@@ -403,9 +403,11 @@ pub fn demo() -> impl View {
 #[must_use]
 pub fn app(mut env: Environment) -> App<impl Windows> {
     let runtime = CefRuntime::packaged();
-    env.insert(runtime.chromium_controller());
+    let controller = runtime.chromium_controller();
     env.insert(runtime);
-    App::new(env).window(Window::new("", demo))
+    App::new(env)
+        .state(&controller)
+        .window(Window::new("", demo))
 }
 
 #[cfg(test)]

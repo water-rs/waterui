@@ -441,10 +441,16 @@ mod platform {
             let leaf = ctx.realize(body);
             let bar = BarState::new(view.bar_mut(), &ctx);
             let host = HostView::new(self.mtm, KitRect::ZERO);
+            // Resolve each page against the same §7.1 safe-area rule the
+            // macOS stack (`make_entry` below) and window root apply:
+            // safe-area managers (`FixedContainer`, scroll surfaces) receive
+            // `bounds` and lay out against `safe_rect` internally, while
+            // non-managers (`MaterialBackground`, plain leaves) sit clear of
+            // the navigation bar and home indicator.
             host.set_layout_handler(|host| {
-                let rect = view::bounds(host);
+                let context = crate::native_layout::LayoutContext::of(host);
                 for subview in view::subviews(host) {
-                    view::set_frame(&subview, rect);
+                    view::set_frame(&subview, context.content_frame(&subview));
                 }
             });
             let controller = NavContentController::new(self.mtm, &host);

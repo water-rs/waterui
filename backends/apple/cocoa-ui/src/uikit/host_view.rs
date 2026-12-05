@@ -1281,6 +1281,12 @@ impl HostView {
                 if subview.isHidden() || subview.accessibilityElementsHidden(mtm) {
                     continue;
                 }
+                // `UILabel` returns `isAccessibilityElement == false` before layout / outside a
+                // window (`resolve::render`), so collect `Label` directly like AppKit does.
+                if subview.downcast_ref::<super::Label>().is_some() {
+                    out.push(subview);
+                    continue;
+                }
                 if subview.isAccessibilityElement(mtm) {
                     out.push(subview);
                 } else {

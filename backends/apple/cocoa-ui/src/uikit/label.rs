@@ -124,6 +124,21 @@ define_class!(
         }
 
         // SAFETY: see the module safety note.
+        #[unsafe(method_id(accessibilityLabel))]
+        fn accessibility_label_override(&self) -> Option<Retained<NSString>> {
+            guarded("Label accessibilityLabel", || {
+                // SAFETY: see the module safety note.
+                let inherited: Option<Retained<NSString>> =
+                    unsafe { msg_send![super(self), accessibilityLabel] };
+                let raw = inherited
+                    .filter(|label| !label.is_empty())
+                    .or_else(|| self.source_text().map(|text| text.string()))?;
+                let stripped = crate::text::strip_bidi_controls(&raw.to_string());
+                (!stripped.is_empty()).then(|| NSString::from_str(&stripped))
+            })
+        }
+
+        // SAFETY: see the module safety note.
         #[unsafe(method_id(accessibilityValue))]
         fn accessibility_value(&self) -> Option<Retained<NSString>> {
             guarded("Label accessibilityValue", || {

@@ -234,6 +234,7 @@ impl TestMachine {
             .expect("the cargo that built this test lives in a toolchain bin directory")
             .to_path_buf();
         self.host_on_path([self.bin(), toolchain_bin], vars)
+            .without_compile_wrapper()
     }
 
     fn host_on_path<K, V>(
