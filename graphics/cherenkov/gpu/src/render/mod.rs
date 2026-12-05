@@ -107,6 +107,7 @@ enum CoveragePhase {
     Opaque = 0,
     Partial = 1,
     PartialAnalytic = 2,
+    PartialShadow = 3,
 }
 
 /// The instance-index bound a coverage-order pass may assign: `shader.wgsl`
@@ -127,9 +128,11 @@ impl CoveragePass {
             Self::Painter(_) | Self::Coverage(CoveragePhase::Partial) => {
                 wgpu::PrimitiveTopology::TriangleList
             }
-            Self::Coverage(CoveragePhase::Opaque | CoveragePhase::PartialAnalytic) => {
-                wgpu::PrimitiveTopology::TriangleStrip
-            }
+            Self::Coverage(
+                CoveragePhase::Opaque
+                | CoveragePhase::PartialAnalytic
+                | CoveragePhase::PartialShadow,
+            ) => wgpu::PrimitiveTopology::TriangleStrip,
         }
     }
 
@@ -139,16 +142,18 @@ impl CoveragePass {
             Self::Painter(_) => 0,
             Self::Coverage(CoveragePhase::Opaque) => 1,
             Self::Coverage(CoveragePhase::Partial) => 2,
-            Self::Coverage(CoveragePhase::PartialAnalytic) => 3,
+            Self::Coverage(CoveragePhase::PartialAnalytic | CoveragePhase::PartialShadow) => 3,
         }
     }
 
     const fn blend(self) -> Option<wgpu::BlendState> {
         match self {
             Self::Painter(false)
-            | Self::Coverage(CoveragePhase::Partial | CoveragePhase::PartialAnalytic) => {
-                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING)
-            }
+            | Self::Coverage(
+                CoveragePhase::Partial
+                | CoveragePhase::PartialAnalytic
+                | CoveragePhase::PartialShadow,
+            ) => Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             Self::Painter(true) | Self::Coverage(CoveragePhase::Opaque) => None,
         }
     }
@@ -354,7 +359,7 @@ fn coverage_order(pass: &lower::Pass) -> bool {
         && !pass.ranges.is_empty()
         && pass.ranges.iter().all(|range| {
             range.pipeline == PipelineKind::SrcOver
-                && range.variant == ShaderVariant::Simple
+                && matches!(range.variant, ShaderVariant::Simple | ShaderVariant::Shadow)
                 && range.source.is_none()
                 && range.image.is_none()
                 && range.mask.is_none()
@@ -1378,7 +1383,7 @@ pub struct GpuRenderer {
     /// `core_pipelines_eager()` (always, on wasm), else created at the
     /// first coverage pass (#170 B3, #49); the cell module's pair, which
     /// GPU-routed ranges draw with, at the first such range.
-    coverage_pipelines: FormatCells<[[Option<wgpu::RenderPipeline>; 3]; 2]>,
+    coverage_pipelines: FormatCells<[[Option<wgpu::RenderPipeline>; 4]; 2]>,
     /// The pipeline layout every core and backdrop pipeline shares.
     pipeline_layout: wgpu::PipelineLayout,
     #[cfg(target_vendor = "apple")]
@@ -2967,7 +2972,7 @@ fn core_pipeline<'m>(
 /// `format` — the same cell policy as `core_pipeline`: an empty cell is
 /// created at the first coverage pass that needs it (#170 B3, #49).
 fn coverage_pipeline<'m>(
-    pipelines: &'m mut FormatCells<[[Option<wgpu::RenderPipeline>; 3]; 2]>,
+    pipelines: &'m mut FormatCells<[[Option<wgpu::RenderPipeline>; 4]; 2]>,
     factory: &PipelineFactory<'_>,
     format: wgpu::TextureFormat,
     phase: CoveragePhase,
@@ -2975,15 +2980,14 @@ fn coverage_pipeline<'m>(
 ) -> Result<&'m wgpu::RenderPipeline, RenderError> {
     let cell = &mut pipelines[format_slot(format)][usize::from(gpu)][phase as usize];
     if cell.is_none() {
-        *cell = Some(factory.create(
-            format,
-            CoveragePass::Coverage(phase),
-            if gpu {
-                ShaderVariant::Cell
-            } else {
-                ShaderVariant::Simple
-            },
-        )?);
+        let variant = if gpu {
+            ShaderVariant::Cell
+        } else if matches!(phase, CoveragePhase::PartialShadow) {
+            ShaderVariant::Shadow
+        } else {
+            ShaderVariant::Simple
+        };
+        *cell = Some(factory.create(format, CoveragePass::Coverage(phase), variant)?);
     }
     Ok(cell.as_ref().expect("coverage pipeline ready"))
 }
@@ -3213,7 +3217,7 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
             std::array::from_fn(|_| std::array::from_fn(|_| None::<wgpu::RenderPipeline>))
         });
         let mut coverage_pipelines =
-            FormatCells::<[[Option<wgpu::RenderPipeline>; 3]; 2]>::default();
+            FormatCells::<[[Option<wgpu::RenderPipeline>; 4]; 2]>::default();
         // The closed core set, deduplicated by format slot: when the
         // working and scratch formats coincide every cell lands in one
         // slot and the later iteration's `is_none` skips its duplicates
@@ -3706,9 +3710,9 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
         .await?,
     )
     .map(Some);
-    let mut coverage_pipelines = FormatCells::<[[Option<wgpu::RenderPipeline>; 3]; 2]>::default();
+    let mut coverage_pipelines = FormatCells::<[[Option<wgpu::RenderPipeline>; 4]; 2]>::default();
     let [opaque_pipe, partial_pipe] = simple_coverage;
-    coverage_pipelines[format_slot(WORKING_FORMAT)][0] = [opaque_pipe, partial_pipe, None];
+    coverage_pipelines[format_slot(WORKING_FORMAT)][0] = [opaque_pipe, partial_pipe, None, None];
     fire_probe(
         &config,
         CreationPhase::CorePipelines,
@@ -11188,7 +11192,9 @@ impl GpuRenderer {
             let target_view = view.clone();
             #[cfg(all(unix, not(target_vendor = "apple")))]
             let target_size = (texture.width(), texture.height());
-            let partial_phase = if pass.has_analytic_path {
+            let partial_phase = if pass.ranges.iter().any(|r| r.variant == ShaderVariant::Shadow) {
+                CoveragePhase::PartialShadow
+            } else if pass.has_analytic_path {
                 CoveragePhase::PartialAnalytic
             } else {
                 CoveragePhase::Partial
@@ -11223,7 +11229,9 @@ impl GpuRenderer {
                         )
                     });
                 render_pass.set_bind_group(1, &*bind, &[]);
-                for range in &pass.ranges {
+                let mut oi = 0;
+                while oi < pass.ranges.len() {
+                    let range = &pass.ranges[oi];
                     if range.gpu.is_some() != gpu_module {
                         gpu_module = range.gpu.is_some();
                         render_pass.set_pipeline(coverage_pipeline(
@@ -11244,15 +11252,21 @@ impl GpuRenderer {
                             );
                         });
                     } else {
+                        let start = range.instances.start;
+                        let mut end = range.instances.end;
+                        while oi + 1 < pass.ranges.len()
+                            && pass.ranges[oi + 1].gpu.is_none()
+                            && pass.ranges[oi + 1].instances.start == end
+                        {
+                            oi += 1;
+                            end = pass.ranges[oi].instances.end;
+                        }
                         scissors.draw(&mut render_pass, |raster| {
-                            raster.draw(
-                                0..8,
-                                (inst_base + range.instances.start)
-                                    ..(inst_base + range.instances.end),
-                            );
+                            raster.draw(0..8, (inst_base + start)..(inst_base + end));
                         });
                     }
                     stats.draws += raster_draws;
+                    oi += 1;
                 }
                 // The polygon tiers draw vertex indices past 8, which
                 // the cell-buffer variants read as a GPU-draw join: they
@@ -11930,25 +11944,28 @@ impl GpuRenderer {
                         });
                     }
                 } else if coverage_order {
-                    if matches!(partial_phase, CoveragePhase::PartialAnalytic) {
+                    let start = range.instances.start;
+                    let mut end = range.instances.end;
+                    while ri + 1 < pass.ranges.len()
+                        && pass.ranges[ri + 1].gpu.is_none()
+                        && pass.ranges[ri + 1].instances.start == end
+                    {
+                        ri += 1;
+                        end = pass.ranges[ri].instances.end;
+                    }
+                    if matches!(
+                        partial_phase,
+                        CoveragePhase::PartialAnalytic | CoveragePhase::PartialShadow
+                    ) {
                         scissors.draw(&mut render_pass, |raster| {
-                            raster.draw(
-                                0..8,
-                                (inst_base + range.instances.start)
-                                    ..(inst_base + range.instances.end),
-                            );
+                            raster.draw(0..8, (inst_base + start)..(inst_base + end));
                         });
                     } else {
                         // Four vertex shader runs per quad, but the indices
                         // submit the painter path's exact ordered triangles —
                         // required for bit-identical rasterization.
                         scissors.draw(&mut render_pass, |raster| {
-                            raster.draw_indexed(
-                                0..6,
-                                0,
-                                (inst_base + range.instances.start)
-                                    ..(inst_base + range.instances.end),
-                            );
+                            raster.draw_indexed(0..6, 0, (inst_base + start)..(inst_base + end));
                         });
                     }
                 } else {
@@ -13496,26 +13513,29 @@ impl GpuRenderer {
         {
             return Ok(());
         }
-        let variant = variant_index(if gpu {
-            ShaderVariant::Cell
-        } else {
-            ShaderVariant::Simple
-        });
-        let module = self
-            .lazy_modules
-            .entry((variant, format_i))
-            .or_insert_with(|| {
-                self.shader_delivery.engine_programs(
-                    &self.device,
-                    variant,
-                    RENDER_FORMATS[format_i],
-                )
-            });
         for phase in [
             CoveragePhase::Opaque,
             CoveragePhase::Partial,
             CoveragePhase::PartialAnalytic,
+            CoveragePhase::PartialShadow,
         ] {
+            let phase_variant = if gpu {
+                variant_index(ShaderVariant::Cell)
+            } else if matches!(phase, CoveragePhase::PartialShadow) {
+                variant_index(ShaderVariant::Shadow)
+            } else {
+                variant_index(ShaderVariant::Simple)
+            };
+            let module = self
+                .lazy_modules
+                .entry((phase_variant, format_i))
+                .or_insert_with(|| {
+                    self.shader_delivery.engine_programs(
+                        &self.device,
+                        phase_variant,
+                        RENDER_FORMATS[format_i],
+                    )
+                });
             let mode = CoveragePass::Coverage(phase);
             self.coverage_pipelines[format_i][usize::from(gpu)][phase as usize] = Some(
                 create_pipeline(

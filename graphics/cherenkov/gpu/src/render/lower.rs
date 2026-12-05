@@ -3345,7 +3345,7 @@ impl<'a> Lowering<'a> {
                 gpu: None,
             });
             open.maybe_coverage &= open.pipeline == PipelineKind::SrcOver
-                && open.variant == ShaderVariant::Simple
+                && matches!(open.variant, ShaderVariant::Simple | ShaderVariant::Shadow)
                 && open.source.is_none()
                 && open.image.is_none()
                 && open.mask.is_none();
@@ -7389,7 +7389,15 @@ impl<'a> Lowering<'a> {
             } => {
                 let margin = sigma_eff.mul_add(3.0, 1.0) + self.margin(self.transform * *ambient);
                 let b = bounds.inflate(margin, margin);
-                let mut inst = Self::base(KIND_SHADOW, affine(self.transform * *local), self.clip);
+                let to_device = self.transform * *local;
+                if self.is_surface_pass()
+                    && Self::device_bbox_fast(to_device, b)
+                        .intersect(self.visible_rect())
+                        .is_zero_area()
+                {
+                    return Ok(None);
+                }
+                let mut inst = Self::base(KIND_SHADOW, affine(to_device), self.clip);
                 inst.bounds = [f32_f64(b.x0), f32_f64(b.y0), f32_f64(b.x1), f32_f64(b.y1)];
                 inst.shape = *shape;
                 inst.params[0] = f32_f64(*sigma_eff);
@@ -7401,10 +7409,20 @@ impl<'a> Lowering<'a> {
                 local,
                 vertices,
                 count,
+                concave_notch,
                 rule,
                 paint,
             } => {
-                return self.emit_convex(*local, vertices, *count, *rule, paint, glyphs, geometry);
+                return self.emit_convex(
+                    *local,
+                    vertices,
+                    *count,
+                    *concave_notch,
+                    *rule,
+                    paint,
+                    glyphs,
+                    geometry,
+                );
             }
             Op::Polyline {
                 local,
@@ -7504,6 +7522,7 @@ impl<'a> Lowering<'a> {
         local: Affine,
         vertices: &[Point; 8],
         count: u8,
+        concave_notch: bool,
         rule: FillRule,
         paint: &ResolvedPaint,
         glyphs: &GlyphContext<'_>,
@@ -7567,7 +7586,11 @@ impl<'a> Lowering<'a> {
             return Ok(None);
         }
         if det < 0.0 {
-            dev[..n].reverse();
+            if concave_notch {
+                dev[..n - 1].reverse();
+            } else {
+                dev[..n].reverse();
+            }
         }
         let mut inst = Self::base(KIND_CONVEX, affine(raster), self.clip);
         inst.bounds = [f32_f64(x0), f32_f64(y0), f32_f64(x1), f32_f64(y1)];
@@ -7595,9 +7618,12 @@ impl<'a> Lowering<'a> {
             clippy::float_cmp,
             reason = "exact unit-opacity test avoids libm fmaf on non-FMA targets"
         )]
-        let opaque_solid = paint_data.kind == PAINT_SOLID && inst.color[3] * inst.params[1] == 1.0;
-        let (inset_ok, outset_ok) = convex_hull_flags(&dev[..n], opaque_solid);
-        let flags: u16 = u16::from(inset_ok) | (u16::from(outset_ok) << 10);
+        let opaque_solid =
+            !concave_notch && paint_data.kind == PAINT_SOLID && inst.color[3] * inst.params[1] == 1.0;
+        let outer_n = if concave_notch { n - 1 } else { n };
+        let (inset_ok, outset_ok) = convex_hull_flags(&dev[..outer_n], opaque_solid);
+        let flags: u16 =
+            u16::from(inset_ok) | (u16::from(outset_ok) << 10) | (u16::from(concave_notch) << 13);
         inst.uv[1] = f32::from(flags);
         self.push_instance(&inst);
         Ok(None)
@@ -9546,7 +9572,7 @@ impl<'a> Lowering<'a> {
             gpu: Some(pending),
         });
         open.maybe_coverage &= open.pipeline == PipelineKind::SrcOver
-            && open.variant == ShaderVariant::Simple
+            && matches!(open.variant, ShaderVariant::Simple | ShaderVariant::Shadow)
             && open.source.is_none()
             && open.image.is_none()
             && open.mask.is_none();

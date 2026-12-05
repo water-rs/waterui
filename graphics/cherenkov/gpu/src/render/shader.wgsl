@@ -67,46 +67,52 @@ fn erf(x: f32) -> f32 {
     return sign(x) * y;
 }
 
-// Horizontal inset of a circular corner of radius `r` at distance `dy` past
-// the start of the corner (dy <= 0 means the straight part of the edge).
-fn corner_inset(r: f32, dy: f32) -> f32 {
+// Horizontal inset of a circular corner of radius `r` (squared `r2`) at
+// distance `dy` past the start of the corner (`dy <= 0` means the straight
+// part of the edge).
+fn corner_inset_r2(r: f32, r2: f32, dy: f32) -> f32 {
     if dy <= 0.0 || r <= 0.0 {
         return 0.0;
     }
     let dd = min(dy, r);
-    return r - sqrt(max(r * r - dd * dd, 0.0));
+    return r - sqrt(max(r2 - dd * dd, 0.0));
 }
 
 // Unscaled corner-band row of the shadow integrand: `(erf_r - erf_l) * exp(-dk^2)`.
 // The band-constant factor `0.5 / (sqrt(2*pi) * sigma) * hw = 0.2820947918 * k * hw`
 // is applied once after summing the Gauss–Legendre pairs.
 fn corner_row(
-    s: Shape,
-    p: vec2<f32>,
-    k: f32,
+    hx: f32,
+    yl: f32,
+    yr: f32,
     rl: f32,
     rr: f32,
+    rl2: f32,
+    rr2: f32,
+    p: vec2<f32>,
+    k: f32,
     far_left: bool,
     far_right: bool,
+    top: bool,
     y: f32,
 ) -> f32 {
-    let ay = abs(y);
+    let ay = select(y, -y, top);
     var erf_l: f32;
     var erf_r: f32;
     if far_left && far_right {
         erf_l = -1.0;
         erf_r = 1.0;
     } else if far_left {
-        let xr = s.half.x - corner_inset(rr, ay - (s.half.y - rr));
+        let xr = hx - corner_inset_r2(rr, rr2, ay - yr);
         erf_l = -1.0;
         erf_r = erf((xr - p.x) * k);
     } else if far_right {
-        let xl = -s.half.x + corner_inset(rl, ay - (s.half.y - rl));
+        let xl = -hx + corner_inset_r2(rl, rl2, ay - yl);
         erf_l = erf((xl - p.x) * k);
         erf_r = 1.0;
     } else {
-        let xl = -s.half.x + corner_inset(rl, ay - (s.half.y - rl));
-        let xr = s.half.x - corner_inset(rr, ay - (s.half.y - rr));
+        let xl = -hx + corner_inset_r2(rl, rl2, ay - yl);
+        let xr = hx - corner_inset_r2(rr, rr2, ay - yr);
         if xr <= xl {
             return 0.0;
         }
@@ -120,20 +126,26 @@ fn corner_row(
 // The symmetric pair of Gauss–Legendre nodes `mid ± hw * x` with weight `w`
 // (without the band-constant `0.2820947918 * k * hw` factor).
 fn corner_pair(
-    s: Shape,
-    p: vec2<f32>,
-    k: f32,
+    hx: f32,
+    yl: f32,
+    yr: f32,
     rl: f32,
     rr: f32,
+    rl2: f32,
+    rr2: f32,
+    p: vec2<f32>,
+    k: f32,
     far_left: bool,
     far_right: bool,
+    top: bool,
     mid: f32,
     hw: f32,
     x: f32,
     w: f32,
 ) -> f32 {
-    return (corner_row(s, p, k, rl, rr, far_left, far_right, mid - hw * x)
-        + corner_row(s, p, k, rl, rr, far_left, far_right, mid + hw * x)) * w;
+    let dx = hw * x;
+    return (corner_row(hx, yl, yr, rl, rr, rl2, rr2, p, k, far_left, far_right, top, mid - dx)
+        + corner_row(hx, yl, yr, rl, rr, rl2, rr2, p, k, far_left, far_right, top, mid + dx)) * w;
 }
 
 // Indicator of the rounded box `s` (circular corners), convolved with an
@@ -143,25 +155,42 @@ fn corner_pair(
 // sized to the band half-width in units of `sigma`.
 fn shadow(s: Shape, p: vec2<f32>, sigma: f32) -> f32 {
     let k = 1.0 / (sigma * 1.4142135624);
+    let three_sigma = 3.0 * sigma;
     // Rows within ±3σ of p that intersect the box.
-    let lo = max(p.y - 3.0 * sigma, -s.half.y);
-    let hi = min(p.y + 3.0 * sigma, s.half.y);
+    let lo_clamped = p.y - three_sigma > -s.half.y;
+    let hi_clamped = p.y + three_sigma < s.half.y;
+    let lo = select(-s.half.y, p.y - three_sigma, lo_clamped);
+    let hi = select(s.half.y, p.y + three_sigma, hi_clamped);
     if hi <= lo {
         return 0.0;
     }
     let rmax = max(max(max(s.radii.x, s.radii.y), max(s.radii.z, s.radii.w)), 0.0);
-    // Rows whose corner insets are beyond 4σ of p integrate like straight rows.
-    let straight = abs(p.x) <= s.half.x - rmax - 4.0 * sigma;
+    // Rows whose corner insets are beyond 4σ of p integrate like straight rows;
+    // the entire integral is separable and both corner bands are empty.
+    if abs(p.x) <= s.half.x - rmax - 4.0 * sigma {
+        let row = select(
+            0.5 * (erf((s.half.x - p.x) * k) - erf((-s.half.x - p.x) * k)),
+            1.0,
+            (s.half.x - abs(p.x)) * k >= 4.0,
+        );
+        // `erf(3 / sqrt(2)) = 0.9973002039` skips `erf()` on ±3σ-clamped bounds.
+        let erf_hi = select(erf((hi - p.y) * k), 0.9973002039, hi_clamped);
+        let erf_lo = select(erf((lo - p.y) * k), -0.9973002039, lo_clamped);
+        return clamp(row * 0.5 * (erf_hi - erf_lo), 0.0, 1.0);
+    }
     // Rows |y| < band have straight sides: the integral is separable.
-    let band = select(max(s.half.y - rmax, 0.0), s.half.y, straight);
+    let band = max(s.half.y - rmax, 0.0);
     var acc = 0.0;
     let ya = max(lo, -band);
     let yb = min(hi, band);
     if yb > ya {
         let row = 0.5 * (erf((s.half.x - p.x) * k) - erf((-s.half.x - p.x) * k));
-        acc += row * 0.5 * (erf((yb - p.y) * k) - erf((ya - p.y) * k));
+        let erf_yb = select(erf((yb - p.y) * k), 0.9973002039, hi_clamped && yb == hi);
+        let erf_ya = select(erf((ya - p.y) * k), -0.9973002039, lo_clamped && ya == lo);
+        acc += row * 0.5 * (erf_yb - erf_ya);
     }
     // Corner bands: adaptive Gauss–Legendre over the rows still inside ±3σ.
+    let hx = s.half.x;
     for (var side = 0; side < 2; side++) {
         let top = side == 0;
         let a = max(select(band, lo, top), lo);
@@ -171,24 +200,28 @@ fn shadow(s: Shape, p: vec2<f32>, sigma: f32) -> f32 {
         }
         let rl = select(s.radii.w, s.radii.x, top);
         let rr = select(s.radii.z, s.radii.y, top);
-        let valid_radii = rl + rr <= 2.0 * s.half.x;
-        let far_left = valid_radii && (-s.half.x + rl - p.x) * k <= -4.0;
-        let far_right = valid_radii && (s.half.x - rr - p.x) * k >= 4.0;
+        let yl = s.half.y - rl;
+        let yr = s.half.y - rr;
+        let rl2 = rl * rl;
+        let rr2 = rr * rr;
+        let valid_radii = rl + rr <= 2.0 * hx;
+        let far_left = valid_radii && (-hx + rl - p.x) * k <= -4.0;
+        let far_right = valid_radii && (hx - rr - p.x) * k >= 4.0;
         let mid = 0.5 * (a + b);
         let hw = 0.5 * (b - a);
         var sum = 0.0;
         if hw <= sigma {
-            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.3399810436, 0.6521451549);
-            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.8611363116, 0.3478548451);
+            sum += corner_pair(hx, yl, yr, rl, rr, rl2, rr2, p, k, far_left, far_right, top, mid, hw, 0.3399810436, 0.6521451549);
+            sum += corner_pair(hx, yl, yr, rl, rr, rl2, rr2, p, k, far_left, far_right, top, mid, hw, 0.8611363116, 0.3478548451);
         } else if hw <= 2.0 * sigma {
-            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.2386191861, 0.4679139346);
-            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.6612093865, 0.3607615730);
-            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.9324695142, 0.1713244924);
+            sum += corner_pair(hx, yl, yr, rl, rr, rl2, rr2, p, k, far_left, far_right, top, mid, hw, 0.2386191861, 0.4679139346);
+            sum += corner_pair(hx, yl, yr, rl, rr, rl2, rr2, p, k, far_left, far_right, top, mid, hw, 0.6612093865, 0.3607615730);
+            sum += corner_pair(hx, yl, yr, rl, rr, rl2, rr2, p, k, far_left, far_right, top, mid, hw, 0.9324695142, 0.1713244924);
         } else {
-            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.1834346425, 0.3626837834);
-            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.5255324099, 0.3137066459);
-            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.7966664774, 0.2223810345);
-            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.9602898565, 0.1012285363);
+            sum += corner_pair(hx, yl, yr, rl, rr, rl2, rr2, p, k, far_left, far_right, top, mid, hw, 0.1834346425, 0.3626837834);
+            sum += corner_pair(hx, yl, yr, rl, rr, rl2, rr2, p, k, far_left, far_right, top, mid, hw, 0.5255324099, 0.3137066459);
+            sum += corner_pair(hx, yl, yr, rl, rr, rl2, rr2, p, k, far_left, far_right, top, mid, hw, 0.7966664774, 0.2223810345);
+            sum += corner_pair(hx, yl, yr, rl, rr, rl2, rr2, p, k, far_left, far_right, top, mid, hw, 0.9602898565, 0.1012285363);
         }
         // `0.5 / (sqrt(2*pi) * sigma) * hw = (0.5 / sqrt(pi)) * k * hw`.
         acc += sum * (0.2820947918 * k * hw);
@@ -1095,16 +1128,65 @@ fn hard_cut_reject(v0: vec2<f32>, v1: vec2<f32>, p: vec2<f32>) -> bool {
     return select(cd >= 0.0, cd < 0.0, swap);
 }
 
+// Exact analytical pixel-area coverage of a positively-oriented triangle `(a, b, c)`
+// at pixel centre `p`, used to subtract the concave notch of a single-reflex polygon.
+fn convex_tri_cov(a: vec2<f32>, b: vec2<f32>, c: vec2<f32>, p: vec2<f32>) -> f32 {
+    var nplanes = 0u;
+    var p0 = vec3<f32>(0.0);
+    var p1 = vec3<f32>(0.0);
+    var cov_prod = 1.0;
+    var v0 = a;
+    for (var k = 0u; k < 3u; k = k + 1u) {
+        let v1 = select(select(b, c, k == 1u), a, k == 2u);
+        let e = v1 - v0;
+        let len2 = dot(e, e);
+        if len2 > 1e-12 {
+            let normal = vec2<f32>(e.y, -e.x) * inverseSqrt(len2);
+            let d = dot(normal, p - v0);
+            let h = 0.5 * (abs(normal.x) + abs(normal.y));
+            if d >= h {
+                return 0.0;
+            }
+            if d > -h {
+                let pl = vec3<f32>(d, normal);
+                if nplanes == 0u {
+                    p0 = pl;
+                } else if nplanes == 1u {
+                    p1 = pl;
+                } else {
+                    cov_prod = corner_coverage(vec2<f32>(p0.x, p1.x), p0.yz, p1.yz, 1.0)
+                        * coverage_dir(d, normal, 1.0, false, 0.0);
+                }
+                nplanes = nplanes + 1u;
+            }
+        }
+        v0 = v1;
+    }
+    if nplanes == 0u {
+        return 1.0;
+    }
+    if nplanes == 1u {
+        return coverage_dir(p0.x, p0.yz, 1.0, false, 0.0);
+    }
+    if nplanes == 2u {
+        return corner_coverage(vec2<f32>(p0.x, p1.x), p0.yz, p1.yz, 1.0);
+    }
+    return cov_prod;
+}
+
 // Exact analytical pixel-area coverage of a convex polygon (`n = 3..=8`
-// vertices oriented with positive signed area in device space), a half-plane-
-// clipped round stroke cap (`n = 1`), or a wedge-clipped round stroke join
-// (`n = 2`). Runs in one flat loop with zero local arrays and zero nested loops
-// so `fs_partial_analytic` stays register-light. Bits 1..=8 of `uv.y` mark
-// internal shared cut edges using `hard_cut_reject`.
+// vertices oriented with positive signed area in device space), a single-reflex
+// concave polygon (`flags & 8192`, `n = 4..=8` with the reflex vertex at `n-1`),
+// a half-plane-clipped round stroke cap (`n = 1`), or a wedge-clipped round
+// stroke join (`n = 2`). Runs in one flat loop with zero local arrays and zero
+// nested loops so `fs_partial_analytic` stays register-light. Bits 1..=8 of
+// `uv.y` mark internal shared cut edges using `hard_cut_reject`.
 fn convex_eval(inst_idx: u32, p: vec2<f32>) -> ConvexEval {
     let n = u32(instances[inst_idx].uv.x);
     let flags = u32(instances[inst_idx].uv.y);
     let hard_mask = (flags >> 1u) & 255u;
+    let is_notch = (flags & 8192u) != 0u;
+    let outer_n = select(n, n - 1u, is_notch);
     var out = ConvexEval(0.0, 0u, vec3<f32>(0.0), vec3<f32>(0.0));
     var v0 = instances[inst_idx].shape.half;
     if n <= 2u {
@@ -1138,8 +1220,8 @@ fn convex_eval(inst_idx: u32, p: vec2<f32>) -> ConvexEval {
         return out;
     }
     var cov_prod = 1.0;
-    for (var k = 0u; k < n; k = k + 1u) {
-        let v1 = get_vert(inst_idx, select(k + 1u, 0u, k + 1u == n));
+    for (var k = 0u; k < outer_n; k = k + 1u) {
+        let v1 = get_vert(inst_idx, select(k + 1u, 0u, k + 1u == outer_n));
         if (hard_mask & (1u << k)) != 0u {
             if hard_cut_reject(v0, v1, p) {
                 if (k == 3u && (flags & 2048u) != 0u) || (k == 1u && (flags & 4096u) != 0u) {
@@ -1209,6 +1291,16 @@ fn convex_eval(inst_idx: u32, p: vec2<f32>) -> ConvexEval {
         );
     } else {
         out.cov = cov_prod;
+    }
+    if is_notch {
+        let notch = convex_tri_cov(
+            instances[inst_idx].shape.half,
+            get_vert(inst_idx, n - 1u),
+            get_vert(inst_idx, n - 2u),
+            p,
+        );
+        out.cov = max(out.cov - notch, 0.0);
+        out.nplanes = 3u;
     }
     return out;
 }
@@ -1610,7 +1702,8 @@ fn vs_partial_analytic(@builtin(vertex_index) vi: u32, @builtin(instance_index) 
     }
     let inst = instances[ii];
     if inst.meta_.x == KIND_CONVEX && (u32(inst.uv.y) & 1024u) != 0u {
-        let n = u32(inst.uv.x);
+        let raw_n = u32(inst.uv.x);
+        let n = select(raw_n, raw_n - 1u, (u32(inst.uv.y) & 8192u) != 0u);
         let vi_c = min(vi, n - 1u);
         let k = select((n - vi_c / 2u) % n, (vi_c + 1u) / 2u, (vi_c & 1u) == 1u);
         let prev = select(k - 1u, n - 1u, k == 0u);
@@ -1700,6 +1793,18 @@ fn fs_partial_analytic(in: PartialOut) -> @location(0) vec4<f32> {
     // cell-buffer
     kind = in.cell_meta.x;
     // cell-buffer
+    if VARIANT == VARIANT_SHADOW && kind == KIND_SHADOW {
+        let inst = instances[i];
+        let sigma = inst.params.x;
+        var cov: f32;
+        if sigma < 0.25 {
+            cov = shape_coverage(inst.shape, in.local, inst.affine, false);
+        } else {
+            cov = shadow(inst.shape, in.local, sigma);
+        }
+        cov = clamp(cov, 0.0, 1.0) * inst.params.y;
+        return vec4<f32>(premultiplied_in_space(inst.color, globals.space) * ColorScalar(cov));
+    }
     if kind == KIND_CONVEX {
         let p = in.position.xy + globals.attachment_origin;
         let cov = clamp(convex_eval(i, p).cov, 0.0, 1.0) * instances[i].params.y;
