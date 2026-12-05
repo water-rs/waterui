@@ -461,7 +461,7 @@ fn trials() -> Vec<Trial> {
     tests.extend(migration::trials());
     tests.extend(transition::trials());
     // `UIControl::sendActionsForControlEvents:` routes through `UIApplication.shared`;
-    // the iOS `dismiss`, `async_button_pending`, `mixed_checkbox`, `code::native_copy_button`,
+    // the iOS `dismiss`, `disclosure`, `async_button_pending`, `mixed_checkbox`, `code::native_copy_button`,
     // and `a11y_combine::forwards_*` cases run inside the real app in `native_app`.
     #[cfg(target_os = "macos")]
     tests.extend(dismiss::trials());
@@ -472,6 +472,7 @@ fn trials() -> Vec<Trial> {
     tests.extend(report_size::trials());
     tests.extend(list_scroll::trials());
     tests.extend(apple_content::trials());
+    #[cfg(target_os = "macos")]
     tests.extend(disclosure::trials());
     #[cfg(feature = "avatar")]
     tests.extend(avatar::trials());
@@ -19709,6 +19710,7 @@ mod catalyst_view_renderer {
 /// Native `AppKit` / `UIKit` realization tests for `Disclosure`: focusability,
 /// indicator presence, accessibility `expanded` state, lazy body construction,
 /// and click/activation toggling.
+#[cfg(target_os = "macos")]
 mod disclosure {
     use std::cell::Cell;
     use std::rc::Rc;

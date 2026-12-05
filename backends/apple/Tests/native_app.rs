@@ -2739,12 +2739,14 @@ mod control_actions {
     use core::task::{Context, Poll, Waker};
     use std::rc::Rc;
 
+    use cocoa_ui::objc2::Message;
     use cocoa_ui::objc2::rc::autoreleasepool;
     use cocoa_ui::objc2_ui_kit::{
         NSObjectUIAccessibility as _, NSObjectUIAccessibilityAction as _, UIButton,
         UIControlEvents, UINavigationController,
     };
     use cocoa_ui::uikit::button::CocoaUiButton;
+    use cocoa_ui::uikit::disclosure::DisclosureButton;
     use cocoa_ui::uikit::view_controller::owning_controller;
     use cocoa_ui::{PlatformView, Retained, view};
     use nami::{Binding, Signal as _, SignalExt as _, binding};
@@ -2754,8 +2756,10 @@ mod control_actions {
     use waterui::component::{hstack, text, vstack};
     use waterui::metadata::anchored_overlay::{AnchoredOverlay, Dismissal};
     use waterui::navigation::{NavigationLink, NavigationPath, NavigationStack, NavigationView};
+    use waterui::widget::disclosure::Disclosure;
     use waterui::{Dismiss, State, ViewExt as _};
     use waterui_apple::native_test_support::{drain_main_queue, pump_main_until, render};
+    use waterui_core::layout::ProposalSize;
 
     use super::{collect_buttons, mtm, render_with, scene_window};
 
@@ -2807,6 +2811,13 @@ mod control_actions {
                 "dismiss::anchored_overlay_dismiss_closes_overlay_and_shadows_pushed_page",
                 || {
                     anchored_overlay_dismiss_closes_overlay_and_shadows_pushed_page();
+                    Ok(())
+                },
+            ),
+            libtest_mimic::Trial::test(
+                "disclosure::focusable_header_indicator_a11y_and_lazy_body",
+                || {
+                    focusable_header_indicator_a11y_and_lazy_body();
                     Ok(())
                 },
             ),
@@ -3301,5 +3312,87 @@ mod control_actions {
             "Dismiss on pushed page must pop the stack after overlay closes"
         );
         drop(window);
+    }
+
+    fn find_disclosure_button(root: &PlatformView) -> Option<Retained<DisclosureButton>> {
+        for sub in view::subviews(root) {
+            if let Some(button) = sub.downcast_ref::<DisclosureButton>() {
+                return Some(Message::retain(button));
+            }
+            if let Some(found) = find_disclosure_button(&sub) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn focusable_header_indicator_a11y_and_lazy_body() {
+        let expanded = binding(false);
+        let builds = Rc::new(Cell::new(0_usize));
+        let leaf = render(
+            Disclosure::new("Advanced", {
+                let builds = Rc::clone(&builds);
+                move || {
+                    builds.set(builds.get() + 1);
+                    text("Details")
+                }
+            })
+            .expanded(&expanded),
+        );
+
+        assert_eq!(
+            builds.get(),
+            0,
+            "collapsed disclosure must build body lazily"
+        );
+        let button = find_disclosure_button(leaf.view())
+            .expect("disclosure leaf must mount a native DisclosureButton");
+
+        let size = button.intrinsic_size();
+        assert!(
+            size.width > 0.0 && size.height > 0.0,
+            "disclosure indicator button must have visible non-zero size: {size:?}"
+        );
+        assert!(!button.is_expanded());
+        assert_eq!(view::subviews(leaf.view()).len(), 2);
+
+        let mtm = mtm();
+        assert!(
+            button.canBecomeFocused(),
+            "UIKit DisclosureButton must accept keyboard focus"
+        );
+        assert!(
+            button.currentImage().is_some(),
+            "UIKit DisclosureButton must display chevron indicator image"
+        );
+        assert_eq!(
+            button.accessibilityValue(mtm).map(|v| v.to_string()),
+            Some(String::from("Collapsed"))
+        );
+
+        // Activating the button expands the disclosure and lazily builds its body.
+        button.activate();
+        assert!(expanded.snapshot());
+        assert!(button.is_expanded());
+        assert_eq!(builds.get(), 1);
+        assert_eq!(view::subviews(leaf.view()).len(), 3);
+        let expanded_dims = leaf.layout().measure(ProposalSize::UNSPECIFIED).size;
+        assert_eq!(
+            button.accessibilityValue(mtm).map(|v| v.to_string()),
+            Some(String::from("Expanded"))
+        );
+
+        // Activating again collapses and drops the body view.
+        button.activate();
+        assert!(!expanded.snapshot());
+        assert!(!button.is_expanded());
+        assert_eq!(view::subviews(leaf.view()).len(), 2);
+        let collapsed_dims = leaf.layout().measure(ProposalSize::UNSPECIFIED).size;
+        assert!(
+            expanded_dims.height > collapsed_dims.height,
+            "expanded height ({}) must exceed collapsed height ({})",
+            expanded_dims.height,
+            collapsed_dims.height
+        );
     }
 }
