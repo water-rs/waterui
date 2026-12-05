@@ -3685,19 +3685,21 @@ impl<'a> Lowering<'a> {
                     open.maybe_coverage = false;
                 }
             }
-            if !open.has_opaque_interior
-                && inst.meta[1] == PAINT_SOLID
-                && inst.color[3] * inst.params[1] == 1.0
-                && matches!(kind, KIND_FILL | KIND_SPAN | KIND_REGION | KIND_CONVEX)
-            {
-                open.has_opaque_interior = true;
-            }
-            if kind == KIND_FILL && open.maybe_coverage {
-                let tier = interior_tier(inst);
-                if tier != 0 {
-                    self.frame
-                        .tier_scratch
-                        .push(instance_index(self.frame.instances.len()) | (tier << 30));
+            if open.maybe_coverage {
+                if !open.has_opaque_interior
+                    && inst.meta[1] == PAINT_SOLID
+                    && inst.color[3] * inst.params[1] == 1.0
+                    && matches!(kind, KIND_FILL | KIND_SPAN | KIND_REGION | KIND_CONVEX)
+                {
+                    open.has_opaque_interior = true;
+                }
+                if kind == KIND_FILL {
+                    let tier = interior_tier(inst);
+                    if tier != 0 {
+                        self.frame
+                            .tier_scratch
+                            .push(instance_index(self.frame.instances.len()) | (tier << 30));
+                    }
                 }
             }
         }
@@ -9115,10 +9117,6 @@ impl<'a> Lowering<'a> {
     /// restored one. Closes the open CPU segment, pushes the anchor,
     /// then the pending record and its draw range
     /// (water-rs/waterui#3081).
-    #[expect(
-        clippy::float_cmp,
-        reason = "exact unit-opacity test avoids libm fmaf on non-FMA targets"
-    )]
     fn push_gpu_draw(&mut self, anchor: &Instance, draw: Arc<glyph::GpuDraw>) {
         self.end_segment();
         let index = u32::try_from(self.frame.instances.len()).expect("instance index");
@@ -9128,12 +9126,7 @@ impl<'a> Lowering<'a> {
         }
         if let Some(open) = &mut self.frame.open {
             open.seg_start = index + 1;
-            if !open.has_opaque_interior
-                && anchor.meta[1] == PAINT_SOLID
-                && anchor.color[3] * anchor.params[1] == 1.0
-            {
-                open.has_opaque_interior = true;
-            }
+            open.has_opaque_interior = true;
         }
         let pending = u32::try_from(self.pending.len()).expect("pending count fits u32");
         if self.gpu_draws != 0 {
@@ -10071,11 +10064,13 @@ fn analytic_device_bbox(inst: &Instance) -> [f32; 4] {
 #[inline]
 pub(super) fn device_bbox(inst: &Instance) -> [f32; 4] {
     let kind = inst.meta[0];
-    if kind >= KIND_CONVEX {
-        return analytic_device_bbox(inst);
-    }
-    if matches!(kind, KIND_GLYPH | KIND_SPAN | KIND_REGION) {
-        return inst.bounds;
+    if kind >= KIND_GLYPH {
+        if kind <= KIND_REGION {
+            return inst.bounds;
+        }
+        if kind >= KIND_CONVEX {
+            return analytic_device_bbox(inst);
+        }
     }
     let [a, b, c, d, e, f, _, _] = inst.affine;
     let mut min = [f32::INFINITY; 2];
