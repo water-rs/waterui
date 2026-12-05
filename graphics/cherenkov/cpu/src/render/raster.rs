@@ -2372,18 +2372,21 @@ fn composite_solid_in<S: Simd, C: Source, const CLIPPED: bool>(
     // The conversion keeps alpha, so `stored` is opaque exactly when the
     // paint colour is.
     let opaque = stored[3] == 1.0;
+    if !CLIPPED && opaque && cov.full() {
+        let (groups, tail) = dst.as_chunks_mut::<4>();
+        for group in groups {
+            group[0] = stored;
+            group[1] = stored;
+            group[2] = stored;
+            group[3] = stored;
+        }
+        for pixel in tail {
+            *pixel = stored;
+        }
+        return;
+    }
     let stored_vec = f32x4::load_array(simd, stored);
     if !CLIPPED && cov.full() {
-        if opaque {
-            let (groups, tail) = dst.as_chunks_mut::<4>();
-            for group in groups {
-                store_solid_block(stored_vec, group);
-            }
-            for pixel in tail {
-                *pixel = stored;
-            }
-            return;
-        }
         let inv = simd.splat_f32x4(1.0 - stored[3]);
         let (groups, tail) = dst.as_chunks_mut::<4>();
         for group in groups {
@@ -3236,11 +3239,11 @@ fn for_each_band<T: Send>(
     // Size active workers to shading work and output framebuffer size: light
     // frames avoid oversubscribing sleeping threads while large frames fan out
     // with single-band work-stealing so faster cores balance uneven bands.
-    const WORK_PER_WORKER: usize = 100;
     #[cfg(target_vendor = "apple")]
-    const BYTES_PER_WORKER: usize = 10 * 1024 * 1024;
+    const WORK_PER_WORKER: usize = 65;
     #[cfg(not(target_vendor = "apple"))]
-    const BYTES_PER_WORKER: usize = 9 * 1024 * 1024;
+    const WORK_PER_WORKER: usize = 100;
+    const BYTES_PER_WORKER: usize = 10 * 1024 * 1024;
     if output.is_empty() || h == 0 {
         return Ok(());
     }
@@ -3250,10 +3253,7 @@ fn for_each_band<T: Send>(
     let max_band_pixels = chunk_len.get();
     let queue = BandQueue::new(output, chunk_len, selected);
     let max_workers = queue.count.min(pool.current_num_threads()).max(1);
-    #[cfg(target_vendor = "apple")]
     let bw_tasks = output_bytes / BYTES_PER_WORKER;
-    #[cfg(not(target_vendor = "apple"))]
-    let bw_tasks = output_bytes.div_ceil(BYTES_PER_WORKER);
     let tasks = frame_work.map_or(max_workers, |work| {
         work.div_ceil(WORK_PER_WORKER)
             .max(bw_tasks)
@@ -3693,6 +3693,41 @@ fn try_shade_disjoint_glyphs_f16(
         count += 1;
     }
     let bh = out_slice.len() / w;
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    {
+        // Use non-temporal stores (`stnp`) for empty inter-line rows and cached
+        // `stp` for glyph-occupied rows so glyphs hit L1/L2 instead of reading
+        // back lines just bypassed to DRAM.
+        let mut occ = 0u64;
+        for b in &run_boxes[..count] {
+            let r0 = usize::from(b.y0).saturating_sub(y0).min(bh);
+            let r1 = usize::from(b.y1).saturating_sub(y0).min(bh);
+            if r0 < r1 {
+                let len = r1 - r0;
+                let bits = if len >= 64 {
+                    u64::MAX
+                } else {
+                    ((1u64 << len) - 1) << r0
+                };
+                occ |= bits;
+            }
+        }
+        let mut r = 0usize;
+        while r < bh {
+            let is_occ = ((occ >> r) & 1) != 0;
+            let mut end = r + 1;
+            while end < bh && (((occ >> end) & 1) != 0) == is_occ {
+                end += 1;
+            }
+            if is_occ {
+                fill_f16_span(&mut out_slice[r * w..end * w], empty_f16);
+            } else {
+                fill_f16_band(&mut out_slice[r * w..end * w], empty_f16);
+            }
+            r = end;
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", not(target_vendor = "apple"))))]
     fill_f16_band(out_slice, empty_f16);
     cherenkov_simd::dispatch!(level, simd => {
         const INV_255: f32 = 1.0 / 255.0;

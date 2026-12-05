@@ -111,15 +111,25 @@ impl FrameIndex {
                         paint: crate::render::paint::PaintData::Solid(c),
                         clip,
                         ..
+                    } if matches!(
+                        clip.as_deref(),
+                        None | Some(crate::render::lower::ClipMask::Rect(_))
+                    ) && f16_safe_color(*c) =>
+                    {
+                        (true, false, false)
                     }
-                    | Item::Draw {
+                    Item::Draw {
+                        edges,
+                        bbox,
                         paint: crate::render::paint::PaintData::Solid(c),
                         clip,
                         ..
                     } if matches!(
                         clip.as_deref(),
                         None | Some(crate::render::lower::ClipMask::Rect(_))
-                    ) && f16_safe_color(*c) =>
+                    ) && f16_safe_color(*c)
+                        && edges.vertical_capacity(false) <= 256
+                        && usize::from(bbox.x1.saturating_sub(bbox.x0)) <= w / 2 =>
                     {
                         (true, false, false)
                     }
