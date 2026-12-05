@@ -516,7 +516,6 @@ fn stroke_prelude() -> String {
         SLOT_BS,
         SLOT_FE,
         SLOT_BE,
-        SLOT_WORDS,
         N_OFF_MAX,
         N_LEN_MAX,
         CAP_BUTT,
@@ -1029,6 +1028,8 @@ fn compile(
     }
     if spec.metal {
         write_metal(out_dir, spec, &module, apple);
+    } else if spec.name == "coverage" && apple.is_some() {
+        write_coverage_metal_nowg(out_dir, spec, &module, apple, entries);
     }
     if let Some(modules) = dxil.filter(|_| !spec.programs.is_empty()) {
         modules.collect(
@@ -1555,6 +1556,54 @@ fn merge_sampled_pair(words: &mut Vec<u32>, binding_tex: u32, binding_smp: u32, 
         i += wc;
     }
     *words = out;
+}
+
+/// Compiles every zero-workgroup entry point of `coverage` into one passthrough
+/// `.metallib` (`coverage_nowg.metallib`) on Apple targets so those kernels run
+/// without naga runtime bounds checks or loop bounding while avoiding the
+/// `var<workgroup>` threadgroup-memory passthrough bug (gfx-rs/wgpu#10800).
+fn write_coverage_metal_nowg(
+    out_dir: &Path,
+    spec: &Spec,
+    module: &naga::Module,
+    apple: Option<&AppleTarget>,
+    entries: &mut proc_macro2::TokenStream,
+) {
+    let mut nowg = module.clone();
+    let mut keep = Vec::new();
+    for ep in &module.entry_points {
+        let mut single = module.clone();
+        single.entry_points.retain(|e| e.name == ep.name);
+        naga::compact::compact(&mut single, naga::compact::KeepUnused::No);
+        let uses_wg = single
+            .global_variables
+            .iter()
+            .any(|(_, variable)| variable.space == naga::AddressSpace::WorkGroup);
+        if !uses_wg {
+            keep.push(ep.name.clone());
+        }
+    }
+    nowg.entry_points
+        .retain(|ep| keep.iter().any(|name| name == &ep.name));
+    naga::compact::compact(&mut nowg, naga::compact::KeepUnused::No);
+    assert!(
+        !nowg
+            .global_variables
+            .iter()
+            .any(|(_, variable)| variable.space == naga::AddressSpace::WorkGroup),
+        "coverage_nowg must not declare var<workgroup>"
+    );
+    dxil::write_entries("coverage_nowg", &nowg, entries);
+    let nowg_spec = Spec {
+        name: "coverage_nowg".into(),
+        source: String::new(),
+        groups: spec.groups,
+        programs: &[],
+        metal: true,
+        merge_pair: None,
+        attachment: false,
+    };
+    write_metal(out_dir, &nowg_spec, &nowg, apple);
 }
 
 fn write_metal(out_dir: &Path, spec: &Spec, module: &naga::Module, apple: Option<&AppleTarget>) {

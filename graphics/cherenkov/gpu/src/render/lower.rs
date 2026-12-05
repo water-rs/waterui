@@ -8867,10 +8867,12 @@ mod tests {
         for index in 0..1024 {
             let x = f64::from(index % 32) * 3.0;
             let y = f64::from(index / 32) * 3.0;
+            // Unit squares on a 32x32 stride-3 grid span 94x94 (inflated
+            // 96x96), so fractional translations cross a 16x4 tile boundary.
             geometry.move_to((x, y));
-            geometry.line_to((x + 2.0, y));
-            geometry.line_to((x + 2.0, y + 2.0));
-            geometry.line_to((x, y + 2.0));
+            geometry.line_to((x + 1.0, y));
+            geometry.line_to((x + 1.0, y + 1.0));
+            geometry.line_to((x, y + 1.0));
             geometry.close_path();
         }
         let surface = (128.0, 128.0);

@@ -28,9 +28,7 @@ use crate::render::path::stroke::{DashTable, GpuStrokeRecord};
 use crate::render::path::{
     CoverageKey, GpuBound, GpuElement, GpuPath, InputCounts, InputUnit, STRIP_H,
 };
-use crate::render::stroke_abi::{
-    LIST_WORDS, RECORD_WORDS, SCAN_BLOCK, SLOT_WORDS, SLOTS, STAGE_WORDS,
-};
+use crate::render::stroke_abi::{LIST_WORDS, RECORD_WORDS, SCAN_BLOCK, SLOTS, STAGE_WORDS};
 use kurbo::Affine;
 
 /// The divisor taking the engine's GPU budget to the retained-but-undrawn
@@ -41,10 +39,10 @@ const PATH_WORDS: usize = 48;
 /// u32 words of `Params`.
 const PARAMS_WORDS: usize = 28;
 /// `Params` blocks the buffer holds, one per 256 bytes (the dynamic offset
-/// stride): the radix passes (at most eight), then the two scan operations.
-const PARAMS_BLOCKS: u64 = 10;
+/// stride): the main block (0), then the two dash scan operations (1..=2).
+const PARAMS_BLOCKS: u64 = 3;
 /// The first of the two scan operations' `Params` blocks.
-const SCAN_PARAMS_BLOCK: u32 = 8;
+const SCAN_PARAMS_BLOCK: u32 = 1;
 /// Bytes between `Params` blocks.
 const PARAMS_STRIDE: u32 = 256;
 /// u32 words of indirect arguments per GPU draw: `draw_indirect` (4) +
@@ -70,21 +68,30 @@ pub const ARGS_PARTIAL: u32 = 16;
 pub const ARGS_NORMAL: u32 = 36;
 /// The kernel workgroup size `coverage.wgsl` declares.
 const WORKGROUP: u32 = 64;
-/// Fragments processed per 4-bit radix sort 64-lane workgroup.
-const RADIX_TILE: u32 = 64;
-/// Radix tiles scanned by one `radix_scan_blocks` 16-lane sub-warp.
-const RADIX_SCAN_BLOCK: u32 = 64;
-/// Maximum radix tiles handled by the single-dispatch `radix_scan_single` kernel.
-const RADIX_SINGLE_SCAN_MAX_GROUPS: u32 = 512;
-/// Radix digits per 4-bit pass.
-const RADIX_BUCKETS: u32 = 16;
-/// u32 words per boundary `(strip, col)` group: `end`, 4 winding words, and
-/// one packed 4xR8 coverage word.
-const GROUP_WORDS: u32 = 6;
-/// Maximum grid width representable in a 1-word classification token
-/// (15-bit `x0`, 15-bit `len - 1`, 2-bit class).
+/// Width in columns of one coverage tile (`16x4` pixels).
+const TILE_W: u32 = 16;
+/// Byte offset of `integrate_complex_edges`'s indirect dispatch arguments in `buffers.args`
+/// (reuses `args[0..3]` once `fragment_bins` has finished).
+const ARGS_COMPLEX_EDGES: u64 = 0;
+/// Byte offset of `tile_solve_and_emit`'s indirect dispatch arguments in `buffers.args`.
+const ARGS_TILES: u64 = 12;
+/// Byte offset of `finalize_complex_pixels`'s indirect dispatch arguments in `buffers.args`.
+const ARGS_COMPLEX_PIX: u64 = 24;
+/// u32 words per linked-list fragment node: `next`, `packed`, `local.xyzw`.
+const NODE_WORDS: u32 = 6;
+/// u32 words per active tile record: `tile_id`, `tile_head`, `seed[4]`.
+const ACTIVE_TILE_WORDS: u32 = 6;
+/// u32 words per complex-pixel job: `pix_head`, `rmeta`, `seed`, `dst_or_link`.
+const COMPLEX_PIX_WORDS: u32 = 4;
+/// u32 words in the `Work` header before `Work::words`.
+const WORK_HEADER_WORDS: u32 = 6;
+/// Maximum segments per batch representable in the 24-bit node segment field.
+const MAX_BATCH_SEGMENTS: u32 = 1 << 24;
+/// Maximum average strip span per segment before falling back from direct
+/// per-segment emission to strip-binned `bin` + `fragment_bins`.
+const DIRECT_BIN_RATIO: usize = 8;
+/// Maximum grid width representable in a `GpuPath` cell/span record.
 const MAX_TOKEN_WIDTH: usize = 32768;
-const CLASSIFY_WIDTH: u32 = super::path::GPU_CLASSIFY_WIDTH;
 /// Decision R2's hard per-batch cap on the coverage buffers' total
 /// size. A path whose own bound passes it is routed to the CPU sweep
 /// ([`CoverageLimit::admits`]); paths that pass it together go into
@@ -92,8 +99,9 @@ const CLASSIFY_WIDTH: u32 = super::path::GPU_CLASSIFY_WIDTH;
 /// in row slices ([`GpuCoverage::draw`]).
 const GPU_COV_MAX_BYTES: u64 = 256 << 20;
 /// The bytes a frame binds beside its paths' rows: the `Params` blocks,
-/// the dispatch arguments and the work header.
-const FRAME_FIXED_BYTES: u64 = 18 * 1024 + 128 + 48;
+/// the dispatch arguments and the 7-word work header.
+const FRAME_FIXED_BYTES: u64 =
+    PARAMS_BLOCKS * (PARAMS_STRIDE as u64) + DISPATCH_ARGS_WORDS * 4 + WORK_HEADER_WORDS as u64 * 4;
 
 /// u32 words of one geometry record in the arena: the device bounds
 /// vec4 plus `(texel offset, interior)`; an all-ones offset denotes a span.
@@ -226,28 +234,22 @@ impl CoverageArena {
 /// Pipelines for the sparse boundary coverage stages.
 struct Pipes {
     prepare_dispatch: wgpu::ComputePipeline,
-    prepare_cells: wgpu::ComputePipeline,
-    radix_count: wgpu::ComputePipeline,
-    radix_scan_single: wgpu::ComputePipeline,
-    radix_scan_blocks: wgpu::ComputePipeline,
-    radix_prefix: wgpu::ComputePipeline,
-    radix_scatter: wgpu::ComputePipeline,
+    prepare_tiles: wgpu::ComputePipeline,
+    prepare_complex: wgpu::ComputePipeline,
     flatten: wgpu::ComputePipeline,
+    emit_fragments_direct: wgpu::ComputePipeline,
     bin: wgpu::ComputePipeline,
     fragment_bins: wgpu::ComputePipeline,
-    link_groups: wgpu::ComputePipeline,
-    prefix_tiles: wgpu::ComputePipeline,
-    prefix: wgpu::ComputePipeline,
-    integrate: wgpu::ComputePipeline,
-    integrate_edges: wgpu::ComputePipeline,
-    classify: wgpu::ComputePipeline,
-    fill_cells: wgpu::ComputePipeline,
+    prefix_strips: wgpu::ComputePipeline,
+    tile_solve_and_emit: wgpu::ComputePipeline,
+    integrate_complex_edges: wgpu::ComputePipeline,
+    finalize_complex_pixels: wgpu::ComputePipeline,
+    finalize_headers: wgpu::ComputePipeline,
     strokes: Option<StrokePipes>,
     dashes: Option<DashPipes>,
 }
 
 struct StrokePipes {
-    stroke_vertices: wgpu::ComputePipeline,
     stroke_emit: wgpu::ComputePipeline,
 }
 
@@ -327,8 +329,6 @@ pub struct GpuCoverage {
     input_runs: Vec<[u32; 2]>,
     /// The dash tables' words behind the stroke records.
     dashes: Vec<u32>,
-    /// `(path, strip)` items uploaded after atomic counters and row windings.
-    work: Vec<[u32; 2]>,
     /// One GPU draw per applied `GpuPath`, in apply order.
     draws: Vec<Draw>,
     /// CPU words of the frame's `draws` buffer: `ARGS_WORDS` per draw,
@@ -345,6 +345,13 @@ pub struct GpuCoverage {
     args_layout: Option<wgpu::BindGroupLayout>,
     pipes: Option<Pipes>,
     buffers: Option<Buffers>,
+    /// Bumped whenever any buffer in `buffers` is allocated or released.
+    buffers_gen: u64,
+    /// Cached `(buffers_gen, arena_gen, bind, args_bind)` reused across frames.
+    cached_binds: Option<(u64, u64, wgpu::BindGroup, wgpu::BindGroup)>,
+    /// Leading bytes of `buffers.work` left dirty by the previous batch's header,
+    /// `row_winding`, and `tile_nonempty` (`tile_delta` and `col_head` self-clean).
+    work_dirty_prefix_bytes: u64,
     /// The last generating frame's working set as a fresh allocation would
     /// size it, reserved before optional picture admission while released
     /// ([`Self::generation_reservation`]).
@@ -534,7 +541,6 @@ impl GpuCoverage {
             record_runs: Vec::new(),
             input_runs: Vec::new(),
             dashes: Vec::new(),
-            work: Vec::new(),
             draws: Vec::new(),
             draw_args: Vec::new(),
             draws_buffer: None,
@@ -544,6 +550,9 @@ impl GpuCoverage {
             args_layout: None,
             pipes: None,
             buffers: None,
+            buffers_gen: 0,
+            cached_binds: None,
+            work_dirty_prefix_bytes: 0,
             generation_bytes: 0,
             frame_time: None,
             scratch_used: None,
@@ -574,7 +583,6 @@ impl GpuCoverage {
         self.record_runs.clear();
         self.input_runs.clear();
         self.dashes.clear();
-        self.work.clear();
         self.draws.clear();
         self.draw_args.clear();
         self.generated = 0;
@@ -708,7 +716,6 @@ impl GpuCoverage {
             + self.record_runs.capacity() * std::mem::size_of::<Range<usize>>()
             + self.input_runs.capacity() * std::mem::size_of::<[u32; 2]>()
             + self.dashes.capacity() * std::mem::size_of::<u32>()
-            + self.work.capacity() * std::mem::size_of::<[u32; 2]>()
             + self.draws.capacity() * std::mem::size_of::<Draw>()
             + self.draw_args.capacity() * std::mem::size_of::<u32>()) as u64
     }
@@ -1114,6 +1121,7 @@ impl GpuCoverage {
         words[16] = u32::try_from(bound.grid_w).expect("grid fits u32");
         words[17] = u32::try_from(bound.grid_h).expect("grid fits u32");
         words[18] = self.batch.row_total;
+        words[19] = self.batch.totals.strips;
         // affine = (a, c, b, d); translate = (e, f)
         words[20] = (xx as f32).to_bits();
         words[21] = (xy as f32).to_bits();
@@ -1123,6 +1131,7 @@ impl GpuCoverage {
         words[25] = (ty as f32).to_bits();
         words[26] = clip[2].to_bits();
         words[27] = clip[3].to_bits();
+        words[28] = self.batch.totals.tiles;
         words[34] = clip[0].to_bits();
         words[35] = clip[1].to_bits();
         // The compute stroker's path parameters. `stroke_base` is written at
@@ -1532,6 +1541,9 @@ impl GpuCoverage {
         let due = self.idle_deadline(interval).is_some_and(|due| now >= due);
         if due {
             self.buffers = None;
+            self.buffers_gen += 1;
+            self.cached_binds = None;
+            self.work_dirty_prefix_bytes = 0;
             self.scratch_used = None;
         }
         due
@@ -1544,6 +1556,9 @@ impl GpuCoverage {
         self.live_words = 0;
         self.undrawn_bytes = 0;
         self.buffers = None;
+        self.buffers_gen += 1;
+        self.cached_binds = None;
+        self.work_dirty_prefix_bytes = 0;
         self.scratch_used = None;
         self.uploads.clear();
         self.draws_buffer = None;
@@ -1602,13 +1617,13 @@ impl GpuCoverage {
                         },
                     )
                 });
-                self.dispatch(device, batch, encoder, delivery, timestamps);
+                self.dispatch(device, queue, batch, encoder, delivery, timestamps);
             }
         }
         let draws_buffer = self.draws_buffer.clone().expect("draws buffer");
         queue.write_buffer(&draws_buffer, 0, bytemuck::cast_slice(&self.draw_args));
         // Each phase's instance count is the block's count word,
-        // finalized once `prepare_cells` ran.
+        // finalized once `finalize_headers` ran.
         for (index, draw) in self.draws.iter().enumerate() {
             let count_word = u64::from(self.entries[&draw.key].base) * 4;
             let record = index as u64 * u64::from(ARGS_WORDS) * 4;
@@ -1636,8 +1651,24 @@ impl GpuCoverage {
         }
         self.scratch_used = self.frame_time;
         let sizes = allocation_sizes(sizes);
-        let previous = self.buffers.as_ref();
         let limit = self.limit.bytes;
+        // Fast path: if all existing buffers already satisfy the required sizes,
+        // keep them untouched without touching `buffers_gen` or `cached_binds`.
+        if let Some(prev) = self.buffers.as_ref()
+            && prev.params.size() >= PARAMS_BLOCKS * u64::from(PARAMS_STRIDE)
+            && prev.coverage.size() >= sizes[0]
+            && prev.elements.size() >= sizes[1]
+            && prev.strokes.size() >= sizes[2]
+            && prev.paths.size() >= sizes[3]
+            && prev.segments.size() >= sizes[4]
+            && prev.args.size() >= DISPATCH_ARGS_WORDS * 4
+            && prev.work.size() >= sizes[6]
+        {
+            self.generation_bytes = scratch_bytes(sizes, None, limit);
+            return Ok(());
+        }
+        let previous = self.buffers.as_ref();
+        let prev_work_size = previous.map(|b| b.work.size());
         // Tests read the buffers back; the runtime never does.
         let storage = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_DST
@@ -1646,6 +1677,16 @@ impl GpuCoverage {
             } else {
                 wgpu::BufferUsages::empty()
             };
+        let work = grown_buffer(
+            device,
+            previous.map(|b| &b.work),
+            "cov work",
+            (sizes[6], limit),
+            storage,
+        );
+        if prev_work_size != Some(work.size()) {
+            self.work_dirty_prefix_bytes = 0;
+        }
         self.buffers = Some(Buffers {
             params: sized_buffer(
                 device,
@@ -1696,14 +1737,10 @@ impl GpuCoverage {
                 DISPATCH_ARGS_WORDS * 4,
                 storage | wgpu::BufferUsages::INDIRECT,
             ),
-            work: grown_buffer(
-                device,
-                previous.map(|b| &b.work),
-                "cov work",
-                (sizes[6], limit),
-                storage,
-            ),
+            work,
         });
+        self.buffers_gen += 1;
+        self.cached_binds = None;
         // What a fresh allocation of this working set takes once it is
         // released, not the grown buffers' slack.
         self.generation_bytes = scratch_bytes(sizes, None, limit);
@@ -1721,161 +1758,191 @@ impl GpuCoverage {
     fn dispatch(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         batch: Batch,
         encoder: &mut wgpu::CommandEncoder,
         delivery: crate::render::shaders::ShaderDelivery,
         timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) {
         self.ensure_pipes(device, delivery, batch);
-        self.work.clear();
-        self.elements.clear();
-        self.strokes.clear();
-        self.dashes.clear();
-
-        for (index, path) in self.paths[batch.start..batch.end].iter().enumerate() {
-            for strip in 0..path[17].div_ceil(
-                u32::try_from(crate::render::path::STRIP_H).expect("coverage capacity fits u32"),
-            ) {
-                self.work.push([
-                    u32::try_from(index).expect("coverage capacity fits u32"),
-                    strip,
-                ]);
-            }
-        }
-        let strip_total = u32::try_from(self.work.len()).expect("coverage capacity fits u32");
-        for (index, path) in self.paths[batch.start..batch.end].iter_mut().enumerate() {
-            path[28] = u32::try_from(self.work.len()).expect("work count fits u32") - strip_total;
-            let tiles = path[16].div_ceil(CLASSIFY_WIDTH) * path[17].div_ceil(4);
-            for tile in 0..tiles {
-                self.work
-                    .push([u32::try_from(index).expect("path index fits u32"), tile]);
-            }
-        }
-        let tile_total = u32::try_from(self.work.len()).expect("work count fits u32") - strip_total;
         let plan = BatchPlan::new(batch);
         let BatchPlan {
             params,
-            work_header_bytes,
-            radix_pass_count,
+            work_clear_bytes,
+            uses_bins,
             ..
         } = plan;
+        let strip_total = params[2];
+        let path_count = params[3];
+        let tile_total = params[4];
         let stroke_total = params[18];
         let dash_total = params[19];
         let dash_blocks = params[21];
+        let single_batch = self.batches.is_empty();
         let buffers = self.buffers.as_ref().expect("coverage buffers sized");
 
-        let mut upload = BatchUpload::new(self.staging_chunk());
-        for radix_pass in 0..radix_pass_count.max(1) {
-            let block = plan.radix_pass_block(radix_pass);
-            upload.write_buffer(
-                &buffers.params,
-                u64::from(radix_pass * PARAMS_STRIDE),
-                bytemuck::cast_slice(&block),
-            );
-        }
+        let mut upload = (!single_batch).then(|| BatchUpload::new(self.staging_chunk()));
+        let mut stage_write = |target: &wgpu::Buffer, offset: u64, bytes: &[u8]| {
+            if bytes.is_empty() {
+                return;
+            }
+            if let Some(batch_upload) = upload.as_mut() {
+                batch_upload.write_buffer(target, offset, bytes);
+            } else {
+                queue.write_buffer(target, offset, bytes);
+            }
+        };
+
+        stage_write(&buffers.params, 0, bytemuck::cast_slice(&params));
         // The two scan operations of the dash passes read their operation
         // from a block of their own (design section 7.4.2).
         if dash_total > 0 {
             for op in 0..2 {
                 let mut block = params;
                 block[22] = op;
-                upload.write_buffer(
+                stage_write(
                     &buffers.params,
                     u64::from((SCAN_PARAMS_BLOCK + op) * PARAMS_STRIDE),
                     bytemuck::cast_slice(&block),
                 );
             }
         }
-        // Each record reads the runs of its source's inputs that reach its
-        // rows, renumbered as one range (water-rs/waterui#4131): a slot or
-        // staging base (`head.w`) counts on from the inputs before it by
-        // their counts (`head.y`), as the encoders assigned them over the
-        // whole path, and a stroke record's vertex links and subpath
-        // bounds move with its subpath, which a run holds whole.
-        for (index, runs) in self.record_runs[batch.start..batch.end].iter().enumerate() {
-            let source = &self.element_sources[batch.start + index];
-            if source.is_empty() {
-                continue;
-            }
-            let path_i = u32::try_from(index).expect("path index");
-            let mut slot = 0;
-            for &[first, end] in &self.input_runs[runs.clone()] {
-                self.elements
-                    .extend(source[first as usize..end as usize].iter().map(|&element| {
-                        let mut element = element;
-                        element.head[2] = path_i;
-                        element.head[3] = slot;
-                        slot += element.head[1];
-                        element
-                    }));
+
+        // Upload curve elements: zero-copy fast path for a single un-sliced fill.
+        if batch.element_total > 0 {
+            let direct_fill = batch.end - batch.start == 1
+                && self.record_runs[batch.start].len() == 1
+                && self.input_runs[self.record_runs[batch.start].start]
+                    == [
+                        0,
+                        u32::try_from(self.element_sources[batch.start].len())
+                            .expect("elements fit u32"),
+                    ];
+            if direct_fill {
+                let src = &self.element_sources[batch.start];
+                stage_write(&buffers.elements, 0, bytemuck::cast_slice(src));
+            } else {
+                self.elements.clear();
+                for (index, runs) in self.record_runs[batch.start..batch.end].iter().enumerate() {
+                    let source = &self.element_sources[batch.start + index];
+                    if source.is_empty() {
+                        continue;
+                    }
+                    let path_i = u32::try_from(index).expect("path index");
+                    let mut slot = 0;
+                    for &[first, end] in &self.input_runs[runs.clone()] {
+                        self.elements
+                            .extend(source[first as usize..end as usize].iter().map(|&element| {
+                                let mut element = element;
+                                element.head[2] = path_i;
+                                element.head[3] = slot;
+                                slot += element.head[1];
+                                element
+                            }));
+                    }
+                }
+                stage_write(&buffers.elements, 0, bytemuck::cast_slice(&self.elements));
             }
         }
-        upload.write_buffer(&buffers.elements, 0, bytemuck::cast_slice(&self.elements));
-        // Undashed paths' records first, dashed ones after (7.4); the dash
-        // tables follow in apply order, where `draw` assigned their offsets.
-        for dashed in [false, true] {
-            for (index, runs) in self.record_runs[batch.start..batch.end].iter().enumerate() {
-                let source = &self.stroke_sources[batch.start + index];
-                if source.is_empty() || self.dash_sources[batch.start + index].is_some() != dashed {
-                    continue;
-                }
-                let path_i = u32::try_from(index).expect("path index");
-                let path_first = self.strokes.len();
-                self.paths[batch.start + index][36] =
-                    u32::try_from(path_first).expect("stroke records fit u32");
-                let mut slot = 0;
-                for &[first, end] in &self.input_runs[runs.clone()] {
-                    let at = u32::try_from(self.strokes.len() - path_first)
-                        .expect("stroke records fit u32");
-                    let relink = |link: u32| {
-                        if link == u32::MAX {
-                            link
-                        } else {
-                            link - first * SLOTS + at * SLOTS
+
+        // Upload stroke records: zero-copy fast path for a single un-sliced
+        // undashed stroke whose records already carry `head[2] = 0`, `head[3] = slot`,
+        // and 0-based vertex links.
+        if stroke_total > 0 {
+            let direct_stroke = dash_total == 0
+                && batch.end - batch.start == 1
+                && self.record_runs[batch.start].len() == 1
+                && self.input_runs[self.record_runs[batch.start].start]
+                    == [
+                        0,
+                        u32::try_from(self.stroke_sources[batch.start].len())
+                            .expect("stroke records fit u32"),
+                    ];
+            if direct_stroke {
+                self.paths[batch.start][36] = 0;
+                let src = &self.stroke_sources[batch.start];
+                stage_write(&buffers.strokes, 0, bytemuck::cast_slice(src));
+            } else {
+                self.strokes.clear();
+                self.dashes.clear();
+                for dashed in [false, true] {
+                    for (index, runs) in self.record_runs[batch.start..batch.end].iter().enumerate()
+                    {
+                        let source = &self.stroke_sources[batch.start + index];
+                        if source.is_empty()
+                            || self.dash_sources[batch.start + index].is_some() != dashed
+                        {
+                            continue;
                         }
-                    };
-                    self.strokes
-                        .extend(source[first as usize..end as usize].iter().map(|&record| {
-                            let mut record = record;
-                            record.head[2] = path_i;
-                            record.head[3] = slot;
-                            slot += record.head[1];
-                            record.link = record.link.map(relink);
-                            if dashed {
-                                record.aux[2] = record.aux[2] - first + at;
-                                record.aux[3] = record.aux[3] - first + at;
-                            }
-                            record
-                        }));
+                        let path_i = u32::try_from(index).expect("path index");
+                        let path_first = self.strokes.len();
+                        self.paths[batch.start + index][36] =
+                            u32::try_from(path_first).expect("stroke records fit u32");
+                        let mut slot = 0;
+                        for &[first, end] in &self.input_runs[runs.clone()] {
+                            let at = u32::try_from(self.strokes.len() - path_first)
+                                .expect("stroke records fit u32");
+                            let relink = |link: u32| {
+                                if link == u32::MAX {
+                                    link
+                                } else {
+                                    link - first * SLOTS + at * SLOTS
+                                }
+                            };
+                            self.strokes
+                                .extend(source[first as usize..end as usize].iter().map(
+                                    |&record| {
+                                        let mut record = record;
+                                        record.head[2] = path_i;
+                                        record.head[3] = slot;
+                                        slot += record.head[1];
+                                        record.link = record.link.map(relink);
+                                        if dashed {
+                                            record.aux[2] = record.aux[2] - first + at;
+                                            record.aux[3] = record.aux[3] - first + at;
+                                        }
+                                        record
+                                    },
+                                ));
+                        }
+                    }
                 }
+                for dash in self.dash_sources[batch.start..batch.end].iter().flatten() {
+                    for &[integer, fraction] in &*dash.cum {
+                        self.dashes.extend([integer, fraction]);
+                    }
+                }
+                stage_write(&buffers.strokes, 0, bytemuck::cast_slice(&self.strokes));
+                stage_write(
+                    &buffers.strokes,
+                    self.strokes.len() as u64 * std::mem::size_of::<GpuStrokeRecord>() as u64,
+                    bytemuck::cast_slice(&self.dashes),
+                );
             }
         }
-        for dash in self.dash_sources[batch.start..batch.end].iter().flatten() {
-            for &[integer, fraction] in &*dash.cum {
-                self.dashes.extend([integer, fraction]);
-            }
-        }
-        upload.write_buffer(&buffers.strokes, 0, bytemuck::cast_slice(&self.strokes));
-        upload.write_buffer(
-            &buffers.strokes,
-            self.strokes.len() as u64 * std::mem::size_of::<GpuStrokeRecord>() as u64,
-            bytemuck::cast_slice(&self.dashes),
-        );
-        upload.write_buffer(
-            &buffers.work,
-            work_header_bytes,
-            bytemuck::cast_slice(&self.work),
-        );
-        upload.write_buffer(
+
+        stage_write(
             &buffers.paths,
             0,
             bytemuck::cast_slice(self.paths[batch.start..batch.end].as_flattened()),
         );
-        self.uploads.extend(upload.finish(device, encoder));
-        encoder.clear_buffer(&buffers.work, 0, Some(work_header_bytes));
+        if let Some(batch_upload) = upload {
+            self.uploads.extend(batch_upload.finish(device, encoder));
+        }
+
+        // Clear only the header + row_winding + nonempty + word_base + strip_meta
+        // prefix of `work` (and any previous batch's larger prefix); `col_count`,
+        // `col_delta`, and `complex_area` self-clean to 0 in `emit_tiles` and
+        // `finalize_complex_cols`.
+        let clear_bytes = work_clear_bytes
+            .max(self.work_dirty_prefix_bytes)
+            .min(buffers.work.size());
+        encoder.clear_buffer(&buffers.work, 0, Some(clear_bytes));
+        self.work_dirty_prefix_bytes = work_clear_bytes;
+
         let arena = self.arena.buffer().expect("coverage arena sized");
         // A continuing slice's counters start where its predecessor's
-        // `prepare_cells`, in an earlier batch of this encoder, left them in
+        // `finalize_headers`, in an earlier batch of this encoder, left them in
         // the block header (water-rs/waterui#4108).
         for (index, path) in self.paths[batch.start..batch.end].iter().enumerate() {
             if path[CONTINUES_WORD] != 0 {
@@ -1889,63 +1956,69 @@ impl GpuCoverage {
             }
         }
 
-        let layout = self.layout.as_ref().expect("coverage layout");
-        let entries = [
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &buffers.params,
-                    offset: 0,
-                    size: wgpu::BufferSize::new(PARAMS_WORDS as u64 * 4),
-                }),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: buffers.elements.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: buffers.paths.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: buffers.segments.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: buffers.coverage.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 5,
-                resource: arena.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 6,
-                resource: buffers.work.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 7,
-                resource: buffers.strokes.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 8,
-                resource: buffers.args.as_entire_binding(),
-            },
-        ];
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("gpu coverage"),
-            layout,
-            entries: &entries
-                .iter()
-                .filter(|entry| entry.binding != 8)
-                .cloned()
-                .collect::<Vec<_>>(),
-        });
-        let args_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("gpu coverage argument writes"),
-            layout: self.args_layout.as_ref().expect("coverage argument layout"),
-            entries: &entries,
-        });
+        let arena_gen = self.arena.generation;
+        let buffers_gen = self.buffers_gen;
+        let needs_bind = !matches!(
+            &self.cached_binds,
+            Some((bg, ag, _, _)) if *bg == buffers_gen && *ag == arena_gen
+        );
+        if needs_bind {
+            let layout = self.layout.as_ref().expect("coverage layout");
+            let entries = [
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &buffers.params,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(PARAMS_WORDS as u64 * 4),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: buffers.elements.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: buffers.paths.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: buffers.segments.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: buffers.coverage.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: arena.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: buffers.work.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: buffers.strokes.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: buffers.args.as_entire_binding(),
+                },
+            ];
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("gpu coverage"),
+                layout,
+                entries: &entries[..8],
+            });
+            let args_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("gpu coverage argument writes"),
+                layout: self.args_layout.as_ref().expect("coverage argument layout"),
+                entries: &entries,
+            });
+            self.cached_binds = Some((buffers_gen, arena_gen, bind, args_bind));
+        }
+        let (_, _, bind, args_bind) = self.cached_binds.as_ref().expect("cached coverage binds");
         let pipes = self.pipes.as_ref().expect("coverage pipelines");
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1956,33 +2029,27 @@ impl GpuCoverage {
                 let groups = n.div_ceil(WORKGROUP);
                 pass.dispatch_workgroups(groups.min(256), groups.div_ceil(256), 1);
             };
-            pass.set_bind_group(0, &bind, &[0]);
+            pass.set_bind_group(0, bind, &[0]);
             if batch.element_total > 0 {
                 pass.set_pipeline(&pipes.flatten);
                 dispatch(&mut pass, params[0]);
             }
-            if stroke_total > 0 {
+            if stroke_total > dash_total {
                 let pipes = pipes.strokes.as_ref().expect("stroke pipelines prepared");
-                pass.set_pipeline(&pipes.stroke_vertices);
-                dispatch(&mut pass, stroke_total);
                 pass.set_pipeline(&pipes.stroke_emit);
                 dispatch(&mut pass, stroke_total);
             }
             if dash_total > 0 {
                 let pipes = pipes.dashes.as_ref().expect("dash pipelines prepared");
-                // Lengths, their per-subpath prefix, the dashes of every
-                // record, then the fragment and chord offsets that compact
-                // them (7.4); the scans read their operation from the
-                // `Params` block at the offset they are bound with.
                 let scan = |pass: &mut wgpu::ComputePass<'_>, op: u32| {
-                    pass.set_bind_group(0, &bind, &[(SCAN_PARAMS_BLOCK + op) * PARAMS_STRIDE]);
+                    pass.set_bind_group(0, bind, &[(SCAN_PARAMS_BLOCK + op) * PARAMS_STRIDE]);
                     pass.set_pipeline(&pipes.dash_scan_reduce);
                     dispatch(pass, dash_blocks * WORKGROUP);
                     pass.set_pipeline(&pipes.dash_scan_blocks);
                     pass.dispatch_workgroups(1, 1, 1);
                     pass.set_pipeline(&pipes.dash_scan_apply);
                     dispatch(pass, dash_blocks * WORKGROUP);
-                    pass.set_bind_group(0, &bind, &[0]);
+                    pass.set_bind_group(0, bind, &[0]);
                 };
                 pass.set_pipeline(&pipes.dash_length);
                 dispatch(&mut pass, dash_total);
@@ -1990,21 +2057,26 @@ impl GpuCoverage {
                 pass.set_pipeline(&pipes.dash_fragments);
                 dispatch(&mut pass, dash_total);
                 scan(&mut pass, 1);
-                pass.set_bind_group(0, &args_bind, &[0]);
+                pass.set_bind_group(0, args_bind, &[0]);
                 pass.set_pipeline(&pipes.dash_args);
                 pass.dispatch_workgroups(1, 1, 1);
-                pass.set_bind_group(0, &bind, &[0]);
+                pass.set_bind_group(0, bind, &[0]);
                 pass.set_pipeline(&pipes.dash_emit);
                 pass.dispatch_workgroups_indirect(&buffers.args, ARGS_DASH);
             }
-            if batch.element_total > 0 || stroke_total > dash_total {
-                pass.set_pipeline(&pipes.bin);
-                dispatch(&mut pass, batch.seg_total.div_ceil(8));
-            }
-            if dash_total > 0 {
-                let pipes = pipes.dashes.as_ref().expect("dash pipelines prepared");
-                pass.set_pipeline(&pipes.bin_dashes);
-                pass.dispatch_workgroups_indirect(&buffers.args, ARGS_DASH);
+            if uses_bins {
+                if batch.element_total > 0 || stroke_total > dash_total {
+                    pass.set_pipeline(&pipes.bin);
+                    dispatch(&mut pass, batch.seg_total.div_ceil(8));
+                }
+                if dash_total > 0 {
+                    let pipes = pipes.dashes.as_ref().expect("dash pipelines prepared");
+                    pass.set_pipeline(&pipes.bin_dashes);
+                    pass.dispatch_workgroups_indirect(&buffers.args, ARGS_DASH);
+                }
+            } else if batch.seg_total > 0 {
+                pass.set_pipeline(&pipes.emit_fragments_direct);
+                dispatch(&mut pass, batch.seg_total);
             }
             #[cfg(test)]
             if let Some((dst, len)) = self.stroke_snapshot.clone() {
@@ -2014,51 +2086,40 @@ impl GpuCoverage {
                     label: Some("gpu coverage (post-snapshot)"),
                     timestamp_writes: None,
                 });
+                pass.set_bind_group(0, bind, &[0]);
             }
-            pass.set_bind_group(0, &args_bind, &[0]);
-            pass.set_pipeline(&pipes.prepare_dispatch);
-            pass.dispatch_workgroups(1, 1, 1);
-            pass.set_bind_group(0, &bind, &[0]);
-            pass.set_pipeline(&pipes.fragment_bins);
-            pass.dispatch_workgroups_indirect(&buffers.args, 0);
-            pass.set_bind_group(0, &args_bind, &[0]);
-            pass.set_pipeline(&pipes.prepare_dispatch);
-            pass.dispatch_workgroups(1, 1, 1);
-            let single_scan = batch.totals.fragments <= RADIX_TILE * RADIX_SINGLE_SCAN_MAX_GROUPS;
-            for radix_pass in 0..radix_pass_count {
-                pass.set_bind_group(0, &bind, &[radix_pass * PARAMS_STRIDE]);
-                pass.set_pipeline(&pipes.radix_count);
-                pass.dispatch_workgroups_indirect(&buffers.args, 12);
-                if single_scan {
-                    pass.set_pipeline(&pipes.radix_scan_single);
-                } else {
-                    pass.set_pipeline(&pipes.radix_scan_blocks);
-                    pass.dispatch_workgroups_indirect(&buffers.args, 24);
-                    pass.set_pipeline(&pipes.radix_prefix);
-                }
+            if uses_bins {
+                pass.set_bind_group(0, args_bind, &[0]);
+                pass.set_pipeline(&pipes.prepare_dispatch);
                 pass.dispatch_workgroups(1, 1, 1);
-                pass.set_pipeline(&pipes.radix_scatter);
-                pass.dispatch_workgroups_indirect(&buffers.args, 12);
+                pass.set_bind_group(0, bind, &[0]);
+                pass.set_pipeline(&pipes.fragment_bins);
+                pass.dispatch_workgroups_indirect(&buffers.args, 0);
             }
-            pass.set_bind_group(0, &bind, &[0]);
-            pass.set_pipeline(&pipes.link_groups);
-            pass.dispatch_workgroups_indirect(&buffers.args, 12);
-            pass.set_pipeline(&pipes.prefix_tiles);
-            dispatch(&mut pass, tile_total);
-            pass.set_pipeline(&pipes.prefix);
-            dispatch(&mut pass, strip_total);
-            pass.set_pipeline(&pipes.integrate_edges);
-            pass.dispatch_workgroups_indirect(&buffers.args, 12);
-            pass.set_pipeline(&pipes.integrate);
-            pass.dispatch_workgroups_indirect(&buffers.args, 12);
-            pass.set_pipeline(&pipes.classify);
-            dispatch(&mut pass, tile_total);
-            pass.set_bind_group(0, &args_bind, &[0]);
-            pass.set_pipeline(&pipes.prepare_cells);
-            pass.dispatch_workgroups(1, 1, 1);
-            pass.set_bind_group(0, &bind, &[0]);
-            pass.set_pipeline(&pipes.fill_cells);
-            pass.dispatch_workgroups_indirect(&buffers.args, 36);
+            if strip_total > 0 {
+                pass.set_pipeline(&pipes.prefix_strips);
+                dispatch(&mut pass, strip_total);
+            }
+            if tile_total > 0 {
+                pass.set_bind_group(0, args_bind, &[0]);
+                pass.set_pipeline(&pipes.prepare_tiles);
+                pass.dispatch_workgroups(1, 1, 1);
+                pass.set_bind_group(0, bind, &[0]);
+                pass.set_pipeline(&pipes.tile_solve_and_emit);
+                pass.dispatch_workgroups_indirect(&buffers.args, ARGS_TILES);
+                pass.set_bind_group(0, args_bind, &[0]);
+                pass.set_pipeline(&pipes.prepare_complex);
+                pass.dispatch_workgroups(1, 1, 1);
+                pass.set_bind_group(0, bind, &[0]);
+                pass.set_pipeline(&pipes.integrate_complex_edges);
+                pass.dispatch_workgroups_indirect(&buffers.args, ARGS_COMPLEX_EDGES);
+                pass.set_pipeline(&pipes.finalize_complex_pixels);
+                pass.dispatch_workgroups_indirect(&buffers.args, ARGS_COMPLEX_PIX);
+            }
+            if path_count > 0 {
+                pass.set_pipeline(&pipes.finalize_headers);
+                dispatch(&mut pass, path_count);
+            }
         }
     }
 
@@ -2118,28 +2179,22 @@ impl GpuCoverage {
         };
         let pipes = self.pipes.get_or_insert_with(|| Pipes {
             prepare_dispatch: make("prepare_dispatch"),
-            prepare_cells: make("prepare_cells"),
-            radix_count: make("radix_count"),
-            radix_scan_single: make("radix_scan_single"),
-            radix_scan_blocks: make("radix_scan_blocks"),
-            radix_prefix: make("radix_prefix"),
-            radix_scatter: make("radix_scatter"),
+            prepare_tiles: make("prepare_tiles"),
+            prepare_complex: make("prepare_complex"),
             flatten: make("flatten"),
+            emit_fragments_direct: make("emit_fragments_direct"),
             bin: make("bin"),
             fragment_bins: make("fragment_bins"),
-            link_groups: make("link_groups"),
-            prefix_tiles: make("prefix_tiles"),
-            prefix: make("prefix"),
-            integrate: make("integrate"),
-            integrate_edges: make("integrate_edges"),
-            classify: make("classify"),
-            fill_cells: make("fill_cells"),
+            prefix_strips: make("prefix_strips"),
+            tile_solve_and_emit: make("tile_solve_and_emit"),
+            integrate_complex_edges: make("integrate_complex_edges"),
+            finalize_complex_pixels: make("finalize_complex_pixels"),
+            finalize_headers: make("finalize_headers"),
             strokes: None,
             dashes: None,
         });
         if batch.stroke_total > 0 {
             pipes.strokes.get_or_insert_with(|| StrokePipes {
-                stroke_vertices: make("stroke_vertices"),
                 stroke_emit: make("stroke_emit"),
             });
         }
@@ -2240,23 +2295,19 @@ struct BatchPlan {
     params: [u32; PARAMS_WORDS],
     #[cfg(test)]
     sizes: [u64; 7],
-    work_header_bytes: u64,
-    radix_pass_count: u32,
-    pass0_in: u32,
-    fragments: u32,
-    odd: bool,
+    /// Leading bytes of `buffers.work` to clear: 5-word header + `row_winding` + `tile_nonempty`.
+    work_clear_bytes: u64,
+    uses_bins: bool,
 }
 
 impl BatchPlan {
     fn sizes(batch: Batch) -> [u64; 7] {
         debug_assert_eq!(batch.bound.scratch, batch.totals.coverage_words() * 4);
         let scratch_bytes = batch.bound.scratch;
-        let work_header_bytes = u64::from(5 + batch.row_total) * 4;
         let strokes_bytes = (u64::from(batch.stroke_total) * u64::from(RECORD_WORDS)
             + u64::from(batch.dash_table_words))
             * 4;
-        let work_bytes =
-            work_header_bytes + u64::from(batch.totals.strips + batch.totals.tiles) * 8;
+        let work_bytes = batch.totals.work_words() * 4;
         [
             scratch_bytes,
             u64::from(batch.element_total) * 48,
@@ -2270,10 +2321,11 @@ impl BatchPlan {
 
     fn new(batch: Batch) -> Self {
         let FrameTotals {
+            rows: row_total,
             strips: strip_total,
             tiles: tile_total,
             fragments,
-            columns,
+            uses_bins,
             ..
         } = batch.totals;
         let scratch = batch.stroke_scratch();
@@ -2288,55 +2340,38 @@ impl BatchPlan {
             list_base,
             ..
         } = scratch;
-        let radix_pass_count = radix_passes(columns);
-        let prefix = u32::try_from(batch.totals.bin_live_prefix()).expect("prefix fits u32");
-        let odd = !radix_pass_count.is_multiple_of(2);
-        // Lifetime-aliased layout of `buffers.coverage`:
-        // - Phase 1 (stroke): [0 .. stroke_end)
-        // - Phase 2 (bin/frag):
-        //     even passes: bin_base = max(prefix, 2F), fragment_bins -> [0..2F)
-        //     odd passes:  bin_base = prefix, fragment_bins -> [pass0_in..pass0_in+2F)
-        //                  where pass0_in = max(prefix + 3B, 2F)
-        // - Phase 3 (4-bit radix sort): ping-pongs into [0..2F) at the end
-        // - Phase 4 (groups + classify): sorted [0..2F), groups [2F..2F+G),
-        //   tile_prefix / tokens [2F+G ..)
-        let bin_base = if odd {
-            prefix
-        } else {
-            prefix.max(fragments * 2)
-        };
-        let pass0_in = if odd {
-            (prefix + batch.bin_total * 3).max(fragments * 2)
-        } else {
-            0
-        };
-        let sorted = 0;
-        let groups = fragments * 2;
-        let tile_prefix = groups + group_words(fragments, columns);
-        let heavy_base = tile_prefix + tile_total * 4;
-        let tokens = tile_prefix;
+        let active_tile_cap = tile_total.min(fragments);
+        let nodes_base =
+            u32::try_from(batch.totals.stroke_end_words()).expect("nodes base fits u32");
+        let tail_base = nodes_base + fragments * NODE_WORDS;
+        let bin_base = tail_base;
+        let active_tiles_base = tail_base;
+        let complex_pix_base = active_tiles_base + active_tile_cap * ACTIVE_TILE_WORDS;
+
+        let nonempty_base = row_total;
+        let nonempty_words = tile_total.div_ceil(32);
+        let tile_delta_base = nonempty_base + nonempty_words;
+        let tile_head_base = tile_delta_base + tile_total * 4;
+        let complex_area_base = tile_head_base + tile_total;
+
         let params: [u32; PARAMS_WORDS] = [
             batch.element_total,
-            batch.row_total,
+            row_total,
             strip_total,
             u32::try_from(batch.end - batch.start).expect("coverage capacity fits u32"),
             tile_total,
-            CLASSIFY_WIDTH,
-            columns,
+            nonempty_base,
+            tile_delta_base,
+            tile_head_base,
+            complex_area_base,
+            nodes_base,
             bin_base,
-            tile_prefix,
-            heavy_base,
-            fragments,
-            pass0_in,
-            if odd { 0 } else { fragments * 2 },
-            if odd {
-                pass0_in + fragments * 2
-            } else {
-                fragments * 4
-            },
-            groups,
-            tokens,
-            sorted,
+            active_tiles_base,
+            complex_pix_base,
+            0,
+            0,
+            0,
+            0,
             0,
             stroke_total,
             dash_total,
@@ -2349,45 +2384,24 @@ impl BatchPlan {
             list_base,
             batch.seg_total,
         ];
-        let work_header_bytes = u64::from(5 + batch.row_total) * 4;
+        // `tile_delta`, `tile_head`, and `complex_area` self-clean to 0 via
+        // `atomicExchange`, so only the header, `row_winding`, and
+        // `tile_nonempty` bitset need clearing per batch.
+        let work_clear_bytes = u64::from(WORK_HEADER_WORDS + tile_delta_base) * 4;
         Self {
             params,
             #[cfg(test)]
             sizes: Self::sizes(batch),
-            work_header_bytes,
-            radix_pass_count,
-            pass0_in,
-            fragments,
-            odd,
+            work_clear_bytes,
+            uses_bins,
         }
-    }
-
-    /// Builds the `Params` block for 4-bit radix pass `p`, routing ping-pong
-    /// buffers so the final pass always lands at offset `0`.
-    const fn radix_pass_block(&self, p: u32) -> [u32; PARAMS_WORDS] {
-        let mut block = self.params;
-        block[17] = p;
-        if self.odd && p == 0 {
-            block[11] = self.pass0_in;
-            block[12] = 0;
-            block[13] = self.pass0_in + self.fragments * 2;
-        } else if (p % 2 == 1) == self.odd {
-            block[11] = 0;
-            block[12] = self.fragments * 2;
-            block[13] = self.fragments * 4;
-        } else {
-            block[11] = self.fragments * 2;
-            block[12] = 0;
-            block[13] = self.fragments * 4;
-        }
-        block
     }
 }
 
-/// Where the compute stroker's scratch regions sit at the start of the
-/// `coverage` buffer, in words: the vertex slots, the dashed passes'
-/// per-record words and scan blocks, the fragment staging and the compacted
-/// list (design section 8).
+/// Where the compute stroker's dashed scratch regions sit at the start of the
+/// `coverage` buffer, in words: per-record words, scan blocks, fragment
+/// staging and the compacted list (design section 8). Undashed strokes need
+/// zero scratch because `stroke_emit` evaluates vertices directly.
 #[derive(Clone, Copy, Debug)]
 struct StrokeScratch {
     stroke_total: u32,
@@ -2406,7 +2420,7 @@ impl Batch {
     const fn stroke_scratch(&self) -> StrokeScratch {
         let (stroke_total, dash_total) = (self.stroke_total, self.dash_total);
         let dash_blocks = dash_total.div_ceil(SCAN_BLOCK);
-        let dash_words_base = stroke_total * SLOTS * SLOT_WORDS;
+        let dash_words_base = 0;
         let scan_words_base = dash_words_base + dash_total * DASH_RECORD_WORDS;
         let staging_base = scan_words_base + dash_blocks * SCAN_BLOCK_WORDS;
         let list_base = staging_base + self.stage_total * STAGE_WORDS;
@@ -2479,74 +2493,75 @@ impl CoverageLimit {
     }
 }
 
-/// The running totals of a batch's misses that determine the peak
-/// lifetime-aliased size of `buffers.coverage`.
+/// The running totals of a batch's misses that determine the peak sizes of
+/// `buffers.coverage` and `buffers.work`.
 #[derive(Clone, Copy, Default)]
 struct FrameTotals {
+    paths: u32,
+    segments: u32,
+    rows: u32,
     fragments: u32,
     columns: u32,
     strips: u32,
     tiles: u32,
     bins: u32,
+    uses_bins: bool,
     stroke_total: u32,
     dash_total: u32,
     stage_total: u32,
     list_total: u32,
 }
 
-const fn radix_hist_words(fragments: u32) -> u64 {
-    if fragments == 0 {
-        return 0;
-    }
-    let groups = fragments.div_ceil(RADIX_TILE) as u64;
-    let blocks = groups.div_ceil(RADIX_SCAN_BLOCK as u64);
-    // Per workgroup: 32 mask words + 16 count words; per block: 16 totals; plus 16 bucket starts.
-    groups * 48 + (blocks + 1) * RADIX_BUCKETS as u64
-}
-
 impl FrameTotals {
     const fn stroke_end_words(self) -> u64 {
-        let vertex = self.stroke_total as u64 * (SLOTS * SLOT_WORDS) as u64;
         if self.dash_total == 0 {
-            return vertex;
+            return 0;
         }
         let dash_blocks = self.dash_total.div_ceil(SCAN_BLOCK) as u64;
-        vertex
-            + self.dash_total as u64 * DASH_RECORD_WORDS as u64
+        self.dash_total as u64 * DASH_RECORD_WORDS as u64
             + dash_blocks * SCAN_BLOCK_WORDS as u64
             + self.stage_total as u64 * STAGE_WORDS as u64
             + self.list_total as u64 * LIST_WORDS as u64
     }
 
-    /// Words at the start of `coverage` still live while `bin_dashes` runs.
-    /// Undashed strokes finish reading vertex scratch before `bin` starts.
-    const fn bin_live_prefix(self) -> u64 {
-        if self.dash_total == 0 {
-            0
+    /// Total `buffers.coverage` words: dashed scratch (if any) + linked-list
+    /// fragment nodes (`6 * fragments`) + tail shared by strip bins (`3 * bins`)
+    /// and post-fragment buffers (`active_tiles`, `complex_pix`). Monotone in
+    /// every field.
+    const fn coverage_words(self) -> u64 {
+        let active_tile_cap = if self.tiles < self.fragments {
+            self.tiles as u64
         } else {
-            self.stroke_end_words()
-        }
+            self.fragments as u64
+        };
+        let cx_pix_cap = self.fragments as u64 / 3;
+        let bin_words = if self.uses_bins {
+            self.bins as u64 * 3
+        } else {
+            0
+        };
+        let post_bin =
+            active_tile_cap * ACTIVE_TILE_WORDS as u64 + cx_pix_cap * COMPLEX_PIX_WORDS as u64;
+        let tail = if bin_words > post_bin {
+            bin_words
+        } else {
+            post_bin
+        };
+        self.stroke_end_words() + self.fragments as u64 * NODE_WORDS as u64 + tail
     }
 
-    /// Peak `buffers.coverage` words across all four lifetime phases:
-    /// stroke expansion, strip binning/fragmenting, 4-bit radix sort,
-    /// and group integration/classification. Monotone in every field.
-    fn coverage_words(self) -> u64 {
-        let phase1 = self.stroke_end_words();
-        let f = u64::from(self.fragments);
-        let b = u64::from(self.bins);
-        let prefix = self.bin_live_prefix();
-        let phase2_even = prefix.max(2 * f) + 3 * b;
-        let phase23_odd = (prefix + 3 * b).max(2 * f) + 2 * f + radix_hist_words(self.fragments);
-        let phase23 = phase2_even.max(phase23_odd);
-        let groups = u64::from(group_words(self.fragments, self.columns));
-        let tiles = u64::from(self.tiles) * 4;
-        let tokens = u64::from(self.fragments.min(self.columns)) * 2 + u64::from(self.strips);
-        // Full f32 local geometry (4F words) + per-fragment edge_areas (F words)
-        // live behind `tile_prefix` during `link_groups`..`integrate`, before `classify`
-        // writes `tokens`.
-        let phase4 = 2 * f + groups + (tiles + 5 * f).max(tokens);
-        phase1.max(phase23).max(phase4)
+    /// Total `buffers.work` words: header + `row_winding` + `tile_nonempty` +
+    /// `tile_delta` (4 words/tile) + `tile_head` (1 word/tile) + `complex_area`
+    /// (`fragments / 3`). Monotone in every field.
+    const fn work_words(self) -> u64 {
+        if self.rows == 0 && self.tiles == 0 {
+            return 0;
+        }
+        WORK_HEADER_WORDS as u64
+            + self.rows as u64
+            + self.tiles.div_ceil(32) as u64
+            + self.tiles as u64 * 5
+            + self.fragments as u64 / 3
     }
 }
 
@@ -2583,7 +2598,7 @@ fn path_rows(
     let strips = bound.grid_h.div_ceil(crate::render::path::STRIP_H);
     let to64 = |n: usize| u64::try_from(n).expect("bound fits u64");
     let key_range = || RenderError::Unsupported("GPU coverage key range exceeds u32");
-    let tiles = strips * bound.grid_w.div_ceil(CLASSIFY_WIDTH as usize);
+    let tiles = strips * bound.grid_w.div_ceil(TILE_W as usize);
     let records = u32::try_from(inputs.records).map_err(|_| key_range())?;
     let (dash_records, stage, list) = if path.dash.is_some() {
         (
@@ -2594,7 +2609,19 @@ fn path_rows(
     } else {
         (0, 0, 0)
     };
+    let path_uses_bins =
+        path.dash.is_some() || bound.bins > bound.segments.saturating_mul(DIRECT_BIN_RATIO);
     let after = FrameTotals {
+        paths: before.paths.checked_add(1).ok_or_else(key_range)?,
+        segments: u32::try_from(bound.segments)
+            .ok()
+            .and_then(|s| before.segments.checked_add(s))
+            .filter(|&s| s < MAX_BATCH_SEGMENTS)
+            .ok_or_else(key_range)?,
+        rows: u32::try_from(rows)
+            .ok()
+            .and_then(|r| before.rows.checked_add(r))
+            .ok_or_else(key_range)?,
         fragments: u32::try_from(bound.fragments)
             .ok()
             .and_then(|fragments| before.fragments.checked_add(fragments))
@@ -2602,7 +2629,6 @@ fn path_rows(
             .ok_or(RenderError::Unsupported(
                 "GPU coverage fragment bound exceeds u32 addressing",
             ))?,
-        // Sort keys pack `(strip_key << 2) | row`, so strip columns fit u32 / 4.
         columns: u32::try_from(bound.grid_w * strips)
             .ok()
             .and_then(|columns| before.columns.checked_add(columns))
@@ -2614,6 +2640,7 @@ fn path_rows(
             .ok()
             .and_then(|bins| before.bins.checked_add(bins))
             .ok_or_else(key_range)?,
+        uses_bins: before.uses_bins || path_uses_bins,
         stroke_total: before
             .stroke_total
             .checked_add(records)
@@ -2629,16 +2656,13 @@ fn path_rows(
         list_total: before.list_total.checked_add(list).ok_or_else(key_range)?,
     };
     let arena = block_bytes(bound);
-    let before_words = if before.fragments == 0 && before.stroke_total == 0 {
-        0
-    } else {
-        before.coverage_words()
-    };
+    let before_words = before.coverage_words();
+    let before_work = before.work_words();
     let mut bounds = BufferBounds {
         elements: to64(inputs.elements) * (std::mem::size_of::<GpuElement>() as u64),
         segments: to64(bound.segments) * 16,
         scratch: (after.coverage_words() - before_words) * 4,
-        work: to64(rows) * 4 + (to64(strips) + to64(tiles)) * 8,
+        work: (after.work_words() - before_work) * 4,
         paths: (PATH_WORDS as u64) * 4,
         arena,
         unbound: u64::from(ARGS_WORDS) * 4,
@@ -2664,31 +2688,12 @@ fn stroke_bounds(inputs: &InputCounts, dash: Option<&DashTable>) -> BufferBounds
     bounds
 }
 
-/// Boundary group records use the smaller of sorted-fragment indices and
-/// logical strip columns, at 6 words (24 bytes) per group.
-const fn group_words(fragments: u32, columns: u32) -> u32 {
-    if fragments == 0 {
-        return 0;
-    }
-    let records = if fragments < columns {
-        fragments
-    } else {
-        columns
-    };
-    records * GROUP_WORDS
-}
-
-/// Four-bit radix passes that order every `(strip_key << 2) | row` key
-/// below `columns * 4`.
-const fn radix_passes(columns: u32) -> u32 {
-    let key_end = columns.saturating_mul(4);
-    key_end.saturating_sub(1).bit_width().div_ceil(4)
-}
-
 fn allocation_sizes(mut sizes: [u64; 7]) -> [u64; 7] {
+    sizes[0] = sizes[0].max(16);
     sizes[1] = sizes[1].max(48);
     sizes[2] = sizes[2].next_multiple_of(16).max(16);
     sizes[4] = sizes[4].max(16);
+    sizes[6] = sizes[6].max(u64::from(WORK_HEADER_WORDS) * 4);
     sizes
 }
 
@@ -2878,22 +2883,6 @@ mod tests {
         assert_eq!(pipes.flatten, fill);
         assert_eq!(pipes.strokes.as_ref().unwrap().stroke_emit, stroke);
         assert!(pipes.dashes.is_some());
-    }
-
-    #[test]
-    fn radix_passes_order_keys_below_the_sentinel() {
-        assert_eq!(radix_passes(0), 0);
-        assert_eq!(radix_passes(4), 1);
-        assert_eq!(radix_passes(5), 2);
-        assert_eq!(radix_passes(64), 2);
-        assert_eq!(radix_passes(65), 3);
-        assert_eq!(radix_passes(1 << 14), 4);
-        assert_eq!(radix_passes((1 << 14) + 1), 5);
-        assert_eq!(radix_passes(1 << 18), 5);
-        assert_eq!(radix_passes((1 << 18) + 1), 6);
-        assert_eq!(radix_passes(1 << 22), 6);
-        assert_eq!(radix_passes((1 << 22) + 1), 7);
-        assert_eq!(radix_passes(u32::MAX / 4), 8);
     }
 
     /// Both road layers of `road-network-batches` scaled to `2752×2064`
@@ -4682,12 +4671,5 @@ mod tests {
                 }
             }
         }
-        // Verify road_paths()[0] exceeds the single-scan threshold so existing
-        // road-network oracle tests cover the two-level `radix_scan_blocks` +
-        // `radix_prefix` path alongside single-scan scenes.
-        assert!(
-            road_paths()[0].bound.fragments > (RADIX_TILE * RADIX_SINGLE_SCAN_MAX_GROUPS) as usize,
-            "road_paths()[0] exercises two-level radix scan"
-        );
     }
 }

@@ -100,29 +100,23 @@ const fn argument_kernel(entry: &'static str) -> Program {
     }
 }
 
-/// The GPU coverage kernels (issues #2543, #3081). The two that write
-/// the dispatch-domain argument buffer bind the full group; the others
+/// The GPU coverage kernels (issues #2543, #3081, #2544). The kernels that
+/// write the dispatch-domain argument buffer bind the full group; the others
 /// bind the main layout without it.
 pub const COVERAGE: &[Program] = &[
-    argument_kernel("prepare_cells"),
     argument_kernel("prepare_dispatch"),
-    kernel("radix_count"),
-    kernel("radix_scan_single"),
-    kernel("radix_scan_blocks"),
-    kernel("radix_prefix"),
-    kernel("radix_scatter"),
+    argument_kernel("prepare_tiles"),
+    argument_kernel("prepare_complex"),
     kernel("flatten"),
+    kernel("emit_fragments_direct"),
     kernel("bin"),
-    kernel("link_groups"),
-    kernel("prefix_tiles"),
-    kernel("prefix"),
     kernel("fragment_bins"),
-    kernel("integrate_edges"),
-    kernel("integrate"),
-    kernel("classify"),
-    kernel("fill_cells"),
+    kernel("prefix_strips"),
+    kernel("tile_solve_and_emit"),
+    kernel("integrate_complex_edges"),
+    kernel("finalize_complex_pixels"),
+    kernel("finalize_headers"),
     // The compute stroker (water-rs/waterui#2544).
-    kernel("stroke_vertices"),
     kernel("stroke_emit"),
     kernel("dash_length"),
     kernel("dash_scan_reduce"),
@@ -131,6 +125,5 @@ pub const COVERAGE: &[Program] = &[
     kernel("dash_fragments"),
     argument_kernel("dash_args"),
     kernel("dash_emit"),
-    kernel("bin_strokes"),
     kernel("bin_dashes"),
 ];
