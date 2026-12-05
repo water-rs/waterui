@@ -24,6 +24,7 @@ fn frame(items: &[(usize, f32)]) -> Frame {
         frame.commands.push(Command {
             instances_end: start + 1,
             revision: 1,
+            bounds: UNSET_BOUNDS,
         });
     }
     frame.passes.push(Pass {
@@ -46,6 +47,7 @@ fn frame(items: &[(usize, f32)]) -> Frame {
         tier_ranges: [Range::default(), Range::default()],
         has_opaque_interior: true,
         has_analytic_path: false,
+        vertex_flags: 0,
     });
     frame
 }
@@ -343,6 +345,7 @@ fn non_overlapping_scattered_changes_stay_within_scissor_budget() {
             scene.commands.push(Command {
                 instances_end: start + 1,
                 revision: 1,
+                bounds: UNSET_BOUNDS,
             });
         }
     }
@@ -356,4 +359,67 @@ fn non_overlapping_scattered_changes_stay_within_scissor_budget() {
     history.update(&scene);
     assert!(history.pass(0).rectangles().len() <= MAX_SCISSORS);
     assert!(contains(&history, 10, 10) && contains(&history, 15 * 72 + 10, 15 * 56 + 10));
+}
+
+#[test]
+fn precomputed_command_bounds_match_instance_bounds_across_merge_join() {
+    let mut history = Commands::default();
+    let mut scene = frame(&[]);
+    let layer = cherenkov::SurfaceTree::new().root();
+    scene.passes[0].region = [0, 0, 256, 256];
+    let mut inst0 = Instance::new(KIND_SPAN);
+    inst0.bounds = [10.0, 20.0, 30.0, 40.0];
+    inst0.color = [1.0; 4];
+    let mut inst1 = Instance::new(KIND_SPAN);
+    inst1.bounds = [100.0, 120.0, 140.0, 160.0];
+    inst1.color = [1.0; 4];
+    scene.instances.push(inst0);
+    scene.instances.push(inst1);
+    scene.commands.push(Command {
+        instances_end: 1,
+        revision: 1,
+        bounds: inst0.bounds,
+    });
+    scene.commands.push(Command {
+        instances_end: 2,
+        revision: 1,
+        bounds: inst1.bounds,
+    });
+    scene.command_sources.push(CommandSource {
+        commands: 0..1,
+        instances: 0..1,
+        first_op: 0,
+        root: Target::Part(0),
+        layer,
+        mask_epoch: None,
+    });
+    scene.command_sources.push(CommandSource {
+        commands: 1..2,
+        instances: 1..2,
+        first_op: 1,
+        root: Target::Part(0),
+        layer,
+        mask_epoch: None,
+    });
+    scene.passes[0].ranges[0].instances = 0..2;
+    history.update(&scene);
+    history.submitted();
+
+    // Mutate only the second source's command revision and move its precomputed bounds.
+    scene.commands[1].revision = 2;
+    scene.commands[1].bounds = [110.0, 120.0, 150.0, 160.0];
+    scene.instances[1].bounds = scene.commands[1].bounds;
+    history.update(&scene);
+    assert!(
+        !contains(&history, 15, 25),
+        "unchanged first source stays clean"
+    );
+    assert!(
+        contains(&history, 102, 125),
+        "old bounds of moved command damaged"
+    );
+    assert!(
+        contains(&history, 145, 125),
+        "new bounds of moved command damaged"
+    );
 }

@@ -67,46 +67,52 @@ fn erf(x: f32) -> f32 {
     return sign(x) * y;
 }
 
-// Horizontal inset of a circular corner of radius `r` at distance `dy` past
-// the start of the corner (dy <= 0 means the straight part of the edge).
-fn corner_inset(r: f32, dy: f32) -> f32 {
+// Horizontal inset of a circular corner of radius `r` (squared `r2`) at
+// distance `dy` past the start of the corner (`dy <= 0` means the straight
+// part of the edge).
+fn corner_inset_r2(r: f32, r2: f32, dy: f32) -> f32 {
     if dy <= 0.0 || r <= 0.0 {
         return 0.0;
     }
     let dd = min(dy, r);
-    return r - sqrt(max(r * r - dd * dd, 0.0));
+    return r - sqrt(max(r2 - dd * dd, 0.0));
 }
 
 // Unscaled corner-band row of the shadow integrand: `(erf_r - erf_l) * exp(-dk^2)`.
 // The band-constant factor `0.5 / (sqrt(2*pi) * sigma) * hw = 0.2820947918 * k * hw`
 // is applied once after summing the Gauss–Legendre pairs.
 fn corner_row(
-    s: Shape,
-    p: vec2<f32>,
-    k: f32,
+    hx: f32,
+    yl: f32,
+    yr: f32,
     rl: f32,
     rr: f32,
+    rl2: f32,
+    rr2: f32,
+    p: vec2<f32>,
+    k: f32,
     far_left: bool,
     far_right: bool,
+    top: bool,
     y: f32,
 ) -> f32 {
-    let ay = abs(y);
+    let ay = select(y, -y, top);
     var erf_l: f32;
     var erf_r: f32;
     if far_left && far_right {
         erf_l = -1.0;
         erf_r = 1.0;
     } else if far_left {
-        let xr = s.half.x - corner_inset(rr, ay - (s.half.y - rr));
+        let xr = hx - corner_inset_r2(rr, rr2, ay - yr);
         erf_l = -1.0;
         erf_r = erf((xr - p.x) * k);
     } else if far_right {
-        let xl = -s.half.x + corner_inset(rl, ay - (s.half.y - rl));
+        let xl = -hx + corner_inset_r2(rl, rl2, ay - yl);
         erf_l = erf((xl - p.x) * k);
         erf_r = 1.0;
     } else {
-        let xl = -s.half.x + corner_inset(rl, ay - (s.half.y - rl));
-        let xr = s.half.x - corner_inset(rr, ay - (s.half.y - rr));
+        let xl = -hx + corner_inset_r2(rl, rl2, ay - yl);
+        let xr = hx - corner_inset_r2(rr, rr2, ay - yr);
         if xr <= xl {
             return 0.0;
         }
@@ -120,20 +126,26 @@ fn corner_row(
 // The symmetric pair of Gauss–Legendre nodes `mid ± hw * x` with weight `w`
 // (without the band-constant `0.2820947918 * k * hw` factor).
 fn corner_pair(
-    s: Shape,
-    p: vec2<f32>,
-    k: f32,
+    hx: f32,
+    yl: f32,
+    yr: f32,
     rl: f32,
     rr: f32,
+    rl2: f32,
+    rr2: f32,
+    p: vec2<f32>,
+    k: f32,
     far_left: bool,
     far_right: bool,
+    top: bool,
     mid: f32,
     hw: f32,
     x: f32,
     w: f32,
 ) -> f32 {
-    return (corner_row(s, p, k, rl, rr, far_left, far_right, mid - hw * x)
-        + corner_row(s, p, k, rl, rr, far_left, far_right, mid + hw * x)) * w;
+    let dx = hw * x;
+    return (corner_row(hx, yl, yr, rl, rr, rl2, rr2, p, k, far_left, far_right, top, mid - dx)
+        + corner_row(hx, yl, yr, rl, rr, rl2, rr2, p, k, far_left, far_right, top, mid + dx)) * w;
 }
 
 // Indicator of the rounded box `s` (circular corners), convolved with an
@@ -143,25 +155,42 @@ fn corner_pair(
 // sized to the band half-width in units of `sigma`.
 fn shadow(s: Shape, p: vec2<f32>, sigma: f32) -> f32 {
     let k = 1.0 / (sigma * 1.4142135624);
+    let three_sigma = 3.0 * sigma;
     // Rows within ±3σ of p that intersect the box.
-    let lo = max(p.y - 3.0 * sigma, -s.half.y);
-    let hi = min(p.y + 3.0 * sigma, s.half.y);
+    let lo_clamped = p.y - three_sigma > -s.half.y;
+    let hi_clamped = p.y + three_sigma < s.half.y;
+    let lo = select(-s.half.y, p.y - three_sigma, lo_clamped);
+    let hi = select(s.half.y, p.y + three_sigma, hi_clamped);
     if hi <= lo {
         return 0.0;
     }
     let rmax = max(max(max(s.radii.x, s.radii.y), max(s.radii.z, s.radii.w)), 0.0);
-    // Rows whose corner insets are beyond 4σ of p integrate like straight rows.
-    let straight = abs(p.x) <= s.half.x - rmax - 4.0 * sigma;
+    // Rows whose corner insets are beyond 4σ of p integrate like straight rows;
+    // the entire integral is separable and both corner bands are empty.
+    if abs(p.x) <= s.half.x - rmax - 4.0 * sigma {
+        let row = select(
+            0.5 * (erf((s.half.x - p.x) * k) - erf((-s.half.x - p.x) * k)),
+            1.0,
+            (s.half.x - abs(p.x)) * k >= 4.0,
+        );
+        // `erf(3 / sqrt(2)) = 0.9973002039` skips `erf()` on ±3σ-clamped bounds.
+        let erf_hi = select(erf((hi - p.y) * k), 0.9973002039, hi_clamped);
+        let erf_lo = select(erf((lo - p.y) * k), -0.9973002039, lo_clamped);
+        return clamp(row * 0.5 * (erf_hi - erf_lo), 0.0, 1.0);
+    }
     // Rows |y| < band have straight sides: the integral is separable.
-    let band = select(max(s.half.y - rmax, 0.0), s.half.y, straight);
+    let band = max(s.half.y - rmax, 0.0);
     var acc = 0.0;
     let ya = max(lo, -band);
     let yb = min(hi, band);
     if yb > ya {
         let row = 0.5 * (erf((s.half.x - p.x) * k) - erf((-s.half.x - p.x) * k));
-        acc += row * 0.5 * (erf((yb - p.y) * k) - erf((ya - p.y) * k));
+        let erf_yb = select(erf((yb - p.y) * k), 0.9973002039, hi_clamped && yb == hi);
+        let erf_ya = select(erf((ya - p.y) * k), -0.9973002039, lo_clamped && ya == lo);
+        acc += row * 0.5 * (erf_yb - erf_ya);
     }
     // Corner bands: adaptive Gauss–Legendre over the rows still inside ±3σ.
+    let hx = s.half.x;
     for (var side = 0; side < 2; side++) {
         let top = side == 0;
         let a = max(select(band, lo, top), lo);
@@ -171,24 +200,37 @@ fn shadow(s: Shape, p: vec2<f32>, sigma: f32) -> f32 {
         }
         let rl = select(s.radii.w, s.radii.x, top);
         let rr = select(s.radii.z, s.radii.y, top);
-        let valid_radii = rl + rr <= 2.0 * s.half.x;
-        let far_left = valid_radii && (-s.half.x + rl - p.x) * k <= -4.0;
-        let far_right = valid_radii && (s.half.x - rr - p.x) * k >= 4.0;
+        let yl = s.half.y - rl;
+        let yr = s.half.y - rr;
+        let rl2 = rl * rl;
+        let rr2 = rr * rr;
+        let valid_radii = rl + rr <= 2.0 * hx;
+        let far_left = valid_radii && (-hx + rl - p.x) * k <= -4.0;
+        let far_right = valid_radii && (hx - rr - p.x) * k >= 4.0;
         let mid = 0.5 * (a + b);
         let hw = 0.5 * (b - a);
+        // Packed Gauss–Legendre (node, weight) pairs: [0..2) = 4-pt,
+        // [2..5) = 6-pt, [5..9) = 8-pt. One call site keeps code size
+        // and register pressure minimal on mobile TBDR GPUs.
+        var gl_x = array<f32, 9>(
+            0.3399810436, 0.8611363116,
+            0.2386191861, 0.6612093865, 0.9324695142,
+            0.1834346425, 0.5255324099, 0.7966664774, 0.9602898565,
+        );
+        var gl_w = array<f32, 9>(
+            0.6521451549, 0.3478548451,
+            0.4679139346, 0.3607615730, 0.1713244924,
+            0.3626837834, 0.3137066459, 0.2223810345, 0.1012285363,
+        );
+        let q_start = select(select(5u, 2u, hw <= 2.0 * sigma), 0u, hw <= sigma);
+        let q_end = select(select(9u, 5u, hw <= 2.0 * sigma), 2u, hw <= sigma);
         var sum = 0.0;
-        if hw <= sigma {
-            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.3399810436, 0.6521451549);
-            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.8611363116, 0.3478548451);
-        } else if hw <= 2.0 * sigma {
-            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.2386191861, 0.4679139346);
-            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.6612093865, 0.3607615730);
-            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.9324695142, 0.1713244924);
-        } else {
-            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.1834346425, 0.3626837834);
-            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.5255324099, 0.3137066459);
-            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.7966664774, 0.2223810345);
-            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.9602898565, 0.1012285363);
+        for (var qi = q_start; qi < q_end; qi = qi + 1u) {
+            sum += corner_pair(
+                hx, yl, yr, rl, rr, rl2, rr2, p, k,
+                far_left, far_right, top, mid, hw,
+                gl_x[qi], gl_w[qi],
+            );
         }
         // `0.5 / (sqrt(2*pi) * sigma) * hw = (0.5 / sqrt(pi)) * k * hw`.
         acc += sum * (0.2820947918 * k * hw);
@@ -1137,6 +1179,48 @@ fn convex_eval(inst_idx: u32, p: vec2<f32>) -> ConvexEval {
         out.nplanes = 3u;
         return out;
     }
+    if n == 4u && (flags & 512u) != 0u && hard_mask == 10u && (flags & 6144u) == 0u {
+        let s = instances[inst_idx].shape;
+        let v1 = vec2<f32>(s.aspect, s.exponent);
+        let v2 = s.radii.xy;
+        let v3 = s.radii.zw;
+        if hard_cut_reject(v1, v2, p) || hard_cut_reject(v3, s.half, p) {
+            return out;
+        }
+        let e0 = v1 - s.half;
+        let len2 = dot(e0, e0);
+        if len2 <= 1e-12 {
+            out.cov = 1.0;
+            return out;
+        }
+        let n0 = vec2<f32>(e0.y, -e0.x) * inverseSqrt(len2);
+        let h = 0.5 * (abs(n0.x) + abs(n0.y));
+        let d0 = dot(n0, p - s.half);
+        let d2 = dot(-n0, p - v2);
+        if d0 >= h || d2 >= h {
+            return out;
+        }
+        if d0 <= -h && d2 <= -h {
+            out.cov = 1.0;
+            return out;
+        }
+        if d0 > -h {
+            out.p0 = vec3<f32>(d0, n0);
+            out.nplanes = 1u;
+        }
+        if d2 > -h {
+            if out.nplanes == 0u {
+                out.p0 = vec3<f32>(d2, -n0);
+            } else {
+                out.p1 = vec3<f32>(d2, -n0);
+            }
+            out.nplanes = out.nplanes + 1u;
+        }
+        let c0 = select(coverage_dir(d0, n0, 1.0, false, 0.0), 1.0, d0 <= -h);
+        let c2 = select(coverage_dir(d2, -n0, 1.0, false, 0.0), 1.0, d2 <= -h);
+        out.cov = max(c0 + c2 - 1.0, 0.0);
+        return out;
+    }
     var cov_prod = 1.0;
     for (var k = 0u; k < n; k = k + 1u) {
         let v1 = get_vert(inst_idx, select(k + 1u, 0u, k + 1u == n));
@@ -1429,6 +1513,15 @@ struct PartialOut {
 
 @vertex
 fn vs_opaque(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> OpaqueOut {
+    if vi < 8u {
+        let raw_kind = instances[ii].meta_.x;
+        if (raw_kind != KIND_SPAN && raw_kind != KIND_FILL && raw_kind != KIND_REGION && raw_kind != KIND_CONVEX && raw_kind != KIND_POLYGON)
+            || instances[ii].color.a * instances[ii].params.y != 1.0
+            || (raw_kind == KIND_CONVEX && (u32(instances[ii].uv.y) & 1u) == 0u)
+            || (raw_kind == KIND_FILL && (instances[ii].meta_.w & 3u) != 0u) {
+            return OpaqueOut(vec4<f32>(0.0, 0.0, 0.0, 1.0), Color(vec4<f32>(0.0)).rgb);
+        }
+    }
     var inst = instances[ii];
     var ellipse = false;
     var ellipse_half = vec2<f32>(0.0);
@@ -1605,12 +1698,12 @@ fn vs_partial(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) 
 @vertex
 fn vs_partial_analytic(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> PartialOut {
     var out = partial_vertex(vi, ii);
-    if vi >= 8u {
+    if VARIANT == VARIANT_SHADOW || vi >= 8u {
         return out;
     }
-    let inst = instances[ii];
-    if inst.meta_.x == KIND_CONVEX && (u32(inst.uv.y) & 1024u) != 0u {
-        let n = u32(inst.uv.x);
+    let kind = instances[ii].meta_.x;
+    if kind == KIND_CONVEX && (u32(instances[ii].uv.y) & 1024u) != 0u {
+        let n = u32(instances[ii].uv.x);
         let vi_c = min(vi, n - 1u);
         let k = select((n - vi_c / 2u) % n, (vi_c + 1u) / 2u, (vi_c & 1u) == 1u);
         let prev = select(k - 1u, n - 1u, k == 0u);
@@ -1631,23 +1724,27 @@ fn vs_partial_analytic(@builtin(vertex_index) vi: u32, @builtin(instance_index) 
         );
         let ndc = (p_out - globals.origin) / globals.size * 2.0 - 1.0;
         out.position = vec4<f32>(ndc.x, -ndc.y, out.position.z, 1.0);
-    } else if inst.meta_.x == KIND_FILL && inst.shape.exponent == 2.0 && all(inst.shape.radii == vec4<f32>(inst.shape.half.x)) {
-        let m = inst.affine[0];
-        let det = abs(m.x * m.w - m.y * m.z);
-        if det > 1e-12 {
-            let margin = vec2<f32>(abs(m.w) + abs(m.z), abs(m.y) + abs(m.x)) / det + vec2<f32>(0.02);
-            let t = 0.41421356; // tan(pi / 8) = sqrt(2) - 1
-            let oct = array<vec2<f32>, 8>(
-                vec2<f32>(1.0, t), vec2<f32>(t, 1.0),
-                vec2<f32>(-t, 1.0), vec2<f32>(-1.0, t),
-                vec2<f32>(-1.0, -t), vec2<f32>(-t, -1.0),
-                vec2<f32>(t, -1.0), vec2<f32>(1.0, -t),
-            );
-            let index = array<u32, 8>(0u, 1u, 7u, 2u, 6u, 3u, 5u, 4u)[vi];
-            let p = oct[index] * (inst.shape.half + margin);
-            let ndc = (apply(inst.affine, p) - globals.origin) / globals.size * 2.0 - 1.0;
-            out.local = p;
-            out.position = vec4<f32>(ndc.x, -ndc.y, out.position.z, 1.0);
+    } else if kind == KIND_FILL {
+        let s = instances[ii].shape;
+        if s.exponent == 2.0 && all(s.radii == vec4<f32>(s.half.x)) {
+            let aff = instances[ii].affine;
+            let m = aff[0];
+            let det = abs(m.x * m.w - m.y * m.z);
+            if det > 1e-12 {
+                let margin = vec2<f32>(abs(m.w) + abs(m.z), abs(m.y) + abs(m.x)) / det + vec2<f32>(0.02);
+                let t = 0.41421356; // tan(pi / 8) = sqrt(2) - 1
+                let oct = array<vec2<f32>, 8>(
+                    vec2<f32>(1.0, t), vec2<f32>(t, 1.0),
+                    vec2<f32>(-t, 1.0), vec2<f32>(-1.0, t),
+                    vec2<f32>(-1.0, -t), vec2<f32>(-t, -1.0),
+                    vec2<f32>(t, -1.0), vec2<f32>(1.0, -t),
+                );
+                let index = array<u32, 8>(0u, 1u, 7u, 2u, 6u, 3u, 5u, 4u)[vi];
+                let p = oct[index] * (s.half + margin);
+                let ndc = (apply(aff, p) - globals.origin) / globals.size * 2.0 - 1.0;
+                out.local = p;
+                out.position = vec4<f32>(ndc.x, -ndc.y, out.position.z, 1.0);
+            }
         }
     }
     return out;
@@ -1660,10 +1757,9 @@ fn fs_opaque(in: OpaqueOut) -> @location(0) vec4<f32> {
 
 fn partial_body(in: PartialOut) -> vec4<f32> {
     let i = in.instance;
-    let inst = instances[i];
     var data: VsOut;
     data.local = in.local;
-    var kind = inst.meta_.x;
+    var kind = instances[i].meta_.x;
     // cell-buffer
     // A buffer cell's origin, interior run and flag arrive as varyings:
     // `in.instance` is the draw's anchor, which carries none of the
@@ -1675,14 +1771,26 @@ fn partial_body(in: PartialOut) -> vec4<f32> {
     data.meta_.w = in.cell_meta.y;
     // cell-buffer
     data.meta_.x = select(kind, KIND_GLYPH, kind == KIND_REGION);
-    data.color = vertex_solid_color(inst);
-    data.params.y = inst.params.y;
+    let paint_kind = instances[i].meta_.y;
+    let raw_color = instances[i].color;
+    data.meta_.y = paint_kind;
+    if paint_kind == PAINT_TARGET_PREMULTIPLIED {
+        data.color = Color(raw_color);
+    } else {
+        data.color = select(
+            Color(vec4<f32>(0.0)),
+            premultiplied_in_space(raw_color, globals.space),
+            paint_kind == PAINT_SOLID,
+        );
+    }
+    data.params.y = instances[i].params.y;
     if data.meta_.x != KIND_GLYPH && data.meta_.x != KIND_SPAN {
-        data.shape_a = vec4<f32>(inst.shape.half, inst.shape.aspect, inst.shape.exponent);
-        data.shape_radii = inst.shape.radii;
-        data.affine0 = inst.affine[0];
-    } else if inst.meta_.y == PAINT_TARGET_PREMULTIPLIED {
-        data.shape_radii = inst.color;
+        let s = instances[i].shape;
+        data.shape_a = vec4<f32>(s.half, s.aspect, s.exponent);
+        data.shape_radii = s.radii;
+        data.affine0 = instances[i].affine[0];
+    } else if paint_kind == PAINT_TARGET_PREMULTIPLIED {
+        data.shape_radii = raw_color;
     }
     data.affine1 = vec4<f32>(0.0, 0.0, in.coverage);
     return fs_simple(data, true);
@@ -1696,6 +1804,18 @@ fn fs_partial(in: PartialOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_partial_analytic(in: PartialOut) -> @location(0) vec4<f32> {
     let i = in.instance;
+    if VARIANT == VARIANT_SHADOW {
+        let sigma = instances[i].params.x;
+        let s = instances[i].shape;
+        var cov: f32;
+        if sigma < 0.25 {
+            cov = shape_coverage(s, in.local, instances[i].affine, false);
+        } else {
+            cov = shadow(s, in.local, sigma);
+        }
+        cov = clamp(cov, 0.0, 1.0) * instances[i].params.y;
+        return vec4<f32>(premultiplied_in_space(instances[i].color, globals.space) * ColorScalar(cov));
+    }
     var kind = instances[i].meta_.x;
     // cell-buffer
     kind = in.cell_meta.x;

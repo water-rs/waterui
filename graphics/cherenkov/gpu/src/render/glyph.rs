@@ -804,12 +804,20 @@ pub struct Relocation {
     cells: rustc_hash::FxHashMap<(u32, u32), CellLocation>,
     /// `(epoch, live)` per old shelf slot.
     old_shelves: Vec<(u64, bool)>,
+    /// True when pure page-append copied every existing page verbatim at its
+    /// original `(x, y)` coordinates, so no retained UVs or refs moved.
+    identity: bool,
+    /// True when the encoder recorded GPU texture copies to submit.
+    copied: bool,
 }
 
 impl Relocation {
     /// The new placement of the cell whose old texel origin was
     /// `(x, y)`; `None` when the repack dropped it.
     pub fn cell(&self, x: u32, y: u32) -> Option<CellLocation> {
+        if self.identity {
+            return Some(CellLocation { x, y });
+        }
         self.cells.get(&(x, y)).copied()
     }
 
@@ -817,13 +825,28 @@ impl Relocation {
     /// the repack ran — the validity check for references recorded
     /// before it.
     pub fn old_ref_live(&self, slot: u32, epoch: u64) -> bool {
+        if self.identity {
+            return true;
+        }
         usize::try_from(slot)
             .ok()
             .and_then(|i| self.old_shelves.get(i))
             .is_some_and(|&(ep, live)| live && ep == epoch)
     }
 
+    /// Whether every existing cell kept its exact `(x, y)` origin and shelf
+    /// slot (pure page-append growth), so callers can skip surface UV remapping.
+    pub const fn is_identity(&self) -> bool {
+        self.identity
+    }
+
+    /// Whether the relocation recorded GPU copy work on the encoder.
+    pub const fn has_copies(&self) -> bool {
+        self.copied
+    }
+
     /// Cells the repack carried over.
+    #[cfg(test)]
     pub fn moved(&self) -> usize {
         self.cells.len()
     }
@@ -942,6 +965,15 @@ pub struct Atlas {
     /// Reusable key drain buffer for [`Self::evict_one`] so recycled shelf slots
     /// keep their `slot_keys` hash-table capacity across evictions.
     evict_keys: Vec<u64>,
+    /// Bounded cache of flattened, winding-resolved glyph outlines keyed by
+    /// subpixel-independent [`GlyphOutlineKey`] so subpixel drift misses skip
+    /// `skrifa` outline extraction, flattening, and planar winding resolution.
+    outlines: rustc_hash::FxHashMap<GlyphOutlineKey, Option<Arc<ResolvedOutline>>>,
+    /// Approximate heap bytes owned by `outlines`.
+    outline_bytes: u64,
+    /// Commit counter used to pace shrink probes on paged atlases (`pages > 1`)
+    /// so steady-state frames still take the strict fast path.
+    shrink_cooldown: u8,
 }
 
 impl Atlas {
@@ -1023,6 +1055,9 @@ impl Atlas {
             place_slots: Vec::new(),
             evict_keys: Vec::new(),
             plan_all: Vec::new(),
+            outlines: rustc_hash::FxHashMap::default(),
+            outline_bytes: 0,
+            shrink_cooldown: 0,
         }
     }
 
@@ -1106,7 +1141,48 @@ impl Atlas {
     /// Approximate CPU-side cache bytes.
     pub const fn cpu_bytes(&self) -> u64 {
         self.cpu_bytes
+            + self.outline_bytes
             + (self.shelf_rows.capacity() * std::mem::size_of::<Option<NonZeroU32>>()) as u64
+    }
+
+    /// Cached subpixel-independent resolved glyph outline, if present.
+    #[inline]
+    pub fn resolved_outline(&self, key: &GlyphOutlineKey) -> Option<&Option<Arc<ResolvedOutline>>> {
+        self.outlines.get(key)
+    }
+
+    /// Inserts a resolved glyph outline into the bounded outline cache.
+    pub fn cache_outline(&mut self, key: GlyphOutlineKey, outline: Option<Arc<ResolvedOutline>>) {
+        const MAX_CACHED_OUTLINES: usize = 512;
+        if self.outlines.contains_key(&key) {
+            return;
+        }
+        if self.outlines.len() >= MAX_CACHED_OUTLINES {
+            self.outlines.clear();
+            self.outline_bytes = 0;
+        }
+        let bytes = outline.as_ref().map_or(0, |o| {
+            (o.segments.capacity() * size_of::<(f32, f32, f32, f32)>()
+                + size_of::<ResolvedOutline>()) as u64
+        });
+        self.outlines.insert(key, outline);
+        self.outline_bytes = self.outline_bytes.saturating_add(bytes);
+    }
+
+    /// Whether a paged atlas (`pages > 1`) should run its periodic shrink
+    /// check this commit instead of taking the strict fast path.
+    pub const fn should_check_shrink(&mut self) -> bool {
+        const SHRINK_CHECK_INTERVAL: u8 = 64;
+        if self.pages <= 1 {
+            return false;
+        }
+        self.shrink_cooldown = self.shrink_cooldown.wrapping_add(1);
+        if self.shrink_cooldown >= SHRINK_CHECK_INTERVAL {
+            self.shrink_cooldown = 0;
+            true
+        } else {
+            false
+        }
     }
 
     /// Drops every cached glyph of `font`. The freed texels stay claimed
@@ -1132,11 +1208,24 @@ impl Atlas {
             self.slot_keys[slot].remove(&hk);
             self.cpu_bytes = self.cpu_bytes.saturating_sub(bytes + LIVE_ENTRY_BYTES);
         }
+        self.outlines.retain(|key, outline| {
+            if key.font == font {
+                let bytes = outline.as_ref().map_or(0, |o| {
+                    (o.segments.capacity() * size_of::<(f32, f32, f32, f32)>()
+                        + size_of::<ResolvedOutline>()) as u64
+                });
+                self.outline_bytes = self.outline_bytes.saturating_sub(bytes);
+                false
+            } else {
+                true
+            }
+        });
     }
 
     /// Clears every entry without freeing the texture.
     pub fn clear(&mut self) {
         self.pending_upload = None;
+        self.shrink_cooldown = 0;
         self.generation = self
             .generation
             .checked_add(1)
@@ -1250,10 +1339,13 @@ impl Atlas {
                 .push((x0, run_y, run_w, run_h, cursor, end));
             cursor = end;
         }
-        match self.upload_runs.as_slice() {
-            [] => {}
-            &[(x0, run_y, run_w, run_h, start, end)] => {
-                self.upload_run(device, queue, &cells, start..end, (x0, run_y, run_w, run_h));
+        match self.upload_runs.len() {
+            0 => {}
+            1..=8 => {
+                for run_idx in 0..self.upload_runs.len() {
+                    let (x0, run_y, run_w, run_h, start, end) = self.upload_runs[run_idx];
+                    self.upload_run(device, queue, &cells, start..end, (x0, run_y, run_w, run_h));
+                }
             }
             _ => {
                 self.pending_upload = Some(self.upload_runs_staged(device, &cells));
@@ -1789,6 +1881,7 @@ impl Atlas {
                     }
                 }
                 PendingRaster::MaskTexture { .. }
+                | PendingRaster::GlyphOutline { .. }
                 | PendingRaster::Colr { .. }
                 | PendingRaster::Bitmap { .. }
                 | PendingRaster::GpuPath { .. } => {}
@@ -1797,6 +1890,7 @@ impl Atlas {
     }
 
     /// Pages the atlas carries — the texture is `size` × `size * pages`.
+    #[cfg(test)]
     pub const fn pages(&self) -> u32 {
         self.pages
     }
@@ -2313,7 +2407,77 @@ impl Atlas {
     ) -> Option<Relocation> {
         let size = size.min(self.cap);
         let pages = pages.clamp(1, self.max_pages(size));
+        self.shrink_cooldown = 0;
         let tick = self.tick;
+        // Pure page-append fast path: when the page width is unchanged and we
+        // are adding new pages while existing cold shelves occupy less than
+        // half of one page, copy all existing pages verbatim with one
+        // `copy_texture_to_texture` instead of repacking and issuing hundreds
+        // of per-glyph blits. All existing cell coordinates, shelf slots, and
+        // epochs stay unchanged.
+        if size == self.size && pages > self.pages && self.texture.is_some() {
+            let cold_texels: u64 = self
+                .layout
+                .shelves
+                .iter()
+                .filter(|s| s.live && s.last_used != tick)
+                .map(|s| u64::from(s.x) * u64::from(s.h))
+                .sum();
+            let page_texels = u64::from(size) * u64::from(size);
+            if cold_texels < page_texels / 2 {
+                let old_pages = self.pages;
+                let old_bytes = self.gpu_bytes();
+                let old_texture = self.texture.take().expect("checked is_some above");
+                let (texture, view) = Self::allocate(device, size, pages);
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &old_texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: size,
+                        height: size * old_pages,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                self.pages = pages;
+                self.texture = Some(texture);
+                self.view = view;
+                self.generation = self
+                    .generation
+                    .checked_add(1)
+                    .expect("atlas generation overflow");
+                self.layout.tops.resize(pages as usize, 0);
+                for shelf in &mut self.layout.shelves {
+                    if shelf.live {
+                        shelf.base = shelf.x;
+                    }
+                }
+                crate::diag::grow(
+                    device,
+                    "glyph atlas",
+                    crate::diag::Class::Atlas,
+                    old_bytes,
+                    self.gpu_bytes(),
+                    u64::from(size) * u64::from(size * old_pages),
+                    true,
+                );
+                return Some(Relocation {
+                    cells: rustc_hash::FxHashMap::default(),
+                    old_shelves: Vec::new(),
+                    identity: true,
+                    copied: true,
+                });
+            }
+        }
         // Continuing the old counter keeps every migrated band's
         // epoch above any stale `(slot, epoch)` reference, so old
         // references can never alias the new layout (#3302).
@@ -2351,16 +2515,37 @@ impl Atlas {
         let old_bytes = self.gpu_bytes();
         self.size = size;
         self.pages = pages;
+        let mut copied = false;
         if let Some(old_texture) = self.texture.take() {
             let (texture, view) = Self::allocate(device, size, pages);
-            for m in &moves {
+            // Coalesce horizontally adjacent moves on the same source and
+            // destination rows to cut Metal/Vulkan per-cell blit overhead.
+            let mut mi = 0;
+            while mi < moves.len() {
+                let first = &moves[mi];
+                let mut run_w = first.w;
+                let mut mj = mi + 1;
+                while mj < moves.len() {
+                    let next = &moves[mj];
+                    if next.src.1 == first.src.1
+                        && next.dst.1 == first.dst.1
+                        && next.h == first.h
+                        && next.src.0 == first.src.0 + run_w
+                        && next.dst.0 == first.dst.0 + run_w
+                    {
+                        run_w += next.w;
+                        mj += 1;
+                    } else {
+                        break;
+                    }
+                }
                 encoder.copy_texture_to_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: &old_texture,
                         mip_level: 0,
                         origin: wgpu::Origin3d {
-                            x: m.src.0,
-                            y: m.src.1,
+                            x: first.src.0,
+                            y: first.src.1,
                             z: 0,
                         },
                         aspect: wgpu::TextureAspect::All,
@@ -2369,18 +2554,20 @@ impl Atlas {
                         texture: &texture,
                         mip_level: 0,
                         origin: wgpu::Origin3d {
-                            x: m.dst.0,
-                            y: m.dst.1,
+                            x: first.dst.0,
+                            y: first.dst.1,
                             z: 0,
                         },
                         aspect: wgpu::TextureAspect::All,
                     },
                     wgpu::Extent3d {
-                        width: m.w,
-                        height: m.h,
+                        width: run_w,
+                        height: first.h,
                         depth_or_array_layers: 1,
                     },
                 );
+                copied = true;
+                mi = mj;
             }
             self.texture = Some(texture);
             self.view = view;
@@ -2550,6 +2737,8 @@ impl Atlas {
                 })
                 .collect(),
             old_shelves: old.shelves.iter().map(|s| (s.epoch, s.live)).collect(),
+            identity: false,
+            copied,
         })
     }
 
@@ -3254,6 +3443,7 @@ impl PendingRaster {
             Self::Glyph { w, .. } | Self::Mask { w, .. } => usize::from(*w > 0),
             Self::Path { cells, .. } => cells.len(),
             Self::MaskTexture { .. }
+            | Self::GlyphOutline { .. }
             | Self::Colr { .. }
             | Self::Bitmap { .. }
             | Self::GpuPath { .. } => 0,
@@ -3284,6 +3474,14 @@ pub enum PendingRaster {
         h: u32,
         /// `w` × `h` coverage texels.
         texels: Vec<u8>,
+    },
+    /// A resolved subpixel-independent glyph outline to insert into the atlas's
+    /// bounded outline cache during commit.
+    GlyphOutline {
+        /// Subpixel-independent outline key.
+        key: GlyphOutlineKey,
+        /// Flattened, winding-resolved outline (`None` for outline-less glyphs).
+        outline: Option<Arc<ResolvedOutline>>,
     },
     /// A path emission whose cells were rasterized cell by cell; each
     /// entry of `cells` pairs one `(w, h, byte range)` with the cell in
@@ -3533,6 +3731,8 @@ pub fn entry(
 
 /// One unique glyph outline job in a missing-glyph batch.
 pub struct GlyphOutlineJob<'a> {
+    /// Subpixel-independent cache key.
+    pub key: GlyphOutlineKey,
     /// Font file bytes (`Arc<[u8]>` slice — `Sync` for parallel workers).
     pub data: &'a [u8],
     /// Font collection index.
@@ -3582,7 +3782,7 @@ impl Default for GlyphScratch {
 }
 
 /// A flattened, winding-resolved glyph outline at `(0, 0)` subpixel phase.
-struct ResolvedOutline {
+pub struct ResolvedOutline {
     segments: Vec<(f32, f32, f32, f32)>,
     bbox: kurbo::Rect,
 }
@@ -3705,65 +3905,103 @@ fn rasterize_resolved(
     }
 }
 
-/// Resolves every unique outline in `outlines` once and rasterizes every cell
-/// in `cells`, running in parallel on `pool` when available and large enough.
+/// Output of [`prepare_glyph_batch`]: rasterized glyph cells plus any newly
+/// resolved outlines to insert into [`Atlas`]'s bounded outline cache.
+pub struct PreparedGlyphBatch {
+    pub cells: Vec<PendingRaster>,
+    pub outlines: Vec<(GlyphOutlineKey, Option<Arc<ResolvedOutline>>)>,
+}
+
+/// Resolves every unique outline in `outlines` once (reusing cached outlines
+/// from `atlas` when present) and rasterizes every cell in `cells`, running in
+/// parallel on `pool` when available and large enough.
 #[inline(never)]
 pub fn prepare_glyph_batch(
+    atlas: &Atlas,
     outlines: &[GlyphOutlineJob<'_>],
     cells: &[GlyphCellJob],
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))] pool: Option<&rayon::ThreadPool>,
-) -> Result<Vec<PendingRaster>, RenderError> {
+) -> Result<PreparedGlyphBatch, RenderError> {
+    let mut cached: Vec<Option<Option<Arc<ResolvedOutline>>>> = Vec::with_capacity(outlines.len());
+    let mut miss_indices: Vec<usize> = Vec::new();
+    for (idx, job) in outlines.iter().enumerate() {
+        if let Some(hit) = atlas.resolved_outline(&job.key) {
+            cached.push(Some(hit.clone()));
+        } else {
+            cached.push(None);
+            miss_indices.push(idx);
+        }
+    }
+    let mut new_outlines: Vec<(GlyphOutlineKey, Option<Arc<ResolvedOutline>>)> =
+        Vec::with_capacity(miss_indices.len());
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-    if let Some(pool) = pool
-        && (outlines.len() >= 16 || cells.len() >= 24)
-    {
-        use rayon::prelude::*;
-        let resolved: Vec<Option<ResolvedOutline>> = pool.install(|| {
-            outlines
-                .par_iter()
-                .map_init(GlyphScratch::default, |scratch, job| {
-                    resolve_outline(job, scratch)
-                })
-                .collect::<Result<Vec<_>, RenderError>>()
-        })?;
-        return Ok(pool.install(|| {
-            cells
-                .par_iter()
-                .map_init(Raster::empty, |raster, cell| {
-                    let (left, top, w, h, texels) = resolved[cell.outline].as_ref().map_or(
-                        (0, 0, 0, 0, Vec::new()),
-                        |outline| {
-                            let c = rasterize_resolved(outline, cell.subpixel, raster);
-                            (c.left, c.top, c.w, c.h, c.texels)
-                        },
-                    );
-                    PendingRaster::Glyph {
-                        key: cell.key,
-                        left,
-                        top,
-                        w,
-                        h,
-                        texels,
-                    }
-                })
-                .collect()
-        }));
+    let use_parallel = pool.is_some() && (miss_indices.len() >= 8 || cells.len() >= 12);
+    #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+    let use_parallel = false;
+
+    if use_parallel {
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        {
+            use rayon::prelude::*;
+            let pool = pool.expect("checked above");
+            if !miss_indices.is_empty() {
+                let resolved_misses: Vec<Option<Arc<ResolvedOutline>>> = pool.install(|| {
+                    miss_indices
+                        .par_iter()
+                        .map_init(GlyphScratch::default, |scratch, &idx| {
+                            Ok(resolve_outline(&outlines[idx], scratch)?.map(Arc::new))
+                        })
+                        .collect::<Result<Vec<_>, RenderError>>()
+                })?;
+                for (&idx, outline) in miss_indices.iter().zip(resolved_misses) {
+                    new_outlines.push((outlines[idx].key, outline.clone()));
+                    cached[idx] = Some(outline);
+                }
+            }
+            let out_cells: Vec<PendingRaster> = pool.install(|| {
+                cells
+                    .par_iter()
+                    .map_init(Raster::empty, |raster, cell| {
+                        let (left, top, w, h, texels) = cached[cell.outline]
+                            .as_ref()
+                            .and_then(|opt| opt.as_deref())
+                            .map_or((0, 0, 0, 0, Vec::new()), |outline| {
+                                let c = rasterize_resolved(outline, cell.subpixel, raster);
+                                (c.left, c.top, c.w, c.h, c.texels)
+                            });
+                        PendingRaster::Glyph {
+                            key: cell.key,
+                            left,
+                            top,
+                            w,
+                            h,
+                            texels,
+                        }
+                    })
+                    .collect()
+            });
+            return Ok(PreparedGlyphBatch {
+                cells: out_cells,
+                outlines: new_outlines,
+            });
+        }
     }
     let mut scratch = GlyphScratch::default();
-    let mut resolved = Vec::with_capacity(outlines.len());
-    for job in outlines {
-        resolved.push(resolve_outline(job, &mut scratch)?);
+    for &idx in &miss_indices {
+        let outline = resolve_outline(&outlines[idx], &mut scratch)?.map(Arc::new);
+        new_outlines.push((outlines[idx].key, outline.clone()));
+        cached[idx] = Some(outline);
     }
-    let mut out = Vec::with_capacity(cells.len());
+    let mut out_cells = Vec::with_capacity(cells.len());
     for cell in cells {
-        let (left, top, w, h, texels) =
-            resolved[cell.outline]
-                .as_ref()
-                .map_or((0, 0, 0, 0, Vec::new()), |outline| {
-                    let c = rasterize_resolved(outline, cell.subpixel, &mut scratch.raster);
-                    (c.left, c.top, c.w, c.h, c.texels)
-                });
-        out.push(PendingRaster::Glyph {
+        let (left, top, w, h, texels) = cached[cell.outline]
+            .as_ref()
+            .and_then(|opt| opt.as_deref())
+            .map_or((0, 0, 0, 0, Vec::new()), |outline| {
+                let c = rasterize_resolved(outline, cell.subpixel, &mut scratch.raster);
+                (c.left, c.top, c.w, c.h, c.texels)
+            });
+        out_cells.push(PendingRaster::Glyph {
             key: cell.key,
             left,
             top,
@@ -3772,7 +4010,10 @@ pub fn prepare_glyph_batch(
             texels,
         });
     }
-    Ok(out)
+    Ok(PreparedGlyphBatch {
+        cells: out_cells,
+        outlines: new_outlines,
+    })
 }
 
 /// Rasterizes the glyph's outline into coverage texels — pure CPU work
@@ -3788,6 +4029,13 @@ fn rasterize_texels(
 ) -> Result<Option<CellRaster>, RenderError> {
     let mut scratch = GlyphScratch::default();
     let job = GlyphOutlineJob {
+        key: GlyphOutlineKey {
+            font: 0,
+            glyph: glyph_id,
+            size_bits: 0,
+            matrix: [0; 4],
+            coords_hash: 0,
+        },
         data: &font.data,
         index: font.index,
         units_per_em: font.units_per_em,
@@ -5296,5 +5544,62 @@ mod tests {
         assert!(atlas.slot_keys.capacity() >= INITIAL_SHELF_CAPACITY);
         assert!(atlas.bucket_counts.capacity() >= INITIAL_SHELF_CAPACITY);
         assert!(atlas.bucket_next.capacity() >= INITIAL_SHELF_CAPACITY);
+    }
+
+    #[test]
+    fn shrink_check_pacing_runs_every_64_ticks() {
+        let Some((device, _queue)) = device_and_queue() else {
+            return;
+        };
+        let mut atlas = Atlas::new(&device, 16 * 1024 * 1024);
+        for _ in 0..128 {
+            assert!(
+                !atlas.should_check_shrink(),
+                "single-page atlas never checks shrink"
+            );
+        }
+        atlas.pages = 2;
+        for i in 1..=128 {
+            assert_eq!(atlas.should_check_shrink(), i % 64 == 0);
+        }
+    }
+
+    #[test]
+    fn pure_page_append_relocate_preserves_existing_coords_with_single_blit() {
+        let Some((device, _queue)) = device_and_queue() else {
+            return;
+        };
+        let mut atlas = Atlas::new(&device, 16 * 1024 * 1024);
+        atlas.ensure_storage(&device);
+        let mut writes = CellWrites::default();
+        let mask = MaskCell {
+            device: [0.0, 0.0],
+            atlas: [0.0, 0.0],
+            size: [16.0, 16.0],
+            rect: [0.0, 0.0, 16.0, 16.0],
+            slot: 0,
+        };
+        assert!(
+            atlas
+                .place_mask(42, mask, 16, 16, vec![255; 16 * 16], &mut writes)
+                .is_some()
+        );
+        let (before_atlas, before_rect) = {
+            let m = atlas.mask(42).expect("placed mask");
+            (m.atlas, m.rect)
+        };
+        let old_pages = atlas.pages;
+        let old_size = atlas.size;
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let relocation = atlas
+            .relocate(&device, &mut encoder, old_size, old_pages + 1)
+            .expect("page append relocate");
+        assert!(relocation.is_identity());
+        assert!(relocation.has_copies());
+        assert_eq!(atlas.pages, old_pages + 1);
+        assert_eq!(atlas.size, old_size);
+        let after = atlas.mask(42).expect("mask survives page append");
+        assert_eq!(after.atlas, before_atlas);
+        assert_eq!(after.rect, before_rect);
     }
 }

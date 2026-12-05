@@ -738,15 +738,21 @@ pub enum Op {
         paint: ResolvedPaint,
     },
     /// A strictly convex polygon fill (3..=8 local vertices oriented with
-    /// positive signed area) rendered analytically on the GPU without CPU
-    /// rasterization or atlas cells.
+    /// positive signed area) or a single-reflex concave polygon fill (4..=8
+    /// local vertices with the single reflex vertex rotated to `count - 1`,
+    /// strictly inside the strictly convex `(count - 1)`-gon outer hull)
+    /// rendered analytically on the GPU without CPU rasterization or atlas
+    /// cells.
     Convex {
         /// The ambient transform.
         local: Affine,
         /// Local vertices (`vertices[..count as usize]`), positive signed area.
         vertices: [Point; 8],
-        /// Vertex count in `3..=8`.
+        /// Vertex count in `3..=8` (`4..=8` when `concave_notch` is true).
         count: u8,
+        /// True when vertex `count - 1` is a single reflex vertex strictly
+        /// inside the strictly convex `(count - 1)`-gon `vertices[..count - 1]`.
+        concave_notch: bool,
         /// Original fill rule (used only by explicit non-automatic routes).
         rule: FillRule,
         /// The resolved paint (identity local space).
@@ -983,11 +989,51 @@ pub(super) fn vertices_bounds(vertices: &[Point]) -> Rect {
     b
 }
 
-/// Extracts a strictly convex polygon of `3..=8` vertices oriented with
-/// positive signed area (so `(v[i+1] - v[i]) × (v[i+2] - v[i+1]) > 0`).
+/// Verifies that `pts` (`3..=8` vertices) forms a strictly convex polygon with
+/// positive signed area winding exactly once around the origin.
+fn is_strictly_convex_positive(pts: &[Point]) -> bool {
+    let len = pts.len();
+    if !(3..=8).contains(&len) {
+        return false;
+    }
+    let mut area2 = 0.0_f64;
+    let mut wraps = 0u32;
+    let first_e = pts[1] - pts[0];
+    let mut prev_upper = first_e.y > 0.0 || (first_e.y == 0.0 && first_e.x > 0.0);
+    for i in 0..len {
+        let a = pts[i];
+        let b = pts[(i + 1) % len];
+        let c = pts[(i + 2) % len];
+        area2 += f64::mul_add(b.x, -a.y, a.x * b.y);
+        let e1 = b - a;
+        let e2 = c - b;
+        let cross = e1.cross(e2);
+        let scale = e1.hypot2() * e2.hypot2();
+        if scale <= 1e-18 || cross <= 0.0 || cross * cross <= 1e-12 * scale {
+            return false;
+        }
+        let next_upper = e2.y > 0.0 || (e2.y == 0.0 && e2.x > 0.0);
+        if next_upper != prev_upper {
+            wraps += 1;
+            prev_upper = next_upper;
+        }
+    }
+    area2 > 1e-6 && wraps == 2
+}
+
+/// Extracts either a strictly convex polygon of `3..=8` vertices or a simple
+/// single-reflex concave polygon of `4..=8` vertices whose reflex vertex lies
+/// strictly inside the strictly convex `(n - 1)`-gon outer hull, oriented with
+/// positive signed area (with the reflex vertex rotated to `len - 1` when
+/// `concave_notch` is true).
 /// Returns `None` for curves, multiple subpaths, self-intersections, star
-/// polygons, non-finite coordinates, or more than 8 vertices.
-fn extract_convex(elements: &[PathEl]) -> Option<([Point; 8], u8)> {
+/// polygons, multi-reflex polygons, non-finite coordinates, or more than 8
+/// vertices.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass vertex extraction, convexity validation, and single-reflex notch orientation"
+)]
+fn extract_convex(elements: &[PathEl]) -> Option<([Point; 8], u8, bool)> {
     let mut iter = elements.iter();
     let &PathEl::MoveTo(first) = iter.next()? else {
         return None;
@@ -1032,45 +1078,92 @@ fn extract_convex(elements: &[PathEl]) -> Option<([Point; 8], u8)> {
     if !(3..=8).contains(&len) {
         return None;
     }
-    // Establish orientation from the first non-degenerate turn and verify that
-    // every turn has the same strict sign and winds exactly once around the
-    // origin (rejecting concave polygons, collinearities and star polygons in O(n)).
-    let mut sign = 0.0_f64;
     let mut area2 = 0.0_f64;
+    let mut pos_count = 0usize;
+    let mut neg_count = 0usize;
+    let mut last_pos = 0usize;
+    let mut last_neg = 0usize;
     let mut wraps = 0u32;
-    let mut prev_upper = false;
+    let mut e1 = pts[1] - pts[0];
+    let mut e1_len2 = e1.hypot2();
+    let mut prev_upper = e1.y > 0.0 || (e1.y == 0.0 && e1.x > 0.0);
     for i in 0..len {
         let a = pts[i];
-        let b = pts[(i + 1) % len];
-        let c = pts[(i + 2) % len];
+        let b_idx = if i + 1 == len { 0 } else { i + 1 };
+        let b = pts[b_idx];
+        let c_idx = if b_idx + 1 == len { 0 } else { b_idx + 1 };
+        let c = pts[c_idx];
         area2 += f64::mul_add(b.x, -a.y, a.x * b.y);
-        let e1 = b - a;
         let e2 = c - b;
+        let e2_len2 = e2.hypot2();
         let cross = e1.cross(e2);
-        let scale = e1.hypot2() * e2.hypot2();
+        let scale = e1_len2 * e2_len2;
         if scale <= 1e-18 || cross * cross <= 1e-12 * scale {
             return None;
         }
-        if sign == 0.0 {
-            sign = cross.signum();
-            prev_upper = e1.y > 0.0 || (e1.y == 0.0 && e1.x > 0.0);
-        } else if cross * sign <= 0.0 {
-            return None;
+        if cross > 0.0 {
+            pos_count += 1;
+            last_pos = b_idx;
+        } else {
+            neg_count += 1;
+            last_neg = b_idx;
         }
         let next_upper = e2.y > 0.0 || (e2.y == 0.0 && e2.x > 0.0);
         if next_upper != prev_upper {
             wraps += 1;
             prev_upper = next_upper;
         }
+        e1 = e2;
+        e1_len2 = e2_len2;
     }
-    if area2.abs() <= 1e-6 || wraps != 2 {
+    if area2.abs() <= 1e-6 {
         return None;
     }
-    if sign < 0.0 {
-        pts[..len].reverse();
+    if pos_count == len || neg_count == len {
+        if wraps != 2 {
+            return None;
+        }
+        if neg_count == len {
+            pts[..len].reverse();
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "len is in 3..=8")]
+        return Some((pts, len as u8, false));
     }
-    #[expect(clippy::cast_possible_truncation, reason = "len is in 3..=8")]
-    Some((pts, len as u8))
+    // Single-reflex concave polygon (4..=8 vertices): orient positively so
+    // `area2 > 0`, rotate the unique reflex vertex to `len - 1`, and verify
+    // that `Outer = pts[..len - 1]` is strictly convex and strictly contains
+    // the reflex vertex (so `P = Outer \ Triangle(v_0, v_r, v_{len-2})` is
+    // exact and non-self-intersecting).
+    if len < 4 {
+        return None;
+    }
+    let reflex_idx = if area2 > 0.0 && neg_count == 1 {
+        last_neg
+    } else if area2 < 0.0 && pos_count == 1 {
+        pts[..len].reverse();
+        len - 1 - last_pos
+    } else {
+        return None;
+    };
+    pts[..len].rotate_left((reflex_idx + 1) % len);
+    let outer_len = len - 1;
+    if !is_strictly_convex_positive(&pts[..outer_len]) {
+        return None;
+    }
+    let vr = pts[outer_len];
+    for k in 0..outer_len {
+        let v0 = pts[k];
+        let v1 = pts[(k + 1) % outer_len];
+        let e = v1 - v0;
+        let to_r = vr - v0;
+        let cross = e.cross(to_r);
+        let scale = e.hypot2() * to_r.hypot2();
+        if scale <= 1e-18 || cross <= 0.0 || cross * cross <= 1e-12 * scale {
+            return None;
+        }
+    }
+    #[expect(clippy::cast_possible_truncation, reason = "len is in 4..=8")]
+    Some((pts, len as u8, true))
 }
 
 /// Extracts a single-subpath straight polyline of `2..=8` vertices.
@@ -1142,13 +1235,17 @@ impl Lowerer<'_> {
         source: Option<usize>,
     ) -> Result<(), RenderError> {
         if let ShapeData::Path { elements, rule } = shape {
-            if let Some((vertices, count)) = extract_convex(elements) {
+            if let Some((vertices, count, concave_notch)) = extract_convex(elements) {
                 ops.push(Op::Convex {
                     local: ambient,
                     vertices,
                     count,
+                    concave_notch,
                     rule: *rule,
-                    paint: resolve(paint, Affine::IDENTITY, self.images)?,
+                    paint: match paint {
+                        Paint::Solid(c) => ResolvedPaint::Solid(c.components),
+                        _ => resolve(paint, Affine::IDENTITY, self.images)?,
+                    },
                 });
                 return Ok(());
             }
@@ -1276,7 +1373,10 @@ impl Lowerer<'_> {
                     start_cap: stroke.start_cap,
                     end_cap: stroke.end_cap,
                     join: stroke.join,
-                    paint: resolve(paint, Affine::IDENTITY, self.images)?,
+                    paint: match paint {
+                        Paint::Solid(c) => ResolvedPaint::Solid(c.components),
+                        _ => resolve(paint, Affine::IDENTITY, self.images)?,
+                    },
                 });
                 return Ok(());
             }
@@ -1436,7 +1536,6 @@ impl Lowerer<'_> {
         shadow: &cherenkov::Shadow,
         ops: &mut Vec<Op>,
     ) -> Result<(), RenderError> {
-        cherenkov::lowering::shadow::check_sigma(shadow.sigma)?;
         cherenkov::lowering::shadow::check_sigma(shadow.sigma)?;
         let boxed = match shape {
             // A line has no fillable silhouette to capture.
@@ -1855,5 +1954,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn extract_convex_accepts_single_reflex_chevron_and_rejects_multi_reflex() {
+        // 6-vertex chevron with one reflex vertex at (6, 8).
+        let chevron = [
+            PathEl::MoveTo(Point::new(2.0, 2.0)),
+            PathEl::LineTo(Point::new(14.0, 8.0)),
+            PathEl::LineTo(Point::new(2.0, 14.0)),
+            PathEl::LineTo(Point::new(6.0, 8.0)),
+            PathEl::ClosePath,
+        ];
+        let (verts, count, notch) =
+            extract_convex(&chevron).expect("single-reflex dart must extract");
+        assert_eq!(count, 4);
+        assert!(notch);
+        assert_eq!(verts[3], Point::new(6.0, 8.0));
+
+        // 2-reflex H-notch must be rejected.
+        let two_reflex = [
+            PathEl::MoveTo(Point::new(0.0, 0.0)),
+            PathEl::LineTo(Point::new(10.0, 0.0)),
+            PathEl::LineTo(Point::new(10.0, 4.0)),
+            PathEl::LineTo(Point::new(6.0, 4.0)),
+            PathEl::LineTo(Point::new(6.0, 6.0)),
+            PathEl::LineTo(Point::new(10.0, 6.0)),
+            PathEl::LineTo(Point::new(10.0, 10.0)),
+            PathEl::LineTo(Point::new(0.0, 10.0)),
+            PathEl::ClosePath,
+        ];
+        assert!(extract_convex(&two_reflex).is_none());
     }
 }
