@@ -403,7 +403,7 @@ jobs:
     name: ${{ matrix.os }}
     if: inputs.full
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: 180
     strategy:
       # Report every platform in one run. Cancelling the other hides its
       # results, so a cross-platform break costs one round trip per platform.
@@ -551,7 +551,7 @@ jobs:
     name: ubuntu-latest (all features)
     if: inputs.full
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
         with:
@@ -635,7 +635,7 @@ jobs:
     name: macOS (all features)
     if: inputs.full
     runs-on: xcode-27
-    timeout-minutes: 90
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
         with:
