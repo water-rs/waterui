@@ -455,9 +455,18 @@ struct ControllerState {
     host: Win32HostState,
 }
 
+#[derive(Default)]
+struct ControlQueues {
+    pending_windows: bool,
+    declared: Vec<DeclaredWindowId>,
+    #[cfg(feature = "menu")]
+    close: Vec<crate::renderer::WindowId>,
+}
+
 /// Process-wide Win32 desktop controller.
 struct Win32Controller {
     state: RefCell<ControllerState>,
+    queues: Rc<RefCell<ControlQueues>>,
     terminating: Cell<bool>,
 }
 
@@ -471,6 +480,34 @@ impl Win32Controller {
         desktop.mount_pending_windows(&mut adapter);
         desktop.sync_app_phase();
         desktop.exit_if_last_window_closed();
+    }
+
+    fn drain_control_queues(&self) {
+        if self.terminating.get() || self.state.try_borrow().is_err() {
+            return;
+        }
+        let (pending_windows, declared) = {
+            let mut queues = self.queues.borrow_mut();
+            let pending_windows = std::mem::take(&mut queues.pending_windows);
+            let declared = std::mem::take(&mut queues.declared);
+            (pending_windows, declared)
+        };
+        if pending_windows {
+            self.mount_pending_windows();
+        }
+        for id in declared {
+            self.reconcile_declared_window(id);
+        }
+        #[cfg(feature = "menu")]
+        {
+            let close = {
+                let mut queues = self.queues.borrow_mut();
+                std::mem::take(&mut queues.close)
+            };
+            for window in close {
+                self.close_window(window);
+            }
+        }
     }
 
     fn mount_pending_windows(&self) {
@@ -1153,6 +1190,9 @@ unsafe extern "system" fn message_proc(
                 WM_APP_WAKE => {
                     context.executor.wake().note_dispatched();
                     context.executor.drain();
+                    if let Some(controller) = context.controller.upgrade() {
+                        controller.drain_control_queues();
+                    }
                     return LRESULT(0);
                 }
                 WM_APP_FRAME => {
@@ -1448,38 +1488,38 @@ impl TerminationHost for Win32TerminationHost {
 }
 
 fn build_desktop_signals(
-    controller_slot: &Rc<RefCell<Option<Weak<Win32Controller>>>>,
-    _poster: super::host_executor::UiThreadPoster<Win32Wake>,
+    queues: &Rc<RefCell<ControlQueues>>,
+    poster: &super::host_executor::UiThreadPoster<Win32Wake>,
 ) -> DesktopSignals {
     DesktopSignals {
         pending_window: {
-            let slot = Rc::clone(controller_slot);
+            let queues = Rc::clone(queues);
+            let poster = poster.clone();
             Rc::new(move || {
-                if let Some(controller) = slot.borrow().as_ref().and_then(Weak::upgrade) {
-                    controller.mount_pending_windows();
-                }
+                queues.borrow_mut().pending_windows = true;
+                poster.post(|| {});
             })
         },
         declared_state_changed: {
-            let slot = Rc::clone(controller_slot);
+            let queues = Rc::clone(queues);
+            let poster = poster.clone();
             Rc::new(move |id| {
-                if let Some(controller) = slot.borrow().as_ref().and_then(Weak::upgrade) {
-                    controller.reconcile_declared_window(id);
-                }
+                queues.borrow_mut().declared.push(id);
+                poster.post(|| {});
             })
         },
         #[cfg(any(test, all(hydrolysis_closable_windows, feature = "menu")))]
         close_window: {
-            let slot = Rc::clone(controller_slot);
+            let queues = Rc::clone(queues);
+            let poster = poster.clone();
             Rc::new(move |window| {
                 #[cfg(feature = "menu")]
                 {
-                    if let Some(controller) = slot.borrow().as_ref().and_then(Weak::upgrade) {
-                        controller.close_window(window);
-                    }
+                    queues.borrow_mut().close.push(window);
+                    poster.post(|| {});
                 }
                 #[cfg(not(feature = "menu"))]
-                let _ = (&slot, window);
+                let _ = (&queues, &poster, window);
             })
         },
     }
@@ -1594,8 +1634,8 @@ pub(in crate::runner) fn run<W: Windows, M: AppMenuBar>(
         quit: Arc::clone(&quit),
         session_end: Rc::clone(&session_end),
     };
-    let controller_slot: Rc<RefCell<Option<Weak<Win32Controller>>>> = Rc::new(RefCell::new(None));
-    let signals = build_desktop_signals(&controller_slot, poster);
+    let queues = Rc::new(RefCell::new(ControlQueues::default()));
+    let signals = build_desktop_signals(&queues, &poster);
     let AssembledDesktop {
         state: desktop,
         #[cfg(feature = "menu")]
@@ -1628,36 +1668,32 @@ pub(in crate::runner) fn run<W: Windows, M: AppMenuBar>(
     let native_menu_bar =
         crate::platform::native_menu_bar::NativeMenuBar::install(&menu_items, desktop.env());
 
-    let controller = Rc::new_cyclic(|_weak: &Weak<Win32Controller>| {
-        let host = Win32HostState {
-            executor: executor.clone(),
-            painter: None,
-            next_window_id: 1,
-            notifications: Rc::clone(&notifications),
-            message_hwnd,
-            pacer: Arc::clone(&pacer),
-            class_name: w!("WaterUIHydrolysisWindow"),
-            instance,
-            presented_once: HashMap::new(),
-            ready_logged: HashMap::new(),
-            hwnds: HashMap::new(),
-            windows_boosted: false,
-            clock_api: Arc::clone(&clock_api),
-            appearance: appearance.clone(),
-            reduce_motion: reduce_motion_binding.clone(),
-            #[cfg(feature = "accessibility")]
-            accessibility_active: accessibility_active.clone(),
-            #[cfg(feature = "menu")]
-            native_menu_bar,
-        };
-        Win32Controller {
-            state: RefCell::new(ControllerState { desktop, host }),
-            terminating: Cell::new(false),
-        }
+    let host = Win32HostState {
+        executor: executor.clone(),
+        painter: None,
+        next_window_id: 1,
+        notifications: Rc::clone(&notifications),
+        message_hwnd,
+        pacer: Arc::clone(&pacer),
+        class_name: w!("WaterUIHydrolysisWindow"),
+        instance,
+        presented_once: HashMap::new(),
+        ready_logged: HashMap::new(),
+        hwnds: HashMap::new(),
+        windows_boosted: false,
+        clock_api: Arc::clone(&clock_api),
+        appearance,
+        reduce_motion: reduce_motion_binding,
+        #[cfg(feature = "accessibility")]
+        accessibility_active,
+        #[cfg(feature = "menu")]
+        native_menu_bar,
+    };
+    let controller = Rc::new(Win32Controller {
+        state: RefCell::new(ControllerState { desktop, host }),
+        queues,
+        terminating: Cell::new(false),
     });
-    controller_slot
-        .borrow_mut()
-        .replace(Rc::downgrade(&controller));
     let message_context = Box::new(MessageWindowContext {
         controller: Rc::downgrade(&controller),
         executor: executor.clone(),
@@ -1700,6 +1736,7 @@ pub(in crate::runner) fn run<W: Windows, M: AppMenuBar>(
         }
         #[cfg(feature = "menu")]
         controller.pump_menu_events();
+        controller.drain_control_queues();
         if controller.next_frame_wait_ms() == 0 {
             controller.tick_due_windows();
         }
@@ -1745,6 +1782,22 @@ mod tests {
         // Visibility returning reopens the gate so the restore frame can post.
         transaction.sync_occlusion(false);
         assert!(transaction.may_post());
+    }
+
+    #[test]
+    fn desktop_signals_queue_work_and_post_wake_asynchronously() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::atomic::Ordering;
+
+        let queues = Rc::new(RefCell::new(super::ControlQueues::default()));
+        let executor = super::Win32Executor::new(super::Win32Wake::new(super::HWND::default()));
+        let poster = executor.poster();
+        let signals = super::build_desktop_signals(&queues, &poster);
+
+        (signals.pending_window)();
+        assert!(queues.borrow().pending_windows);
+        assert!(executor.wake().posted.load(Ordering::Acquire));
     }
 
     fn drain_visibility_messages(message_hwnd: super::HWND, expected_hwnd: super::HWND) -> usize {
