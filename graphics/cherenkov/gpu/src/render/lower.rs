@@ -3799,11 +3799,6 @@ impl<'a> Lowering<'a> {
                         open.vertex_flags |= PASS_OPAQUE_POLYGON;
                     }
                 }
-            } else if kind == KIND_FILL
-                && inst.shape.exponent == 2.0
-                && inst.shape.radii == [inst.shape.half[0]; 4]
-            {
-                open.vertex_flags |= PASS_OUTSET_HULL | PASS_OPAQUE_POLYGON;
             }
             if open.maybe_coverage {
                 if !open.has_opaque_interior
@@ -3814,6 +3809,9 @@ impl<'a> Lowering<'a> {
                     open.has_opaque_interior = true;
                 }
                 if kind == KIND_FILL {
+                    if inst.shape.exponent == 2.0 && inst.shape.radii == [inst.shape.half[0]; 4] {
+                        open.vertex_flags |= PASS_OUTSET_HULL | PASS_OPAQUE_POLYGON;
+                    }
                     let tier = interior_tier(inst);
                     if tier != 0 {
                         self.frame
@@ -5807,8 +5805,10 @@ impl<'a> Lowering<'a> {
         }
         if let Some(content) = caches.get_mut(&id) {
             let (ops, emissions, source) = content.retained.prepared_source();
-            let saved_volatile = self.layer_volatile;
-            if ops.len() > 1 {
+            content.storage.retain_gpu_paths(ops);
+            content.storage.compact(emissions);
+            let changed = if ops.len() > 1 {
+                let saved_volatile = self.layer_volatile;
                 if std::mem::take(&mut content.replaced_this_frame) {
                     content.replace_streak = content.replace_streak.saturating_add(1);
                 } else {
@@ -5823,19 +5823,26 @@ impl<'a> Lowering<'a> {
                     content.last_transform = Some(self.transform);
                 }
                 self.layer_volatile = content.replace_streak >= 3 || content.transform_streak >= 3;
-            }
-            content.storage.retain_gpu_paths(ops);
-            content.storage.compact(emissions);
-            let result = self.ops(
-                source,
-                ops,
-                emissions,
-                &mut content.storage,
-                (id, 0..ops.len()),
-                glyphs,
-            );
-            self.layer_volatile = saved_volatile;
-            let changed = result?;
+                let result = self.ops(
+                    source,
+                    ops,
+                    emissions,
+                    &mut content.storage,
+                    (id, 0..ops.len()),
+                    glyphs,
+                );
+                self.layer_volatile = saved_volatile;
+                result?
+            } else {
+                self.ops(
+                    source,
+                    ops,
+                    emissions,
+                    &mut content.storage,
+                    (id, 0..ops.len()),
+                    glyphs,
+                )?
+            };
             content.storage.geometry.reconcile(emissions, changed);
             self.layers_composed += u32::from(changed);
         }
@@ -6431,82 +6438,18 @@ impl<'a> Lowering<'a> {
         (layer, range): (LayerId, Range<usize>),
         glyphs: &GlyphContext<'_>,
     ) -> Result<(usize, bool), RenderError> {
-        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-        let mut prepared = false;
-        let mut glyphs_prepared = false;
         self.run_misses = 0;
         let first_command = self.frame.commands.len();
         let first_instance = self.frame.instances.len();
         // Hoist full-viewport unmasked rect clips out of multi-op loops so
         // leaves bypass redundant `leaf_device_bbox` + `clip_redundant_for`
         // work while preserving exact clipping semantics.
-        let saved_clip =
+        let (i, changed) =
             if range.end - range.start > 1 && self.clip.is_some() && self.clip_covers_viewport() {
-                self.clip.take()
+                self.command_run_unclipped(source, ops, emissions, storage, range.clone(), glyphs)?
             } else {
-                None
+                self.command_run_leaves(source, ops, emissions, storage, range.clone(), glyphs)?
             };
-        let mut i = range.start;
-        let mut changed = false;
-        let mut err = None;
-        while i < range.end {
-            let op = &ops[i];
-            let cache = &mut emissions[i];
-            if matches!(
-                op,
-                Op::BeginPicture { .. }
-                    | Op::BeginClip { .. }
-                    | Op::BeginIsolate { .. }
-                    | Op::BeginShadow { .. }
-                    | Op::End
-            ) {
-                break;
-            }
-            match self.leaf((i, op), ops.get(i + 1), cache, storage, glyphs, source) {
-                Ok(c) => changed |= c,
-                Err(e) => {
-                    err = Some(e);
-                    break;
-                }
-            }
-            i += 1;
-            if self.run_misses != 0 {
-                #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-                if !prepared && (self.run_misses & 1) != 0 {
-                    if let Err(e) = self.prepare_paths(
-                        source,
-                        &ops[i..range.end],
-                        &emissions[i..range.end],
-                        storage,
-                        glyphs,
-                    ) {
-                        err = Some(e);
-                        break;
-                    }
-                    prepared = true;
-                    self.run_misses &= !1;
-                }
-                if !glyphs_prepared && (self.run_misses & 2) != 0 {
-                    if let Err(e) = self.prepare_glyphs(
-                        source,
-                        &ops[i..range.end],
-                        &emissions[i..range.end],
-                        glyphs,
-                    ) {
-                        err = Some(e);
-                        break;
-                    }
-                    glyphs_prepared = true;
-                    self.run_misses &= !2;
-                }
-            }
-        }
-        if saved_clip.is_some() {
-            self.clip = saved_clip;
-        }
-        if let Some(e) = err {
-            return Err(e);
-        }
         self.frame
             .command_sources
             .push(super::damage::CommandSource {
@@ -6520,6 +6463,84 @@ impl<'a> Lowering<'a> {
                     .and_then(|clip| clip.mask)
                     .map(|_| glyphs.live_stamp),
             });
+        Ok((i, changed))
+    }
+
+    #[inline(never)]
+    fn command_run_unclipped(
+        &mut self,
+        source: &cherenkov::DisplayList,
+        ops: &[Op],
+        emissions: &mut [Realization<Emission>],
+        storage: &mut EmissionStorage,
+        range: Range<usize>,
+        glyphs: &GlyphContext<'_>,
+    ) -> Result<(usize, bool), RenderError> {
+        let saved_clip = self.clip.take();
+        let result = self.command_run_leaves(source, ops, emissions, storage, range, glyphs);
+        self.clip = saved_clip;
+        result
+    }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "shared single-loop body inlined into command_run without Option<ClipState> stack traffic"
+    )]
+    #[inline(always)]
+    fn command_run_leaves(
+        &mut self,
+        source: &cherenkov::DisplayList,
+        ops: &[Op],
+        emissions: &mut [Realization<Emission>],
+        storage: &mut EmissionStorage,
+        range: Range<usize>,
+        glyphs: &GlyphContext<'_>,
+    ) -> Result<(usize, bool), RenderError> {
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        let mut prepared = false;
+        let mut glyphs_prepared = false;
+        let mut i = range.start;
+        let mut changed = false;
+        while i < range.end {
+            let op = &ops[i];
+            let cache = &mut emissions[i];
+            if matches!(
+                op,
+                Op::BeginPicture { .. }
+                    | Op::BeginClip { .. }
+                    | Op::BeginIsolate { .. }
+                    | Op::BeginShadow { .. }
+                    | Op::End
+            ) {
+                break;
+            }
+            changed |= self.leaf((i, op), ops.get(i + 1), cache, storage, glyphs, source)?;
+            i += 1;
+            if self.run_misses != 0 {
+                #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+                if !prepared && (self.run_misses & 1) != 0 {
+                    self.prepare_paths(
+                        source,
+                        &ops[i..range.end],
+                        &emissions[i..range.end],
+                        storage,
+                        glyphs,
+                    )?;
+                    prepared = true;
+                    self.run_misses &= !1;
+                }
+                if !glyphs_prepared && (self.run_misses & 2) != 0 {
+                    self.prepare_glyphs(
+                        source,
+                        &ops[i..range.end],
+                        &emissions[i..range.end],
+                        glyphs,
+                    )?;
+                    glyphs_prepared = true;
+                    self.run_misses &= !2;
+                }
+            }
+        }
         Ok((i, changed))
     }
 
@@ -7106,28 +7127,29 @@ impl<'a> Lowering<'a> {
         self.transform = transform;
         let geometry = realized?;
         let emitted = &self.frame.instances[first_instance..];
-        let pure_analytic = matches!(
-            op,
-            Op::Shaped { .. } | Op::Shadow { .. } | Op::Convex { .. }
-        ) || (emitted_path && first_pending == self.pending.len())
-            || (matches!(op, Op::Polyline { .. })
-                && emitted
-                    .first()
-                    .is_none_or(|inst| matches!(inst.meta[0], KIND_CONVEX | KIND_POLYLINE)));
-        let volatile_glyph = matches!(op, Op::Glyphs { .. });
-        if self.layer_volatile
-            && (pure_analytic || volatile_glyph)
-            && geometry.is_none()
-            && first_epatch == self.emission_patches.len()
-            && first_pending == self.pending.len()
-            && first_stop == self.frame.stops.len()
-            && self.frame.open.as_ref().is_none_or(|o| o.image.is_none())
-        {
-            if volatile_glyph && !emitted.is_empty() {
-                self.has_volatile_glyphs = true;
+        if self.layer_volatile {
+            let pure_analytic = matches!(
+                op,
+                Op::Shaped { .. } | Op::Shadow { .. } | Op::Convex { .. }
+            ) || (emitted_path && first_pending == self.pending.len())
+                || (matches!(op, Op::Polyline { .. })
+                    && emitted
+                        .first()
+                        .is_none_or(|inst| matches!(inst.meta[0], KIND_CONVEX | KIND_POLYLINE)));
+            let volatile_glyph = matches!(op, Op::Glyphs { .. });
+            if (pure_analytic || volatile_glyph)
+                && geometry.is_none()
+                && first_epatch == self.emission_patches.len()
+                && first_pending == self.pending.len()
+                && first_stop == self.frame.stops.len()
+                && self.frame.open.as_ref().is_none_or(|o| o.image.is_none())
+            {
+                if volatile_glyph && !emitted.is_empty() {
+                    self.has_volatile_glyphs = true;
+                }
+                cache.data = None;
+                return Ok(());
             }
-            cache.data = None;
-            return Ok(());
         }
         let stop_base = u32::try_from(first_stop).expect("stop count fits u32");
         let instance_base = u32::try_from(first_instance).expect("instance count fits u32");
