@@ -12,6 +12,8 @@
 #include <unistd.h>
 #include <xpc/xpc.h>
 
+#include "simns_proto.h"
+
 #define EXPORT __attribute__((visibility("default")))
 
 extern Boolean BKSDisplayServicesStart(void);
@@ -24,6 +26,7 @@ extern xpc_endpoint_t xpc_endpoint_create(xpc_connection_t listener);
 extern mach_port_t xpc_endpoint_copy_listener_port_4sim(xpc_endpoint_t endpoint);
 extern xpc_endpoint_t xpc_endpoint_create_mach_port_4sim(mach_port_t port);
 extern void waterui_orig_xpc_main(void (*handler)(xpc_connection_t)) __asm("_xpc_main");
+extern kern_return_t bootstrap_look_up(mach_port_t bp, const char *name, mach_port_t *out);
 extern char **environ;
 
 typedef Boolean (*waterui_bks_handler_t)(void);
@@ -56,16 +59,6 @@ static id hooked_FBSWorkspaceInitialize(id options) {
 }
 
 // ---- On-demand XPC service spawning (com.apple.MTLCompilerService) ----
-
-enum {
-    WATERUI_XPC_CHECKIN_MSG_ID = 0x57490101u,
-};
-
-typedef struct {
-    mach_msg_header_t h;
-    mach_msg_body_t b;
-    mach_msg_port_descriptor_t port;
-} waterui_xpc_checkin_msg_t;
 
 typedef struct {
     const char *name;
@@ -141,7 +134,7 @@ static pid_t spawn_mtl_compiler(mach_port_t *out_listener) {
     }
 
     union {
-        waterui_xpc_checkin_msg_t msg;
+        waterui_simns_port_msg_t msg;
         char buf[512];
     } rep = {0};
     kern_return_t kr = mach_msg(
@@ -177,6 +170,13 @@ static xpc_connection_t hooked_xpc_connection_create(const char *name, dispatch_
                  (t & MACH_PORT_TYPE_DEAD_NAME))) {
                 mach_port_deallocate(mach_task_self(), gMtlCompiler.port);
                 gMtlCompiler.port = MACH_PORT_NULL;
+            }
+            if (!gMtlCompiler.port) {
+                mach_port_t pre = MACH_PORT_NULL;
+                if (bootstrap_look_up(bootstrap_port, gMtlCompiler.name, &pre) == KERN_SUCCESS && pre) {
+                    gMtlCompiler.port = pre;
+                    gMtlCompiler.pid = 0;
+                }
             }
             if (!gMtlCompiler.port) {
                 mach_port_t p = MACH_PORT_NULL;
@@ -263,7 +263,7 @@ static void hooked_xpc_main(void (*handler)(xpc_connection_t)) {
         xpc_endpoint_t ep = xpc_endpoint_create(listener);
         mach_port_t lport = ep ? xpc_endpoint_copy_listener_port_4sim(ep) : MACH_PORT_NULL;
         if (lport) {
-            waterui_xpc_checkin_msg_t msg = {0};
+            waterui_simns_port_msg_t msg = {0};
             msg.h.msgh_bits =
                 MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0) | MACH_MSGH_BITS_COMPLEX;
             msg.h.msgh_size = sizeof(msg);

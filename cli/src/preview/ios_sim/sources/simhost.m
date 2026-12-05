@@ -27,12 +27,18 @@ extern char **environ;
 static IOSurfaceRemoteServer *gIOSurfaceServer;
 static xpc_connection_t gIOSurfaceListener;
 static xpc_connection_t gMetalListener;
+static mach_port_t gSimnsCtl;
 static pid_t gSimnsPid;
+static pid_t gMtlCompilerPid;
 static pid_t gAppPid;
+static dispatch_source_t gMtlCheckinSource;
 static dispatch_source_t gAppExitSource;
 static dispatch_source_t gParentExitSource;
 static dispatch_source_t gSigTermSource;
 static dispatch_source_t gSigIntSource;
+
+static const char *kMtlCompilerRelPath =
+    "/System/Library/Frameworks/Metal.framework/XPCServices/MTLCompilerService.xpc/MTLCompilerService";
 
 static mach_port_t listener_port(xpc_connection_t listener) {
     xpc_endpoint_t ep = xpc_endpoint_create(listener);
@@ -107,45 +113,69 @@ static int register_service(
     return 0;
 }
 
+static int adopt_ns(mach_port_t simns_ctl, mach_port_t ns_recv_port) {
+    waterui_simns_port_msg_t msg = {0};
+    msg.h.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0) | MACH_MSGH_BITS_COMPLEX;
+    msg.h.msgh_size = sizeof(msg);
+    msg.h.msgh_remote_port = simns_ctl;
+    msg.h.msgh_id = WATERUI_SIMNS_MSG_ADOPT_NS;
+    msg.b.msgh_descriptor_count = 1;
+    msg.port.name = ns_recv_port;
+    msg.port.disposition = MACH_MSG_TYPE_MOVE_RECEIVE;
+    msg.port.type = MACH_MSG_PORT_DESCRIPTOR;
+    kern_return_t kr =
+        mach_msg(&msg.h, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof(msg), 0, 0, 5000, 0);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "waterui-simhost: adopt app bootstrap port failed (kr=%#x)\n", kr);
+        return -1;
+    }
+    return 0;
+}
+
+static void reap_pid(pid_t *pid_ptr) {
+    pid_t pid = *pid_ptr;
+    if (pid <= 0) {
+        return;
+    }
+    kill(pid, SIGTERM);
+    for (int i = 0; i < 300; i++) {
+        if (waitpid(pid, NULL, WNOHANG) != 0) {
+            *pid_ptr = 0;
+            return;
+        }
+        usleep(1000);
+    }
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
+    *pid_ptr = 0;
+}
+
 static void cleanup_children(void) {
-    if (gAppPid > 0) {
-        kill(gAppPid, SIGTERM);
-        for (int i = 0; i < 10 && waitpid(gAppPid, NULL, WNOHANG) == 0; i++) {
-            usleep(20000);
-        }
-        if (kill(gAppPid, 0) == 0) {
-            kill(gAppPid, SIGKILL);
-            waitpid(gAppPid, NULL, WNOHANG);
-        }
-        gAppPid = 0;
+    reap_pid(&gAppPid);
+    if (gMtlCompilerPid > 0) {
+        kill(gMtlCompilerPid, SIGKILL);
+        waitpid(gMtlCompilerPid, NULL, WNOHANG);
+        gMtlCompilerPid = 0;
     }
-    if (gSimnsPid > 0) {
-        kill(gSimnsPid, SIGTERM);
-        for (int i = 0; i < 20 && waitpid(gSimnsPid, NULL, WNOHANG) == 0; i++) {
-            usleep(25000);
-        }
-        if (kill(gSimnsPid, 0) == 0) {
-            kill(gSimnsPid, SIGKILL);
-            waitpid(gSimnsPid, NULL, WNOHANG);
-        }
-        gSimnsPid = 0;
-    }
+    reap_pid(&gSimnsPid);
 }
 
 static char **build_sim_env(
     const char *runtime_root,
     const char *container_dir,
     const char *simfb_path,
-    const char *interpose_path
+    const char *interpose_path,
+    int mtl_xpc_role
 ) {
     int count = 0;
     while (environ[count]) {
         count++;
     }
-    char **out = calloc((size_t)count + 24, sizeof(char *));
+    char **out = calloc((size_t)count + 26, sizeof(char *));
     int idx = 0;
     for (int i = 0; i < count; i++) {
         if (strncmp(environ[i], "WATERUI_SIMHOST_", 16) == 0 ||
+            strncmp(environ[i], "WATERUI_SIM_XPC_ROLE=", 21) == 0 ||
             strncmp(environ[i], "DYLD_", 5) == 0 ||
             strncmp(environ[i], "HOME=", 5) == 0 ||
             strncmp(environ[i], "CFFIXED_USER_HOME=", 18) == 0 ||
@@ -154,7 +184,8 @@ static char **build_sim_env(
             strncmp(environ[i], "SIMULATOR_SHARED_RESOURCES_DIRECTORY=", 37) == 0 ||
             strncmp(environ[i], "SIMULATOR_ROOT=", 15) == 0 ||
             strncmp(environ[i], "IPHONE_SIMULATOR_ROOT=", 22) == 0 ||
-            strncmp(environ[i], "SIMULATOR_FRAMEBUFFER_FRAMEWORK=", 32) == 0) {
+            strncmp(environ[i], "SIMULATOR_FRAMEBUFFER_FRAMEWORK=", 32) == 0 ||
+            (mtl_xpc_role && strncmp(environ[i], "WATERUI_PREVIEW_RUN_CONFIG=", 27) == 0)) {
             continue;
         }
         out[idx++] = strdup(environ[i]);
@@ -175,6 +206,9 @@ static char **build_sim_env(
     }
     if (interpose_path) {
         asprintf(&out[idx++], "DYLD_INSERT_LIBRARIES=%s", interpose_path);
+    }
+    if (mtl_xpc_role) {
+        out[idx++] = strdup("WATERUI_SIM_XPC_ROLE=1");
     }
     out[idx] = NULL;
     return out;
@@ -214,15 +248,17 @@ int main(int argc, char **argv) {
             return 2;
         }
 
-        // Start host-side GPU services before launching any simulator processes.
-        mach_port_t ios_port = MACH_PORT_NULL;
-        mach_port_t mtl_port = MACH_PORT_NULL;
-        if (start_gpu_services(&ios_port, &mtl_port) != 0) {
+        // Pre-allocate the app's bootstrap port so simns, the preview binary, and
+        // MTLCompilerService can boot in dyld_sim concurrently; XNU queues any early
+        // Mach bootstrap lookups on this port until simns adopts its receive right.
+        mach_port_t me = mach_task_self();
+        mach_port_t app_bootstrap = MACH_PORT_NULL;
+        if (mach_port_allocate(me, MACH_PORT_RIGHT_RECEIVE, &app_bootstrap) != KERN_SUCCESS) {
+            fprintf(stderr, "waterui-simhost: failed to allocate app bootstrap port\n");
             return 1;
         }
+        mach_port_insert_right(me, app_bootstrap, app_bootstrap, MACH_MSG_TYPE_MAKE_SEND);
 
-        // Launch waterui-simns --serve and receive its control port.
-        mach_port_t me = mach_task_self();
         mach_port_t hello_port = MACH_PORT_NULL;
         if (mach_port_allocate(me, MACH_PORT_RIGHT_RECEIVE, &hello_port) != KERN_SUCCESS) {
             fprintf(stderr, "waterui-simhost: failed to allocate hello port\n");
@@ -230,7 +266,8 @@ int main(int argc, char **argv) {
         }
         mach_port_insert_right(me, hello_port, hello_port, MACH_MSG_TYPE_MAKE_SEND);
 
-        char **simns_env = build_sim_env(runtime_root, container_dir, NULL, NULL);
+        // 1. Spawn waterui-simns --serve.
+        char **simns_env = build_sim_env(runtime_root, container_dir, NULL, NULL, 0);
         char *simns_argv[] = { (char *)simns_path, "--serve", NULL };
         mach_port_t reg_ports[1] = { hello_port };
         mach_ports_register(me, reg_ports, 1);
@@ -239,6 +276,61 @@ int main(int argc, char **argv) {
         free_env(simns_env);
         if (sr != 0) {
             fprintf(stderr, "waterui-simhost: failed to spawn simns (%s): %s\n", simns_path, strerror(sr));
+            return 1;
+        }
+
+        // 2. Spawn the iOS Simulator preview binary concurrently with its pre-allocated bootstrap port.
+        char **app_env = build_sim_env(runtime_root, container_dir, simfb_path, interpose_path, 0);
+        int app_argc = argc - 4;
+        char **app_argv = calloc((size_t)app_argc + 1, sizeof(char *));
+        for (int i = 0; i < app_argc; i++) {
+            app_argv[i] = argv[4 + i];
+        }
+        posix_spawnattr_t app_attr;
+        posix_spawnattr_init(&app_attr);
+        posix_spawnattr_setspecialport_np(&app_attr, app_bootstrap, TASK_BOOTSTRAP_PORT);
+        int ar = posix_spawn(&gAppPid, app_path, NULL, &app_attr, app_argv, app_env);
+        posix_spawnattr_destroy(&app_attr);
+        free(app_argv);
+        free_env(app_env);
+        if (ar != 0) {
+            fprintf(stderr, "waterui-simhost: failed to spawn preview binary (%s): %s\n", app_path, strerror(ar));
+            cleanup_children();
+            return 1;
+        }
+
+        // 3. Pre-spawn MTLCompilerService concurrently so shader compilation is ready
+        // before CAWindowServer requests its first composite frame.
+        mach_port_t mtl_checkin_port = MACH_PORT_NULL;
+        char mtl_bin[2048];
+        snprintf(mtl_bin, sizeof(mtl_bin), "%s%s", runtime_root, kMtlCompilerRelPath);
+        if (access(mtl_bin, X_OK) == 0 &&
+            mach_port_allocate(me, MACH_PORT_RIGHT_RECEIVE, &mtl_checkin_port) == KERN_SUCCESS) {
+            mach_port_insert_right(me, mtl_checkin_port, mtl_checkin_port, MACH_MSG_TYPE_MAKE_SEND);
+            char **mtl_env = build_sim_env(runtime_root, container_dir, NULL, interpose_path, 1);
+            char *mtl_argv[] = { mtl_bin, NULL };
+            posix_spawnattr_t mtl_attr;
+            posix_spawnattr_init(&mtl_attr);
+            posix_spawnattr_setspecialport_np(&mtl_attr, app_bootstrap, TASK_BOOTSTRAP_PORT);
+            mach_port_t mtl_reg[1] = { mtl_checkin_port };
+            mach_ports_register(me, mtl_reg, 1);
+            int mr = posix_spawn(&gMtlCompilerPid, mtl_bin, NULL, &mtl_attr, mtl_argv, mtl_env);
+            mach_ports_register(me, NULL, 0);
+            posix_spawnattr_destroy(&mtl_attr);
+            free_env(mtl_env);
+            if (mr != 0) {
+                gMtlCompilerPid = 0;
+                mach_port_deallocate(me, mtl_checkin_port);
+                mach_port_mod_refs(me, mtl_checkin_port, MACH_PORT_RIGHT_RECEIVE, -1);
+                mtl_checkin_port = MACH_PORT_NULL;
+            }
+        }
+
+        // Start host-side GPU services while the simulator children are booting in dyld_sim.
+        mach_port_t ios_port = MACH_PORT_NULL;
+        mach_port_t mtl_port = MACH_PORT_NULL;
+        if (start_gpu_services(&ios_port, &mtl_port) != 0) {
+            cleanup_children();
             return 1;
         }
 
@@ -262,10 +354,10 @@ int main(int argc, char **argv) {
             cleanup_children();
             return 1;
         }
-        mach_port_t simns_ctl = hello.m.port.name;
+        gSimnsCtl = hello.m.port.name;
 
-        if (register_service(simns_ctl, "com.apple.IOSurface.Remote", ios_port, WATERUI_SIMNS_F_HOST_SIDE) != 0 ||
-            register_service(simns_ctl, "com.apple.metal.simulator", mtl_port, WATERUI_SIMNS_F_HOST_SIDE) != 0) {
+        if (register_service(gSimnsCtl, "com.apple.IOSurface.Remote", ios_port, WATERUI_SIMNS_F_HOST_SIDE) != 0 ||
+            register_service(gSimnsCtl, "com.apple.metal.simulator", mtl_port, WATERUI_SIMNS_F_HOST_SIDE) != 0) {
             cleanup_children();
             return 1;
         }
@@ -273,64 +365,57 @@ int main(int argc, char **argv) {
         mach_msg_header_t ready = {
             .msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0),
             .msgh_size = sizeof(ready),
-            .msgh_remote_port = simns_ctl,
+            .msgh_remote_port = gSimnsCtl,
             .msgh_id = WATERUI_SIMNS_MSG_READY,
         };
         mach_msg(&ready, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof(ready), 0, 0, 5000, 0);
 
-        // Request an isolated per-app bootstrap port from waterui-simns.
-        mach_port_t reply_port = MACH_PORT_NULL;
-        mach_port_allocate(me, MACH_PORT_RIGHT_RECEIVE, &reply_port);
-        mach_msg_header_t req_ns = {
-            .msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE),
-            .msgh_size = sizeof(req_ns),
-            .msgh_remote_port = simns_ctl,
-            .msgh_local_port = reply_port,
-            .msgh_id = WATERUI_SIMNS_MSG_NEW_NS,
-        };
-        mach_msg(&req_ns, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof(req_ns), 0, 0, 5000, 0);
-
-        union {
-            waterui_simns_port_msg_t m;
-            char buf[512];
-        } ns_rep = {0};
-        kr = mach_msg(
-            &ns_rep.m.h,
-            MACH_RCV_MSG | MACH_RCV_TIMEOUT,
-            0,
-            sizeof(ns_rep),
-            reply_port,
-            10000,
-            0
-        );
-        mach_port_mod_refs(me, reply_port, MACH_PORT_RIGHT_RECEIVE, -1);
-        if (kr != KERN_SUCCESS || !ns_rep.m.port.name) {
-            fprintf(stderr, "waterui-simhost: failed to acquire app bootstrap port (kr=%#x)\n", kr);
+        // Transfer app_bootstrap's receive right to simns immediately so both the
+        // preview binary and MTLCompilerService can complete bootstrap lookups.
+        if (adopt_ns(gSimnsCtl, app_bootstrap) != 0) {
             cleanup_children();
             return 1;
         }
-        mach_port_t app_bootstrap = ns_rep.m.port.name;
-
-        // Spawn the iOS Simulator preview binary with its isolated bootstrap port.
-        char **app_env = build_sim_env(runtime_root, container_dir, simfb_path, interpose_path);
-        int app_argc = argc - 4;
-        char **app_argv = calloc((size_t)app_argc + 1, sizeof(char *));
-        for (int i = 0; i < app_argc; i++) {
-            app_argv[i] = argv[4 + i];
-        }
-
-        posix_spawnattr_t attr;
-        posix_spawnattr_init(&attr);
-        posix_spawnattr_setspecialport_np(&attr, app_bootstrap, TASK_BOOTSTRAP_PORT);
-        int ar = posix_spawn(&gAppPid, app_path, NULL, &attr, app_argv, app_env);
-        posix_spawnattr_destroy(&attr);
-        free(app_argv);
-        free_env(app_env);
         mach_port_deallocate(me, app_bootstrap);
-        if (ar != 0) {
-            fprintf(stderr, "waterui-simhost: failed to spawn preview binary (%s): %s\n", app_path, strerror(ar));
-            cleanup_children();
-            return 1;
+
+        // Register the pre-spawned MTLCompilerService listener as soon as it checks in.
+        if (mtl_checkin_port) {
+            mach_port_t watched_port = mtl_checkin_port;
+            gMtlCheckinSource = dispatch_source_create(
+                DISPATCH_SOURCE_TYPE_MACH_RECV,
+                watched_port,
+                0,
+                dispatch_get_main_queue()
+            );
+            dispatch_source_set_event_handler(gMtlCheckinSource, ^{
+                union {
+                    waterui_simns_port_msg_t m;
+                    char buf[512];
+                } mtl_rep = {0};
+                kern_return_t mkr = mach_msg(
+                    &mtl_rep.m.h,
+                    MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+                    0,
+                    sizeof(mtl_rep),
+                    watched_port,
+                    0,
+                    0
+                );
+                if (mkr == KERN_SUCCESS &&
+                    mtl_rep.m.h.msgh_id == WATERUI_XPC_CHECKIN_MSG_ID &&
+                    mtl_rep.m.port.name) {
+                    register_service(
+                        gSimnsCtl,
+                        "com.apple.MTLCompilerService",
+                        mtl_rep.m.port.name,
+                        0
+                    );
+                }
+                dispatch_source_cancel(gMtlCheckinSource);
+                mach_port_deallocate(me, watched_port);
+                mach_port_mod_refs(me, watched_port, MACH_PORT_RIGHT_RECEIVE, -1);
+            });
+            dispatch_resume(gMtlCheckinSource);
         }
 
         // Ignore SIGTERM/SIGINT synchronously and handle via GCD so children are reaped cleanly.

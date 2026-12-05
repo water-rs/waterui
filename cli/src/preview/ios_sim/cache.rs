@@ -19,7 +19,7 @@ use tempfile::Builder;
 use crate::toolchain::Host;
 use crate::water_dir;
 
-use super::runtime::{IosSimRuntime, sdk_path};
+use super::runtime::IosSimToolchain;
 
 const SIMNS_PROTO_H: &str = include_str!("sources/simns_proto.h");
 const SIMHOST_M: &str = include_str!("sources/simhost.m");
@@ -58,21 +58,21 @@ impl IosSimHelpers {
     }
 }
 
-/// Ensure the helper binaries for `runtime` are compiled, ad-hoc signed, and
+/// Ensure the helper binaries for `toolchain` are compiled, ad-hoc signed, and
 /// cached under `~/.water/build_cache/ios-sim-preview/<hash>/`.
 ///
 /// # Errors
 ///
-/// Returns an error if the Xcode SDKs cannot be located, `clang` or `codesign`
-/// fails, or the cache directory cannot be written.
-pub async fn ensure_helpers(host: &Host, runtime: &IosSimRuntime) -> Result<IosSimHelpers> {
-    let (macos_sdk, sim_sdk, cache_root) = try_join!(
-        sdk_path(host, "macosx"),
-        sdk_path(host, "iphonesimulator"),
-        water_dir::build_cache_root(host),
-    )?;
+/// Returns an error if `clang` or `codesign` fails, or the cache directory
+/// cannot be written.
+pub async fn ensure_helpers(host: &Host, toolchain: &IosSimToolchain) -> Result<IosSimHelpers> {
+    let cache_root = water_dir::build_cache_root(host).await?;
 
-    let key = cache_key(runtime, &macos_sdk, &sim_sdk);
+    let key = cache_key(
+        &toolchain.runtime.build_version,
+        &toolchain.macos_sdk,
+        &toolchain.sim_sdk,
+    );
     let parent_dir = cache_root.join("ios-sim-preview");
     let target_dir = parent_dir.join(&key);
     let helpers = IosSimHelpers::in_dir(&target_dir);
@@ -127,10 +127,10 @@ pub async fn ensure_helpers(host: &Host, runtime: &IosSimRuntime) -> Result<IosS
     Ok(helpers)
 }
 
-fn cache_key(runtime: &IosSimRuntime, macos_sdk: &Path, sim_sdk: &Path) -> String {
+fn cache_key(runtime_build_version: &str, macos_sdk: &Path, sim_sdk: &Path) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"waterui-ios-sim-preview-v1\0");
-    hasher.update(runtime.build_version.as_bytes());
+    hasher.update(b"waterui-ios-sim-preview-v2\0");
+    hasher.update(runtime_build_version.as_bytes());
     hasher.update(b"\0");
     hasher.update(macos_sdk.to_string_lossy().as_bytes());
     hasher.update(b"\0");
@@ -250,6 +250,8 @@ async fn compile_interpose(host: &Host, stage_dir: &Path, output: &Path) -> Resu
             OsStr::new("dynamic_lookup"),
             OsStr::new("-install_name"),
             OsStr::new("@rpath/libwaterui_sim_interpose.dylib"),
+            OsStr::new("-I"),
+            stage_dir.as_os_str(),
             src.as_os_str(),
             OsStr::new("-o"),
             output.as_os_str(),

@@ -57,8 +57,9 @@ pub(super) async fn prepare_runtime(
             })?;
     }
 
-    // Capture the runtime's original `LC_ID_DYLIB` from Cargo's untouched output.
-    let runtime_install_name = if executable_current {
+    // Capture the runtime's original `LC_ID_DYLIB` from Cargo's untouched output
+    // whenever either the runtime or the executable must be staged.
+    let runtime_install_name = if runtime_current && executable_current {
         None
     } else {
         Some(dynamic_runtime::install_name(shared_runtime).await?)
@@ -67,24 +68,36 @@ pub(super) async fn prepare_runtime(
     if !runtime_current {
         let libraries = RustDynamicLibraries::resolve(built, triple, project).await?;
         libraries.stage(&staged_dir).await?;
-        let staged_runtime = libraries.stage_apple_canonical(&staged_dir).await?;
-        dynamic_runtime::prepare_host_runtime(project.host(), &staged_runtime).await?;
-        ad_hoc_sign(project.host(), &staged_runtime).await?;
-        let mut paths = vec![shared_runtime.to_path_buf(), staged_runtime.clone()];
+        let install_name = runtime_install_name
+            .as_deref()
+            .expect("install name resolved when runtime is not current");
+        let staged_name = libraries.waterui_staged_name().to_string_lossy();
+        let expected_rpath = format!("@rpath/{staged_name}");
+        let mut paths = vec![shared_runtime.to_path_buf()];
+        if install_name != expected_rpath {
+            let staged_runtime = libraries.stage_apple_canonical(&staged_dir).await?;
+            dynamic_runtime::prepare_host_runtime(project.host(), &staged_runtime).await?;
+            ad_hoc_sign(project.host(), &staged_runtime).await?;
+            paths.push(staged_runtime);
+        }
         for path in libraries.staged_files(&staged_dir) {
-            if path != shared_runtime && path != staged_runtime {
+            if !paths.contains(&path) {
                 paths.push(path);
             }
         }
         record(&runtime_record, paths).await?;
     }
 
-    if let Some(runtime_install_name) = runtime_install_name {
+    if !executable_current {
+        let install_name = runtime_install_name
+            .as_deref()
+            .expect("install name resolved when executable is not current");
         stage_prepared_executable(
             project.host(),
             executable,
             &staged_executable,
-            &runtime_install_name,
+            &staged_dir,
+            install_name,
         )
         .await?;
         record(
@@ -108,10 +121,42 @@ fn staged_executable_path(staged_dir: &Path, executable: &Path) -> PathBuf {
     staged_dir.join(name)
 }
 
+/// Whether `staged_dir` already holds the dylib named by an `@rpath/<file>`
+/// `LC_ID_DYLIB` and `binary`'s load commands already reference it directly.
+///
+/// When true, Cargo's linker-signed executable resolves the staged runtime
+/// through its `@loader_path` rpath without `install_name_tool` or re-signing.
+async fn executable_resolves_staged_rpath(
+    binary: &Path,
+    staged_dir: &Path,
+    runtime_install_name: &str,
+) -> Result<bool> {
+    let Some(file_name) = runtime_install_name.strip_prefix("@rpath/") else {
+        return Ok(false);
+    };
+    if file_name.is_empty() || file_name.contains('/') {
+        return Ok(false);
+    }
+    let staged_runtime = staged_dir.join(file_name);
+    if !smol::fs::metadata(&staged_runtime)
+        .await
+        .is_ok_and(|metadata| metadata.is_file())
+    {
+        return Ok(false);
+    }
+    let libraries = crate::apple::dynamic_runtime::linked_libraries(binary).await?;
+    Ok(libraries
+        .iter()
+        .filter(|library| library.as_str() == runtime_install_name)
+        .count()
+        == 1)
+}
+
 async fn stage_prepared_executable(
     host: &crate::toolchain::Host,
     source: &Path,
     destination: &Path,
+    staged_dir: &Path,
     runtime_install_name: &str,
 ) -> Result<()> {
     use crate::apple::dynamic_runtime;
@@ -133,9 +178,15 @@ async fn stage_prepared_executable(
                     pending.display()
                 )
             })?;
-        dynamic_runtime::retarget_module_from_install_name(host, &pending, runtime_install_name)
+        if !executable_resolves_staged_rpath(&pending, staged_dir, runtime_install_name).await? {
+            dynamic_runtime::retarget_module_from_install_name(
+                host,
+                &pending,
+                runtime_install_name,
+            )
             .await?;
-        ad_hoc_sign(host, &pending).await?;
+            ad_hoc_sign(host, &pending).await?;
+        }
         smol::fs::rename(&pending, destination)
             .await
             .wrap_err_with(|| {
@@ -416,6 +467,82 @@ mod tests {
                     &executable,
                     &runtime,
                     &staged_executable,
+                )
+                .await
+                .unwrap()
+            );
+        });
+    }
+
+    fn dylib_load_command(cmd: u32, name: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let name_bytes = name.as_bytes();
+        let unpadded = 24 + name_bytes.len() + 1;
+        let cmdsize = (unpadded + 7) & !7;
+        bytes.extend_from_slice(&cmd.to_le_bytes());
+        bytes.extend_from_slice(&(u32::try_from(cmdsize).unwrap()).to_le_bytes());
+        bytes.extend_from_slice(&24u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(name_bytes);
+        bytes.resize(cmdsize, 0);
+        bytes
+    }
+
+    fn minimal_macho64(commands: &[Vec<u8>]) -> Vec<u8> {
+        let sizeofcmds: usize = commands.iter().map(Vec::len).sum();
+        let mut bytes = Vec::with_capacity(32 + sizeofcmds);
+        bytes.extend_from_slice(&object::macho::MH_MAGIC_64.to_le_bytes());
+        bytes.extend_from_slice(&object::macho::CPU_TYPE_ARM64.0.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&object::macho::MH_EXECUTE.0.to_le_bytes());
+        bytes.extend_from_slice(&(u32::try_from(commands.len()).unwrap()).to_le_bytes());
+        bytes.extend_from_slice(&(u32::try_from(sizeofcmds).unwrap()).to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        for command in commands {
+            bytes.extend_from_slice(command);
+        }
+        bytes
+    }
+
+    #[test]
+    fn executable_rpath_check_skips_retarget_only_when_staged_dylib_matches() {
+        smol::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let staged_dir = dir.path().join("staged");
+            std::fs::create_dir_all(&staged_dir).unwrap();
+            let binary = dir.path().join("preview");
+            let runtime_name = "libwaterui_dylib-abc123.dylib";
+            let rpath_id = format!("@rpath/{runtime_name}");
+            let bytes = minimal_macho64(&[
+                dylib_load_command(object::macho::LC_LOAD_DYLIB.0, &rpath_id),
+                dylib_load_command(object::macho::LC_LOAD_DYLIB.0, "/usr/lib/libSystem.B.dylib"),
+            ]);
+            std::fs::write(&binary, bytes).unwrap();
+
+            // Missing staged dylib must not skip retargeting.
+            assert!(
+                !executable_resolves_staged_rpath(&binary, &staged_dir, &rpath_id)
+                    .await
+                    .unwrap()
+            );
+
+            // Present staged dylib matching LC_LOAD_DYLIB skips retargeting + re-signing.
+            std::fs::write(staged_dir.join(runtime_name), b"dylib").unwrap();
+            assert!(
+                executable_resolves_staged_rpath(&binary, &staged_dir, &rpath_id)
+                    .await
+                    .unwrap()
+            );
+
+            // Non-@rpath install name must still retarget.
+            assert!(
+                !executable_resolves_staged_rpath(
+                    &binary,
+                    &staged_dir,
+                    "/abs/libwaterui_dylib.dylib"
                 )
                 .await
                 .unwrap()
