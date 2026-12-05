@@ -8333,13 +8333,21 @@ impl GpuRenderer {
     ) -> Result<(), RenderError> {
         surf.frame.reset();
         surf.plan_dirty = false;
-        let mut candidates = FxHashMap::default();
-        surf.plan = if surf.promotes {
+        if surf.promotes {
+            let mut candidates = FxHashMap::default();
             plane_candidates(surf, frame.tree, resources.producers, &mut candidates);
-            planes::plan::<planes::Platform>(frame.tree, frame.storage_space, &candidates, ready)
-        } else {
-            planes::Plan::default()
-        };
+            surf.plan = planes::plan::<planes::Platform>(
+                frame.tree,
+                frame.storage_space,
+                &candidates,
+                ready,
+            );
+        } else if !surf.plan.planes.is_empty()
+            || !surf.plan.rejected.is_empty()
+            || !surf.plan.unplaced.is_empty()
+        {
+            surf.plan = planes::Plan::default();
+        }
         if let Some((layer, reason)) = Self::unplaced(surf, frame.tree) {
             surf.plan_dirty = true;
             return Err(RenderError::Unplaceable { layer, reason });
@@ -8352,9 +8360,13 @@ impl GpuRenderer {
                 tracing::debug!(target: "cherenkov::planes", layer = ?layer, decision = ?why, "plane decision");
             }
         }
-        surf.plane_stamp = frame
-            .tree
-            .composition_stamp(|layer| surf.plan.planes.iter().any(|plane| plane.layer == layer));
+        surf.plane_stamp = if surf.plan.planes.is_empty() {
+            0
+        } else {
+            frame.tree.composition_stamp(|layer| {
+                surf.plan.planes.iter().any(|plane| plane.layer == layer)
+            })
+        };
         surf.plane_clear = frame.clear;
         surf.plane_size = frame.size;
         surf.storage_space = frame.storage_space;
@@ -8450,9 +8462,13 @@ impl GpuRenderer {
             surf.classify_parts(frame, &mut layers, resources.images);
         }
         surf.layers = layers;
-        surf.frame.content.sort_unstable_by_key(|(id, _)| id.raw());
-        surf.frame.external.sort_unstable_by_key(|id| id.raw());
-        surf.frame.external.dedup();
+        if surf.frame.content.len() > 1 {
+            surf.frame.content.sort_unstable_by_key(|(id, _)| id.raw());
+        }
+        if surf.frame.external.len() > 1 {
+            surf.frame.external.sort_unstable_by_key(|id| id.raw());
+            surf.frame.external.dedup();
+        }
         result
     }
 
