@@ -880,6 +880,7 @@ const GRADIENT_LINEAR_STOPS: u32 = 8;
 /// uber-shader when it reads rare fields (clip, mask, inner, strokes,
 /// other non-solid paint), the shadow kernel otherwise for shadows, and
 /// the trivial coverage path for solid fills, spans, and glyphs.
+#[inline]
 #[expect(
     clippy::float_cmp,
     reason = "zero radii identify sharp geometry; a nonzero corner needs the general shader"
@@ -941,6 +942,7 @@ const fn is_gradient(inst: &Instance) -> bool {
 /// paint the uber-shader does, and its upper-bound search selects the
 /// same stop interval as the linear scan, so interleaved short and long
 /// gradients share one draw instead of switching pipelines per instance.
+#[inline]
 fn variant_after(open: ShaderVariant, inst: &Instance, stops: &[Stop]) -> ShaderVariant {
     let variant = variant_of(inst, stops);
     if matches!(open, ShaderVariant::LongGradient)
@@ -3648,8 +3650,7 @@ impl<'a> Lowering<'a> {
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        clippy::too_many_lines,
-        reason = "surface size is a small positive float; single pass-finalization routine"
+        reason = "surface size is a small positive float"
     )]
     #[expect(
         clippy::inline_always,
@@ -3659,11 +3660,10 @@ impl<'a> Lowering<'a> {
     fn finish_pass_at(&mut self, end: usize) {
         self.end_segment_at(end);
         if let Some(mut open) = self.frame.open.take() {
-            let viewport_area = self.width * self.height;
             let use_coverage_order = open.maybe_coverage
                 && open.has_opaque_interior
                 && ((open.vertex_flags & (OPEN_HAS_GPU_PATH | OPEN_HAS_OPAQUE_SPAN)) != 0
-                    || open.opaque_area >= viewport_area * 0.25);
+                    || open.opaque_area >= self.width * self.height * 0.25);
             if open.has_analytic_path && !open.maybe_coverage {
                 demote_simple_ranges(&mut open.ranges);
             }
@@ -5176,16 +5176,18 @@ impl<'a> Lowering<'a> {
         // target directly, like an unanchored capture at the member.
         // `emit_capture` needs `&mut self`, so the groups are read back
         // by index instead of cloned out of the map.
-        let start = self
-            .anchor_scratch
-            .links
-            .partition_point(|&(anchor, _)| anchor.raw() < id.raw());
-        let end = start
-            + self.anchor_scratch.links[start..]
-                .partition_point(|&(anchor, _)| anchor.raw() == id.raw());
-        for i in start..end {
-            let gid = self.anchor_scratch.links[i].1;
-            self.emit_capture(gid, self.semantic_target);
+        if !self.anchor_scratch.links.is_empty() {
+            let start = self
+                .anchor_scratch
+                .links
+                .partition_point(|&(anchor, _)| anchor.raw() < id.raw());
+            let end = start
+                + self.anchor_scratch.links[start..]
+                    .partition_point(|&(anchor, _)| anchor.raw() == id.raw());
+            for i in start..end {
+                let gid = self.anchor_scratch.links[i].1;
+                self.emit_capture(gid, self.semantic_target);
+            }
         }
         let node = tree.layer(id);
         if self.projects(id, tree) {
@@ -6004,6 +6006,10 @@ impl<'a> Lowering<'a> {
     }
 
     /// Content first, then children — the engine's layer ordering.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "streaming and retained layer content lowering share one entry point"
+    )]
     fn layer_items(
         &mut self,
         id: LayerId,
@@ -6012,14 +6018,16 @@ impl<'a> Lowering<'a> {
         caches: &mut FxHashMap<LayerId, ContentData>,
         glyphs: &GlyphContext<'_>,
     ) -> Result<(), RenderError> {
-        let binding = glyphs.content.get(&id);
+        let binding = (!glyphs.content.is_empty())
+            .then(|| glyphs.content.get(&id))
+            .flatten();
         if let Some(binding) = binding {
             // The frame's drawn bindings, whether the layer composites
             // in-engine or promotes to a plane: the redraw check and
             // `update_producer_wakes` read them from the lowered frame.
             self.frame.content.push((binding.producer(), binding.size));
         }
-        if self.promoted.contains(&id) {
+        if !self.promoted.is_empty() && self.promoted.contains(&id) {
             for &child in &node.children {
                 self.layer(child, tree, caches, glyphs)?;
             }
@@ -7041,21 +7049,16 @@ impl<'a> Lowering<'a> {
             let range = super::content_range::of_op(op, glyphs.images);
             open.color_range = open.color_range.max(range);
         }
-        let mut cover_computed = false;
-        let mut cover = None;
-        let is_shadow = matches!(op, Op::Shadow { .. });
+        let cover = if matches!(op, Op::Shadow { .. }) {
+            self.shadow_cover(op, next)
+        } else {
+            None
+        };
         let hit = cache.valid
             && cache.data.as_mut().is_some_and(|e| {
-                if e.transform != self.transform
-                    || e.size.map(f32::to_bits) != [self.width, self.height].map(f32::to_bits)
-                {
-                    return false;
-                }
-                if is_shadow && !cover_computed {
-                    cover = self.shadow_cover(op, next);
-                    cover_computed = true;
-                }
-                e.cover.map(|index| storage.covers[index]) == cover
+                e.transform == self.transform
+                    && e.size.map(f32::to_bits) == [self.width, self.height].map(f32::to_bits)
+                    && e.cover.map(|index| storage.covers[index]) == cover
                     && (e.live_stamp == glyphs.live_stamp || e.stale_live(glyphs.atlas, storage))
                     && self.retained_gpu_fits(e.gpu.as_deref())
             });
@@ -7064,17 +7067,10 @@ impl<'a> Lowering<'a> {
         let replaced = !hit
             && cache.valid
             && cache.data.as_mut().is_some_and(|e| {
-                if e.gpu.is_none()
-                    || !same_linear(e.transform, self.transform)
-                    || e.size.map(f32::to_bits) != [self.width, self.height].map(f32::to_bits)
-                {
-                    return false;
-                }
-                if is_shadow && !cover_computed {
-                    cover = self.shadow_cover(op, next);
-                    cover_computed = true;
-                }
-                e.cover.map(|index| storage.covers[index]) == cover
+                e.gpu.is_some()
+                    && same_linear(e.transform, self.transform)
+                    && e.size.map(f32::to_bits) == [self.width, self.height].map(f32::to_bits)
+                    && e.cover.map(|index| storage.covers[index]) == cover
                     && (e.live_stamp == glyphs.live_stamp || e.stale_live(glyphs.atlas, storage))
                     && self.replace_gpu_leaf(op, e, storage)
             });
@@ -7223,9 +7219,6 @@ impl<'a> Lowering<'a> {
                     return Ok(false);
                 }
             }
-            if !cover_computed {
-                cover = self.shadow_cover(op, next);
-            }
             self.command_bounds = super::damage::UNSET_BOUNDS;
             self.realize_leaf(indexed, cover, cache, storage, glyphs, source)?;
             (true, self.frame.revision)
@@ -7244,9 +7237,6 @@ impl<'a> Lowering<'a> {
                     bounds: super::damage::UNSET_BOUNDS,
                 });
                 return Ok(false);
-            }
-            if !cover_computed {
-                cover = self.shadow_cover(op, next);
             }
             let needs_clip = placed.map_or_else(
                 || !self.clip_covers_viewport(),
@@ -8093,7 +8083,7 @@ impl<'a> Lowering<'a> {
                 inst.params[0] = f32_f64(*sigma_eff);
                 inst.color = *color;
                 inst.meta[1] = PAINT_SOLID;
-                self.push_shadow_quads(&inst, b, cover);
+                self.push_shadow_quads(inst, b, cover);
             }
             Op::Convex {
                 local,
@@ -9006,7 +8996,7 @@ impl<'a> Lowering<'a> {
                                     inst.params[0] = f32_f64(sigma_eff);
                                     inst.color = color_rgba;
                                     inst.meta[1] = PAINT_SOLID;
-                                    self.push_shadow_quads(&inst, inflated, cover);
+                                    self.push_shadow_quads(inst, inflated, cover);
                                 }
                             }
                             Ok(())
@@ -10971,6 +10961,7 @@ impl Lowering<'_> {
     }
 
     /// A following opaque box hides a rectangle inside each pair of its corner rows.
+    #[inline]
     #[expect(
         clippy::float_cmp,
         reason = "occlusion requires exact opacity and matching axes"
@@ -11106,10 +11097,13 @@ impl Lowering<'_> {
     /// changes no pixels — the strips' bounds only bound rasterization.
     /// An opacity below 1 disables the split: a translucent group would
     /// composite each strip separately.
-    #[inline]
-    #[expect(clippy::float_cmp, reason = "the split is exact only at full opacity")]
-    fn push_shadow_quads(&mut self, inst: &Instance, b: Rect, covered: Option<Cover>) {
-        let mut inst = *inst;
+    #[inline(always)]
+    #[expect(
+        clippy::float_cmp,
+        clippy::inline_always,
+        reason = "the split is exact only at full opacity; keep shadow emission inline in realize_leaf"
+    )]
+    fn push_shadow_quads(&mut self, mut inst: Instance, b: Rect, covered: Option<Cover>) {
         let c = covered.filter(|_| inst.params[1] == 1.0);
         match c {
             None => {
@@ -13678,22 +13672,37 @@ fn emit_streaming_opaque_polyline_into(
     ])
 }
 
-/// Number of standard deviations needed for a shadow of opacity `alpha`
-/// to reach the same `0.00135` premultiplied tail cutoff that `3.0σ` gives
-/// at full opacity (`0.5 * erfc(3 / sqrt(2)) ≈ 0.00135`).
+/// Conservative upper bound on the number of standard deviations needed for a
+/// shadow of opacity `alpha` to reach the same `0.00135` premultiplied tail
+/// cutoff that `3.0σ` gives at full opacity (`0.5 * erfc(3 / sqrt(2)) ≈ 0.00135`).
+///
+/// Uses an IEEE-754 exponent/mantissa decomposition with the alternating-series
+/// 5th-degree upper bound on `ln(1 + m)` so it stays strictly conservative
+/// (`>= exact`) without calling `libm::log`.
 #[inline]
+#[expect(
+    clippy::cast_possible_wrap,
+    clippy::suboptimal_flops,
+    reason = "f32 exponent fits i32; avoid libm fma on baseline x86-64"
+)]
 fn shadow_tail_sigmas(alpha: f32) -> f64 {
-    let a = f64::from(alpha.clamp(0.0, 1.0));
+    // `-2 * ln(0.00135 * 2.5 * sqrt(2 * pi))`
+    const NEG_TWO_LN_C: f64 = 9.544_831_803_358_79;
+    let a = alpha.clamp(0.0, 1.0);
     if a >= 0.99 {
         return 3.0;
     }
     if a <= 0.0027 {
         return 0.0;
     }
-    let target = 0.00135 / a;
-    let k = (-2.0 * (target * (2.5 * (2.0 * std::f64::consts::PI).sqrt())).ln())
-        .max(0.0)
-        .sqrt();
+    let bits = a.to_bits();
+    let exp = ((bits >> 23) as i32) - 127;
+    let m = f64::from(f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000) - 1.0);
+    // Alternating Taylor series truncated at an odd positive term is a strict
+    // upper bound on `ln(1 + m)` for all `m >= 0`.
+    let ln1p_upper = m * (1.0 - m * (0.5 - m * (1.0 / 3.0 - m * (0.25 - 0.2 * m))));
+    let ln_a_upper = f64::from(exp) * std::f64::consts::LN_2 + ln1p_upper;
+    let k = (NEG_TWO_LN_C + 2.0 * ln_a_upper).max(0.0).sqrt();
     k.clamp(1.25, 3.0)
 }
 
