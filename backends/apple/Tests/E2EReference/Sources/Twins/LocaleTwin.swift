@@ -118,6 +118,11 @@ struct LocaleTwin: View {
           Text(festivalDateString(.long))
         }
         HStack(spacing: 10) {
+          Text("Countdown:")
+          Spacer(minLength: 0)
+          Text("in 3 days")
+        }
+        HStack(spacing: 10) {
           Text("Timezone:")
           Spacer(minLength: 0)
           Text(TimeZone.current.identifier)

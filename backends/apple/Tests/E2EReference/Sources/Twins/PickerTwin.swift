@@ -93,13 +93,25 @@ struct PickerTwin: View {
       selectionLabel(menu)
       Spacer(minLength: 0)
       Text("Radio Style").bold()
-      Picker("Radio Style", selection: $radio) {
-        ForEach(Fruit.allCases) { Text($0.rawValue).tag($0) }
-      }
-      // iOS has no radio-group picker; .inline is its one-choice-visible list.
       #if os(iOS)
-        .pickerStyle(.inline)
+        // Cross-platform Radio groups draw native SF-symbol circle rows on iOS
+        // (`cocoa-ui/src/uikit/picker.rs`); SwiftUI's .inline renders a wheel.
+        VStack(alignment: .leading, spacing: 8) {
+          ForEach(Fruit.allCases) { fruit in
+            HStack(spacing: 10) {
+              Image(systemName: radio == fruit ? "largecircle.fill.circle" : "circle")
+                .font(.body)
+                .foregroundStyle(radio == fruit ? Color.accentColor : Color.secondary)
+                .frame(width: 20, height: 20)
+              Text(fruit.rawValue)
+            }
+            .frame(minHeight: 32)
+          }
+        }
       #else
+        Picker("Radio Style", selection: $radio) {
+          ForEach(Fruit.allCases) { Text($0.rawValue).tag($0) }
+        }
         .pickerStyle(.radioGroup)
       #endif
       selectionLabel(radio)

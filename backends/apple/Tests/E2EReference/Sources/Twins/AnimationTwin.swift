@@ -37,6 +37,8 @@ struct AnimationTwin: View {
         }
         VStack(spacing: 10) {
           wuiDivider()
+          viewTransitionsSection
+          wuiDivider()
           progressSection
           wuiDivider()
           springSection
@@ -142,6 +144,31 @@ struct AnimationTwin: View {
       HStack(spacing: 16) {
         Circle().fill(srgbHex(0x3B82F6)).frame(width: 90, height: 90)
         Rectangle().fill(srgbHex(0x10B981)).frame(width: 128, height: 72)
+      }
+    }
+    .padding(14)
+  }
+
+  private var viewTransitionsSection: some View {
+    VStack(spacing: 8) {
+      Text("View Transitions").font(.headline)
+      Text("Property transitions on conditional `when` branches and `ForEach` rows").font(.body)
+      HStack(spacing: 10) {
+        Button("Toggle Banner") {}
+        Button("Add Item") {}
+        Button("Remove First") {}
+      }
+      Text("Animated banner enters from the bottom and fades out on removal")
+        .padding(14)
+        .background(srgbHex(0x2563EB))
+        .foregroundStyle(Color.white)
+      VStack(spacing: 6) {
+        ForEach(["Item #1", "Item #2"], id: \.self) { label in
+          Text(label)
+            .padding(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+            .background(srgbHex(0x10B981))
+            .foregroundStyle(Color.white)
+        }
       }
     }
     .padding(14)
