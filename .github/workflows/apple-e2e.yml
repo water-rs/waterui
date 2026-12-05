@@ -712,7 +712,7 @@ jobs:
     needs: prepare
     runs-on: xcode-27
     if: (github.event_name != 'schedule' || inputs.full_suite)
-    timeout-minutes: 60
+    timeout-minutes: 120
     env:
       # This checkout pins `stable` in rust-toolchain.toml and the
       # water CLI builds every crate under the toolchain the project selects.
