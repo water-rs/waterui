@@ -3463,54 +3463,53 @@ impl<'a> Lowering<'a> {
         self.end_segment_at(end);
         if let Some(mut open) = self.frame.open.take() {
             let use_coverage_order = open.maybe_coverage && open.has_opaque_interior;
-            if !use_coverage_order && open.has_analytic_path {
-                for range in &mut open.ranges {
-                    if range.variant == ShaderVariant::Simple {
-                        range.variant = ShaderVariant::Full;
-                    }
-                }
+            if open.has_analytic_path && !use_coverage_order {
+                demote_simple_ranges(&mut open.ranges);
             }
             let mut tier_ranges = [Range::default(), Range::default()];
             // Entries at or past `end` belong to a speculative batch's
             // inner pass (promote_isolation), finalized separately on a
             // scratch target that never draws in coverage order.
-            let end_index = instance_index(end);
-            let mut entries = std::mem::take(&mut self.frame.tier_scratch);
-            let cut = entries
-                .iter()
-                .position(|&entry| (entry & 0x3fff_ffff) >= end_index)
-                .unwrap_or(entries.len());
-            if cut != 0 && use_coverage_order {
-                for tier in 0u32..2 {
-                    let start = instance_index(self.frame.instances.len());
-                    for &entry in &entries[..cut] {
-                        if entry >> 30 != tier + 1 {
-                            continue;
+            if !self.frame.tier_scratch.is_empty() {
+                let end_index = instance_index(end);
+                let mut entries = std::mem::take(&mut self.frame.tier_scratch);
+                let cut = entries
+                    .iter()
+                    .position(|&entry| (entry & 0x3fff_ffff) >= end_index)
+                    .unwrap_or(entries.len());
+                if cut != 0 && use_coverage_order {
+                    for tier in 0u32..2 {
+                        let start = instance_index(self.frame.instances.len());
+                        for &entry in &entries[..cut] {
+                            if entry >> 30 != tier + 1 {
+                                continue;
+                            }
+                            let src_index = (entry & 0x3fff_ffff) as usize;
+                            let index = self.frame.instances.len();
+                            self.frame.instances.push(Instance::new(KIND_POLYGON));
+                            let (head, tail) = self.frame.instances.split_at_mut(index);
+                            let (src, dst) = (&mut head[src_index], &mut tail[0]);
+                            dst.affine = src.affine;
+                            dst.bounds = src.bounds;
+                            dst.shape = src.shape;
+                            dst.color = src.color;
+                            dst.params = src.params;
+                            dst.grad[0] =
+                                f32::from_bits(u32::try_from(src_index).unwrap_or(u32::MAX));
+                            dst.meta = [KIND_POLYGON, PAINT_SOLID, 0, tier + 1];
+                            // The polygon covers the octagon this fill would
+                            // have drawn; the low bits tell vs_opaque to
+                            // skip it.
+                            src.meta[3] |= tier + 1;
                         }
-                        let src_index = (entry & 0x3fff_ffff) as usize;
-                        let index = self.frame.instances.len();
-                        self.frame.instances.push(Instance::new(KIND_POLYGON));
-                        let (head, tail) = self.frame.instances.split_at_mut(index);
-                        let (src, dst) = (&mut head[src_index], &mut tail[0]);
-                        dst.affine = src.affine;
-                        dst.bounds = src.bounds;
-                        dst.shape = src.shape;
-                        dst.color = src.color;
-                        dst.params = src.params;
-                        dst.grad[0] = f32::from_bits(u32::try_from(src_index).unwrap_or(u32::MAX));
-                        dst.meta = [KIND_POLYGON, PAINT_SOLID, 0, tier + 1];
-                        // The polygon covers the octagon this fill would
-                        // have drawn; the low bits tell vs_opaque to
-                        // skip it.
-                        src.meta[3] |= tier + 1;
+                        tier_ranges[usize::try_from(tier).unwrap_or(usize::MAX)] =
+                            start..instance_index(self.frame.instances.len());
                     }
-                    tier_ranges[usize::try_from(tier).unwrap_or(usize::MAX)] =
-                        start..instance_index(self.frame.instances.len());
+                    check_instance_bound(self.frame.instances.len());
                 }
-                check_instance_bound(self.frame.instances.len());
+                entries.clear();
+                self.frame.tier_scratch = entries;
             }
-            entries.clear();
-            self.frame.tier_scratch = entries;
             let region = match open.target {
                 Target::Part(_) | Target::Projected(_) | Target::Plane(_) => {
                     [0, 0, self.width as u32, self.height as u32]
@@ -3651,15 +3650,16 @@ impl<'a> Lowering<'a> {
     fn record_instance_kind(&mut self, inst: &Instance) {
         if let Some(open) = &mut self.frame.open {
             let kind = inst.meta[0];
-            if kind == KIND_CONVEX {
+            if kind >= KIND_CONVEX {
                 open.has_analytic_path = true;
-            } else if kind == KIND_POLYLINE {
-                // Non-opaque or stub polylines use `polyline_coverage` in
-                // `fs_full` so `fs_partial_analytic` stays register-light.
-                open.has_analytic_path = true;
-                open.maybe_coverage = false;
+                if kind == KIND_POLYLINE {
+                    // Non-opaque or stub polylines use `polyline_coverage` in
+                    // `fs_full` so `fs_partial_analytic` stays register-light.
+                    open.maybe_coverage = false;
+                }
             }
-            if inst.meta[1] == PAINT_SOLID
+            if !open.has_opaque_interior
+                && inst.meta[1] == PAINT_SOLID
                 && inst.color[3] * inst.params[1] == 1.0
                 && matches!(kind, KIND_FILL | KIND_SPAN | KIND_REGION | KIND_CONVEX)
             {
@@ -3671,18 +3671,34 @@ impl<'a> Lowering<'a> {
     /// Emits `inst` into the current draw range, segmenting on its
     /// specialised fragment variant. Under a pending clip mask the
     /// instance's `uv.zw` is patched after the mask is stored.
+    #[expect(
+        clippy::float_cmp,
+        reason = "exact unit-opacity test avoids libm fmaf on non-FMA targets"
+    )]
     fn push_instance(&mut self, inst: &Instance) {
         self.set_variant(inst);
-        self.record_instance_kind(inst);
-        if inst.meta[0] == KIND_FILL
-            && let Some(open) = &self.frame.open
-            && open.maybe_coverage
-        {
-            let tier = interior_tier(inst);
-            if tier != 0 {
-                self.frame
-                    .tier_scratch
-                    .push(instance_index(self.frame.instances.len()) | (tier << 30));
+        if let Some(open) = &mut self.frame.open {
+            let kind = inst.meta[0];
+            if kind >= KIND_CONVEX {
+                open.has_analytic_path = true;
+                if kind == KIND_POLYLINE {
+                    open.maybe_coverage = false;
+                }
+            }
+            if !open.has_opaque_interior
+                && inst.meta[1] == PAINT_SOLID
+                && inst.color[3] * inst.params[1] == 1.0
+                && matches!(kind, KIND_FILL | KIND_SPAN | KIND_REGION | KIND_CONVEX)
+            {
+                open.has_opaque_interior = true;
+            }
+            if kind == KIND_FILL && open.maybe_coverage {
+                let tier = interior_tier(inst);
+                if tier != 0 {
+                    self.frame
+                        .tier_scratch
+                        .push(instance_index(self.frame.instances.len()) | (tier << 30));
+                }
             }
         }
         self.frame.instances.push(*inst);
@@ -6995,8 +7011,43 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn compose_full_instances(
+        &mut self,
+        range: Range<usize>,
+        offset: u32,
+        storage: &EmissionStorage,
+        clip: Option<DeviceClip>,
+    ) {
+        let full = &storage.full_instances[range];
+        let first = self.frame.instances.len();
+        check_instance_bound(first + full.len());
+        self.frame.instances.reserve(full.len());
+        for source in full {
+            let mut inst = *source;
+            if inst.meta[0] != KIND_REGION {
+                inst.meta[2] += offset;
+            }
+            Self::apply_clip(&mut inst, clip);
+            self.set_variant(&inst);
+            self.record_instance_kind(&inst);
+            self.frame.instances.push(inst);
+        }
+        if let Some(pending) = self.mask_pending {
+            self.mask_patches.extend(
+                (first..self.frame.instances.len())
+                    .map(|i| (u32::try_from(i).expect("instance count fits u32"), pending)),
+            );
+        }
+    }
+
     /// Emits a retained leaf's instances and stops into this frame under
     /// `clip`, rebasing its stop and pending-cell indices.
+    #[expect(
+        clippy::float_cmp,
+        reason = "exact unit-opacity test avoids libm fmaf on non-FMA targets"
+    )]
     fn compose(
         &mut self,
         emission: &Emission,
@@ -7009,27 +7060,8 @@ impl<'a> Lowering<'a> {
             .extend_from_slice(&storage.stops[emission.stops.clone()]);
         self.set_image(emission.image.clone());
         let instance_base = instance_index(self.frame.instances.len());
-        let full = &storage.full_instances[emission.full_instances.clone()];
-        if !full.is_empty() {
-            let first = self.frame.instances.len();
-            check_instance_bound(first + full.len());
-            self.frame.instances.reserve(full.len());
-            for source in full {
-                let mut inst = *source;
-                if inst.meta[0] != KIND_REGION {
-                    inst.meta[2] += offset;
-                }
-                Self::apply_clip(&mut inst, clip);
-                self.set_variant(&inst);
-                self.record_instance_kind(&inst);
-                self.frame.instances.push(inst);
-            }
-            if let Some(pending) = self.mask_pending {
-                self.mask_patches.extend(
-                    (first..self.frame.instances.len())
-                        .map(|i| (u32::try_from(i).expect("instance count fits u32"), pending)),
-                );
-            }
+        if !emission.full_instances.is_empty() {
+            self.compose_full_instances(emission.full_instances.clone(), offset, storage, clip);
         }
         let retained = &storage.instances[emission.instances.clone()];
         if let Some(first) = retained.first() {
@@ -7040,13 +7072,13 @@ impl<'a> Lowering<'a> {
             template.meta[0] = stored_template.kind;
             Self::apply_clip(&mut template, clip);
             self.set_variant(&template);
-            self.record_instance_kind(&template);
             if let Some(gpu) = &emission.gpu {
                 // The retained anchor re-enters the frame under the
                 // current clip and the draw re-joins its coverage entry
                 // — or regenerates it after an eviction (#3081).
                 self.push_gpu_draw(&template, Arc::clone(gpu));
             } else {
+                self.record_instance_kind(&template);
                 let first = self.frame.instances.len();
                 check_instance_bound(first + retained.len());
                 self.frame
@@ -7073,9 +7105,10 @@ impl<'a> Lowering<'a> {
                     );
                 }
                 if has_interior
-                    && template.meta[1] == PAINT_SOLID
-                    && f32::mul_add(template.color[3], template.params[1], -1.0).abs() == 0.0
                     && let Some(open) = &mut self.frame.open
+                    && !open.has_opaque_interior
+                    && template.meta[1] == PAINT_SOLID
+                    && template.color[3] * template.params[1] == 1.0
                 {
                     open.has_opaque_interior = true;
                 }
@@ -7482,8 +7515,11 @@ impl<'a> Lowering<'a> {
         // Check whether the AA-inset polygon (`vs_opaque`) is non-empty and
         // preserves every edge orientation so `vs_opaque` can emit each vertex
         // in O(1) with zero loops or local arrays.
-        let opaque_solid = paint_data.kind == PAINT_SOLID
-            && f32::mul_add(inst.color[3], inst.params[1], -1.0).abs() == 0.0;
+        #[expect(
+            clippy::float_cmp,
+            reason = "exact unit-opacity test avoids libm fmaf on non-FMA targets"
+        )]
+        let opaque_solid = paint_data.kind == PAINT_SOLID && inst.color[3] * inst.params[1] == 1.0;
         let (inset_ok, outset_ok) = convex_hull_flags(&dev[..n], opaque_solid);
         let flags: u16 = u16::from(inset_ok) | (u16::from(outset_ok) << 10);
         inst.uv[1] = f32::from(flags);
@@ -9079,14 +9115,12 @@ impl<'a> Lowering<'a> {
     /// restored one. Closes the open CPU segment, pushes the anchor,
     /// then the pending record and its draw range
     /// (water-rs/waterui#3081).
+    #[expect(
+        clippy::float_cmp,
+        reason = "exact unit-opacity test avoids libm fmaf on non-FMA targets"
+    )]
     fn push_gpu_draw(&mut self, anchor: &Instance, draw: Arc<glyph::GpuDraw>) {
         self.end_segment();
-        if anchor.meta[1] == PAINT_SOLID
-            && anchor.color[3].mul_add(anchor.params[1], -1.0).abs() == 0.0
-            && let Some(open) = &mut self.frame.open
-        {
-            open.has_opaque_interior = true;
-        }
         let index = u32::try_from(self.frame.instances.len()).expect("instance index");
         self.frame.instances.push(*anchor);
         if let Some(mask) = self.mask_pending {
@@ -9094,6 +9128,12 @@ impl<'a> Lowering<'a> {
         }
         if let Some(open) = &mut self.frame.open {
             open.seg_start = index + 1;
+            if !open.has_opaque_interior
+                && anchor.meta[1] == PAINT_SOLID
+                && anchor.color[3] * anchor.params[1] == 1.0
+            {
+                open.has_opaque_interior = true;
+            }
         }
         let pending = u32::try_from(self.pending.len()).expect("pending count fits u32");
         if self.gpu_draws != 0 {
@@ -9163,8 +9203,11 @@ impl<'a> Lowering<'a> {
         let first = self.frame.instances.len();
         check_instance_bound(first + quads.len());
         let solid = template.meta[1] == PAINT_SOLID;
-        let opaque_solid =
-            solid && template.color[3].mul_add(template.params[1], -1.0).abs() == 0.0;
+        #[expect(
+            clippy::float_cmp,
+            reason = "exact unit-opacity test avoids libm fmaf on non-FMA targets"
+        )]
+        let opaque_solid = solid && template.color[3] * template.params[1] == 1.0;
         let mut has_interior = template.meta[0] == KIND_SPAN;
         self.frame
             .instances
@@ -9936,14 +9979,19 @@ const fn unpack_device_vertex(inst: &Instance, idx: u32) -> [f32; 2] {
     }
 }
 
-/// An instance's device-space bounds: `bounds` transformed by `affine`,
-/// unless the kind is already device space (`KIND_GLYPH`, `KIND_SPAN`,
-/// `KIND_REGION`, `KIND_CONVEX`, `KIND_POLYLINE`).
-#[expect(
-    clippy::many_single_char_names,
-    reason = "a..f are the conventional affine coefficient names"
-)]
-pub(super) fn device_bbox(inst: &Instance) -> [f32; 4] {
+#[cold]
+#[inline(never)]
+fn demote_simple_ranges(ranges: &mut [DrawRange]) {
+    for range in ranges {
+        if range.variant == ShaderVariant::Simple {
+            range.variant = ShaderVariant::Full;
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn analytic_device_bbox(inst: &Instance) -> [f32; 4] {
     if inst.meta[0] == KIND_POLYLINE {
         #[expect(
             clippy::cast_possible_truncation,
@@ -9973,47 +10021,60 @@ pub(super) fn device_bbox(inst: &Instance) -> [f32; 4] {
         }
         return inst.bounds;
     }
-    if inst.meta[0] == KIND_CONVEX {
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "uv[1] holds a 10-bit non-negative flags integer"
-        )]
-        let flags = inst.uv[1] as u32;
-        if (flags & 512) != 0 {
-            let mut min_x = f32::INFINITY;
-            let mut min_y = f32::INFINITY;
-            let mut max_x = f32::NEG_INFINITY;
-            let mut max_y = f32::NEG_INFINITY;
-            for k in 0..4 {
-                let v = unpack_device_vertex(inst, k);
-                min_x = min_x.min(v[0]);
-                min_y = min_y.min(v[1]);
-                max_x = max_x.max(v[0]);
-                max_y = max_y.max(v[1]);
-            }
-            if (flags & (2048 | 4096)) != 0 {
-                let r = unpack_device_vertex(inst, 5)[0];
-                if (flags & 2048) != 0 {
-                    let c = unpack_device_vertex(inst, 4);
-                    min_x = min_x.min(c[0] - r);
-                    min_y = min_y.min(c[1] - r);
-                    max_x = max_x.max(c[0] + r);
-                    max_y = max_y.max(c[1] + r);
-                }
-                if (flags & 4096) != 0 {
-                    let c = unpack_device_vertex(inst, 6);
-                    min_x = min_x.min(c[0] - r);
-                    min_y = min_y.min(c[1] - r);
-                    max_x = max_x.max(c[0] + r);
-                    max_y = max_y.max(c[1] + r);
-                }
-            }
-            return [min_x - 1.5, min_y - 1.5, max_x + 1.5, max_y + 1.5];
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "uv[1] holds a 13-bit non-negative flags integer"
+    )]
+    let flags = inst.uv[1] as u32;
+    if (flags & 512) != 0 {
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for k in 0..4 {
+            let v = unpack_device_vertex(inst, k);
+            min_x = min_x.min(v[0]);
+            min_y = min_y.min(v[1]);
+            max_x = max_x.max(v[0]);
+            max_y = max_y.max(v[1]);
         }
-        return inst.bounds;
+        if (flags & (2048 | 4096)) != 0 {
+            let r = unpack_device_vertex(inst, 5)[0];
+            if (flags & 2048) != 0 {
+                let c = unpack_device_vertex(inst, 4);
+                min_x = min_x.min(c[0] - r);
+                min_y = min_y.min(c[1] - r);
+                max_x = max_x.max(c[0] + r);
+                max_y = max_y.max(c[1] + r);
+            }
+            if (flags & 4096) != 0 {
+                let c = unpack_device_vertex(inst, 6);
+                min_x = min_x.min(c[0] - r);
+                min_y = min_y.min(c[1] - r);
+                max_x = max_x.max(c[0] + r);
+                max_y = max_y.max(c[1] + r);
+            }
+        }
+        return [min_x - 1.5, min_y - 1.5, max_x + 1.5, max_y + 1.5];
     }
-    if matches!(inst.meta[0], KIND_GLYPH | KIND_SPAN | KIND_REGION) {
+    inst.bounds
+}
+
+/// An instance's device-space bounds: `bounds` transformed by `affine`,
+/// unless the kind is already device space (`KIND_GLYPH`, `KIND_SPAN`,
+/// `KIND_REGION`, `KIND_CONVEX`, `KIND_POLYLINE`).
+#[expect(
+    clippy::many_single_char_names,
+    reason = "a..f are the conventional affine coefficient names"
+)]
+#[inline]
+pub(super) fn device_bbox(inst: &Instance) -> [f32; 4] {
+    let kind = inst.meta[0];
+    if kind >= KIND_CONVEX {
+        return analytic_device_bbox(inst);
+    }
+    if matches!(kind, KIND_GLYPH | KIND_SPAN | KIND_REGION) {
         return inst.bounds;
     }
     let [a, b, c, d, e, f, _, _] = inst.affine;
