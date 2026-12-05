@@ -538,6 +538,13 @@ SETTLE_WINDOW_S=10
 # in the loop draws down — screenshots, window-id/screencapture, and the
 # compare/sleep overhead between them — not a fresh 90 s per attempt.
 CAPTURE_DEADLINE_S=90
+# CoreSimulator's first screenshot after boot shares the post-boot window with
+# system daemon and widget extension startup and has timed out around ~88 s
+# while subsequent captures finish in 1–4 s (#3924). Give only the first iOS
+# capture_settled call 150 s inside the existing settle loop rather than running
+# an extra pre-example warmup or relaxing subsequent examples' 90 s budget.
+FIRST_CAPTURE_DEADLINE_S=150
+ios_first_capture_pending=1
 # An iteration starts only while the budget can still pay for the capture and
 # compare it runs. `remaining` reports success down to the last fraction of a
 # second, and a command begun on those crumbs is guaranteed to be killed
@@ -565,8 +572,13 @@ capture_settled() {
   local pid="${2:-}"
   local anchor="${shots_dir}/.settle-anchor.png"
   local window_start=0
+  local deadline_s="${CAPTURE_DEADLINE_S}"
   local deadline_at frame_rc compare_rc remaining_s
-  deadline_at="$("${command_deadline}" deadline --seconds "${CAPTURE_DEADLINE_S}")"
+  if [[ "${platform}" == "ios" ]] && (( ios_first_capture_pending )); then
+    deadline_s="${FIRST_CAPTURE_DEADLINE_S}"
+    ios_first_capture_pending=0
+  fi
+  deadline_at="$("${command_deadline}" deadline --seconds "${deadline_s}")"
   # capture_frame leaves the previous frame in place when a capture dies, so a
   # target from before this call must not count as one of its frames.
   rm -f "${target}"
