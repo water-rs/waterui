@@ -155,7 +155,7 @@ impl Capture {
         )
     }
 
-    #[cfg(hydrolysis_gpu_painter)]
+    #[cfg(all(hydrolysis_gpu_video, hydrolysis_gpu_painter))]
     fn start_gpu(view: impl View, content_deadline: Duration) -> Self {
         let painter = crate::platform::OffscreenPainter::from(
             crate::platform::OffscreenGpuContext::for_tests(),
