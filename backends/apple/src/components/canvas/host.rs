@@ -13,6 +13,7 @@ use core::cell::{Cell, OnceCell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
+use cocoa_ui::core_animation::without_animation;
 use cocoa_ui::display_link::FrameClock;
 use cocoa_ui::main_queue::{enqueue, enqueue_local};
 use cocoa_ui::mesh::MeshPass;
@@ -139,7 +140,7 @@ impl Host {
     /// Shows the mesh paints the GPU has finished.
     fn show_meshes(&self) {
         if let Some(tree) = self.tree.borrow().as_ref() {
-            tree.show_completed();
+            without_animation(|| tree.show_completed());
         }
     }
 
@@ -248,9 +249,11 @@ impl Host {
             // `install` borrows the slot again.
             let previous = self.tree.borrow_mut().take();
             if let Some(tree) = previous {
-                let rebuilt = Tree::new(tree.list(), self.ctx());
-                tree.root().removeFromSuperlayer();
-                self.install(rebuilt);
+                without_animation(|| {
+                    let rebuilt = Tree::new(tree.list(), self.ctx());
+                    tree.root().removeFromSuperlayer();
+                    self.install(rebuilt);
+                });
             }
         }
         let animating = {
@@ -283,7 +286,7 @@ impl Host {
         *self.content.borrow_mut() = Some(content);
         // The first change of a fresh content carries the whole list.
         if let Some(old) = self.tree.borrow_mut().take() {
-            old.root().removeFromSuperlayer();
+            without_animation(|| old.root().removeFromSuperlayer());
         }
         next
     }
@@ -297,7 +300,7 @@ impl Host {
 
     fn apply(&self, change: ContentChange) {
         let ctx = self.ctx();
-        match change {
+        without_animation(|| match change {
             ContentChange::Replace(picture) => {
                 let tree = Tree::new(picture.display_list(), ctx);
                 if let Some(old) = self.tree.borrow_mut().take() {
@@ -319,7 +322,7 @@ impl Host {
                     .expect("an edit follows the whole list")
                     .edit(&edit, ctx);
             }
-        }
+        });
     }
 
     /// Holds the display-link clock while frames are wanted.
