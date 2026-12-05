@@ -567,6 +567,7 @@ jobs:
         uses: ./.github/actions/setup-linux-deps
         with:
           gpu: "true"
+          extra: cef
       - uses: ./.github/actions/install-tool
         with:
           tool: cargo-nextest@0.9.145
@@ -599,7 +600,11 @@ jobs:
             -E 'not binary(/^trybuild_/)'
       - name: Test (hydrolysis, every non-webview feature + webview-system)
         run: cargo nextest run --timings --locked -p hydrolysis --features all-controls,accessibility,testing,frame-profile,gpu,cpu,inspector-signals,hwui,video-gpu,map-gpu,video,web,webview-system --profile ci
+      - name: Build tests (hydrolysis, webview-cef)
+        run: cargo nextest run --no-run --timings --locked -p hydrolysis --features all-controls,accessibility,testing,gpu,webview-cef --profile ci
       - name: Test (hydrolysis, webview-cef)
+        env:
+          LD_LIBRARY_PATH: ${{ env.WATERUI_CEF_LIBRARY_PATH }}
         run: cargo nextest run --timings --locked -p hydrolysis --features all-controls,accessibility,testing,gpu,webview-cef --profile ci
       - name: Test (hydrolysis, webview-wpe)
         run: cargo nextest run --timings --locked -p hydrolysis --features all-controls,accessibility,testing,gpu,webview-wpe --profile ci
