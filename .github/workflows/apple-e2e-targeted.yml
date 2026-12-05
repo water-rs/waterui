@@ -126,7 +126,7 @@ jobs:
         run: |
           export PATH="${{ github.workspace }}/cli-bin/bin:${PATH}"
           cargo install --timings --path "${WATERUI_DIR}/graphics/cherenkov/oracle" --locked \
-            --features apple-screenshots --bin compare-screenshots --debug \
+            --features apple-screenshots --bin compare-screenshots \
             --root "${{ github.workspace }}/cli-bin"
 
       - name: Upload the water CLI
