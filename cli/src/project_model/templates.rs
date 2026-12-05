@@ -2077,6 +2077,7 @@ mod tests {
 
         for painter in [
             HydrolysisAndroidPainter::Gpu,
+            HydrolysisAndroidPainter::Cpu,
             HydrolysisAndroidPainter::Hwui,
         ] {
             let app = HydrolysisAndroidTemplateEntry {
@@ -2141,6 +2142,11 @@ mod tests {
                 painter == HydrolysisAndroidPainter::Gpu,
                 activity.contains("import dev.waterui.hydrolysis.gpu.HydrolysisGpuBand"),
                 "{painter} standalone band import: {activity}"
+            );
+            assert_eq!(
+                painter == HydrolysisAndroidPainter::Cpu,
+                activity.contains("import dev.waterui.hydrolysis.cpu.HydrolysisCpuBand"),
+                "{painter} standalone cpu band import: {activity}"
             );
         }
     }

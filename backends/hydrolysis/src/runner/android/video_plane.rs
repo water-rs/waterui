@@ -62,7 +62,7 @@ impl VideoPlaneHost {
 }
 
 /// `host` as a passthrough wrapper over its picture.
-pub(crate) fn unwrap_host(host: AndroidVideoSurfaceHost) -> Metadata<VideoPlaneHost, AnyView> {
+pub fn unwrap_host(host: AndroidVideoSurfaceHost) -> Metadata<VideoPlaneHost, AnyView> {
     let (content, bridge) = host.into_parts();
     Metadata {
         content,

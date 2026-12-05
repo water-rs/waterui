@@ -1,7 +1,7 @@
 #[path = "engine/cherenkov_backend.rs"]
 pub mod cherenkov;
 
-#[cfg(all(target_os = "android", not(hydrolysis_hwui)))]
+#[cfg(hydrolysis_android_gpu_painter)]
 pub use cherenkov::AndroidCherenkovSurface;
 #[cfg(all(target_arch = "wasm32", feature = "web"))]
 pub use cherenkov::DomCherenkovSurface;

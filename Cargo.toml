@@ -485,11 +485,11 @@ locale-relative-time = ["waterui-internal/locale-relative-time"]
 # waterui-svg). Default-on so every existing consumer is unaffected. Disable
 # it to cross-compile a lean WaterUI app for embedded targets without the GPU
 # stack.
-gpu = ["effects", "waterui-internal/gpu"]
+gpu = ["canvas", "effects", "waterui-internal/gpu"]
 # CPU rendering stack (waterui-graphics' Cherenkov engine on `cherenkov-cpu`),
 # with no wgpu. A self-drawn backend built with both renders on the GPU when
 # the host has a usable hardware adapter and on the CPU otherwise.
-cpu = ["effects", "waterui-internal/cpu"]
+cpu = ["canvas", "effects", "waterui-internal/cpu"]
 # Filters on views and their portable description, without the GPU stack.
 # Implied by `gpu`.
 effects = ["waterui-internal/effects"]

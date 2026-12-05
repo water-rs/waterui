@@ -143,13 +143,8 @@ impl<E: crate::text::TextEngine> CollectionEntry<E> {
 }
 
 pub struct CollectionNode<E: crate::text::TextEngine> {
-    /// Per-frame measure memo gate: records whether this node's body was
-    /// re-probed within a frame, gating `memo_slots` so a node measured
-    /// once per frame pays a `Cell` update instead of a `RefCell` borrow.
-    pub(crate) memo_gate: Cell<MemoGate>,
-    /// The proposal ring `measure` consults once `memo_gate` marks this
-    /// node as re-probed. Owned by the node, so a dropped node never
-    /// leaves a stale answer behind.
+    /// Per-frame proposal ring `measure` consults from the first probe.
+    /// Owned by the node, so a dropped node never leaves a stale answer behind.
     pub(crate) memo_slots: RefCell<NodeMeasureEntry>,
     /// The container layout (e.g. `AbsoluteLayout`, `ZStackLayout`).
     pub(super) layout: Box<dyn Layout>,
@@ -218,13 +213,8 @@ pub struct CollectionNode<E: crate::text::TextEngine> {
 }
 
 pub struct LazyStackNode<E: crate::text::TextEngine> {
-    /// Per-frame measure memo gate: records whether this node's body was
-    /// re-probed within a frame, gating `memo_slots` so a node measured
-    /// once per frame pays a `Cell` update instead of a `RefCell` borrow.
-    pub(crate) memo_gate: Cell<MemoGate>,
-    /// The proposal ring `measure` consults once `memo_gate` marks this
-    /// node as re-probed. Owned by the node, so a dropped node never
-    /// leaves a stale answer behind.
+    /// Per-frame proposal ring `measure` consults from the first probe.
+    /// Owned by the node, so a dropped node never leaves a stale answer behind.
     pub(crate) memo_slots: RefCell<NodeMeasureEntry>,
     /// Stack axis + spacing + cross-axis alignment.
     pub(super) axis: LazyStackAxisConfig,

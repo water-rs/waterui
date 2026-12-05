@@ -145,6 +145,16 @@ impl<E: crate::text::TextEngine> SliderRenderState<E> {
         self.max_value_label.ensure_built(renderer, &label_env);
     }
 
+    pub(crate) fn prepare(
+        &mut self,
+        renderer: &mut crate::renderer::HydrolysisRenderer<E>,
+        _env: &Environment,
+    ) {
+        self.label_view.prepare_for_measure(renderer);
+        self.min_value_label.prepare_for_measure(renderer);
+        self.max_value_label.prepare_for_measure(renderer);
+    }
+
     /// Consume the label sub-views' layout-dirty marks: their measured sizes
     /// feed the slider's, so an enclosing retained sub-view must see them
     /// (water-rs/waterui#1957).

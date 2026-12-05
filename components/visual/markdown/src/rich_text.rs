@@ -396,9 +396,16 @@ fn render_image(src: &Str, alt: &Str) -> impl View + use<> {
 }
 
 impl View for RichText {
-    fn body(self, _env: &Environment) -> impl View {
+    fn body(self, env: &Environment) -> impl View {
+        let highlight_cache = env
+            .get::<waterui_text::highlight::HighlightCache>()
+            .cloned()
+            .unwrap_or_else(waterui_text::highlight::HighlightCache::new);
         // Use Leading alignment so code blocks and other elements align properly
-        VStack::from_iter(self.elements).alignment(HorizontalAlignment::Leading)
+        waterui_core::env::With::new(
+            VStack::from_iter(self.elements).alignment(HorizontalAlignment::Leading),
+            highlight_cache,
+        )
     }
 }
 

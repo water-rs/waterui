@@ -83,11 +83,21 @@ impl<E: TextEngine> CardRenderState<E> {
             .map_or(StretchAxis::None, RetainedSubview::stretch_axis)
     }
 
-    /// Builds theme-styled title and subtitle sub-views ahead of measurement.
+    /// Builds theme-styled title and subtitle sub-views ahead of measurement
+    /// and prepares all retained card sub-views recursively.
     pub(crate) fn prepare(&mut self, renderer: &mut HydrolysisRenderer<E>, env: &Environment) {
         let theme = renderer.theme();
         let look = self.ensure_look(&theme, env).clone();
         self.ensure_header_views_with_look(renderer, env, &look);
+        if let Some(title) = &mut self.title {
+            title.prepare_for_measure(renderer);
+        }
+        if let Some(subtitle) = &mut self.subtitle {
+            subtitle.prepare_for_measure(renderer);
+        }
+        if let Some(content) = &mut self.content {
+            content.prepare_for_measure(renderer);
+        }
     }
 
     /// Consumes layout-dirty flags from title, subtitle, and content sub-views.

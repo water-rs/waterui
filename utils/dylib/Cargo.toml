@@ -72,8 +72,8 @@ default = [
     "locale-list",
     "locale-relative-time",
 ]
-gpu = ["effects", "waterui-internal/gpu"]
-cpu = ["effects", "waterui-internal/cpu"]
+gpu = ["canvas", "effects", "waterui-internal/gpu"]
+cpu = ["canvas", "effects", "waterui-internal/cpu"]
 effects = ["waterui-internal/effects"]
 highlight = ["waterui-internal/highlight"]
 locale-datetime = ["waterui-internal/locale-datetime"]

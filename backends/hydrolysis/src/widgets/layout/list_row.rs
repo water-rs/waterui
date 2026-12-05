@@ -51,6 +51,15 @@ impl<E: TextEngine> ListRowRenderState<E> {
         self.value.ensure_built(renderer, env);
     }
 
+    pub(crate) fn prepare(
+        &mut self,
+        renderer: &mut crate::renderer::HydrolysisRenderer<E>,
+        _env: &Environment,
+    ) {
+        self.label.prepare_for_measure(renderer);
+        self.value.prepare_for_measure(renderer);
+    }
+
     pub(crate) fn take_layout_dirty(&mut self) -> bool {
         self.label.take_layout_dirty_if_built() | self.value.take_layout_dirty_if_built()
     }

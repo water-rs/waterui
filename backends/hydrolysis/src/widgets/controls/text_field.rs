@@ -108,6 +108,14 @@ impl<E: crate::text::TextEngine> TextFieldRenderState<E> {
         self.label_view.ensure_built(renderer, &label_env);
     }
 
+    pub(crate) fn prepare(
+        &mut self,
+        renderer: &mut crate::renderer::HydrolysisRenderer<E>,
+        _env: &Environment,
+    ) {
+        self.label_view.prepare_for_measure(renderer);
+    }
+
     /// Consume the label sub-view's layout-dirty marks: its measured size
     /// feeds the field's, so an enclosing retained sub-view must see them
     /// (water-rs/waterui#1957).
@@ -162,6 +170,14 @@ impl<E: crate::text::TextEngine> SecureFieldRenderState<E> {
     ) {
         let label_env = crate::renderer::control_label_env(env);
         self.label_view.ensure_built(renderer, &label_env);
+    }
+
+    pub(crate) fn prepare(
+        &mut self,
+        renderer: &mut crate::renderer::HydrolysisRenderer<E>,
+        _env: &Environment,
+    ) {
+        self.label_view.prepare_for_measure(renderer);
     }
 
     /// Consume the label sub-view's layout-dirty marks: its measured size

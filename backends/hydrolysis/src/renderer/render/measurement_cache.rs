@@ -10,6 +10,7 @@
 //!
 //! [`RenderNode`]: crate::renderer::tree::RenderNode
 
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use waterui_core::layout::{ProposalSize, ViewDimensions};
 
 /// A layout proposal as a hashable cache-key component.
@@ -28,38 +29,45 @@ impl From<ProposalSize> for ProposalKey {
     }
 }
 
-/// How many distinct proposals a node's memo answers before its oldest slot
-/// is overwritten. A stack's measure and place passes probe a child under a
-/// handful of proposals (intrinsic, minimum, maximum, negotiated extent);
-/// eight covers that with margin while keeping the per-probe scan trivial.
-const NODE_PROPOSAL_SLOTS: usize = 8;
+/// Above this many distinct `(env, proposal)` pairs within one frame, a node's
+/// memo promotes from linear scan to a hash map instead of evicting: alternating
+/// `HStack`/`VStack` nesting crosses main/cross probes (`None`, `0`, `INF`,
+/// remaining) and produces > 8 distinct pairs per node, so FIFO eviction would
+/// thrash and turn deep layout exponential.
+const SMALL_PROPOSAL_LIMIT: usize = 16;
 
-/// One retained node's memoized measurements for a frame: a small proposal
-/// ring its `measure` answers.
+enum ProposalStore {
+    Small(Vec<(usize, ProposalKey, ViewDimensions)>),
+    Map(FxHashMap<(usize, ProposalKey), ViewDimensions>),
+}
+
+impl Default for ProposalStore {
+    fn default() -> Self {
+        Self::Small(Vec::new())
+    }
+}
+
+/// One retained node's memoized measurements for a frame.
 ///
 /// The entry lives inside the node struct itself, so it is destroyed with the
 /// node and can never answer through a reused heap address. A probe of a
 /// re-measured node costs one `RefCell` borrow on the already-in-hand node
 /// rather than a keyed lookup into a frame-global table — a stack's repeated
-/// probes of a child under different proposals hit the ring without hashing.
-///
-/// Nodes only reach this entry through their [`MemoGate`]: a node probed
-/// once per frame (the common case — there is nothing to reuse) never
-/// touches the `RefCell` at all.
+/// probes of a child under different proposals hit the inline vec without
+/// hashing, promoting to a hash map without eviction if a deeply nested
+/// alternating stack generates many distinct `(env, proposal)` pairs in one
+/// frame.
 #[derive(Default)]
 pub struct NodeMeasureEntry {
     /// Frame the entry was filled in: [`MeasurementCaches::frame`] at write
     /// time. `0` (the default) precedes every frame — the counter starts at
     /// `1`, so a fresh entry never answers.
     frame: u64,
-    /// `(env identity, proposal, dimensions)` triples answered this frame,
-    /// capped at [`NODE_PROPOSAL_SLOTS`]. A node's probes can alternate
-    /// between envs (a stack measuring under a scoped env, `place`
-    /// re-measuring under another), so env is a slot key rather than an
-    /// entry key — one env switch must not discard the other's answers.
-    slots: Vec<(usize, ProposalKey, ViewDimensions)>,
-    /// Next slot the ring overwrites once `slots` is full.
-    next: usize,
+    /// `(env identity, proposal) -> dimensions` answers for this frame.
+    /// A node's probes can alternate between envs (a stack measuring under a
+    /// scoped env, `place` re-measuring under another), so env is a key rather
+    /// than an entry header — one env switch must not discard the other's answers.
+    slots: ProposalStore,
 }
 
 /// `Cell`-sized probe gate in front of a node's [`NodeMeasureEntry`].
@@ -144,10 +152,13 @@ impl NodeMeasureEntry {
             return None;
         }
         let proposal_key = ProposalKey::from(proposal);
-        self.slots
-            .iter()
-            .find(|(env, key, _)| *env == env_identity && *key == proposal_key)
-            .map(|(_, _, dimensions)| dimensions.clone())
+        match &self.slots {
+            ProposalStore::Small(slots) => slots
+                .iter()
+                .find(|(env, key, _)| *env == env_identity && *key == proposal_key)
+                .map(|(_, _, dimensions)| dimensions.clone()),
+            ProposalStore::Map(map) => map.get(&(env_identity, proposal_key)).cloned(),
+        }
     }
 
     /// Marks the entry as answering for `frame`, resetting it if it was
@@ -155,12 +166,14 @@ impl NodeMeasureEntry {
     pub(crate) fn ensure_current(&mut self, frame: u64) {
         if !self.current(frame) {
             self.frame = frame;
-            self.slots.clear();
-            self.next = 0;
+            match &mut self.slots {
+                ProposalStore::Small(slots) => slots.clear(),
+                ProposalStore::Map(map) => map.clear(),
+            }
         }
     }
 
-    /// Records an answer under `(env_identity, proposal)` in the ring. The
+    /// Records an answer under `(env_identity, proposal)` for this frame. The
     /// entry must already be current ([`Self::ensure_current`]).
     pub(crate) fn push_dims(
         &mut self,
@@ -169,17 +182,28 @@ impl NodeMeasureEntry {
         dimensions: ViewDimensions,
     ) {
         let proposal_key = ProposalKey::from(proposal);
-        if let Some((_, _, cached)) = self
-            .slots
-            .iter_mut()
-            .find(|(env, key, _)| *env == env_identity && *key == proposal_key)
-        {
-            *cached = dimensions;
-        } else if self.slots.len() < NODE_PROPOSAL_SLOTS {
-            self.slots.push((env_identity, proposal_key, dimensions));
-        } else {
-            self.slots[self.next] = (env_identity, proposal_key, dimensions);
-            self.next = (self.next + 1) % NODE_PROPOSAL_SLOTS;
+        match &mut self.slots {
+            ProposalStore::Small(slots) => {
+                if let Some((_, _, cached)) = slots
+                    .iter_mut()
+                    .find(|(env, key, _)| *env == env_identity && *key == proposal_key)
+                {
+                    *cached = dimensions;
+                } else if slots.len() < SMALL_PROPOSAL_LIMIT {
+                    slots.push((env_identity, proposal_key, dimensions));
+                } else {
+                    let mut map =
+                        FxHashMap::with_capacity_and_hasher(slots.len() + 1, FxBuildHasher);
+                    for (env, key, dims) in slots.drain(..) {
+                        map.insert((env, key), dims);
+                    }
+                    map.insert((env_identity, proposal_key), dimensions);
+                    self.slots = ProposalStore::Map(map);
+                }
+            }
+            ProposalStore::Map(map) => {
+                map.insert((env_identity, proposal_key), dimensions);
+            }
         }
     }
 }
@@ -334,6 +358,30 @@ mod tests {
         assert_eq!(
             entry.dims(2, 1, wide).map(|d| d.size),
             Some(Size::new(80.0, 40.0))
+        );
+    }
+
+    #[test]
+    fn node_entry_promotes_to_map_without_evicting_within_frame() {
+        let mut entry = NodeMeasureEntry::default();
+        entry.ensure_current(1);
+        for index in 0..32u16 {
+            let proposal = ProposalSize::new(Some(f32::from(index) * 10.0), None);
+            entry.push_dims(2, proposal, dimensions(f32::from(index), 20.0));
+        }
+        for index in 0..32u16 {
+            let proposal = ProposalSize::new(Some(f32::from(index) * 10.0), None);
+            assert_eq!(
+                entry.dims(2, 1, proposal).map(|d| d.size),
+                Some(Size::new(f32::from(index), 20.0))
+            );
+        }
+        // New frame clears promoted map entries.
+        entry.ensure_current(2);
+        assert!(
+            entry
+                .dims(2, 2, ProposalSize::new(Some(0.0), None))
+                .is_none()
         );
     }
 }

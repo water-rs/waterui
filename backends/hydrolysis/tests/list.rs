@@ -1901,3 +1901,30 @@ fn list_look_separator_mode_none_suppresses_separators() {
     app.settle();
     assert_eq!(recorded.lock().unwrap().separators, Vec::new());
 }
+
+#[test]
+fn list_rows_and_cards_prepare_custom_button_labels_before_measurement() {
+    use waterui::component::{Label, button};
+
+    let mut items = BindingList::<SelfId<usize>>::new();
+    let _ = items.replace((0..4).map(SelfId::new).collect());
+    let mut app = mount_rendered(
+        Environment::new(),
+        move || {
+            List::for_each(items.clone(), |item| {
+                let index = *item;
+                Card::new(
+                    button(Label::new(format!("Open {index}"), move || {
+                        hstack((text(format!("Open {index}")), text("->")))
+                    }))
+                    .action(|| {}),
+                )
+            })
+        },
+        400,
+        400,
+    );
+    app.settle();
+    assert!(node_label_exists(app.tree(), "Open 0"));
+    assert!(node_label_exists(app.tree(), "Open 1"));
+}

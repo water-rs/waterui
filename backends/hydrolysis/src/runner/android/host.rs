@@ -41,26 +41,28 @@ use waterui_controls::theme::ColorScheme;
 use waterui_core::Environment;
 use waterui_core::layout::LayoutDirection;
 use waterui_core::{Retain, contract_violation};
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_android_cherenkov)]
 use waterui_frame_rate::{FrameRate, combine};
 use waterui_interaction::cursor::CursorStyle;
 use waterui_structural_transition::ReduceMotion;
 
-#[cfg(hydrolysis_gpu_painter)]
-use super::gpu::RefreshDemand;
+#[cfg(hydrolysis_android_cherenkov)]
+use super::refresh::RefreshDemand;
 
 use super::accessibility::AccessibilitySnapshot;
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_android_cpu_painter)]
+use super::cpu::AndroidCpuSurface;
+#[cfg(hydrolysis_android_gpu_painter)]
 use super::gpu::{AndroidGpuContext, AndroidSurface};
 #[cfg(any(feature = "text-field", feature = "secure-field"))]
 use super::ime::ImeBridge;
 use super::jni::JniError;
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_android_cherenkov)]
 use crate::platform::PaintedWindow;
 use crate::platform::{InputEvent, PlatformWindow, TextInputState, validated_window_frame};
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_android_cherenkov)]
 use crate::renderer::FontFamilyResolution;
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_android_cherenkov)]
 use crate::renderer::HydrolysisRenderer;
 #[cfg(feature = "menu")]
 use crate::renderer::HydrolysisTextContextMenuMode;
@@ -77,13 +79,13 @@ use crate::runner::window::split_open_and_watch_dormant;
 use crate::runner::window::{
     FrameHost, FrameTransaction, RuntimeWindow, reports_ui_idle, run_frame_transaction,
 };
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_android_cherenkov)]
 use crate::runner::window::{WindowFrame, render_window};
 use crate::runner::{
     RenderDiagnosticsConfig, install_core_window_openers, install_window_registries,
     queue_window_opener,
 };
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_android_cherenkov)]
 use crate::text::ParleyEngine;
 use crate::theme::WidgetTheme;
 use crate::time::Instant;
@@ -91,13 +93,13 @@ use crate::time::Instant;
 use cherenkov_record::SurfaceId;
 
 /// A frame reply wakes the host without requesting another render.
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_android_gpu_painter)]
 struct FrameCompletionWake {
     poster: UiThreadPoster<EventFdWake>,
     bridge: Arc<HostBridge>,
 }
 
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_android_gpu_painter)]
 impl std::task::Wake for FrameCompletionWake {
     fn wake(self: Arc<Self>) {
         self.wake_by_ref();
@@ -279,7 +281,7 @@ impl HostBridge {
         self.call(HostMethodId::RequestRedraw, &[]);
     }
 
-    #[cfg(hydrolysis_gpu_painter)]
+    #[cfg(hydrolysis_android_gpu_painter)]
     fn frame_completed(&self) {
         self.call(HostMethodId::FrameCompleted, &[]);
     }
@@ -376,7 +378,7 @@ impl HostBridge {
     /// newest image its `ImageReader` holds across the packed device-pixel
     /// rectangles `painted_rects`, encoded in `color_space`
     /// (water-rs/waterui#2225).
-    #[cfg(hydrolysis_gpu_painter)]
+    #[cfg(hydrolysis_android_gpu_painter)]
     fn band_show(&self, view: u64, color_space: &str, painted_rects: &[[u32; 4]]) {
         let result: Result<(), jni::errors::Error> = self.vm.with_top_local_frame(|env| {
             let name = env.new_string(color_space)?;
@@ -412,7 +414,7 @@ impl HostBridge {
     /// `session.onNativeBandClear(view)` — the band `View` above the
     /// platform view whose placement id is `view` shows nothing
     /// (water-rs/waterui#2225).
-    #[cfg(hydrolysis_gpu_painter)]
+    #[cfg(hydrolysis_android_gpu_painter)]
     fn band_clear(&self, view: u64) {
         self.call(
             HostMethodId::BandClear,
@@ -462,7 +464,7 @@ impl HostBridge {
 /// `None` for a space `ColorSpace.Named` cannot name — a broken contract,
 /// since the band would show its pixels in the wrong space; the caller
 /// shows nothing for the band then.
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_android_gpu_painter)]
 fn color_space_name(space: wgpu::SurfaceColorSpace) -> Option<&'static str> {
     match space {
         wgpu::SurfaceColorSpace::Srgb => Some("SRGB"),
@@ -723,13 +725,15 @@ pub struct AndroidHostWindow {
     /// Kotlin's bind/unbind own it; on the GPU path the surface attach is
     /// the draw gate below, here it is part of `presentation_attached`.
     host_attached: bool,
-    #[cfg(hydrolysis_gpu_painter)]
+    #[cfg(hydrolysis_android_gpu_painter)]
     pub(crate) surface: AndroidSurface,
+    #[cfg(hydrolysis_android_cpu_painter)]
+    pub(crate) surface: AndroidCpuSurface,
     /// The band `View`s' `ImageReader` surfaces, by the placement id of
     /// the embedded platform view each sits above: a band carries the
     /// self-drawn content a frame paints above that view and beneath the
     /// next one (water-rs/waterui#2225).
-    #[cfg(hydrolysis_gpu_painter)]
+    #[cfg(hydrolysis_android_gpu_painter)]
     pub(crate) bands: std::collections::BTreeMap<u64, super::gpu::BandAttachment>,
     /// Shared with the installed frame wake, which posts its own
     /// Choreographer request through it, and with the GPU-surface redraw
@@ -837,10 +841,10 @@ impl AndroidHostWindow {
         self.frame_transaction.sync_occlusion(self.is_occluded());
     }
 
-    /// Whether a drawn frame can reach the user: the GPU band needs its
-    /// surface attached; the HWUI path draws into the bound view once it
-    /// carries real metrics.
-    #[cfg(hydrolysis_gpu_painter)]
+    /// Whether a drawn frame can reach the user: the Cherenkov band (`gpu`
+    /// or `cpu`) needs its surface attached; the HWUI path draws into the
+    /// bound view once it carries real metrics.
+    #[cfg(hydrolysis_android_cherenkov)]
     pub(crate) const fn presentation_attached(&self) -> bool {
         self.surface.is_attached()
     }
@@ -1095,10 +1099,14 @@ impl AndroidHostWindow {
     }
 }
 
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_android_cherenkov)]
 impl PaintedWindow for AndroidHostWindow {
+    #[cfg(hydrolysis_android_gpu_painter)]
     type Presentation = AndroidSurface;
-    fn surface(&mut self) -> &mut AndroidSurface {
+    #[cfg(hydrolysis_android_cpu_painter)]
+    type Presentation = AndroidCpuSurface;
+
+    fn surface(&mut self) -> &mut Self::Presentation {
         &mut self.surface
     }
 
@@ -1225,24 +1233,24 @@ impl FrameHost for AndroidSession {
     }
 
     fn input_ready(&self) -> bool {
-        // The GPU painter's first frame completes asynchronously; the HWUI
-        // painter presents its first frame inside the render.
-        #[cfg(hydrolysis_gpu_painter)]
+        // The GPU painter's first frame completes asynchronously; the CPU
+        // and HWUI painters present their first frame inside the render.
+        #[cfg(hydrolysis_android_gpu_painter)]
         let ready = self.presented_once.get();
-        #[cfg(hydrolysis_hwui)]
+        #[cfg(any(hydrolysis_hwui, hydrolysis_android_cpu_painter))]
         let ready = true;
         ready
     }
 
     fn poll_submitted_frame(&mut self) {
-        #[cfg(hydrolysis_gpu_painter)]
+        #[cfg(hydrolysis_android_gpu_painter)]
         self.poll_gpu_frame();
     }
 
     fn frame_in_flight(&self) -> bool {
-        #[cfg(hydrolysis_gpu_painter)]
+        #[cfg(hydrolysis_android_gpu_painter)]
         return self.gpu_frame_pending();
-        #[cfg(hydrolysis_hwui)]
+        #[cfg(any(hydrolysis_hwui, hydrolysis_android_cpu_painter))]
         false
     }
 
@@ -1270,7 +1278,7 @@ impl FrameHost for AndroidSession {
     }
 
     fn closing_redraw_pending(&mut self) -> bool {
-        #[cfg(hydrolysis_gpu_painter)]
+        #[cfg(hydrolysis_android_gpu_painter)]
         if self.gpu_frame_pending() {
             return self.runtime.platform.redraw_pending.load(Ordering::Acquire);
         }
@@ -1279,7 +1287,7 @@ impl FrameHost for AndroidSession {
 
     fn render(&mut self) -> bool {
         let executor = self.executor.clone();
-        #[cfg(hydrolysis_gpu_painter)]
+        #[cfg(hydrolysis_android_cherenkov)]
         let presented = {
             let presented =
                 match render_window(&mut self.runtime, &self.env, &mut || executor.drain()) {
@@ -1289,8 +1297,11 @@ impl FrameHost for AndroidSession {
                     }
                     frame => frame.presented(),
                 };
-            self.runtime.engine_next = crate::renderer::Next::Idle;
-            self.poll_gpu_frame();
+            #[cfg(hydrolysis_android_gpu_painter)]
+            {
+                self.runtime.engine_next = crate::renderer::Next::Idle;
+                self.poll_gpu_frame();
+            }
             presented
         };
         #[cfg(hydrolysis_hwui)]
@@ -1374,13 +1385,13 @@ pub struct AndroidSession {
     pub(super) env: Environment,
     pub(super) runtime: RuntimeWindow<AndroidHostWindow, super::AndroidTextEngine>,
     executor: AndroidExecutor,
-    #[cfg(hydrolysis_gpu_painter)]
+    #[cfg(hydrolysis_android_gpu_painter)]
     completion_waker: std::task::Waker,
-    #[cfg(hydrolysis_gpu_painter)]
+    #[cfg(hydrolysis_android_cherenkov)]
     host_frame_demand: (bool, bool),
     /// The GPU context outlives the surface and renderer inside `runtime`
     /// (they drop first — field order is teardown order).
-    #[cfg(hydrolysis_gpu_painter)]
+    #[cfg(hydrolysis_android_gpu_painter)]
     #[expect(
         dead_code,
         reason = "held so the wgpu device outlives the runtime's GPU objects"
@@ -1413,7 +1424,7 @@ pub struct AndroidSession {
     #[cfg(any(feature = "text-field", feature = "secure-field"))]
     pub(crate) ime: ImeBridge,
     /// The live surface generation, as last reported by the host.
-    #[cfg(hydrolysis_gpu_painter)]
+    #[cfg(hydrolysis_android_cherenkov)]
     surface_generation: u64,
     /// The deadline the last frame transaction reported, read out by
     /// `nativeFrameDeadlineInNanos`.
@@ -1602,10 +1613,10 @@ struct SessionMounts {
     env: Environment,
     window: super::super::window::RootWindow<super::AndroidTextEngine>,
     theme: Rc<dyn WidgetTheme>,
-    /// The collection the env installs; only the GPU runtime's
+    /// The collection the env installs; only the Cherenkov runtimes'
     /// `ParleyEngine` reads it back — the HWUI engine draws text through
     /// the platform's own `StaticLayout`.
-    #[cfg(hydrolysis_gpu_painter)]
+    #[cfg(hydrolysis_android_cherenkov)]
     fonts: waterui_text::FontCollection,
     window_id: crate::renderer::WindowId,
     pending_window_queue:
@@ -1716,9 +1727,9 @@ fn session_mounts(
         menu_bar::register_menu_bar::<super::AndroidTextEngine>(menu_bar, &env);
     }
     let theme: Rc<dyn WidgetTheme> = crate::theme::resolve_runtime_style(&mut env, style);
-    #[cfg(hydrolysis_gpu_painter)]
+    #[cfg(hydrolysis_android_cherenkov)]
     let fonts = crate::text::fonts::native_collection(&env);
-    #[cfg(hydrolysis_gpu_painter)]
+    #[cfg(hydrolysis_android_cherenkov)]
     fonts.clone().install(&mut env);
     let Some(identities) = env.get::<crate::renderer::WindowIdentities>().cloned() else {
         contract_violation!(
@@ -1776,7 +1787,7 @@ fn session_mounts(
         env,
         window,
         theme,
-        #[cfg(hydrolysis_gpu_painter)]
+        #[cfg(hydrolysis_android_cherenkov)]
         fonts,
         window_id: identities.mint_window_id(),
         pending_window_queue,
@@ -1794,11 +1805,11 @@ fn session_mounts(
     }))
 }
 
-/// The GPU build's runtime window: the Parley-engine renderer under
-/// diagnostics. A painter reaching `nativeCreateSession` on this build is
-/// a feature mismatch, not a surface to adopt.
-#[cfg(hydrolysis_gpu_painter)]
-fn gpu_runtime_window(
+/// The Cherenkov build's (`gpu` or `cpu`) runtime window: the Parley-engine
+/// renderer under diagnostics. A painter reaching `nativeCreateSession` on
+/// this build is a feature mismatch, not a surface to adopt.
+#[cfg(hydrolysis_android_cherenkov)]
+fn cherenkov_runtime_window(
     window: super::super::window::RootWindow<super::AndroidTextEngine>,
     platform: AndroidHostWindow,
     theme: Rc<dyn WidgetTheme>,
@@ -1809,7 +1820,7 @@ fn gpu_runtime_window(
 ) -> Result<RuntimeWindow<AndroidHostWindow, super::AndroidTextEngine>, JniError> {
     if !painter.is_null() {
         return Err(JniError(
-            "hydrolysis GPU: nativeCreateSession got a painter — this build is the GPU backend; rebuild with the HWUI feature".to_owned(),
+            "hydrolysis android: nativeCreateSession got a painter — this build is a Cherenkov backend; rebuild with the HWUI feature".to_owned(),
         ));
     }
     let mut renderer = HydrolysisRenderer::with_engine(
@@ -1904,20 +1915,31 @@ const fn android_color_mode_code(
     }
 }
 
+#[cfg_attr(
+    not(hydrolysis_android_cpu_painter),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "the CPU painter initializes its raster engine here and can fail"
+    )
+)]
 fn android_host_window(
     metrics: MetricsSnapshot,
-    #[cfg(hydrolysis_gpu_painter)] gpu: &AndroidGpuContext,
+    #[cfg(hydrolysis_android_gpu_painter)] gpu: &AndroidGpuContext,
     bridge: Arc<HostBridge>,
     executor: &AndroidExecutor,
     platform_view_focus: crate::platform_view::PlatformViewFocus,
-) -> AndroidHostWindow {
-    AndroidHostWindow {
+) -> Result<AndroidHostWindow, JniError> {
+    #[cfg(hydrolysis_android_cpu_painter)]
+    let surface = AndroidCpuSurface::new().map_err(JniError::from)?;
+    Ok(AndroidHostWindow {
         metrics,
         events: Vec::new(),
         host_attached: false,
-        #[cfg(hydrolysis_gpu_painter)]
+        #[cfg(hydrolysis_android_gpu_painter)]
         surface: AndroidSurface::new(gpu.clone(), executor.clone()),
-        #[cfg(hydrolysis_gpu_painter)]
+        #[cfg(hydrolysis_android_cpu_painter)]
+        surface,
+        #[cfg(hydrolysis_android_gpu_painter)]
         bands: std::collections::BTreeMap::new(),
         bridge,
         ui_poster: executor.poster(),
@@ -1934,12 +1956,12 @@ fn android_host_window(
         // surface attach report it visible — so the wake's gate opens
         // on the first occlusion sync, not at construction.
         frame_transaction: FrameTransaction::default(),
-    }
+    })
 }
 
 impl AndroidSession {
     /// Mounts the registered app on the host view: builds the environment,
-    /// GPU context and the runtime window. `services` is the UI-thread
+    /// painter attachment and the runtime window. `services` is the UI-thread
     /// bundle the load hook created — the session clones its executor and
     /// layers its environment over the process's.
     ///
@@ -1954,7 +1976,7 @@ impl AndroidSession {
     pub(crate) fn create(
         jni_env: &mut Env,
         bridge: Arc<HostBridge>,
-        #[cfg(hydrolysis_gpu_painter)] gpu: AndroidGpuContext,
+        #[cfg(hydrolysis_android_gpu_painter)] gpu: AndroidGpuContext,
         painter: &JObject<'_>,
         init: SessionInit,
         services: &'static UiThreadServices,
@@ -1972,7 +1994,7 @@ impl AndroidSession {
             env,
             window,
             theme,
-            #[cfg(hydrolysis_gpu_painter)]
+            #[cfg(hydrolysis_android_cherenkov)]
             fonts,
             window_id,
             pending_window_queue,
@@ -1997,16 +2019,16 @@ impl AndroidSession {
         keyboard_area.set(metrics.keyboard_metrics(insets_direction).logical());
         let mut platform = android_host_window(
             metrics,
-            #[cfg(hydrolysis_gpu_painter)]
+            #[cfg(hydrolysis_android_gpu_painter)]
             &gpu,
             bridge,
             &executor,
             platform_view_focus,
-        );
+        )?;
         platform.apply_properties(&window);
-        #[cfg(hydrolysis_gpu_painter)]
+        #[cfg(hydrolysis_android_cherenkov)]
         let mut runtime =
-            gpu_runtime_window(window, platform, theme, &fonts, window_id, painter, &env)?;
+            cherenkov_runtime_window(window, platform, theme, &fonts, window_id, painter, &env)?;
         #[cfg(hydrolysis_hwui)]
         let Some((hwui, mut runtime)) =
             hwui_runtime_window(jni_env, painter, window, platform, theme, window_id, &env)?
@@ -2024,7 +2046,7 @@ impl AndroidSession {
         runtime.set_hidden(runtime.platform.is_occluded());
         runtime.platform.sync_frame_wake_gate();
 
-        #[cfg(hydrolysis_gpu_painter)]
+        #[cfg(hydrolysis_android_gpu_painter)]
         let completion_waker = std::task::Waker::from(Arc::new(FrameCompletionWake {
             poster: executor.poster(),
             bridge: Arc::clone(&runtime.platform.bridge),
@@ -2034,11 +2056,11 @@ impl AndroidSession {
             env,
             runtime,
             executor,
-            #[cfg(hydrolysis_gpu_painter)]
+            #[cfg(hydrolysis_android_gpu_painter)]
             completion_waker,
-            #[cfg(hydrolysis_gpu_painter)]
+            #[cfg(hydrolysis_android_cherenkov)]
             host_frame_demand: (false, false),
-            #[cfg(hydrolysis_gpu_painter)]
+            #[cfg(hydrolysis_android_gpu_painter)]
             gpu,
             #[cfg(hydrolysis_hwui)]
             hwui,
@@ -2049,7 +2071,7 @@ impl AndroidSession {
             android_bridge,
             #[cfg(any(feature = "text-field", feature = "secure-field"))]
             ime: ImeBridge::default(),
-            #[cfg(hydrolysis_gpu_painter)]
+            #[cfg(hydrolysis_android_cherenkov)]
             surface_generation: 0,
             frame_deadline_in_nanos: None,
             safe_area,
@@ -2169,7 +2191,7 @@ impl AndroidSession {
     /// Applies the Activity's initial `(started, resumed)` state during async
     /// GPU startup without firing intermediate `on_phase_change` transitions
     /// (the phase machine was already seeded with `android_phase(started, resumed)`).
-    #[cfg(hydrolysis_gpu_painter)]
+    #[cfg(hydrolysis_android_gpu_painter)]
     pub(crate) fn apply_initial_lifecycle(
         &mut self,
         jni_env: &mut Env,
@@ -2182,7 +2204,7 @@ impl AndroidSession {
 
     fn apply_visible(&mut self, jni_env: &mut Env, started: bool) {
         self.runtime.platform.started = started;
-        #[cfg(hydrolysis_gpu_painter)]
+        #[cfg(hydrolysis_android_gpu_painter)]
         if !started {
             self.runtime.platform.surface.cancel_frame();
             self.runtime.pending_render_diagnostic = None;
@@ -2303,7 +2325,7 @@ impl AndroidSession {
     /// `is_occluded` on both paths.
     pub(crate) fn set_host_attached(&mut self, attached: bool) {
         self.runtime.platform.host_attached = attached;
-        #[cfg(hydrolysis_gpu_painter)]
+        #[cfg(hydrolysis_android_gpu_painter)]
         if !attached {
             self.runtime.platform.surface.cancel_frame();
             self.runtime.pending_render_diagnostic = None;
@@ -2362,7 +2384,7 @@ impl AndroidSession {
             .unwrap_or_default()
         });
         let frame_rate_vote = outcome.frame_rate_vote;
-        #[cfg(hydrolysis_gpu_painter)]
+        #[cfg(hydrolysis_android_cherenkov)]
         {
             let (continuous, touching) = self.host_frame_demand;
             if let Err(error) = self.set_frame_demand(continuous, touching) {
@@ -2386,7 +2408,7 @@ impl AndroidSession {
     }
 
     /// Whether a submitted GPU frame's completion is still outstanding.
-    #[cfg(hydrolysis_gpu_painter)]
+    #[cfg(hydrolysis_android_gpu_painter)]
     const fn gpu_frame_pending(&self) -> bool {
         self.runtime.platform.surface.frame_pending()
     }
@@ -2403,7 +2425,7 @@ impl AndroidSession {
         }
     }
 
-    #[cfg(hydrolysis_gpu_painter)]
+    #[cfg(hydrolysis_android_gpu_painter)]
     pub(crate) fn complete_gpu_frame(&mut self) {
         self.poll_gpu_frame();
         let (continuous, touching) = self.host_frame_demand;
@@ -2427,7 +2449,7 @@ impl AndroidSession {
         }
     }
 
-    #[cfg(hydrolysis_gpu_painter)]
+    #[cfg(hydrolysis_android_gpu_painter)]
     fn poll_gpu_frame(&mut self) {
         let preparing = self.runtime.platform.surface.window_pending();
         let mut cx = std::task::Context::from_waker(&self.completion_waker);
@@ -2485,14 +2507,14 @@ impl AndroidSession {
         self.rendering_failed = true;
     }
 
-    /// The Kotlin GPU band created or replaced its surface; `generation`
+    /// The Kotlin surface band created or replaced its surface; `generation`
     /// comes from the host's own counter, so a stale `surfaceDestroyed` can
     /// never tear down a newer attachment.
-    #[cfg(hydrolysis_gpu_painter)]
+    #[cfg(hydrolysis_android_cherenkov)]
     pub(crate) fn surface_attached_with_generation(
         &mut self,
         native_window: ndk::native_window::NativeWindow,
-        refresh: super::gpu::DisplayRefresh,
+        refresh: super::refresh::DisplayRefresh,
         width: u32,
         height: u32,
         generation: u64,
@@ -2523,7 +2545,7 @@ impl AndroidSession {
     }
 
     /// The band's size changed on the live surface generation.
-    #[cfg(hydrolysis_gpu_painter)]
+    #[cfg(hydrolysis_android_cherenkov)]
     pub(crate) fn surface_resized(&mut self, width: u32, height: u32, generation: u64) {
         tracing::debug!(
             target: "waterui::hydrolysis::android",
@@ -2551,7 +2573,7 @@ impl AndroidSession {
 
     /// The band's surface is going away; `generation` names which one, so a
     /// stale destroy does not tear down a newer attachment.
-    #[cfg(hydrolysis_gpu_painter)]
+    #[cfg(hydrolysis_android_cherenkov)]
     pub(crate) fn surface_detached(&mut self, generation: u64) {
         tracing::debug!(
             target: "waterui::hydrolysis::android",
@@ -2570,7 +2592,7 @@ impl AndroidSession {
     /// The band above the platform view whose placement id is `view`
     /// takes over its region from the next frame: the engine presents that
     /// region's content into the reader's surface (water-rs/waterui#2225).
-    #[cfg(hydrolysis_gpu_painter)]
+    #[cfg(hydrolysis_android_gpu_painter)]
     pub(crate) fn band_attached(
         &mut self,
         view: u64,
@@ -2598,7 +2620,7 @@ impl AndroidSession {
     /// one, so a stale detach never clears a newer reader. Until a band
     /// attaches again its region is not shown — never drawn beneath the
     /// platform view the paint order puts it above.
-    #[cfg(hydrolysis_gpu_painter)]
+    #[cfg(hydrolysis_android_gpu_painter)]
     pub(crate) fn band_detached(&mut self, view: u64, generation: u64) {
         tracing::debug!(
             target: "waterui::hydrolysis::android",
@@ -2623,7 +2645,7 @@ impl AndroidSession {
     /// applied in this same UI-thread turn — ahead of the next traversal,
     /// so the band `View`s draw their new images in the view frame that
     /// accompanies the base surface's transaction (water-rs/waterui#2225).
-    #[cfg(hydrolysis_gpu_painter)]
+    #[cfg(hydrolysis_android_gpu_painter)]
     fn commit_bands(&mut self) {
         let platform = &mut self.runtime.platform;
         let delivered = platform.surface.deliver_bands(&platform.bands);
@@ -2652,7 +2674,7 @@ impl AndroidSession {
     }
 
     /// Combines host work with the window's effective refresh-rate vote.
-    #[cfg(hydrolysis_gpu_painter)]
+    #[cfg(hydrolysis_android_cherenkov)]
     pub(crate) fn set_frame_demand(
         &mut self,
         continuous: bool,
@@ -2662,10 +2684,11 @@ impl AndroidSession {
         let visible = !self.runtime.is_hidden();
         let touching_vote = (visible && touching).then_some(FrameRate::FAST);
         let mut rate = combine(self.runtime.effective_frame_rate_vote(), touching_vote);
-        if rate.is_none()
-            && visible
-            && (continuous || self.runtime.platform.surface.frame_pending())
-        {
+        #[cfg(hydrolysis_android_gpu_painter)]
+        let pending = self.runtime.platform.surface.frame_pending();
+        #[cfg(hydrolysis_android_cpu_painter)]
+        let pending = false;
+        if rate.is_none() && visible && (continuous || pending) {
             rate = Some(FrameRate::FAST);
         }
         self.runtime

@@ -51,6 +51,7 @@ fn main() {
     // fulfilled there.
     println!("cargo:rustc-check-cfg=cfg(trybuild)");
     configure_cfg_aliases();
+    configure_android_aliases();
     configure_standalone_aliases();
 }
 
@@ -214,8 +215,9 @@ fn configure_cfg_aliases() {
         // gate, not `not(hydrolysis_hwui)` restated.
         hydrolysis_gpu_painter: { all(feature = "gpu", not(hydrolysis_hwui)) },
         // The Cherenkov CPU painter: `cherenkov-cpu`'s rasterizer under the
-        // offscreen runtime. Native targets only — the browser renders
-        // through WebGPU — and never beside HWUI.
+        // offscreen runtime, desktop software hosts, and Android's CPU band.
+        // Native targets only — the browser renders through WebGPU — and never
+        // beside HWUI.
         hydrolysis_cpu_painter: {
             all(feature = "cpu", not(hydrolysis_hwui), not(target_arch = "wasm32"))
         },
@@ -235,6 +237,27 @@ fn configure_cfg_aliases() {
         // Both Cherenkov painters: the offscreen runtime selects one at
         // construction from the host's adapters.
         hydrolysis_both_painters: { all(hydrolysis_gpu_painter, hydrolysis_cpu_painter) },
+    }
+}
+
+fn configure_android_aliases() {
+    cfg_aliases! {
+        // Android selects one host painter per build: `hwui` wins over `cpu`,
+        // and `cpu` wins over `gpu` so an app that links `video-gpu` or
+        // `map-gpu` transitively still runs the CPU painter when `--painter cpu`
+        // is selected.
+        hydrolysis_android_cpu_painter: {
+            all(target_os = "android", feature = "cpu", not(feature = "hwui"))
+        },
+        hydrolysis_android_gpu_painter: {
+            all(target_os = "android", feature = "gpu", not(feature = "hwui"), not(feature = "cpu"))
+        },
+        hydrolysis_android_cherenkov: {
+            any(hydrolysis_android_gpu_painter, hydrolysis_android_cpu_painter)
+        },
+        hydrolysis_android_painter: {
+            any(hydrolysis_android_cherenkov, all(target_os = "android", feature = "hwui"))
+        },
     }
 }
 

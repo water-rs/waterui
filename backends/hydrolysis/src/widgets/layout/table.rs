@@ -235,6 +235,9 @@ impl<E: crate::text::TextEngine> TableRenderState<E> {
     /// Widget layout-time prepare hook.
     pub(crate) fn prepare_headers(&self, renderer: &mut HydrolysisRenderer<E>, env: &Environment) {
         self.refresh_headers(env, renderer);
+        for header in self.headers.borrow_mut().iter_mut() {
+            header.prepare_for_measure(renderer);
+        }
     }
 
     fn header_widths(
@@ -337,7 +340,7 @@ impl<E: crate::text::TextEngine> TableRenderState<E> {
         &self,
         snapshot: &AnyViewsSnapshot<TableRow<HeldChild<E>>>,
         visible: VisibleCells,
-        renderer: &mut SemanticCore<E>,
+        renderer: &mut HydrolysisRenderer<E>,
         env: &Environment,
         theme: &Rc<dyn WidgetTheme>,
         metrics: TableMetrics,
@@ -363,6 +366,9 @@ impl<E: crate::text::TextEngine> TableRenderState<E> {
                     row: row_id,
                     column: column_index,
                 };
+                if let Some(cell) = self.item_cache.borrow_mut().get_mut(&key) {
+                    cell.prepare_for_measure(renderer);
+                }
                 let size = self
                     .item_cache
                     .borrow()
@@ -442,8 +448,8 @@ impl<E: crate::text::TextEngine> TableRenderState<E> {
     clippy::too_many_lines,
     reason = "the function drives one continuous accessibility emission pass over headers, rows and cells"
 )]
-pub fn table_accessibility<E: crate::text::TextEngine>(
-    renderer: &mut SemanticCore<E>,
+fn table_accessibility<E: crate::text::TextEngine>(
+    mut renderer: super::AccessibilityHost<'_, E>,
     ctx: Option<RenderContext>,
     theme: Option<&Rc<dyn WidgetTheme>>,
     state: &Rc<RefCell<TableRenderState<E>>>,
@@ -454,15 +460,20 @@ pub fn table_accessibility<E: crate::text::TextEngine>(
         return;
     }
     state.borrow().consume_replaced_rows();
-    state.borrow().refresh_headers(env, renderer);
+    state.borrow().refresh_headers(env, &mut renderer);
+    if let Some(rendered) = renderer.rendered_mut() {
+        for header in state.borrow().headers.borrow_mut().iter_mut() {
+            header.prepare_for_measure(rendered);
+        }
+    }
     let snapshot = state.borrow().rows_snapshot.borrow().clone();
     let row_count = snapshot.len();
-    let active_sort = state.borrow().active_sort(renderer);
+    let active_sort = state.borrow().active_sort(&mut renderer);
     let selected_ids = state
         .borrow()
         .row_selection
         .as_ref()
-        .map(|sel| sel.selected_ids(renderer));
+        .map(|sel| sel.selected_ids(&mut renderer));
 
     let layout_metrics = theme.map(|theme| state.borrow().look(theme, env).metrics());
     if let Some((theme, metrics)) = theme.zip(layout_metrics) {
@@ -538,14 +549,16 @@ pub fn table_accessibility<E: crate::text::TextEngine>(
                 "hydrolysis rendered table accessibility requires a theme; the visible cell widths are not refreshed"
             );
         }
-        if let Some((metrics, theme)) = layout_metrics.zip(theme) {
+        if let (Some((metrics, theme)), Some(rendered)) =
+            (layout_metrics.zip(theme), renderer.rendered_mut())
+        {
             state.borrow().widen_to_visible_cells(
                 &snapshot,
                 VisibleCells {
                     rows: row_window,
                     columns: column_window,
                 },
-                renderer,
+                rendered,
                 env,
                 theme,
                 metrics,
@@ -614,7 +627,7 @@ pub fn table_accessibility<E: crate::text::TextEngine>(
                 .headers
                 .borrow()
                 .get(column_index)
-                .and_then(|header| header.accessibility_label(renderer));
+                .and_then(|header| header.accessibility_label(&mut renderer));
             if let Some(label) = renderer.resolve_accessibility_label(env, default_label) {
                 header_node.set_label(label);
             }
@@ -688,7 +701,7 @@ pub fn table_accessibility<E: crate::text::TextEngine>(
                 column_window.start..column_window.end,
                 &snapshot,
                 env,
-                renderer,
+                &mut renderer,
             );
             let row_rect = layout_metrics.map_or(kurbo::Rect::ZERO, |m| {
                 let row_height = f64::from(m.row_height());
@@ -747,7 +760,7 @@ pub fn table_accessibility<E: crate::text::TextEngine>(
                     .item_cache
                     .borrow()
                     .get(&key)
-                    .map(|cell| cell.accessibility_label(renderer))
+                    .map(|cell| cell.accessibility_label(&mut renderer))
                 {
                     let mut cell_node =
                         AccessibilityNode::new(SemanticCore::<E>::resolve_accessibility_role(
@@ -860,7 +873,7 @@ pub fn render_table_node<E: crate::text::TextEngine>(
         let render_ctx = ctx.render_context();
         let theme = ctx.theme();
         table_accessibility(
-            ctx.renderer_mut(),
+            super::AccessibilityHost::Rendered(ctx.renderer_mut()),
             Some(render_ctx),
             Some(&theme),
             state,
@@ -1293,7 +1306,13 @@ pub fn emit_table_accessibility<E: crate::text::TextEngine>(
     if hidden {
         renderer.push_accessibility_suppression();
     }
-    table_accessibility(renderer, None, None, state, env);
+    table_accessibility(
+        super::AccessibilityHost::Semantic(renderer),
+        None,
+        None,
+        state,
+        env,
+    );
     if hidden {
         renderer.pop_accessibility_suppression();
     }

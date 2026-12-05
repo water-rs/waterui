@@ -66,6 +66,14 @@ impl<E: crate::text::TextEngine> ColorPickerRenderState<E> {
         self.label_view.ensure_built(renderer, env);
     }
 
+    pub(crate) fn prepare(
+        &mut self,
+        renderer: &mut crate::renderer::HydrolysisRenderer<E>,
+        _env: &Environment,
+    ) {
+        self.label_view.prepare_for_measure(renderer);
+    }
+
     /// Consume the label sub-view's layout-dirty marks: its measured size
     /// feeds the picker's, so an enclosing retained sub-view must see them
     /// (water-rs/waterui#1957).

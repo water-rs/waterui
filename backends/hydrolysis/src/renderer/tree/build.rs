@@ -402,7 +402,6 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
             })
             .collect();
         Self::Collection(Box::new(CollectionNode {
-            memo_gate: Cell::default(),
             memo_slots: RefCell::default(),
             core,
             layout,
@@ -502,7 +501,6 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
         let transitions = LazyTransitions::new(env, snapshot.borrow().clone(), membership);
         let first_snapshot = snapshot.borrow().clone();
         let node = Box::new(LazyStackNode {
-            memo_gate: Cell::default(),
             memo_slots: RefCell::default(),
             axis,
             snapshot,

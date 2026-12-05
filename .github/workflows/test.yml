@@ -885,6 +885,16 @@ jobs:
             echo 'Pure HWUI unexpectedly depends on a GPU or text engine' >&2
             exit 1
           fi
+      - name: Pure CPU dependency boundary
+        shell: bash
+        run: |
+          tree="$(cargo tree --locked -p hydrolysis --target aarch64-linux-android --no-default-features --features cpu,accessibility -e normal --prefix none)"
+          if grep -E '^(cherenkov-gpu|wgpu|wgpu-external-frame|vello) v' <<< "$tree"; then
+            echo 'Pure CPU unexpectedly depends on a GPU engine' >&2
+            exit 1
+          fi
+      - name: Clippy (Android CPU painter)
+        run: cargo clippy --timings --locked --profile ci-check -p hydrolysis --target aarch64-linux-android --no-default-features --features cpu,accessibility,all-controls -- -D warnings
       - name: Clippy (pure HWUI test app)
         run: cargo clippy --timings --locked --profile ci-check -p hydrolysis-android-test-app --target aarch64-linux-android --no-default-features --features hwui -- -D warnings
       # The android_planes harness is `cfg(target_os = "android")` past its
@@ -946,9 +956,9 @@ jobs:
         if: inputs.full || inputs.affected == 'workspace' || contains(inputs.affected, 'hydrolysis')
         with:
           gradle-version: ${{ steps.host-gradle-version.outputs.version }}
-      - name: Lint the host, gpu, preview and webview modules
+      - name: Lint the host, gpu, cpu, preview and webview modules
         if: inputs.full || inputs.affected == 'workspace' || contains(inputs.affected, 'hydrolysis')
-        run: gradle :host:lintDebug :gpu:lintDebug :preview:lintDebug :webview:lintDebug
+        run: gradle :host:lintDebug :gpu:lintDebug :cpu:lintDebug :preview:lintDebug :webview:lintDebug
       - name: Host unit tests
         if: inputs.full
         run: gradle :host:testDebugUnitTest

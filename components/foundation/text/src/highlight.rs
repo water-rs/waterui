@@ -5,7 +5,11 @@ use core::{
     str::FromStr,
 };
 
+#[cfg(feature = "highlight")]
+use alloc::rc::Rc;
 use alloc::{string::ToString, vec::Vec};
+#[cfg(feature = "highlight")]
+use core::cell::RefCell;
 use nami::impl_constant;
 #[cfg(feature = "highlight")]
 use syntect::{
@@ -26,6 +30,16 @@ pub trait Highlighter: Send + Sync {
     fn highlight<'a>(&mut self, language: Language, text: &'a str) -> Vec<HighlightChunk<'a>>;
 }
 
+fn chunks_to_styled(chunks: Vec<HighlightChunk<'_>>) -> StyledStr {
+    chunks.into_iter().fold(StyledStr::empty(), |mut s, chunk| {
+        s.push(
+            chunk.text.to_string(),
+            Style::default().foreground(chunk.color),
+        );
+        s
+    })
+}
+
 /// Highlights text using the given highlighter.
 pub fn highlight_text(
     language: Language,
@@ -33,16 +47,7 @@ pub fn highlight_text(
     highlighter: &mut impl Highlighter,
 ) -> StyledStr {
     // TODO: use async thread pool
-    highlighter
-        .highlight(language, text)
-        .into_iter()
-        .fold(StyledStr::empty(), |mut s, chunk| {
-            s.push(
-                chunk.text.to_string(),
-                Style::default().foreground(chunk.color),
-            );
-            s
-        })
+    chunks_to_styled(highlighter.highlight(language, text))
 }
 
 /// Lowercases an ASCII identifier at compile time.
@@ -210,6 +215,135 @@ impl Debug for DefaultHighlighter {
 }
 
 #[cfg(feature = "highlight")]
+fn load_theme(theme_set: &ThemeSet, scheme: ColorScheme) -> (Theme, Srgb) {
+    let name = match scheme {
+        ColorScheme::Light => "base16-ocean.light",
+        ColorScheme::Dark => "base16-ocean.dark",
+    };
+    let theme = theme_set.themes[name].clone();
+    let foreground = theme
+        .settings
+        .foreground
+        .map(|color| Srgb::new_u8(color.r, color.g, color.b))
+        .expect("syntect's bundled base16-ocean themes declare a default foreground");
+    (theme, foreground)
+}
+
+#[cfg(feature = "highlight")]
+fn find_syntax<'a>(syntax_set: &'a SyntaxSet, language: &Language) -> &'a SyntaxReference {
+    syntax_set
+        .find_syntax_by_extension(language.extension())
+        .unwrap_or_else(|| syntax_set.find_syntax_plain_text())
+}
+
+#[cfg(feature = "highlight")]
+fn highlight_with<'a>(
+    syntax_set: &SyntaxSet,
+    theme: &Theme,
+    foreground: Srgb,
+    language: &Language,
+    text: &'a str,
+) -> Vec<HighlightChunk<'a>> {
+    use syntect::easy::HighlightLines;
+
+    let syntax = find_syntax(syntax_set, language);
+    let mut h = HighlightLines::new(syntax, theme);
+    let mut chunks = Vec::new();
+
+    // The syntax set is in newlines mode: each line keeps its ending so
+    // scopes that close at the newline (line comments) do not leak.
+    for line in text.split_inclusive('\n') {
+        let Ok(ranges) = h.highlight_line(line, syntax_set) else {
+            // Fallback: return the whole line with default color
+            chunks.push(HighlightChunk {
+                text: line,
+                color: foreground,
+            });
+            continue;
+        };
+
+        for (style, text_slice) in ranges {
+            let color = Srgb::new_u8(style.foreground.r, style.foreground.g, style.foreground.b);
+            chunks.push(HighlightChunk {
+                text: text_slice,
+                color,
+            });
+        }
+    }
+
+    chunks
+}
+
+#[cfg(feature = "highlight")]
+struct LoadedHighlight {
+    syntax_set: SyntaxSet,
+    light: (Theme, Srgb),
+    dark: (Theme, Srgb),
+}
+
+/// Lazily initialized syntect syntax and theme cache shared across code blocks
+/// through [`Environment`](waterui_core::Environment).
+#[cfg(feature = "highlight")]
+#[derive(Clone, Default)]
+pub struct HighlightCache {
+    loaded: Rc<RefCell<Option<LoadedHighlight>>>,
+}
+
+#[cfg(feature = "highlight")]
+impl Debug for HighlightCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HighlightCache").finish()
+    }
+}
+
+#[cfg(feature = "highlight")]
+impl HighlightCache {
+    /// Creates an empty lazy cache; grammars load only on first highlight.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Highlights `text` in `language` for `scheme`, loading the bundled
+    /// syntect syntax and theme sets at most once for this cache.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the bundled syntect theme declares no default foreground.
+    #[must_use]
+    pub fn highlight_text(
+        &self,
+        language: &Language,
+        text: &str,
+        scheme: ColorScheme,
+    ) -> StyledStr {
+        let mut slot = self.loaded.borrow_mut();
+        let loaded = slot.get_or_insert_with(|| {
+            let syntax_set = extra_newlines();
+            let theme_set = ThemeSet::load_defaults();
+            let light = load_theme(&theme_set, ColorScheme::Light);
+            let dark = load_theme(&theme_set, ColorScheme::Dark);
+            LoadedHighlight {
+                syntax_set,
+                light,
+                dark,
+            }
+        });
+        let (theme, foreground) = match scheme {
+            ColorScheme::Light => (&loaded.light.0, loaded.light.1),
+            ColorScheme::Dark => (&loaded.dark.0, loaded.dark.1),
+        };
+        chunks_to_styled(highlight_with(
+            &loaded.syntax_set,
+            theme,
+            foreground,
+            language,
+            text,
+        ))
+    }
+}
+
+#[cfg(feature = "highlight")]
 impl DefaultHighlighter {
     /// Creates a highlighter backed by syntect with extended syntax support,
     /// using the palette that reads against a light or a dark surface.
@@ -222,62 +356,25 @@ impl DefaultHighlighter {
         // Use two-face's extended syntax set which includes Swift and many more languages
         let syntax_set = extra_newlines();
         let theme_set = ThemeSet::load_defaults();
-        let name = match scheme {
-            ColorScheme::Light => "base16-ocean.light",
-            ColorScheme::Dark => "base16-ocean.dark",
-        };
-        let theme = theme_set.themes[name].clone();
-        let foreground = theme
-            .settings
-            .foreground
-            .map(|color| Srgb::new_u8(color.r, color.g, color.b))
-            .expect("syntect's bundled base16-ocean themes declare a default foreground");
+        let (theme, foreground) = load_theme(&theme_set, scheme);
         Self {
             syntax_set,
             theme,
             foreground,
         }
     }
-
-    fn find_syntax(&self, language: &Language) -> &SyntaxReference {
-        self.syntax_set
-            .find_syntax_by_extension(language.extension())
-            .unwrap_or_else(|| self.syntax_set.find_syntax_plain_text())
-    }
 }
 
 #[cfg(feature = "highlight")]
 impl Highlighter for DefaultHighlighter {
     fn highlight<'a>(&mut self, language: Language, text: &'a str) -> Vec<HighlightChunk<'a>> {
-        use syntect::easy::HighlightLines;
-
-        let syntax = self.find_syntax(&language);
-        let mut h = HighlightLines::new(syntax, &self.theme);
-        let mut chunks = Vec::new();
-
-        // The syntax set is in newlines mode: each line keeps its ending so
-        // scopes that close at the newline (line comments) do not leak.
-        for line in text.split_inclusive('\n') {
-            let Ok(ranges) = h.highlight_line(line, &self.syntax_set) else {
-                // Fallback: return the whole line with default color
-                chunks.push(HighlightChunk {
-                    text: line,
-                    color: self.foreground,
-                });
-                continue;
-            };
-
-            for (style, text_slice) in ranges {
-                let color =
-                    Srgb::new_u8(style.foreground.r, style.foreground.g, style.foreground.b);
-                chunks.push(HighlightChunk {
-                    text: text_slice,
-                    color,
-                });
-            }
-        }
-
-        chunks
+        highlight_with(
+            &self.syntax_set,
+            &self.theme,
+            self.foreground,
+            &language,
+            text,
+        )
     }
 }
 
@@ -351,5 +448,27 @@ mod tests {
             colours(ColorScheme::Dark),
             "a light surface and a dark surface need different ink"
         );
+    }
+
+    #[test]
+    fn highlight_cache_matches_default_highlighter() {
+        let code = "fn main() {\n    println!(\"hello\");\n}\n";
+        let cache = HighlightCache::new();
+        for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+            let expected =
+                highlight_text(Language::Rust, code, &mut DefaultHighlighter::new(scheme));
+            let actual = cache.highlight_text(&Language::Rust, code, scheme);
+            assert_eq!(actual.to_plain(), expected.to_plain());
+            assert_eq!(actual.chunks().len(), expected.chunks().len());
+            for ((actual_text, actual_style), (expected_text, expected_style)) in
+                actual.chunks().iter().zip(expected.chunks())
+            {
+                assert_eq!(actual_text, expected_text);
+                assert_eq!(
+                    alloc::format!("{actual_style:?}"),
+                    alloc::format!("{expected_style:?}"),
+                );
+            }
+        }
     }
 }

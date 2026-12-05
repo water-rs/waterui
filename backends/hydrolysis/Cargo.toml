@@ -620,12 +620,14 @@ gpu = [
 # usable hardware adapter and fall back to the CPU otherwise (presenting
 # CPU frames through `softbuffer`).
 cpu = [
+    "dep:android_logger",
     "dep:cherenkov",
     "dep:cherenkov-cpu",
     "dep:lru",
     "dep:ndk-context",
     "dep:peniko",
     "dep:serde",
+    "dep:serde_json",
     "dep:smithay-client-toolkit",
     "dep:xim",
     "dep:xkbcommon-dl",
@@ -635,6 +637,7 @@ cpu = [
     "dep:x11rb",
     "dep:wayland-client",
     "dep:wayland-protocols",
+    "dep:tracing-log",
     "dep:tracing-subscriber",
     "dep:unicode-segmentation",
     "cherenkov-cpu/shaders",

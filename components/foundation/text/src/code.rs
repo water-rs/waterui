@@ -11,18 +11,19 @@ use alloc::{
     rc::Rc,
     string::{String, ToString},
 };
+use core::cell::RefCell;
 use core::fmt;
 
 use nami::{Computed, Signal, SignalExt, signal::IntoSignal};
 use suiteki::Str;
-use waterui_color::CurrentColorScheme;
+use waterui_color::{ColorScheme, CurrentColorScheme};
 use waterui_core::layout::StretchAxis;
 use waterui_core::plugin::Plugin;
 use waterui_core::resolve::Resolvable;
 use waterui_core::{Environment, Native, NativeView, View};
 
 use crate::{
-    highlight::{DefaultHighlighter, Language, highlight_text},
+    highlight::{HighlightCache, Language},
     styled::StyledStr,
 };
 
@@ -305,14 +306,23 @@ impl CodeConfig {
     #[must_use]
     pub fn highlighted(&self, env: &Environment) -> Computed<StyledStr> {
         let language = self.language.clone();
+        let cache = env
+            .get::<HighlightCache>()
+            .cloned()
+            .unwrap_or_else(HighlightCache::new);
+        let last: Rc<RefCell<Option<(Str, ColorScheme, StyledStr)>>> = Rc::new(RefCell::new(None));
         self.content
             .zip(&CurrentColorScheme.resolve(env))
             .map(move |(content, scheme)| {
-                highlight_text(
-                    language.clone(),
-                    &content,
-                    &mut DefaultHighlighter::new(scheme),
-                )
+                if let Some((cached_content, cached_scheme, cached_styled)) = last.borrow().as_ref()
+                    && *cached_content == content
+                    && *cached_scheme == scheme
+                {
+                    return cached_styled.clone();
+                }
+                let styled = cache.highlight_text(&language, &content, scheme);
+                *last.borrow_mut() = Some((content, scheme, styled.clone()));
+                styled
             })
             .computed()
     }

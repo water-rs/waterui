@@ -47,7 +47,7 @@ use waterui_text::FontCollection;
 
 // The JNI host exists only where a painter does: a painter-less Android
 // build ships none of the session bridge the Kotlin side calls into.
-#[cfg(all(target_os = "android", any(hydrolysis_gpu_painter, hydrolysis_hwui)))]
+#[cfg(hydrolysis_android_painter)]
 pub mod android;
 /// The Android accessibility publish protocol — consecutive-tree event
 /// diffing and explore-by-touch hit testing — compiled on Android for the
