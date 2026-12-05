@@ -127,12 +127,18 @@ impl Color {
             }
         }
 
+        fn snapshot_if_constant<Sig: Signal<Output = Color>>(signal: &Sig) -> Option<Color> {
+            (core::any::TypeId::of::<Sig::Guard>() == core::any::TypeId::of::<()>())
+                .then(|| signal.snapshot())
+        }
+
         let signal = source.into_signal();
-        // Constant signals (including theme tokens like `MutedForeground` via `From`)
-        // have no observable state: unwrap directly instead of wrapping in `flatten_signal`,
-        // preserving the inner resolvable's `SignalIdentity` (e.g. AppKit label slots).
-        if signal.identity().is_none() {
-            return signal.snapshot();
+        // Guardless signals (`Constant`, `Color`, theme tokens via `impl_constant!`,
+        // and `Map` over them) cannot notify: unwrap directly so inner resolvables keep
+        // their `SignalIdentity` (e.g. AppKit label slots). Combinators whose `identity()`
+        // is `None` (like `Zip` with a constant) still have non-`()` guards and stay reactive.
+        if let Some(constant) = snapshot_if_constant(&signal) {
+            return constant;
         }
         Self::new(ReactiveColor(signal.computed()))
     }
@@ -1000,6 +1006,46 @@ mod tests {
         assert_eq!(
             Color::tint().resolve(&tinted_env).snapshot().components,
             custom_tint.components
+        );
+    }
+
+    #[test]
+    fn from_signal_preserves_token_identity_and_unidentified_zip_reactivity() {
+        use crate::token::MutedForeground;
+        use nami::{SignalExt, binding, constant};
+
+        let mut env = Environment::new();
+        let slot: nami::Binding<WorkingColor> = binding(WorkingColor::new([0.2, 0.3, 0.4, 1.0]));
+        install_color_signal::<MutedForeground>(&mut env, slot.into_computed());
+
+        let token_color = Color::from_signal(MutedForeground);
+        assert_eq!(
+            token_color.resolve(&env).identity(),
+            installed_color_signal::<MutedForeground>(&env).and_then(|signal| signal.identity()),
+            "constant token passed through Color::from_signal must retain slot identity"
+        );
+
+        let selected = binding(true);
+        let mapped_zip = selected
+            .zip(&constant(1_u8))
+            .map(|(is_first, _)| {
+                if is_first {
+                    Color::srgb_f32(0.0, 0.0, 1.0)
+                } else {
+                    Color::srgb_f32(0.0, 1.0, 0.0)
+                }
+            })
+            .computed();
+        assert!(mapped_zip.identity().is_none());
+
+        let reactive_color = Color::from_signal(mapped_zip);
+        let resolved = reactive_color.resolve(&env);
+        assert!(resolved.snapshot().components[2] > 0.5);
+
+        selected.set(false);
+        assert!(
+            resolved.snapshot().components[1] > 0.5,
+            "signal with identity() == None but non-() Guard must stay reactive"
         );
     }
 }
