@@ -2427,17 +2427,31 @@ pub fn harvest(geometry: &mut GeometryCache, content: &ContentData) {
     reason = "clamped to the target, whose sides fit u16"
 )]
 fn bbox_of(edges: &EdgeTiles, offset: super::tiles::Fixed, w: usize, h: usize) -> DrawBox {
+    if edges.is_empty() {
+        return DrawBox {
+            x0: 0,
+            y0: 0,
+            x1: 0,
+            y1: 0,
+        };
+    }
     let [ox, oy] = offset.units();
     let [x0, y0, x1, y1] = edges.bounds();
     // Rounded addition is monotonic, so placing the extrema bounds every
-    // placed coordinate `e + offset`.
-    let (x0, y0, x1, y1) = (x0 + ox, y0 + oy, x1 + ox, y1 + oy);
+    // placed coordinate `e + offset`. Saturating addition handles extreme
+    // path coordinates without overflowing in debug builds.
+    let (x0, y0, x1, y1) = (
+        x0.saturating_add(ox),
+        y0.saturating_add(oy),
+        x1.saturating_add(ox),
+        y1.saturating_add(oy),
+    );
     let (w, h) = (w as i64, h as i64);
     DrawBox {
         x0: (x0 >> 16).clamp(0, w) as u16,
         y0: (y0 >> 16).clamp(0, h) as u16,
-        x1: ((x1 + 65535) >> 16).clamp(0, w) as u16,
-        y1: ((y1 + 65535) >> 16).clamp(0, h) as u16,
+        x1: (x1.saturating_add(65535) >> 16).clamp(0, w) as u16,
+        y1: (y1.saturating_add(65535) >> 16).clamp(0, h) as u16,
     }
 }
 
