@@ -81,6 +81,11 @@ pub enum PreviewError {
     /// its content failed to load.
     #[error(transparent)]
     Content(#[from] ContentError),
+
+    /// The offscreen session could not mount the view.
+    #[cfg(target_os = "macos")]
+    #[error(transparent)]
+    Mount(#[from] waterui_capture::view_renderer::RenderError),
     /// Encoding or writing the capture PNG failed.
     #[error(transparent)]
     Write(#[from] PngError),

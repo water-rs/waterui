@@ -38,7 +38,8 @@ fn visit(layer: &CALayer, in_flight: &mut InFlight) {
         let Some(animation) = (unsafe { layer.animationForKey(key) }) else {
             continue;
         };
-        match end(&animation) {
+        let end = end(&animation);
+        match end {
             None => in_flight.perpetual = true,
             Some(end) if now < end => in_flight.finite = true,
             Some(_) => {}

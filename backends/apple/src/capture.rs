@@ -125,7 +125,12 @@ pub async fn capture_presented(
     let ancestor = cocoa_ui::view::window(host)
         .and_then(|window| window.contentView())
         .ok_or(CaptureError::NoWindow)?;
-    apply_to_view(DynamicRange::Standard, &ancestor);
+    // A capture only reads the frame back: the dynamic-range write leaves no
+    // implicit animation on the layers (`AppKit` springs a backing layer's
+    // `contentsEDRStrength` over three seconds otherwise).
+    cocoa_ui::core_animation::without_animation(|| {
+        apply_to_view(DynamicRange::Standard, &ancestor);
+    });
 
     let scale = backing_scale_factor(host);
     cocoa_ui::view::prepare_for_capture(host);
@@ -209,8 +214,11 @@ pub async fn capture_presented_hdr(host: &PlatformView) -> Result<HdrRaster, Cap
     let ancestor = view_window(host)
         .and_then(|window| window.contentView())
         .ok_or(CaptureError::NoWindow)?;
-    apply_to_view(DynamicRange::High, &ancestor);
-    apply_to_view(DynamicRange::High, host);
+    // See `capture_presented`: no implicit animation outlives the capture.
+    cocoa_ui::core_animation::without_animation(|| {
+        apply_to_view(DynamicRange::High, &ancestor);
+        apply_to_view(DynamicRange::High, host);
+    });
 
     let scale = backing_scale_factor(host);
     prepare_for_capture(host);
@@ -362,7 +370,9 @@ pub async fn capture_presented_hdr(host: &PlatformView) -> Result<HdrRaster, Cap
             height: bounds.size.height,
         });
     }
-    apply_to_view(DynamicRange::High, host);
+    // See the `AppKit` `capture_presented`: no implicit animation outlives
+    // the capture.
+    cocoa_ui::core_animation::without_animation(|| apply_to_view(DynamicRange::High, host));
     let scale = backing_scale_factor(host).max(1.0);
     let pixel_width = (bounds.size.width * scale).ceil() as usize;
     let pixel_height = (bounds.size.height * scale).ceil() as usize;

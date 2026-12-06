@@ -855,7 +855,8 @@ impl CaptureDrive {
         let Some(runtime) = &self.runtime else {
             return Err(CaptureFailure::GpuRuntimeUnavailable);
         };
-        apply_to_view(dynamic_range, &self.root);
+        // A readback leaves no implicit animation on the layers it retags.
+        cocoa_ui::core_animation::without_animation(|| apply_to_view(dynamic_range, &self.root));
         let (width, height) = pixel_extent(bounds.size, self.scale);
         let readback = self.begin_readback();
         let target = capture_attempts(

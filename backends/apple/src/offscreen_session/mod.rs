@@ -65,8 +65,8 @@ impl core::fmt::Debug for AppleOffscreenSession {
 }
 
 impl AppleOffscreenRenderer {
-    /// Mounts `view` under `env` in a `width × height` offscreen window and
-    /// returns the session driving it. `hdr` makes captures high dynamic
+    /// Mounts `view` under `env` in an offscreen window `size` points large
+    /// and returns the session driving it. `hdr` makes captures high dynamic
     /// range.
     ///
     /// # Errors
@@ -79,28 +79,23 @@ impl AppleOffscreenRenderer {
         &self,
         view: V,
         env: &Environment,
-        width: u32,
-        height: u32,
+        size: Size,
         hdr: bool,
     ) -> Result<AppleOffscreenSession, RenderError> {
+        #[cfg(not(any(feature = "gpu_surface", render_server_capture)))]
+        if hdr {
+            return Err(RenderError::Capture(Box::new(HdrCaptureUnavailable)));
+        }
         let mtm = self.main_thread();
         let ledger = ContentLedger::new();
         let leaf = crate::dispatch::render(With::new(view, ledger.clone()), env, mtm);
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "window sizes are far below f32's exact-integer range"
-        )]
-        let size = Size::new(width as f32, height as f32);
+        let points = cocoa_ui::Size::new(f64::from(size.width), f64::from(size.height));
         let platform_view = leaf.view();
         cocoa_ui::view::set_frame(
             platform_view,
-            cocoa_ui::Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
+            cocoa_ui::Rect::new(0.0, 0.0, points.width, points.height),
         );
-        let host = CaptureHost::attach(
-            platform_view,
-            cocoa_ui::Size::new(f64::from(width), f64::from(height)),
-            mtm,
-        )?;
+        let host = CaptureHost::attach(platform_view, points, mtm)?;
         let window = cocoa_ui::view::window(platform_view)
             .expect("the capture host attaches the leaf to a window");
         let timeline = VirtualTimeline::install(mtm, &window);
@@ -110,10 +105,12 @@ impl AppleOffscreenRenderer {
         }
         apply_env_color_scheme(platform_view, env);
         if hdr {
-            cocoa_ui::dynamic_range::apply_to_view(
-                cocoa_ui::dynamic_range::DynamicRange::High,
-                platform_view,
-            );
+            cocoa_ui::core_animation::without_animation(|| {
+                cocoa_ui::dynamic_range::apply_to_view(
+                    cocoa_ui::dynamic_range::DynamicRange::High,
+                    platform_view,
+                );
+            });
         }
         lay_out(platform_view, size);
         #[cfg(feature = "gpu_surface")]
@@ -142,67 +139,117 @@ const fn ns_view(view: &cocoa_ui::PlatformView) -> &NSView {
     view
 }
 
-impl AppleOffscreenSession {
-    fn capture_sdr(&self) -> RenderResult {
-        let view = self.leaf.view();
-        #[cfg(feature = "gpu_surface")]
-        let captured = run_loop::block_on(self.drive.capture_rgba())
-            .map(|captured| RenderResult::new(captured.pixels, captured.width, captured.height))
-            .map_err(|failure| format!("{failure}"));
-        #[cfg(not(feature = "gpu_surface"))]
-        let captured = run_loop::block_on(crate::capture::capture_presented(view))
-            .map_err(|error| format!("{error}"));
-        let _ = view;
-        captured.unwrap_or_else(|error| {
-            panic!("the Apple offscreen session failed to capture its frame: {error}")
-        })
-    }
+/// Why a session capture failed: the capture drive's failure with
+/// `gpu_surface`, the bitmap readback's without it.
+#[cfg(feature = "gpu_surface")]
+pub type CaptureFailure = crate::capture_image::CaptureFailure;
+/// See the `gpu_surface` alias.
+#[cfg(not(feature = "gpu_surface"))]
+pub type CaptureFailure = crate::capture::CaptureError;
 
-    fn capture_hdr(&self) -> HdrFrame {
-        let view = self.leaf.view();
-        #[cfg(feature = "gpu_surface")]
-        let captured =
-            run_loop::block_on(self.drive.capture_hdr()).map_err(|failure| format!("{failure}"));
-        #[cfg(not(feature = "gpu_surface"))]
-        let captured = run_loop::block_on(crate::capture::capture_presented_hdr(view))
-            .map_err(|error| format!("{error}"));
-        let _ = view;
-        let raster = captured.unwrap_or_else(|error| {
-            panic!("the Apple offscreen session failed to capture its HDR frame: {error}")
-        });
-        let headroom = self.window.screen().map_or(1.0, |screen| {
-            screen.maximumExtendedDynamicRangeColorComponentValue()
-        });
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "display headroom is a small ratio"
-        )]
-        HdrFrame::new(raster.width, raster.height, raster.pixels, headroom as f32)
-    }
-}
+/// An HDR session asked of a build that has neither the GPU capture drive
+/// (`gpu_surface`) nor the render-server capture an HDR readback needs.
+#[cfg(not(any(feature = "gpu_surface", render_server_capture)))]
+#[derive(Debug, thiserror::Error)]
+#[error("this build of waterui-apple has no HDR capture: enable `gpu_surface`")]
+pub struct HdrCaptureUnavailable;
 
 impl AppleOffscreenSession {
-    /// Whether no input, redraw, frame-clock tick or owed content is pending.
-    fn is_quiet(&self) -> bool {
-        self.input.is_empty()
-            && !self.redraw
-            && !self.timeline.has_running_clocks()
-            && self.ledger.outstanding().is_empty()
+    /// Whether the mounted tree holds a GPU surface, which only the capture
+    /// drive composites.
+    #[cfg(all(feature = "gpu_surface", render_server_capture))]
+    fn has_capturable(&self) -> bool {
+        let mut has_capturable = false;
+        cocoa_ui::capture::collect_capturables(self.leaf.view(), &mut |_| has_capturable = true);
+        has_capturable
     }
 
-    /// The Core Animation animations still running under the host.
-    fn in_flight(&self) -> animations::InFlight {
-        self.window
-            .contentView()
-            .and_then(|content| content.layer())
-            .map_or_default(|layer| animations::in_flight(&layer))
+    /// The frame `pump_at` returns: the same readback as
+    /// [`AppleOffscreenRenderer`]'s `render_to_rgba`.
+    fn capture_sdr(&self) -> Result<RenderResult, CaptureFailure> {
+        #[cfg(all(feature = "gpu_surface", render_server_capture))]
+        if !self.has_capturable() {
+            return run_loop::block_on(crate::capture::capture_presented(self.leaf.view()))
+                .map_err(CaptureFailure::NativeCapture);
+        }
+        #[cfg(feature = "gpu_surface")]
+        return run_loop::block_on(self.drive.capture_rgba())
+            .map(|captured| RenderResult::new(captured.pixels, captured.width, captured.height));
+        #[cfg(not(feature = "gpu_surface"))]
+        return run_loop::block_on(crate::capture::capture_presented(self.leaf.view()));
     }
-}
 
-impl OffscreenSession for AppleOffscreenSession {
-    type Profile = Duration;
+    /// The current frame in Display P3, what `water preview` encodes.
+    ///
+    /// # Errors
+    /// [`CaptureFailure`] when the frame cannot be read back.
+    #[cfg(feature = "preview")]
+    pub(crate) fn capture_display_p3(&self) -> Result<RenderResult, CaptureFailure> {
+        #[cfg(all(feature = "gpu_surface", render_server_capture))]
+        if !self.has_capturable() {
+            return run_loop::block_on(crate::capture::capture_presented(self.leaf.view()))
+                .map_err(CaptureFailure::NativeCapture);
+        }
+        #[cfg(feature = "gpu_surface")]
+        return run_loop::block_on(self.drive.capture_display_p3_rgba())
+            .map(|captured| RenderResult::new(captured.pixels, captured.width, captured.height));
+        #[cfg(not(feature = "gpu_surface"))]
+        return run_loop::block_on(crate::capture::capture_presented(self.leaf.view()));
+    }
 
-    fn pump_at(&mut self, at: Instant, capture: bool) -> PumpOutcome<Duration> {
+    fn capture_hdr(&self) -> Result<HdrFrame, CaptureFailure> {
+        #[cfg(all(feature = "gpu_surface", render_server_capture))]
+        let raster = if self.has_capturable() {
+            run_loop::block_on(self.drive.capture_hdr())?
+        } else {
+            run_loop::block_on(crate::capture::capture_presented_hdr(self.leaf.view()))
+                .map_err(CaptureFailure::NativeCapture)?
+        };
+        #[cfg(all(feature = "gpu_surface", not(render_server_capture)))]
+        let raster = run_loop::block_on(self.drive.capture_hdr())?;
+        #[cfg(all(not(feature = "gpu_surface"), render_server_capture))]
+        let raster = run_loop::block_on(crate::capture::capture_presented_hdr(self.leaf.view()))?;
+        #[cfg(not(any(feature = "gpu_surface", render_server_capture)))]
+        let raster: cocoa_ui::bitmap::HdrRaster =
+            unreachable!("`mount` refuses an HDR session without an HDR capture");
+        // The capture reads the composited layers back unclamped: no
+        // display tone-maps them, so no headroom bounds the frame.
+        Ok(HdrFrame::new(
+            raster.width,
+            raster.height,
+            raster.pixels,
+            f32::INFINITY,
+        ))
+    }
+
+    /// Waits up to `deadline` for the content the mounted views owe — a
+    /// decoded photo, a loaded font — without advancing the timeline.
+    ///
+    /// # Errors
+    /// [`ContentError`] naming the views still owing content at the
+    /// deadline, or the load that failed.
+    pub(crate) fn await_content(
+        &self,
+        deadline: Duration,
+    ) -> Result<(), waterui_capture::content_ledger::ContentError> {
+        run_loop::block_on(crate::content::await_content(
+            &self.ledger,
+            self.leaf.view(),
+            deadline,
+        ))
+    }
+
+    /// [`OffscreenSession::pump_at`], reporting a failed capture instead of
+    /// panicking on it.
+    ///
+    /// # Errors
+    /// [`CaptureFailure`] when `capture` asks for a frame the capture could
+    /// not read back.
+    pub(crate) fn pump(
+        &mut self,
+        at: Instant,
+        capture: bool,
+    ) -> Result<PumpOutcome<Duration>, CaptureFailure> {
         let started = Instant::now();
         let (epoch, media_base) = *self
             .epoch
@@ -230,12 +277,12 @@ impl OffscreenSession for AppleOffscreenSession {
         cocoa_ui::core_animation::flush_transaction();
         let (frame, hdr_frame) = match (capture, self.hdr) {
             (false, _) => (None, None),
-            (true, false) => (Some(self.capture_sdr()), None),
-            (true, true) => (None, Some(self.capture_hdr())),
+            (true, false) => (Some(self.capture_sdr()?), None),
+            (true, true) => (None, Some(self.capture_hdr()?)),
         };
         let snapshot = accessibility::snapshot(&self.window, view);
         self.elements = snapshot.elements;
-        PumpOutcome {
+        Ok(PumpOutcome {
             rebuilt: had_input,
             profile: started.elapsed(),
             tree_update: Some(snapshot.update),
@@ -244,7 +291,35 @@ impl OffscreenSession for AppleOffscreenSession {
             hdr_frame,
             device_lost: false,
             ui_focus: snapshot.focus,
-        }
+        })
+    }
+}
+
+impl AppleOffscreenSession {
+    /// Whether no input, redraw, frame-clock tick or owed content is pending.
+    fn is_quiet(&self) -> bool {
+        self.input.is_empty()
+            && !self.redraw
+            && !self.timeline.has_running_clocks()
+            && self.ledger.outstanding().is_empty()
+    }
+
+    /// The Core Animation animations still running under the host.
+    fn in_flight(&self) -> animations::InFlight {
+        self.window
+            .contentView()
+            .and_then(|content| content.layer())
+            .map_or_default(|layer| animations::in_flight(&layer))
+    }
+}
+
+impl OffscreenSession for AppleOffscreenSession {
+    type Profile = Duration;
+
+    fn pump_at(&mut self, at: Instant, capture: bool) -> PumpOutcome<Duration> {
+        self.pump(at, capture).unwrap_or_else(|failure| {
+            panic!("the Apple offscreen session failed to capture its frame: {failure}")
+        })
     }
 
     fn is_settled(&self) -> bool {

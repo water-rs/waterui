@@ -102,6 +102,8 @@ preview = [
     "cocoa-ui/render-server-capture",
     "objc2-core-graphics/CGEvent",
     "objc2-core-graphics/CGEventTypes",
+    "offscreen-session",
+    "waterui-preview-protocol/input-event",
 ]
 
 # The `SwiftUI` embedding bridge: compiles `Sources/WaterUI/Embedding.swift`

@@ -2196,8 +2196,7 @@ mod suite {
         let mut session = AppleOffscreenRenderer::new(mtm).mount(
             tile.padding_with(40.0),
             &env,
-            320,
-            200,
+            waterui::layout::Size::new(320.0, 200.0),
             false,
         )?;
         let start = Instant::now();
@@ -2279,8 +2278,7 @@ mod suite {
         let mut session = AppleOffscreenRenderer::new(mtm).mount(
             toggle("Wi-Fi", &binding(true)).padding(),
             &env,
-            240,
-            80,
+            waterui::layout::Size::new(240.0, 80.0),
             false,
         )?;
         let start = Instant::now();
