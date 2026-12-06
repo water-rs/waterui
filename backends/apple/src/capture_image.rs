@@ -11,20 +11,20 @@
 
 #[cfg(any(
     waterui_feature = "capture",
-    all(preview_entry, target_os = "macos"),
+    macos_drive_capture,
     feature = "native-test"
 ))]
 use std::cell::Cell;
 use std::cell::RefCell;
-#[cfg(all(preview_entry, target_os = "macos"))]
+#[cfg(macos_drive_capture)]
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
-#[cfg(all(preview_entry, target_os = "macos"))]
+#[cfg(macos_drive_capture)]
 use cocoa_ui::bitmap::HdrRaster;
-#[cfg(all(preview_entry, target_os = "macos"))]
+#[cfg(macos_drive_capture)]
 use cocoa_ui::dynamic_range::{DynamicRange, apply_to_view};
 #[cfg(target_os = "macos")]
 use cocoa_ui::objc2::AnyThread;
@@ -37,12 +37,12 @@ use cocoa_ui::objc2_metal::{
     MTLDevice, MTLOrigin, MTLPixelFormat, MTLRegion, MTLSize, MTLStorageMode, MTLTexture,
     MTLTextureDescriptor, MTLTextureUsage,
 };
-#[cfg(all(preview_entry, target_os = "macos"))]
+#[cfg(macos_drive_capture)]
 use cocoa_ui::view::bounds as view_bounds;
-#[cfg(all(preview_entry, target_os = "macos"))]
+#[cfg(macos_drive_capture)]
 use half::f16;
 use waterui_backend_core::Environment;
-#[cfg(all(preview_entry, target_os = "macos"))]
+#[cfg(macos_drive_capture)]
 use waterui_core::contract_violation;
 
 #[cfg(render_server_capture)]
@@ -552,7 +552,7 @@ fn read_target(target: &ProtocolObject<dyn MTLTexture>, width: u32, height: u32)
 /// Reads `width` × `height` premultiplied extended linear Display P3 half-float
 /// texels out of a `.shared` `MTLPixelFormat::RGBA16Float` capture target and
 /// decodes them to unclamped `f32` channels.
-#[cfg(all(preview_entry, target_os = "macos"))]
+#[cfg(macos_drive_capture)]
 fn read_hdr_target(target: &ProtocolObject<dyn MTLTexture>, width: u32, height: u32) -> HdrRaster {
     let row_bytes = width as usize * 8;
     let mut raw = vec![0u8; row_bytes * height as usize];
@@ -610,7 +610,7 @@ fn read_hdr_target(target: &ProtocolObject<dyn MTLTexture>, width: u32, height: 
 /// while the retry loop waits on a redraw that never comes.
 #[cfg(any(
     waterui_feature = "capture",
-    all(preview_entry, target_os = "macos"),
+    macos_drive_capture,
     feature = "native-test"
 ))]
 pub struct CaptureDrive {
@@ -638,7 +638,7 @@ pub struct CaptureDrive {
 
 #[cfg(any(
     waterui_feature = "capture",
-    all(preview_entry, target_os = "macos"),
+    macos_drive_capture,
     feature = "native-test"
 ))]
 impl CaptureDrive {
@@ -828,7 +828,7 @@ impl CaptureDrive {
     /// Display P3 `f32` RGBA raster (`MTLPixelFormat::RGBA16Float`) under the
     /// requested `dynamic_range`, routing native layers through the opt-in
     /// half-float `Core Animation` render-server surface when enabled.
-    #[cfg(all(preview_entry, target_os = "macos"))]
+    #[cfg(macos_drive_capture)]
     #[expect(
         clippy::future_not_send,
         reason = "the terminal capture awaits main-thread signals shared through `Rc`"
@@ -904,7 +904,7 @@ impl CaptureDrive {
     /// # Errors
     ///
     /// Same failure modes as [`Self::capture_rgba`].
-    #[cfg(all(preview_entry, target_os = "macos"))]
+    #[cfg(macos_drive_capture)]
     #[expect(
         clippy::future_not_send,
         reason = "the terminal capture awaits main-thread signals shared through `Rc`"
@@ -916,7 +916,7 @@ impl CaptureDrive {
 
 #[cfg(any(
     waterui_feature = "capture",
-    all(preview_entry, target_os = "macos"),
+    macos_drive_capture,
     feature = "native-test"
 ))]
 impl Drop for CaptureDrive {
@@ -933,7 +933,7 @@ impl Drop for CaptureDrive {
 /// so its pixels are never sampled or read back.
 #[cfg(any(
     waterui_feature = "capture",
-    all(preview_entry, target_os = "macos"),
+    macos_drive_capture,
     feature = "native-test"
 ))]
 fn scratch_target(

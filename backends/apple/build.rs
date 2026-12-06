@@ -30,6 +30,9 @@ fn main() {
         // The in-process preview entry: the AppKit realization on macOS,
         // the headless UIKit realization on iOS Simulator.
         preview_entry: { all(feature = "preview", any(target_os = "macos", ios_sim_preview)) },
+        // The macOS capture drive's Display P3 and HDR readbacks: the preview
+        // entry and the offscreen session use them.
+        macos_drive_capture: { all(target_os = "macos", any(feature = "preview", feature = "offscreen-session")) },
         // Opt-in in-process Core Animation render-server capture for windowless
         // previews and native tests on macOS and Mac Catalyst — never active in
         // production builds.

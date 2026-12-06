@@ -48,7 +48,16 @@ impl AppleOffscreenRenderer {
     pub const fn new(mtm: cocoa_ui::MainThreadMarker) -> Self {
         Self { mtm }
     }
+
+    /// The main thread the renderer runs on.
+    #[cfg(all(feature = "offscreen-session", target_os = "macos"))]
+    pub(crate) const fn main_thread(&self) -> cocoa_ui::MainThreadMarker {
+        self.mtm
+    }
 }
+
+#[cfg(all(feature = "offscreen-session", target_os = "macos"))]
+pub use host::CaptureHost;
 
 impl ViewRenderer for AppleOffscreenRenderer {
     #[expect(
@@ -213,7 +222,7 @@ impl Drop for AdoptedControllers {
 /// Applies the `ColorScheme` installed in `env`, if any, onto `view`'s capture
 /// window so native controls and glass materials resolve against light or dark
 /// mode before layout and rasterization.
-fn apply_env_color_scheme(view: &PlatformView, env: &Environment) {
+pub fn apply_env_color_scheme(view: &PlatformView, env: &Environment) {
     use cocoa_ui::ColorScheme as CocoaColorScheme;
     use waterui_controls::theme::{ColorScheme, installed_color_scheme};
     use waterui_core::Signal as _;
@@ -232,7 +241,7 @@ fn apply_env_color_scheme(view: &PlatformView, env: &Environment) {
 
 /// Measures `view` under the proposal `size` and lays it out at the size it
 /// fits — the full proposal on an axis it does not size.
-fn lay_out(view: &cocoa_ui::PlatformView, size: Size) {
+pub fn lay_out(view: &cocoa_ui::PlatformView, size: Size) {
     let proposed = cocoa_ui::Size::new(f64::from(size.width), f64::from(size.height));
 
     // Measure with the proposed size so stretchable views render correctly.
