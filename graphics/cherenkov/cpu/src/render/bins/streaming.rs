@@ -71,6 +71,11 @@ impl FrameIndex {
     }
 
     #[expect(clippy::unused_self, reason = "same interface as the indexed strategy")]
+    pub const fn band_work(&self, _band: usize) -> usize {
+        16
+    }
+
+    #[expect(clippy::unused_self, reason = "same interface as the indexed strategy")]
     pub const fn band_x_bounds(&self, _band: usize, w: usize) -> (usize, usize) {
         (0, w)
     }

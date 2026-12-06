@@ -58,6 +58,32 @@ struct Footprint {
     generation: u64,
 }
 
+/// Per-band horizontal `[x0, x1)` dirty extent retained across `Output::F16`
+/// frames sharing the same linear clear colour.
+///
+/// Outside `ranges[b]`, every pixel in band `b` of the retained `f16` surface
+/// is guaranteed to hold `bg`, so the next frame only needs to clear the union
+/// of `ranges[b]` and the new frame's active horizontal span.
+#[derive(Default)]
+pub struct BandDirtyX {
+    /// Linear `f16` bit pattern of the clear colour stored in clean margins,
+    /// or `None` when the retained `f16` surface must be cleared full-width.
+    pub bg: Option<[u16; 4]>,
+    /// Conservative `[x0, x1)` active horizontal pixel extent written per band
+    /// on the last committed frame (`x0 >= x1` means the band is clean).
+    pub ranges: Vec<(u16, u16)>,
+}
+
+impl BandDirtyX {
+    pub const fn invalidate(&mut self) {
+        self.bg = None;
+    }
+
+    pub const fn heap_bytes(&self) -> u64 {
+        (self.ranges.capacity() * size_of::<(u16, u16)>()) as u64
+    }
+}
+
 pub struct Damage {
     pub layers: Vec<Layer>,
     pub command_rows: Vec<(usize, usize)>,
@@ -72,6 +98,8 @@ pub struct Damage {
     /// change repaints the whole surface.
     baseline: Option<([u32; 4], cherenkov::BlendSpace, u64)>,
     pending: ([u32; 4], cherenkov::BlendSpace, u64),
+    /// Retained horizontal clean-margin bounds per band for `Output::F16`.
+    pub band_dirty_x: BandDirtyX,
 }
 
 impl Default for Damage {
@@ -87,6 +115,7 @@ impl Default for Damage {
             captures: Vec::new(),
             baseline: None,
             pending: ([0; 4], cherenkov::BlendSpace::Linear, 0),
+            band_dirty_x: BandDirtyX::default(),
         }
     }
 }
@@ -94,6 +123,7 @@ impl Default for Damage {
 impl Damage {
     pub const fn forget(&mut self) {
         self.baseline = None;
+        self.band_dirty_x.invalidate();
     }
 
     pub fn heap_bytes(&self) -> u64 {
@@ -104,6 +134,7 @@ impl Damage {
             + self.bands.heap_bytes().0
             + (self.filter_aprons.capacity() * size_of::<usize>()) as u64
             + (self.captures.capacity() * size_of::<Dependency>()) as u64
+            + self.band_dirty_x.heap_bytes()
     }
 
     pub fn prepare(
@@ -259,6 +290,10 @@ impl Damage {
 
     pub const fn bands(&self) -> &Region {
         &self.bands
+    }
+
+    pub const fn bands_and_dirty_x_mut(&mut self) -> (&Region, &mut BandDirtyX) {
+        (&self.bands, &mut self.band_dirty_x)
     }
 
     pub const fn commit(&mut self) {

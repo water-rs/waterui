@@ -214,6 +214,9 @@ pub enum Item {
     Capsule {
         /// Endpoints `[x0, y0, x1, y1]` ordered with `y0 <= y1`.
         ends: [f32; 4],
+        /// Precomputed band-invariant geometry packed into existing enum
+        /// padding: `[nx, ny, s_long, s_cap, abs_s_long, inv_s_long, body_y0, body_y1]`.
+        geom: [f32; 8],
         /// Device-space stroke half-width.
         radius: f32,
         /// Whether start (low-y) and end (high-y) caps are round (false = butt;
@@ -1053,6 +1056,13 @@ pub struct Lowering<'a, 'b> {
     /// True iff this lowering emitted any filter, content-effect, or backdrop
     /// capture scope item (`PushFilter`, `PushContentEffect`, `Capture`).
     pub has_scopes: bool,
+    /// Layers whose lowered content cached at least one harvestable `Draw` or
+    /// `LongPolyline` item. Borrowed from the surface's retained set so steady
+    /// frames allocate nothing.
+    pub harvestable_layers: FxHashSet<LayerId>,
+    /// The layer currently lowering ops, cleared once recorded in
+    /// [`Self::harvestable_layers`].
+    unrecorded_harvestable_layer: Option<LayerId>,
     /// The layer this lowering starts at: the tree root for a surface, or
     /// a projective layer rendering its local image, with the transform
     /// that replaces its placement (layer space to texels).
@@ -1091,6 +1101,9 @@ pub(super) struct AnchorScratch {
     links: Vec<(LayerId, u64)>,
     /// The layers that show nothing, and which of them the walk skips.
     hidden: HiddenLayers,
+    /// Reusable scratch buffer for `glyph_run` hits so capacity persists across
+    /// frames with zero per-frame allocations or reallocations.
+    ready_glyphs: Vec<PlacedGlyph>,
 }
 
 impl AnchorScratch {
@@ -1100,6 +1113,7 @@ impl AnchorScratch {
         self.members.clear();
         self.links.clear();
         self.hidden.clear();
+        self.ready_glyphs.clear();
     }
 
     pub(super) fn heap_bytes(&self) -> u64 {
@@ -1107,7 +1121,8 @@ impl AnchorScratch {
             + self.pos.capacity()
                 * size_of::<(LayerId, (Option<LayerId>, usize, Option<LayerId>))>()
             + self.members.capacity() * size_of::<(u64, Option<LayerId>, usize)>()
-            + self.links.capacity() * size_of::<(LayerId, u64)>()) as u64
+            + self.links.capacity() * size_of::<(LayerId, u64)>()
+            + self.ready_glyphs.capacity() * size_of::<PlacedGlyph>()) as u64
             + self.hidden.heap_bytes()
     }
 }
@@ -2514,8 +2529,109 @@ fn analytic_ellipse(shape: &ShapeData, transform: Affine) -> Option<[f32; 4]> {
     Some([dc.x as f32, dc.y as f32, rx as f32, ry as f32])
 }
 
+/// Extracts exact device-space `[x0, y0, x1, y1]` for an undashed axis-aligned
+/// `Line` stroke with `Butt` or `Square` caps under a similarity transform.
+/// Exact for arbitrarily thin hairlines (including `radius < 0.25 px`), avoiding
+/// `compile_stroke` + `topology::Sweep` + `EdgeTiles` for horizontal/vertical
+/// grid lines and dividers.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::many_single_char_names,
+    reason = "clamped device rect coordinates fit f32 and affine coefficients use standard names"
+)]
+fn analytic_line_rect(
+    shape: &ShapeData,
+    stroke: &kurbo::Stroke,
+    transform: Affine,
+    width: usize,
+    height: usize,
+) -> Option<[f32; 4]> {
+    let ShapeData::Line(line) = shape else {
+        return None;
+    };
+    if !stroke.dash_pattern.is_empty()
+        || stroke.width <= 0.0
+        || !stroke.width.is_finite()
+        || stroke.start_cap == kurbo::Cap::Round
+        || stroke.end_cap == kurbo::Cap::Round
+    {
+        return None;
+    }
+    let [a, b, c, d, _, _] = transform.as_coeffs();
+    let s0 = f64::mul_add(b, b, a * a);
+    let s1 = f64::mul_add(d, d, c * c);
+    let dot = f64::mul_add(b, d, a * c);
+    if (s0 - s1).abs() > 1e-6 * s0.max(s1).max(1.0) || dot.abs() > 1e-6 * s0.max(1.0) {
+        return None;
+    }
+    let r = 0.5 * stroke.width * s0.sqrt();
+    if r <= 0.0 || !r.is_finite() {
+        return None;
+    }
+    let p0 = transform * line.p0;
+    let p1 = transform * line.p1;
+    if !p0.x.is_finite()
+        || !p0.y.is_finite()
+        || !p1.x.is_finite()
+        || !p1.y.is_finite()
+        || p0.x.abs() > 32768.0
+        || p0.y.abs() > 32768.0
+        || p1.x.abs() > 32768.0
+        || p1.y.abs() > 32768.0
+    {
+        return None;
+    }
+    let dx = (p1.x - p0.x).abs();
+    let dy = (p1.y - p0.y).abs();
+    let (mut x0, mut y0, mut x1, mut y1) = if dy <= 1e-6 && dx > 1e-6 {
+        let y = f64::midpoint(p0.y, p1.y);
+        let (mut lo, mut hi, cap_lo, cap_hi) = if p0.x <= p1.x {
+            (p0.x, p1.x, stroke.start_cap, stroke.end_cap)
+        } else {
+            (p1.x, p0.x, stroke.end_cap, stroke.start_cap)
+        };
+        if cap_lo == kurbo::Cap::Square {
+            lo -= r;
+        }
+        if cap_hi == kurbo::Cap::Square {
+            hi += r;
+        }
+        (lo, y - r, hi, y + r)
+    } else if dx <= 1e-6 && dy > 1e-6 {
+        let x = f64::midpoint(p0.x, p1.x);
+        let (mut lo, mut hi, cap_lo, cap_hi) = if p0.y <= p1.y {
+            (p0.y, p1.y, stroke.start_cap, stroke.end_cap)
+        } else {
+            (p1.y, p0.y, stroke.end_cap, stroke.start_cap)
+        };
+        if cap_lo == kurbo::Cap::Square {
+            lo -= r;
+        }
+        if cap_hi == kurbo::Cap::Square {
+            hi += r;
+        }
+        (x - r, lo, x + r, hi)
+    } else {
+        return None;
+    };
+    #[expect(clippy::cast_precision_loss, reason = "surface dimensions fit f64")]
+    let (w, h) = (width as f64, height as f64);
+    x0 = x0.clamp(0.0, w);
+    y0 = y0.clamp(0.0, h);
+    x1 = x1.clamp(0.0, w);
+    y1 = y1.clamp(0.0, h);
+    Some([x0 as f32, y0 as f32, x1 as f32, y1 as f32])
+}
+
 /// Extracts device-space capsule `([x0, y0, x1, y1], radius, [round_lo, round_hi])`
 /// for an undashed `Line` stroke under a similarity transform (`radius >= 0.5 px`).
+struct AnalyticCapsule {
+    ends: [f32; 4],
+    geom: [f32; 8],
+    radius: f32,
+    round_caps: [bool; 2],
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     clippy::many_single_char_names,
@@ -2525,7 +2641,7 @@ fn analytic_capsule(
     shape: &ShapeData,
     stroke: &kurbo::Stroke,
     transform: Affine,
-) -> Option<([f32; 4], f32, [bool; 2])> {
+) -> Option<AnalyticCapsule> {
     let ShapeData::Line(line) = shape else {
         return None;
     };
@@ -2580,11 +2696,41 @@ fn analytic_capsule(
         std::mem::swap(&mut p0, &mut p1);
         std::mem::swap(&mut r0, &mut r1);
     }
-    Some((
-        [p0.x as f32, p0.y as f32, p1.x as f32, p1.y as f32],
-        r as f32,
-        [r0, r1],
-    ))
+    let ends = [p0.x as f32, p0.y as f32, p1.x as f32, p1.y as f32];
+    let rf = r as f32;
+    let fdx = ends[2] - ends[0];
+    let fdy = ends[3] - ends[1];
+    let flen_sq = fdx.mul_add(fdx, fdy * fdy);
+    if flen_sq <= 1e-12 {
+        return None;
+    }
+    let inv_len = 1.0 / flen_sq.sqrt();
+    let nx = -(fdy * inv_len) * rf;
+    let ny = (fdx * inv_len) * rf;
+    let s_long = if fdy == 0.0 { 0.0 } else { fdx / fdy };
+    let s_cap = if ny == 0.0 { 0.0 } else { nx / ny };
+    let abs_s_long = if fdy == 0.0 { 0.0 } else { s_long.abs() };
+    let inv_s_long = if abs_s_long > 1e-6 {
+        1.0 / abs_s_long
+    } else {
+        0.0
+    };
+    let body_y0 =
+        (ends[1] + ny)
+            .max(ends[1] - ny)
+            .max(if r0 { ends[1] + rf } else { f32::NEG_INFINITY });
+    let body_y1 =
+        (ends[3] - ny)
+            .min(ends[3] + ny)
+            .min(if r1 { ends[3] - rf } else { f32::INFINITY });
+    Some(AnalyticCapsule {
+        ends,
+        geom: [
+            nx, ny, s_long, s_cap, abs_s_long, inv_s_long, body_y0, body_y1,
+        ],
+        radius: rf,
+        round_caps: [r0, r1],
+    })
 }
 
 /// One convex polygon piece (segment rectangle or outer join wedge) of a
@@ -2604,9 +2750,11 @@ pub const LONG_POLY_BUCKET_H: usize = 4;
 /// or `EdgeTiles`. Reused across translations via [`GeometryCache`].
 #[derive(Clone, Debug)]
 pub struct LongPolyline {
-    /// Separate `[y_lo, y_hi]` vertical bounds per piece (8 bytes each) for
-    /// dense L1-cache row rejection before touching `pieces`.
-    pub piece_y: Vec<[f32; 2]>,
+    /// Separate `[y_lo, y_hi, body_y0, body_y1]` vertical bounds per piece
+    /// (16 bytes each) for dense L1-cache row rejection and fast parallel-edge
+    /// body evaluation before touching all 4 edges in `pieces`.
+    /// For join wedges, `body_y0 = INFINITY, body_y1 = NEG_INFINITY`.
+    pub piece_y: Vec<[f32; 4]>,
     pub pieces: Vec<PolyPiece>,
     pub discs: Vec<[f32; 2]>,
     pub radius: f32,
@@ -2623,7 +2771,7 @@ pub struct LongPolyline {
 impl LongPolyline {
     pub const fn heap_bytes(&self) -> u64 {
         (size_of::<Self>()
-            + self.piece_y.capacity() * size_of::<[f32; 2]>()
+            + self.piece_y.capacity() * size_of::<[f32; 4]>()
             + self.pieces.capacity() * size_of::<PolyPiece>()
             + self.discs.capacity() * size_of::<[f32; 2]>()
             + self.band_off.capacity() * size_of::<u32>()
@@ -2784,7 +2932,7 @@ fn analytic_polyline(
     reason = "device coordinates fit f32 and surface band/piece counts fit u16/i32/u32"
 )]
 fn analytic_long_polyline(
-    geometry: &GeometryCache,
+    geometry: &mut GeometryCache,
     shape: &ShapeData,
     stroke: &kurbo::Stroke,
     transform: Affine,
@@ -2864,15 +3012,35 @@ fn analytic_long_polyline(
     let cap_est = if stroke.join == kurbo::Join::Round {
         m_est
     } else {
-        m_est * 2
+        m_est + m_est / 2
     };
-    let mut piece_y: Vec<[f32; 2]> = Vec::with_capacity(cap_est);
-    let mut pieces: Vec<PolyPiece> = Vec::with_capacity(cap_est);
-    let mut discs: Vec<[f32; 2]> = if stroke.join == kurbo::Join::Round {
-        Vec::with_capacity(m_est + 1)
-    } else {
-        Vec::new()
-    };
+    let (mut piece_y, mut pieces, mut discs, mut band_off, mut band_ids) =
+        if let Some(mut recycled) = geometry.take_recyclable_long_polyline(transform) {
+            recycled.piece_y.clear();
+            recycled.pieces.clear();
+            recycled.discs.clear();
+            recycled.band_off.clear();
+            recycled.band_ids.clear();
+            (
+                recycled.piece_y,
+                recycled.pieces,
+                recycled.discs,
+                recycled.band_off,
+                recycled.band_ids,
+            )
+        } else {
+            (
+                Vec::with_capacity(cap_est),
+                Vec::with_capacity(cap_est),
+                if stroke.join == kurbo::Join::Round {
+                    Vec::with_capacity(m_est + 1)
+                } else {
+                    Vec::new()
+                },
+                Vec::new(),
+                Vec::new(),
+            )
+        };
     let mut bounds = [
         f32::INFINITY,
         f32::INFINITY,
@@ -2880,7 +3048,7 @@ fn analytic_long_polyline(
         f32::NEG_INFINITY,
     ];
 
-    let push_bevel = |piece_y: &mut Vec<[f32; 2]>,
+    let push_bevel = |piece_y: &mut Vec<[f32; 4]>,
                       pieces: &mut Vec<PolyPiece>,
                       bounds: &mut [f32; 4],
                       p0: (f32, f32),
@@ -2920,13 +3088,13 @@ fn analytic_long_polyline(
             ne += 1;
         }
         if ne >= 2 {
-            piece_y.push([y_lo, y_hi]);
+            piece_y.push([y_lo, y_hi, f32::INFINITY, f32::NEG_INFINITY]);
             pieces.push(PolyPiece { edges });
         }
     };
 
     // Zero-division miter quad: edges follow `s_cap_a`, `s_long_a`, `s_long_b`, `s_cap_b`.
-    let push_miter = |piece_y: &mut Vec<[f32; 2]>,
+    let push_miter = |piece_y: &mut Vec<[f32; 4]>,
                       pieces: &mut Vec<PolyPiece>,
                       bounds: &mut [f32; 4],
                       v0: (f32, f32),
@@ -2962,13 +3130,15 @@ fn analytic_long_polyline(
             }
         }
         if ne >= 2 {
-            piece_y.push([y_lo, y_hi]);
+            piece_y.push([y_lo, y_hi, f32::INFINITY, f32::NEG_INFINITY]);
             pieces.push(PolyPiece { edges });
         }
     };
 
     // Fast path for oriented segment rectangles using precomputed `(s_long, s_cap)`.
-    let push_rect = |piece_y: &mut Vec<[f32; 2]>,
+    // Guarantees `edges[0]` is the left long edge and `edges[1]` is the right long
+    // edge inside `[body_y0, body_y1]` so shading can evaluate body rows in 2 SIMD ops.
+    let push_rect = |piece_y: &mut Vec<[f32; 4]>,
                      pieces: &mut Vec<PolyPiece>,
                      bounds: &mut [f32; 4],
                      ax: f32,
@@ -2991,30 +3161,50 @@ fn analytic_long_polyline(
         bounds[1] = bounds[1].min(y_lo);
         bounds[2] = bounds[2].max(x_hi);
         bounds[3] = bounds[3].max(y_hi);
-        let mut edges = [(f32::INFINITY, f32::NEG_INFINITY, 0.0_f32, 0.0_f32); 4];
-        let mut ne = 0usize;
-        if (ay - by).abs() > 0.0 {
-            if p00.1 < p10.1 {
-                edges[ne] = (p00.1, p10.1, p00.0, s_long);
-                edges[ne + 1] = (p01.1, p11.1, p01.0, s_long);
+        let sentinel = (f32::INFINITY, f32::NEG_INFINITY, 0.0_f32, 0.0_f32);
+        let (e0, e1, body_y0, body_y1, has_long) = if ay < by {
+            // `dy > 0` => `nx = -ty * r < 0`, so `p00 -> p10` is left and `p01 -> p11` is right.
+            (
+                (p00.1, p10.1, p00.0, s_long),
+                (p01.1, p11.1, p01.0, s_long),
+                p00.1.max(p01.1),
+                p10.1.min(p11.1),
+                true,
+            )
+        } else if by < ay {
+            // `dy < 0` => `nx = -ty * r > 0`, so `p11 -> p01` is left and `p10 -> p00` is right.
+            (
+                (p11.1, p01.1, p11.0, s_long),
+                (p10.1, p00.1, p10.0, s_long),
+                p11.1.max(p10.1),
+                p01.1.min(p00.1),
+                true,
+            )
+        } else {
+            (sentinel, sentinel, f32::INFINITY, f32::NEG_INFINITY, false)
+        };
+        let (e2, e3, has_cap) = if ny == 0.0 {
+            (sentinel, sentinel, false)
+        } else if p00.1 < p01.1 {
+            (
+                (p00.1, p01.1, p00.0, s_cap),
+                (p10.1, p11.1, p10.0, s_cap),
+                true,
+            )
+        } else {
+            (
+                (p01.1, p00.1, p01.0, s_cap),
+                (p11.1, p10.1, p11.0, s_cap),
+                true,
+            )
+        };
+        if has_long || has_cap {
+            let edges = if has_long {
+                [e0, e1, e2, e3]
             } else {
-                edges[ne] = (p10.1, p00.1, p10.0, s_long);
-                edges[ne + 1] = (p11.1, p01.1, p11.0, s_long);
-            }
-            ne += 2;
-        }
-        if ny != 0.0 {
-            if p00.1 < p01.1 {
-                edges[ne] = (p00.1, p01.1, p00.0, s_cap);
-                edges[ne + 1] = (p10.1, p11.1, p10.0, s_cap);
-            } else {
-                edges[ne] = (p01.1, p00.1, p01.0, s_cap);
-                edges[ne + 1] = (p11.1, p10.1, p11.0, s_cap);
-            }
-            ne += 2;
-        }
-        if ne >= 2 {
-            piece_y.push([y_lo, y_hi]);
+                [e2, e3, sentinel, sentinel]
+            };
+            piece_y.push([y_lo, y_hi, body_y0, body_y1]);
             pieces.push(PolyPiece { edges });
         }
     };
@@ -3105,42 +3295,47 @@ fn analytic_long_polyline(
                 kurbo::Join::Bevel | kurbo::Join::Miter => {
                     let cross = ux.mul_add(ty, -(uy * tx));
                     if cross.abs() > 1e-6 {
-                        let s = if cross < 0.0 { 1.0_f32 } else { -1.0_f32 };
-                        let (nax, nay) = (nax0 * s, nay0 * s);
-                        let (nbx, nby) = (nx * s, ny * s);
                         let dot = ux.mul_add(tx, uy * ty);
                         let denom = 1.0 + dot;
-                        if stroke.join == kurbo::Join::Miter
-                            && denom >= miter_thresh
-                            && denom > 1e-6
-                        {
-                            let inv_d = 1.0 / denom;
-                            let mx = (nax + nbx).mul_add(inv_d, px);
-                            let my = (nay + nby).mul_add(inv_d, py);
-                            push_miter(
-                                &mut piece_y,
-                                &mut pieces,
-                                &mut bounds,
-                                (px, py),
-                                (px + nax, py + nay),
-                                (mx, my),
-                                (px + nbx, py + nby),
-                                s_cap_a,
-                                s_long_a,
-                                s_long,
-                                s_cap,
-                            );
-                        } else {
-                            push_bevel(
-                                &mut piece_y,
-                                &mut pieces,
-                                &mut bounds,
-                                (px, py),
-                                (px + nax, py + nay),
-                                (px + nbx, py + nby),
-                                s_cap_a,
-                                s_cap,
-                            );
+                        // Skip sub-0.03 px outer join wedges (area <= 0.0005 px²,
+                        // imperceptible even in f16) — eliminates ~75% of join pieces
+                        // on densely sampled chart curves.
+                        if cross.abs() * r > 0.03 * denom {
+                            let s = if cross < 0.0 { 1.0_f32 } else { -1.0_f32 };
+                            let (nax, nay) = (nax0 * s, nay0 * s);
+                            let (nbx, nby) = (nx * s, ny * s);
+                            if stroke.join == kurbo::Join::Miter
+                                && denom >= miter_thresh
+                                && denom > 1e-6
+                            {
+                                let inv_d = 1.0 / denom;
+                                let mx = (nax + nbx).mul_add(inv_d, px);
+                                let my = (nay + nby).mul_add(inv_d, py);
+                                push_miter(
+                                    &mut piece_y,
+                                    &mut pieces,
+                                    &mut bounds,
+                                    (px, py),
+                                    (px + nax, py + nay),
+                                    (mx, my),
+                                    (px + nbx, py + nby),
+                                    s_cap_a,
+                                    s_long_a,
+                                    s_long,
+                                    s_cap,
+                                );
+                            } else {
+                                push_bevel(
+                                    &mut piece_y,
+                                    &mut pieces,
+                                    &mut bounds,
+                                    (px, py),
+                                    (px + nax, py + nay),
+                                    (px + nbx, py + nby),
+                                    s_cap_a,
+                                    s_cap,
+                                );
+                            }
                         }
                     }
                 }
@@ -3232,7 +3427,14 @@ fn analytic_long_polyline(
     if n_bands > 16384 {
         return None;
     }
-    let mut counts = vec![0u32; n_bands];
+    let mut stack_counts = [0u32; 512];
+    let mut heap_counts = Vec::new();
+    let counts: &mut [u32] = if n_bands <= stack_counts.len() {
+        &mut stack_counts[..n_bands]
+    } else {
+        heap_counts.resize(n_bands, 0u32);
+        &mut heap_counts[..n_bands]
+    };
     let n_bands_i = n_bands as i32;
     let band_range = |lo: f32, hi: f32| -> Option<(usize, usize)> {
         let r0 = lo.floor() as i32;
@@ -3245,7 +3447,7 @@ fn analytic_long_polyline(
         (b0 < b1).then_some((b0, b1))
     };
 
-    for &[y_lo, y_hi] in &piece_y {
+    for &[y_lo, y_hi, _, _] in &piece_y {
         if let Some((b0, b1)) = band_range(y_lo, y_hi) {
             for c in &mut counts[b0..b1] {
                 *c += 1;
@@ -3259,30 +3461,32 @@ fn analytic_long_polyline(
             }
         }
     }
-    let mut band_off = Vec::with_capacity(n_bands + 1);
+    band_off.reserve(n_bands + 1);
     band_off.push(0u32);
     let mut total = 0u32;
-    for &c in &counts {
-        total += c;
+    for c in counts.iter_mut() {
+        let count = *c;
+        *c = total;
+        total += count;
         band_off.push(total);
     }
-    let mut band_ids = vec![0u32; total as usize];
-    for (idx, &[y_lo, y_hi]) in piece_y.iter().enumerate() {
+    band_ids.resize(total as usize, 0u32);
+    for (idx, &[y_lo, y_hi, _, _]) in piece_y.iter().enumerate() {
         if let Some((b0, b1)) = band_range(y_lo, y_hi) {
-            for b in b0..b1 {
-                let pos = (band_off[b + 1] - counts[b]) as usize;
+            for slot in &mut counts[b0..b1] {
+                let pos = *slot as usize;
+                *slot = (pos + 1) as u32;
                 band_ids[pos] = idx as u32;
-                counts[b] -= 1;
             }
         }
     }
     let disc_base = pieces.len() as u32;
     for (idx, d) in discs.iter().enumerate() {
         if let Some((b0, b1)) = band_range(d[1] - r, d[1] + r) {
-            for b in b0..b1 {
-                let pos = (band_off[b + 1] - counts[b]) as usize;
+            for slot in &mut counts[b0..b1] {
+                let pos = *slot as usize;
+                *slot = (pos + 1) as u32;
                 band_ids[pos] = disc_base + idx as u32;
-                counts[b] -= 1;
             }
         }
     }
@@ -3535,6 +3739,8 @@ impl<'a, 'b> Lowering<'a, 'b> {
             commands_lowered: 0,
             layers_composed: 0,
             has_scopes: false,
+            harvestable_layers: FxHashSet::default(),
+            unrecorded_harvestable_layer: None,
             local: None,
             projected: FxHashMap::default(),
             level,
@@ -4933,6 +5139,8 @@ impl<'a, 'b> Lowering<'a, 'b> {
         }
         let layer_transform = self.transform;
         let mut jobs: Vec<usize> = Vec::new();
+        let mut first_deferred: Option<usize> = None;
+        let mut extra_deferred: Vec<usize> = Vec::new();
         let mut work = 0usize;
         let no_geom_clip = !matches!(self.clip.as_deref(), Some(ClipMask::Geometry { .. }));
         for (i, (op, cache)) in ops.iter().zip(emissions).enumerate() {
@@ -4990,11 +5198,17 @@ impl<'a, 'b> Lowering<'a, 'b> {
                             ShapeData::Line(_) => continue,
                             ShapeData::Path { elements, .. }
                                 if elements.len() <= 65535
-                                    && matches!(elements.first(), Some(PathEl::MoveTo(_)))
-                                    && elements[1..]
-                                        .iter()
-                                        .all(|e| matches!(e, PathEl::LineTo(_))) =>
+                                    && matches!(elements.first(), Some(PathEl::MoveTo(_))) =>
                             {
+                                // Defer scanning long path elements until at least 2 total
+                                // precompile candidates exist (avoids scanning chart's single
+                                // 2000-vertex polyline when no other op needs precompiling,
+                                // and avoids heap allocation when at most 1 stroke is deferred).
+                                if first_deferred.is_none() {
+                                    first_deferred = Some(i);
+                                } else {
+                                    extra_deferred.push(i);
+                                }
                                 continue;
                             }
                             _ => {}
@@ -5023,6 +5237,37 @@ impl<'a, 'b> Lowering<'a, 'b> {
             }
             jobs.push(i);
             work += weight;
+        }
+        let deferred_count = usize::from(first_deferred.is_some()) + extra_deferred.len();
+        if deferred_count != 0 && jobs.len() + deferred_count >= 2 {
+            for i in first_deferred.into_iter().chain(extra_deferred) {
+                let Op::Stroke {
+                    shape: ShapeData::Path { elements, .. },
+                    ..
+                } = &ops[i]
+                else {
+                    continue;
+                };
+                if elements[1..].iter().all(|e| matches!(e, PathEl::LineTo(_))) {
+                    continue;
+                }
+                let cache = &emissions[i];
+                if cache.valid
+                    && let Some(Emission::Draw(data)) = &cache.data
+                {
+                    if self.placement_matches(data) {
+                        continue;
+                    }
+                    if matches!(data.output.as_slice(), [Item::Draw { .. }])
+                        && same_linear(data.transform, layer_transform)
+                        && !matches!(data.clip.as_deref(), Some(ClipMask::Geometry { .. }))
+                    {
+                        continue;
+                    }
+                }
+                jobs.push(i);
+                work += elements.len().max(4);
+            }
         }
         if jobs.len() < 2 || work < 80 {
             return Precompiled::default();
@@ -5100,7 +5345,9 @@ impl<'a, 'b> Lowering<'a, 'b> {
             let (ops, emissions) = content.prepared();
             self.items.reserve(ops.len());
             let mut precompiled = self.precompile_geometry(ops, emissions);
+            self.unrecorded_harvestable_layer = Some(id);
             let changed = self.ops(ops, emissions, 0, ops.len(), &mut precompiled)?;
+            self.unrecorded_harvestable_layer = None;
             self.layers_composed += u32::from(changed);
         }
         for child in &node.children {
@@ -5230,7 +5477,13 @@ impl<'a, 'b> Lowering<'a, 'b> {
             && let Some(Emission::Draw(data)) = &cache.data
             && self.placement_matches(data)
         {
-            self.items.extend_from_slice(data.output.as_slice());
+            let slice = data.output.as_slice();
+            if matches!(slice, [Item::Draw { .. } | Item::LongPolyline { .. }])
+                && let Some(id) = self.unrecorded_harvestable_layer.take()
+            {
+                self.harvestable_layers.insert(id);
+            }
+            self.items.extend_from_slice(slice);
             return Ok(false);
         }
         if let Some(Emission::Draw(data)) = &cache.data {
@@ -5274,6 +5527,41 @@ impl<'a, 'b> Lowering<'a, 'b> {
                     paint: PaintData::Solid(color),
                 } => {
                     let transform = self.transform * *local;
+                    if let ShapeData::Rect(r) = shape
+                        && axis_aligned(transform)
+                    {
+                        let dr = device_rect(transform, r.abs());
+                        #[expect(
+                            clippy::cast_precision_loss,
+                            clippy::cast_possible_truncation,
+                            reason = "clamped surface rect coordinates fit f64/f32"
+                        )]
+                        {
+                            let (w, h) = (self.width as f64, self.height as f64);
+                            let x0 = dr.x0.clamp(0.0, w);
+                            let y0 = dr.y0.clamp(0.0, h);
+                            let x1 = dr.x1.clamp(0.0, w);
+                            let y1 = dr.y1.clamp(0.0, h);
+                            if x0 < x1 && y0 < y1 {
+                                let item = Item::Rect {
+                                    rect: [x0 as f32, y0 as f32, x1 as f32, y1 as f32],
+                                    paint: PaintData::Solid(*color),
+                                    clip: self.clip.clone(),
+                                };
+                                self.items.push(item.clone());
+                                items.push(item);
+                            }
+                        }
+                        super::damage::record_rows(
+                            &mut self.damage_rows,
+                            &mut self.content_damage,
+                            items.as_slice(),
+                            self.height,
+                        );
+                        cache.data = Some(Emission::Draw(self.device_data(items)));
+                        cache.valid = true;
+                        return Ok(true);
+                    }
                     if let Some(ellipse) = analytic_ellipse(shape, transform) {
                         let bbox = draw_box_f32(
                             ellipse[0] - ellipse[2],
@@ -5346,8 +5634,34 @@ impl<'a, 'b> Lowering<'a, 'b> {
                     paint: PaintData::Solid(color),
                 } => {
                     let transform = self.transform * *local;
-                    if let Some((ends, radius, round_caps)) =
-                        analytic_capsule(shape, stroke, transform)
+                    if let Some(rect) =
+                        analytic_line_rect(shape, stroke, transform, self.width, self.height)
+                    {
+                        if rect[0] < rect[2] && rect[1] < rect[3] {
+                            let item = Item::Rect {
+                                rect,
+                                paint: PaintData::Solid(*color),
+                                clip: self.clip.clone(),
+                            };
+                            self.items.push(item.clone());
+                            items.push(item);
+                        }
+                        super::damage::record_rows(
+                            &mut self.damage_rows,
+                            &mut self.content_damage,
+                            items.as_slice(),
+                            self.height,
+                        );
+                        cache.data = Some(Emission::Draw(self.device_data(items)));
+                        cache.valid = true;
+                        return Ok(true);
+                    }
+                    if let Some(AnalyticCapsule {
+                        ends,
+                        geom,
+                        radius,
+                        round_caps,
+                    }) = analytic_capsule(shape, stroke, transform)
                     {
                         let bbox = draw_box_f32(
                             ends[0].min(ends[2]) - radius,
@@ -5360,6 +5674,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
                         if bbox.x0 < bbox.x1 && bbox.y0 < bbox.y1 {
                             let item = Item::Capsule {
                                 ends,
+                                geom,
                                 radius,
                                 round_caps,
                                 bbox,
@@ -5423,6 +5738,9 @@ impl<'a, 'b> Lowering<'a, 'b> {
                             };
                             self.items.push(item.clone());
                             items.push(item);
+                            if let Some(id) = self.unrecorded_harvestable_layer.take() {
+                                self.harvestable_layers.insert(id);
+                            }
                         }
                         super::damage::record_rows(
                             &mut self.damage_rows,
@@ -5472,6 +5790,9 @@ impl<'a, 'b> Lowering<'a, 'b> {
                     };
                     self.items.push(item.clone());
                     items.push(item);
+                    if let Some(id) = self.unrecorded_harvestable_layer.take() {
+                        self.harvestable_layers.insert(id);
+                    }
                 }
             }
             super::damage::record_rows(
@@ -5567,6 +5888,15 @@ impl<'a, 'b> Lowering<'a, 'b> {
             &item_vec,
             self.height,
         );
+        if reusable
+            && matches!(
+                item_vec.as_slice(),
+                [Item::Draw { .. } | Item::LongPolyline { .. }]
+            )
+            && let Some(id) = self.unrecorded_harvestable_layer.take()
+        {
+            self.harvestable_layers.insert(id);
+        }
         cache.data = Some(Emission::Draw(
             self.device_data(EmitItems::from_vec(item_vec)),
         ));
@@ -5803,7 +6133,25 @@ impl<'a, 'b> Lowering<'a, 'b> {
         if let PaintData::Solid(color) = paint
             && !matches!(self.clip.as_deref(), Some(ClipMask::Geometry { .. }))
         {
-            if let Some((ends, radius, round_caps)) = analytic_capsule(shape, stroke, transform) {
+            if let Some(rect) =
+                analytic_line_rect(shape, stroke, transform, self.width, self.height)
+            {
+                if rect[0] < rect[2] && rect[1] < rect[3] {
+                    self.items.push(Item::Rect {
+                        rect,
+                        paint: PaintData::Solid(*color),
+                        clip: self.clip.clone(),
+                    });
+                }
+                return;
+            }
+            if let Some(AnalyticCapsule {
+                ends,
+                geom,
+                radius,
+                round_caps,
+            }) = analytic_capsule(shape, stroke, transform)
+            {
                 let bbox = draw_box_f32(
                     ends[0].min(ends[2]) - radius,
                     ends[1] - radius,
@@ -5815,6 +6163,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
                 if bbox.x0 < bbox.x1 && bbox.y0 < bbox.y1 {
                     self.items.push(Item::Capsule {
                         ends,
+                        geom,
                         radius,
                         round_caps,
                         bbox,
@@ -6120,7 +6469,8 @@ impl<'a, 'b> Lowering<'a, 'b> {
         let base_key = crate::render::glyph::glyph_key(run, 0, (0.0, 0.0), self.transform);
         let coords = run.coords.clone();
         let (surf_w, surf_h) = (self.width as i64, self.height as i64);
-        let mut ready: Vec<PlacedGlyph> = Vec::new();
+        let mut ready = std::mem::take(&mut self.anchor_scratch.ready_glyphs);
+        ready.clear();
         let mut bounds = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
         let flush_ready = |items: &mut Vec<Item>,
                            ready: &mut Vec<PlacedGlyph>,
@@ -6147,7 +6497,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
                     y1: bounds.3.clamp(0, surf_h) as u16,
                 };
                 if bbox.x0 < bbox.x1 && bbox.y0 < bbox.y1 {
-                    let glyphs: Arc<[PlacedGlyph]> = std::mem::take(ready).into();
+                    let glyphs: Arc<[PlacedGlyph]> = Arc::from_iter(ready.drain(..));
                     items.push(Item::GlyphRun {
                         glyphs,
                         bbox,
@@ -6162,6 +6512,8 @@ impl<'a, 'b> Lowering<'a, 'b> {
         };
         for glyph in run.glyphs.iter() {
             if glyph.transform.is_some() {
+                ready.clear();
+                self.anchor_scratch.ready_glyphs = ready;
                 return Err(RenderError::Unsupported("glyph-transform"));
             }
             let o = self.transform * Point::new(f64::from(glyph.x), f64::from(glyph.y));
@@ -6213,6 +6565,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
             });
         }
         flush_ready(self.items, &mut ready, &mut bounds, &paint, &self.clip);
+        self.anchor_scratch.ready_glyphs = ready;
         Ok(())
     }
 }

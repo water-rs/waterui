@@ -214,6 +214,21 @@ impl FrameIndex {
         Some(self.frame_work)
     }
 
+    /// Shading work weight for a single band `b`, matching [`Self::frame_work`].
+    pub fn band_work(&self, b: usize) -> usize {
+        let c = self.item_off[b + 1] - self.item_off[b];
+        let flags = self.band_flags[b];
+        if c == 0 {
+            1
+        } else if (flags & BAND_GLYPH_ONLY) != 0 {
+            1 + c / 16
+        } else if (flags & BAND_DIRECT_F16) != 0 {
+            3 + c + usize::from((flags & BAND_HAS_LONG_POLY) != 0) * 6
+        } else {
+            16 + c * 4
+        }
+    }
+
     /// Conservative active horizontal pixel range `[x0, x1)` for band `b`.
     /// Returns `(0, 0)` when no item writes pixels in band `b`.
     pub fn band_x_bounds(&self, b: usize, w: usize) -> (usize, usize) {

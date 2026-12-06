@@ -23,7 +23,7 @@
 //! [`GeometryCache::clear`] drops it at once.
 
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrayvec::ArrayVec;
 use cherenkov::ShapeData;
@@ -38,11 +38,20 @@ enum CachedGeom {
     LongPolyline(Arc<super::lower::LongPolyline>),
 }
 
-/// One offered draw: its key's span in the frame's word arena, its path
+/// One offered draw captured cheaply before hashing: hashed into `BuiltIndex`
+/// lazily only if the next frame's lowering matches its linear transform.
+struct Staged {
+    shape: ShapeData,
+    stroke: Option<kurbo::Stroke>,
+    linear: [u64; 4],
+    geom: CachedGeom,
+}
+
+/// One indexed draw: its key's span in the frame's word arena, its path
 /// elements when it is one, and its compiled boundaries. About 48 bytes, so an insert or a
 /// rehash move is a constant-size copy that never calls memcpy.
 struct Entry {
-    /// `(start, len)` of the key's words in `GeometryCache::words`.
+    /// `(start, len)` of the key's words in `BuiltIndex::words`.
     key: (u32, u32),
     /// The shape's path elements; a path compares by element, so its
     /// contents stay out of the arena.
@@ -50,16 +59,23 @@ struct Entry {
     geom: CachedGeom,
 }
 
-/// Retained draw geometry offered for the current frame, by content hash. A
-/// lookup compares the whole key; a different key with the same hash
-/// replaces the entry. The compact key words live in `words`, an arena
-/// that lives exactly as long as the table.
-#[derive(Default)]
-pub struct GeometryCache {
+/// Lazily constructed hash index over [`GeometryCache::staged`].
+struct BuiltIndex {
     index: FxHashMap<u64, u32>,
     entries: Vec<Entry>,
     /// The frame's key-word arena; every entry's `key` spans into it.
     words: Vec<u64>,
+}
+
+/// Retained draw geometry offered for the current frame, by content hash. A
+/// lookup compares the whole key; a different key with the same hash
+/// replaces the entry. Offers are staged without hashing and indexed lazily on
+/// the first lookup whose linear transform matches, so zoomed/rotated/drifted
+/// frames pay zero path-hashing or hash-map allocation overhead.
+#[derive(Default)]
+pub struct GeometryCache {
+    staged: Vec<Staged>,
+    built: OnceLock<BuiltIndex>,
     /// Single offered linear transform when all entries share one (`None` if
     /// empty; `mixed = true` if entries have distinct linear parts). Lets
     /// zoomed/drifted frames reject misses in O(1) without hashing paths.
@@ -67,10 +83,9 @@ pub struct GeometryCache {
     mixed_linear: bool,
 }
 
-/// The offers of one content about to be dropped. The table and the key-word
-/// arena are reserved for its `n` ops at its first cacheable offer, so a
-/// content that offers nothing (glyph runs, images, uncacheable shapes)
-/// allocates nothing.
+/// The offers of one content about to be dropped. The staging buffer is
+/// reserved for its `n` ops at its first cacheable offer, so a content that
+/// offers nothing (glyph runs, images, uncacheable shapes) allocates nothing.
 pub struct Offers<'a> {
     cache: &'a mut GeometryCache,
     /// Ops still to reserve for; zero once reserved.
@@ -90,10 +105,55 @@ impl GeometryCache {
     /// in `scratch`. `None` means the shape has no area.
     #[inline]
     fn may_contain_linear(&self, transform: Affine) -> bool {
-        if self.entries.is_empty() {
+        if self.staged.is_empty() {
             return false;
         }
         self.mixed_linear || self.single_linear == Some(linear_bits(transform))
+    }
+
+    fn built_index(&self) -> &BuiltIndex {
+        self.built.get_or_init(|| {
+            let n = self.staged.len();
+            let mut index = FxHashMap::with_capacity_and_hasher(n, rustc_hash::FxBuildHasher);
+            let mut entries = Vec::with_capacity(n);
+            let mut words = Vec::with_capacity(n.saturating_mul(16));
+            for item in &self.staged {
+                let key = Key {
+                    shape: &item.shape,
+                    stroke: item.stroke.as_ref(),
+                    linear: item.linear,
+                };
+                let start = u32::try_from(words.len()).expect("key words fit u32");
+                words.extend(key.words());
+                let len = u32::try_from(words.len()).expect("key words fit u32") - start;
+                let path = match &item.shape {
+                    ShapeData::Path { elements, .. } => Some(elements.clone()),
+                    _ => None,
+                };
+                let geom = match &item.geom {
+                    CachedGeom::Edges(e) => CachedGeom::Edges(e.clone()),
+                    CachedGeom::LongPolyline(p) => CachedGeom::LongPolyline(Arc::clone(p)),
+                };
+                let hash = key.digest();
+                let entry = Entry {
+                    key: (start, len),
+                    path,
+                    geom,
+                };
+                if let Some(&slot) = index.get(&hash) {
+                    entries[slot as usize] = entry;
+                } else {
+                    let slot = u32::try_from(entries.len()).expect("entry count fits u32");
+                    entries.push(entry);
+                    index.insert(hash, slot);
+                }
+            }
+            BuiltIndex {
+                index,
+                entries,
+                words,
+            }
+        })
     }
 
     pub fn resolve(
@@ -108,11 +168,12 @@ impl GeometryCache {
         if self.may_contain_linear(transform)
             && let Some(key) = Key::new(shape, stroke, transform)
         {
+            let built = self.built_index();
             let hash = key.digest();
-            if let Some(&slot) = self.index.get(&hash) {
-                let entry = &self.entries[slot as usize];
+            if let Some(&slot) = built.index.get(&hash) {
+                let entry = &built.entries[slot as usize];
                 if let CachedGeom::Edges(edges) = &entry.geom
-                    && entry.matches(&key, &self.words)
+                    && entry.matches(&key, &built.words)
                 {
                     return Some(Resolved {
                         edges: edges.clone(),
@@ -138,15 +199,43 @@ impl GeometryCache {
             return None;
         }
         let key = Key::new(shape, Some(stroke), transform)?;
+        let built = self.built_index();
         let hash = key.digest();
-        let &slot = self.index.get(&hash)?;
-        let entry = &self.entries[slot as usize];
+        let &slot = built.index.get(&hash)?;
+        let entry = &built.entries[slot as usize];
         if let CachedGeom::LongPolyline(poly) = &entry.geom
-            && entry.matches(&key, &self.words)
+            && entry.matches(&key, &built.words)
         {
             return Some(Arc::clone(poly));
         }
         None
+    }
+
+    /// Takes back the uniquely-owned heap storage of a staged [`LongPolyline`]
+    /// whose linear transform differs from `transform` (so it cannot match this
+    /// frame's transform), allowing the caller to reuse its `Vec` allocations
+    /// without per-frame `mmap`/`munmap` churn.
+    pub fn take_recyclable_long_polyline(
+        &mut self,
+        transform: Affine,
+    ) -> Option<super::lower::LongPolyline> {
+        if self.built.get().is_some() {
+            return None;
+        }
+        let target = linear_bits(transform);
+        let pos = self.staged.iter().position(|item| {
+            item.linear != target
+                && matches!(&item.geom, CachedGeom::LongPolyline(p) if Arc::strong_count(p) == 1)
+        })?;
+        let removed = self.staged.swap_remove(pos);
+        if self.staged.is_empty() {
+            self.single_linear = None;
+            self.mixed_linear = false;
+        }
+        match removed.geom {
+            CachedGeom::LongPolyline(arc) => Arc::try_unwrap(arc).ok(),
+            CachedGeom::Edges(_) => None,
+        }
     }
 
     /// Starts offering the draws of a content of `n` ops.
@@ -164,9 +253,8 @@ impl GeometryCache {
 
     /// Drops every entry and the table itself.
     pub fn clear(&mut self) {
-        self.index = FxHashMap::default();
-        self.entries = Vec::new();
-        self.words = Vec::new();
+        self.staged = Vec::new();
+        self.built = OnceLock::new();
         self.single_linear = None;
         self.mixed_linear = false;
     }
@@ -174,11 +262,9 @@ impl GeometryCache {
     /// Heap bytes the table holds, and any edges or path elements only an
     /// entry still references. Zero between frames.
     pub fn bytes(&self) -> u64 {
-        let table = self.index.capacity() * (size_of::<(u64, u32)>() + size_of::<u8>())
-            + self.entries.capacity() * size_of::<Entry>();
-        let mut bytes = (table + self.words.capacity() * size_of::<u64>()) as u64;
-        for entry in &self.entries {
-            match &entry.geom {
+        let mut bytes = (self.staged.capacity() * size_of::<Staged>()) as u64;
+        for item in &self.staged {
+            match &item.geom {
                 CachedGeom::Edges(edges) if edges.strong_count() == 1 => {
                     bytes += edges.heap_bytes();
                 }
@@ -187,11 +273,16 @@ impl GeometryCache {
                 }
                 CachedGeom::Edges(_) | CachedGeom::LongPolyline(_) => {}
             }
-            if let Some(elements) = &entry.path
+            if let ShapeData::Path { elements, .. } = &item.shape
                 && Arc::strong_count(elements) == 1
             {
                 bytes += (elements.len() * size_of::<PathEl>()) as u64;
             }
+        }
+        if let Some(built) = self.built.get() {
+            bytes += (built.index.capacity() * (size_of::<(u64, u32)>() + size_of::<u8>())
+                + built.entries.capacity() * size_of::<Entry>()
+                + built.words.capacity() * size_of::<u64>()) as u64;
         }
         bytes
     }
@@ -205,42 +296,30 @@ impl Offers<'_> {
         transform: Affine,
         geom: CachedGeom,
     ) {
-        let Some(key) = Key::new(shape, stroke, transform) else {
+        if matches!(shape, ShapeData::Ellipse(_)) {
             return;
-        };
+        }
+        let linear = linear_bits(transform);
         if self.reserve != 0 {
             let n = std::mem::take(&mut self.reserve);
-            self.cache.index.reserve(n);
-            self.cache.entries.reserve(n);
-            self.cache.words.reserve(n.saturating_mul(16));
+            self.cache.staged.reserve(n);
         }
-        let start = u32::try_from(self.cache.words.len()).expect("key words fit u32");
-        self.cache.words.extend(key.words());
-        let len = u32::try_from(self.cache.words.len()).expect("key words fit u32") - start;
-        let path = match shape {
-            ShapeData::Path { elements, .. } => Some(elements.clone()),
-            _ => None,
-        };
+        if self.cache.built.get().is_some() {
+            self.cache.built = OnceLock::new();
+        }
         if !self.cache.mixed_linear {
             match self.cache.single_linear {
-                None => self.cache.single_linear = Some(key.linear),
-                Some(prev) if prev != key.linear => self.cache.mixed_linear = true,
+                None => self.cache.single_linear = Some(linear),
+                Some(prev) if prev != linear => self.cache.mixed_linear = true,
                 Some(_) => {}
             }
         }
-        let hash = key.digest();
-        let entry = Entry {
-            key: (start, len),
-            path,
+        self.cache.staged.push(Staged {
+            shape: shape.clone(),
+            stroke: stroke.cloned(),
+            linear,
             geom,
-        };
-        if let Some(&slot) = self.cache.index.get(&hash) {
-            self.cache.entries[slot as usize] = entry;
-        } else {
-            let slot = u32::try_from(self.cache.entries.len()).expect("entry count fits u32");
-            self.cache.entries.push(entry);
-            self.cache.index.insert(hash, slot);
-        }
+        });
     }
 
     /// Offers the frame edges of a draw of `shape` under `transform`
