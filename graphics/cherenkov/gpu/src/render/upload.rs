@@ -296,6 +296,33 @@ pub(super) struct DirectUploads {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn grow_direct_buffer(
+    device: &wgpu::Device,
+    label: &'static str,
+    direct_label: &'static str,
+    buffer: &mut wgpu::Buffer,
+    needed: u64,
+    make: impl FnOnce(&wgpu::Device, &'static str, u64) -> wgpu::Buffer,
+) -> bool {
+    let old = buffer.size();
+    if needed <= old {
+        return false;
+    }
+    let next = needed.next_power_of_two();
+    *buffer = make(device, direct_label, next);
+    super::diag::grow(
+        device,
+        label,
+        super::diag::Class::Buffer,
+        old,
+        next,
+        0,
+        false,
+    );
+    true
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl DirectUploads {
     pub fn new(device: &wgpu::Device, inst_size: u64, stop_size: u64, glob_size: u64) -> Self {
         Self {
@@ -322,20 +349,17 @@ impl DirectUploads {
         self.slots[self.current].written
     }
 
-    pub fn acquire(
-        &mut self,
-        device: &wgpu::Device,
-        inst_needed: u64,
-        stop_needed: u64,
-        glob_needed: u64,
-    ) -> Result<Acquire, RenderError> {
+    pub fn acquire(&mut self, device: &wgpu::Device) -> Result<Acquire, RenderError> {
         let slot = &mut self.slots[self.current];
         if slot.written {
-            // A previous frame wrote/unmapped without submitting: replace slot buffers.
-            let isz = slot.instances.size().max(inst_needed.next_power_of_two());
-            let ssz = slot.stops.size().max(stop_needed.next_power_of_two());
-            let gsz = slot.globals.size().max(glob_needed.next_power_of_two());
-            *slot = DirectSlot::new(device, isz, ssz, gsz);
+            // A previous frame wrote/unmapped without submitting: replace slot buffers
+            // at current capacities so `ensure_capacities` handles any growth uniformly.
+            *slot = DirectSlot::new(
+                device,
+                slot.instances.size(),
+                slot.stops.size(),
+                slot.globals.size(),
+            );
             return Ok(Acquire::Ready);
         }
         let m = slot.mapped.load(Ordering::Acquire);
@@ -380,19 +404,31 @@ impl DirectUploads {
         glob_needed: u64,
     ) {
         let slot = &mut self.slots[self.current];
-        if inst_needed > slot.instances.size() {
-            let next = inst_needed.next_power_of_two();
-            slot.instances = DirectSlot::make_storage(device, "instances (direct)", next);
-            slot.bind0 = None;
-        }
-        if stop_needed > slot.stops.size() {
-            let next = stop_needed.next_power_of_two();
-            slot.stops = DirectSlot::make_storage(device, "stops (direct)", next);
-            slot.bind0 = None;
-        }
-        if glob_needed > slot.globals.size() {
-            let next = glob_needed.next_power_of_two();
-            slot.globals = DirectSlot::make_uniform(device, "globals (direct)", next);
+        let grew_inst = grow_direct_buffer(
+            device,
+            "instances",
+            "instances (direct)",
+            &mut slot.instances,
+            inst_needed,
+            DirectSlot::make_storage,
+        );
+        let grew_stop = grow_direct_buffer(
+            device,
+            "stops",
+            "stops (direct)",
+            &mut slot.stops,
+            stop_needed,
+            DirectSlot::make_storage,
+        );
+        let grew_glob = grow_direct_buffer(
+            device,
+            "globals",
+            "globals (direct)",
+            &mut slot.globals,
+            glob_needed,
+            DirectSlot::make_uniform,
+        );
+        if grew_inst || grew_stop || grew_glob {
             slot.bind0 = None;
         }
     }
