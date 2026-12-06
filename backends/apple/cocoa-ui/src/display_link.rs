@@ -7,19 +7,27 @@
 //! clock's request active so a later attachment re-arms it. A windowless view
 //! stops the clock entirely.
 //!
+//! A window carrying a [`VirtualTimeline`] has no display cadence of its
+//! own: every clock under it ticks when the timeline's owner (an offscreen
+//! session) calls [`VirtualTimeline::tick`], with the owner's instant as the
+//! frame's target timestamp.
+//!
 //! # Safety
 //!
 //! The `unsafe` here defines the `NSObject` action target the display link
-//! talks to, on the kit thread contract: `CADisplayLink` and `NSWindow` are
+//! talks to and the token a window's timeline is associated through, on the kit thread contract: `CADisplayLink` and `NSWindow` are
 //! main-thread objects, the link's selector is reached only on the main
 //! thread, and the clock never outlives the view that owns it.
 
 use std::cell::{Cell, RefCell};
 use std::fmt;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
+use objc2::ffi::{
+    OBJC_ASSOCIATION_RETAIN_NONATOMIC, objc_getAssociatedObject, objc_setAssociatedObject,
+};
 use objc2::rc::Retained;
-use objc2::runtime::{NSObject, NSObjectProtocol};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
 use objc2::sel;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_foundation::{NSRunLoop, NSRunLoopCommonModes};
@@ -94,12 +102,159 @@ impl ClockTarget {
     }
 }
 
+/// One clock's registration with a [`VirtualTimeline`].
+struct Subscription {
+    on_frame: Rc<dyn Fn()>,
+    paused: Rc<Cell<bool>>,
+    current_target: Rc<Cell<Option<f64>>>,
+}
+
+/// The clocks a [`VirtualTimeline`] drives.
+struct TimelineClocks {
+    subscriptions: RefCell<Vec<Weak<Subscription>>>,
+    /// The timeline's current instant in `CACurrentMediaTime` seconds: its
+    /// install, then its latest tick's target.
+    media_time: Cell<f64>,
+}
+
+/// The ivars of a [`TimelineToken`].
+struct TimelineTokenIvars {
+    clocks: Rc<TimelineClocks>,
+}
+
+define_class!(
+    // SAFETY: `NSObject` has no subclassing requirements; the class holds one
+    // reference-counted Rust value and does not implement `Drop`.
+    #[unsafe(super(NSObject))]
+    #[name = "CocoaUiVirtualTimelineToken"]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = TimelineTokenIvars]
+    /// The object a window's [`VirtualTimeline`] is associated through.
+    struct TimelineToken;
+
+    // SAFETY: `NSObjectProtocol` asks nothing of an `NSObject` subclass.
+    unsafe impl NSObjectProtocol for TimelineToken {}
+);
+
+/// The association key of a window's [`TimelineToken`].
+fn timeline_key() -> *const std::ffi::c_void {
+    crate::view::association_key(c"dev.cocoaui.virtualTimeline")
+}
+
+/// A timeline an offscreen session owns for one window: every [`FrameClock`]
+/// whose view lives in that window ticks from [`VirtualTimeline::tick`]
+/// instead of from a display link.
+pub struct VirtualTimeline {
+    clocks: Rc<TimelineClocks>,
+}
+
+impl fmt::Debug for VirtualTimeline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VirtualTimeline")
+            .field("clocks", &self.clocks.subscriptions.borrow().len())
+            .finish()
+    }
+}
+
+impl VirtualTimeline {
+    /// Attaches a timeline to `window`. Clocks started under the window
+    /// afterwards follow it; the association lives as long as the window.
+    #[must_use]
+    pub fn install(mtm: MainThreadMarker, window: &PlatformWindow) -> Self {
+        let clocks = Rc::new(TimelineClocks {
+            subscriptions: RefCell::new(Vec::new()),
+            media_time: Cell::new(objc2_quartz_core::CACurrentMediaTime()),
+        });
+        let token = TimelineToken::alloc(mtm).set_ivars(TimelineTokenIvars {
+            clocks: Rc::clone(&clocks),
+        });
+        // SAFETY: `init` is `NSObject`'s designated initializer.
+        let token: Retained<TimelineToken> = unsafe { msg_send![super(token), init] };
+        // SAFETY: `window` is a live main-thread object; the association
+        // retains `token` for the window's lifetime.
+        unsafe {
+            objc_setAssociatedObject(
+                (&raw const *window).cast_mut().cast::<AnyObject>(),
+                timeline_key(),
+                (&raw const *token).cast_mut().cast::<AnyObject>(),
+                OBJC_ASSOCIATION_RETAIN_NONATOMIC,
+            );
+        }
+        Self { clocks }
+    }
+
+    /// Ticks every running, unpaused clock under the window once, with
+    /// `target_timestamp` (in `CACurrentMediaTime` seconds) as the frame's
+    /// target.
+    pub fn tick(&self, target_timestamp: f64) {
+        self.clocks.media_time.set(target_timestamp);
+        let live: Vec<Rc<Subscription>> = {
+            let mut subscriptions = self.clocks.subscriptions.borrow_mut();
+            subscriptions.retain(|subscription| subscription.strong_count() > 0);
+            subscriptions.iter().filter_map(Weak::upgrade).collect()
+        };
+        for subscription in live
+            .iter()
+            .filter(|subscription| !subscription.paused.get())
+        {
+            let handler = Rc::clone(&subscription.on_frame);
+            subscription.current_target.set(Some(target_timestamp));
+            guarded("virtual timeline frame", move || handler());
+            subscription.current_target.set(None);
+        }
+    }
+
+    /// Whether any clock under the window is running and unpaused, so the
+    /// next tick produces work.
+    #[must_use]
+    pub fn has_running_clocks(&self) -> bool {
+        self.clocks
+            .subscriptions
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|subscription| !subscription.paused.get())
+    }
+}
+
+/// The current instant, in `CACurrentMediaTime` seconds, of the
+/// [`VirtualTimeline`] `view`'s window follows.
+///
+/// That is the timeline's latest tick's target, or its install before the
+/// first tick. `None` when no timeline drives the window, so the wall clock
+/// is the frame's clock.
+#[must_use]
+pub fn timeline_media_time(view: &PlatformView) -> Option<f64> {
+    crate::view::window(view)
+        .and_then(|window| window_timeline(&window))
+        .map(|clocks| clocks.media_time.get())
+}
+
+/// The timeline attached to `window`, if an offscreen session owns it.
+fn window_timeline(window: &PlatformWindow) -> Option<Rc<TimelineClocks>> {
+    // SAFETY: `window` is a live main-thread object; the returned pointer is
+    // borrowed for this call only.
+    let token = unsafe {
+        objc_getAssociatedObject((&raw const *window).cast::<AnyObject>(), timeline_key())
+    };
+    if token.is_null() {
+        return None;
+    }
+    // SAFETY: only `VirtualTimeline::install` writes this association, and it
+    // stores a `TimelineToken`.
+    let token = unsafe { &*token.cast::<TimelineToken>() };
+    Some(Rc::clone(&token.ivars().clocks))
+}
+
 /// The armed display link and its target.
 struct State {
     /// The display link driving the clock; `None` while nothing is armed.
     link: Option<Retained<CADisplayLink>>,
     /// The selector target, retained for the link's lifetime.
     target: Option<Retained<ClockTarget>>,
+    /// The registration with the window's [`VirtualTimeline`], when the
+    /// window has one; it replaces the display link.
+    subscription: Option<Rc<Subscription>>,
 }
 
 /// A redraw clock for one view: ticks at the window screen's maximum refresh
@@ -115,7 +270,7 @@ pub struct FrameClock {
     screen_peak: Cell<Option<f32>>,
     /// Whether the clock holds its link paused: armed and registered, but
     /// not ticking. A link built while paused starts paused.
-    paused: Cell<bool>,
+    paused: Rc<Cell<bool>>,
     /// The exact `targetTimestamp` of the tick whose callback is running,
     /// `None` between ticks — the clock's own record of the current frame.
     current_target: Rc<Cell<Option<f64>>>,
@@ -150,11 +305,12 @@ impl FrameClock {
             active: Cell::new(false),
             vote: Cell::new(FrameRate::FAST),
             screen_peak: Cell::new(None),
-            paused: Cell::new(false),
+            paused: Rc::new(Cell::new(false)),
             current_target: Rc::new(Cell::new(None)),
             state: RefCell::new(State {
                 link: None,
                 target: None,
+                subscription: None,
             }),
         }
     }
@@ -209,14 +365,15 @@ impl FrameClock {
 
     /// Whether the clock is held paused.
     #[must_use]
-    pub const fn is_paused(&self) -> bool {
+    pub fn is_paused(&self) -> bool {
         self.paused.get()
     }
 
     /// Whether a display link is armed.
     #[must_use]
     pub fn is_running(&self) -> bool {
-        self.state.borrow().link.is_some()
+        let state = self.state.borrow();
+        state.link.is_some() || state.subscription.is_some()
     }
 
     /// The `CACurrentMediaTime` target timestamp of the tick whose frame
@@ -240,6 +397,20 @@ impl FrameClock {
             self.stop();
             return;
         };
+        if let Some(timeline) = window_timeline(&window) {
+            self.disarm();
+            let subscription = Rc::new(Subscription {
+                on_frame: Rc::clone(&self.on_frame),
+                paused: Rc::clone(&self.paused),
+                current_target: Rc::clone(&self.current_target),
+            });
+            timeline
+                .subscriptions
+                .borrow_mut()
+                .push(Rc::downgrade(&subscription));
+            self.state.borrow_mut().subscription = Some(subscription);
+            return;
+        }
         let screen = window_screen(&window);
         let Some(screen) = screen else {
             // No display drives the view: disarm, but keep the request
@@ -299,6 +470,7 @@ impl FrameClock {
             link.invalidate();
         }
         state.target = None;
+        state.subscription = None;
     }
 }
 

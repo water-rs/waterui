@@ -12317,6 +12317,7 @@ dependencies = [
 name = "waterui-apple"
 version = "0.1.0"
 dependencies = [
+ "accesskit",
  "async-channel",
  "block2 0.6.2",
  "blocking",
@@ -12332,6 +12333,7 @@ dependencies = [
  "futures",
  "half",
  "icu_locale",
+ "keyboard-types",
  "kurbo",
  "libc",
  "libtest-mimic",
@@ -13396,6 +13398,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "waterui-backend-core",
 ]
 
 [[package]]

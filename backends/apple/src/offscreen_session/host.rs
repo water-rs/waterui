@@ -1,0 +1,181 @@
+//! Where a session's view lives and how its frames are read back.
+
+#[cfg(feature = "gpu_surface")]
+use alloc::rc::Rc;
+
+use cocoa_ui::{PlatformView, Retained};
+use waterui_backend_core::offscreen::HdrFrame;
+use waterui_capture::view_renderer::RenderResult;
+
+use super::{Window, run_loop};
+use crate::components::view_renderer::CaptureHost;
+use crate::contract::NativeLeaf;
+
+/// Where an [`AppleOffscreenSession`](super::AppleOffscreenSession) mounts
+/// its view and how it reads the view's frames back.
+pub trait SessionHost {
+    /// Why a capture failed.
+    type Failure: core::error::Error;
+
+    /// The window the view lives in.
+    fn window(&self) -> &Window;
+
+    /// The view the session lays out, walks for semantics and delivers
+    /// input to.
+    fn root(&self) -> &PlatformView;
+
+    /// The current frame in standard dynamic range.
+    ///
+    /// # Errors
+    /// [`Self::Failure`] when the frame cannot be read back.
+    fn capture_sdr(&self) -> Result<RenderResult, Self::Failure>;
+
+    /// The current frame in high dynamic range, asked only of a session
+    /// mounted for HDR.
+    ///
+    /// # Errors
+    /// [`Self::Failure`] when the frame cannot be read back.
+    fn capture_hdr(&self) -> Result<HdrFrame, Self::Failure>;
+}
+
+/// Why an [`OffscreenHost`] capture failed: the capture drive's failure
+/// with `gpu_surface`, the bitmap readback's without it.
+#[cfg(feature = "gpu_surface")]
+pub type CaptureFailure = crate::capture_image::CaptureFailure;
+/// See the `gpu_surface` alias.
+#[cfg(not(feature = "gpu_surface"))]
+pub type CaptureFailure = crate::capture::CaptureError;
+
+/// An HDR session asked of a build that has neither the macOS GPU capture
+/// drive (`gpu_surface`) nor the render-server capture an HDR readback
+/// needs.
+#[cfg(not(any(
+    all(feature = "gpu_surface", macos_drive_capture),
+    render_server_capture
+)))]
+#[derive(Debug, thiserror::Error)]
+#[error("this build of waterui-apple has no HDR capture for its offscreen session")]
+pub struct HdrCaptureUnavailable;
+
+/// A never-ordered capture window, read back through the capture drive or
+/// the bitmap capture.
+///
+/// [`AppleOffscreenRenderer::mount`](crate::components::view_renderer::AppleOffscreenRenderer::mount)
+/// creates it.
+pub struct OffscreenHost {
+    pub(super) leaf: NativeLeaf,
+    pub(super) window: Retained<Window>,
+    #[cfg(feature = "gpu_surface")]
+    pub(super) drive: Rc<crate::capture_image::CaptureDrive>,
+    #[cfg(target_os = "ios")]
+    pub(super) _controllers: crate::components::view_renderer::AdoptedControllers,
+    pub(super) _host: CaptureHost,
+}
+
+impl OffscreenHost {
+    /// Whether the mounted tree holds a GPU surface, which only the capture
+    /// drive composites.
+    #[cfg(all(feature = "gpu_surface", render_server_capture))]
+    fn has_capturable(&self) -> bool {
+        let mut has_capturable = false;
+        cocoa_ui::capture::collect_capturables(self.leaf.view(), &mut |_| has_capturable = true);
+        has_capturable
+    }
+
+    /// The current frame in Display P3, what `water preview` encodes.
+    ///
+    /// # Errors
+    /// [`CaptureFailure`] when the frame cannot be read back.
+    #[cfg(all(feature = "preview", target_os = "macos"))]
+    pub(crate) fn capture_display_p3(&self) -> Result<RenderResult, CaptureFailure> {
+        #[cfg(all(feature = "gpu_surface", render_server_capture))]
+        if !self.has_capturable() {
+            return run_loop::block_on(crate::capture::capture_presented(self.leaf.view()))
+                .map_err(CaptureFailure::NativeCapture);
+        }
+        #[cfg(feature = "gpu_surface")]
+        return run_loop::block_on(self.drive.capture_display_p3_rgba())
+            .map(|captured| RenderResult::new(captured.pixels, captured.width, captured.height));
+        #[cfg(not(feature = "gpu_surface"))]
+        return run_loop::block_on(crate::capture::capture_presented(self.leaf.view()));
+    }
+}
+
+impl core::fmt::Debug for OffscreenHost {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OffscreenHost").finish_non_exhaustive()
+    }
+}
+
+impl SessionHost for OffscreenHost {
+    type Failure = CaptureFailure;
+
+    fn window(&self) -> &Window {
+        &self.window
+    }
+
+    fn root(&self) -> &PlatformView {
+        self.leaf.view()
+    }
+
+    /// The same readback as
+    /// [`AppleOffscreenRenderer`](crate::components::view_renderer::AppleOffscreenRenderer)'s
+    /// `render_to_rgba`.
+    fn capture_sdr(&self) -> Result<RenderResult, CaptureFailure> {
+        #[cfg(all(feature = "gpu_surface", render_server_capture))]
+        if !self.has_capturable() {
+            return run_loop::block_on(crate::capture::capture_presented(self.leaf.view()))
+                .map_err(CaptureFailure::NativeCapture);
+        }
+        #[cfg(feature = "gpu_surface")]
+        return run_loop::block_on(self.drive.capture_rgba())
+            .map(|captured| RenderResult::new(captured.pixels, captured.width, captured.height));
+        #[cfg(not(feature = "gpu_surface"))]
+        return run_loop::block_on(crate::capture::capture_presented(self.leaf.view()));
+    }
+
+    #[cfg(any(
+        all(feature = "gpu_surface", macos_drive_capture),
+        render_server_capture
+    ))]
+    fn capture_hdr(&self) -> Result<HdrFrame, CaptureFailure> {
+        #[cfg(all(feature = "gpu_surface", macos_drive_capture, render_server_capture))]
+        let raster = if self.has_capturable() {
+            run_loop::block_on(self.drive.capture_hdr())?
+        } else {
+            run_loop::block_on(crate::capture::capture_presented_hdr(self.leaf.view()))
+                .map_err(CaptureFailure::NativeCapture)?
+        };
+        #[cfg(all(
+            feature = "gpu_surface",
+            macos_drive_capture,
+            not(render_server_capture)
+        ))]
+        let raster = run_loop::block_on(self.drive.capture_hdr())?;
+        #[cfg(all(
+            feature = "gpu_surface",
+            not(macos_drive_capture),
+            render_server_capture
+        ))]
+        let raster = run_loop::block_on(crate::capture::capture_presented_hdr(self.leaf.view()))
+            .map_err(CaptureFailure::NativeCapture)?;
+        #[cfg(all(not(feature = "gpu_surface"), render_server_capture))]
+        let raster = run_loop::block_on(crate::capture::capture_presented_hdr(self.leaf.view()))?;
+        // The capture reads the composited layers back unclamped: no
+        // display tone-maps them, so no headroom bounds the frame.
+        Ok(HdrFrame::new(
+            raster.width,
+            raster.height,
+            raster.pixels,
+            f32::INFINITY,
+        ))
+    }
+
+    #[cfg(not(any(
+        all(feature = "gpu_surface", macos_drive_capture),
+        render_server_capture
+    )))]
+    fn capture_hdr(&self) -> Result<HdrFrame, CaptureFailure> {
+        unreachable!("`mount` refuses an HDR session without an HDR capture")
+    }
+}

@@ -11,20 +11,20 @@
 
 #[cfg(any(
     waterui_feature = "capture",
-    all(preview_entry, target_os = "macos"),
+    macos_drive_capture,
     feature = "native-test"
 ))]
 use std::cell::Cell;
 use std::cell::RefCell;
-#[cfg(all(preview_entry, target_os = "macos"))]
+#[cfg(macos_drive_capture)]
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
-#[cfg(all(preview_entry, target_os = "macos"))]
+#[cfg(macos_drive_capture)]
 use cocoa_ui::bitmap::HdrRaster;
-#[cfg(all(preview_entry, target_os = "macos"))]
+#[cfg(macos_drive_capture)]
 use cocoa_ui::dynamic_range::{DynamicRange, apply_to_view};
 #[cfg(target_os = "macos")]
 use cocoa_ui::objc2::AnyThread;
@@ -37,13 +37,11 @@ use cocoa_ui::objc2_metal::{
     MTLDevice, MTLOrigin, MTLPixelFormat, MTLRegion, MTLSize, MTLStorageMode, MTLTexture,
     MTLTextureDescriptor, MTLTextureUsage,
 };
-#[cfg(all(preview_entry, target_os = "macos"))]
+#[cfg(macos_drive_capture)]
 use cocoa_ui::view::bounds as view_bounds;
-#[cfg(all(preview_entry, target_os = "macos"))]
+#[cfg(macos_drive_capture)]
 use half::f16;
 use waterui_backend_core::Environment;
-#[cfg(all(preview_entry, target_os = "macos"))]
-use waterui_core::contract_violation;
 
 #[cfg(render_server_capture)]
 use crate::capture::CaptureError as NativeCaptureError;
@@ -552,7 +550,7 @@ fn read_target(target: &ProtocolObject<dyn MTLTexture>, width: u32, height: u32)
 /// Reads `width` × `height` premultiplied extended linear Display P3 half-float
 /// texels out of a `.shared` `MTLPixelFormat::RGBA16Float` capture target and
 /// decodes them to unclamped `f32` channels.
-#[cfg(all(preview_entry, target_os = "macos"))]
+#[cfg(macos_drive_capture)]
 fn read_hdr_target(target: &ProtocolObject<dyn MTLTexture>, width: u32, height: u32) -> HdrRaster {
     let row_bytes = width as usize * 8;
     let mut raw = vec![0u8; row_bytes * height as usize];
@@ -588,7 +586,7 @@ fn read_hdr_target(target: &ProtocolObject<dyn MTLTexture>, width: u32, height: 
 
 /// The frame drive a windowless capture host runs while it waits for owed
 /// content: one [`ViewCapture`](cocoa_ui::capture::ViewCapture) kept open
-/// from mount to the terminal capture.
+/// from mount through every readback.
 ///
 /// A GPU surface whose window cannot present never attaches, so its redraw
 /// requests would die on a display link that never runs — and a surface
@@ -601,25 +599,28 @@ fn read_hdr_target(target: &ProtocolObject<dyn MTLTexture>, width: u32, height: 
 /// every scene's content, and settles the registrations the awaited
 /// content — a decoded photo — resolves on.
 ///
-/// [`capture_rgba`](Self::capture_rgba) is the terminal half: surface
-/// redraws move off the pump onto its readback retry loop, which renders
-/// the same pass into the `.shared` target the one permitted readback
-/// takes. The move happens inside the drive's one redraw hook, never by
-/// replacing it: a surface binds the hook when it joins, so a replacement
-/// would leave every surface the pump already joined waking the pump
-/// while the retry loop waits on a redraw that never comes.
+/// [`capture_rgba`](Self::capture_rgba) and its siblings are the readback
+/// half: for the length of one readback, surface redraws move off the pump
+/// onto its retry loop, which renders the same pass into a `.shared`
+/// target and reads it back; when the readback ends they return to the
+/// pump, so a drive serves any number of sequential readbacks (an
+/// offscreen session captures at every instant it is asked to). The move
+/// happens inside the drive's one redraw hook, never by replacing it: a
+/// surface binds the hook when it joins, so a replacement would leave every
+/// surface the pump already joined waking the pump while the retry loop
+/// waits on a redraw that never comes.
 #[cfg(any(
     waterui_feature = "capture",
-    all(preview_entry, target_os = "macos"),
+    macos_drive_capture,
     feature = "native-test"
 ))]
 pub struct CaptureDrive {
-    /// The open capture the pump passes and the terminal capture share.
+    /// The open capture the pump passes and the readbacks share.
     capture: Rc<cocoa_ui::capture::ViewCapture>,
     /// The mounted root every pass lays out and captures.
     root: Retained<cocoa_ui::PlatformView>,
     /// The environment's GPU runtime — the context resolves per pass.
-    /// `None` when the process has none: no pass can run and the terminal
+    /// `None` when the process has none: no pass can run and every
     /// capture fails with [`CaptureFailure::GpuRuntimeUnavailable`].
     runtime: Option<waterui_graphics::gpu::GpuRuntime>,
     /// The capture window's backing scale — the scratch and readback
@@ -630,15 +631,14 @@ pub struct CaptureDrive {
     /// Whether a pump pass is queued or in flight — redraw requests
     /// coalesce onto it.
     queued: Cell<bool>,
-    /// The terminal capture's redraw signal once
-    /// [`capture_rgba`](Self::capture_rgba) runs — the hook fires it
-    /// instead of queueing a pump pass from then on.
-    terminal: RefCell<Option<Rc<RefCell<Signal>>>>,
+    /// The running readback's redraw signal — the hook fires it instead of
+    /// queueing a pump pass while a readback runs.
+    readback: RefCell<Option<Rc<RefCell<Signal>>>>,
 }
 
 #[cfg(any(
     waterui_feature = "capture",
-    all(preview_entry, target_os = "macos"),
+    macos_drive_capture,
     feature = "native-test"
 ))]
 impl CaptureDrive {
@@ -664,12 +664,12 @@ impl CaptureDrive {
             scale,
             mtm,
             queued: Cell::new(false),
-            terminal: RefCell::new(None),
+            readback: RefCell::new(None),
         });
         // Surface redraws route here through the external-rendering
         // scopes the capture opens on every resolved surface that cannot
-        // present: each request queues one coalesced pump pass until the
-        // terminal capture starts, then wakes its retry loop instead.
+        // present: each request queues one coalesced pump pass, or wakes
+        // the retry loop of the readback running at the time.
         drive.capture.set_on_redraw({
             let drive = Rc::downgrade(&drive);
             move || {
@@ -682,11 +682,11 @@ impl CaptureDrive {
         drive
     }
 
-    /// The capture's one redraw hook: a pump pass while the drive waits
-    /// for content, the terminal retry loop's wake once it captures.
+    /// The capture's one redraw hook: a pump pass between readbacks, the
+    /// running readback's retry-loop wake during one.
     fn redraw(self: &Rc<Self>) {
-        let terminal = self.terminal.borrow().clone();
-        match terminal {
+        let readback = self.readback.borrow().clone();
+        match readback {
             Some(signal) => Signal::fire(&signal),
             None => self.request_pump(),
         }
@@ -734,7 +734,7 @@ impl CaptureDrive {
                         }
                     }
                     // No context will ever publish: the drive stops
-                    // pumping, and the terminal capture reports the
+                    // pumping, and the next readback reports the
                     // failure to its caller.
                     Err(unrecoverable) => {
                         tracing::error!("windowless capture drive stopped: {unrecoverable}");
@@ -765,7 +765,28 @@ impl CaptureDrive {
             });
     }
 
-    /// The terminal capture `capture_rgba` performs, over the drive's
+    /// Starts a readback: surface redraws wake the returned guard's signal
+    /// instead of the pump until it drops.
+    fn begin_readback(&self) -> Readback<'_> {
+        let redraw = Rc::new(RefCell::new(Signal::default()));
+        if self.readback.borrow_mut().replace(redraw.clone()).is_some() {
+            waterui_core::contract_violation!(
+                "capture drive readbacks run one at a time; \
+                 a second started while one was running"
+            );
+        }
+        // Only a readback pass needs render-server compositing: the scratch
+        // `pump` passes between readbacks exist solely to advance GPU scenes
+        // and discard their pixels.
+        #[cfg(render_server_capture)]
+        self.capture.set_use_render_server(true);
+        Readback {
+            drive: self,
+            redraw,
+        }
+    }
+
+    /// The readback `capture_rgba` performs, over the drive's
     /// already-open `ViewCapture`: surface redraws move off the pump onto
     /// the readback's retry loop — `capture_attempts` then renders the
     /// same pass into the `.shared` target the readback takes.
@@ -781,7 +802,7 @@ impl CaptureDrive {
     #[cfg(any(waterui_feature = "capture", feature = "native-test"))]
     #[expect(
         clippy::future_not_send,
-        reason = "the terminal capture awaits main-thread signals shared through `Rc`"
+        reason = "a readback awaits main-thread signals shared through `Rc`"
     )]
     pub async fn capture_rgba(self: &Rc<Self>) -> Result<CapturedRgba, CaptureFailure> {
         let bounds = cocoa_ui::view::bounds(&self.root);
@@ -795,26 +816,12 @@ impl CaptureDrive {
         let Some(runtime) = &self.runtime else {
             return Err(CaptureFailure::GpuRuntimeUnavailable);
         };
-        // Only the terminal readback pass needs render-server compositing:
-        // earlier scratch `pump` passes exist solely to advance GPU scenes
-        // and discard their pixels.
-        #[cfg(render_server_capture)]
-        self.capture.set_use_render_server(true);
         let (width, height) = pixel_extent(bounds.size, self.scale);
-        // The redraw contract the retry loop waits on — surface requests
-        // now wake a recapture instead of queueing a pump pass.
-        let redraw = Rc::new(RefCell::new(Signal::default()));
-        let previous = self.terminal.borrow_mut().replace(redraw.clone());
-        if previous.is_some() {
-            waterui_core::contract_violation!(
-                "a capture drive performs one terminal capture; \
-                 the later capture takes over the redraw signal"
-            );
-        }
+        let readback = self.begin_readback();
         let target = capture_attempts(
             runtime,
             &self.capture,
-            &redraw,
+            &readback.redraw,
             width,
             height,
             MTLPixelFormat::RGBA8Unorm,
@@ -828,10 +835,10 @@ impl CaptureDrive {
     /// Display P3 `f32` RGBA raster (`MTLPixelFormat::RGBA16Float`) under the
     /// requested `dynamic_range`, routing native layers through the opt-in
     /// half-float `Core Animation` render-server surface when enabled.
-    #[cfg(all(preview_entry, target_os = "macos"))]
+    #[cfg(macos_drive_capture)]
     #[expect(
         clippy::future_not_send,
-        reason = "the terminal capture awaits main-thread signals shared through `Rc`"
+        reason = "a readback awaits main-thread signals shared through `Rc`"
     )]
     async fn capture_rgba16f(
         self: &Rc<Self>,
@@ -848,22 +855,14 @@ impl CaptureDrive {
         let Some(runtime) = &self.runtime else {
             return Err(CaptureFailure::GpuRuntimeUnavailable);
         };
-        apply_to_view(dynamic_range, &self.root);
-        #[cfg(render_server_capture)]
-        self.capture.set_use_render_server(true);
+        // A readback leaves no implicit animation on the layers it retags.
+        cocoa_ui::core_animation::without_animation(|| apply_to_view(dynamic_range, &self.root));
         let (width, height) = pixel_extent(bounds.size, self.scale);
-        let redraw = Rc::new(RefCell::new(Signal::default()));
-        let previous = self.terminal.borrow_mut().replace(redraw.clone());
-        if previous.is_some() {
-            contract_violation!(
-                "a capture drive performs one terminal capture; \
-                 the later capture takes over the redraw signal"
-            );
-        }
+        let readback = self.begin_readback();
         let target = capture_attempts(
             runtime,
             &self.capture,
-            &redraw,
+            &readback.redraw,
             width,
             height,
             MTLPixelFormat::RGBA16Float,
@@ -885,7 +884,7 @@ impl CaptureDrive {
     #[cfg(all(preview_entry, target_os = "macos"))]
     #[expect(
         clippy::future_not_send,
-        reason = "the terminal capture awaits main-thread signals shared through `Rc`"
+        reason = "a readback awaits main-thread signals shared through `Rc`"
     )]
     pub async fn capture_display_p3_rgba(self: &Rc<Self>) -> Result<CapturedRgba, CaptureFailure> {
         let raster = self.capture_rgba16f(DynamicRange::Standard).await?;
@@ -904,10 +903,10 @@ impl CaptureDrive {
     /// # Errors
     ///
     /// Same failure modes as [`Self::capture_rgba`].
-    #[cfg(all(preview_entry, target_os = "macos"))]
+    #[cfg(macos_drive_capture)]
     #[expect(
         clippy::future_not_send,
-        reason = "the terminal capture awaits main-thread signals shared through `Rc`"
+        reason = "a readback awaits main-thread signals shared through `Rc`"
     )]
     pub async fn capture_hdr(self: &Rc<Self>) -> Result<HdrRaster, CaptureFailure> {
         self.capture_rgba16f(DynamicRange::High).await
@@ -916,7 +915,7 @@ impl CaptureDrive {
 
 #[cfg(any(
     waterui_feature = "capture",
-    all(preview_entry, target_os = "macos"),
+    macos_drive_capture,
     feature = "native-test"
 ))]
 impl Drop for CaptureDrive {
@@ -928,12 +927,39 @@ impl Drop for CaptureDrive {
     }
 }
 
+/// One readback's hold on its drive's redraw hook; dropping it returns
+/// surface redraws, and pump passes without render-server compositing, to
+/// the drive.
+#[cfg(any(
+    waterui_feature = "capture",
+    macos_drive_capture,
+    feature = "native-test"
+))]
+struct Readback<'a> {
+    drive: &'a CaptureDrive,
+    /// The signal surface redraws fire while the readback runs.
+    redraw: Rc<RefCell<Signal>>,
+}
+
+#[cfg(any(
+    waterui_feature = "capture",
+    macos_drive_capture,
+    feature = "native-test"
+))]
+impl Drop for Readback<'_> {
+    fn drop(&mut self) {
+        self.drive.readback.borrow_mut().take();
+        #[cfg(render_server_capture)]
+        self.drive.capture.set_use_render_server(false);
+    }
+}
+
 /// A pump pass's render destination: `RenderTarget` usage in private
 /// storage — the pass exists to record scenes and settle registrations,
 /// so its pixels are never sampled or read back.
 #[cfg(any(
     waterui_feature = "capture",
-    all(preview_entry, target_os = "macos"),
+    macos_drive_capture,
     feature = "native-test"
 ))]
 fn scratch_target(

@@ -2,49 +2,44 @@
 //! against an in-process `CAWindowServer` (`SimFramebuffer`) and `FBSWorkspace`
 //! scene host.
 
+use std::cell::Cell;
 use std::ffi::{CStr, c_char, c_void};
-use std::path::Path;
 use std::process;
 use std::ptr;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use cocoa_ui::bitmap::{ExtendedColorSpace, HdrRaster};
-use cocoa_ui::core_animation::flush_transaction;
-use cocoa_ui::dynamic_range::{DynamicRange, apply_to_view};
 use cocoa_ui::objc2::Message as _;
 use cocoa_ui::objc2::rc::Retained;
+use cocoa_ui::objc2_core_foundation::{CFRunLoop, kCFRunLoopDefaultMode};
 use cocoa_ui::objc2_ui_kit::UIWindow;
 use cocoa_ui::uikit::{HostView, ViewController, current_scheme, window_root};
-use cocoa_ui::view::{display_immediately, layout_immediately};
 use cocoa_ui::{ColorScheme, MainThreadMarker};
-use executor_core::spawn_local;
 use half::f16;
 use waterui_backend_core::Environment;
 #[cfg(feature = "inspector")]
 use waterui_backend_core::inspector::{InspectorRuntime, install as install_inspector};
-use waterui_backend_core::task::{sleep, yield_now};
+use waterui_backend_core::offscreen::HdrFrame;
+use waterui_backend_core::task::sleep;
 use waterui_capture::ContentLedger;
 use waterui_capture::view_renderer::RenderResult;
-use waterui_preview_protocol::run::{
-    Alpha, PreviewColorScheme, PreviewRunConfig, PreviewRunMode, RawFrameStreamWriter,
-    ScenarioEvent, ScenarioEventKind, VideoCaptureConfig, plan_scenario_timeline, write_hdr_png,
-    write_png,
-};
+use waterui_core::layout::Size;
+use waterui_preview_protocol::run::{PreviewColorScheme, PreviewRunConfig, PreviewRunMode};
 use waterui_resources::ResourceContext;
 use waterui_text::install_system_font_collection;
 
-use crate::content::await_content;
 use crate::contract::KeepAlive;
 use crate::dispatch::install as install_dispatch;
 use crate::embedding::mount_content;
-use crate::first_paint::{FirstPaint, mark as mark_first_paint};
 use crate::fonts::FontRegistrations;
 #[cfg(feature = "gpu_surface")]
 use crate::gpu_runtime::prepare as prepare_gpu;
 use crate::locale::install as install_locale;
+use crate::offscreen_session::{self, AppleOffscreenSession, SessionHost, run_loop};
 use crate::preview::{
-    ComposeFn, PreviewError, RunTask, ViewFn, write_scenario_hdr_sample, write_scenario_sdr_sample,
+    ComposeFn, PreviewError, PreviewHost, RunTask, ScenarioRun, ViewFn, render_scenario,
+    write_image,
 };
 use crate::reduce_motion::install as install_reduce_motion;
 use crate::resources::install_application;
@@ -203,7 +198,6 @@ extern "C" fn on_scene_ready(window_ptr: *mut c_void, user_data: *mut c_void) {
     env.insert(payload.resources);
     install_application(&mut env, &mut fonts);
     install_dispatch(&mut env);
-    env.insert(FirstPaint::default());
 
     let initial_scheme = payload.color_scheme.unwrap_or_else(current_scheme);
     let installed_theme = Rc::new(theme::install(&mut env, initial_scheme));
@@ -225,7 +219,8 @@ extern "C" fn on_scene_ready(window_ptr: *mut c_void, user_data: *mut c_void) {
     let load_started = payload.load_started;
 
     let launch = move || {
-        // SAFETY: `env_ptr` stays allocated until the spawned task finishes and exits the process.
+        // SAFETY: `env_ptr` stays allocated until `launch` reclaims it here,
+        // once.
         let base_env = unsafe { Box::from_raw(env_ptr) };
         let env = compose(*base_env);
         tracing::info!(
@@ -233,19 +228,20 @@ extern "C" fn on_scene_ready(window_ptr: *mut c_void, user_data: *mut c_void) {
             elapsed_ms = load_started.elapsed().as_millis(),
             "Apple iOS Simulator preview phase"
         );
-        spawn_local(async move {
-            let result = execute_sim_task(
+        perform_on_run_loop(move || {
+            let result = execute(
                 &env,
                 mtm,
                 window,
-                installed_theme,
+                &installed_theme,
                 view,
-                color_scheme,
-                content_deadline,
-                hdr,
-                task,
-            )
-            .await;
+                SceneRun {
+                    color_scheme,
+                    content_deadline,
+                    hdr,
+                    task,
+                },
+            );
             drop(keepers);
             match result {
                 Ok(()) => process::exit(0),
@@ -254,8 +250,7 @@ extern "C" fn on_scene_ready(window_ptr: *mut c_void, user_data: *mut c_void) {
                     process::exit(1);
                 }
             }
-        })
-        .detach();
+        });
     };
 
     #[cfg(feature = "gpu_surface")]
@@ -267,227 +262,231 @@ extern "C" fn on_scene_ready(window_ptr: *mut c_void, user_data: *mut c_void) {
     launch();
 }
 
-#[expect(
-    clippy::future_not_send,
-    reason = "UIKit views and windows are main-thread bound"
-)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal preview coordinator bundling scene launch state"
-)]
-async fn execute_sim_task(
-    env: &Environment,
-    mtm: MainThreadMarker,
-    window: Retained<UIWindow>,
-    installed_theme: Rc<theme::ThemeSignals>,
-    view: ViewFn,
+/// Runs `work` from the main run loop's own block queue rather than from a
+/// main-queue callout: the session `work` drives turns the run loop itself,
+/// and a turn nested inside a main-queue block runs no other main-queue
+/// block, so the capture and executor work it waits on would never run.
+fn perform_on_run_loop(work: impl FnOnce() + 'static) {
+    let work = Cell::new(Some(work));
+    let block = block2::RcBlock::new(move || {
+        if let Some(work) = work.take() {
+            work();
+        }
+    });
+    let run_loop =
+        CFRunLoop::main().expect("the preview runs on the main thread, which has a run loop");
+    // SAFETY: `kCFRunLoopDefaultMode` is a CoreFoundation constant.
+    let mode = unsafe { kCFRunLoopDefaultMode }.expect("CoreFoundation exports the default mode");
+    // SAFETY: the block runs on the main run loop's thread, which created it.
+    unsafe { run_loop.perform_block(Some(mode.as_ref()), Some(&block)) };
+    run_loop.wake_up();
+}
+
+/// What a scene run captures, decided before the scene connected.
+struct SceneRun {
     color_scheme: Option<ColorScheme>,
     content_deadline: Duration,
     hdr: bool,
     task: RunTask,
-) -> Result<(), PreviewError> {
-    let ledger = ContentLedger::new();
-    let content_env = env.extending(ledger.clone());
-    let dynamic_range = if hdr {
-        DynamicRange::High
-    } else {
-        DynamicRange::Standard
-    };
+}
 
+/// Mounts the preview in the scene's `window` and runs its task on the
+/// `UIKit` session.
+fn execute(
+    env: &Environment,
+    mtm: MainThreadMarker,
+    window: Retained<UIWindow>,
+    installed_theme: &Rc<theme::ThemeSignals>,
+    view: ViewFn,
+    run: SceneRun,
+) -> Result<(), PreviewError> {
     let controller = ViewController::new(mtm, window_root(mtm));
     window.setRootViewController(Some(&**controller));
     let root = controller.host_view().retain();
-    apply_to_view(dynamic_range, &root);
     window.makeKeyAndVisible();
 
-    let resolved_scheme = color_scheme.unwrap_or_else(|| controller.color_scheme());
-    theme::refresh(&installed_theme, resolved_scheme);
-    let _appearance = color_scheme.is_none().then(|| {
+    let resolved_scheme = run
+        .color_scheme
+        .unwrap_or_else(|| controller.color_scheme());
+    theme::refresh(installed_theme, resolved_scheme);
+    let _appearance = run.color_scheme.is_none().then(|| {
         controller.observe_color_scheme({
-            let installed_theme = Rc::clone(&installed_theme);
+            let installed_theme = Rc::clone(installed_theme);
             move |scheme| theme::refresh(&installed_theme, scheme)
         })
     });
 
-    let mut mount_keepalive = KeepAlive::default();
-    let _mounted = mount_content(&root, view(), &content_env, &mut mount_keepalive, mtm);
-    mark_first_paint(&root, &content_env);
-    window.layoutIfNeeded();
-    flush_view(&root);
-
-    await_content(&ledger, &root, content_deadline).await?;
-    window.layoutIfNeeded();
-    flush_view(&root);
-
-    // Wait for the scene's CALayerHost contexts to attach and Core Animation to
-    // present a fresh frame containing the settled view tree.
-    wait_for_hosted_layers(content_deadline).await?;
-    let seq_before = frame_count();
-    // SAFETY: called on the main thread after CAWindowServer initialized.
-    unsafe { waterui_ios_sim_request_present() };
-    wait_for_frames(seq_before.saturating_add(1), content_deadline).await?;
-
-    match task {
-        RunTask::Image { output } => {
-            let render_started = Instant::now();
-            let frame = read_latest_frame()?;
-            tracing::info!(
-                phase = "render",
-                elapsed_ms = render_started.elapsed().as_millis(),
-                width = frame.width,
-                height = frame.height,
-                colorspace = frame.colorspace.as_str(),
-                "Apple iOS Simulator preview phase"
-            );
-            let encode_started = Instant::now();
-            write_single_frame(&output, frame, hdr)?;
-            tracing::info!(
-                phase = "encode",
-                elapsed_ms = encode_started.elapsed().as_millis(),
-                "Apple iOS Simulator preview phase"
-            );
-        }
+    let render_started = Instant::now();
+    let mut session = SimSceneHost::mount(
+        env,
+        mtm,
+        window,
+        controller,
+        root,
+        view,
+        run.content_deadline,
+        run.hdr,
+    );
+    session.await_content(run.content_deadline)?;
+    match run.task {
+        RunTask::Image { output } => write_image(&mut session, run.hdr, &output, render_started),
         RunTask::Scenario {
             output_dir,
             captures_ms,
             events,
             video,
-        } => {
-            run_scenario_loop(
-                &ledger,
-                &root,
-                content_deadline,
-                hdr,
-                output_dir.as_deref(),
-                &captures_ms,
-                &events,
-                video.as_ref(),
-            )
-            .await?;
-        }
+        } => render_scenario(
+            &mut session,
+            &ScenarioRun {
+                content_deadline: run.content_deadline,
+                hdr: run.hdr,
+                output_dir: output_dir.as_deref(),
+                captures_ms: &captures_ms,
+                events: &events,
+                video: video.as_ref(),
+            },
+        ),
     }
-
-    Ok(())
 }
 
-#[expect(
-    clippy::future_not_send,
-    reason = "UIKit views are main-thread bound across scenario sleeps"
-)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper executing the planned scenario timeline"
-)]
-async fn run_scenario_loop(
-    ledger: &ContentLedger,
-    root: &HostView,
+/// The scene's key window, read back from `SimFramebuffer`: the frame the
+/// simulator itself composites, which the simulator's HID touches reach.
+pub struct SimSceneHost {
+    /// Declared first because Rust drops fields in declaration order: the
+    /// mounted subtree detaches while its root, the controller and the
+    /// window are still retained, as `Mount` does.
+    _mounted: Rc<crate::contract::Mounted>,
+    _keepalive: KeepAlive,
+    root: Retained<HostView>,
+    _controller: Retained<ViewController>,
+    window: Retained<UIWindow>,
     content_deadline: Duration,
-    hdr: bool,
-    output_dir: Option<&Path>,
-    captures_ms: &[u64],
-    events: &[ScenarioEvent],
-    video: Option<&VideoCaptureConfig>,
-) -> Result<(), PreviewError> {
-    let samples = plan_scenario_timeline(captures_ms, video, events)?;
-    let mut video_writer = match video {
-        Some(video) if hdr => Some(RawFrameStreamWriter::create_hdr(
-            video.output(),
-            video.fps(),
-        )?),
-        Some(video) => Some(RawFrameStreamWriter::create(video.output(), video.fps())?),
-        None => None,
+}
+
+impl core::fmt::Debug for SimSceneHost {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SimSceneHost").finish_non_exhaustive()
+    }
+}
+
+impl SimSceneHost {
+    /// Mounts `view` in `controller`'s host view `root`, the root of the
+    /// scene's `window`, and returns the session driving it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the scene's window, controller and root arrive separately from its connection"
+    )]
+    fn mount(
+        env: &Environment,
+        mtm: MainThreadMarker,
+        window: Retained<UIWindow>,
+        controller: Retained<ViewController>,
+        root: Retained<HostView>,
+        view: ViewFn,
+        content_deadline: Duration,
+        hdr: bool,
+    ) -> AppleOffscreenSession<Self> {
+        let ledger = ContentLedger::new();
+        let content_env = env.extending(ledger.clone());
+        let mut keepalive = KeepAlive::default();
+        let mounted = mount_content(&root, view(), &content_env, &mut keepalive, mtm);
+        let bounds = window.bounds();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the scene's logical size fits f32"
+        )]
+        let size = Size::new(bounds.size.width as f32, bounds.size.height as f32);
+        let timeline = offscreen_session::prepare(&window, &root, &content_env, size, hdr, mtm);
+        window.layoutIfNeeded();
+        let host = Self {
+            _mounted: mounted,
+            _keepalive: keepalive,
+            root,
+            _controller: controller,
+            window,
+            content_deadline,
+        };
+        AppleOffscreenSession::new(host, ledger, timeline, size, hdr)
+    }
+
+    /// Has the simulator composite a fresh frame of the settled tree.
+    fn present(&self) -> Result<(), PreviewError> {
+        // The scene's `CALayerHost` contexts attach once; every capture
+        // after the first finds them attached.
+        run_loop::block_on(wait_for_hosted_layers(self.content_deadline))?;
+        let seq_before = frame_count();
+        // SAFETY: called on the main thread after CAWindowServer initialized.
+        unsafe { waterui_ios_sim_request_present() };
+        run_loop::block_on(wait_for_frames(
+            seq_before.saturating_add(1),
+            self.content_deadline,
+        ))
+    }
+}
+
+impl SessionHost for SimSceneHost {
+    type Failure = PreviewError;
+
+    fn window(&self) -> &UIWindow {
+        &self.window
+    }
+
+    fn root(&self) -> &cocoa_ui::PlatformView {
+        &self.root
+    }
+
+    fn capture_sdr(&self) -> Result<RenderResult, PreviewError> {
+        self.present()?;
+        read_latest_frame()?.into_sdr_render_result()
+    }
+
+    fn capture_hdr(&self) -> Result<HdrFrame, PreviewError> {
+        self.present()?;
+        let raster = read_latest_frame()?.into_hdr_raster()?;
+        // The framebuffer holds the composited extended-range values as
+        // read: no headroom bounds the frame.
+        Ok(HdrFrame::new(
+            raster.width,
+            raster.height,
+            raster.pixels,
+            f32::INFINITY,
+        ))
+    }
+}
+
+impl PreviewHost for SimSceneHost {
+    fn preview_sdr(&self) -> Result<RenderResult, PreviewError> {
+        self.capture_sdr()
+    }
+}
+
+/// The phase of a touch the simulator's HID path injects.
+#[derive(Debug, Clone, Copy)]
+pub enum TouchPhase {
+    Began,
+    Moved,
+    Ended,
+    Cancelled,
+}
+
+/// Injects a touch at screen point `(x, y)` through the simulator's HID
+/// path, the route a real finger takes.
+pub fn inject_touch(phase: TouchPhase, x: f32, y: f32) {
+    let phase = match phase {
+        TouchPhase::Began => TOUCH_BEGAN,
+        TouchPhase::Moved => TOUCH_MOVED,
+        TouchPhase::Ended => TOUCH_ENDED,
+        TouchPhase::Cancelled => TOUCH_CANCELLED,
     };
-
-    let mut event_index = 0usize;
-    let started_at = Instant::now();
-
-    for sample in samples {
-        while event_index < events.len() {
-            let event = events[event_index];
-            let event_offset = Duration::from_millis(event.at_ms());
-            if event_offset > sample.offset() {
-                break;
-            }
-            if let Some(wait) = event_offset.checked_sub(started_at.elapsed())
-                && !wait.is_zero()
-            {
-                sleep(wait).await;
-            }
-            dispatch_hid_event(event);
-            flush_transaction();
-            yield_now().await;
-            event_index += 1;
-        }
-
-        if let Some(wait) = sample.offset().checked_sub(started_at.elapsed())
-            && !wait.is_zero()
-        {
-            sleep(wait).await;
-        }
-        await_content(ledger, root, content_deadline).await?;
-        let frame = read_latest_frame()?;
-        if hdr {
-            let raster = frame.into_hdr_raster()?;
-            write_scenario_hdr_sample(
-                raster,
-                sample.png_capture_ms(),
-                sample.record_video(),
-                sample.offset(),
-                output_dir,
-                video_writer.as_mut(),
-            )?;
-        } else {
-            let result = frame.into_sdr_render_result()?;
-            write_scenario_sdr_sample(
-                result,
-                sample.png_capture_ms(),
-                sample.record_video(),
-                sample.offset(),
-                output_dir,
-                video_writer.as_mut(),
-            )?;
-        }
-    }
-
-    if let Some(writer) = video_writer {
-        let _ = writer.finish()?;
-    }
-    Ok(())
+    // SAFETY: called on the main thread after UIApplicationMain started.
+    unsafe { waterui_ios_sim_dispatch_touch(phase, x, y) };
 }
 
-fn dispatch_hid_event(event: ScenarioEvent) {
-    match event.kind() {
-        ScenarioEventKind::PointerDown => {
-            // SAFETY: called on the main thread after UIApplicationMain started.
-            unsafe { waterui_ios_sim_dispatch_touch(TOUCH_BEGAN, event.x(), event.y()) };
-        }
-        ScenarioEventKind::PointerMove => {
-            // SAFETY: called on the main thread after UIApplicationMain started.
-            unsafe { waterui_ios_sim_dispatch_touch(TOUCH_MOVED, event.x(), event.y()) };
-        }
-        ScenarioEventKind::PointerUp => {
-            // SAFETY: called on the main thread after UIApplicationMain started.
-            unsafe { waterui_ios_sim_dispatch_touch(TOUCH_ENDED, event.x(), event.y()) };
-        }
-        ScenarioEventKind::PointerCancel => {
-            // SAFETY: called on the main thread after UIApplicationMain started.
-            unsafe { waterui_ios_sim_dispatch_touch(TOUCH_CANCELLED, event.x(), event.y()) };
-        }
-        ScenarioEventKind::Scroll => {
-            let scale = if event.is_line_delta() { 20.0 } else { 1.0 };
-            let dx = event.dx() * scale;
-            let dy = event.dy() * scale;
-            // SAFETY: called on the main thread after UIApplicationMain started.
-            unsafe { waterui_ios_sim_dispatch_scroll(event.x(), event.y(), dx, dy) };
-        }
-        _ => {}
-    }
-}
-
-fn flush_view(root: &HostView) {
-    layout_immediately(root);
-    display_immediately(root);
-    flush_transaction();
+/// Injects a scroll of `(dx, dy)` points at screen point `(x, y)` through
+/// the simulator's HID path.
+pub fn inject_scroll(x: f32, y: f32, dx: f32, dy: f32) {
+    // SAFETY: called on the main thread after UIApplicationMain started.
+    unsafe { waterui_ios_sim_dispatch_scroll(x, y, dx, dy) };
 }
 
 fn frame_count() -> u64 {
@@ -611,28 +610,6 @@ fn read_latest_frame() -> Result<CapturedSimFrame, PreviewError> {
         bytes_per_element: bpe,
         colorspace,
     })
-}
-
-fn write_single_frame(
-    output: &Path,
-    frame: CapturedSimFrame,
-    hdr: bool,
-) -> Result<(), PreviewError> {
-    if hdr {
-        let raster = frame.into_hdr_raster()?;
-        write_hdr_png(
-            output,
-            raster.width,
-            raster.height,
-            raster.pixels,
-            Alpha::Premultiplied,
-        )?;
-    } else {
-        let result = frame.into_sdr_render_result()?;
-        let (rgba, width, height) = result.into_parts();
-        write_png(output, width, height, rgba, Alpha::Premultiplied)?;
-    }
-    Ok(())
 }
 
 impl CapturedSimFrame {
