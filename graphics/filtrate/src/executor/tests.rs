@@ -2182,11 +2182,12 @@ const F16_SEPARABLE: f64 = 2.0;
 
 /// Steps for a separable bilinear-paired Gaussian pass in the working space:
 /// two `Rgba16Float` writes plus hardware 8-bit sub-texel bilinear phase
-/// quantization (`<= 1/512` of each adjacent-tap difference per paired sample).
-const F16_SEPARABLE_BILINEAR: f64 = 6.0;
+/// quantization (`<= 1/256` of each adjacent-tap difference per paired sample,
+/// including D3D12 8-bit fixed-point truncation).
+const F16_SEPARABLE_BILINEAR: f64 = 10.0;
 
 /// Steps for a separable bilinear-paired Gaussian pass in encoded sRGB:
-/// `to_srgb` plus the two encoded-space bilinear passes (`1 + 6 = 7`
+/// `to_srgb` plus the two encoded-space bilinear passes (`1 + 10 = 11`
 /// encoded steps amplified by sRGB's exponent `2.4`), then `from_srgb`.
 const F16_SEPARABLE_BILINEAR_SRGB: f64 = (1.0 + F16_SEPARABLE_BILINEAR).mul_add(2.4, 1.0);
 
