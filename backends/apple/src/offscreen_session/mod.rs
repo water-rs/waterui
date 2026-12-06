@@ -9,6 +9,7 @@
 //! reads.
 
 mod accessibility;
+mod animations;
 mod input;
 mod run_loop;
 
@@ -180,6 +181,24 @@ impl AppleOffscreenSession {
     }
 }
 
+impl AppleOffscreenSession {
+    /// Whether no input, redraw, frame-clock tick or owed content is pending.
+    fn is_quiet(&self) -> bool {
+        self.input.is_empty()
+            && !self.redraw
+            && !self.timeline.has_running_clocks()
+            && self.ledger.outstanding().is_empty()
+    }
+
+    /// The Core Animation animations still running under the host.
+    fn in_flight(&self) -> animations::InFlight {
+        self.window
+            .contentView()
+            .and_then(|content| content.layer())
+            .map_or_default(|layer| animations::in_flight(&layer))
+    }
+}
+
 impl OffscreenSession for AppleOffscreenSession {
     type Profile = Duration;
 
@@ -229,14 +248,12 @@ impl OffscreenSession for AppleOffscreenSession {
     }
 
     fn is_settled(&self) -> bool {
-        self.input.is_empty()
-            && !self.redraw
-            && !self.timeline.has_running_clocks()
-            && self.ledger.outstanding().is_empty()
+        let in_flight = self.in_flight();
+        self.is_quiet() && !in_flight.finite && !in_flight.perpetual
     }
 
     fn is_settled_except_perpetual(&self) -> bool {
-        self.is_settled()
+        self.is_quiet() && !self.in_flight().finite
     }
 
     fn has_pending_semantic_update(&self) -> bool {

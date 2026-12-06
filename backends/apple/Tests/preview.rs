@@ -179,16 +179,14 @@ mod suite {
                 "checkbox_toggle",
                 Some(assert_checkbox_toggle_png),
             ),
-            #[cfg(all(
-                feature = "gpu_surface",
-                feature = "offscreen-session",
-                target_os = "macos"
-            ))]
-            png_trial(
-                "preview::offscreen_session_toggles_through_accessibility_and_captures",
-                "offscreen_session_toggle",
-                None,
-            ),
+        ];
+        #[cfg(all(
+            feature = "gpu_surface",
+            feature = "offscreen-session",
+            target_os = "macos"
+        ))]
+        all.extend(offscreen_session_trials());
+        all.extend([
             #[cfg(feature = "gpu_surface")]
             png_trial(
                 "preview::offscreen_renderer_captures_tabs_nav_checkbox",
@@ -215,13 +213,33 @@ mod suite {
                 "malformed_config",
                 "cannot parse preview run configuration",
             ),
-        ];
+        ]);
         all.extend(hdr_and_color_trials());
         #[cfg(feature = "video")]
         all.extend(video_trials());
         #[cfg(feature = "webview")]
         all.extend(webview_trials());
         all
+    }
+
+    #[cfg(all(
+        feature = "gpu_surface",
+        feature = "offscreen-session",
+        target_os = "macos"
+    ))]
+    fn offscreen_session_trials() -> Vec<Trial> {
+        vec![
+            png_trial(
+                "preview::offscreen_session_toggles_through_accessibility_and_captures",
+                "offscreen_session_toggle",
+                None,
+            ),
+            png_trial(
+                "preview::offscreen_session_samples_core_animation_at_pumped_instants",
+                "offscreen_session_rotation_end",
+                None,
+            ),
+        ]
     }
 
     #[cfg(feature = "video")]
@@ -695,12 +713,6 @@ mod suite {
             }
             #[cfg(feature = "gpu_surface")]
             "offscreen_tabs_nav_checkbox" => offscreen_tabs_nav_checkbox_run(),
-            #[cfg(all(
-                feature = "gpu_surface",
-                feature = "offscreen-session",
-                target_os = "macos"
-            ))]
-            "offscreen_session_toggle" => offscreen_session_toggle_run(),
             "hdr_edr" => hdr_edr_run(),
             #[cfg(feature = "gpu_surface")]
             "hdr_glass_gpu" => hdr_glass_gpu_run(),
@@ -732,6 +744,12 @@ mod suite {
             "malformed_config" => malformed_config_run().map_err(Into::into),
             #[cfg(feature = "video")]
             other if video_child_slug(other) => video_child(other),
+            #[cfg(all(
+                feature = "gpu_surface",
+                feature = "offscreen-session",
+                target_os = "macos"
+            ))]
+            other if offscreen_session_child_slug(other) => offscreen_session_child(other),
             other => panic!("unknown preview child trial {other}"),
         };
         match result {
@@ -1232,6 +1250,31 @@ mod suite {
     /// capture reports the failure, naming it.
     fn missing_image_view() -> impl View {
         photo(ImageAsset::new(Bundle::main(), "missing.png")).size(48.0, 48.0)
+    }
+
+    #[cfg(all(
+        feature = "gpu_surface",
+        feature = "offscreen-session",
+        target_os = "macos"
+    ))]
+    fn offscreen_session_child_slug(slug: &str) -> bool {
+        matches!(
+            slug,
+            "offscreen_session_toggle" | "offscreen_session_rotation_end"
+        )
+    }
+
+    #[cfg(all(
+        feature = "gpu_surface",
+        feature = "offscreen-session",
+        target_os = "macos"
+    ))]
+    fn offscreen_session_child(slug: &str) -> Result<(), Box<dyn StdError>> {
+        match slug {
+            "offscreen_session_toggle" => offscreen_session_toggle_run(),
+            "offscreen_session_rotation_end" => offscreen_session_rotation_run(),
+            other => panic!("unknown offscreen-session preview child trial {other}"),
+        }
     }
 
     #[cfg(feature = "video")]
@@ -2109,6 +2152,87 @@ mod suite {
             inner_white >= 15,
             "checked checkbox toggle must render a bright checkmark glyph inside the accent box, got {inner_white} white pixels"
         );
+    }
+
+    /// Rotates a tile through a one-second linear animation in an Apple
+    /// offscreen session and pumps it at fixed instants: the session's virtual
+    /// timeline, not the wall clock, decides where Core Animation is. Halfway
+    /// the animation is still in flight and the tile stands at 45 degrees;
+    /// past the end the session settles at 90. Both frames are written for
+    /// review.
+    #[cfg(all(
+        feature = "gpu_surface",
+        feature = "offscreen-session",
+        target_os = "macos"
+    ))]
+    fn offscreen_session_rotation_run() -> Result<(), Box<dyn StdError>> {
+        use cocoa_ui::appkit::{ActivationPolicy, Application};
+        use waterui::reactive::binding;
+        use waterui_apple::native_test_support::gpu_surface;
+        use waterui_apple::native_test_support::view_renderer::{
+            AppleOffscreenRenderer, GpuRuntime,
+        };
+        use waterui_apple::native_test_support::{block_on_main, install_gpu, window_environment};
+        use waterui_backend_core::offscreen::OffscreenSession;
+        use waterui_preview_protocol::run::{Alpha, write_png};
+
+        let mtm = mtm();
+        gpu_surface::initialize_process();
+        let app = Application::shared(mtm);
+        if app.activation_policy() != ActivationPolicy::Prohibited {
+            assert!(app.set_activation_policy(ActivationPolicy::Prohibited));
+        }
+        let (mut env, _theme) = window_environment(mtm);
+        let runtime = block_on_main(30.0, GpuRuntime::new())
+            .map_err(|error| format!("GPU runtime failed: {error:?}"))?;
+        install_gpu(&mut env, runtime);
+
+        let angle = binding(Angle::degrees(0.0));
+        let tile = text("旋转 回転 회전")
+            .padding()
+            .background(Color::srgb(37, 99, 235))
+            .foreground(Color::srgb(255, 255, 255))
+            .rotation(angle.with(Animation::linear(Duration::from_secs(1))));
+        let mut session = AppleOffscreenRenderer::new(mtm).mount(
+            tile.padding_with(40.0),
+            &env,
+            320,
+            200,
+            false,
+        )?;
+        let start = Instant::now();
+        session.pump_at(start, false);
+        assert!(session.is_settled(), "the tile mounts at rest");
+
+        angle.set(Angle::degrees(90.0));
+        session.pump_at(start + Duration::from_millis(16), false);
+        let halfway = session.pump_at(start + Duration::from_millis(516), true);
+        assert!(
+            !session.is_settled(),
+            "halfway through the second the rotation is still in flight"
+        );
+        let end = session.pump_at(start + Duration::from_millis(1100), true);
+        assert!(
+            session.is_settled(),
+            "past its second the rotation has ended"
+        );
+
+        for (frame, name) in [
+            (halfway.frame, "offscreen_session_rotation_halfway"),
+            (end.frame, "offscreen_session_rotation_end"),
+        ] {
+            let (rgba, width, height) = frame
+                .ok_or("a capture pump returns its frame")?
+                .into_parts();
+            write_png(
+                &output_dir().join(format!("{name}.png")),
+                width,
+                height,
+                rgba,
+                Alpha::Premultiplied,
+            )?;
+        }
+        Ok(())
     }
 
     /// Mounts a switch in an Apple offscreen session, toggles it through its
