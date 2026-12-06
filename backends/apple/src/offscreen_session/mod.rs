@@ -14,17 +14,16 @@ mod accessibility;
 #[path = "uikit_accessibility.rs"]
 mod accessibility;
 mod animations;
+mod host;
 #[cfg(target_os = "macos")]
 mod input;
 #[cfg(target_os = "ios")]
 #[path = "uikit_input.rs"]
 mod input;
-mod run_loop;
+pub(crate) mod run_loop;
 mod semantics;
 
 use alloc::collections::{BTreeMap, VecDeque};
-#[cfg(feature = "gpu_surface")]
-use alloc::rc::Rc;
 use std::time::{Duration, Instant};
 
 use accesskit::ActionRequest;
@@ -37,32 +36,27 @@ use cocoa_ui::objc2_ui_kit::UIWindow as Window;
 use objc2_quartz_core::CALayer;
 use objc2_quartz_core::CAMediaTiming as _;
 use waterui_backend_core::input::InputEvent;
-#[cfg(any(
-    all(feature = "gpu_surface", macos_drive_capture),
-    render_server_capture
-))]
-use waterui_backend_core::offscreen::HdrFrame;
 use waterui_backend_core::offscreen::{OffscreenSession, PumpOutcome};
 use waterui_backend_core::{Environment, View};
 use waterui_capture::ContentLedger;
-use waterui_capture::view_renderer::{RenderError, RenderResult};
+use waterui_capture::view_renderer::RenderError;
 use waterui_core::env::With;
 use waterui_core::layout::Size;
+
+#[cfg(not(any(
+    all(feature = "gpu_surface", macos_drive_capture),
+    render_server_capture
+)))]
+pub use host::HdrCaptureUnavailable;
+pub use host::{CaptureFailure, OffscreenHost, SessionHost};
 
 use crate::components::view_renderer::{
     AppleOffscreenRenderer, CaptureHost, apply_env_color_scheme, lay_out,
 };
-use crate::contract::NativeLeaf;
 
-/// A view mounted offscreen on `AppKit` and driven one frame at a time.
-pub struct AppleOffscreenSession {
-    leaf: NativeLeaf,
-    window: Retained<Window>,
-    #[cfg(feature = "gpu_surface")]
-    drive: Rc<crate::capture_image::CaptureDrive>,
-    #[cfg(target_os = "ios")]
-    _controllers: crate::components::view_renderer::AdoptedControllers,
-    _host: CaptureHost,
+/// A view mounted in a [`SessionHost`] and driven one frame at a time.
+pub struct AppleOffscreenSession<H: SessionHost = OffscreenHost> {
+    host: H,
     ledger: ContentLedger,
     timeline: VirtualTimeline,
     size: Size,
@@ -75,12 +69,71 @@ pub struct AppleOffscreenSession {
     elements: semantics::Elements,
 }
 
-impl core::fmt::Debug for AppleOffscreenSession {
+impl<H: SessionHost> core::fmt::Debug for AppleOffscreenSession<H> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("AppleOffscreenSession")
             .field("size", &self.size)
             .field("hdr", &self.hdr)
             .finish_non_exhaustive()
+    }
+}
+
+/// Takes over the timeline of `window`, which shows `root`, and lays `root`
+/// out at `size` under `env`'s appearance: the steps every host shares
+/// between attaching the view and the first pump.
+pub(crate) fn prepare(
+    window: &Window,
+    root: &cocoa_ui::PlatformView,
+    env: &Environment,
+    size: Size,
+    hdr: bool,
+    mtm: cocoa_ui::MainThreadMarker,
+) -> VirtualTimeline {
+    let timeline = VirtualTimeline::install(mtm, window);
+    if let Some(layer) = content_layer(window) {
+        layer.setSpeed(0.0);
+        layer.setTimeOffset(0.0);
+    }
+    apply_env_color_scheme(root, env);
+    if hdr {
+        cocoa_ui::core_animation::without_animation(|| {
+            cocoa_ui::dynamic_range::apply_to_view(
+                cocoa_ui::dynamic_range::DynamicRange::High,
+                root,
+            );
+        });
+    }
+    lay_out(root, size);
+    timeline
+}
+
+impl<H: SessionHost> AppleOffscreenSession<H> {
+    /// The session over `host`, whose view `prepare` readied and whose owed
+    /// content `ledger` tracks.
+    pub(crate) fn new(
+        host: H,
+        ledger: ContentLedger,
+        timeline: VirtualTimeline,
+        size: Size,
+        hdr: bool,
+    ) -> Self {
+        Self {
+            host,
+            ledger,
+            timeline,
+            size,
+            hdr,
+            epoch: None,
+            input: VecDeque::new(),
+            pointer: input::PointerState::new(),
+            redraw: false,
+            elements: semantics::Elements::new(),
+        }
+    }
+
+    /// The host the view is mounted in.
+    pub const fn host(&self) -> &H {
+        &self.host
     }
 }
 
@@ -118,47 +171,27 @@ impl AppleOffscreenRenderer {
             platform_view,
             cocoa_ui::Rect::new(0.0, 0.0, points.width, points.height),
         );
-        let host = CaptureHost::attach(platform_view, points, mtm)?;
+        let capture_host = CaptureHost::attach(platform_view, points, mtm)?;
         let window = cocoa_ui::view::window(platform_view)
             .expect("the capture host attaches the leaf to a window");
-        let timeline = VirtualTimeline::install(mtm, &window);
         #[cfg(target_os = "ios")]
         let controllers =
             crate::components::view_renderer::AdoptedControllers::adopt(platform_view);
-        if let Some(layer) = content_layer(&window) {
-            layer.setSpeed(0.0);
-            layer.setTimeOffset(0.0);
-        }
-        apply_env_color_scheme(platform_view, env);
-        if hdr {
-            cocoa_ui::core_animation::without_animation(|| {
-                cocoa_ui::dynamic_range::apply_to_view(
-                    cocoa_ui::dynamic_range::DynamicRange::High,
-                    platform_view,
-                );
-            });
-        }
-        lay_out(platform_view, size);
+        let timeline = prepare(&window, platform_view, env, size, hdr, mtm);
         #[cfg(feature = "gpu_surface")]
         let drive = crate::capture_image::CaptureDrive::begin(platform_view, env, mtm);
-        Ok(AppleOffscreenSession {
+        let host = OffscreenHost {
             leaf,
             window,
             #[cfg(feature = "gpu_surface")]
             drive,
             #[cfg(target_os = "ios")]
             _controllers: controllers,
-            _host: host,
-            ledger,
-            timeline,
-            size,
-            hdr,
-            epoch: None,
-            input: VecDeque::new(),
-            pointer: input::PointerState::new(),
-            redraw: false,
-            elements: semantics::Elements::new(),
-        })
+            _host: capture_host,
+        };
+        Ok(AppleOffscreenSession::new(
+            host, ledger, timeline, size, hdr,
+        ))
     }
 }
 
@@ -179,119 +212,21 @@ fn content_layer(window: &Window) -> Option<Retained<CALayer>> {
     Some(window.layer())
 }
 
-/// Why a session capture failed: the capture drive's failure with
-/// `gpu_surface`, the bitmap readback's without it.
-#[cfg(feature = "gpu_surface")]
-pub type CaptureFailure = crate::capture_image::CaptureFailure;
-/// See the `gpu_surface` alias.
-#[cfg(not(feature = "gpu_surface"))]
-pub type CaptureFailure = crate::capture::CaptureError;
-
-/// An HDR session asked of a build that has neither the macOS GPU capture
-/// drive (`gpu_surface`) nor the render-server capture an HDR readback
-/// needs.
-#[cfg(not(any(
-    all(feature = "gpu_surface", macos_drive_capture),
-    render_server_capture
-)))]
-#[derive(Debug, thiserror::Error)]
-#[error("this build of waterui-apple has no HDR capture for its offscreen session")]
-pub struct HdrCaptureUnavailable;
-
-impl AppleOffscreenSession {
-    /// Whether the mounted tree holds a GPU surface, which only the capture
-    /// drive composites.
-    #[cfg(all(feature = "gpu_surface", render_server_capture))]
-    fn has_capturable(&self) -> bool {
-        let mut has_capturable = false;
-        cocoa_ui::capture::collect_capturables(self.leaf.view(), &mut |_| has_capturable = true);
-        has_capturable
-    }
-
-    /// The frame `pump_at` returns: the same readback as
-    /// [`AppleOffscreenRenderer`]'s `render_to_rgba`.
-    fn capture_sdr(&self) -> Result<RenderResult, CaptureFailure> {
-        #[cfg(all(feature = "gpu_surface", render_server_capture))]
-        if !self.has_capturable() {
-            return run_loop::block_on(crate::capture::capture_presented(self.leaf.view()))
-                .map_err(CaptureFailure::NativeCapture);
-        }
-        #[cfg(feature = "gpu_surface")]
-        return run_loop::block_on(self.drive.capture_rgba())
-            .map(|captured| RenderResult::new(captured.pixels, captured.width, captured.height));
-        #[cfg(not(feature = "gpu_surface"))]
-        return run_loop::block_on(crate::capture::capture_presented(self.leaf.view()));
-    }
-
-    /// The current frame in Display P3, what `water preview` encodes.
-    ///
-    /// # Errors
-    /// [`CaptureFailure`] when the frame cannot be read back.
-    #[cfg(all(feature = "preview", target_os = "macos"))]
-    pub(crate) fn capture_display_p3(&self) -> Result<RenderResult, CaptureFailure> {
-        #[cfg(all(feature = "gpu_surface", render_server_capture))]
-        if !self.has_capturable() {
-            return run_loop::block_on(crate::capture::capture_presented(self.leaf.view()))
-                .map_err(CaptureFailure::NativeCapture);
-        }
-        #[cfg(feature = "gpu_surface")]
-        return run_loop::block_on(self.drive.capture_display_p3_rgba())
-            .map(|captured| RenderResult::new(captured.pixels, captured.width, captured.height));
-        #[cfg(not(feature = "gpu_surface"))]
-        return run_loop::block_on(crate::capture::capture_presented(self.leaf.view()));
-    }
-
-    #[cfg(any(
-        all(feature = "gpu_surface", macos_drive_capture),
-        render_server_capture
-    ))]
-    fn capture_hdr(&self) -> Result<HdrFrame, CaptureFailure> {
-        #[cfg(all(feature = "gpu_surface", macos_drive_capture, render_server_capture))]
-        let raster = if self.has_capturable() {
-            run_loop::block_on(self.drive.capture_hdr())?
-        } else {
-            run_loop::block_on(crate::capture::capture_presented_hdr(self.leaf.view()))
-                .map_err(CaptureFailure::NativeCapture)?
-        };
-        #[cfg(all(
-            feature = "gpu_surface",
-            macos_drive_capture,
-            not(render_server_capture)
-        ))]
-        let raster = run_loop::block_on(self.drive.capture_hdr())?;
-        #[cfg(all(
-            feature = "gpu_surface",
-            not(macos_drive_capture),
-            render_server_capture
-        ))]
-        let raster = run_loop::block_on(crate::capture::capture_presented_hdr(self.leaf.view()))
-            .map_err(CaptureFailure::NativeCapture)?;
-        #[cfg(all(not(feature = "gpu_surface"), render_server_capture))]
-        let raster = run_loop::block_on(crate::capture::capture_presented_hdr(self.leaf.view()))?;
-        // The capture reads the composited layers back unclamped: no
-        // display tone-maps them, so no headroom bounds the frame.
-        Ok(HdrFrame::new(
-            raster.width,
-            raster.height,
-            raster.pixels,
-            f32::INFINITY,
-        ))
-    }
-
+impl<H: SessionHost> AppleOffscreenSession<H> {
     /// Waits up to `deadline` for the content the mounted views owe — a
     /// decoded photo, a loaded font — without advancing the timeline.
     ///
     /// # Errors
     /// [`ContentError`] naming the views still owing content at the
     /// deadline, or the load that failed.
-    #[cfg(all(feature = "preview", target_os = "macos"))]
+    #[cfg(feature = "preview")]
     pub(crate) fn await_content(
         &self,
         deadline: Duration,
     ) -> Result<(), waterui_capture::content_ledger::ContentError> {
         run_loop::block_on(crate::content::await_content(
             &self.ledger,
-            self.leaf.view(),
+            self.host.root(),
             deadline,
         ))
     }
@@ -300,24 +235,25 @@ impl AppleOffscreenSession {
     /// panicking on it.
     ///
     /// # Errors
-    /// [`CaptureFailure`] when `capture` asks for a frame the capture could
-    /// not read back.
+    /// The host's failure when `capture` asks for a frame it could not read
+    /// back.
     pub(crate) fn pump(
         &mut self,
         at: Instant,
         capture: bool,
-    ) -> Result<PumpOutcome<Duration>, CaptureFailure> {
+    ) -> Result<PumpOutcome<Duration>, H::Failure> {
         let started = Instant::now();
         let (epoch, media_base) = *self
             .epoch
             .get_or_insert_with(|| (at, objc2_quartz_core::CACurrentMediaTime()));
         let offset = at.saturating_duration_since(epoch).as_secs_f64();
-        let view = self.leaf.view();
+        let window = self.host.window();
+        let view = self.host.root();
         let had_input = !self.input.is_empty();
         for event in core::mem::take(&mut self.input) {
-            input::deliver(&self.window, view, &mut self.pointer, event, offset);
+            input::deliver(window, view, &mut self.pointer, event, offset);
         }
-        if let Some(layer) = content_layer(&self.window) {
+        if let Some(layer) = content_layer(window) {
             layer.setTimeOffset(offset);
         }
         self.timeline.tick(media_base + offset);
@@ -328,24 +264,15 @@ impl AppleOffscreenSession {
             #[cfg(target_os = "ios")]
             view.setNeedsDisplay();
         }
-        cocoa_ui::view::layout_immediately(self.leaf.view());
-        cocoa_ui::view::display_immediately(self.leaf.view());
+        cocoa_ui::view::layout_immediately(view);
+        cocoa_ui::view::display_immediately(view);
         cocoa_ui::core_animation::flush_transaction();
         let (frame, hdr_frame) = match (capture, self.hdr) {
             (false, _) => (None, None),
-            (true, false) => (Some(self.capture_sdr()?), None),
-            #[cfg(any(
-                all(feature = "gpu_surface", macos_drive_capture),
-                render_server_capture
-            ))]
-            (true, true) => (None, Some(self.capture_hdr()?)),
-            #[cfg(not(any(
-                all(feature = "gpu_surface", macos_drive_capture),
-                render_server_capture
-            )))]
-            (true, true) => unreachable!("`mount` refuses an HDR session without an HDR capture"),
+            (true, false) => (Some(self.host.capture_sdr()?), None),
+            (true, true) => (None, Some(self.host.capture_hdr()?)),
         };
-        let snapshot = accessibility::snapshot(&self.window, view);
+        let snapshot = accessibility::snapshot(window, view);
         self.elements = snapshot.elements;
         Ok(PumpOutcome {
             rebuilt: had_input,
@@ -360,7 +287,7 @@ impl AppleOffscreenSession {
     }
 }
 
-impl AppleOffscreenSession {
+impl<H: SessionHost> AppleOffscreenSession<H> {
     /// Whether no input, redraw, frame-clock tick or owed content is pending.
     fn is_quiet(&self) -> bool {
         self.input.is_empty()
@@ -371,11 +298,11 @@ impl AppleOffscreenSession {
 
     /// The Core Animation animations still running under the host.
     fn in_flight(&self) -> animations::InFlight {
-        content_layer(&self.window).map_or_default(|layer| animations::in_flight(&layer))
+        content_layer(self.host.window()).map_or_default(|layer| animations::in_flight(&layer))
     }
 }
 
-impl OffscreenSession for AppleOffscreenSession {
+impl<H: SessionHost> OffscreenSession for AppleOffscreenSession<H> {
     type Profile = Duration;
 
     fn pump_at(&mut self, at: Instant, capture: bool) -> PumpOutcome<Duration> {
@@ -410,7 +337,7 @@ impl OffscreenSession for AppleOffscreenSession {
     }
 
     fn clear_ui_focus(&mut self) -> bool {
-        input::clear_focus(&self.window)
+        input::clear_focus(self.host.window())
     }
 
     fn wait_for_local_work(&self, timeout: Duration) -> bool {

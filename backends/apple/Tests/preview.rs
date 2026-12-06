@@ -239,6 +239,11 @@ mod suite {
                 "offscreen_session_rotation_end",
                 None,
             ),
+            png_trial(
+                "preview::offscreen_session_samples_a_perpetual_canvas_animation_at_pumped_instants",
+                "offscreen_session_morph_late",
+                None,
+            ),
         ]
     }
 
@@ -1260,7 +1265,9 @@ mod suite {
     fn offscreen_session_child_slug(slug: &str) -> bool {
         matches!(
             slug,
-            "offscreen_session_toggle" | "offscreen_session_rotation_end"
+            "offscreen_session_toggle"
+                | "offscreen_session_rotation_end"
+                | "offscreen_session_morph_late"
         )
     }
 
@@ -1273,6 +1280,7 @@ mod suite {
         match slug {
             "offscreen_session_toggle" => offscreen_session_toggle_run(),
             "offscreen_session_rotation_end" => offscreen_session_rotation_run(),
+            "offscreen_session_morph_late" => offscreen_session_morph_run(),
             other => panic!("unknown offscreen-session preview child trial {other}"),
         }
     }
@@ -2219,6 +2227,76 @@ mod suite {
         for (frame, name) in [
             (halfway.frame, "offscreen_session_rotation_halfway"),
             (end.frame, "offscreen_session_rotation_end"),
+        ] {
+            let (rgba, width, height) = frame
+                .ok_or("a capture pump returns its frame")?
+                .into_parts();
+            write_png(
+                &output_dir().join(format!("{name}.png")),
+                width,
+                height,
+                rgba,
+                Alpha::Premultiplied,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Mounts a shape morph that repeats forever, which the canvas renders
+    /// itself, and samples it at instants a quarter and three quarters into
+    /// its cycle: every pump returns, and each frame shows the morph at the
+    /// instant pumped.
+    #[cfg(all(
+        feature = "gpu_surface",
+        feature = "offscreen-session",
+        target_os = "macos"
+    ))]
+    fn offscreen_session_morph_run() -> Result<(), Box<dyn StdError>> {
+        use cocoa_ui::appkit::{ActivationPolicy, Application};
+        use waterui::animation::Repeat;
+        use waterui::shape::{Circle, CornerRadius, RoundedRectangle, ShapeExt};
+        use waterui_apple::native_test_support::gpu_surface;
+        use waterui_apple::native_test_support::view_renderer::{
+            AppleOffscreenRenderer, GpuRuntime,
+        };
+        use waterui_apple::native_test_support::{block_on_main, install_gpu, window_environment};
+        use waterui_backend_core::offscreen::OffscreenSession;
+        use waterui_preview_protocol::run::{Alpha, write_png};
+
+        let mtm = mtm();
+        gpu_surface::initialize_process();
+        let app = Application::shared(mtm);
+        if app.activation_policy() != ActivationPolicy::Prohibited {
+            assert!(app.set_activation_policy(ActivationPolicy::Prohibited));
+        }
+        let (mut env, _theme) = window_environment(mtm);
+        let runtime = block_on_main(30.0, GpuRuntime::new())
+            .map_err(|error| format!("GPU runtime failed: {error:?}"))?;
+        install_gpu(&mut env, runtime);
+
+        let morph = Circle
+            .morph_to(
+                RoundedRectangle::new(CornerRadius::fraction(0.22)),
+                Color::srgb_hex("#3B82F6"),
+            )
+            .animation(
+                Animation::linear(Duration::from_secs(1))
+                    .repeat(Repeat::Forever { autoreverse: true }),
+            )
+            .size(120.0, 120.0);
+        let mut session = AppleOffscreenRenderer::new(mtm).mount(
+            morph.padding_with(40.0),
+            &env,
+            waterui::layout::Size::new(200.0, 200.0),
+            false,
+        )?;
+        let start = Instant::now();
+        session.pump_at(start, false);
+        let early = session.pump_at(start + Duration::from_millis(250), true);
+        let late = session.pump_at(start + Duration::from_millis(750), true);
+        for (frame, name) in [
+            (early.frame, "offscreen_session_morph_early"),
+            (late.frame, "offscreen_session_morph_late"),
         ] {
             let (rgba, width, height) = frame
                 .ok_or("a capture pump returns its frame")?

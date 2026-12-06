@@ -12,6 +12,7 @@
 use core::cell::{Cell, OnceCell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::time::Duration;
 
 use cocoa_ui::core_animation::without_animation;
 use cocoa_ui::display_link::FrameClock;
@@ -90,6 +91,10 @@ pub struct Host {
     /// Shows finished mesh paints, from the GPU's completion thread.
     wake: Wake,
     clock: FrameClock,
+    /// One `(CACurrentMediaTime, Instant)` correspondence, sampled back to
+    /// back when the host was built: the axis a virtual timeline's media
+    /// time maps onto.
+    anchor: (f64, Instant),
     /// The intrinsic size layout was last told about.
     published: Cell<Option<waterui_core::layout::Size>>,
     /// Deferred child accessibility sync requested while `scene` was borrowed
@@ -224,7 +229,7 @@ impl Host {
             });
         }
         self.layout.set(&LayoutSize::change(logical, None));
-        let now = Instant::now();
+        let now = self.frame_instant();
         let scene_frame = SceneFrame::new(width, height, scale_f32, now);
         let installed = self.content.borrow().is_some();
         let update = if installed {
@@ -268,6 +273,26 @@ impl Host {
             animating
         };
         self.drive(next.wants_frame() || animating || self.sample.get());
+    }
+
+    /// The instant this frame represents: the virtual timeline's current
+    /// instant when one drives the window, so a pass between two ticks
+    /// samples the last tick's instant again and settles; the wall clock's
+    /// otherwise.
+    fn frame_instant(&self) -> Instant {
+        let Some(media_time) = cocoa_ui::display_link::timeline_media_time(&self.view) else {
+            return Instant::now();
+        };
+        let (anchor_media, anchor_instant) = self.anchor;
+        let delta = media_time - anchor_media;
+        let offset = Duration::from_secs_f64(delta.abs());
+        if delta >= 0.0 {
+            anchor_instant + offset
+        } else {
+            anchor_instant
+                .checked_sub(offset)
+                .expect("a timeline instant follows the process start")
+        }
     }
 
     /// Records the content afresh; the frames it asks for next.
@@ -428,6 +453,7 @@ pub fn mount(view: CanvasView, ctx: &crate::contract::RenderContext<'_>) -> Nati
                     });
                 })
             },
+            anchor: (objc2_quartz_core::CACurrentMediaTime(), Instant::now()),
             clock: FrameClock::new(mtm, move || {
                 if let Some(host) = tick.upgrade() {
                     host.frame();

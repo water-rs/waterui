@@ -110,9 +110,11 @@ struct Subscription {
 }
 
 /// The clocks a [`VirtualTimeline`] drives.
-#[derive(Default)]
 struct TimelineClocks {
     subscriptions: RefCell<Vec<Weak<Subscription>>>,
+    /// The timeline's current instant in `CACurrentMediaTime` seconds: its
+    /// install, then its latest tick's target.
+    media_time: Cell<f64>,
 }
 
 /// The ivars of a [`TimelineToken`].
@@ -159,7 +161,10 @@ impl VirtualTimeline {
     /// afterwards follow it; the association lives as long as the window.
     #[must_use]
     pub fn install(mtm: MainThreadMarker, window: &PlatformWindow) -> Self {
-        let clocks = Rc::new(TimelineClocks::default());
+        let clocks = Rc::new(TimelineClocks {
+            subscriptions: RefCell::new(Vec::new()),
+            media_time: Cell::new(objc2_quartz_core::CACurrentMediaTime()),
+        });
         let token = TimelineToken::alloc(mtm).set_ivars(TimelineTokenIvars {
             clocks: Rc::clone(&clocks),
         });
@@ -182,6 +187,7 @@ impl VirtualTimeline {
     /// `target_timestamp` (in `CACurrentMediaTime` seconds) as the frame's
     /// target.
     pub fn tick(&self, target_timestamp: f64) {
+        self.clocks.media_time.set(target_timestamp);
         let live: Vec<Rc<Subscription>> = {
             let mut subscriptions = self.clocks.subscriptions.borrow_mut();
             subscriptions.retain(|subscription| subscription.strong_count() > 0);
@@ -209,6 +215,19 @@ impl VirtualTimeline {
             .filter_map(Weak::upgrade)
             .any(|subscription| !subscription.paused.get())
     }
+}
+
+/// The current instant, in `CACurrentMediaTime` seconds, of the
+/// [`VirtualTimeline`] `view`'s window follows.
+///
+/// That is the timeline's latest tick's target, or its install before the
+/// first tick. `None` when no timeline drives the window, so the wall clock
+/// is the frame's clock.
+#[must_use]
+pub fn timeline_media_time(view: &PlatformView) -> Option<f64> {
+    crate::view::window(view)
+        .and_then(|window| window_timeline(&window))
+        .map(|clocks| clocks.media_time.get())
 }
 
 /// The timeline attached to `window`, if an offscreen session owns it.

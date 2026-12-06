@@ -17,10 +17,12 @@ pub(crate) mod ios_sim;
 mod macos;
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub use cocoa_ui::bitmap::HdrRaster;
 use waterui_backend_core::Environment;
+use waterui_backend_core::input::InputEvent;
+use waterui_backend_core::offscreen::{HdrFrame, OffscreenSession as _};
 use waterui_capture::content_ledger::ContentError;
 use waterui_capture::view_renderer::RenderResult;
 use waterui_core::AnyView;
@@ -28,9 +30,11 @@ use waterui_core::AnyView;
 use waterui_preview_protocol::run::PreviewColorScheme;
 use waterui_preview_protocol::run::{
     Alpha, PngError, PreviewRunConfig, RawFrameError, RawFrameStreamWriter, ScenarioEvent,
-    VideoCaptureConfig, write_hdr_png, write_png,
+    VideoCaptureConfig, plan_scenario_timeline, write_hdr_png, write_png,
 };
 use waterui_resources::ResourceContext;
+
+use crate::offscreen_session::{AppleOffscreenSession, SessionHost};
 
 #[cfg(not(feature = "gpu_surface"))]
 use crate::capture::CaptureError;
@@ -294,6 +298,136 @@ pub(super) fn write_scenario_hdr_sample(
             raster.pixels,
             Alpha::Premultiplied,
         )?;
+    }
+    Ok(())
+}
+
+/// A session host `water preview` encodes frames from.
+pub(super) trait PreviewHost: SessionHost<Failure: Into<PreviewError>> {
+    /// The current frame in standard dynamic range, as the preview encodes
+    /// it.
+    ///
+    /// # Errors
+    /// [`PreviewError`] when the frame cannot be read back.
+    fn preview_sdr(&self) -> Result<RenderResult, PreviewError>;
+}
+
+/// The raster an HDR session frame carries.
+pub(super) fn raster(frame: HdrFrame) -> HdrRaster {
+    let (width, height, pixels, _headroom) = frame.into_parts();
+    HdrRaster {
+        pixels,
+        width,
+        height,
+    }
+}
+
+/// Captures the session's settled frame into `output`.
+pub(super) fn write_image<H: PreviewHost>(
+    session: &mut AppleOffscreenSession<H>,
+    hdr: bool,
+    output: &Path,
+    render_started: Instant,
+) -> Result<(), PreviewError> {
+    let outcome = session.pump(Instant::now(), hdr).map_err(Into::into)?;
+    tracing::info!(
+        phase = "render",
+        elapsed_ms = render_started.elapsed().as_millis(),
+        "Apple preview phase"
+    );
+    let encode_started = Instant::now();
+    if hdr {
+        let raster = raster(
+            outcome
+                .hdr_frame
+                .expect("a capture pump of an HDR session returns its HDR frame"),
+        );
+        write_hdr_png(
+            output,
+            raster.width,
+            raster.height,
+            raster.pixels,
+            Alpha::Premultiplied,
+        )?;
+    } else {
+        let (rgba, width, height) = session.host().preview_sdr()?.into_parts();
+        write_png(output, width, height, rgba, Alpha::Premultiplied)?;
+    }
+    tracing::info!(
+        phase = "encode",
+        elapsed_ms = encode_started.elapsed().as_millis(),
+        "Apple preview phase"
+    );
+    Ok(())
+}
+
+pub(super) struct ScenarioRun<'a> {
+    pub(super) content_deadline: Duration,
+    hdr: bool,
+    pub(super) output_dir: Option<&'a Path>,
+    pub(super) captures_ms: &'a [u64],
+    pub(super) events: &'a [ScenarioEvent],
+    pub(super) video: Option<&'a VideoCaptureConfig>,
+}
+
+/// Replays the scenario's input on the session's timeline and writes a
+/// capture at every sample instant.
+pub(super) fn render_scenario<H: PreviewHost>(
+    session: &mut AppleOffscreenSession<H>,
+    scenario: &ScenarioRun<'_>,
+) -> Result<(), PreviewError> {
+    let samples = plan_scenario_timeline(scenario.captures_ms, scenario.video, scenario.events)?;
+    let mut video_writer = match scenario.video {
+        Some(video) if scenario.hdr => Some(RawFrameStreamWriter::create_hdr(
+            video.output(),
+            video.fps(),
+        )?),
+        Some(video) => Some(RawFrameStreamWriter::create(video.output(), video.fps())?),
+        None => None,
+    };
+
+    let start = Instant::now();
+    session.pump(start, false).map_err(Into::into)?;
+    let mut events = scenario.events.iter().copied().peekable();
+    for sample in samples {
+        while let Some(event) =
+            events.next_if(|event| Duration::from_millis(event.at_ms()) <= sample.offset())
+        {
+            session.push_input_event(InputEvent::from(event));
+            session
+                .pump(start + Duration::from_millis(event.at_ms()), false)
+                .map_err(Into::into)?;
+        }
+        let at = start + sample.offset();
+        session.pump(at, false).map_err(Into::into)?;
+        session.await_content(scenario.content_deadline)?;
+        let outcome = session.pump(at, scenario.hdr).map_err(Into::into)?;
+        if scenario.hdr {
+            write_scenario_hdr_sample(
+                raster(
+                    outcome
+                        .hdr_frame
+                        .expect("a capture pump of an HDR session returns its HDR frame"),
+                ),
+                sample.png_capture_ms(),
+                sample.record_video(),
+                sample.offset(),
+                scenario.output_dir,
+                video_writer.as_mut(),
+            )?;
+        } else {
+            write_scenario_sdr_sample(
+                session.host().preview_sdr()?,
+                sample.png_capture_ms(),
+                sample.record_video(),
+                sample.offset(),
+                scenario.output_dir,
+                video_writer.as_mut(),
+            )?;
+        }
+    }
+    if let Some(writer) = video_writer {
+        let _ = writer.finish()?;
     }
     Ok(())
 }

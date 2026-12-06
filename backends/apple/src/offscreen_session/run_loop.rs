@@ -31,7 +31,7 @@ pub(super) fn wait(timeout: Duration) -> bool {
 }
 
 /// Runs the main run loop until `future` completes, and returns its output.
-pub(super) fn block_on<F: Future>(future: F) -> F::Output {
+pub fn block_on<F: Future>(future: F) -> F::Output {
     let mut future = pin!(future);
     let mut cx = Context::from_waker(Waker::noop());
     loop {

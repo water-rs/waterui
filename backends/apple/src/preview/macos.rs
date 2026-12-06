@@ -7,7 +7,6 @@
 
 #[cfg(feature = "gpu_surface")]
 use std::cell::Cell;
-use std::path::Path;
 #[cfg(feature = "gpu_surface")]
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -18,15 +17,10 @@ use cocoa_ui::bitmap::HdrRaster;
 use cocoa_ui::objc2_core_foundation::CFRunLoop;
 use cocoa_ui::{ColorScheme, MainThreadMarker};
 use waterui_backend_core::Environment;
-use waterui_backend_core::input::InputEvent;
 #[cfg(feature = "inspector")]
 use waterui_backend_core::inspector::{InspectorRuntime, install as install_inspector};
-use waterui_backend_core::offscreen::{HdrFrame, OffscreenSession as _};
 use waterui_core::layout::Size;
-use waterui_preview_protocol::run::{
-    Alpha, PreviewColorScheme, PreviewRunConfig, PreviewRunMode, RawFrameStreamWriter,
-    ScenarioEvent, VideoCaptureConfig, plan_scenario_timeline, write_hdr_png, write_png,
-};
+use waterui_preview_protocol::run::{PreviewColorScheme, PreviewRunConfig, PreviewRunMode};
 use waterui_resources::ResourceContext;
 use waterui_text::install_system_font_collection;
 
@@ -37,9 +31,10 @@ use crate::fonts::FontRegistrations;
 #[cfg(feature = "gpu_surface")]
 use crate::gpu_runtime::prepare as prepare_gpu;
 use crate::locale::install as install_locale;
-use crate::offscreen_session::AppleOffscreenSession;
+use crate::offscreen_session::{AppleOffscreenSession, OffscreenHost};
 use crate::preview::{
-    ComposeFn, PreviewError, RunTask, ViewFn, write_scenario_hdr_sample, write_scenario_sdr_sample,
+    ComposeFn, PreviewError, PreviewHost, RunTask, ScenarioRun, ViewFn, raster, render_scenario,
+    write_image,
 };
 use crate::reduce_motion::install as install_reduce_motion;
 use crate::resources::install_application;
@@ -129,16 +124,6 @@ fn launch(
         _keepers: keepers,
         mtm,
     })
-}
-
-/// The raster an HDR session frame carries.
-fn raster(frame: HdrFrame) -> HdrRaster {
-    let (width, height, pixels, _headroom) = frame.into_parts();
-    HdrRaster {
-        pixels,
-        width,
-        height,
-    }
 }
 
 pub(super) fn drive_hdr(
@@ -262,110 +247,8 @@ fn prepare(
     Ok(env)
 }
 
-/// Captures the session's settled frame into `output`.
-fn write_image(
-    session: &mut AppleOffscreenSession,
-    hdr: bool,
-    output: &Path,
-    render_started: Instant,
-) -> Result<(), PreviewError> {
-    let outcome = session.pump(Instant::now(), hdr)?;
-    tracing::info!(
-        phase = "render",
-        elapsed_ms = render_started.elapsed().as_millis(),
-        "Apple preview phase"
-    );
-    let encode_started = Instant::now();
-    if hdr {
-        let raster = raster(
-            outcome
-                .hdr_frame
-                .expect("a capture pump of an HDR session returns its HDR frame"),
-        );
-        write_hdr_png(
-            output,
-            raster.width,
-            raster.height,
-            raster.pixels,
-            Alpha::Premultiplied,
-        )?;
-    } else {
-        let (rgba, width, height) = session.capture_display_p3()?.into_parts();
-        write_png(output, width, height, rgba, Alpha::Premultiplied)?;
+impl PreviewHost for OffscreenHost {
+    fn preview_sdr(&self) -> Result<waterui_capture::view_renderer::RenderResult, PreviewError> {
+        Ok(self.capture_display_p3()?)
     }
-    tracing::info!(
-        phase = "encode",
-        elapsed_ms = encode_started.elapsed().as_millis(),
-        "Apple preview phase"
-    );
-    Ok(())
-}
-
-struct ScenarioRun<'a> {
-    content_deadline: Duration,
-    hdr: bool,
-    output_dir: Option<&'a Path>,
-    captures_ms: &'a [u64],
-    events: &'a [ScenarioEvent],
-    video: Option<&'a VideoCaptureConfig>,
-}
-
-/// Replays the scenario's input on the session's timeline and writes a
-/// capture at every sample instant.
-fn render_scenario(
-    session: &mut AppleOffscreenSession,
-    scenario: &ScenarioRun<'_>,
-) -> Result<(), PreviewError> {
-    let samples = plan_scenario_timeline(scenario.captures_ms, scenario.video, scenario.events)?;
-    let mut video_writer = match scenario.video {
-        Some(video) if scenario.hdr => Some(RawFrameStreamWriter::create_hdr(
-            video.output(),
-            video.fps(),
-        )?),
-        Some(video) => Some(RawFrameStreamWriter::create(video.output(), video.fps())?),
-        None => None,
-    };
-
-    let start = Instant::now();
-    session.pump(start, false)?;
-    let mut events = scenario.events.iter().copied().peekable();
-    for sample in samples {
-        while let Some(event) =
-            events.next_if(|event| Duration::from_millis(event.at_ms()) <= sample.offset())
-        {
-            session.push_input_event(InputEvent::from(event));
-            session.pump(start + Duration::from_millis(event.at_ms()), false)?;
-        }
-        let at = start + sample.offset();
-        session.pump(at, false)?;
-        session.await_content(scenario.content_deadline)?;
-        let outcome = session.pump(at, scenario.hdr)?;
-        if scenario.hdr {
-            write_scenario_hdr_sample(
-                raster(
-                    outcome
-                        .hdr_frame
-                        .expect("a capture pump of an HDR session returns its HDR frame"),
-                ),
-                sample.png_capture_ms(),
-                sample.record_video(),
-                sample.offset(),
-                scenario.output_dir,
-                video_writer.as_mut(),
-            )?;
-        } else {
-            write_scenario_sdr_sample(
-                session.capture_display_p3()?,
-                sample.png_capture_ms(),
-                sample.record_video(),
-                sample.offset(),
-                scenario.output_dir,
-                video_writer.as_mut(),
-            )?;
-        }
-    }
-    if let Some(writer) = video_writer {
-        let _ = writer.finish()?;
-    }
-    Ok(())
 }
