@@ -42,9 +42,9 @@ fn is_kind<T: ClassType>(object: &AnyObject) -> bool {
     unsafe { msg_send![object, isKindOfClass: T::class()] }
 }
 
-/// Whether `traits` holds `trait_`.
-fn has(traits: UIAccessibilityTraits, trait_: UIAccessibilityTraits) -> bool {
-    traits & trait_ != 0
+/// Whether `traits` holds `wanted`.
+fn has(traits: UIAccessibilityTraits, wanted: UIAccessibilityTraits) -> bool {
+    traits & wanted != 0
 }
 
 /// The accesskit role of an element: its control class first, then its

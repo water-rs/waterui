@@ -97,7 +97,10 @@ impl AppleOffscreenRenderer {
         size: Size,
         hdr: bool,
     ) -> Result<AppleOffscreenSession, RenderError> {
-        #[cfg(not(any(feature = "gpu_surface", render_server_capture)))]
+        #[cfg(not(any(
+            all(feature = "gpu_surface", macos_drive_capture),
+            render_server_capture
+        )))]
         if hdr {
             return Err(RenderError::Capture(Box::new(HdrCaptureUnavailable)));
         }
@@ -179,11 +182,15 @@ pub type CaptureFailure = crate::capture_image::CaptureFailure;
 #[cfg(not(feature = "gpu_surface"))]
 pub type CaptureFailure = crate::capture::CaptureError;
 
-/// An HDR session asked of a build that has neither the GPU capture drive
-/// (`gpu_surface`) nor the render-server capture an HDR readback needs.
-#[cfg(not(any(feature = "gpu_surface", render_server_capture)))]
+/// An HDR session asked of a build that has neither the macOS GPU capture
+/// drive (`gpu_surface`) nor the render-server capture an HDR readback
+/// needs.
+#[cfg(not(any(
+    all(feature = "gpu_surface", macos_drive_capture),
+    render_server_capture
+)))]
 #[derive(Debug, thiserror::Error)]
-#[error("this build of waterui-apple has no HDR capture: enable `gpu_surface`")]
+#[error("this build of waterui-apple has no HDR capture for its offscreen session")]
 pub struct HdrCaptureUnavailable;
 
 impl AppleOffscreenSession {
@@ -215,7 +222,7 @@ impl AppleOffscreenSession {
     ///
     /// # Errors
     /// [`CaptureFailure`] when the frame cannot be read back.
-    #[cfg(feature = "preview")]
+    #[cfg(all(feature = "preview", target_os = "macos"))]
     pub(crate) fn capture_display_p3(&self) -> Result<RenderResult, CaptureFailure> {
         #[cfg(all(feature = "gpu_surface", render_server_capture))]
         if !self.has_capturable() {
@@ -230,18 +237,32 @@ impl AppleOffscreenSession {
     }
 
     fn capture_hdr(&self) -> Result<HdrFrame, CaptureFailure> {
-        #[cfg(all(feature = "gpu_surface", render_server_capture))]
+        #[cfg(all(feature = "gpu_surface", macos_drive_capture, render_server_capture))]
         let raster = if self.has_capturable() {
             run_loop::block_on(self.drive.capture_hdr())?
         } else {
             run_loop::block_on(crate::capture::capture_presented_hdr(self.leaf.view()))
                 .map_err(CaptureFailure::NativeCapture)?
         };
-        #[cfg(all(feature = "gpu_surface", not(render_server_capture)))]
+        #[cfg(all(
+            feature = "gpu_surface",
+            macos_drive_capture,
+            not(render_server_capture)
+        ))]
         let raster = run_loop::block_on(self.drive.capture_hdr())?;
+        #[cfg(all(
+            feature = "gpu_surface",
+            not(macos_drive_capture),
+            render_server_capture
+        ))]
+        let raster = run_loop::block_on(crate::capture::capture_presented_hdr(self.leaf.view()))
+            .map_err(CaptureFailure::NativeCapture)?;
         #[cfg(all(not(feature = "gpu_surface"), render_server_capture))]
         let raster = run_loop::block_on(crate::capture::capture_presented_hdr(self.leaf.view()))?;
-        #[cfg(not(any(feature = "gpu_surface", render_server_capture)))]
+        #[cfg(not(any(
+            all(feature = "gpu_surface", macos_drive_capture),
+            render_server_capture
+        )))]
         let raster: cocoa_ui::bitmap::HdrRaster =
             unreachable!("`mount` refuses an HDR session without an HDR capture");
         // The capture reads the composited layers back unclamped: no

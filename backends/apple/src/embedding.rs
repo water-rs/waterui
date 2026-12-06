@@ -531,7 +531,7 @@ pub(crate) fn place_then_join<R>(
     join()
 }
 
-#[cfg(ios_sim_preview)]
+#[cfg(any(ios_sim_preview, all(target_os = "ios", feature = "native-test")))]
 pub(crate) fn mount_content(
     root: &HostView,
     view: impl waterui_core::View,
