@@ -12457,6 +12457,7 @@ version = "0.5.2"
 dependencies = [
  "cpu-time",
  "executor-core",
+ "keyboard-types",
  "kurbo",
  "nami",
  "native-executor",
