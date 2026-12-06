@@ -11775,9 +11775,9 @@ impl Lowering<'_> {
             self.transform.inverse().transform_rect_bbox(bounds),
             self.transform,
         )?;
+        let mut inst = self.base(KIND_GLYPH, affine(self.transform), self.clip);
+        self.apply_paint(&mut inst, &data);
         for (entry, pending, rect) in entries {
-            let mut inst = self.base(KIND_GLYPH, affine(self.transform), self.clip);
-            self.apply_paint(&mut inst, &data);
             inst.bounds = [
                 f32_f64(rect.x0),
                 f32_f64(rect.y0),
