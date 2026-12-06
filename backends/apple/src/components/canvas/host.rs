@@ -84,6 +84,9 @@ pub struct Host {
     sample: SampleFlag,
     /// A pass is queued on the main queue.
     queued: Cell<bool>,
+    /// True while [`Self::frame`] is running, suppressing synchronous
+    /// self-requeueing when advancing frame state triggers live watchers.
+    in_frame: Cell<bool>,
     /// The mesh gradient pass, opened by the first mesh — `None` when the
     /// device refused it, so the canvas draws no mesh.
     mesh: OnceCell<Option<Rc<MeshPass>>>,
@@ -113,10 +116,25 @@ impl LiveOwner for Host {
     }
 }
 
+struct FrameGuard<'a>(&'a Cell<bool>, bool);
+
+impl<'a> FrameGuard<'a> {
+    const fn enter(flag: &'a Cell<bool>) -> Self {
+        let prev = flag.replace(true);
+        Self(flag, prev)
+    }
+}
+
+impl Drop for FrameGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.1);
+    }
+}
+
 impl Host {
     /// Queues one pass for the end of this turn of the main loop.
     fn request(&self) {
-        if self.queued.replace(true) {
+        if self.in_frame.get() || self.queued.replace(true) {
             return;
         }
         let weak = self.me.clone();
@@ -201,6 +219,7 @@ impl Host {
 
     /// One pass.
     fn frame(&self) {
+        let _guard = FrameGuard::enter(&self.in_frame);
         let bounds = cocoa_ui::view::bounds(&self.view);
         if bounds.size.width <= 0.0 || bounds.size.height <= 0.0 {
             // The layout pass that gives the view a box runs this again.
@@ -416,6 +435,7 @@ pub fn mount(view: CanvasView, ctx: &crate::contract::RenderContext<'_>) -> Nati
             scale: Cell::new(1.0),
             sample: SampleFlag::new(),
             queued: Cell::new(false),
+            in_frame: Cell::new(false),
             mesh: OnceCell::new(),
             wake: {
                 let owned = shared(weak.clone(), mtm);
