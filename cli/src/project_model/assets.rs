@@ -2580,6 +2580,11 @@ const OPTIONAL_CAPABILITIES: &[Capability] = &[
     // never plays video stops rooting the codec/streaming graph through
     // `waterui_video_*` exports.
     Capability {
+        name: "camera",
+        package: "waterui-media",
+        feature: Some("camera"),
+    },
+    Capability {
         name: "video",
         package: "waterui-video",
         feature: None,
