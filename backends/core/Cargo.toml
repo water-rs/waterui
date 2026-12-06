@@ -76,6 +76,7 @@ gpu = ["effects", "waterui-graphics/gpu", "waterui-core/gpu"]
 cpu = ["effects", "waterui-graphics/cpu", "waterui-core/cpu"]
 
 [dependencies]
+keyboard-types.workspace = true
 waterui-structural-transition.workspace = true
 waterui-accessibility.workspace = true
 waterui-animation.workspace = true
