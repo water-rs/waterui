@@ -215,6 +215,12 @@ pub use runner::{FrameCounters, FramePhases, FrameProfile};
 pub use runner::{HeadlessHdrSnapshot, HeadlessPumpResult, HeadlessRuntime, HeadlessSnapshot};
 #[cfg(hydrolysis_cherenkov)]
 pub use runner::{SemanticPumpResult, SemanticRuntime};
+#[cfg(all(
+    feature = "offscreen-session",
+    not(target_arch = "wasm32"),
+    hydrolysis_cherenkov
+))]
+mod offscreen_session;
 #[cfg(any(test, hydrolysis_hwui))]
 pub use text::HwuiTextEngine;
 #[cfg(hydrolysis_cherenkov)]

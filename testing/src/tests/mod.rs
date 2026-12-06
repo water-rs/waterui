@@ -15,7 +15,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::driver::{DriverPumpResult, ResourceSampler};
+use crate::driver::ResourceSampler;
 use accesskit::{
     ActionRequest as AccessibilityActionRequest, Node as AccessibilityNode,
     NodeId as AccessibilityNodeId, Role as AccessibilityRole, TreeId as AccessibilityTreeId,
@@ -34,6 +34,8 @@ use waterui::graphics::color::Srgb;
 use waterui::layout::scroll::{Axis, ScrollView};
 use waterui::text::Text;
 use waterui::window::Window;
+use waterui_backend_core::offscreen::{OffscreenSession, PumpOutcome};
+use waterui_capture::RenderResult;
 use waterui_core::layout::{Point, Rect, Size};
 use waterui_core::{AnyView, Native, Signal, View};
 use waterui_graphics::backend::CanvasView;
@@ -41,15 +43,21 @@ use waterui_graphics::backend::CanvasView;
 #[derive(Debug)]
 struct NoopDriver;
 
-impl RuntimeDriver for NoopDriver {
-    fn pump_at(&mut self, _at: std::time::Instant, _capture_snapshot: bool) -> DriverPumpResult {
-        DriverPumpResult {
+impl OffscreenSession for NoopDriver {
+    type Profile = hydrolysis::FrameProfile;
+
+    fn pump_at(
+        &mut self,
+        _at: std::time::Instant,
+        _capture_snapshot: bool,
+    ) -> PumpOutcome<hydrolysis::FrameProfile> {
+        PumpOutcome {
             rebuilt: false,
             profile: hydrolysis::FrameProfile::default(),
             tree_update: None,
             content_types: hydrolysis::AccessibilityContentTypes::new(),
-            snapshot: None,
-            hdr_snapshot: None,
+            frame: None,
+            hdr_frame: None,
             device_lost: false,
             ui_focus: None,
         }
@@ -175,7 +183,7 @@ fn mounted(tree: TreeSnapshot) -> SemanticApp<NoopDriver> {
     mounted_on(NoopDriver, tree)
 }
 
-fn mounted_on<R: RuntimeDriver>(runtime: R, tree: TreeSnapshot) -> SemanticApp<R> {
+fn mounted_on<R: OffscreenSession>(runtime: R, tree: TreeSnapshot) -> SemanticApp<R> {
     SemanticApp {
         runtime,
         tree,
@@ -202,16 +210,22 @@ struct EmitThenSettleDriver {
     update: AccessibilityTreeUpdate,
 }
 
-impl RuntimeDriver for EmitThenSettleDriver {
-    fn pump_at(&mut self, _at: std::time::Instant, _capture_snapshot: bool) -> DriverPumpResult {
+impl OffscreenSession for EmitThenSettleDriver {
+    type Profile = hydrolysis::FrameProfile;
+
+    fn pump_at(
+        &mut self,
+        _at: std::time::Instant,
+        _capture_snapshot: bool,
+    ) -> PumpOutcome<hydrolysis::FrameProfile> {
         self.pumps += 1;
-        DriverPumpResult {
+        PumpOutcome {
             rebuilt: false,
             profile: hydrolysis::FrameProfile::default(),
             tree_update: (self.pumps == self.emit_at).then(|| self.update.clone()),
             content_types: hydrolysis::AccessibilityContentTypes::new(),
-            snapshot: None,
-            hdr_snapshot: None,
+            frame: None,
+            hdr_frame: None,
             device_lost: false,
             ui_focus: None,
         }
@@ -274,21 +288,27 @@ impl CaptureDriver {
     }
 }
 
-impl RuntimeDriver for CaptureDriver {
-    fn pump_at(&mut self, at: std::time::Instant, capture_snapshot: bool) -> DriverPumpResult {
+impl OffscreenSession for CaptureDriver {
+    type Profile = hydrolysis::FrameProfile;
+
+    fn pump_at(
+        &mut self,
+        at: std::time::Instant,
+        capture_snapshot: bool,
+    ) -> PumpOutcome<hydrolysis::FrameProfile> {
         self.pumps.push((at, capture_snapshot));
         let frame = self
             .frames
             .pop_front()
             .expect("the capture pumped past its scripted frames");
-        DriverPumpResult {
+        PumpOutcome {
             rebuilt: false,
             profile: hydrolysis::FrameProfile::default(),
             tree_update: None,
             content_types: hydrolysis::AccessibilityContentTypes::new(),
-            snapshot: matches!(frame, CaptureFrame::Captured)
-                .then(|| Snapshot::new(1, 1, vec![255, 0, 0, 255])),
-            hdr_snapshot: None,
+            frame: matches!(frame, CaptureFrame::Captured)
+                .then(|| RenderResult::new(vec![255, 0, 0, 255], 1, 1)),
+            hdr_frame: None,
             device_lost: matches!(frame, CaptureFrame::DeviceLost),
             ui_focus: None,
         }

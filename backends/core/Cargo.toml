@@ -40,6 +40,9 @@ tokio = ["runtime", "dep:tokio"]
 # Optional component contract gates propagated from `waterui-internal` (or
 # enabled directly when checking `waterui-backend-core` standalone).
 capture = ["dep:waterui-capture", "waterui-core/capture"]
+# Drivable offscreen sessions (`offscreen`): what `waterui-testing` and the
+# preview host pump; pulls `accesskit` for the semantics each frame reports.
+offscreen-session = ["capture", "dep:accesskit"]
 cpu-time = ["runtime", "dep:cpu-time", "waterui-core/cpu-time"]
 image = ["runtime", "dep:waterui-media", "waterui-core/image"]
 inspector = ["runtime", "dep:waterui-inspector-runtime", "waterui-core/inspector"]
@@ -76,6 +79,7 @@ gpu = ["effects", "waterui-graphics/gpu", "waterui-core/gpu"]
 cpu = ["effects", "waterui-graphics/cpu", "waterui-core/cpu"]
 
 [dependencies]
+accesskit = { version = "0.25", optional = true, default-features = false }
 keyboard-types.workspace = true
 waterui-structural-transition.workspace = true
 waterui-accessibility.workspace = true

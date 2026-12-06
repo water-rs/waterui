@@ -20,7 +20,7 @@ use waterui_navigation::{
     NavigationToolbar, NavigationToolbarItem, NavigationToolbarItems, NavigationToolbarPlacement,
     NavigationView,
 };
-use waterui_testing::{Role, RuntimeDriver, SemanticApp, TestStyle, UiBuilder};
+use waterui_testing::{OffscreenSession, Role, SemanticApp, TestStyle, UiBuilder};
 
 /// A lazy `List` of `count` text rows.
 fn rows(count: usize, prefix: &'static str) -> impl View {
@@ -100,7 +100,7 @@ fn toolbar_view() -> NavigationView<impl View, impl NavigationToolbarItems> {
     )
 }
 
-fn assert_toolbar_items<R: RuntimeDriver>(app: &mut SemanticApp<R>) {
+fn assert_toolbar_items<R: OffscreenSession>(app: &mut SemanticApp<R>) {
     app.settle();
     for label in ["Edit", "Compose", "Add", "Mark All"] {
         assert!(
@@ -387,7 +387,7 @@ fn double_column_split_omits_its_sidebar_on_semantic_mount(ui: UiBuilder) {
     );
 }
 
-fn assert_toolbar_item_state<R: RuntimeDriver>(
+fn assert_toolbar_item_state<R: OffscreenSession>(
     app: &mut SemanticApp<R>,
     disabled: &Binding<bool>,
     visible: &Binding<bool>,

@@ -67,6 +67,8 @@ pub mod input;
 #[cfg(feature = "log")]
 pub mod log;
 pub mod native_backend;
+#[cfg(feature = "offscreen-session")]
+pub mod offscreen;
 #[cfg(feature = "overlay")]
 pub mod overlay;
 #[cfg(all(test, feature = "runtime"))]
