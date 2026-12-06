@@ -477,6 +477,7 @@ fn trials() -> Vec<Trial> {
     #[cfg(feature = "avatar")]
     tests.extend(avatar::trials());
     tests.extend(canvas_accessibility_children::trials());
+    tests.extend(canvas_host::trials());
     #[cfg(feature = "link")]
     tests.extend(link::trials());
     #[cfg(target_os = "macos")]
@@ -23282,6 +23283,79 @@ mod canvas_accessibility_children {
             > = unsafe { msg_send![excluded.view(), accessibilityElements] };
             assert_eq!(elements.map_or(0, |items| items.len()), 0);
         }
+    }
+}
+
+/// Verifies `canvas::Host::frame` does not re-enqueue itself onto the main
+/// dispatch queue when advancing the canvas clock updates animated operands.
+mod canvas_host {
+    use core::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use libtest_mimic::Trial;
+    use waterui::graphics::canvas::Canvas;
+    use waterui::graphics::color::WorkingColor;
+    use waterui::reactive::SignalExt as _;
+    use waterui_core::layout::Rect;
+
+    use waterui_apple::native_test_support::drain_main_queue;
+
+    use super::{mtm, resolve};
+
+    pub fn trials() -> Vec<Trial> {
+        vec![Trial::test(
+            "canvas_host::clock_advance_in_frame_does_not_spin_main_queue",
+            || {
+                clock_advance_in_frame_does_not_spin_main_queue();
+                Ok(())
+            },
+        )]
+    }
+
+    fn clock_advance_in_frame_does_not_spin_main_queue() {
+        let evaluations = Rc::new(Cell::new(0_u32));
+        let seen = Rc::clone(&evaluations);
+        let leaf = resolve::render(Canvas::new(move |cx| {
+            let count = Rc::clone(&seen);
+            let rect = cx
+                .time()
+                .zip(&cx.size())
+                .map(move |(_, size)| {
+                    count.set(count.get() + 1);
+                    Rect::from_size(size)
+                })
+                .computed();
+            cx.fill(rect, WorkingColor::BLACK);
+        }));
+
+        let trigger_layout = |width: f64| {
+            cocoa_ui::view::set_frame(leaf.view(), cocoa_ui::Rect::new(0.0, 0.0, width, 100.0));
+            #[cfg(target_os = "macos")]
+            leaf.view().layoutSubtreeIfNeeded();
+            #[cfg(target_os = "ios")]
+            leaf.view().layoutIfNeeded();
+        };
+
+        trigger_layout(100.0);
+        // Advance wall time past the initial frame timestamp so the next
+        // `Host::frame` pass updates `cx.time()` and triggers live watchers.
+        std::thread::sleep(Duration::from_millis(2));
+        trigger_layout(120.0);
+
+        let after_second_frame = evaluations.get();
+        assert!(
+            after_second_frame >= 2,
+            "canvas clock advance must re-evaluate animated geometry ({after_second_frame})"
+        );
+        for _ in 0..4 {
+            assert!(drain_main_queue(mtm()), "main queue drain must settle");
+        }
+        assert_eq!(
+            evaluations.get(),
+            after_second_frame,
+            "Host::frame advancing cx.time() must not re-enqueue itself onto the main queue"
+        );
     }
 }
 
