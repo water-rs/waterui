@@ -8,10 +8,19 @@
 //! come from the window's `NSAccessibility` hierarchy, what `VoiceOver`
 //! reads.
 
+#[cfg(target_os = "macos")]
+mod accessibility;
+#[cfg(target_os = "ios")]
+#[path = "uikit_accessibility.rs"]
 mod accessibility;
 mod animations;
+#[cfg(target_os = "macos")]
+mod input;
+#[cfg(target_os = "ios")]
+#[path = "uikit_input.rs"]
 mod input;
 mod run_loop;
+mod semantics;
 
 use alloc::collections::{BTreeMap, VecDeque};
 #[cfg(feature = "gpu_surface")]
@@ -21,7 +30,11 @@ use std::time::{Duration, Instant};
 use accesskit::ActionRequest;
 use cocoa_ui::Retained;
 use cocoa_ui::display_link::VirtualTimeline;
-use cocoa_ui::objc2_app_kit::{NSView, NSWindow};
+#[cfg(target_os = "macos")]
+use cocoa_ui::objc2_app_kit::NSWindow as Window;
+#[cfg(target_os = "ios")]
+use cocoa_ui::objc2_ui_kit::UIWindow as Window;
+use objc2_quartz_core::CALayer;
 use objc2_quartz_core::CAMediaTiming as _;
 use waterui_backend_core::input::InputEvent;
 use waterui_backend_core::offscreen::{HdrFrame, OffscreenSession, PumpOutcome};
@@ -39,9 +52,11 @@ use crate::contract::NativeLeaf;
 /// A view mounted offscreen on `AppKit` and driven one frame at a time.
 pub struct AppleOffscreenSession {
     leaf: NativeLeaf,
-    window: Retained<NSWindow>,
+    window: Retained<Window>,
     #[cfg(feature = "gpu_surface")]
     drive: Rc<crate::capture_image::CaptureDrive>,
+    #[cfg(target_os = "ios")]
+    _controllers: crate::components::view_renderer::AdoptedControllers,
     _host: CaptureHost,
     ledger: ContentLedger,
     timeline: VirtualTimeline,
@@ -52,7 +67,7 @@ pub struct AppleOffscreenSession {
     input: VecDeque<InputEvent>,
     pointer: input::PointerState,
     redraw: bool,
-    elements: accessibility::Elements,
+    elements: semantics::Elements,
 }
 
 impl core::fmt::Debug for AppleOffscreenSession {
@@ -99,7 +114,10 @@ impl AppleOffscreenRenderer {
         let window = cocoa_ui::view::window(platform_view)
             .expect("the capture host attaches the leaf to a window");
         let timeline = VirtualTimeline::install(mtm, &window);
-        if let Some(layer) = window.contentView().and_then(|content| content.layer()) {
+        #[cfg(target_os = "ios")]
+        let controllers =
+            crate::components::view_renderer::AdoptedControllers::adopt(platform_view);
+        if let Some(layer) = content_layer(&window) {
             layer.setSpeed(0.0);
             layer.setTimeOffset(0.0);
         }
@@ -120,6 +138,8 @@ impl AppleOffscreenRenderer {
             window,
             #[cfg(feature = "gpu_surface")]
             drive,
+            #[cfg(target_os = "ios")]
+            _controllers: controllers,
             _host: host,
             ledger,
             timeline,
@@ -129,14 +149,26 @@ impl AppleOffscreenRenderer {
             input: VecDeque::new(),
             pointer: input::PointerState::default(),
             redraw: false,
-            elements: accessibility::Elements::new(),
+            elements: semantics::Elements::new(),
         })
     }
 }
 
-/// `AppKit`'s `NSView` behind the platform view alias.
-const fn ns_view(view: &cocoa_ui::PlatformView) -> &NSView {
-    view
+/// The layer whose timing the session drives: everything the window shows
+/// renders under it.
+#[cfg(target_os = "macos")]
+fn content_layer(window: &Window) -> Option<Retained<CALayer>> {
+    window.contentView().and_then(|content| content.layer())
+}
+
+/// See the `AppKit` `content_layer`.
+#[cfg(target_os = "ios")]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "an AppKit window may have no layer-backed content view"
+)]
+fn content_layer(window: &Window) -> Option<Retained<CALayer>> {
+    Some(window.layer())
 }
 
 /// Why a session capture failed: the capture drive's failure with
@@ -255,22 +287,21 @@ impl AppleOffscreenSession {
             .epoch
             .get_or_insert_with(|| (at, objc2_quartz_core::CACurrentMediaTime()));
         let offset = at.saturating_duration_since(epoch).as_secs_f64();
-        let view = ns_view(self.leaf.view());
+        let view = self.leaf.view();
         let had_input = !self.input.is_empty();
         for event in core::mem::take(&mut self.input) {
             input::deliver(&self.window, view, &mut self.pointer, event, offset);
         }
-        if let Some(layer) = self
-            .window
-            .contentView()
-            .and_then(|content| content.layer())
-        {
+        if let Some(layer) = content_layer(&self.window) {
             layer.setTimeOffset(offset);
         }
         self.timeline.tick(media_base + offset);
         run_loop::drain();
         if core::mem::take(&mut self.redraw) {
+            #[cfg(target_os = "macos")]
             view.setNeedsDisplay(true);
+            #[cfg(target_os = "ios")]
+            view.setNeedsDisplay();
         }
         cocoa_ui::view::layout_immediately(self.leaf.view());
         cocoa_ui::view::display_immediately(self.leaf.view());
@@ -306,10 +337,7 @@ impl AppleOffscreenSession {
 
     /// The Core Animation animations still running under the host.
     fn in_flight(&self) -> animations::InFlight {
-        self.window
-            .contentView()
-            .and_then(|content| content.layer())
-            .map_or_default(|layer| animations::in_flight(&layer))
+        content_layer(&self.window).map_or_default(|layer| animations::in_flight(&layer))
     }
 }
 
@@ -348,14 +376,7 @@ impl OffscreenSession for AppleOffscreenSession {
     }
 
     fn clear_ui_focus(&mut self) -> bool {
-        let held = self.window.firstResponder().is_some_and(|responder| {
-            !core::ptr::eq::<cocoa_ui::objc2::runtime::AnyObject>(
-                responder.as_ref(),
-                self.window.as_ref(),
-            )
-        });
-        self.window.makeFirstResponder(None);
-        held
+        input::clear_focus(&self.window)
     }
 
     fn wait_for_local_work(&self, timeout: Duration) -> bool {

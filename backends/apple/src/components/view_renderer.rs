@@ -50,13 +50,13 @@ impl AppleOffscreenRenderer {
     }
 
     /// The main thread the renderer runs on.
-    #[cfg(all(feature = "offscreen-session", target_os = "macos"))]
+    #[cfg(feature = "offscreen-session")]
     pub(crate) const fn main_thread(&self) -> cocoa_ui::MainThreadMarker {
         self.mtm
     }
 }
 
-#[cfg(all(feature = "offscreen-session", target_os = "macos"))]
+#[cfg(feature = "offscreen-session")]
 pub use host::CaptureHost;
 
 impl ViewRenderer for AppleOffscreenRenderer {
@@ -190,11 +190,11 @@ async fn capture_leaf_to_rgba(
 /// subtree under the capture window's root controller, unwinding in reverse on
 /// drop before the capture host detaches the view.
 #[cfg(target_os = "ios")]
-struct AdoptedControllers(Vec<Retained<UIViewController>>);
+pub(crate) struct AdoptedControllers(Vec<Retained<UIViewController>>);
 
 #[cfg(target_os = "ios")]
 impl AdoptedControllers {
-    fn adopt(root: &PlatformView) -> Self {
+    pub(crate) fn adopt(root: &PlatformView) -> Self {
         use cocoa_ui::uikit::view_controller::did_move_to_parent;
 
         let controllers = adopt_controllers(root);

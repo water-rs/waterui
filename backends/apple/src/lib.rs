@@ -39,7 +39,7 @@ pub mod dispatch;
 pub mod embedding;
 pub mod entry;
 mod native_layout;
-#[cfg(all(feature = "offscreen-session", target_os = "macos"))]
+#[cfg(feature = "offscreen-session")]
 pub mod offscreen_session;
 #[cfg(preview_entry)]
 pub mod preview;

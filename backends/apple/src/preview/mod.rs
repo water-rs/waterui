@@ -12,7 +12,7 @@
 //!   delivering scenario pointer/drag/scroll events via `IOHIDEvent`.
 
 #[cfg(ios_sim_preview)]
-mod ios_sim;
+pub(crate) mod ios_sim;
 #[cfg(target_os = "macos")]
 mod macos;
 

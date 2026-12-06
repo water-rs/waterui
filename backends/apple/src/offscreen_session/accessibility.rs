@@ -7,8 +7,6 @@
 //! on the main thread to an element the hierarchy itself returned; the
 //! elements are retained for as long as the snapshot that names them.
 
-use std::collections::HashMap;
-
 use accesskit::{
     Action, ActionData, ActionRequest, Node, NodeId, Rect, Role, Toggled, TreeId, TreeInfo,
     TreeUpdate,
@@ -20,47 +18,7 @@ use cocoa_ui::objc2_app_kit::{NSView, NSWindow};
 use cocoa_ui::objc2_foundation::{NSArray, NSNumber, NSRect, NSString};
 use waterui_core::contract_violation;
 
-/// An element of the last snapshot and the actions its node advertises.
-pub(super) struct Element {
-    object: Retained<AnyObject>,
-    actions: &'static [Action],
-}
-
-/// The elements of the last snapshot, by the node id it gave them.
-pub(super) type Elements = HashMap<NodeId, Element>;
-
-/// The accesskit actions a node of `role` advertises.
-const fn actions(role: Role) -> &'static [Action] {
-    match role {
-        Role::Button
-        | Role::Link
-        | Role::ComboBox
-        | Role::CheckBox
-        | Role::Switch
-        | Role::RadioButton
-        | Role::MenuItem
-        | Role::DisclosureTriangle
-        | Role::Cell
-        | Role::Row => &[Action::Click],
-        Role::Slider | Role::SpinButton => &[Action::Increment, Action::Decrement],
-        Role::TextInput | Role::MultilineTextInput | Role::PasswordInput => {
-            &[Action::SetValue, Action::Focus]
-        }
-        _ => &[],
-    }
-}
-
-/// One walk of the window's accessibility hierarchy.
-pub(super) struct Snapshot {
-    pub(super) update: TreeUpdate,
-    pub(super) elements: Elements,
-    pub(super) focus: Option<NodeId>,
-}
-
-/// The node id of `object`: its address, stable while the object lives.
-fn node_id(object: &AnyObject) -> NodeId {
-    NodeId((&raw const *object) as u64)
-}
+use super::semantics::{Element, Elements, Snapshot, actions, node_id};
 
 /// Reads a string attribute through `accessibilityAttributeValue:`, the
 /// entry point assistive technologies use: a cell-backed control answers

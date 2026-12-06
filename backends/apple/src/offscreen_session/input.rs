@@ -309,3 +309,13 @@ fn deliver_key(
         }
     }
 }
+
+/// Resigns the window's first responder, returning whether a view other
+/// than the window held focus.
+pub(super) fn clear_focus(window: &NSWindow) -> bool {
+    let held = window
+        .firstResponder()
+        .is_some_and(|responder| !core::ptr::eq::<AnyObject>(responder.as_ref(), window.as_ref()));
+    window.makeFirstResponder(None);
+    held
+}
