@@ -231,7 +231,11 @@ mod platform {
         field.set_text(search.text().snapshot().as_ref());
         field.set_change_handler({
             let text = search.text().clone();
-            move |value| text.set(Str::from(value))
+            move |value| {
+                if text.snapshot().as_str() != value {
+                    text.set(Str::from(value));
+                }
+            }
         });
         keep.bind(search.text(), {
             let field = field.clone();

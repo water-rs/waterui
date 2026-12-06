@@ -1571,19 +1571,23 @@ mod navigation {
         ]
     }
 
+    /// The nearest enclosing controller of type `T` in `view`'s subtree.
+    fn controller_in<T: cocoa_ui::objc2::DowncastTarget>(
+        view: &PlatformView,
+    ) -> Option<Retained<T>> {
+        if let Some(controller) = enclosing_controller(view)
+            && let Ok(found) = controller.downcast()
+        {
+            return Some(found);
+        }
+        view::subviews(view)
+            .into_iter()
+            .find_map(|sub| controller_in(&sub))
+    }
+
     /// The `UISplitViewController` a leaf's subtree lives under.
     fn split_controller_in(view: &PlatformView) -> Option<Retained<UISplitViewController>> {
-        if let Some(controller) = enclosing_controller(view)
-            && let Ok(split) = controller.downcast()
-        {
-            return Some(split);
-        }
-        for sub in view::subviews(view) {
-            if let Some(found) = split_controller_in(&sub) {
-                return Some(found);
-            }
-        }
-        None
+        controller_in(view)
     }
 
     /// The compact split fixture includes both a platform symbol and a hosted SVG label.
@@ -1956,11 +1960,7 @@ mod navigation {
         view::set_frame(mounted.view(), view::bounds(&root_view));
         window.makeKeyAndVisible();
         window.layoutIfNeeded();
-        let nav = view::subviews(&root_view)
-            .into_iter()
-            .find_map(|sub| {
-                enclosing_controller(&sub).and_then(|c| c.downcast::<UINavigationController>().ok())
-            })
+        let nav = controller_in::<UINavigationController>(&root_view)
             .expect("stack mounts a UINavigationController");
         let top = nav.topViewController().expect("stack has root controller");
         let controller = top
@@ -3113,6 +3113,8 @@ mod control_actions {
             }),
         );
 
+        let window = scene_window(mtm(), rendered.view());
+
         let mut root_buttons = Vec::new();
         collect_buttons(rendered.view(), &mut root_buttons);
         assert_eq!(root_buttons.len(), 1);
@@ -3146,6 +3148,8 @@ mod control_actions {
             pump_main_until(2.0, || nav.viewControllers().count() == 1),
             "iOS UINavigationController must return to root controller"
         );
+        window.setHidden(true);
+        drop(window);
     }
 
     fn navigation_closure_link_pushed_page_pops_on_dismiss() {
@@ -3158,6 +3162,8 @@ mod control_actions {
                 )
             }),
         )));
+
+        let window = scene_window(mtm(), rendered.view());
 
         let mut root_buttons = Vec::new();
         collect_buttons(rendered.view(), &mut root_buttons);
@@ -3181,6 +3187,8 @@ mod control_actions {
             pump_main_until(2.0, || nav.viewControllers().count() == 1),
             "Dismiss on closure-pushed page must pop back to root"
         );
+        window.setHidden(true);
+        drop(window);
     }
 
     fn navigation_root_preserves_enclosing_dismiss_while_pushed_page_pops() {
