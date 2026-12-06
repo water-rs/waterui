@@ -145,6 +145,9 @@ pub trait EmbeddedInputSink {
 pub struct EmbeddedInputTarget<E: crate::text::TextEngine> {
     /// The node cell that registered the target.
     pub(crate) owner: std::rc::Weak<crate::renderer::NodeCell<E>>,
+    /// The owner chain the registration ran under — innermost last, matching
+    /// `PointerTarget::owners` for gesture hit-test occlusion.
+    pub(crate) owners: Vec<RetainedIdentity>,
     /// The surface owner's interaction identity — what keyboard focus and a
     /// `.focused(binding)` write address the surface by.
     pub(crate) interaction_key: InteractionKey,
@@ -521,6 +524,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         self.register_retained(
             EmbeddedInputTarget {
                 owner: std::rc::Weak::new(),
+                owners: self.owner_stack.clone(),
                 interaction_key,
                 local_bounds,
                 hit_clip: None,
@@ -595,6 +599,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         let embedded_priority = Self::target_hit_priority(target.depth, target.order, index);
         if pointer_priority.is_some_and(|priority| priority > embedded_priority)
             || text_priority.is_some_and(|priority| priority > embedded_priority)
+            || self.occluded_by_gesture_region(point, target.order, &target.owners)
         {
             return None;
         }
@@ -880,6 +885,7 @@ impl<E: crate::text::TextEngine> Clone for EmbeddedInputTarget<E> {
     fn clone(&self) -> Self {
         Self {
             owner: self.owner.clone(),
+            owners: self.owners.clone(),
             interaction_key: self.interaction_key.clone(),
             local_bounds: self.local_bounds,
             hit_clip: self.hit_clip,

@@ -261,6 +261,9 @@ pub struct ActiveTextSelectionDrag {
 pub struct TextInputTarget<E: crate::text::TextEngine> {
     /// The node cell that registered the target.
     pub(crate) owner: std::rc::Weak<crate::renderer::NodeCell<E>>,
+    /// The owner chain the registration ran under — innermost last, matching
+    /// `PointerTarget::owners` for gesture hit-test occlusion.
+    pub(crate) owners: Vec<RetainedIdentity>,
     pub(crate) interaction_key: InteractionKey,
     pub(crate) modal: bool,
     pub(crate) bounds: kurbo::Rect,
@@ -2719,6 +2722,7 @@ impl<E: crate::text::TextEngine> Clone for TextInputTarget<E> {
     fn clone(&self) -> Self {
         Self {
             owner: self.owner.clone(),
+            owners: self.owners.clone(),
             interaction_key: self.interaction_key.clone(),
             modal: self.modal,
             bounds: self.bounds,

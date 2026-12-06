@@ -441,6 +441,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         self.register_retained(
             TextInputTarget {
                 owner: std::rc::Weak::new(),
+                owners: self.owner_stack.clone(),
                 interaction_key: data.target.interaction_key,
                 modal: data.target.modal,
                 bounds: data.target.bounds,

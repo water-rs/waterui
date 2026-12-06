@@ -814,6 +814,7 @@ fn text_input_target(
     let interaction_key = InteractionKey::for_rc(&selection, 0);
     TextInputTarget {
         owner: std::rc::Weak::new(),
+        owners: Vec::new(),
         interaction_key,
         modal: false,
         bounds: Rect::ZERO,
