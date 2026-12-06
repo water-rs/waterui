@@ -40,6 +40,9 @@ env:
   # Compilation caching runs through `water-rs/stow@main` inside `setup-rust`.
   CARGO_INCREMENTAL: 0
   WATERUI_TEST_ARTIFACTS_DIR: ${{ github.workspace }}/test-artifacts
+  # Verification runners rely on D3D12 WARP (`DeviceType::Cpu`), so opt in
+  # when the `cpu` painter is also compiled in (matching setup-linux-deps).
+  WATER_HYDROLYSIS_FORCE_SOFTWARE_GPU_ADAPTER: "1"
   # The nextest `test-fonts` setup script fetches its pinned GitHub-hosted
   # sources as authenticated traffic with the job token (#3942).
   GITHUB_TOKEN: ${{ github.token }}
