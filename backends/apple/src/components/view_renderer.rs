@@ -190,11 +190,11 @@ async fn capture_leaf_to_rgba(
 /// subtree under the capture window's root controller, unwinding in reverse on
 /// drop before the capture host detaches the view.
 #[cfg(target_os = "ios")]
-pub(crate) struct AdoptedControllers(Vec<Retained<UIViewController>>);
+pub struct AdoptedControllers(Vec<Retained<UIViewController>>);
 
 #[cfg(target_os = "ios")]
 impl AdoptedControllers {
-    pub(crate) fn adopt(root: &PlatformView) -> Self {
+    pub fn adopt(root: &PlatformView) -> Self {
         use cocoa_ui::uikit::view_controller::did_move_to_parent;
 
         let controllers = adopt_controllers(root);

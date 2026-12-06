@@ -37,7 +37,12 @@ use cocoa_ui::objc2_ui_kit::UIWindow as Window;
 use objc2_quartz_core::CALayer;
 use objc2_quartz_core::CAMediaTiming as _;
 use waterui_backend_core::input::InputEvent;
-use waterui_backend_core::offscreen::{HdrFrame, OffscreenSession, PumpOutcome};
+#[cfg(any(
+    all(feature = "gpu_surface", macos_drive_capture),
+    render_server_capture
+))]
+use waterui_backend_core::offscreen::HdrFrame;
+use waterui_backend_core::offscreen::{OffscreenSession, PumpOutcome};
 use waterui_backend_core::{Environment, View};
 use waterui_capture::ContentLedger;
 use waterui_capture::view_renderer::{RenderError, RenderResult};
