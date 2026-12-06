@@ -75,7 +75,7 @@ pub struct KeyEvent {
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use objc2_app_kit::{NSEvent, NSEventModifierFlags};
+    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
 
     use super::{Code, Key, Modifiers, character_key, code_named, key_named, modifier_key_name};
 
@@ -300,6 +300,10 @@ mod imp {
         if let Some(name) = code_name(code).and_then(modifier_key_name) {
             return key_named(name);
         }
+        if !matches!(event.r#type(), NSEventType::KeyDown | NSEventType::KeyUp) {
+            return modifier_key_for_keycode(event.keyCode())
+                .unwrap_or_else(super::unidentified_key);
+        }
         // SAFETY: see the module safety note.
         let Some(characters) = event.charactersIgnoringModifiers() else {
             return super::unidentified_key();
@@ -415,8 +419,104 @@ mod imp {
             key: surface_key(event, code),
             code,
             modifiers: surface_modifiers(event.modifierFlags()),
-            repeat: event.isARepeat(),
+            repeat: matches!(event.r#type(), NSEventType::KeyDown | NSEventType::KeyUp)
+                && event.isARepeat(),
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use keyboard_types::{Code, Key, Modifiers, NamedKey};
+    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+    use objc2_foundation::{NSPoint, NSString};
+
+    use super::{key_event, modifier_is_pressed, surface_code, surface_key};
+
+    fn flags_changed(flags: NSEventModifierFlags, key_code: u16) -> objc2::rc::Retained<NSEvent> {
+        let empty = NSString::new();
+        NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::FlagsChanged,
+            NSPoint::ZERO,
+            flags,
+            0.0,
+            0,
+            None,
+            &empty,
+            &empty,
+            false,
+            key_code,
+        )
+        .expect("a FlagsChanged NSEvent constructs")
+    }
+
+    #[test]
+    fn flags_changed_key_queries_never_throw_and_report_non_repeat() {
+        for (flags, key_code, expected_key, expected_code, expected_mod) in [
+            (
+                NSEventModifierFlags::Command,
+                0x37,
+                Key::Named(NamedKey::Meta),
+                Code::MetaLeft,
+                Modifiers::META,
+            ),
+            (
+                NSEventModifierFlags::Shift,
+                0x38,
+                Key::Named(NamedKey::Shift),
+                Code::ShiftLeft,
+                Modifiers::SHIFT,
+            ),
+            (
+                NSEventModifierFlags::Control,
+                0x3B,
+                Key::Named(NamedKey::Control),
+                Code::ControlLeft,
+                Modifiers::CONTROL,
+            ),
+            (
+                NSEventModifierFlags::Option,
+                0x3A,
+                Key::Named(NamedKey::Alt),
+                Code::AltLeft,
+                Modifiers::ALT,
+            ),
+            (
+                NSEventModifierFlags::CapsLock,
+                0x39,
+                Key::Named(NamedKey::CapsLock),
+                Code::CapsLock,
+                Modifiers::CAPS_LOCK,
+            ),
+        ] {
+            let press = flags_changed(flags, key_code);
+            let code = surface_code(&press);
+            assert_eq!(code, expected_code);
+            assert!(modifier_is_pressed(&press, press.keyCode()));
+            assert_eq!(surface_key(&press, code), expected_key);
+            let event = key_event(&press);
+            assert_eq!(event.key, expected_key);
+            assert_eq!(event.code, expected_code);
+            assert_eq!(event.modifiers, expected_mod);
+            assert!(!event.repeat);
+
+            let release = flags_changed(NSEventModifierFlags::empty(), key_code);
+            assert!(!modifier_is_pressed(&release, release.keyCode()));
+            assert!(!key_event(&release).repeat);
+        }
+
+        // A synthesized FlagsChanged carrying a non-modifier keycode must not
+        // send `charactersIgnoringModifiers` or `isARepeat` to the event.
+        let non_modifier = flags_changed(NSEventModifierFlags::Command, 0x00);
+        let code = surface_code(&non_modifier);
+        assert_eq!(code, Code::KeyA);
+        assert_eq!(
+            surface_key(&non_modifier, code),
+            Key::Named(NamedKey::Unidentified)
+        );
+        let event = key_event(&non_modifier);
+        assert_eq!(event.key, Key::Named(NamedKey::Unidentified));
+        assert!(!event.repeat);
     }
 }
 #[cfg(target_os = "ios")]

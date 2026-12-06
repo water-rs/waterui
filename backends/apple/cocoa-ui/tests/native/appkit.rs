@@ -124,6 +124,10 @@ pub fn trials() -> Vec<Trial> {
         ),
         case!("appkit::input_view", command_v_is_a_paste_and_never_a_key),
         case!(
+            "appkit::input_view",
+            flags_changed_emits_modifier_press_and_release_without_throwing
+        ),
+        case!(
             "appkit::metal_presenter",
             an_armed_presenter_constructs_pauses_and_invalidates_cleanly
         ),
@@ -1288,6 +1292,114 @@ fn command_v_is_a_paste_and_never_a_key() {
         assert_eq!(summary(), Vec::<String>::new());
     });
     window.close();
+}
+
+/// Pressing and releasing modifier keys delivers `NSEventType::FlagsChanged`
+/// to `InputView::flagsChanged:`. `FlagsChanged` does not implement
+/// `isARepeat` or `charactersIgnoringModifiers`, so `InputView` must resolve
+/// the modifier key from its keycode and emit `repeat: false` without
+/// throwing an `NSInternalInconsistencyException` (#5663).
+fn flags_changed_emits_modifier_press_and_release_without_throwing() {
+    use cocoa_ui::input::{Code, Key, Modifiers, NamedKey};
+
+    let mtm = marker();
+    let view = InputView::new(mtm);
+    let events = recording(&view);
+    let flags_event = |flags, key_code: u16| {
+        let empty = NSString::new();
+        NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::FlagsChanged,
+            NSPoint::ZERO,
+            flags,
+            0.0,
+            0,
+            None,
+            &empty,
+            &empty,
+            false,
+            key_code,
+        )
+        .expect("a FlagsChanged event constructs")
+    };
+
+    for (flags, key_code, expected_key, expected_code, expected_mod) in [
+        (
+            NSEventModifierFlags::Command,
+            0x37,
+            Key::Named(NamedKey::Meta),
+            Code::MetaLeft,
+            Modifiers::META,
+        ),
+        (
+            NSEventModifierFlags::Shift,
+            0x38,
+            Key::Named(NamedKey::Shift),
+            Code::ShiftLeft,
+            Modifiers::SHIFT,
+        ),
+        (
+            NSEventModifierFlags::Control,
+            0x3B,
+            Key::Named(NamedKey::Control),
+            Code::ControlLeft,
+            Modifiers::CONTROL,
+        ),
+        (
+            NSEventModifierFlags::Option,
+            0x3A,
+            Key::Named(NamedKey::Alt),
+            Code::AltLeft,
+            Modifiers::ALT,
+        ),
+        (
+            NSEventModifierFlags::CapsLock,
+            0x39,
+            Key::Named(NamedKey::CapsLock),
+            Code::CapsLock,
+            Modifiers::CAPS_LOCK,
+        ),
+    ] {
+        view.flagsChanged(&flags_event(flags, key_code));
+        view.flagsChanged(&flags_event(NSEventModifierFlags::empty(), key_code));
+        let keys = take(&events, |event| match event {
+            SurfaceEvent::Key {
+                pressed,
+                key,
+                code,
+                modifiers,
+                repeat,
+            } => Some((pressed, key, code, modifiers, repeat)),
+            _ => None,
+        });
+        assert_eq!(
+            keys,
+            [
+                (
+                    true,
+                    expected_key.clone(),
+                    expected_code,
+                    expected_mod,
+                    false
+                ),
+                (
+                    false,
+                    expected_key,
+                    expected_code,
+                    Modifiers::empty(),
+                    false
+                ),
+            ]
+        );
+    }
+
+    // A FlagsChanged carrying a non-modifier keycode publishes modifiers
+    // without throwing or emitting a bogus key event.
+    view.flagsChanged(&flags_event(NSEventModifierFlags::Command, 0x00));
+    let keys = take(&events, |event| match event {
+        SurfaceEvent::Key { .. } => Some(()),
+        _ => None,
+    });
+    assert_eq!(keys, []);
 }
 
 /// Checks the presenter's arm lifecycle on an on-screen host: it

@@ -600,12 +600,23 @@ define_class!(
                 self.send_modifiers(event);
                 // A modifier key is also a key: its own press and release
                 // cross as key events so a view can see, say, a bare Command
-                // tap.
+                // tap. `FlagsChanged` events do not implement `isARepeat` or
+                // `characters*`, so resolve the key from its virtual keycode.
+                let key_code = event.keyCode();
+                let Some(key) = keys::modifier_key_for_keycode(key_code) else {
+                    return;
+                };
                 let code = keys::surface_code(event);
                 if code == keyboard_types::Code::Unidentified {
                     return;
                 }
-                self.send_key(event, keys::modifier_is_pressed(event, event.keyCode()), code);
+                self.emit(SurfaceEvent::Key {
+                    pressed: keys::modifier_is_pressed(event, key_code),
+                    key,
+                    code,
+                    modifiers: keys::surface_modifiers(event.modifierFlags()),
+                    repeat: false,
+                });
             });
         }
 
@@ -962,12 +973,15 @@ impl InputView {
     }
 
     fn send_key(&self, event: &NSEvent, pressed: bool, code: keyboard_types::Code) {
+        let repeat = pressed
+            && matches!(event.r#type(), NSEventType::KeyDown | NSEventType::KeyUp)
+            && event.isARepeat();
         self.emit(SurfaceEvent::Key {
             pressed,
             key: keys::surface_key(event, code),
             code,
             modifiers: keys::surface_modifiers(event.modifierFlags()),
-            repeat: pressed && event.isARepeat(),
+            repeat,
         });
     }
 
