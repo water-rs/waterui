@@ -179,6 +179,16 @@ mod suite {
                 "checkbox_toggle",
                 Some(assert_checkbox_toggle_png),
             ),
+            #[cfg(all(
+                feature = "gpu_surface",
+                feature = "offscreen-session",
+                target_os = "macos"
+            ))]
+            png_trial(
+                "preview::offscreen_session_toggles_through_accessibility_and_captures",
+                "offscreen_session_toggle",
+                None,
+            ),
             #[cfg(feature = "gpu_surface")]
             png_trial(
                 "preview::offscreen_renderer_captures_tabs_nav_checkbox",
@@ -685,6 +695,12 @@ mod suite {
             }
             #[cfg(feature = "gpu_surface")]
             "offscreen_tabs_nav_checkbox" => offscreen_tabs_nav_checkbox_run(),
+            #[cfg(all(
+                feature = "gpu_surface",
+                feature = "offscreen-session",
+                target_os = "macos"
+            ))]
+            "offscreen_session_toggle" => offscreen_session_toggle_run(),
             "hdr_edr" => hdr_edr_run(),
             #[cfg(feature = "gpu_surface")]
             "hdr_glass_gpu" => hdr_glass_gpu_run(),
@@ -2093,6 +2109,102 @@ mod suite {
             inner_white >= 15,
             "checked checkbox toggle must render a bright checkmark glyph inside the accent box, got {inner_white} white pixels"
         );
+    }
+
+    /// Mounts a switch in an Apple offscreen session, toggles it through its
+    /// accessibility press, and captures the result: the session's semantics
+    /// come from `NSAccessibility` and its frame from the capture drive.
+    #[cfg(all(
+        feature = "gpu_surface",
+        feature = "offscreen-session",
+        target_os = "macos"
+    ))]
+    fn offscreen_session_toggle_run() -> Result<(), Box<dyn StdError>> {
+        use accesskit::{Action, ActionRequest, Role, Toggled, TreeUpdate};
+        use cocoa_ui::appkit::{ActivationPolicy, Application};
+        use waterui::reactive::binding;
+        use waterui_apple::native_test_support::gpu_surface;
+        use waterui_apple::native_test_support::view_renderer::{
+            AppleOffscreenRenderer, GpuRuntime,
+        };
+        use waterui_apple::native_test_support::{block_on_main, install_gpu, window_environment};
+        use waterui_backend_core::offscreen::OffscreenSession;
+        use waterui_preview_protocol::run::{Alpha, write_png};
+
+        /// The toggle labelled `Wi-Fi` in `update` (a checkbox under `AppKit`'s
+        /// automatic style) and its toggle state.
+        fn wifi(update: &TreeUpdate) -> Option<(accesskit::NodeId, Option<Toggled>)> {
+            update.nodes.iter().find_map(|(id, node)| {
+                (matches!(node.role(), Role::Switch | Role::CheckBox)
+                    && node.label() == Some("Wi-Fi"))
+                .then(|| (*id, node.toggled()))
+            })
+        }
+
+        let mtm = mtm();
+        gpu_surface::initialize_process();
+        let app = Application::shared(mtm);
+        if app.activation_policy() != ActivationPolicy::Prohibited {
+            assert!(app.set_activation_policy(ActivationPolicy::Prohibited));
+        }
+        let (mut env, _theme) = window_environment(mtm);
+        let runtime = block_on_main(30.0, GpuRuntime::new())
+            .map_err(|error| format!("GPU runtime failed: {error:?}"))?;
+        install_gpu(&mut env, runtime);
+
+        let mut session = AppleOffscreenRenderer::new(mtm).mount(
+            toggle("Wi-Fi", &binding(true)).padding(),
+            &env,
+            240,
+            80,
+            false,
+        )?;
+        let start = Instant::now();
+        let first = session.pump_at(start, false);
+        let update = first.tree_update.ok_or("the first pump reports a tree")?;
+        let (switch, toggled) = wifi(&update).ok_or_else(|| {
+            let nodes: Vec<String> = update
+                .nodes
+                .iter()
+                .map(|(_, node)| {
+                    format!(
+                        "{:?} {:?} {:?}",
+                        node.role(),
+                        node.class_name(),
+                        node.label()
+                    )
+                })
+                .collect();
+            format!("the tree exposes the Wi-Fi switch; it holds {nodes:#?}")
+        })?;
+        assert_eq!(toggled, Some(Toggled::True), "the switch starts on");
+
+        assert!(
+            session.perform_accessibility_action(ActionRequest {
+                action: Action::Click,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: switch,
+                data: None,
+            }),
+            "the switch handles its accessibility press"
+        );
+        let second = session.pump_at(start + Duration::from_millis(16), true);
+        let update = second.tree_update.ok_or("the second pump reports a tree")?;
+        assert_eq!(
+            wifi(&update).map(|(_, toggled)| toggled),
+            Some(Some(Toggled::False)),
+            "the press turns the switch off"
+        );
+        let frame = second.frame.ok_or("a capture pump returns its frame")?;
+        let (rgba, width, height) = frame.into_parts();
+        write_png(
+            &output_dir().join("offscreen_session_toggle.png"),
+            width,
+            height,
+            rgba,
+            Alpha::Premultiplied,
+        )?;
+        Ok(())
     }
 
     #[cfg(feature = "gpu_surface")]

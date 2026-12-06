@@ -125,6 +125,23 @@ fn key_characters(key: &keyboard_types::Key) -> String {
     }
 }
 
+/// Converts `(x, y)` in `root`'s coordinates to window coordinates.
+fn to_window(root: &NSView, x: f32, y: f32) -> CGPoint {
+    root.convertPoint_toView(CGPoint::new(f64::from(x), f64::from(y)), None)
+}
+
+/// The deepest view under `(x, y)` in `root`'s coordinates, or `root` itself.
+fn hit(root: &NSView, x: f32, y: f32) -> Retained<NSView> {
+    // SAFETY: `root` lives in the session's window; reading its superview
+    // only retains it for the coordinate conversion.
+    let superview = unsafe { root.superview() };
+    let point = root.convertPoint_toView(
+        CGPoint::new(f64::from(x), f64::from(y)),
+        superview.as_deref(),
+    );
+    root.hitTest(point).unwrap_or_else(|| Retained::from(root))
+}
+
 /// Delivers `event` to the host `root` in `window` at `timestamp` seconds.
 pub(super) fn deliver(
     window: &NSWindow,
@@ -133,75 +150,14 @@ pub(super) fn deliver(
     event: InputEvent,
     timestamp: f64,
 ) {
-    let to_window =
-        |x: f32, y: f32| root.convertPoint_toView(CGPoint::new(f64::from(x), f64::from(y)), None);
-    let hit = |x: f32, y: f32| {
-        // SAFETY: `root` lives in the session's window; reading its superview
-        // only retains it for the coordinate conversion.
-        let superview = unsafe { root.superview() };
-        let point = root.convertPoint_toView(
-            CGPoint::new(f64::from(x), f64::from(y)),
-            superview.as_deref(),
-        );
-        root.hitTest(point).unwrap_or_else(|| Retained::from(root))
-    };
     match event {
-        InputEvent::PointerDown { x, y, button, .. } => {
-            let target = hit(x, y);
-            send_button(
-                &target,
-                window,
-                button,
-                Phase::Down,
-                to_window(x, y),
-                timestamp,
-            );
-            pointer.pressed = Some((button, target));
+        event @ (InputEvent::PointerDown { .. }
+        | InputEvent::PointerMove { .. }
+        | InputEvent::Moved { .. }
+        | InputEvent::PointerUp { .. }
+        | InputEvent::PointerCancel { .. }) => {
+            deliver_pointer(window, root, pointer, event, timestamp);
         }
-        InputEvent::PointerMove { x, y, .. } => {
-            if let Some((button, target)) = &pointer.pressed {
-                send_button(
-                    target,
-                    window,
-                    *button,
-                    Phase::Dragged,
-                    to_window(x, y),
-                    timestamp,
-                );
-            } else {
-                hit(x, y).mouseMoved(&mouse_event(
-                    window,
-                    NSEventType::MouseMoved,
-                    to_window(x, y),
-                    timestamp,
-                    0,
-                ));
-            }
-        }
-        InputEvent::Moved { x, y } => {
-            hit(x, y).mouseMoved(&mouse_event(
-                window,
-                NSEventType::MouseMoved,
-                to_window(x, y),
-                timestamp,
-                0,
-            ));
-        }
-        InputEvent::PointerUp { x, y, button, .. } => {
-            let (button, target) = pointer
-                .pressed
-                .take()
-                .unwrap_or_else(|| (button, hit(x, y)));
-            send_button(
-                &target,
-                window,
-                button,
-                Phase::Up,
-                to_window(x, y),
-                timestamp,
-            );
-        }
-        InputEvent::PointerCancel { .. } => pointer.pressed = None,
         InputEvent::Scroll {
             x,
             y,
@@ -228,7 +184,7 @@ pub(super) fn deliver(
             )
             .and_then(|event| NSEvent::eventWithCGEvent(&event))
             .expect("CoreGraphics builds a scroll-wheel event from valid parameters");
-            hit(x, y).scrollWheel(&event);
+            hit(root, x, y).scrollWheel(&event);
         }
         InputEvent::TextInput { text }
         | InputEvent::KeyText { text }
@@ -240,29 +196,7 @@ pub(super) fn deliver(
             state,
             modifiers,
             ..
-        } => {
-            let characters = NSString::from_str(&key_characters(&logical_key));
-            let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-                if matches!(state, KeyState::Pressed) { NSEventType::KeyDown } else { NSEventType::KeyUp },
-                CGPoint::ZERO,
-                flags(modifiers),
-                timestamp,
-                window.windowNumber(),
-                None,
-                &characters,
-                &characters,
-                repeat,
-                0,
-            )
-            .expect("AppKit builds a key event from valid parameters");
-            if let Some(responder) = window.firstResponder() {
-                if matches!(state, KeyState::Pressed) {
-                    responder.keyDown(&event);
-                } else {
-                    responder.keyUp(&event);
-                }
-            }
-        }
+        } => deliver_key(window, &logical_key, repeat, state, modifiers, timestamp),
         InputEvent::Resize { width, height } => {
             let size = CGSize::new(f64::from(width), f64::from(height));
             window.setContentSize(size);
@@ -271,5 +205,107 @@ pub(super) fn deliver(
         other => contract_violation!(
             "the Apple offscreen session cannot deliver {other:?}: AppKit offers no public way to synthesize it"
         ),
+    }
+}
+
+/// Delivers a pointer `event` to the view under it, tracking the press in
+/// `pointer` so drags and releases reach the view the press began on.
+fn deliver_pointer(
+    window: &NSWindow,
+    root: &NSView,
+    pointer: &mut PointerState,
+    event: InputEvent,
+    timestamp: f64,
+) {
+    match event {
+        InputEvent::PointerDown { x, y, button, .. } => {
+            let target = hit(root, x, y);
+            send_button(
+                &target,
+                window,
+                button,
+                Phase::Down,
+                to_window(root, x, y),
+                timestamp,
+            );
+            pointer.pressed = Some((button, target));
+        }
+        InputEvent::PointerMove { x, y, .. } => {
+            if let Some((button, target)) = &pointer.pressed {
+                send_button(
+                    target,
+                    window,
+                    *button,
+                    Phase::Dragged,
+                    to_window(root, x, y),
+                    timestamp,
+                );
+            } else {
+                hit(root, x, y).mouseMoved(&mouse_event(
+                    window,
+                    NSEventType::MouseMoved,
+                    to_window(root, x, y),
+                    timestamp,
+                    0,
+                ));
+            }
+        }
+        InputEvent::Moved { x, y } => {
+            hit(root, x, y).mouseMoved(&mouse_event(
+                window,
+                NSEventType::MouseMoved,
+                to_window(root, x, y),
+                timestamp,
+                0,
+            ));
+        }
+        InputEvent::PointerUp { x, y, button, .. } => {
+            let (button, target) = pointer
+                .pressed
+                .take()
+                .unwrap_or_else(|| (button, hit(root, x, y)));
+            send_button(
+                &target,
+                window,
+                button,
+                Phase::Up,
+                to_window(root, x, y),
+                timestamp,
+            );
+        }
+        InputEvent::PointerCancel { .. } => pointer.pressed = None,
+        other => unreachable!("`deliver` routes only pointer events here, not {other:?}"),
+    }
+}
+
+/// Builds a key event and sends it to `window`'s first responder.
+fn deliver_key(
+    window: &NSWindow,
+    logical_key: &keyboard_types::Key,
+    repeat: bool,
+    state: KeyState,
+    modifiers: Modifiers,
+    timestamp: f64,
+) {
+    let characters = NSString::from_str(&key_characters(logical_key));
+    let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        if matches!(state, KeyState::Pressed) { NSEventType::KeyDown } else { NSEventType::KeyUp },
+        CGPoint::ZERO,
+        flags(modifiers),
+        timestamp,
+        window.windowNumber(),
+        None,
+        &characters,
+        &characters,
+        repeat,
+        0,
+    )
+    .expect("AppKit builds a key event from valid parameters");
+    if let Some(responder) = window.firstResponder() {
+        if matches!(state, KeyState::Pressed) {
+            responder.keyDown(&event);
+        } else {
+            responder.keyUp(&event);
+        }
     }
 }

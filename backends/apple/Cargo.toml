@@ -266,6 +266,8 @@ objc2-core-image = { version = "0.3", default-features = false, features = [
 ], optional = true }
 
 [dev-dependencies]
+accesskit = { version = "0.25", default-features = false }
+waterui-backend-core = { workspace = true, features = ["offscreen-session"] }
 block2 = { workspace = true }
 divan = "0.1"
 futures = { workspace = true }

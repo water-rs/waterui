@@ -18,9 +18,37 @@ use cocoa_ui::objc2::runtime::{AnyObject, Bool};
 use cocoa_ui::objc2::{ClassType, msg_send};
 use cocoa_ui::objc2_app_kit::{NSView, NSWindow};
 use cocoa_ui::objc2_foundation::{NSArray, NSNumber, NSRect, NSString};
+use waterui_core::contract_violation;
+
+/// An element of the last snapshot and the actions its node advertises.
+pub(super) struct Element {
+    object: Retained<AnyObject>,
+    actions: &'static [Action],
+}
 
 /// The elements of the last snapshot, by the node id it gave them.
-pub(super) type Elements = HashMap<NodeId, Retained<AnyObject>>;
+pub(super) type Elements = HashMap<NodeId, Element>;
+
+/// The accesskit actions a node of `role` advertises.
+const fn actions(role: Role) -> &'static [Action] {
+    match role {
+        Role::Button
+        | Role::Link
+        | Role::ComboBox
+        | Role::CheckBox
+        | Role::Switch
+        | Role::RadioButton
+        | Role::MenuItem
+        | Role::DisclosureTriangle
+        | Role::Cell
+        | Role::Row => &[Action::Click],
+        Role::Slider | Role::SpinButton => &[Action::Increment, Action::Decrement],
+        Role::TextInput | Role::MultilineTextInput | Role::PasswordInput => {
+            &[Action::SetValue, Action::Focus]
+        }
+        _ => &[],
+    }
+}
 
 /// One walk of the window's accessibility hierarchy.
 pub(super) struct Snapshot {
@@ -32,6 +60,50 @@ pub(super) struct Snapshot {
 /// The node id of `object`: its address, stable while the object lives.
 fn node_id(object: &AnyObject) -> NodeId {
     NodeId((&raw const *object) as u64)
+}
+
+/// Reads a string attribute through `accessibilityAttributeValue:`, the
+/// entry point assistive technologies use: a cell-backed control answers
+/// its role there from its cell, where the property accessor answers
+/// `AXUnknown`.
+///
+/// # Safety
+/// `object` is a live accessibility element on the main thread.
+unsafe fn attribute(object: &AnyObject, name: &str) -> Option<Retained<NSString>> {
+    let name = NSString::from_str(name);
+    // SAFETY: the caller upholds the element contract; every accessibility
+    // element answers `accessibilityAttributeValue:`.
+    let value: Option<Retained<AnyObject>> =
+        unsafe { msg_send![object, accessibilityAttributeValue: &*name] };
+    value.and_then(|value| value.downcast::<NSString>().ok())
+}
+
+/// The object that answers `object`'s role and value: a cell-based control
+/// (an `NSButton` checkbox) reports `AXUnknown` and no value itself, and its
+/// cell carries them.
+///
+/// # Safety
+/// `object` is a live accessibility element on the main thread.
+unsafe fn role_source(object: &AnyObject) -> Retained<AnyObject> {
+    let own = cocoa_ui::objc2::Message::retain(object);
+    // SAFETY: the caller upholds the element contract.
+    let reported = unsafe { attribute(object, "AXRole") };
+    if reported
+        .as_deref()
+        .is_some_and(|role| role.to_string() != "AXUnknown")
+    {
+        return own;
+    }
+    // SAFETY: `respondsToSelector:` is defined on every `NSObject`; `cell`
+    // is sent only to an object that answers it, and returns its live cell.
+    unsafe {
+        let has_cell: bool = msg_send![object, respondsToSelector: cocoa_ui::objc2::sel!(cell)];
+        if !has_cell {
+            return own;
+        }
+        let cell: Option<Retained<AnyObject>> = msg_send![object, cell];
+        cell.unwrap_or(own)
+    }
 }
 
 fn string(value: Option<Retained<NSString>>) -> Option<String> {
@@ -131,16 +203,22 @@ impl Walk<'_> {
             self.visit(child, &mut own);
         }
         node.set_children(own);
+        let actions = actions(node.role());
+        for action in actions {
+            node.add_action(*action);
+        }
         out.push(id);
         self.nodes.push((id, node));
-        self.elements.insert(id, object);
+        self.elements.insert(id, Element { object, actions });
     }
 
     fn node(&self, object: &AnyObject) -> Node {
         // SAFETY: see the module documentation.
+        let role_source = unsafe { role_source(object) };
+        // SAFETY: see the module documentation.
         let (ax_role, subrole, label, title, help, enabled, selected, frame) = unsafe {
-            let ax_role: Option<Retained<NSString>> = msg_send![object, accessibilityRole];
-            let subrole: Option<Retained<NSString>> = msg_send![object, accessibilitySubrole];
+            let ax_role = attribute(&role_source, "AXRole");
+            let subrole = attribute(&role_source, "AXSubrole");
             let label: Option<Retained<NSString>> = msg_send![object, accessibilityLabel];
             let title: Option<Retained<NSString>> = msg_send![object, accessibilityTitle];
             let help: Option<Retained<NSString>> = msg_send![object, accessibilityHelp];
@@ -155,9 +233,11 @@ impl Walk<'_> {
         let subrole = string(subrole);
         let role = role(&ax_role, subrole.as_deref());
         let mut node = Node::new(role);
-        node.set_class_name(
-            subrole.map_or_else(|| ax_role.clone(), |subrole| format!("{ax_role}/{subrole}")),
-        );
+        let class = object.class().name().to_string_lossy();
+        node.set_class_name(subrole.map_or_else(
+            || format!("{class} {ax_role}"),
+            |subrole| format!("{class} {ax_role}/{subrole}"),
+        ));
         if let Some(label) = string(label).or_else(|| string(title)) {
             node.set_label(label);
         }
@@ -171,28 +251,7 @@ impl Walk<'_> {
             node.set_selected(true);
         }
         node.set_bounds(bounds(self.window, frame));
-        Self::value(object, role, &mut node);
-        match role {
-            Role::Button
-            | Role::Link
-            | Role::ComboBox
-            | Role::CheckBox
-            | Role::Switch
-            | Role::RadioButton
-            | Role::MenuItem
-            | Role::DisclosureTriangle
-            | Role::Cell
-            | Role::Row => node.add_action(Action::Click),
-            Role::Slider | Role::SpinButton => {
-                node.add_action(Action::Increment);
-                node.add_action(Action::Decrement);
-            }
-            Role::TextInput | Role::MultilineTextInput | Role::PasswordInput => {
-                node.add_action(Action::SetValue);
-                node.add_action(Action::Focus);
-            }
-            _ => {}
-        }
+        Self::value(&role_source, role, &mut node);
         node
     }
 
@@ -212,7 +271,7 @@ impl Walk<'_> {
                         0.0 => Toggled::False,
                         1.0 => Toggled::True,
                         _ => Toggled::Mixed,
-                    })
+                    });
                 }
                 _ => {
                     node.set_numeric_value(number);
@@ -308,37 +367,43 @@ pub(super) fn snapshot(window: &NSWindow, root: &NSView) -> Snapshot {
 }
 
 /// Performs `request` on the element it targets, returning whether the
-/// element handled it.
+/// element advertises the action.
+///
+/// The advertised action is the handled signal because `AppKit`'s perform
+/// methods do not report one: a cell-based checkbox answers
+/// `accessibilityPerformPress` with `NO` after its press has flipped its
+/// state.
 pub(super) fn perform(elements: &Elements, request: &ActionRequest) -> bool {
     let Some(element) = elements.get(&request.target_node) else {
         return false;
     };
-    let element: &AnyObject = element;
+    if !element.actions.contains(&request.action) {
+        return false;
+    }
+    let object: &AnyObject = &element.object;
     // SAFETY: see the module documentation.
     unsafe {
         match (request.action, &request.data) {
             (Action::Click, _) => {
-                let handled: Bool = msg_send![element, accessibilityPerformPress];
-                handled.as_bool()
+                let _: Bool = msg_send![object, accessibilityPerformPress];
             }
             (Action::Increment, _) => {
-                let handled: Bool = msg_send![element, accessibilityPerformIncrement];
-                handled.as_bool()
+                let _: Bool = msg_send![object, accessibilityPerformIncrement];
             }
             (Action::Decrement, _) => {
-                let handled: Bool = msg_send![element, accessibilityPerformDecrement];
-                handled.as_bool()
+                let _: Bool = msg_send![object, accessibilityPerformDecrement];
             }
             (Action::Focus, _) => {
-                let () = msg_send![element, setAccessibilityFocused: true];
-                true
+                let () = msg_send![object, setAccessibilityFocused: true];
             }
             (Action::SetValue, Some(ActionData::Value(value))) => {
                 let value = NSString::from_str(value);
-                let () = msg_send![element, setAccessibilityValue: &*value];
-                true
+                let () = msg_send![object, setAccessibilityValue: &*value];
             }
-            _ => false,
+            (action, data) => contract_violation!(
+                "an advertised accessibility action {action:?} arrived without the data it needs: {data:?}"
+            ),
         }
     }
+    true
 }

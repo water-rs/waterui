@@ -70,6 +70,10 @@ impl AppleOffscreenRenderer {
     ///
     /// # Errors
     /// [`RenderError`] when the capture window cannot be created.
+    ///
+    /// # Panics
+    /// If the capture host attaches the leaf without a window, which the host
+    /// never does.
     pub fn mount<V: View>(
         &self,
         view: V,
