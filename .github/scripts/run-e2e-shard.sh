@@ -561,8 +561,13 @@ CAPTURE_ITERATION_FLOOR_S=10
 # Native cleanup (terminate/uninstall of the shard-owned app) gets its own
 # scoped deadline per call: a healthy simctl answers in under a second but a
 # loaded CoreSimulator has answered a benign call in ~30 s, while the stuck
-# pathology behind #1539 measured 250 s.
+# pathology behind #1539 measured 250 s. Like FIRST_CAPTURE_DEADLINE_S above, the
+# first iOS cleanup call can still fall inside the post-boot daemon startup
+# window (measured >60 s while HealthCycleTrackingWidgetExtension and
+# amsengagementd booted on the runner), so give only that first call 150 s.
 CLEANUP_DEADLINE_S=60
+FIRST_CLEANUP_DEADLINE_S=150
+ios_first_cleanup_pending=1
 # A LaunchServices openApplication round-trip answers in well under a second
 # on a healthy runner; the bound covers a wedged LaunchServices, not the app's
 # own startup — the liveness check and first-paint marker still cover that.
@@ -707,14 +712,19 @@ capture_settled() {
 # hiding.
 simctl_cleanup() {
   local what="$1" bundle="$2"
+  local deadline_s="${CLEANUP_DEADLINE_S}"
   local child_err rc=0
+  if (( ios_first_cleanup_pending )); then
+    deadline_s="${FIRST_CLEANUP_DEADLINE_S}"
+    ios_first_cleanup_pending=0
+  fi
   # The child's stderr goes to an owned per-invocation file — the helper's
   # command_started/receipt records stay on the inherited live stderr, so a
   # stuck cleanup is attributable in the step log instead of vanishing into
   # a captured variable nobody reads until the command settles.
   child_err="$(mktemp "${logs_dir}/.cleanup-${what}-stderr.XXXXXX")"
   "${command_deadline}" run --label "cleanup:simctl-${what}" \
-    --max-seconds "${CLEANUP_DEADLINE_S}" --receipt "${receipts_file}" \
+    --max-seconds "${deadline_s}" --receipt "${receipts_file}" \
     --child-stderr-file "${child_err}" \
     -- xcrun simctl "${what}" "${SIMULATOR_UDID}" "${bundle}" \
     >/dev/null || rc=$?
@@ -730,7 +740,7 @@ simctl_cleanup() {
     return 0
   fi
   if (( rc == 124 )); then
-    echo "::error::${example}: 'simctl ${what} ${bundle}' was killed at the ${CLEANUP_DEADLINE_S}s cleanup deadline; last receipt in ${receipts_file}."
+    echo "::error::${example}: 'simctl ${what} ${bundle}' was killed at the ${deadline_s}s cleanup deadline; last receipt in ${receipts_file}."
     collect_simulator_stall_diagnostics "'simctl ${what} ${bundle}' killed at the cleanup deadline"
     rm -f "${child_err}"
     return 1
