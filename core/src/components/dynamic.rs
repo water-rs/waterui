@@ -82,13 +82,9 @@ struct DynamicHandlerInner<V> {
 enum DynamicHandlerState<V> {
     /// Connected to the backend's receiver.
     Connected(Rc<dyn Fn(Context<V>)>),
-    /// Not yet connected; holds the latest view set before the connection.
-    Unconnected(Option<V>),
+    /// Not yet connected; holds the latest view and metadata set before the connection.
+    Unconnected(Option<(V, WatcherMetadata)>),
 }
-
-/// Metadata marker for the body-time snapshot installed by [`Dynamic::watch`].
-#[derive(Clone, Copy, Debug)]
-pub struct DynamicInitialContent;
 
 impl<V> core::fmt::Debug for Dynamic<V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -120,8 +116,8 @@ impl<V> DynamicHandler<V> {
                     let mut inner = self.0.state.borrow_mut();
                     match &mut *inner {
                         DynamicHandlerState::Connected(receiver) => Rc::clone(receiver),
-                        DynamicHandlerState::Unconnected(temp_view) => {
-                            *temp_view = Some(view);
+                        DynamicHandlerState::Unconnected(pending) => {
+                            *pending = Some((view, metadata));
                             return;
                         }
                     }
@@ -171,8 +167,8 @@ impl<V> Dynamic<V> {
             let mut inner = self.0.0.state.borrow_mut();
 
             match &mut *inner {
-                DynamicHandlerState::Unconnected(temp_view) => {
-                    let initial = temp_view.take();
+                DynamicHandlerState::Unconnected(pending) => {
+                    let initial = pending.take();
                     *inner = DynamicHandlerState::Connected(Rc::new(receiver));
                     initial
                 }
@@ -190,8 +186,8 @@ impl<V> Dynamic<V> {
 
         // The pre-connection view is delivered through the queue so a set from
         // inside the receiver cannot re-enter it.
-        if let Some(view) = initial {
-            self.0.set_with_metadata(view, WatcherMetadata::new());
+        if let Some((view, metadata)) = initial {
+            self.0.set_with_metadata(view, metadata);
         }
     }
 
@@ -321,10 +317,7 @@ where
     let (handle, dynamic) = Dynamic::new();
     let f = Rc::new(f);
 
-    handle.set_with_metadata(
-        into_slot(f(value.snapshot())),
-        WatcherMetadata::new().with(DynamicInitialContent),
-    );
+    handle.set(into_slot(f(value.snapshot())));
 
     let guard = value.watch({
         let f = Rc::clone(&f);
@@ -528,8 +521,58 @@ mod tests {
 
         source.set(2);
 
-        // The initial snapshot carries only `DynamicInitialContent`; the
-        // change made through `.with(ChangeMarker)` carries `ChangeMarker`.
+        // The initial snapshot carries empty metadata; the change made through
+        // `.with(ChangeMarker)` carries `ChangeMarker`.
         assert_eq!(&*seen.borrow(), &[false, true]);
+    }
+
+    /// Metadata attached via `set_with_metadata` before `connect` must reach
+    /// the receiver, including after `into_slots` and `map_slots` forwarding.
+    #[test]
+    fn pre_connection_metadata_reaches_the_receiver() {
+        #[derive(Clone, Copy)]
+        struct InitialMarker;
+        #[derive(Clone, Copy)]
+        struct ReplacementMarker;
+
+        let (handle, dynamic) = Dynamic::<Metadata<Probe, ()>>::new();
+        handle.set_with_metadata(
+            Metadata::new((), Probe(1)),
+            WatcherMetadata::new().with(InitialMarker),
+        );
+        handle.set_with_metadata(
+            Metadata::new((), Probe(2)),
+            WatcherMetadata::new().with(ReplacementMarker),
+        );
+
+        let direct = Rc::new(Cell::new(None));
+        dynamic.connect({
+            let direct = Rc::clone(&direct);
+            move |context| {
+                direct.set(Some((
+                    probe_of(context.value()),
+                    context.metadata().try_get::<InitialMarker>().is_some(),
+                    context.metadata().try_get::<ReplacementMarker>().is_some(),
+                )));
+            }
+        });
+        assert_eq!(direct.get(), Some((2, false, true)));
+
+        let (slot_handle, slot_dynamic) = Dynamic::<Metadata<Probe, ()>>::new();
+        slot_handle.set_with_metadata(
+            Metadata::new((), Probe(3)),
+            WatcherMetadata::new().with(InitialMarker),
+        );
+        let forwarded = Rc::new(Cell::new(false));
+        slot_dynamic
+            .into_slots::<AnyView>()
+            .map_slots(|slot| slot)
+            .connect({
+                let forwarded = Rc::clone(&forwarded);
+                move |context| {
+                    forwarded.set(context.metadata().try_get::<InitialMarker>().is_some());
+                }
+            });
+        assert!(forwarded.get());
     }
 }

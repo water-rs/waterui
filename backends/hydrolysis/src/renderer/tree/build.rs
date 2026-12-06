@@ -34,10 +34,6 @@ struct HydroDynamicNode<E: TextEngine, C> {
 impl<E: TextEngine, C: 'static> DynamicNode<C> for HydroDynamicNode<E, C> {
     fn update(&self, update: Context<C>) {
         let is_initial = self.connecting.get()
-            || update
-                .metadata()
-                .try_get::<DynamicInitialContent>()
-                .is_some()
             || self
                 .signals
                 .initial_dynamic_content_already_rendered(self.render_generation);
