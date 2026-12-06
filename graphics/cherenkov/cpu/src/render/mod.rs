@@ -91,6 +91,10 @@ struct SurfaceState {
     /// Per-layer content caches; the sampled layer state lives in the
     /// front end's [`cherenkov::SurfaceTree`].
     layers: FxHashMap<LayerId, ContentData>,
+    /// Layers whose last lowering cached at least one harvestable `Draw` or
+    /// `LongPolyline` item. Avoids scanning all ops of analytic/glyph layers on
+    /// `ContentOp::Replace`.
+    harvestable_layers: FxHashSet<LayerId>,
     filters: Vec<u64>,
     /// Backdrop groups referenced by the last frame, by group id.
     groups: Vec<u64>,
@@ -448,6 +452,7 @@ impl Renderer for RasterRenderer {
                 output,
                 refresh,
                 layers: FxHashMap::default(),
+                harvestable_layers: FxHashSet::default(),
                 filters: Vec::new(),
                 groups: Vec::new(),
                 animated_shaders: false,
@@ -622,13 +627,18 @@ impl Renderer for RasterRenderer {
     ) -> Option<cherenkov::Picture> {
         let state = self.surfaces.get_mut(&surface)?;
         match content {
-            Some(ContentOp::Replace(list)) => state
-                .layers
-                .insert(layer, ContentData::new(list))
-                .map(|previous| {
-                    lower::harvest(&mut self.geometry, &previous);
-                    previous.into_picture()
-                }),
+            Some(ContentOp::Replace(list)) => {
+                let had_harvestable = state.harvestable_layers.remove(&layer);
+                state
+                    .layers
+                    .insert(layer, ContentData::new(list))
+                    .map(|previous| {
+                        if had_harvestable {
+                            lower::harvest(&mut self.geometry, &previous);
+                        }
+                        previous.into_picture()
+                    })
+            }
             Some(ContentOp::Update(updates)) => {
                 state
                     .layers
@@ -638,33 +648,45 @@ impl Renderer for RasterRenderer {
                 None
             }
             Some(ContentOp::Edit(edit)) => {
+                let had_harvestable = state.harvestable_layers.remove(&layer);
                 let content = state
                     .layers
                     .get_mut(&layer)
                     .expect("a structural edit targets a layer without content");
                 // The edit lowers the content again: its geometry is
                 // offered for reuse first, as a replacement's is.
-                lower::harvest(&mut self.geometry, content);
+                if had_harvestable {
+                    lower::harvest(&mut self.geometry, content);
+                }
                 content.edit(*edit);
                 None
             }
-            Some(ContentOp::Picture(picture)) => state
-                .layers
-                .insert(layer, ContentData::picture(picture))
-                .map(|previous| {
-                    lower::harvest(&mut self.geometry, &previous);
-                    previous.into_picture()
-                }),
-            None => state
-                .layers
-                .remove(&layer)
-                .map(cherenkov::lowering::Content::into_picture),
+            Some(ContentOp::Picture(picture)) => {
+                let had_harvestable = state.harvestable_layers.remove(&layer);
+                state
+                    .layers
+                    .insert(layer, ContentData::picture(picture))
+                    .map(|previous| {
+                        if had_harvestable {
+                            lower::harvest(&mut self.geometry, &previous);
+                        }
+                        previous.into_picture()
+                    })
+            }
+            None => {
+                state.harvestable_layers.remove(&layer);
+                state
+                    .layers
+                    .remove(&layer)
+                    .map(cherenkov::lowering::Content::into_picture)
+            }
         }
     }
 
     fn remove_layer(&mut self, surface: SurfaceId, layer: LayerId) {
         if let Some(state) = self.surfaces.get_mut(&surface) {
             state.layers.remove(&layer);
+            state.harvestable_layers.remove(&layer);
             state.projective.remove(&layer);
         }
     }
@@ -828,6 +850,7 @@ impl Renderer for RasterRenderer {
                 for content in surface.layers.values_mut() {
                     content.trim();
                 }
+                surface.harvestable_layers.clear();
                 surface.projective.clear();
             }
         }
@@ -1031,37 +1054,45 @@ impl RasterRenderer {
         let has_backdrop = !surf.groups.is_empty();
         let shade_at = cherenkov::Instant::now();
         let raster_res = match &mut surf.output {
-            Output::F32(fb) => raster::render_bands(
-                pool,
-                scratches,
-                level,
-                &items,
-                index,
-                clear,
-                fb,
-                w,
-                h,
-                Some(&peak),
-                has_backdrop,
-                &mut frame_mem,
-                Some(surf.damage.bands()),
-            ),
-            Output::F16(out) => raster::render_bands_f16(
-                pool,
-                scratches,
-                level,
-                &items,
-                index,
-                clear,
-                out,
-                w,
-                h,
-                Some(&peak),
-                has_backdrop,
-                &mut frame_mem,
-                Some(surf.damage.bands()),
-            ),
+            Output::F32(fb) => {
+                surf.damage.band_dirty_x.invalidate();
+                raster::render_bands(
+                    pool,
+                    scratches,
+                    level,
+                    &items,
+                    index,
+                    clear,
+                    fb,
+                    w,
+                    h,
+                    Some(&peak),
+                    has_backdrop,
+                    &mut frame_mem,
+                    Some(surf.damage.bands()),
+                )
+            }
+            Output::F16(out) => {
+                let (selected_bands, dirty_x) = surf.damage.bands_and_dirty_x_mut();
+                raster::render_bands_f16(
+                    pool,
+                    scratches,
+                    level,
+                    &items,
+                    index,
+                    clear,
+                    out,
+                    w,
+                    h,
+                    Some(&peak),
+                    has_backdrop,
+                    &mut frame_mem,
+                    Some(selected_bands),
+                    Some(dirty_x),
+                )
+            }
             Output::Stream { format, sink, emit } => {
+                surf.damage.band_dirty_x.invalidate();
                 index.rebuild(&items, w, h);
                 raster::render_bands_stream(
                     scratches,
@@ -1171,6 +1202,8 @@ impl RasterRenderer {
                 lowering.damage_rows.clear();
             }
             let result = lowering.run(id, sf.tree, &mut caches, &self.images, &self.text_layouts);
+            surf.harvestable_layers
+                .extend(lowering.harvestable_layers.drain());
             if local.is_none() {
                 surf.damage.layers = std::mem::take(&mut lowering.damage_layers);
                 surf.damage.command_rows = std::mem::take(&mut lowering.damage_rows);

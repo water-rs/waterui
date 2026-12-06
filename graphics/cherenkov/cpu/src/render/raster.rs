@@ -3218,6 +3218,7 @@ fn for_each_band<T: Send>(
     h: usize,
     edges: Option<usize>,
     frame_work: Option<usize>,
+    active_bytes: Option<usize>,
     meter: &FrameMeter,
     selected: Option<&cherenkov::damage::Region>,
     shade_band: impl Fn(usize, &mut [T], &mut Scratch) -> Result<(), cherenkov::RenderError> + Sync,
@@ -3229,11 +3230,17 @@ fn for_each_band<T: Send>(
     const WORK_PER_WORKER: usize = 65;
     #[cfg(not(target_vendor = "apple"))]
     const WORK_PER_WORKER: usize = 100;
+    // Size bandwidth-bound frames (e.g. glyph-only text pages) to enough
+    // workers to saturate memory bandwidth without oversubscribing tiny
+    // surfaces or hurting per-thread scheduling on mobile big.LITTLE SoCs.
+    #[cfg(target_vendor = "apple")]
+    const BYTES_PER_WORKER: usize = 3 * 1024 * 1024;
+    #[cfg(not(target_vendor = "apple"))]
     const BYTES_PER_WORKER: usize = 10 * 1024 * 1024;
     if output.is_empty() || h == 0 {
         return Ok(());
     }
-    let output_bytes = std::mem::size_of_val(output);
+    let output_bytes = active_bytes.unwrap_or_else(|| std::mem::size_of_val(output));
     let chunk_len =
         NonZeroUsize::new(w * h.min(BAND_H)).expect("non-empty raster output has non-zero width");
     let max_band_pixels = chunk_len.get();
@@ -3358,6 +3365,7 @@ pub fn render_bands(
         h,
         index.coverage_capacity(has_backdrop),
         index.frame_work(),
+        None,
         meter,
         selected,
         |y0, band, scratch| {
@@ -3619,6 +3627,45 @@ fn blend_glyph_mask_f16_lut(
     }
 }
 
+/// Clears `[cl0..cl1)` of every row in `out_slice` to `empty_f16`, falling
+/// back to a single contiguous full-band clear when the span covers nearly the
+/// entire width. When `will_shade` is true and the span is narrow (fits in L1D),
+/// uses cached stores (`fill_f16_span`) so immediately following glyph/shape
+/// writes hit L1D instead of taking DRAM misses after non-temporal eviction.
+#[inline]
+fn clear_band_x(
+    out_slice: &mut [[half::f16; 4]],
+    w: usize,
+    empty_f16: [half::f16; 4],
+    cl0: usize,
+    cl1: usize,
+    will_shade: bool,
+) {
+    if cl0 >= cl1 {
+        return;
+    }
+    let a0 = (cl0 & !7).min(w);
+    let a1 = cl1.next_multiple_of(8).min(w);
+    if a0 >= a1 {
+        return;
+    }
+    if a1 - a0 > (w * 7) / 8 {
+        fill_f16_band(out_slice, empty_f16);
+    } else if will_shade {
+        let bh = out_slice.len() / w;
+        for row_i in 0..bh {
+            let base = row_i * w;
+            fill_f16_span(&mut out_slice[base + a0..base + a1], empty_f16);
+        }
+    } else {
+        let bh = out_slice.len() / w;
+        for row_i in 0..bh {
+            let base = row_i * w;
+            fill_f16_band(&mut out_slice[base + a0..base + a1], empty_f16);
+        }
+    }
+}
+
 /// Attempts read-free LUT shading for a glyph-only band whose glyph runs have
 /// mutually disjoint bounding boxes. Within each run, glyphs strictly separated
 /// from all preceding and following glyphs write directly via the 256-entry LUT
@@ -3639,6 +3686,7 @@ fn try_shade_disjoint_glyphs_f16(
     w: usize,
     y0: usize,
     empty_f16: [half::f16; 4],
+    clear_x: (usize, usize),
     scratch: &mut Scratch,
 ) -> bool {
     let mut run_ids = [0usize; 8];
@@ -3679,42 +3727,7 @@ fn try_shade_disjoint_glyphs_f16(
         count += 1;
     }
     let bh = out_slice.len() / w;
-    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
-    {
-        // Use non-temporal stores (`stnp`) for empty inter-line rows and cached
-        // `stp` for glyph-occupied rows so glyphs hit L1/L2 instead of reading
-        // back lines just bypassed to DRAM.
-        let mut occ = 0u64;
-        for b in &run_boxes[..count] {
-            let r0 = usize::from(b.y0).saturating_sub(y0).min(bh);
-            let r1 = usize::from(b.y1).saturating_sub(y0).min(bh);
-            if r0 < r1 {
-                let len = r1 - r0;
-                let bits = if len >= 64 {
-                    u64::MAX
-                } else {
-                    ((1u64 << len) - 1) << r0
-                };
-                occ |= bits;
-            }
-        }
-        let mut r = 0usize;
-        while r < bh {
-            let is_occ = ((occ >> r) & 1) != 0;
-            let mut end = r + 1;
-            while end < bh && (((occ >> end) & 1) != 0) == is_occ {
-                end += 1;
-            }
-            if is_occ {
-                fill_f16_span(&mut out_slice[r * w..end * w], empty_f16);
-            } else {
-                fill_f16_band(&mut out_slice[r * w..end * w], empty_f16);
-            }
-            r = end;
-        }
-    }
-    #[cfg(not(all(target_arch = "aarch64", not(target_vendor = "apple"))))]
-    fill_f16_band(out_slice, empty_f16);
+    clear_band_x(out_slice, w, empty_f16, clear_x.0, clear_x.1, true);
     cherenkov_simd::dispatch!(level, simd => {
         const INV_255: f32 = 1.0 / 255.0;
         for &idx in &run_ids[..count] {
@@ -3739,13 +3752,7 @@ fn try_shade_disjoint_glyphs_f16(
             }
             let lut = GlyphLut::get_or_build(&mut scratch.buffers.glyph_lut, *color, empty_f16);
             let mut max_x1 = i64::MIN;
-            let stored = *color;
-            let stored_vec = f32x4::load_array(simd, stored);
-            let stored_f16 = <[half::f16; 4] as PixelTarget>::pack_stored(stored);
-            let stored_unit = simd.mul_f32x4(stored_vec, simd.splat_f32x4(INV_255));
-            let stored_unit_arr = stored_unit.to_array();
-            let sa_unit = stored[3] * INV_255;
-            let opaque = stored[3] == 1.0;
+            let mut fallback = None;
             for g in glyphs.iter() {
                 let mx0 = i64::from(g.x) + i64::from(g.mask.left);
                 let mx1 = mx0 + i64::from(g.mask.w);
@@ -3761,6 +3768,18 @@ fn try_shade_disjoint_glyphs_f16(
                         lut,
                     );
                 } else {
+                    let &mut (stored_f16, ref stored_unit_arr, stored_unit, sa_unit, opaque) =
+                        fallback.get_or_insert_with(|| {
+                            let stored = *color;
+                            let stored_vec = f32x4::load_array(simd, stored);
+                            let stored_f16 = <[half::f16; 4] as PixelTarget>::pack_stored(stored);
+                            let stored_unit =
+                                simd.mul_f32x4(stored_vec, simd.splat_f32x4(INV_255));
+                            let stored_unit_arr = stored_unit.to_array();
+                            let sa_unit = stored[3] * INV_255;
+                            let opaque = stored[3] == 1.0;
+                            (stored_f16, stored_unit_arr, stored_unit, sa_unit, opaque)
+                        });
                     blend_glyph_mask_f16(
                         simd,
                         &g.mask,
@@ -3771,7 +3790,7 @@ fn try_shade_disjoint_glyphs_f16(
                         y0,
                         (cx0, cx1, cy0, cy1),
                         stored_f16,
-                        &stored_unit_arr,
+                        stored_unit_arr,
                         stored_unit,
                         sa_unit,
                         opaque,
@@ -3922,6 +3941,7 @@ fn shade_direct_f16(
                 }
                 Item::Capsule {
                     ends,
+                    geom,
                     radius,
                     round_caps,
                     bbox,
@@ -3938,6 +3958,7 @@ fn shade_direct_f16(
                         w,
                         y0,
                         *ends,
+                        *geom,
                         *radius,
                         *round_caps,
                         *bbox,
@@ -4044,9 +4065,10 @@ fn shade_direct_f16(
 /// Rasterizes into `out`, converting each finished band to `f16`. Shading
 /// runs at full `f32`; the store rounds once, at the output boundary.
 #[expect(
+    clippy::cast_possible_truncation,
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "the band context and sparse-X f16 fast path travel together"
+    reason = "surface widths fit u16 (MAX_SURFACE <= 16384); band context and sparse-X f16 fast path travel together"
 )]
 pub fn render_bands_f16(
     pool: &rayon::ThreadPool,
@@ -4062,6 +4084,7 @@ pub fn render_bands_f16(
     has_backdrop: bool,
     meter: &mut FrameMeter,
     selected: Option<&cherenkov::damage::Region>,
+    mut dirty_x: Option<&mut super::damage::BandDirtyX>,
 ) -> Result<(u32, u32), cherenkov::RenderError> {
     index.rebuild(items, w, h);
     meter.record_index(index.heap_bytes());
@@ -4080,7 +4103,88 @@ pub fn render_bands_f16(
     let mut empty_f16 = [[half::f16::ZERO; 4]];
     store_f16(&mut empty_f16, &[empty_color]);
     let empty_f16 = empty_f16[0];
+    let bg_bits = empty_f16.map(half::f16::to_bits);
     let linear_bg = background.space == cherenkov::BlendSpace::Linear;
+    let n_bands = h.div_ceil(BAND_H);
+    // Take `bg` before rasterization so a mid-frame error leaves clean-margin
+    // metadata invalidated until a full repaint commits.
+    let prev_bg = dirty_x.as_mut().and_then(|d| d.bg.take());
+    let retained_ranges: Option<&[(u16, u16)]> =
+        if !has_backdrop && linear_bg && prev_bg == Some(bg_bits) {
+            dirty_x
+                .as_deref()
+                .filter(|d| d.ranges.len() == n_bands)
+                .map(|d| d.ranges.as_slice())
+        } else {
+            None
+        };
+    let clear_range = |b: usize, cur: (usize, usize)| -> (usize, usize) {
+        let Some(prev) = retained_ranges else {
+            return (0, w);
+        };
+        let (px0, px1) = (usize::from(prev[b].0).min(w), usize::from(prev[b].1).min(w));
+        let prev_non_empty = px0 < px1;
+        let cur_non_empty = cur.0 < cur.1;
+        match (prev_non_empty, cur_non_empty) {
+            (false, false) => (0, 0),
+            (true, false) => (px0, px1),
+            (false, true) => cur,
+            (true, true) => (px0.min(cur.0), px1.max(cur.1)),
+        }
+    };
+    let (effective_work, effective_bytes) = if retained_ranges.is_some()
+        && let Some(raw_work) = index.frame_work()
+    {
+        let mut active_px = 0usize;
+        let mut work = 0usize;
+        let mut clear_px = 0usize;
+        let mut visit_band = |b: usize| {
+            let bh_b = (h - b * BAND_H).min(BAND_H);
+            let is_empty = index.band_is_empty(b, items);
+            let cur_x = if is_empty {
+                (0, 0)
+            } else {
+                index.band_x_bounds(b, w)
+            };
+            let (cl0, cl1) = clear_range(b, cur_x);
+            let clear_w = if cl0 >= cl1 {
+                0
+            } else {
+                let a0 = (cl0 & !7).min(w);
+                let a1 = cl1.next_multiple_of(8).min(w);
+                if a1 - a0 > (w * 7) / 8 { w } else { a1 - a0 }
+            };
+            active_px += clear_w * bh_b;
+            if is_empty || index.band_is_glyph_only(b) {
+                clear_px += clear_w * bh_b;
+                if !is_empty {
+                    work += index.band_work(b).saturating_sub(1);
+                }
+            } else {
+                work += index.band_work(b);
+            }
+        };
+        if let Some(region) = selected {
+            for rect in region.rectangles() {
+                let b0 = (rect.y0() as usize).min(n_bands);
+                let b1 = (rect.y1() as usize).min(n_bands);
+                for b in b0..b1 {
+                    visit_band(b);
+                }
+            }
+        } else {
+            for b in 0..n_bands {
+                visit_band(b);
+            }
+        }
+        let clear_bands = clear_px.div_ceil((w * BAND_H).max(1));
+        (
+            Some((work + clear_bands).min(raw_work)),
+            Some(active_px * size_of::<[half::f16; 4]>()),
+        )
+    } else {
+        (index.frame_work(), None)
+    };
     for_each_band(
         pool,
         scratches,
@@ -4088,17 +4192,21 @@ pub fn render_bands_f16(
         w,
         h,
         index.coverage_capacity(has_backdrop),
-        index.frame_work(),
+        effective_work,
+        effective_bytes,
         meter,
         selected,
         |y0, out_slice, scratch| {
             let b = y0 / BAND_H;
             if !has_backdrop && index.band_is_empty(b, items) {
-                fill_f16_band(out_slice, empty_f16);
+                let (cl0, cl1) = clear_range(b, (0, 0));
+                clear_band_x(out_slice, w, empty_f16, cl0, cl1, false);
                 return Ok(());
             }
             if !has_backdrop && linear_bg {
                 if index.band_is_direct_f16(b) {
+                    let cur_x = index.band_x_bounds(b, w);
+                    let clear_x = clear_range(b, cur_x);
                     if !index.band_is_glyph_only(b)
                         || !try_shade_disjoint_glyphs_f16(
                             level,
@@ -4108,10 +4216,11 @@ pub fn render_bands_f16(
                             w,
                             y0,
                             empty_f16,
+                            clear_x,
                             scratch,
                         )
                     {
-                        fill_f16_band(out_slice, empty_f16);
+                        clear_band_x(out_slice, w, empty_f16, clear_x.0, clear_x.1, true);
                         shade_direct_f16(
                             level,
                             items,
@@ -4126,12 +4235,16 @@ pub fn render_bands_f16(
                 }
                 let (bx0, bx1) = index.band_x_bounds(b, w);
                 if bx0 >= bx1 {
-                    fill_f16_band(out_slice, empty_f16);
+                    let (cl0, cl1) = clear_range(b, (0, 0));
+                    clear_band_x(out_slice, w, empty_f16, cl0, cl1, false);
                     return Ok(());
                 }
                 let ax0 = bx0 & !7;
                 let ax1 = bx1.next_multiple_of(8).min(w);
                 if ax1 - ax0 <= (w * 3) / 4 {
+                    let (cl0, cl1) = clear_range(b, (ax0, ax1));
+                    let left_cl0 = (cl0 & !7).min(ax0);
+                    let right_cl1 = cl1.next_multiple_of(8).min(w).max(ax1);
                     let bh = out_slice.len() / w;
                     let mut band_px = scratch.buffers.take_color_dirty(out_slice.len());
                     for r in 0..bh {
@@ -4160,15 +4273,18 @@ pub fn render_bands_f16(
                     if result.is_ok() {
                         for r in 0..bh {
                             let row = r * w;
-                            if ax0 > 0 {
-                                fill_f16_band(&mut out_slice[row..row + ax0], empty_f16);
+                            if left_cl0 < ax0 {
+                                fill_f16_band(&mut out_slice[row + left_cl0..row + ax0], empty_f16);
                             }
                             store_f16(
                                 &mut out_slice[row + ax0..row + ax1],
                                 &band_px[row + ax0..row + ax1],
                             );
-                            if ax1 < w {
-                                fill_f16_band(&mut out_slice[row + ax1..row + w], empty_f16);
+                            if ax1 < right_cl1 {
+                                fill_f16_band(
+                                    &mut out_slice[row + ax1..row + right_cl1],
+                                    empty_f16,
+                                );
                             }
                         }
                     }
@@ -4199,6 +4315,39 @@ pub fn render_bands_f16(
             result
         },
     )?;
+    let had_retained = retained_ranges.is_some();
+    if let Some(dx) = dirty_x
+        && !has_backdrop
+        && linear_bg
+        && (had_retained || selected.is_none_or(cherenkov::damage::Region::is_full))
+    {
+        let band_range_u16 = |b: usize| -> (u16, u16) {
+            if index.band_is_empty(b, items) {
+                (0, 0)
+            } else {
+                let (x0, x1) = index.band_x_bounds(b, w);
+                (
+                    x0.min(usize::from(u16::MAX)) as u16,
+                    x1.min(usize::from(u16::MAX)) as u16,
+                )
+            }
+        };
+        if !had_retained || selected.is_none_or(cherenkov::damage::Region::is_full) {
+            dx.ranges.resize(n_bands, (0, 0));
+            for (b, slot) in dx.ranges.iter_mut().enumerate() {
+                *slot = band_range_u16(b);
+            }
+        } else if let Some(region) = selected {
+            for rect in region.rectangles() {
+                let b0 = (rect.y0() as usize).min(n_bands);
+                let b1 = (rect.y1() as usize).min(n_bands);
+                for (off, slot) in dx.ranges[b0..b1].iter_mut().enumerate() {
+                    *slot = band_range_u16(b0 + off);
+                }
+            }
+        }
+        dx.bg = Some(bg_bits);
+    }
     Ok(stats)
 }
 
@@ -4356,48 +4505,61 @@ fn fill_f16_band(dst: &mut [[half::f16; 4]], color: [half::f16; 4]) {
 fn fill_f16_span(dst: &mut [[half::f16; 4]], color: [half::f16; 4]) {
     #[cfg(target_arch = "aarch64")]
     {
-        if dst.len() >= 16 {
-            let blocks16 = dst.len() / 16;
-            let dst_ptr = dst.as_mut_ptr();
-            // SAFETY: `dst` holds at least `blocks16 * 16` `[f16; 4]` pixels (`blocks16 * 128` bytes).
-            // `ld1r` and `stp` are mandatory ARMv8.0-A NEON instructions.
-            unsafe {
-                std::arch::asm!(
-                    "ld1r {{v0.2d}}, [{col}]",
-                    "2:",
-                    "stp q0, q0, [{dst}], #32",
-                    "stp q0, q0, [{dst}], #32",
-                    "stp q0, q0, [{dst}], #32",
-                    "stp q0, q0, [{dst}], #32",
-                    "subs {n}, {n}, #1",
-                    "b.ne 2b",
-                    col = in(reg) color.as_ptr(),
-                    dst = inout(reg) dst_ptr => _,
-                    n = inout(reg) blocks16 => _,
-                    out("v0") _,
-                    options(nostack),
-                );
+        let mut len = dst.len();
+        if len >= 4 {
+            let mut dst_ptr = dst.as_mut_ptr();
+            let blocks16 = len >> 4;
+            if blocks16 > 0 {
+                // SAFETY: `dst` holds at least `blocks16 * 16` `[f16; 4]` pixels (`blocks16 * 128` bytes).
+                // `ld1r` and `stp` are mandatory ARMv8.0-A NEON instructions.
+                unsafe {
+                    std::arch::asm!(
+                        "ld1r {{v0.2d}}, [{col}]",
+                        "2:",
+                        "stp q0, q0, [{dst}]",
+                        "stp q0, q0, [{dst}, #32]",
+                        "stp q0, q0, [{dst}, #64]",
+                        "stp q0, q0, [{dst}, #96]",
+                        "add {dst}, {dst}, #128",
+                        "subs {n}, {n}, #1",
+                        "b.ne 2b",
+                        col = in(reg) color.as_ptr(),
+                        dst = inout(reg) dst_ptr,
+                        n = inout(reg) blocks16 => _,
+                        out("v0") _,
+                        options(nostack),
+                    );
+                }
+                len &= 15;
             }
-            let (groups, tail) = dst[blocks16 * 16..].as_chunks_mut::<4>();
-            for group in groups {
-                group[0] = color;
-                group[1] = color;
-                group[2] = color;
-                group[3] = color;
+            let quads = len >> 2;
+            if quads > 0 {
+                // SAFETY: `dst_ptr` points to at least `quads * 4` `[f16; 4]` pixels (`quads * 32` bytes).
+                unsafe {
+                    std::arch::asm!(
+                        "ld1r {{v0.2d}}, [{col}]",
+                        "2:",
+                        "stp q0, q0, [{dst}], #32",
+                        "subs {n}, {n}, #1",
+                        "b.ne 2b",
+                        col = in(reg) color.as_ptr(),
+                        dst = inout(reg) dst_ptr,
+                        n = inout(reg) quads => _,
+                        out("v0") _,
+                        options(nostack),
+                    );
+                }
+                len &= 3;
             }
-            for pixel in tail {
-                *pixel = color;
+            for i in 0..len {
+                // SAFETY: `i < len` stays within `dst`.
+                unsafe {
+                    dst_ptr.add(i).write(color);
+                }
             }
             return;
         }
-        let (groups, tail) = dst.as_chunks_mut::<4>();
-        for group in groups {
-            group[0] = color;
-            group[1] = color;
-            group[2] = color;
-            group[3] = color;
-        }
-        for pixel in tail {
+        for pixel in dst {
             *pixel = color;
         }
     }
@@ -4639,6 +4801,7 @@ fn run<S: Simd>(
             }
             Item::Capsule {
                 ends,
+                geom,
                 radius,
                 round_caps,
                 bbox,
@@ -4656,6 +4819,7 @@ fn run<S: Simd>(
                     simd,
                     stack,
                     *ends,
+                    *geom,
                     *radius,
                     *round_caps,
                     *bbox,
@@ -5606,6 +5770,21 @@ trait PixelTarget: Copy {
         clippy::too_many_arguments,
         reason = "precomputed solid-colour span registers"
     )]
+    fn blend_four<S: Simd>(
+        simd: S,
+        dst: &mut [Self; 4],
+        stored: Self::Stored,
+        stored_arr: &[f32; 4],
+        stored_vec: f32x4<S>,
+        sa: f32,
+        opaque: bool,
+        cov4: f32x4<S>,
+    );
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "precomputed solid-colour span registers"
+    )]
     fn composite_source<S: Simd, C: Source>(
         simd: S,
         dst: &mut [Self],
@@ -5845,6 +6024,26 @@ impl PixelTarget for [f32; 4] {
 
     #[expect(clippy::inline_always, reason = "compiled under dispatched SIMD level")]
     #[inline(always)]
+    fn blend_four<S: Simd>(
+        simd: S,
+        dst: &mut [Self; 4],
+        stored: Self::Stored,
+        stored_arr: &[f32; 4],
+        stored_vec: f32x4<S>,
+        sa: f32,
+        opaque: bool,
+        cov4: f32x4<S>,
+    ) {
+        let cs = cov4.to_array();
+        for j in 0..4 {
+            if cs[j] > 0.0 {
+                dst[j].blend_one(simd, stored, stored_arr, stored_vec, sa, opaque, cs[j]);
+            }
+        }
+    }
+
+    #[expect(clippy::inline_always, reason = "compiled under dispatched SIMD level")]
+    #[inline(always)]
     fn composite_source<S: Simd, C: Source>(
         simd: S,
         dst: &mut [Self],
@@ -5899,26 +6098,22 @@ impl PixelTarget for [half::f16; 4] {
         {
             let _ = (simd, stored_vec);
             // SAFETY: `self` is 8 bytes (4 × f16) and `stored_arr` is 16 bytes (4 × f32);
-            // `fcvtl`, `dup`, `fmul`, `fmla`, `fcvtn` are mandatory ARMv8.0-A NEON instructions.
+            // `fcvtl`, indexed `fmul`/`fmla` (on `vreg_low16`), and `fcvtn` are mandatory
+            // ARMv8.0-A NEON instructions.
             unsafe {
+                let st_v = std::arch::aarch64::vld1q_f32(stored_arr.as_ptr());
                 std::arch::asm!(
-                    "ldr d0, [{dst}]",
-                    "ldr q1, [{st}]",
-                    "fcvtl v0.4s, v0.4h",
-                    "dup v2.4s, {cov:v}.s[0]",
-                    "dup v3.4s, {inv:v}.s[0]",
-                    "fmul v0.4s, v0.4s, v3.4s",
-                    "fmla v0.4s, v1.4s, v2.4s",
-                    "fcvtn v0.4h, v0.4s",
-                    "str d0, [{dst}]",
+                    "ldr {tmp:d}, [{dst}]",
+                    "fcvtl {tmp:v}.4s, {tmp:v}.4h",
+                    "fmul {tmp:v}.4s, {tmp:v}.4s, {inv:v}.s[0]",
+                    "fmla {tmp:v}.4s, {st:v}.4s, {cov:v}.s[0]",
+                    "fcvtn {tmp:v}.4h, {tmp:v}.4s",
+                    "str {tmp:d}, [{dst}]",
                     dst = in(reg) self.as_mut_ptr(),
-                    st = in(reg) stored_arr.as_ptr(),
-                    cov = in(vreg) cov,
-                    inv = in(vreg) inv_s,
-                    out("v0") _,
-                    out("v1") _,
-                    out("v2") _,
-                    out("v3") _,
+                    st = in(vreg) st_v,
+                    cov = in(vreg_low16) cov,
+                    inv = in(vreg_low16) inv_s,
+                    tmp = out(vreg) _,
                     options(nostack),
                 );
             }
@@ -5988,6 +6183,75 @@ impl PixelTarget for [half::f16; 4] {
         } else {
             let scaled = simd.mul_f32x4(stored_vec, simd.splat_f32x4(cov)).to_array();
             blend_f16_uniform(simd, dst, &scaled, 1.0 - sa * cov);
+        }
+    }
+
+    #[expect(clippy::inline_always, reason = "compiled under dispatched SIMD level")]
+    #[inline(always)]
+    fn blend_four<S: Simd>(
+        simd: S,
+        dst: &mut [Self; 4],
+        stored: Self::Stored,
+        stored_arr: &[f32; 4],
+        stored_vec: f32x4<S>,
+        sa: f32,
+        opaque: bool,
+        cov4: f32x4<S>,
+    ) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let _ = (stored, stored_vec, opaque);
+            let cov_arr = cov4.to_array();
+            let inv_arr = (f32x4::splat(simd, 1.0) - cov4 * f32x4::splat(simd, sa)).to_array();
+            // SAFETY: `dst` is 32 bytes (4 × [f16; 4]), `stored_arr`/`cov_arr`/`inv_arr` are
+            // 16 bytes (4 × f32); all instructions are mandatory ARMv8.0-A NEON.
+            // Using explicit `vreg_low16` for indexed operands (`cov`, `inv`) satisfies the
+            // AArch64 encoding constraint for `.s[lane]` (`v0..v15`).
+            unsafe {
+                let st_v = std::arch::aarch64::vld1q_f32(stored_arr.as_ptr());
+                let cov_v = std::arch::aarch64::vld1q_f32(cov_arr.as_ptr());
+                let inv_v = std::arch::aarch64::vld1q_f32(inv_arr.as_ptr());
+                std::arch::asm!(
+                    "ldp {t0:q}, {t1:q}, [{dst}]",
+                    "fcvtl  {p0:v}.4s, {t0:v}.4h",
+                    "fcvtl2 {p1:v}.4s, {t0:v}.8h",
+                    "fcvtl  {p2:v}.4s, {t1:v}.4h",
+                    "fcvtl2 {p3:v}.4s, {t1:v}.8h",
+                    "fmul {p0:v}.4s, {p0:v}.4s, {inv:v}.s[0]",
+                    "fmul {p1:v}.4s, {p1:v}.4s, {inv:v}.s[1]",
+                    "fmul {p2:v}.4s, {p2:v}.4s, {inv:v}.s[2]",
+                    "fmul {p3:v}.4s, {p3:v}.4s, {inv:v}.s[3]",
+                    "fmla {p0:v}.4s, {st:v}.4s, {cov:v}.s[0]",
+                    "fmla {p1:v}.4s, {st:v}.4s, {cov:v}.s[1]",
+                    "fmla {p2:v}.4s, {st:v}.4s, {cov:v}.s[2]",
+                    "fmla {p3:v}.4s, {st:v}.4s, {cov:v}.s[3]",
+                    "fcvtn  {t0:v}.4h, {p0:v}.4s",
+                    "fcvtn2 {t0:v}.8h, {p1:v}.4s",
+                    "fcvtn  {t1:v}.4h, {p2:v}.4s",
+                    "fcvtn2 {t1:v}.8h, {p3:v}.4s",
+                    "stp {t0:q}, {t1:q}, [{dst}]",
+                    dst = in(reg) dst.as_mut_ptr(),
+                    st = in(vreg) st_v,
+                    cov = in(vreg_low16) cov_v,
+                    inv = in(vreg_low16) inv_v,
+                    t0 = out(vreg) _,
+                    t1 = out(vreg) _,
+                    p0 = out(vreg) _,
+                    p1 = out(vreg) _,
+                    p2 = out(vreg) _,
+                    p3 = out(vreg) _,
+                    options(nostack),
+                );
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let cs = cov4.to_array();
+            for j in 0..4 {
+                if cs[j] > 0.0 {
+                    dst[j].blend_one(simd, stored, stored_arr, stored_vec, sa, opaque, cs[j]);
+                }
+            }
         }
     }
 
@@ -6070,6 +6334,28 @@ fn subrow4_cov<S: Simd>(simd: S, px: f32, xl: f32x4<S>, xr: f32x4<S>) -> f32 {
     (ov[0] + ov[1] + ov[2] + ov[3]) * 0.25
 }
 
+/// 4-pixel vertical SIMD subrow4 coverage for `[px0, px0+1, px0+2, px0+3]`.
+#[expect(
+    clippy::inline_always,
+    reason = "compiled under the dispatched CPU level inside analytic shape loops"
+)]
+#[inline(always)]
+fn subrow4_cov_4<S: Simd>(simd: S, px0: f32, la: [f32; 4], ra: [f32; 4]) -> f32x4<S> {
+    let ramp = f32x4::load_array(simd, [0.0, 1.0, 2.0, 3.0]);
+    let p0 = f32x4::splat(simd, px0) + ramp;
+    let p1 = p0 + f32x4::splat(simd, 1.0);
+    let zero = f32x4::splat(simd, 0.0);
+    let mut sum = zero;
+    for k in 0..4 {
+        if ra[k] > la[k] {
+            let hi = p1.min(f32x4::splat(simd, ra[k]));
+            let lo = p0.max(f32x4::splat(simd, la[k]));
+            sum += (hi - lo).max(zero);
+        }
+    }
+    sum * f32x4::splat(simd, 0.25)
+}
+
 /// Shades a single 4-subrow span `(xl, xr)` (with `xl >= xr` on empty sub-rows)
 /// into `row_dst[clip_x0..clip_x1]`, using `P::fill_full_span` for interior
 /// pixels and 4-lane SIMD overlap for left/right AA edge pixels.
@@ -6125,11 +6411,18 @@ fn shade_subrow4_span<S: Simd, P: PixelTarget>(
     } else {
         (x_hi, x_hi)
     };
-    for (off, p) in row_dst[x_lo..in_lo].iter_mut().enumerate() {
-        let px = x_lo + off;
-        let cov = subrow4_cov(simd, px as f32, xl, xr);
-        if cov > 0.0 {
-            p.blend_one(simd, packed, stored, stored_vec, sa, opaque, cov);
+    {
+        let (chunks, rem) = row_dst[x_lo..in_lo].as_chunks_mut::<4>();
+        for (ci, chunk) in chunks.iter_mut().enumerate() {
+            let cov4 = subrow4_cov_4(simd, (x_lo + ci * 4) as f32, la, ra);
+            P::blend_four(simd, chunk, packed, stored, stored_vec, sa, opaque, cov4);
+        }
+        let base = x_lo + chunks.len() * 4;
+        for (off, p) in rem.iter_mut().enumerate() {
+            let cov = subrow4_cov(simd, (base + off) as f32, xl, xr);
+            if cov > 0.0 {
+                p.blend_one(simd, packed, stored, stored_vec, sa, opaque, cov);
+            }
         }
     }
     if in_lo < in_hi {
@@ -6144,13 +6437,40 @@ fn shade_subrow4_span<S: Simd, P: PixelTarget>(
             inv_a,
         );
     }
-    for (off, p) in row_dst[in_hi..x_hi].iter_mut().enumerate() {
-        let px = in_hi + off;
-        let cov = subrow4_cov(simd, px as f32, xl, xr);
-        if cov > 0.0 {
-            p.blend_one(simd, packed, stored, stored_vec, sa, opaque, cov);
+    {
+        let (chunks, rem) = row_dst[in_hi..x_hi].as_chunks_mut::<4>();
+        for (ci, chunk) in chunks.iter_mut().enumerate() {
+            let cov4 = subrow4_cov_4(simd, (in_hi + ci * 4) as f32, la, ra);
+            P::blend_four(simd, chunk, packed, stored, stored_vec, sa, opaque, cov4);
+        }
+        let base = in_hi + chunks.len() * 4;
+        for (off, p) in rem.iter_mut().enumerate() {
+            let cov = subrow4_cov(simd, (base + off) as f32, xl, xr);
+            if cov > 0.0 {
+                p.blend_one(simd, packed, stored, stored_vec, sa, opaque, cov);
+            }
         }
     }
+}
+
+/// Branchless 4-pixel exact trapezoid coverage right of a non-vertical edge
+/// (`inv_w > 0.0`, `w = hi - lo`, `inv_w = 1.0 / w`).
+#[expect(
+    clippy::inline_always,
+    reason = "compiled under dispatched SIMD loop; bounded pixel coordinates never overflow f32"
+)]
+#[inline(always)]
+fn area_right_of_edge_inv_4<S: Simd>(simd: S, px0: f32, lo: f32, w: f32, inv_w: f32) -> f32x4<S> {
+    let ramp = f32x4::load_array(simd, [0.0, 1.0, 2.0, 3.0]);
+    let d0 = f32x4::splat(simd, px0 - lo) + ramp;
+    let d1 = d0 + f32x4::splat(simd, 1.0);
+    let zero = f32x4::splat(simd, 0.0);
+    let wv = f32x4::splat(simd, w);
+    let u0 = d0.max(zero).min(wv);
+    let u1 = d1.max(zero).min(wv);
+    let half = f32x4::splat(simd, 0.5);
+    let mid = (u0 + u1) * half;
+    (d1 - mid).mul_add(u1 - u0, u0) * f32x4::splat(simd, inv_w)
 }
 
 /// Exact area of `{(x, t) ∈ [px, px + 1] × [0, 1] : x >= lerp(x0, x1, t)}`,
@@ -6213,10 +6533,25 @@ fn shade_trapezoid_span<S: Simd, P: PixelTarget>(
     let in_lo = (l1.ceil() as i32).clamp(x_lo as i32, x_hi as i32) as usize;
     let in_hi = (r0.floor() as i32).clamp(in_lo as i32, x_hi as i32) as usize;
     if l1 <= r0 {
-        for (i, dst_px) in row[x_lo..in_lo].iter_mut().enumerate() {
-            let cov = area_right_of_edge_inv((x_lo + i) as f32, l0, l1, lw, l_inv_w);
-            if cov > 0.0 {
-                dst_px.blend_one(simd, packed, stored, stored_vec, sa, opaque, cov);
+        if l_inv_w != 0.0 && in_lo - x_lo >= 4 {
+            let (chunks, rem) = row[x_lo..in_lo].as_chunks_mut::<4>();
+            for (ci, chunk) in chunks.iter_mut().enumerate() {
+                let cov4 = area_right_of_edge_inv_4(simd, (x_lo + ci * 4) as f32, l0, lw, l_inv_w);
+                P::blend_four(simd, chunk, packed, stored, stored_vec, sa, opaque, cov4);
+            }
+            let base = x_lo + chunks.len() * 4;
+            for (i, dst_px) in rem.iter_mut().enumerate() {
+                let cov = area_right_of_edge_inv((base + i) as f32, l0, l1, lw, l_inv_w);
+                if cov > 0.0 {
+                    dst_px.blend_one(simd, packed, stored, stored_vec, sa, opaque, cov);
+                }
+            }
+        } else {
+            for (i, dst_px) in row[x_lo..in_lo].iter_mut().enumerate() {
+                let cov = area_right_of_edge_inv((x_lo + i) as f32, l0, l1, lw, l_inv_w);
+                if cov > 0.0 {
+                    dst_px.blend_one(simd, packed, stored, stored_vec, sa, opaque, cov);
+                }
             }
         }
         if in_lo < in_hi {
@@ -6231,8 +6566,47 @@ fn shade_trapezoid_span<S: Simd, P: PixelTarget>(
                 inv_a,
             );
         }
-        for (i, dst_px) in row[in_hi..x_hi].iter_mut().enumerate() {
-            let cov = 1.0 - area_right_of_edge_inv((in_hi + i) as f32, r0, r1, rw, r_inv_w);
+        if r_inv_w != 0.0 && x_hi - in_hi >= 4 {
+            let one = f32x4::splat(simd, 1.0);
+            let (chunks, rem) = row[in_hi..x_hi].as_chunks_mut::<4>();
+            for (ci, chunk) in chunks.iter_mut().enumerate() {
+                let cov4 =
+                    one - area_right_of_edge_inv_4(simd, (in_hi + ci * 4) as f32, r0, rw, r_inv_w);
+                P::blend_four(simd, chunk, packed, stored, stored_vec, sa, opaque, cov4);
+            }
+            let base = in_hi + chunks.len() * 4;
+            for (i, dst_px) in rem.iter_mut().enumerate() {
+                let cov = 1.0 - area_right_of_edge_inv((base + i) as f32, r0, r1, rw, r_inv_w);
+                if cov > 0.0 {
+                    dst_px.blend_one(simd, packed, stored, stored_vec, sa, opaque, cov);
+                }
+            }
+        } else {
+            for (i, dst_px) in row[in_hi..x_hi].iter_mut().enumerate() {
+                let cov = 1.0 - area_right_of_edge_inv((in_hi + i) as f32, r0, r1, rw, r_inv_w);
+                if cov > 0.0 {
+                    dst_px.blend_one(simd, packed, stored, stored_vec, sa, opaque, cov);
+                }
+            }
+        }
+    } else if l_inv_w != 0.0 && r_inv_w != 0.0 && x_hi - x_lo >= 4 {
+        let zero = f32x4::splat(simd, 0.0);
+        let one = f32x4::splat(simd, 1.0);
+        let (chunks, rem) = row[x_lo..x_hi].as_chunks_mut::<4>();
+        for (ci, chunk) in chunks.iter_mut().enumerate() {
+            let pxf = (x_lo + ci * 4) as f32;
+            let cov4 = (area_right_of_edge_inv_4(simd, pxf, l0, lw, l_inv_w)
+                - area_right_of_edge_inv_4(simd, pxf, r0, rw, r_inv_w))
+            .max(zero)
+            .min(one);
+            P::blend_four(simd, chunk, packed, stored, stored_vec, sa, opaque, cov4);
+        }
+        let base = x_lo + chunks.len() * 4;
+        for (i, dst_px) in rem.iter_mut().enumerate() {
+            let pxf = (base + i) as f32;
+            let cov = (area_right_of_edge_inv(pxf, l0, l1, lw, l_inv_w)
+                - area_right_of_edge_inv(pxf, r0, r1, rw, r_inv_w))
+            .clamp(0.0, 1.0);
             if cov > 0.0 {
                 dst_px.blend_one(simd, packed, stored, stored_vec, sa, opaque, cov);
             }
@@ -6448,70 +6822,104 @@ fn shade_ellipse_solid<S: Simd, P: PixelTarget>(
             let one = f32x4::splat(simd, 1.0);
             let mut cached_y = usize::MAX;
             let mut cached_dx = 0.0_f32;
+            // Linear trapezoid chord error over one row is `rx / (8 * ry^2 * (1 - u^2)^(3/2))`.
+            // Keep error <= 0.012 px: `(1 - u^2)^3 >= (rx / (0.096 * ry^2))^2`.
+            let trap_c = rx / (0.096 * ry * ry);
+            let trap_c2 = trap_c * trap_c;
             for py in y_start..y_end {
                 let row_off = (py - band_y0) * w;
                 let pyf = py as f32;
                 let dy0 = (pyf - cy) * inv_ry;
                 let dy1 = (pyf + 1.0 - cy) * inv_ry;
-                if dy0 * dy1 > 0.0 && dy0.abs() < 0.999 && dy1.abs() < 0.999 {
-                    let dx0 = if cached_y == py {
-                        cached_dx
-                    } else {
-                        rx * dy0.mul_add(-dy0, 1.0).max(0.0).sqrt()
-                    };
-                    let dx1 = rx * dy1.mul_add(-dy1, 1.0).max(0.0).sqrt();
-                    cached_y = py + 1;
-                    cached_dx = dx1;
-                    let (dx_lo, dx_hi) = if dx0 < dx1 { (dx0, dx1) } else { (dx1, dx0) };
-                    let l0 = cx - dx_hi;
-                    let l1 = cx - dx_lo;
-                    let r0 = cx + dx_lo;
-                    let r1 = cx + dx_hi;
-                    let lf0 = l0.floor();
-                    let rf0 = r0.floor();
-                    if l1 <= lf0 + 1.0 && r1 <= rf0 + 1.0 {
-                        let pl = lf0 as i32;
-                        let pr = rf0 as i32;
-                        if pl == pr {
-                            if pl >= clip_x0 as i32 && pl < clip_x1 as i32 {
-                                let cov = (dx_lo + dx_hi).min(1.0);
-                                if cov > 0.0 {
-                                    dst[row_off + pl as usize].blend_one(
-                                        simd, packed, &stored, stored_vec, sa, opaque, cov,
+                if dy0 * dy1 > 0.0 {
+                    let rem0 = dy0.mul_add(-dy0, 1.0);
+                    let rem1 = dy1.mul_add(-dy1, 1.0);
+                    let rmin = rem0.min(rem1);
+                    if rmin > 0.0 && rmin * rmin * rmin >= trap_c2 {
+                        let dx0 = if cached_y == py {
+                            cached_dx
+                        } else {
+                            rx * rem0.sqrt()
+                        };
+                        let dx1 = rx * rem1.sqrt();
+                        cached_y = py + 1;
+                        cached_dx = dx1;
+                        let (dx_lo, dx_hi) = if dx0 < dx1 { (dx0, dx1) } else { (dx1, dx0) };
+                        let l0 = cx - dx_hi;
+                        let l1 = cx - dx_lo;
+                        let r0 = cx + dx_lo;
+                        let r1 = cx + dx_hi;
+                        let lf0 = l0.floor();
+                        let rf0 = r0.floor();
+                        if l1 <= lf0 + 1.0 && r1 <= rf0 + 1.0 {
+                            let pl = lf0 as i32;
+                            let pr = rf0 as i32;
+                            if pl == pr {
+                                if pl >= clip_x0 as i32 && pl < clip_x1 as i32 {
+                                    let cov = (dx_lo + dx_hi).min(1.0);
+                                    if cov > 0.0 {
+                                        dst[row_off + pl as usize].blend_one(
+                                            simd, packed, &stored, stored_vec, sa, opaque, cov,
+                                        );
+                                    }
+                                }
+                            } else {
+                                if pl >= clip_x0 as i32 && pl < clip_x1 as i32 {
+                                    let cov =
+                                        ((pl + 1) as f32 - f32::midpoint(l0, l1)).clamp(0.0, 1.0);
+                                    if cov > 0.0 {
+                                        dst[row_off + pl as usize].blend_one(
+                                            simd, packed, &stored, stored_vec, sa, opaque, cov,
+                                        );
+                                    }
+                                }
+                                let in_lo =
+                                    (pl + 1).max(clip_x0 as i32).min(clip_x1 as i32) as usize;
+                                let in_hi = pr.max(in_lo as i32).min(clip_x1 as i32) as usize;
+                                if in_lo < in_hi {
+                                    P::fill_full_span(
+                                        simd,
+                                        &mut dst[row_off + in_lo..row_off + in_hi],
+                                        packed,
+                                        &stored,
+                                        stored_vec,
+                                        opaque,
+                                        1.0 - sa,
+                                        inv_a,
                                     );
+                                }
+                                if pr >= clip_x0 as i32 && pr < clip_x1 as i32 {
+                                    let cov = (f32::midpoint(r0, r1) - pr as f32).clamp(0.0, 1.0);
+                                    if cov > 0.0 {
+                                        dst[row_off + pr as usize].blend_one(
+                                            simd, packed, &stored, stored_vec, sa, opaque, cov,
+                                        );
+                                    }
                                 }
                             }
                         } else {
-                            if pl >= clip_x0 as i32 && pl < clip_x1 as i32 {
-                                let cov = ((pl + 1) as f32 - f32::midpoint(l0, l1)).clamp(0.0, 1.0);
-                                if cov > 0.0 {
-                                    dst[row_off + pl as usize].blend_one(
-                                        simd, packed, &stored, stored_vec, sa, opaque, cov,
-                                    );
-                                }
-                            }
-                            let in_lo = (pl + 1).max(clip_x0 as i32).min(clip_x1 as i32) as usize;
-                            let in_hi = pr.max(in_lo as i32).min(clip_x1 as i32) as usize;
-                            if in_lo < in_hi {
-                                P::fill_full_span(
-                                    simd,
-                                    &mut dst[row_off + in_lo..row_off + in_hi],
-                                    packed,
-                                    &stored,
-                                    stored_vec,
-                                    opaque,
-                                    1.0 - sa,
-                                    inv_a,
-                                );
-                            }
-                            if pr >= clip_x0 as i32 && pr < clip_x1 as i32 {
-                                let cov = (f32::midpoint(r0, r1) - pr as f32).clamp(0.0, 1.0);
-                                if cov > 0.0 {
-                                    dst[row_off + pr as usize].blend_one(
-                                        simd, packed, &stored, stored_vec, sa, opaque, cov,
-                                    );
-                                }
-                            }
+                            let w_e = dx_hi - dx_lo;
+                            let inv_w = if w_e > 1e-6 { 1.0 / w_e } else { 0.0 };
+                            shade_trapezoid_span(
+                                simd,
+                                &mut dst[row_off..row_off + w],
+                                clip_x0,
+                                clip_x1,
+                                l0,
+                                l1,
+                                w_e,
+                                inv_w,
+                                r0,
+                                r1,
+                                w_e,
+                                inv_w,
+                                packed,
+                                &stored,
+                                stored_vec,
+                                sa,
+                                opaque,
+                                inv_a,
+                            );
                         }
                         continue;
                     }
@@ -6556,6 +6964,7 @@ fn shade_capsule_solid<S: Simd, P: PixelTarget>(
     w: usize,
     band_y0: usize,
     ends: [f32; 4],
+    geom: [f32; 8],
     radius: f32,
     round_caps: [bool; 2],
     bbox: crate::render::lower::DrawBox,
@@ -6577,22 +6986,18 @@ fn shade_capsule_solid<S: Simd, P: PixelTarget>(
     if y_start >= y_end || clip_x0 >= clip_x1 {
         return;
     }
-    let [mut x0, mut y0_e, mut x1, mut y1_e] = ends;
-    let mut round_caps = round_caps;
-    if y0_e > y1_e {
-        std::mem::swap(&mut x0, &mut x1);
-        std::mem::swap(&mut y0_e, &mut y1_e);
-        round_caps.swap(0, 1);
-    }
-    let dx = x1 - x0;
+    let [x0, y0_e, x1, y1_e] = ends;
+    let [
+        nx,
+        ny,
+        s_long,
+        s_cap,
+        abs_s_long,
+        inv_s_long,
+        body_y0,
+        body_y1,
+    ] = geom;
     let dy = y1_e - y0_e;
-    let len_sq = dx.mul_add(dx, dy * dy);
-    if len_sq <= 1e-12 {
-        return;
-    }
-    let inv_len = 1.0 / len_sq.sqrt();
-    let nx = -(dy * inv_len) * radius;
-    let ny = (dx * inv_len) * radius;
     let corners = [
         (x0 + nx, y0_e + ny),
         (x0 - nx, y0_e - ny),
@@ -6602,13 +7007,11 @@ fn shade_capsule_solid<S: Simd, P: PixelTarget>(
     let mut rect_edges = [(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32); 4];
     let mut n_edges = 0usize;
     if dy != 0.0 {
-        let s_long = dx / dy;
         rect_edges[n_edges] = (corners[0].1, corners[3].1, corners[0].0, s_long);
         rect_edges[n_edges + 1] = (corners[1].1, corners[2].1, corners[1].0, s_long);
         n_edges += 2;
     }
     if ny != 0.0 {
-        let s_cap = nx / ny;
         if corners[0].1 < corners[1].1 {
             rect_edges[n_edges] = (corners[0].1, corners[1].1, corners[0].0, s_cap);
             rect_edges[n_edges + 1] = (corners[3].1, corners[2].1, corners[3].0, s_cap);
@@ -6619,16 +7022,6 @@ fn shade_capsule_solid<S: Simd, P: PixelTarget>(
         n_edges += 2;
     }
     let r2 = radius * radius;
-    let body_y0 = corners[0].1.max(corners[1].1).max(if round_caps[0] {
-        y0_e + radius
-    } else {
-        f32::NEG_INFINITY
-    });
-    let body_y1 = corners[2].1.min(corners[3].1).min(if round_caps[1] {
-        y1_e - radius
-    } else {
-        f32::INFINITY
-    });
     simd.vectorize(
         #[inline(always)]
         move || {
@@ -6651,16 +7044,42 @@ fn shade_capsule_solid<S: Simd, P: PixelTarget>(
             let y0_v = f32x4::splat(simd, y0_e);
             let x1_v = f32x4::splat(simd, x1);
             let y1_v = f32x4::splat(simd, y1_e);
-            let abs_s_long = if dy == 0.0 {
-                0.0
-            } else {
-                rect_edges[0].3.abs()
-            };
-            let inv_s_long = if abs_s_long > 1e-6 {
-                1.0 / abs_s_long
-            } else {
-                0.0
-            };
+            if dy != 0.0 && (y_start as f32) >= body_y0 && (y_end as f32) <= body_y1 {
+                let (ay0, _, ax0, s_long) = rect_edges[0];
+                let (by0, _, bx0, _) = rect_edges[1];
+                let mut t0 = (y_start as f32 - ay0).mul_add(s_long, ax0);
+                let mut t1 = (y_start as f32 - by0).mul_add(s_long, bx0);
+                let dx_w = (t1 - t0).abs();
+                let mut lt = t0.min(t1);
+                let _ = (&mut t0, &mut t1);
+                for py in y_start..y_end {
+                    let row_off = (py - band_y0) * w;
+                    let lb = lt + s_long;
+                    let (l0, l1) = if s_long >= 0.0 { (lt, lb) } else { (lb, lt) };
+                    shade_trapezoid_span(
+                        simd,
+                        &mut dst[row_off..row_off + w],
+                        clip_x0,
+                        clip_x1,
+                        l0,
+                        l1,
+                        abs_s_long,
+                        inv_s_long,
+                        l0 + dx_w,
+                        l1 + dx_w,
+                        abs_s_long,
+                        inv_s_long,
+                        packed,
+                        &stored,
+                        stored_vec,
+                        sa,
+                        opaque,
+                        inv_a,
+                    );
+                    lt = lb;
+                }
+                return;
+            }
             for py in y_start..y_end {
                 let row_off = (py - band_y0) * w;
                 let pyf = py as f32;
@@ -6787,7 +7206,7 @@ fn shade_convex_poly_solid<S: Simd, P: PixelTarget>(
     let n = usize::from(count);
     let band_lo = y_start as f32;
     let band_hi = y_end as f32;
-    let mut edges = [(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32); 8];
+    let mut edges = [(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32); 8];
     let mut n_edges = 0usize;
     let mut band_verts = [0.0_f32; 8];
     let mut n_band_verts = 0usize;
@@ -6800,11 +7219,17 @@ fn shade_convex_poly_solid<S: Simd, P: PixelTarget>(
         let [bx, by] = verts[(i + 1) % n];
         if ay < by {
             if by > band_lo && ay < band_hi {
-                edges[n_edges] = (ay, by, ax, (bx - ax) / (by - ay));
+                let slope = (bx - ax) / (by - ay);
+                let abs_s = slope.abs();
+                let inv_s = if abs_s > 1e-6 { 1.0 / abs_s } else { 0.0 };
+                edges[n_edges] = (ay, by, ax, slope, abs_s, inv_s);
                 n_edges += 1;
             }
         } else if by < ay && ay > band_lo && by < band_hi {
-            edges[n_edges] = (by, ay, bx, (ax - bx) / (ay - by));
+            let slope = (ax - bx) / (ay - by);
+            let abs_s = slope.abs();
+            let inv_s = if abs_s > 1e-6 { 1.0 / abs_s } else { 0.0 };
+            edges[n_edges] = (by, ay, bx, slope, abs_s, inv_s);
             n_edges += 1;
         }
     }
@@ -6842,29 +7267,28 @@ fn shade_convex_poly_solid<S: Simd, P: PixelTarget>(
                     let y_mid = pyf + 0.5;
                     let mut left_e = None;
                     let mut right_e = None;
-                    for &(ey0, ey1, ex0, slope) in &edges[..n_edges] {
+                    for &(ey0, ey1, ex0, slope, abs_s, inv_s) in &edges[..n_edges] {
                         if y_mid >= ey0 && y_mid < ey1 {
-                            let xm = (y_mid - ey0).mul_add(slope, ex0);
                             let xt = (pyf - ey0).mul_add(slope, ex0);
-                            let xb = (py1 - ey0).mul_add(slope, ex0);
+                            let xb = xt + slope;
+                            let xm = f32::midpoint(xt, xb);
+                            let (lo, hi) = if slope >= 0.0 { (xt, xb) } else { (xb, xt) };
                             match left_e {
-                                None => left_e = Some((xm, xt.min(xb), xt.max(xb))),
-                                Some((lm, l0, l1)) => {
+                                None => left_e = Some((xm, lo, hi, abs_s, inv_s)),
+                                Some((lm, l0, l1, lw, l_inv_w)) => {
                                     if xm < lm {
-                                        right_e = Some((l0, l1));
-                                        left_e = Some((xm, xt.min(xb), xt.max(xb)));
+                                        right_e = Some((l0, l1, lw, l_inv_w));
+                                        left_e = Some((xm, lo, hi, abs_s, inv_s));
                                     } else {
-                                        right_e = Some((xt.min(xb), xt.max(xb)));
+                                        right_e = Some((lo, hi, abs_s, inv_s));
                                     }
                                 }
                             }
                         }
                     }
-                    if let (Some((_, l0, l1)), Some((r0, r1))) = (left_e, right_e) {
-                        let lw = l1 - l0;
-                        let l_inv_w = if lw > 1e-6 { 1.0 / lw } else { 0.0 };
-                        let rw = r1 - r0;
-                        let r_inv_w = if rw > 1e-6 { 1.0 / rw } else { 0.0 };
+                    if let (Some((_, l0, l1, lw, l_inv_w)), Some((r0, r1, rw, r_inv_w))) =
+                        (left_e, right_e)
+                    {
                         shade_trapezoid_span(
                             simd,
                             &mut dst[row_off..row_off + w],
@@ -6891,7 +7315,7 @@ fn shade_convex_poly_solid<S: Simd, P: PixelTarget>(
                 let ys = f32x4::splat(simd, pyf) + sub4;
                 let mut xl = inf_v;
                 let mut xr = neg_inf_v;
-                for &(ey0, ey1, ex0, slope) in &edges[..n_edges] {
+                for &(ey0, ey1, ex0, slope, _, _) in &edges[..n_edges] {
                     let ey0_v = f32x4::splat(simd, ey0);
                     let ey1_v = f32x4::splat(simd, ey1);
                     let hit = ys.simd_ge(ey0_v) & ys.simd_lt(ey1_v);
@@ -6953,6 +7377,9 @@ fn shade_polyline_solid<S: Simd, P: PixelTarget>(
     struct Piece {
         body_y0: f32,
         body_y1: f32,
+        abs_s_long: f32,
+        inv_s_long: f32,
+        dx_w: f32,
         n_edges: u8,
         edges: [(f32, f32, f32, f32); 4],
     }
@@ -7065,6 +7492,9 @@ fn shade_polyline_solid<S: Simd, P: PixelTarget>(
             pieces[*n_pieces].write(Piece {
                 body_y0: body_range.0,
                 body_y1: body_range.1,
+                abs_s_long: 0.0,
+                inv_s_long: 0.0,
+                dx_w: 0.0,
                 n_edges: ne as u8,
                 edges,
             });
@@ -7112,6 +7542,9 @@ fn shade_polyline_solid<S: Simd, P: PixelTarget>(
             pieces[*n_pieces].write(Piece {
                 body_y0: f32::INFINITY,
                 body_y1: f32::NEG_INFINITY,
+                abs_s_long: 0.0,
+                inv_s_long: 0.0,
+                dx_w: 0.0,
                 n_edges: ne as u8,
                 edges,
             });
@@ -7152,12 +7585,13 @@ fn shade_polyline_solid<S: Simd, P: PixelTarget>(
                 bx = f32::mul_add(tx, radius, bx);
                 by = f32::mul_add(ty, radius, by);
             }
-            let (c0, c1, c2, c3) = if ay <= by {
+            let (c0, c1, c2, c3, left_first) = if ay <= by {
                 (
                     (ax + nx, ay + ny),
                     (ax - nx, ay - ny),
                     (bx - nx, by - ny),
                     (bx + nx, by + ny),
+                    true,
                 )
             } else {
                 (
@@ -7165,18 +7599,62 @@ fn shade_polyline_solid<S: Simd, P: PixelTarget>(
                     (bx - nx, by - ny),
                     (ax - nx, ay - ny),
                     (ax + nx, ay + ny),
+                    false,
                 )
             };
-            let body_y0 = c0.1.max(c1.1);
-            let body_y1 = c2.1.min(c3.1);
-            push_quad_slopes(
-                &mut pieces,
-                &mut piece_y,
-                &mut n_pieces,
-                [c0, c1, c2, c3],
-                [s_cap, s_long, s_cap, s_long],
-                (body_y0, body_y1),
-            );
+            let y_lo = c0.1.min(c1.1).min(c2.1).min(c3.1);
+            let y_hi = c0.1.max(c1.1).max(c2.1).max(c3.1);
+            if y_hi > band_lo && y_lo < band_hi {
+                let mut edges = [(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32); 4];
+                let mut ne = 0usize;
+                let mut body_y0 = f32::INFINITY;
+                let mut body_y1 = f32::NEG_INFINITY;
+                let mut abs_s_long = 0.0_f32;
+                let mut inv_s_long = 0.0_f32;
+                let mut dx_w = 0.0_f32;
+                if c0.1 < c3.1 {
+                    // Place left long edge at `edges[0]` and right long edge at `edges[1]`.
+                    if left_first {
+                        edges[0] = (c0.1, c3.1, c0.0, s_long);
+                        edges[1] = (c1.1, c2.1, c1.0, s_long);
+                    } else {
+                        edges[0] = (c1.1, c2.1, c1.0, s_long);
+                        edges[1] = (c0.1, c3.1, c0.0, s_long);
+                    }
+                    body_y0 = edges[0].0.max(edges[1].0);
+                    body_y1 = edges[0].1.min(edges[1].1);
+                    abs_s_long = s_long.abs();
+                    inv_s_long = if abs_s_long > 1e-6 {
+                        1.0 / abs_s_long
+                    } else {
+                        0.0
+                    };
+                    dx_w = (edges[0].0 - edges[1].0).mul_add(s_long, edges[1].2 - edges[0].2);
+                    ne = 2;
+                }
+                if c0.1 < c1.1 {
+                    edges[ne] = (c0.1, c1.1, c0.0, s_cap);
+                    edges[ne + 1] = (c3.1, c2.1, c3.0, s_cap);
+                    ne += 2;
+                } else if c1.1 < c0.1 {
+                    edges[ne] = (c1.1, c0.1, c1.0, s_cap);
+                    edges[ne + 1] = (c2.1, c3.1, c2.0, s_cap);
+                    ne += 2;
+                }
+                if ne >= 2 {
+                    piece_y[n_pieces] = (y_lo, y_hi);
+                    pieces[n_pieces].write(Piece {
+                        body_y0,
+                        body_y1,
+                        abs_s_long,
+                        inv_s_long,
+                        dx_w,
+                        n_edges: ne as u8,
+                        edges,
+                    });
+                    n_pieces += 1;
+                }
+            }
         }
         let jv = i + 1;
         if jv < m {
@@ -7206,6 +7684,9 @@ fn shade_polyline_solid<S: Simd, P: PixelTarget>(
             let pb = (f32::mul_add(s, nbx, px), f32::mul_add(s, nby, py));
             let dot = f32::mul_add(uy, vy, ux * vx);
             let denom = 1.0 + dot;
+            if cross.abs() * radius <= 0.03 * denom {
+                continue;
+            }
             if join == 0 && denom >= miter_thresh && denom > 1e-6 {
                 let inv = s / denom;
                 let apex = (
@@ -7257,6 +7738,43 @@ fn shade_polyline_solid<S: Simd, P: PixelTarget>(
             let sa = stored[3];
             let opaque = sa == 1.0;
             let inv_a = simd.splat_f32x4(1.0 - sa);
+            if n_discs == 0 && n_pieces == 1 {
+                let pc = &active_pieces[0];
+                if band_lo >= pc.body_y0 && band_hi <= pc.body_y1 {
+                    let (ey0, _, ex0, slope) = pc.edges[0];
+                    let dx_w = pc.dx_w;
+                    let abs_s = pc.abs_s_long;
+                    let inv_s = pc.inv_s_long;
+                    let mut xt = (y_start as f32 - ey0).mul_add(slope, ex0);
+                    for py in y_start..y_end {
+                        let row_off = (py - band_y0) * w;
+                        let xb = xt + slope;
+                        let (l0, l1) = if slope >= 0.0 { (xt, xb) } else { (xb, xt) };
+                        shade_trapezoid_span(
+                            simd,
+                            &mut dst[row_off..row_off + w],
+                            clip_x0,
+                            clip_x1,
+                            l0,
+                            l1,
+                            abs_s,
+                            inv_s,
+                            l0 + dx_w,
+                            l1 + dx_w,
+                            abs_s,
+                            inv_s,
+                            packed,
+                            &stored,
+                            stored_vec,
+                            sa,
+                            opaque,
+                            inv_a,
+                        );
+                        xt = xb;
+                    }
+                    return;
+                }
+            }
             let sub4 = f32x4::load_array(simd, [0.125, 0.375, 0.625, 0.875]);
             let inf_v = f32x4::splat(simd, f32::INFINITY);
             let neg_inf_v = f32x4::splat(simd, f32::NEG_INFINITY);
@@ -7301,72 +7819,44 @@ fn shade_polyline_solid<S: Simd, P: PixelTarget>(
                 }
 
                 if all_body && (1..=4).contains(&nrp) {
-                    let y_mid = pyf + 0.5;
-                    let mut legs = [(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32); 4];
-                    let mut n_legs = 0usize;
-                    let mut ok = true;
-                    for &pidx in &row_pieces[..nrp] {
+                    let mut legs = [(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32); 4];
+                    for (slot, &pidx) in row_pieces[..nrp].iter().enumerate() {
                         let pc = &active_pieces[usize::from(pidx)];
-                        let mut left_e = None;
-                        let mut right_e = None;
-                        for &(ey0, ey1, ex0, slope) in &pc.edges[..usize::from(pc.n_edges)] {
-                            if y_mid >= ey0 && y_mid < ey1 {
-                                let xm = (y_mid - ey0).mul_add(slope, ex0);
-                                let xt = (pyf - ey0).mul_add(slope, ex0);
-                                let xb = (py1 - ey0).mul_add(slope, ex0);
-                                match left_e {
-                                    None => left_e = Some((xm, xt.min(xb), xt.max(xb))),
-                                    Some((lm, l0, l1)) => {
-                                        if xm < lm {
-                                            right_e = Some((l0, l1));
-                                            left_e = Some((xm, xt.min(xb), xt.max(xb)));
-                                        } else {
-                                            right_e = Some((xt.min(xb), xt.max(xb)));
-                                        }
-                                    }
-                                }
+                        let (ey0, _, ex0, slope) = pc.edges[0];
+                        let xt = (pyf - ey0).mul_add(slope, ex0);
+                        let xb = xt + slope;
+                        let (l0, l1) = if slope >= 0.0 { (xt, xb) } else { (xb, xt) };
+                        let r0 = l0 + pc.dx_w;
+                        let r1 = l1 + pc.dx_w;
+                        legs[slot] = (l0, l1, r0, r1, pc.abs_s_long, pc.inv_s_long);
+                    }
+                    let mut ok = true;
+                    if nrp > 1 {
+                        for i in 1..nrp {
+                            let key = legs[i];
+                            let mut j = i;
+                            while j > 0 && legs[j - 1].0 > key.0 {
+                                legs[j] = legs[j - 1];
+                                j -= 1;
                             }
+                            legs[j] = key;
                         }
-                        if let (Some((_, l0, l1)), Some((r0, r1))) = (left_e, right_e) {
-                            legs[n_legs] = (l0, l1, r0, r1);
-                            n_legs += 1;
-                        } else {
-                            ok = false;
-                            break;
+                        for i in 1..nrp {
+                            if legs[i - 1].3.ceil() > legs[i].0.floor() {
+                                ok = false;
+                                break;
+                            }
                         }
                     }
-                    if ok && n_legs == nrp {
-                        if n_legs > 1 {
-                            for i in 1..n_legs {
-                                let key = legs[i];
-                                let mut j = i;
-                                while j > 0 && legs[j - 1].0 > key.0 {
-                                    legs[j] = legs[j - 1];
-                                    j -= 1;
-                                }
-                                legs[j] = key;
-                            }
-                            for i in 1..n_legs {
-                                if legs[i - 1].3.ceil() > legs[i].0.floor() {
-                                    ok = false;
-                                    break;
-                                }
-                            }
+                    if ok {
+                        let row = &mut dst[row_off..row_off + w];
+                        for &(l0, l1, r0, r1, lw, l_inv_w) in &legs[..nrp] {
+                            shade_trapezoid_span(
+                                simd, row, clip_x0, clip_x1, l0, l1, lw, l_inv_w, r0, r1, lw,
+                                l_inv_w, packed, &stored, stored_vec, sa, opaque, inv_a,
+                            );
                         }
-                        if ok {
-                            let row = &mut dst[row_off..row_off + w];
-                            for &(l0, l1, r0, r1) in &legs[..n_legs] {
-                                let lw = l1 - l0;
-                                let l_inv_w = if lw > 1e-6 { 1.0 / lw } else { 0.0 };
-                                let rw = r1 - r0;
-                                let r_inv_w = if rw > 1e-6 { 1.0 / rw } else { 0.0 };
-                                shade_trapezoid_span(
-                                    simd, row, clip_x0, clip_x1, l0, l1, lw, l_inv_w, r0, r1, rw,
-                                    r_inv_w, packed, &stored, stored_vec, sa, opaque, inv_a,
-                                );
-                            }
-                            continue;
-                        }
+                        continue;
                     }
                 }
 
@@ -7377,17 +7867,25 @@ fn shade_polyline_solid<S: Simd, P: PixelTarget>(
                 let mut all_connected = true;
                 for &pidx in &row_pieces[..nrp] {
                     let pc = &active_pieces[usize::from(pidx)];
-                    let mut pa = inf_v;
-                    let mut pb = neg_inf_v;
-                    for &(ey0, ey1, ex0, slope) in &pc.edges[..usize::from(pc.n_edges)] {
-                        let ey0_v = f32x4::splat(simd, ey0);
-                        let ey1_v = f32x4::splat(simd, ey1);
-                        let hit = ys.simd_ge(ey0_v) & ys.simd_lt(ey1_v);
-                        let xh = (ys - ey0_v)
+                    let (pa, pb) = if pyf >= pc.body_y0 && py1 <= pc.body_y1 {
+                        let (ey0, _, ex0, slope) = pc.edges[0];
+                        let pa = (ys - f32x4::splat(simd, ey0))
                             .mul_add(f32x4::splat(simd, slope), f32x4::splat(simd, ex0));
-                        pa = hit.select(pa.min(xh), pa);
-                        pb = hit.select(pb.max(xh), pb);
-                    }
+                        (pa, pa + f32x4::splat(simd, pc.dx_w))
+                    } else {
+                        let mut pa = inf_v;
+                        let mut pb = neg_inf_v;
+                        for &(ey0, ey1, ex0, slope) in &pc.edges[..usize::from(pc.n_edges)] {
+                            let ey0_v = f32x4::splat(simd, ey0);
+                            let ey1_v = f32x4::splat(simd, ey1);
+                            let hit = ys.simd_ge(ey0_v) & ys.simd_lt(ey1_v);
+                            let xh = (ys - ey0_v)
+                                .mul_add(f32x4::splat(simd, slope), f32x4::splat(simd, ex0));
+                            pa = hit.select(pa.min(xh), pa);
+                            pb = hit.select(pb.max(xh), pb);
+                        }
+                        (pa, pb)
+                    };
                     if np == 0 {
                         u_a = pa;
                         u_b = pb;
@@ -7722,6 +8220,46 @@ fn shade_polyline_solid<S: Simd, P: PixelTarget>(
     );
 }
 
+#[expect(
+    clippy::inline_always,
+    reason = "hot per-piece span union inside dispatched SIMD loop"
+)]
+#[inline(always)]
+fn push_span(raw: &mut [Vec<(f32, f32)>; 4], sorted: &mut [bool; 4], la: [f32; 4], ra: [f32; 4]) {
+    for k in 0..4 {
+        let a = la[k];
+        let b = ra[k];
+        if a < b {
+            let rk = &mut raw[k];
+            let len = rk.len();
+            if len > 0 {
+                let prev_a = if len >= 2 {
+                    rk[len - 2].0
+                } else {
+                    f32::NEG_INFINITY
+                };
+                let last = &mut rk[len - 1];
+                if a <= last.1 && b >= last.0 {
+                    if a < last.0 {
+                        last.0 = a;
+                        if a < prev_a {
+                            sorted[k] = false;
+                        }
+                    }
+                    if b > last.1 {
+                        last.1 = b;
+                    }
+                    continue;
+                }
+                if a < last.0 {
+                    sorted[k] = false;
+                }
+            }
+            rk.push((a, b));
+        }
+    }
+}
+
 /// Analytically shades a pre-bucketed arbitrary-length solid open polyline
 /// stroke (`>= 9` vertices) into `dst` (either `[f32; 4]` or direct
 /// `[half::f16; 4]`).
@@ -7829,47 +8367,53 @@ fn shade_long_polyline_solid<S: Simd, P: PixelTarget>(
                     continue;
                 }
                 let ys = f32x4::splat(simd, ly) + sub4;
+                let max_spans = ids0.len() + ids1.len();
                 for r in raw.iter_mut() {
                     r.clear();
+                    if r.capacity() < max_spans {
+                        r.reserve(max_spans - r.len());
+                    }
                 }
                 let mut sorted = [true; 4];
-                let mut last_a = [f32::NEG_INFINITY; 4];
                 let split_y = if in0 {
                     (b1 * bucket_h) as f32
                 } else {
                     f32::NEG_INFINITY
                 };
+                let no_discs = discs.is_empty();
                 for (ids, min_y_lo) in [(ids0, f32::NEG_INFINITY), (ids1, split_y)] {
                     for &pid in ids {
                         let idx = pid as usize;
-                        if idx < n_pieces {
-                            let [py_lo, py_hi] = piece_y[idx];
+                        if no_discs || idx < n_pieces {
+                            let [py_lo, py_hi, body_y0, body_y1] = piece_y[idx];
                             if py_hi <= ly || py_lo >= ly1 || py_lo < min_y_lo {
                                 continue;
                             }
                             let pc = &pieces[idx];
-                            let mut xl = inf_v;
-                            let mut xr = neg_inf_v;
-                            for &(ey0, ey1, ex0, slope) in &pc.edges {
-                                let ey0_v = f32x4::splat(simd, ey0);
-                                let ey1_v = f32x4::splat(simd, ey1);
-                                let hit = ys.simd_ge(ey0_v) & ys.simd_lt(ey1_v);
-                                let xh = (ys - ey0_v)
-                                    .mul_add(f32x4::splat(simd, slope), f32x4::splat(simd, ex0));
-                                xl = hit.select(xl.min(xh), xl);
-                                xr = hit.select(xr.max(xh), xr);
-                            }
-                            let la = xl.to_array();
-                            let ra = xr.to_array();
-                            for k in 0..4 {
-                                if la[k] < ra[k] {
-                                    if la[k] < last_a[k] {
-                                        sorted[k] = false;
-                                    }
-                                    last_a[k] = la[k];
-                                    raw[k].push((la[k], ra[k]));
+                            let (xl, xr) = if ly >= body_y0 && ly1 <= body_y1 {
+                                let e0 = pc.edges[0];
+                                let e1 = pc.edges[1];
+                                let dx_w = (e0.0 - e1.0).mul_add(e0.3, e1.2 - e0.2);
+                                let xl = (ys - f32x4::splat(simd, e0.0))
+                                    .mul_add(f32x4::splat(simd, e0.3), f32x4::splat(simd, e0.2));
+                                (xl, xl + f32x4::splat(simd, dx_w))
+                            } else {
+                                let mut xl = inf_v;
+                                let mut xr = neg_inf_v;
+                                for &(ey0, ey1, ex0, slope) in &pc.edges {
+                                    let ey0_v = f32x4::splat(simd, ey0);
+                                    let ey1_v = f32x4::splat(simd, ey1);
+                                    let hit = ys.simd_ge(ey0_v) & ys.simd_lt(ey1_v);
+                                    let xh = (ys - ey0_v).mul_add(
+                                        f32x4::splat(simd, slope),
+                                        f32x4::splat(simd, ex0),
+                                    );
+                                    xl = hit.select(xl.min(xh), xl);
+                                    xr = hit.select(xr.max(xh), xr);
                                 }
-                            }
+                                (xl, xr)
+                            };
+                            push_span(raw, &mut sorted, xl.to_array(), xr.to_array());
                         } else {
                             let [dx, dy_c] = discs[idx - n_pieces];
                             if dy_c + radius <= ly
@@ -7885,18 +8429,11 @@ fn shade_long_polyline_solid<S: Simd, P: PixelTarget>(
                             let cx_v = f32x4::splat(simd, dx);
                             let la = hit.select(cx_v - hw, inf_v).to_array();
                             let ra = hit.select(cx_v + hw, neg_inf_v).to_array();
-                            for k in 0..4 {
-                                if la[k] < ra[k] {
-                                    if la[k] < last_a[k] {
-                                        sorted[k] = false;
-                                    }
-                                    last_a[k] = la[k];
-                                    raw[k].push((la[k], ra[k]));
-                                }
-                            }
+                            push_span(raw, &mut sorted, la, ra);
                         }
                     }
                 }
+                let one_v = f32x4::splat(simd, 1.0);
                 // Track dirty 16-pixel blocks: fits in a single register `u64`
                 // for `span_w <= 1024` (avoids per-row stack bitset zeroing),
                 // with a 16-word fallback up to 16,384 px = MAX_SURFACE.
@@ -7907,9 +8444,15 @@ fn shade_long_polyline_solid<S: Simd, P: PixelTarget>(
                             continue;
                         }
                         if !sorted[k] && r.len() > 1 {
-                            r.sort_unstable_by(|u, v| {
-                                u.0.partial_cmp(&v.0).unwrap_or(std::cmp::Ordering::Equal)
-                            });
+                            for i in 1..r.len() {
+                                let key = r[i];
+                                let mut j = i;
+                                while j > 0 && r[j - 1].0 > key.0 {
+                                    r[j] = r[j - 1];
+                                    j -= 1;
+                                }
+                                r[j] = key;
+                            }
                         }
                         let mut cur = r[0];
                         let mut accumulate = |a: f32, b: f32| {
@@ -7959,9 +8502,25 @@ fn shade_long_polyline_solid<S: Simd, P: PixelTarget>(
                             bits &= bits - 1;
                             let start = bit << 4;
                             let end = (start + 16).min(span_w);
-                            for (c_slot, dst_px) in
-                                cov_buf[start..end].iter_mut().zip(&mut row_dst[start..end])
-                            {
+                            let (cov_chunks, cov_rem) = cov_buf[start..end].as_chunks_mut::<4>();
+                            let (dst_chunks, dst_rem) = row_dst[start..end].as_chunks_mut::<4>();
+                            for (cc, dd) in cov_chunks.iter_mut().zip(dst_chunks.iter_mut()) {
+                                if (cc[0].to_bits()
+                                    | cc[1].to_bits()
+                                    | cc[2].to_bits()
+                                    | cc[3].to_bits())
+                                    == 0
+                                {
+                                    continue;
+                                }
+                                let vals = *cc;
+                                *cc = [0.0; 4];
+                                let cov4 = f32x4::load_array(simd, vals).min(one_v);
+                                P::blend_four(
+                                    simd, dd, packed, &stored, stored_vec, sa, opaque, cov4,
+                                );
+                            }
+                            for (c_slot, dst_px) in cov_rem.iter_mut().zip(dst_rem.iter_mut()) {
                                 let cov = *c_slot;
                                 if cov > 0.0 {
                                     *c_slot = 0.0;
@@ -7982,9 +8541,15 @@ fn shade_long_polyline_solid<S: Simd, P: PixelTarget>(
                             continue;
                         }
                         if !sorted[k] && r.len() > 1 {
-                            r.sort_unstable_by(|u, v| {
-                                u.0.partial_cmp(&v.0).unwrap_or(std::cmp::Ordering::Equal)
-                            });
+                            for i in 1..r.len() {
+                                let key = r[i];
+                                let mut j = i;
+                                while j > 0 && r[j - 1].0 > key.0 {
+                                    r[j] = r[j - 1];
+                                    j -= 1;
+                                }
+                                r[j] = key;
+                            }
                         }
                         let mut cur = r[0];
                         let mut accumulate = |a: f32, b: f32| {
@@ -8039,9 +8604,27 @@ fn shade_long_polyline_solid<S: Simd, P: PixelTarget>(
                                 bits &= bits - 1;
                                 let start = (wi * 64 + bit) << 4;
                                 let end = (start + 16).min(span_w);
-                                for (c_slot, dst_px) in
-                                    cov_buf[start..end].iter_mut().zip(&mut row_dst[start..end])
-                                {
+                                let (cov_chunks, cov_rem) =
+                                    cov_buf[start..end].as_chunks_mut::<4>();
+                                let (dst_chunks, dst_rem) =
+                                    row_dst[start..end].as_chunks_mut::<4>();
+                                for (cc, dd) in cov_chunks.iter_mut().zip(dst_chunks.iter_mut()) {
+                                    if (cc[0].to_bits()
+                                        | cc[1].to_bits()
+                                        | cc[2].to_bits()
+                                        | cc[3].to_bits())
+                                        == 0
+                                    {
+                                        continue;
+                                    }
+                                    let vals = *cc;
+                                    *cc = [0.0; 4];
+                                    let cov4 = f32x4::load_array(simd, vals).min(one_v);
+                                    P::blend_four(
+                                        simd, dd, packed, &stored, stored_vec, sa, opaque, cov4,
+                                    );
+                                }
+                                for (c_slot, dst_px) in cov_rem.iter_mut().zip(dst_rem.iter_mut()) {
                                     let cov = *c_slot;
                                     if cov > 0.0 {
                                         *c_slot = 0.0;
@@ -8340,6 +8923,7 @@ impl Band<'_> {
         simd: S,
         stack: &mut Vec<Plane>,
         ends: [f32; 4],
+        geom: [f32; 8],
         radius: f32,
         round_caps: [bool; 2],
         bbox: crate::render::lower::DrawBox,
@@ -8352,7 +8936,8 @@ impl Band<'_> {
         };
         let (dst, space) = top(&mut *self.fb, self.space, stack.as_mut_slice());
         shade_capsule_solid(
-            simd, dst, self.w, self.y0, ends, radius, round_caps, bbox, color, space, clip_rect,
+            simd, dst, self.w, self.y0, ends, geom, radius, round_caps, bbox, color, space,
+            clip_rect,
         );
     }
 
