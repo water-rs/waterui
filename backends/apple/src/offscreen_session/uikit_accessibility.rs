@@ -43,7 +43,7 @@ fn is_kind<T: ClassType>(object: &AnyObject) -> bool {
 }
 
 /// Whether `traits` holds `wanted`.
-fn has(traits: UIAccessibilityTraits, wanted: UIAccessibilityTraits) -> bool {
+const fn has(traits: UIAccessibilityTraits, wanted: UIAccessibilityTraits) -> bool {
     traits & wanted != 0
 }
 

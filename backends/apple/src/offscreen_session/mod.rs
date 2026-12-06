@@ -150,7 +150,7 @@ impl AppleOffscreenRenderer {
             hdr,
             epoch: None,
             input: VecDeque::new(),
-            pointer: input::PointerState::default(),
+            pointer: input::PointerState::new(),
             redraw: false,
             elements: semantics::Elements::new(),
         })
@@ -236,6 +236,10 @@ impl AppleOffscreenSession {
         return run_loop::block_on(crate::capture::capture_presented(self.leaf.view()));
     }
 
+    #[cfg(any(
+        all(feature = "gpu_surface", macos_drive_capture),
+        render_server_capture
+    ))]
     fn capture_hdr(&self) -> Result<HdrFrame, CaptureFailure> {
         #[cfg(all(feature = "gpu_surface", macos_drive_capture, render_server_capture))]
         let raster = if self.has_capturable() {
@@ -259,12 +263,6 @@ impl AppleOffscreenSession {
             .map_err(CaptureFailure::NativeCapture)?;
         #[cfg(all(not(feature = "gpu_surface"), render_server_capture))]
         let raster = run_loop::block_on(crate::capture::capture_presented_hdr(self.leaf.view()))?;
-        #[cfg(not(any(
-            all(feature = "gpu_surface", macos_drive_capture),
-            render_server_capture
-        )))]
-        let raster: cocoa_ui::bitmap::HdrRaster =
-            unreachable!("`mount` refuses an HDR session without an HDR capture");
         // The capture reads the composited layers back unclamped: no
         // display tone-maps them, so no headroom bounds the frame.
         Ok(HdrFrame::new(
@@ -281,6 +279,7 @@ impl AppleOffscreenSession {
     /// # Errors
     /// [`ContentError`] naming the views still owing content at the
     /// deadline, or the load that failed.
+    #[cfg(all(feature = "preview", target_os = "macos"))]
     pub(crate) fn await_content(
         &self,
         deadline: Duration,
@@ -330,7 +329,16 @@ impl AppleOffscreenSession {
         let (frame, hdr_frame) = match (capture, self.hdr) {
             (false, _) => (None, None),
             (true, false) => (Some(self.capture_sdr()?), None),
+            #[cfg(any(
+                all(feature = "gpu_surface", macos_drive_capture),
+                render_server_capture
+            ))]
             (true, true) => (None, Some(self.capture_hdr()?)),
+            #[cfg(not(any(
+                all(feature = "gpu_surface", macos_drive_capture),
+                render_server_capture
+            )))]
+            (true, true) => unreachable!("`mount` refuses an HDR session without an HDR capture"),
         };
         let snapshot = accessibility::snapshot(&self.window, view);
         self.elements = snapshot.elements;

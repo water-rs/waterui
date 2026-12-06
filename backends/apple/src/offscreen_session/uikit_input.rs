@@ -15,8 +15,14 @@ use waterui_core::contract_violation;
 
 /// `UIKit` keeps no pointer state of the session's own: the HID path tracks
 /// the touch.
-#[derive(Default)]
 pub(super) struct PointerState;
+
+impl PointerState {
+    /// The session's pointer state; the HID path tracks the touch.
+    pub(super) const fn new() -> Self {
+        Self
+    }
+}
 
 /// The screen point of `(x, y)` in `root`'s coordinates.
 fn screen_point(window: &UIWindow, root: &UIView, x: f32, y: f32) -> CGPoint {

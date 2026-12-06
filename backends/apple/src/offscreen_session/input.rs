@@ -16,6 +16,13 @@ pub(super) struct PointerState {
     pressed: Option<(PointerButton, Retained<NSView>)>,
 }
 
+impl PointerState {
+    /// A pointer stream with no press in progress.
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Phase {
     Down,
