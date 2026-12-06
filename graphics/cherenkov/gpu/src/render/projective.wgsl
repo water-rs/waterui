@@ -69,7 +69,7 @@ fn projected(i: u32, pixel: vec2<f32>) -> vec4<f32> {
     let r1 = stops[first + 1u].color.xyz;
     let r2 = stops[first + 2u].color.xyz;
     let tiled = (instances[i].meta_.w & (FLAG_PICTURE_TILE << 24u)) != 0u;
-    let d = vec3<f32>(select(pixel - instances[i].grad.xy, pixel, tiled), 1.0);
+    let d = vec3<f32>(select(pixel - inst_grad(i).xy, pixel, tiled), 1.0);
     let q = vec3<f32>(dot(r0, d), dot(r1, d), dot(r2, d));
     // The front half-space is exactly w > 0; nothing is clamped.
     if !(q.z > 0.0) {
@@ -146,7 +146,7 @@ fn fs_projective(fragment: VsOut) -> @location(0) vec4<f32> {
     }
     // A blended composite reads the target's prior contents from the
     // backdrop copy of the region and writes the result verbatim.
-    let cb = textureLoad(backdrop, vec2<i32>(floor(in.device - instances[i].grad.xy)), 0);
+    let cb = textureLoad(backdrop, vec2<i32>(floor(in.device - inst_grad(i).xy)), 0);
     if blend_is_destructive(mode) {
         // The operator applies over its whole domain: a transparent
         // source still replaces the destination there.

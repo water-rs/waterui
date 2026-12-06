@@ -56,7 +56,7 @@ pub struct ComputeProgram {
 
 /// The engine module's programs, in `CoveragePass::program` order: the
 /// painter, then the opaque and partial coverage phases.
-pub type EnginePrograms = [RenderProgram; 4];
+pub type EnginePrograms = [RenderProgram; 5];
 
 /// The painter program of `module`, a checked WGSL effect module holding
 /// `vs_main` and `fs_main`.
@@ -302,14 +302,10 @@ pub fn rewrite_storage_to_texture(source: &str) -> String {
             Some("bounds") => (format!("load_inst_f({idx}, 2u)"), true),
             Some("shape") => (format!("load_inst_shape({idx}, 3u)"), true),
             Some("inner") => (format!("load_inst_shape({idx}, 5u)"), true),
-            Some("clip_inv") => (format!("load_inst_affine({idx}, 7u)"), true),
-            Some("clip") => (format!("load_inst_shape({idx}, 9u)"), true),
-            Some("color") => (format!("load_inst_f({idx}, 11u)"), true),
-            Some("grad") => (format!("load_inst_f({idx}, 12u)"), true),
-            Some("grad2") => (format!("load_inst_f({idx}, 13u)"), true),
-            Some("uv") => (format!("load_inst_f({idx}, 14u)"), true),
-            Some("params") => (format!("load_inst_f({idx}, 15u)"), true),
-            Some("meta_") => (format!("load_inst_u({idx}, 16u)"), true),
+            Some("color") => (format!("load_inst_f({idx}, 7u)"), true),
+            Some("uv") => (format!("load_inst_f({idx}, 8u)"), true),
+            Some("params") => (format!("load_inst_f({idx}, 9u)"), true),
+            Some("meta_") => (format!("load_inst_u({idx}, 10u)"), true),
             _ => (format!("load_instance({idx})"), false),
         };
         Some((call, consumed))
@@ -988,7 +984,7 @@ impl ShaderDelivery {
         };
         self.render_programs(device, "cherenkov", &modules[variant])
             .try_into()
-            .unwrap_or_else(|_| unreachable!("programs::ENGINE has four programs"))
+            .unwrap_or_else(|_| unreachable!("programs::ENGINE has five programs"))
     }
 
     /// The present program.

@@ -8,8 +8,8 @@ fn fs_full(fragment: VsOut) -> vec4<f32> {
         cov = glyph_coverage(in);
     }
     if (flags & FLAG_HAS_CLIP) != 0u {
-        let pc = apply(instances[i].clip_inv, in.device);
-        let sample = rect_sample(instances[i].clip.half, pc);
+        let pc = apply(inst_clip_inv(i), in.device);
+        let sample = rect_sample(inst_clip(i).half, pc);
         if in.meta_.x == KIND_SPAN {
             let cp = clip_sample_planes(in, pc, sample, true);
             var planes: JointPlanes;

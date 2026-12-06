@@ -954,6 +954,11 @@ impl Registry {
         entry.io_bytes()
     }
 
+    /// Whether no filter entries are currently registered.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// Sets each filter's wakes to the surfaces whose frames run it; a
     /// filter no frame runs wakes nothing.
     pub fn set_surfaces(&self, uses: &FxHashMap<FilterKey, Vec<CompletionWaker>>) {

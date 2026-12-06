@@ -48,6 +48,7 @@ fn frame(items: &[(usize, f32)]) -> Frame {
         has_opaque_interior: true,
         has_analytic_path: false,
         vertex_flags: 0,
+        hoisted_shadow_count: 0,
     });
     frame
 }
@@ -208,18 +209,24 @@ fn insertion_preserves_survivors_but_reordering_invalidates_overlap() {
 
 #[test]
 fn same_bounds_clipping_and_replaced_geometry_are_changes() {
+    use super::super::instance::push_clip_stops;
+
     let mut scene = frame(&[(0, 10.0)]);
     let mut history = Commands::default();
     scene.instances[0].meta[3] |= FLAG_HAS_CLIP << 24;
-    scene.instances[0].clip = Shape::rect([5.0, 5.0]);
-    scene.instances[0].clip_inv = affine(Affine::translate((-15.0, -15.0)));
+    let clip_inv = affine(Affine::translate((-15.0, -15.0)));
+    let mut clip = Shape::rect([5.0, 5.0]);
+    let idx = push_clip_stops(&mut scene.stops, clip_inv, clip);
+    scene.instances[0].set_clip_stop(idx);
     history.update(&scene);
     history.submitted();
     scene.instances[0].meta[2] = 17; // rebased gradient allocation alone changes no paint
     history.update(&scene);
     assert_eq!(history.pixels(), 0);
-    scene.instances[0].clip.radii = [3.0; 4];
-    scene.instances[0].clip.exponent = 2.0;
+    clip.radii = [3.0; 4];
+    clip.exponent = 2.0;
+    let idx2 = push_clip_stops(&mut scene.stops, clip_inv, clip);
+    scene.instances[0].set_clip_stop(idx2);
     history.update(&scene);
     assert_eq!(history.pixels(), 144);
     history.submitted();

@@ -147,13 +147,41 @@ pub(super) fn parts(
                 ColorRange::HighDynamicRange
             } else {
                 layers.get_mut(&id).map_or(ColorRange::Standard, |content| {
-                    *content.range.get_or_insert_with(|| {
+                    if let Some(range) = content.range {
+                        return range;
+                    }
+                    let computed = if let Some(list) = content.stream_display_list() {
+                        list.commands()
+                            .iter()
+                            .map(|cmd| match cmd {
+                                cherenkov::Command::Fill {
+                                    paint: cherenkov::Paint::Solid(c),
+                                    ..
+                                }
+                                | cherenkov::Command::Stroke {
+                                    paint: cherenkov::Paint::Solid(c),
+                                    ..
+                                }
+                                | cherenkov::Command::Glyphs {
+                                    paint: cherenkov::Paint::Solid(c),
+                                    ..
+                                } => working(c.components, 1.0),
+                                cherenkov::Command::Shadow { shadow, .. } => {
+                                    working(shadow.color.components, 1.0)
+                                }
+                                _ => ColorRange::HighDynamicRange,
+                            })
+                            .max()
+                            .unwrap_or_default()
+                    } else {
                         let (ops, _) = content
                             .retained
                             .current()
                             .expect("content prepared before classification");
                         of_ops(ops, images)
-                    })
+                    };
+                    content.range = Some(computed);
+                    computed
                 })
             };
             output[*part] = output[*part].max(range);

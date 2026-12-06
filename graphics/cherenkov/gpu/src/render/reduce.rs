@@ -45,12 +45,12 @@ pub fn params(source: (u32, u32), pyramid: cherenkov::CapturePyramid) -> Params 
     }
 }
 
-/// One reduce step's cached bind group, valid while the globals buffer
-/// and the source view are the ones it binds.
+/// One reduce step's cached bind group, valid while the source view
+/// matches; caches up to two globals buffers for a 2-slot direct ring.
 pub struct Bind {
-    globals: wgpu::Buffer,
     source: wgpu::TextureView,
-    group: wgpu::BindGroup,
+    groups: [Option<(wgpu::Buffer, wgpu::BindGroup)>; 2],
+    next_evict: usize,
 }
 
 /// The reduce pipeline's layout and its pipelines by target format,
@@ -122,10 +122,21 @@ impl Pipelines {
         globals: &wgpu::Buffer,
         source: &wgpu::TextureView,
     ) -> &'a wgpu::BindGroup {
-        if cache
-            .as_ref()
-            .is_none_or(|bind| bind.globals != *globals || bind.source != *source)
+        if cache.as_ref().is_none_or(|bind| bind.source != *source) {
+            *cache = Some(Bind {
+                source: source.clone(),
+                groups: [None, None],
+                next_evict: 0,
+            });
+        }
+        let bind = cache.as_mut().expect("filled above");
+        let slot = if let Some(idx) = bind
+            .groups
+            .iter()
+            .position(|entry| entry.as_ref().is_some_and(|(buf, _)| buf == globals))
         {
+            idx
+        } else {
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("cherenkov reduce"),
                 layout: &self.layout,
@@ -144,13 +155,19 @@ impl Pipelines {
                     },
                 ],
             });
-            *cache = Some(Bind {
-                globals: globals.clone(),
-                source: source.clone(),
-                group,
-            });
-        }
-        &cache.as_ref().expect("filled above").group
+            let idx = bind
+                .groups
+                .iter()
+                .position(Option::is_none)
+                .unwrap_or_else(|| {
+                    let i = bind.next_evict;
+                    bind.next_evict = 1 - i;
+                    i
+                });
+            bind.groups[idx] = Some((globals.clone(), group));
+            idx
+        };
+        &bind.groups[slot].as_ref().expect("filled above").1
     }
 }
 

@@ -28,6 +28,7 @@ fn pass(target: Target, clear: bool, source: Option<Source>, instance: u32) -> P
         has_opaque_interior: true,
         has_analytic_path: false,
         vertex_flags: 0,
+        hoisted_shadow_count: 0,
     }
 }
 
@@ -60,12 +61,21 @@ fn frame(passes: Vec<Pass>) -> Frame {
             instance.bounds = [0.0, 0.0, 16.0, 16.0];
             if pass.ranges[0].source.is_some() {
                 instance.meta[1] = PAINT_TEXTURE;
+                let idx =
+                    crate::render::instance::push_grad_stop(&mut frame.stops, [0.0; 4], [0.0; 4]);
+                instance.set_grad_stop(idx);
             }
             instance
         })
         .collect();
     frame.passes = passes;
     frame
+}
+
+fn set_grad_xy(frame: &mut Frame, inst_idx: usize, x: f32, y: f32) {
+    let stop = frame.instances[inst_idx].grad_stop() as usize;
+    frame.stops[stop].color[0] = x;
+    frame.stops[stop].color[1] = y;
 }
 
 #[test]
@@ -382,7 +392,7 @@ fn cached_paint_updates_preserve_lifetimes_and_motion_rechecks_locality() {
     assert!(plan.epoch_at(0).is_some());
     // The read no longer corresponds to this framebuffer pixel. Reusing
     // the old epoch would fetch a different pixel than the canonical path.
-    frame.instances[2].grad[0] = 1.0;
+    set_grad_xy(&mut frame, 2, 1.0, 0.0);
     assert!(!cache.update(&mut plan, &frame, format, Ok(limits(2))));
     assert_eq!(plan.targets[1], image);
     assert!(plan.epoch_at(0).is_none());
@@ -391,7 +401,7 @@ fn cached_paint_updates_preserve_lifetimes_and_motion_rechecks_locality() {
         plan.materialization(1),
         Some(Materialization::NeighborhoodRead)
     );
-    frame.instances[2].grad[0] = 0.0;
+    set_grad_xy(&mut frame, 2, 0.0, 0.0);
     assert!(!cache.update(&mut plan, &frame, format, Ok(limits(2))));
     assert!(plan.epoch_at(0).is_some());
     assert!(cache.update(&mut plan, &frame, format, Err(Materialization::NoExecutor)));
@@ -1028,8 +1038,7 @@ fn demand_propagates_persistent_overwrites_forward_to_later_passes() {
         // keeps pass 4's read of Scratch(0) local rather than whole-image.
         frame.instances[2].bounds = [0.0, 0.0, 16.0, 6.0];
         frame.instances[4].bounds = [0.0, 10.0, 16.0, 16.0];
-        frame.instances[4].grad[0] = 0.0;
-        frame.instances[4].grad[1] = 10.0;
+        set_grad_xy(&mut frame, 4, 0.0, 10.0);
         frame
     };
 
@@ -1159,10 +1168,10 @@ fn by_region_batches_disjoint_slot_reuse_without_war_and_barriers_overlapping() 
     let mut f = frame(passes);
     f.instances[1].bounds = [0.0, 0.0, 8.0, 16.0];
     f.instances[2].bounds = [0.0, 0.0, 8.0, 16.0];
-    f.instances[2].grad[..2].copy_from_slice(&[0.0, 0.0]);
+    set_grad_xy(&mut f, 2, 0.0, 0.0);
     f.instances[3].bounds = [8.0, 0.0, 16.0, 16.0];
     f.instances[4].bounds = [8.0, 0.0, 16.0, 16.0];
-    f.instances[4].grad[..2].copy_from_slice(&[8.0, 0.0]);
+    set_grad_xy(&mut f, 4, 8.0, 0.0);
 
     let plan = ExecutionPlan::build(&f, formats(format), Ok(by_region_limits(4)));
     let epoch = plan.epoch_at(0).expect("disjoint generations coalesce");
@@ -1179,7 +1188,7 @@ fn by_region_batches_disjoint_slot_reuse_without_war_and_barriers_overlapping() 
     f.passes[3].region = [4, 0, 12, 16];
     f.instances[3].bounds = [4.0, 0.0, 16.0, 16.0];
     f.instances[4].bounds = [4.0, 0.0, 16.0, 16.0];
-    f.instances[4].grad[..2].copy_from_slice(&[4.0, 0.0]);
+    set_grad_xy(&mut f, 4, 4.0, 0.0);
     let plan = ExecutionPlan::build(&f, formats(format), Ok(by_region_limits(4)));
     let epoch = plan.epoch_at(0).expect("overlapping generations coalesce");
     let schedule = epoch.by_region.as_ref().expect("by-region schedule");
@@ -1221,12 +1230,12 @@ fn by_region_respects_conservative_aa_footprint_for_analytic_shapes() {
     f.passes[3].region = [0, 0, 16, 16];
     f.instances[1].bounds = [0.0, 0.0, 8.0, 16.0];
     f.instances[2].bounds = [0.0, 0.0, 8.0, 16.0];
-    f.instances[2].grad[..2].copy_from_slice(&[0.0, 0.0]);
+    set_grad_xy(&mut f, 2, 0.0, 0.0);
     f.instances[3] = Instance::new(KIND_FILL);
     f.instances[3].affine = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
     f.instances[3].bounds = [8.0, 0.0, 16.0, 16.0];
     f.instances[4].bounds = [8.0, 0.0, 16.0, 16.0];
-    f.instances[4].grad[..2].copy_from_slice(&[0.0, 0.0]);
+    set_grad_xy(&mut f, 4, 0.0, 0.0);
 
     // Clear region of pass 3 is [0, 0, 16, 16] so test AA overlap on a separate
     // non-begin pass writing slot 1 (no slot-reuse clear) after pass 2 read [0..8].
