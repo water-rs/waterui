@@ -455,6 +455,35 @@ async fn run_scenario_loop(
     Ok(())
 }
 
+/// The phase of a touch the simulator's HID path injects.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TouchPhase {
+    Began,
+    Moved,
+    Ended,
+    Cancelled,
+}
+
+/// Injects a touch at screen point `(x, y)` through the simulator's HID
+/// path, the route a real finger takes.
+pub(crate) fn inject_touch(phase: TouchPhase, x: f32, y: f32) {
+    let phase = match phase {
+        TouchPhase::Began => TOUCH_BEGAN,
+        TouchPhase::Moved => TOUCH_MOVED,
+        TouchPhase::Ended => TOUCH_ENDED,
+        TouchPhase::Cancelled => TOUCH_CANCELLED,
+    };
+    // SAFETY: called on the main thread after UIApplicationMain started.
+    unsafe { waterui_ios_sim_dispatch_touch(phase, x, y) };
+}
+
+/// Injects a scroll of `(dx, dy)` points at screen point `(x, y)` through
+/// the simulator's HID path.
+pub(crate) fn inject_scroll(x: f32, y: f32, dx: f32, dy: f32) {
+    // SAFETY: called on the main thread after UIApplicationMain started.
+    unsafe { waterui_ios_sim_dispatch_scroll(x, y, dx, dy) };
+}
+
 fn dispatch_hid_event(event: ScenarioEvent) {
     match event.kind() {
         ScenarioEventKind::PointerDown => {

@@ -15,6 +15,9 @@ workspace = true
 
 
 [features]
+# `waterui-backend-core`'s `OffscreenSession` for the offscreen renderer:
+# what `water preview` and `waterui-testing` drive.
+offscreen-session = ["waterui-backend-core/offscreen-session", "dep:accesskit", "dep:keyboard-types", "objc2-core-graphics/CGEvent", "objc2-quartz-core/CAAnimation", "objc2-quartz-core/CAMediaTiming"]
 # Component ports are feature-gated so unused ones leave no code or
 # dependency in the artifact; the default is everything ported so far.
 default = [
@@ -99,6 +102,8 @@ preview = [
     "cocoa-ui/render-server-capture",
     "objc2-core-graphics/CGEvent",
     "objc2-core-graphics/CGEventTypes",
+    "offscreen-session",
+    "waterui-preview-protocol/input-event",
 ]
 
 # The `SwiftUI` embedding bridge: compiles `Sources/WaterUI/Embedding.swift`
@@ -131,6 +136,8 @@ native-test = [
 
 
 [dependencies]
+accesskit = { version = "0.25", optional = true, default-features = false }
+keyboard-types = { workspace = true, optional = true }
 nami = { workspace = true }
 waterui-accessibility = { workspace = true }
 waterui-animation = { workspace = true }
@@ -261,6 +268,8 @@ objc2-core-image = { version = "0.3", default-features = false, features = [
 ], optional = true }
 
 [dev-dependencies]
+accesskit = { version = "0.25", default-features = false }
+waterui-backend-core = { workspace = true, features = ["offscreen-session"] }
 block2 = { workspace = true }
 divan = "0.1"
 futures = { workspace = true }

@@ -12,7 +12,7 @@
 //!   delivering scenario pointer/drag/scroll events via `IOHIDEvent`.
 
 #[cfg(ios_sim_preview)]
-mod ios_sim;
+pub(crate) mod ios_sim;
 #[cfg(target_os = "macos")]
 mod macos;
 
@@ -81,6 +81,11 @@ pub enum PreviewError {
     /// its content failed to load.
     #[error(transparent)]
     Content(#[from] ContentError),
+
+    /// The offscreen session could not mount the view.
+    #[cfg(target_os = "macos")]
+    #[error(transparent)]
+    Mount(#[from] waterui_capture::view_renderer::RenderError),
     /// Encoding or writing the capture PNG failed.
     #[error(transparent)]
     Write(#[from] PngError),
