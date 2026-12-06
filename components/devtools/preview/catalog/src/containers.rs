@@ -103,3 +103,49 @@ fn mask_text() -> impl View {
     .size(260.0, 60.0)
     .padding()
 }
+
+#[preview(component = waterui::catalog::avatar, variant = "initials")]
+fn avatar_initials() -> impl View {
+    hstack((
+        avatar("Grace Hopper"),
+        avatar("王小明"),
+        avatar("佐藤花子"),
+        avatar("김민준"),
+    ))
+    .padding()
+}
+
+#[derive(Clone, Identifiable)]
+struct City {
+    #[id]
+    name: &'static str,
+    country: &'static str,
+}
+
+#[preview(component = waterui::catalog::table, variant = "columns")]
+fn table_columns() -> impl View {
+    Table::new(
+        vec![
+            City {
+                name: "Lisbon",
+                country: "Portugal",
+            },
+            City {
+                name: "上海",
+                country: "中国",
+            },
+            City {
+                name: "大阪",
+                country: "日本",
+            },
+            City {
+                name: "부산",
+                country: "대한민국",
+            },
+        ],
+        (
+            TableColumn::new("City", |city: &City| text(city.name)),
+            TableColumn::new("Country", |city: &City| text(city.country)),
+        ),
+    )
+}

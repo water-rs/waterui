@@ -10,9 +10,11 @@ mod controls;
 #[cfg(test)]
 mod coverage_tests;
 mod effects;
+mod graphics;
 mod presentation;
 mod primitives;
 mod structure;
+mod web;
 
 use waterui::app::{App, Windows};
 use waterui::prelude::*;

@@ -14,7 +14,7 @@ categories = ["gui"]
 workspace = true
 
 [dependencies]
-waterui = { workspace = true, features = ["assets", "link", "list", "navigation", "picker", "slider", "stepper", "toggle", "text-field", "secure-field", "effects", "highlight", "canvas", "gpu", "color-picker", "date-picker", "multi-date-picker", "calendar", "dialog", "snackbar", "menu", "form"] }
+waterui = { workspace = true, features = ["assets", "link", "list", "navigation", "picker", "slider", "stepper", "toggle", "text-field", "secure-field", "effects", "highlight", "canvas", "gpu", "color-picker", "date-picker", "multi-date-picker", "calendar", "dialog", "snackbar", "menu", "form", "avatar", "table", "webview"] }
 
 [dev-dependencies]
 object = { version = "0.40", default-features = false, features = ["read", "std"] }
