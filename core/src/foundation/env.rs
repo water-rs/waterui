@@ -36,10 +36,13 @@ use core::{
 
 use alloc::{collections::BTreeMap, rc::Rc, vec::Vec};
 
-/// An `Environment` stores a map of types to values.
+/// An `Environment` stores typed contextual values passed from parent views
+/// to child views.
 ///
-/// Each type can have at most one value in the environment. The environment
-/// is used to pass contextual information from parent views to child views.
+/// [`insert`](Self::insert) and [`with`](Self::with) replace any earlier
+/// entry of the same type, while [`extending`](Self::extending) layers a
+/// nearer scope whose prior entries remain visible through
+/// [`get_nth`](Self::get_nth).
 ///
 /// # Examples
 ///
@@ -73,7 +76,11 @@ enum EnvironmentState {
 
 #[derive(Debug, Clone)]
 enum EnvironmentEntry {
-    Present(Rc<dyn Any>),
+    /// Replaces every earlier entry for `key`, leaving only this value visible.
+    Replaced(Rc<dyn Any>),
+    /// Layers a nearer entry for `key` above earlier ones (`extending`).
+    Extended(Rc<dyn Any>),
+    /// Removes every earlier entry for `key`.
     Removed,
 }
 
@@ -132,9 +139,9 @@ impl Environment {
                 entry,
                 ..
             }) if *overlay_key == key => {
-                *entry = EnvironmentEntry::Present(value);
+                *entry = EnvironmentEntry::Replaced(value);
             }
-            _ => self.push_overlay(key, EnvironmentEntry::Present(value)),
+            _ => self.push_overlay(key, EnvironmentEntry::Replaced(value)),
         }
     }
 
@@ -148,7 +155,9 @@ impl Environment {
             } => {
                 if *overlay_key == key {
                     match entry {
-                        EnvironmentEntry::Present(value) => Some(value),
+                        EnvironmentEntry::Replaced(value) | EnvironmentEntry::Extended(value) => {
+                            Some(value)
+                        }
                         EnvironmentEntry::Removed => None,
                     }
                 } else {
@@ -197,16 +206,22 @@ impl Environment {
                 }
             }
             EnvironmentState::Overlay { parent, key, entry } => {
-                Self::collect_matches_in_state(parent.as_ref(), matches);
                 if *key != TypeId::of::<T>() {
+                    Self::collect_matches_in_state(parent.as_ref(), matches);
                     return;
                 }
                 match entry {
-                    EnvironmentEntry::Present(value) => matches
+                    EnvironmentEntry::Replaced(value) => matches
                         .push(value.downcast_ref::<T>().expect(
                         "an environment entry keyed by TypeId::of::<T>() holds a value of type T",
                     )),
-                    EnvironmentEntry::Removed => matches.clear(),
+                    EnvironmentEntry::Extended(value) => {
+                        Self::collect_matches_in_state(parent.as_ref(), matches);
+                        matches.push(value.downcast_ref::<T>().expect(
+                            "an environment entry keyed by TypeId::of::<T>() holds a value of type T",
+                        ));
+                    }
+                    EnvironmentEntry::Removed => {}
                 }
             }
         }
@@ -297,7 +312,7 @@ impl Environment {
             state: Rc::new(EnvironmentState::Overlay {
                 parent: self.state.clone(),
                 key: TypeId::of::<T>(),
-                entry: EnvironmentEntry::Present(Rc::new(value) as Rc<dyn Any>),
+                entry: EnvironmentEntry::Extended(Rc::new(value) as Rc<dyn Any>),
             }),
         }
     }
@@ -533,8 +548,11 @@ mod tests {
                 assert!(Rc::ptr_eq(parent, &parent_state));
                 assert_eq!(*key, TypeId::of::<u64>());
                 match entry {
-                    EnvironmentEntry::Present(value) => {
+                    EnvironmentEntry::Extended(value) => {
                         assert_eq!(value.downcast_ref::<u64>(), Some(&11_u64));
+                    }
+                    EnvironmentEntry::Replaced(_) => {
+                        panic!("extending must create an Extended overlay");
                     }
                     EnvironmentEntry::Removed => {
                         panic!("overlay entry unexpectedly removed");
@@ -619,5 +637,72 @@ mod tests {
 
         assert_eq!(env.get::<String>(), Some(&String::from("hello")));
         assert_eq!(env.get::<u32>(), Some(&42_u32));
+    }
+
+    #[test]
+    fn insert_replaces_regardless_of_clone_or_overlay_chain() {
+        use crate::extract::ExtractionState;
+
+        let mut unique = Environment::new().with(State(1_i32));
+        unique.insert(State(2_i32));
+
+        let mut shared = Environment::new().with(State(1_i32));
+        let preserved_clone = shared.clone();
+        shared.insert(State(2_i32));
+
+        let mut overlaid_other = Environment::new().with(State(1_i32)).extending(true);
+        overlaid_other.insert(State(2_i32));
+
+        let mut overlaid_same = Environment::new()
+            .extending(State(1_i32))
+            .extending(State(2_i32));
+        overlaid_same.insert(State(3_i32));
+
+        assert_eq!(preserved_clone.get_nth::<State<i32>>(0), Some(&State(1)));
+        for env in [&unique, &shared, &overlaid_other] {
+            assert_eq!(env.get_nth::<State<i32>>(0), Some(&State(2)));
+            assert_eq!(env.get_nth::<State<i32>>(1), None);
+            let mut extraction = ExtractionState::default();
+            assert_eq!(
+                State::<i32>::extract_from_action(env, &mut extraction).expect("first state"),
+                State(2)
+            );
+            assert!(State::<i32>::extract_from_action(env, &mut extraction).is_err());
+        }
+
+        assert_eq!(overlaid_same.get_nth::<State<i32>>(0), Some(&State(3)));
+        assert_eq!(overlaid_same.get_nth::<State<i32>>(1), None);
+
+        let extended_after_insert = shared.extending(State(4_i32));
+        assert_eq!(
+            extended_after_insert.get_nth::<State<i32>>(0),
+            Some(&State(4))
+        );
+        assert_eq!(
+            extended_after_insert.get_nth::<State<i32>>(1),
+            Some(&State(2))
+        );
+        assert_eq!(extended_after_insert.get_nth::<State<i32>>(2), None);
+    }
+
+    #[test]
+    fn layered_on_preserves_insert_replacement_and_extending_positions() {
+        let parent = Environment::new().extending(1_i32);
+
+        let unique_insert = Environment::new().with(2_i32);
+        let mut shared_insert = Environment::new();
+        let _keep = shared_insert.clone();
+        shared_insert.insert(2_i32);
+
+        for child in [&unique_insert, &shared_insert] {
+            let layered = child.layered_on(&parent);
+            assert_eq!(layered.get_nth::<i32>(0), Some(&2_i32));
+            assert_eq!(layered.get_nth::<i32>(1), None);
+        }
+
+        let layered_extended = Environment::new().extending(2_i32).layered_on(&parent);
+        assert_eq!(layered_extended.get_nth::<i32>(0), Some(&2_i32));
+        assert_eq!(layered_extended.get_nth::<i32>(1), Some(&1_i32));
+        assert_eq!(layered_extended.get_nth::<i32>(2), None);
     }
 }
