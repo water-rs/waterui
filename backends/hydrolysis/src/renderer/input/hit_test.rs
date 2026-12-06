@@ -2181,7 +2181,12 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
                     *left,
                 ))
         });
-        let focused = self.topmost_text_input_index_at_point(point);
+        let focused = self
+            .topmost_text_input_index_at_point(point)
+            .filter(|index| {
+                let target = &self.text_editing.text_input_targets[*index];
+                !self.occluded_by_gesture_region(point, target.order, &target.owners)
+            });
         let top_pointer_priority = pointer_indices.first().map(|index| {
             let target = &self.hit_test.pointer_targets[*index];
             SemanticCore::<E>::target_hit_priority(target.depth, target.order, *index)
@@ -2467,12 +2472,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
                 // (water-rs/waterui#1290).
                 continue;
             }
-            if self.hit_test.gesture_regions.iter().any(|region| {
-                region.order > target.order
-                    && region.bounds.contains(point)
-                    && !Self::gesture_region_encloses(region, &target)
-                    && !Self::gesture_claims_press(region, &target)
-            }) {
+            if self.occluded_by_gesture_region(point, target.order, &target.owners) {
                 // A gesture region painted above this target in a subtree it
                 // does not belong to owns the press: hit-testing stops at the
                 // topmost interactive target at the point, whichever engine
@@ -2687,19 +2687,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         })
     }
 
-    /// `region` encloses `press` when the view the gesture hangs on is an
-    /// ancestor (or the very node) of the view the press belongs to: the
-    /// region's owner — the last link of its chain — sits in the press's
-    /// chain. A wrapping `.on_tap` around a control is such a region, and
-    /// never shadows the control.
-    fn gesture_region_encloses(region: &GestureRegion, press: &PointerTarget<E>) -> bool {
-        region
-            .owners
-            .last()
-            .is_some_and(|owner| press.owners.contains(owner))
-    }
-
-    /// Handles a pointer release at `(x, y)`; returns whether anything consumed it.
+    /// Handles a pointer release at `(x`, `y)`; returns whether anything consumed it.
     pub fn handle_pointer_up(
         &mut self,
         x: f32,
@@ -5004,6 +4992,31 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     /// [`GestureEngine::swap_targets`] splices the filtered list in for the
     /// duration of the call. The clone shares each target's recognizer, so
     /// the armed set and the restored list are the same state machines.
+    /// Whether a disjoint gesture region painted above a target at `(order, owners)`
+    /// covers `point` and therefore owns the press instead of the target.
+    ///
+    /// Regions enclosing the target (a wrapping `.on_tap`) or nested inside it
+    /// (claimed via `gesture_claims_press`) are excluded so nested targets
+    /// settle the press under their own rules.
+    pub(crate) fn occluded_by_gesture_region(
+        &self,
+        point: kurbo::Point,
+        order: usize,
+        owners: &[RetainedIdentity],
+    ) -> bool {
+        self.hit_test.gesture_regions.iter().any(|region| {
+            region.order > order
+                && region.bounds.contains(point)
+                && !region
+                    .owners
+                    .last()
+                    .is_some_and(|owner| owners.contains(owner))
+                && !owners.last().is_some_and(|owner| {
+                    region.owners.last() != Some(owner) && region.owners.contains(owner)
+                })
+        })
+    }
+
     pub(crate) fn with_unoccluded_gesture_targets<R>(
         &mut self,
         point: kurbo::Point,
@@ -5016,19 +5029,34 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             .filter(|(bounds, _)| bounds.contains(point))
             .map(|(_, order)| *order)
             .max();
-        let covering_pointers: Vec<&PointerTarget<E>> = self
+        let covering_targets: Vec<(usize, &[RetainedIdentity])> = self
             .hit_test
             .pointer_targets
             .iter()
             .filter(|target| target.bounds.contains(point))
+            .map(|target| (target.order, target.owners.as_slice()))
+            .chain(
+                self.text_editing
+                    .text_input_targets
+                    .iter()
+                    .filter(|target| target.bounds.contains(point))
+                    .map(|target| (target.order, target.owners.as_slice())),
+            )
+            .chain(
+                self.hit_test
+                    .embedded_input_targets
+                    .iter()
+                    .filter(|target| target.local_position(point).is_some())
+                    .map(|target| (target.order, target.owners.as_slice())),
+            )
             .collect();
-        if cutoff.is_none() && covering_pointers.is_empty() {
+        if cutoff.is_none() && covering_targets.is_empty() {
             return f(&mut self.gesture_engine);
         }
-        let occluded_by_pointer = |target: &crate::gesture::GestureTarget| {
-            covering_pointers.iter().any(|pointer| {
-                pointer.order > target.order
-                    && !pointer.owners.last().is_some_and(|owner| {
+        let occluded_by_target = |target: &crate::gesture::GestureTarget| {
+            covering_targets.iter().any(|(order, owners)| {
+                *order > target.order
+                    && !owners.last().is_some_and(|owner| {
                         self.hit_test
                             .gesture_regions
                             .iter()
@@ -5042,7 +5070,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         let mut kept: Vec<crate::gesture::GestureTarget> = all
             .iter()
             .filter(|target| {
-                cutoff.is_none_or(|cutoff| target.order >= cutoff) && !occluded_by_pointer(target)
+                cutoff.is_none_or(|cutoff| target.order >= cutoff) && !occluded_by_target(target)
             })
             .cloned()
             .collect();

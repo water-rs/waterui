@@ -22,8 +22,12 @@ use waterui::component::text;
 use waterui::widget::condition::when;
 use waterui::{AnyView, ViewExt as _};
 use waterui_controls::button::button;
+use waterui_controls::text_field::field;
+use waterui_core::Str;
 use waterui_core::handler::AnyViewBuilder;
 use waterui_core::id::SelfId;
+use waterui_graphics::canvas::Canvas;
+use waterui_graphics::input::SurfaceInputEvent;
 use waterui_layout::scroll::scroll;
 use waterui_layout::stack::{vstack, zstack};
 
@@ -351,4 +355,209 @@ fn unbounded_overlay_clears_only_the_unbounded_window_minimum_axes() {
         .measure_content_minimum(&env)
         .expect("the window tree is mounted");
     assert_eq!(full_min, waterui_core::layout::Size::zero());
+}
+
+/// Clicking a `TextField` nested inside a container carrying `.on_tap` must
+/// focus the field without also firing the container's tap on release, while
+/// clicking the container's own padding outside the field still fires `.on_tap`.
+#[test]
+fn text_field_inside_on_tap_container_occludes_container_tap() {
+    let query = Binding::container(Str::new());
+    let container_taps = Rc::new(Cell::new(0u32));
+    let view_query = query;
+    let view_taps = container_taps.clone();
+    let mut runtime = runtime(AnyViewBuilder::<AnyView>::new(move || {
+        let query = view_query.clone();
+        let taps = view_taps.clone();
+        AnyView::new(
+            vstack((
+                field("Query", &query).width(300.0).height(44.0),
+                vstack((text("Chrome area"),)).size(300.0, 80.0),
+            ))
+            .size(340.0, 200.0)
+            .on_tap(move || taps.set(taps.get() + 1)),
+        )
+    }));
+    pump_until_settled(&mut runtime);
+
+    let field_bounds = runtime.renderer().text_editing.text_input_targets[0].bounds;
+    primary_click(
+        &mut runtime,
+        crate::num_cast::f64_as_f32(field_bounds.center().x),
+        crate::num_cast::f64_as_f32(field_bounds.center().y),
+    );
+    pump_until_settled(&mut runtime);
+    assert!(
+        runtime.focused_text_input_state().is_some(),
+        "clicking the field must focus it"
+    );
+    assert_eq!(
+        container_taps.get(),
+        0,
+        "clicking a child TextField must not fire the enclosing .on_tap"
+    );
+
+    // Clicking below the field, inside the container's own body, still fires `.on_tap`.
+    primary_click(
+        &mut runtime,
+        crate::num_cast::f64_as_f32(field_bounds.center().x),
+        crate::num_cast::f64_as_f32(field_bounds.y1 + 40.0),
+    );
+    pump_until_settled(&mut runtime);
+    assert_eq!(
+        container_taps.get(),
+        1,
+        "clicking the container outside its TextField must still fire .on_tap"
+    );
+}
+
+/// An overlay `TextField` or `Canvas` mounted above a `.on_tap` row in a
+/// `zstack` stops the press from reaching the tap handler beneath it.
+#[test]
+fn zstack_overlay_text_field_and_canvas_occlude_underlying_tap() {
+    let query = Binding::container(Str::new());
+    let row_taps = Rc::new(RefCell::new(0_u32));
+    let canvas_presses = Rc::new(Cell::new(0u32));
+    let view_query = query;
+    let view_taps = row_taps.clone();
+    let view_canvas_presses = canvas_presses.clone();
+    let mut runtime = runtime(AnyViewBuilder::<AnyView>::new(move || {
+        let query = view_query.clone();
+        let taps = view_taps.clone();
+        let canvas_presses = view_canvas_presses.clone();
+        AnyView::new(zstack((
+            list_with_tail(move || tap_tail_row(taps.clone())),
+            vstack((
+                field("Overlay field", &query).width(260.0).height(44.0),
+                Canvas::new(|_cx| {})
+                    .on_input(move |event| {
+                        if matches!(
+                            event,
+                            SurfaceInputEvent::PointerButton { pressed: true, .. }
+                        ) {
+                            canvas_presses.set(canvas_presses.get() + 1);
+                        }
+                    })
+                    .size(260.0, 80.0),
+            ))
+            .size(f32::INFINITY, f32::INFINITY),
+        )))
+    }));
+    pump_until_settled(&mut runtime);
+
+    let field_bounds = runtime.renderer().text_editing.text_input_targets[0].bounds;
+    primary_click(
+        &mut runtime,
+        crate::num_cast::f64_as_f32(field_bounds.center().x),
+        crate::num_cast::f64_as_f32(field_bounds.center().y),
+    );
+    pump_until_settled(&mut runtime);
+    assert!(runtime.focused_text_input_state().is_some());
+    assert_eq!(
+        *row_taps.borrow(),
+        0,
+        "an overlying TextField must occlude an underlying .on_tap row"
+    );
+
+    let embedded_target = &runtime.renderer().hit_test.embedded_input_targets[0];
+    let canvas_bounds = embedded_target.to_window_rect(embedded_target.local_bounds);
+    primary_click(
+        &mut runtime,
+        crate::num_cast::f64_as_f32(canvas_bounds.center().x),
+        crate::num_cast::f64_as_f32(canvas_bounds.center().y),
+    );
+    pump_until_settled(&mut runtime);
+    assert_eq!(canvas_presses.get(), 1);
+    assert_eq!(
+        *row_taps.borrow(),
+        0,
+        "an overlying embedded input surface must occlude an underlying .on_tap row"
+    );
+}
+
+/// A `.on_tap` scrim mounted above a `TextField` or embedded input surface in
+/// a `zstack` owns presses landing on it: the scrim fires, focus leaves the
+/// covered control, and the surface underneath receives no pointer press.
+#[test]
+fn when_layer_tap_scrim_occludes_underlying_text_field_and_canvas() {
+    let open = Binding::bool(false);
+    let query = Binding::container(Str::new());
+    let scrim_taps = Rc::new(Cell::new(0u32));
+    let canvas_presses = Rc::new(Cell::new(0u32));
+    let view_open = open.clone();
+    let view_query = query;
+    let view_scrim_taps = scrim_taps.clone();
+    let view_canvas_presses = canvas_presses.clone();
+    let mut runtime = runtime(AnyViewBuilder::<AnyView>::new(move || {
+        let open = view_open.clone();
+        let query = view_query.clone();
+        let scrim_taps = view_scrim_taps.clone();
+        let canvas_presses = view_canvas_presses.clone();
+        AnyView::new(zstack((
+            vstack((
+                field("Base field", &query).width(300.0).height(44.0),
+                Canvas::new(|_cx| {})
+                    .on_input(move |event| {
+                        if matches!(
+                            event,
+                            SurfaceInputEvent::PointerButton { pressed: true, .. }
+                        ) {
+                            canvas_presses.set(canvas_presses.get() + 1);
+                        }
+                    })
+                    .size(300.0, 120.0),
+            ))
+            .size(f32::INFINITY, f32::INFINITY),
+            when(open, move || {
+                let scrim_taps = scrim_taps.clone();
+                vstack((text("Scrim"),))
+                    .size(f32::INFINITY, f32::INFINITY)
+                    .on_tap(move || scrim_taps.set(scrim_taps.get() + 1))
+            }),
+        )))
+    }));
+    pump_until_settled(&mut runtime);
+
+    let field_bounds = runtime.renderer().text_editing.text_input_targets[0].bounds;
+    let embedded_target = &runtime.renderer().hit_test.embedded_input_targets[0];
+    let canvas_bounds = embedded_target.to_window_rect(embedded_target.local_bounds);
+
+    // Focus the underlying field first, then mount the scrim over both.
+    primary_click(
+        &mut runtime,
+        crate::num_cast::f64_as_f32(field_bounds.center().x),
+        crate::num_cast::f64_as_f32(field_bounds.center().y),
+    );
+    pump_until_settled(&mut runtime);
+    assert!(runtime.focused_text_input_state().is_some());
+
+    open.set(true);
+    pump_until_settled(&mut runtime);
+
+    // Clicking the scrim over the underlying TextField fires the scrim and drops field focus.
+    primary_click(
+        &mut runtime,
+        crate::num_cast::f64_as_f32(field_bounds.center().x),
+        crate::num_cast::f64_as_f32(field_bounds.center().y),
+    );
+    pump_until_settled(&mut runtime);
+    assert_eq!(scrim_taps.get(), 1);
+    assert!(
+        runtime.focused_text_input_state().is_none(),
+        "clicking an overlying scrim must not keep focus on the occluded TextField"
+    );
+
+    // Clicking the scrim over the underlying Canvas fires the scrim without pressing the Canvas.
+    primary_click(
+        &mut runtime,
+        crate::num_cast::f64_as_f32(canvas_bounds.center().x),
+        crate::num_cast::f64_as_f32(canvas_bounds.center().y),
+    );
+    pump_until_settled(&mut runtime);
+    assert_eq!(scrim_taps.get(), 2);
+    assert_eq!(
+        canvas_presses.get(),
+        0,
+        "clicking an overlying scrim must not deliver PointerButton to the occluded Canvas"
+    );
 }
