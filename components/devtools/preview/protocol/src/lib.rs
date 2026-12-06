@@ -6,6 +6,6 @@
 
 pub mod bench;
 pub mod hydrolysis;
-pub mod run;
 #[cfg(feature = "input-event")]
 mod input_event;
+pub mod run;
