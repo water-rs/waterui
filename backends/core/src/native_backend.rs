@@ -34,21 +34,38 @@ use waterui_meta::mark_reached;
 use crate::child::{Child, ChildView, NativeBackendFamily};
 use crate::hooked::{ErasedScope, Hooked, HookedFamily};
 
+/// Resolves a catalog entry's optional `=> renders | semantic` marker
+/// against its list section's default.
+macro_rules! catalog_renders {
+    ($default:ident) => {
+        catalog_renders!(@ $default)
+    };
+    ($default:ident, $class:ident) => {
+        catalog_renders!(@ $class)
+    };
+    (@ renders) => {
+        true
+    };
+    (@ semantic) => {
+        false
+    };
+}
+
 /// Declares [`NativeBackend`] and both routers from one list, so the trait
 /// and the routing never disagree.
 macro_rules! native_backend {
     (
         natives {
-            $( $(#[cfg($ncfg:meta)])* $(#[doc = $ndoc:literal])* $native:ident: $native_ty:ty, )*
+            $( $(#[cfg($ncfg:meta)])* $(#[doc = $ndoc:literal])* $native:ident: $native_ty:ty $(=> $nclass:ident)?, )*
         }
         parents {
-            $( $(#[cfg($pcfg:meta)])* $(#[doc = $pdoc:literal])* $parent:ident<$child:ident>: $parent_ty:ty, )*
+            $( $(#[cfg($pcfg:meta)])* $(#[doc = $pdoc:literal])* $parent:ident<$child:ident>: $parent_ty:ty $(=> $pclass:ident)?, )*
         }
         metadata {
-            $( $(#[cfg($mcfg:meta)])* $(#[doc = $mdoc:literal])* $meta:ident: $meta_ty:ty, )*
+            $( $(#[cfg($mcfg:meta)])* $(#[doc = $mdoc:literal])* $meta:ident: $meta_ty:ty $(=> $mclass:ident)?, )*
         }
         parent_metadata {
-            $( $(#[cfg($pmcfg:meta)])* $(#[doc = $pmdoc:literal])* $pmeta:ident<$pmchild:ident>: $pmeta_ty:ty, )*
+            $( $(#[cfg($pmcfg:meta)])* $(#[doc = $pmdoc:literal])* $pmeta:ident<$pmchild:ident>: $pmeta_ty:ty $(=> $pmclass:ident)?, )*
         }
     ) => {
         /// A backend's realization of every native component and every
@@ -646,6 +663,73 @@ macro_rules! native_backend {
                 self.reached.borrow_mut().push(metadata.type_name());
             }
         }
+        /// The component catalog: one module per entry of the realization
+        /// list, each holding that entry's [`ComponentKey`](waterui_meta::catalog::ComponentKey).
+        ///
+        /// A key exists whether or not the application enabled the feature
+        /// behind its entry; [`ComponentKey::enabled`](waterui_meta::catalog::ComponentKey::enabled)
+        /// says which. Natives and parents render unless marked `semantic`;
+        /// metadata changes no pixels unless marked `renders`.
+        pub mod catalog {
+            pub use waterui_meta::catalog::{ComponentKey, ComponentKind};
+
+            $(
+                $(#[doc = $ndoc])*
+                pub mod $native {
+                    /// This entry's catalog key.
+                    pub const KEY: super::ComponentKey = super::ComponentKey::new(
+                        stringify!($native),
+                        super::ComponentKind::Native,
+                        catalog_renders!(renders $(, $nclass)?),
+                        true $(&& cfg!($ncfg))*,
+                    );
+                }
+            )*
+            $(
+                $(#[doc = $pdoc])*
+                pub mod $parent {
+                    /// This entry's catalog key.
+                    pub const KEY: super::ComponentKey = super::ComponentKey::new(
+                        stringify!($parent),
+                        super::ComponentKind::Parent,
+                        catalog_renders!(renders $(, $pclass)?),
+                        true $(&& cfg!($pcfg))*,
+                    );
+                }
+            )*
+            $(
+                $(#[doc = $mdoc])*
+                pub mod $meta {
+                    /// This entry's catalog key.
+                    pub const KEY: super::ComponentKey = super::ComponentKey::new(
+                        stringify!($meta),
+                        super::ComponentKind::Metadata,
+                        catalog_renders!(semantic $(, $mclass)?),
+                        true $(&& cfg!($mcfg))*,
+                    );
+                }
+            )*
+            $(
+                $(#[doc = $pmdoc])*
+                pub mod $pmeta {
+                    /// This entry's catalog key.
+                    pub const KEY: super::ComponentKey = super::ComponentKey::new(
+                        stringify!($pmeta),
+                        super::ComponentKind::ParentMetadata,
+                        catalog_renders!(semantic $(, $pmclass)?),
+                        true $(&& cfg!($pmcfg))*,
+                    );
+                }
+            )*
+
+            /// Every catalog entry, in realization-list order.
+            pub const ALL: &[ComponentKey] = &[
+                $( $native::KEY, )*
+                $( $parent::KEY, )*
+                $( $meta::KEY, )*
+                $( $pmeta::KEY, )*
+            ];
+        }
     };
 }
 
@@ -822,7 +906,7 @@ impl<B: NativeBackend> DynBackend for RealizeDyn<'_, B> {
 native_backend! {
     natives {
         /// The empty view.
-        empty: (),
+        empty: () => semantic,
         /// A run of styled text.
         text: waterui_text::TextConfig,
         #[cfg(waterui_feature = "highlight")]
@@ -929,7 +1013,7 @@ native_backend! {
         /// A container with a fixed child list and a layout.
         fixed_container<C>: waterui_layout::container::FixedContainer<alloc::vec::Vec<C>>,
         /// A view whose content a handler replaces.
-        dynamic<C>: waterui_core::Dynamic<C>,
+        dynamic<C>: waterui_core::Dynamic<C> => semantic,
         /// A container whose children are produced lazily.
         lazy_container<C>: waterui_layout::container::LazyContainer<C>,
         #[cfg(waterui_feature = "effects")]
@@ -1009,29 +1093,29 @@ native_backend! {
         /// A structural transition.
         transition: waterui_structural_transition::TransitionSpec,
         /// Opacity.
-        opacity: waterui_shape::filter::Opacity,
+        opacity: waterui_shape::filter::Opacity => renders,
         /// A scale transform.
-        scale: waterui_shape::style::Scale,
+        scale: waterui_shape::style::Scale => renders,
         /// A rotation transform.
-        rotation: waterui_shape::style::Rotation,
+        rotation: waterui_shape::style::Rotation => renders,
         /// An offset.
-        offset: waterui_shape::style::Offset,
+        offset: waterui_shape::style::Offset => renders,
         /// A shadow.
-        shadow: waterui_shape::style::Shadow,
+        shadow: waterui_shape::style::Shadow => renders,
         /// A border.
-        border: waterui_shape::border::Border,
+        border: waterui_shape::border::Border => renders,
         /// A clip shape.
-        clip_shape: waterui_shape::ClipShape,
+        clip_shape: waterui_shape::ClipShape => renders,
         /// A material background.
-        material_background: waterui_shape::background::MaterialBackground,
+        material_background: waterui_shape::background::MaterialBackground => renders,
         /// A glass background.
-        glass_background: waterui_shape::background::GlassBackground,
+        glass_background: waterui_shape::background::GlassBackground => renders,
         /// A group sharing one backdrop capture.
-        material_group: waterui_shape::background::MaterialGroup,
+        material_group: waterui_shape::background::MaterialGroup => renders,
         /// A floating surface.
-        floating: waterui_shape::floating::Floating,
+        floating: waterui_shape::floating::Floating => renders,
         /// Safe-area edges the content ignores.
-        ignore_safe_area: waterui_layout::safe_area::IgnoreSafeArea,
+        ignore_safe_area: waterui_layout::safe_area::IgnoreSafeArea => renders,
         /// A cursor.
         cursor: waterui_interaction::cursor::Cursor,
         /// A tooltip.
@@ -1047,10 +1131,10 @@ native_backend! {
         /// Secure content.
         secure: waterui_controls::secure::Secure,
         /// Dynamic range.
-        dynamic_range: waterui_controls::secure::DynamicRangeMetadata,
+        dynamic_range: waterui_controls::secure::DynamicRangeMetadata => renders,
         #[cfg(waterui_feature = "dialog")]
         /// A dialog.
-        dialog: waterui_controls::dialog::Dialog,
+        dialog: waterui_controls::dialog::Dialog => renders,
         #[cfg(waterui_feature = "navigation")]
         /// A navigation link hint.
         navigation_link_hint: waterui_navigation::NavigationLinkHint,
@@ -1063,17 +1147,17 @@ native_backend! {
     }
     parent_metadata {
         /// An alpha mask view.
-        mask<S>: waterui_shape::Mask<S>,
+        mask<S>: waterui_shape::Mask<S> => renders,
         /// An anchored overlay.
-        anchored_overlay<S>: waterui_controls::anchored_overlay::AnchoredOverlay<S>,
+        anchored_overlay<S>: waterui_controls::anchored_overlay::AnchoredOverlay<S> => renders,
         /// A window-modal sheet.
-        sheet<S>: waterui_controls::sheet::Sheet<S>,
+        sheet<S>: waterui_controls::sheet::Sheet<S> => renders,
         #[cfg(waterui_feature = "menu")]
         /// A resolved context menu.
         resolved_context_menu<S>: waterui_controls::context_menu::ResolvedContextMenu<S>,
         #[cfg(waterui_feature = "snackbar")]
         /// A snackbar host overlay.
-        snackbar_host<S>: waterui_controls::snackbar::SnackbarHostConfig<S>,
+        snackbar_host<S>: waterui_controls::snackbar::SnackbarHostConfig<S> => renders,
     }
 }
 
@@ -2744,5 +2828,36 @@ mod tests {
             reached(hooked),
             ["sheet", "divider", "typed child", "divider"]
         );
+    }
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::catalog::{self, ComponentKind};
+
+    #[test]
+    fn catalog_lists_every_realization_entry_once() {
+        let mut names: alloc::vec::Vec<&str> = catalog::ALL
+            .iter()
+            .map(waterui_meta::catalog::ComponentKey::name)
+            .collect();
+        let total = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), total, "catalog names are unique");
+        assert_eq!(catalog::button::KEY.kind(), ComponentKind::Parent);
+        assert_eq!(catalog::text::KEY.kind(), ComponentKind::Native);
+    }
+
+    #[test]
+    fn catalog_classifies_rendering_entries() {
+        assert!(catalog::button::KEY.renders());
+        assert!(catalog::text::KEY.renders());
+        assert!(!catalog::empty::KEY.renders());
+        assert!(!catalog::dynamic::KEY.renders());
+        assert!(catalog::opacity::KEY.renders());
+        assert!(catalog::sheet::KEY.renders());
+        assert!(!catalog::accessibility_hint::KEY.renders());
+        assert!(!catalog::lifecycle_hook::KEY.renders());
     }
 }

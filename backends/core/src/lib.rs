@@ -150,7 +150,7 @@ pub use dynamic::DynamicNode;
 #[doc(hidden)]
 pub use hooked::SlotView;
 pub use hooked::{Hooked, HookedFamily};
-pub use native_backend::{NativeBackend, Realize, report_unprovided};
+pub use native_backend::{NativeBackend, Realize, catalog, report_unprovided};
 #[cfg(target_vendor = "apple")]
 pub use sf_symbol::{SfSymbol, SfSymbolProbe};
 pub use waterui_core::backend::{HookSlot, HookableParent, ParentHookScope, offer_hookable_parent};

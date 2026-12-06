@@ -314,6 +314,8 @@ pub use waterui_assets_macros::include_web;
 #[cfg(feature = "assets")]
 pub use waterui_assets_macros::{asset, assets, include_bundle};
 pub use waterui_backend_core::ResourceContext;
+/// The component catalog: one key per entry of the backend realization list.
+pub use waterui_backend_core::catalog;
 pub use waterui_url::Url;
 
 #[doc(inline)]
