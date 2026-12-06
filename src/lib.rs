@@ -462,10 +462,43 @@ pub use tracing as log;
 /// Both the export and the `.wmeta` record exist only under
 /// `cfg(debug_assertions)` so a release build carries zero preview symbols,
 /// metadata records, or view code.
+/// Records the component catalog of the framework this crate builds against,
+/// so `water preview --all` can report coverage of the crate's
+/// `#[preview(component = …)]` cases. Invoke it once, at the crate root of a
+/// crate that declares catalog cases; like previews, the record exists only
+/// in debug builds.
+#[macro_export]
+macro_rules! catalog_cases {
+    () => {
+        #[cfg(debug_assertions)]
+        const _: () = {
+            const __WATERUI_CATALOG_PAYLOAD_LEN: usize =
+                $crate::__meta::catalog::catalog_payload_len($crate::catalog::ALL);
+            const __WATERUI_CATALOG_PAYLOAD: [u8; __WATERUI_CATALOG_PAYLOAD_LEN] =
+                $crate::__meta::catalog::catalog_payload::<__WATERUI_CATALOG_PAYLOAD_LEN>(
+                    $crate::catalog::ALL,
+                );
+            const __WATERUI_CATALOG_RECORD_NAME: &[u8] =
+                $crate::__meta::catalog::CATALOG_META_NAME.as_bytes();
+            const __WATERUI_CATALOG_ENTRY_LEN: usize =
+                __WATERUI_CATALOG_RECORD_NAME.len() + __WATERUI_CATALOG_PAYLOAD_LEN + 2;
+
+            $crate::__meta::dir_static! {
+                #[allow(non_upper_case_globals)]
+                static waterui_meta_catalog_record: [u8; __WATERUI_CATALOG_ENTRY_LEN] =
+                    $crate::__meta::dir_entry::<__WATERUI_CATALOG_ENTRY_LEN>(
+                        __WATERUI_CATALOG_RECORD_NAME,
+                        &__WATERUI_CATALOG_PAYLOAD,
+                    );
+            }
+        };
+    };
+}
+
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __export_preview {
-    ($fn_name:expr, $file:expr, $line:expr, $frame_size:expr, $body:block) => {
+    ($fn_name:expr, $file:expr, $line:expr, $frame_size:expr, $component:expr, $variant:expr, $body:block) => {
         #[cfg(debug_assertions)]
         const _: () = {
             const __WATERUI_PREVIEW_SYMBOL: &str =
@@ -478,23 +511,20 @@ macro_rules! __export_preview {
             )
             .as_bytes();
             const __WATERUI_PREVIEW_FRAME_SIZE: ::core::option::Option<(f32, f32)> = $frame_size;
-            const __WATERUI_PREVIEW_PAYLOAD_LEN: usize = $crate::__meta::preview_payload_len(
-                __WATERUI_PREVIEW_SYMBOL,
-                $fn_name,
-                ::core::module_path!(),
-                $file,
-                $line,
-                __WATERUI_PREVIEW_FRAME_SIZE,
-            );
-            const __WATERUI_PREVIEW_PAYLOAD: [u8; __WATERUI_PREVIEW_PAYLOAD_LEN] =
-                $crate::__meta::preview_payload::<__WATERUI_PREVIEW_PAYLOAD_LEN>(
+            const __WATERUI_PREVIEW_FIELDS: $crate::__meta::PreviewFields<'static> =
+                $crate::__meta::PreviewFields::new(
                     __WATERUI_PREVIEW_SYMBOL,
                     $fn_name,
                     ::core::module_path!(),
                     $file,
                     $line,
-                    __WATERUI_PREVIEW_FRAME_SIZE,
-                );
+                )
+                .frame_size(__WATERUI_PREVIEW_FRAME_SIZE)
+                .catalog($component, $variant);
+            const __WATERUI_PREVIEW_PAYLOAD_LEN: usize =
+                $crate::__meta::preview_payload_len(__WATERUI_PREVIEW_FIELDS);
+            const __WATERUI_PREVIEW_PAYLOAD: [u8; __WATERUI_PREVIEW_PAYLOAD_LEN] =
+                $crate::__meta::preview_payload::<__WATERUI_PREVIEW_PAYLOAD_LEN>(__WATERUI_PREVIEW_FIELDS);
             const __WATERUI_PREVIEW_ENTRY_LEN: usize =
                 __WATERUI_PREVIEW_RECORD_NAME.len() + __WATERUI_PREVIEW_PAYLOAD_LEN + 2;
 

@@ -126,16 +126,11 @@ pub fn resolve_preview_record<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use waterui_meta::PreviewFields;
 
     fn sample_record(module_path: &str, name: &str, file: &str, line: u32) -> PreviewMeta {
-        PreviewMeta::new(
-            format!("{PREVIEW_EXPORT_PREFIX}{module_path}::{name}"),
-            name.to_string(),
-            module_path.to_string(),
-            file.to_string(),
-            line,
-            None,
-        )
+        let symbol = format!("{PREVIEW_EXPORT_PREFIX}{module_path}::{name}");
+        PreviewMeta::from(PreviewFields::new(&symbol, name, module_path, file, line))
     }
 
     #[test]

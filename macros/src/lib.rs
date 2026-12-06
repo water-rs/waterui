@@ -649,6 +649,15 @@ pub fn preview(args: TokenStream, input: TokenStream) -> TokenStream {
         quote! { ::core::option::Option::None }
     };
 
+    let component_expr = parsed
+        .component
+        .as_ref()
+        .map_or_else(|| quote! { "" }, |path| quote! { #path::KEY.name() });
+    let variant_expr = parsed
+        .variant
+        .as_ref()
+        .map_or_else(|| quote! { "" }, |lit| quote! { #lit });
+
     let expanded = quote! {
         #(#fn_attrs)*
         // The preview export and `.wmeta` record are gated on `debug_assertions`;
@@ -657,7 +666,7 @@ pub fn preview(args: TokenStream, input: TokenStream) -> TokenStream {
         #[cfg_attr(not(debug_assertions), allow(dead_code))]
         #fn_vis #fn_sig #fn_block
 
-        #waterui::__export_preview!(#fn_name_str, #file_expr, #line_expr, #frame_size_expr, {
+        #waterui::__export_preview!(#fn_name_str, #file_expr, #line_expr, #frame_size_expr, #component_expr, #variant_expr, {
             let view = #call_expr;
             #waterui::__private::box_preview_view(view)
         });
@@ -669,6 +678,53 @@ pub fn preview(args: TokenStream, input: TokenStream) -> TokenStream {
 struct ParsedPreviewArgs {
     defaults: HashMap<String, Expr>,
     frame_size: Option<(f32, f32)>,
+    component: Option<syn::ExprPath>,
+    variant: Option<syn::LitStr>,
+}
+
+fn set_preview_arg_once<T>(
+    slot: &mut Option<T>,
+    arg: &PreviewArg,
+    parse: fn(&Expr) -> syn::Result<T>,
+) -> syn::Result<()> {
+    if slot.replace(parse(&arg.value)?).is_some() {
+        return Err(syn::Error::new_spanned(
+            &arg.name,
+            format!("duplicate `#[preview]` argument `{}`", arg.name),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_preview_component(expr: &Expr) -> syn::Result<syn::ExprPath> {
+    match expr {
+        Expr::Path(path) => Ok(path.clone()),
+        _ => Err(syn::Error::new_spanned(
+            expr,
+            "`#[preview]` `component` must be a path to a `waterui::catalog` entry",
+        )),
+    }
+}
+
+fn parse_preview_variant(expr: &Expr) -> syn::Result<syn::LitStr> {
+    let Expr::Lit(syn::ExprLit {
+        lit: syn::Lit::Str(lit),
+        ..
+    }) = expr
+    else {
+        return Err(syn::Error::new_spanned(
+            expr,
+            "`#[preview]` `variant` must be a string literal",
+        ));
+    };
+    let value = lit.value();
+    if value.is_empty() || value.contains(['\n', '\0']) {
+        return Err(syn::Error::new_spanned(
+            lit,
+            "`#[preview]` `variant` must be non-empty and single-line",
+        ));
+    }
+    Ok(lit.clone())
 }
 
 fn parse_preview_dimension(name: &syn::Ident, expr: &Expr) -> syn::Result<f32> {
@@ -707,6 +763,8 @@ fn parse_preview_args(
     let mut defaults = HashMap::<String, Expr>::with_capacity(args.len());
     let mut width: Option<(syn::Ident, f32)> = None;
     let mut height: Option<(syn::Ident, f32)> = None;
+    let mut component: Option<syn::ExprPath> = None;
+    let mut variant: Option<syn::LitStr> = None;
 
     for arg in args {
         let name = arg.name.to_string();
@@ -744,11 +802,13 @@ fn parse_preview_args(
                     parse_preview_dimension(&arg.name, &arg.value)?,
                 ));
             }
+            "component" => set_preview_arg_once(&mut component, arg, parse_preview_component)?,
+            "variant" => set_preview_arg_once(&mut variant, arg, parse_preview_variant)?,
             _ => {
                 return Err(syn::Error::new_spanned(
                     &arg.name,
                     format!(
-                        "unknown `#[preview]` argument `{name}` (expected `width`, `height`, or a function parameter name)"
+                        "unknown `#[preview]` argument `{name}` (expected `width`, `height`, `component`, `variant`, or a function parameter name)"
                     ),
                 ));
             }
@@ -777,9 +837,18 @@ fn parse_preview_args(
         }
     }
 
+    if variant.is_some() && component.is_none() {
+        return Err(syn::Error::new_spanned(
+            variant.as_ref(),
+            "`#[preview]` `variant` requires `component`",
+        ));
+    }
+
     Ok(ParsedPreviewArgs {
         defaults,
         frame_size,
+        component,
+        variant,
     })
 }
 
