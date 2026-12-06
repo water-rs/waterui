@@ -24,7 +24,7 @@ use crate::backend::{Backend, ChildSlot, MapSlots};
 use crate::components::metadata::Retain;
 use crate::{AnyView, Environment, Metadata, Native, NativeView, View};
 use alloc::rc::Rc;
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use core::marker::PhantomData;
 use nami::watcher::Context;
 use nami::{Signal, watcher::Metadata as WatcherMetadata};
@@ -315,17 +315,13 @@ where
     Slot: View + 'static,
 {
     let (handle, dynamic) = Dynamic::new();
-    let f = Rc::new(f);
-
-    handle.set(into_slot(f(value.snapshot())));
-
-    let guard = value.watch({
-        let f = Rc::clone(&f);
-        // A write the builder makes right now lands here re-entrantly;
-        // keep the latest value and let the dispatch in flight drain it
-        // once the builder and the receiver return. The change's metadata
-        // (`NoAnimation`, an explicit animation) travels with its value to
-        // the receiver, so the structural site can honor it.
+    // A write the builder makes — during the initial build or a later
+    // notification — lands here re-entrantly; keep the latest value and let
+    // the dispatch in flight drain it once the builder and the receiver
+    // return. The change's metadata (`NoAnimation`, an explicit animation)
+    // travels with its value to the receiver, so the structural site can
+    // honor it.
+    let deliver = Rc::new({
         let updates = LatestDispatch::new();
         move |context: Context<T>| {
             updates.deliver(context, |next| {
@@ -334,6 +330,22 @@ where
             });
         }
     });
+
+    // Ignore synchronous registration-time emissions inside `watch`, which
+    // echo the snapshot we are about to deliver once.
+    let armed = Rc::new(Cell::new(false));
+    let guard = value.watch({
+        let deliver = Rc::clone(&deliver);
+        let armed = Rc::clone(&armed);
+        move |context: Context<T>| {
+            if armed.get() {
+                deliver(context);
+            }
+        }
+    });
+    armed.set(true);
+
+    deliver(Context::from(value.snapshot()));
 
     Metadata::new(dynamic, Retain::new((guard, value)))
 }
@@ -360,7 +372,6 @@ where
 #[cfg(test)]
 mod tests {
     use alloc::vec::Vec;
-    use core::cell::Cell;
 
     use nami::Binding;
 
@@ -487,6 +498,101 @@ mod tests {
 
         assert_eq!(&*delivered.borrow(), &[1, 2, 3]);
         assert_eq!(source.snapshot(), 3);
+    }
+
+    /// A `Dynamic::watch` builder that writes the watched signal during the
+    /// initial build drains that write before mounting instead of keeping the
+    /// stale initial view.
+    #[test]
+    fn watch_drains_a_nested_write_during_the_initial_build() {
+        use nami::SignalExt as _;
+
+        #[derive(Clone, Copy)]
+        struct InitialWriteMarker;
+
+        let source = Binding::i32(1);
+        let delivered = Rc::new(RefCell::new(Vec::new()));
+        let env = Environment::new();
+        let view = Dynamic::watch(source.clone().with(InitialWriteMarker), {
+            let source = source.clone();
+            move |value| {
+                if value == 1 {
+                    source.set(2);
+                }
+                Metadata::new(
+                    (),
+                    Probe(usize::try_from(value).expect("watch values are non-negative")),
+                )
+            }
+        });
+
+        let Metadata {
+            content: dynamic,
+            value: _retained,
+        } = watch_dynamic_from_body::<Metadata<Probe, ()>>(view, &env);
+        dynamic.connect({
+            let delivered = Rc::clone(&delivered);
+            move |context| {
+                let has_marker = context.metadata().try_get::<InitialWriteMarker>().is_some();
+                let probe = crate::backend::peel_metadata::<Probe>(context.into_value(), &env)
+                    .expect("each delivered view carries Probe metadata");
+                delivered.borrow_mut().push((probe.value.0, has_marker));
+            }
+        });
+
+        assert_eq!(&*delivered.borrow(), &[(2, true)]);
+        assert_eq!(source.snapshot(), 2);
+    }
+
+    /// A signal that emits synchronously during `watch` registration must not
+    /// cause the initial builder to run twice.
+    #[test]
+    fn watch_ignores_synchronous_registration_echo() {
+        #[derive(Clone)]
+        struct EchoOnWatch(i32);
+
+        impl Signal for EchoOnWatch {
+            type Output = i32;
+            type Guard = ();
+
+            fn snapshot(&self) -> Self::Output {
+                self.0
+            }
+
+            fn watch(&self, watcher: impl Fn(Context<Self::Output>) + 'static) -> Self::Guard {
+                watcher(Context::from(self.0));
+            }
+        }
+
+        let build_count = Rc::new(Cell::new(0));
+        let env = Environment::new();
+        let view = Dynamic::watch(EchoOnWatch(7), {
+            let build_count = Rc::clone(&build_count);
+            move |value| {
+                build_count.set(build_count.get() + 1);
+                Metadata::new(
+                    (),
+                    Probe(usize::try_from(value).expect("watch values are non-negative")),
+                )
+            }
+        });
+
+        let Metadata {
+            content: dynamic,
+            value: _retained,
+        } = watch_dynamic_from_body::<Metadata<Probe, ()>>(view, &env);
+        let delivered = Rc::new(Cell::new(None));
+        dynamic.connect({
+            let delivered = Rc::clone(&delivered);
+            move |context| {
+                let probe = crate::backend::peel_metadata::<Probe>(context.into_value(), &env)
+                    .expect("delivered view carries Probe metadata");
+                delivered.set(Some(probe.value.0));
+            }
+        });
+
+        assert_eq!(build_count.get(), 1);
+        assert_eq!(delivered.get(), Some(7));
     }
 
     /// Change metadata attached to a watched signal must reach the receiver,
