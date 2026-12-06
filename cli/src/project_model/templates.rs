@@ -3870,21 +3870,28 @@ mod tests {
         let mut tables = super::FeatureTables::new();
         tables.insert(
             "waterui".to_string(),
-            ["gpu", "image", "video"]
+            ["camera", "gpu", "image", "video"]
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
         );
         tables.insert(
             "waterui-apple".to_string(),
-            ["map", "video", "webview"]
+            ["camera", "map", "video", "webview"]
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
         );
 
-        // `video` reaches both the facade and the Apple backend; `image` reaches
-        // the facade alone.
+        // `camera` and `video` reach both the facade and the Apple backend;
+        // `image` reaches the facade alone.
+        assert_eq!(
+            super::feature_forwards("camera", &tables),
+            vec![
+                "waterui/camera".to_string(),
+                "waterui-apple/camera".to_string()
+            ]
+        );
         assert_eq!(
             super::feature_forwards("video", &tables),
             vec![
@@ -9179,6 +9186,7 @@ fn find_workspace_manifest(
 /// its own resolution). Declaring each selectable feature in the manifest
 /// keeps every one of them inside the locked graph.
 const FORWARDED_FEATURES: &[&str] = &[
+    "camera",
     "chromium",
     "erased-dispatch",
     "gpu",
@@ -9194,14 +9202,14 @@ const FORWARDED_FEATURES: &[&str] = &[
 /// Additional `dep/feature` forwards a selectable feature emits beyond the
 /// `waterui` facade: (feature name, destination dependency, the feature it
 /// turns on there). `map` also turns on `waterui-apple/map` so the native
-/// `MKMapView` leaf compiles only when the app's graph opted in; the `video`
-/// and `webview` capabilities forward the same way, so the `AVKit` and
-/// `WebKit` leaves — and the framework links they carry through `cocoa-ui` —
-/// compile only for apps whose graph holds `waterui-video` /
-/// `waterui-webview`. The CEF runtime listens under its own feature names —
-/// `webview-cef` turns on `waterui-browser-cef/webview`. The Hydrolysis
-/// launcher's painter features (`gpu`, `cpu`, `hwui`) forward to
-/// `hydrolysis` the same way.
+/// `MKMapView` leaf compiles only when the app's graph opted in; the `video`,
+/// `camera`, and `webview` capabilities forward the same way, so the `AVKit`,
+/// camera, and `WebKit` leaves — and the framework links they carry through
+/// `cocoa-ui` — compile only for apps whose graph holds `waterui-video` /
+/// `waterui-media/camera` / `waterui-webview`. The CEF runtime listens under
+/// its own feature names — `webview-cef` turns on
+/// `waterui-browser-cef/webview`. The Hydrolysis launcher's painter features
+/// (`gpu`, `cpu`, `hwui`) forward to `hydrolysis` the same way.
 const BACKEND_FEATURE_FORWARDS: &[(&str, &str, &str)] = &[
     ("gpu", "hydrolysis", "gpu"),
     ("cpu", "hydrolysis", "cpu"),
@@ -9209,6 +9217,7 @@ const BACKEND_FEATURE_FORWARDS: &[(&str, &str, &str)] = &[
     ("inspector", "hydrolysis", "inspector"),
     ("inspector-signals", "hydrolysis", "inspector-signals"),
     ("inspector", "waterui-apple", "inspector"),
+    ("camera", "waterui-apple", "camera"),
     ("map", "waterui-apple", "map"),
     ("video", "waterui-apple", "video"),
     ("webview", "waterui-apple", "webview"),
@@ -9218,11 +9227,18 @@ const BACKEND_FEATURE_FORWARDS: &[(&str, &str, &str)] = &[
 ];
 
 /// The selectable features that also reach the `waterui` facade crate — the
-/// gpu/image/video/webview capability surface the native Apple entry
+/// gpu/image/video/camera/webview capability surface the native Apple entry
 /// compiles; the Hydrolysis launcher's `gpu` and `cpu` painter features
 /// reach the facade through the same entry.
-const APPLE_RUNTIME_FEATURE_FORWARDS: &[&str] =
-    &["erased-dispatch", "gpu", "cpu", "image", "video", "webview"];
+const APPLE_RUNTIME_FEATURE_FORWARDS: &[&str] = &[
+    "erased-dispatch",
+    "gpu",
+    "cpu",
+    "image",
+    "camera",
+    "video",
+    "webview",
+];
 
 /// The declaration `name` carries in `manifest`, wherever it lives:
 /// `[dependencies]` or a `[target.*.dependencies]` table. A generated
