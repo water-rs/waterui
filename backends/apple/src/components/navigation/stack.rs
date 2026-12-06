@@ -885,7 +885,9 @@ mod platform {
         };
         let binding = search.text().clone();
         controller.set_search_change_handler(move |text| {
-            binding.set(Str::from(text));
+            if binding.snapshot().as_str() != text {
+                binding.set(Str::from(text));
+            }
         });
         if let Some(on_submit) = search.on_submit().cloned() {
             let env = env.clone();

@@ -463,9 +463,10 @@ impl NavContentController {
         let item: Retained<objc2_ui_kit::UINavigationItem> =
             unsafe { msg_send![self, navigationItem] };
         if let Some(controller) = item.searchController() {
-            controller
-                .searchBar()
-                .setText(Some(&NSString::from_str(text)));
+            let bar = controller.searchBar();
+            if bar.text().is_none_or(|current| current.to_string() != text) {
+                bar.setText(Some(&NSString::from_str(text)));
+            }
         }
     }
 

@@ -141,7 +141,9 @@ impl SearchBar {
 
     /// Sets the bar's text without firing `on_change`.
     pub fn set_text(&self, text: &str) {
-        self.setText(Some(&NSString::from_str(text)));
+        if self.text() != text {
+            self.setText(Some(&NSString::from_str(text)));
+        }
     }
 
     /// Runs `handler` with the bar's text after each edit.
