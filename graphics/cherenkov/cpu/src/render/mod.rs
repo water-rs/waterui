@@ -1201,9 +1201,9 @@ impl RasterRenderer {
                 lowering.damage_rows = std::mem::take(&mut surf.damage.command_rows);
                 lowering.damage_rows.clear();
             }
+            lowering.harvestable_layers = std::mem::take(&mut surf.harvestable_layers);
             let result = lowering.run(id, sf.tree, &mut caches, &self.images, &self.text_layouts);
-            surf.harvestable_layers
-                .extend(lowering.harvestable_layers.drain());
+            surf.harvestable_layers = std::mem::take(&mut lowering.harvestable_layers);
             if local.is_none() {
                 surf.damage.layers = std::mem::take(&mut lowering.damage_layers);
                 surf.damage.command_rows = std::mem::take(&mut lowering.damage_rows);

@@ -1057,13 +1057,12 @@ pub struct Lowering<'a, 'b> {
     /// capture scope item (`PushFilter`, `PushContentEffect`, `Capture`).
     pub has_scopes: bool,
     /// Layers whose lowered content cached at least one harvestable `Draw` or
-    /// `LongPolyline` item.
+    /// `LongPolyline` item. Borrowed from the surface's retained set so steady
+    /// frames allocate nothing.
     pub harvestable_layers: FxHashSet<LayerId>,
     /// The layer currently lowering ops, cleared once recorded in
     /// [`Self::harvestable_layers`].
     unrecorded_harvestable_layer: Option<LayerId>,
-    /// Reusable scratch buffer for `glyph_run` hits, avoiding per-run `Vec` allocs.
-    ready_glyphs: Vec<PlacedGlyph>,
     /// The layer this lowering starts at: the tree root for a surface, or
     /// a projective layer rendering its local image, with the transform
     /// that replaces its placement (layer space to texels).
@@ -1102,6 +1101,9 @@ pub(super) struct AnchorScratch {
     links: Vec<(LayerId, u64)>,
     /// The layers that show nothing, and which of them the walk skips.
     hidden: HiddenLayers,
+    /// Reusable scratch buffer for `glyph_run` hits so capacity persists across
+    /// frames with zero per-frame allocations or reallocations.
+    ready_glyphs: Vec<PlacedGlyph>,
 }
 
 impl AnchorScratch {
@@ -1111,6 +1113,7 @@ impl AnchorScratch {
         self.members.clear();
         self.links.clear();
         self.hidden.clear();
+        self.ready_glyphs.clear();
     }
 
     pub(super) fn heap_bytes(&self) -> u64 {
@@ -1118,7 +1121,8 @@ impl AnchorScratch {
             + self.pos.capacity()
                 * size_of::<(LayerId, (Option<LayerId>, usize, Option<LayerId>))>()
             + self.members.capacity() * size_of::<(u64, Option<LayerId>, usize)>()
-            + self.links.capacity() * size_of::<(LayerId, u64)>()) as u64
+            + self.links.capacity() * size_of::<(LayerId, u64)>()
+            + self.ready_glyphs.capacity() * size_of::<PlacedGlyph>()) as u64
             + self.hidden.heap_bytes()
     }
 }
@@ -3737,7 +3741,6 @@ impl<'a, 'b> Lowering<'a, 'b> {
             has_scopes: false,
             harvestable_layers: FxHashSet::default(),
             unrecorded_harvestable_layer: None,
-            ready_glyphs: Vec::new(),
             local: None,
             projected: FxHashMap::default(),
             level,
@@ -5136,7 +5139,8 @@ impl<'a, 'b> Lowering<'a, 'b> {
         }
         let layer_transform = self.transform;
         let mut jobs: Vec<usize> = Vec::new();
-        let mut deferred_strokes: Vec<usize> = Vec::new();
+        let mut first_deferred: Option<usize> = None;
+        let mut extra_deferred: Vec<usize> = Vec::new();
         let mut work = 0usize;
         let no_geom_clip = !matches!(self.clip.as_deref(), Some(ClipMask::Geometry { .. }));
         for (i, (op, cache)) in ops.iter().zip(emissions).enumerate() {
@@ -5198,8 +5202,13 @@ impl<'a, 'b> Lowering<'a, 'b> {
                             {
                                 // Defer scanning long path elements until at least 2 total
                                 // precompile candidates exist (avoids scanning chart's single
-                                // 2000-vertex polyline when no other op needs precompiling).
-                                deferred_strokes.push(i);
+                                // 2000-vertex polyline when no other op needs precompiling,
+                                // and avoids heap allocation when at most 1 stroke is deferred).
+                                if first_deferred.is_none() {
+                                    first_deferred = Some(i);
+                                } else {
+                                    extra_deferred.push(i);
+                                }
                                 continue;
                             }
                             _ => {}
@@ -5229,8 +5238,9 @@ impl<'a, 'b> Lowering<'a, 'b> {
             jobs.push(i);
             work += weight;
         }
-        if !deferred_strokes.is_empty() && jobs.len() + deferred_strokes.len() >= 2 {
-            for i in deferred_strokes {
+        let deferred_count = usize::from(first_deferred.is_some()) + extra_deferred.len();
+        if deferred_count != 0 && jobs.len() + deferred_count >= 2 {
+            for i in first_deferred.into_iter().chain(extra_deferred) {
                 let Op::Stroke {
                     shape: ShapeData::Path { elements, .. },
                     ..
@@ -6459,7 +6469,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
         let base_key = crate::render::glyph::glyph_key(run, 0, (0.0, 0.0), self.transform);
         let coords = run.coords.clone();
         let (surf_w, surf_h) = (self.width as i64, self.height as i64);
-        let mut ready = std::mem::take(&mut self.ready_glyphs);
+        let mut ready = std::mem::take(&mut self.anchor_scratch.ready_glyphs);
         ready.clear();
         let mut bounds = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
         let flush_ready = |items: &mut Vec<Item>,
@@ -6503,7 +6513,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
         for glyph in run.glyphs.iter() {
             if glyph.transform.is_some() {
                 ready.clear();
-                self.ready_glyphs = ready;
+                self.anchor_scratch.ready_glyphs = ready;
                 return Err(RenderError::Unsupported("glyph-transform"));
             }
             let o = self.transform * Point::new(f64::from(glyph.x), f64::from(glyph.y));
@@ -6555,7 +6565,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
             });
         }
         flush_ready(self.items, &mut ready, &mut bounds, &paint, &self.clip);
-        self.ready_glyphs = ready;
+        self.anchor_scratch.ready_glyphs = ready;
         Ok(())
     }
 }
