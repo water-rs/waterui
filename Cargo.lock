@@ -3817,6 +3817,7 @@ version = "0.1.0"
 dependencies = [
  "hydrolysis-m3",
  "waterui",
+ "waterui-catalog",
  "waterui-icons-material-icon",
  "waterui-testing",
 ]
@@ -12588,6 +12589,15 @@ dependencies = [
  "nami",
  "thiserror 2.0.21",
  "waterui-core",
+]
+
+[[package]]
+name = "waterui-catalog"
+version = "0.5.1"
+dependencies = [
+ "object 0.40.0",
+ "waterui",
+ "waterui-meta",
 ]
 
 [[package]]
