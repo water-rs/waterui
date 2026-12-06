@@ -1,20 +1,21 @@
-//! Standard `#[preview]` cases for the WaterUI component catalog.
+//! Standard `#[preview]` cases for the `WaterUI` component catalog.
 //!
 //! Every rendering entry of `waterui::catalog` has cases here, tagged with
 //! `#[preview(component = …, variant = …)]`. Backends and Hydrolysis style
 //! packages render this crate with `water preview --all`, so their galleries
 //! and coverage compare case by case.
 
-mod containers;
-mod controls;
+pub mod containers;
+pub mod controls;
 #[cfg(test)]
 mod coverage_tests;
-mod effects;
-mod graphics;
-mod presentation;
-mod primitives;
-mod structure;
-mod web;
+pub mod effects;
+pub mod graphics;
+pub mod media;
+pub mod presentation;
+pub mod primitives;
+pub mod structure;
+pub mod web;
 
 use waterui::app::{App, Windows};
 use waterui::prelude::*;

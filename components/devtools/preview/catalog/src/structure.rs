@@ -6,8 +6,9 @@ use waterui::prelude::*;
 use waterui::preview;
 use waterui::reactive::binding;
 
+/// The `secure_field` case `filled`.
 #[preview(component = waterui::catalog::secure_field, variant = "filled")]
-fn secure_field_filled() -> impl View {
+pub fn secure_field_filled() -> impl View {
     SecureField::new(
         "Password",
         &binding(Secure::new(String::from("correct horse"))),
@@ -15,13 +16,15 @@ fn secure_field_filled() -> impl View {
     .padding()
 }
 
+/// The `menu` case `items`.
 #[preview(component = waterui::catalog::menu, variant = "items")]
-fn menu_items() -> impl View {
+pub fn menu_items() -> impl View {
     Menu::new("Options", ("Copy".action(|| {}), "Paste".action(|| {}))).padding()
 }
 
+/// The `pager` case `pages`.
 #[preview(component = waterui::catalog::pager, variant = "pages")]
-fn pager_pages() -> impl View {
+pub fn pager_pages() -> impl View {
     Pager::new(
         &binding(1_i32),
         (
@@ -32,8 +35,9 @@ fn pager_pages() -> impl View {
     )
 }
 
+/// The `resizable_split` case `horizontal`.
 #[preview(component = waterui::catalog::resizable_split, variant = "horizontal")]
-fn resizable_split_horizontal() -> impl View {
+pub fn resizable_split_horizontal() -> impl View {
     ResizableSplit::horizontal(
         &binding(0.35_f32),
         (
@@ -50,8 +54,9 @@ struct Fruit {
     name: &'static str,
 }
 
+/// The `list` case `rows`.
 #[preview(component = waterui::catalog::list, variant = "rows")]
-fn list_rows() -> impl View {
+pub fn list_rows() -> impl View {
     List::for_each(
         BindingList::from(vec![
             Fruit {
@@ -71,13 +76,15 @@ fn list_rows() -> impl View {
     )
 }
 
+/// The `navigation_stack` case `root`.
 #[preview(component = waterui::catalog::navigation_stack, variant = "root")]
-fn navigation_stack_root() -> impl View {
+pub fn navigation_stack_root() -> impl View {
     NavigationStack::new(NavigationView::new("Settings", text("General")))
 }
 
+/// The `tabs` case `three`.
 #[preview(component = waterui::catalog::tabs, variant = "three")]
-fn tabs_three() -> impl View {
+pub fn tabs_three() -> impl View {
     Tabs::new(
         &binding(0_i32),
         (
@@ -88,29 +95,33 @@ fn tabs_three() -> impl View {
     )
 }
 
+/// The `glass_background` case `regular`.
 #[preview(component = waterui::catalog::glass_background, variant = "regular")]
-fn glass_background_regular() -> impl View {
+pub fn glass_background_regular() -> impl View {
     text("Glass")
         .padding()
         .background(Glass::regular())
         .padding()
 }
 
+/// The `sheet` case `presented`.
 #[preview(component = waterui::catalog::sheet, variant = "presented")]
-fn sheet_presented() -> impl View {
+pub fn sheet_presented() -> impl View {
     text("Behind the sheet").sheet(Sheet::new(&binding(true), || text("Sheet content")))
 }
 
+/// The `anchored_overlay` case `popover`.
 #[preview(component = waterui::catalog::anchored_overlay, variant = "popover")]
-fn anchored_overlay_popover() -> impl View {
+pub fn anchored_overlay_popover() -> impl View {
     button("Options")
         .action(|| {})
         .anchored_overlay(AnchoredOverlay::new(&binding(true), || text("Popover")))
         .padding()
 }
 
+/// The `fixed_container` case `stacks`.
 #[preview(component = waterui::catalog::fixed_container, variant = "stacks")]
-fn fixed_container_stacks() -> impl View {
+pub fn fixed_container_stacks() -> impl View {
     vstack((
         hstack((text("Leading"), text("Center"), text("Trailing"))),
         zstack((Color::srgb(37, 99, 235).size(80.0, 40.0), text("On top"))),
@@ -118,21 +129,24 @@ fn fixed_container_stacks() -> impl View {
     .padding()
 }
 
+/// The `list_row` case `label-value`.
 #[preview(component = waterui::catalog::list_row, variant = "label-value")]
-fn list_row_label_value() -> impl View {
+pub fn list_row_label_value() -> impl View {
     List::content((
         waterui::component::list::row("Storage", "128 GB"),
         waterui::component::list::row("容量", "64 GB"),
     ))
 }
 
+/// The `navigation_view` case `titled`.
 #[preview(component = waterui::catalog::navigation_view, variant = "titled")]
-fn navigation_view_titled() -> impl View {
+pub fn navigation_view_titled() -> impl View {
     NavigationView::new("Settings", text("General"))
 }
 
+/// The `material_group` case `grouped`.
 #[preview(component = waterui::catalog::material_group, variant = "grouped")]
-fn material_group_grouped() -> impl View {
+pub fn material_group_grouped() -> impl View {
     hstack((
         text("One").padding().background(Material::Regular),
         text("Two").padding().background(Material::Regular),
@@ -141,16 +155,18 @@ fn material_group_grouped() -> impl View {
     .padding()
 }
 
+/// The `dynamic_range` case `standard`.
 #[preview(component = waterui::catalog::dynamic_range, variant = "standard")]
-fn dynamic_range_standard() -> impl View {
+pub fn dynamic_range_standard() -> impl View {
     Color::srgb(255, 255, 255)
         .size(80.0, 40.0)
         .dynamic_range(DynamicRange::Standard)
         .padding()
 }
 
+/// The `lazy_container` case `for-each`.
 #[preview(component = waterui::catalog::lazy_container, variant = "for-each")]
-fn lazy_container_for_each() -> impl View {
+pub fn lazy_container_for_each() -> impl View {
     scroll(waterui::layout::LazyContainer::new(
         waterui::layout::stack::VStackLayout::default(),
         ForEach::new(
@@ -173,13 +189,15 @@ fn lazy_container_for_each() -> impl View {
     ))
 }
 
+/// The `filtered` case `blur`.
 #[preview(component = waterui::catalog::filtered, variant = "blur")]
-fn filtered_blur() -> impl View {
+pub fn filtered_blur() -> impl View {
     text("Blurred").title().blur(3.0).padding()
 }
 
+/// The `navigation_split` case `sidebar-detail`.
 #[preview(component = waterui::catalog::navigation_split, variant = "sidebar-detail")]
-fn navigation_split_sidebar_detail() -> impl View {
+pub fn navigation_split_sidebar_detail() -> impl View {
     NavigationSplitView::new(
         &binding(Some(1_i32)),
         || text("Sidebar"),

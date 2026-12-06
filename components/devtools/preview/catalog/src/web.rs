@@ -8,8 +8,9 @@ use waterui::webview::assets::{AssetRequest, AssetResponse};
 /// The page the web view case shows.
 const WELCOME: &str = include_str!("welcome.html");
 
+/// The `web_view` case `bundled-page`.
 #[preview(component = waterui::catalog::web_view, variant = "bundled-page")]
-fn web_view_bundled_page() -> impl View {
+pub fn web_view_bundled_page() -> impl View {
     WebView::open_assets(
         |request: &AssetRequest| match request.path().as_str() {
             "/index.html" => AssetResponse::ok("text/html; charset=utf-8", WELCOME.into()),

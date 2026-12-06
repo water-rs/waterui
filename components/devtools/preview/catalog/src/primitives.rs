@@ -3,8 +3,9 @@
 use waterui::prelude::*;
 use waterui::preview;
 
+/// The `text` case `multilingual`.
 #[preview(component = waterui::catalog::text, variant = "multilingual")]
-fn text_multilingual() -> impl View {
+pub fn text_multilingual() -> impl View {
     vstack((
         text("The quick brown fox jumps over the lazy dog"),
         text("敏捷的棕色狐狸跳过了懒狗"),
@@ -14,8 +15,9 @@ fn text_multilingual() -> impl View {
     .padding()
 }
 
+/// The `text` case `styles`.
 #[preview(component = waterui::catalog::text, variant = "styles")]
-fn text_styles() -> impl View {
+pub fn text_styles() -> impl View {
     vstack((
         text("Large title").title(),
         text("Headline").headline(),
@@ -25,8 +27,9 @@ fn text_styles() -> impl View {
     .padding()
 }
 
+/// The `color` case `swatches`.
 #[preview(component = waterui::catalog::color, variant = "swatches")]
-fn color_swatches() -> impl View {
+pub fn color_swatches() -> impl View {
     hstack((
         Color::srgb(220, 38, 38).size(48.0, 48.0),
         Color::srgb(22, 163, 74).size(48.0, 48.0),
@@ -35,18 +38,21 @@ fn color_swatches() -> impl View {
     .padding()
 }
 
+/// The `spacer` case `between`.
 #[preview(component = waterui::catalog::spacer, variant = "between")]
-fn spacer_between() -> impl View {
+pub fn spacer_between() -> impl View {
     hstack((text("Leading"), spacer(), text("Trailing"))).padding()
 }
 
+/// The `divider` case `horizontal`.
 #[preview(component = waterui::catalog::divider, variant = "horizontal")]
-fn divider_horizontal() -> impl View {
+pub fn divider_horizontal() -> impl View {
     vstack((text("Above"), Divider, text("Below"))).padding()
 }
 
+/// The `shape` case `basic`.
 #[preview(component = waterui::catalog::shape, variant = "basic")]
-fn shape_basic() -> impl View {
+pub fn shape_basic() -> impl View {
     hstack((
         Circle.fill(Color::srgb(37, 99, 235)).size(48.0, 48.0),
         RoundedRectangle::new(12.0)

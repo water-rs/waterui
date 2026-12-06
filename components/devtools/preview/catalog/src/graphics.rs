@@ -11,8 +11,9 @@ use waterui::prelude::*;
 use waterui::preview;
 use waterui::widget::Code;
 
+/// The `code` case `rust`.
 #[preview(component = waterui::catalog::code, variant = "rust")]
-fn code_rust() -> impl View {
+pub fn code_rust() -> impl View {
     Code::new(
         "rust",
         "fn greet(name: &str) -> String {\n    format!(\"こんにちは, {name}\")\n}",
@@ -20,8 +21,9 @@ fn code_rust() -> impl View {
     .padding()
 }
 
+/// The `canvas` case `shapes`.
 #[preview(component = waterui::catalog::canvas, variant = "shapes")]
-fn canvas_shapes() -> impl View {
+pub fn canvas_shapes() -> impl View {
     Canvas::new(|cx| {
         cx.fill(
             Circle::new(waterui::layout::Point::new(40.0, 40.0), 28.0),
@@ -37,8 +39,9 @@ fn canvas_shapes() -> impl View {
     .padding()
 }
 
+/// The `shader_paint` case `bands`.
 #[preview(component = waterui::catalog::shader_paint, variant = "bands")]
-fn shader_paint_bands() -> impl View {
+pub fn shader_paint_bands() -> impl View {
     waterui::graphics::shader!("bands.wgsl").size(240.0, 120.0)
 }
 
@@ -76,8 +79,9 @@ impl GpuContent for Clear {
     }
 }
 
+/// The `gpu` case `clear`.
 #[preview(component = waterui::catalog::gpu, variant = "clear")]
-fn gpu_clear() -> impl View {
+pub fn gpu_clear() -> impl View {
     GpuView::new(Clear).size(160.0, 80.0).padding()
 }
 
@@ -138,7 +142,8 @@ impl ExternalFrameSource for Ramp {
     }
 }
 
+/// The `external_frame` case `ramp`.
 #[preview(component = waterui::catalog::external_frame, variant = "ramp")]
-fn external_frame_ramp() -> impl View {
+pub fn external_frame_ramp() -> impl View {
     ExternalFrameView::new(Ramp).size(256.0, 64.0).padding()
 }

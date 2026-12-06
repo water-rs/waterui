@@ -4,8 +4,9 @@ use waterui::prelude::*;
 use waterui::preview;
 use waterui::reactive::binding;
 
+/// The `label` case `title`.
 #[preview(component = waterui::catalog::label, variant = "title")]
-fn label_title() -> impl View {
+pub fn label_title() -> impl View {
     vstack((
         label("Inbox"),
         label("收件箱"),
@@ -15,13 +16,11 @@ fn label_title() -> impl View {
     .padding()
 }
 
+/// The `gradient` case `linear`.
 #[preview(component = waterui::catalog::gradient, variant = "linear")]
-fn gradient_linear() -> impl View {
+pub fn gradient_linear() -> impl View {
     Gradient::linear(
-        [
-            Color::srgb(37, 99, 235).into(),
-            Color::srgb(236, 72, 153).into(),
-        ],
+        [Color::srgb(37, 99, 235), Color::srgb(236, 72, 153)],
         UnitPoint::LEADING,
         UnitPoint::TRAILING,
     )
@@ -29,41 +28,68 @@ fn gradient_linear() -> impl View {
     .padding()
 }
 
+/// The `stroked_shape` case `outline`.
 #[preview(component = waterui::catalog::stroked_shape, variant = "outline")]
-fn stroked_shape_outline() -> impl View {
+pub fn stroked_shape_outline() -> impl View {
     Circle
         .stroke(Color::srgb(37, 99, 235), 3.0)
         .size(64.0, 64.0)
         .padding()
 }
 
+/// The `badge` case `count`.
 #[preview(component = waterui::catalog::badge, variant = "count")]
-fn badge_count() -> impl View {
+pub fn badge_count() -> impl View {
     hstack((text("Inbox").badge(3_u32), text("通知").badge(12_u32))).padding()
 }
 
+/// The `card` case `content`.
 #[preview(component = waterui::catalog::card, variant = "content")]
-fn card_content() -> impl View {
+pub fn card_content() -> impl View {
     vstack((card("Weekly report"), card("週報"))).padding()
 }
 
+/// The `disclosure` case `collapsed`.
 #[preview(component = waterui::catalog::disclosure, variant = "collapsed")]
-fn disclosure_collapsed() -> impl View {
+pub fn disclosure_collapsed() -> impl View {
     disclosure("Advanced settings", || text("Hidden content")).padding()
 }
 
-#[preview(component = waterui::catalog::picker, variant = "menu")]
-fn picker_menu() -> impl View {
-    let sizes = vec![
+fn sizes() -> Vec<PickerItem<&'static str>> {
+    vec![
         PickerItem::new("S", text("Small")),
         PickerItem::new("M", text("Medium")),
         PickerItem::new("L", text("Large")),
-    ];
-    picker("Size", sizes, &binding("M")).padding()
+    ]
 }
 
+/// The `picker` case `menu`.
+#[preview(component = waterui::catalog::picker, variant = "menu")]
+pub fn picker_menu() -> impl View {
+    picker("Size", sizes(), &binding("M")).menu().padding()
+}
+
+/// The `picker` case `segmented`.
+#[preview(component = waterui::catalog::picker, variant = "segmented")]
+pub fn picker_segmented() -> impl View {
+    picker("Size", sizes(), &binding("M")).segmented().padding()
+}
+
+/// The `picker` case `radio`.
+#[preview(component = waterui::catalog::picker, variant = "radio")]
+pub fn picker_radio() -> impl View {
+    picker("Size", sizes(), &binding("M")).radio().padding()
+}
+
+/// The `picker` case `wheel`.
+#[preview(component = waterui::catalog::picker, variant = "wheel")]
+pub fn picker_wheel() -> impl View {
+    picker("Size", sizes(), &binding("M")).wheel().padding()
+}
+
+/// The `scroll` case `vertical`.
 #[preview(component = waterui::catalog::scroll, variant = "vertical")]
-fn scroll_vertical() -> impl View {
+pub fn scroll_vertical() -> impl View {
     scroll(vstack(
         (1..=30)
             .map(|row| text(format!("Row {row}")))
@@ -71,31 +97,32 @@ fn scroll_vertical() -> impl View {
     ))
 }
 
+/// The `material_background` case `regular`.
 #[preview(component = waterui::catalog::material_background, variant = "regular")]
-fn material_background_regular() -> impl View {
+pub fn material_background_regular() -> impl View {
     text("Material")
         .padding()
         .background(Material::Regular)
         .padding()
 }
 
+/// The `floating` case `surface`.
 #[preview(component = waterui::catalog::floating, variant = "surface")]
-fn floating_surface() -> impl View {
+pub fn floating_surface() -> impl View {
     text("Floating").padding().floating().padding()
 }
 
+/// The `ignore_safe_area` case `all`.
 #[preview(component = waterui::catalog::ignore_safe_area, variant = "all")]
-fn ignore_safe_area_all() -> impl View {
+pub fn ignore_safe_area_all() -> impl View {
     Color::srgb(37, 99, 235).ignore_safe_area(EdgeSet::ALL)
 }
 
+/// The `mask` case `text`.
 #[preview(component = waterui::catalog::mask, variant = "text")]
-fn mask_text() -> impl View {
+pub fn mask_text() -> impl View {
     Gradient::linear(
-        [
-            Color::srgb(37, 99, 235).into(),
-            Color::srgb(236, 72, 153).into(),
-        ],
+        [Color::srgb(37, 99, 235), Color::srgb(236, 72, 153)],
         UnitPoint::LEADING,
         UnitPoint::TRAILING,
     )
@@ -104,8 +131,9 @@ fn mask_text() -> impl View {
     .padding()
 }
 
+/// The `avatar` case `initials`.
 #[preview(component = waterui::catalog::avatar, variant = "initials")]
-fn avatar_initials() -> impl View {
+pub fn avatar_initials() -> impl View {
     hstack((
         avatar("Grace Hopper"),
         avatar("王小明"),
@@ -122,8 +150,9 @@ struct City {
     country: &'static str,
 }
 
+/// The `table` case `columns`.
 #[preview(component = waterui::catalog::table, variant = "columns")]
-fn table_columns() -> impl View {
+pub fn table_columns() -> impl View {
     Table::new(
         vec![
             City {

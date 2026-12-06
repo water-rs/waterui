@@ -1,4 +1,4 @@
-//! Every rendering catalog entry the crate's features enable has a case.
+//! The crate enables every rendering catalog entry and has a case for each.
 
 use std::collections::BTreeSet;
 
@@ -8,7 +8,7 @@ use waterui_meta::{DIR_SECTION, PREVIEW_META_PREFIX, PreviewMeta, dir_records};
 
 #[cfg(debug_assertions)]
 #[test]
-fn every_enabled_rendering_entry_has_a_case() {
+fn every_rendering_entry_is_enabled_and_has_a_case() {
     let exe = std::env::current_exe().expect("current_exe resolves");
     let bytes = std::fs::read(exe).expect("read the test binary");
     let file = object::File::parse(&*bytes).expect("parse the test binary");
@@ -33,10 +33,19 @@ fn every_enabled_rendering_entry_has_a_case() {
         }
     }
     assert_eq!(catalog.len(), 1, "one catalog record");
+    let disabled: Vec<&str> = catalog[0]
+        .iter()
+        .filter(|entry| entry.renders() && !entry.enabled())
+        .map(waterui_meta::catalog::CatalogEntry::name)
+        .collect();
+    assert!(
+        disabled.is_empty(),
+        "rendering entries whose facade feature the crate does not enable: {disabled:?}"
+    );
     let missing: Vec<&str> = catalog[0]
         .iter()
-        .filter(|entry| entry.renders() && entry.enabled() && !covered.contains(entry.name()))
-        .map(|entry| entry.name())
+        .filter(|entry| entry.renders() && !covered.contains(entry.name()))
+        .map(waterui_meta::catalog::CatalogEntry::name)
         .collect();
     assert!(
         missing.is_empty(),

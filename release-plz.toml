@@ -251,6 +251,11 @@ version_group = "waterui"
 git_tag_name = "preview-protocol-v{{ version }}"
 
 [[package]]
+name = "waterui-catalog"
+version_group = "waterui"
+git_tag_name = "catalog-v{{ version }}"
+
+[[package]]
 name = "waterui-mcp-protocol"
 version_group = "waterui"
 git_tag_name = "mcp-protocol-v{{ version }}"
