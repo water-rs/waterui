@@ -128,6 +128,14 @@ pub fn trials() -> Vec<Trial> {
             flags_changed_emits_modifier_press_and_release_without_throwing
         ),
         case!(
+            "appkit::input_view",
+            reset_preserves_cg_event_text_insertion_before_and_after_marked_text
+        ),
+        case!(
+            "appkit::input_view",
+            stream_text_input_client_delivers_key_before_text_and_cjk_compositions
+        ),
+        case!(
             "appkit::metal_presenter",
             an_armed_presenter_constructs_pauses_and_invalidates_cleanly
         ),
@@ -1400,6 +1408,293 @@ fn flags_changed_emits_modifier_press_and_release_without_throwing() {
         _ => None,
     });
     assert_eq!(keys, []);
+}
+
+/// Calling `TextInputNotifier::reset()` (as focus transitions do) must keep
+/// `NSTextInputContext::handleEvent:` inserting text for real `CGEvent`-backed
+/// keyboard events, both when the context had no marked text and after
+/// discarding an active CJK marked-text session (#5662).
+fn reset_preserves_cg_event_text_insertion_before_and_after_marked_text() {
+    use cocoa_ui::objc2_app_kit::NSResponder;
+    use objc2_core_graphics::CGEvent;
+
+    let mtm = marker();
+    let (view, client) = view_over("");
+    let window = Window::new(mtm, Rect::new(0.0, 0.0, 200.0, 200.0), WindowStyle::empty());
+    let content: &NSView = &view;
+    window.native().setContentView(Some(content));
+    let responder: &NSResponder = &view;
+    assert!(window.native().makeFirstResponder(Some(responder)));
+    // Headless tests do not order the window key, so activate the responder's
+    // input context explicitly the way AppKit does when a window becomes key.
+    let input_ctx = view
+        .inputContext()
+        .expect("InputView exposes an NSTextInputContext");
+    input_ctx.activate();
+
+    let cg_key_down = |key_code: u16| {
+        use std::ptr::NonNull;
+
+        use cocoa_ui::objc2_core_foundation::CFRetained;
+        use objc2_core_graphics::CGEventSource;
+
+        unsafe extern "C-unwind" {
+            fn CGEventCreateKeyboardEvent(
+                source: Option<&CGEventSource>,
+                virtual_key: u16,
+                key_down: bool,
+            ) -> Option<NonNull<CGEvent>>;
+        }
+
+        // SAFETY: `CGEventCreateKeyboardEvent` returns a newly created +1
+        // retained `CGEventRef` (or null), which `CFRetained::from_raw` owns.
+        let cg = unsafe {
+            CGEventCreateKeyboardEvent(None, key_code, true).map(|raw| CFRetained::from_raw(raw))
+        }
+        .expect("CoreGraphics builds a keyboard event");
+        NSEvent::eventWithCGEvent(&cg).expect("AppKit wraps the keyboard event")
+    };
+
+    let notifier = view.text_input_notifier();
+    // Resetting when unmarked must not break subsequent CGEvent-backed typing.
+    notifier.reset();
+    view.keyDown(&cg_key_down(0x00));
+    assert_eq!(
+        client.document(),
+        "a",
+        "CGEvent-backed keyDown after unmarked reset must still reach insertText:"
+    );
+
+    // Discarding an active marked-text session across Chinese, Japanese, and
+    // Korean preedits must leave the input context active for subsequent typing.
+    for (preedit, expected_after_reset) in [
+        ("你好", "a你好a"),
+        ("日本語", "a你好a日本語a"),
+        ("한글", "a你好a日本語a한글a"),
+    ] {
+        let mark = NSString::from_str(preedit);
+        let len = preedit.encode_utf16().count();
+        // SAFETY: `NSString` is a valid `NSTextInputClient` text argument.
+        unsafe {
+            view.setMarkedText_selectedRange_replacementRange(
+                &mark,
+                NSRange::new(len, 0),
+                NSRange::new(NOT_FOUND, 0),
+            );
+        }
+        assert!(view.hasMarkedText());
+        notifier.reset();
+        assert!(!view.hasMarkedText());
+        view.keyDown(&cg_key_down(0x00));
+        assert_eq!(
+            client.document(),
+            expected_after_reset,
+            "CGEvent-backed keyDown after discarding marked text '{preedit}' must still reach insertText:"
+        );
+    }
+    input_ctx.deactivate();
+    window.close();
+}
+
+/// `StreamTextInputClient` delivers `Key(pressed: true)` immediately before
+/// `TextInput` (followed by `Key(pressed: false)` on `keyUp:`), lets unmarked
+/// hardware `Enter`/`Backspace` reach the surface as real `Key` events with
+/// modifiers intact, and routes CJK compositions without leaking orphan
+/// `keyUp:` events (#5662).
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers printable keys, unmarked editing keys, and CJK compositions on one mounted InputView"
+)]
+fn stream_text_input_client_delivers_key_before_text_and_cjk_compositions() {
+    use cocoa_ui::input::{Code, Key, Modifiers, NamedKey};
+    use cocoa_ui::objc2_app_kit::NSResponder;
+    use cocoa_ui::text_input::StreamTextInputClient;
+
+    let mtm = marker();
+    let view = InputView::new(mtm);
+    let window = Window::new(mtm, Rect::new(0.0, 0.0, 200.0, 200.0), WindowStyle::empty());
+    let content: &NSView = &view;
+    window.native().setContentView(Some(content));
+    let responder: &NSResponder = &view;
+    assert!(window.native().makeFirstResponder(Some(responder)));
+
+    let events = Rc::new(RefCell::new(Vec::<SurfaceEvent>::new()));
+    let deliver: Rc<dyn Fn(SurfaceEvent)> = {
+        let events = Rc::clone(&events);
+        Rc::new(move |event| events.borrow_mut().push(event))
+    };
+    view.set_event_handler({
+        let deliver = Rc::clone(&deliver);
+        move |event| deliver(event)
+    });
+    let client = Rc::new(StreamTextInputClient::new(
+        deliver,
+        || Some(Rect::new(10.0, 20.0, 2.0, 16.0)),
+        &view,
+    ));
+    view.set_text_input_client(client);
+    // Drain initial focus event.
+    events.borrow_mut().clear();
+
+    let key_event = |kind, flags, characters: &str, code| {
+        NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            kind,
+            NSPoint::ZERO,
+            flags,
+            0.0,
+            window.native().windowNumber(),
+            None,
+            &NSString::from_str(characters),
+            &NSString::from_str(characters),
+            false,
+            code,
+        )
+        .expect("a key event constructs")
+    };
+
+    // Unmarked printable key: `Key(pressed: true)` -> `TextInput` -> `Key(pressed: false)`.
+    view.keyDown(&key_event(
+        NSEventType::KeyDown,
+        NSEventModifierFlags::empty(),
+        "a",
+        0x00,
+    ));
+    view.keyUp(&key_event(
+        NSEventType::KeyUp,
+        NSEventModifierFlags::empty(),
+        "a",
+        0x00,
+    ));
+    assert_eq!(
+        events.take(),
+        vec![
+            SurfaceEvent::Key {
+                pressed: true,
+                key: Key::Character("a".to_owned()),
+                code: Code::KeyA,
+                modifiers: Modifiers::empty(),
+                repeat: false,
+            },
+            SurfaceEvent::TextInput("a".to_owned()),
+            SurfaceEvent::Key {
+                pressed: false,
+                key: Key::Character("a".to_owned()),
+                code: Code::KeyA,
+                modifiers: Modifiers::empty(),
+                repeat: false,
+            },
+        ]
+    );
+
+    // Unmarked hardware Return & Backspace stay hardware `Key` events with modifiers intact.
+    view.keyDown(&key_event(
+        NSEventType::KeyDown,
+        NSEventModifierFlags::Shift,
+        "\r",
+        0x24,
+    ));
+    view.keyUp(&key_event(
+        NSEventType::KeyUp,
+        NSEventModifierFlags::Shift,
+        "\r",
+        0x24,
+    ));
+    view.keyDown(&key_event(
+        NSEventType::KeyDown,
+        NSEventModifierFlags::Option,
+        "\u{7f}",
+        0x33,
+    ));
+    view.keyUp(&key_event(
+        NSEventType::KeyUp,
+        NSEventModifierFlags::Option,
+        "\u{7f}",
+        0x33,
+    ));
+    assert_eq!(
+        events.take(),
+        vec![
+            SurfaceEvent::Key {
+                pressed: true,
+                key: Key::Named(NamedKey::Enter),
+                code: Code::Enter,
+                modifiers: Modifiers::SHIFT,
+                repeat: false,
+            },
+            SurfaceEvent::Key {
+                pressed: false,
+                key: Key::Named(NamedKey::Enter),
+                code: Code::Enter,
+                modifiers: Modifiers::SHIFT,
+                repeat: false,
+            },
+            SurfaceEvent::Key {
+                pressed: true,
+                key: Key::Named(NamedKey::Backspace),
+                code: Code::Backspace,
+                modifiers: Modifiers::ALT,
+                repeat: false,
+            },
+            SurfaceEvent::Key {
+                pressed: false,
+                key: Key::Named(NamedKey::Backspace),
+                code: Code::Backspace,
+                modifiers: Modifiers::ALT,
+                repeat: false,
+            },
+        ]
+    );
+
+    // CJK compositions across Chinese, Japanese, and Korean emit composition
+    // lifecycle events and swallow composing keyDown + keyUp pairs.
+    for (preedit, committed) in [
+        ("nihao", "你好"),
+        ("nihongo", "日本語"),
+        ("hangeul", "한글"),
+    ] {
+        let mark = NSString::from_str(preedit);
+        let len = preedit.encode_utf16().count();
+        // SAFETY: `NSString` is a valid `NSTextInputClient` text argument.
+        unsafe {
+            view.setMarkedText_selectedRange_replacementRange(
+                &mark,
+                NSRange::new(len, 0),
+                NSRange::new(NOT_FOUND, 0),
+            );
+        }
+        // A key pressed while composing (e.g. candidate navigation) is
+        // swallowed along with its release without emitting orphan key events.
+        view.keyDown(&key_event(
+            NSEventType::KeyDown,
+            NSEventModifierFlags::empty(),
+            "\u{F702}",
+            0x7B,
+        ));
+        view.keyUp(&key_event(
+            NSEventType::KeyUp,
+            NSEventModifierFlags::empty(),
+            "\u{F702}",
+            0x7B,
+        ));
+        let commit = NSString::from_str(committed);
+        // SAFETY: `NSString` is a valid `NSTextInputClient` text argument.
+        unsafe {
+            view.insertText_replacementRange(&commit, NSRange::new(NOT_FOUND, 0));
+        }
+        assert_eq!(
+            events.take(),
+            vec![
+                SurfaceEvent::CompositionStart,
+                SurfaceEvent::CompositionUpdate {
+                    text: preedit.to_owned(),
+                    caret: Some(preedit.len()),
+                },
+                SurfaceEvent::CompositionCommit(committed.to_owned()),
+            ]
+        );
+    }
+
+    window.close();
 }
 
 /// Checks the presenter's arm lifecycle on an on-screen host: it

@@ -27,7 +27,6 @@ use waterui_layout::padding::EdgeInsets;
 use super::super::accessibility::AccessibilityBridge;
 use super::super::session::AppleSession;
 use super::super::surface::{AppleViewHandle, AppleViewSurface};
-#[cfg(any(feature = "text-field", feature = "secure-field"))]
 use super::super::text_input::{DocumentClient, ImeShared};
 use super::super::{AppleExecutor, framework_scheme};
 use super::Process;
@@ -208,9 +207,15 @@ impl UiKitScene {
         crate::runner::apple::session::AppleHostWindow::frame_transaction(&runtime.platform)
             .sync_occlusion(occluded);
 
-        #[cfg(any(feature = "text-field", feature = "secure-field"))]
-        let ime = ImeShared::new(shared.view.text_input_notifier(), frame_requester(shared));
-        #[cfg(any(feature = "text-field", feature = "secure-field"))]
+        let deliver = {
+            let shared = Rc::downgrade(shared);
+            Rc::new(move |event| {
+                if let Some(shared) = shared.upgrade() {
+                    shared.push_surface_event(event);
+                }
+            })
+        };
+        let ime = ImeShared::new(&shared.view, deliver, frame_requester(shared));
         shared
             .view
             .set_text_input_client(Rc::new(DocumentClient(Rc::clone(&ime))));
@@ -224,7 +229,6 @@ impl UiKitScene {
             env,
             runtime,
             executor.clone(),
-            #[cfg(any(feature = "text-field", feature = "secure-field"))]
             ime,
             #[cfg(feature = "accessibility")]
             accessibility,

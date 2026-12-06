@@ -70,8 +70,6 @@ mod gpu_completion;
 mod gpu_input;
 #[cfg(feature = "gpu_surface")]
 mod gpu_runtime;
-#[cfg(any(feature = "canvas", feature = "gpu_surface"))]
-mod gpu_text;
 #[cfg(feature = "inspector")]
 mod inspector;
 mod invalidation;

@@ -618,10 +618,8 @@ fn install_input(
             })
         }
     };
-    input.set_text_input_client(Rc::new(crate::gpu_text::GpuSurfaceTextClient::new(
-        deliver,
-        caret,
-        Retained::clone(&input),
+    input.set_text_input_client(Rc::new(cocoa_ui::text_input::StreamTextInputClient::new(
+        deliver, caret, &input,
     )));
     let platform: &PlatformView = view;
     cocoa_ui::view::add_subview(platform, input.as_ref());

@@ -2,9 +2,10 @@
 //!
 //! Both `AppKit` and `UIKit` `InputView`s deliver logical points in the input
 //! view's top-left-origin space, which is the window's content space, so
-//! positions pass through without a density division. Text never arrives here:
-//! both kits' input views apply it to the document client, and a view that
-//! reached this translator with a text event would be bypassing that contract.
+//! positions pass through without a density division. Document-backed text
+//! fields edit through [`super::text_input::DocumentClient`], while embedded
+//! surfaces stream committed text and IME compositions through
+//! [`SurfaceEvent::TextInput`] and `SurfaceEvent::Composition*`.
 
 use std::collections::HashMap;
 
@@ -292,18 +293,18 @@ impl InputTranslator {
             SurfaceEvent::Paste(text) => Some(InputEvent::Paste { text }),
             // Keyboard focus of the input view follows the soft keyboard or
             // first responder; the window's own focus is reported by the
-            // scene/window lifecycle handlers.
-            SurfaceEvent::Focus(_) => None,
-            SurfaceEvent::TextInput(_)
-            | SurfaceEvent::CompositionStart
-            | SurfaceEvent::CompositionUpdate { .. }
-            | SurfaceEvent::CompositionCommit(_)
-            | SurfaceEvent::CompositionCancel => {
-                contract_violation!(
-                    "the Apple input view delivered {event:?}, which a document-backed input view never produces; the event is dropped"
-                );
-                None
+            // scene/window lifecycle handlers, and `CompositionStart` is
+            // handled by embedded/IME state tracking.
+            SurfaceEvent::Focus(_) | SurfaceEvent::CompositionStart => None,
+            SurfaceEvent::TextInput(text) => Some(InputEvent::KeyText { text }),
+            SurfaceEvent::CompositionUpdate { text, caret } => {
+                Some(InputEvent::ImePreedit { text, caret })
             }
+            SurfaceEvent::CompositionCommit(text) => Some(InputEvent::ImeCommit { text }),
+            SurfaceEvent::CompositionCancel => Some(InputEvent::ImePreedit {
+                text: String::new(),
+                caret: None,
+            }),
         }
     }
 }

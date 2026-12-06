@@ -18,7 +18,6 @@ use super::AppleExecutor;
 #[cfg(feature = "accessibility")]
 use super::accessibility::AccessibilityBridge;
 use super::surface::AppleViewSurface;
-#[cfg(any(feature = "text-field", feature = "secure-field"))]
 use super::text_input::ImeShared;
 use crate::platform::PaintedWindow;
 use crate::runner::window::{
@@ -52,8 +51,8 @@ pub(super) struct AppleSession<P: AppleHostWindow> {
     pub(super) env: Environment,
     pub(super) runtime: RuntimeWindow<P, ParleyEngine>,
     executor: AppleExecutor,
-    /// The document the platform's text system edits.
-    #[cfg(any(feature = "text-field", feature = "secure-field"))]
+    /// The document and embedded-surface text input state the platform's text
+    /// system edits.
     ime: Rc<ImeShared>,
     #[cfg(feature = "accessibility")]
     accessibility: AccessibilityBridge,
@@ -73,7 +72,7 @@ impl<P: AppleHostWindow> AppleSession<P> {
         env: Environment,
         runtime: RuntimeWindow<P, ParleyEngine>,
         executor: AppleExecutor,
-        #[cfg(any(feature = "text-field", feature = "secure-field"))] ime: Rc<ImeShared>,
+        ime: Rc<ImeShared>,
         #[cfg(feature = "accessibility")] accessibility: AccessibilityBridge,
         pending_window_queue: Rc<RefCell<Vec<RootWindow<ParleyEngine>>>>,
     ) -> Self {
@@ -81,7 +80,6 @@ impl<P: AppleHostWindow> AppleSession<P> {
             env,
             runtime,
             executor,
-            #[cfg(any(feature = "text-field", feature = "secure-field"))]
             ime,
             #[cfg(feature = "accessibility")]
             accessibility,
@@ -136,7 +134,6 @@ impl<P: AppleHostWindow> FrameHost for AppleSession<P> {
         self.runtime.sync_occlusion_and_post_restore();
         // Edits the input method made since the last frame reach the focused
         // model before this frame dispatches input and lays out.
-        #[cfg(any(feature = "text-field", feature = "secure-field"))]
         self.ime.flush(&mut self.runtime.renderer);
         #[cfg(feature = "accessibility")]
         self.accessibility
@@ -188,14 +185,10 @@ impl<P: AppleHostWindow> FrameHost for AppleSession<P> {
     fn publish(&mut self, _flushed: bool) {
         #[cfg(feature = "accessibility")]
         self.accessibility.publish(&mut self.runtime);
-        // The renderer's authoritative editor state reaches the input
-        // method, and the keyboard follows focus through the platform's
-        // text-input state, which `render_window` already synced.
-        #[cfg(any(feature = "text-field", feature = "secure-field"))]
-        {
-            let snapshot = self.runtime.renderer.focused_editor_snapshot();
-            self.ime.sync_from_renderer(snapshot);
-        }
+        // The renderer's authoritative editor and embedded-surface IME state
+        // reaches the input method, and the keyboard follows focus through the
+        // platform's text-input state, which `render_window` already synced.
+        self.ime.sync_from_renderer(&self.runtime.renderer);
         let secondary_windows = self.pending_window_queue.borrow().len();
         if secondary_windows != 0 {
             // The windows are dropped unmounted so the violation is not

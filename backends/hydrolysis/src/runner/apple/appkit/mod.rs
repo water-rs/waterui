@@ -558,7 +558,6 @@ impl FrameHost for AppKitFrameHost<'_> {
     fn before_input(&mut self) {
         self.runtime.platform.begin_frame(&self.env);
         self.runtime.sync_occlusion_and_post_restore();
-        #[cfg(any(feature = "text-field", feature = "secure-field"))]
         self.runtime
             .platform
             .ime()
@@ -629,11 +628,10 @@ impl FrameHost for AppKitFrameHost<'_> {
             let bridge = Rc::clone(self.runtime.platform.accessibility());
             bridge.publish(self.runtime);
         }
-        #[cfg(any(feature = "text-field", feature = "secure-field"))]
-        {
-            let snapshot = self.runtime.renderer.focused_editor_snapshot();
-            self.runtime.platform.ime().sync_from_renderer(snapshot);
-        }
+        self.runtime
+            .platform
+            .ime()
+            .sync_from_renderer(&self.runtime.renderer);
     }
 
     fn finished(&mut self, pending: bool) {
