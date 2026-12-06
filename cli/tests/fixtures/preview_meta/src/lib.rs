@@ -15,22 +15,16 @@ macro_rules! emit_preview_fixture {
                 $fn_name
             )
             .as_bytes();
-            const PAYLOAD_LEN: usize = waterui_meta::preview_payload_len(
+            const FIELDS: waterui_meta::PreviewFields<'static> = waterui_meta::PreviewFields::new(
                 SYMBOL,
                 $fn_name,
                 ::core::module_path!(),
                 ::core::file!(),
                 ::core::line!(),
-                $frame_size,
-            );
-            const PAYLOAD: [u8; PAYLOAD_LEN] = waterui_meta::preview_payload::<PAYLOAD_LEN>(
-                SYMBOL,
-                $fn_name,
-                ::core::module_path!(),
-                ::core::file!(),
-                ::core::line!(),
-                $frame_size,
-            );
+            )
+            .frame_size($frame_size);
+            const PAYLOAD_LEN: usize = waterui_meta::preview_payload_len(FIELDS);
+            const PAYLOAD: [u8; PAYLOAD_LEN] = waterui_meta::preview_payload::<PAYLOAD_LEN>(FIELDS);
             const ENTRY_LEN: usize = RECORD_NAME.len() + PAYLOAD_LEN + 2;
 
             waterui_meta::dir_static! {
@@ -40,11 +34,11 @@ macro_rules! emit_preview_fixture {
             }
 
             #[unsafe(export_name = ::core::concat!(
-                        "waterui_preview_",
-                        ::core::module_path!(),
-                        "::",
-                        $fn_name
-                    ))]
+                                        "waterui_preview_",
+                                        ::core::module_path!(),
+                                        "::",
+                                        $fn_name
+                                    ))]
             pub unsafe extern "C" fn __waterui_preview_entry() {}
         };
     };

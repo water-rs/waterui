@@ -2,7 +2,9 @@
 //!
 //! Each `#[preview]` function emits one `waterui_meta_preview_*` record into
 //! `.wmeta` (`__DATA,__wmeta` on Apple debug builds) whose NUL-free payload
-//! encodes `(symbol, name, module_path, file!(), line!(), frame_size)`.
+//! encodes `(symbol, name, module_path, file!(), line!(), frame_size, component,
+//! variant)`; `component` names a `waterui::catalog` entry and is empty for an
+//! example outside the catalog, `variant` is empty when unnamed.
 //! Both the macro emitter (at const-evaluation time) and the `water` CLI share
 //! this codec.
 
@@ -17,8 +19,77 @@ pub const PREVIEW_EXPORT_PREFIX: &str = "waterui_preview_";
 /// Name prefix for `#[preview]` `.wmeta` directory records.
 pub const PREVIEW_META_PREFIX: &str = "waterui_meta_preview_";
 
-const PAYLOAD_VERSION: &str = "v1";
+const PAYLOAD_VERSION: &str = "v2";
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+/// The fields of one `#[preview]` record, borrowed so the macro can build
+/// them in const context.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PreviewFields<'a> {
+    symbol: &'a str,
+    name: &'a str,
+    module_path: &'a str,
+    file: &'a str,
+    line: u32,
+    frame_size: Option<(f32, f32)>,
+    component: &'a str,
+    variant: &'a str,
+}
+
+impl<'a> PreviewFields<'a> {
+    /// Fields for a preview with no frame size outside the catalog.
+    #[must_use]
+    pub const fn new(
+        symbol: &'a str,
+        name: &'a str,
+        module_path: &'a str,
+        file: &'a str,
+        line: u32,
+    ) -> Self {
+        Self {
+            symbol,
+            name,
+            module_path,
+            file,
+            line,
+            frame_size: None,
+            component: "",
+            variant: "",
+        }
+    }
+
+    /// Sets the default preview frame size.
+    #[must_use]
+    pub const fn frame_size(mut self, frame_size: Option<(f32, f32)>) -> Self {
+        self.frame_size = frame_size;
+        self
+    }
+
+    /// Names the `waterui::catalog` entry this preview exercises and its case;
+    /// an empty `component` marks an example outside the catalog, an empty
+    /// `variant` an unnamed case.
+    #[must_use]
+    pub const fn catalog(mut self, component: &'a str, variant: &'a str) -> Self {
+        self.component = component;
+        self.variant = variant;
+        self
+    }
+}
+
+impl From<PreviewFields<'_>> for PreviewMeta {
+    fn from(fields: PreviewFields<'_>) -> Self {
+        Self {
+            symbol: fields.symbol.to_string(),
+            name: fields.name.to_string(),
+            module_path: fields.module_path.to_string(),
+            file: fields.file.to_string(),
+            line: fields.line,
+            frame_size: fields.frame_size,
+            component: fields.component.to_string(),
+            variant: fields.variant.to_string(),
+        }
+    }
+}
 
 /// Metadata describing one `#[preview]` function, carried through the
 /// `.wmeta` metadata directory section of the compiled artifact.
@@ -31,29 +102,11 @@ pub struct PreviewMeta {
     file: String,
     line: u32,
     frame_size: Option<(f32, f32)>,
+    component: String,
+    variant: String,
 }
 
 impl PreviewMeta {
-    /// Constructs a [`PreviewMeta`] record from its fields.
-    #[must_use]
-    pub const fn new(
-        symbol: String,
-        name: String,
-        module_path: String,
-        file: String,
-        line: u32,
-        frame_size: Option<(f32, f32)>,
-    ) -> Self {
-        Self {
-            symbol,
-            name,
-            module_path,
-            file,
-            line,
-            frame_size,
-        }
-    }
-
     /// Exported C entry symbol name (e.g. `waterui_preview_my_crate::views::card`).
     #[must_use]
     pub fn symbol(&self) -> &str {
@@ -89,6 +142,19 @@ impl PreviewMeta {
     #[must_use]
     pub const fn frame_size(&self) -> Option<(f32, f32)> {
         self.frame_size
+    }
+
+    /// The `waterui::catalog` entry this preview exercises, or `None` for an
+    /// example outside the catalog.
+    #[must_use]
+    pub fn component(&self) -> Option<&str> {
+        (!self.component.is_empty()).then_some(self.component.as_str())
+    }
+
+    /// The case name within its component, or `None` when unnamed.
+    #[must_use]
+    pub fn variant(&self) -> Option<&str> {
+        (!self.variant.is_empty()).then_some(self.variant.as_str())
     }
 
     /// Crate identifier segment of [`module_path`](Self::module_path) (the
@@ -155,9 +221,15 @@ impl PreviewMeta {
         let line = line_str
             .parse::<u32>()
             .map_err(|_| PreviewMetaError::InvalidLine(line_str.to_string()))?;
-        let (frame_str, file) = rest
+        let (frame_str, rest) = rest
             .split_once('\n')
             .ok_or(PreviewMetaError::MissingField("frame_size"))?;
+        let (component, rest) = rest
+            .split_once('\n')
+            .ok_or(PreviewMetaError::MissingField("component"))?;
+        let (variant, file) = rest
+            .split_once('\n')
+            .ok_or(PreviewMetaError::MissingField("variant"))?;
         let frame_size = if frame_str.is_empty() {
             None
         } else {
@@ -170,6 +242,8 @@ impl PreviewMeta {
             file: file.to_string(),
             line,
             frame_size,
+            component: component.to_string(),
+            variant: variant.to_string(),
         })
     }
 
@@ -183,12 +257,15 @@ impl PreviewMeta {
     #[must_use]
     pub fn to_payload(&self) -> Vec<u8> {
         let len = preview_payload_len(
-            &self.symbol,
-            &self.name,
-            &self.module_path,
-            &self.file,
-            self.line,
-            self.frame_size,
+            PreviewFields::new(
+                &self.symbol,
+                &self.name,
+                &self.module_path,
+                &self.file,
+                self.line,
+            )
+            .frame_size(self.frame_size)
+            .catalog(&self.component, &self.variant),
         );
         let mut out = Vec::with_capacity(len);
         out.extend_from_slice(PAYLOAD_VERSION.as_bytes());
@@ -206,6 +283,10 @@ impl PreviewMeta {
                 format!("{:08x}x{:08x}", width.to_bits(), height.to_bits()).as_bytes(),
             );
         }
+        out.push(b'\n');
+        out.extend_from_slice(self.component.as_bytes());
+        out.push(b'\n');
+        out.extend_from_slice(self.variant.as_bytes());
         out.push(b'\n');
         out.extend_from_slice(self.file.as_bytes());
         debug_assert_eq!(out.len(), len);
@@ -300,6 +381,10 @@ const fn decimal_len(mut value: u32) -> usize {
 
 const fn assert_header_field(bytes: &[u8]) {
     assert!(!bytes.is_empty(), "preview metadata field cannot be empty");
+    assert_optional_header_field(bytes);
+}
+
+const fn assert_optional_header_field(bytes: &[u8]) {
     let mut i = 0;
     while i < bytes.len() {
         assert!(
@@ -349,18 +434,23 @@ const fn validate_frame_size(frame_size: Option<(f32, f32)>) -> usize {
 /// Fails const evaluation when a required field is empty, contains invalid
 /// control bytes, or a provided frame dimension is not positive and finite.
 #[must_use]
-pub const fn preview_payload_len(
-    symbol: &str,
-    name: &str,
-    module_path: &str,
-    file: &str,
-    line: u32,
-    frame_size: Option<(f32, f32)>,
-) -> usize {
+pub const fn preview_payload_len(fields: PreviewFields<'_>) -> usize {
+    let PreviewFields {
+        symbol,
+        name,
+        module_path,
+        file,
+        line,
+        frame_size,
+        component,
+        variant,
+    } = fields;
     assert_header_field(symbol.as_bytes());
     assert_header_field(name.as_bytes());
     assert_header_field(module_path.as_bytes());
     assert_no_nul(file.as_bytes());
+    assert_optional_header_field(component.as_bytes());
+    assert_optional_header_field(variant.as_bytes());
     let frame_len = validate_frame_size(frame_size);
     PAYLOAD_VERSION.len()
         + 1
@@ -373,6 +463,10 @@ pub const fn preview_payload_len(
         + decimal_len(line)
         + 1
         + frame_len
+        + 1
+        + component.len()
+        + 1
+        + variant.len()
         + 1
         + file.len()
 }
@@ -420,15 +514,18 @@ const fn write_hex_u32<const N: usize>(out: &mut [u8; N], mut offset: usize, val
 /// Fails const evaluation when `N` does not equal [`preview_payload_len`] or
 /// any field fails validation.
 #[must_use]
-pub const fn preview_payload<const N: usize>(
-    symbol: &str,
-    name: &str,
-    module_path: &str,
-    file: &str,
-    line: u32,
-    frame_size: Option<(f32, f32)>,
-) -> [u8; N] {
-    let expected = preview_payload_len(symbol, name, module_path, file, line, frame_size);
+pub const fn preview_payload<const N: usize>(fields: PreviewFields<'_>) -> [u8; N] {
+    let expected = preview_payload_len(fields);
+    let PreviewFields {
+        symbol,
+        name,
+        module_path,
+        file,
+        line,
+        frame_size,
+        component,
+        variant,
+    } = fields;
     assert!(
         N == expected,
         "preview payload buffer length must equal `preview_payload_len`"
@@ -458,6 +555,12 @@ pub const fn preview_payload<const N: usize>(
     }
     out[offset] = b'\n';
     offset += 1;
+    offset = write_bytes(&mut out, offset, component.as_bytes());
+    out[offset] = b'\n';
+    offset += 1;
+    offset = write_bytes(&mut out, offset, variant.as_bytes());
+    out[offset] = b'\n';
+    offset += 1;
     offset = write_bytes(&mut out, offset, file.as_bytes());
     assert!(offset == N, "preview payload wrote exact byte length");
     out
@@ -475,9 +578,10 @@ mod tests {
         const MOD_PATH: &str = "my_app::views";
         const FILE: &str = "src/views/card.rs";
         const LINE: u32 = 42;
-        const PAYLOAD_LEN: usize = preview_payload_len(SYMBOL, NAME, MOD_PATH, FILE, LINE, None);
+        const PAYLOAD_LEN: usize =
+            preview_payload_len(PreviewFields::new(SYMBOL, NAME, MOD_PATH, FILE, LINE));
         const PAYLOAD: [u8; PAYLOAD_LEN] =
-            preview_payload::<PAYLOAD_LEN>(SYMBOL, NAME, MOD_PATH, FILE, LINE, None);
+            preview_payload::<PAYLOAD_LEN>(PreviewFields::new(SYMBOL, NAME, MOD_PATH, FILE, LINE));
         const REC_NAME: &[u8] = b"waterui_meta_preview_my_app::views::card";
         const ENTRY_LEN: usize = REC_NAME.len() + PAYLOAD_LEN + 2;
         const ENTRY: [u8; ENTRY_LEN] = dir_entry::<ENTRY_LEN>(REC_NAME, &PAYLOAD);
@@ -505,9 +609,16 @@ mod tests {
         const FILE: &str = r"C:\work\my app\src\lib.rs";
         const LINE: u32 = 0;
         const FRAME: Option<(f32, f32)> = Some((320.5, 240.25));
-        const PAYLOAD_LEN: usize = preview_payload_len(SYMBOL, NAME, MOD_PATH, FILE, LINE, FRAME);
-        const PAYLOAD: [u8; PAYLOAD_LEN] =
-            preview_payload::<PAYLOAD_LEN>(SYMBOL, NAME, MOD_PATH, FILE, LINE, FRAME);
+        const PAYLOAD_LEN: usize = preview_payload_len(
+            PreviewFields::new(SYMBOL, NAME, MOD_PATH, FILE, LINE)
+                .frame_size(FRAME)
+                .catalog("button", "bordered"),
+        );
+        const PAYLOAD: [u8; PAYLOAD_LEN] = preview_payload::<PAYLOAD_LEN>(
+            PreviewFields::new(SYMBOL, NAME, MOD_PATH, FILE, LINE)
+                .frame_size(FRAME)
+                .catalog("button", "bordered"),
+        );
 
         let decoded = PreviewMeta::from_payload(&PAYLOAD).expect("preview payload decodes");
         assert_eq!(decoded.symbol(), SYMBOL);
@@ -516,6 +627,8 @@ mod tests {
         assert_eq!(decoded.file(), FILE);
         assert_eq!(decoded.line(), 0);
         assert_eq!(decoded.frame_size(), FRAME);
+        assert_eq!(decoded.component(), Some("button"));
+        assert_eq!(decoded.variant(), Some("bordered"));
         assert_eq!(decoded.crate_name(), "demo");
         assert_eq!(decoded.crate_relative_path(), "home");
         assert_eq!(decoded.to_payload(), PAYLOAD);
@@ -528,23 +641,23 @@ mod tests {
             Err(PreviewMetaError::InvalidUtf8)
         );
         assert!(matches!(
-            PreviewMeta::from_payload(b"v2\na\nb\nc\n1\n\nf"),
+            PreviewMeta::from_payload(b"v1\na\nb\nc\n1\n\n\n\nf"),
             Err(PreviewMetaError::UnsupportedVersion(_))
         ));
         assert_eq!(
-            PreviewMeta::from_payload(b"v1\n\nb\nc\n1\n\nf"),
+            PreviewMeta::from_payload(b"v2\n\nb\nc\n1\n\n\n\nf"),
             Err(PreviewMetaError::EmptyField("symbol"))
         );
         assert!(matches!(
-            PreviewMeta::from_payload(b"v1\na\nb\nc\nnotnum\n\nf"),
+            PreviewMeta::from_payload(b"v2\na\nb\nc\nnotnum\n\n\n\nf"),
             Err(PreviewMetaError::InvalidLine(_))
         ));
         assert!(matches!(
-            PreviewMeta::from_payload(b"v1\na\nb\nc\n1\n00000000x43700000\nf"),
+            PreviewMeta::from_payload(b"v2\na\nb\nc\n1\n00000000x43700000\n\n\nf"),
             Err(PreviewMetaError::InvalidFrameSize(_))
         ));
         assert!(matches!(
-            PreviewMeta::from_payload(b"v1\na\nb\nc\n1\n7f800000x43700000\nf"),
+            PreviewMeta::from_payload(b"v2\na\nb\nc\n1\n7f800000x43700000\n\n\nf"),
             Err(PreviewMetaError::InvalidFrameSize(_))
         ));
     }
