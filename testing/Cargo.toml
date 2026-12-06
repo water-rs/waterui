@@ -26,8 +26,9 @@ rayon = { version = "1.12.0", default-features = false, optional = true }
 askama = { version = "0.16", default-features = false, features = ["derive", "std"], optional = true }
 
 # Optional: headless Hydrolysis UI testing harness (`harness` feature).
-hydrolysis = { workspace = true, features = ["accessibility", "testing", "all-controls"], optional = true }
+hydrolysis = { workspace = true, features = ["accessibility", "offscreen-session", "testing", "all-controls"], optional = true }
 waterui-core = { workspace = true, optional = true }
+waterui-backend-core = { workspace = true, default-features = false, features = ["offscreen-session"], optional = true }
 waterui = { workspace = true, features = ["assets", "canvas", "dialog", "effects", "snackbar", "highlight", "locale-datetime", "locale-list", "toggle"], optional = true }
 accesskit = { version = "0.25", optional = true }
 pollster = { workspace = true, optional = true }
@@ -45,6 +46,7 @@ default = ["harness", "gpu", "cpu", "flip"]
 harness = [
     "dep:hydrolysis",
     "dep:waterui-core",
+    "dep:waterui-backend-core",
     "dep:waterui",
     "dep:accesskit",
     "dep:pollster",
@@ -81,6 +83,7 @@ map-gpu = ["harness", "hydrolysis/map-gpu", "waterui/map-gpu"]
 erased-dispatch = ["harness", "waterui/erased-dispatch", "waterui-core/erased-dispatch"]
 
 [dev-dependencies]
+waterui-capture.workspace = true
 approx = "0.5"
 async-io = "2.6"
 bitflags.workspace = true

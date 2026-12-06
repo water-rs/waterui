@@ -7,10 +7,10 @@ use hydrolysis::HeadlessRuntime;
 use waterui::component::input::ContentType;
 
 use crate::app::{DragOptions, SemanticApp};
-use crate::driver::RuntimeDriver;
 use crate::selector::{ElementRef, ElementSet, Selector, define_selector_filters};
 use crate::semantics::{NodeId, Role};
 use crate::wait::{Expectation, WaitOptions, WaitResult};
+use waterui_backend_core::offscreen::OffscreenSession;
 
 /// Dispatch mode that settles pending runtime work immediately after each
 /// interaction terminal on [`Query`].
@@ -35,28 +35,28 @@ mod sealed {
 pub trait QueryMode: sealed::Sealed {
     #[doc(hidden)]
     #[track_caller]
-    fn resolve_elements<R: RuntimeDriver>(
+    fn resolve_elements<R: OffscreenSession>(
         app: &mut SemanticApp<R>,
         selector: &Selector,
     ) -> ElementSet<R>;
     #[doc(hidden)]
     #[track_caller]
-    fn resolve_single<R: RuntimeDriver>(
+    fn resolve_single<R: OffscreenSession>(
         app: &mut SemanticApp<R>,
         selector: &Selector,
     ) -> ElementRef<R>;
     #[doc(hidden)]
     #[track_caller]
-    fn assert_exists<R: RuntimeDriver>(app: &mut SemanticApp<R>, selector: &Selector);
+    fn assert_exists<R: OffscreenSession>(app: &mut SemanticApp<R>, selector: &Selector);
     #[doc(hidden)]
     #[track_caller]
-    fn assert_not_exists<R: RuntimeDriver>(app: &mut SemanticApp<R>, selector: &Selector);
+    fn assert_not_exists<R: OffscreenSession>(app: &mut SemanticApp<R>, selector: &Selector);
     #[doc(hidden)]
     #[track_caller]
-    fn assert_ui_focus<R: RuntimeDriver>(app: &mut SemanticApp<R>, selector: &Selector);
+    fn assert_ui_focus<R: OffscreenSession>(app: &mut SemanticApp<R>, selector: &Selector);
     #[doc(hidden)]
     #[track_caller]
-    fn dispatch_action<R: RuntimeDriver>(
+    fn dispatch_action<R: OffscreenSession>(
         app: &mut SemanticApp<R>,
         node_id: NodeId,
         action: AccessibilityAction,
@@ -66,7 +66,7 @@ pub trait QueryMode: sealed::Sealed {
 
 impl QueryMode for Settled {
     #[track_caller]
-    fn resolve_elements<R: RuntimeDriver>(
+    fn resolve_elements<R: OffscreenSession>(
         app: &mut SemanticApp<R>,
         selector: &Selector,
     ) -> ElementSet<R> {
@@ -74,7 +74,7 @@ impl QueryMode for Settled {
     }
 
     #[track_caller]
-    fn resolve_single<R: RuntimeDriver>(
+    fn resolve_single<R: OffscreenSession>(
         app: &mut SemanticApp<R>,
         selector: &Selector,
     ) -> ElementRef<R> {
@@ -82,22 +82,22 @@ impl QueryMode for Settled {
     }
 
     #[track_caller]
-    fn assert_exists<R: RuntimeDriver>(app: &mut SemanticApp<R>, selector: &Selector) {
+    fn assert_exists<R: OffscreenSession>(app: &mut SemanticApp<R>, selector: &Selector) {
         app.assert_exists(selector);
     }
 
     #[track_caller]
-    fn assert_not_exists<R: RuntimeDriver>(app: &mut SemanticApp<R>, selector: &Selector) {
+    fn assert_not_exists<R: OffscreenSession>(app: &mut SemanticApp<R>, selector: &Selector) {
         app.assert_not_exists(selector);
     }
 
     #[track_caller]
-    fn assert_ui_focus<R: RuntimeDriver>(app: &mut SemanticApp<R>, selector: &Selector) {
+    fn assert_ui_focus<R: OffscreenSession>(app: &mut SemanticApp<R>, selector: &Selector) {
         app.assert_ui_focus(selector);
     }
 
     #[track_caller]
-    fn dispatch_action<R: RuntimeDriver>(
+    fn dispatch_action<R: OffscreenSession>(
         app: &mut SemanticApp<R>,
         node_id: NodeId,
         action: AccessibilityAction,
@@ -109,7 +109,7 @@ impl QueryMode for Settled {
 
 impl QueryMode for Queued {
     #[track_caller]
-    fn resolve_elements<R: RuntimeDriver>(
+    fn resolve_elements<R: OffscreenSession>(
         app: &mut SemanticApp<R>,
         selector: &Selector,
     ) -> ElementSet<R> {
@@ -117,7 +117,7 @@ impl QueryMode for Queued {
     }
 
     #[track_caller]
-    fn resolve_single<R: RuntimeDriver>(
+    fn resolve_single<R: OffscreenSession>(
         app: &mut SemanticApp<R>,
         selector: &Selector,
     ) -> ElementRef<R> {
@@ -125,22 +125,22 @@ impl QueryMode for Queued {
     }
 
     #[track_caller]
-    fn assert_exists<R: RuntimeDriver>(app: &mut SemanticApp<R>, selector: &Selector) {
+    fn assert_exists<R: OffscreenSession>(app: &mut SemanticApp<R>, selector: &Selector) {
         app.assert_exists_unsynced(selector);
     }
 
     #[track_caller]
-    fn assert_not_exists<R: RuntimeDriver>(app: &mut SemanticApp<R>, selector: &Selector) {
+    fn assert_not_exists<R: OffscreenSession>(app: &mut SemanticApp<R>, selector: &Selector) {
         app.assert_not_exists_unsynced(selector);
     }
 
     #[track_caller]
-    fn assert_ui_focus<R: RuntimeDriver>(app: &mut SemanticApp<R>, selector: &Selector) {
+    fn assert_ui_focus<R: OffscreenSession>(app: &mut SemanticApp<R>, selector: &Selector) {
         app.assert_ui_focus_unsynced(selector);
     }
 
     #[track_caller]
-    fn dispatch_action<R: RuntimeDriver>(
+    fn dispatch_action<R: OffscreenSession>(
         app: &mut SemanticApp<R>,
         node_id: NodeId,
         action: AccessibilityAction,
@@ -295,7 +295,7 @@ impl<'a, R> Query<'a, R, Queued> {
     }
 }
 
-impl<R: RuntimeDriver, M: QueryMode> Query<'_, R, M> {
+impl<R: OffscreenSession, M: QueryMode> Query<'_, R, M> {
     define_selector_filters!(@query self);
 
     /// Resolves all matching elements.
@@ -461,7 +461,7 @@ impl<R: RuntimeDriver, M: QueryMode> Query<'_, R, M> {
 }
 
 /// Expectation and wait terminals available only on settled test queries.
-impl<R: RuntimeDriver> Query<'_, R, Settled> {
+impl<R: OffscreenSession> Query<'_, R, Settled> {
     #[track_caller]
     fn wait_expectation_within(
         self,

@@ -17,8 +17,8 @@ use waterui_media::{
     LivePhoto, Media, MediaPicker, Photo, PhotoCache, PhotoEvent, PhotoStatus, PickerStatus, Url,
     live::LivePhotoSource, photo,
 };
+use waterui_testing::{OffscreenSession, SemanticApp, TestStyle};
 use waterui_testing::{Role, UiBuilder};
-use waterui_testing::{RuntimeDriver, SemanticApp, TestStyle};
 
 fn sample_image_path() -> String {
     let unique = std::time::SystemTime::now()
@@ -64,7 +64,7 @@ fn live_photo_view(source: LivePhotoSource) -> impl waterui::View {
     LivePhoto::new(source).a11y_label("Sample live photo")
 }
 
-fn assert_image_eventually_exists<R: RuntimeDriver>(app: &mut SemanticApp<R>, label: &str) {
+fn assert_image_eventually_exists<R: OffscreenSession>(app: &mut SemanticApp<R>, label: &str) {
     if app
         .query()
         .role(Role::IMAGE)

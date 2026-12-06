@@ -11,7 +11,7 @@ use waterui::id::SelfId;
 use waterui::reactive::collection::SignalCollection;
 use waterui::views::ForEach;
 use waterui::{Binding, Computed, Signal, SignalExt as _, Str, ViewExt as _};
-use waterui_testing::{Role, RuntimeDriver, SemanticApp, ui};
+use waterui_testing::{OffscreenSession, Role, SemanticApp, ui};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Mailbox {
@@ -33,7 +33,7 @@ fn mailboxes(selection: &Binding<Option<Mailbox>>) -> impl waterui::View + use<>
     .selection(selection)
 }
 
-fn assert_selected<R: RuntimeDriver>(app: &mut SemanticApp<R>, label: &str, selected: bool) {
+fn assert_selected<R: OffscreenSession>(app: &mut SemanticApp<R>, label: &str, selected: bool) {
     app.settle();
     app.query()
         .role(Role::LIST_ITEM)

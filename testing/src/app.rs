@@ -31,9 +31,7 @@ use waterui_core::handler::{AnyViewBuilder, ViewBuilder};
 use waterui_core::{AnyView, Environment, View};
 
 use crate::artifacts::{CapturedSnapshot, TestArtifacts};
-use crate::driver::{
-    self, DriverPumpResult, FrameTiming, ResourceSampler, RuntimeDriver, VIRTUAL_FRAME,
-};
+use crate::driver::{self, DriverPumpResult, FrameTiming, ResourceSampler, VIRTUAL_FRAME};
 use crate::executor::drain_parked_local_work;
 use crate::perf::{PerfApp, PerfConfig, PerfReport};
 use crate::query::Query;
@@ -41,6 +39,7 @@ use crate::selector::{ElementAnchor, ElementRef, ElementSet, Selector};
 use crate::semantics::{NodeId, TreeSnapshot};
 use crate::snapshot::{HdrSnapshot, Snapshot};
 use crate::wait::{Expectation, ExpectationKind, WaitOptions, WaitResult};
+use waterui_backend_core::offscreen::OffscreenSession;
 
 /// Type-erased `hydrolysis` [`Style`] held by [`UiBuilder`] so every test
 /// signature stays a plain `UiBuilder` regardless of which theme it mounts.
@@ -1247,7 +1246,7 @@ impl<R> SemanticApp<R> {
     clippy::missing_panics_doc,
     reason = "assertion helpers intentionally panic with WaterUI-specific diagnostics"
 )]
-impl<R: RuntimeDriver> SemanticApp<R> {
+impl<R: OffscreenSession> SemanticApp<R> {
     /// Mounts `runtime` and settles to quiescence so async-mounted content
     /// (spawned setup tasks, chrome that appears once a controller reports
     /// ready) is part of the initial tree, mirroring `XCUITest`'s
@@ -2092,7 +2091,7 @@ impl<R: RuntimeDriver> SemanticApp<R> {
             .as_ref()
             .is_some_and(|recorder| recorder.needs_capture(at));
         if !should_capture {
-            let outcome = self.runtime.pump_at(at, false);
+            let outcome = driver::pump(&mut self.runtime, at, false);
             let rebuilt = outcome.rebuilt;
             let _ = self.apply_pump_result(outcome);
             return rebuilt;
@@ -2161,7 +2160,7 @@ impl<R: RuntimeDriver> SemanticApp<R> {
     fn pump_capture_at(&mut self, at: Instant) -> (bool, CapturedFrame) {
         let mut any_rebuilt = false;
         loop {
-            let outcome = self.runtime.pump_at(at, true);
+            let outcome = driver::pump(&mut self.runtime, at, true);
             any_rebuilt |= outcome.rebuilt;
             let device_lost = outcome.device_lost;
             if let Some(frame) = self.apply_pump_result(outcome) {
@@ -2175,7 +2174,10 @@ impl<R: RuntimeDriver> SemanticApp<R> {
     }
 
     #[track_caller]
-    fn apply_pump_result(&mut self, outcome: DriverPumpResult) -> Option<CapturedFrame> {
+    fn apply_pump_result(
+        &mut self,
+        outcome: DriverPumpResult<R::Profile>,
+    ) -> Option<CapturedFrame> {
         self.ui_focus = outcome.ui_focus;
         if let Some(update) = outcome.tree_update {
             self.tree = self
@@ -2553,7 +2555,7 @@ impl SemanticApp<HeadlessRuntime> {
         self.clock = Some(at);
         let _ = crate::executor::drain_parked_local_work();
         let started_at = Instant::now();
-        let outcome = RuntimeDriver::pump_at(&mut self.runtime, at, false);
+        let outcome = driver::pump(&mut self.runtime, at, false);
         let timing = FrameTiming::new(
             outcome.profile.total().max(started_at.elapsed()),
             outcome.rebuilt,

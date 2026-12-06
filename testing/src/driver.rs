@@ -1,14 +1,13 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use accesskit::{
-    ActionRequest as AccessibilityActionRequest, TreeUpdate as AccessibilityTreeUpdate,
-};
+use accesskit::TreeUpdate as AccessibilityTreeUpdate;
 use hydrolysis::{
-    AccessibilityContentTypes, FrameProfile, HeadlessRuntime, InputEvent, KeyCode, KeyState,
-    Modifiers, PointerButton, PointerKind, SemanticRuntime, TouchPhase,
+    AccessibilityContentTypes, FrameProfile, InputEvent, KeyCode, KeyState, Modifiers,
+    PointerButton, PointerKind, TouchPhase,
 };
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, get_current_pid};
+use waterui_backend_core::offscreen::OffscreenSession;
 
 use crate::semantics::NodeId;
 use crate::snapshot::{HdrSnapshot, Snapshot};
@@ -22,61 +21,15 @@ const TEST_POINTER_ID: u64 = 0;
 /// executes pumps — wall-clock scheduling jitter never leaks into captures.
 pub const VIRTUAL_FRAME: Duration = Duration::from_millis(16);
 
-/// The runtime contract a [`crate::SemanticApp`] drives.
-///
-/// Implemented by Hydrolysis's two headless runtimes: [`SemanticRuntime`], the
-/// semantic pipeline a [`crate::UiBuilder`] mounts with [`crate::UiBuilder::mount`],
-/// and [`HeadlessRuntime`], the rendered pipeline a styled builder mounts with
-/// [`crate::UiBuilder::mount_offscreen`]. The trait is closed to this crate's
-/// use: every method is a pass-through to the runtime's inherent API, so a
-/// downstream crate never needs to name it — [`crate::SemanticApp`] is
-/// parameterized by the runtime itself.
-pub trait RuntimeDriver {
-    /// Pumps one frame at `at`. `capture_snapshot` requests a framebuffer
-    /// readback; runtimes that render honor it, the semantic runtime ignores
-    /// it and returns no snapshot.
-    fn pump_at(&mut self, at: Instant, capture_snapshot: bool) -> DriverPumpResult;
-    /// Whether the mounted runtime is quiescent: no queued input, no spawned
-    /// work awaiting a drain, and no renderer-scheduled semantic work.
-    fn is_settled(&self) -> bool;
-    /// [`Self::is_settled`] except that repeat-forever animations do not
-    /// count: whether any work remains that will finish on its own.
-    fn is_settled_except_perpetual(&self) -> bool;
-    /// Whether a state change has been requested but not yet flushed, so the
-    /// tree the last pump produced no longer reflects the app's state.
-    ///
-    /// Narrower than [`Self::is_settled`]: work that continues over future
-    /// frames of its own accord (animations, gliding scrolls) does not count,
-    /// so waiting on this terminates even in an app that never comes to rest.
-    fn has_pending_semantic_update(&self) -> bool;
-    /// Returns whether the runtime handled the accessibility action.
-    fn perform_accessibility_action(&mut self, request: AccessibilityActionRequest) -> bool;
-    /// Queues an input event for the next pump.
-    ///
-    /// Only keyboard and IME input has a semantic target — the focused node —
-    /// so the semantic runtime drops geometry-routed events; a session that
-    /// needs them mounts the rendered runtime, where this is meaningful.
-    fn push_input_event(&mut self, event: InputEvent);
-    /// Requests a re-emit on the next pump, as a platform's redraw request
-    /// would.
-    fn request_redraw(&mut self);
-    /// Returns whether anything held UI focus to clear.
-    fn clear_ui_focus(&mut self) -> bool;
-    /// Blocks until a task parked on an external wake — a timer, a fetch, a
-    /// decode on a worker thread — re-queues on the runtime's local executor,
-    /// returning whether one arrived within `timeout`.
-    fn wait_for_local_work(&self, timeout: Duration) -> bool;
-}
-
 /// What one pump produced: whether it rebuilt, the phase timings, the
 /// accessibility tree update plus the content types its nodes declared, the
 /// captured snapshot when one was requested, whether the runtime's GPU
 /// device was lost during the pump, and the UI focus target when the runtime
 /// tracks one.
 #[derive(Debug)]
-pub struct DriverPumpResult {
+pub struct DriverPumpResult<P = FrameProfile> {
     pub(crate) rebuilt: bool,
-    pub(crate) profile: FrameProfile,
+    pub(crate) profile: P,
     pub(crate) tree_update: Option<AccessibilityTreeUpdate>,
     pub(crate) content_types: AccessibilityContentTypes,
     pub(crate) snapshot: Option<Snapshot>,
@@ -87,138 +40,54 @@ pub struct DriverPumpResult {
     pub(crate) ui_focus: Option<NodeId>,
 }
 
-impl RuntimeDriver for SemanticRuntime {
-    fn wait_for_local_work(&self, timeout: Duration) -> bool {
-        Self::wait_for_local_work(self, timeout)
-    }
-
-    fn pump_at(&mut self, at: Instant, _capture_snapshot: bool) -> DriverPumpResult {
-        let mut result = Self::pump_at(self, at);
-        DriverPumpResult {
-            rebuilt: result.rebuilt(),
-            profile: result.profile(),
-            tree_update: result.take_tree_update(),
-            content_types: result.take_content_types(),
-            snapshot: None,
-            hdr_snapshot: None,
-            device_lost: false,
-            ui_focus: result.ui_focus().map(NodeId::from),
-        }
-    }
-
-    fn is_settled(&self) -> bool {
-        Self::is_settled(self)
-    }
-
-    fn is_settled_except_perpetual(&self) -> bool {
-        Self::is_settled_except_perpetual(self)
-    }
-
-    fn has_pending_semantic_update(&self) -> bool {
-        Self::has_pending_semantic_update(self)
-    }
-
-    fn perform_accessibility_action(&mut self, request: AccessibilityActionRequest) -> bool {
-        Self::perform_accessibility_action(self, request)
-    }
-
-    fn push_input_event(&mut self, event: InputEvent) {
-        Self::push_input_event(self, event);
-    }
-
-    fn request_redraw(&mut self) {
-        Self::request_redraw(self);
-    }
-
-    fn clear_ui_focus(&mut self) -> bool {
-        Self::clear_ui_focus(self)
-    }
-}
-
-impl RuntimeDriver for HeadlessRuntime {
-    fn wait_for_local_work(&self, timeout: Duration) -> bool {
-        Self::wait_for_local_work(self, timeout)
-    }
-
-    fn pump_at(&mut self, at: Instant, capture_snapshot: bool) -> DriverPumpResult {
-        let mut result = Self::pump_at(self, capture_snapshot, at);
-        // A window whose surface failed for good never renders again: the
-        // test host cannot go on, and the failure names why.
-        if let Some(error) = result.take_failure() {
-            panic!(
-                "waterui-testing: the window's surface failed for good: {:#}",
-                waterui_core::Error::from(error)
-            );
-        }
-        DriverPumpResult {
-            rebuilt: result.rebuilt(),
-            profile: result.profile(),
-            tree_update: result.take_tree_update(),
-            content_types: result.take_content_types(),
-            snapshot: result.take_snapshot().map(|snapshot| {
-                let (width, height, rgba8, _) = snapshot.into_parts();
-                Snapshot::new(width, height, rgba8)
-            }),
-            hdr_snapshot: result.take_hdr_snapshot().map(|snapshot| {
-                let (width, height, rgba_f32, headroom, _) = snapshot.into_parts();
-                HdrSnapshot::with_headroom(width, height, rgba_f32, headroom)
-                    .expect("hydrolysis HDR snapshot buffer length matches its dimensions")
-            }),
-            device_lost: result.device_lost(),
-            ui_focus: result.ui_focus().map(NodeId::from),
-        }
-    }
-
-    fn is_settled(&self) -> bool {
-        Self::is_settled(self)
-    }
-
-    fn is_settled_except_perpetual(&self) -> bool {
-        Self::is_settled_except_perpetual(self)
-    }
-
-    fn has_pending_semantic_update(&self) -> bool {
-        Self::has_pending_semantic_update(self)
-    }
-
-    fn perform_accessibility_action(&mut self, request: AccessibilityActionRequest) -> bool {
-        Self::perform_accessibility_action(self, request)
-    }
-
-    fn push_input_event(&mut self, event: InputEvent) {
-        Self::push_input_event(self, event);
-    }
-
-    fn request_redraw(&mut self) {
-        Self::request_redraw(self);
-    }
-
-    fn clear_ui_focus(&mut self) -> bool {
-        Self::clear_ui_focus(self)
+/// Pumps `session` once at `at` and converts its frames to the snapshots
+/// [`crate::SemanticApp`] records.
+pub fn pump<R: OffscreenSession>(
+    session: &mut R,
+    at: Instant,
+    capture_snapshot: bool,
+) -> DriverPumpResult<R::Profile> {
+    let outcome = session.pump_at(at, capture_snapshot);
+    DriverPumpResult {
+        rebuilt: outcome.rebuilt,
+        profile: outcome.profile,
+        tree_update: outcome.tree_update,
+        content_types: outcome.content_types,
+        snapshot: outcome.frame.map(|frame| {
+            let (rgba8, width, height) = frame.into_parts();
+            Snapshot::new(width, height, rgba8)
+        }),
+        hdr_snapshot: outcome.hdr_frame.map(|frame| {
+            let (width, height, rgba_f32, headroom) = frame.into_parts();
+            HdrSnapshot::with_headroom(width, height, rgba_f32, headroom)
+                .expect("an HDR frame's buffer length matches its dimensions")
+        }),
+        device_lost: outcome.device_lost,
+        ui_focus: outcome.ui_focus.map(NodeId::from),
     }
 }
 
 /// Timing collected for one complete offscreen Hydrolysis frame.
 #[derive(Clone, Copy, Debug, Default)]
 #[non_exhaustive]
-pub struct FrameTiming {
+pub struct FrameTiming<P = FrameProfile> {
     /// Wall-clock duration spent advancing one offscreen Hydrolysis frame.
     total: std::time::Duration,
     /// Whether the frame rebuilt scene/layout state.
     rebuilt: bool,
-    /// Detailed Hydrolysis phase timings and counters.
-    profile: FrameProfile,
+    /// The backend's phase timings and counters.
+    profile: P,
     /// Process CPU / memory sample collected immediately after the frame.
     resources: ResourceSample,
 }
 
-impl FrameTiming {
+impl<P: Copy> FrameTiming<P> {
     /// Creates a `FrameTiming` from its parts.
     #[must_use]
     pub const fn new(
         total: std::time::Duration,
         rebuilt: bool,
-        profile: FrameProfile,
+        profile: P,
         resources: ResourceSample,
     ) -> Self {
         Self {
@@ -241,9 +110,9 @@ impl FrameTiming {
         self.rebuilt
     }
 
-    /// Detailed Hydrolysis phase timings and counters.
+    /// The backend's phase timings and counters.
     #[must_use]
-    pub const fn profile(&self) -> FrameProfile {
+    pub const fn profile(&self) -> P {
         self.profile
     }
 

@@ -541,6 +541,9 @@ accessibility = [
     "dep:serde_json",
 ]
 testing = []
+# `waterui-backend-core`'s `OffscreenSession` for the headless and semantic
+# runtimes, which `waterui-testing` and the preview host drive.
+offscreen-session = ["accessibility", "dep:waterui-capture", "waterui-backend-core/offscreen-session"]
 # Per-frame CPU/GPU stage timing: wgpu timestamp queries around the
 # layer-content and compositor submits plus the CPU stage split the window
 # pump measures.

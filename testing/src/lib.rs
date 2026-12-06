@@ -166,7 +166,7 @@ pub use accesskit::Role as AccessKitRole;
 pub use app::{DragOptions, OffscreenApp, SemanticApp, UiBuilder, mount_app, ui};
 pub use artifacts::{CapturedSnapshot, TestArtifacts, artifact_root};
 #[cfg(feature = "harness")]
-pub use driver::{FrameTiming, RuntimeDriver, VIRTUAL_FRAME};
+pub use driver::{FrameTiming, VIRTUAL_FRAME};
 pub use error::VisualDiffError;
 #[cfg(feature = "harness")]
 pub use executor::drain_parked_local_work;
@@ -208,6 +208,7 @@ pub use wait::{Expectation, WaitOptions, WaitResult};
 /// `Selector::content_type` and `Query::content_type` speak.
 #[cfg(feature = "harness")]
 pub use waterui::component::input::ContentType;
+pub use waterui_backend_core::offscreen::OffscreenSession;
 
 /// Internal async bridge used by `#[waterui::test(...)]` expansion.
 #[cfg(feature = "harness")]

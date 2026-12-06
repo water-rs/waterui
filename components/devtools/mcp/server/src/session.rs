@@ -8,7 +8,7 @@ use accesskit::{Action, ActionData, NodeId as AccessibilityNodeId};
 use aither_core::llm::tool::ToolResult;
 use async_channel::Sender;
 use waterui_testing::{
-    DragOptions, Expectation, KeyCode, NodeId, OffscreenApp, Role, RuntimeDriver, Selector,
+    DragOptions, Expectation, KeyCode, NodeId, OffscreenApp, OffscreenSession, Role, Selector,
     SemanticApp, VIRTUAL_FRAME, WaitOptions, WaitResult,
 };
 
@@ -334,7 +334,7 @@ fn resolve_role(name: &str) -> Result<Role, String> {
 ///
 /// Returns a message when `role` is not a searchable name, when both scope
 /// anchors are set, or when a scope anchor does not resolve.
-fn selector_from<R: RuntimeDriver>(
+fn selector_from<R: OffscreenSession>(
     app: &mut SemanticApp<R>,
     args: &SelectorArgs,
 ) -> Result<Selector, String> {

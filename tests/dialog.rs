@@ -17,7 +17,9 @@ use waterui::Signal as _;
 use waterui::ViewExt as _;
 use waterui::component::{button, text, vstack};
 use waterui::dialog::{Dialog, DialogAction};
-use waterui_testing::{AccessKitRole, Role, RuntimeDriver, SemanticApp, TestStyle, UiBuilder, ui};
+use waterui_testing::{
+    AccessKitRole, OffscreenSession, Role, SemanticApp, TestStyle, UiBuilder, ui,
+};
 
 /// A presented dialog publishes its card as the window's modal alert.
 const ALERT: Role = Role::new(AccessKitRole::AlertDialog);
@@ -410,7 +412,7 @@ fn two_dialogs(first: &Binding<bool>, second: &Binding<bool>) -> impl waterui::V
     ))
 }
 
-fn assert_second_dialog_waits<R: RuntimeDriver>(
+fn assert_second_dialog_waits<R: OffscreenSession>(
     app: &mut SemanticApp<R>,
     first: &Binding<bool>,
     second: &Binding<bool>,

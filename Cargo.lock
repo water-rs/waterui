@@ -12455,6 +12455,7 @@ dependencies = [
 name = "waterui-backend-core"
 version = "0.5.2"
 dependencies = [
+ "accesskit",
  "cpu-time",
  "executor-core",
  "keyboard-types",
@@ -13460,6 +13461,8 @@ dependencies = [
  "thiserror 2.0.21",
  "waterui",
  "waterui-assets-planner",
+ "waterui-backend-core",
+ "waterui-capture",
  "waterui-core",
  "waterui-graphics",
  "waterui-preview-protocol",

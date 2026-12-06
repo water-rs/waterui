@@ -9,8 +9,8 @@ use hydrolysis::{AccessibilityActivationPointError, HeadlessRuntime};
 use waterui::component::input::ContentType;
 
 use crate::app::SemanticApp;
-use crate::driver::RuntimeDriver;
 use crate::semantics::{CheckedState, NodeBounds, NodeId, NodeSnapshot, Role};
+use waterui_backend_core::offscreen::OffscreenSession;
 
 /// Chainable semantic selector.
 #[derive(Debug, Clone)]
@@ -685,7 +685,7 @@ pub fn format_candidate(node: &NodeSnapshot) -> String {
 }
 
 /// The semantic surface every element handle exposes: accessibility actions.
-impl<R: RuntimeDriver> ElementRef<R> {
+impl<R: OffscreenSession> ElementRef<R> {
     /// Performs a click/tap action.
     #[track_caller]
     pub fn tap(&self, app: &mut SemanticApp<R>) {
