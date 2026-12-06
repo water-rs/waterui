@@ -1,0 +1,21 @@
+[package]
+name = "waterui-catalog"
+version = "0.5.1"
+edition = "2024"
+rust-version.workspace = true
+authors = ["Lexo Liu"]
+description = "Standard #[preview] cases for every rendering WaterUI component, rendered by every backend's gallery"
+license.workspace = true
+repository.workspace = true
+keywords = ["ui", "waterui", "preview", "gallery"]
+categories = ["gui"]
+
+[lints]
+workspace = true
+
+[dependencies]
+waterui = { workspace = true, features = ["assets", "link", "list", "navigation", "picker", "slider", "stepper", "toggle", "text-field", "secure-field", "effects"] }
+
+[dev-dependencies]
+object = { version = "0.40", default-features = false, features = ["read", "std"] }
+waterui-meta.workspace = true
