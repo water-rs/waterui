@@ -14,7 +14,41 @@ categories = ["gui"]
 workspace = true
 
 [dependencies]
-waterui = { workspace = true, features = ["assets", "link", "list", "navigation", "picker", "slider", "stepper", "toggle", "text-field", "secure-field", "effects", "highlight", "canvas", "gpu", "color-picker", "date-picker", "multi-date-picker", "calendar", "dialog", "snackbar", "menu", "form", "avatar", "table", "webview", "video", "camera", "map"] }
+waterui = { workspace = true, default-features = false, features = ["assets", "gpu", "highlight"] }
+
+[features]
+default = ["full"]
+full = [
+    "containers",
+    "controls",
+    "effects",
+    "graphics",
+    "media",
+    "presentation",
+    "primitives",
+    "structure",
+    "web",
+]
+containers = ["waterui/avatar", "waterui/list", "waterui/navigation", "waterui/picker", "waterui/table"]
+controls = ["waterui/link", "waterui/picker", "waterui/slider", "waterui/stepper", "waterui/text-field", "waterui/toggle"]
+effects = []
+graphics = ["waterui/canvas"]
+media = ["waterui/camera", "waterui/map", "waterui/video"]
+presentation = [
+    "waterui/calendar",
+    "waterui/color-picker",
+    "waterui/date-picker",
+    "waterui/dialog",
+    "waterui/form",
+    "waterui/menu",
+    "waterui/multi-date-picker",
+    "waterui/picker",
+    "waterui/snackbar",
+    "waterui/toggle",
+]
+primitives = []
+structure = ["waterui/effects", "waterui/list", "waterui/menu", "waterui/navigation", "waterui/picker", "waterui/secure-field"]
+web = ["waterui/webview"]
 
 [dev-dependencies]
 object = { version = "0.40", default-features = false, features = ["read", "std"] }
