@@ -25,7 +25,8 @@ use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, NSObjectProtocol};
 use objc2::sel;
 use objc2::{
-    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message as _, define_class,
+    msg_send,
 };
 use objc2_app_kit::{
     NSEvent, NSEventPhase, NSEventType, NSMarkedClauseSegmentAttributeName, NSPasteboard,
@@ -67,6 +68,21 @@ pub struct InputViewIvars {
     /// input method did not consume it.
     handling_key_down: std::cell::Cell<bool>,
     key_down_was_consumed: std::cell::Cell<bool>,
+    /// Tracks whether `NSTextInputContext` opened a marked-text session since
+    /// the last clear or commit, so `discard_marked_text` avoids resetting an
+    /// already-unmarked context.
+    context_has_marked_text: std::cell::Cell<bool>,
+    /// The `keyDown:` event currently inside `NSTextInputContext::handleEvent:`
+    /// so stream clients can emit `SurfaceEvent::Key` right before
+    /// `SurfaceEvent::TextInput`.
+    active_key_down: RefCell<Option<Retained<NSEvent>>>,
+    /// Whether `insertText:replacementRange:` already emitted the press event
+    /// for `active_key_down`.
+    stream_key_emitted: std::cell::Cell<bool>,
+    /// Physical keyCodes whose `keyDown:` was consumed by the text system
+    /// without emitting `SurfaceEvent::Key(pressed: true)`, so `keyUp:` does
+    /// not emit an orphan release.
+    consumed_key_codes: RefCell<Vec<u16>>,
     /// The physical key whose Command-V press `performKeyEquivalent:` turned
     /// into a paste, until its release goes by: the shortcut is the command,
     /// so neither half of it is also a key event.
@@ -121,6 +137,7 @@ define_class!(
                 let marked = client.marked_range();
                 if text.is_empty() {
                     if let Some(range) = explicit.or(marked) {
+                        self.ivars().context_has_marked_text.set(false);
                         if self.ivars().handling_key_down.get() {
                             self.ivars().key_down_was_consumed.set(true);
                         }
@@ -128,8 +145,19 @@ define_class!(
                     }
                     return;
                 }
+                if marked.is_some() {
+                    self.ivars().context_has_marked_text.set(false);
+                }
                 if self.ivars().handling_key_down.get() {
                     self.ivars().key_down_was_consumed.set(true);
+                    if !client.owns_document()
+                        && marked.is_none()
+                        && explicit.is_none()
+                        && let Some(key_event) = self.ivars().active_key_down.borrow_mut().take()
+                    {
+                        self.send_key(&key_event, true, keys::surface_code(&key_event));
+                        self.ivars().stream_key_emitted.set(true);
+                    }
                 }
                 let range = explicit.or(marked).unwrap_or_else(|| client.selection());
                 client.replace(range, &text);
@@ -144,15 +172,18 @@ define_class!(
                 let Some(client) = self.editing_client() else {
                     return;
                 };
-                let handled = if selector == sel!(deleteBackward:) {
+                let owns_doc_or_marked =
+                    client.owns_document() || client.marked_range().is_some();
+                let handled = if owns_doc_or_marked && selector == sel!(deleteBackward:) {
                     client.delete_backward();
                     true
-                } else if selector == sel!(deleteForward:) {
+                } else if owns_doc_or_marked && selector == sel!(deleteForward:) {
                     client.delete_forward();
                     true
-                } else if selector == sel!(insertNewline:)
-                    || selector == sel!(insertNewlineIgnoringFieldEditor:)
-                    || selector == sel!(insertLineBreak:)
+                } else if owns_doc_or_marked
+                    && (selector == sel!(insertNewline:)
+                        || selector == sel!(insertNewlineIgnoringFieldEditor:)
+                        || selector == sel!(insertLineBreak:))
                 {
                     client.perform_return();
                     true
@@ -164,8 +195,13 @@ define_class!(
                 } else {
                     false
                 };
-                if handled && self.ivars().handling_key_down.get() {
-                    self.ivars().key_down_was_consumed.set(true);
+                if handled {
+                    self.ivars()
+                        .context_has_marked_text
+                        .set(self.has_marked_text());
+                    if self.ivars().handling_key_down.get() {
+                        self.ivars().key_down_was_consumed.set(true);
+                    }
                 }
             });
         }
@@ -189,6 +225,7 @@ define_class!(
                 let explicit = clamp_ns_range(replacement_range, client.len());
                 let marked = client.marked_range();
                 if text.is_empty() {
+                    self.ivars().context_has_marked_text.set(false);
                     // AppKit clears the pre-edit with empty marked text; that
                     // abandons the session rather than committing it.
                     if let Some(replacement) = explicit {
@@ -201,6 +238,7 @@ define_class!(
                     }
                     return;
                 }
+                self.ivars().context_has_marked_text.set(true);
                 let utf16_len = text.encode_utf16().count();
                 let selected = if selected_range.location == NOT_FOUND {
                     utf16_len..utf16_len
@@ -393,15 +431,36 @@ define_class!(
         // SAFETY: see the module safety note.
         #[unsafe(method(becomeFirstResponder))]
         fn become_first_responder_override(&self) -> bool {
-            self.emit(SurfaceEvent::Focus(true));
-            true
+            // SAFETY: forwards to `NSResponder`'s `becomeFirstResponder`.
+            let accepted: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+            if accepted {
+                if self.window().is_some_and(|window| window.isKeyWindow())
+                    && let Some(context) = self.input_context()
+                {
+                    context.activate();
+                }
+                self.emit(SurfaceEvent::Focus(true));
+            }
+            accepted
         }
 
         // SAFETY: see the module safety note.
         #[unsafe(method(resignFirstResponder))]
         fn resign_first_responder_override(&self) -> bool {
-            self.emit(SurfaceEvent::Focus(false));
-            true
+            // SAFETY: forwards to `NSResponder`'s `resignFirstResponder`.
+            let resigned: bool = unsafe { msg_send![super(self), resignFirstResponder] };
+            if resigned {
+                self.ivars().consumed_key_codes.borrow_mut().clear();
+                if let Some(context) = self.input_context()
+                    && NSTextInputContext::currentInputContext(self.mtm()).is_some_and(|current| {
+                        std::ptr::addr_eq(&raw const *current, &raw const *context)
+                    })
+                {
+                    context.deactivate();
+                }
+                self.emit(SurfaceEvent::Focus(false));
+            }
+            resigned
         }
 
         // SAFETY: see the module safety note.
@@ -639,16 +698,34 @@ define_class!(
                 // key event.
                 self.ivars().handling_key_down.set(true);
                 self.ivars().key_down_was_consumed.set(false);
+                self.ivars().stream_key_emitted.set(false);
+                self.ivars().active_key_down.replace(Some(event.retain()));
                 let had_marked_text = self.has_marked_text();
                 if let Some(context) = self.input_context() {
                     context.handleEvent(event);
                 }
+                self.ivars().active_key_down.borrow_mut().take();
                 self.ivars().handling_key_down.set(false);
+                let key_code = event.keyCode();
                 if !self.ivars().key_down_was_consumed.get()
                     && !had_marked_text
                     && !self.has_marked_text()
                 {
+                    self.ivars()
+                        .consumed_key_codes
+                        .borrow_mut()
+                        .retain(|&code| code != key_code);
                     self.send_key(event, true, keys::surface_code(event));
+                } else if self.ivars().stream_key_emitted.get() {
+                    self.ivars()
+                        .consumed_key_codes
+                        .borrow_mut()
+                        .retain(|&code| code != key_code);
+                } else {
+                    let mut consumed = self.ivars().consumed_key_codes.borrow_mut();
+                    if !consumed.contains(&key_code) {
+                        consumed.push(key_code);
+                    }
                 }
             });
         }
@@ -658,6 +735,16 @@ define_class!(
         fn key_up(&self, event: &NSEvent) {
             if self.ivars().paste_shortcut_key.get() == Some(event.keyCode()) {
                 self.ivars().paste_shortcut_key.set(None);
+                return;
+            }
+            let consumed_pos = self
+                .ivars()
+                .consumed_key_codes
+                .borrow()
+                .iter()
+                .position(|&code| code == event.keyCode());
+            if let Some(pos) = consumed_pos {
+                self.ivars().consumed_key_codes.borrow_mut().swap_remove(pos);
                 return;
             }
             self.send_key(event, false, keys::surface_code(event));
@@ -858,8 +945,20 @@ impl InputView {
     /// Discards the input context's marked-text session, unmarks any remaining
     /// composition on the client, and invalidates character coordinates.
     pub(crate) fn discard_marked_text(&self) {
-        if let Some(context) = self.input_context() {
+        let should_discard =
+            self.ivars().context_has_marked_text.replace(false) || self.has_marked_text();
+        if should_discard && let Some(context) = self.input_context() {
+            let reactivate = NSTextInputContext::currentInputContext(self.mtm())
+                .is_some_and(|current| std::ptr::addr_eq(&raw const *current, &raw const *context))
+                || self.window().is_none_or(|window| {
+                    window.firstResponder().is_some_and(|responder| {
+                        std::ptr::addr_eq(&raw const *responder, &raw const *self)
+                    })
+                });
             context.discardMarkedText();
+            if reactivate {
+                context.activate();
+            }
         }
         self.unmark_document();
         self.invalidate_character_coordinates();
@@ -867,6 +966,7 @@ impl InputView {
 
     /// Commits the client's marked text, if any.
     pub(crate) fn unmark_document(&self) {
+        self.ivars().context_has_marked_text.set(false);
         if let Some(client) = self.client()
             && client.marked_range().is_some()
         {
@@ -1006,6 +1106,9 @@ impl crate::teardown::HandlerSlots for InputView {
         let ivars = self.ivars();
         ivars.event_handler.replace(None);
         ivars.client.replace(None);
+        ivars.active_key_down.replace(None);
+        ivars.consumed_key_codes.borrow_mut().clear();
+        ivars.context_has_marked_text.set(false);
     }
 }
 

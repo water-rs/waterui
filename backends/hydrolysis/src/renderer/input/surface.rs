@@ -870,6 +870,12 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     /// supplies the transform, so a surface that has moved since it was
     /// focused still places the candidate window correctly.
     pub(crate) fn focused_embedded_ime_caret(&self) -> Option<kurbo::Rect> {
+        self.focused_embedded_ime_target().map(|(_, rect)| rect)
+    }
+
+    /// The focused embedded surface's stable sink identity and caret rectangle
+    /// in window hit-test space.
+    pub(crate) fn focused_embedded_ime_target(&self) -> Option<(usize, kurbo::Rect)> {
         let sink = self.hit_test.focused_embedded_sink.as_ref()?;
         let caret = sink.ime_caret()?;
         let target = self
@@ -877,7 +883,10 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             .embedded_input_targets
             .iter()
             .find(|target| target.sink.identity() == sink.identity())?;
-        Some(target.to_window_rect(caret))
+        Some((
+            target.sink.identity() as usize,
+            target.to_window_rect(caret),
+        ))
     }
 }
 

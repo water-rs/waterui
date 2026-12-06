@@ -21,7 +21,6 @@ mod input;
 #[cfg(hydrolysis_uikit)]
 mod session;
 mod surface;
-#[cfg(any(feature = "text-field", feature = "secure-field"))]
 mod text_input;
 #[cfg(hydrolysis_uikit)]
 pub(super) mod uikit;

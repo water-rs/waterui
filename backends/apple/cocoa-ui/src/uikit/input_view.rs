@@ -1617,7 +1617,9 @@ impl InputView {
         press_set: &NSSet<UIPress>,
         phase: PressPhase,
     ) -> Vec<Retained<UIPress>> {
-        let editing = self.editing_client().is_some();
+        let text_system_owns_keys = self
+            .editing_client()
+            .is_some_and(|client| client.owns_document() || client.marked_range().is_some());
         let mut forwarded = Vec::new();
         let mut delivered = false;
         for press in press_set {
@@ -1626,7 +1628,7 @@ impl InputView {
                 continue;
             };
             let logical = keys::surface_key(&key);
-            if editing && is_text_system_key(&logical) {
+            if text_system_owns_keys && is_text_system_key(&logical) {
                 forwarded.push(press);
                 continue;
             }

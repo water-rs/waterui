@@ -2489,10 +2489,8 @@ fn install_input(
             })
         }
     };
-    input.set_text_input_client(Rc::new(crate::gpu_text::GpuSurfaceTextClient::new(
-        deliver,
-        caret,
-        Retained::clone(&input),
+    input.set_text_input_client(Rc::new(cocoa_ui::text_input::StreamTextInputClient::new(
+        deliver, caret, &input,
     )));
     // The responder fills the surface and sits on top of it.
     cocoa_ui::view::add_subview(view.as_platform_view(), input.as_ref());

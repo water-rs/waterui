@@ -16,8 +16,10 @@
 //! are announced through the [`TextInputNotifier`], so the input method's
 //! context never drifts from the document.
 
+use std::cell::RefCell;
 use std::fmt;
 use std::ops::Range;
+use std::rc::Rc;
 
 use objc2::rc::Weak;
 #[cfg(target_os = "ios")]
@@ -33,6 +35,7 @@ use crate::ContentType;
 #[cfg(target_os = "macos")]
 use crate::appkit::input_view::InputView;
 use crate::geometry::Rect;
+use crate::input::{Code, Key, Modifiers, NamedKey, SurfaceEvent};
 #[cfg(target_os = "ios")]
 use crate::uikit::input_view::InputView;
 
@@ -199,6 +202,21 @@ pub trait TextInputClient {
     /// text, and hardware keys all reach the content as `Key` events instead
     /// of the text system.
     fn is_editing(&self) -> bool;
+
+    /// Whether this client owns a full text document (`true`) rather than
+    /// streaming keystrokes and IME compositions into an opaque surface
+    /// (`false`).
+    ///
+    /// Document-owning clients consume editing keys (`Enter`, `Backspace`,
+    /// `Delete`, navigation) through the platform text system and swallow
+    /// committed keystrokes from [`SurfaceEvent::Key`]. Stream clients
+    /// ([`StreamTextInputClient`]) own only an in-flight IME composition:
+    /// while unmarked, hardware keys emit [`SurfaceEvent::Key`] (with the
+    /// press delivered immediately before [`SurfaceEvent::TextInput`] for
+    /// printable keys).
+    fn owns_document(&self) -> bool {
+        true
+    }
 
     /// The keyboard the focused editor asks for. Read when the keyboard is
     /// shown and again after [`TextInputNotifier::reset`].
@@ -437,4 +455,317 @@ pub fn next_grapheme<C: TextInputClient + ?Sized>(client: &C, offset: usize) -> 
     }
     let cluster = text.rangeOfComposedCharacterSequenceAtIndex(0);
     offset..(offset + cluster.length)
+}
+
+/// The composition the input method is marking, in UTF-16 units.
+#[derive(Debug, Default)]
+struct Marked {
+    text: String,
+    /// The selection within `text`.
+    selected: Range<usize>,
+}
+
+/// A [`TextInputClient`] for surfaces that consume text as an event stream
+/// rather than owning a queryable document.
+///
+/// The only text the client holds is the input method's active marked
+/// (pre-edit) range. Platform text edits and compositions are forwarded as
+/// [`SurfaceEvent`]s through `deliver`, while candidate-window placement reads
+/// the surface's caret rectangle (falling back to the host [`InputView`]'s
+/// bounds when available).
+pub struct StreamTextInputClient {
+    deliver: Rc<dyn Fn(SurfaceEvent)>,
+    caret: Box<dyn Fn() -> Option<Rect>>,
+    view: Weak<InputView>,
+    marked: RefCell<Option<Marked>>,
+}
+
+impl fmt::Debug for StreamTextInputClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamTextInputClient")
+            .field("view_alive", &self.view.load().is_some())
+            .field("marked", &self.marked)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StreamTextInputClient {
+    /// Creates a stream client delivering events through `deliver`, placing
+    /// the input method UI at `caret` and falling back to `view`'s bounds.
+    #[must_use]
+    pub fn new(
+        deliver: Rc<dyn Fn(SurfaceEvent)>,
+        caret: impl Fn() -> Option<Rect> + 'static,
+        view: &InputView,
+    ) -> Self {
+        Self {
+            deliver,
+            caret: Box::new(caret),
+            view: Weak::new(view),
+            marked: RefCell::new(None),
+        }
+    }
+
+    /// Creates a stream client without a fallback [`InputView`] reference.
+    ///
+    /// When `caret` returns `None`, geometry queries report [`Rect::ZERO`].
+    #[must_use]
+    pub fn new_detached(
+        deliver: Rc<dyn Fn(SurfaceEvent)>,
+        caret: impl Fn() -> Option<Rect> + 'static,
+    ) -> Self {
+        Self {
+            deliver,
+            caret: Box::new(caret),
+            view: Weak::default(),
+            marked: RefCell::new(None),
+        }
+    }
+
+    /// Drops any local marked-text state without emitting a synthetic commit.
+    pub fn clear_marked(&self) {
+        self.marked.take();
+    }
+
+    fn place(&self) -> Rect {
+        (self.caret)().unwrap_or_else(|| {
+            self.view.load().map_or(Rect::ZERO, |view| {
+                let bounds = view.bounds();
+                Rect::new(
+                    bounds.origin.x,
+                    bounds.origin.y,
+                    bounds.size.width,
+                    bounds.size.height,
+                )
+            })
+        })
+    }
+}
+
+/// `text` as UTF-16 code units, sliced to `range`.
+fn utf16_slice(text: &str, range: Range<usize>) -> String {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let start = range.start.min(units.len());
+    let end = range.end.min(units.len()).max(start);
+    String::from_utf16_lossy(&units[start..end])
+}
+
+/// The byte offset of `utf16_offset` code units into `text`.
+fn byte_offset(text: &str, utf16_offset: usize) -> usize {
+    let mut units = 0;
+    for (byte, ch) in text.char_indices() {
+        if units >= utf16_offset {
+            return byte;
+        }
+        units += ch.len_utf16();
+    }
+    text.len()
+}
+
+impl TextInputClient for StreamTextInputClient {
+    fn is_editing(&self) -> bool {
+        (self.caret)().is_some() || self.marked.borrow().is_some()
+    }
+
+    fn owns_document(&self) -> bool {
+        false
+    }
+
+    fn traits(&self) -> TextInputTraits {
+        TextInputTraits::default()
+    }
+
+    fn len(&self) -> usize {
+        self.marked
+            .borrow()
+            .as_ref()
+            .map_or(0, |marked| marked.text.encode_utf16().count())
+    }
+
+    fn text(&self, range: Range<usize>) -> String {
+        self.marked
+            .borrow()
+            .as_ref()
+            .map_or_else(String::new, |marked| utf16_slice(&marked.text, range))
+    }
+
+    fn selection(&self) -> Range<usize> {
+        self.marked
+            .borrow()
+            .as_ref()
+            .map_or(0..0, |marked| marked.selected.clone())
+    }
+
+    fn set_selection(&self, range: Range<usize>) {
+        if let Some(marked) = self.marked.borrow_mut().as_mut() {
+            marked.selected = range;
+        }
+    }
+
+    fn marked_range(&self) -> Option<Range<usize>> {
+        let len = self.len();
+        (len > 0).then_some(0..len)
+    }
+
+    fn set_marked_text(&self, text: &str, selected: Range<usize>) {
+        let started = self.marked.borrow().is_none();
+        let caret = byte_offset(text, selected.start);
+        self.marked.replace(Some(Marked {
+            text: text.to_owned(),
+            selected,
+        }));
+        if started {
+            (self.deliver)(SurfaceEvent::CompositionStart);
+        }
+        (self.deliver)(SurfaceEvent::CompositionUpdate {
+            text: text.to_owned(),
+            caret: Some(caret),
+        });
+    }
+
+    fn unmark_text(&self) {
+        if let Some(marked) = self.marked.take() {
+            (self.deliver)(SurfaceEvent::CompositionCommit(marked.text));
+        }
+    }
+
+    fn replace(&self, _range: Range<usize>, text: &str) {
+        let composing = self.marked.take().is_some();
+        (self.deliver)(match (composing, text.is_empty()) {
+            (true, true) => SurfaceEvent::CompositionCancel,
+            (true, false) => SurfaceEvent::CompositionCommit(text.to_owned()),
+            (false, _) => SurfaceEvent::TextInput(text.to_owned()),
+        });
+    }
+
+    fn delete_backward(&self) {
+        let Some(marked) = self
+            .marked
+            .borrow()
+            .as_ref()
+            .map(|marked| (marked.text.clone(), marked.selected.clone()))
+        else {
+            // Outside a composition the surface owns its own buffer: soft
+            // keyboard backspace reaches it as a Backspace key pair.
+            for pressed in [true, false] {
+                (self.deliver)(SurfaceEvent::Key {
+                    pressed,
+                    key: Key::Named(NamedKey::Backspace),
+                    code: Code::Backspace,
+                    modifiers: Modifiers::empty(),
+                    repeat: false,
+                });
+            }
+            return;
+        };
+        let (text, selected) = marked;
+        let range = if selected.is_empty() {
+            if selected.start == 0 {
+                return;
+            }
+            previous_grapheme(self, selected.start)
+        } else {
+            selected
+        };
+        let mut units: Vec<u16> = text.encode_utf16().collect();
+        let end = range.end.min(units.len());
+        let start = range.start.min(end);
+        units.drain(start..end);
+        if units.is_empty() {
+            self.marked.replace(None);
+            (self.deliver)(SurfaceEvent::CompositionCancel);
+            return;
+        }
+        let text = String::from_utf16_lossy(&units);
+        let caret = byte_offset(&text, start);
+        self.marked.replace(Some(Marked {
+            text: text.clone(),
+            selected: start..start,
+        }));
+        (self.deliver)(SurfaceEvent::CompositionUpdate {
+            text,
+            caret: Some(caret),
+        });
+    }
+
+    fn delete_forward(&self) {
+        let Some(marked) = self
+            .marked
+            .borrow()
+            .as_ref()
+            .map(|marked| (marked.text.clone(), marked.selected.clone()))
+        else {
+            for pressed in [true, false] {
+                (self.deliver)(SurfaceEvent::Key {
+                    pressed,
+                    key: Key::Named(NamedKey::Delete),
+                    code: Code::Delete,
+                    modifiers: Modifiers::empty(),
+                    repeat: false,
+                });
+            }
+            return;
+        };
+        let (text, selected) = marked;
+        let len = text.encode_utf16().count();
+        let range = if selected.is_empty() {
+            if selected.end >= len {
+                return;
+            }
+            next_grapheme(self, selected.end)
+        } else {
+            selected
+        };
+        let mut units: Vec<u16> = text.encode_utf16().collect();
+        let end = range.end.min(units.len());
+        let start = range.start.min(end);
+        units.drain(start..end);
+        if units.is_empty() {
+            self.marked.replace(None);
+            (self.deliver)(SurfaceEvent::CompositionCancel);
+            return;
+        }
+        let text = String::from_utf16_lossy(&units);
+        let caret = byte_offset(&text, start);
+        self.marked.replace(Some(Marked {
+            text: text.clone(),
+            selected: start..start,
+        }));
+        (self.deliver)(SurfaceEvent::CompositionUpdate {
+            text,
+            caret: Some(caret),
+        });
+    }
+
+    fn first_rect(&self, _range: Range<usize>) -> Rect {
+        self.place()
+    }
+
+    fn caret_rect(&self, _offset: usize) -> Rect {
+        self.place()
+    }
+
+    fn selection_rects(&self, _range: Range<usize>) -> Vec<Rect> {
+        Vec::new()
+    }
+
+    fn closest_offset(&self, _point: kurbo::Point) -> usize {
+        self.selection().start
+    }
+
+    fn perform_return(&self) {
+        if self.marked.borrow().is_some() {
+            self.unmark_text();
+            return;
+        }
+        for pressed in [true, false] {
+            (self.deliver)(SurfaceEvent::Key {
+                pressed,
+                key: Key::Named(NamedKey::Enter),
+                code: Code::Enter,
+                modifiers: Modifiers::empty(),
+                repeat: false,
+            });
+        }
+    }
 }

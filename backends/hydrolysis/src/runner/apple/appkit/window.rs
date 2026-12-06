@@ -46,7 +46,6 @@ use waterui_layout::padding::EdgeInsets;
 use super::super::accessibility::AccessibilityBridge;
 use super::super::input::InputTranslator;
 use super::super::surface::{AppleViewHandle, AppleViewSurface};
-#[cfg(any(feature = "text-field", feature = "secure-field"))]
 use super::super::text_input::{DocumentClient, ImeShared};
 use super::placement::{
     cocoa_rect_to_top_left, full_size_content_safe_area, primary_screen_height, screen_number_id,
@@ -308,7 +307,6 @@ pub(super) struct AppKitHostWindow {
     safe_area: Binding<EdgeInsets>,
     display_moved: Rc<Cell<bool>>,
     poster: UiThreadPoster<MainQueueWake>,
-    #[cfg(any(feature = "text-field", feature = "secure-field"))]
     ime: Rc<ImeShared>,
     #[cfg(feature = "accessibility")]
     accessibility: Rc<AccessibilityBridge>,
@@ -728,16 +726,16 @@ impl AppKitHostWindow {
 
         let (shared, initial_max_fps, request_frame) = create_window_shared(mtm, &window, &view);
 
-        #[cfg(not(any(
-            feature = "text-field",
-            feature = "secure-field",
-            feature = "accessibility"
-        )))]
-        let _ = request_frame;
-
-        #[cfg(any(feature = "text-field", feature = "secure-field"))]
         let ime = {
-            let ime = ImeShared::new(view.text_input_notifier(), Rc::clone(&request_frame));
+            let deliver = {
+                let shared = Rc::downgrade(&shared);
+                Rc::new(move |event| {
+                    if let Some(shared) = shared.upgrade() {
+                        let _ = shared.push_surface_event(event);
+                    }
+                })
+            };
+            let ime = ImeShared::new(&view, deliver, Rc::clone(&request_frame));
             view.set_text_input_client(Rc::new(DocumentClient(Rc::clone(&ime))));
             ime
         };
@@ -782,7 +780,6 @@ impl AppKitHostWindow {
             safe_area,
             display_moved,
             poster,
-            #[cfg(any(feature = "text-field", feature = "secure-field"))]
             ime,
             #[cfg(feature = "accessibility")]
             accessibility,
@@ -820,7 +817,6 @@ impl AppKitHostWindow {
         &self.shared
     }
 
-    #[cfg(any(feature = "text-field", feature = "secure-field"))]
     pub(super) const fn ime(&self) -> &Rc<ImeShared> {
         &self.ime
     }
