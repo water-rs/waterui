@@ -2185,11 +2185,10 @@ const F16_SEPARABLE: f64 = 2.0;
 /// quantization (`<= 1/512` of each adjacent-tap difference per paired sample).
 const F16_SEPARABLE_BILINEAR: f64 = 6.0;
 
-/// Steps for a separable stage in encoded sRGB. The route runs `to_srgb`,
-/// the horizontal stage, the vertical stage and `from_srgb`: three
-/// writes of encoded values, which decoding amplifies by up to sRGB's
-/// exponent 2.4, and one of the linear result.
-const F16_SEPARABLE_SRGB: f64 = 3.0f64.mul_add(2.4, 1.0);
+/// Steps for a separable bilinear-paired Gaussian pass in encoded sRGB:
+/// `to_srgb` plus the two encoded-space bilinear passes (`1 + 6 = 7`
+/// encoded steps amplified by sRGB's exponent `2.4`), then `from_srgb`.
+const F16_SEPARABLE_BILINEAR_SRGB: f64 = (1.0 + F16_SEPARABLE_BILINEAR).mul_add(2.4, 1.0);
 
 /// Runs `filter` on the wgpu executor over f16 textures and on the CPU,
 /// checks they agree to the precision of the `steps` half-float writes on
@@ -2270,7 +2269,7 @@ fn cpu_blurs_match_the_wgpu_executor_and_window_aprons() {
     let gaussian = filters::GaussianBlur::new(1.7_f32);
     assert_f16_matches_cpu(&gpu, gaussian, (23, 17), &input, F16_SEPARABLE_BILINEAR);
     let encoded = gaussian.in_space(OperatingSpace::Srgb);
-    assert_f16_matches_cpu(&gpu, encoded, (23, 17), &input, F16_SEPARABLE_SRGB);
+    assert_f16_matches_cpu(&gpu, encoded, (23, 17), &input, F16_SEPARABLE_BILINEAR_SRGB);
     let box_blur = filters::Blur(2.0_f32);
     assert_f16_matches_cpu(&gpu, box_blur, (23, 17), &input, F16_SEPARABLE);
 
@@ -2296,7 +2295,7 @@ fn cpu_blurs_match_the_wgpu_executor_and_window_aprons() {
         gaussian.in_space(OperatingSpace::Srgb),
         (32, 3),
         &step,
-        F16_SEPARABLE_SRGB,
+        F16_SEPARABLE_BILINEAR_SRGB,
     );
     let crossing = encoded_half_crossing(&blurred[middle.clone()]);
     assert!(
