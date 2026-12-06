@@ -10656,7 +10656,7 @@ impl GpuRenderer {
         }
         let wait_sub = {
             let direct = self.direct_uploads.as_mut().expect("checked by caller");
-            match direct.acquire(&self.device, instance_bytes, stop_bytes, global_bytes)? {
+            match direct.acquire(&self.device)? {
                 upload::Acquire::Ready => None,
                 upload::Acquire::Wait(submission) => Some(submission),
             }
