@@ -219,7 +219,7 @@ impl<H: SessionHost> AppleOffscreenSession<H> {
     /// # Errors
     /// [`ContentError`] naming the views still owing content at the
     /// deadline, or the load that failed.
-    #[cfg(feature = "preview")]
+    #[cfg(preview_entry)]
     pub(crate) fn await_content(
         &self,
         deadline: Duration,
