@@ -404,4 +404,73 @@ linux.capabilities = ["CAP_NET_ADMIN"]
                 .is_err()
         );
     }
+
+    #[test]
+    fn the_unit_holds_only_the_declared_capabilities() {
+        let mut services = Services::default();
+        services
+            .merge("waterkit-vpn", declared(TUNNEL))
+            .expect("merge");
+        let service = services.iter().next().expect("one service");
+        assert_eq!(
+            systemd_unit_name("dev.acme.app", service),
+            "dev.acme.app.tunnel.service"
+        );
+        let unit = systemd_unit(service, "/opt/dev.acme.app/acme-tunnel").expect("unit");
+        assert_eq!(
+            unit,
+            include_str!("../../../tests/fixtures/services/tunnel.service")
+        );
+    }
+
+    /// Staging writes one entry and one `[[bin]]` per service, and an empty
+    /// set restores the scaffolded manifest.
+    #[test]
+    fn staging_writes_an_entry_and_a_bin_per_service() {
+        let backend = tempfile::tempdir().expect("backend dir");
+        let manifest = backend.path().join("Cargo.toml");
+        let scaffolded = format!(
+            "{}\n{SERVICES_BEGIN}\n{SERVICES_END}\n",
+            include_str!("../../../tests/fixtures/services/scaffolded.toml")
+        );
+        std::fs::write(&manifest, &scaffolded).expect("manifest");
+        let mut services = Services::default();
+        services
+            .merge("waterkit-vpn", declared(TUNNEL))
+            .expect("merge");
+
+        smol::block_on(stage_services(
+            backend.path(),
+            &services,
+            "acme",
+            "acme-hydrolysis",
+        ))
+        .expect("stage");
+        let staged: toml::Table =
+            toml::from_str(&std::fs::read_to_string(&manifest).expect("staged")).expect("TOML");
+        let bins = staged["bin"].as_array().expect("bins");
+        assert_eq!(bins.len(), 2, "{bins:?}");
+        assert_eq!(bins[1]["name"].as_str(), Some("acme-hydrolysis-tunnel"));
+        let entry =
+            std::fs::read_to_string(backend.path().join("src/bin/waterui-services/tunnel.rs"))
+                .expect("entry");
+        assert!(entry.contains("use acme as _;"), "{entry}");
+        assert!(
+            entry.contains("fn waterkit_vpn_service_main() -> i32;"),
+            "{entry}"
+        );
+
+        smol::block_on(stage_services(
+            backend.path(),
+            &Services::default(),
+            "acme",
+            "acme-hydrolysis",
+        ))
+        .expect("restage");
+        assert_eq!(
+            std::fs::read_to_string(&manifest).expect("restaged"),
+            scaffolded
+        );
+        assert!(!backend.path().join("src/bin/waterui-services").exists());
+    }
 }

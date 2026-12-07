@@ -1,0 +1,12 @@
+[Unit]
+Description=VPN tunnel
+
+[Service]
+ExecStart=/opt/dev.acme.app/acme-tunnel
+DynamicUser=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

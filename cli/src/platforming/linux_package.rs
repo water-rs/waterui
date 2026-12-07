@@ -122,10 +122,16 @@ pub fn collect_entries(
                 target: std::fs::read_link(&path)?.to_string_lossy().into_owned(),
             }
         } else {
+            // Installed files are root's: executables `0755`, everything
+            // else `0644`, whatever umask staged them.
             Entry::File {
                 dest,
                 source: path,
-                mode: metadata.permissions().mode() & 0o7777,
+                mode: if metadata.permissions().mode() & 0o111 == 0 {
+                    0o644
+                } else {
+                    0o755
+                },
             }
         });
     }
