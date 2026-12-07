@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use clap::Args as ClapArgs;
 use eyre::{Result, bail};
 use waterui_cli::framework::FrameworkChannel;
-use waterui_cli::project::{Manifest, Project};
+use waterui_cli::project::Project;
 
 use crate::line;
 use crate::shell::Shell;
@@ -17,7 +17,7 @@ pub struct Args {
     /// Pin dev to an exact commit of the framework repository's dev history.
     #[arg(long, value_name = "SHA")]
     rev: Option<String>,
-    /// Project directory containing Water.toml.
+    /// Project directory containing Water.toml, or a Cargo workspace root with `WaterUI` members.
     #[arg(long, default_value = ".")]
     path: PathBuf,
 }
@@ -43,18 +43,14 @@ impl Args {
 }
 
 pub async fn run(shell: &Shell, args: Args) -> Result<()> {
+    let host = waterui_cli::toolchain::Host::current();
     let manifest = if let Some(channel) = args.selection()? {
-        Project::select_channel(
-            &waterui_cli::toolchain::Host::current(),
-            &args.path,
-            channel,
-            args.rev.as_deref(),
-        )
-        .await?
-        .manifest()
-        .clone()
+        Project::select_channel(&host, &args.path, channel, args.rev.as_deref())
+            .await?
+            .manifest()
+            .clone()
     } else {
-        Manifest::open(args.path.join("Water.toml")).await?
+        Project::inspect_channel_manifest(&host, &args.path).await?
     };
     if let Some(framework) = manifest.framework() {
         line!(shell, "{}", toml::to_string_pretty(&framework)?);

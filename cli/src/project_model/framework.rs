@@ -1047,21 +1047,66 @@ impl ResolvedFramework {
         self.generated_patches()
     }
 
-    /// Rewrite a project manifest's dependencies and `[patch]` tables for this
-    /// framework, clearing `previous_patches` first: the entries the manifest
-    /// carried for whatever it was built against before, a channel's or a
-    /// local checkout's.
+    /// Rewrite a standalone project manifest's dependencies and `[patch]` tables
+    /// for this framework, clearing `previous_patches` first: the entries the
+    /// manifest carried for whatever it was built against before, a channel's or
+    /// a local checkout's.
     pub(crate) fn update_manifest(
         &self,
         document: &mut toml_edit::DocumentMut,
         previous_patches: &PatchSet,
+    ) -> Result<()> {
+        self.update_package_dependencies(document, false)?;
+        let patches = self.patches();
+        rewrite_patch_tables(document, previous_patches, &patches)
+    }
+
+    /// Rewrite a Cargo workspace root manifest for this framework: update
+    /// framework-managed entries in `[workspace.dependencies]`, update any
+    /// direct package dependencies declared on the root manifest itself while
+    /// preserving `{ workspace = true }` inheritance, and rewrite the root
+    /// `[patch]` tables.
+    pub(crate) fn update_workspace_root_manifest(
+        &self,
+        document: &mut toml_edit::DocumentMut,
+        previous_patches: &PatchSet,
+    ) -> Result<()> {
+        if let Some(dependencies) = document
+            .get_mut("workspace")
+            .and_then(|workspace| workspace.get_mut("dependencies"))
+            .and_then(toml_edit::Item::as_table_like_mut)
+        {
+            self.update_dependencies("workspace.dependencies", dependencies, false)?;
+        }
+        self.update_package_dependencies(document, true)?;
+        let patches = self.patches();
+        rewrite_patch_tables(document, previous_patches, &patches)
+    }
+
+    /// Rewrite a Cargo workspace member manifest for this framework: keep
+    /// `{ workspace = true }` dependencies intact, update any direct
+    /// framework-managed dependencies, and strip stale framework `[patch]`
+    /// entries because Cargo honours `[patch]` only at the workspace root.
+    pub(crate) fn update_workspace_member_manifest(
+        &self,
+        document: &mut toml_edit::DocumentMut,
+        previous_patches: &PatchSet,
+    ) -> Result<()> {
+        self.update_package_dependencies(document, true)?;
+        rewrite_patch_tables(document, previous_patches, &PatchSet::default())
+    }
+
+    fn update_package_dependencies(
+        &self,
+        document: &mut toml_edit::DocumentMut,
+        allow_workspace_inheritance: bool,
     ) -> Result<()> {
         for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
             if let Some(dependencies) = document
                 .get_mut(section)
                 .and_then(toml_edit::Item::as_table_like_mut)
             {
-                self.update_dependencies(section, dependencies)?;
+                self.update_dependencies(section, dependencies, allow_workspace_inheritance)?;
             }
         }
         if let Some(targets) = document
@@ -1077,21 +1122,30 @@ impl ResolvedFramework {
                         self.update_dependencies(
                             &format!("target.\"{cfg}\".{section}"),
                             dependencies,
+                            allow_workspace_inheritance,
                         )?;
                     }
                 }
             }
         }
-        let patches = self.patches();
-        rewrite_patch_tables(document, previous_patches, &patches)
+        Ok(())
     }
 
     fn update_dependencies(
         &self,
         table: &str,
         dependencies: &mut dyn toml_edit::TableLike,
+        allow_workspace_inheritance: bool,
     ) -> Result<()> {
         for (name, dependency) in dependencies.iter_mut() {
+            let inherits_workspace = dependency
+                .as_table_like()
+                .and_then(|table| table.get("workspace"))
+                .and_then(toml_edit::Item::as_bool)
+                == Some(true);
+            if allow_workspace_inheritance && inherits_workspace {
+                continue;
+            }
             let package = dependency
                 .get("package")
                 .and_then(toml_edit::Item::as_str)
@@ -8275,5 +8329,196 @@ hydrolysis-m3 = { git = "https://github.com/water-rs/hydrolysis-m3", rev = "d887
             .to_string();
             assert!(message.contains("dev"), "{message} must name dev");
         }
+    }
+
+    #[test]
+    fn workspace_root_manifest_updates_workspace_dependencies_and_root_patches() {
+        let mut framework = dev_framework();
+        let patch_dep: Dependency = toml::from_str::<toml::Value>(&format!(
+            "git = \"https://github.com/water-rs/waterui\"\nrev = \"{}\"",
+            "a".repeat(40)
+        ))
+        .unwrap()
+        .try_into()
+        .unwrap();
+        framework
+            .patches
+            .entry("crates-io".into())
+            .or_default()
+            .insert("wgpu".into(), patch_dep.clone());
+        framework
+            .patches
+            .entry("crates-io".into())
+            .or_default()
+            .insert("waterkit-audio".into(), patch_dep);
+        framework.locked_versions.insert(
+            "wgpu".into(),
+            vec!["29.0.4".to_owned(), "30.0.1".to_owned()],
+        );
+        framework
+            .locked_versions
+            .insert("waterkit-audio".into(), vec!["0.4.2".to_owned()]);
+
+        let mut previous_patches = PatchSet::default();
+        let stale: Dependency =
+            toml::from_str::<toml::Value>("git = \"https://github.com/water-rs/stale\"")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        previous_patches
+            .entry("crates-io".into())
+            .or_default()
+            .insert("old-framework-crate".into(), stale);
+
+        let mut document: toml_edit::DocumentMut = r#"[workspace]
+members = ["shared", "host", "client"]
+
+[workspace.dependencies]
+waterui = "0.2.0"
+ui-alias = { package = "waterui", version = "0.2.0", features = ["serde"] }
+waterkit-audio = { version = "0.4", features = ["aac"] }
+wgpu = "30"
+serde = { version = "1", features = ["derive"] }
+
+[dependencies]
+waterui = { workspace = true }
+
+[patch.crates-io]
+old-framework-crate = { git = "https://github.com/water-rs/stale" }
+user-custom = { path = "../custom" }
+"#
+        .parse()
+        .unwrap();
+
+        framework
+            .update_workspace_root_manifest(&mut document, &previous_patches)
+            .unwrap();
+
+        let ws_deps = &document["workspace"]["dependencies"];
+        assert_eq!(
+            ws_deps["waterui"]["git"].as_str(),
+            Some(framework_repository())
+        );
+        assert_eq!(ws_deps["waterui"]["branch"].as_str(), Some("main"));
+        assert!(ws_deps["waterui"].get("version").is_none());
+
+        assert_eq!(ws_deps["ui-alias"]["package"].as_str(), Some("waterui"));
+        assert_eq!(
+            ws_deps["ui-alias"]["git"].as_str(),
+            Some(framework_repository())
+        );
+        assert_eq!(ws_deps["ui-alias"]["features"][0].as_str(), Some("serde"));
+
+        assert_eq!(ws_deps["waterkit-audio"]["version"].as_str(), Some("0.4.2"));
+        assert_eq!(
+            ws_deps["waterkit-audio"]["features"][0].as_str(),
+            Some("aac")
+        );
+        assert_eq!(ws_deps["wgpu"]["version"].as_str(), Some("30.0.1"));
+        assert_eq!(ws_deps["serde"]["version"].as_str(), Some("1"));
+
+        // Root package's own workspace-inherited dependency stays intact.
+        assert_eq!(
+            document["dependencies"]["waterui"]["workspace"].as_bool(),
+            Some(true)
+        );
+
+        let patches = &document["patch"]["crates-io"];
+        assert!(patches.get("old-framework-crate").is_none());
+        assert_eq!(patches["user-custom"]["path"].as_str(), Some("../custom"));
+        assert_eq!(
+            patches["waterkit-audio"]["git"].as_str(),
+            Some(framework_repository())
+        );
+        assert_eq!(patches["waterkit-audio"]["branch"].as_str(), Some("main"));
+    }
+
+    #[test]
+    fn workspace_member_manifest_keeps_inherited_dependencies_and_strips_framework_patches() {
+        let mut framework = dev_framework();
+        let patch_dep: Dependency = toml::from_str::<toml::Value>(&format!(
+            "git = \"https://github.com/water-rs/waterui\"\nrev = \"{}\"",
+            "a".repeat(40)
+        ))
+        .unwrap()
+        .try_into()
+        .unwrap();
+        framework
+            .patches
+            .entry("crates-io".into())
+            .or_default()
+            .insert("wgpu".into(), patch_dep);
+        framework.locked_versions.insert(
+            "wgpu".into(),
+            vec!["29.0.4".to_owned(), "30.0.1".to_owned()],
+        );
+
+        let mut previous_patches = PatchSet::default();
+        let stale: Dependency =
+            toml::from_str::<toml::Value>("git = \"https://github.com/water-rs/stale\"")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        previous_patches
+            .entry("crates-io".into())
+            .or_default()
+            .insert("old-framework-crate".into(), stale);
+
+        let mut document: toml_edit::DocumentMut = r#"[package]
+name = "host"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+waterui = { workspace = true, features = ["graphics"] }
+wgpu = { workspace = true }
+
+[dev-dependencies]
+waterui-direct = { package = "waterui", version = "0.2.0" }
+
+[patch.crates-io]
+old-framework-crate = { git = "https://github.com/water-rs/stale" }
+"#
+        .parse()
+        .unwrap();
+
+        framework
+            .update_workspace_member_manifest(&mut document, &previous_patches)
+            .unwrap();
+
+        assert_eq!(
+            document["dependencies"]["waterui"]["workspace"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            document["dependencies"]["waterui"]["features"][0].as_str(),
+            Some("graphics")
+        );
+        assert_eq!(
+            document["dependencies"]["wgpu"]["workspace"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            document["dev-dependencies"]["waterui-direct"]["git"].as_str(),
+            Some(framework_repository())
+        );
+        assert!(document.get("patch").is_none());
+    }
+
+    #[test]
+    fn standalone_manifest_still_rejects_workspace_inherited_dependency() {
+        let framework = dev_framework();
+        let mut document: toml_edit::DocumentMut =
+            "[dependencies]\nwaterui = { workspace = true }\n"
+                .parse()
+                .unwrap();
+        let error = framework
+            .update_manifest(&mut document, &PatchSet::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("select the framework at its Cargo workspace root"),
+            "{error}"
+        );
     }
 }

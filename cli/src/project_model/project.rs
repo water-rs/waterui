@@ -221,50 +221,184 @@ impl Project {
     /// `rev` pins `dev` to an exact commit of the branch's history; the
     /// certified channels reject it.
     ///
+    /// When `path` is a member of a Cargo workspace or a Cargo workspace root
+    /// containing `WaterUI` members, `[workspace.dependencies]`, `[patch]`, and
+    /// `Cargo.lock` are updated at the workspace root while every `WaterUI`
+    /// member in the workspace stays pinned to the same certified revision.
+    ///
     /// # Errors
-    /// Returns an error when resolution, native-project merging, or dependency verification fails.
+    /// Returns an error when resolution, workspace discovery, manifest updates,
+    /// or dependency verification fails.
     pub async fn select_channel(
         host: &Host,
         path: impl AsRef<Path>,
         channel: FrameworkChannel,
         rev: Option<&str>,
     ) -> eyre::Result<Self> {
-        let path = smol::fs::canonicalize(path.as_ref()).await?;
-        let water_path = path.join("Water.toml");
-        let cargo_path = path.join("Cargo.toml");
-        let mut water: toml_edit::DocumentMut =
-            smol::fs::read_to_string(&water_path).await?.parse()?;
-        let previous = Manifest::parse(&water.to_string())?;
-        let mut cargo: toml_edit::DocumentMut =
-            smol::fs::read_to_string(&cargo_path).await?.parse()?;
         let (framework, lockfile) = ResolvedFramework::resolve(host, channel, rev).await?;
+        Self::apply_resolved_channel(host, path, framework, lockfile).await
+    }
+
+    /// Inspect the active framework channel manifest for `path`.
+    ///
+    /// When `path` directly contains `Water.toml`, that manifest is opened as
+    /// is. When `path` is a Cargo workspace root without a root `Water.toml`,
+    /// every `WaterUI` member in the workspace is inspected and must agree on its
+    /// framework selection.
+    ///
+    /// # Errors
+    /// Returns an error when no `Water.toml` can be located, workspace metadata
+    /// fails, or `WaterUI` members in the workspace record conflicting selections.
+    pub async fn inspect_channel_manifest(
+        host: &Host,
+        path: impl AsRef<Path>,
+    ) -> eyre::Result<Manifest> {
+        let path = path.as_ref();
+        let direct_water = path.join("Water.toml");
+        if smol::fs::metadata(&direct_water).await.is_ok() {
+            return Manifest::open(direct_water).await.map_err(Into::into);
+        }
+        let layout = resolve_channel_workspace(host, path).await?;
+        let mut manifests = Vec::with_capacity(layout.waterui_members.len());
+        for member in &layout.waterui_members {
+            let manifest = Manifest::open(member.join("Water.toml")).await?;
+            let fingerprint = channel_selection_fingerprint(&manifest)?;
+            let summary = channel_selection_summary(&manifest);
+            manifests.push((member.as_path(), manifest, fingerprint, summary));
+        }
+        let first_fingerprint = &manifests[0].2;
+        if manifests
+            .iter()
+            .any(|(_, _, fingerprint, _)| fingerprint != first_fingerprint)
+        {
+            let details = manifests
+                .iter()
+                .map(|(member, _, _, summary)| {
+                    let label = member
+                        .strip_prefix(&layout.workspace_root)
+                        .unwrap_or(member);
+                    format!("{}: {summary}", label.display())
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            eyre::bail!(
+                "WaterUI members in the Cargo workspace at {} disagree on their framework \
+                 selection ({details}); run `water channel <channel>` to synchronize them",
+                layout.workspace_root.display()
+            );
+        }
+        let Some((_, manifest, _, _)) = manifests.into_iter().next() else {
+            eyre::bail!(
+                "no Water.toml found in Cargo workspace at {}",
+                layout.workspace_root.display()
+            );
+        };
+        Ok(manifest)
+    }
+
+    pub(crate) async fn apply_resolved_channel(
+        host: &Host,
+        path: impl AsRef<Path>,
+        framework: ResolvedFramework,
+        lockfile: Option<Vec<u8>>,
+    ) -> eyre::Result<Self> {
+        let layout = resolve_channel_workspace(host, path.as_ref()).await?;
+        let mut waterui_states = Vec::with_capacity(layout.waterui_members.len());
+        let mut workspace_previous_patches = cargo_toml::PatchSet::new();
+        for member in &layout.waterui_members {
+            let water_path = member.join("Water.toml");
+            let water: toml_edit::DocumentMut =
+                smol::fs::read_to_string(&water_path).await?.parse()?;
+            let previous = Manifest::parse(&water.to_string())?;
+            let mut member_previous_patches = templates::project_patches(member, &previous)?;
+            extend_patch_set(&mut member_previous_patches, previous.waterui_patches());
+            extend_patch_set(&mut workspace_previous_patches, &member_previous_patches);
+            waterui_states.push(WateruiMemberChannelState {
+                dir: member.clone(),
+                water_path,
+                water,
+                previous,
+                previous_patches: member_previous_patches,
+            });
+        }
+
         let mut updates = Vec::new();
-        framework.update_manifest(&mut cargo, &templates::project_patches(&path, &previous)?)?;
-        water.remove("waterui_path");
-        water["framework"] =
-            toml_edit::Item::Table(toml_edit::ser::to_document(&framework)?.into_table());
-        updates.push((water_path, water.to_string().into_bytes()));
-        updates.push((cargo_path, cargo.to_string().into_bytes()));
+        let root_cargo_path = layout.workspace_root.join("Cargo.toml");
+        let mut root_cargo: toml_edit::DocumentMut =
+            smol::fs::read_to_string(&root_cargo_path).await?.parse()?;
+        if layout.is_workspace {
+            framework
+                .update_workspace_root_manifest(&mut root_cargo, &workspace_previous_patches)?;
+        } else {
+            framework.update_manifest(&mut root_cargo, &workspace_previous_patches)?;
+        }
+        updates.push((root_cargo_path, root_cargo.to_string().into_bytes()));
+
+        if layout.is_workspace {
+            let empty_patches = cargo_toml::PatchSet::new();
+            for member in &layout.all_members {
+                if member == &layout.workspace_root {
+                    continue;
+                }
+                let member_cargo_path = member.join("Cargo.toml");
+                let original_text = smol::fs::read_to_string(&member_cargo_path).await?;
+                let mut member_cargo: toml_edit::DocumentMut = original_text.parse()?;
+                let member_previous_patches = waterui_states
+                    .iter()
+                    .find(|state| &state.dir == member)
+                    .map_or(&empty_patches, |state| &state.previous_patches);
+                framework
+                    .update_workspace_member_manifest(&mut member_cargo, member_previous_patches)?;
+                let updated_text = member_cargo.to_string();
+                if updated_text != original_text {
+                    updates.push((member_cargo_path, updated_text.into_bytes()));
+                }
+            }
+        }
+
+        let framework_table = toml_edit::ser::to_document(&framework)?.into_table();
+        for state in &mut waterui_states {
+            state.water.remove("waterui_path");
+            state.water.remove(WATERUI_PATCHES_KEY);
+            state.water["framework"] = toml_edit::Item::Table(framework_table.clone());
+            updates.push((
+                state.water_path.clone(),
+                state.water.to_string().into_bytes(),
+            ));
+            if let Some(lockfile) = &lockfile {
+                updates.push((state.dir.join("Water.lock"), lockfile.clone()));
+            }
+        }
         if let Some(lockfile) = lockfile {
             updates.push((
-                path.join("Cargo.lock"),
+                layout.workspace_root.join("Cargo.lock"),
                 framework.cargo_lock(&lockfile)?.to_string().into_bytes(),
             ));
-            updates.push((path.join("Water.lock"), lockfile));
         }
+
         let updates: Vec<_> = updates
             .into_iter()
             .map(|(file, contents)| (file, Some(contents)))
             .collect();
-        apply_channel_selection(
+        let config_members: Vec<_> = waterui_states
+            .iter()
+            .map(|state| {
+                (
+                    state.dir.as_path(),
+                    state.previous.apple().deployment_targets(),
+                )
+            })
+            .collect();
+        apply_channel_selection_in_workspace(
             host,
-            &path,
+            &layout.workspace_root,
+            &layout.primary_member,
             framework,
-            previous.apple().deployment_targets(),
+            &config_members,
             updates,
         )
         .await?;
-        Self::open_for_preview_build(host, path)
+        Self::open_for_preview_build(host, &layout.primary_member)
             .await
             .map_err(Into::into)
     }
@@ -2765,28 +2899,157 @@ impl Project {
     }
 }
 
+struct ChannelWorkspace {
+    workspace_root: PathBuf,
+    is_workspace: bool,
+    all_members: Vec<PathBuf>,
+    waterui_members: Vec<PathBuf>,
+    primary_member: PathBuf,
+}
+
+struct WateruiMemberChannelState {
+    dir: PathBuf,
+    water_path: PathBuf,
+    water: toml_edit::DocumentMut,
+    previous: Manifest,
+    previous_patches: cargo_toml::PatchSet,
+}
+
+async fn canonicalize_dir(path: &Path) -> eyre::Result<PathBuf> {
+    let path = path.to_path_buf();
+    unblock(move || {
+        dunce::canonicalize(&path)
+            .wrap_err_with(|| format!("cannot canonicalize {}", path.display()))
+    })
+    .await
+}
+
+fn extend_patch_set(target: &mut cargo_toml::PatchSet, source: &cargo_toml::PatchSet) {
+    for (registry, dependencies) in source {
+        let table = target.entry(registry.clone()).or_default();
+        for (name, dependency) in dependencies {
+            table
+                .entry(name.clone())
+                .or_insert_with(|| dependency.clone());
+        }
+    }
+}
+
+fn channel_selection_fingerprint(
+    manifest: &Manifest,
+) -> eyre::Result<(Option<String>, Option<String>)> {
+    let framework = manifest
+        .framework()
+        .map(toml::to_string)
+        .transpose()
+        .wrap_err("cannot serialize framework selection")?;
+    Ok((framework, manifest.waterui_path().map(str::to_owned)))
+}
+
+fn channel_selection_summary(manifest: &Manifest) -> String {
+    manifest.framework().map_or_else(
+        || {
+            manifest.waterui_path().map_or_else(
+                || "none".to_owned(),
+                |path| format!("local checkout {path}"),
+            )
+        },
+        ToString::to_string,
+    )
+}
+
+async fn resolve_channel_workspace(host: &Host, path: &Path) -> eyre::Result<ChannelWorkspace> {
+    let canonical_path = canonicalize_dir(path).await?;
+    let mut command = cargo_metadata::MetadataCommand::new();
+    command.current_dir(&canonical_path).no_deps();
+    let metadata = host.cargo_metadata(&command).await?;
+    let workspace_root = canonicalize_dir(metadata.workspace_root.as_std_path()).await?;
+
+    let member_ids: BTreeSet<_> = metadata.workspace_members.iter().collect();
+    let mut all_members_set = BTreeSet::new();
+    for package in &metadata.packages {
+        if member_ids.contains(&package.id)
+            && let Some(dir) = package.manifest_path.as_std_path().parent()
+        {
+            all_members_set.insert(canonicalize_dir(dir).await?);
+        }
+    }
+    let all_members: Vec<PathBuf> = all_members_set.into_iter().collect();
+
+    let root_cargo_text = smol::fs::read_to_string(workspace_root.join("Cargo.toml")).await?;
+    let root_cargo: toml_edit::DocumentMut = root_cargo_text.parse()?;
+    let is_workspace = root_cargo.contains_key("workspace");
+
+    let mut waterui_members = Vec::new();
+    for member in &all_members {
+        if smol::fs::metadata(member.join("Water.toml")).await.is_ok() {
+            waterui_members.push(member.clone());
+        }
+    }
+
+    let primary_member = if waterui_members.contains(&canonical_path) {
+        canonical_path
+    } else if canonical_path == workspace_root && is_workspace {
+        waterui_members.first().cloned().ok_or_else(|| {
+            eyre::eyre!(
+                "no Water.toml found in Cargo workspace at {}",
+                workspace_root.display()
+            )
+        })?
+    } else {
+        eyre::bail!(
+            "{} does not contain Water.toml and is not the Cargo workspace root ({})",
+            canonical_path.display(),
+            workspace_root.display()
+        );
+    };
+
+    Ok(ChannelWorkspace {
+        workspace_root,
+        is_workspace,
+        all_members,
+        waterui_members,
+        primary_member,
+    })
+}
+
+#[cfg(test)]
 async fn apply_channel_selection(
     host: &Host,
     root: &Path,
     framework: ResolvedFramework,
     declared: &AppleDeploymentTargets,
+    updates: Vec<(PathBuf, Option<Vec<u8>>)>,
+) -> eyre::Result<()> {
+    apply_channel_selection_in_workspace(host, root, root, framework, &[(root, declared)], updates)
+        .await
+}
+
+async fn apply_channel_selection_in_workspace(
+    host: &Host,
+    workspace_root: &Path,
+    validation_root: &Path,
+    framework: ResolvedFramework,
+    config_members: &[(&Path, &AppleDeploymentTargets)],
     mut updates: Vec<(PathBuf, Option<Vec<u8>>)>,
 ) -> eyre::Result<()> {
-    updates.push((
-        root.join(".cargo/config.toml"),
-        Some(
-            framework
-                .cargo_config(root, declared)
-                .await?
-                .to_string()
-                .into_bytes(),
-        ),
-    ));
+    for &(member_root, declared) in config_members {
+        updates.push((
+            member_root.join(".cargo/config.toml"),
+            Some(
+                framework
+                    .cargo_config(member_root, declared)
+                    .await?
+                    .to_string()
+                    .into_bytes(),
+            ),
+        ));
+    }
     let mut previous = BTreeMap::new();
     for file in updates
         .iter()
         .map(|(file, _)| file.clone())
-        .chain([root.join("Cargo.lock")])
+        .chain([workspace_root.join("Cargo.lock")])
     {
         let contents = match smol::fs::read(&file).await {
             Ok(contents) => Some(contents),
@@ -2799,7 +3062,13 @@ async fn apply_channel_selection(
         for (file, contents) in &updates {
             write_channel_file(file, contents.as_deref()).await?;
         }
-        resolve_cargo_layout(host, root, Some(framework), CargoResolution::Update).await?;
+        resolve_cargo_layout(
+            host,
+            validation_root,
+            Some(framework),
+            CargoResolution::Update,
+        )
+        .await?;
         Ok(())
     }
     .await;
@@ -3421,8 +3690,8 @@ fn framework_local_roots(
         candidates.push(root.to_path_buf());
     }
     // `waterui_patches` is the record of the checkout's `[patch]` tables that
-    // `refresh_local_patches` maintains while `waterui_path` is set; a
-    // channel switch drops the path but not the record, so the record names
+    // `refresh_local_patches` maintains while `waterui_path` is set; older
+    // manifests switched to a channel may still carry the record, so it names
     // framework sources only alongside the path it was written for.
     if let Some(local) = &manifest.waterui_path {
         candidates.push(project_root.join(local));
@@ -7471,5 +7740,783 @@ mod wpe_metadata_tests {
             error.contains("identity"),
             "the error must name the missing key: {error}"
         );
+    }
+}
+
+#[cfg(test)]
+mod workspace_channel_tests {
+    use std::path::{Path, PathBuf};
+
+    use sha2::{Digest as _, Sha256};
+
+    use crate::framework::ResolvedFramework;
+    use crate::toolchain::Host;
+    use crate::toolchain::testing::TestMachine;
+
+    use super::{Project, resolve_channel_workspace};
+
+    fn canonicalize(path: &Path) -> PathBuf {
+        dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+
+    fn metadata_package_json(name: &str, dir: &Path, id: &str) -> serde_json::Value {
+        let dir = canonicalize(dir);
+        serde_json::json!({
+            "name": name,
+            "version": "0.1.0",
+            "id": id,
+            "license": null,
+            "license_file": null,
+            "description": null,
+            "source": null,
+            "dependencies": [],
+            "manifest_path": dir.join("Cargo.toml").to_string_lossy(),
+            "categories": [],
+            "keywords": [],
+            "readme": null,
+            "repository": null,
+            "homepage": null,
+            "documentation": null,
+            "edition": "2024",
+            "links": null,
+            "default_run": null,
+            "rust_version": null,
+            "metadata": null,
+            "features": {},
+            "targets": [{
+                "kind": ["lib"],
+                "crate_types": ["lib"],
+                "name": name,
+                "src_path": dir.join("src/lib.rs").to_string_lossy(),
+                "edition": "2024",
+                "doc": true,
+                "doctest": true,
+                "test": true
+            }],
+            "publish": null,
+            "authors": []
+        })
+    }
+
+    fn metadata_dev_framework_package(
+        workspace_root: &Path,
+        repository: &str,
+        revision: &str,
+    ) -> serde_json::Value {
+        let source = format!("git+{repository}?branch=main#{revision}");
+        let id = format!("git+{repository}?branch=main#waterui@0.2.0");
+        serde_json::json!({
+            "name": "waterui",
+            "version": "0.2.0",
+            "id": id,
+            "license": null,
+            "license_file": null,
+            "description": null,
+            "source": source,
+            "dependencies": [],
+            "manifest_path": workspace_root.join("target/fake/waterui/Cargo.toml").to_string_lossy(),
+            "categories": [],
+            "keywords": [],
+            "readme": null,
+            "repository": null,
+            "homepage": null,
+            "documentation": null,
+            "edition": "2024",
+            "links": null,
+            "default_run": null,
+            "rust_version": null,
+            "metadata": {
+                "waterui": {
+                    "backend-contract": crate::framework::BACKEND_CONTRACT
+                }
+            },
+            "features": {},
+            "targets": [{
+                "kind": ["lib"],
+                "crate_types": ["lib"],
+                "name": "waterui",
+                "src_path": workspace_root.join("target/fake/waterui/src/lib.rs").to_string_lossy(),
+                "edition": "2024",
+                "doc": true,
+                "doctest": true,
+                "test": true
+            }],
+            "publish": null,
+            "authors": []
+        })
+    }
+
+    fn workspace_metadata_json(
+        workspace_root: &Path,
+        members: &[(&str, &Path)],
+        include_dev_framework_package: Option<(&str, &str)>,
+    ) -> String {
+        let workspace_root = canonicalize(workspace_root);
+        let mut packages = Vec::new();
+        let mut workspace_members = Vec::new();
+        let mut resolve_nodes = Vec::new();
+
+        for (name, dir) in members {
+            let dir = canonicalize(dir);
+            let id = format!(
+                "path+file:///{}#{name}@0.1.0",
+                dir.display().to_string().replace('\\', "/")
+            );
+            workspace_members.push(serde_json::Value::String(id.clone()));
+            packages.push(metadata_package_json(name, &dir, &id));
+            resolve_nodes.push(serde_json::json!({
+                "id": id,
+                "dependencies": [],
+                "deps": [],
+                "features": []
+            }));
+        }
+
+        if let Some((repository, revision)) = include_dev_framework_package {
+            let id = format!("git+{repository}?branch=main#waterui@0.2.0");
+            packages.push(metadata_dev_framework_package(
+                &workspace_root,
+                repository,
+                revision,
+            ));
+            resolve_nodes.push(serde_json::json!({
+                "id": id,
+                "dependencies": [],
+                "deps": [],
+                "features": []
+            }));
+        }
+
+        serde_json::json!({
+            "packages": packages,
+            "workspace_members": workspace_members,
+            "workspace_default_members": workspace_members,
+            "resolve": {
+                "nodes": resolve_nodes,
+                "root": null
+            },
+            "target_directory": workspace_root.join("target").to_string_lossy(),
+            "version": 1,
+            "workspace_root": workspace_root.to_string_lossy(),
+            "metadata": null
+        })
+        .to_string()
+    }
+
+    fn dev_framework_with_lock_and_patch() -> (ResolvedFramework, Vec<u8>) {
+        let lock_bytes =
+            b"version = 4\n\n[[package]]\nname = \"waterui\"\nversion = \"0.2.0\"\n".to_vec();
+        let sha256 = hex::encode(Sha256::digest(&lock_bytes));
+        let mut value = toml::Value::try_from(crate::framework::test_fixtures::dev_framework())
+            .expect("serialize dev fixture");
+        let table = value.as_table_mut().expect("dev fixture table");
+        table.insert("lock_sha256".into(), toml::Value::String(sha256));
+        let mut patches = toml::map::Map::new();
+        let mut crates_io = toml::map::Map::new();
+        let mut patch_entry = toml::map::Map::new();
+        patch_entry.insert(
+            "git".into(),
+            toml::Value::String("https://github.com/water-rs/waterui".into()),
+        );
+        patch_entry.insert("rev".into(), toml::Value::String("a".repeat(40)));
+        crates_io.insert("waterui-core".into(), toml::Value::Table(patch_entry));
+        patches.insert("crates-io".into(), toml::Value::Table(crates_io));
+        table.insert("patches".into(), toml::Value::Table(patches));
+        let framework: ResolvedFramework = value.try_into().expect("deserialize dev fixture");
+        (framework, lock_bytes)
+    }
+
+    struct WorkspaceFixture {
+        ws: PathBuf,
+        shared: PathBuf,
+        host: PathBuf,
+        client: PathBuf,
+    }
+
+    fn create_workspace_fixture(
+        root: &Path,
+        host_cargo: &str,
+        client_cargo: &str,
+    ) -> WorkspaceFixture {
+        let ws = root.join("workspace");
+        let shared = ws.join("shared");
+        let host = ws.join("host");
+        let client = ws.join("client");
+        for dir in [&shared, &host, &client] {
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::write(dir.join("src/lib.rs"), "").unwrap();
+        }
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            r#"[workspace]
+members = ["shared", "host", "client"]
+resolver = "3"
+
+[workspace.dependencies]
+waterui = "0.2.0"
+serde = { version = "1", features = ["derive"] }
+
+[patch.crates-io]
+user-custom = { path = "../custom" }
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            shared.join("Cargo.toml"),
+            r#"[package]
+name = "shared"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+waterui = { workspace = true }
+"#,
+        )
+        .unwrap();
+        std::fs::write(host.join("Cargo.toml"), host_cargo).unwrap();
+        std::fs::write(client.join("Cargo.toml"), client_cargo).unwrap();
+        std::fs::write(
+            host.join("Water.toml"),
+            r#"[package]
+name = "Host"
+bundle_identifier = "dev.waterui.host"
+
+[apple.deployment-targets]
+macos = "26.5"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            client.join("Water.toml"),
+            r#"[package]
+name = "Client"
+bundle_identifier = "dev.waterui.client"
+
+[apple.deployment-targets]
+ios = "27.0"
+"#,
+        )
+        .unwrap();
+
+        WorkspaceFixture {
+            ws,
+            shared,
+            host,
+            client,
+        }
+    }
+
+    fn stage_fake_toolchain(machine: &TestMachine, metadata_json: &str) -> Host {
+        machine.install("cargo");
+        machine.install("rustc");
+        machine.respond(
+            "RUSTC_VERBOSE",
+            "rustc 1.99.0 (waterui-test)\n\
+             binary: rustc\n\
+             host: x86_64-unknown-linux-gnu\n\
+             release: 1.99.0\n\
+             LLVM version: 20.1.0\n",
+        );
+        machine.respond("CARGO_METADATA", metadata_json);
+        machine.host(std::iter::empty::<(&str, &str)>())
+    }
+
+    fn assert_dev_workspace_state(
+        fixture: &WorkspaceFixture,
+        shared_cargo_before: &str,
+        host_cargo: &str,
+        client_cargo: &str,
+        lock_bytes: &[u8],
+    ) {
+        // Workspace root Cargo.toml carries updated [workspace.dependencies] and [patch.crates-io].
+        let root_cargo: toml::Value =
+            toml::from_str(&std::fs::read_to_string(fixture.ws.join("Cargo.toml")).unwrap())
+                .unwrap();
+        assert_eq!(
+            root_cargo["workspace"]["dependencies"]["waterui"]["git"].as_str(),
+            Some("https://github.com/water-rs/waterui")
+        );
+        assert_eq!(
+            root_cargo["workspace"]["dependencies"]["waterui"]["branch"].as_str(),
+            Some("main")
+        );
+        assert_eq!(
+            root_cargo["workspace"]["dependencies"]["serde"]["version"].as_str(),
+            Some("1")
+        );
+        assert_eq!(
+            root_cargo["patch"]["crates-io"]["waterui-core"]["git"].as_str(),
+            Some("https://github.com/water-rs/waterui")
+        );
+        assert_eq!(
+            root_cargo["patch"]["crates-io"]["user-custom"]["path"].as_str(),
+            Some("../custom")
+        );
+
+        // Member Cargo.toml files keep `{ workspace = true }` untouched and receive no [patch].
+        assert_eq!(
+            std::fs::read_to_string(fixture.shared.join("Cargo.toml")).unwrap(),
+            shared_cargo_before
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.host.join("Cargo.toml")).unwrap(),
+            host_cargo
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.client.join("Cargo.toml")).unwrap(),
+            client_cargo
+        );
+
+        // Only workspace root receives Cargo.lock; no stray member Cargo.lock is written.
+        assert!(fixture.ws.join("Cargo.lock").is_file());
+        assert!(!fixture.host.join("Cargo.lock").exists());
+        assert!(!fixture.client.join("Cargo.lock").exists());
+        assert!(!fixture.shared.join("Cargo.lock").exists());
+
+        // Both WaterUI members receive identical [framework] and certified Water.lock; shared does not.
+        assert_eq!(
+            std::fs::read(fixture.host.join("Water.lock")).unwrap(),
+            lock_bytes
+        );
+        assert_eq!(
+            std::fs::read(fixture.client.join("Water.lock")).unwrap(),
+            lock_bytes
+        );
+        assert!(!fixture.shared.join("Water.toml").exists());
+        assert!(!fixture.shared.join("Water.lock").exists());
+
+        let host_water: toml::Value =
+            toml::from_str(&std::fs::read_to_string(fixture.host.join("Water.toml")).unwrap())
+                .unwrap();
+        let client_water: toml::Value =
+            toml::from_str(&std::fs::read_to_string(fixture.client.join("Water.toml")).unwrap())
+                .unwrap();
+        assert_eq!(host_water["framework"], client_water["framework"]);
+        assert_eq!(host_water["framework"]["channel"].as_str(), Some("dev"));
+
+        // Each WaterUI member keeps its own effective Apple deployment targets in .cargo/config.toml.
+        let host_cfg: toml::Value = toml::from_str(
+            &std::fs::read_to_string(fixture.host.join(".cargo/config.toml")).unwrap(),
+        )
+        .unwrap();
+        let client_cfg: toml::Value = toml::from_str(
+            &std::fs::read_to_string(fixture.client.join(".cargo/config.toml")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            host_cfg["env"]["MACOSX_DEPLOYMENT_TARGET"].as_str(),
+            Some("26.5")
+        );
+        assert_eq!(
+            client_cfg["env"]["IPHONEOS_DEPLOYMENT_TARGET"].as_str(),
+            Some("27.0")
+        );
+    }
+
+    #[test]
+    fn select_channel_from_workspace_member_updates_root_manifest_lock_and_all_waterui_members() {
+        let machine = TestMachine::new();
+        let host_cargo = r#"[package]
+name = "host"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+waterui = { workspace = true }
+"#;
+        let client_cargo = r#"[package]
+name = "client"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+waterui = { workspace = true, features = ["graphics"] }
+"#;
+        let fixture = create_workspace_fixture(machine.root(), host_cargo, client_cargo);
+        let shared_cargo_before =
+            std::fs::read_to_string(fixture.shared.join("Cargo.toml")).unwrap();
+        let revision = "a".repeat(40);
+        let metadata = workspace_metadata_json(
+            &fixture.ws,
+            &[
+                ("shared", &fixture.shared),
+                ("host", &fixture.host),
+                ("client", &fixture.client),
+            ],
+            Some(("https://github.com/water-rs/waterui", &revision)),
+        );
+        let host = stage_fake_toolchain(&machine, &metadata);
+        let (dev_framework, lock_bytes) = dev_framework_with_lock_and_patch();
+
+        smol::block_on(async {
+            let project = Project::apply_resolved_channel(
+                &host,
+                &fixture.host,
+                dev_framework,
+                Some(lock_bytes.clone()),
+            )
+            .await
+            .expect("channel selection from workspace member must succeed");
+
+            assert_eq!(project.root(), canonicalize(&fixture.host));
+
+            assert_dev_workspace_state(
+                &fixture,
+                &shared_cargo_before,
+                host_cargo,
+                client_cargo,
+                &lock_bytes,
+            );
+
+            // Switching back to stable clears old dev patches from root while preserving user patches.
+            Project::apply_resolved_channel(
+                &host,
+                &fixture.host,
+                crate::framework::test_fixtures::stable_framework(),
+                None,
+            )
+            .await
+            .expect("switching workspace back to stable must succeed");
+            let root_cargo_after: toml::Value =
+                toml::from_str(&std::fs::read_to_string(fixture.ws.join("Cargo.toml")).unwrap())
+                    .unwrap();
+            assert!(
+                root_cargo_after["workspace"]["dependencies"]["waterui"]["version"]
+                    .as_str()
+                    .is_some()
+            );
+            assert!(
+                root_cargo_after["workspace"]["dependencies"]["waterui"]
+                    .get("git")
+                    .is_none()
+            );
+            assert!(
+                root_cargo_after["patch"]["crates-io"]
+                    .get("waterui-core")
+                    .is_none()
+            );
+            assert_eq!(
+                root_cargo_after["patch"]["crates-io"]["user-custom"]["path"].as_str(),
+                Some("../custom")
+            );
+        });
+    }
+
+    #[test]
+    fn select_channel_from_workspace_root_discovers_and_syncs_all_waterui_members() {
+        let machine = TestMachine::new();
+        let host_cargo = r#"[package]
+name = "host"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+waterui = "0.2.0"
+
+[patch.crates-io]
+waterui-core = { git = "https://github.com/water-rs/waterui", branch = "main" }
+"#;
+        let client_cargo = r#"[package]
+name = "client"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+waterui = { workspace = true }
+"#;
+        let fixture = create_workspace_fixture(machine.root(), host_cargo, client_cargo);
+        let revision = "a".repeat(40);
+        let metadata = workspace_metadata_json(
+            &fixture.ws,
+            &[
+                ("shared", &fixture.shared),
+                ("host", &fixture.host),
+                ("client", &fixture.client),
+            ],
+            Some(("https://github.com/water-rs/waterui", &revision)),
+        );
+        let host = stage_fake_toolchain(&machine, &metadata);
+        let (dev_framework, lock_bytes) = dev_framework_with_lock_and_patch();
+
+        // Pre-populate host/Water.toml with a previous dev framework so its stale member patch is stripped.
+        let mut host_water: toml_edit::DocumentMut =
+            std::fs::read_to_string(fixture.host.join("Water.toml"))
+                .unwrap()
+                .parse()
+                .unwrap();
+        host_water["framework"] = toml_edit::Item::Table(
+            toml_edit::ser::to_document(&dev_framework)
+                .unwrap()
+                .into_table(),
+        );
+        std::fs::write(fixture.host.join("Water.toml"), host_water.to_string()).unwrap();
+
+        smol::block_on(async {
+            let project = Project::apply_resolved_channel(
+                &host,
+                &fixture.ws,
+                dev_framework,
+                Some(lock_bytes.clone()),
+            )
+            .await
+            .expect("channel selection at workspace root must succeed");
+
+            // Sorted WaterUI members are [client, host], so primary_member is client.
+            assert_eq!(project.root(), canonicalize(&fixture.client));
+            assert!(!fixture.ws.join("Water.toml").exists());
+            assert!(fixture.ws.join("Cargo.lock").is_file());
+            assert!(!fixture.client.join("Cargo.lock").exists());
+            assert!(!fixture.host.join("Cargo.lock").exists());
+
+            // client keeps `{ workspace = true }`; host's direct dependency is updated and stale patch removed.
+            assert_eq!(
+                std::fs::read_to_string(fixture.client.join("Cargo.toml")).unwrap(),
+                client_cargo
+            );
+            let host_cargo_after: toml::Value =
+                toml::from_str(&std::fs::read_to_string(fixture.host.join("Cargo.toml")).unwrap())
+                    .unwrap();
+            assert_eq!(
+                host_cargo_after["dependencies"]["waterui"]["git"].as_str(),
+                Some("https://github.com/water-rs/waterui")
+            );
+            assert!(host_cargo_after.get("patch").is_none());
+
+            // Inspecting channel from workspace root succeeds when members agree, and fails on drift.
+            let inspected = Project::inspect_channel_manifest(&host, &fixture.ws)
+                .await
+                .expect("workspace root inspection must succeed when members agree");
+            assert_eq!(
+                inspected.framework().and_then(ResolvedFramework::channel),
+                Some(crate::framework::FrameworkChannel::Dev)
+            );
+
+            // Drift client to stable and verify inspection rejects disagreement.
+            let mut drifted: toml_edit::DocumentMut =
+                std::fs::read_to_string(fixture.client.join("Water.toml"))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+            drifted["framework"] = toml_edit::Item::Table(
+                toml_edit::ser::to_document(&crate::framework::test_fixtures::stable_framework())
+                    .unwrap()
+                    .into_table(),
+            );
+            std::fs::write(fixture.client.join("Water.toml"), drifted.to_string()).unwrap();
+            let error = Project::inspect_channel_manifest(&host, &fixture.ws)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("client") && error.contains("host"),
+                "{error}"
+            );
+        });
+    }
+
+    #[test]
+    fn failed_workspace_channel_selection_restores_root_and_member_files() {
+        let machine = TestMachine::new();
+        let member_cargo = r#"[package]
+name = "host"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+waterui = { workspace = true }
+"#;
+        let client_cargo = r#"[package]
+name = "client"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+waterui = { workspace = true }
+"#;
+        let fixture = create_workspace_fixture(machine.root(), member_cargo, client_cargo);
+        let original_root_cargo = std::fs::read(fixture.ws.join("Cargo.toml")).unwrap();
+        let original_root_lock = b"original workspace lock".to_vec();
+        std::fs::write(fixture.ws.join("Cargo.lock"), &original_root_lock).unwrap();
+        let original_host_water = std::fs::read(fixture.host.join("Water.toml")).unwrap();
+        let original_client_water = std::fs::read(fixture.client.join("Water.toml")).unwrap();
+
+        // Metadata omits the expected dev framework revision so validate_dependencies fails.
+        let metadata = workspace_metadata_json(
+            &fixture.ws,
+            &[
+                ("shared", &fixture.shared),
+                ("host", &fixture.host),
+                ("client", &fixture.client),
+            ],
+            None,
+        );
+        let host = stage_fake_toolchain(&machine, &metadata);
+        let (dev_framework, lock_bytes) = dev_framework_with_lock_and_patch();
+
+        smol::block_on(async {
+            let error = Project::apply_resolved_channel(
+                &host,
+                &fixture.host,
+                dev_framework,
+                Some(lock_bytes),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains("does not resolve its selected framework revision"),
+                "{error}"
+            );
+
+            assert_eq!(
+                std::fs::read(fixture.ws.join("Cargo.toml")).unwrap(),
+                original_root_cargo
+            );
+            assert_eq!(
+                std::fs::read(fixture.ws.join("Cargo.lock")).unwrap(),
+                original_root_lock
+            );
+            assert_eq!(
+                std::fs::read(fixture.host.join("Water.toml")).unwrap(),
+                original_host_water
+            );
+            assert_eq!(
+                std::fs::read(fixture.client.join("Water.toml")).unwrap(),
+                original_client_water
+            );
+            assert!(!fixture.host.join("Water.lock").exists());
+            assert!(!fixture.client.join("Water.lock").exists());
+            assert!(!fixture.host.join(".cargo/config.toml").exists());
+            assert!(!fixture.client.join(".cargo/config.toml").exists());
+        });
+    }
+
+    #[test]
+    fn select_channel_rejects_non_waterui_member_and_workspace_without_waterui_members() {
+        let machine = TestMachine::new();
+        let cargo_template = |name: &str| {
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nwaterui = {{ workspace = true }}\n"
+            )
+        };
+        let fixture = create_workspace_fixture(
+            machine.root(),
+            &cargo_template("host"),
+            &cargo_template("client"),
+        );
+        let metadata = workspace_metadata_json(
+            &fixture.ws,
+            &[
+                ("shared", &fixture.shared),
+                ("host", &fixture.host),
+                ("client", &fixture.client),
+            ],
+            None,
+        );
+        let host = stage_fake_toolchain(&machine, &metadata);
+
+        smol::block_on(async {
+            let member_error = Project::apply_resolved_channel(
+                &host,
+                &fixture.shared,
+                crate::framework::test_fixtures::stable_framework(),
+                None,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(
+                member_error.contains("does not contain Water.toml"),
+                "{member_error}"
+            );
+
+            std::fs::remove_file(fixture.host.join("Water.toml")).unwrap();
+            std::fs::remove_file(fixture.client.join("Water.toml")).unwrap();
+            let root_error = Project::apply_resolved_channel(
+                &host,
+                &fixture.ws,
+                crate::framework::test_fixtures::stable_framework(),
+                None,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(
+                root_error.contains("no Water.toml found in Cargo workspace"),
+                "{root_error}"
+            );
+        });
+    }
+
+    #[test]
+    fn real_cargo_metadata_resolves_workspace_layout_offline() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = temp.path().join("ws");
+        let shared = ws.join("shared");
+        let host_app = ws.join("host");
+        let client_app = ws.join("client");
+        for dir in [&shared, &host_app, &client_app] {
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::write(dir.join("src/lib.rs"), "").unwrap();
+        }
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"shared\", \"host\", \"client\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        for (name, dir) in [
+            ("shared", &shared),
+            ("host", &host_app),
+            ("client", &client_app),
+        ] {
+            std::fs::write(
+                dir.join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            host_app.join("Water.toml"),
+            "[package]\nname = \"Host\"\nbundle_identifier = \"dev.waterui.host\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            client_app.join("Water.toml"),
+            "[package]\nname = \"Client\"\nbundle_identifier = \"dev.waterui.client\"\n",
+        )
+        .unwrap();
+
+        let host = Host::current();
+        smol::block_on(async {
+            let from_member = resolve_channel_workspace(&host, &host_app)
+                .await
+                .expect("member workspace resolution");
+            assert!(from_member.is_workspace);
+            assert_eq!(from_member.workspace_root, canonicalize(&ws));
+            assert_eq!(from_member.primary_member, canonicalize(&host_app));
+            assert_eq!(
+                from_member.waterui_members,
+                vec![canonicalize(&client_app), canonicalize(&host_app)]
+            );
+            assert_eq!(
+                from_member.all_members,
+                vec![
+                    canonicalize(&client_app),
+                    canonicalize(&host_app),
+                    canonicalize(&shared),
+                ]
+            );
+
+            let from_root = resolve_channel_workspace(&host, &ws)
+                .await
+                .expect("root workspace resolution");
+            assert!(from_root.is_workspace);
+            assert_eq!(from_root.workspace_root, canonicalize(&ws));
+            assert_eq!(from_root.primary_member, canonicalize(&client_app));
+            assert_eq!(
+                from_root.waterui_members,
+                vec![canonicalize(&client_app), canonicalize(&host_app)]
+            );
+        });
     }
 }
