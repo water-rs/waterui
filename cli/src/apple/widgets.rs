@@ -258,7 +258,7 @@ fn validate_families(widgets: &[DeclaredWidget], platform: TargetPlatform) -> ey
 /// The swift target triple the extension compiles for — the
 /// architecture the Rust slice carries, not a hard-coded arm64.
 #[cfg(target_os = "macos")]
-fn widget_swift_target(
+pub(crate) fn widget_swift_target(
     platform: TargetPlatform,
     triple: &Triple,
     deployment_target: &str,
@@ -285,7 +285,7 @@ fn widget_swift_target(
 
 /// The `PlugIns` directory of the app bundle at `app_path`.
 #[cfg(target_os = "macos")]
-fn plugins_dir(app_path: &Path, sdk_name: &str) -> PathBuf {
+pub(crate) fn plugins_dir(app_path: &Path, sdk_name: &str) -> PathBuf {
     if sdk_name == "macosx" {
         app_path.join("Contents").join("PlugIns")
     } else {
@@ -629,8 +629,20 @@ async fn compile_extension(
     args.extend(source_files.iter().map(|path| path.as_os_str().into()));
 
     args.extend(
-        rust_widget_link_arguments(
-            project, built, options, platform, triple, app_layout, sdk_name,
+        rust_extension_link_arguments(
+            project,
+            built,
+            options,
+            platform,
+            triple,
+            app_layout,
+            // From `PlugIns/<name>.appex/[Contents/MacOS/]` back to the app's
+            // `Frameworks`.
+            if sdk_name == "macosx" {
+                "@executable_path/../../../../Frameworks"
+            } else {
+                "@executable_path/../../Frameworks"
+            },
         )
         .await?,
     );
@@ -1080,7 +1092,9 @@ fn swift_module_name(bundle_id: &str) -> String {
 /// The active `Xcode` toolchain root — `<toolchain>/usr/bin/swiftc` →
 /// `<toolchain>`.
 #[cfg(target_os = "macos")]
-async fn swift_toolchain_dir(host: &crate::toolchain::host::Host) -> eyre::Result<PathBuf> {
+pub(crate) async fn swift_toolchain_dir(
+    host: &crate::toolchain::host::Host,
+) -> eyre::Result<PathBuf> {
     let swiftc = host
         .run("xcrun", ["--find", "swiftc"])
         .await
@@ -1354,14 +1368,14 @@ fn file_list_path(path: &Path) -> eyre::Result<&str> {
 /// extension — the staged shared-runtime dylib in a development build, or
 /// the static archive plus `rustc`'s own native-link report otherwise.
 #[cfg(target_os = "macos")]
-async fn rust_widget_link_arguments(
+pub(crate) async fn rust_extension_link_arguments(
     project: &Project,
     built: &BuiltTarget,
     options: &PackageOptions,
     platform: TargetPlatform,
     triple: &Triple,
     app_layout: &AppleAppLayout,
-    sdk_name: &str,
+    frameworks_rpath: &str,
 ) -> eyre::Result<Vec<std::ffi::OsString>> {
     let mut args: Vec<std::ffi::OsString> = Vec::new();
     if options.uses_shared_rust_runtime(triple) {
@@ -1376,11 +1390,6 @@ async fn rust_widget_link_arguments(
             );
         }
         args.push(app_dylib.as_os_str().into());
-        let frameworks_rpath = if sdk_name == "macosx" {
-            "@executable_path/../../../../Frameworks"
-        } else {
-            "@executable_path/../../Frameworks"
-        };
         args.extend(
             ["-Xlinker", "-rpath", "-Xlinker", frameworks_rpath]
                 .iter()
