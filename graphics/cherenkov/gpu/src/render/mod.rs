@@ -9559,6 +9559,14 @@ impl GpuRenderer {
         // The frame's GPU coverage context restarts with its lowers
         // (issue #2543).
         self.gpu_cov.begin_frame(cherenkov::Instant::now());
+        if !results
+            .iter()
+            .any(|r| r.as_ref().is_ok_and(|l| !l.pending.is_empty()))
+            && !self.atlas.should_check_shrink()
+        {
+            self.commit_empty_rasters(pending, results);
+            return;
+        }
         let rasters: Vec<&glyph::PendingRaster> = results
             .iter()
             .filter_map(|r| r.as_ref().ok())
@@ -9679,6 +9687,60 @@ impl GpuRenderer {
             self.atlas
                 .upload_committed_deferred(&self.device, &self.queue, writes)
         };
+    }
+
+    #[inline]
+    fn commit_empty_rasters(
+        &mut self,
+        pending: &mut [Box<SurfaceState>],
+        results: &mut [Result<Lowered, RenderError>],
+    ) {
+        self.gpu_cov.settle(false);
+        self.atlas.begin_commit(&[]);
+        let live_stamp = self.atlas.live_stamp();
+        for (surf, result) in pending.iter_mut().zip(results.iter_mut()) {
+            match result {
+                Err(_) => Self::discard_surface(surf),
+                Ok(lowered) => {
+                    let needs_apply = !lowered.cell_patches.is_empty()
+                        || !lowered.mask_patches.is_empty()
+                        || surf.layers.values_mut().any(|content| {
+                            !content.is_streaming()
+                                && content
+                                    .retained
+                                    .prepared()
+                                    .1
+                                    .iter()
+                                    .filter_map(|e| e.data.as_ref())
+                                    .any(|e| {
+                                        e.refs & lower::DEFERRED_REFS != 0
+                                            || !e.pending_cells_empty()
+                                    })
+                        });
+                    if needs_apply {
+                        let mut writes = std::mem::take(&mut self.commit_writes);
+                        let _ = self.apply_pending(surf, lowered, &mut writes);
+                        self.commit_writes = writes;
+                    } else {
+                        for content in surf.layers.values_mut() {
+                            if content.is_streaming() {
+                                continue;
+                            }
+                            let (_, emissions) = content.retained.prepared();
+                            for emission in emissions.iter_mut().filter_map(|e| e.data.as_mut()) {
+                                if emission.live_stamp != live_stamp
+                                    && content.storage.refs[emission.refs_range()]
+                                        .iter()
+                                        .all(|&(s, ep)| self.atlas.shelf_matches(s, ep))
+                                {
+                                    emission.live_stamp = live_stamp;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// `AtlasPlan::Resize`'s cold path: repacks surviving coverage into

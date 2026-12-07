@@ -356,25 +356,38 @@ impl InstanceBuf {
     /// back from write-combined storage.
     #[inline]
     pub const fn arm_command_first(&mut self) {
-        self.capture_first = self.direct_ptr.is_some();
-        self.captured_first = None;
+        if self.direct_ptr.is_some() {
+            self.capture_first = true;
+            self.captured_first = None;
+        }
+    }
+
+    /// Whether direct-write first-instance capture is currently armed.
+    #[inline]
+    pub const fn is_capturing_first(&self) -> bool {
+        self.capture_first
     }
 
     /// Records the first emitted [`Instance`] from a direct `spare_capacity_mut`
     /// batch write if capture is armed.
     #[inline]
-    pub const fn record_first_if_armed(&mut self, value: Instance) {
+    pub const fn record_first_if_armed(&mut self, value: &Instance) {
         if self.capture_first {
-            self.captured_first = Some(value);
+            self.captured_first = Some(*value);
             self.capture_first = false;
         }
     }
 
-    /// Takes the captured first [`Instance`] of the command that just lowered.
+    /// Returns the captured first [`Instance`] of the command that just lowered
+    /// (only populated when writing directly into a GPU slot).
     #[inline]
-    pub const fn take_captured_first(&mut self) -> Option<Instance> {
-        self.capture_first = false;
-        self.captured_first.take()
+    pub const fn take_captured_first(&mut self) -> Option<&Instance> {
+        if self.direct_ptr.is_some() {
+            self.capture_first = false;
+            self.captured_first.as_ref()
+        } else {
+            None
+        }
     }
 
     /// Whether emitted instances currently live directly in the attached GPU
@@ -414,9 +427,12 @@ impl InstanceBuf {
     /// for this frame's emission.
     #[inline]
     pub fn clear(&mut self) {
-        self.direct_len = 0;
-        self.direct_read.set(false);
-        self.vec.clear();
+        if self.direct_ptr.is_some() {
+            self.direct_len = 0;
+            self.direct_read.set(false);
+        } else {
+            self.vec.clear();
+        }
     }
 
     #[inline]
@@ -459,11 +475,11 @@ impl InstanceBuf {
 
     #[inline]
     pub fn push(&mut self, value: Instance) {
-        if self.capture_first {
-            self.captured_first = Some(value);
-            self.capture_first = false;
-        }
         if let Some(ptr) = self.direct_ptr {
+            if self.capture_first {
+                self.captured_first = Some(value);
+                self.capture_first = false;
+            }
             if self.direct_len < self.direct_cap {
                 // SAFETY: `direct_len < direct_cap` within the attached slice.
                 unsafe {
@@ -525,33 +541,39 @@ impl InstanceBuf {
 
     #[inline]
     pub fn extend_from_slice(&mut self, other: &[Instance]) {
-        if self.capture_first
-            && let Some(&first) = other.first()
-        {
-            self.captured_first = Some(first);
-            self.capture_first = false;
-        }
-        self.reserve(other.len());
-        if let Some(ptr) = self.direct_ptr {
-            // SAFETY: `reserve` guaranteed `direct_len + other.len() <= direct_cap`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    other.as_ptr(),
-                    ptr.as_ptr().add(self.direct_len),
-                    other.len(),
-                );
+        if self.direct_ptr.is_some() {
+            if self.capture_first
+                && let Some(&first) = other.first()
+            {
+                self.captured_first = Some(first);
+                self.capture_first = false;
             }
-            self.direct_len += other.len();
-        } else {
-            self.vec.extend_from_slice(other);
+            self.reserve(other.len());
+            if let Some(ptr) = self.direct_ptr {
+                // SAFETY: `reserve` guaranteed `direct_len + other.len() <= direct_cap`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        other.as_ptr(),
+                        ptr.as_ptr().add(self.direct_len),
+                        other.len(),
+                    );
+                }
+                self.direct_len += other.len();
+                return;
+            }
         }
+        self.vec.extend_from_slice(other);
     }
 
     #[inline]
     pub fn resize(&mut self, new_len: usize, value: Instance) {
-        let len = self.len();
+        if self.direct_ptr.is_none() {
+            self.vec.resize(new_len, value);
+            return;
+        }
+        let len = self.direct_len;
         if new_len <= len {
-            self.truncate(new_len);
+            self.direct_len = new_len;
             return;
         }
         let add = new_len - len;
@@ -2314,12 +2336,16 @@ struct InstanceTemplate {
 
 impl InstanceTemplate {
     fn new(inst: &Instance, stop_base: u32) -> Self {
+        let mut shape = inst.shape;
+        if inst.meta[0] == KIND_GLYPH {
+            shape.half = [0.0, 0.0];
+        }
         Self {
             kind: inst.meta[0],
             affine: inst.affine[..6]
                 .try_into()
                 .expect("six affine coefficients"),
-            shape: inst.shape,
+            shape,
             inner: inst.inner,
             color: inst.color,
             grad_stop: if has_grad_stop(inst.meta[1]) {
@@ -2385,7 +2411,7 @@ impl RetainedInstance {
             BLANK.affine[7]
         };
         let mut shape = template.shape;
-        if kind == KIND_GLYPH {
+        if (self.glyph_sub[0] | self.glyph_sub[1]) != 0 {
             shape.half = self.sub_offset();
         }
         Instance {
@@ -4511,7 +4537,11 @@ impl<'a> Lowering<'a> {
                     }
                 }
             } else if kind == KIND_FILL {
-                if inst.shape.radii != [0.0; 4] || inst.affine[1] != 0.0 || inst.affine[2] != 0.0 {
+                if (open.vertex_flags & PASS_GENERAL_SHAPE) == 0
+                    && (inst.shape.radii != [0.0; 4]
+                        || inst.affine[1] != 0.0
+                        || inst.affine[2] != 0.0)
+                {
                     open.vertex_flags |= PASS_GENERAL_SHAPE;
                 }
                 if inst.shape.exponent == 2.0 && inst.shape.radii == [inst.shape.half[0]; 4] {
@@ -4549,6 +4579,7 @@ impl<'a> Lowering<'a> {
                     }
                 }
             } else if kind == KIND_FILL
+                && (open.vertex_flags & PASS_GENERAL_SHAPE) == 0
                 && (inst.shape.radii != [0.0; 4] || inst.affine[1] != 0.0 || inst.affine[2] != 0.0)
             {
                 open.vertex_flags |= PASS_GENERAL_SHAPE;
@@ -7902,7 +7933,7 @@ impl<'a> Lowering<'a> {
             .instances
             .take_captured_first()
             .filter(|inst| inst.meta[3] & (FLAG_HAS_CLIP << 24) == 0)
-            .map(|inst| super::damage::instance_signature(&inst, &self.frame.stops));
+            .map(|inst| super::damage::instance_signature(inst, &self.frame.stops));
         self.frame.commands.push(super::damage::Command {
             instances_end: self.frame.instances.len(),
             revision,
@@ -8501,7 +8532,7 @@ impl<'a> Lowering<'a> {
                     inst.bounds = source.bounds;
                     inst.uv[..2].copy_from_slice(&source.uv);
                     inst.meta[0] = kind;
-                    if kind == KIND_GLYPH {
+                    if source.glyph_sub != [0, 0] {
                         inst.shape.half = source.sub_offset();
                     }
                     if matches!(kind, KIND_SPAN | KIND_REGION) {
@@ -9716,7 +9747,7 @@ impl<'a> Lowering<'a> {
                 .instances
                 .take_captured_first()
                 .filter(|inst| inst.meta[3] & (FLAG_HAS_CLIP << 24) == 0)
-                .map(|inst| super::damage::instance_signature(&inst, &self.frame.stops));
+                .map(|inst| super::damage::instance_signature(inst, &self.frame.stops));
             self.frame.commands.push(super::damage::Command {
                 instances_end: self.frame.instances.len(),
                 revision: self.frame.revision,
@@ -12741,6 +12772,7 @@ impl Lowering<'_> {
             inst.color = *color;
             inst.meta[1] = PAINT_SOLID;
             inst.meta[2] = u32::try_from(self.frame.stops.len()).expect("stop count fits u32");
+            let want_first = self.frame.instances.is_capturing_first();
             let spare = &mut self.frame.instances.spare_capacity_mut()[..run.glyphs.len()];
             let mut out_n = 0_usize;
             let mut first_written: Option<Instance> = None;
@@ -12785,7 +12817,7 @@ impl Lowering<'_> {
                     inst.shape.half = [fx, cached_fy_sub];
                     inst.uv[0] = f32::from(entry.x);
                     inst.uv[1] = f32::from(entry.y);
-                    if out_n == 0 {
+                    if want_first && out_n == 0 {
                         first_written = Some(inst);
                     }
                     spare[out_n].write(inst);
@@ -12928,7 +12960,7 @@ impl Lowering<'_> {
                         max_y = max_y.max(y1);
                         let b = [x0, y0, x1, y1];
                         let uv_xy = [f32::from(entry.x), f32::from(entry.y), 0.0, 0.0];
-                        if out_n == 0 {
+                        if want_first && out_n == 0 {
                             inst.bounds = b;
                             inst.uv[0] = uv_xy[0];
                             inst.uv[1] = uv_xy[1];
@@ -13078,7 +13110,7 @@ impl Lowering<'_> {
                                         v_min = vminq_f32(v_min, vb);
                                         v_max = vmaxq_f32(v_max, vb);
                                         let uv_xy = [f32::from(e0.x), f32::from(e0.y), 0.0, 0.0];
-                                        if out_n == 0 {
+                                        if want_first && out_n == 0 {
                                             inst.bounds = b;
                                             inst.uv[0] = uv_xy[0];
                                             inst.uv[1] = uv_xy[1];
@@ -13112,7 +13144,7 @@ impl Lowering<'_> {
                                         v_min = vminq_f32(v_min, vb);
                                         v_max = vmaxq_f32(v_max, vb);
                                         let uv_xy = [f32::from(e1.x), f32::from(e1.y), 0.0, 0.0];
-                                        if out_n == 0 {
+                                        if want_first && out_n == 0 {
                                             inst.bounds = b;
                                             inst.uv[0] = uv_xy[0];
                                             inst.uv[1] = uv_xy[1];
@@ -13233,7 +13265,7 @@ impl Lowering<'_> {
                         inst.bounds = [x0, y0, x1, y1];
                         inst.uv[0] = f32::from(entry.x);
                         inst.uv[1] = f32::from(entry.y);
-                        if out_n == 0 {
+                        if want_first && out_n == 0 {
                             first_written = Some(inst);
                         }
                         spare[out_n].write(inst);
@@ -13246,7 +13278,7 @@ impl Lowering<'_> {
                 unsafe {
                     self.frame.instances.set_len(first + out_n);
                 }
-                if let Some(first_inst) = first_written {
+                if want_first && let Some(ref first_inst) = first_written {
                     self.frame.instances.record_first_if_armed(first_inst);
                 }
                 self.set_variant(&inst);
@@ -15491,6 +15523,7 @@ fn emit_cached_stream_polyline(
 
     let n_pieces = entry.pieces.len();
     let first = instances.len();
+    let want_first = instances.is_capturing_first();
     instances.reserve(n_pieces);
     let spare = &mut instances.spare_capacity_mut()[..n_pieces];
     let mut work = *template;
@@ -15579,7 +15612,7 @@ fn emit_cached_stream_polyline(
                             let vuv = vsetq_lane_f32::<1>(f32::from(p.flags), v_uv4);
                             let dst = spare.as_mut_ptr().add(out_n).cast::<f32>();
                             write_inst(dst, qb, q0, q1, vuv);
-                            if out_n == 0 {
+                            if want_first && out_n == 0 {
                                 let mut first_inst = work;
                                 write_inst(
                                     std::ptr::from_mut(&mut first_inst).cast::<f32>(),
@@ -15606,7 +15639,7 @@ fn emit_cached_stream_polyline(
                             let vuv = vsetq_lane_f32::<1>(f32::from(p.flags), v_uv3);
                             let dst = spare.as_mut_ptr().add(out_n).cast::<f32>();
                             write_inst(dst, qb, q0, q1, vuv);
-                            if out_n == 0 {
+                            if want_first && out_n == 0 {
                                 let mut first_inst = work;
                                 write_inst(
                                     std::ptr::from_mut(&mut first_inst).cast::<f32>(),
@@ -15630,7 +15663,7 @@ fn emit_cached_stream_polyline(
                             let vuv = vsetq_lane_f32::<1>(f32::from(p.flags), v_uv4);
                             let dst = spare.as_mut_ptr().add(out_n).cast::<f32>();
                             write_inst(dst, qb, q0, q1, vuv);
-                            if out_n == 0 {
+                            if want_first && out_n == 0 {
                                 let mut first_inst = work;
                                 write_inst(
                                     std::ptr::from_mut(&mut first_inst).cast::<f32>(),
@@ -15658,7 +15691,7 @@ fn emit_cached_stream_polyline(
                                 spare,
                                 &mut out_n,
                             );
-                            if prev_n == 0 && out_n > 0 {
+                            if want_first && prev_n == 0 && out_n > 0 {
                                 first_written = Some(work);
                             }
                         }
@@ -15701,7 +15734,7 @@ fn emit_cached_stream_polyline(
                         work.bounds = p.ob;
                         work.uv[0] = 4.0;
                         work.uv[1] = f32::from(p.flags);
-                        if out_n == 0 {
+                        if want_first && out_n == 0 {
                             first_written = Some(work);
                         }
                         spare[out_n].write(work);
@@ -15730,7 +15763,7 @@ fn emit_cached_stream_polyline(
                         ];
                         work.uv[0] = 3.0;
                         work.uv[1] = f32::from(p.flags);
-                        if out_n == 0 {
+                        if want_first && out_n == 0 {
                             first_written = Some(work);
                         }
                         spare[out_n].write(work);
@@ -15759,7 +15792,7 @@ fn emit_cached_stream_polyline(
                         ];
                         work.uv[0] = 4.0;
                         work.uv[1] = f32::from(p.flags);
-                        if out_n == 0 {
+                        if want_first && out_n == 0 {
                             first_written = Some(work);
                         }
                         spare[out_n].write(work);
@@ -15780,7 +15813,7 @@ fn emit_cached_stream_polyline(
                             spare,
                             &mut out_n,
                         );
-                        if prev_n == 0 && out_n > 0 {
+                        if want_first && prev_n == 0 && out_n > 0 {
                             first_written = Some(work);
                         }
                     }
@@ -15871,7 +15904,7 @@ fn emit_cached_stream_polyline(
                             let q1 = vfmaq_f32(offset_xy, vld1q_f32(p.v.as_ptr().add(4)), scale_xy);
                             let qb = vfmaq_f32(vec_rsf_bias, vld1q_f32(p.ob.as_ptr()), rsf_v);
                             let uv1 = f32::from(p.flags);
-                            if out_n == 0 {
+                            if want_first && out_n == 0 {
                                 let mut first_inst = work;
                                 write_slot(
                                     std::ptr::from_mut(&mut first_inst).cast::<f32>(),
@@ -15909,7 +15942,7 @@ fn emit_cached_stream_polyline(
                                 vget_high_f32(vrndpq_f32(b)),
                             );
                             let uv1 = f32::from(p.flags);
-                            if out_n == 0 {
+                            if want_first && out_n == 0 {
                                 let mut first_inst = work;
                                 write_slot(
                                     std::ptr::from_mut(&mut first_inst).cast::<f32>(),
@@ -15940,7 +15973,7 @@ fn emit_cached_stream_polyline(
                                 vget_high_f32(vrndpq_f32(b)),
                             );
                             let uv1 = f32::from(p.flags);
-                            if out_n == 0 {
+                            if want_first && out_n == 0 {
                                 let mut first_inst = work;
                                 write_slot(
                                     std::ptr::from_mut(&mut first_inst).cast::<f32>(),
@@ -15977,7 +16010,7 @@ fn emit_cached_stream_polyline(
                                 spare,
                                 &mut out_n,
                             );
-                            if prev_n == 0 && out_n > 0 {
+                            if want_first && prev_n == 0 && out_n > 0 {
                                 first_written = Some(work);
                             }
                         }
@@ -16030,7 +16063,7 @@ fn emit_cached_stream_polyline(
                         ];
                         work.uv[0] = 4.0;
                         work.uv[1] = f32::from(p.flags);
-                        if out_n == 0 {
+                        if want_first && out_n == 0 {
                             first_written = Some(work);
                         }
                         spare[out_n].write(work);
@@ -16059,7 +16092,7 @@ fn emit_cached_stream_polyline(
                         ];
                         work.uv[0] = 3.0;
                         work.uv[1] = f32::from(p.flags);
-                        if out_n == 0 {
+                        if want_first && out_n == 0 {
                             first_written = Some(work);
                         }
                         spare[out_n].write(work);
@@ -16093,7 +16126,7 @@ fn emit_cached_stream_polyline(
                         ];
                         work.uv[0] = 4.0;
                         work.uv[1] = f32::from(p.flags);
-                        if out_n == 0 {
+                        if want_first && out_n == 0 {
                             first_written = Some(work);
                         }
                         spare[out_n].write(work);
@@ -16114,7 +16147,7 @@ fn emit_cached_stream_polyline(
                             spare,
                             &mut out_n,
                         );
-                        if prev_n == 0 && out_n > 0 {
+                        if want_first && prev_n == 0 && out_n > 0 {
                             first_written = Some(work);
                         }
                     }
@@ -16137,7 +16170,7 @@ fn emit_cached_stream_polyline(
                 spare,
                 &mut out_n,
             );
-            if prev_n == 0 && out_n > 0 {
+            if want_first && prev_n == 0 && out_n > 0 {
                 first_written = Some(work);
             }
         }
@@ -16146,7 +16179,7 @@ fn emit_cached_stream_polyline(
     unsafe {
         instances.set_len(first + out_n);
     }
-    if let Some(first_inst) = first_written {
+    if want_first && let Some(ref first_inst) = first_written {
         instances.record_first_if_armed(first_inst);
     }
     Some(bounds)

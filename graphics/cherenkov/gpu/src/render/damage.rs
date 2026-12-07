@@ -1128,43 +1128,44 @@ pub(super) fn instance_signature(instance: &Instance, stops: &[Stop]) -> std::nu
     let meta3 = instance.meta[3];
     hash.write_u64(u64::from(kind) | (u64::from(paint) << 32));
     hash.write_u64(u64::from(meta2) | (u64::from(meta3) << 32));
-    // Instance is 176 bytes (22 u64 words):
+    // Instance is 176 bytes (44 u32 / 22 u64 words), 4-byte aligned:
     // words 0..3 = affine[0..6]; word 3 = affine[6..8] (frame-local stop indices, skipped);
     // words 4..6 = bounds; words 6..10 = shape; words 10..14 = inner;
     // words 14..20 = color, uv, params; words 20..22 = meta (hashed above).
-    let words: &[u64] = bytemuck::cast_slice(std::slice::from_ref(instance));
+    let u32s: &[u32] = bytemuck::cast_slice(std::slice::from_ref(instance));
+    let word = |i: usize| u64::from(u32s[2 * i]) | (u64::from(u32s[2 * i + 1]) << 32);
     let flags = meta3 >> 24;
     if kind == KIND_GLYPH && paint == PAINT_SOLID && flags == 0 {
-        hash.write_u64(words[4]);
-        hash.write_u64(words[5]);
-        hash.write_u64(words[6]);
-        hash.write_u64(words[14]);
-        hash.write_u64(words[15]);
-        hash.write_u64(words[16]);
-        hash.write_u64(words[17]);
+        hash.write_u64(word(4));
+        hash.write_u64(word(5));
+        hash.write_u64(word(6));
+        hash.write_u64(word(14));
+        hash.write_u64(word(15));
+        hash.write_u64(word(16));
+        hash.write_u64(word(17));
         return std::num::NonZeroU64::new(hash.finish()).unwrap_or(std::num::NonZeroU64::MIN);
     }
-    hash.write_u64(words[0]);
-    hash.write_u64(words[1]);
-    hash.write_u64(words[2]);
-    hash.write_u64(words[4]);
-    hash.write_u64(words[5]);
-    hash.write_u64(words[6]);
-    hash.write_u64(words[7]);
-    hash.write_u64(words[8]);
-    hash.write_u64(words[9]);
+    hash.write_u64(word(0));
+    hash.write_u64(word(1));
+    hash.write_u64(word(2));
+    hash.write_u64(word(4));
+    hash.write_u64(word(5));
+    hash.write_u64(word(6));
+    hash.write_u64(word(7));
+    hash.write_u64(word(8));
+    hash.write_u64(word(9));
     if flags & FLAG_HAS_INNER != 0 || kind >= KIND_CONVEX {
-        hash.write_u64(words[10]);
-        hash.write_u64(words[11]);
-        hash.write_u64(words[12]);
-        hash.write_u64(words[13]);
+        hash.write_u64(word(10));
+        hash.write_u64(word(11));
+        hash.write_u64(word(12));
+        hash.write_u64(word(13));
     }
-    hash.write_u64(words[14]);
-    hash.write_u64(words[15]);
-    hash.write_u64(words[16]);
-    hash.write_u64(words[17]);
-    hash.write_u64(words[18]);
-    hash.write_u64(words[19]);
+    hash.write_u64(word(14));
+    hash.write_u64(word(15));
+    hash.write_u64(word(16));
+    hash.write_u64(word(17));
+    hash.write_u64(word(18));
+    hash.write_u64(word(19));
     if flags & (FLAG_HAS_CLIP | FLAG_HAS_MASK) != 0 {
         let (clip_inv, clip) = read_clip_stops(stops, instance.clip_stop());
         hash_f32_pair(&mut hash, clip_inv[0], clip_inv[1]);
