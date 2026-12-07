@@ -122,6 +122,20 @@ struct CargoLayout {
     /// The application package's resolved `[package] version`, workspace
     /// inheritance already applied by Cargo.
     root_package_version: String,
+    /// The application package's `[package] authors`, `license` and
+    /// `description`, which distribution packages carry.
+    root_package_distribution: DistributionMetadata,
+}
+
+/// The `[package]` fields a distribution package (deb, rpm) carries.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DistributionMetadata {
+    /// `[package] authors`.
+    pub authors: Vec<String>,
+    /// `[package] license`.
+    pub license: Option<String>,
+    /// `[package] description`.
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -401,6 +415,16 @@ impl Project {
     /// Returns an error when Cargo metadata cannot resolve the package.
     pub(crate) async fn crate_version(&self) -> eyre::Result<String> {
         Ok(self.cargo_layout().await?.root_package_version)
+    }
+
+    /// The application crate's `[package]` fields a distribution package
+    /// carries, as Cargo resolves them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when Cargo metadata cannot resolve the package.
+    pub(crate) async fn distribution_metadata(&self) -> eyre::Result<DistributionMetadata> {
+        Ok(self.cargo_layout().await?.root_package_distribution)
     }
 
     async fn cargo_layout(&self) -> eyre::Result<CargoLayout> {
@@ -2961,12 +2985,18 @@ fn cargo_layout_from(
     let root_package = package_at_manifest(metadata, application_manifest)?;
     let root_package_id = root_package.id.to_string();
     let root_package_version = root_package.version.to_string();
+    let root_package_distribution = DistributionMetadata {
+        authors: root_package.authors.clone(),
+        license: root_package.license.clone(),
+        description: root_package.description.clone(),
+    };
 
     Ok(CargoLayout {
         target_dir: metadata.target_directory.clone().into_std_path_buf(),
         workspace_root: metadata.workspace_root.clone().into_std_path_buf(),
         root_package_id,
         root_package_version,
+        root_package_distribution,
     })
 }
 
