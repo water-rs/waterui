@@ -9594,7 +9594,11 @@ impl GpuRenderer {
         // One eviction and compaction pass per commit, ahead of every
         // miss's allocation.
         self.gpu_cov.settle(draws_coverage);
-        let n_cells: usize = rasters.iter().map(|r| r.cell_count()).sum();
+        let n_cells: usize = if tracing::enabled!(tracing::Level::DEBUG) {
+            rasters.iter().map(|r| r.cell_count()).sum()
+        } else {
+            0
+        };
         // A frame whose batch places strictly needs no replay pins and
         // no eviction, so no emission scan and no touch decoding runs —
         // the commit's work scales with what changed, not what stays
@@ -9603,7 +9607,9 @@ impl GpuRenderer {
         // `plan` also decides whether a paged atlas may release pages (#211);
         // pace those shrink probes so steady-state paged frames still take the
         // strict fast path without scanning retained emissions every frame.
-        let plan_dbg = if !self.atlas.should_check_shrink() && self.atlas.fits_strict(&rasters) {
+        let plan_dbg = if !self.atlas.should_check_shrink()
+            && (rasters.is_empty() || self.atlas.fits_strict(&rasters))
+        {
             self.atlas.begin_commit(&[]);
             "fits"
         } else {
@@ -9667,16 +9673,22 @@ impl GpuRenderer {
         if let Some(i) = failed {
             Self::discard_unapplied(&mut pending[i..], &mut results[i..]);
         }
-        let evicted = self.atlas.take_evicted();
-        tracing::debug!(
-            evictions = evicted.len(),
-            evicted_bytes = evicted.iter().map(|e| e.0).sum::<u64>(),
-            plan = ?plan_dbg,
-            pending_cells = n_cells,
-            touches = touches_len,
-            occupancy = ?self.atlas.occupancy(),
-            "atlas commit"
-        );
+        let evicted = if plan_dbg == "fits" {
+            Vec::new()
+        } else {
+            self.atlas.take_evicted()
+        };
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            tracing::debug!(
+                evictions = evicted.len(),
+                evicted_bytes = evicted.iter().map(|e| e.0).sum::<u64>(),
+                plan = ?plan_dbg,
+                pending_cells = n_cells,
+                touches = touches_len,
+                occupancy = ?self.atlas.occupancy(),
+                "atlas commit"
+            );
+        }
         for (bytes, used_in_latest_submit) in evicted {
             diag::retire(
                 &self.device,
@@ -10009,33 +10021,49 @@ impl GpuRenderer {
             // The batch's texel arena moves into the commit's writes, which
             // keep it alive until the upload below has consumed its bytes.
             let arena = writes.push_arena(std::mem::take(&mut lowered.path_arena));
+            let mut has_paths = false;
+            let mut has_gpu = false;
             for raster in pending {
-                origins.push(self.apply_raster(raster, arena, writes)?);
+                let origin = self.apply_raster(raster, arena, writes)?;
+                match origin {
+                    PendingOrigin::Path(_) => has_paths = true,
+                    PendingOrigin::Gpu(_) => has_gpu = true,
+                    PendingOrigin::Glyph(..) | PendingOrigin::Mask(_) | PendingOrigin::None => {}
+                }
+                origins.push(origin);
             }
             // DrawRange.gpu records a pending index; resolve it to the
             // compute record `apply_raster` assigned (issue #2543).
-            for range in surf
-                .frame
-                .passes
-                .iter_mut()
-                .flat_map(|pass| pass.ranges.iter_mut())
-            {
-                if let Some(p) = range.gpu {
-                    let PendingOrigin::Gpu(index) = origins[p as usize] else {
-                        unreachable!("gpu draw range must reference a GpuPath raster");
-                    };
-                    range.gpu = Some(index);
+            if has_gpu {
+                for range in surf
+                    .frame
+                    .passes
+                    .iter_mut()
+                    .flat_map(|pass| pass.ranges.iter_mut())
+                {
+                    if let Some(p) = range.gpu {
+                        let PendingOrigin::Gpu(index) = origins[p as usize] else {
+                            unreachable!("gpu draw range must reference a GpuPath raster");
+                        };
+                        range.gpu = Some(index);
+                    }
                 }
             }
             // Admissions can move the atlas's map entries. Borrow only after
             // the whole batch is placed; its touched shelves remain pinned.
-            origins
-                .iter()
-                .map(|origin| match origin {
-                    PendingOrigin::Path(key) => Some(self.atlas.path(*key).expect("just stored")),
-                    _ => None,
-                })
-                .collect()
+            if has_paths {
+                origins
+                    .iter()
+                    .map(|origin| match origin {
+                        PendingOrigin::Path(key) => {
+                            Some(self.atlas.path(*key).expect("just stored"))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
         };
         let cell_origin = |p: u32, c: u32| match &origins[p as usize] {
             PendingOrigin::Glyph((x, y), _) => [*x as f32, *y as f32],
