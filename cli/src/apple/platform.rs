@@ -899,6 +899,40 @@ pub async fn package_apple(
     if !widgets::declared_widgets(&app_symbols)?.is_empty() {
         apple_declarations.add_widget_app_group(&widgets::widget_app_group_id(&bundle_id))?;
     }
+    let packet_tunnel = super::network_extension::declared_packet_tunnel(&app_symbols)?
+        .map(|provider| {
+            let bundle = super::network_extension::ProviderBundle::for_package(
+                platform == TargetPlatform::MacOS,
+                options.is_distribution(),
+            );
+            let group = widgets::widget_app_group_id(&bundle_id);
+            // A system extension's Mach service must sit under a
+            // team-prefixed App Group.
+            let app_group = match bundle {
+                super::network_extension::ProviderBundle::SystemExtension => {
+                    let team = project
+                        .manifest()
+                        .signing()
+                        .macos()
+                        .ok_or_else(|| {
+                            eyre::eyre!(
+                                "the app declares a packet tunnel provider, which ships as a system extension in a Developer ID package, but `Water.toml` has no `[signing.macos]` team"
+                            )
+                        })?
+                        .team_id()
+                        .to_owned();
+                    format!("{team}.{group}")
+                }
+                _ => group,
+            };
+            eyre::Ok((provider, bundle, app_group))
+        })
+        .transpose()?;
+    if let Some((_, bundle, app_group)) = &packet_tunnel {
+        apple_declarations.add_packet_tunnel_provider(
+            super::network_extension::host_entitlements(*bundle, app_group),
+        )?;
+    }
 
     // Assets are staged into a scratch directory; the bundle copies them out
     // from there (`waterui_assets`, `fonts`) and `actool` compiles the asset
@@ -1054,6 +1088,28 @@ pub async fn package_apple(
         &product_name,
     )
     .await?;
+
+    #[cfg(target_os = "macos")]
+    if let Some((provider, bundle, app_group)) = &packet_tunnel {
+        super::network_extension::assemble_packet_tunnel(
+            &super::network_extension::HostApp {
+                project,
+                platform,
+                triple: &triple,
+                layout: &layout,
+                built,
+                options: &options,
+                backend_root: project_path.as_path(),
+                deployment_target: &deployment_target,
+                bundle_id: &bundle_id,
+                product_name: &product_name,
+            },
+            provider,
+            *bundle,
+            app_group,
+        )
+        .await?;
+    }
 
     let project_entitlements =
         app_bundle::apple_project_entitlements_path(backend.scheme(), &project_path);

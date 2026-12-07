@@ -312,6 +312,30 @@ impl AppleDeclarations {
         Ok(())
     }
 
+    /// Adds the host app's entitlements for a packet tunnel provider:
+    /// `entitlements` from `network_extension::host_entitlements`, merged
+    /// with what the graph and the project already declare.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a crate or project already declared a conflicting
+    /// value for one of the entitlements.
+    pub fn add_packet_tunnel_provider(
+        &mut self,
+        entitlements: plist::Dictionary,
+    ) -> eyre::Result<()> {
+        for (key, value) in entitlements {
+            merge_declared(
+                &mut self.entitlements,
+                "entitlement",
+                "waterkit-vpn",
+                key,
+                value,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Records the shared App Group provisioned for an application that
     /// declares one or more `#[waterui::widget]` extensions.
     ///

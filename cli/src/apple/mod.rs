@@ -141,6 +141,8 @@ pub mod local {
         unsupported_async()
     }
 }
+/// Network Extension packet tunnel provider assembly.
+pub mod network_extension;
 /// Apple platform configuration.
 pub mod physical;
 pub mod platform;

@@ -32,6 +32,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 pub mod catalog;
+pub mod network_extension;
 mod preview;
 
 pub use preview::{
