@@ -33,8 +33,8 @@ use crate::render::instance::{
     FLAG_MASK_TEXTURE, FLAG_PICTURE_TILE, FLAG_TEX_SRGB, FLAG_UNION, Globals, Instance,
     KIND_CONVEX, KIND_FILL, KIND_GLYPH, KIND_POLYGON, KIND_POLYLINE, KIND_REGION, KIND_SHADOW,
     KIND_SPAN, KIND_STROKE_DIST, KIND_STROKE_OFFSET, PAINT_BACKDROP, PAINT_IMAGE, PAINT_LINEAR,
-    PAINT_PROJECTIVE, PAINT_RADIAL, PAINT_SOLID, PAINT_SWEEP, PAINT_TARGET_PREMULTIPLIED,
-    PAINT_TEXTURE, Shape, Stop, affine, blend_code, has_grad_stop, push_clip_stops, push_grad_stop,
+    PAINT_PROJECTIVE, PAINT_RADIAL, PAINT_SOLID, PAINT_SWEEP, PAINT_TEXTURE, Shape, Stop, affine,
+    blend_code, has_grad_stop, push_clip_stops, push_grad_stop,
 };
 use crate::render::path;
 use crate::render::projective::{LocalKey, Placement};
@@ -252,9 +252,6 @@ const OPEN_HAS_GPU_PATH: u8 = 8;
 /// Pass contains a `KIND_FILL` with rounded corners or a non-axis-aligned
 /// transform, requiring full `shape_coverage` / `corner_coverage`.
 pub const PASS_GENERAL_SHAPE: u8 = 16;
-/// Pass contains an instance that cannot use the compact 32-byte solid-glyph
-/// pipeline (`glyph_fast.wgsl`).
-pub const PASS_NON_COMPACT_GLYPH: u8 = 32;
 
 /// A backdrop capture's copy source, on a [`Target::Backdrop`] pass.
 #[derive(Clone, Copy, Debug)]
@@ -818,6 +815,7 @@ impl CompactGlyphBuf {
     /// # Safety
     /// `ptr` must remain valid, aligned for [`CompactGlyph`], and exclusively
     /// writable for `cap` slots until [`Self::detach`] is called.
+    #[cfg(not(target_arch = "wasm32"))]
     pub const unsafe fn attach_direct(&mut self, ptr: std::ptr::NonNull<CompactGlyph>, cap: usize) {
         self.ptr = ptr;
         self.len = 0;
@@ -829,6 +827,7 @@ impl CompactGlyphBuf {
     }
 
     /// Activates CPU-staged compact glyph emission into `self.vec`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn activate_vec(&mut self, capacity: usize) {
         self.vec.clear();
         self.vec.reserve(capacity);
@@ -856,6 +855,7 @@ impl CompactGlyphBuf {
         self.active
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub const fn is_direct(&self) -> bool {
         self.direct
@@ -1014,6 +1014,11 @@ pub struct Frame {
     pub instances: InstanceBuf,
     /// Compact 32-byte glyph data for single-pass pure-glyph frames.
     pub compact_glyphs: CompactGlyphBuf,
+    /// Number of unclipped solid-paint non-bilinear outline glyphs emitted via
+    /// `stream_commands` into `instances` on a frame where `compact_glyphs`
+    /// was not yet active. Equal to `instances.len()` iff every draw in the
+    /// frame was eligible for `CompactGlyph`.
+    pub streamed_compact_glyphs: usize,
     /// Gradient stops.
     pub stops: Vec<Stop>,
     /// Passes in submission order.
@@ -1144,13 +1149,11 @@ impl Frame {
             inst.color = g.color;
             inst.uv = [ax, ay, 0.0, 0.0];
             inst.params = [0.0, 1.0, 0.0, 0.0];
-            inst.meta = [KIND_GLYPH, PAINT_TARGET_PREMULTIPLIED, 0, 0];
+            inst.meta = [KIND_GLYPH, PAINT_SOLID, 0, 0];
             self.instances.push(inst);
         }
         self.compact_glyphs.detach();
-        if let Some(open) = &mut self.open {
-            open.vertex_flags |= PASS_NON_COMPACT_GLYPH;
-        }
+        self.streamed_compact_glyphs = 0;
     }
 
     /// Captures the frame's emission state.
@@ -1158,7 +1161,7 @@ impl Frame {
         FrameSnapshot {
             commands: self.commands.len(),
             command_sources: self.command_sources.len(),
-            instances: self.instance_len(),
+            instances: self.instances.len(),
             stops: self.stops.len(),
             passes: self.passes.len(),
             filters: self.filters.len(),
@@ -1174,11 +1177,7 @@ impl Frame {
     fn restore(&mut self, snap: FrameSnapshot) {
         self.commands.truncate(snap.commands);
         self.command_sources.truncate(snap.command_sources);
-        if self.compact_glyphs.is_active() {
-            self.compact_glyphs.truncate(snap.instances);
-        } else {
-            self.instances.truncate(snap.instances);
-        }
+        self.instances.truncate(snap.instances);
         self.stops.truncate(snap.stops);
         self.passes.truncate(snap.passes);
         self.reduces.retain(|&(pass, _)| pass < snap.passes);
@@ -1256,6 +1255,7 @@ impl Frame {
         self.command_sources.clear();
         self.instances.clear();
         self.compact_glyphs.clear();
+        self.streamed_compact_glyphs = 0;
         self.stops.clear();
         for mut pass in self.passes.drain(..) {
             pass.ranges.clear();
@@ -2124,7 +2124,7 @@ struct StreamGlyphCache<'a> {
 }
 
 struct StreamGlyphCacheTable<'a> {
-    entries: [Option<StreamGlyphCache<'a>>; 8],
+    entries: [std::mem::MaybeUninit<StreamGlyphCache<'a>>; 8],
     len: usize,
     next_evict: usize,
 }
@@ -2132,7 +2132,7 @@ struct StreamGlyphCacheTable<'a> {
 impl<'a> StreamGlyphCacheTable<'a> {
     const fn new() -> Self {
         Self {
-            entries: [None; 8],
+            entries: [const { std::mem::MaybeUninit::uninit() }; 8],
             len: 0,
             next_evict: 0,
         }
@@ -2147,11 +2147,10 @@ impl<'a> StreamGlyphCacheTable<'a> {
     #[inline]
     fn get(&self, font_raw: u64, size_bits: u32) -> Option<StreamGlyphCache<'a>> {
         for slot in &self.entries[..self.len] {
-            if let Some(c) = slot
-                && c.font_raw == font_raw
-                && c.size_bits == size_bits
-            {
-                return Some(*c);
+            // SAFETY: `entries[..self.len]` are initialized by `insert`.
+            let c = unsafe { slot.assume_init() };
+            if c.font_raw == font_raw && c.size_bits == size_bits {
+                return Some(c);
             }
         }
         None
@@ -2160,10 +2159,10 @@ impl<'a> StreamGlyphCacheTable<'a> {
     #[inline]
     const fn insert(&mut self, entry: StreamGlyphCache<'a>) {
         if self.len < self.entries.len() {
-            self.entries[self.len] = Some(entry);
+            self.entries[self.len].write(entry);
             self.len += 1;
         } else {
-            self.entries[self.next_evict] = Some(entry);
+            self.entries[self.next_evict].write(entry);
             self.next_evict = (self.next_evict + 1) & 7;
         }
     }
@@ -4471,7 +4470,7 @@ impl<'a> Lowering<'a> {
 
     /// Ends the open draw range at the current source boundary.
     fn end_segment(&mut self) {
-        self.end_segment_at(self.frame.instance_len());
+        self.end_segment_at(self.frame.instances.len());
     }
 
     #[expect(
@@ -4638,7 +4637,7 @@ impl<'a> Lowering<'a> {
             backdrop_copy: None,
             capture: None,
             ranges: self.frame.ranges_pool.pop().unwrap_or_default(),
-            seg_start: instance_index(self.frame.instance_len()),
+            seg_start: instance_index(self.frame.instances.len()),
             maybe_coverage: matches!(target, Target::Part(_)),
             has_opaque_interior: false,
             opaque_area: 0.0,
@@ -4779,16 +4778,11 @@ impl<'a> Lowering<'a> {
 
     /// Starts a new draw range when `source` changes.
     fn set_source(&mut self, source: Option<Source>) {
-        if source.is_some() && self.frame.compact_glyphs.is_active() {
-            self.frame.materialize_compact_glyphs();
-        }
+        debug_assert!(source.is_none() || !self.frame.compact_glyphs.is_active());
         if self.frame.open.as_ref().is_some_and(|o| o.source != source) {
             self.end_segment();
             if let Some(open) = &mut self.frame.open {
                 open.source = source;
-                if source.is_some() {
-                    open.vertex_flags |= PASS_NON_COMPACT_GLYPH;
-                }
             }
         }
     }
@@ -4800,25 +4794,18 @@ impl<'a> Lowering<'a> {
     )]
     #[inline(always)]
     fn set_image(&mut self, image: Option<ImageSource>) {
-        if image.is_some() && self.frame.compact_glyphs.is_active() {
-            self.frame.materialize_compact_glyphs();
-        }
+        debug_assert!(image.is_none() || !self.frame.compact_glyphs.is_active());
         if self.frame.open.as_ref().is_some_and(|o| o.image != image) {
             self.end_segment();
             if let Some(open) = &mut self.frame.open {
                 open.image = image;
-                if open.image.is_some() {
-                    open.vertex_flags |= PASS_NON_COMPACT_GLYPH;
-                }
             }
         }
     }
 
     /// Starts a new draw range when the pipeline variant changes.
     fn set_pipeline(&mut self, pipeline: PipelineKind) {
-        if pipeline != PipelineKind::SrcOver && self.frame.compact_glyphs.is_active() {
-            self.frame.materialize_compact_glyphs();
-        }
+        debug_assert!(pipeline == PipelineKind::SrcOver || !self.frame.compact_glyphs.is_active());
         if self
             .frame
             .open
@@ -4828,9 +4815,6 @@ impl<'a> Lowering<'a> {
             self.end_segment();
             if let Some(open) = &mut self.frame.open {
                 open.pipeline = pipeline;
-                if pipeline != PipelineKind::SrcOver {
-                    open.vertex_flags |= PASS_NON_COMPACT_GLYPH;
-                }
             }
         }
     }
@@ -4859,16 +4843,11 @@ impl<'a> Lowering<'a> {
     )]
     #[inline(always)]
     fn set_mask(&mut self, mask: Option<u64>) {
-        if mask.is_some() && self.frame.compact_glyphs.is_active() {
-            self.frame.materialize_compact_glyphs();
-        }
+        debug_assert!(mask.is_none() || !self.frame.compact_glyphs.is_active());
         if self.frame.open.as_ref().is_some_and(|o| o.mask != mask) {
             self.end_segment();
             if let Some(open) = &mut self.frame.open {
                 open.mask = mask;
-                if mask.is_some() {
-                    open.vertex_flags |= PASS_NON_COMPACT_GLYPH;
-                }
             }
         }
     }
@@ -4945,19 +4924,9 @@ impl<'a> Lowering<'a> {
     )]
     #[inline(always)]
     fn record_instance_kind(&mut self, inst: &Instance) {
-        if self.frame.compact_glyphs.is_active() {
-            self.frame.materialize_compact_glyphs();
-        }
+        debug_assert!(!self.frame.compact_glyphs.is_active());
         if let Some(open) = &mut self.frame.open {
             let kind = inst.meta[0];
-            if kind != KIND_GLYPH
-                || inst.meta[1] != PAINT_SOLID
-                || (inst.meta[3] >> 24) != 0
-                || inst.shape.half[0] != 0.0
-                || inst.shape.half[1] != 0.0
-            {
-                open.vertex_flags |= PASS_NON_COMPACT_GLYPH;
-            }
             if kind >= KIND_CONVEX {
                 open.has_analytic_path = true;
                 if kind == KIND_POLYLINE {
@@ -5004,20 +4973,10 @@ impl<'a> Lowering<'a> {
         reason = "exact unit-opacity test and nonnegative u16 flag bitmask"
     )]
     fn push_instance(&mut self, inst: &Instance) {
-        if self.frame.compact_glyphs.is_active() {
-            self.frame.materialize_compact_glyphs();
-        }
+        debug_assert!(!self.frame.compact_glyphs.is_active());
         self.set_variant(inst);
         if let Some(open) = &mut self.frame.open {
             let kind = inst.meta[0];
-            if kind != KIND_GLYPH
-                || inst.meta[1] != PAINT_SOLID
-                || (inst.meta[3] >> 24) != 0
-                || inst.shape.half[0] != 0.0
-                || inst.shape.half[1] != 0.0
-            {
-                open.vertex_flags |= PASS_NON_COMPACT_GLYPH;
-            }
             if kind >= KIND_CONVEX {
                 open.has_analytic_path = true;
                 if kind == KIND_POLYLINE {
@@ -7115,7 +7074,24 @@ impl<'a> Lowering<'a> {
                 let saved_replaced = content.replaced_this_frame;
                 let saved_streak = content.replace_streak;
                 let saved_last_transform = content.last_transform;
-                let snap = self.frame.snapshot();
+                let prev_commands = self.frame.commands.len();
+                let prev_sources = self.frame.command_sources.len();
+                let prev_instances = self.frame.instance_len();
+                let prev_stops = self.frame.stops.len();
+                let prev_streamed_compact = self.frame.streamed_compact_glyphs;
+                let prev_open = self.frame.open.as_ref().map(|o| {
+                    (
+                        o.ranges.len(),
+                        o.seg_start,
+                        o.variant,
+                        o.color_range,
+                        o.has_opaque_interior,
+                        o.opaque_area,
+                        o.has_analytic_path,
+                        o.vertex_flags,
+                        o.maybe_coverage,
+                    )
+                });
                 let prev_pending = self.pending.len();
                 let prev_cell_patches = self.cell_patches.len();
                 let prev_mask_patches = self.mask_patches.len();
@@ -7124,7 +7100,6 @@ impl<'a> Lowering<'a> {
                 let prev_paths = self.paths;
                 let prev_has_volatile = self.has_volatile_glyphs;
                 let prev_run_misses = self.run_misses;
-                let prev_color_range = self.frame.open.as_ref().map(|o| o.color_range);
                 if std::mem::take(&mut content.replaced_this_frame) {
                     content.replace_streak = content.replace_streak.saturating_add(1);
                 } else {
@@ -7136,9 +7111,39 @@ impl<'a> Lowering<'a> {
                     self.stream_commands(id, pic.display_list(), &mut content.storage, glyphs)?;
                 if self.stream_needs_retained {
                     self.stream_needs_retained = false;
-                    self.frame.restore(snap);
-                    if let (Some(open), Some(cr)) = (&mut self.frame.open, prev_color_range) {
-                        open.color_range = cr;
+                    self.frame.commands.truncate(prev_commands);
+                    self.frame.command_sources.truncate(prev_sources);
+                    if self.frame.compact_glyphs.is_active() {
+                        self.frame.compact_glyphs.truncate(prev_instances);
+                    } else {
+                        self.frame.instances.truncate(prev_instances);
+                    }
+                    self.frame.stops.truncate(prev_stops);
+                    self.frame.streamed_compact_glyphs = prev_streamed_compact;
+                    if let (
+                        Some(open),
+                        Some((
+                            ranges_len,
+                            seg_start,
+                            variant,
+                            color_range,
+                            has_opaque,
+                            opaque_area,
+                            has_analytic,
+                            vertex_flags,
+                            maybe_cov,
+                        )),
+                    ) = (&mut self.frame.open, prev_open)
+                    {
+                        open.ranges.truncate(ranges_len);
+                        open.seg_start = seg_start;
+                        open.variant = variant;
+                        open.color_range = color_range;
+                        open.has_opaque_interior = has_opaque;
+                        open.opaque_area = opaque_area;
+                        open.has_analytic_path = has_analytic;
+                        open.vertex_flags = vertex_flags;
+                        open.maybe_coverage = maybe_cov;
                     }
                     for raster in &self.pending[prev_pending..] {
                         if let glyph::PendingRaster::Glyph { key, .. } = raster {
@@ -7174,6 +7179,9 @@ impl<'a> Lowering<'a> {
                 }
             }
             if !streamed {
+                if self.frame.compact_glyphs.is_active() {
+                    self.frame.materialize_compact_glyphs();
+                }
                 let (ops, emissions, source) = content.retained.prepared_source();
                 content.storage.retain_gpu_paths(ops);
                 content.storage.compact(emissions);
@@ -7219,6 +7227,9 @@ impl<'a> Lowering<'a> {
             }
         }
         if let Some(binding) = binding {
+            if self.frame.compact_glyphs.is_active() {
+                self.frame.materialize_compact_glyphs();
+            }
             // Every binding of the producer samples its current frame:
             // the drawn quad is the binding's own size, the frame is the
             // rendered ring buffer or the submitted planes. The quad is
@@ -8031,7 +8042,7 @@ impl<'a> Lowering<'a> {
     ) -> Result<(usize, bool), RenderError> {
         self.run_misses = 0;
         let first_command = self.frame.commands.len();
-        let first_instance = self.frame.instance_len();
+        let first_instance = self.frame.instances.len();
         // Hoist full-viewport unmasked rect clips out of multi-op loops so
         // leaves bypass redundant `leaf_device_bbox` + `clip_redundant_for`
         // work while preserving exact clipping semantics.
@@ -8045,7 +8056,7 @@ impl<'a> Lowering<'a> {
             .command_sources
             .push(super::damage::CommandSource {
                 commands: first_command..self.frame.commands.len(),
-                instances: first_instance..self.frame.instance_len(),
+                instances: first_instance..self.frame.instances.len(),
                 first_op: range.start,
                 root: self.root_target,
                 layer,
@@ -8075,7 +8086,6 @@ impl<'a> Lowering<'a> {
 
     #[expect(
         clippy::inline_always,
-        clippy::too_many_lines,
         reason = "shared single-loop body inlined into command_run without Option<ClipState> stack traffic"
     )]
     #[inline(always)]
@@ -8091,7 +8101,6 @@ impl<'a> Lowering<'a> {
         #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
         let mut prepared = false;
         let mut glyphs_prepared = false;
-        let mut glyph_cache = StreamGlyphCacheTable::new();
         let mut i = range.start;
         let mut changed = false;
         while i < range.end {
@@ -8107,79 +8116,7 @@ impl<'a> Lowering<'a> {
             ) {
                 break;
             }
-            if self.layer_volatile
-                && self.frame.compact_glyphs.is_active()
-                && self.clip.is_none()
-                && self.mask_pending.is_none()
-                && let Op::Glyphs {
-                    local,
-                    run,
-                    paint: paint @ ResolvedPaint::Solid(_),
-                    bounds,
-                } = op
-                && *local == Affine::IDENTITY
-            {
-                let placed = Self::device_bbox_fast(self.transform, *bounds);
-                let visible = Rect::new(0.0, 0.0, f64::from(self.width), f64::from(self.height));
-                if placed.inflate(2.0, 2.0).intersect(visible).is_zero_area() {
-                    if cache.data.is_some() {
-                        *cache = Realization::default();
-                    }
-                    self.frame.commands.push(super::damage::Command {
-                        instances_end: self.frame.instance_len(),
-                        revision: self.frame.revision,
-                        bounds: super::damage::UNSET_BOUNDS,
-                        first_sig: None,
-                    });
-                } else {
-                    if let Some(open) = &mut self.frame.open
-                        && open.color_range != super::present::ColorRange::HighDynamicRange
-                    {
-                        let range = super::content_range::of_op(op, glyphs.images);
-                        open.color_range = open.color_range.max(range);
-                    }
-                    cache.valid = true;
-                    cache.data = None;
-                    let first_compact = self.frame.compact_glyphs.len();
-                    let first_epatch = self.emission_patches.len();
-                    self.command_bounds = super::damage::UNSET_BOUNDS;
-                    self.frame.instances.arm_command_first();
-                    self.frame.compact_glyphs.arm_command_first();
-                    self.glyph_run_inner(
-                        run.get(source),
-                        paint,
-                        glyphs,
-                        None,
-                        Some(&mut glyph_cache),
-                    )?;
-                    if self.frame.instance_len() > first_compact {
-                        self.has_volatile_glyphs = true;
-                    }
-                    self.emission_patches.truncate(first_epatch);
-                    let first_sig =
-                        self.frame
-                            .compact_glyphs
-                            .take_captured_first_sig()
-                            .or_else(|| {
-                                self.frame
-                                    .instances
-                                    .take_captured_first()
-                                    .filter(|inst| inst.meta[3] & (FLAG_HAS_CLIP << 24) == 0)
-                                    .map(|inst| {
-                                        super::damage::instance_signature(inst, &self.frame.stops)
-                                    })
-                            });
-                    self.frame.commands.push(super::damage::Command {
-                        instances_end: self.frame.instance_len(),
-                        revision: self.frame.revision,
-                        bounds: self.command_bounds,
-                        first_sig,
-                    });
-                    changed = true;
-                }
-            } else {
-                changed |= self.leaf((i, op), ops.get(i + 1), cache, storage, glyphs, source)?;
-            }
+            changed |= self.leaf((i, op), ops.get(i + 1), cache, storage, glyphs, source)?;
             i += 1;
             if self.run_misses != 0 {
                 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
@@ -8410,7 +8347,7 @@ impl<'a> Lowering<'a> {
             } else if let Some(placed) = self.leaf_device_bbox(op) {
                 if placed.intersect(self.visible_rect()).is_zero_area() {
                     self.frame.commands.push(super::damage::Command {
-                        instances_end: self.frame.instance_len(),
+                        instances_end: self.frame.instances.len(),
                         revision: self.frame.revision,
                         bounds: super::damage::UNSET_BOUNDS,
                         first_sig: None,
@@ -8443,7 +8380,7 @@ impl<'a> Lowering<'a> {
                         *cache = Realization::default();
                     }
                     self.frame.commands.push(super::damage::Command {
-                        instances_end: self.frame.instance_len(),
+                        instances_end: self.frame.instances.len(),
                         revision: self.frame.revision,
                         bounds: super::damage::UNSET_BOUNDS,
                         first_sig: None,
@@ -8479,7 +8416,7 @@ impl<'a> Lowering<'a> {
                         *cache = Realization::default();
                     }
                     self.frame.commands.push(super::damage::Command {
-                        instances_end: self.frame.instance_len(),
+                        instances_end: self.frame.instances.len(),
                         revision: self.frame.revision,
                         bounds: super::damage::UNSET_BOUNDS,
                         first_sig: None,
@@ -8505,7 +8442,7 @@ impl<'a> Lowering<'a> {
                         *cache = Realization::default();
                     }
                     self.frame.commands.push(super::damage::Command {
-                        instances_end: self.frame.instance_len(),
+                        instances_end: self.frame.instances.len(),
                         revision: self.frame.revision,
                         bounds: super::damage::UNSET_BOUNDS,
                         first_sig: None,
@@ -8545,7 +8482,7 @@ impl<'a> Lowering<'a> {
                         *cache = Realization::default();
                     }
                     self.frame.commands.push(super::damage::Command {
-                        instances_end: self.frame.instance_len(),
+                        instances_end: self.frame.instances.len(),
                         revision: self.frame.revision,
                         bounds: super::damage::UNSET_BOUNDS,
                         first_sig: None,
@@ -8566,7 +8503,7 @@ impl<'a> Lowering<'a> {
             {
                 *cache = Realization::default();
                 self.frame.commands.push(super::damage::Command {
-                    instances_end: self.frame.instance_len(),
+                    instances_end: self.frame.instances.len(),
                     revision: self.frame.revision,
                     bounds: super::damage::UNSET_BOUNDS,
                     first_sig: None,
@@ -8582,7 +8519,6 @@ impl<'a> Lowering<'a> {
             // emission; the coverage entry itself survives by placement key.
             self.command_bounds = super::damage::UNSET_BOUNDS;
             self.frame.instances.arm_command_first();
-            self.frame.compact_glyphs.arm_command_first();
             if needs_clip {
                 self.realize_clipped_leaf(indexed, cover, cache, storage, glyphs, source)?;
             } else {
@@ -8605,17 +8541,12 @@ impl<'a> Lowering<'a> {
         };
         let first_sig = self
             .frame
-            .compact_glyphs
-            .take_captured_first_sig()
-            .or_else(|| {
-                self.frame
-                    .instances
-                    .take_captured_first()
-                    .filter(|inst| inst.meta[3] & (FLAG_HAS_CLIP << 24) == 0)
-                    .map(|inst| super::damage::instance_signature(inst, &self.frame.stops))
-            });
+            .instances
+            .take_captured_first()
+            .filter(|inst| inst.meta[3] & (FLAG_HAS_CLIP << 24) == 0)
+            .map(|inst| super::damage::instance_signature(inst, &self.frame.stops));
         self.frame.commands.push(super::damage::Command {
-            instances_end: self.frame.instance_len(),
+            instances_end: self.frame.instances.len(),
             revision,
             bounds,
             first_sig,
@@ -8840,10 +8771,8 @@ impl<'a> Lowering<'a> {
         glyphs: &GlyphContext<'_>,
         source: &cherenkov::DisplayList,
     ) -> Result<(), RenderError> {
+        debug_assert!(!self.frame.compact_glyphs.is_active());
         self.set_image(None);
-        if self.frame.compact_glyphs.is_active() {
-            self.frame.materialize_compact_glyphs();
-        }
         let snapshot = self.frame.snapshot();
         let first_patch = self.cell_patches.len();
         let first_pending = self.pending.len();
@@ -8892,13 +8821,9 @@ impl<'a> Lowering<'a> {
     ) -> Result<(), RenderError> {
         let (index, op) = indexed;
         debug_assert!(self.clip.is_none());
+        debug_assert!(!self.frame.compact_glyphs.is_active());
         self.set_image(None);
-        if self.frame.compact_glyphs.is_active()
-            && (!self.layer_volatile || !matches!(op, Op::Glyphs { .. }))
-        {
-            self.frame.materialize_compact_glyphs();
-        }
-        let first_instance = self.frame.instance_len();
+        let first_instance = self.frame.instances.len();
         let first_stop = self.frame.stops.len();
         let first_epatch = self.emission_patches.len();
         let first_pending = self.pending.len();
@@ -8927,15 +8852,6 @@ impl<'a> Lowering<'a> {
         };
         self.transform = transform;
         let geometry = realized?;
-        if self.frame.compact_glyphs.is_active() {
-            debug_assert!(self.layer_volatile && matches!(op, Op::Glyphs { .. }));
-            if self.frame.compact_glyphs.len() > first_instance {
-                self.has_volatile_glyphs = true;
-            }
-            self.emission_patches.truncate(first_epatch);
-            cache.data = None;
-            return Ok(());
-        }
         let emitted = &self.frame.instances[first_instance..];
         if self.layer_volatile {
             let pure_analytic = matches!(
@@ -9776,18 +9692,19 @@ impl<'a> Lowering<'a> {
         storage: &mut EmissionStorage,
         glyphs: &GlyphContext<'_>,
     ) -> Result<super::present::ColorRange, RenderError> {
+        if self.frame.compact_glyphs.is_active() {
+            return self.stream_commands_compact(layer, source, storage, glyphs);
+        }
         let commands = source.commands();
         let first_command = self.frame.commands.len();
-        let first_instance = self.frame.instance_len();
+        let first_instance = self.frame.instances.len();
         let saved_clip = if self.clip.is_some() && self.clip_covers_viewport() {
             self.clip.take()
         } else {
             None
         };
         self.set_image(None);
-        if !self.frame.compact_glyphs.is_active() {
-            self.frame.instances.reserve(commands.len());
-        }
+        self.frame.instances.reserve(commands.len());
         self.frame.commands.reserve(commands.len());
         let mut layer_range = super::present::ColorRange::Standard;
         let mut transform_stack = [Affine::IDENTITY; 8];
@@ -9826,7 +9743,6 @@ impl<'a> Lowering<'a> {
             }
             self.command_bounds = super::damage::UNSET_BOUNDS;
             self.frame.instances.arm_command_first();
-            self.frame.compact_glyphs.arm_command_first();
             let res: Result<(), RenderError> = match cmd {
                 cherenkov::Command::Fill {
                     shape,
@@ -10421,7 +10337,7 @@ impl<'a> Lowering<'a> {
                     if run.glyphs.is_empty() {
                         Ok(())
                     } else {
-                        let before = self.frame.instance_len();
+                        let before = self.frame.instances.len();
                         let resolved = ResolvedPaint::Solid(c);
                         let res = self.glyph_run_inner(
                             run,
@@ -10430,8 +10346,23 @@ impl<'a> Lowering<'a> {
                             Some((&commands[i..], &transform_stack[..transform_depth])),
                             Some(&mut glyph_cache),
                         );
-                        if self.frame.instance_len() > before {
+                        if self.stream_needs_retained {
+                            if let Err(e) = res {
+                                err = Some(e);
+                            }
+                            break;
+                        }
+                        let added = self.frame.instances.len() - before;
+                        if added > 0 {
                             self.has_volatile_glyphs = true;
+                            if unclipped
+                                && is_src_over
+                                && st.axis_aligned
+                                && self.mask_pending.is_none()
+                                && !use_bilinear_glyph(run.size, self.transform)
+                            {
+                                self.frame.streamed_compact_glyphs += added;
+                            }
                         }
                         res
                     }
@@ -10442,22 +10373,14 @@ impl<'a> Lowering<'a> {
                 err = Some(e);
                 break;
             }
-            if self.stream_needs_retained {
-                break;
-            }
             let first_sig = self
                 .frame
-                .compact_glyphs
-                .take_captured_first_sig()
-                .or_else(|| {
-                    self.frame
-                        .instances
-                        .take_captured_first()
-                        .filter(|inst| inst.meta[3] & (FLAG_HAS_CLIP << 24) == 0)
-                        .map(|inst| super::damage::instance_signature(inst, &self.frame.stops))
-                });
+                .instances
+                .take_captured_first()
+                .filter(|inst| inst.meta[3] & (FLAG_HAS_CLIP << 24) == 0)
+                .map(|inst| super::damage::instance_signature(inst, &self.frame.stops));
             self.frame.commands.push(super::damage::Command {
-                instances_end: self.frame.instance_len(),
+                instances_end: self.frame.instances.len(),
                 revision: self.frame.revision,
                 bounds: self.command_bounds,
                 first_sig,
@@ -10477,7 +10400,7 @@ impl<'a> Lowering<'a> {
             .command_sources
             .push(super::damage::CommandSource {
                 commands: first_command..self.frame.commands.len(),
-                instances: first_instance..self.frame.instance_len(),
+                instances: first_instance..self.frame.instances.len(),
                 first_op: 0,
                 root: self.root_target,
                 layer,
@@ -10485,6 +10408,166 @@ impl<'a> Lowering<'a> {
                     .clip
                     .and_then(|clip| clip.mask)
                     .map(|_| glyphs.live_stamp),
+            });
+        Ok(layer_range)
+    }
+
+    /// Dedicated compact 32-byte solid-glyph streaming loop for single-pass
+    /// pure-glyph frames. Materializes and delegates to [`Self::stream_commands`]
+    /// if any command requires full 176-byte `Instance` records.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "compact solid-glyph streaming loop with exact rollback to standard streaming"
+    )]
+    fn stream_commands_compact(
+        &mut self,
+        layer: LayerId,
+        source: &cherenkov::DisplayList,
+        storage: &mut EmissionStorage,
+        glyphs: &GlyphContext<'_>,
+    ) -> Result<super::present::ColorRange, RenderError> {
+        let commands = source.commands();
+        let saved_clip = if self.clip.is_some() && self.clip_covers_viewport() {
+            self.clip.take()
+        } else {
+            None
+        };
+        let is_src_over = self
+            .frame
+            .open
+            .as_ref()
+            .is_some_and(|o| o.pipeline == PipelineKind::SrcOver);
+        if self.clip.is_some() || self.mask_pending.is_some() || !is_src_over {
+            if saved_clip.is_some() {
+                self.clip = saved_clip;
+            }
+            self.frame.materialize_compact_glyphs();
+            return self.stream_commands(layer, source, storage, glyphs);
+        }
+        self.set_image(None);
+        let first_command = self.frame.commands.len();
+        let first_instance = self.frame.compact_glyphs.len();
+        let prev_pending = self.pending.len();
+        let prev_cell_patches = self.cell_patches.len();
+        let prev_epatch = self.emission_patches.len();
+        let prev_glyphs = self.glyphs;
+        let prev_has_volatile = self.has_volatile_glyphs;
+        let prev_color_range = self.frame.open.as_ref().map(|o| o.color_range);
+        let saved_transform = self.transform;
+        self.frame.commands.reserve(commands.len());
+        let mut layer_range = super::present::ColorRange::Standard;
+        let mut transform_stack = [Affine::IDENTITY; 8];
+        let mut transform_depth = 0_usize;
+        let mut glyph_cache = StreamGlyphCacheTable::new();
+        let mut err = None;
+        let mut fallback = false;
+        for (i, cmd) in commands.iter().enumerate() {
+            match cmd {
+                cherenkov::Command::BeginTransform { transform, .. } => {
+                    transform_stack[transform_depth] = self.transform;
+                    transform_depth += 1;
+                    self.transform *= *transform;
+                    glyph_cache.clear();
+                }
+                cherenkov::Command::End => {
+                    transform_depth -= 1;
+                    self.transform = transform_stack[transform_depth];
+                    glyph_cache.clear();
+                }
+                cherenkov::Command::Glyphs {
+                    run,
+                    paint: cherenkov::Paint::Solid(color),
+                } => {
+                    let c = color.components;
+                    let r = super::content_range::working(c, 1.0);
+                    layer_range = layer_range.max(r);
+                    if let Some(open) = &mut self.frame.open
+                        && open.color_range != super::present::ColorRange::HighDynamicRange
+                    {
+                        open.color_range = open.color_range.max(r);
+                    }
+                    self.command_bounds = super::damage::UNSET_BOUNDS;
+                    self.frame.compact_glyphs.arm_command_first();
+                    if !run.glyphs.is_empty() {
+                        let before = self.frame.compact_glyphs.len();
+                        let resolved = ResolvedPaint::Solid(c);
+                        let res = self.glyph_run_inner(
+                            run,
+                            &resolved,
+                            glyphs,
+                            Some((&commands[i..], &transform_stack[..transform_depth])),
+                            Some(&mut glyph_cache),
+                        );
+                        if let Err(e) = res {
+                            err = Some(e);
+                            break;
+                        }
+                        if self.stream_needs_retained {
+                            break;
+                        }
+                        if !self.frame.compact_glyphs.is_active() {
+                            fallback = true;
+                            break;
+                        }
+                        if self.frame.compact_glyphs.len() > before {
+                            self.has_volatile_glyphs = true;
+                        }
+                    }
+                    let first_sig = self.frame.compact_glyphs.take_captured_first_sig();
+                    self.frame.commands.push(super::damage::Command {
+                        instances_end: self.frame.compact_glyphs.len(),
+                        revision: self.frame.revision,
+                        bounds: self.command_bounds,
+                        first_sig,
+                    });
+                }
+                _ => {
+                    fallback = true;
+                    break;
+                }
+            }
+        }
+        if saved_clip.is_some() {
+            self.clip = saved_clip;
+        }
+        if transform_depth > 0 {
+            self.transform = saved_transform;
+        }
+        if let Some(e) = err {
+            return Err(e);
+        }
+        if fallback {
+            self.frame.commands.truncate(first_command);
+            if self.frame.compact_glyphs.is_active() {
+                self.frame.compact_glyphs.truncate(first_instance);
+                self.frame.materialize_compact_glyphs();
+            } else {
+                self.frame.instances.truncate(first_instance);
+            }
+            for raster in &self.pending[prev_pending..] {
+                if let glyph::PendingRaster::Glyph { key, .. } = raster {
+                    self.anchor_scratch.pending_glyphs.remove(key);
+                }
+            }
+            self.pending.truncate(prev_pending);
+            self.cell_patches.truncate(prev_cell_patches);
+            self.emission_patches.truncate(prev_epatch);
+            self.glyphs = prev_glyphs;
+            self.has_volatile_glyphs = prev_has_volatile;
+            if let (Some(open), Some(cr)) = (&mut self.frame.open, prev_color_range) {
+                open.color_range = cr;
+            }
+            return self.stream_commands(layer, source, storage, glyphs);
+        }
+        self.frame
+            .command_sources
+            .push(super::damage::CommandSource {
+                commands: first_command..self.frame.commands.len(),
+                instances: first_instance..self.frame.compact_glyphs.len(),
+                first_op: 0,
+                root: self.root_target,
+                layer,
+                mask_epoch: None,
             });
         Ok(layer_range)
     }
@@ -12927,9 +13010,7 @@ impl Lowering<'_> {
     /// then the pending record and its draw range
     /// (water-rs/waterui#3081).
     fn push_gpu_draw(&mut self, anchor: &Instance, draw: Arc<glyph::GpuDraw>) {
-        if self.frame.compact_glyphs.is_active() {
-            self.frame.materialize_compact_glyphs();
-        }
+        debug_assert!(!self.frame.compact_glyphs.is_active());
         self.end_segment();
         let index = u32::try_from(self.frame.instances.len()).expect("instance index");
         self.frame.instances.push(*anchor);
@@ -12939,7 +13020,7 @@ impl Lowering<'_> {
         if let Some(open) = &mut self.frame.open {
             open.seg_start = index + 1;
             open.has_opaque_interior = true;
-            open.vertex_flags |= OPEN_HAS_GPU_PATH | PASS_NON_COMPACT_GLYPH;
+            open.vertex_flags |= OPEN_HAS_GPU_PATH;
         }
         let pending = u32::try_from(self.pending.len()).expect("pending count fits u32");
         if self.gpu_draws != 0 {
@@ -14190,12 +14271,6 @@ impl Lowering<'_> {
         stream_tail: Option<(&[cherenkov::Command], &[Affine])>,
     ) -> Result<(), RenderError> {
         const FRAC_BINS: [f32; 4] = [0.0, 0.25, 0.5, 0.75];
-        let a = color[3];
-        let premul = if a == 0.0 {
-            [0.0; 4]
-        } else {
-            [color[0] * a, color[1] * a, color[2] * a, a]
-        };
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
@@ -14302,7 +14377,7 @@ impl Lowering<'_> {
                         pos: [x0, y0],
                         atlas_xy: u32::from(entry.x) | (u32::from(entry.y) << 16),
                         atlas_wh: u32::from(entry.w) | (u32::from(entry.h) << 16),
-                        color: premul,
+                        color,
                     };
                     // SAFETY: `reserve(run.glyphs.len())` guaranteed `out_n < spare capacity`.
                     unsafe {
@@ -14352,7 +14427,7 @@ impl Lowering<'_> {
                         }
                         // SAFETY: `aarch64` NEON is always available and `CompactGlyph` is 2 × 16 bytes.
                         unsafe {
-                            let v_color = vld1q_f32(premul.as_ptr());
+                            let v_color = vld1q_f32(color.as_ptr());
                             let sx4_v = vdupq_n_f64(sx4);
                             let tx4_v = vdupq_n_f64(tx4);
                             let mut left_min = i64::MAX;
@@ -14556,7 +14631,7 @@ impl Lowering<'_> {
                         pos: [x0, y0],
                         atlas_xy: u32::from(entry.x) | (u32::from(entry.y) << 16),
                         atlas_wh: u32::from(entry.w) | (u32::from(entry.h) << 16),
-                        color: premul,
+                        color,
                     };
                     // SAFETY: `reserve(run.glyphs.len())` guaranteed `out_n < spare capacity`.
                     unsafe {
@@ -14679,7 +14754,7 @@ impl Lowering<'_> {
                 pos: [x0, y0],
                 atlas_xy: u32::from(entry.x) | (u32::from(entry.y) << 16),
                 atlas_wh: u32::from(entry.w) | (u32::from(entry.h) << 16),
-                color: premul,
+                color,
             });
             any_emitted = true;
             if let Some(pending) = pending {

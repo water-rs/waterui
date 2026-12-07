@@ -769,6 +769,7 @@ struct SurfaceState {
     /// Eligibility for compact 32-byte solid-glyph emission (`glyph_fast.wgsl`)
     /// on the next frame: `0` means use full 176-byte `Instance`; `> 0` is the
     /// previous frame's pure-glyph count.
+    #[cfg(not(target_arch = "wasm32"))]
     compact_glyph_hint: usize,
     /// Cooldown frames before retrying direct GPU-buffer emission after a frame
     /// read back from a directly attached instance buffer (avoids oscillating
@@ -943,6 +944,7 @@ impl SurfaceState {
             globals_base: 0,
             uploaded_instances: 0,
             direct_instance_hint: 0,
+            #[cfg(not(target_arch = "wasm32"))]
             compact_glyph_hint: 0,
             direct_read_cooldown: 0,
             fast_pass: FastPassState::NeedsSetup,
@@ -6636,7 +6638,8 @@ impl GpuRenderer {
                     && surf.frame.passes[0].target == lower::Target::Part(0)
                     && surf.frame.passes[0].clear.is_some()
                     && surf.frame.passes[0].space == cherenkov::BlendSpace::Linear
-                    && (surf.frame.passes[0].vertex_flags & lower::PASS_NON_COMPACT_GLYPH) == 0
+                    && (surf.frame.compact_glyphs.is_active()
+                        || surf.frame.streamed_compact_glyphs == len)
                     && !coverage_order(&surf.frame.passes[0])
                     && surf.frame.passes[0].capture.is_none()
                     && surf.frame.passes[0].backdrop_copy.is_none()
@@ -11133,7 +11136,6 @@ impl GpuRenderer {
                 || surf.frame.passes[0].target != lower::Target::Part(0)
                 || surf.frame.passes[0].clear.is_none()
                 || surf.frame.passes[0].space != cherenkov::BlendSpace::Linear
-                || (surf.frame.passes[0].vertex_flags & lower::PASS_NON_COMPACT_GLYPH) != 0
                 || coverage_order(&surf.frame.passes[0])
                 || surf.frame.passes[0].capture.is_some()
                 || surf.frame.passes[0].backdrop_copy.is_some()

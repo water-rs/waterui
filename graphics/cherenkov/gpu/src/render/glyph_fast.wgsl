@@ -1,6 +1,6 @@
 // Specialized compact glyph pass shader: 32-byte per-glyph records with
-// premultiplied working/target-space f32 colour, zero fragment storage reads,
-// and direct texel loads from the glyph atlas.
+// straight working-space f32 colour, zero fragment storage reads, and direct
+// texel loads from the glyph atlas.
 
 struct Globals {
     size: vec2<f32>,
@@ -49,5 +49,6 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
 @fragment
 fn fs_main(in: GlyphOut) -> @location(0) vec4<f32> {
     let cov = textureLoad(atlas, vec2<i32>(in.tex_pos), 0).r;
-    return in.color * cov;
+    let a = in.color.a * cov;
+    return vec4<f32>(in.color.rgb * a, a);
 }
