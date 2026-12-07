@@ -15,8 +15,9 @@ use rustc_hash::{FxHashMap, FxHasher};
 
 use super::{
     instance::{
-        FLAG_HAS_CLIP, FLAG_HAS_INNER, FLAG_HAS_MASK, Instance, KIND_CONVEX, KIND_POLYGON,
-        KIND_REGION, Shape, Stop, has_grad_stop, read_clip_stops, read_grad_stop,
+        FLAG_HAS_CLIP, FLAG_HAS_INNER, FLAG_HAS_MASK, Instance, KIND_CONVEX, KIND_GLYPH,
+        KIND_POLYGON, KIND_REGION, PAINT_SOLID, Shape, Stop, has_grad_stop, read_clip_stops,
+        read_grad_stop,
     },
     lower::{DrawRange, Frame, Target},
 };
@@ -49,6 +50,10 @@ pub struct Command {
     /// Optional precomputed unclipped device-space bounds `[x0, y0, x1, y1]`
     /// covering all instances emitted by this command. Unset when `bounds[0] > bounds[2]`.
     pub bounds: [f32; 4],
+    /// Optional precomputed [`instance_signature`] of the command's first
+    /// unclipped instance, allowing damage diffing without reading back from
+    /// write-combined GPU memory.
+    pub first_sig: Option<std::num::NonZeroU64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -208,6 +213,11 @@ impl Commands {
         &self.regions[index]
     }
 
+    #[inline]
+    pub fn pass_is_full(&self, index: usize) -> bool {
+        self.pass_full.get(index).copied().unwrap_or(false)
+    }
+
     pub fn pixels(&self) -> u64 {
         self.regions.iter().map(Region::pixel_area).sum()
     }
@@ -306,15 +316,26 @@ impl Commands {
         } else {
             0
         };
-        let is_full_now = |region: &mut Region, pass_region: [u32; 4]| -> bool {
-            if region_covers(region, pass_region) {
-                return true;
+        let mut dirty_area_ub = 0_u64;
+        let rect_area = |r: [u32; 4]| u64::from(r[2]).saturating_mul(u64::from(r[3]));
+        let is_full_now = |region: &mut Region, pass_region: [u32; 4], area_ub: u64| -> bool {
+            if single_clear_quarter {
+                if area_ub.saturating_mul(16) < quarter_area {
+                    return false;
+                }
+                if area_ub >= quarter_area && region_covers(region, pass_region) {
+                    return true;
+                }
+                let area = region.pixel_area();
+                if area.saturating_mul(4) >= quarter_area
+                    || (region.rectangles().len() >= 4 && area.saturating_mul(16) >= quarter_area)
+                {
+                    region.mark_full();
+                    return true;
+                }
+                return false;
             }
-            if single_clear_quarter && region.pixel_area().saturating_mul(4) >= quarter_area {
-                region.mark_full();
-                return true;
-            }
-            false
+            region_covers(region, pass_region)
         };
         let unique_sources = sources_are_disjoint(&frame.command_sources);
         let first_frame_unique = self.previous.is_empty() && unique_sources;
@@ -395,29 +416,47 @@ impl Commands {
                     if start >= end {
                         continue;
                     }
-                    let instances = &frame.instances[start..end];
                     let extent = self.regions[pass].extent();
-                    let bounds = if start == command_instances.start
+                    let (bounds, first_signature) = if let Some(inst_sig) = command.first_sig
+                        && start == command_instances.start
                         && end == command_instances.end
                         && command.bounds[0] < command.bounds[2]
                         && command.bounds[1] < command.bounds[3]
-                        && instances[0].meta[3] & (FLAG_HAS_CLIP << 24) == 0
                     {
-                        bounds_to_u32_rect(command.bounds, extent.0, extent.1)
+                        (
+                            bounds_to_u32_rect(command.bounds, extent.0, extent.1),
+                            combine_signature(command, source, inst_sig, binding),
+                        )
                     } else {
-                        super::lower::union_region(
-                            instances
-                                .iter()
-                                .map(|inst| clipped_bounds(inst, &frame.stops))
-                                .filter(|bounds| bounds[0] < bounds[2] && bounds[1] < bounds[3]),
-                            extent.0,
-                            extent.1,
+                        let instances = &frame.instances[start..end];
+                        let bounds = if start == command_instances.start
+                            && end == command_instances.end
+                            && command.bounds[0] < command.bounds[2]
+                            && command.bounds[1] < command.bounds[3]
+                            && instances[0].meta[3] & (FLAG_HAS_CLIP << 24) == 0
+                        {
+                            bounds_to_u32_rect(command.bounds, extent.0, extent.1)
+                        } else {
+                            super::lower::union_region(
+                                instances
+                                    .iter()
+                                    .map(|inst| clipped_bounds(inst, &frame.stops))
+                                    .filter(|bounds| {
+                                        bounds[0] < bounds[2] && bounds[1] < bounds[3]
+                                    }),
+                                extent.0,
+                                extent.1,
+                            )
+                        };
+                        (
+                            bounds,
+                            signature(command, source, &instances[0], &frame.stops, binding),
                         )
                     };
                     let mut footprint = Footprint {
                         order,
                         bounds,
-                        signature: signature(command, source, &instances[0], &frame.stops, binding),
+                        signature: first_signature,
                     };
                     // Fold any adjacent spans for the same `(key, pass)` right
                     // here so split-range leaves still match `previous` linearly.
@@ -458,7 +497,13 @@ impl Commands {
                         if first_frame_unique {
                             if !self.pass_full[pass] {
                                 add(&mut self.regions[pass], footprint.bounds);
-                                if is_full_now(&mut self.regions[pass], frame.passes[pass].region) {
+                                dirty_area_ub =
+                                    dirty_area_ub.saturating_add(rect_area(footprint.bounds));
+                                if is_full_now(
+                                    &mut self.regions[pass],
+                                    frame.passes[pass].region,
+                                    dirty_area_ub,
+                                ) {
                                     self.pass_full[pass] = true;
                                     partial_passes -= 1;
                                 }
@@ -479,9 +524,12 @@ impl Commands {
                             {
                                 if !self.pass_full[pass] {
                                     add(&mut self.regions[pass], prev.footprint.bounds);
+                                    dirty_area_ub = dirty_area_ub
+                                        .saturating_add(rect_area(prev.footprint.bounds));
                                     if is_full_now(
                                         &mut self.regions[pass],
                                         frame.passes[pass].region,
+                                        dirty_area_ub,
                                     ) {
                                         self.pass_full[pass] = true;
                                         partial_passes -= 1;
@@ -502,10 +550,17 @@ impl Commands {
                                         || before.signature != footprint.signature)
                                 {
                                     add(&mut self.regions[pass], footprint.bounds);
-                                    add(&mut self.regions[pass], before.bounds);
+                                    dirty_area_ub =
+                                        dirty_area_ub.saturating_add(rect_area(footprint.bounds));
+                                    if before.bounds != footprint.bounds {
+                                        add(&mut self.regions[pass], before.bounds);
+                                        dirty_area_ub =
+                                            dirty_area_ub.saturating_add(rect_area(before.bounds));
+                                    }
                                     if is_full_now(
                                         &mut self.regions[pass],
                                         frame.passes[pass].region,
+                                        dirty_area_ub,
                                     ) {
                                         self.pass_full[pass] = true;
                                         partial_passes -= 1;
@@ -514,7 +569,13 @@ impl Commands {
                                 prev_cursor += 1;
                             } else if !self.pass_full[pass] {
                                 add(&mut self.regions[pass], footprint.bounds);
-                                if is_full_now(&mut self.regions[pass], frame.passes[pass].region) {
+                                dirty_area_ub =
+                                    dirty_area_ub.saturating_add(rect_area(footprint.bounds));
+                                if is_full_now(
+                                    &mut self.regions[pass],
+                                    frame.passes[pass].region,
+                                    dirty_area_ub,
+                                ) {
                                     self.pass_full[pass] = true;
                                     partial_passes -= 1;
                                 }
@@ -545,8 +606,18 @@ impl Commands {
                                     || before.signature != footprint.signature)
                             {
                                 add(&mut self.regions[pass], footprint.bounds);
-                                add(&mut self.regions[pass], before.bounds);
-                                if is_full_now(&mut self.regions[pass], frame.passes[pass].region) {
+                                dirty_area_ub =
+                                    dirty_area_ub.saturating_add(rect_area(footprint.bounds));
+                                if before.bounds != footprint.bounds {
+                                    add(&mut self.regions[pass], before.bounds);
+                                    dirty_area_ub =
+                                        dirty_area_ub.saturating_add(rect_area(before.bounds));
+                                }
+                                if is_full_now(
+                                    &mut self.regions[pass],
+                                    frame.passes[pass].region,
+                                    dirty_area_ub,
+                                ) {
                                     self.pass_full[pass] = true;
                                     partial_passes -= 1;
                                 }
@@ -1043,19 +1114,8 @@ fn hash_shape(hash: &mut FxHasher, s: &Shape) {
 }
 
 #[inline]
-fn signature(
-    command: &Command,
-    source: &CommandSource,
-    instance: &Instance,
-    stops: &[Stop],
-    binding: u64,
-) -> u64 {
+pub(super) fn instance_signature(instance: &Instance, stops: &[Stop]) -> std::num::NonZeroU64 {
     let mut hash = FxHasher::default();
-    hash.write_u64(binding);
-    hash.write_u64(command.revision);
-    if let Some(epoch) = source.mask_epoch {
-        hash.write_u64(epoch ^ 0x9e37_79b9_7f4a_7c15);
-    }
     let kind = instance.meta[0];
     let paint = instance.meta[1];
     // Frame-local gradient offsets are allocation addresses, not paint.
@@ -1073,6 +1133,17 @@ fn signature(
     // words 4..6 = bounds; words 6..10 = shape; words 10..14 = inner;
     // words 14..20 = color, uv, params; words 20..22 = meta (hashed above).
     let words: &[u64] = bytemuck::cast_slice(std::slice::from_ref(instance));
+    let flags = meta3 >> 24;
+    if kind == KIND_GLYPH && paint == PAINT_SOLID && flags == 0 {
+        hash.write_u64(words[4]);
+        hash.write_u64(words[5]);
+        hash.write_u64(words[6]);
+        hash.write_u64(words[14]);
+        hash.write_u64(words[15]);
+        hash.write_u64(words[16]);
+        hash.write_u64(words[17]);
+        return std::num::NonZeroU64::new(hash.finish()).unwrap_or(std::num::NonZeroU64::MIN);
+    }
     hash.write_u64(words[0]);
     hash.write_u64(words[1]);
     hash.write_u64(words[2]);
@@ -1082,7 +1153,6 @@ fn signature(
     hash.write_u64(words[7]);
     hash.write_u64(words[8]);
     hash.write_u64(words[9]);
-    let flags = meta3 >> 24;
     if flags & FLAG_HAS_INNER != 0 || kind >= KIND_CONVEX {
         hash.write_u64(words[10]);
         hash.write_u64(words[11]);
@@ -1107,7 +1177,39 @@ fn signature(
         hash_f32x4(&mut hash, grad);
         hash_f32x4(&mut hash, grad2);
     }
+    std::num::NonZeroU64::new(hash.finish() | 1).expect("bit 0 is set")
+}
+
+#[inline]
+fn combine_signature(
+    command: &Command,
+    source: &CommandSource,
+    inst_sig: std::num::NonZeroU64,
+    binding: u64,
+) -> u64 {
+    let mut hash = FxHasher::default();
+    hash.write_u64(binding);
+    hash.write_u64(command.revision);
+    if let Some(epoch) = source.mask_epoch {
+        hash.write_u64(epoch ^ 0x9e37_79b9_7f4a_7c15);
+    }
+    hash.write_u64(inst_sig.get());
     hash.finish()
+}
+
+fn signature(
+    command: &Command,
+    source: &CommandSource,
+    instance: &Instance,
+    stops: &[Stop],
+    binding: u64,
+) -> u64 {
+    combine_signature(
+        command,
+        source,
+        instance_signature(instance, stops),
+        binding,
+    )
 }
 
 #[expect(

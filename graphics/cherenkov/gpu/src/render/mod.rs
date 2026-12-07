@@ -28,6 +28,8 @@ mod headroom;
 mod image_storage;
 mod instance;
 mod lower;
+#[cfg(target_vendor = "apple")]
+mod metal_fast;
 mod paint;
 mod path;
 mod repaint;
@@ -48,6 +50,8 @@ mod space_convert;
 mod stroke_abi;
 pub mod surface_control;
 mod upload;
+#[cfg(all(unix, not(target_vendor = "apple")))]
+mod vulkan_fast;
 
 use cherenkov::Instant;
 use std::collections::VecDeque;
@@ -98,10 +102,10 @@ enum Bound {
     /// analytic, or combined analytic+shadow) and whether it uses the cell
     /// module (`true`) for GPU-routed ranges.
     Coverage(CoveragePhase, bool),
-    /// A no-depth analytic painter pass (`vs_partial_analytic` + `fs_partial_analytic`):
-    /// `true` when the pass contains `KIND_SHADOW` instances (`ShaderVariant::Shadow`),
-    /// `false` otherwise (`ShaderVariant::Simple`).
-    PainterAnalytic(bool),
+    /// A no-depth analytic painter pass: `(has_shadow, rect_only)`.
+    PainterAnalytic(bool, bool),
+    /// A register-light `Simple` `SrcOver` pass with no general shapes (`PASS_GENERAL_SHAPE == 0`).
+    PainterRect,
     External,
     /// The projective composite, source-over or replace.
     Projective(bool),
@@ -124,17 +128,20 @@ pub const MAX_PASS_INSTANCES: usize = 1 << 21;
 #[derive(Clone, Copy)]
 enum CoveragePass {
     Painter(bool),
+    PainterRect,
     PainterAnalytic,
+    PainterAnalyticRect,
     Coverage(CoveragePhase),
 }
 
 impl CoveragePass {
     const fn topology(self) -> wgpu::PrimitiveTopology {
         match self {
-            Self::Painter(_) | Self::Coverage(CoveragePhase::Partial) => {
+            Self::Painter(_) | Self::PainterRect | Self::Coverage(CoveragePhase::Partial) => {
                 wgpu::PrimitiveTopology::TriangleList
             }
             Self::PainterAnalytic
+            | Self::PainterAnalyticRect
             | Self::Coverage(
                 CoveragePhase::Opaque
                 | CoveragePhase::PartialAnalytic
@@ -151,13 +158,17 @@ impl CoveragePass {
             Self::Coverage(CoveragePhase::Partial) => 2,
             Self::Coverage(CoveragePhase::PartialAnalytic | CoveragePhase::PartialShadow) => 3,
             Self::PainterAnalytic => 4,
+            Self::PainterRect => 5,
+            Self::PainterAnalyticRect => 6,
         }
     }
 
     const fn blend(self) -> Option<wgpu::BlendState> {
         match self {
             Self::Painter(false)
+            | Self::PainterRect
             | Self::PainterAnalytic
+            | Self::PainterAnalyticRect
             | Self::Coverage(
                 CoveragePhase::Partial
                 | CoveragePhase::PartialAnalytic
@@ -169,7 +180,10 @@ impl CoveragePass {
 
     fn depth(self) -> Option<wgpu::DepthStencilState> {
         match self {
-            Self::Painter(_) | Self::PainterAnalytic => None,
+            Self::Painter(_)
+            | Self::PainterRect
+            | Self::PainterAnalytic
+            | Self::PainterAnalyticRect => None,
             Self::Coverage(phase) => Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
                 depth_write_enabled: Some(matches!(phase, CoveragePhase::Opaque)),
@@ -260,6 +274,10 @@ fn surface_format(
 /// Amortize Metal's limited number of counter sample buffers across frames.
 /// Each range remains exclusive until its frame's readback completes.
 const TIMESTAMP_FRAMES_PER_SET: u32 = 64;
+/// Flush completed timestamp queries in one batched resolve once half of a
+/// query set's slots are occupied, keeping the active pool non-empty without
+/// per-frame resolve submissions or per-frame GPU query-copy stalls.
+const TIMESTAMP_BATCH_FLUSH: usize = (TIMESTAMP_FRAMES_PER_SET as usize) / 2;
 
 const TARGET_USAGES: wgpu::TextureUsages = wgpu::TextureUsages::from_bits_retain(
     wgpu::TextureUsages::RENDER_ATTACHMENT.bits()
@@ -614,6 +632,22 @@ struct PainterReplay {
     bundle: wgpu::RenderBundle,
 }
 
+/// Outcome of attempting direct Metal/Vulkan single-pass encoding.
+#[cfg(unix)]
+enum FastEncode {
+    Skipped,
+    Untimed,
+    Timed(u32),
+}
+
+/// Whether `SurfaceState` has completed a normal wgpu pass on its current
+/// target/atlas/dummy layouts so steady frames may use direct native encoding.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastPassState {
+    NeedsSetup,
+    Ready,
+}
+
 /// One surface's GPU-side state.
 struct SurfaceState {
     window: Option<present::WindowSurface>,
@@ -717,6 +751,20 @@ struct SurfaceState {
     /// every dirty surface.
     inst_base: u32,
     globals_base: u32,
+    /// Instance count uploaded for the current frame (preserved after detaching
+    /// a zero-copy direct-upload instance slot).
+    uploaded_instances: u32,
+    /// Eligibility for zero-copy direct-slot instance emission on the next
+    /// frame: `0` means not yet observed or read-back required (stay on CPU
+    /// `Vec<Instance>`); `> 0` is the previous frame's instance count that
+    /// completed without reading back from `frame.instances`.
+    direct_instance_hint: usize,
+    /// Cooldown frames before retrying direct GPU-buffer emission after a frame
+    /// read back from a directly attached instance buffer (avoids oscillating
+    /// every other frame on scenes whose lowering/damage touches `instances`).
+    direct_read_cooldown: u8,
+    /// Direct Metal/Vulkan single-pass readiness for `target`.
+    fast_pass: FastPassState,
     /// Bumped whenever a scratch or backdrop texture is (re)created — a
     /// cached group-1 bind group referencing the old view must rebuild.
     bind_gen: u64,
@@ -724,7 +772,13 @@ struct SurfaceState {
     /// mask texture)`, reused across frames while `binds1_stamp` is
     /// current.
     binds1: FxHashMap<Bind1Key, wgpu::BindGroup>,
-    painter_replays: FxHashMap<usize, PainterReplay>,
+    /// Cached `(None, None, None, None)` group-1 bind group for the common
+    /// un-textured pass fast path.
+    default_bind1: Option<wgpu::BindGroup>,
+    /// Cached render bundles for replayable painter passes; keeps up to
+    /// `upload::SLOTS` entries per pass so 2-slot direct-upload `bind0`
+    /// ping-ponging hits instead of rebuilding a bundle every frame.
+    painter_replays: FxHashMap<usize, Vec<PainterReplay>>,
     /// The `(bind_gen, images_gen, mask_texture_gen)` triple `binds1` was
     /// built under.
     binds1_stamp: (u64, u64, u64),
@@ -808,6 +862,7 @@ impl BackdropGroupState {
 impl SurfaceState {
     fn replace_target(&mut self, size: (u32, u32), target: wgpu::Texture, view: wgpu::TextureView) {
         self.command_damage.forget();
+        self.fast_pass = FastPassState::NeedsSetup;
         self.size = size;
         self.target = target;
         self.view = view;
@@ -875,8 +930,13 @@ impl SurfaceState {
             tile_targets: composite::metal::Attachments::default(),
             inst_base: 0,
             globals_base: 0,
+            uploaded_instances: 0,
+            direct_instance_hint: 0,
+            direct_read_cooldown: 0,
+            fast_pass: FastPassState::NeedsSetup,
             bind_gen: 0,
             binds1: FxHashMap::default(),
+            default_bind1: None,
             painter_replays: FxHashMap::default(),
             binds1_stamp: (u64::MAX, u64::MAX, u64::MAX),
             projective: FxHashMap::default(),
@@ -1450,6 +1510,14 @@ struct ContentShaderEntry {
     pipelines: [FormatCells<Option<wgpu::RenderPipeline>>; 2],
 }
 
+#[cfg(unix)]
+struct FastTsRecord {
+    slot: u32,
+    width: u32,
+    height: u32,
+    format: &'static str,
+}
+
 /// All render-thread state.
 pub struct GpuRenderer {
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
@@ -1520,6 +1588,12 @@ pub struct GpuRenderer {
     /// can be planned for an executor that is not there.
     #[cfg(all(unix, not(target_vendor = "apple")))]
     tile_mirror: Result<composite::vulkan::Mirror, composite::vulkan::Declined>,
+    #[cfg(target_vendor = "apple")]
+    metal_fast: Option<metal_fast::MetalFastPass>,
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    vulkan_fast: Option<vulkan_fast::VulkanFastPass>,
+    #[cfg(unix)]
+    fast_ts: Option<FastTsRecord>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     /// Core pipelines keyed by target format, blend mode and shader
@@ -1544,8 +1618,12 @@ pub struct GpuRenderer {
     /// first coverage pass (#170 B3, #49); the cell module's pair, which
     /// GPU-routed ranges draw with, at the first such range.
     coverage_pipelines: FormatCells<[[Option<wgpu::RenderPipeline>; 4]; 2]>,
-    /// `[format slot][has_shadow]` no-depth analytic painter pipelines.
-    painter_analytic_pipelines: FormatCells<[Option<wgpu::RenderPipeline>; 2]>,
+    /// `[format slot][slot]` no-depth analytic painter pipelines:
+    /// `0` general, `1` shadow, `2` rect-only (`PASS_GENERAL_SHAPE == 0`).
+    painter_analytic_pipelines: FormatCells<[Option<wgpu::RenderPipeline>; 3]>,
+    /// `[format slot]` register-light `Simple` `SrcOver` pipelines for passes
+    /// with `PASS_GENERAL_SHAPE == 0`.
+    painter_rect_pipelines: FormatCells<Option<wgpu::RenderPipeline>>,
     /// The pipeline layout every core and backdrop pipeline shares.
     pipeline_layout: wgpu::PipelineLayout,
     #[cfg(target_vendor = "apple")]
@@ -1660,7 +1738,7 @@ pub struct GpuRenderer {
         )
     )]
     exports: FxHashMap<SurfaceId, ExportPool>,
-    surfaces: FxHashMap<SurfaceId, SurfaceState>,
+    surfaces: FxHashMap<SurfaceId, Box<SurfaceState>>,
     /// Every live [`GpuProducer`](cherenkov::GpuProducer) by its
     /// `ProducerId`: renderer-scoped, shared by bindings on any surface.
     producers: FxHashMap<ProducerId, gpu_content::Producer>,
@@ -1670,6 +1748,9 @@ pub struct GpuRenderer {
     /// add to this thread. The add skips a `ProducerId` found here.
     pending_retire: FxHashSet<ProducerId>,
     fonts: FxHashMap<u64, FontData>,
+    /// Incremented whenever `fonts` is mutated; invalidates cached stream
+    /// verification on layers whose picture content did not change.
+    fonts_gen: u64,
     /// Registered text layouts, expanded to glyph runs in lowering.
     text_layouts: cherenkov::TextLayouts,
     /// Registered images.
@@ -1710,10 +1791,23 @@ pub struct GpuRenderer {
     /// `MAPPABLE_PRIMARY_BUFFERS` and storage buffers are available.
     #[cfg(not(target_arch = "wasm32"))]
     direct_uploads: Option<upload::DirectUploads>,
+    /// Whether `self.instances`/`self.stops`/`self.globals`/`self.bind0` match
+    /// the current `direct_uploads` ring slot. Deferred on steady single-pass
+    /// `metal_fast`/`vulkan_fast` frames to skip 4 `wgpu` `Arc` clones/drops.
+    #[cfg(not(target_arch = "wasm32"))]
+    direct_bindings_synced: bool,
     query_buffer: Option<wgpu::Buffer>,
     /// Readback buffers recycled between frames; a frame's resolve owns
     /// one until its samples are read.
-    query_staging: Vec<wgpu::Buffer>,
+    query_staging: Vec<upload::TimestampBuffer>,
+    /// Recycled completion/readiness flags for `PendingQueries` and
+    /// `PendingTimestamps` so steady frames perform zero `Arc` allocations.
+    ready_flags: Vec<Arc<AtomicU8>>,
+    /// Reusable per-frame lowering scratch buffers to avoid per-frame heap
+    /// allocations on steady rendering.
+    inputs_scratch: Vec<projective::Inputs>,
+    pending_scratch: Vec<Box<SurfaceState>>,
+    results_scratch: Vec<Result<Lowered, RenderError>>,
     /// Capacity of one frame's query range; pass `i` writes `base + 2i`
     /// at its start and `base + 2i + 1` at its end. GPU time runs from the
     /// first pass's start to the last pass's end: pass boundaries are the
@@ -1766,6 +1860,7 @@ impl std::fmt::Debug for GpuRenderer {
 struct GlyphResources<'a> {
     atlas: &'a Atlas,
     fonts: &'a FxHashMap<u64, FontData>,
+    fonts_gen: u64,
     /// The registered text layouts a `Command::Text` expands to.
     text: &'a cherenkov::TextLayouts,
     images: &'a FxHashMap<u64, GpuImage>,
@@ -1796,18 +1891,14 @@ enum PendingOrigin {
 fn timestamp_staging_from(
     device: &wgpu::Device,
     query_capacity: u32,
-    query_staging: &mut Vec<wgpu::Buffer>,
-) -> wgpu::Buffer {
+    query_staging: &mut Vec<upload::TimestampBuffer>,
+    direct_resolve: bool,
+) -> upload::TimestampBuffer {
     let size = u64::from(query_capacity) * 8;
     query_staging.retain(|buffer| buffer.size() >= size);
     query_staging.pop().unwrap_or_else(|| {
         diag::create(device, "timestamp staging", size);
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("timestamp staging"),
-            size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        })
+        upload::TimestampBuffer::new(device, size, direct_resolve)
     })
 }
 
@@ -1826,54 +1917,66 @@ struct PendingQueries {
     complete: Arc<AtomicU8>,
 }
 
-/// One submitted frame's timestamp queries awaiting GPU completion.
-///
-/// The resolve and copy are submitted after the frame's draws complete.
-/// The map and read happen on a later non-blocking poll, so rendering never
-/// stalls on GPU idle. The query range cannot be reused until this readback
-/// completes.
-struct PendingTimestamps {
+/// One frame's slice inside a batched timestamp resolve submission.
+struct PendingTimestampSlice {
     /// Samples remain owned by this frame until the resolve copy completes.
     query_set: wgpu::QuerySet,
     query_base: u32,
     query_capacity: u32,
     /// The frame these queries measure.
     frame: FrameId,
-    /// The submission carrying the resolve and the copy into `staging`.
-    submission: wgpu::SubmissionIndex,
-    staging: wgpu::Buffer,
-    /// Queries resolved: `2 * passes`.
+    /// Starting query index inside the batch's `staging` buffer.
+    dst_offset: u32,
+    /// Queries resolved for this frame: `2 * passes`.
     count: u32,
     /// Pass metadata for the per-pass report.
     meta: Vec<PassMeta>,
-    /// Whether `map_async` was requested for `staging`.
+}
+
+/// One batched timestamp resolve submission awaiting GPU completion.
+///
+/// Completed frames' queries are resolved together in a single command buffer
+/// so ordinary frames pay neither a separate blit submission nor a trailing
+/// `resolve_query_set` stall before completion. The query ranges cannot be
+/// reused until this readback completes.
+struct PendingTimestamps {
+    /// The submission carrying the batched resolves into `staging`.
+    submission: wgpu::SubmissionIndex,
+    staging: upload::TimestampBuffer,
+    /// Total queries resolved across all slices in this batch.
+    total_queries: u32,
+    /// Per-frame slices in chronological order.
+    slices: Vec<PendingTimestampSlice>,
+    /// Whether `map_async` (or completion callback for persistent staging) was requested.
     map_requested: bool,
-    /// Set by the map callback: 1 once the copy is readable, 2 on a
+    /// Set by the map/completion callback: 1 once the copy is readable, 2 on a
     /// failed map.
     ready: Arc<AtomicU8>,
 }
 
 impl PendingTimestamps {
     /// Requests the map of `staging`; the callback records the outcome
-    /// in `ready`.
+    /// in `ready`. No-op for persistently mapped UMA buffers (already tracked
+    /// by submission completion).
     fn request_map(&mut self) {
-        if self.map_requested {
+        if self.map_requested || self.staging.is_persistent() {
+            self.map_requested = true;
             return;
         }
         let flag = Arc::clone(&self.ready);
-        self.staging.slice(..u64::from(self.count) * 8).map_async(
-            wgpu::MapMode::Read,
-            move |result| {
+        self.staging
+            .buffer()
+            .slice(..u64::from(self.total_queries) * 8)
+            .map_async(wgpu::MapMode::Read, move |result| {
                 flag.store(u8::from(result.is_err()) + 1, Ordering::Relaxed);
-            },
-        );
+            });
         self.map_requested = true;
     }
 }
 
 /// One encoded pass's report metadata.
 struct PassMeta {
-    name: String,
+    name: std::borrow::Cow<'static, str>,
     width: u32,
     height: u32,
     format: &'static str,
@@ -3184,22 +3287,51 @@ fn coverage_pipeline<'m>(
     Ok(cell.as_ref().expect("coverage pipeline ready"))
 }
 
+const fn painter_analytic_slot(has_shadow: bool, rect_only: bool) -> usize {
+    if has_shadow {
+        1
+    } else if rect_only {
+        2
+    } else {
+        0
+    }
+}
+
 fn painter_analytic_pipeline<'m>(
-    pipelines: &'m mut FormatCells<[Option<wgpu::RenderPipeline>; 2]>,
+    pipelines: &'m mut FormatCells<[Option<wgpu::RenderPipeline>; 3]>,
     factory: &PipelineFactory<'_>,
     format: wgpu::TextureFormat,
     has_shadow: bool,
+    rect_only: bool,
 ) -> Result<&'m wgpu::RenderPipeline, RenderError> {
-    let cell = &mut pipelines[format_slot(format)][usize::from(has_shadow)];
+    let slot = painter_analytic_slot(has_shadow, rect_only);
+    let cell = &mut pipelines[format_slot(format)][slot];
     if cell.is_none() {
         let variant = if has_shadow {
             ShaderVariant::Shadow
         } else {
             ShaderVariant::Simple
         };
-        *cell = Some(factory.create(format, CoveragePass::PainterAnalytic, variant)?);
+        let mode = if !has_shadow && rect_only {
+            CoveragePass::PainterAnalyticRect
+        } else {
+            CoveragePass::PainterAnalytic
+        };
+        *cell = Some(factory.create(format, mode, variant)?);
     }
     Ok(cell.as_ref().expect("painter analytic pipeline ready"))
+}
+
+fn painter_rect_pipeline<'m>(
+    pipelines: &'m mut FormatCells<Option<wgpu::RenderPipeline>>,
+    factory: &PipelineFactory<'_>,
+    format: wgpu::TextureFormat,
+) -> Result<&'m wgpu::RenderPipeline, RenderError> {
+    let cell = &mut pipelines[format_slot(format)];
+    if cell.is_none() {
+        *cell = Some(factory.create(format, CoveragePass::PainterRect, ShaderVariant::Simple)?);
+    }
+    Ok(cell.as_ref().expect("painter rect pipeline ready"))
 }
 
 /// One instanced-quad pipeline from `external.wgsl` for `format`:
@@ -3690,6 +3822,14 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
             PipelineCache::new(pipeline_cache.as_ref(), &config),
         );
         let pipeline_cache = PipelineCache::new(pipeline_cache.as_ref(), &config);
+        #[cfg(target_vendor = "apple")]
+        let metal_fast = (shader_delivery == shaders::ShaderDelivery::Metallib)
+            .then(|| metal_fast::MetalFastPass::new(&device, timestamps))
+            .flatten();
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        let vulkan_fast = (shader_delivery == shaders::ShaderDelivery::Spirv)
+            .then(|| vulkan_fast::VulkanFastPass::new(&device, timestamps))
+            .flatten();
         let bound_instance_size = instances.size();
         let bound_stop_size = stops.size();
         let renderer = GpuRenderer {
@@ -3737,11 +3877,18 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
             pipelines,
             coverage_pipelines,
             painter_analytic_pipelines: Default::default(),
+            painter_rect_pipelines: Default::default(),
             pipeline_layout,
             #[cfg(target_vendor = "apple")]
             tile_executor: composite::metal::Executor::default(),
             #[cfg(all(unix, not(target_vendor = "apple")))]
             tile_mirror,
+            #[cfg(target_vendor = "apple")]
+            metal_fast,
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            vulkan_fast,
+            #[cfg(unix)]
+            fast_ts: None,
             pipeline_cache,
             scratch_format,
             layout0,
@@ -3792,6 +3939,7 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
             producers: FxHashMap::default(),
             pending_retire: FxHashSet::default(),
             fonts: FxHashMap::default(),
+            fonts_gen: 0,
             text_layouts: cherenkov::TextLayouts::default(),
             images: FxHashMap::default(),
             bitmaps: FxHashMap::default(),
@@ -3805,9 +3953,16 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
             pending_queries: VecDeque::new(),
             frame_submission: None,
             uploads: upload::Uploads::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             direct_uploads,
+            #[cfg(not(target_arch = "wasm32"))]
+            direct_bindings_synced: true,
             query_buffer,
             query_staging: Vec::new(),
+            ready_flags: Vec::new(),
+            inputs_scratch: Vec::new(),
+            pending_scratch: Vec::new(),
+            results_scratch: Vec::new(),
             query_capacity,
             pending_timestamps: VecDeque::new(),
             timings: Vec::new(),
@@ -4115,6 +4270,7 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
         pipelines,
         coverage_pipelines,
         painter_analytic_pipelines: Default::default(),
+        painter_rect_pipelines: Default::default(),
         pipeline_layout,
         pipeline_cache,
         scratch_format,
@@ -4154,6 +4310,7 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
         producers: FxHashMap::default(),
         pending_retire: FxHashSet::default(),
         fonts: FxHashMap::default(),
+        fonts_gen: 0,
         text_layouts: cherenkov::TextLayouts::default(),
         images: FxHashMap::default(),
         bitmaps: FxHashMap::default(),
@@ -4169,6 +4326,10 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
         uploads: upload::Uploads::default(),
         query_buffer,
         query_staging: Vec::new(),
+        ready_flags: Vec::new(),
+        inputs_scratch: Vec::new(),
+        pending_scratch: Vec::new(),
+        results_scratch: Vec::new(),
         query_capacity,
         pending_timestamps: VecDeque::new(),
         timings: Vec::new(),
@@ -4516,7 +4677,7 @@ impl Renderer for GpuRenderer {
         );
         self.surfaces.insert(
             id,
-            SurfaceState::new(
+            Box::new(SurfaceState::new(
                 window,
                 textures,
                 ranges,
@@ -4524,7 +4685,7 @@ impl Renderer for GpuRenderer {
                 (target, view),
                 waker,
                 promotes,
-            ),
+            )),
         );
         diag::set_surface(None);
         // The system composites a surface with planes: the engine never
@@ -4616,6 +4777,14 @@ impl Renderer for GpuRenderer {
             }
         }
         state.replace_target(size, target, view);
+        #[cfg(target_vendor = "apple")]
+        if let Some(fast) = &mut self.metal_fast {
+            fast.invalidate_target(id);
+        }
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        if let Some(fast) = &mut self.vulkan_fast {
+            fast.invalidate_target(id);
+        }
         for part in &mut state.parts {
             *part = create_tile_target(
                 &self.device,
@@ -4762,6 +4931,14 @@ impl Renderer for GpuRenderer {
         // held its producer's last reference posts the retirement onto
         // the producer's own queue, never the channel this thread
         // consumes.
+        #[cfg(target_vendor = "apple")]
+        if let Some(fast) = &mut self.metal_fast {
+            fast.invalidate_target(id);
+        }
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        if let Some(fast) = &mut self.vulkan_fast {
+            fast.invalidate_target(id);
+        }
         if let Some(state) = self.surfaces.remove(&id) {
             // A backdrop group's chain is registered beside the surface,
             // keyed by it: a group handle that outlives its surface finds
@@ -4815,6 +4992,7 @@ impl Renderer for GpuRenderer {
 
     fn add_font(&mut self, id: FontId, font: PreparedFont) {
         self.fonts.insert(id.raw(), font.into());
+        self.fonts_gen = self.fonts_gen.wrapping_add(1);
     }
 
     fn add_text_layout(&mut self, id: cherenkov::TextLayoutId, layout: cherenkov::TextLayoutData) {
@@ -4827,6 +5005,7 @@ impl Renderer for GpuRenderer {
 
     fn remove_font(&mut self, id: FontId) {
         self.fonts.remove(&id.raw());
+        self.fonts_gen = self.fonts_gen.wrapping_add(1);
         self.bitmaps.retain(|key, _| key.font != id.raw());
         self.images_gen += 1;
         for surface in self.surfaces.values_mut() {
@@ -5185,6 +5364,7 @@ impl Renderer for GpuRenderer {
             self.instances = FrameTable::Storage(inst_buf);
             self.stops = FrameTable::Storage(stop_buf);
             self.globals = glob_buf;
+            self.direct_bindings_synced = true;
         } else {
             self.instances =
                 FrameTable::new(&self.device, "instances", initial_instances, use_storage);
@@ -5274,11 +5454,15 @@ impl Renderer for GpuRenderer {
                 .surfaces
                 .values()
                 .flat_map(|surface| surface.painter_replays.values())
-                .map(|replay| {
-                    (std::mem::size_of::<PainterReplay>()
-                        + replay.ranges.capacity()
-                            * std::mem::size_of::<(ShaderVariant, std::ops::Range<u32>)>())
-                        as u64
+                .map(|replays| {
+                    (replays.capacity() * std::mem::size_of::<PainterReplay>()
+                        + replays
+                            .iter()
+                            .map(|replay| {
+                                replay.ranges.capacity()
+                                    * std::mem::size_of::<(ShaderVariant, std::ops::Range<u32>)>()
+                            })
+                            .sum::<usize>()) as u64
                 })
                 .sum::<u64>();
         MemoryUsage {
@@ -5330,6 +5514,22 @@ impl Renderer for GpuRenderer {
         if let Some(last) = self.pending_queries.back().map(|p| p.submission.clone()) {
             self.wait(&last, "timestamp draws")?;
         }
+        #[cfg(target_vendor = "apple")]
+        if let Some(last) = self
+            .metal_fast
+            .as_ref()
+            .and_then(metal_fast::MetalFastPass::last_submission)
+        {
+            self.wait(&last, "fast timestamp draws")?;
+        }
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        if let Some(last) = self
+            .vulkan_fast
+            .as_ref()
+            .and_then(vulkan_fast::VulkanFastPass::last_submission)
+        {
+            self.wait(&last, "fast timestamp draws")?;
+        }
         self.drain_timestamps();
         if !self.pending_queries.is_empty() {
             return Err(RenderError::Readback(
@@ -5344,7 +5544,9 @@ impl Renderer for GpuRenderer {
             self.drain_timestamps();
         }
         if self.pending_timestamps.is_empty() {
-            Ok(std::mem::take(&mut self.timings))
+            let mut out = std::mem::take(&mut self.timings);
+            out.sort_by_key(|t| t.frame.get());
+            Ok(out)
         } else {
             Err(RenderError::Readback(
                 "timestamp resolve: the map callback did not run after the wait".into(),
@@ -5389,9 +5591,14 @@ impl Renderer for GpuRenderer {
     #[cfg(not(target_arch = "wasm32"))]
     fn readback(&mut self, surface: SurfaceId) -> Result<Readback, RenderError> {
         let _diag_guard = diag::Guard::scope(self.diag.as_ref());
-        let Some(state) = self.surfaces.get(&surface) else {
+        let Some(state) = self.surfaces.get_mut(&surface) else {
             return Err(RenderError::Readback("unknown surface".into()));
         };
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        {
+            state.fast_pass = FastPassState::NeedsSetup;
+        }
+        let state = &*state;
         let (w, h) = state.size;
         let format = state.format;
         let storage = state.storage_space;
@@ -5793,42 +6000,101 @@ impl GpuRenderer {
         let instant = frame.time.instant();
         let origin = *self.origin.get_or_insert(instant);
         self.frame_count += 1;
-        self.drain_timestamps_inner(false);
+        // Resolve completed timestamp queries in batches rather than per frame
+        // so ordinary frames pay neither a separate blit submission nor a
+        // trailing `resolve_query_set` stall before completion.
+        let flush_queries = self.pending_queries.len() >= TIMESTAMP_BATCH_FLUSH
+            || (self.query_pool.is_empty() && !self.pending_queries.is_empty());
+        #[cfg(target_vendor = "apple")]
+        let flush_fast = self
+            .metal_fast
+            .as_ref()
+            .is_some_and(|fast| fast.pending_len() >= TIMESTAMP_BATCH_FLUSH);
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        let flush_fast = self
+            .vulkan_fast
+            .as_ref()
+            .is_some_and(|fast| fast.pending_len() >= TIMESTAMP_BATCH_FLUSH);
+        #[cfg(not(unix))]
+        let flush_fast = false;
+        if flush_queries || !self.pending_timestamps.is_empty() || flush_fast {
+            self.drain_timestamps_inner(flush_queries);
+        }
         self.plane_only.clear();
-        let t_prepare = Instant::now();
-        let prepared = self.prepare_plane_content(frame)?;
-        let prepared_seconds = t_prepare.elapsed().as_secs_f64();
+        let (prepared, prepared_seconds) = if <planes::Platform as planes::Compositor>::CAPTURES {
+            let t_prepare = Instant::now();
+            let prepared = self.prepare_plane_content(frame)?;
+            (prepared, t_prepare.elapsed().as_secs_f64())
+        } else {
+            (FxHashMap::default(), 0.0)
+        };
         stats.phases.lower_seconds = prepared_seconds;
         for sf in frame.surfaces {
             self.observe_static(sf)?;
         }
-        let mut dirty: Vec<_> = frame
-            .surfaces
-            .iter()
-            .filter(|sf| sf.changed || self.wants_redraw(&self.surfaces[&sf.id]))
-            .collect();
-        self.include_ready_planes(frame, &mut dirty);
-        // A surface whose only change is new external frames on layers
-        // its committed plan promotes presents them through the planes
-        // alone — no lowering, no draws, no part blit (#90). Any other
-        // change takes the full render path. The admission lives in
-        // `self.plane_only`, rebuilt per render, so it can never outlive
-        // the frame that made it.
-        let mut full = 0;
-        for i in 0..dirty.len() {
-            let sf = dirty[i];
-            if !prepared.contains_key(&sf.id) && self.plane_only_frames(sf) {
-                self.plane_only.push(sf.id);
-                self.surfaces
-                    .get_mut(&sf.id)
-                    .expect("dirty surface must exist")
-                    .present_pending = true;
+        let single_dirty: [&SurfaceFrame<'_>; 1];
+        let mut many_dirty: Vec<&SurfaceFrame<'_>>;
+        let dirty: &[&SurfaceFrame<'_>] = if let [sf] = frame.surfaces {
+            let surf = &self.surfaces[&sf.id];
+            let needs_draw = sf.changed || self.wants_redraw(surf);
+            if needs_draw {
+                if !prepared.contains_key(&sf.id) && self.plane_only_frames(sf) {
+                    self.plane_only.push(sf.id);
+                    self.surfaces
+                        .get_mut(&sf.id)
+                        .expect("dirty surface must exist")
+                        .present_pending = true;
+                    &[]
+                } else {
+                    single_dirty = [sf];
+                    &single_dirty
+                }
             } else {
-                dirty[full] = sf;
-                full += 1;
+                many_dirty = Vec::new();
+                self.include_ready_planes(frame, &mut many_dirty);
+                if let [sf] = many_dirty.as_slice()
+                    && !prepared.contains_key(&sf.id)
+                    && self.plane_only_frames(sf)
+                {
+                    self.plane_only.push(sf.id);
+                    self.surfaces
+                        .get_mut(&sf.id)
+                        .expect("dirty surface must exist")
+                        .present_pending = true;
+                    many_dirty.clear();
+                }
+                &many_dirty
             }
-        }
-        dirty.truncate(full);
+        } else {
+            many_dirty = frame
+                .surfaces
+                .iter()
+                .filter(|sf| sf.changed || self.wants_redraw(&self.surfaces[&sf.id]))
+                .collect();
+            self.include_ready_planes(frame, &mut many_dirty);
+            // A surface whose only change is new external frames on layers
+            // its committed plan promotes presents them through the planes
+            // alone — no lowering, no draws, no part blit (#90). Any other
+            // change takes the full render path. The admission lives in
+            // `self.plane_only`, rebuilt per render, so it can never outlive
+            // the frame that made it.
+            let mut full = 0;
+            for i in 0..many_dirty.len() {
+                let sf = many_dirty[i];
+                if !prepared.contains_key(&sf.id) && self.plane_only_frames(sf) {
+                    self.plane_only.push(sf.id);
+                    self.surfaces
+                        .get_mut(&sf.id)
+                        .expect("dirty surface must exist")
+                        .present_pending = true;
+                } else {
+                    many_dirty[full] = sf;
+                    full += 1;
+                }
+            }
+            many_dirty.truncate(full);
+            &many_dirty
+        };
         if dirty.is_empty() {
             self.drain_timestamps();
             diag::set_phase("present");
@@ -5838,11 +6104,15 @@ impl GpuRenderer {
         self.frame_pass_count = 0;
         self.frame_submission = None;
         self.pass_meta.clear();
+        #[cfg(unix)]
+        {
+            self.fast_ts = None;
+        }
         // Produce, then plan, then lower and encode: a rendered
         // producer's new ring frame must be its current frame before
         // `ready_planes`/`lower_content` build this frame's plane
         // candidates, and one render serves every dirty surface.
-        self.render_producers(&dirty, frame.time).await?;
+        self.render_producers(dirty, frame.time).await?;
         // Lower every dirty surface first: the GPU timestamp bracket must
         // start after CPU lowering (rasters, uploads) so it measures GPU
         // work only. Instances, stops and globals are appended frame-wide
@@ -5850,30 +6120,42 @@ impl GpuRenderer {
         // an earlier one before it is encoded.
         // Take the states out so the lowering workers own them.
         let t_lower = Instant::now();
-        let inputs: Vec<projective::Inputs> =
-            dirty.iter().map(|sf| self.projective_inputs(sf)).collect();
-        let mut pending: Vec<SurfaceState> = dirty
-            .iter()
-            .map(|id| {
-                self.surfaces
-                    .remove(&id.id)
-                    .expect("dirty surface must exist")
-            })
-            .collect();
+        let mut inputs = std::mem::take(&mut self.inputs_scratch);
+        inputs.clear();
+        inputs.extend(dirty.iter().map(|sf| self.projective_inputs(sf)));
+        let mut pending = std::mem::take(&mut self.pending_scratch);
+        pending.clear();
+        pending.extend(dirty.iter().map(|id| {
+            self.surfaces
+                .remove(&id.id)
+                .expect("dirty surface must exist")
+        }));
+        let mut results = std::mem::take(&mut self.results_scratch);
+        results.clear();
         diag::set_phase("lower");
-        let results = self.lower_all(&mut pending, &dirty, inputs, prepared);
+        self.lower_all(&mut pending, dirty, &mut inputs, prepared, &mut results);
         // GPU coverage generations count once per commit, wherever the
         // entry landed (water-rs/waterui#3081).
         stats.paths_rasterized += self.gpu_cov.generated();
-        for (id, mut surf) in dirty.iter().zip(pending) {
+        #[expect(
+            clippy::iter_with_drain,
+            reason = "reuses `pending_scratch` heap capacity across frames"
+        )]
+        for (id, mut surf) in dirty.iter().zip(pending.drain(..)) {
             surf.plane_resources = (self.images_gen, self.image_replacements, surf.interop);
             self.surfaces.insert(id.id, surf);
         }
+        self.pending_scratch = pending;
+        self.inputs_scratch = inputs;
         let mut inst_base = 0u32;
         let mut stop_base = 0u32;
         let mut globals_base = 0u32;
         let mut result = Ok(());
-        for (sf, lowered) in dirty.iter().zip(results) {
+        #[expect(
+            clippy::iter_with_drain,
+            reason = "reuses `results_scratch` heap capacity across frames"
+        )]
+        for (sf, lowered) in dirty.iter().zip(results.drain(..)) {
             let id = sf.id;
             result = self.lower_surface(id, stats, inst_base, stop_base, globals_base, lowered);
             if result.is_err() {
@@ -5887,9 +6169,17 @@ impl GpuRenderer {
                     .saturating_add(surf.frame.reduce_slots());
             }
         }
+        results.clear();
+        self.results_scratch = results;
         let wait = stats.phases.wait_seconds;
         if result.is_ok() {
-            result = self.upload_frame(&dirty, stats).await;
+            result = self.upload_frame(dirty, stats).await;
+        }
+        for sf in dirty {
+            if let Some(surf) = self.surfaces.get_mut(&sf.id) {
+                surf.uploaded_instances =
+                    u32::try_from(surf.frame.instances.len()).unwrap_or(u32::MAX);
+            }
         }
         stats.phases.lower_seconds =
             prepared_seconds + t_lower.elapsed().as_secs_f64() - (stats.phases.wait_seconds - wait);
@@ -5901,7 +6191,7 @@ impl GpuRenderer {
         );
         if result.is_ok() {
             self.update_producer_wakes();
-            for sf in &dirty {
+            for sf in dirty {
                 self.render_shaders(
                     sf.id,
                     frame
@@ -5920,10 +6210,10 @@ impl GpuRenderer {
             }
             diag::set_phase("encode");
             let t = Instant::now();
-            for sf in &dirty {
+            for sf in dirty {
                 let count = self.frame_pass_count;
                 let meta = self.pass_meta.len();
-                if let Err(error) = self.encode_surface(sf.id, frame.id, timing, stats) {
+                if let Err(error) = self.encode_surface(sf.id, frame.id, timing, stats, false) {
                     self.frame_pass_count = count;
                     self.pass_meta.truncate(meta);
                     result = Err(error);
@@ -5939,12 +6229,56 @@ impl GpuRenderer {
                     || surface.promotes
                     || self.exports.contains_key(&sf.id);
             }
+            let mut query_complete: Option<Arc<AtomicU8>> = None;
+            if self.timestamps && self.frame_pass_count > 0 && self.query_set.is_some() {
+                diag::set_phase("timestamps");
+                let t = Instant::now();
+                let complete = self
+                    .ready_flags
+                    .pop()
+                    .unwrap_or_else(|| Arc::new(AtomicU8::new(0)));
+                complete.store(0, Ordering::Relaxed);
+                let query_set = self.query_set.take().expect("a timed frame owns queries");
+                let submission = self.frame_submission.clone().expect("a timed frame drew");
+                self.pending_queries.push_back(PendingQueries {
+                    frame: frame.id,
+                    submission,
+                    query_set,
+                    base: self.query_base,
+                    capacity: self.query_capacity,
+                    count: 2 * self.frame_pass_count,
+                    meta: std::mem::take(&mut self.pass_meta),
+                    complete: Arc::clone(&complete),
+                });
+                query_complete = Some(complete);
+                stats.phases.stamp_seconds += t.elapsed().as_secs_f64();
+            }
             #[cfg(not(target_arch = "wasm32"))]
-            if let Some(direct) = &mut self.direct_uploads
+            let tracked = if let Some(direct) = &mut self.direct_uploads
                 && direct.has_written()
                 && let Some(submission) = self.frame_submission.clone()
             {
-                direct.submitted(submission);
+                let tracker = Arc::clone(&self.tracker);
+                let q_flag = query_complete.clone();
+                direct.submitted(
+                    &self.queue,
+                    submission,
+                    Some(move || {
+                        tracker.retire();
+                        if let Some(flag) = q_flag {
+                            flag.store(1, Ordering::Release);
+                        }
+                    }),
+                )
+            } else {
+                false
+            };
+            #[cfg(target_arch = "wasm32")]
+            let tracked = false;
+            if !tracked && let Some(q_flag) = query_complete {
+                self.queue.on_submitted_work_done(move || {
+                    q_flag.store(1, Ordering::Release);
+                });
             }
             if result.is_ok() {
                 self.finish_picture_coverage();
@@ -5961,12 +6295,6 @@ impl GpuRenderer {
             }
             stats.phases.encode_seconds = t.elapsed().as_secs_f64();
             stats.frame = Some(frame.id);
-            if self.timestamps && self.frame_pass_count > 0 {
-                diag::set_phase("timestamps");
-                let t = Instant::now();
-                self.queue_timestamps(2 * self.frame_pass_count, frame.id);
-                stats.phases.stamp_seconds += t.elapsed().as_secs_f64();
-            }
             self.evict_dead_mask_textures();
         }
         result?;
@@ -5989,45 +6317,104 @@ impl GpuRenderer {
         let instant = frame.time.instant();
         let origin = *self.origin.get_or_insert(instant);
         self.frame_count += 1;
-        self.drain_timestamps_inner(false);
+        // Resolve completed timestamp queries in batches rather than per frame
+        // so ordinary frames pay neither a separate blit submission nor a
+        // trailing `resolve_query_set` stall before completion.
+        let flush_queries = self.pending_queries.len() >= TIMESTAMP_BATCH_FLUSH
+            || (self.query_pool.is_empty() && !self.pending_queries.is_empty());
+        #[cfg(target_vendor = "apple")]
+        let flush_fast = self
+            .metal_fast
+            .as_ref()
+            .is_some_and(|fast| fast.pending_len() >= TIMESTAMP_BATCH_FLUSH);
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        let flush_fast = self
+            .vulkan_fast
+            .as_ref()
+            .is_some_and(|fast| fast.pending_len() >= TIMESTAMP_BATCH_FLUSH);
+        #[cfg(not(unix))]
+        let flush_fast = false;
+        if flush_queries || !self.pending_timestamps.is_empty() || flush_fast {
+            self.drain_timestamps_inner(flush_queries);
+        }
         self.filters.poll_preparing(&self.pipeline_cache);
         #[cfg(all(unix, not(target_vendor = "apple")))]
         self.flush_native_releases();
         self.plane_only.clear();
-        let t_prepare = Instant::now();
-        let prepared = self.prepare_plane_content(frame)?;
-        let prepared_seconds = t_prepare.elapsed().as_secs_f64();
+        let (prepared, prepared_seconds) = if <planes::Platform as planes::Compositor>::CAPTURES {
+            let t_prepare = Instant::now();
+            let prepared = self.prepare_plane_content(frame)?;
+            (prepared, t_prepare.elapsed().as_secs_f64())
+        } else {
+            (FxHashMap::default(), 0.0)
+        };
         stats.phases.lower_seconds = prepared_seconds;
         for sf in frame.surfaces {
             self.observe_static(sf)?;
         }
-        let mut dirty: Vec<_> = frame
-            .surfaces
-            .iter()
-            .filter(|sf| sf.changed || self.wants_redraw(&self.surfaces[&sf.id]))
-            .collect();
-        self.include_ready_planes(frame, &mut dirty);
-        // A surface whose only change is new external frames on layers
-        // its committed plan promotes presents them through the planes
-        // alone — no lowering, no draws, no part blit (#90). Any other
-        // change takes the full render path. The admission lives in
-        // `self.plane_only`, rebuilt per render, so it can never outlive
-        // the frame that made it.
-        let mut full = 0;
-        for i in 0..dirty.len() {
-            let sf = dirty[i];
-            if !prepared.contains_key(&sf.id) && self.plane_only_frames(sf) {
-                self.plane_only.push(sf.id);
-                self.surfaces
-                    .get_mut(&sf.id)
-                    .expect("dirty surface must exist")
-                    .present_pending = true;
+        let single_dirty: [&SurfaceFrame<'_>; 1];
+        let mut many_dirty: Vec<&SurfaceFrame<'_>>;
+        let dirty: &[&SurfaceFrame<'_>] = if let [sf] = frame.surfaces {
+            let surf = &self.surfaces[&sf.id];
+            let needs_draw = sf.changed || self.wants_redraw(surf);
+            if needs_draw {
+                if !prepared.contains_key(&sf.id) && self.plane_only_frames(sf) {
+                    self.plane_only.push(sf.id);
+                    self.surfaces
+                        .get_mut(&sf.id)
+                        .expect("dirty surface must exist")
+                        .present_pending = true;
+                    &[]
+                } else {
+                    single_dirty = [sf];
+                    &single_dirty
+                }
             } else {
-                dirty[full] = sf;
-                full += 1;
+                many_dirty = Vec::new();
+                self.include_ready_planes(frame, &mut many_dirty);
+                if let [sf] = many_dirty.as_slice()
+                    && !prepared.contains_key(&sf.id)
+                    && self.plane_only_frames(sf)
+                {
+                    self.plane_only.push(sf.id);
+                    self.surfaces
+                        .get_mut(&sf.id)
+                        .expect("dirty surface must exist")
+                        .present_pending = true;
+                    many_dirty.clear();
+                }
+                &many_dirty
             }
-        }
-        dirty.truncate(full);
+        } else {
+            many_dirty = frame
+                .surfaces
+                .iter()
+                .filter(|sf| sf.changed || self.wants_redraw(&self.surfaces[&sf.id]))
+                .collect();
+            self.include_ready_planes(frame, &mut many_dirty);
+            // A surface whose only change is new external frames on layers
+            // its committed plan promotes presents them through the planes
+            // alone — no lowering, no draws, no part blit (#90). Any other
+            // change takes the full render path. The admission lives in
+            // `self.plane_only`, rebuilt per render, so it can never outlive
+            // the frame that made it.
+            let mut full = 0;
+            for i in 0..many_dirty.len() {
+                let sf = many_dirty[i];
+                if !prepared.contains_key(&sf.id) && self.plane_only_frames(sf) {
+                    self.plane_only.push(sf.id);
+                    self.surfaces
+                        .get_mut(&sf.id)
+                        .expect("dirty surface must exist")
+                        .present_pending = true;
+                } else {
+                    many_dirty[full] = sf;
+                    full += 1;
+                }
+            }
+            many_dirty.truncate(full);
+            &many_dirty
+        };
         if dirty.is_empty() {
             self.drain_timestamps();
             if self.filters.has_preparing() {
@@ -6040,11 +6427,15 @@ impl GpuRenderer {
         self.frame_pass_count = 0;
         self.frame_submission = None;
         self.pass_meta.clear();
+        #[cfg(unix)]
+        {
+            self.fast_ts = None;
+        }
         // Produce, then plan, then lower and encode: a rendered
         // producer's new ring frame must be its current frame before
         // `ready_planes`/`lower_content` build this frame's plane
         // candidates, and one render serves every dirty surface.
-        self.render_producers(&dirty, frame.time)?;
+        self.render_producers(dirty, frame.time)?;
         // Lower every dirty surface first: the GPU timestamp bracket must
         // start after CPU lowering (rasters, uploads) so it measures GPU
         // work only. Instances, stops and globals are appended frame-wide
@@ -6052,30 +6443,81 @@ impl GpuRenderer {
         // an earlier one before it is encoded.
         // Take the states out so the lowering workers own them.
         let t_lower = Instant::now();
-        let inputs: Vec<projective::Inputs> =
-            dirty.iter().map(|sf| self.projective_inputs(sf)).collect();
-        let mut pending: Vec<SurfaceState> = dirty
-            .iter()
-            .map(|id| {
-                self.surfaces
-                    .remove(&id.id)
-                    .expect("dirty surface must exist")
-            })
-            .collect();
+        let wait = stats.phases.wait_seconds;
+        let mut inputs = std::mem::take(&mut self.inputs_scratch);
+        inputs.clear();
+        inputs.extend(dirty.iter().map(|sf| self.projective_inputs(sf)));
+        let mut pending = std::mem::take(&mut self.pending_scratch);
+        pending.clear();
+        pending.extend(dirty.iter().map(|id| {
+            self.surfaces
+                .remove(&id.id)
+                .expect("dirty surface must exist")
+        }));
+        // Attach the active persistent UMA instance buffer directly to the
+        // frame on single-surface steady frames so lowering writes `Instance`s
+        // straight into GPU memory with zero per-frame copy.
+        if pending.len() == 1
+            && !pending[0].promotes
+            && pending[0].direct_instance_hint > 0
+            && let Some(mut direct) = self.direct_uploads.take()
+        {
+            let ready = match direct.acquire(&self.device) {
+                Ok(upload::Acquire::Ready) => true,
+                Ok(upload::Acquire::Wait(submission)) => {
+                    let start = Instant::now();
+                    let waited = self.wait(&submission, "direct upload");
+                    stats.phases.wait_seconds += start.elapsed().as_secs_f64();
+                    waited.is_ok() && direct.check_mapped().is_ok()
+                }
+                Err(_) => false,
+            };
+            if ready && let Some((ptr, byte_cap)) = direct.active_instances_raw() {
+                let inst_size = std::mem::size_of::<instance::Instance>();
+                let inst_align = std::mem::align_of::<instance::Instance>();
+                let cap = usize::try_from(byte_cap).unwrap_or(0) / inst_size;
+                if cap >= pending[0].direct_instance_hint
+                    && (ptr.as_ptr() as usize).is_multiple_of(inst_align)
+                {
+                    // SAFETY: `direct_uploads` slot is acquired and GPU-idle,
+                    // `ptr` is aligned to `Instance`, covers `cap` slots, and
+                    // is detached before `direct_uploads.submitted()`.
+                    unsafe {
+                        pending[0]
+                            .frame
+                            .instances
+                            .attach_direct(ptr.cast::<instance::Instance>(), cap);
+                    }
+                }
+            }
+            self.direct_uploads = Some(direct);
+        }
+        let mut results = std::mem::take(&mut self.results_scratch);
+        results.clear();
         diag::set_phase("lower");
-        let results = self.lower_all(&mut pending, &dirty, inputs, prepared);
+        self.lower_all(&mut pending, dirty, &mut inputs, prepared, &mut results);
         // GPU coverage generations count once per commit, wherever the
         // entry landed (water-rs/waterui#3081).
         stats.paths_rasterized += self.gpu_cov.generated();
-        for (id, mut surf) in dirty.iter().zip(pending) {
+        #[expect(
+            clippy::iter_with_drain,
+            reason = "reuses `pending_scratch` heap capacity across frames"
+        )]
+        for (id, mut surf) in dirty.iter().zip(pending.drain(..)) {
             surf.plane_resources = (self.images_gen, self.image_replacements, surf.interop);
             self.surfaces.insert(id.id, surf);
         }
+        self.pending_scratch = pending;
+        self.inputs_scratch = inputs;
         let mut inst_base = 0u32;
         let mut stop_base = 0u32;
         let mut globals_base = 0u32;
         let mut result = Ok(());
-        for (sf, lowered) in dirty.iter().zip(results) {
+        #[expect(
+            clippy::iter_with_drain,
+            reason = "reuses `results_scratch` heap capacity across frames"
+        )]
+        for (sf, lowered) in dirty.iter().zip(results.drain(..)) {
             let id = sf.id;
             result = self.lower_surface(id, stats, inst_base, stop_base, globals_base, lowered);
             if result.is_err() {
@@ -6089,8 +6531,36 @@ impl GpuRenderer {
                     .saturating_add(surf.frame.reduce_slots());
             }
         }
-        let wait = stats.phases.wait_seconds;
-        result = result.and_then(|()| self.upload_frame(&dirty, stats));
+        results.clear();
+        self.results_scratch = results;
+        result = result.and_then(|()| self.upload_frame(dirty, stats));
+        for sf in dirty {
+            if let Some(surf) = self.surfaces.get_mut(&sf.id) {
+                let len = surf.frame.instances.len();
+                surf.uploaded_instances = u32::try_from(len).unwrap_or(u32::MAX);
+                let has_hoist = surf
+                    .frame
+                    .passes
+                    .iter()
+                    .any(|p| coverage_order(p) && p.hoisted_shadow_count > 0);
+                let direct_read =
+                    surf.frame.instances.is_direct() && surf.frame.instances.was_direct_read();
+                if direct_read {
+                    surf.direct_read_cooldown = 16;
+                } else {
+                    surf.direct_read_cooldown = surf.direct_read_cooldown.saturating_sub(1);
+                }
+                let read_back = has_hoist
+                    || surf.frame.passes.len() != 1
+                    || !surf.frame.shadows.is_empty()
+                    || self.config.damage_diag.is_some()
+                    || surf.direct_read_cooldown > 0;
+                surf.direct_instance_hint = if read_back { 0 } else { len };
+                if result.is_err() {
+                    surf.frame.instances.detach_direct();
+                }
+            }
+        }
         stats.phases.lower_seconds =
             prepared_seconds + t_lower.elapsed().as_secs_f64() - (stats.phases.wait_seconds - wait);
         tracing::debug!(
@@ -6101,7 +6571,7 @@ impl GpuRenderer {
         );
         if result.is_ok() {
             self.update_producer_wakes();
-            for sf in &dirty {
+            for sf in dirty {
                 self.render_shaders(
                     sf.id,
                     frame
@@ -6113,12 +6583,21 @@ impl GpuRenderer {
             }
             diag::set_phase("encode");
             let t = Instant::now();
-            for sf in &dirty {
+            let allow_fast = dirty.len() == 1;
+            for sf in dirty {
                 let count = self.frame_pass_count;
                 let meta = self.pass_meta.len();
-                if let Err(error) = self.encode_surface(sf.id, frame.id, timing, stats) {
+                if let Err(error) = self.encode_surface(sf.id, frame.id, timing, stats, allow_fast)
+                {
+                    if let Some(surf) = self.surfaces.get_mut(&sf.id) {
+                        surf.frame.instances.detach_direct();
+                    }
                     self.frame_pass_count = count;
                     self.pass_meta.truncate(meta);
+                    #[cfg(unix)]
+                    {
+                        self.fast_ts = None;
+                    }
                     result = Err(error);
                     break;
                 }
@@ -6132,12 +6611,98 @@ impl GpuRenderer {
                     || surface.promotes
                     || self.exports.contains_key(&sf.id);
             }
+            let mut query_complete: Option<Arc<AtomicU8>> = None;
+            #[cfg(unix)]
+            if let Some(fast_ts) = self.fast_ts.take() {
+                diag::set_phase("timestamps");
+                let t = Instant::now();
+                let complete = self
+                    .ready_flags
+                    .pop()
+                    .unwrap_or_else(|| Arc::new(AtomicU8::new(0)));
+                complete.store(0, Ordering::Relaxed);
+                let submission = self.frame_submission.clone().expect("a timed frame drew");
+                #[cfg(target_vendor = "apple")]
+                if let Some(fast) = &mut self.metal_fast {
+                    fast.record_timing(
+                        frame.id,
+                        submission,
+                        fast_ts.slot as usize,
+                        fast_ts.width,
+                        fast_ts.height,
+                        fast_ts.format,
+                        Arc::clone(&complete),
+                    );
+                    query_complete = Some(complete);
+                }
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                if let Some(fast) = &mut self.vulkan_fast {
+                    fast.record_timing(
+                        frame.id,
+                        submission,
+                        fast_ts.slot,
+                        fast_ts.width,
+                        fast_ts.height,
+                        fast_ts.format,
+                        Arc::clone(&complete),
+                    );
+                    query_complete = Some(complete);
+                }
+                stats.phases.stamp_seconds += t.elapsed().as_secs_f64();
+            }
+            if query_complete.is_none()
+                && self.timestamps
+                && self.frame_pass_count > 0
+                && self.query_set.is_some()
+            {
+                diag::set_phase("timestamps");
+                let t = Instant::now();
+                let complete = self
+                    .ready_flags
+                    .pop()
+                    .unwrap_or_else(|| Arc::new(AtomicU8::new(0)));
+                complete.store(0, Ordering::Relaxed);
+                let query_set = self.query_set.take().expect("a timed frame owns queries");
+                let submission = self.frame_submission.clone().expect("a timed frame drew");
+                self.pending_queries.push_back(PendingQueries {
+                    frame: frame.id,
+                    submission,
+                    query_set,
+                    base: self.query_base,
+                    capacity: self.query_capacity,
+                    count: 2 * self.frame_pass_count,
+                    meta: std::mem::take(&mut self.pass_meta),
+                    complete: Arc::clone(&complete),
+                });
+                query_complete = Some(complete);
+                stats.phases.stamp_seconds += t.elapsed().as_secs_f64();
+            }
             #[cfg(not(target_arch = "wasm32"))]
-            if let Some(direct) = &mut self.direct_uploads
+            let tracked = if let Some(direct) = &mut self.direct_uploads
                 && direct.has_written()
                 && let Some(submission) = self.frame_submission.clone()
             {
-                direct.submitted(submission);
+                let tracker = Arc::clone(&self.tracker);
+                let q_flag = query_complete.clone();
+                direct.submitted(
+                    &self.queue,
+                    submission,
+                    Some(move || {
+                        tracker.retire();
+                        if let Some(flag) = q_flag {
+                            flag.store(1, Ordering::Release);
+                        }
+                    }),
+                )
+            } else {
+                false
+            };
+            #[cfg(target_arch = "wasm32")]
+            let tracked = false;
+            if !tracked && let Some(q_flag) = query_complete {
+                self.queue.on_submitted_work_done(move || {
+                    q_flag.store(1, Ordering::Release);
+                });
             }
             if result.is_ok() {
                 self.finish_picture_coverage();
@@ -6154,12 +6719,6 @@ impl GpuRenderer {
             }
             stats.phases.encode_seconds = t.elapsed().as_secs_f64();
             stats.frame = Some(frame.id);
-            if self.timestamps && self.frame_pass_count > 0 {
-                diag::set_phase("timestamps");
-                let t = Instant::now();
-                self.queue_timestamps(2 * self.frame_pass_count, frame.id);
-                stats.phases.stamp_seconds += t.elapsed().as_secs_f64();
-            }
             self.evict_dead_mask_textures();
         }
         result?;
@@ -7310,7 +7869,7 @@ impl GpuRenderer {
             + self
                 .surfaces
                 .values()
-                .map(SurfaceState::gpu_bytes)
+                .map(|surf| surf.gpu_bytes())
                 .sum::<u64>()
             + self
                 .producers
@@ -7326,7 +7885,7 @@ impl GpuRenderer {
         let captures = self
             .surfaces
             .values()
-            .map(SurfaceState::backdrop_bytes)
+            .map(|surf| surf.backdrop_bytes())
             .sum();
         let filter_targets = self.filters.target_bytes();
         let filter_images = self.filters.image_bytes();
@@ -7380,7 +7939,7 @@ impl GpuRenderer {
     fn projective_bytes(&self) -> u64 {
         self.surfaces
             .values()
-            .map(SurfaceState::projective_bytes)
+            .map(|surf| surf.projective_bytes())
             .sum()
     }
 
@@ -7703,6 +8262,10 @@ impl GpuRenderer {
                 )?;
             }
             if surface.present_pending {
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                {
+                    surface.fast_pass = FastPassState::NeedsSetup;
+                }
                 // A dma-buf surface presents a fresh pool image per
                 // presented frame; `Retry` keeps `present_pending` for the
                 // next frame (#1687).
@@ -7979,17 +8542,18 @@ impl GpuRenderer {
     /// refill space just released by rejected images.
     fn lower_all(
         &mut self,
-        pending: &mut [SurfaceState],
+        pending: &mut [Box<SurfaceState>],
         frames: &[&SurfaceFrame<'_>],
-        mut inputs: Vec<projective::Inputs>,
+        inputs: &mut [projective::Inputs],
         prepared: FxHashMap<SurfaceId, Lowered>,
-    ) -> Vec<Result<Lowered, RenderError>> {
-        let mut results = self.lower_batch(pending, frames, &inputs, prepared);
+        results: &mut Vec<Result<Lowered, RenderError>>,
+    ) {
+        self.lower_batch(pending, frames, inputs, prepared, results);
         loop {
             let mut has_pictures = false;
-            for result in &results {
+            for result in results.iter() {
                 let Ok(lowered) = result else {
-                    return results;
+                    return;
                 };
                 if lowered.composed.iter().any(|key| key.picture.is_some()) {
                     has_pictures = true;
@@ -8001,10 +8565,10 @@ impl GpuRenderer {
             }
             let mut required = 0_u64;
             let mut pictures = Vec::with_capacity(pending.len());
-            for (surf, result) in pending.iter().zip(&results) {
+            for (surf, result) in pending.iter().zip(results.iter()) {
                 let mut picture_bytes = 0_u64;
                 let Ok(lowered) = result else {
-                    return results;
+                    return;
                 };
                 for key in &lowered.composed {
                     let bytes = lowered.realize.iter().find(|r| r.key == *key).map_or_else(
@@ -8047,11 +8611,11 @@ impl GpuRenderer {
                     content.discard_emissions();
                 }
             }
-            results = self.lower_batch(pending, frames, &inputs, FxHashMap::default());
+            self.lower_batch(pending, frames, inputs, FxHashMap::default(), results);
         }
         // Publish every surface's working set before any allocation can evict
         // a cached image that a later surface is about to reuse.
-        for (surf, result) in pending.iter_mut().zip(&results) {
+        for (surf, result) in pending.iter_mut().zip(results.iter()) {
             if let Ok(lowered) = result {
                 if lowered.composed.is_empty() {
                     surf.composed.clear();
@@ -8060,7 +8624,6 @@ impl GpuRenderer {
                 }
             }
         }
-        results
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -8074,11 +8637,13 @@ impl GpuRenderer {
     )]
     fn lower_batch(
         &mut self,
-        pending: &mut [SurfaceState],
+        pending: &mut [Box<SurfaceState>],
         frames: &[&SurfaceFrame<'_>],
         inputs: &[projective::Inputs],
         mut prepared: FxHashMap<SurfaceId, Lowered>,
-    ) -> Vec<Result<Lowered, RenderError>> {
+        results: &mut Vec<Result<Lowered, RenderError>>,
+    ) {
+        results.clear();
         let coverage_options = self.coverage_options();
         self.ready_planes(frames, pending);
         #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
@@ -8096,7 +8661,7 @@ impl GpuRenderer {
                 .collect()
         };
         let producers = &currents;
-        let mut results: Vec<Result<Lowered, RenderError>> = if pending.len() > 1 {
+        if pending.len() > 1 {
             let group_maps: Vec<FxHashMap<u64, BackdropGroupInfo>> = pending
                 .iter()
                 .zip(frames.iter())
@@ -8108,8 +8673,13 @@ impl GpuRenderer {
                     .map(|limit| limit.with_surface_share(pending.len())),
                 coverage_options.1,
             );
-            let (atlas, images, bitmaps, device) =
-                (&self.atlas, &self.images, &self.bitmaps, &self.device);
+            let (atlas, images, bitmaps, device, fonts_gen) = (
+                &self.atlas,
+                &self.images,
+                &self.bitmaps,
+                &self.device,
+                self.fonts_gen,
+            );
             let text = &self.text_layouts;
             // `FontData`'s COLR cache is a `RefCell` — !Sync — so
             // each worker moves in its own snapshot built here.
@@ -8139,6 +8709,7 @@ impl GpuRenderer {
                                 GlyphResources {
                                     atlas,
                                     fonts: &fonts,
+                                    fonts_gen,
                                     text,
                                     images,
                                     bitmaps,
@@ -8159,15 +8730,12 @@ impl GpuRenderer {
                     .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
                     .collect::<Vec<_>>()
             });
-            outputs
-                .into_iter()
-                .map(|(result, fonts)| {
-                    for (id, font) in fonts {
-                        self.fonts[&id].merge_bounds(font);
-                    }
-                    result
-                })
-                .collect()
+            results.extend(outputs.into_iter().map(|(result, fonts)| {
+                for (id, font) in fonts {
+                    self.fonts[&id].merge_bounds(font);
+                }
+                result
+            }));
         } else {
             let empty_groups = FxHashMap::default();
             let single_groups = pending.first().zip(frames.first()).and_then(|(surf, sf)| {
@@ -8178,42 +8746,43 @@ impl GpuRenderer {
                 }
             });
             let groups = single_groups.as_ref().unwrap_or(&empty_groups);
-            pending
-                .iter_mut()
-                .zip(frames)
-                .zip(inputs.iter().zip(self.ready_sets.iter()))
-                .map(|((surf, frame), (inputs, ready))| {
-                    let mut prepared = prepared.remove(&frame.id).unwrap_or_default();
-                    Self::lower_content(
-                        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-                        preparation,
-                        surf,
-                        frame,
-                        GlyphResources {
-                            atlas: &self.atlas,
-                            fonts: &self.fonts,
-                            text: &self.text_layouts,
-                            images: &self.images,
-                            bitmaps: &self.bitmaps,
-                            producers,
-                            device: &self.device,
-                        },
-                        groups,
-                        inputs,
-                        ready,
-                        coverage_options,
-                        &mut prepared,
-                    )
-                    .map(|()| prepared)
-                })
-                .collect()
-        };
+            results.extend(
+                pending
+                    .iter_mut()
+                    .zip(frames)
+                    .zip(inputs.iter().zip(self.ready_sets.iter()))
+                    .map(|((surf, frame), (inputs, ready))| {
+                        let mut prepared = prepared.remove(&frame.id).unwrap_or_default();
+                        Self::lower_content(
+                            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+                            preparation,
+                            surf,
+                            frame,
+                            GlyphResources {
+                                atlas: &self.atlas,
+                                fonts: &self.fonts,
+                                fonts_gen: self.fonts_gen,
+                                text: &self.text_layouts,
+                                images: &self.images,
+                                bitmaps: &self.bitmaps,
+                                producers,
+                                device: &self.device,
+                            },
+                            groups,
+                            inputs,
+                            ready,
+                            coverage_options,
+                            &mut prepared,
+                        )
+                        .map(|()| prepared)
+                    }),
+            );
+        }
         // The batch's pending rasters commit transactionally
         // (#169 A3): a dry run decides fit / repack / recycle before any
         // placement or upload happens, so a failed placement never
         // enqueues uploads into an atlas the same preparation abandons.
-        self.commit_rasters(pending, &mut results);
-        results
+        self.commit_rasters(pending, results);
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -8223,11 +8792,13 @@ impl GpuRenderer {
     )]
     fn lower_batch(
         &mut self,
-        pending: &mut [SurfaceState],
+        pending: &mut [Box<SurfaceState>],
         frames: &[&SurfaceFrame<'_>],
         inputs: &[projective::Inputs],
         mut prepared: FxHashMap<SurfaceId, Lowered>,
-    ) -> Vec<Result<Lowered, RenderError>> {
+        results: &mut Vec<Result<Lowered, RenderError>>,
+    ) {
+        results.clear();
         let mut coverage_options = self.coverage_options();
         if pending.len() > 1 {
             coverage_options.0 = coverage_options
@@ -8246,39 +8817,40 @@ impl GpuRenderer {
             .filter_map(|(id, producer)| producer.current().map(|slot| (*id, slot)))
             .collect();
         let producers = &currents;
-        let mut results: Vec<Result<Lowered, RenderError>> = pending
-            .iter_mut()
-            .zip(frames)
-            .zip(group_maps.iter().zip(inputs).zip(self.ready_sets.iter()))
-            .map(|((surf, frame), ((groups, inputs), ready))| {
-                let mut prepared = prepared.remove(&frame.id).unwrap_or_default();
-                Self::lower_content(
-                    surf,
-                    frame,
-                    GlyphResources {
-                        atlas: &self.atlas,
-                        fonts: &self.fonts,
-                        text: &self.text_layouts,
-                        images: &self.images,
-                        bitmaps: &self.bitmaps,
-                        producers,
-                        device: &self.device,
-                    },
-                    groups,
-                    inputs,
-                    ready,
-                    coverage_options,
-                    &mut prepared,
-                )
-                .map(|()| prepared)
-            })
-            .collect();
+        results.extend(
+            pending
+                .iter_mut()
+                .zip(frames)
+                .zip(group_maps.iter().zip(inputs).zip(self.ready_sets.iter()))
+                .map(|((surf, frame), ((groups, inputs), ready))| {
+                    let mut prepared = prepared.remove(&frame.id).unwrap_or_default();
+                    Self::lower_content(
+                        surf,
+                        frame,
+                        GlyphResources {
+                            atlas: &self.atlas,
+                            fonts: &self.fonts,
+                            fonts_gen: self.fonts_gen,
+                            text: &self.text_layouts,
+                            images: &self.images,
+                            bitmaps: &self.bitmaps,
+                            producers,
+                            device: &self.device,
+                        },
+                        groups,
+                        inputs,
+                        ready,
+                        coverage_options,
+                        &mut prepared,
+                    )
+                    .map(|()| prepared)
+                }),
+        );
         // The batch's pending rasters commit transactionally
         // (#169 A3): a dry run decides fit / repack / recycle before any
         // placement or upload happens, so a failed placement never
         // enqueues uploads into an atlas the same preparation abandons.
-        self.commit_rasters(pending, &mut results);
-        results
+        self.commit_rasters(pending, results);
     }
 
     // `#[inline(never)]` keeps a symbol for the Callgrind gate's root lookup
@@ -8563,12 +9135,26 @@ impl GpuRenderer {
     /// each new candidate's realization and reports it ready once done;
     /// a candidate it does not report keeps compositing in-engine this
     /// frame.
-    fn ready_planes(&mut self, frames: &[&SurfaceFrame<'_>], pending: &[SurfaceState]) {
-        let currents: FxHashMap<ProducerId, &external::Slot> = self
-            .producers
-            .iter()
-            .filter_map(|(id, producer)| producer.current().map(|slot| (*id, slot)))
-            .collect();
+    fn ready_planes(&mut self, frames: &[&SurfaceFrame<'_>], pending: &[Box<SurfaceState>]) {
+        let any_promotes = pending.iter().any(|surf| surf.promotes);
+        if !any_promotes {
+            for i in 0..frames.len() {
+                if self.ready_sets.len() == i {
+                    self.ready_sets.push(FxHashSet::default());
+                } else {
+                    self.ready_sets[i].clear();
+                }
+            }
+            return;
+        }
+        let currents: FxHashMap<ProducerId, &external::Slot> = if self.producers.is_empty() {
+            FxHashMap::default()
+        } else {
+            self.producers
+                .iter()
+                .filter_map(|(id, producer)| producer.current().map(|slot| (*id, slot)))
+                .collect()
+        };
         let (ready_sets, planes, candidates, candidate_frames) = (
             &mut self.ready_sets,
             &mut self.planes,
@@ -8579,6 +9165,10 @@ impl GpuRenderer {
         for (i, (sf, surf)) in frames.iter().zip(pending.iter()).enumerate() {
             if ready_sets.len() == i {
                 ready_sets.push(FxHashSet::default());
+            }
+            if !surf.promotes {
+                ready_sets[i].clear();
+                continue;
             }
             let candidates = plane_candidates(surf, sf.tree, producers, candidates);
             let frames = plane_frames(surf, producers, candidate_frames);
@@ -8708,7 +9298,7 @@ impl GpuRenderer {
                 lowering.sync_pending_gpu_arena();
             }
             let result = lowering
-                .prepare(&mut layers, &glyphs, resources.text)
+                .prepare(&mut layers, &glyphs, resources.text, resources.fonts_gen)
                 .and_then(|pictures| {
                     for placement in &surf.plan.planes {
                         if let Some(entry) = surf.static_layers.get(&placement.layer)
@@ -8963,7 +9553,7 @@ impl GpuRenderer {
     #[inline(never)]
     fn commit_rasters(
         &mut self,
-        pending: &mut [SurfaceState],
+        pending: &mut [Box<SurfaceState>],
         results: &mut [Result<Lowered, RenderError>],
     ) {
         // The frame's GPU coverage context restarts with its lowers
@@ -9101,7 +9691,7 @@ impl GpuRenderer {
         &mut self,
         size: u32,
         pages: u32,
-        pending: &mut [SurfaceState],
+        pending: &mut [Box<SurfaceState>],
         results: &mut [Result<Lowered, RenderError>],
     ) -> bool {
         if let Some(atlas_upload) = self.atlas.take_pending_upload() {
@@ -9183,7 +9773,7 @@ impl GpuRenderer {
                     .map(|i| (lowered.emission_patches[i].0 - emission.cell_inst_base()) as usize);
                 let instances = emission.instances.clone();
                 for inst in Self::placed(content.storage.instances[instances].iter_mut(), pending) {
-                    if matches!(inst.kind, instance::KIND_GLYPH | instance::KIND_REGION) {
+                    if matches!(inst.kind(), instance::KIND_GLYPH | instance::KIND_REGION) {
                         let loc = relocation
                             .cell(inst.uv[0] as u32, inst.uv[1] as u32)
                             .expect("a pinned emission's cells migrate with the repack");
@@ -9220,7 +9810,7 @@ impl GpuRenderer {
     /// lowering records no slot list (#119).
     fn replay_pins(
         &self,
-        pending: &mut [SurfaceState],
+        pending: &mut [Box<SurfaceState>],
         results: &[Result<Lowered, RenderError>],
         touches: &mut Vec<u32>,
     ) -> usize {
@@ -9348,7 +9938,7 @@ impl GpuRenderer {
     ) {
         let mut hint = None;
         for inst in instances {
-            if matches!(inst.kind, instance::KIND_GLYPH | instance::KIND_REGION)
+            if matches!(inst.kind(), instance::KIND_GLYPH | instance::KIND_REGION)
                 && let Some(slot) = atlas.shelf_at_hint(inst.uv[0], inst.uv[1], &mut hint)
             {
                 f(slot);
@@ -9369,7 +9959,7 @@ impl GpuRenderer {
     /// marks the still-`Ok` results [`RenderError::AtlasExhausted`]
     /// (#119).
     fn discard_unapplied(
-        pending: &mut [SurfaceState],
+        pending: &mut [Box<SurfaceState>],
         results: &mut [Result<Lowered, RenderError>],
     ) {
         for (surf, result) in pending.iter_mut().zip(results.iter_mut()) {
@@ -9836,175 +10426,203 @@ impl GpuRenderer {
                 surf.command_damage.invalidate_pass(&surf.frame, *index);
             }
         }
-        for (index, pass) in surf.frame.passes.iter().enumerate() {
-            for range in &pass.ranges {
-                if let Some(lower::ImageSource::Shader(key)) = &range.image
-                    && self.shaders.is_time_dependent(key)
-                {
-                    surf.command_damage
-                        .invalidate_range(&surf.frame, index, range);
-                }
-            }
-        }
-        surf.propagated_damage
-            .update(&surf.frame, &surf.composition, |index, region| {
-                for rect in surf.command_damage.pass(index).rectangles() {
-                    damage::add(region, rect.xywh().into());
-                }
-            });
-        tracing::trace!(
-            command_invalidated_pass_pixels = surf.command_damage.pixels(),
-            "command damage before effect propagation"
-        );
-        surf.draw_demand.update(
-            &surf.frame,
-            &surf.composition,
-            |index, target, pass_region, required| {
-                let changed = surf.propagated_damage.pass(index);
-                if changed.is_empty() {
-                    return;
-                }
-                let clears_target = surf
-                    .frame
-                    .passes
-                    .iter()
-                    .find(|pass| pass.target == target)
-                    .is_some_and(|pass| pass.clear.is_some());
-                let area = u64::from(pass_region[2]) * u64::from(pass_region[3]);
-                // Partial clear runs a load+store pass plus `N` scissored
-                // replays of the scene's geometry, whereas hardware
-                // LoadOp::Clear writes the target once with no attachment load.
-                // Past 1/4 of the target, full clear wins.
-                if clears_target && changed.pixel_area().saturating_mul(4) >= area {
-                    damage::add(required, pass_region);
-                } else {
-                    for rect in changed.rectangles() {
-                        damage::add(required, rect.xywh().into());
+        if self.shaders.has_registrations() {
+            for (index, pass) in surf.frame.passes.iter().enumerate() {
+                for range in &pass.ranges {
+                    if let Some(lower::ImageSource::Shader(key)) = &range.image
+                        && self.shaders.is_time_dependent(key)
+                    {
+                        surf.command_damage
+                            .invalidate_range(&surf.frame, index, range);
                     }
                 }
-            },
-        );
-        stats.surface_pixels += u64::from(surf.size.0) * u64::from(surf.size.1);
-        stats.damaged_surface_pixels += surf.draw_demand.surface_pixels(&surf.frame, surf.size);
-        surf.repaint_clears
-            .prepare(&mut surf.frame, &surf.draw_demand);
-        let region_max: Vec<_> = surf
-            .composition
-            .scratch
-            .iter()
-            .map(|slot| (slot.size, slot.format))
-            .collect();
-        // Reuse storage within a format; a format change replaces the texture.
-        let mut retired_slots = Vec::new();
-        surf.scratch.retain(|slot, texture| {
-            let keep = region_max
-                .get(*slot)
-                .is_some_and(|(size, _)| *size != (0, 0));
-            if !keep {
-                diag::retire(
-                    &self.device,
-                    diag::RetireArgs {
-                        label: "isolation scratch",
-                        class: diag::Class::Target,
-                        bytes: u64::from(texture.width)
-                            * u64::from(texture.height)
-                            * texel_bytes(texture.texture.format()),
-                        used_in_latest_submit: true,
-                        reason: "tile lifetime",
-                    },
-                );
-                retired_slots.push(*slot);
             }
-            keep
-        });
-        if !retired_slots.is_empty() {
-            surf.bind_gen += 1;
-            retire_binds1(
-                surf,
-                &self.device,
-                self.images_gen,
-                self.atlas.mask_texture_generation(),
-                "tile lifetime",
-                |key| matches!(key.0, Some(Source::Scratch(i)) if retired_slots.contains(&i)),
-            );
         }
-        for (i, &((w, h), format)) in region_max.iter().enumerate() {
-            if w == 0 || h == 0 {
-                continue;
-            }
-            let (nw, nh) = (
-                w.max(
-                    surf.scratch
-                        .get(&i)
-                        .filter(|s| s.texture.format() == format)
-                        .map_or(0, |s| s.width),
-                ),
-                h.max(
-                    surf.scratch
-                        .get(&i)
-                        .filter(|s| s.texture.format() == format)
-                        .map_or(0, |s| s.height),
-                ),
+        let single_full_clear = surf.frame.passes.len() == 1
+            && surf.frame.passes[0].target == Target::Part(0)
+            && surf.frame.passes[0].clear.is_some()
+            && surf.frame.passes[0].capture.is_none()
+            && surf.frame.passes[0].backdrop_copy.is_none()
+            && surf.frame.filters.is_empty()
+            && surf.frame.shadows.is_empty()
+            && surf.frame.reduces.is_empty()
+            && surf.composition.epochs().next().is_none()
+            && surf.command_damage.pass_is_full(0);
+        if single_full_clear {
+            let region = surf.frame.passes[0].region;
+            surf.draw_demand.set_single_full(region);
+            stats.surface_pixels += u64::from(surf.size.0) * u64::from(surf.size.1);
+            stats.damaged_surface_pixels += u64::from(region[2]) * u64::from(region[3]);
+            surf.repaint_clears.clear_single();
+        } else {
+            surf.propagated_damage
+                .update(&surf.frame, &surf.composition, |index, region| {
+                    for rect in surf.command_damage.pass(index).rectangles() {
+                        damage::add(region, rect.xywh().into());
+                    }
+                });
+            tracing::trace!(
+                command_invalidated_pass_pixels = surf.command_damage.pixels(),
+                "command damage before effect propagation"
             );
-            if surf
+            surf.draw_demand.update(
+                &surf.frame,
+                &surf.composition,
+                |index, target, pass_region, required| {
+                    let changed = surf.propagated_damage.pass(index);
+                    if changed.is_empty() {
+                        return;
+                    }
+                    let clears_target = surf
+                        .frame
+                        .passes
+                        .iter()
+                        .find(|pass| pass.target == target)
+                        .is_some_and(|pass| pass.clear.is_some());
+                    let area = u64::from(pass_region[2]) * u64::from(pass_region[3]);
+                    // Partial clear runs a load+store pass plus `N` scissored
+                    // replays of the scene's geometry, whereas hardware
+                    // LoadOp::Clear writes the target once with no attachment load.
+                    // Past 1/4 of the target, or when fragmented across 4+ rects
+                    // covering at least 1/16 of the target, full clear wins.
+                    let pixel_area = changed.pixel_area();
+                    if clears_target
+                        && (pixel_area.saturating_mul(4) >= area
+                            || (changed.rectangles().len() >= 4
+                                && pixel_area.saturating_mul(16) >= area))
+                    {
+                        damage::add(required, pass_region);
+                    } else {
+                        for rect in changed.rectangles() {
+                            damage::add(required, rect.xywh().into());
+                        }
+                    }
+                },
+            );
+            stats.surface_pixels += u64::from(surf.size.0) * u64::from(surf.size.1);
+            stats.damaged_surface_pixels += surf.draw_demand.surface_pixels(&surf.frame, surf.size);
+            surf.repaint_clears
+                .prepare(&mut surf.frame, &surf.draw_demand);
+        }
+        if !surf.composition.scratch.is_empty() || !surf.scratch.is_empty() {
+            let region_max: Vec<_> = surf
+                .composition
                 .scratch
-                .get(&i)
-                .is_some_and(|s| s.width >= w && s.height >= h && s.texture.format() == format)
-            {
-                continue;
-            }
-            if nw > self.device.limits().max_texture_dimension_2d
-                || nh > self.device.limits().max_texture_dimension_2d
-            {
-                return Err(RenderError::Render(
-                    "isolation capture exceeds device texture extent".into(),
-                ));
-            }
-            let old_scratch = surf.scratch.get(&i).map_or(0, |s| {
-                u64::from(s.width) * u64::from(s.height) * texel_bytes(s.texture.format())
+                .iter()
+                .map(|slot| (slot.size, slot.format))
+                .collect();
+            // Reuse storage within a format; a format change replaces the texture.
+            let mut retired_slots = Vec::new();
+            surf.scratch.retain(|slot, texture| {
+                let keep = region_max
+                    .get(*slot)
+                    .is_some_and(|(size, _)| *size != (0, 0));
+                if !keep {
+                    diag::retire(
+                        &self.device,
+                        diag::RetireArgs {
+                            label: "isolation scratch",
+                            class: diag::Class::Target,
+                            bytes: u64::from(texture.width)
+                                * u64::from(texture.height)
+                                * texel_bytes(texture.texture.format()),
+                            used_in_latest_submit: true,
+                            reason: "tile lifetime",
+                        },
+                    );
+                    retired_slots.push(*slot);
+                }
+                keep
             });
-            let (texture, view) = create_tile_target(
-                &self.device,
-                &self.adapter,
-                local_read,
-                "isolation scratch",
-                (nw, nh),
-                TARGET_USAGES,
-                format,
-            );
-            let target = ScratchTarget {
-                texture,
-                view,
-                width: nw,
-                height: nh,
-            };
-            diag::grow(
-                &self.device,
-                "isolation scratch",
-                diag::Class::Target,
-                old_scratch,
-                u64::from(nw) * u64::from(nh) * texel_bytes(format),
-                0,
-                true,
-            );
-            let replaced_view = surf.scratch.get(&i).map(|s| s.view.clone());
-            surf.scratch.insert(i, target);
-            surf.bind_gen += 1;
-            // #169 A4: unsubmitted group-1 bind groups referencing the
-            // replaced view keep its predecessor alive — drop them now.
-            retire_binds1(
-                surf,
-                &self.device,
-                self.images_gen,
-                self.atlas.mask_texture_generation(),
-                "scratch regen",
-                |key| key.0 == Some(Source::Scratch(i)),
-            );
-            // A cached direct-resolve bind holds its source view the
-            // same way: drop every group's entry that reads the
-            // replaced scratch's view so its texture frees with it.
-            if let Some(replaced_view) = replaced_view {
-                surf.drop_resolve_binds_on(&self.device, &replaced_view, "backdrop resolve");
+            if !retired_slots.is_empty() {
+                surf.bind_gen += 1;
+                retire_binds1(
+                    surf,
+                    &self.device,
+                    self.images_gen,
+                    self.atlas.mask_texture_generation(),
+                    "tile lifetime",
+                    |key| matches!(key.0, Some(Source::Scratch(i)) if retired_slots.contains(&i)),
+                );
+            }
+            for (i, &((w, h), format)) in region_max.iter().enumerate() {
+                if w == 0 || h == 0 {
+                    continue;
+                }
+                let (nw, nh) = (
+                    w.max(
+                        surf.scratch
+                            .get(&i)
+                            .filter(|s| s.texture.format() == format)
+                            .map_or(0, |s| s.width),
+                    ),
+                    h.max(
+                        surf.scratch
+                            .get(&i)
+                            .filter(|s| s.texture.format() == format)
+                            .map_or(0, |s| s.height),
+                    ),
+                );
+                if surf
+                    .scratch
+                    .get(&i)
+                    .is_some_and(|s| s.width >= w && s.height >= h && s.texture.format() == format)
+                {
+                    continue;
+                }
+                if nw > self.device.limits().max_texture_dimension_2d
+                    || nh > self.device.limits().max_texture_dimension_2d
+                {
+                    return Err(RenderError::Render(
+                        "isolation capture exceeds device texture extent".into(),
+                    ));
+                }
+                let old_scratch = surf.scratch.get(&i).map_or(0, |s| {
+                    u64::from(s.width) * u64::from(s.height) * texel_bytes(s.texture.format())
+                });
+                let (texture, view) = create_tile_target(
+                    &self.device,
+                    &self.adapter,
+                    local_read,
+                    "isolation scratch",
+                    (nw, nh),
+                    TARGET_USAGES,
+                    format,
+                );
+                let target = ScratchTarget {
+                    texture,
+                    view,
+                    width: nw,
+                    height: nh,
+                };
+                diag::grow(
+                    &self.device,
+                    "isolation scratch",
+                    diag::Class::Target,
+                    old_scratch,
+                    u64::from(nw) * u64::from(nh) * texel_bytes(format),
+                    0,
+                    true,
+                );
+                let replaced_view = surf.scratch.get(&i).map(|s| s.view.clone());
+                surf.scratch.insert(i, target);
+                surf.bind_gen += 1;
+                // #169 A4: unsubmitted group-1 bind groups referencing the
+                // replaced view keep its predecessor alive — drop them now.
+                retire_binds1(
+                    surf,
+                    &self.device,
+                    self.images_gen,
+                    self.atlas.mask_texture_generation(),
+                    "scratch regen",
+                    |key| key.0 == Some(Source::Scratch(i)),
+                );
+                // A cached direct-resolve bind holds its source view the
+                // same way: drop every group's entry that reads the
+                // replaced scratch's view so its texture frees with it.
+                if let Some(replaced_view) = replaced_view {
+                    surf.drop_resolve_binds_on(&self.device, &replaced_view, "backdrop resolve");
+                }
             }
         }
         // Backdrop-group captures are exactly their pass's region, in the
@@ -10392,6 +11010,8 @@ impl GpuRenderer {
 
     fn rebind_coverage_arena(&mut self) {
         if self.gpu_cov.arena_generation() != self.bound_arena_gen {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.sync_direct_bindings();
             let atlas = &self.atlas;
             diag::bind_groups_dropped(&self.device, 1, "coverage arena");
             self.bind0 = make_bind0(
@@ -10620,17 +11240,18 @@ impl GpuRenderer {
                     put(bytemuck::cast_slice(&surf.frame.stops));
                 }
             }
-            Self::write_globals_entries(dirty.iter().filter_map(|sf| surfaces.get(&sf.id)), put);
+            Self::write_globals_entries(
+                dirty
+                    .iter()
+                    .filter_map(|sf| surfaces.get(&sf.id).map(Box::as_ref)),
+                put,
+            );
         });
     }
 
     /// Uploads frame tables straight into the active UMA mapped primary-buffer
     /// ring slot, avoiding staging copies and transfer barriers.
     #[cfg(not(target_arch = "wasm32"))]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "acquires, grows, writes, and binds the three frame tables in one slot transition"
-    )]
     fn upload_frame_direct(
         &mut self,
         dirty: &[&SurfaceFrame<'_>],
@@ -10666,29 +11287,43 @@ impl GpuRenderer {
             self.wait(&submission, "direct upload")?;
             stats.phases.wait_seconds += start.elapsed().as_secs_f64();
             self.direct_uploads
-                .as_ref()
+                .as_mut()
                 .expect("checked by caller")
                 .check_mapped()?;
         }
         let mut direct = self.direct_uploads.take().expect("checked by caller");
-        direct.ensure_capacities(&self.device, instance_bytes, stop_bytes, global_bytes);
-        diag::upload(
-            &self.device,
-            "frame direct",
-            instance_bytes + stop_bytes + global_bytes,
-            None,
-        );
         let surfaces = &self.surfaces;
-        direct.write(
+        {
+            let scratch = direct.globals_scratch();
+            scratch.reserve(usize::try_from(global_bytes).unwrap_or(0));
+            Self::write_globals_entries(
+                dirty
+                    .iter()
+                    .filter_map(|sf| surfaces.get(&sf.id).map(Box::as_ref)),
+                |data| scratch.extend_from_slice(data),
+            );
+        }
+        let instances_prewritten = dirty.len() == 1
+            && surfaces.get(&dirty[0].id).is_some_and(|surf| {
+                surf.frame.instances.is_direct()
+                    && surf.inst_base == 0
+                    && surf
+                        .frame
+                        .passes
+                        .iter()
+                        .all(|pass| !coverage_order(pass) || pass.hoisted_shadow_count == 0)
+            });
+        let uploaded = direct.write(
+            &self.device,
             instance_bytes,
+            instances_prewritten,
             stop_bytes,
-            global_bytes,
             |inst_bytes| {
                 let mut at = 0;
                 for surf in dirty.iter().filter_map(|sf| surfaces.get(&sf.id)) {
                     write_surface_instances(&surf.frame, surf.inst_base, |data| {
                         if !data.is_empty() {
-                            inst_bytes.slice(at..at + data.len()).copy_from_slice(data);
+                            inst_bytes.copy_at(at, data);
                             at += data.len();
                         }
                     });
@@ -10699,22 +11334,36 @@ impl GpuRenderer {
                 for surf in dirty.iter().filter_map(|sf| surfaces.get(&sf.id)) {
                     let data: &[u8] = bytemuck::cast_slice(&surf.frame.stops);
                     if !data.is_empty() {
-                        stop_view.slice(at..at + data.len()).copy_from_slice(data);
+                        stop_view.copy_at(at, data);
                         at += data.len();
                     }
                 }
             },
-            |glob_view| {
-                let mut at = 0;
-                Self::write_globals_entries(
-                    dirty.iter().filter_map(|sf| surfaces.get(&sf.id)),
-                    |data| {
-                        glob_view.slice(at..at + data.len()).copy_from_slice(data);
-                        at += data.len();
-                    },
-                );
-            },
         );
+        diag::upload(&self.device, "frame direct", uploaded, None);
+        self.direct_uploads = Some(direct);
+        let defer_bindings = dirty.len() == 1
+            && self.surfaces.get(&dirty[0].id).is_some_and(|surf| {
+                surf.fast_pass == FastPassState::Ready
+                    && surf.frame.passes.len() == 1
+                    && !surf.promotes
+            });
+        self.direct_bindings_synced = false;
+        if !defer_bindings {
+            self.sync_direct_bindings();
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sync_direct_bindings(&mut self) {
+        if self.direct_bindings_synced {
+            return;
+        }
+        let Some(mut direct) = self.direct_uploads.take() else {
+            self.direct_bindings_synced = true;
+            return;
+        };
         let atlas_gen = self.atlas.generation();
         let arena_gen = self.gpu_cov.arena_generation();
         let (inst_buf, stop_buf, glob_buf, bind0) =
@@ -10744,7 +11393,7 @@ impl GpuRenderer {
         self.globals = glob_buf;
         self.bind0 = bind0;
         self.direct_uploads = Some(direct);
-        Ok(())
+        self.direct_bindings_synced = true;
     }
 
     /// Stages the frame's uploads; time spent waiting for a staging slot
@@ -10829,6 +11478,7 @@ impl GpuRenderer {
         frame: cherenkov::FrameId,
         timing: filtrate::EffectFrameTiming,
         stats: &mut FrameStats,
+        #[cfg_attr(not(unix), expect(unused_variables))] allow_fast: bool,
     ) -> Result<(), RenderError> {
         // External pipelines stay lazy until a surface first samples an
         // external frame; the scan stays on the (unchanged) surface state.
@@ -10844,12 +11494,13 @@ impl GpuRenderer {
             return Ok(());
         };
         let formats = [surface_format, self.scratch_format, WORKING_FORMAT];
-        let needs_external = self.surfaces[&id]
-            .frame
-            .passes
-            .iter()
-            .flat_map(|pass| &pass.ranges)
-            .any(|range| matches!(range.image, Some(lower::ImageSource::Content(_))));
+        let needs_external = !self.producers.is_empty()
+            && self.surfaces[&id]
+                .frame
+                .passes
+                .iter()
+                .flat_map(|pass| &pass.ranges)
+                .any(|range| matches!(range.image, Some(lower::ImageSource::Content(_))));
         if needs_external {
             self.ensure_external(&formats)?;
         }
@@ -10860,21 +11511,16 @@ impl GpuRenderer {
         {
             self.ensure_projective(&formats)?;
         }
-        // The hal adapter handle is bound before `surf` borrows the
-        // renderer: the native pass maps target formats through it inside
-        // the encode loop (#166).
-        #[cfg(all(unix, not(target_vendor = "apple")))]
-        let hal_adapter = self
-            .native
-            .is_some()
-            // SAFETY: `self.adapter` is the engine's own wgpu adapter,
-            // live for the borrow; Vulkan is asserted by `expect`.
-            .then(|| unsafe { self.adapter.as_hal::<wgpu::hal::vulkan::Api>() }.expect("vulkan"));
         // Buffers grown during lowering leave `bind0` stale; rebuild when
         // capacity changed since the bind group was built.
-        if self.instances.size() > self.bound_instance_size
-            || self.stops.size() > self.bound_stop_size
-            || self.globals.size() > self.bound_globals_size
+        #[cfg(not(target_arch = "wasm32"))]
+        let bindings_synced = self.direct_bindings_synced;
+        #[cfg(target_arch = "wasm32")]
+        let bindings_synced = true;
+        if bindings_synced
+            && (self.instances.size() > self.bound_instance_size
+                || self.stops.size() > self.bound_stop_size
+                || self.globals.size() > self.bound_globals_size)
         {
             let atlas = &self.atlas;
             diag::bind_groups_dropped(&self.device, 1, "buffer growth");
@@ -11047,18 +11693,15 @@ impl GpuRenderer {
             surf.painter_replays.clear();
             surf.binds1_stamp = stamp;
         }
-        let factory = PipelineFactory {
-            device: &self.device,
-            config: &self.config,
-            layout: &self.pipeline_layout,
-            cache: self.pipeline_cache.handle.as_ref(),
-            delivery: self.shader_delivery,
-        };
-        surf.painter_replays
-            .retain(|index, _| *index < surf.frame.passes.len());
+        if !surf.painter_replays.is_empty() {
+            surf.painter_replays
+                .retain(|index, _| *index < surf.frame.passes.len());
+        }
         let mask_gen = self.atlas.mask_texture_generation();
-        for entry in surf.projective.values_mut().flatten() {
-            entry.retire_binds((surf.bind_gen, mask_gen));
+        if !surf.projective.is_empty() {
+            for entry in surf.projective.values_mut().flatten() {
+                entry.retire_binds((surf.bind_gen, mask_gen));
+            }
         }
         // Decision S2: the whole frame's coverage dispatch runs once,
         // in this encoder ahead of the raster passes — whichever dirty
@@ -11079,7 +11722,7 @@ impl GpuRenderer {
                 self.frame_pass_count += 1;
                 if self.timestamps {
                     self.pass_meta.push(PassMeta {
-                        name: "coverage".to_owned(),
+                        name: std::borrow::Cow::Borrowed("coverage"),
                         width: 0,
                         height: 0,
                         format: "compute",
@@ -11133,6 +11776,192 @@ impl GpuRenderer {
             }
             None => false,
         };
+        let mut fast_encoded = false;
+        #[cfg(unix)]
+        if allow_fast
+            && surf.fast_pass == FastPassState::Ready
+            && buffers.is_empty()
+            && upload_buffer.is_none()
+            && !upload_inline
+            && !gpu_active
+            && surf.frame.passes.len() == 1
+            && surf.frame.external.is_empty()
+            && surf.composed.is_empty()
+            && surf.realized.is_empty()
+            && surf.frame.shadows.is_empty()
+            && surf.frame.reduces.is_empty()
+            && surf.frame.mips.is_empty()
+            && surf.composition.epochs().next().is_none()
+            && !surf.promotes
+            && surf.format != wgpu::TextureFormat::Rgba32Float
+            && surf.repaint_clears.instance(0).is_none()
+            && !surf.draw_demand.pass(0).is_empty()
+        {
+            let pass = &surf.frame.passes[0];
+            let full_rect = [0, 0, surf.size.0, surf.size.1];
+            let single_full_scissor = pass.target == Target::Part(0)
+                && pass.region == full_rect
+                && pass.capture.is_none()
+                && pass.backdrop_copy.is_none()
+                && resolve::of(pass).is_none()
+                && !coverage_order(pass)
+                && {
+                    let scissors =
+                        repaint::Scissors::new(surf.draw_demand.raster_pass(0), pass.region);
+                    let mut rects = scissors.rectangles();
+                    rects.next() == Some(full_rect) && rects.next().is_none()
+                };
+            if single_full_scissor {
+                let mut contiguous = true;
+                let mut first = 0u32;
+                let mut end = 0u32;
+                for (ri, range) in pass.ranges.iter().enumerate() {
+                    if range.pipeline != PipelineKind::SrcOver
+                        || range.variant != ShaderVariant::Simple
+                        || range.source.is_some()
+                        || range.image.is_some()
+                        || range.mask.is_some()
+                        || range.gpu.is_some()
+                    {
+                        contiguous = false;
+                        break;
+                    }
+                    if ri == 0 {
+                        first = range.instances.start;
+                        end = range.instances.end;
+                    } else if range.instances.start == end {
+                        end = range.instances.end;
+                    } else {
+                        contiguous = false;
+                        break;
+                    }
+                }
+                if contiguous {
+                    let analytic = painter_analytic(pass);
+                    let rect_only = (pass.vertex_flags & lower::PASS_GENERAL_SHAPE) == 0;
+                    let vertex_count = if analytic {
+                        if (pass.vertex_flags & lower::PASS_OUTSET_HULL) == 0 {
+                            4u32
+                        } else {
+                            8u32
+                        }
+                    } else {
+                        6u32
+                    };
+                    let first_instance = inst_base + first;
+                    let instance_count = end.saturating_sub(first);
+                    let globals_offset = surf.globals_base * 256;
+                    let format_i = format_slot(surf.format);
+                    #[cfg(target_vendor = "apple")]
+                    let fast_res = if let Some(fast) = &mut self.metal_fast
+                        && let Some((glob, inst, stops)) = self
+                            .direct_uploads
+                            .as_ref()
+                            .and_then(upload::DirectUploads::active_raw_mtl)
+                    {
+                        fast.encode(
+                            &mut encoder,
+                            id,
+                            &surf.target,
+                            surf.format,
+                            format_i,
+                            pass.clear,
+                            glob,
+                            globals_offset as usize,
+                            inst,
+                            stops,
+                            self.atlas.texture(),
+                            self.atlas.generation(),
+                            analytic,
+                            rect_only,
+                            vertex_count as usize,
+                            first_instance as usize,
+                            instance_count as usize,
+                            self.timestamps,
+                        )
+                    } else {
+                        FastEncode::Skipped
+                    };
+                    #[cfg(all(unix, not(target_vendor = "apple")))]
+                    let fast_res = if let Some(fast) = &mut self.vulkan_fast
+                        && let Some((glob, inst, stops)) = self
+                            .direct_uploads
+                            .as_ref()
+                            .and_then(upload::DirectUploads::active_raw_vk)
+                        && let Some(arena) =
+                            self.gpu_cov.arena().or(self.arena_placeholder.as_ref())
+                    {
+                        fast.encode(
+                            &mut encoder,
+                            id,
+                            &surf.view,
+                            surf.size.0,
+                            surf.size.1,
+                            surf.format,
+                            format_i,
+                            pass.clear,
+                            glob,
+                            globals_offset,
+                            inst,
+                            stops,
+                            arena,
+                            &self.image_decode,
+                            self.atlas.view(),
+                            &self.dummy_view,
+                            self.atlas.generation(),
+                            self.gpu_cov.arena_generation(),
+                            analytic,
+                            rect_only,
+                            vertex_count,
+                            first_instance,
+                            instance_count,
+                            self.timestamps,
+                        )
+                    } else {
+                        FastEncode::Skipped
+                    };
+                    match fast_res {
+                        FastEncode::Skipped => {}
+                        FastEncode::Untimed | FastEncode::Timed(_) => {
+                            if let FastEncode::Timed(slot) = fast_res {
+                                self.fast_ts = Some(FastTsRecord {
+                                    slot,
+                                    width: surf.size.0,
+                                    height: surf.size.1,
+                                    format: format_name(surf.format),
+                                });
+                            }
+                            stats.passes += 1;
+                            if instance_count > 0 {
+                                stats.draws += 1;
+                            }
+                            fast_encoded = true;
+                            i = surf.frame.passes.len();
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !fast_encoded && !self.direct_bindings_synced {
+            self.sync_direct_bindings();
+        }
+        // The hal adapter handle is bound before `surf` borrows the
+        // renderer: the native pass maps target formats through it inside
+        // the encode loop (#166).
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        let hal_adapter = (!fast_encoded && needs_external && self.native.is_some())
+            // SAFETY: `self.adapter` is the engine's own wgpu adapter,
+            // live for the borrow; Vulkan is asserted by `expect`.
+            .then(|| unsafe { self.adapter.as_hal::<wgpu::hal::vulkan::Api>() }.expect("vulkan"));
+        let factory = PipelineFactory {
+            device: &self.device,
+            config: &self.config,
+            layout: &self.pipeline_layout,
+            cache: self.pipeline_cache.handle.as_ref(),
+            delivery: self.shader_delivery,
+        };
+        let surf = self.surfaces.get_mut(&id).expect("surface checked above");
         while i < surf.frame.passes.len() {
             let end = surf
                 .composition
@@ -11290,7 +12119,8 @@ impl GpuRenderer {
             let replayable = !pass.ranges.iter().any(|range| range.gpu.is_some())
                 && !coverage_order
                 && !painter_analytic
-                && !pass.ranges.is_empty()
+                && (pass.ranges.len() >= 4
+                    || (pass.ranges.len() > 1 && surf.draw_demand.pass(i).rectangles().len() > 1))
                 && pass.ranges.iter().all(|range| {
                     range.pipeline == PipelineKind::SrcOver
                         && matches!(range.variant, ShaderVariant::Simple | ShaderVariant::Shadow)
@@ -11301,7 +12131,7 @@ impl GpuRenderer {
                         // replayed bundle would bind stale arguments.
                         && range.gpu.is_none()
                 });
-            if !replayable {
+            if !replayable && !surf.painter_replays.is_empty() {
                 surf.painter_replays.remove(&i);
             }
             if coverage_order
@@ -11510,6 +12340,7 @@ impl GpuRenderer {
             // time spans the native composition too.
             #[cfg(all(unix, not(target_vendor = "apple")))]
             let native_run = self.native.is_some()
+                && !self.producers.is_empty()
                 && pass.ranges.iter().any(|range| {
                     matches!(&range.image, Some(lower::ImageSource::Content(id))
                         if self
@@ -11539,16 +12370,20 @@ impl GpuRenderer {
             if self.timestamps {
                 self.pass_meta.push(PassMeta {
                     name: match pass.target {
-                        Target::Plane(layer) => format!("plane{}", layer.raw()),
-                        Target::Part(0) => "surface".to_string(),
-                        Target::Part(n) => format!("part{n}"),
-                        Target::Scratch(i) => format!("scratch{i}"),
+                        Target::Plane(layer) => {
+                            std::borrow::Cow::Owned(format!("plane{}", layer.raw()))
+                        }
+                        Target::Part(0) => std::borrow::Cow::Borrowed("surface"),
+                        Target::Part(n) => std::borrow::Cow::Owned(format!("part{n}")),
+                        Target::Scratch(i) => std::borrow::Cow::Owned(format!("scratch{i}")),
                         Target::Backdrop { group, region } => {
-                            format!("backdrop{group}.{region}")
+                            std::borrow::Cow::Owned(format!("backdrop{group}.{region}"))
                         }
-                        Target::Projected(key) => {
-                            format!("projected{}.{}", key.layer.raw(), key.bucket)
-                        }
+                        Target::Projected(key) => std::borrow::Cow::Owned(format!(
+                            "projected{}.{}",
+                            key.layer.raw(),
+                            key.bucket
+                        )),
                     },
                     width: pass.region[2],
                     height: pass.region[3],
@@ -11564,7 +12399,7 @@ impl GpuRenderer {
             // context is built at frame registration; a missing one is an
             // error, not a skip (#170).
             #[cfg(all(unix, not(target_vendor = "apple")))]
-            {
+            if !self.producers.is_empty() {
                 let gens: Vec<std::sync::Arc<external::vulkan::Generation>> = pass
                     .ranges
                     .iter()
@@ -11701,8 +12536,6 @@ impl GpuRenderer {
             // and copies instead.
             let target_format = texture.format();
             #[cfg(all(unix, not(target_vendor = "apple")))]
-            let target_view = view.clone();
-            #[cfg(all(unix, not(target_vendor = "apple")))]
             let target_size = (texture.width(), texture.height());
             let simple_partial_phase = if pass.has_analytic_path {
                 CoveragePhase::PartialAnalytic
@@ -11723,6 +12556,7 @@ impl GpuRenderer {
                 .ranges
                 .first()
                 .is_some_and(|r| r.variant == ShaderVariant::Shadow);
+            let rect_only_pass = (pass.vertex_flags & lower::PASS_GENERAL_SHAPE) == 0;
             if coverage_order {
                 let mut gpu_module = false;
                 render_pass.set_pipeline(coverage_pipeline(
@@ -11861,6 +12695,13 @@ impl GpuRenderer {
                         &factory,
                         target_format,
                         initial_analytic_shadow,
+                        rect_only_pass,
+                    )?);
+                } else if rect_only_pass && !replayable {
+                    render_pass.set_pipeline(painter_rect_pipeline(
+                        &mut self.painter_rect_pipelines,
+                        &factory,
+                        target_format,
                     )?);
                 } else {
                     render_pass.set_pipeline(core_pipeline(
@@ -11940,7 +12781,9 @@ impl GpuRenderer {
             } else if inline_clear.is_some() {
                 Bound::Engine(PipelineKind::Replace, ShaderVariant::Simple)
             } else if painter_analytic {
-                Bound::PainterAnalytic(initial_analytic_shadow)
+                Bound::PainterAnalytic(initial_analytic_shadow, rect_only_pass)
+            } else if rect_only_pass && !replayable {
+                Bound::PainterRect
             } else {
                 Bound::Engine(PipelineKind::SrcOver, ShaderVariant::Simple)
             };
@@ -11973,7 +12816,8 @@ impl GpuRenderer {
                             None,
                         )
                     });
-                let current = surf.painter_replays.get(&i).is_some_and(|replay| {
+                let replays = surf.painter_replays.entry(i).or_default();
+                let hit = replays.iter().position(|replay| {
                     replay.bind0 == self.bind0
                         && replay.bind1 == *bind1
                         && replay.offset == offset
@@ -11986,7 +12830,9 @@ impl GpuRenderer {
                             },
                         )
                 });
-                if !current {
+                let replay_index = if let Some(index) = hit {
+                    index
+                } else {
                     for range in &pass.ranges {
                         core_pipeline(
                             &mut self.pipelines,
@@ -12022,27 +12868,38 @@ impl GpuRenderer {
                             (inst_base + range.instances.start)..(inst_base + range.instances.end),
                         );
                     }
-                    surf.painter_replays.insert(
-                        i,
-                        PainterReplay {
-                            bind0: self.bind0.clone(),
-                            bind1: bind1.clone(),
-                            offset,
-                            base: inst_base,
-                            format: target_format,
-                            ranges: pass
-                                .ranges
-                                .iter()
-                                .map(|range| (range.variant, range.instances.clone()))
-                                .collect(),
-                            bundle: bundle.finish(&wgpu::RenderBundleDescriptor {
-                                label: Some("retained painter"),
-                            }),
-                        },
-                    );
-                }
+                    let entry = PainterReplay {
+                        bind0: self.bind0.clone(),
+                        bind1: bind1.clone(),
+                        offset,
+                        base: inst_base,
+                        format: target_format,
+                        ranges: pass
+                            .ranges
+                            .iter()
+                            .map(|range| (range.variant, range.instances.clone()))
+                            .collect(),
+                        bundle: bundle.finish(&wgpu::RenderBundleDescriptor {
+                            label: Some("retained painter"),
+                        }),
+                    };
+                    if let Some(slot) = replays.iter().position(|r| r.bind0 == self.bind0) {
+                        replays[slot] = entry;
+                        slot
+                    } else {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let max_slots = upload::SLOTS;
+                        #[cfg(target_arch = "wasm32")]
+                        let max_slots = 1;
+                        if replays.len() >= max_slots {
+                            replays.remove(0);
+                        }
+                        replays.push(entry);
+                        replays.len() - 1
+                    }
+                };
                 scissors.draw(&mut render_pass, |raster| {
-                    raster.execute_bundles([&surf.painter_replays[&i].bundle]);
+                    raster.execute_bundles([&replays[replay_index].bundle]);
                 });
                 stats.draws += u32::try_from(pass.ranges.len())
                     .expect("draw ranges fit the instance limit")
@@ -12240,7 +13097,7 @@ impl GpuRenderer {
                             let cb = hal.raw_handle();
                             native.record(
                                 cb,
-                                raw_vk_view(&target_view),
+                                raw_vk_view(view),
                                 target_size,
                                 vk_format,
                                 set0,
@@ -12277,7 +13134,7 @@ impl GpuRenderer {
                     render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("pass"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &target_view,
+                            view,
                             resolve_target: None,
                             ops: wgpu::Operations {
                                 load: wgpu::LoadOp::Load,
@@ -12393,7 +13250,12 @@ impl GpuRenderer {
                     };
                     Bound::Coverage(phase, gpu)
                 } else if painter_analytic {
-                    Bound::PainterAnalytic(range.variant == ShaderVariant::Shadow)
+                    Bound::PainterAnalytic(range.variant == ShaderVariant::Shadow, rect_only_pass)
+                } else if rect_only_pass
+                    && range.pipeline == PipelineKind::SrcOver
+                    && range.module() == ShaderVariant::Simple
+                {
+                    Bound::PainterRect
                 } else {
                     Bound::Engine(range.pipeline, range.module())
                 };
@@ -12408,11 +13270,17 @@ impl GpuRenderer {
                             phase,
                             gpu,
                         )?,
-                        Bound::PainterAnalytic(has_shadow) => painter_analytic_pipeline(
+                        Bound::PainterAnalytic(has_shadow, rect_only) => painter_analytic_pipeline(
                             &mut self.painter_analytic_pipelines,
                             &factory,
                             target_format,
                             has_shadow,
+                            rect_only,
+                        )?,
+                        Bound::PainterRect => painter_rect_pipeline(
+                            &mut self.painter_rect_pipelines,
+                            &factory,
+                            target_format,
                         )?,
                         Bound::External | Bound::Projective(_) => {
                             unreachable!("a range here wants an engine or coverage pipeline")
@@ -12535,46 +13403,62 @@ impl GpuRenderer {
                 });
                 let key = (source, backdrop_slot, range.image.clone(), range.mask);
                 if bound_bind1.as_ref() != Some(&key) {
-                    let bind = match surf.binds1.entry(key.clone()) {
-                        std::collections::hash_map::Entry::Occupied(e) => &*e.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(e) => {
+                    if key == (None, None, None, None) {
+                        let bind = surf.default_bind1.get_or_insert_with(|| {
                             stats.bind_groups_created += 1;
-                            let backdrop = backdrop_slot
-                                .and_then(|slot| surf.backdrop[slot].as_ref().map(|b| &b.view));
-                            &*e.insert(make_bind1(
+                            make_bind1(
                                 &self.device,
                                 &self.group1,
                                 &self.dummy_view,
-                                source.map(|s| match s {
-                                    Source::Scratch(i) => &surf.scratch[&i].view,
-                                    Source::Backdrop { group, region } => {
-                                        surf.backdrop_groups[&group].captures[region as usize]
-                                            .sample_view()
-                                    }
-                                    Source::Projected(_) => {
-                                        unreachable!(
-                                            "local images draw with the projective pipeline"
+                                None,
+                                None,
+                                None,
+                                None,
+                            )
+                        });
+                        render_pass.set_bind_group(1, &*bind, &[]);
+                    } else {
+                        let bind = match surf.binds1.entry(key.clone()) {
+                            std::collections::hash_map::Entry::Occupied(e) => &*e.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                stats.bind_groups_created += 1;
+                                let backdrop = backdrop_slot
+                                    .and_then(|slot| surf.backdrop[slot].as_ref().map(|b| &b.view));
+                                &*e.insert(make_bind1(
+                                    &self.device,
+                                    &self.group1,
+                                    &self.dummy_view,
+                                    source.map(|s| match s {
+                                        Source::Scratch(i) => &surf.scratch[&i].view,
+                                        Source::Backdrop { group, region } => {
+                                            surf.backdrop_groups[&group].captures[region as usize]
+                                                .sample_view()
+                                        }
+                                        Source::Projected(_) => {
+                                            unreachable!(
+                                                "local images draw with the projective pipeline"
+                                            )
+                                        }
+                                    }),
+                                    backdrop,
+                                    range.image.as_ref().map(|image| {
+                                        image_view(
+                                            image,
+                                            &self.images,
+                                            &self.bitmaps,
+                                            &surf.shader_textures,
                                         )
-                                    }
-                                }),
-                                backdrop,
-                                range.image.as_ref().map(|image| {
-                                    image_view(
-                                        image,
-                                        &self.images,
-                                        &self.bitmaps,
-                                        &surf.shader_textures,
-                                    )
-                                }),
-                                range.mask.map(|k| {
-                                    self.atlas
-                                        .mask_texture_view(k)
-                                        .expect("mask texture stored before encode")
-                                }),
-                            ))
-                        }
-                    };
-                    render_pass.set_bind_group(1, bind, &[]);
+                                    }),
+                                    range.mask.map(|k| {
+                                        self.atlas
+                                            .mask_texture_view(k)
+                                            .expect("mask texture stored before encode")
+                                    }),
+                                ))
+                            }
+                        };
+                        render_pass.set_bind_group(1, bind, &[]);
+                    }
                     bound_bind1 = Some(key);
                 }
                 if let Some(g) = range.gpu {
@@ -12871,6 +13755,24 @@ impl GpuRenderer {
             stats.passes += 1;
             i += 1;
         }
+        if !fast_encoded {
+            surf.fast_pass = if surf.frame.passes.len() == 1
+                && surf.frame.passes[0].target == Target::Part(0)
+                && !surf.draw_demand.pass(0).is_empty()
+                && surf.frame.external.is_empty()
+                && surf.composed.is_empty()
+                && surf.realized.is_empty()
+                && surf.frame.shadows.is_empty()
+                && surf.frame.reduces.is_empty()
+                && surf.frame.mips.is_empty()
+                && surf.composition.epochs().next().is_none()
+                && !surf.promotes
+            {
+                FastPassState::Ready
+            } else {
+                FastPassState::NeedsSetup
+            };
+        }
         // Attribute every analyzed image, including materialized images
         // on targets without a native tile executor.
         if let Some(sink) = self
@@ -13030,6 +13932,11 @@ impl GpuRenderer {
             self.apple_release_value += 1;
             Some((event, self.apple_release_value, apple_releases))
         };
+        if surf.frame.instances.is_direct() && surf.frame.instances.was_direct_read() {
+            surf.direct_instance_hint = 0;
+            surf.direct_read_cooldown = 16;
+        }
+        surf.frame.instances.detach_direct();
         let submission = {
             #[cfg(all(unix, not(target_vendor = "apple")))]
             let _submit = self.submit_lock.lock().expect("submit guard");
@@ -13088,32 +13995,6 @@ impl GpuRenderer {
                     }
                 }
             }
-            let resolved_ts = if self
-                .pending_queries
-                .front()
-                .is_some_and(|pending| pending.complete.load(Ordering::Acquire) != 0)
-            {
-                let pending = self.pending_queries.pop_front().expect("checked above");
-                let staging = timestamp_staging_from(
-                    &self.device,
-                    self.query_capacity,
-                    &mut self.query_staging,
-                );
-                let buf = self
-                    .query_buffer
-                    .as_ref()
-                    .expect("timing has a resolve buffer");
-                encoder.resolve_query_set(
-                    &pending.query_set,
-                    pending.base..pending.base + pending.count,
-                    buf,
-                    0,
-                );
-                encoder.copy_buffer_to_buffer(buf, 0, &staging, 0, u64::from(pending.count) * 8);
-                Some((pending, staging))
-            } else {
-                None
-            };
             let finished = encoder.finish();
             let submission = if buffers.is_empty() {
                 self.queue.submit([finished])
@@ -13121,33 +14002,6 @@ impl GpuRenderer {
                 buffers.push(finished);
                 self.queue.submit(buffers)
             };
-            if let Some((pending, staging)) = resolved_ts {
-                tracing::trace!(
-                    frame = pending.frame.get(),
-                    count = pending.count,
-                    ?submission,
-                    "timestamps resolved inline on frame encoder"
-                );
-                let mut entry = PendingTimestamps {
-                    query_set: pending.query_set,
-                    query_base: pending.base,
-                    query_capacity: pending.capacity,
-                    frame: pending.frame,
-                    submission: submission.clone(),
-                    staging,
-                    count: pending.count,
-                    meta: pending.meta,
-                    map_requested: false,
-                    ready: Arc::new(AtomicU8::new(0)),
-                };
-                entry.request_map();
-                diag::map(
-                    &self.device,
-                    "timestamp staging",
-                    u64::from(entry.count) * 8,
-                );
-                self.pending_timestamps.push_back(entry);
-            }
             #[cfg(target_vendor = "apple")]
             if let Some((event, value, releases)) = apple_release_signal {
                 use objc2::runtime::ProtocolObject;
@@ -13177,7 +14031,16 @@ impl GpuRenderer {
             // entries it generated are replayable and a pending
             // compaction's copies have executed (water-rs/waterui#3081).
             self.gpu_cov.submitted();
-            track_submission(&self.queue, &self.tracker);
+            #[cfg(not(target_arch = "wasm32"))]
+            let tracked_by_direct = self
+                .direct_uploads
+                .as_ref()
+                .is_some_and(upload::DirectUploads::has_written);
+            #[cfg(target_arch = "wasm32")]
+            let tracked_by_direct = false;
+            if !tracked_by_direct {
+                track_submission(&self.queue, &self.tracker);
+            }
             // The epoch's descriptor sets were referenced by the
             // command buffers just submitted and by nothing else, so
             // the pools are free to reset the moment the queue reports
@@ -13264,11 +14127,11 @@ impl GpuRenderer {
         tracing::trace!(
             surface = ?id,
             passes = surf.frame.passes.len(),
-            instances = surf.frame.instances.len(),
+            instances = surf.uploaded_instances,
             ?submission,
             "surface submitted"
         );
-        stats.instances += u32::try_from(surf.frame.instances.len()).unwrap_or(u32::MAX);
+        stats.instances += surf.uploaded_instances;
         Ok(())
     }
 
@@ -13374,27 +14237,6 @@ impl GpuRenderer {
             .map_err(|error| RenderError::Readback(format!("{what}: {error}")))
     }
 
-    /// Hands this frame's samples to the completion queue without waiting.
-    fn queue_timestamps(&mut self, count: u32, frame: FrameId) {
-        let query_set = self.query_set.take().expect("a timed frame owns queries");
-        let submission = self.frame_submission.clone().expect("a timed frame drew");
-        let complete = Arc::new(AtomicU8::new(0));
-        let flag = Arc::clone(&complete);
-        self.queue.on_submitted_work_done(move || {
-            flag.store(1, Ordering::Release);
-        });
-        self.pending_queries.push_back(PendingQueries {
-            frame,
-            submission,
-            query_set,
-            base: self.query_base,
-            capacity: self.query_capacity,
-            count,
-            meta: std::mem::take(&mut self.pass_meta),
-            complete,
-        });
-    }
-
     /// Submits a pending external-frame retirement even when nothing else
     /// is being drawn — an idle engine still releases the lease (#166).
     /// Returns the release submission when one was made.
@@ -13472,50 +14314,150 @@ impl GpuRenderer {
         Some(submission)
     }
 
-    /// Encodes the resolve only once the frame's samples are complete.
-    fn resolve_timestamps(&mut self, pending: PendingQueries) {
-        let staging = self.timestamp_staging();
-        let buf = self
-            .query_buffer
-            .as_ref()
-            .expect("timing has a resolve buffer");
+    /// Encodes one batched resolve covering all completed `batch` frames into
+    /// a single staging buffer and submission.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "coalesces completed timestamp queries into aligned resolve runs"
+    )]
+    fn resolve_timestamps_batch(&mut self, batch: Vec<PendingQueries>) {
+        // Group consecutive slices on the same `QuerySet` with adjacent query
+        // ranges so each contiguous run emits one `resolve_query_set` whose
+        // destination offset satisfies `QUERY_RESOLVE_BUFFER_ALIGNMENT`.
+        struct Run {
+            start_slice: usize,
+            query_start: u32,
+            query_end: u32,
+            dst_offset: u32,
+        }
+        let direct_ts = self
+            .device
+            .features()
+            .contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
+        let align_u64 = u32::try_from(wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT / 8)
+            .expect("query resolve alignment fits u32");
+        let mut runs: Vec<Run> = Vec::with_capacity(batch.len());
+        let mut slice_offsets: Vec<u32> = Vec::with_capacity(batch.len());
+        let mut total_queries = 0u32;
+        for (idx, pending) in batch.iter().enumerate() {
+            if pending.count == 0 {
+                slice_offsets.push(total_queries);
+                continue;
+            }
+            let can_coalesce = direct_ts
+                && runs.last().is_some_and(|run| {
+                    batch[run.start_slice].query_set == pending.query_set
+                        && run.query_end == pending.base
+                });
+            if can_coalesce {
+                let run = runs.last_mut().expect("checked above");
+                let dst = run.dst_offset + (pending.base - run.query_start);
+                slice_offsets.push(dst);
+                run.query_end = pending.base + pending.count;
+                total_queries = total_queries.max(dst + pending.count);
+            } else {
+                let dst = if direct_ts {
+                    total_queries.next_multiple_of(align_u64)
+                } else {
+                    total_queries
+                };
+                slice_offsets.push(dst);
+                runs.push(Run {
+                    start_slice: idx,
+                    query_start: pending.base,
+                    query_end: pending.base + pending.count,
+                    dst_offset: dst,
+                });
+                total_queries = dst + pending.count;
+            }
+        }
+        if total_queries == 0 {
+            return;
+        }
+        let staging = timestamp_staging_from(
+            &self.device,
+            total_queries.max(self.query_capacity),
+            &mut self.query_staging,
+            direct_ts,
+        );
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("timestamp resolve"),
             });
-        encoder.resolve_query_set(
-            &pending.query_set,
-            pending.base..pending.base + pending.count,
-            buf,
-            0,
-        );
-        encoder.copy_buffer_to_buffer(buf, 0, &staging, 0, u64::from(pending.count) * 8);
+        for run in &runs {
+            let query_set = &batch[run.start_slice].query_set;
+            let count = run.query_end - run.query_start;
+            if direct_ts {
+                encoder.resolve_query_set(
+                    query_set,
+                    run.query_start..run.query_end,
+                    staging.buffer(),
+                    u64::from(run.dst_offset) * 8,
+                );
+            } else {
+                let buf = self
+                    .query_buffer
+                    .as_ref()
+                    .expect("timing has a resolve buffer");
+                encoder.resolve_query_set(query_set, run.query_start..run.query_end, buf, 0);
+                encoder.copy_buffer_to_buffer(
+                    buf,
+                    0,
+                    staging.buffer(),
+                    u64::from(run.dst_offset) * 8,
+                    u64::from(count) * 8,
+                );
+            }
+        }
+        let mut slices = Vec::with_capacity(batch.len());
+        for (pending, dst_offset) in batch.into_iter().zip(slice_offsets) {
+            if Arc::strong_count(&pending.complete) == 1 && self.ready_flags.len() < 64 {
+                pending.complete.store(0, Ordering::Relaxed);
+                self.ready_flags.push(pending.complete);
+            }
+            slices.push(PendingTimestampSlice {
+                query_set: pending.query_set,
+                query_base: pending.base,
+                query_capacity: pending.capacity,
+                frame: pending.frame,
+                dst_offset,
+                count: pending.count,
+                meta: pending.meta,
+            });
+        }
         let submission = self.queue.submit([encoder.finish()]);
-        track_submission(&self.queue, &self.tracker);
+        let persistent = staging.is_persistent();
+        let ready = self
+            .ready_flags
+            .pop()
+            .unwrap_or_else(|| Arc::new(AtomicU8::new(0)));
+        ready.store(0, Ordering::Relaxed);
+        if persistent {
+            let tracker = Arc::clone(&self.tracker);
+            let flag = Arc::clone(&ready);
+            self.queue.on_submitted_work_done(move || {
+                tracker.retire();
+                flag.store(1, Ordering::Release);
+            });
+        } else {
+            track_submission(&self.queue, &self.tracker);
+        }
         diag::submit(&self.device, &self.queue, "timestamp resolve");
         tracing::trace!(
-            frame = pending.frame.get(),
-            count = pending.count,
+            frames = slices.len(),
+            total_queries,
             ?submission,
-            "timestamps resolved after draw completion"
+            "timestamps resolved in batch after draw completion"
         );
         self.pending_timestamps.push_back(PendingTimestamps {
-            query_set: pending.query_set,
-            query_base: pending.base,
-            query_capacity: pending.capacity,
-            frame: pending.frame,
             submission,
             staging,
-            count: pending.count,
-            meta: pending.meta,
-            map_requested: false,
-            ready: Arc::new(AtomicU8::new(0)),
+            total_queries,
+            slices,
+            map_requested: persistent,
+            ready,
         });
-    }
-
-    fn timestamp_staging(&mut self) -> wgpu::Buffer {
-        timestamp_staging_from(&self.device, self.query_capacity, &mut self.query_staging)
     }
 
     /// Reads back every pending frame's resolved timestamps whose copy
@@ -13530,11 +14472,52 @@ impl GpuRenderer {
         reason = "drains pending query completion and mapped timestamp buffers in one non-blocking pass"
     )]
     fn drain_timestamps_inner(&mut self, submit_queries: bool) {
-        if self.pending_queries.is_empty() && self.pending_timestamps.is_empty() {
+        #[cfg(target_vendor = "apple")]
+        let fast_pending = self
+            .metal_fast
+            .as_ref()
+            .is_some_and(metal_fast::MetalFastPass::has_pending);
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        let fast_pending = self
+            .vulkan_fast
+            .as_ref()
+            .is_some_and(vulkan_fast::VulkanFastPass::has_pending);
+        #[cfg(not(unix))]
+        let fast_pending = false;
+        if self.pending_queries.is_empty() && self.pending_timestamps.is_empty() && !fast_pending {
             return;
         }
         let mut polled = false;
-        if !self.pending_queries.is_empty() {
+        #[cfg(target_vendor = "apple")]
+        if let Some(fast) = &mut self.metal_fast
+            && fast.has_pending()
+        {
+            let period = f64::from(self.queue.get_timestamp_period());
+            fast.drain_timings(period, &mut self.timings, &mut self.ready_flags);
+            if fast.has_pending() && (submit_queries || fast.pending_len() >= 32) {
+                let _ = self.device.poll(wgpu::PollType::Poll);
+                diag::poll(&self.device, false);
+                polled = true;
+                fast.drain_timings(period, &mut self.timings, &mut self.ready_flags);
+            }
+        }
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        if let Some(fast) = &mut self.vulkan_fast
+            && fast.has_pending()
+        {
+            let period = f64::from(self.queue.get_timestamp_period());
+            fast.drain_timings(period, &mut self.timings, &mut self.ready_flags);
+            if fast.has_pending() && (submit_queries || fast.pending_len() >= 32) {
+                let _ = self.device.poll(wgpu::PollType::Poll);
+                diag::poll(&self.device, false);
+                polled = true;
+                fast.drain_timings(period, &mut self.timings, &mut self.ready_flags);
+            }
+        }
+        if self.pending_queries.is_empty() && self.pending_timestamps.is_empty() {
+            return;
+        }
+        if submit_queries && !self.pending_queries.is_empty() {
             if self
                 .pending_queries
                 .front()
@@ -13545,16 +14528,20 @@ impl GpuRenderer {
                 diag::poll(&self.device, false);
                 polled = true;
             }
-            let keep = usize::from(!submit_queries);
-            while self.pending_queries.len() > keep
-                && self
-                    .pending_queries
-                    .front()
-                    .is_some_and(|pending| pending.complete.load(Ordering::Acquire) != 0)
+            let mut batch = Vec::new();
+            while self
+                .pending_queries
+                .front()
+                .is_some_and(|pending| pending.complete.load(Ordering::Acquire) != 0)
             {
-                let pending = self.pending_queries.pop_front().expect("checked above");
-                self.resolve_timestamps(pending);
+                batch.push(self.pending_queries.pop_front().expect("checked above"));
             }
+            if !batch.is_empty() {
+                self.resolve_timestamps_batch(batch);
+            }
+        }
+        if self.pending_timestamps.is_empty() {
+            return;
         }
         let period = f64::from(self.queue.get_timestamp_period());
         while let Some(pending) = self.pending_timestamps.front_mut() {
@@ -13563,7 +14550,7 @@ impl GpuRenderer {
                 diag::map(
                     &self.device,
                     "timestamp staging",
-                    u64::from(pending.count) * 8,
+                    u64::from(pending.total_queries) * 8,
                 );
             }
             if pending.ready.load(Ordering::Acquire) == 0 {
@@ -13577,15 +14564,17 @@ impl GpuRenderer {
                 polled = true;
             }
             match pending.ready.load(Ordering::Acquire) {
-                // A failed map drops the frame's timing instead of
+                // A failed map drops the batch's timing instead of
                 // blocking every later drain.
                 2 => {
                     tracing::error!(
-                        frame = pending.frame.get(),
+                        frames = pending.slices.len(),
                         "the timestamp readback map failed"
                     );
-                    if let Some(pending) = self.pending_timestamps.pop_front() {
-                        pending.staging.unmap();
+                    if let Some(pending) = self.pending_timestamps.pop_front()
+                        && !pending.staging.is_persistent()
+                    {
+                        pending.staging.buffer().unmap();
                     }
                     continue;
                 }
@@ -13595,63 +14584,87 @@ impl GpuRenderer {
             let Some(pending) = self.pending_timestamps.pop_front() else {
                 break;
             };
-            let timing = {
-                let data = pending
-                    .staging
-                    .slice(..u64::from(pending.count) * 8)
-                    .get_mapped_range()
-                    .expect("buffer range is mapped and not overlapping");
-                let ticks: &[u64] = bytemuck::cast_slice(&data);
-                tracing::trace!(
-                    frame = pending.frame.get(),
-                    period,
-                    ?ticks,
-                    "timestamp ticks"
-                );
-                #[expect(clippy::cast_precision_loss)]
-                let delta = |from: usize, to: usize| {
-                    ticks
-                        .get(to)
-                        .zip(ticks.get(from))
-                        .filter(|(end, start)| end > start)
-                        .map(|(end, start)| period * (end - start) as f64 * 1e-9)
+            let byte_len = usize::try_from(u64::from(pending.total_queries) * 8)
+                .expect("timestamp readback size fits usize");
+            let slices_out = {
+                let mapped_guard = if pending.staging.is_persistent() {
+                    None
+                } else {
+                    Some(
+                        pending
+                            .staging
+                            .buffer()
+                            .slice(..u64::from(pending.total_queries) * 8)
+                            .get_mapped_range()
+                            .expect("buffer range is mapped and not overlapping"),
+                    )
                 };
-                FrameTiming {
-                    frame: pending.frame,
-                    // The frame's GPU time runs from the first pass's
-                    // start to the last pass's end.
-                    gpu_seconds: delta(0, pending.count as usize - 1),
-                    passes: pending
-                        .meta
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, meta)| PassTiming {
-                            name: meta.name,
-                            width: meta.width,
-                            height: meta.height,
-                            format: meta.format,
-                            gpu_seconds: delta(2 * i, 2 * i + 1),
-                        })
-                        .collect(),
+                let bytes: &[u8] = if let Some(guard) = mapped_guard.as_deref() {
+                    guard
+                } else {
+                    pending
+                        .staging
+                        .as_slice(byte_len)
+                        .expect("persistent timestamp buffer mapped")
+                };
+                let all_ticks: &[u64] = bytemuck::cast_slice(bytes);
+                let mut recycled = Vec::with_capacity(pending.slices.len());
+                for slice in pending.slices {
+                    let start = slice.dst_offset as usize;
+                    let end = start + slice.count as usize;
+                    let ticks = &all_ticks[start..end];
+                    tracing::trace!(frame = slice.frame.get(), period, ?ticks, "timestamp ticks");
+                    #[expect(clippy::cast_precision_loss)]
+                    let delta = |from: usize, to: usize| {
+                        ticks
+                            .get(to)
+                            .zip(ticks.get(from))
+                            .filter(|(end, start)| end > start)
+                            .map(|(end, start)| period * (end - start) as f64 * 1e-9)
+                    };
+                    let timing = FrameTiming {
+                        frame: slice.frame,
+                        // The frame's GPU time runs from the first pass's
+                        // start to the last pass's end.
+                        gpu_seconds: delta(0, slice.count as usize - 1),
+                        passes: slice
+                            .meta
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, meta)| PassTiming {
+                                name: meta.name.into_owned(),
+                                width: meta.width,
+                                height: meta.height,
+                                format: meta.format,
+                                gpu_seconds: delta(2 * i, 2 * i + 1),
+                            })
+                            .collect(),
+                    };
+                    tracing::debug!(
+                        frame = timing.frame.get(),
+                        passes = timing.passes.len(),
+                        gpu_ms = timing.gpu_seconds.map(|s| s * 1e3),
+                        "frame timed"
+                    );
+                    self.timings.push(timing);
+                    if slice.query_capacity >= self.query_capacity {
+                        recycled.push((slice.query_set, slice.query_base, slice.query_capacity));
+                    }
                 }
+                recycled
             };
-            tracing::debug!(
-                frame = timing.frame.get(),
-                passes = timing.passes.len(),
-                gpu_ms = timing.gpu_seconds.map(|s| s * 1e3),
-                "frame timed"
-            );
-            self.timings.push(timing);
-            pending.staging.unmap();
-            if pending.query_capacity >= self.query_capacity {
-                self.query_pool.push((
-                    pending.query_set,
-                    pending.query_base,
-                    pending.query_capacity,
-                ));
+            self.query_pool.extend(slices_out);
+            if !pending.staging.is_persistent() {
+                pending.staging.buffer().unmap();
             }
-            if pending.staging.size() >= u64::from(self.query_capacity) * 8 {
+            if pending.staging.size() >= u64::from(self.query_capacity) * 8
+                && self.query_staging.len() < 2
+            {
                 self.query_staging.push(pending.staging);
+            }
+            if Arc::strong_count(&pending.ready) == 1 && self.ready_flags.len() < 64 {
+                pending.ready.store(0, Ordering::Relaxed);
+                self.ready_flags.push(pending.ready);
             }
         }
     }
@@ -13687,22 +14700,28 @@ impl GpuRenderer {
             tracing::debug!(capacity, slots, "timestamp query ranges allocated");
         }
         if capacity > self.query_capacity {
-            let old = self.query_buffer.as_ref().map_or(0, wgpu::Buffer::size);
-            self.query_buffer = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("timestamp resolve"),
-                size: u64::from(capacity) * 8,
-                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            }));
-            diag::grow(
-                &self.device,
-                "timestamp resolve",
-                diag::Class::Query,
-                old,
-                u64::from(capacity) * 8,
-                0,
-                true,
-            );
+            if !self
+                .device
+                .features()
+                .contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
+            {
+                let old = self.query_buffer.as_ref().map_or(0, wgpu::Buffer::size);
+                self.query_buffer = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("timestamp resolve"),
+                    size: u64::from(capacity) * 8,
+                    usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                }));
+                diag::grow(
+                    &self.device,
+                    "timestamp resolve",
+                    diag::Class::Query,
+                    old,
+                    u64::from(capacity) * 8,
+                    0,
+                    true,
+                );
+            }
             self.query_capacity = capacity;
             self.query_pool.retain(|(_, _, size)| *size >= capacity);
         }
@@ -14094,9 +15113,12 @@ impl GpuRenderer {
                     coverage.insert((format_i, true));
                 }
             } else if painter_analytic(pass) {
+                let rect_only = (pass.vertex_flags & lower::PASS_GENERAL_SHAPE) == 0;
                 for range in &pass.ranges {
-                    analytic.insert((format_i, range.variant == ShaderVariant::Shadow));
+                    analytic.insert((format_i, range.variant == ShaderVariant::Shadow, rect_only));
                 }
+            } else if (pass.vertex_flags & lower::PASS_GENERAL_SHAPE) == 0 {
+                analytic.insert((format_i, false, true));
             }
             for range in &pass.ranges {
                 let union = range.variant == ShaderVariant::Union;
@@ -14120,8 +15142,8 @@ impl GpuRenderer {
         for (format_i, gpu) in coverage {
             self.prepare_lazy_coverage(format_i, gpu).await?;
         }
-        for (format_i, has_shadow) in analytic {
-            self.prepare_lazy_painter_analytic(format_i, has_shadow)
+        for (format_i, has_shadow, rect_only) in analytic {
+            self.prepare_lazy_painter_analytic(format_i, has_shadow, rect_only)
                 .await?;
         }
         for (id, union, replace, format_i) in effects {
@@ -14336,40 +15358,72 @@ impl GpuRenderer {
         &mut self,
         format_i: usize,
         has_shadow: bool,
+        rect_only: bool,
     ) -> Result<(), RenderError> {
-        let cell = &mut self.painter_analytic_pipelines[format_i][usize::from(has_shadow)];
-        if cell.is_some() {
-            return Ok(());
-        }
-        let variant = if has_shadow {
-            variant_index(ShaderVariant::Shadow)
-        } else {
-            variant_index(ShaderVariant::Simple)
-        };
-        let module = self
-            .lazy_modules
-            .entry((variant, format_i))
-            .or_insert_with(|| {
-                self.shader_delivery.engine_programs(
+        let slot = painter_analytic_slot(has_shadow, rect_only);
+        let cell = &mut self.painter_analytic_pipelines[format_i][slot];
+        if cell.is_none() {
+            let variant = if has_shadow {
+                variant_index(ShaderVariant::Shadow)
+            } else {
+                variant_index(ShaderVariant::Simple)
+            };
+            let module = self
+                .lazy_modules
+                .entry((variant, format_i))
+                .or_insert_with(|| {
+                    self.shader_delivery.engine_programs(
+                        &self.device,
+                        variant,
+                        RENDER_FORMATS[format_i],
+                    )
+                });
+            let mode = if !has_shadow && rect_only {
+                CoveragePass::PainterAnalyticRect
+            } else {
+                CoveragePass::PainterAnalytic
+            };
+            *cell = Some(
+                create_pipeline(
                     &self.device,
-                    variant,
+                    &self.config,
+                    &self.pipeline_layout,
+                    self.pipeline_cache.handle.as_ref(),
+                    &module[mode.program()],
                     RENDER_FORMATS[format_i],
+                    mode,
                 )
-            });
-        let mode = CoveragePass::PainterAnalytic;
-        *cell = Some(
-            create_pipeline(
-                &self.device,
-                &self.config,
-                &self.pipeline_layout,
-                self.pipeline_cache.handle.as_ref(),
-                &module[mode.program()],
-                RENDER_FORMATS[format_i],
-                mode,
-            )
-            .await
-            .map_err(|e| RenderError::Render(e.to_string()))?,
-        );
+                .await
+                .map_err(|e| RenderError::Render(e.to_string()))?,
+            );
+        }
+        if !has_shadow && rect_only && self.painter_rect_pipelines[format_i].is_none() {
+            let variant = variant_index(ShaderVariant::Simple);
+            let module = self
+                .lazy_modules
+                .entry((variant, format_i))
+                .or_insert_with(|| {
+                    self.shader_delivery.engine_programs(
+                        &self.device,
+                        variant,
+                        RENDER_FORMATS[format_i],
+                    )
+                });
+            let mode = CoveragePass::PainterRect;
+            self.painter_rect_pipelines[format_i] = Some(
+                create_pipeline(
+                    &self.device,
+                    &self.config,
+                    &self.pipeline_layout,
+                    self.pipeline_cache.handle.as_ref(),
+                    &module[mode.program()],
+                    RENDER_FORMATS[format_i],
+                    mode,
+                )
+                .await
+                .map_err(|e| RenderError::Render(e.to_string()))?,
+            );
+        }
         Ok(())
     }
 }

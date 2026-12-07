@@ -229,17 +229,34 @@ pub struct StrikeKey {
     coords_hash: u64,
 }
 
-const STRIKE_L1_LEN: usize = 512;
-const STRIKE_L1_MASK: usize = STRIKE_L1_LEN - 1;
+const STRIKE_L1_SETS: usize = 512;
+const STRIKE_L1_WAYS: usize = 2;
+const STRIKE_L1_LEN: usize = STRIKE_L1_SETS * STRIKE_L1_WAYS;
+const STRIKE_L1_SET_MASK: usize = STRIKE_L1_SETS - 1;
+const STRIKE_L1_BYTES: u64 = (STRIKE_L1_LEN * size_of::<StrikeSlotEntry>()) as u64;
 const MAX_STRIKE_CACHES: usize = 64;
 const STRIKE_PROMOTE_THRESHOLD: u8 = 8;
+const MAX_STRIKE_GLYPH_ID: u32 = (1 << 27) - 1;
 
-/// Direct-mapped per-strike L1 glyph cache (`512` slots, ~12 KiB).
-///
-/// Horizontal text with up to 128 distinct glyphs × 4 x-subpixel bins maps
-/// collision-free, turning per-glyph lookups into a single array load.
+/// Compact 12-byte L1 slot (`tag` + atlas cell coordinates).
+/// `512 × 2` slots occupy `12,288 B` (12 KiB) per strike with 2-way conflict
+/// immunity across subpixel bins; glyphs whose dimensions or bearings exceed
+/// `u8`/`i8` simply fall through to the atlas map.
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+struct StrikeSlotEntry {
+    tag: u32,
+    x: u16,
+    y: u16,
+    w: u8,
+    h: u8,
+    left: i8,
+    top: i8,
+}
+
+/// 2-way set-associative per-strike L1 glyph cache (`512 × 2` × 12-byte slots, 12 KiB).
 pub struct StrikeCache {
-    slots: Box<[(u64, Entry); STRIKE_L1_LEN]>,
+    slots: Box<[StrikeSlotEntry; STRIKE_L1_LEN]>,
 }
 
 enum StrikeSlot {
@@ -250,7 +267,7 @@ enum StrikeSlot {
 impl StrikeCache {
     fn new() -> Self {
         Self {
-            slots: vec![(0, Entry::default()); STRIKE_L1_LEN]
+            slots: vec![StrikeSlotEntry::default(); STRIKE_L1_LEN]
                 .into_boxed_slice()
                 .try_into()
                 .expect("strike cache length matches STRIKE_L1_LEN"),
@@ -258,14 +275,15 @@ impl StrikeCache {
     }
 
     #[inline]
-    const fn tag(glyph: u32, bin: u8) -> u64 {
-        1 | ((glyph as u64) << 5) | ((bin as u64) << 1)
+    const fn tag(glyph: u32, bin: u8) -> u32 {
+        1 | (glyph << 5) | ((bin as u32) << 1)
     }
 
     #[inline]
-    const fn index(glyph: u32, bin: u8) -> usize {
-        (((glyph as usize) << 2) ^ ((bin >> 2) as usize) ^ (((bin & 3) as usize) * 131))
-            & STRIKE_L1_MASK
+    const fn set_base(glyph: u32, bin: u8) -> usize {
+        ((((glyph as usize) << 2) ^ ((bin >> 2) as usize) ^ (((bin & 3) as usize) * 131))
+            & STRIKE_L1_SET_MASK)
+            * STRIKE_L1_WAYS
     }
 
     /// Looks up `(glyph, bin)` where `bin = (fx_bin << 2) | fy_bin`.
@@ -275,24 +293,82 @@ impl StrikeCache {
     )]
     #[inline(always)]
     pub fn get(&self, glyph: u32, bin: u8) -> Option<Entry> {
-        let slot = self.slots[Self::index(glyph, bin)];
-        if slot.0 == Self::tag(glyph, bin) {
-            Some(slot.1)
-        } else {
-            None
+        if glyph > MAX_STRIKE_GLYPH_ID {
+            return None;
         }
+        let tag = Self::tag(glyph, bin);
+        let base = Self::set_base(glyph, bin);
+        if self.slots[base].tag == tag {
+            let s0 = self.slots[base];
+            return Some(Entry {
+                x: s0.x,
+                y: s0.y,
+                w: u16::from(s0.w),
+                h: u16::from(s0.h),
+                left: i32::from(s0.left),
+                top: i32::from(s0.top),
+            });
+        }
+        if self.slots[base + 1].tag == tag {
+            let s1 = self.slots[base + 1];
+            return Some(Entry {
+                x: s1.x,
+                y: s1.y,
+                w: u16::from(s1.w),
+                h: u16::from(s1.h),
+                left: i32::from(s1.left),
+                top: i32::from(s1.top),
+            });
+        }
+        None
     }
 
     #[inline]
     fn insert(&mut self, glyph: u32, bin: u8, entry: Entry) {
-        self.slots[Self::index(glyph, bin)] = (Self::tag(glyph, bin), entry);
+        if glyph > MAX_STRIKE_GLYPH_ID {
+            return;
+        }
+        let (Ok(w), Ok(h), Ok(left), Ok(top)) = (
+            u8::try_from(entry.w),
+            u8::try_from(entry.h),
+            i8::try_from(entry.left),
+            i8::try_from(entry.top),
+        ) else {
+            return;
+        };
+        let tag = Self::tag(glyph, bin);
+        let slot = StrikeSlotEntry {
+            tag,
+            x: entry.x,
+            y: entry.y,
+            w,
+            h,
+            left,
+            top,
+        };
+        let base = Self::set_base(glyph, bin);
+        if self.slots[base].tag == tag || self.slots[base].tag == 0 {
+            self.slots[base] = slot;
+        } else if self.slots[base + 1].tag == tag || self.slots[base + 1].tag == 0 {
+            self.slots[base + 1] = slot;
+        } else {
+            // Shift way 0 -> way 1 (MRU insertion at way 0) so hot entries stay in way 0.
+            self.slots[base + 1] = self.slots[base];
+            self.slots[base] = slot;
+        }
     }
 
     #[inline]
     fn remove(&mut self, glyph: u32, bin: u8) {
-        let idx = Self::index(glyph, bin);
-        if self.slots[idx].0 == Self::tag(glyph, bin) {
-            self.slots[idx].0 = 0;
+        if glyph > MAX_STRIKE_GLYPH_ID {
+            return;
+        }
+        let tag = Self::tag(glyph, bin);
+        let base = Self::set_base(glyph, bin);
+        if self.slots[base].tag == tag {
+            self.slots[base].tag = 0;
+        } else if self.slots[base + 1].tag == tag {
+            self.slots[base + 1].tag = 0;
         }
     }
 }
@@ -979,10 +1055,10 @@ pub struct Atlas {
     /// Retained so a native executor can transition the resource its
     /// descriptor names, whether or not storage exists.
     #[cfg_attr(
-        not(all(unix, not(target_vendor = "apple"))),
+        not(unix),
         expect(
             dead_code,
-            reason = "only the native Vulkan executor transitions these resources; Metal binds the views"
+            reason = "native Metal and Vulkan executors read the atlas texture directly"
         )
     )]
     placeholder: wgpu::Texture,
@@ -1225,7 +1301,7 @@ impl Atlas {
 
     /// The texture `view` names: the atlas storage once a cell has
     /// committed, the placeholder before that.
-    #[cfg(all(unix, not(target_vendor = "apple")))]
+    #[cfg(unix)]
     pub fn texture(&self) -> &wgpu::Texture {
         self.texture.as_ref().unwrap_or(&self.placeholder)
     }
@@ -1307,7 +1383,7 @@ impl Atlas {
             }
             cache.insert(key.glyph, bin, entry);
             self.strikes.insert(sk, StrikeSlot::Cached(cache));
-            self.strike_bytes += (STRIKE_L1_LEN * size_of::<(u64, Entry)>()) as u64;
+            self.strike_bytes += STRIKE_L1_BYTES;
         }
     }
 
@@ -1400,9 +1476,7 @@ impl Atlas {
         self.strikes.retain(|key, slot| {
             if key.font == font {
                 if matches!(slot, StrikeSlot::Cached(_)) {
-                    self.strike_bytes = self
-                        .strike_bytes
-                        .saturating_sub((STRIKE_L1_LEN * size_of::<(u64, Entry)>()) as u64);
+                    self.strike_bytes = self.strike_bytes.saturating_sub(STRIKE_L1_BYTES);
                 }
                 false
             } else {
@@ -5243,7 +5317,7 @@ mod tests {
             Some(crate::render::gpu_cov::CoverageLimit::new(&device.limits())),
         );
         lowering
-            .prepare(&mut caches, &glyphs, &cherenkov::TextLayouts::default())
+            .prepare(&mut caches, &glyphs, &cherenkov::TextLayouts::default(), 0)
             .expect("prepared");
         let plan = crate::render::planes::Plan {
             planes: Vec::new(),
@@ -5273,7 +5347,7 @@ mod tests {
                 .find_map(|entry| entry.data.as_mut())
                 .expect("the fill realized an emission");
             let inst = &mut content.storage.instances[emission.instances.start];
-            inst.kind = crate::render::instance::KIND_REGION;
+            inst.set_kind(crate::render::instance::KIND_REGION);
             inst.uv = [origin_a.0 as f32 + 0.5, origin_a.1 as f32 + 0.5];
             let first = content.storage.refs.len();
             content
@@ -5301,7 +5375,7 @@ mod tests {
             false,
         );
         surf.layers = caches;
-        let mut pending = vec![surf];
+        let mut pending = vec![Box::new(surf)];
         let results = vec![Ok(crate::render::lower::Lowered::default())];
         let mut touches = Vec::new();
         renderer.replay_pins(&mut pending, &results, &mut touches);

@@ -725,3 +725,104 @@ fn reflected_shape_preserves_antialiasing() -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 }
+
+split_test! {
+/// Steady-state direct native single-pass encoding must match the initial wgpu
+/// pass bit-for-bit across sharp rects, glyphs, rounded rects, and analytic
+/// strokes.
+fn steady_fast_pass_matches_initial_frame_exactly() -> Result<(), Box<dyn std::error::Error>> {
+    use cherenkov::kurbo::{BezPath, RoundedRect};
+    use cherenkov::Stroke;
+
+    let Some(engine) = wait!(engine(GpuConfig::default())) else {
+        return Ok(());
+    };
+    let font = engine.font(font())?;
+    let font_id = font.id();
+
+    for case in 0..3 {
+        let record_case = |surface: &cherenkov::Surface<Gpu>| {
+            surface.record(|recorder| match case {
+                // Sharp rect (<25% area so painter path) + glyph run -> `fs_simple_rect`.
+                0 => {
+                    recorder.fill(
+                        Rect::new(4.0, 4.0, 28.0, 28.0),
+                        WorkingColor::new([0.85, 0.25, 0.15, 1.0]),
+                    );
+                    for run in text_runs(font_id, 16, 12.0) {
+                        recorder.glyphs(run, WorkingColor::WHITE);
+                    }
+                }
+                // Analytic polyline stroke + sharp rect -> `fs_partial_analytic_rect`.
+                1 => {
+                    let mut stroke_path = BezPath::new();
+                    stroke_path.move_to((4.5, 48.5));
+                    stroke_path.line_to((28.5, 16.5));
+                    stroke_path.line_to((59.5, 52.5));
+                    recorder.fill(
+                        Rect::new(6.0, 6.0, 26.0, 26.0),
+                        WorkingColor::new([0.08, 0.12, 0.18, 1.0]),
+                    );
+                    recorder.stroke(
+                        stroke_path,
+                        Stroke::new(2.5),
+                        WorkingColor::new([0.2, 0.9, 0.5, 1.0]),
+                    );
+                }
+                // Rounded rect + glyph run -> `fs_main` (general shape).
+                _ => {
+                    recorder.fill(
+                        RoundedRect::new(4.0, 4.0, 28.0, 28.0, 6.0),
+                        WorkingColor::new([0.2, 0.5, 0.8, 1.0]),
+                    );
+                    for run in text_runs(font_id, 16, 12.0) {
+                        recorder.glyphs(run, WorkingColor::WHITE);
+                    }
+                }
+            })
+        };
+
+        // Warm the glyph atlas on `ref_surf` (Frame 0, normal wgpu path).
+        let ref_surf = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), || {}))?;
+        let ref_content = record_case(&ref_surf);
+        ref_surf.update(|tx| {
+            tx[ref_surf.root()].content(ref_content);
+        });
+        wait!(engine.render(cherenkov::FrameTime::now()))?;
+        let expected = wait!(ref_surf.readback())?;
+
+        // Render Frame 0 with full-surface green fill (normal wgpu -> marks surface Ready),
+        // then Frame 1 with `record_case` (direct native fast pass) and verify bit-exactness.
+        let fast_surf = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), || {}))?;
+        let c0 = fast_surf.record(|recorder| {
+            recorder.fill(
+                Rect::new(0.0, 0.0, 64.0, 64.0),
+                WorkingColor::new([0.0, 0.9, 0.0, 1.0]),
+            );
+        });
+        fast_surf.update(|tx| {
+            tx[fast_surf.root()].content(c0);
+        });
+        wait!(engine.render(cherenkov::FrameTime::now()))?;
+        let c1 = record_case(&fast_surf);
+        fast_surf.update(|tx| {
+            tx[fast_surf.root()].content(c1);
+        });
+        wait!(engine.render(cherenkov::FrameTime::now()))?;
+        let actual = wait!(fast_surf.readback())?;
+        let first_diff = expected
+            .pixels
+            .iter()
+            .zip(&actual.pixels)
+            .enumerate()
+            .find(|(_, (a, b))| a.map(f32::to_bits) != b.map(f32::to_bits));
+        assert!(
+            first_diff.is_none(),
+            "fast pass case {case} differed from initial wgpu frame: first_diff={first_diff:?}, center expected={:?} actual={:?}",
+            expected.pixels[32 * 64 + 32],
+            actual.pixels[32 * 64 + 32],
+        );
+    }
+    Ok(())
+}
+}

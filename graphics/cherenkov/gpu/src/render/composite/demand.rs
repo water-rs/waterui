@@ -111,6 +111,30 @@ impl Demand {
         &self.passes[index]
     }
 
+    /// Fast path for a single full-screen pass whose damage already covers its
+    /// entire region: avoids resetting and propagating empty dependency lists.
+    #[inline]
+    pub fn set_single_full(&mut self, region: [u32; 4]) {
+        if !self.staging.is_empty() {
+            self.staging.clear();
+        }
+        if !self.overwritten.is_empty() {
+            self.overwritten.clear();
+        }
+        let extent = (region[0] + region[2], region[1] + region[3]);
+        self.passes.truncate(1);
+        if let Some(first) = self.passes.first_mut() {
+            if first.extent() != extent {
+                *first = Region::new(extent);
+            }
+            first.mark_full();
+        } else {
+            let mut r = Region::new(extent);
+            r.mark_full();
+            self.passes.push(r);
+        }
+    }
+
     /// Seed the last write of each persistent output, then propagate reads
     /// backward and persistent-target overwrites forward to a fixed point.
     /// The caller supplies the pixels that output must replace.

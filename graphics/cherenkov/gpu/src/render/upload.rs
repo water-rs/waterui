@@ -225,10 +225,414 @@ impl Uploads {
     }
 }
 
+/// Persistently CPU-mapped UMA buffer on Apple Metal (`StorageModeShared`) and
+/// Vulkan (`HOST_VISIBLE | HOST_COHERENT`), eliminating per-frame `map_async`,
+/// `unmap`, `vkMapMemory`/`vkUnmapMemory`, and `wgpu-core` map-state locks.
+/// Falls back to ordinary `wgpu` `MAP_WRITE`/`MAP_READ` buffers on other backends.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+struct SendPtr(std::ptr::NonNull<u8>);
+
+#[cfg(not(target_arch = "wasm32"))]
+// SAFETY: Host-mapped coherent Metal/Vulkan buffers remain valid from any CPU
+// thread for the lifetime of the owning `wgpu::Buffer` / `MTLBuffer`.
+unsafe impl Send for SendPtr {}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+struct VulkanFlush {
+    vk_dev: ash::Device,
+    memory: ash::vk::DeviceMemory,
+    atom_size: u64,
+    alloc_size: u64,
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+impl VulkanFlush {
+    fn range(&self, bytes: u64) -> Option<ash::vk::MappedMemoryRange<'static>> {
+        if bytes == 0 {
+            return None;
+        }
+        let atom = self.atom_size.max(1);
+        let size = bytes
+            .div_ceil(atom)
+            .saturating_mul(atom)
+            .min(self.alloc_size);
+        Some(
+            ash::vk::MappedMemoryRange::default()
+                .memory(self.memory)
+                .offset(0)
+                .size(size),
+        )
+    }
+
+    fn flush(&self, bytes: u64) {
+        if let Some(range) = self.range(bytes) {
+            // SAFETY: `self.memory` stays mapped for the lifetime of the owning
+            // `PersistentBuffer.buffer`, and `range` is aligned to `nonCoherentAtomSize`
+            // and bounded by `alloc_size`.
+            let _ = unsafe { self.vk_dev.flush_mapped_memory_ranges(&[range]) };
+        }
+    }
+
+    fn invalidate(&self, bytes: u64) {
+        if let Some(range) = self.range(bytes) {
+            // SAFETY: `self.memory` stays mapped for the lifetime of the owning
+            // `PersistentBuffer.buffer`, and `range` is aligned to `nonCoherentAtomSize`
+            // and bounded by `alloc_size`.
+            let _ = unsafe { self.vk_dev.invalidate_mapped_memory_ranges(&[range]) };
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct PersistentBuffer {
+    buffer: wgpu::Buffer,
+    #[cfg(target_vendor = "apple")]
+    mtl: Option<objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer>>>,
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    raw_vk: Option<ash::vk::Buffer>,
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    vk_flush: Option<VulkanFlush>,
+    ptr: Option<SendPtr>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PersistentBuffer {
+    /// Creates a persistently mapped buffer when the Metal or Vulkan HAL is
+    /// active, falling back to `fallback_usage` with `mapped_at_creation`.
+    /// `write_combined` selects write-combined / device-local CPU-to-GPU
+    /// memory for upload buffers and CPU-cached memory for GPU-to-CPU readback.
+    pub fn new(
+        device: &wgpu::Device,
+        label: &'static str,
+        size: u64,
+        hal_usage: wgpu::BufferUsages,
+        fallback_usage: wgpu::BufferUsages,
+        mapped_at_creation: bool,
+        write_combined: bool,
+    ) -> Self {
+        #[cfg(target_vendor = "apple")]
+        if let Some(created) = Self::try_metal(device, label, size, hal_usage, write_combined) {
+            return created;
+        }
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        if let Some(created) = Self::try_vulkan(device, label, size, hal_usage, write_combined) {
+            return created;
+        }
+        Self {
+            buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: fallback_usage,
+                mapped_at_creation,
+            }),
+            #[cfg(target_vendor = "apple")]
+            mtl: None,
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            raw_vk: None,
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            vk_flush: None,
+            ptr: None,
+        }
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn try_metal(
+        device: &wgpu::Device,
+        label: &'static str,
+        size: u64,
+        usage: wgpu::BufferUsages,
+        write_combined: bool,
+    ) -> Option<Self> {
+        use objc2_metal::{MTLBuffer as _, MTLDevice as _, MTLResourceOptions};
+        let len = usize::try_from(size).ok()?;
+        let mut options = MTLResourceOptions::StorageModeShared;
+        if write_combined {
+            options |= MTLResourceOptions::CPUCacheModeWriteCombined;
+        }
+        // SAFETY: `device` is a live wgpu device; `as_hal` returns `None` if not Metal.
+        let mtl = unsafe {
+            let hal = device.as_hal::<wgpu::hal::metal::Api>()?;
+            hal.raw_device().newBufferWithLength_options(len, options)?
+        };
+        let ptr = std::ptr::NonNull::new(mtl.contents().as_ptr().cast::<u8>())?;
+        // SAFETY: `mtl` was created on this Metal device, has `size > 0`, and
+        // Metal zero-initializes `newBufferWithLength_options` allocations.
+        let buffer = unsafe {
+            let hal_buf = wgpu::hal::metal::Device::buffer_from_raw(mtl.clone(), size);
+            device.create_buffer_from_hal::<wgpu::hal::metal::Api>(
+                hal_buf,
+                &wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size,
+                    usage,
+                    mapped_at_creation: false,
+                },
+            )
+        };
+        Some(Self {
+            buffer,
+            mtl: Some(mtl),
+            ptr: Some(SendPtr(ptr)),
+        })
+    }
+
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Vulkan persistent-buffer creation, memory selection, bind, map, and HAL wrap in one scope"
+    )]
+    fn try_vulkan(
+        device: &wgpu::Device,
+        label: &'static str,
+        size: u64,
+        usage: wgpu::BufferUsages,
+        write_combined: bool,
+    ) -> Option<Self> {
+        use ash::vk;
+        let mut vk_usage = vk::BufferUsageFlags::empty();
+        if usage.contains(wgpu::BufferUsages::STORAGE) {
+            vk_usage |= vk::BufferUsageFlags::STORAGE_BUFFER;
+        }
+        if usage.contains(wgpu::BufferUsages::UNIFORM) {
+            vk_usage |= vk::BufferUsageFlags::UNIFORM_BUFFER;
+        }
+        if usage.contains(wgpu::BufferUsages::QUERY_RESOLVE)
+            || usage.contains(wgpu::BufferUsages::COPY_DST)
+        {
+            vk_usage |= vk::BufferUsageFlags::TRANSFER_DST;
+        }
+        if usage.contains(wgpu::BufferUsages::COPY_SRC) {
+            vk_usage |= vk::BufferUsageFlags::TRANSFER_SRC;
+        }
+        // SAFETY: `device` is a live wgpu device; `as_hal` returns `None` if not Vulkan.
+        let (vk_buf, ptr, hal_buf, vk_flush) = unsafe {
+            let hal = device.as_hal::<wgpu::hal::vulkan::Api>()?;
+            let vk_dev = hal.raw_device().clone();
+            let raw_inst = hal.shared_instance().raw_instance();
+            let phys = hal.raw_physical_device();
+            let mem_props = raw_inst.get_physical_device_memory_properties(phys);
+            let atom_size = raw_inst
+                .get_physical_device_properties(phys)
+                .limits
+                .non_coherent_atom_size
+                .max(1);
+            let info = vk::BufferCreateInfo::default()
+                .size(size)
+                .usage(vk_usage)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            let vk_buf = vk_dev.create_buffer(&info, None).ok()?;
+            let reqs = vk_dev.get_buffer_memory_requirements(vk_buf);
+            let coherent =
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let cached_coherent = coherent
+                | vk::MemoryPropertyFlags::DEVICE_LOCAL
+                | vk::MemoryPropertyFlags::HOST_CACHED;
+            let cached_device = vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::DEVICE_LOCAL
+                | vk::MemoryPropertyFlags::HOST_CACHED;
+            let coherent_device = coherent | vk::MemoryPropertyFlags::DEVICE_LOCAL;
+            let find_type = |flags: vk::MemoryPropertyFlags| -> Option<u32> {
+                (0..mem_props.memory_type_count).find(|&i| {
+                    (reqs.memory_type_bits & (1 << i)) != 0
+                        && mem_props.memory_types[i as usize]
+                            .property_flags
+                            .contains(flags)
+                })
+            };
+            let Some(memory_type_index) = (if write_combined {
+                // Upload buffers prefer HOST_COHERENT device-local memory so
+                // every frame avoids `vkFlushMappedMemoryRanges` driver/cache
+                // flushes; lowering stages into L1-cached Vec and bulk-copies.
+                find_type(cached_coherent)
+                    .or_else(|| find_type(coherent_device))
+                    .or_else(|| find_type(cached_device))
+                    .or_else(|| find_type(coherent))
+            } else {
+                find_type(cached_coherent)
+                    .or_else(|| find_type(cached_device))
+                    .or_else(|| find_type(coherent_device))
+                    .or_else(|| find_type(coherent))
+            }) else {
+                vk_dev.destroy_buffer(vk_buf, None);
+                return None;
+            };
+            let chosen_flags = mem_props.memory_types[memory_type_index as usize].property_flags;
+            let is_host_cached = chosen_flags.contains(vk::MemoryPropertyFlags::HOST_CACHED);
+            let needs_flush = !chosen_flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT);
+            let alloc_info = vk::MemoryAllocateInfo::default()
+                .allocation_size(reqs.size)
+                .memory_type_index(memory_type_index);
+            let Ok(memory) = vk_dev.allocate_memory(&alloc_info, None) else {
+                vk_dev.destroy_buffer(vk_buf, None);
+                return None;
+            };
+            if vk_dev.bind_buffer_memory(vk_buf, memory, 0).is_err() {
+                vk_dev.free_memory(memory, None);
+                vk_dev.destroy_buffer(vk_buf, None);
+                return None;
+            }
+            let Ok(raw_ptr) = vk_dev.map_memory(memory, 0, size, vk::MemoryMapFlags::empty())
+            else {
+                vk_dev.free_memory(memory, None);
+                vk_dev.destroy_buffer(vk_buf, None);
+                return None;
+            };
+            let Some(ptr) = std::ptr::NonNull::new(raw_ptr.cast::<u8>()) else {
+                vk_dev.unmap_memory(memory);
+                vk_dev.free_memory(memory, None);
+                vk_dev.destroy_buffer(vk_buf, None);
+                return None;
+            };
+            tracing::debug!(
+                label,
+                size,
+                memory_type_index,
+                ?chosen_flags,
+                is_host_cached,
+                needs_flush,
+                "vulkan persistent buffer allocated"
+            );
+            let vk_flush = needs_flush.then(|| VulkanFlush {
+                vk_dev: vk_dev.clone(),
+                memory,
+                atom_size,
+                alloc_size: reqs.size,
+            });
+            let drop_cb: wgpu::hal::DropCallback = Box::new(move || {
+                vk_dev.unmap_memory(memory);
+                vk_dev.destroy_buffer(vk_buf, None);
+                vk_dev.free_memory(memory, None);
+            });
+            let hal_buf = wgpu::hal::vulkan::Buffer::from_raw_externally_owned(vk_buf, drop_cb);
+            (vk_buf, ptr, hal_buf, vk_flush)
+        };
+        let _ = vk_buf;
+        // SAFETY: `hal_buf` was created on this Vulkan device with matching `size` and `usage`.
+        let buffer = unsafe {
+            device.create_buffer_from_hal::<wgpu::hal::vulkan::Api>(
+                hal_buf,
+                &wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size,
+                    usage,
+                    mapped_at_creation: false,
+                },
+            )
+        };
+        Some(Self {
+            buffer,
+            raw_vk: Some(vk_buf),
+            vk_flush,
+            ptr: Some(SendPtr(ptr)),
+        })
+    }
+
+    pub const fn is_persistent(&self) -> bool {
+        self.ptr.is_some()
+    }
+
+    pub const fn buffer(&self) -> &wgpu::Buffer {
+        &self.buffer
+    }
+
+    pub fn size(&self) -> u64 {
+        self.buffer.size()
+    }
+
+    /// Whether direct contiguous `Instance` lowering emission into this buffer is
+    /// faster than staging into a CPU `Vec` and bulk-copying.
+    /// True on Apple Silicon UMA (`WriteCombined`) and on Vulkan `HOST_COHERENT`
+    /// / `HOST_CACHED` device-local memory: every lowering write emits a whole
+    /// contiguous `Instance` sequentially, matching write-combining burst stores
+    /// while avoiding both `vkFlushMappedMemoryRanges` and a duplicate `memcpy`.
+    #[inline]
+    pub const fn supports_direct_emit(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.ptr.is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    #[cfg_attr(
+        not(all(unix, not(target_vendor = "apple"))),
+        expect(
+            clippy::unused_self,
+            clippy::missing_const_for_fn,
+            reason = "non-Apple Unix Vulkan flushes non-coherent HOST_CACHED ranges"
+        )
+    )]
+    pub fn flush(&self, bytes: u64) {
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        if let Some(vk) = &self.vk_flush {
+            vk.flush(bytes);
+        }
+        #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+        let _ = bytes;
+    }
+
+    #[inline]
+    #[cfg_attr(
+        not(all(unix, not(target_vendor = "apple"))),
+        expect(
+            clippy::unused_self,
+            clippy::missing_const_for_fn,
+            reason = "non-Apple Unix Vulkan invalidates non-coherent HOST_CACHED ranges"
+        )
+    )]
+    pub fn invalidate(&self, bytes: u64) {
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        if let Some(vk) = &self.vk_flush {
+            vk.invalidate(bytes);
+        }
+        #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+        let _ = bytes;
+    }
+
+    /// Returns the raw persistently mapped pointer and byte capacity, if
+    /// persistent.
+    #[inline]
+    pub fn raw_ptr_and_size(&self) -> Option<(std::ptr::NonNull<u8>, u64)> {
+        Some((self.ptr?.0, self.buffer.size()))
+    }
+
+    /// Returns the persistently mapped host slice `..len`. Caller must ensure
+    /// no GPU submission is currently accessing this buffer.
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "&mut self enforces exclusive CPU aliasing for the returned &mut [u8]"
+    )]
+    pub fn as_mut_slice(&mut self, len: usize) -> Option<&mut [u8]> {
+        let ptr = self.ptr?.0;
+        debug_assert!(u64::try_from(len).is_ok_and(|n| n <= self.buffer.size()));
+        // SAFETY: `self.buffer` keeps the backing Metal/Vulkan allocation mapped,
+        // and `&mut self` guarantees exclusive CPU access when the slot is idle.
+        Some(unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), len) })
+    }
+
+    /// Returns the persistently mapped host read slice `..len`. Caller must
+    /// ensure the GPU submission writing this buffer has completed.
+    pub fn as_slice(&self, len: usize) -> Option<&[u8]> {
+        let ptr = self.ptr?.0;
+        debug_assert!(u64::try_from(len).is_ok_and(|n| n <= self.buffer.size()));
+        self.invalidate(len as u64);
+        // SAFETY: `self.buffer` keeps the backing allocation mapped for `&self`.
+        Some(unsafe { std::slice::from_raw_parts(ptr.as_ptr(), len) })
+    }
+}
+
 /// Direct UMA primary-buffer ring (`MAPPABLE_PRIMARY_BUFFERS` on
 /// `IntegratedGpu`): writes `instances`, `stops`, and `globals` straight into
-/// mapped `STORAGE | MAP_WRITE` / `UNIFORM | MAP_WRITE` buffers, eliminating
-/// per-frame staging copies, blit encoders, and transfer barriers.
+/// mapped primary buffers, eliminating per-frame staging copies, blit encoders,
+/// and transfer barriers.
+#[cfg(target_vendor = "apple")]
+pub(super) type RawMtlBuf = objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer>;
+
 #[cfg(not(target_arch = "wasm32"))]
 const BIT_INSTANCES: u8 = 1 << 0;
 #[cfg(not(target_arch = "wasm32"))]
@@ -236,53 +640,79 @@ const BIT_STOPS: u8 = 1 << 1;
 #[cfg(not(target_arch = "wasm32"))]
 const BIT_GLOBALS: u8 = 1 << 2;
 #[cfg(not(target_arch = "wasm32"))]
-const ALL_MAPPED: u8 = BIT_INSTANCES | BIT_STOPS | BIT_GLOBALS;
-#[cfg(not(target_arch = "wasm32"))]
 const MAP_FAILED: u8 = 1 << 7;
 
 #[cfg(not(target_arch = "wasm32"))]
 struct DirectSlot {
-    instances: wgpu::Buffer,
-    stops: wgpu::Buffer,
-    globals: wgpu::Buffer,
+    instances: PersistentBuffer,
+    stops: PersistentBuffer,
+    globals: PersistentBuffer,
+    globals_shadow: Vec<u8>,
     bind0: Option<wgpu::BindGroup>,
     bound_atlas: u64,
     bound_arena_gen: u64,
+    /// Bitmask of buffers currently mapped (`BIT_*`), or `MAP_FAILED`
+    /// (for persistent slots: `BIT_INSTANCES` acts as the GPU-idle ready bit).
     mapped: Arc<AtomicU8>,
-    written: bool,
+    /// Bitmask of buffers with an in-flight `map_async` (or GPU read for
+    /// persistent slots) whose completion is required before slot reuse.
+    pending_map: u8,
+    /// Bitmask of buffers written since `acquire` and awaiting `submitted`.
+    written_mask: u8,
+    /// Bitmask of buffers that must be re-mapped on `submitted` (non-persistent only).
+    remap_mask: u8,
     submission: Option<wgpu::SubmissionIndex>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl DirectSlot {
-    fn make_storage(device: &wgpu::Device, label: &'static str, size: u64) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
+    fn make_storage(
+        device: &wgpu::Device,
+        label: &'static str,
+        size: u64,
+        mapped_at_creation: bool,
+    ) -> PersistentBuffer {
+        PersistentBuffer::new(
+            device,
+            label,
             size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::MAP_WRITE,
-            mapped_at_creation: true,
-        })
+            wgpu::BufferUsages::STORAGE,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::MAP_WRITE,
+            mapped_at_creation,
+            true,
+        )
     }
 
-    fn make_uniform(device: &wgpu::Device, label: &'static str, size: u64) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
+    fn make_uniform(
+        device: &wgpu::Device,
+        label: &'static str,
+        size: u64,
+        mapped_at_creation: bool,
+    ) -> PersistentBuffer {
+        PersistentBuffer::new(
+            device,
+            label,
             size,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::MAP_WRITE,
-            mapped_at_creation: true,
-        })
+            wgpu::BufferUsages::UNIFORM,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::MAP_WRITE,
+            mapped_at_creation,
+            true,
+        )
     }
 
     fn new(device: &wgpu::Device, inst_size: u64, stop_size: u64, glob_size: u64) -> Self {
         Self {
-            instances: Self::make_storage(device, "instances (direct)", inst_size),
-            stops: Self::make_storage(device, "stops (direct)", stop_size),
-            globals: Self::make_uniform(device, "globals (direct)", glob_size),
+            instances: Self::make_storage(device, "instances (direct)", inst_size, true),
+            stops: Self::make_storage(device, "stops (direct)", stop_size, false),
+            globals: Self::make_uniform(device, "globals (direct)", glob_size, true),
+            globals_shadow: Vec::new(),
             bind0: None,
             bound_atlas: u64::MAX,
             bound_arena_gen: u64::MAX,
-            mapped: Arc::new(AtomicU8::new(ALL_MAPPED)),
-            written: false,
+            mapped: Arc::new(AtomicU8::new(BIT_INSTANCES | BIT_GLOBALS)),
+            pending_map: 0,
+            written_mask: 0,
+            remap_mask: 0,
             submission: None,
         }
     }
@@ -293,6 +723,7 @@ impl DirectSlot {
 pub(super) struct DirectUploads {
     slots: [DirectSlot; SLOTS],
     current: usize,
+    globals_scratch: Vec<u8>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -300,26 +731,50 @@ fn grow_direct_buffer(
     device: &wgpu::Device,
     label: &'static str,
     direct_label: &'static str,
-    buffer: &mut wgpu::Buffer,
+    buffer: &mut PersistentBuffer,
     needed: u64,
-    make: impl FnOnce(&wgpu::Device, &'static str, u64) -> wgpu::Buffer,
+    currently_mapped: bool,
+    make: impl FnOnce(&wgpu::Device, &'static str, u64, bool) -> PersistentBuffer,
 ) -> bool {
     let old = buffer.size();
-    if needed <= old {
+    if needed <= old && (buffer.is_persistent() || currently_mapped) {
         return false;
     }
-    let next = needed.next_power_of_two();
-    *buffer = make(device, direct_label, next);
-    super::diag::grow(
-        device,
-        label,
-        super::diag::Class::Buffer,
-        old,
-        next,
-        0,
-        false,
-    );
+    let next = needed.max(old).next_power_of_two();
+    *buffer = make(device, direct_label, next, true);
+    if next > old {
+        super::diag::grow(
+            device,
+            label,
+            super::diag::Class::Buffer,
+            old,
+            next,
+            0,
+            false,
+        );
+    }
     true
+}
+
+/// Writable destination for [`DirectUploads::write`]: a persistently mapped
+/// UMA slice on Metal/Vulkan, or a `wgpu::BufferViewMut` on other backends.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) enum DirectTarget<'a> {
+    Persistent(&'a mut [u8]),
+    Mapped(wgpu::BufferViewMut),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl DirectTarget<'_> {
+    #[inline]
+    pub fn copy_at(&mut self, offset: usize, data: &[u8]) {
+        match self {
+            Self::Persistent(dst) => dst[offset..offset + data.len()].copy_from_slice(data),
+            Self::Mapped(view) => view
+                .slice(offset..offset + data.len())
+                .copy_from_slice(data),
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -330,12 +785,17 @@ impl DirectUploads {
                 DirectSlot::new(device, inst_size, stop_size, glob_size)
             }),
             current: 0,
+            globals_scratch: Vec::new(),
         }
     }
 
     pub fn initial_buffers(&self) -> (wgpu::Buffer, wgpu::Buffer, wgpu::Buffer) {
         let s = &self.slots[0];
-        (s.instances.clone(), s.stops.clone(), s.globals.clone())
+        (
+            s.instances.buffer().clone(),
+            s.stops.buffer().clone(),
+            s.globals.buffer().clone(),
+        )
     }
 
     pub fn gpu_bytes(&self) -> u64 {
@@ -346,33 +806,39 @@ impl DirectUploads {
     }
 
     pub const fn has_written(&self) -> bool {
-        self.slots[self.current].written
+        self.slots[self.current].written_mask != 0
     }
 
     pub fn acquire(&mut self, device: &wgpu::Device) -> Result<Acquire, RenderError> {
         let slot = &mut self.slots[self.current];
-        if slot.written {
-            // A previous frame wrote/unmapped without submitting: replace slot buffers
-            // at current capacities so `ensure_capacities` handles any growth uniformly.
-            *slot = DirectSlot::new(
-                device,
-                slot.instances.size(),
-                slot.stops.size(),
-                slot.globals.size(),
-            );
+        if slot.written_mask != 0 {
+            if slot.instances.is_persistent() {
+                slot.written_mask = 0;
+            } else {
+                *slot = DirectSlot::new(
+                    device,
+                    slot.instances.size(),
+                    slot.stops.size(),
+                    slot.globals.size(),
+                );
+            }
+            return Ok(Acquire::Ready);
+        }
+        let need = slot.pending_map;
+        if need == 0 {
             return Ok(Acquire::Ready);
         }
         let m = slot.mapped.load(Ordering::Acquire);
         if (m & MAP_FAILED) != 0 {
             return Err(RenderError::Render("direct upload: the map failed".into()));
         }
-        if (m & ALL_MAPPED) != ALL_MAPPED {
+        if (m & need) != need {
             let _ = device.poll(wgpu::PollType::Poll);
             let m = slot.mapped.load(Ordering::Acquire);
             if (m & MAP_FAILED) != 0 {
                 return Err(RenderError::Render("direct upload: the map failed".into()));
             }
-            if (m & ALL_MAPPED) != ALL_MAPPED {
+            if (m & need) != need {
                 let submission = slot
                     .submission
                     .clone()
@@ -380,98 +846,207 @@ impl DirectUploads {
                 return Ok(Acquire::Wait(submission));
             }
         }
+        slot.pending_map = 0;
         Ok(Acquire::Ready)
     }
 
-    pub fn check_mapped(&self) -> Result<(), RenderError> {
-        let m = self.slots[self.current].mapped.load(Ordering::Acquire);
+    pub fn check_mapped(&mut self) -> Result<(), RenderError> {
+        let slot = &mut self.slots[self.current];
+        let need = slot.pending_map;
+        let m = slot.mapped.load(Ordering::Acquire);
         if (m & MAP_FAILED) != 0 {
             return Err(RenderError::Render("direct upload: the map failed".into()));
         }
-        if (m & ALL_MAPPED) != ALL_MAPPED {
+        if (m & need) != need {
             return Err(RenderError::Render(
                 "direct upload: the map callback did not run after the wait".into(),
             ));
         }
+        slot.pending_map = 0;
         Ok(())
     }
 
-    pub fn ensure_capacities(
-        &mut self,
-        device: &wgpu::Device,
-        inst_needed: u64,
-        stop_needed: u64,
-        glob_needed: u64,
-    ) {
-        let slot = &mut self.slots[self.current];
-        let grew_inst = grow_direct_buffer(
-            device,
-            "instances",
-            "instances (direct)",
-            &mut slot.instances,
-            inst_needed,
-            DirectSlot::make_storage,
-        );
-        let grew_stop = grow_direct_buffer(
-            device,
-            "stops",
-            "stops (direct)",
-            &mut slot.stops,
-            stop_needed,
-            DirectSlot::make_storage,
-        );
-        let grew_glob = grow_direct_buffer(
-            device,
-            "globals",
-            "globals (direct)",
-            &mut slot.globals,
-            glob_needed,
-            DirectSlot::make_uniform,
-        );
-        if grew_inst || grew_stop || grew_glob {
-            slot.bind0 = None;
+    /// Returns the active slot's persistently mapped instance buffer pointer
+    /// and byte capacity once [`Self::acquire`] has completed, if direct
+    /// emission into this buffer is fast on the current backend.
+    pub fn active_instances_raw(&self) -> Option<(std::ptr::NonNull<u8>, u64)> {
+        let slot = &self.slots[self.current];
+        if slot.pending_map != 0 || slot.written_mask != 0 || !slot.instances.supports_direct_emit()
+        {
+            return None;
         }
+        slot.instances.raw_ptr_and_size()
     }
 
+    pub fn globals_scratch(&mut self) -> &mut Vec<u8> {
+        self.globals_scratch.clear();
+        &mut self.globals_scratch
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "grows and writes only the dirty direct primary buffers in one slot transition"
+    )]
     pub fn write(
         &mut self,
+        device: &wgpu::Device,
         inst_size: u64,
+        instances_prewritten: bool,
         stop_size: u64,
-        glob_size: u64,
-        fill_inst: impl FnOnce(&mut wgpu::BufferViewMut),
-        fill_stop: impl FnOnce(&mut wgpu::BufferViewMut),
-        fill_glob: impl FnOnce(&mut wgpu::BufferViewMut),
-    ) {
+        fill_inst: impl FnOnce(&mut DirectTarget<'_>),
+        fill_stop: impl FnOnce(&mut DirectTarget<'_>),
+    ) -> u64 {
         let slot = &mut self.slots[self.current];
-        if inst_size > 0 {
-            let mut view = slot
-                .instances
-                .slice(..inst_size)
-                .get_mapped_range_mut()
-                .expect("direct instances buffer mapped");
-            fill_inst(&mut view);
+        let mut mapped = slot.mapped.load(Ordering::Acquire);
+        let need_inst = inst_size > 0;
+        let need_stop = stop_size > 0;
+        let glob_bytes = self.globals_scratch.as_slice();
+        let need_glob = !glob_bytes.is_empty() && slot.globals_shadow.as_slice() != glob_bytes;
+        let mut uploaded = 0u64;
+        let mut rebind = false;
+
+        if need_inst {
+            if instances_prewritten {
+                debug_assert!(slot.instances.is_persistent());
+                debug_assert!(inst_size <= slot.instances.size());
+                slot.instances.flush(inst_size);
+            } else {
+                if grow_direct_buffer(
+                    device,
+                    "instances",
+                    "instances (direct)",
+                    &mut slot.instances,
+                    inst_size,
+                    (mapped & BIT_INSTANCES) != 0,
+                    DirectSlot::make_storage,
+                ) {
+                    rebind = true;
+                }
+                let len = usize::try_from(inst_size).expect("instance upload size fits usize");
+                if let Some(dst) = slot.instances.as_mut_slice(len) {
+                    let mut target = DirectTarget::Persistent(dst);
+                    fill_inst(&mut target);
+                    slot.instances.flush(inst_size);
+                } else {
+                    let view = slot
+                        .instances
+                        .buffer()
+                        .slice(..inst_size)
+                        .get_mapped_range_mut()
+                        .expect("direct instances buffer mapped");
+                    let mut target = DirectTarget::Mapped(view);
+                    fill_inst(&mut target);
+                    drop(target);
+                    slot.instances.buffer().unmap();
+                }
+            }
+            mapped &= !BIT_INSTANCES;
+            uploaded += inst_size;
+        } else if !slot.instances.is_persistent() && (mapped & BIT_INSTANCES) != 0 {
+            slot.instances.buffer().unmap();
+            mapped &= !BIT_INSTANCES;
         }
-        slot.instances.unmap();
-        if stop_size > 0 {
-            let mut view = slot
-                .stops
-                .slice(..stop_size)
-                .get_mapped_range_mut()
-                .expect("direct stops buffer mapped");
-            fill_stop(&mut view);
+
+        if need_stop {
+            if grow_direct_buffer(
+                device,
+                "stops",
+                "stops (direct)",
+                &mut slot.stops,
+                stop_size,
+                (mapped & BIT_STOPS) != 0,
+                DirectSlot::make_storage,
+            ) {
+                rebind = true;
+            }
+            let len = usize::try_from(stop_size).expect("stop upload size fits usize");
+            if let Some(dst) = slot.stops.as_mut_slice(len) {
+                let mut target = DirectTarget::Persistent(dst);
+                fill_stop(&mut target);
+                slot.stops.flush(stop_size);
+            } else {
+                let view = slot
+                    .stops
+                    .buffer()
+                    .slice(..stop_size)
+                    .get_mapped_range_mut()
+                    .expect("direct stops buffer mapped");
+                let mut target = DirectTarget::Mapped(view);
+                fill_stop(&mut target);
+                drop(target);
+                slot.stops.buffer().unmap();
+            }
+            mapped &= !BIT_STOPS;
+            uploaded += stop_size;
+        } else if !slot.stops.is_persistent() && (mapped & BIT_STOPS) != 0 {
+            slot.stops.buffer().unmap();
+            mapped &= !BIT_STOPS;
         }
-        slot.stops.unmap();
-        if glob_size > 0 {
-            let mut view = slot
-                .globals
-                .slice(..glob_size)
-                .get_mapped_range_mut()
-                .expect("direct globals buffer mapped");
-            fill_glob(&mut view);
+
+        let glob_was_populated = !slot.globals_shadow.is_empty();
+        if need_glob {
+            let glob_size = glob_bytes.len() as u64;
+            if grow_direct_buffer(
+                device,
+                "globals",
+                "globals (direct)",
+                &mut slot.globals,
+                glob_size,
+                (mapped & BIT_GLOBALS) != 0,
+                DirectSlot::make_uniform,
+            ) {
+                rebind = true;
+            }
+            if let Some(dst) = slot.globals.as_mut_slice(glob_bytes.len()) {
+                dst.copy_from_slice(glob_bytes);
+                slot.globals.flush(glob_size);
+            } else {
+                let mut view = slot
+                    .globals
+                    .buffer()
+                    .slice(..glob_size)
+                    .get_mapped_range_mut()
+                    .expect("direct globals buffer mapped");
+                view.slice(..).copy_from_slice(glob_bytes);
+                drop(view);
+                slot.globals.buffer().unmap();
+            }
+            mapped &= !BIT_GLOBALS;
+            slot.globals_shadow.clear();
+            slot.globals_shadow.extend_from_slice(glob_bytes);
+            uploaded += glob_size;
+        } else if !slot.globals.is_persistent() && (mapped & BIT_GLOBALS) != 0 {
+            slot.globals.buffer().unmap();
+            mapped &= !BIT_GLOBALS;
         }
-        slot.globals.unmap();
-        slot.mapped.store(0, Ordering::Release);
-        slot.written = true;
+
+        if rebind {
+            slot.bind0 = None;
+        }
+        slot.mapped.store(mapped, Ordering::Release);
+        let mut wrote = 0u8;
+        let mut remap = 0u8;
+        if need_inst {
+            wrote |= BIT_INSTANCES;
+            if !slot.instances.is_persistent() {
+                remap |= BIT_INSTANCES;
+            }
+        }
+        if need_stop {
+            wrote |= BIT_STOPS;
+            if !slot.stops.is_persistent() {
+                remap |= BIT_STOPS;
+            }
+        }
+        if need_glob {
+            wrote |= BIT_GLOBALS;
+            if !slot.globals.is_persistent() && glob_was_populated {
+                remap |= BIT_GLOBALS;
+            }
+        }
+        slot.written_mask = wrote | BIT_INSTANCES;
+        slot.remap_mask = remap;
+        uploaded
     }
 
     pub fn active_bindings(
@@ -485,44 +1060,192 @@ impl DirectUploads {
             || slot.bound_atlas != atlas_gen
             || slot.bound_arena_gen != arena_gen
         {
-            slot.bind0 = Some(build(&slot.instances, &slot.stops, &slot.globals));
+            slot.bind0 = Some(build(
+                slot.instances.buffer(),
+                slot.stops.buffer(),
+                slot.globals.buffer(),
+            ));
             slot.bound_atlas = atlas_gen;
             slot.bound_arena_gen = arena_gen;
         }
         (
-            slot.instances.clone(),
-            slot.stops.clone(),
-            slot.globals.clone(),
+            slot.instances.buffer().clone(),
+            slot.stops.buffer().clone(),
+            slot.globals.buffer().clone(),
             slot.bind0.as_ref().expect("filled above").clone(),
         )
+    }
+
+    #[cfg(target_vendor = "apple")]
+    pub fn active_raw_mtl(&self) -> Option<(&RawMtlBuf, &RawMtlBuf, &RawMtlBuf)> {
+        let slot = &self.slots[self.current];
+        Some((
+            slot.globals.mtl.as_deref()?,
+            slot.instances.mtl.as_deref()?,
+            slot.stops.mtl.as_deref()?,
+        ))
+    }
+
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    pub const fn active_raw_vk(
+        &self,
+    ) -> Option<(ash::vk::Buffer, ash::vk::Buffer, ash::vk::Buffer)> {
+        let slot = &self.slots[self.current];
+        match (
+            slot.globals.raw_vk,
+            slot.instances.raw_vk,
+            slot.stops.raw_vk,
+        ) {
+            (Some(g), Some(i), Some(s)) => Some((g, i, s)),
+            _ => None,
+        }
     }
 
     pub fn invalidate_active_bind0(&mut self) {
         self.slots[self.current].bind0 = None;
     }
 
-    pub fn submitted(&mut self, submission: wgpu::SubmissionIndex) {
+    /// Marks the active slot submitted and registers completion tracking.
+    /// For persistently mapped slots, registers one `queue.on_submitted_work_done`
+    /// callback (zero `map_async`); otherwise re-maps the written buffers.
+    pub fn submitted(
+        &mut self,
+        queue: &wgpu::Queue,
+        submission: wgpu::SubmissionIndex,
+        mut on_complete: Option<impl FnOnce() + Send + 'static>,
+    ) -> bool {
         let slot = &mut self.slots[self.current];
-        if !slot.written {
-            return;
+        if slot.written_mask == 0 {
+            return false;
         }
-        slot.written = false;
+        let persistent = slot.instances.is_persistent()
+            && slot.stops.is_persistent()
+            && slot.globals.is_persistent();
+        let remap = slot.remap_mask;
+        slot.written_mask = 0;
+        slot.remap_mask = 0;
         slot.submission = Some(submission);
-        slot.mapped.store(0, Ordering::Release);
-        for (buf, bit) in [
-            (&slot.instances, BIT_INSTANCES),
-            (&slot.stops, BIT_STOPS),
-            (&slot.globals, BIT_GLOBALS),
-        ] {
+        if persistent {
+            slot.pending_map = BIT_INSTANCES;
+            slot.mapped.store(0, Ordering::Release);
             let mapped = Arc::clone(&slot.mapped);
+            let hook = on_complete.take();
+            queue.on_submitted_work_done(move || {
+                mapped.store(BIT_INSTANCES, Ordering::Release);
+                if let Some(done) = hook {
+                    done();
+                }
+            });
+            self.current = (self.current + 1) % SLOTS;
+            return true;
+        }
+        slot.pending_map = remap;
+        let mut tracked = false;
+        for (buf, bit) in [
+            (slot.instances.buffer(), BIT_INSTANCES),
+            (slot.stops.buffer(), BIT_STOPS),
+            (slot.globals.buffer(), BIT_GLOBALS),
+        ] {
+            if (remap & bit) == 0 {
+                continue;
+            }
+            let mapped = Arc::clone(&slot.mapped);
+            let hook = if tracked { None } else { on_complete.take() };
+            tracked = tracked || hook.is_some();
             buf.slice(..)
                 .map_async(wgpu::MapMode::Write, move |result| {
                     mapped.fetch_or(
                         if result.is_ok() { bit } else { MAP_FAILED },
                         Ordering::Release,
                     );
+                    if let Some(done) = hook {
+                        done();
+                    }
                 });
         }
         self.current = (self.current + 1) % SLOTS;
+        tracked
+    }
+}
+
+/// Timestamp readback buffer: persistently CPU-mapped on Metal/Vulkan UMA
+/// (zero `map_async`/`unmap`), falling back to `MAP_READ` on other backends.
+pub(super) struct TimestampBuffer {
+    #[cfg(not(target_arch = "wasm32"))]
+    inner: PersistentBuffer,
+    #[cfg(target_arch = "wasm32")]
+    inner: wgpu::Buffer,
+}
+
+impl TimestampBuffer {
+    pub fn new(device: &wgpu::Device, size: u64, direct_resolve: bool) -> Self {
+        let fallback_usage = if direct_resolve {
+            wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::MAP_READ
+        } else {
+            wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let inner = {
+            let hal_usage = if direct_resolve {
+                wgpu::BufferUsages::QUERY_RESOLVE
+            } else {
+                wgpu::BufferUsages::COPY_DST
+            };
+            PersistentBuffer::new(
+                device,
+                "timestamp staging",
+                size,
+                hal_usage,
+                fallback_usage,
+                false,
+                false,
+            )
+        };
+        #[cfg(target_arch = "wasm32")]
+        let inner = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("timestamp staging"),
+            size,
+            usage: fallback_usage,
+            mapped_at_creation: false,
+        });
+        Self { inner }
+    }
+
+    pub const fn is_persistent(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.inner.is_persistent()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
+    pub const fn buffer(&self) -> &wgpu::Buffer {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.inner.buffer()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            &self.inner
+        }
+    }
+
+    pub fn size(&self) -> u64 {
+        self.buffer().size()
+    }
+
+    pub fn as_slice(&self, len: usize) -> Option<&[u8]> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.inner.as_slice(len)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = len;
+            None
+        }
     }
 }
