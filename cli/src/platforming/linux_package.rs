@@ -352,6 +352,20 @@ impl LinuxPackage {
                 }
             }
         }
+        // rpm removes only the paths a package lists: the package owns the
+        // app's directory tree under `/opt`, never a shared system directory.
+        let app_root = format!("/opt/{}", self.name);
+        let owned: std::collections::BTreeSet<&Path> = self
+            .entries
+            .iter()
+            .flat_map(|entry| Path::new(entry.dest()).ancestors().skip(1))
+            .filter(|directory| directory.starts_with(&app_root))
+            .collect();
+        for directory in owned {
+            builder.with_dir_entry(
+                rpm::FileOptions::dir(directory.to_string_lossy().into_owned()).permissions(0o755),
+            )?;
+        }
         if let Some(scripts) = scripts(&self.units, "[ \"$1\" -eq 0 ]")? {
             builder
                 .post_install_script(scripts.post_install)
@@ -542,6 +556,11 @@ mod tests {
             "{paths:?}"
         );
         assert!(paths.contains(&"/usr/bin/acme".to_owned()), "{paths:?}");
+        assert!(paths.contains(&"/opt/dev.acme.app".to_owned()), "{paths:?}");
+        assert!(
+            !paths.contains(&"/usr/share/applications".to_owned()),
+            "{paths:?}"
+        );
         let post = rpm.metadata.get_post_install_script().expect("%post");
         assert!(
             post.script

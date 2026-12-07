@@ -433,6 +433,7 @@ water package --platform ios           # package the production (release) build;
 water package --platform ios --device <udid>  # provision the package for a specific device
 water package --platform android --arch arm64 # Android needs --arch (comma-separated)
 water package --platform android --arch arm64 --distribution  # store build (AAB / App Store); --unsigned leaves it unsigned
+water package --platform linux --format deb  # or rpm: an installable package; the default `dir` is the staged directory
 water devices                          # list simulators and devices (--platform to narrow)
 water doctor                           # check the toolchain; --fix repairs what it can
 water clean                            # --backend, --recursive, --global-cache
@@ -452,6 +453,32 @@ drives a connected device; `water device tap|swipe|text --diff [--diff-output <p
 
 `water run` does not exit while the app is alive. **A `water run` that "completes" means
 the app crashed** — read the log tail rather than treating it as success.
+
+### Linux packages and background services
+
+`water package --platform linux --format deb` (or `rpm`) writes a package into
+`target/package/`. It installs the app under `/opt/<bundle id>`, links
+`/usr/bin/<binary>` to it, and installs the desktop entry and icons under
+`/usr/share`. The package's `Maintainer`, license and summary come from the app
+crate's `[package] authors` (the first entry), `license` and `description`;
+packaging fails when one is missing.
+
+A crate in the app's dependency graph, the app crate included, declares a
+background service the package installs as a systemd unit:
+
+```toml
+[[package.metadata.waterui.service]]
+name = "tunnel"                       # lowercase letters, digits and `-`
+entry = "acme_tunnel_main"            # an exported `extern "C" fn() -> i32`
+description = "Acme VPN tunnel"
+linux.capabilities = ["CAP_NET_ADMIN"]
+# linux.user = "acme"                 # default: a transient DynamicUser
+```
+
+The service runs as its own executable, `<binary>-<name>`, whose exit status is
+what `entry` returns; the crate exports `entry` with `#[unsafe(no_mangle)]`. Its
+unit, `<bundle id>.<name>.service`, holds exactly the declared capabilities.
+Installing the package enables and starts it, and removing the package stops it.
 
 ## Platforms and backends
 
