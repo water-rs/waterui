@@ -118,7 +118,10 @@ mod tests {
     fn round_trips_and_rejects_malformed_payloads() {
         let provider = PacketTunnelProvider::new("AcmeTunnel", "acme_register_tunnel");
         let payload = provider.encode();
-        assert_eq!(PacketTunnelProvider::decode(payload.as_bytes()), Ok(provider));
+        assert_eq!(
+            PacketTunnelProvider::decode(payload.as_bytes()),
+            Ok(provider)
+        );
         for bad in [
             "v2\nAcmeTunnel\nacme_register_tunnel",
             "v1\nAcmeTunnel",
@@ -126,7 +129,10 @@ mod tests {
             "v1\nAcmeTunnel\n9register",
             "v1\nAcmeTunnel\nacme_register_tunnel\nextra",
         ] {
-            assert!(PacketTunnelProvider::decode(bad.as_bytes()).is_err(), "{bad}");
+            assert!(
+                PacketTunnelProvider::decode(bad.as_bytes()).is_err(),
+                "{bad}"
+            );
         }
     }
 }
