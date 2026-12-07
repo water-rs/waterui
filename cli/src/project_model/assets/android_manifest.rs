@@ -21,13 +21,15 @@
 //! placeholders such as `${applicationId}` against the module that consumes
 //! the manifest, which for the embedded AAR is the host application.
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 
 use askama::Template;
 use eyre::Context;
+
+use crate::project_types::AndroidPermissionName;
 use serde::Deserialize;
 use smol::fs;
 
@@ -37,6 +39,25 @@ use smol::fs;
 pub(super) const MANIFEST_COMPONENTS_BEGIN: &str =
     "<!-- begin waterui android manifest components -->";
 pub(super) const MANIFEST_COMPONENTS_END: &str = "<!-- end waterui android manifest components -->";
+
+/// Markers bracketing the `<uses-permission>` block
+/// [`write_manifest_components`] maintains before `<application>`. The
+/// manifest templates emit the pair empty; the stage fills it with the
+/// permissions `Water.toml` enables and those the dependency graph declares.
+pub(super) const MANIFEST_PERMISSIONS_BEGIN: &str =
+    "<!-- begin waterui android manifest permissions -->";
+pub(super) const MANIFEST_PERMISSIONS_END: &str =
+    "<!-- end waterui android manifest permissions -->";
+
+/// A `<uses-permission>` a crate's components cannot run without, such as
+/// `android.permission.FOREGROUND_SERVICE` for a foreground service.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct UsesPermission {
+    /// The fully qualified permission name, written into `android:name` as
+    /// is.
+    name: String,
+}
 
 /// An `<activity>` — typically a non-exported trampoline a library owns so
 /// a platform API can deliver its result through `onActivityResult`.
@@ -323,6 +344,7 @@ pub(super) struct DeclaredComponents {
     pub(super) services: Vec<Service>,
     pub(super) receivers: Vec<Receiver>,
     pub(super) meta_data: Vec<MetaData>,
+    pub(super) permissions: Vec<UsesPermission>,
 }
 
 /// A merged entry and the crate that declared it first.
@@ -347,6 +369,9 @@ pub struct ManifestComponents {
     services: BTreeMap<String, Declared<Service>>,
     receivers: BTreeMap<String, Declared<Receiver>>,
     meta_data: BTreeMap<String, Declared<MetaData>>,
+    /// Declared permission names, each with the first crate declaring it.
+    /// Two crates needing one permission share the entry.
+    permissions: BTreeMap<String, String>,
     /// Provider authority → (crate, provider class) that claims it.
     authorities: BTreeMap<String, (String, String)>,
 }
@@ -441,6 +466,19 @@ impl ManifestComponents {
                 receiver,
             )?;
         }
+        for permission in declared.permissions {
+            let name = permission.name;
+            eyre::ensure!(
+                !name.is_empty()
+                    && !name.starts_with('.')
+                    && !name.ends_with('.')
+                    && name.contains('.'),
+                "{crate_name} declares Android <uses-permission> `{name}`: expected a fully qualified permission name such as `android.permission.FOREGROUND_SERVICE`"
+            );
+            self.permissions
+                .entry(name)
+                .or_insert_with(|| crate_name.to_owned());
+        }
         for entry in declared.meta_data {
             insert(
                 &mut self.meta_data,
@@ -451,6 +489,25 @@ impl ManifestComponents {
             )?;
         }
         Ok(())
+    }
+
+    /// Renders the managed `<uses-permission>` block, markers included: the
+    /// permissions `Water.toml` enables (`app`) and the ones the graph
+    /// declares, each once.
+    pub(super) fn render_permissions_block(
+        &self,
+        app: &[AndroidPermissionName],
+    ) -> eyre::Result<String> {
+        let mut names: BTreeSet<String> = app.iter().map(ToString::to_string).collect();
+        names.extend(self.permissions.keys().cloned());
+        let block = ManifestPermissionsTemplate {
+            begin: MANIFEST_PERMISSIONS_BEGIN,
+            end: MANIFEST_PERMISSIONS_END,
+            permissions: names.into_iter().collect(),
+        }
+        .render()
+        .wrap_err("rendering the Android manifest permissions block")?;
+        Ok(block.trim_end().to_owned())
     }
 
     /// Renders the managed `<application>` block, markers included.
@@ -565,19 +622,54 @@ struct ManifestComponentsTemplate<'a> {
     meta_data: Vec<&'a MetaData>,
 }
 
-/// Rewrites the managed components block inside `<application>` of
-/// `module_dir/src/main/AndroidManifest.xml`. The manifest templates ship the
-/// marker pair; a manifest missing it was hand-edited or generated before
-/// this mechanism and is an error. An empty set leaves the pair empty, so a
-/// component whose crate left the graph stops shipping.
+#[derive(Template)]
+#[template(
+    path = "src/templates/android_manifest/permissions.xml.tpl",
+    escape = "xml"
+)]
+struct ManifestPermissionsTemplate {
+    begin: &'static str,
+    end: &'static str,
+    permissions: Vec<String>,
+}
+
+/// Rewrites the managed `<uses-permission>` block before `<application>` and
+/// the managed components block inside it, in
+/// `module_dir/src/main/AndroidManifest.xml`. `app_permissions` are the ones
+/// `Water.toml` enables. The manifest templates ship both marker pairs; a
+/// manifest missing one was hand-edited or generated before this mechanism
+/// and is an error. An empty set leaves a pair empty, so a component or
+/// permission whose crate left the graph stops shipping.
 pub(super) async fn write_manifest_components(
     module_dir: &Path,
     components: &ManifestComponents,
+    app_permissions: &[AndroidPermissionName],
 ) -> eyre::Result<()> {
     let manifest_path = module_dir.join("src/main/AndroidManifest.xml");
     let existing = fs::read_to_string(&manifest_path)
         .await
         .wrap_err_with(|| format!("reading module manifest {}", manifest_path.display()))?;
+    let missing = |begin: &str, end: &str, place: &str| {
+        eyre::eyre!(
+            "{} has no managed block ({begin} / {end}); the manifest template must emit the marker pair {place}",
+            manifest_path.display()
+        )
+    };
+    let permissions = components.render_permissions_block(app_permissions)?;
+    let existing = super::splice_managed_block(
+        &existing,
+        &manifest_path,
+        MANIFEST_PERMISSIONS_BEGIN,
+        MANIFEST_PERMISSIONS_END,
+        &permissions,
+    )?
+    .ok_or_else(|| {
+        missing(
+            MANIFEST_PERMISSIONS_BEGIN,
+            MANIFEST_PERMISSIONS_END,
+            "before `<application>`",
+        )
+    })?;
     let block = components.render_block()?;
     let body = super::splice_managed_block(
         &existing,
@@ -587,9 +679,10 @@ pub(super) async fn write_manifest_components(
         &block,
     )?
     .ok_or_else(|| {
-        eyre::eyre!(
-            "{} has no managed components block ({MANIFEST_COMPONENTS_BEGIN} / {MANIFEST_COMPONENTS_END}); the manifest template must emit the marker pair inside `<application>`",
-            manifest_path.display()
+        missing(
+            MANIFEST_COMPONENTS_BEGIN,
+            MANIFEST_COMPONENTS_END,
+            "inside `<application>`",
         )
     })?;
 
@@ -622,6 +715,7 @@ pub fn assert_component_markers_inside_application(manifest: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::project_types::PermissionKey;
     use tempfile::tempdir;
 
     /// The `[package.metadata.waterui.android]` component tables of one
@@ -640,6 +734,8 @@ mod tests {
             receiver: Vec<Receiver>,
             #[serde(default)]
             meta_data: Vec<MetaData>,
+            #[serde(default)]
+            uses_permission: Vec<UsesPermission>,
         }
         let tables: Tables = toml::from_str(toml_text).expect("component tables parse");
         DeclaredComponents {
@@ -648,6 +744,7 @@ mod tests {
             services: tables.service,
             receivers: tables.receiver,
             meta_data: tables.meta_data,
+            permissions: tables.uses_permission,
         }
     }
 
@@ -657,6 +754,14 @@ name = "waterkit.clipboard.ClipboardFileProvider"
 authorities = ["${applicationId}.waterkit.clipboard"]
 exported = false
 grant-uri-permissions = true
+"#;
+
+    const VPN_PERMISSIONS: &str = r#"
+[[uses-permission]]
+name = "android.permission.FOREGROUND_SERVICE"
+
+[[uses-permission]]
+name = "android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED"
 "#;
 
     const PUSH: &str = r#"
@@ -876,17 +981,35 @@ resource = "@integer/google_play_services_version"
         let manifest = module_dir.join("src/main/AndroidManifest.xml");
         std::fs::create_dir_all(manifest.parent().expect("manifest dir")).expect("manifest dir");
         let scaffolded = format!(
-            "<manifest>\n    <application>\n        {MANIFEST_COMPONENTS_BEGIN}\n        {MANIFEST_COMPONENTS_END}\n    </application>\n</manifest>\n"
+            "<manifest>\n    {MANIFEST_PERMISSIONS_BEGIN}\n    {MANIFEST_PERMISSIONS_END}\n    <application>\n        {MANIFEST_COMPONENTS_BEGIN}\n        {MANIFEST_COMPONENTS_END}\n    </application>\n</manifest>\n"
         );
         std::fs::write(&manifest, &scaffolded).expect("manifest");
 
-        let components = merged(&[("waterkit-clipboard", CLIPBOARD)]).expect("merge");
-        smol::block_on(write_manifest_components(&module_dir, &components)).expect("stage");
+        let components = merged(&[
+            ("waterkit-clipboard", CLIPBOARD),
+            ("waterkit-vpn", VPN_PERMISSIONS),
+        ])
+        .expect("merge");
+        let internet = PermissionKey::Internet
+            .android_permission_name()
+            .expect("network has an Android permission");
+        smol::block_on(write_manifest_components(
+            &module_dir,
+            &components,
+            &[internet],
+        ))
+        .expect("stage");
         let staged = std::fs::read_to_string(&manifest).expect("staged manifest");
         assert!(
             staged.contains(
                 "        <provider\n            android:name=\"waterkit.clipboard.ClipboardFileProvider\""
             ),
+            "{staged}"
+        );
+        assert!(
+            staged.starts_with(&format!(
+                "<manifest>\n    {MANIFEST_PERMISSIONS_BEGIN}\n    <uses-permission android:name=\"android.permission.FOREGROUND_SERVICE\" />\n    <uses-permission android:name=\"android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED\" />\n    <uses-permission android:name=\"android.permission.INTERNET\" />\n    {MANIFEST_PERMISSIONS_END}\n    <application>\n"
+            )),
             "{staged}"
         );
         assert!(
@@ -897,6 +1020,7 @@ resource = "@integer/google_play_services_version"
         smol::block_on(write_manifest_components(
             &module_dir,
             &ManifestComponents::default(),
+            &[],
         ))
         .expect("restage");
         assert_eq!(
@@ -918,11 +1042,47 @@ resource = "@integer/google_play_services_version"
         let error = smol::block_on(write_manifest_components(
             root.path(),
             &ManifestComponents::default(),
+            &[],
         ))
         .expect_err("a manifest without markers must fail");
         assert!(
-            error.to_string().contains("managed components block"),
+            error.to_string().contains(MANIFEST_PERMISSIONS_BEGIN),
             "{error}"
         );
+    }
+
+    /// Two crates needing one permission ship it once, and a name that is
+    /// not fully qualified names its crate.
+    #[test]
+    fn declared_permissions_merge_and_reject_unqualified_names() {
+        let components = merged(&[
+            ("waterkit-vpn", VPN_PERMISSIONS),
+            ("waterkit-tunnel", VPN_PERMISSIONS),
+        ])
+        .expect("merge");
+        let block = components.render_permissions_block(&[]).expect("render");
+        assert_eq!(
+            block
+                .matches("android.permission.FOREGROUND_SERVICE\"")
+                .count(),
+            1,
+            "{block}"
+        );
+
+        for name in [
+            "",
+            "FOREGROUND_SERVICE",
+            ".FOREGROUND_SERVICE",
+            "android.permission.",
+        ] {
+            let tables = format!("[[uses-permission]]\nname = \"{name}\"\n");
+            let error = merged(&[("waterkit-vpn", &tables)]).expect_err("unqualified name");
+            assert!(
+                error
+                    .to_string()
+                    .contains("waterkit-vpn declares Android <uses-permission>"),
+                "{error}"
+            );
+        }
     }
 }

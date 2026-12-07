@@ -222,7 +222,9 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for FeatureTables<T> {
 /// module performs the compile — the crate's build script does not. A crate
 /// whose platform code needs an entry inside the manifest's `<application>`
 /// declares it as an `[[activity]]`, `[[provider]]`, `[[service]]`,
-/// `[[receiver]]` or `[[meta-data]]` table (see [`android_manifest`]). A crate whose platform
+/// `[[receiver]]` or `[[meta-data]]` table (see [`android_manifest`]), and a
+/// permission those entries cannot run without as a `[[uses-permission]]`
+/// table, merged with the permissions `Water.toml` enables. A crate whose platform
 /// code needs a Gradle plugin applied to the application module declares it
 /// as a `[[gradle-plugin]]` table (see [`gradle_plugins`]).
 ///
@@ -254,6 +256,10 @@ struct AndroidTable {
     /// Application-level `<meta-data>` entries for the generated manifest.
     #[serde(default)]
     meta_data: Vec<android_manifest::MetaData>,
+    /// `<uses-permission>` entries the crate's components cannot run
+    /// without.
+    #[serde(default)]
+    uses_permission: Vec<android_manifest::UsesPermission>,
     /// Gradle plugins to apply to the generated application module.
     #[serde(default)]
     gradle_plugin: Vec<gradle_plugins::GradlePlugin>,
@@ -272,6 +278,7 @@ impl AndroidTable {
             && self.service.is_empty()
             && self.receiver.is_empty()
             && self.meta_data.is_empty()
+            && self.uses_permission.is_empty()
             && self.gradle_plugin.is_empty()
             && self.keep.is_empty()
     }
@@ -848,6 +855,7 @@ fn collect_android_declarations(
                 services: table.service,
                 receivers: table.receiver,
                 meta_data: table.meta_data,
+                permissions: table.uses_permission,
             };
             for source in table.kotlin_sources {
                 let path = crate_root.join(&source);
@@ -1008,7 +1016,12 @@ pub async fn stage_android_declarations(
 ) -> eyre::Result<()> {
     let declarations = scan_android_declarations(project, build_manifest, features).await?;
     stage_classpath_files(&declarations.classpath, module_dir, scope).await?;
-    android_manifest::write_manifest_components(module_dir, &declarations.manifest).await?;
+    android_manifest::write_manifest_components(
+        module_dir,
+        &declarations.manifest,
+        &crate::android::manifest_permissions(project.manifest()),
+    )
+    .await?;
     app_values::stage_android_app_values(
         module_dir,
         project.root(),

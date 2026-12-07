@@ -24,7 +24,7 @@ use tracing::info;
 
 use crate::{
     android::{
-        KotlinToolchain, manifest_permissions,
+        KotlinToolchain,
         platform::{AndroidAbi, run_gradle_tasks},
     },
     assets::{self, AndroidDependencyScope},
@@ -486,7 +486,6 @@ async fn embedded_template_context(
     let system_webview = base.webview_backend_feature()?.is_some();
     Ok(base
         .with_crate_version(crate_version)
-        .with_android_permissions(manifest_permissions(project.manifest()))
         .with_hydrolysis_android_embedded(HydrolysisAndroidEmbeddedTemplateEntry {
             app: template_entry(project, painter, host_project_dir, dir, system_webview).await?,
             host_version: host.version.to_owned(),
