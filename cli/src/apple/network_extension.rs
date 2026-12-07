@@ -195,6 +195,366 @@ pub fn provider_info_plist_keys(
     keys
 }
 
+/// Everything [`assemble_packet_tunnel`] needs from the app being packaged.
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+pub struct HostApp<'a> {
+    /// The project being packaged.
+    pub project: &'a crate::project::Project,
+    /// The platform it is packaged for.
+    pub platform: crate::platform::TargetPlatform,
+    /// The Rust target triple.
+    pub triple: &'a target_lexicon::Triple,
+    /// The app bundle's layout.
+    pub layout: &'a crate::apple::app_bundle::AppleAppLayout,
+    /// The app's Rust build.
+    pub built: &'a crate::build::BuiltTarget,
+    /// The package options.
+    pub options: &'a crate::platform::PackageOptions,
+    /// The generated backend project root, which holds the staging.
+    pub backend_root: &'a std::path::Path,
+    /// The deployment floor.
+    pub deployment_target: &'a str,
+    /// The app's bundle identifier.
+    pub bundle_id: &'a crate::project_model::project_types::AppleBundleIdentifier,
+    /// The app's product name.
+    pub product_name: &'a str,
+}
+
+/// Generates, links, bundles and signs the declared packet tunnel provider
+/// as `bundle`, after the shared-runtime libraries are staged and before the
+/// app's own signature seals the bundle.
+///
+/// # Errors
+///
+/// Returns an error when the entry does not compile or link, or the bundle
+/// cannot be written or signed.
+#[cfg(target_os = "macos")]
+pub async fn assemble_packet_tunnel(
+    app: &HostApp<'_>,
+    provider: &DeclaredProvider,
+    bundle: ProviderBundle,
+    app_group: &str,
+) -> eyre::Result<std::path::PathBuf> {
+    use askama::Template as _;
+    use smol::fs;
+
+    #[derive(askama::Template)]
+    #[template(
+        path = "src/templates/apple_network_extension/AppExtensionEntry.m.tpl",
+        escape = "none"
+    )]
+    struct AppExtensionEntry<'a> {
+        class: &'a str,
+        register: &'a str,
+    }
+    #[derive(askama::Template)]
+    #[template(
+        path = "src/templates/apple_network_extension/SystemExtensionMain.m.tpl",
+        escape = "none"
+    )]
+    struct SystemExtensionMain<'a> {
+        class: &'a str,
+        register: &'a str,
+    }
+
+    let sdk_name = app
+        .platform
+        .sdk_name()
+        .ok_or_else(|| eyre::eyre!("{:?} is not an Apple platform", app.platform))?;
+    let staging = app
+        .backend_root
+        .join("DerivedData")
+        .join("PacketTunnelProvider");
+    fs::create_dir_all(&staging).await?;
+    let entry_source = staging.join("Entry.m");
+    let entry = match bundle {
+        ProviderBundle::AppExtension => AppExtensionEntry {
+            class: &provider.class,
+            register: &provider.register,
+        }
+        .render(),
+        ProviderBundle::SystemExtension => SystemExtensionMain {
+            class: &provider.class,
+            register: &provider.register,
+        }
+        .render(),
+    }
+    .wrap_err("rendering the packet tunnel provider entry")?;
+    crate::templates::write_file_if_changed(&entry_source, entry.as_bytes()).await?;
+
+    let provider_id = provider_bundle_id(app.bundle_id.as_str());
+    let name = format!("{}Tunnel", app.product_name);
+    let bundle_path = match bundle {
+        ProviderBundle::AppExtension => {
+            crate::apple::widgets::plugins_dir(app.layout.app_path(), sdk_name)
+                .join(format!("{name}.appex"))
+        }
+        ProviderBundle::SystemExtension => app
+            .layout
+            .app_path()
+            .join("Contents/Library/SystemExtensions")
+            .join(format!("{provider_id}.systemextension")),
+    };
+    let provider_layout = crate::apple::app_bundle::AppleAppLayout::for_app(&bundle_path, sdk_name);
+    fs::create_dir_all(provider_layout.executable_dir()).await?;
+
+    compile_and_link(
+        app,
+        bundle,
+        sdk_name,
+        &staging,
+        &entry_source,
+        &provider_layout.executable_file(&name),
+    )
+    .await?;
+
+    write_info_plist(
+        app,
+        &provider_layout,
+        &name,
+        &provider_id,
+        bundle,
+        provider,
+        app_group,
+        sdk_name,
+    )
+    .await?;
+    sign(
+        app,
+        &provider_layout,
+        &name,
+        &provider_id,
+        bundle,
+        app_group,
+    )
+    .await?;
+    tracing::info!("Built packet tunnel provider {}", bundle_path.display());
+    Ok(bundle_path)
+}
+
+/// Compiles the generated entry and links it with the app's Rust library
+/// into `executable`.
+#[cfg(target_os = "macos")]
+async fn compile_and_link(
+    app: &HostApp<'_>,
+    bundle: ProviderBundle,
+    sdk_name: &str,
+    staging: &std::path::Path,
+    entry_source: &std::path::Path,
+    executable: &std::path::Path,
+) -> eyre::Result<()> {
+    let host = app.project.host();
+    let sdk_path = host
+        .run("xcrun", ["--sdk", sdk_name, "--show-sdk-path"])
+        .await
+        .wrap_err_with(|| format!("xcrun reports no {sdk_name} SDK path"))?;
+    let sdk_path = sdk_path.trim();
+    let target = crate::apple::widgets::widget_swift_target(
+        app.platform,
+        app.triple,
+        app.deployment_target,
+    )?;
+    let object = staging.join("Entry.o");
+    let mut compile: Vec<std::ffi::OsString> = vec![
+        "--sdk".into(),
+        sdk_name.into(),
+        "clang".into(),
+        "-c".into(),
+        "-fobjc-arc".into(),
+        "-target".into(),
+        target.clone().into(),
+        "-isysroot".into(),
+        sdk_path.into(),
+    ];
+    if bundle == ProviderBundle::AppExtension {
+        compile.push("-fapplication-extension".into());
+    }
+    compile.extend([
+        entry_source.as_os_str().to_owned(),
+        "-o".into(),
+        object.clone().into_os_string(),
+    ]);
+    host.run("xcrun", &compile)
+        .await
+        .wrap_err("failed to compile the packet tunnel provider entry")?;
+
+    let toolchain_dir = crate::apple::widgets::swift_toolchain_dir(host).await?;
+    let mut link: Vec<std::ffi::OsString> = vec![
+        "-emit-executable".into(),
+        "-sdk".into(),
+        sdk_path.into(),
+        "-target".into(),
+        target.into(),
+        "-o".into(),
+        executable.as_os_str().into(),
+        object.into_os_string(),
+        "-framework".into(),
+        "NetworkExtension".into(),
+    ];
+    if bundle == ProviderBundle::AppExtension {
+        link.extend(
+            [
+                "-application-extension",
+                "-Xlinker",
+                "-e",
+                "-Xlinker",
+                "_NSExtensionMain",
+            ]
+            .map(std::ffi::OsString::from),
+        );
+    }
+    link.extend(
+        crate::apple::widgets::rust_extension_link_arguments(
+            app.project,
+            app.built,
+            app.options,
+            app.platform,
+            app.triple,
+            app.layout,
+            // From the provider's executable directory back to the app's
+            // `Frameworks`.
+            match (bundle, sdk_name == "macosx") {
+                (ProviderBundle::SystemExtension, _) => {
+                    "@executable_path/../../../../../Frameworks"
+                }
+                (ProviderBundle::AppExtension, true) => "@executable_path/../../../../Frameworks",
+                (ProviderBundle::AppExtension, false) => "@executable_path/../../Frameworks",
+            },
+        )
+        .await?,
+    );
+    host.run(&toolchain_dir.join("usr/bin/swiftc"), &link)
+        .await
+        .wrap_err("failed to link the packet tunnel provider")?;
+
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is one distinct fact of the bundle"
+)]
+async fn write_info_plist(
+    app: &HostApp<'_>,
+    layout: &crate::apple::app_bundle::AppleAppLayout,
+    name: &str,
+    provider_id: &str,
+    bundle: ProviderBundle,
+    provider: &DeclaredProvider,
+    app_group: &str,
+    sdk_name: &str,
+) -> eyre::Result<()> {
+    let host_plist: plist::Value = plist::from_bytes(
+        &smol::fs::read(app.layout.info_plist_path())
+            .await
+            .wrap_err("the host app's Info.plist does not read")?,
+    )
+    .wrap_err("the host app's Info.plist does not decode")?;
+    let host_dict = host_plist
+        .as_dictionary()
+        .ok_or_else(|| eyre::eyre!("the host app's Info.plist is not a dictionary"))?;
+    let mut dict = plist::Dictionary::new();
+    let string = |value: &str| plist::Value::String(value.to_owned());
+    dict.insert("CFBundleDevelopmentRegion".to_owned(), string("en"));
+    dict.insert("CFBundleExecutable".to_owned(), string(name));
+    dict.insert("CFBundleIdentifier".to_owned(), string(provider_id));
+    dict.insert("CFBundleInfoDictionaryVersion".to_owned(), string("6.0"));
+    dict.insert("CFBundleName".to_owned(), string(name));
+    dict.insert(
+        "CFBundlePackageType".to_owned(),
+        string(bundle.package_type()),
+    );
+    // The provider reports the host app's versions verbatim.
+    for key in ["CFBundleShortVersionString", "CFBundleVersion"] {
+        let value = host_dict
+            .get(key)
+            .cloned()
+            .ok_or_else(|| eyre::eyre!("the host app's Info.plist has no {key}"))?;
+        dict.insert(key.to_owned(), value);
+    }
+    if sdk_name == "macosx" {
+        dict.insert(
+            "LSMinimumSystemVersion".to_owned(),
+            string(app.deployment_target),
+        );
+    } else {
+        dict.insert("MinimumOSVersion".to_owned(), string(app.deployment_target));
+    }
+    dict.extend(provider_info_plist_keys(
+        bundle,
+        provider,
+        app_group,
+        provider_id,
+    ));
+    plist::to_file_xml(layout.info_plist_path(), &plist::Value::Dictionary(dict))
+        .wrap_err("writing the packet tunnel provider's Info.plist")
+}
+
+#[cfg(target_os = "macos")]
+async fn sign(
+    app: &HostApp<'_>,
+    layout: &crate::apple::app_bundle::AppleAppLayout,
+    name: &str,
+    provider_id: &str,
+    bundle: ProviderBundle,
+    app_group: &str,
+) -> eyre::Result<()> {
+    use crate::apple::app_bundle::{codesign_path, write_entitlements};
+    use crate::macos_bundle::{DistributionSigning, MacOsSigning, sign_macos_app};
+    use crate::platform::{DeviceSigning, PackageAudience, TargetPlatform};
+    let host = app.project.host();
+    let entitlements = provider_entitlements(bundle, app_group);
+    let entitlements_path = app
+        .backend_root
+        .join("DerivedData/Signing")
+        .join(format!("{name}.entitlements"));
+    if app.platform == TargetPlatform::MacOS {
+        write_entitlements(&entitlements_path, entitlements).await?;
+        let signing = match app.options.audience() {
+            PackageAudience::Development => MacOsSigning::Development {
+                requires_stable_identity: true,
+                entitlements: Some(entitlements_path),
+            },
+            PackageAudience::Distribution => {
+                MacOsSigning::Distribution(DistributionSigning::from_manifest(
+                    app.project.manifest().signing().macos(),
+                    Some(entitlements_path),
+                )?)
+            }
+        };
+        let id = crate::project_model::project_types::AppleBundleIdentifier::try_from(
+            provider_id.to_owned(),
+        )
+        .map_err(eyre::Report::msg)?;
+        return sign_macos_app(host, layout.app_path(), &id, &signing).await;
+    }
+    if app.platform.is_simulator() {
+        write_entitlements(&entitlements_path, entitlements).await?;
+        return codesign_path(host, layout.app_path(), "-", Some(&entitlements_path), None).await;
+    }
+    if app.options.device_signing() == DeviceSigning::Unsigned {
+        return Ok(());
+    }
+    let team = crate::apple::toolchain::development_team_id(host).await?;
+    let request = crate::apple::provisioning::SigningRequest::new(
+        &team,
+        provider_id,
+        app.options.device_udid(),
+        &entitlements,
+        app.platform,
+    );
+    crate::apple::app_bundle::sign_development_bundle(
+        host,
+        layout,
+        &request,
+        &app.backend_root.join("DerivedData/Provisioning"),
+        app.deployment_target,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
