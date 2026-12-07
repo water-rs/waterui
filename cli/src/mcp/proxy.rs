@@ -73,8 +73,8 @@ struct ChildConfig {
     height: u32,
     /// Display scale factor.
     scale_factor: f64,
-    /// `sccache` binary for compilation caching, when available.
-    sccache_path: Option<PathBuf>,
+    /// `stow` binary for compilation caching, when available.
+    stow_path: Option<PathBuf>,
 }
 
 /// One `tools/call` handed to the child driver task.
@@ -122,7 +122,7 @@ impl ChildProxy {
         width: u32,
         height: u32,
         scale_factor: f64,
-        sccache_path: Option<PathBuf>,
+        stow_path: Option<PathBuf>,
     ) -> Self {
         Self {
             config: ChildConfig {
@@ -131,7 +131,7 @@ impl ChildProxy {
                 width,
                 height,
                 scale_factor,
-                sccache_path,
+                stow_path,
             },
             inner: Mutex::new(ProxyInner {
                 ready: Arc::new(OnceCell::new()),
@@ -469,8 +469,8 @@ async fn build_and_spawn(config: &ChildConfig) -> Result<SpawnedChild> {
     let project = backend::open_ready(&config.host, &config.project_path).await?;
 
     let mut build_options = BuildOptions::default_development(TargetBackend::Hydrolysis);
-    if let Some(sccache_path) = &config.sccache_path {
-        build_options = build_options.with_sccache(sccache_path.clone());
+    if let Some(stow_path) = &config.stow_path {
+        build_options = build_options.with_stow(stow_path.clone());
     }
     let built = build_hydrolysis_with_envs_and_features(
         &project,

@@ -668,21 +668,35 @@ kotlinc)
     esac
     exit 0
     ;;
-sccache)
+stow)
+    if [ -n "${WATERUI_FAKE_STOW_FAIL-}" ]; then
+        printf 'stow: simulated failure\n' >&2
+        exit 1
+    fi
     case "$*" in
-        --version | -version | -v)
-            printf 'sccache %s (waterui-test)\n' "${WATERUI_FAKE_SCCACHE_VERSION:-1.0.0}"
+        --version | -V)
+            printf 'stow %s\n' "${WATERUI_FAKE_STOW_VERSION:-0.22.6}"
             ;;
-        --show-stats)
-            # A socket file still at SCCACHE_SERVER_UDS when connect-or-start
-            # runs is the bind collision the failing host reported. A test
-            # declaring WATERUI_FAKE_SCCACHE_LIVE says that file belongs to a
-            # live server, which the client connects to instead.
-            if [ -n "${SCCACHE_SERVER_UDS-}" ] && [ -e "$SCCACHE_SERVER_UDS" ] && [ -z "${WATERUI_FAKE_SCCACHE_LIVE-}" ]; then
-                printf 'sccache: error: Server startup failed: File exists (os error 17)\n' >&2
-                exit 2
+        "setup --github-env")
+            if [ -n "${WATERUI_FAKE_STOW_SETUP_ENV_FAIL-}" ]; then
+                printf 'stow: simulated setup --github-env failure\n' >&2
+                exit 1
             fi
-            printf 'Compile requests                      0\n'
+            if [ -n "${WATERUI_FAKE_STOW_SETUP_ENV-}" ]; then
+                printf '%s\n' "$WATERUI_FAKE_STOW_SETUP_ENV"
+            elif [ -f "${WATERUI_FAKE_RESPONSES:-/nonexistent}/STOW_SETUP_ENV" ]; then
+                print_file "${WATERUI_FAKE_RESPONSES}/STOW_SETUP_ENV"
+            else
+                printf 'RUSTC_WRAPPER=/fake/stow/shims/stow-rustc-wrapper\n'
+                printf 'STOW_EDGE_URL=https://stow.waterui.dev\n'
+                printf 'STOW_VERIFY_MODE=github-ci\n'
+            fi
+            ;;
+        setup*)
+            if [ -n "${WATERUI_FAKE_STOW_SETUP_FAIL-}" ]; then
+                printf 'stow: simulated setup failure\n' >&2
+                exit 1
+            fi
             ;;
     esac
     exit 0

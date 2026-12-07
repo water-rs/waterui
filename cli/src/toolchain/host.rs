@@ -491,7 +491,7 @@ impl Host {
     /// user global Cargo configurations declare `[build] rustc-wrapper` in
     /// `$CARGO_HOME/config.toml`, which an unset env var still honors even
     /// when `HOME`/`USERPROFILE` points at a scratch directory (causing
-    /// `stow-rustc-wrapper` / `sccache` failures, water-rs/waterui#3124).
+    /// `stow-rustc-wrapper` failures, water-rs/waterui#3124).
     /// The real CLI keeps honoring the wrapper.
     #[must_use]
     pub fn without_compile_wrapper(&self) -> Self {

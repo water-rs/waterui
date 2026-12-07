@@ -633,8 +633,8 @@ workspace = true
 # top-level workspace, so none of this reaches an application built against the
 # published crates — it tunes how WaterUI itself is developed.
 [profile.dev]
-# sccache refuses to cache incremental compilation, so leaving it on means this
-# workspace pays for a cache it can never use — and pays again in every agent
+# Compilation caches (`water-rs/stow`) do not cache incremental builds, so leaving it on
+# means this workspace pays for a cache it can never use — and pays again in every agent
 # workspace, each of which then compiles the tree from scratch. Off, the shared
 # cache actually serves them, and the per-crate incremental directories (easily
 # tens of gigabytes across a few checkouts) stop existing.
@@ -649,7 +649,7 @@ debug = "line-tables-only"
 # however, on every frame's hot path: at opt-level 0 the wgpu encode-and-submit
 # alone costs several milliseconds per frame and a debug `water run` visibly
 # drops frames while scrolling. Optimizing dependencies keeps workspace crates
-# fully debuggable while the rendering stack runs at real speed, and sccache
+# fully debuggable while the rendering stack runs at real speed, and stow
 # still caches the results (non-incremental).
 [profile.dev.package."*"]
 debug = false

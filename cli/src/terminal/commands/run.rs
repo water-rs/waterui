@@ -11,7 +11,7 @@ use jiff::Timestamp;
 #[cfg(target_os = "macos")]
 use waterui_cli::device::Crash;
 
-use super::{TargetBackend, detect_sccache_path};
+use super::{TargetBackend, detect_stow_path};
 use crate::shell::Shell;
 use crate::{error, header, line, note, success, warn};
 use waterui_cli::toolchain_checks;
@@ -509,11 +509,11 @@ async fn run_tui_app(shell: &Shell, args: Args) -> Result<()> {
     .await?;
     let launcher_dir = Box::pin(waterui_cli::tui::ensure_launcher(&project)).await?;
 
-    let sccache_path = detect_sccache_path(shell, project.host()).await;
+    let stow_path = detect_stow_path(shell, project.host()).await;
     let built = Box::pin(waterui_cli::tui::build(
         &project.with_std_output(shell.is_interactive()),
         &launcher_dir,
-        sccache_path,
+        stow_path,
         Some(shell.build_progress()),
     ))
     .await?;
@@ -721,7 +721,7 @@ async fn build_run_config(
     project: &Project,
     backend: TargetBackend,
 ) -> Result<BuildRunConfig> {
-    let sccache_path = detect_sccache_path(shell, project.host()).await;
+    let stow_path = detect_stow_path(shell, project.host()).await;
     let mut run_options = RunOptions::new();
     if let Some(level) = args.logs.map(LogLevel::from) {
         run_options.set_log_level(level);
@@ -737,7 +737,7 @@ async fn build_run_config(
     Ok(BuildRunConfig {
         features: args.features.values().map(str::to_owned).collect(),
         run_options,
-        sccache_path,
+        stow_path,
         profile,
         dev_server: !profile.is_release() && !args.no_dev_server,
         painter: hydrolysis_android::resolve_painter(project, args.painter),
@@ -1084,11 +1084,11 @@ fn spawn_device_launch_task(
 
 fn build_options(config: &BuildRunConfig) -> BuildOptions {
     config
-        .sccache_path
+        .stow_path
         .as_ref()
         .map_or_else(
             || BuildOptions::development(config.profile),
-            |sccache| BuildOptions::development(config.profile).with_sccache(sccache.clone()),
+            |stow| BuildOptions::development(config.profile).with_stow(stow.clone()),
         )
         .with_dev_server(config.dev_server)
         .with_features(config.features.iter().cloned())
@@ -1194,7 +1194,7 @@ async fn package_for_backend(
 struct BuildRunConfig {
     features: Vec<String>,
     run_options: RunOptions,
-    sccache_path: Option<PathBuf>,
+    stow_path: Option<PathBuf>,
     /// The Cargo profile the run builds under — see `run_profile`.
     profile: BuildProfile,
     /// Whether a declared `include_web!` mount may be served by the bundler's

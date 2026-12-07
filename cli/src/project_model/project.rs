@@ -416,7 +416,7 @@ impl Project {
     /// `~/.water/build_cache/target` subtree — because Cargo already keys each
     /// compiled unit by target triple, resolved features, and profile: a second
     /// project's build reuses the dependency graph the first one compiled
-    /// instead of cold-building it, the way sccache-equipped machines behave.
+    /// instead of cold-building it, the way stow-equipped machines behave.
     /// The shared root sits beside the per-project managed containers rather
     /// than inside one: generated backend sources are deleted and regenerated
     /// whenever the CLI's scaffold templates change, while compiled artifacts

@@ -42,7 +42,7 @@ if not defined WATERUI_FAKE_CARGO_VERSION set "WATERUI_FAKE_CARGO_VERSION=1.95.0
 if not defined WATERUI_FAKE_XCODE_VERSION set "WATERUI_FAKE_XCODE_VERSION=16.4"
 if not defined WATERUI_FAKE_ADB_VERSION set "WATERUI_FAKE_ADB_VERSION=36.0.0-test"
 if not defined WATERUI_FAKE_KOTLINC_VERSION set "WATERUI_FAKE_KOTLINC_VERSION=0.0.0"
-if not defined WATERUI_FAKE_SCCACHE_VERSION set "WATERUI_FAKE_SCCACHE_VERSION=1.0.0"
+if not defined WATERUI_FAKE_STOW_VERSION set "WATERUI_FAKE_STOW_VERSION=0.22.6"
 if not defined WATERUI_FAKE_UNAME_MACHINE set "WATERUI_FAKE_UNAME_MACHINE=x86_64"
 goto :dispatch
 
@@ -106,7 +106,7 @@ if /i "%tool%"=="javac" goto :java
 if /i "%tool%"=="kotlinc" goto :kotlinc
 if /i "%tool%"=="cmake" goto :simple_version
 if /i "%tool%"=="meson" goto :simple_version
-if /i "%tool%"=="sccache" goto :sccache
+if /i "%tool%"=="stow" goto :stow
 if /i "%tool%"=="git" goto :git
 if /i "%tool%"=="wasm-pack" goto :wasm_pack
 if /i "%tool%"=="bun" goto :pm
@@ -437,10 +437,22 @@ exit /b 0
 if "%1"=="-version" (echo info: kotlinc-jvm %WATERUI_FAKE_KOTLINC_VERSION% ^(JRE 17.0.0^) & exit /b 0)
 exit /b 0
 
-:sccache
-if "%1"=="--version" (echo sccache %WATERUI_FAKE_SCCACHE_VERSION% ^(waterui-test^) & exit /b 0)
-if "%1"=="-version" (echo sccache %WATERUI_FAKE_SCCACHE_VERSION% ^(waterui-test^) & exit /b 0)
-if "%1"=="-v" (echo sccache %WATERUI_FAKE_SCCACHE_VERSION% ^(waterui-test^) & exit /b 0)
+:stow
+if defined WATERUI_FAKE_STOW_FAIL (echo stow: simulated failure >&2 & exit /b 1)
+if "%1"=="--version" (echo stow %WATERUI_FAKE_STOW_VERSION% & exit /b 0)
+if "%1"=="-V" (echo stow %WATERUI_FAKE_STOW_VERSION% & exit /b 0)
+if "%1"=="setup" (
+    if "%2"=="--github-env" (
+        if defined WATERUI_FAKE_STOW_SETUP_ENV_FAIL (echo stow: simulated setup --github-env failure >&2 & exit /b 1)
+        call :respond STOW_SETUP_ENV && exit /b 0
+        echo RUSTC_WRAPPER=C:\fake\stow\shims\stow-rustc-wrapper.exe
+        echo STOW_EDGE_URL=https://stow.waterui.dev
+        echo STOW_VERIFY_MODE=github-ci
+        exit /b 0
+    )
+    if defined WATERUI_FAKE_STOW_SETUP_FAIL (echo stow: simulated setup failure >&2 & exit /b 1)
+    exit /b 0
+)
 exit /b 0
 
 :wasm_pack

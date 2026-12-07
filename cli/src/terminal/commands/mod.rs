@@ -15,8 +15,11 @@ use waterui_cli::{
     hydrolysis::backend::HydrolysisBackend,
     platform::TargetBackend as LibTargetBackend,
     project::Project,
-    toolchain::{Host, sccache::Sccache},
-    utils::sccache_install_hint,
+    toolchain::{
+        Host,
+        stow::{self, Stow},
+    },
+    utils::stow_install_hint,
     winui::backend::WinUiBackend,
 };
 
@@ -93,36 +96,25 @@ impl TargetBackend {
     }
 }
 
-/// Whether the host environment permits routing builds through `sccache`.
-fn sccache_allowed(host: &Host) -> bool {
-    if let Some(value) = host.env("WATERUI_DISABLE_SCCACHE") {
-        let value = value.to_string_lossy().trim().to_ascii_lowercase();
-        if matches!(value.as_str(), "1" | "true" | "yes" | "on") {
-            return false;
-        }
-    }
-    // Respect explicit wrapper from caller (e.g. passthrough wrapper in constrained envs).
-    host.env("RUSTC_WRAPPER").is_none()
-}
-
-/// Locate `sccache` for compilation caching, noting on the shell when it is
+/// Locate `stow` for compilation caching, noting on the shell when it is
 /// skipped or missing.
-async fn detect_sccache_path(shell: &Shell, host: &Host) -> Option<PathBuf> {
-    if !sccache_allowed(host) {
-        note!(
-            shell,
-            "Skipping sccache (explicit wrapper or WATERUI_DISABLE_SCCACHE is set)"
-        );
+async fn detect_stow_path(shell: &Shell, host: &Host) -> Option<PathBuf> {
+    if stow::is_disabled(host) {
+        note!(shell, "Skipping stow (WATERUI_DISABLE_STOW is set)");
+        return None;
+    }
+    if stow::has_explicit_non_stow_wrapper(host) {
+        note!(shell, "Skipping stow (explicit RUSTC_WRAPPER is set)");
         return None;
     }
 
-    let sccache = Sccache;
-    sccache.path(host).await.map_or_else(
+    let stow = Stow;
+    stow.path(host).await.map_or_else(
         |_| {
             warn!(
                 shell,
-                "sccache not found. Build efficiency may be reduced. Install with: {}",
-                sccache_install_hint()
+                "stow not found. Build efficiency may be reduced. Install with: {}",
+                stow_install_hint()
             );
             None
         },

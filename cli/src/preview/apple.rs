@@ -67,8 +67,8 @@ pub struct ApplePreviewRequest<'a> {
     pub scale: f32,
     /// Capture extended-dynamic-range HDR output (`--hdr`).
     pub hdr: bool,
-    /// Optional sccache binary path.
-    pub sccache_path: Option<PathBuf>,
+    /// Optional `stow` binary path.
+    pub stow_path: Option<PathBuf>,
     /// Optional build progress sink.
     pub progress: Option<BuildProgress>,
 }
@@ -335,8 +335,8 @@ pub async fn build_preview_with_apple(
     // invocation from — so the shared runtime it links is the unit `water
     // run` already compiled, not a variant that relinks on every switch.
     let mut options = BuildOptions::default_development(TargetBackend::Apple);
-    if let Some(sccache) = request.sccache_path {
-        options = options.with_sccache(sccache);
+    if let Some(stow) = request.stow_path {
+        options = options.with_stow(stow);
     }
     if let Some(progress) = request.progress {
         options = options.with_progress(progress);

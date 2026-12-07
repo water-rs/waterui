@@ -454,8 +454,8 @@ jobs:
   #
   # The legs double as the nightly's cold-compile measurement, which is why
   # they stay cold: no Actions cache reaches the fresh user, and no compiler
-  # wrapper (`WATERUI_DISABLE_SCCACHE=1`, `RUSTC_WRAPPER` unset) reaches a
-  # build. Each leg times its phases — CLI install, `doctor --fix`,
+  # wrapper (`WATERUI_DISABLE_STOW=1`, `RUSTC_WRAPPER` cleared, global stow
+  # wiring removed after `doctor --fix`) reaches a build. Each leg times its phases — CLI install, `doctor --fix`,
   # `create`, the cold `water build` (the first compile of the app graph,
   # into an empty per-user `~/.water` target dir, verified before it
   # starts), `water package`, and `water run` to 'Application started' —
@@ -735,10 +735,10 @@ jobs:
           # Cold-compile record (see `cli-e2e-metrics`): each phase that
           # succeeds appends `<metric>\t<seconds>` to timings.tsv. The
           # numbers must stay cold, so no compiler wrapper reaches a build:
-          # the CLI would otherwise route every build through the `sccache`
+          # the CLI would otherwise route every build through the `stow`
           # that `doctor --fix` installs.
-          export WATERUI_DISABLE_SCCACHE=1
-          unset RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER
+          export WATERUI_DISABLE_STOW=1
+          export RUSTC_WRAPPER="" CARGO_BUILD_RUSTC_WRAPPER=""
           record() { printf '%s\t%s\n' "$1" "$2" >> "$HOME/e2e-logs/timings.tsv"; }
           # Copy the `cargo --timings` reports (`WATER_CARGO_TIMINGS=1`) a
           # phase produced into e2e-logs/cargo-timings/<phase>/; each report
@@ -811,6 +811,13 @@ jobs:
               fail "doctor --fix reported failed installs in the Android project"
             fi
             record doctor_fix_android "$((SECONDS - start))"
+          fi
+
+          # Remove stow's global Cargo wiring (`build.rustc-wrapper`, `build.build-dir`,
+          # and `[env]` compiler shims) after every doctor repair pass so the
+          # cold-compile phases below run with zero compiler wrappers.
+          if command -v stow >/dev/null 2>&1; then
+            stow uninstall 2>&1 | tee e2e-logs/stow-uninstall.log
           fi
           # The cold build: the first compile of the app's graph on this
           # account. Every Water build compiles into the per-user
@@ -950,9 +957,10 @@ jobs:
           # Cold-compile record (see `cli-e2e-metrics` and the Unix script):
           # each phase that succeeds appends `<metric>\t<seconds>`, and no
           # compiler wrapper may reach a build — the CLI would otherwise
-          # route every build through the sccache `doctor --fix` installs.
-          $env:WATERUI_DISABLE_SCCACHE = "1"
-          Remove-Item Env:RUSTC_WRAPPER, Env:CARGO_BUILD_RUSTC_WRAPPER -ErrorAction SilentlyContinue
+          # route every build through the stow `doctor --fix` installs.
+          $env:WATERUI_DISABLE_STOW = "1"
+          $env:RUSTC_WRAPPER = ""
+          $env:CARGO_BUILD_RUSTC_WRAPPER = ""
           function Record($metric, $since) {
             $secs = [int]((Get-Date) - $since).TotalSeconds
             Add-Content "$logs\timings.tsv" "$metric`t$secs"
@@ -991,6 +999,12 @@ jobs:
 
           Phase "water doctor (post-fix)"
           water doctor 2>&1 | Tee-Object "$logs\doctor-after.log"
+
+          # Remove stow's global Cargo wiring after doctor verified the repair so
+          # the cold-compile phases below run with zero compiler wrappers.
+          if (Get-Command stow -ErrorAction SilentlyContinue) {
+            stow uninstall 2>&1 | Tee-Object "$logs\stow-uninstall.log"
+          }
 
           # Scaffold against the checkout under test — the nightly signal is
           # this revision, not a released framework. The checkout is owned by
@@ -1176,8 +1190,8 @@ jobs:
           # launch plus whatever it still adds on top (the Xcode app shell,
           # the final link). Same cold-ness rules as the fresh user: no
           # compiler wrapper.
-          export WATERUI_DISABLE_SCCACHE=1 WATER_CARGO_TIMINGS=1
-          unset RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER
+          export WATERUI_DISABLE_STOW=1 WATER_CARGO_TIMINGS=1
+          export RUSTC_WRAPPER="" CARGO_BUILD_RUSTC_WRAPPER=""
           metrics="$RUNNER_TEMP/e2e-metrics"
           collect_timings() {
             local dest="$metrics/cargo-timings/$1" report name
@@ -1287,8 +1301,8 @@ jobs:
           # Same cold-ness rules as the build script: no compiler wrapper. The
           # run's own `--timings` report shows anything it still compiles on
           # top of the cold build.
-          export WATERUI_DISABLE_SCCACHE=1 WATER_CARGO_TIMINGS=1
-          unset RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER
+          export WATERUI_DISABLE_STOW=1 WATER_CARGO_TIMINGS=1
+          export RUSTC_WRAPPER="" CARGO_BUILD_RUSTC_WRAPPER=""
           cd "$HOME/e2eapp"
           # `--yes` answers the GTK4 experimental-backend confirmation, and the
           # backend must be named: the project default on Linux is hydrolysis.

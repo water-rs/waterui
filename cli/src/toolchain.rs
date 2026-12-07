@@ -15,8 +15,8 @@ pub mod meson;
 pub mod msvc;
 pub(crate) mod process_tree;
 pub mod rust;
-pub mod sccache;
 pub mod spirv_tools;
+pub mod stow;
 #[cfg(test)]
 pub(crate) mod testing;
 pub mod web;
