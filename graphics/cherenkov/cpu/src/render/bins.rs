@@ -53,6 +53,7 @@ pub(super) fn item_rows(item: &Item, h: usize) -> (usize, usize) {
     match item {
         Item::Draw { bbox, .. }
         | Item::Ellipse { bbox, .. }
+        | Item::RoundedRect { bbox, .. }
         | Item::Capsule { bbox, .. }
         | Item::ConvexPoly { bbox, .. }
         | Item::Polyline { bbox, .. }
@@ -96,6 +97,7 @@ pub(super) fn item_cols(item: &Item, w: usize) -> (usize, usize) {
     match item {
         Item::Draw { bbox, .. }
         | Item::Ellipse { bbox, .. }
+        | Item::RoundedRect { bbox, .. }
         | Item::Capsule { bbox, .. }
         | Item::ConvexPoly { bbox, .. }
         | Item::Polyline { bbox, .. }

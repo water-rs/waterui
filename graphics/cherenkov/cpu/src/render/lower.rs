@@ -156,15 +156,20 @@ impl PartialEq for ClipMask {
 /// A clip shared by items; cheap to clone.
 pub type ClipRef = Arc<ClipMask>;
 
-/// One positioned, already-rasterized glyph mask inside an [`Item::GlyphRun`].
-#[derive(Clone, Debug)]
+/// One positioned, already-rasterized glyph mask slot inside an [`Item::GlyphRun`].
+#[derive(Clone, Copy, Debug)]
 pub struct PlacedGlyph {
-    /// Cached glyph coverage mask.
-    pub mask: Arc<crate::render::glyph::GlyphMask>,
+    /// Dense slot index into the run's shared [`crate::render::glyph::StrikeMasks`].
+    pub slot: u32,
     /// Integer device origin (x).
     pub x: i32,
     /// Integer device origin (y).
     pub y: i32,
+    /// Clamped surface-space vertical span `[y0, y1)` (`0 <= y0 < y1 <= height`),
+    /// letting band loops skip off-band glyphs without chasing `StrikeMasks`.
+    pub y0: u16,
+    /// Clamped surface-space bottom row (exclusive).
+    pub y1: u16,
 }
 
 /// One rasterization item of a lowered frame.
@@ -201,6 +206,21 @@ pub enum Item {
     Ellipse {
         /// `[cx, cy, rx, ry]` in device pixels (`rx > 0`, `ry > 0`).
         ellipse: [f32; 4],
+        /// Clamped device-space bounding box.
+        bbox: DrawBox,
+        /// Premultiplied linear solid colour.
+        color: [f32; 4],
+        /// The clip in force (never `ClipMask::Geometry`).
+        clip: Option<ClipRef>,
+    },
+    /// An axis-aligned device-space rounded rectangle `[x0, y0, x1, y1]` with
+    /// circular corner radii `[tl, tr, br, bl]` and solid colour, shaded
+    /// analytically without edge compilation or coverage accumulation.
+    RoundedRect {
+        /// Device-space bounds `[x0, y0, x1, y1]` with `x0 < x1` and `y0 < y1`.
+        rect: [f32; 4],
+        /// Clamped device-space corner radii `[tl, tr, br, bl]` (`>= 0`).
+        radii: [f32; 4],
         /// Clamped device-space bounding box.
         bbox: DrawBox,
         /// Premultiplied linear solid colour.
@@ -310,8 +330,10 @@ pub enum Item {
     /// A contiguous run of already-cached glyph masks sharing paint and clip,
     /// binned and shaded as one item to avoid per-glyph item/bin/refcount overhead.
     GlyphRun {
-        /// Positioned resolved masks in paint order.
+        /// Positioned resolved mask slots in paint order.
         glyphs: Arc<[PlacedGlyph]>,
+        /// Shared strike mask table keeping every referenced mask alive.
+        masks: crate::render::glyph::StrikeMasks,
         /// Clamped device-space bounding box across all glyphs in the run.
         bbox: DrawBox,
         /// The paint evaluator.
@@ -2527,6 +2549,65 @@ fn analytic_ellipse(shape: &ShapeData, transform: Affine) -> Option<[f32; 4]> {
         return None;
     }
     Some([dc.x as f32, dc.y as f32, rx as f32, ry as f32])
+}
+
+/// Extracts device-space `([x0, y0, x1, y1], [tl, tr, br, bl])` for an
+/// axis-aligned `RoundedRect` under a uniform-scale axis-aligned transform.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "device-space rounded-rect coordinates and radii fit f32"
+)]
+fn analytic_rounded_rect(shape: &ShapeData, transform: Affine) -> Option<([f32; 4], [f32; 4])> {
+    let ShapeData::RoundedRect(rr) = shape else {
+        return None;
+    };
+    let [c0, c1, c2, c3, _, _] = transform.as_coeffs();
+    if c1 != 0.0 || c2 != 0.0 || c0 == 0.0 || c3 == 0.0 {
+        return None;
+    }
+    let sx = c0.abs();
+    let sy = c3.abs();
+    if (sx - sy).abs() > 1e-6 * sx.max(sy) {
+        return None;
+    }
+    let r = rr.rect().abs();
+    let w = r.width();
+    let h = r.height();
+    if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
+        return None;
+    }
+    let p0 = transform * Point::new(r.x0, r.y0);
+    let p1 = transform * Point::new(r.x1, r.y1);
+    let x0 = p0.x.min(p1.x);
+    let x1 = p0.x.max(p1.x);
+    let y0 = p0.y.min(p1.y);
+    let y1 = p0.y.max(p1.y);
+    if !(x0 < x1 && y0 < y1 && x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite())
+    {
+        return None;
+    }
+    let scale = f64::midpoint(sx, sy);
+    let limit = ((x1 - x0) * 0.5).min((y1 - y0) * 0.5);
+    let rad = rr.radii();
+    let mut tl = (rad.top_left * scale).clamp(0.0, limit);
+    let mut tr = (rad.top_right * scale).clamp(0.0, limit);
+    let mut br = (rad.bottom_right * scale).clamp(0.0, limit);
+    let mut bl = (rad.bottom_left * scale).clamp(0.0, limit);
+    if c0 < 0.0 {
+        std::mem::swap(&mut tl, &mut tr);
+        std::mem::swap(&mut bl, &mut br);
+    }
+    if c3 < 0.0 {
+        std::mem::swap(&mut tl, &mut bl);
+        std::mem::swap(&mut tr, &mut br);
+    }
+    if !(tl.is_finite() && tr.is_finite() && br.is_finite() && bl.is_finite()) {
+        return None;
+    }
+    Some((
+        [x0 as f32, y0 as f32, x1 as f32, y1 as f32],
+        [tl as f32, tr as f32, br as f32, bl as f32],
+    ))
 }
 
 /// Extracts exact device-space `[x0, y0, x1, y1]` for an undashed axis-aligned
@@ -5162,6 +5243,12 @@ impl<'a, 'b> Lowering<'a, 'b> {
                             {
                                 continue;
                             }
+                            ShapeData::RoundedRect(_)
+                                if matches!(paint, PaintData::Solid(_))
+                                    && axis_aligned(layer_transform * *local) =>
+                            {
+                                continue;
+                            }
                             ShapeData::Path { elements, .. }
                                 if matches!(paint, PaintData::Solid(_))
                                     && elements.len() <= 10
@@ -5591,6 +5678,36 @@ impl<'a, 'b> Lowering<'a, 'b> {
                         cache.valid = true;
                         return Ok(true);
                     }
+                    if let Some((rect, radii)) = analytic_rounded_rect(shape, transform) {
+                        let bbox = draw_box_f32(
+                            rect[0],
+                            rect[1],
+                            rect[2],
+                            rect[3],
+                            self.width,
+                            self.height,
+                        );
+                        if bbox.x0 < bbox.x1 && bbox.y0 < bbox.y1 {
+                            let item = Item::RoundedRect {
+                                rect,
+                                radii,
+                                bbox,
+                                color: *color,
+                                clip: self.clip.clone(),
+                            };
+                            self.items.push(item.clone());
+                            items.push(item);
+                        }
+                        super::damage::record_rows(
+                            &mut self.damage_rows,
+                            &mut self.content_damage,
+                            items.as_slice(),
+                            self.height,
+                        );
+                        cache.data = Some(Emission::Draw(self.device_data(items)));
+                        cache.valid = true;
+                        return Ok(true);
+                    }
                     if let Some((verts, count)) = analytic_convex_poly(shape, transform) {
                         let (mut x0, mut y0, mut x1, mut y1) = (
                             f32::INFINITY,
@@ -5814,7 +5931,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
             let no_shader = true;
             if no_shader {
                 let start = self.items.len();
-                self.items.reserve(run.glyphs.len());
+                self.items.reserve(1);
                 let saved = self.transform;
                 self.transform = saved * *local;
                 let res = self.glyph_run(run, paint);
@@ -5841,6 +5958,41 @@ impl<'a, 'b> Lowering<'a, 'b> {
                 cache.valid = true;
                 return Ok(true);
             }
+        }
+        // Fast path for shadow leaves: emits directly into `self.items` without
+        // constructing a child `Lowering`, `AnchorScratch`, or `Vec<Item>` per shadow.
+        if let Op::Shadow {
+            local,
+            shape,
+            shadow,
+        } = op
+        {
+            let start = self.items.len();
+            let saved = self.transform;
+            self.transform = saved * *local;
+            let res = self.shadow(shape, shadow);
+            self.transform = saved;
+            res?;
+            let emitted = &self.items[start..];
+            super::damage::record_rows(
+                &mut self.damage_rows,
+                &mut self.content_damage,
+                emitted,
+                self.height,
+            );
+            let stored = match emitted {
+                [] => EmitItems::Empty,
+                [single] => EmitItems::One(single.clone()),
+                many => {
+                    let mut item_vec = items.into_vec();
+                    item_vec.reserve(many.len());
+                    item_vec.extend_from_slice(many);
+                    EmitItems::from_vec(item_vec)
+                }
+            };
+            cache.data = Some(Emission::Draw(self.device_data(stored)));
+            cache.valid = true;
+            return Ok(true);
         }
         let mut item_vec = items.into_vec();
         let mut anchor_scratch = AnchorScratch::default();
@@ -6024,7 +6176,8 @@ impl<'a, 'b> Lowering<'a, 'b> {
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_precision_loss,
-        reason = "clamped device rect coordinates fit f32"
+        clippy::too_many_lines,
+        reason = "clamped device rect coordinates fit f32; analytic fill dispatch stays together"
     )]
     fn fill(&mut self, shape: &ShapeData, paint: &PaintData, carried: GeometryInput) {
         let transform = self.transform;
@@ -6067,6 +6220,22 @@ impl<'a, 'b> Lowering<'a, 'b> {
             if bbox.x0 < bbox.x1 && bbox.y0 < bbox.y1 {
                 self.items.push(Item::Ellipse {
                     ellipse,
+                    bbox,
+                    color: *color,
+                    clip: self.clip.clone(),
+                });
+            }
+            return;
+        }
+        if let PaintData::Solid(color) = paint
+            && !matches!(self.clip.as_deref(), Some(ClipMask::Geometry { .. }))
+            && let Some((rect, radii)) = analytic_rounded_rect(shape, transform)
+        {
+            let bbox = draw_box_f32(rect[0], rect[1], rect[2], rect[3], self.width, self.height);
+            if bbox.x0 < bbox.x1 && bbox.y0 < bbox.y1 {
+                self.items.push(Item::RoundedRect {
+                    rect,
+                    radii,
                     bbox,
                     color: *color,
                     clip: self.clip.clone(),
@@ -6462,73 +6631,103 @@ impl<'a, 'b> Lowering<'a, 'b> {
         } else {
             paint.transformed(self.transform.inverse())
         };
-        let [a, b, c, d, ..] = self.transform.as_coeffs();
+        let [a, b, c, d, tx, ty] = self.transform.as_coeffs();
+        let axis_only = b == 0.0 && c == 0.0;
         let matrix = [a as f32, b as f32, c as f32, d as f32];
         let (_, _, effective_size) =
             crate::render::glyph::canonical_glyph_scale(run.size, self.transform);
         let base_key = crate::render::glyph::glyph_key(run, 0, (0.0, 0.0), self.transform);
+        let strike = self.glyph_cache.strike(&base_key);
         let coords = run.coords.clone();
         let (surf_w, surf_h) = (self.width as i64, self.height as i64);
         let mut ready = std::mem::take(&mut self.anchor_scratch.ready_glyphs);
         ready.clear();
         let mut bounds = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
-        let flush_ready = |items: &mut Vec<Item>,
-                           ready: &mut Vec<PlacedGlyph>,
-                           bounds: &mut (i64, i64, i64, i64),
-                           paint: &PaintData,
-                           clip: &Option<ClipRef>| {
-            if ready.is_empty() {
-                return;
-            }
-            if ready.len() == 1 {
-                let g = ready.pop().expect("non-empty ready list");
-                items.push(Item::Glyph {
-                    mask: crate::render::glyph::GlyphMaskRef::Ready(g.mask),
-                    x: g.x,
-                    y: g.y,
-                    paint: paint.clone(),
-                    clip: clip.clone(),
-                });
-            } else {
-                let bbox = DrawBox {
-                    x0: bounds.0.clamp(0, surf_w) as u16,
-                    y0: bounds.1.clamp(0, surf_h) as u16,
-                    x1: bounds.2.clamp(0, surf_w) as u16,
-                    y1: bounds.3.clamp(0, surf_h) as u16,
-                };
-                if bbox.x0 < bbox.x1 && bbox.y0 < bbox.y1 {
-                    let glyphs: Arc<[PlacedGlyph]> = Arc::from_iter(ready.drain(..));
-                    items.push(Item::GlyphRun {
-                        glyphs,
-                        bbox,
+        let flush_ready =
+            |items: &mut Vec<Item>,
+             ready: &mut Vec<PlacedGlyph>,
+             bounds: &mut (i64, i64, i64, i64),
+             paint: &PaintData,
+             clip: &Option<ClipRef>,
+             strike: Option<&crate::render::glyph::StrikeEntry>| {
+                if ready.is_empty() {
+                    return;
+                }
+                let strike = strike.expect("ready glyphs come from a cached strike");
+                if ready.len() == 1 {
+                    let g = ready.pop().expect("non-empty ready list");
+                    let masks = strike.masks();
+                    items.push(Item::Glyph {
+                        mask: crate::render::glyph::GlyphMaskRef::Ready(Arc::clone(
+                            &masks[g.slot as usize],
+                        )),
+                        x: g.x,
+                        y: g.y,
                         paint: paint.clone(),
                         clip: clip.clone(),
                     });
                 } else {
-                    ready.clear();
+                    let bbox = DrawBox {
+                        x0: bounds.0.clamp(0, surf_w) as u16,
+                        y0: bounds.1.clamp(0, surf_h) as u16,
+                        x1: bounds.2.clamp(0, surf_w) as u16,
+                        y1: bounds.3.clamp(0, surf_h) as u16,
+                    };
+                    if bbox.x0 < bbox.x1 && bbox.y0 < bbox.y1 {
+                        let glyphs: Arc<[PlacedGlyph]> = Arc::from(ready.as_slice());
+                        ready.clear();
+                        items.push(Item::GlyphRun {
+                            glyphs,
+                            masks: strike.masks(),
+                            bbox,
+                            paint: paint.clone(),
+                            clip: clip.clone(),
+                        });
+                    } else {
+                        ready.clear();
+                    }
                 }
-            }
-            *bounds = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
-        };
+                *bounds = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
+            };
+        let mut cached_y: Option<(u32, i32, u8, f32)> = None;
         for glyph in run.glyphs.iter() {
             if glyph.transform.is_some() {
                 ready.clear();
                 self.anchor_scratch.ready_glyphs = ready;
                 return Err(RenderError::Unsupported("glyph-transform"));
             }
-            let o = self.transform * Point::new(f64::from(glyph.x), f64::from(glyph.y));
-            let ((ix, iy), subpixel) = crate::render::glyph::quantize_position(o.x, o.y);
-            let key = base_key.at(glyph.id, subpixel);
-            let x = ix as i32;
-            let y = iy as i32;
-            if let Some(mask) = self.glyph_cache.get(&key) {
-                if mask.w == 0 || mask.h == 0 {
+            let (x, y, subpixel, sub_idx) = if axis_only {
+                let ox = f64::from(glyph.x).mul_add(a, tx);
+                let (ix, qx, fx) = crate::render::glyph::quantize_axis_idx(ox);
+                let gy_bits = glyph.y.to_bits();
+                let (iy, qy_shifted, fy) = match cached_y {
+                    Some((bits, iy, qy_shifted, fy)) if bits == gy_bits => (iy, qy_shifted, fy),
+                    _ => {
+                        let oy = f64::from(glyph.y).mul_add(d, ty);
+                        let (iy_f, qy, fy) = crate::render::glyph::quantize_axis_idx(oy);
+                        let iy = iy_f as i32;
+                        let qy_shifted = qy << 2;
+                        cached_y = Some((gy_bits, iy, qy_shifted, fy));
+                        (iy, qy_shifted, fy)
+                    }
+                };
+                (ix as i32, iy, (fx, fy), qx | qy_shifted)
+            } else {
+                let o = self.transform * Point::new(f64::from(glyph.x), f64::from(glyph.y));
+                let (ix, qx, fx) = crate::render::glyph::quantize_axis_idx(o.x);
+                let (iy, qy, fy) = crate::render::glyph::quantize_axis_idx(o.y);
+                (ix as i32, iy as i32, (fx, fy), qx | (qy << 2))
+            };
+            if let Some((slot, left, top, mw, mh)) =
+                strike.and_then(|s| s.get_meta(glyph.id, sub_idx))
+            {
+                if mw == 0 || mh == 0 {
                     continue;
                 }
-                let mx0 = i64::from(x) + i64::from(mask.left);
-                let my0 = i64::from(y) + i64::from(mask.top);
-                let mx1 = mx0 + i64::from(mask.w);
-                let my1 = my0 + i64::from(mask.h);
+                let mx0 = i64::from(x) + i64::from(left);
+                let my0 = i64::from(y) + i64::from(top);
+                let mx1 = mx0 + i64::from(mw);
+                let my1 = my0 + i64::from(mh);
                 if mx1 <= 0 || my1 <= 0 || mx0 >= surf_w || my0 >= surf_h {
                     continue;
                 }
@@ -6539,10 +6738,24 @@ impl<'a, 'b> Lowering<'a, 'b> {
                 bounds.1 = bounds.1.min(my0);
                 bounds.2 = bounds.2.max(mx1);
                 bounds.3 = bounds.3.max(my1);
-                ready.push(PlacedGlyph { mask, x, y });
+                ready.push(PlacedGlyph {
+                    slot,
+                    x,
+                    y,
+                    y0: my0.clamp(0, surf_h) as u16,
+                    y1: my1.clamp(0, surf_h) as u16,
+                });
                 continue;
             }
-            flush_ready(self.items, &mut ready, &mut bounds, &paint, &self.clip);
+            flush_ready(
+                self.items,
+                &mut ready,
+                &mut bounds,
+                &paint,
+                &self.clip,
+                strike,
+            );
+            let key = base_key.at(glyph.id, subpixel);
             let slot: crate::render::glyph::GlyphSlot =
                 std::sync::Arc::new(std::sync::OnceLock::new());
             self.glyphs.push(GlyphReq {
@@ -6564,7 +6777,14 @@ impl<'a, 'b> Lowering<'a, 'b> {
                 clip: self.clip.clone(),
             });
         }
-        flush_ready(self.items, &mut ready, &mut bounds, &paint, &self.clip);
+        flush_ready(
+            self.items,
+            &mut ready,
+            &mut bounds,
+            &paint,
+            &self.clip,
+            strike,
+        );
         self.anchor_scratch.ready_glyphs = ready;
         Ok(())
     }
@@ -6883,6 +7103,13 @@ mod tests {
                 .iter()
                 .map(|item| match item {
                     Item::Draw { edges, .. } => bits(edges),
+                    Item::RoundedRect { rect, radii, .. } => vec![[
+                        u64::from(rect[0].to_bits()),
+                        u64::from(rect[1].to_bits()),
+                        u64::from(rect[2].to_bits()),
+                        u64::from(rect[3].to_bits()),
+                        u64::from(radii[0].to_bits()) | (u64::from(radii[1].to_bits()) << 32),
+                    ]],
                     _ => unreachable!("only fill/stroke draws emitted"),
                 })
                 .collect()

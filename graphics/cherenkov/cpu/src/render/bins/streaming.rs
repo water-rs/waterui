@@ -30,6 +30,7 @@ impl SelectionBuffer {
     }
 }
 
+#[derive(Clone)]
 pub struct Selection<'a> {
     items: &'a [Item],
     range: Range<usize>,
@@ -78,6 +79,11 @@ impl FrameIndex {
     #[expect(clippy::unused_self, reason = "same interface as the indexed strategy")]
     pub const fn band_x_bounds(&self, _band: usize, w: usize) -> (usize, usize) {
         (0, w)
+    }
+
+    #[expect(clippy::unused_self, reason = "same interface as the indexed strategy")]
+    pub const fn band_row_mask(&self, _band: usize) -> u16 {
+        u16::MAX
     }
 
     #[expect(clippy::unused_self, reason = "same interface as the indexed strategy")]

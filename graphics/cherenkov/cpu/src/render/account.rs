@@ -102,6 +102,7 @@ fn item_bytes(item: &Item) -> u64 {
         }
         Item::Shadow { clip, .. }
         | Item::Ellipse { clip, .. }
+        | Item::RoundedRect { clip, .. }
         | Item::Capsule { clip, .. }
         | Item::ConvexPoly { clip, .. }
         | Item::Polyline { clip, .. }

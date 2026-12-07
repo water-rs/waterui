@@ -174,6 +174,8 @@ impl SurfaceState {
 /// [`Renderer`] implementation.
 pub struct RasterRenderer {
     pool: rayon::ThreadPool,
+    /// Reusable non-blocking band-pass dispatcher sharing `pool`.
+    band_dispatch: Arc<raster::BandDispatch>,
     /// The host CPU's SIMD level, detected once at construction: the
     /// level every hot pass is dispatched under.
     level: fearless_simd::Level,
@@ -258,6 +260,7 @@ pub fn init(config: &RasterConfig) -> Result<(RasterRenderer, RasterInfo), Engin
             (
                 RasterRenderer {
                     pool,
+                    band_dispatch: Arc::new(raster::BandDispatch::new()),
                     level,
                     surfaces: FxHashMap::default(),
                     filters: filter::Registry::default(),
@@ -1048,6 +1051,7 @@ impl RasterRenderer {
             has_scopes,
         );
         let pool = &self.pool;
+        let dispatch = &self.band_dispatch;
         let level = self.level;
         let scratches = &mut self.worker_scratches;
         let peak = std::sync::atomic::AtomicU64::new(0);
@@ -1058,6 +1062,7 @@ impl RasterRenderer {
                 surf.damage.band_dirty_x.invalidate();
                 raster::render_bands(
                     pool,
+                    dispatch,
                     scratches,
                     level,
                     &items,
@@ -1076,6 +1081,7 @@ impl RasterRenderer {
                 let (selected_bands, dirty_x) = surf.damage.bands_and_dirty_x_mut();
                 raster::render_bands_f16(
                     pool,
+                    dispatch,
                     scratches,
                     level,
                     &items,
@@ -1315,6 +1321,7 @@ impl RasterRenderer {
                 let has_backdrop = !local_used.groups.is_empty();
                 let (draws, edges) = raster::render_bands(
                     &self.pool,
+                    &self.band_dispatch,
                     &mut self.worker_scratches,
                     self.level,
                     &items,
