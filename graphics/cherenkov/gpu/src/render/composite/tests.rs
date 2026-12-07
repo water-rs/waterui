@@ -1312,7 +1312,8 @@ fn by_region_splits_self_overlapping_draw_reading_target_and_rejects_excessive_b
         span([32.0, 0.0, 64.0, 64.0], true),
         span([16.0, 0.0, 48.0, 64.0], true),
         span([0.0, 0.0, 64.0, 64.0], true),
-    ];
+    ]
+    .into();
     f.passes = vec![p0, p1, p2, p3];
 
     // 64×64 f16 scratch saves ~98 KiB DRAM traffic, easily paying for 3 barriers.
@@ -1367,7 +1368,8 @@ fn by_region_splits_self_overlapping_draw_reading_target_and_rejects_excessive_b
         span([0.0, 0.0, 8.0, 8.0], true),
         span([0.0, 0.0, 8.0, 8.0], true),
         span([0.0, 0.0, 8.0, 8.0], true),
-    ];
+    ]
+    .into();
     small.passes[2].ranges[0].instances = 2..6;
     small.passes[3].ranges[0].instances = 6..7;
     let plan = ExecutionPlan::build(&small, formats(format), Ok(by_region_limits(4)));

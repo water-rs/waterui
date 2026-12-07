@@ -314,6 +314,7 @@ pub struct Mirror {
     /// `engine_tile{,_long,_image}_self.spv` for a draw sourcing its own
     /// slot.
     modules: [[vk::ShaderModule; 2]; 6],
+    linear_sampler: vk::Sampler,
     set_layouts: [vk::DescriptorSetLayout; 3],
     layout: vk::PipelineLayout,
     cache: vk::PipelineCache,
@@ -431,6 +432,7 @@ impl Mirror {
             local_read,
             eligible,
             modules: built.modules,
+            linear_sampler: built.linear_sampler,
             set_layouts: built.set_layouts,
             layout: built.layout,
             cache: built.cache,
@@ -821,6 +823,10 @@ impl Mirror {
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
                 descriptor_count: 4 * SETS_PER_POOL,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::SAMPLER,
+                descriptor_count: SETS_PER_POOL,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::INPUT_ATTACHMENT,
@@ -1431,6 +1437,7 @@ impl Mirror {
             for layout in self.set_layouts {
                 self.device.destroy_descriptor_set_layout(layout, None);
             }
+            self.device.destroy_sampler(self.linear_sampler, None);
             for module in self.modules.iter().flatten() {
                 self.device.destroy_shader_module(*module, None);
             }
@@ -1691,6 +1698,7 @@ fn raw_view(view: vk::ImageView) -> u64 {
 struct Built {
     /// `[family][self]` — see [`Mirror::modules`].
     modules: [[vk::ShaderModule; 2]; 6],
+    linear_sampler: vk::Sampler,
     set_layouts: [vk::DescriptorSetLayout; 3],
     layout: vk::PipelineLayout,
     cache: vk::PipelineCache,
@@ -1698,6 +1706,10 @@ struct Built {
 
 impl Built {
     /// Creates the mirror's immutable objects on `device`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds the immutable Vulkan pipeline layout, descriptor set layouts, and pipeline cache together"
+    )]
     fn build(&mut self, device: &ash::Device, data: Option<&[u8]>) -> Result<(), MirrorError> {
         let create_module = |bytes| {
             let code = words(bytes);
@@ -1766,12 +1778,31 @@ impl Built {
                 .descriptor_count(1)
                 .stage_flags(fragment),
         ];
-        // Group 1 mirrors `ENGINE_GROUP1`: source, backdrop, image and
-        // mask. A tile draw binds the dummy for the first two. The linear
-        // sampler is left out: only a backdrop effect's
-        // `backdrop_sample_blur` reads through it, and no tile family
-        // carries a backdrop effect.
-        let group1 = [sampled(0), sampled(1), sampled(2), sampled(3)];
+        // Group 1 mirrors `ENGINE_GROUP1`: source, backdrop, image, mask, and
+        // the linear sampler (binding 4) used by bilinear glyph atlas sampling.
+        let sampler_info = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::LINEAR)
+            .min_filter(vk::Filter::LINEAR)
+            .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
+        // SAFETY: `device` is live and `sampler_info` is valid.
+        self.linear_sampler = unsafe { device.create_sampler(&sampler_info, None) }
+            .map_err(|e| MirrorError::Vulkan("vkCreateSampler", e))?;
+        let immutable = [self.linear_sampler];
+        let group1 = [
+            sampled(0),
+            sampled(1),
+            sampled(2),
+            sampled(3),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(4)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(fragment)
+                .immutable_samplers(&immutable),
+        ];
         // Group 2 is the executor's own: the two input attachments
         // `build_tile_spirv.rs` rewrote the attachment reads onto.
         let group2: Vec<vk::DescriptorSetLayoutBinding<'_>> = TILE_INPUT_BINDINGS
@@ -1841,6 +1872,7 @@ impl Built {
             for layout in self.set_layouts {
                 device.destroy_descriptor_set_layout(layout, None);
             }
+            device.destroy_sampler(self.linear_sampler, None);
             for module in self.modules.iter().flatten() {
                 device.destroy_shader_module(*module, None);
             }

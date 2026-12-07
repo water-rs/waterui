@@ -71,6 +71,13 @@ impl Clears {
         self.instances[pass]
     }
 
+    /// Fast path for a single pass with full-screen demand (no partial clear).
+    #[inline]
+    pub fn clear_single(&mut self) {
+        self.instances.clear();
+        self.instances.push(None);
+    }
+
     #[expect(
         clippy::cast_precision_loss,
         reason = "device pixel coordinates fit f32"

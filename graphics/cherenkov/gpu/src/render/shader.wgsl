@@ -1094,19 +1094,40 @@ fn fs_simple(in: VsOut, classified: bool) -> vec4<f32> {
     var cov: f32;
     switch in.meta_.x {
         case KIND_GLYPH: {
-            var texel: vec2<i32>;
-            if classified {
-                texel = vec2<i32>(floor(in.local));
+            // cell-buffer
+            if (in.meta_.w & 0x80000000u) != 0u {
+                var texel: vec2<i32>;
+                if classified {
+                    texel = vec2<i32>(floor(in.local));
+                } else {
+                    texel = vec2<i32>(floor(in.device - in.cell.xy)) + vec2<i32>(cell_texel_origin(in.cell.zw, in.meta_.w));
+                }
+                cov = path_cell_coverage(texel, in.cell.zw, in.cell_texel, in.shape_a.xy, in.meta_.w);
             } else {
-                texel = vec2<i32>(floor(in.device - in.cell.xy)) + vec2<i32>(cell_texel_origin(in.cell.zw, in.meta_.w));
+            // cell-buffer
+                let tex_pos = select(in.device - in.cell.xy + in.cell.zw - in.shape_a.xy, in.local, classified);
+                if in.shape_a.x == 0.0 && in.shape_a.y == 0.0 {
+                    cov = textureLoad(atlas, vec2<i32>(floor(tex_pos)), 0).r;
+                } else {
+                    cov = textureSampleLevel(atlas, backdrop_sampler, tex_pos / vec2<f32>(textureDimensions(atlas)), 0.0).r;
+                }
+            // cell-buffer
             }
-            cov = path_cell_coverage(texel, in.cell.zw, in.cell_texel, in.shape_a.xy, in.meta_.w);
+            // cell-buffer
         }
         case KIND_SPAN: {
             cov = 1.0;
         }
         default: {
-            if classified && in.affine1.w > 0.0 {
+            if all(s.radii <= vec4<f32>(0.0)) && m[0].y == 0.0 && m[0].z == 0.0 {
+                // Exact analytical pixel-box overlap for an axis-aligned sharp rectangle:
+                // overlap of [|p| - 0.5, |p| + 0.5] with [-h, +h] in device pixels.
+                let sc = abs(vec2<f32>(m[0].x, m[0].w));
+                let h = s.half * sc;
+                let a = abs(in.local) * sc;
+                let ov = max(vec2<f32>(0.0), min(a + vec2<f32>(0.5), h) - max(a - vec2<f32>(0.5), -h));
+                cov = ov.x * ov.y;
+            } else if classified && in.affine1.w > 0.0 {
                 let r = vec2<f32>(s.half.x, s.half.x * s.aspect);
                 let u = abs(in.local) / r;
                 let rr = dot(u, u);
@@ -1689,7 +1710,13 @@ fn partial_vertex_inner(vi: u32, ii: u32, skip_opaque_spans: bool) -> PartialOut
     if skip_opaque_spans && opaque_span(inst) {
         out.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
-    let local = select(out.local, out.device - out.cell.xy + cell_texel_origin(out.cell.zw, out.meta_.w), out.meta_.x == KIND_GLYPH);
+    var glyph_sub = out.shape_a.xy;
+    // cell-buffer
+    if (out.meta_.w & 0x80000000u) != 0u {
+        glyph_sub = vec2<f32>(0.0);
+    }
+    // cell-buffer
+    let local = select(out.local, out.device - out.cell.xy + cell_texel_origin(out.cell.zw, out.meta_.w) - glyph_sub, out.meta_.x == KIND_GLYPH);
     return PartialOut(
         out.position,
         local,
@@ -1710,34 +1737,69 @@ fn vs_partial(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) 
 }
 
 fn partial_analytic_vertex(vi: u32, ii: u32, skip_opaque_spans: bool) -> PartialOut {
+    if VARIANT != VARIANT_SHADOW && vi < 8u {
+        let kind = instances[ii].meta_.x;
+        if kind == KIND_CONVEX {
+            let flags = u32(instances[ii].uv.y);
+            var dev: vec2<f32>;
+            if (flags & 1024u) != 0u {
+                let n = u32(instances[ii].uv.x);
+                let vi_c = min(vi, n - 1u);
+                let k = select((n - vi_c / 2u) % n, (vi_c + 1u) / 2u, (vi_c & 1u) == 1u);
+                let prev = select(k - 1u, n - 1u, k == 0u);
+                let next = select(k + 1u, 0u, k + 1u == n);
+                let vp = get_vert(ii, prev);
+                let vc = get_vert(ii, k);
+                let vn = get_vert(ii, next);
+                let e0 = vc - vp;
+                let e1 = vn - vc;
+                let n0 = vec2<f32>(e0.y, -e0.x) * inverseSqrt(dot(e0, e0));
+                let n1 = vec2<f32>(e1.y, -e1.x) * inverseSqrt(dot(e1, e1));
+                let r0 = dot(n0, vp) + (0.5 * (abs(n0.x) + abs(n0.y)) + 0.02);
+                let r1 = dot(n1, vc) + (0.5 * (abs(n1.x) + abs(n1.y)) + 0.02);
+                let det = n0.x * n1.y - n0.y * n1.x;
+                dev = vec2<f32>(
+                    (r0 * n1.y - n0.y * r1) / det,
+                    (n0.x * r1 - r0 * n1.x) / det,
+                );
+            } else {
+                let corner = min(vi, 3u);
+                let sx = f32(corner & 1u);
+                let sy = f32(corner >> 1u);
+                let b = instances[ii].bounds;
+                let p = vec2<f32>(mix(b.x, b.z, sx), mix(b.y, b.w, sy));
+                if (flags & 512u) != 0u {
+                    let v0 = instances[ii].shape.half;
+                    let v1 = vec2<f32>(instances[ii].shape.aspect, instances[ii].shape.exponent);
+                    let e = v1 - v0;
+                    let tan = e * inverseSqrt(max(dot(e, e), 1e-12));
+                    let nor = vec2<f32>(-tan.y, tan.x);
+                    dev = v0 + tan * p.x + nor * p.y;
+                } else {
+                    dev = p;
+                }
+            }
+            let ndc = (dev - globals.origin) / globals.size * 2.0 - 1.0;
+            let z = select(0.0, bitcast<f32>(0x3e000000u + ii * 8u), skip_opaque_spans);
+            return PartialOut(
+                vec4<f32>(ndc.x, -ndc.y, z, 1.0),
+                vec2<f32>(0.0),
+                ii,
+                vec2<f32>(0.0),
+                // cell-buffer
+                vec4<f32>(0.0),
+                0u,
+                vec2<f32>(0.0),
+                vec2<u32>(KIND_CONVEX, 0u),
+                // cell-buffer
+            );
+        }
+    }
     var out = partial_vertex_inner(vi, ii, skip_opaque_spans);
     if VARIANT == VARIANT_SHADOW || vi >= 8u {
         return out;
     }
-    let kind = instances[ii].meta_.x;
-    if kind == KIND_CONVEX && (u32(instances[ii].uv.y) & 1024u) != 0u {
-        let n = u32(instances[ii].uv.x);
-        let vi_c = min(vi, n - 1u);
-        let k = select((n - vi_c / 2u) % n, (vi_c + 1u) / 2u, (vi_c & 1u) == 1u);
-        let prev = select(k - 1u, n - 1u, k == 0u);
-        let next = select(k + 1u, 0u, k + 1u == n);
-        let vp = get_vert(ii, prev);
-        let vc = get_vert(ii, k);
-        let vn = get_vert(ii, next);
-        let e0 = vc - vp;
-        let e1 = vn - vc;
-        let n0 = vec2<f32>(e0.y, -e0.x) * inverseSqrt(dot(e0, e0));
-        let n1 = vec2<f32>(e1.y, -e1.x) * inverseSqrt(dot(e1, e1));
-        let r0 = dot(n0, vp) + (0.5 * (abs(n0.x) + abs(n0.y)) + 0.02);
-        let r1 = dot(n1, vc) + (0.5 * (abs(n1.x) + abs(n1.y)) + 0.02);
-        let det = n0.x * n1.y - n0.y * n1.x;
-        let p_out = vec2<f32>(
-            (r0 * n1.y - n0.y * r1) / det,
-            (n0.x * r1 - r0 * n1.x) / det,
-        );
-        let ndc = (p_out - globals.origin) / globals.size * 2.0 - 1.0;
-        out.position = vec4<f32>(ndc.x, -ndc.y, out.position.z, 1.0);
-    } else if kind == KIND_FILL {
+    if instances[ii].meta_.x == KIND_FILL {
         let s = instances[ii].shape;
         if s.exponent == 2.0 && all(s.radii == vec4<f32>(s.half.x)) {
             let aff = instances[ii].affine;
@@ -1830,6 +1892,109 @@ fn fs_partial(in: PartialOut) -> @location(0) vec4<f32> {
     return partial_body(in);
 }
 
+// Register-light specialization of `fs_simple` for passes whose `KIND_FILL`
+// instances are all axis-aligned sharp rectangles (`PASS_GENERAL_SHAPE == 0`):
+// excludes `shape_coverage` / `sdf_sample` / `corner_coverage` (and its stack
+// polygon array) so tile GPUs compile without register spill buffers.
+fn fs_simple_rect_body(in: VsOut, classified: bool) -> vec4<f32> {
+    var cov: f32;
+    switch in.meta_.x {
+        case KIND_GLYPH: {
+            // cell-buffer
+            if (in.meta_.w & 0x80000000u) != 0u {
+                var texel: vec2<i32>;
+                if classified {
+                    texel = vec2<i32>(floor(in.local));
+                } else {
+                    texel = vec2<i32>(floor(in.device - in.cell.xy)) + vec2<i32>(cell_texel_origin(in.cell.zw, in.meta_.w));
+                }
+                cov = path_cell_coverage(texel, in.cell.zw, in.cell_texel, in.shape_a.xy, in.meta_.w);
+            } else {
+            // cell-buffer
+                let tex_pos = select(in.device - in.cell.xy + in.cell.zw - in.shape_a.xy, in.local, classified);
+                if in.shape_a.x == 0.0 && in.shape_a.y == 0.0 {
+                    cov = textureLoad(atlas, vec2<i32>(floor(tex_pos)), 0).r;
+                } else {
+                    cov = textureSampleLevel(atlas, backdrop_sampler, tex_pos / vec2<f32>(textureDimensions(atlas)), 0.0).r;
+                }
+            // cell-buffer
+            }
+            // cell-buffer
+        }
+        case KIND_SPAN: {
+            cov = 1.0;
+        }
+        default: {
+            let sc = abs(vec2<f32>(in.affine0.x, in.affine0.w));
+            let h = in.shape_a.xy * sc;
+            let a = abs(in.local) * sc;
+            let ov = max(vec2<f32>(0.0), min(a + vec2<f32>(0.5), h) - max(a - vec2<f32>(0.5), -h));
+            cov = ov.x * ov.y;
+        }
+    }
+    cov = clamp(cov, 0.0, 1.0) * in.params.y;
+    if in.meta_.y == PAINT_TARGET_PREMULTIPLIED {
+        return in.shape_radii * cov;
+    }
+    return vec4<f32>(in.color * ColorScalar(cov));
+}
+
+@fragment
+fn fs_simple_rect(in: VsOut) -> @location(0) vec4<f32> {
+    return fs_simple_rect_body(in, false);
+}
+
+fn partial_body_rect(in: PartialOut) -> vec4<f32> {
+    let i = in.instance;
+    var data: VsOut;
+    data.local = in.local;
+    var kind = instances[i].meta_.x;
+    // cell-buffer
+    kind = in.cell_meta.x;
+    data.cell = in.cell;
+    data.cell_texel = in.cell_texel;
+    data.shape_a = vec4<f32>(in.interior, 0.0, 0.0);
+    data.meta_.w = in.cell_meta.y;
+    // cell-buffer
+    data.meta_.x = select(kind, KIND_GLYPH, kind == KIND_REGION);
+    let paint_kind = instances[i].meta_.y;
+    let raw_color = instances[i].color;
+    data.meta_.y = paint_kind;
+    if paint_kind == PAINT_TARGET_PREMULTIPLIED {
+        data.color = Color(raw_color);
+    } else {
+        data.color = select(
+            Color(vec4<f32>(0.0)),
+            premultiplied_in_space(raw_color, globals.space),
+            paint_kind == PAINT_SOLID,
+        );
+    }
+    data.params.y = instances[i].params.y;
+    if data.meta_.x != KIND_GLYPH && data.meta_.x != KIND_SPAN {
+        let s = instances[i].shape;
+        data.shape_a = vec4<f32>(s.half, s.aspect, s.exponent);
+        data.affine0 = instances[i].affine[0];
+    } else if paint_kind == PAINT_TARGET_PREMULTIPLIED {
+        data.shape_radii = raw_color;
+    }
+    return fs_simple_rect_body(data, true);
+}
+
+@fragment
+fn fs_partial_analytic_rect(in: PartialOut) -> @location(0) vec4<f32> {
+    let i = in.instance;
+    var kind = instances[i].meta_.x;
+    // cell-buffer
+    kind = in.cell_meta.x;
+    // cell-buffer
+    if kind == KIND_CONVEX {
+        let p = in.position.xy + globals.attachment_origin;
+        let cov = clamp(convex_eval(i, p).cov, 0.0, 1.0) * instances[i].params.y;
+        return vec4<f32>(premultiplied_in_space(instances[i].color, globals.space) * ColorScalar(cov));
+    }
+    return partial_body_rect(in);
+}
+
 @fragment
 fn fs_partial_analytic(in: PartialOut) -> @location(0) vec4<f32> {
     let i = in.instance;
@@ -1873,8 +2038,17 @@ fn fs_shadow(in: VsOut) -> vec4<f32> {
 }
 
 fn glyph_coverage(in: VsOut) -> f32 {
-    let texel = vec2<i32>(floor(in.device - in.cell.xy)) + vec2<i32>(cell_texel_origin(in.cell.zw, in.meta_.w));
-    return path_cell_coverage(texel, in.cell.zw, in.cell_texel, in.shape_a.xy, in.meta_.w);
+    // cell-buffer
+    if (in.meta_.w & 0x80000000u) != 0u {
+        let texel = vec2<i32>(floor(in.device - in.cell.xy)) + vec2<i32>(cell_texel_origin(in.cell.zw, in.meta_.w));
+        return path_cell_coverage(texel, in.cell.zw, in.cell_texel, in.shape_a.xy, in.meta_.w);
+    }
+    // cell-buffer
+    let tex_pos = in.device - in.cell.xy + in.cell.zw - in.shape_a.xy;
+    if in.shape_a.x == 0.0 && in.shape_a.y == 0.0 {
+        return textureLoad(atlas, vec2<i32>(floor(tex_pos)), 0).r;
+    }
+    return textureSampleLevel(atlas, backdrop_sampler, tex_pos / vec2<f32>(textureDimensions(atlas)), 0.0).r;
 }
 
 fn plain_composite(in: VsOut, cov: f32) -> vec4<f32> {
