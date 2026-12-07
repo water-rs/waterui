@@ -55,6 +55,11 @@ pub struct LinuxService {
     /// The account the service runs as; a transient `DynamicUser` when
     /// unset.
     user: Option<String>,
+    /// The prompt of the polkit action `<bundle id>.<service>` the package
+    /// installs for the service to authorize its clients against; no action
+    /// when unset. Users with an active local session are allowed, others
+    /// authenticate as an administrator.
+    polkit_message: Option<String>,
 }
 
 /// Linux capability names, from `capabilities(7)` (`linux/capability.h`,
@@ -126,6 +131,12 @@ impl ServiceDeclaration {
     #[must_use]
     pub fn linux_user(&self) -> Option<&str> {
         self.linux.user.as_deref()
+    }
+
+    /// The polkit action's prompt, when the service declares one.
+    #[must_use]
+    pub fn linux_polkit_message(&self) -> Option<&str> {
+        self.linux.polkit_message.as_deref()
     }
 
     fn check(&self, crate_name: &str) -> eyre::Result<()> {
@@ -312,6 +323,7 @@ struct SystemdUnitTemplate<'a> {
     exec_start: &'a str,
     user: Option<&'a str>,
     capabilities: String,
+    runtime_directory: String,
 }
 
 /// The systemd unit name of `service` in the app `bundle_id`:
@@ -321,18 +333,66 @@ pub fn systemd_unit_name(bundle_id: &str, service: &ServiceDeclaration) -> Strin
     format!("{bundle_id}.{}.service", service.name())
 }
 
-/// The systemd unit running `service` from `executable`, with exactly the
-/// declared capabilities in its bounding and ambient sets.
+#[derive(askama::Template)]
+#[template(path = "linux/polkit.policy.tpl", escape = "html")]
+struct PolkitPolicyTemplate<'a> {
+    action: &'a str,
+    description: &'a str,
+    message: &'a str,
+}
+
+/// The polkit action `<bundle id>.<service>` and its policy file, when
+/// `service` declares a polkit message.
+///
+/// # Errors
+///
+/// Returns an error when the bundle identifier is not a polkit action
+/// identifier (lowercase ASCII letters, digits, `.` and `-`), or the
+/// template does not render.
+pub fn polkit_policy(
+    bundle_id: &str,
+    service: &ServiceDeclaration,
+) -> eyre::Result<Option<(String, String)>> {
+    let Some(message) = service.linux_polkit_message() else {
+        return Ok(None);
+    };
+    let action = format!("{bundle_id}.{}", service.name());
+    eyre::ensure!(
+        action
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-'),
+        "the `{}` service's polkit action `{action}` must be lowercase ASCII letters, digits, `.` and `-`; the bundle identifier `{bundle_id}` is not",
+        service.name()
+    );
+    let policy = PolkitPolicyTemplate {
+        action: &action,
+        description: service.description(),
+        message,
+    }
+    .render()
+    .wrap_err_with(|| format!("rendering the `{}` polkit action", service.name()))?;
+    Ok(Some((action, policy)))
+}
+
+/// The systemd unit running `service` of the app `bundle_id` from
+/// `executable`, with exactly the declared capabilities in its bounding and
+/// ambient sets, and `/run/<bundle id>.<service>` as its runtime directory,
+/// where the service and the app meet (a control socket).
 ///
 /// # Errors
 ///
 /// Returns an error when the template does not render.
-pub fn systemd_unit(service: &ServiceDeclaration, executable: &str) -> eyre::Result<String> {
+pub fn systemd_unit(
+    bundle_id: &str,
+    service: &ServiceDeclaration,
+    executable: &str,
+) -> eyre::Result<String> {
     SystemdUnitTemplate {
         description: service.description(),
         exec_start: executable,
         user: service.linux_user(),
         capabilities: service.linux_capabilities().join(" "),
+        runtime_directory: format!("{bundle_id}.{}", service.name()),
     }
     .render()
     .wrap_err_with(|| format!("rendering the `{}` systemd unit", service.name()))
@@ -359,6 +419,7 @@ name = "tunnel"
 entry = "waterkit_vpn_service_main"
 description = "VPN tunnel"
 linux.capabilities = ["CAP_NET_ADMIN"]
+linux.polkit-message = "Authentication is required to control the VPN"
 "#;
 
     #[test]
@@ -416,11 +477,30 @@ linux.capabilities = ["CAP_NET_ADMIN"]
             systemd_unit_name("dev.acme.app", service),
             "dev.acme.app.tunnel.service"
         );
-        let unit = systemd_unit(service, "/opt/dev.acme.app/acme-tunnel").expect("unit");
+        let unit =
+            systemd_unit("dev.acme.app", service, "/opt/dev.acme.app/acme-tunnel").expect("unit");
         assert_eq!(
             unit,
             include_str!("../../../tests/fixtures/services/tunnel.service")
         );
+    }
+
+    #[test]
+    fn the_polkit_action_is_named_after_the_app_and_service() {
+        let mut services = Services::default();
+        services
+            .merge("waterkit-vpn", declared(TUNNEL))
+            .expect("merge");
+        let service = services.iter().next().expect("one service");
+        let (action, policy) = polkit_policy("dev.acme.app", service)
+            .expect("policy")
+            .expect("declared");
+        assert_eq!(action, "dev.acme.app.tunnel");
+        assert_eq!(
+            policy,
+            include_str!("../../../tests/fixtures/services/tunnel.policy")
+        );
+        assert!(polkit_policy("dev.Acme.app", service).is_err());
     }
 
     /// Staging writes one entry and one `[[bin]]` per service, and an empty

@@ -713,6 +713,7 @@ async fn package_linux(
     let bundle_id = project.bundle_identifier().to_string();
     let bundle_id = bundle_id.as_str();
     let mut units = Vec::new();
+    let mut policies = Vec::new();
     for service in services.iter() {
         let (_, service_built) = built
             .services
@@ -733,8 +734,15 @@ async fn package_linux(
         .await?;
         units.push((
             assets::services::systemd_unit_name(bundle_id, service),
-            assets::services::systemd_unit(service, &format!("/opt/{bundle_id}/{executable}"))?,
+            assets::services::systemd_unit(
+                bundle_id,
+                service,
+                &format!("/opt/{bundle_id}/{executable}"),
+            )?,
         ));
+        if let Some(policy) = assets::services::polkit_policy(bundle_id, service)? {
+            policies.push(policy);
+        }
     }
     let format = options.linux_format();
     if format == LinuxPackageFormat::Dir {
@@ -766,7 +774,7 @@ async fn package_linux(
     let bundle_id = bundle_id.to_owned();
     smol::unblock(move || {
         let package = LinuxPackage {
-            entries: collect_entries(&runtime_dir, &bundle_id, &binary, units)?,
+            entries: collect_entries(&runtime_dir, &bundle_id, &binary, units, policies)?,
             ..package
         };
         package.write(format, &dist).map(Some)

@@ -10,6 +10,7 @@ DynamicUser=yes
 {%- endif %}
 CapabilityBoundingSet={{ capabilities }}
 AmbientCapabilities={{ capabilities }}
+RuntimeDirectory={{ runtime_directory }}
 Restart=on-failure
 
 [Install]

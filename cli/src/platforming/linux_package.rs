@@ -77,8 +77,8 @@ pub struct LinuxPackage {
 }
 
 /// The installed paths of the staged app directory `runtime_dir` for the
-/// app `bundle_id` whose executable is `binary`, plus `units`
-/// (unit name, contents).
+/// app `bundle_id` whose executable is `binary`, plus `units` (unit name,
+/// contents) and `policies` (polkit action, policy file).
 ///
 /// # Errors
 ///
@@ -88,6 +88,7 @@ pub fn collect_entries(
     bundle_id: &str,
     binary: &str,
     units: Vec<(String, String)>,
+    policies: Vec<(String, String)>,
 ) -> eyre::Result<Vec<Entry>> {
     fn walk(dir: &Path, relative: &Path, out: &mut Vec<(PathBuf, PathBuf)>) -> eyre::Result<()> {
         let mut children = std::fs::read_dir(dir)
@@ -143,6 +144,12 @@ pub fn collect_entries(
         entries.push(Entry::Contents {
             dest: format!("/usr/lib/systemd/system/{unit}"),
             bytes: contents.into_bytes(),
+        });
+    }
+    for (action, policy) in policies {
+        entries.push(Entry::Contents {
+            dest: format!("/usr/share/polkit-1/actions/{action}.policy"),
+            bytes: policy.into_bytes(),
         });
     }
     Ok(entries)
@@ -430,7 +437,17 @@ mod tests {
             maintainer: "Acme <dev@acme.dev>".to_owned(),
             license: "MIT".to_owned(),
             summary: "Acme VPN".to_owned(),
-            entries: collect_entries(&staged, "dev.acme.app", "acme", units).expect("entries"),
+            entries: collect_entries(
+                &staged,
+                "dev.acme.app",
+                "acme",
+                units,
+                vec![(
+                    "dev.acme.app.tunnel".to_owned(),
+                    "<policyconfig/>\n".to_owned(),
+                )],
+            )
+            .expect("entries"),
             units: vec!["dev.acme.app.tunnel.service".to_owned()],
         }
     }
@@ -450,6 +467,7 @@ mod tests {
                 "/usr/share/applications/dev.acme.app.desktop",
                 "/usr/bin/acme",
                 "/usr/lib/systemd/system/dev.acme.app.tunnel.service",
+                "/usr/share/polkit-1/actions/dev.acme.app.tunnel.policy",
             ]
         );
     }

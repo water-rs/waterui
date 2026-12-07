@@ -473,12 +473,19 @@ entry = "acme_tunnel_main"            # an exported `extern "C" fn() -> i32`
 description = "Acme VPN tunnel"
 linux.capabilities = ["CAP_NET_ADMIN"]
 # linux.user = "acme"                 # default: a transient DynamicUser
+# linux.polkit-message = "Authentication is required to control Acme VPN"
 ```
 
 The service runs as its own executable, `<binary>-<name>`, whose exit status is
 what `entry` returns; the crate exports `entry` with `#[unsafe(no_mangle)]`. Its
 unit, `<bundle id>.<name>.service`, holds exactly the declared capabilities.
 Installing the package enables and starts it, and removing the package stops it.
+The unit's runtime directory is `/run/<bundle id>.<name>`. With
+`linux.polkit-message`, the package also installs the polkit action
+`<bundle id>.<name>`, which allows users with an active local session and asks
+anyone else to authenticate as an administrator. Every crate `water` builds can
+read the bundle identifier as `option_env!("WATERUI_BUNDLE_ID")`, so a service
+and its app derive the same socket path and action name.
 
 ## Platforms and backends
 

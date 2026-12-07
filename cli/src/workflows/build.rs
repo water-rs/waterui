@@ -1142,6 +1142,9 @@ fn resolve_rust_standard_library_in(libdir: &Path, triple: &Triple) -> std::io::
     }
 }
 
+/// The variable a build exposes the app's bundle identifier under.
+pub const BUNDLE_ID_ENV: &str = "WATERUI_BUNDLE_ID";
+
 /// Represents a Rust build for a specific target triple.
 #[derive(Debug, Clone)]
 pub struct RustBuild {
@@ -1772,11 +1775,23 @@ impl RustBuild {
     ///
     /// The host comes from `project`, so a build can never run under one
     /// host on behalf of a project opened with another.
+    ///
+    /// Every crate the build compiles can read the app's bundle identifier
+    /// as `option_env!("WATERUI_BUNDLE_ID")`: a crate whose service and app
+    /// halves rendezvous on a name the package installs (a control socket, a
+    /// polkit action) derives it from the identifier. Cargo records the
+    /// variable in the reading crate's dep-info, so a changed identifier
+    /// rebuilds only that crate.
     pub(crate) fn for_project(project: &Project, path: impl AsRef<Path>, triple: Triple) -> Self {
-        Self {
+        let mut build = Self {
             project: Some(project.clone()),
             ..Self::new(project.host(), path, triple)
-        }
+        };
+        build.envs.push((
+            BUNDLE_ID_ENV.to_owned(),
+            project.bundle_identifier().to_string().into(),
+        ));
+        build
     }
 
     /// The host this build's spawned tools run under.
