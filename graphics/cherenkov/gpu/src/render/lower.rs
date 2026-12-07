@@ -786,6 +786,9 @@ pub struct Frame {
     /// Reusable scratch buffer for `compute_hoisted_shadow_count` so shadow
     /// hoisting never allocates per frame.
     hoist_simple_bboxes: Vec<[f32; 4]>,
+    /// Recycled `Pass::ranges` buffers so steady-state frames avoid per-pass
+    /// `Vec<DrawRange>` allocation and free churn.
+    ranges_pool: Vec<Vec<DrawRange>>,
     open: Option<OpenPass>,
 }
 
@@ -940,7 +943,12 @@ impl Frame {
         self.command_sources.clear();
         self.instances.clear();
         self.stops.clear();
-        self.passes.clear();
+        for mut pass in self.passes.drain(..) {
+            pass.ranges.clear();
+            if pass.ranges.capacity() > 0 && self.ranges_pool.len() < 16 {
+                self.ranges_pool.push(pass.ranges);
+            }
+        }
         self.content.clear();
         self.external.clear();
         self.filters.clear();
@@ -4302,7 +4310,7 @@ impl<'a> Lowering<'a> {
             variant: ShaderVariant::Simple,
             backdrop_copy: None,
             capture: None,
-            ranges: Vec::new(),
+            ranges: self.frame.ranges_pool.pop().unwrap_or_default(),
             seg_start: instance_index(self.frame.instances.len()),
             maybe_coverage: matches!(target, Target::Part(_)),
             has_opaque_interior: false,

@@ -9563,50 +9563,17 @@ impl GpuRenderer {
         // The frame's GPU coverage context restarts with its lowers
         // (issue #2543).
         self.gpu_cov.begin_frame(cherenkov::Instant::now());
-        if !results
-            .iter()
-            .any(|r| r.as_ref().is_ok_and(|l| !l.pending.is_empty()))
-            && !self.atlas.should_check_shrink()
-            && pending.iter_mut().zip(results.iter()).all(|(surf, r)| {
-                r.as_ref().is_ok_and(|l| {
-                    l.cell_patches.is_empty()
-                        && l.mask_patches.is_empty()
-                        && surf.layers.values_mut().all(|content| {
-                            content.is_streaming()
-                                || content
-                                    .retained
-                                    .prepared()
-                                    .1
-                                    .iter()
-                                    .filter_map(|e| e.data.as_ref())
-                                    .all(|e| {
-                                        e.refs & lower::DEFERRED_REFS == 0
-                                            && e.pending_cells_empty()
-                                    })
-                        })
-                })
+        if results.iter().all(|r| {
+            r.as_ref().is_ok_and(|l| {
+                l.pending.is_empty() && l.cell_patches.is_empty() && l.mask_patches.is_empty()
             })
+        }) && !self.atlas.should_check_shrink()
+            && pending
+                .iter()
+                .all(|surf| surf.layers.values().all(lower::ContentData::is_streaming))
         {
             self.gpu_cov.settle(false);
             self.atlas.begin_commit(&[]);
-            let live_stamp = self.atlas.live_stamp();
-            for surf in pending.iter_mut() {
-                for content in surf.layers.values_mut() {
-                    if content.is_streaming() {
-                        continue;
-                    }
-                    let (_, emissions) = content.retained.prepared();
-                    for emission in emissions.iter_mut().filter_map(|e| e.data.as_mut()) {
-                        if emission.live_stamp != live_stamp
-                            && content.storage.refs[emission.refs_range()]
-                                .iter()
-                                .all(|&(s, ep)| self.atlas.shelf_matches(s, ep))
-                        {
-                            emission.live_stamp = live_stamp;
-                        }
-                    }
-                }
-            }
             return;
         }
         let rasters: Vec<&glyph::PendingRaster> = results
@@ -10020,9 +9987,11 @@ impl GpuRenderer {
         }
     }
 
+    #[inline]
     #[expect(
+        clippy::too_many_lines,
         clippy::cast_precision_loss,
-        reason = "atlas coordinates fit exactly in f32"
+        reason = "single-site atlas patch commit and atlas coordinates fit exactly in f32"
     )]
     fn apply_pending(
         &mut self,
@@ -10031,38 +10000,43 @@ impl GpuRenderer {
         writes: &mut glyph::CellWrites,
     ) -> Result<(), RenderError> {
         let pending = std::mem::take(&mut lowered.pending);
-        // The batch's texel arena moves into the commit's writes, which
-        // keep it alive until the upload below has consumed its bytes.
-        let arena = writes.push_arena(std::mem::take(&mut lowered.path_arena));
         let mut origins = std::mem::take(&mut self.pending_origins);
         origins.clear();
-        for raster in pending {
-            origins.push(self.apply_raster(raster, arena, writes)?);
-        }
-        // DrawRange.gpu records a pending index; resolve it to the
-        // compute record `apply_raster` assigned (issue #2543).
-        for range in surf
-            .frame
-            .passes
-            .iter_mut()
-            .flat_map(|pass| pass.ranges.iter_mut())
-        {
-            if let Some(p) = range.gpu {
-                let PendingOrigin::Gpu(index) = origins[p as usize] else {
-                    unreachable!("gpu draw range must reference a GpuPath raster");
-                };
-                range.gpu = Some(index);
+        let paths: Vec<_> = if pending.is_empty() {
+            lowered.path_arena.clear();
+            Vec::new()
+        } else {
+            // The batch's texel arena moves into the commit's writes, which
+            // keep it alive until the upload below has consumed its bytes.
+            let arena = writes.push_arena(std::mem::take(&mut lowered.path_arena));
+            for raster in pending {
+                origins.push(self.apply_raster(raster, arena, writes)?);
             }
-        }
-        // Admissions can move the atlas's map entries. Borrow only after
-        // the whole batch is placed; its touched shelves remain pinned.
-        let paths: Vec<_> = origins
-            .iter()
-            .map(|origin| match origin {
-                PendingOrigin::Path(key) => Some(self.atlas.path(*key).expect("just stored")),
-                _ => None,
-            })
-            .collect();
+            // DrawRange.gpu records a pending index; resolve it to the
+            // compute record `apply_raster` assigned (issue #2543).
+            for range in surf
+                .frame
+                .passes
+                .iter_mut()
+                .flat_map(|pass| pass.ranges.iter_mut())
+            {
+                if let Some(p) = range.gpu {
+                    let PendingOrigin::Gpu(index) = origins[p as usize] else {
+                        unreachable!("gpu draw range must reference a GpuPath raster");
+                    };
+                    range.gpu = Some(index);
+                }
+            }
+            // Admissions can move the atlas's map entries. Borrow only after
+            // the whole batch is placed; its touched shelves remain pinned.
+            origins
+                .iter()
+                .map(|origin| match origin {
+                    PendingOrigin::Path(key) => Some(self.atlas.path(*key).expect("just stored")),
+                    _ => None,
+                })
+                .collect()
+        };
         let cell_origin = |p: u32, c: u32| match &origins[p as usize] {
             PendingOrigin::Glyph((x, y), _) => [*x as f32, *y as f32],
             PendingOrigin::Path(_) => {
