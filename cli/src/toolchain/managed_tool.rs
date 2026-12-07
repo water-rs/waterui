@@ -29,8 +29,6 @@ use crate::{
 pub enum ArchiveKind {
     /// A `.zip` archive.
     Zip,
-    /// A gzipped `.tar` archive.
-    TarGz,
 }
 
 /// A pinned release archive that unpacks under `~/.water/tools/<name>/<version>/`.
@@ -182,10 +180,6 @@ impl ManagedTool {
                     ArchiveKind::Zip => {
                         zip::ZipArchive::new(file)?.extract(&extract_dir)?;
                     }
-                    ArchiveKind::TarGz => {
-                        tar::Archive::new(flate2::read::GzDecoder::new(file))
-                            .unpack(&extract_dir)?;
-                    }
                 }
                 Ok(())
             }
@@ -277,98 +271,6 @@ pub fn cmake() -> Option<ManagedTool> {
     })
 }
 
-/// `sccache` from the pinned Mozilla release artifact.
-///
-/// A zip on Windows, a gzipped tar on Linux and macOS. Distribution
-/// packages lag the 0.9.0 floor the cache protocol needs (apt carries
-/// 0.7.x, Fedora none), so the pinned artifact is the repair wherever
-/// upstream publishes one. Upstream publishes no Windows x86 build.
-#[must_use]
-pub fn sccache() -> Option<ManagedTool> {
-    let (triple, sha256, archive) = if cfg!(all(windows, target_arch = "x86_64")) {
-        (
-            "x86_64-pc-windows-msvc",
-            "8965c74d5e8a225244f741e18ad2f3f504f48228dc1bac948fc22761a348363d",
-            ArchiveKind::Zip,
-        )
-    } else if cfg!(all(windows, target_arch = "aarch64")) {
-        (
-            "aarch64-pc-windows-msvc",
-            "205d613fa74a9a0525e41a5ace77b1c71907d5bd4a5e668bad79111776829290",
-            ArchiveKind::Zip,
-        )
-    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        (
-            "x86_64-unknown-linux-musl",
-            "45f1447fbe231e3037bde351ef70677dd212216c8d62ae7ca409fecc4d6acc89",
-            ArchiveKind::TarGz,
-        )
-    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        (
-            "aarch64-unknown-linux-musl",
-            "2b3284d5da3b46a47dc4229e75bb7b88ac4aa99c8d754fb7d2f84997e5a4354a",
-            ArchiveKind::TarGz,
-        )
-    } else if cfg!(all(
-        target_os = "linux",
-        target_arch = "arm",
-        target_abi = "eabihf"
-    )) {
-        (
-            "armv7-unknown-linux-musleabi",
-            "5e1b69e95cee1b19f0d0669eb1b1597f51770fc602e4321adfea99143cac6ce9",
-            ArchiveKind::TarGz,
-        )
-    } else if cfg!(all(target_os = "linux", target_arch = "x86")) {
-        (
-            "i686-unknown-linux-musl",
-            "e23e961b549c3c40ac0d504e0d4a63a5da2ef1b44ac253c55bef55e755fdf340",
-            ArchiveKind::TarGz,
-        )
-    } else if cfg!(all(target_os = "linux", target_arch = "riscv64")) {
-        (
-            "riscv64gc-unknown-linux-musl",
-            "ee204961bae9c7033971a7a65e93e66431c8e2ca4af9123330ac3e94afacd4de",
-            ArchiveKind::TarGz,
-        )
-    } else if cfg!(all(target_os = "linux", target_arch = "s390x")) {
-        (
-            "s390x-unknown-linux-musl",
-            "c7e532bc7f2e6e1f27c9087172a95faf3b85672256775fde3e8cf26d9934f4fe",
-            ArchiveKind::TarGz,
-        )
-    } else if cfg!(all(target_os = "linux", target_arch = "loongarch64")) {
-        (
-            "loongarch64-unknown-linux-musl",
-            "2c165dd599675a31be5d0e100e8df2bb22919d75ac711f9060acd96fcb7c6626",
-            ArchiveKind::TarGz,
-        )
-    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        (
-            "aarch64-apple-darwin",
-            "308184519b646f5125289e8515b36f6ca65a13a041923994aebe702348674e8e",
-            ArchiveKind::TarGz,
-        )
-    } else {
-        return None;
-    };
-    let package = format!("sccache-v0.18.0-{triple}");
-    let (extension, binary) = match archive {
-        ArchiveKind::Zip => ("zip", format!("{package}/sccache.exe")),
-        ArchiveKind::TarGz => ("tar.gz", format!("{package}/sccache")),
-    };
-    Some(ManagedTool {
-        name: "sccache",
-        version: "0.18.0",
-        url: format!(
-            "https://github.com/mozilla/sccache/releases/download/v0.18.0/{package}.{extension}"
-        ),
-        sha256,
-        binary,
-        archive,
-    })
-}
-
 /// A JDK (Temurin 21) for a Windows host without a package manager, from the
 /// pinned Adoptium release zip.
 #[must_use]
@@ -402,7 +304,7 @@ pub fn jdk() -> Option<ManagedTool> {
 #[must_use]
 pub fn all() -> Vec<ManagedTool> {
     let mut tools = vec![dxc()];
-    for tool in [cmake(), sccache(), jdk()].into_iter().flatten() {
+    for tool in [cmake(), jdk()].into_iter().flatten() {
         tools.push(tool);
     }
     tools

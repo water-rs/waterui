@@ -113,13 +113,13 @@ pub async fn ensure_launcher(project: &Project) -> eyre::Result<PathBuf> {
 pub async fn build(
     project: &Project,
     launcher_dir: &Path,
-    sccache_path: Option<PathBuf>,
+    stow_path: Option<PathBuf>,
     progress: Option<BuildProgress>,
 ) -> eyre::Result<BuiltTarget> {
     let mut build = RustBuild::for_project(project, launcher_dir, target_lexicon::Triple::host())
         .with_target_dir(project.water_target_dir(RustLinkage::Static).await?);
-    if let Some(sccache_path) = sccache_path {
-        build = build.with_sccache(sccache_path);
+    if let Some(stow_path) = stow_path {
+        build = build.with_stow(stow_path);
     }
     if let Some(progress) = progress {
         build = build.with_progress(progress);

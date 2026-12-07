@@ -115,10 +115,6 @@ sysinfo = { version = "0.39", default-features = false, features = ["system"] } 
 # packages, browser runtimes, asset catalogs — is stored or deflated, so the
 # bzip2/lzma/zstd/xz/ppmd/AES codecs `default` also pulls are never reached.
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
-# Gzipped-tar extraction for managed tools whose upstream releases ship
-# `.tar.gz` (sccache on Linux and macOS).
-flate2 = "1"
-tar = "0.4"
 fs_extra = "1.3"
 askama = "0.16"
 resvg = { version = "0.48.1", optional = true }
@@ -196,7 +192,7 @@ libc = "0.2"
 [target.'cfg(unix)'.dependencies]
 # Process-group signalling for the `water run` web dev server (SIGTERM/SIGKILL
 # to the bundler tree the package manager re-execs).
-nix = { version = "0.31", features = ["fs", "process", "signal", "user"] }
+nix = { version = "0.31", features = ["fs", "process", "signal"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # `.icns` encoding for hand-assembled app bundles. Only the macOS packaging path
@@ -228,8 +224,6 @@ nix = { version = "0.31", features = ["fs", "process", "signal"] }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
-    "Win32_Security",
-    "Win32_Security_Authorization",
     "Win32_System_Console",
     "Win32_System_JobObjects",
     "Win32_System_Threading",

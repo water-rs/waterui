@@ -105,8 +105,8 @@ pub struct HydrolysisPreviewRequest<'a> {
     pub scale: f32,
     /// Capture extended-dynamic-range HDR output (`--hdr`).
     pub hdr: bool,
-    /// `sccache` binary used for compilation caching, when available.
-    pub sccache_path: Option<PathBuf>,
+    /// `stow` binary used for compilation caching, when available.
+    pub stow_path: Option<PathBuf>,
     /// Sink compile progress is reported to while the preview build runs cargo.
     pub progress: Option<BuildProgress>,
 }
@@ -284,8 +284,8 @@ async fn build_preview_session(
     .await?;
 
     let mut build_options = BuildOptions::default_development(TargetBackend::Hydrolysis);
-    if let Some(sccache_path) = request.sccache_path.clone() {
-        build_options = build_options.with_sccache(sccache_path);
+    if let Some(stow_path) = request.stow_path.clone() {
+        build_options = build_options.with_stow(stow_path);
     }
     if let Some(progress) = request.progress.clone() {
         build_options = build_options.with_progress(progress);
@@ -323,7 +323,7 @@ pub async fn discover_hydrolysis_previews(
     project_path: &Path,
     theme: HydrolysisPreviewTheme,
     platform: TargetPlatform,
-    sccache_path: Option<PathBuf>,
+    stow_path: Option<PathBuf>,
     progress: Option<BuildProgress>,
 ) -> Result<Vec<PreviewMeta>> {
     let request = HydrolysisPreviewRequest {
@@ -339,7 +339,7 @@ pub async fn discover_hydrolysis_previews(
         color_scheme: None,
         scale: DEFAULT_PREVIEW_SCALE,
         hdr: false,
-        sccache_path,
+        stow_path,
         progress,
     };
     let (_project, built) = build_preview_session(&request, None, false).await?;

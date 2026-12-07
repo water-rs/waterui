@@ -58,8 +58,8 @@ pub async fn build_gtk4(project: &Project, options: BuildOptions) -> eyre::Resul
                 .await?;
         build = build.with_features(dylib_features);
     }
-    if let Some(sccache_path) = options.sccache_path() {
-        build = build.with_sccache(sccache_path.to_path_buf());
+    if let Some(stow_path) = options.stow_path() {
+        build = build.with_stow(stow_path.to_path_buf());
     }
     if let Some(progress) = options.progress() {
         build = build.with_progress(progress.clone());

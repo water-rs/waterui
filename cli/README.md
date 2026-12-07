@@ -178,7 +178,7 @@ The `RustBuild` type wraps `cargo build` with platform-specific configuration:
 
 - Target triple selection (e.g., `aarch64-apple-ios-sim`)
 - Simulator-specific clang args for bindgen
-- Optional sccache integration for faster builds
+- Optional `water-rs/stow` integration for prebuilt and shared local compilation caching
 
 ### Toolchain Management
 

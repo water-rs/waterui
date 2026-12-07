@@ -56,32 +56,13 @@ pub enum CommandError {
     },
 }
 
-/// Returns a platform-appropriate installation hint for sccache.
+/// Returns a platform-appropriate installation hint for `water-rs/stow`.
 #[must_use]
-pub const fn sccache_install_hint() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "brew install sccache"
-    } else if cfg!(target_os = "linux") {
-        "your distro package manager (e.g. apt/dnf/pacman) or cargo install sccache"
-    } else if cfg!(target_os = "windows") {
-        "winget install Mozilla.sccache or cargo install sccache"
+pub const fn stow_install_hint() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "irm https://stow.waterui.dev/install.ps1 | iex"
     } else {
-        "cargo install sccache"
-    }
-}
-
-/// Returns a platform-appropriate upgrade hint for an already-installed
-/// sccache that is too old — `install` is a no-op on an existing package.
-#[must_use]
-pub const fn sccache_upgrade_hint() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "brew upgrade sccache"
-    } else if cfg!(target_os = "linux") {
-        "your distro package manager or cargo install sccache --force"
-    } else if cfg!(target_os = "windows") {
-        "winget upgrade Mozilla.sccache or cargo install sccache --force"
-    } else {
-        "cargo install sccache --force"
+        "curl -fsSL https://stow.waterui.dev/install.sh | sh"
     }
 }
 

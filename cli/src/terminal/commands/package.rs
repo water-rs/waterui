@@ -363,10 +363,10 @@ async fn prepare_packaging_context(shell: &Shell, args: &Args) -> Result<Option<
     let mut build_options = BuildOptions::packaging(args.profile())
         .with_progress(shell.build_progress())
         .with_features(args.features.values());
-    if let Some(sccache_path) =
-        super::detect_sccache_path(shell, &waterui_cli::toolchain::Host::current()).await
+    if let Some(stow_path) =
+        super::detect_stow_path(shell, &waterui_cli::toolchain::Host::current()).await
     {
-        build_options = build_options.with_sccache(sccache_path);
+        build_options = build_options.with_stow(stow_path);
     }
 
     Ok(Some(PackagingContext {

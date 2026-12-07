@@ -48,14 +48,14 @@ async fn run_preview_test(shell: &Shell, args: PreviewTestArgs) -> Result<()> {
     let scale = request::parse_scale(args.scale)?;
     let color_scheme = args.color_scheme.map(Into::into);
     let crate_name = read_project_crate_name(&project_path).await?;
-    let sccache_path = super::detect_sccache_path(shell, &host).await;
+    let stow_path = super::detect_stow_path(shell, &host).await;
     let targets = resolve_test_targets(
         &host,
         &project_path,
         &crate_name,
         &args,
         target_platform,
-        sccache_path.as_deref(),
+        stow_path.as_deref(),
         Some(&shell.build_progress()),
     )
     .await?;
@@ -88,7 +88,7 @@ async fn run_preview_test(shell: &Shell, args: PreviewTestArgs) -> Result<()> {
                 color_scheme,
                 scale,
                 hdr: args.hdr,
-                sccache_path: sccache_path.clone(),
+                stow_path: stow_path.clone(),
                 progress: Some(shell.build_progress()),
             },
             &automation_body,
@@ -356,8 +356,8 @@ pub async fn run(shell: &Shell, args: Args) -> Result<()> {
     let kotlin_toolchain =
         request::check_toolchain_for_backend(&host, &project_path, request.backend()).await?;
 
-    // Detect sccache for compilation caching
-    let sccache_path = super::detect_sccache_path(shell, &host).await;
+    // Detect stow for compilation caching
+    let stow_path = super::detect_stow_path(shell, &host).await;
 
     let scenario = load_preview_scenario(
         args.scenario.as_deref(),
@@ -405,7 +405,7 @@ pub async fn run(shell: &Shell, args: Args) -> Result<()> {
                 color_scheme: request.color_scheme(),
                 scale: request.scale(),
                 hdr: request.hdr(),
-                sccache_path,
+                stow_path,
                 progress: Some(shell.build_progress()),
             },
             &args.output,
@@ -436,7 +436,7 @@ pub async fn run(shell: &Shell, args: Args) -> Result<()> {
                 color_scheme: request.color_scheme(),
                 scale: request.scale(),
                 hdr: request.hdr(),
-                sccache_path,
+                stow_path,
                 progress: Some(shell.build_progress()),
             },
             &args.output,
@@ -625,7 +625,7 @@ async fn resolve_test_targets(
     crate_name: &str,
     args: &PreviewTestArgs,
     target_platform: waterui_cli::platform::TargetPlatform,
-    sccache_path: Option<&Path>,
+    stow_path: Option<&Path>,
     progress: Option<&BuildProgress>,
 ) -> Result<Vec<(PreviewTarget, Option<(f32, f32)>)>> {
     match (args.all, args.target.as_deref()) {
@@ -642,7 +642,7 @@ async fn resolve_test_targets(
                 crate_name,
                 args.theme.into(),
                 target_platform,
-                sccache_path,
+                stow_path,
                 progress,
             )
             .await
@@ -678,7 +678,7 @@ async fn discover_preview_targets(
     crate_name: &str,
     theme: HydrolysisPreviewTheme,
     target_platform: waterui_cli::platform::TargetPlatform,
-    sccache_path: Option<&Path>,
+    stow_path: Option<&Path>,
     progress: Option<&BuildProgress>,
 ) -> Result<Vec<(PreviewTarget, Option<(f32, f32)>)>> {
     let records = discover_hydrolysis_previews(
@@ -686,7 +686,7 @@ async fn discover_preview_targets(
         project_path,
         theme,
         target_platform,
-        sccache_path.map(Path::to_path_buf),
+        stow_path.map(Path::to_path_buf),
         progress.cloned(),
     )
     .await?;

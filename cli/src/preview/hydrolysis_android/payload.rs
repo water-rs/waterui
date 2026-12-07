@@ -221,8 +221,8 @@ impl DevicePayload {
         let dir = root.join(PAYLOAD_DIR);
         prune_to_layout(&root, &dir).await?;
         let mut options = BuildOptions::default_development(TargetBackend::Hydrolysis);
-        if let Some(sccache_path) = request.sccache_path.clone() {
-            options = options.with_sccache(sccache_path);
+        if let Some(stow_path) = request.stow_path.clone() {
+            options = options.with_stow(stow_path);
         }
         if let Some(progress) = request.progress.clone() {
             options = options.with_progress(progress);

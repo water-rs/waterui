@@ -398,9 +398,9 @@ pub(crate) async fn reject_unsupported_dynamic_linking(
 /// and the module fails to `dlopen` on a missing generic instantiation.
 ///
 /// The choice is unconditional precisely so it cannot depend on an environmental accident
-/// such as whether a machine has `sccache` installed. Little is given up: every generated
+/// such as whether a machine has `stow` installed. Little is given up: every generated
 /// backend builds into one shared target directory where Cargo already reuses each unit's
-/// compiled artifact across backends and feature variants — while an `sccache` entry,
+/// compiled artifact across backends and feature variants — while `stow`,
 /// which requires incremental to be off, covers what that sharing cannot.
 pub fn configure_generated_crate_compilation(command: &mut Command) {
     command.env("CARGO_INCREMENTAL", "0");
@@ -1138,8 +1138,8 @@ pub struct RustBuild {
     project: Option<Project>,
     /// Explicit Cargo target directory for cross-project artifact reuse.
     target_dir: Option<PathBuf>,
-    /// Optional path to sccache for compilation caching.
-    sccache_path: Option<PathBuf>,
+    /// Optional path to `stow` for compilation caching.
+    stow_path: Option<PathBuf>,
     /// Cargo features to enable.
     features: Vec<String>,
     /// Override the final crate type built by `cargo rustc`.
@@ -1255,8 +1255,8 @@ pub struct BuildOptions {
     features: Vec<String>,
     profile: BuildProfile,
     output_dir: Option<std::path::PathBuf>,
-    /// Optional path to sccache for compilation caching.
-    sccache_path: Option<std::path::PathBuf>,
+    /// Optional path to `stow` for compilation caching.
+    stow_path: Option<std::path::PathBuf>,
     /// Optional target triple override.
     target_triple: Option<Triple>,
     /// Rust runtime linkage used by the final native application.
@@ -1288,7 +1288,7 @@ impl BuildOptions {
             profile,
             features: Vec::new(),
             output_dir: None,
-            sccache_path: None,
+            stow_path: None,
             target_triple: None,
             linkage: RustLinkage::SharedRuntime,
             dev_server: false,
@@ -1358,7 +1358,7 @@ impl BuildOptions {
             profile,
             features: Vec::new(),
             output_dir: None,
-            sccache_path: None,
+            stow_path: None,
             target_triple: None,
             linkage: RustLinkage::Static,
             dev_server: false,
@@ -1437,19 +1437,19 @@ impl BuildOptions {
         self
     }
 
-    /// Get the sccache path, if configured
+    /// Get the `stow` path, if configured.
     #[must_use]
-    pub fn sccache_path(&self) -> Option<&std::path::Path> {
-        self.sccache_path.as_deref()
+    pub fn stow_path(&self) -> Option<&std::path::Path> {
+        self.stow_path.as_deref()
     }
 
-    /// Set the sccache path for compilation caching.
+    /// Set the `stow` path for compilation caching.
     ///
-    /// When set, `RUSTC_WRAPPER` will be configured to use sccache,
-    /// which can significantly improve build times by caching compiled artifacts.
+    /// When set, Cargo builds route through `water-rs/stow` (reusing existing
+    /// global `stow setup` wiring when present, or applying `stow setup --github-env`).
     #[must_use]
-    pub fn with_sccache(mut self, sccache_path: impl Into<std::path::PathBuf>) -> Self {
-        self.sccache_path = Some(sccache_path.into());
+    pub fn with_stow(mut self, stow_path: impl Into<std::path::PathBuf>) -> Self {
+        self.stow_path = Some(stow_path.into());
         self
     }
 
@@ -1737,7 +1737,7 @@ impl RustBuild {
             triple,
             project: None,
             target_dir: None,
-            sccache_path: None,
+            stow_path: None,
             features: Vec::new(),
             crate_type_override: None,
             rustc_flags: Vec::new(),
@@ -1776,13 +1776,13 @@ impl RustBuild {
         self
     }
 
-    /// Set the sccache path for compilation caching.
+    /// Set the `stow` path for compilation caching.
     ///
-    /// When set, `RUSTC_WRAPPER` will be configured to use sccache,
-    /// which can significantly improve incremental build times.
+    /// When set, Cargo builds route through `water-rs/stow` (reusing existing
+    /// global `stow setup` wiring when present, or applying `stow setup --github-env`).
     #[must_use]
-    pub fn with_sccache(mut self, sccache_path: PathBuf) -> Self {
-        self.sccache_path = Some(sccache_path);
+    pub fn with_stow(mut self, stow_path: PathBuf) -> Self {
+        self.stow_path = Some(stow_path);
         self
     }
 
@@ -2504,9 +2504,12 @@ Automatic meson installation failed: {install_err}\n\n{}",
 
         configure_generated_crate_compilation(cmd);
 
-        // Use sccache as rustc wrapper if configured
-        if let Some(sccache_path) = &self.sccache_path {
-            crate::toolchain::sccache::configure_compilation_cache(&self.host, cmd, sccache_path)
+        // Route compiles through `stow` when configured, or explicitly clear
+        // global wrapper wiring when `WATERUI_DISABLE_STOW` is set.
+        if crate::toolchain::stow::is_disabled(&self.host) {
+            crate::toolchain::stow::disable_compilation_cache(cmd);
+        } else if let Some(stow_path) = &self.stow_path {
+            crate::toolchain::stow::configure_compilation_cache(&self.host, cmd, stow_path)
                 .await
                 .map_err(|error| {
                     RustBuildError::FailToBuildRustLibrary(std::io::Error::other(error.to_string()))

@@ -43,8 +43,8 @@ use crate::{
         linux::{CToolchain, LinuxSystemToolchain},
         msvc::MsvcBuildTools,
         rust::{CLI_MINIMUM_RUST_VERSION, RustToolchain},
-        sccache::Sccache,
         spirv_tools::SpirvTools,
+        stow::{Stow, StowInstallation},
         web::{PackageManagerToolchain, WasmPack, wasm32_target},
         windows_arm64_llvm::WindowsArm64LlvmToolchain,
         windows_long_paths::WindowsLongPaths,
@@ -213,7 +213,7 @@ impl DoctorGroup {
             | ids::CMAKE
             | ids::JAVA
             | ids::KOTLIN => Self::Android,
-            ids::SCCACHE | ids::CARGO_HELPERS => Self::Helpers,
+            ids::STOW | ids::CARGO_HELPERS => Self::Helpers,
             other => unreachable!("doctor item id `{other}` is not in `ids::ALL`"),
         }
     }
@@ -666,8 +666,8 @@ pub mod ids {
     pub const GTK4: &str = "gtk4";
     /// `WinUI` build prerequisites on Windows hosts.
     pub const WINUI: &str = "winui";
-    /// `sccache` compile cache.
-    pub const SCCACHE: &str = "sccache";
+    /// `water-rs/stow` prebuilt and shared local compile cache.
+    pub const STOW: &str = "stow";
     /// The `[web] package_manager` the current project's `Water.toml` declares.
     pub const WEB_PACKAGE_MANAGER: &str = "web-package-manager";
 
@@ -709,7 +709,7 @@ pub mod ids {
         CMAKE,
         JAVA,
         KOTLIN,
-        SCCACHE,
+        STOW,
         CARGO_HELPERS,
     ];
 }
@@ -1525,7 +1525,7 @@ pub async fn doctor(host: &Host) -> Vec<DoctorItem> {
         hydrolysis,
         winui,
         android,
-        sccache,
+        stow,
         cargo_helpers,
     ) = join!(
         Box::pin(rust_toolchain_check(host, &project)),
@@ -1535,13 +1535,7 @@ pub async fn doctor(host: &Host) -> Vec<DoctorItem> {
         Box::pin(hydrolysis_checks(host, &project)),
         Box::pin(winui_check(host)),
         Box::pin(android_checks(host)),
-        Box::pin(toolchain_check(
-            host,
-            ids::SCCACHE,
-            "sccache",
-            "sccache is missing or too old — 0.9.0 or newer is recommended for faster builds",
-            Sccache,
-        )),
+        Box::pin(stow_check(host)),
         Box::pin(cargo_helpers_check(host)),
     );
 
@@ -1553,7 +1547,7 @@ pub async fn doctor(host: &Host) -> Vec<DoctorItem> {
     items.push(winui);
     items.push(gtk4);
     items.extend(android);
-    items.push(sccache);
+    items.push(stow);
     items.push(cargo_helpers);
     for item in &mut items {
         item.optional = item
@@ -1589,6 +1583,26 @@ async fn web_package_manager_check(host: &Host, project: &ProjectContext) -> Opt
         )
         .await,
     )
+}
+
+async fn stow_check(host: &Host) -> DoctorItem {
+    match Stow.check(host).await {
+        Ok(()) => DoctorItem::ok(ids::STOW, "stow"),
+        Err(ToolchainError::Fixable(installation)) => {
+            let message = match &installation {
+                StowInstallation::OfficialInstaller => {
+                    "stow is not installed — install water-rs/stow for prebuilt and shared compilation caching"
+                }
+                StowInstallation::Setup(_) => {
+                    "stow is installed but Cargo is not wired to use it — run `stow setup`"
+                }
+            };
+            DoctorItem::fixable(ids::STOW, "stow", message, installation, host)
+        }
+        Err(ToolchainError::Unfixable(error)) => {
+            DoctorItem::missing(ids::STOW, "stow", unfixable_message(&error))
+        }
+    }
 }
 
 async fn rust_toolchain_check(host: &Host, project: &ProjectContext) -> DoctorItem {

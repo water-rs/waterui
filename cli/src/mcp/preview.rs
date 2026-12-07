@@ -143,7 +143,7 @@ fn sanitize_target_name(target: &str) -> String {
 pub struct PreviewTool {
     host: crate::toolchain::Host,
     project_path: PathBuf,
-    sccache_path: Option<PathBuf>,
+    stow_path: Option<PathBuf>,
 }
 
 impl PreviewTool {
@@ -152,12 +152,12 @@ impl PreviewTool {
     pub const fn new(
         host: crate::toolchain::Host,
         project_path: PathBuf,
-        sccache_path: Option<PathBuf>,
+        stow_path: Option<PathBuf>,
     ) -> Self {
         Self {
             host,
             project_path,
-            sccache_path,
+            stow_path,
         }
     }
 
@@ -239,7 +239,7 @@ impl PreviewTool {
                         color_scheme: request.color_scheme(),
                         scale: request.scale(),
                         hdr: request.hdr(),
-                        sccache_path: self.sccache_path.clone(),
+                        stow_path: self.stow_path.clone(),
                         // MCP serves JSON-RPC over stdio — there is no
                         // terminal sink to render compile progress into.
                         progress: None,
@@ -265,7 +265,7 @@ impl PreviewTool {
                         color_scheme: request.color_scheme(),
                         scale: request.scale(),
                         hdr: request.hdr(),
-                        sccache_path: self.sccache_path.clone(),
+                        stow_path: self.stow_path.clone(),
                         // MCP serves JSON-RPC over stdio — there is no
                         // terminal sink to render compile progress into.
                         progress: None,

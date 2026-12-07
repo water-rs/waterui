@@ -42,8 +42,8 @@ pub struct McpSessionRequest {
     pub height: u32,
     /// Display scale factor.
     pub scale_factor: f64,
-    /// `sccache` binary used for compilation caching, when available.
-    pub sccache_path: Option<PathBuf>,
+    /// `stow` binary used for compilation caching, when available.
+    pub stow_path: Option<PathBuf>,
     /// Server name reported to the client at `initialize`.
     pub server_name: String,
 }
@@ -71,7 +71,7 @@ pub async fn serve_mcp(request: McpSessionRequest) -> Result<()> {
         width,
         height,
         scale_factor,
-        sccache_path,
+        stow_path,
         server_name,
     } = request;
 
@@ -81,7 +81,7 @@ pub async fn serve_mcp(request: McpSessionRequest) -> Result<()> {
         width,
         height,
         scale_factor,
-        sccache_path.clone(),
+        stow_path.clone(),
     ));
     let mut tools = Tools::new();
     register_session_tools(&mut tools, Arc::clone(&proxy));
@@ -89,7 +89,7 @@ pub async fn serve_mcp(request: McpSessionRequest) -> Result<()> {
     // machinery rather than the running app, and must answer before the
     // child's first build finishes.
     tools
-        .register(preview::PreviewTool::new(host, project_path, sccache_path))
+        .register(preview::PreviewTool::new(host, project_path, stow_path))
         .expect("static tool registration cannot fail");
 
     // Schedule the first build before the server starts so it is already

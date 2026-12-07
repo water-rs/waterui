@@ -386,10 +386,10 @@ async fn build_options(shell: &Shell, args: &Args, backend: TargetBackend) -> Bu
         build_options = build_options.with_static_runtime();
     }
 
-    if let Some(sccache_path) =
-        super::detect_sccache_path(shell, &waterui_cli::toolchain::Host::current()).await
+    if let Some(stow_path) =
+        super::detect_stow_path(shell, &waterui_cli::toolchain::Host::current()).await
     {
-        build_options = build_options.with_sccache(sccache_path);
+        build_options = build_options.with_stow(stow_path);
     }
 
     build_options
