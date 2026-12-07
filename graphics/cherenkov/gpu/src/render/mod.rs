@@ -461,6 +461,13 @@ fn write_surface_instances(frame: &lower::Frame, inst_base: u32, mut put: impl F
         HoistedPass,
         TierRemap,
     }
+    if frame.compact_glyphs.is_active() {
+        let slice = frame.compact_glyphs.as_slice();
+        if !slice.is_empty() {
+            put(bytemuck::cast_slice(slice));
+        }
+        return;
+    }
     let mut hoisted_count = 0usize;
     let mut single_hoisted = 0usize;
     for (pi, pass) in frame.passes.iter().enumerate() {
@@ -759,6 +766,10 @@ struct SurfaceState {
     /// `Vec<Instance>`); `> 0` is the previous frame's instance count that
     /// completed without reading back from `frame.instances`.
     direct_instance_hint: usize,
+    /// Eligibility for compact 32-byte solid-glyph emission (`glyph_fast.wgsl`)
+    /// on the next frame: `0` means use full 176-byte `Instance`; `> 0` is the
+    /// previous frame's pure-glyph count.
+    compact_glyph_hint: usize,
     /// Cooldown frames before retrying direct GPU-buffer emission after a frame
     /// read back from a directly attached instance buffer (avoids oscillating
     /// every other frame on scenes whose lowering/damage touches `instances`).
@@ -932,6 +943,7 @@ impl SurfaceState {
             globals_base: 0,
             uploaded_instances: 0,
             direct_instance_hint: 0,
+            compact_glyph_hint: 0,
             direct_read_cooldown: 0,
             fast_pass: FastPassState::NeedsSetup,
             bind_gen: 0,
@@ -1624,6 +1636,11 @@ pub struct GpuRenderer {
     /// `[format slot]` register-light `Simple` `SrcOver` pipelines for passes
     /// with `PASS_GENERAL_SHAPE == 0`.
     painter_rect_pipelines: FormatCells<Option<wgpu::RenderPipeline>>,
+    /// Lazy compact-glyph `wgpu` fallback resources (`glyph_fast.wgsl`).
+    glyph_fast_layout0: Option<wgpu::BindGroupLayout>,
+    glyph_fast_pipeline_layout: Option<wgpu::PipelineLayout>,
+    glyph_fast_pipelines: FormatCells<Option<wgpu::RenderPipeline>>,
+    glyph_fast_bind0: Option<wgpu::BindGroup>,
     /// The pipeline layout every core and backdrop pipeline shares.
     pipeline_layout: wgpu::PipelineLayout,
     #[cfg(target_vendor = "apple")]
@@ -3878,6 +3895,10 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
             coverage_pipelines,
             painter_analytic_pipelines: Default::default(),
             painter_rect_pipelines: Default::default(),
+            glyph_fast_layout0: None,
+            glyph_fast_pipeline_layout: None,
+            glyph_fast_pipelines: Default::default(),
+            glyph_fast_bind0: None,
             pipeline_layout,
             #[cfg(target_vendor = "apple")]
             tile_executor: composite::metal::Executor::default(),
@@ -4271,6 +4292,10 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
         coverage_pipelines,
         painter_analytic_pipelines: Default::default(),
         painter_rect_pipelines: Default::default(),
+        glyph_fast_layout0: None,
+        glyph_fast_pipeline_layout: None,
+        glyph_fast_pipelines: Default::default(),
+        glyph_fast_bind0: None,
         pipeline_layout,
         pipeline_cache,
         scratch_format,
@@ -5197,6 +5222,7 @@ impl Renderer for GpuRenderer {
                 atlas,
             );
             self.bound_arena_gen = self.gpu_cov.arena_generation();
+            self.glyph_fast_bind0 = None;
         }
         if let Some(blur) = &mut self.shadow_blur {
             blur.trim();
@@ -5323,6 +5349,7 @@ impl Renderer for GpuRenderer {
             surf.plan = planes::Plan::default();
             surf.plan_dirty = surf.promotes;
             surf.frame.instances.shrink_to_fit();
+            surf.frame.compact_glyphs.shrink_to_fit();
             surf.frame.stops.shrink_to_fit();
             surf.frame.passes.shrink_to_fit();
             surf.raster_scratch = path::EmitScratch::new();
@@ -5409,6 +5436,7 @@ impl Renderer for GpuRenderer {
         );
         self.bound_atlas = atlas.generation();
         self.bound_arena_gen = self.gpu_cov.arena_generation();
+        self.glyph_fast_bind0 = None;
         diag::set_phase("render");
     }
 
@@ -6455,42 +6483,79 @@ impl GpuRenderer {
                 .expect("dirty surface must exist")
         }));
         // Attach the active persistent UMA instance buffer directly to the
-        // frame on single-surface steady frames so lowering writes `Instance`s
-        // straight into GPU memory with zero per-frame copy.
-        if pending.len() == 1
-            && !pending[0].promotes
-            && pending[0].direct_instance_hint > 0
-            && let Some(mut direct) = self.direct_uploads.take()
-        {
-            let ready = match direct.acquire(&self.device) {
-                Ok(upload::Acquire::Ready) => true,
-                Ok(upload::Acquire::Wait(submission)) => {
-                    let start = Instant::now();
-                    let waited = self.wait(&submission, "direct upload");
-                    stats.phases.wait_seconds += start.elapsed().as_secs_f64();
-                    waited.is_ok() && direct.check_mapped().is_ok()
+        // frame on single-surface steady frames so lowering writes directly
+        // into GPU memory with zero per-frame copy — in compact 32-byte glyph
+        // layout when the surface was pure solid glyphs, else full `Instance`.
+        if pending.len() == 1 && !pending[0].promotes {
+            if pending[0].compact_glyph_hint > 0 && self.instances.is_storage() {
+                let hint = pending[0].compact_glyph_hint;
+                let mut attached = false;
+                if let Some(mut direct) = self.direct_uploads.take() {
+                    let ready = match direct.acquire(&self.device) {
+                        Ok(upload::Acquire::Ready) => true,
+                        Ok(upload::Acquire::Wait(submission)) => {
+                            let start = Instant::now();
+                            let waited = self.wait(&submission, "direct upload");
+                            stats.phases.wait_seconds += start.elapsed().as_secs_f64();
+                            waited.is_ok() && direct.check_mapped().is_ok()
+                        }
+                        Err(_) => false,
+                    };
+                    if ready && let Some((ptr, byte_cap)) = direct.active_instances_raw() {
+                        let glyph_size = std::mem::size_of::<instance::CompactGlyph>();
+                        let glyph_align = std::mem::align_of::<instance::CompactGlyph>();
+                        let cap = usize::try_from(byte_cap).unwrap_or(0) / glyph_size;
+                        if cap >= hint && (ptr.as_ptr() as usize).is_multiple_of(glyph_align) {
+                            // SAFETY: `direct_uploads` slot is acquired and GPU-idle,
+                            // `ptr` is aligned to `CompactGlyph`, covers `cap` slots,
+                            // and is detached before `direct_uploads.submitted()`.
+                            unsafe {
+                                pending[0]
+                                    .frame
+                                    .compact_glyphs
+                                    .attach_direct(ptr.cast::<instance::CompactGlyph>(), cap);
+                            }
+                            attached = true;
+                        }
+                    }
+                    self.direct_uploads = Some(direct);
                 }
-                Err(_) => false,
-            };
-            if ready && let Some((ptr, byte_cap)) = direct.active_instances_raw() {
-                let inst_size = std::mem::size_of::<instance::Instance>();
-                let inst_align = std::mem::align_of::<instance::Instance>();
-                let cap = usize::try_from(byte_cap).unwrap_or(0) / inst_size;
-                if cap >= pending[0].direct_instance_hint
-                    && (ptr.as_ptr() as usize).is_multiple_of(inst_align)
-                {
-                    // SAFETY: `direct_uploads` slot is acquired and GPU-idle,
-                    // `ptr` is aligned to `Instance`, covers `cap` slots, and
-                    // is detached before `direct_uploads.submitted()`.
-                    unsafe {
-                        pending[0]
-                            .frame
-                            .instances
-                            .attach_direct(ptr.cast::<instance::Instance>(), cap);
+                if !attached {
+                    pending[0].frame.compact_glyphs.activate_vec(hint);
+                }
+            } else if pending[0].direct_instance_hint > 0
+                && let Some(mut direct) = self.direct_uploads.take()
+            {
+                let ready = match direct.acquire(&self.device) {
+                    Ok(upload::Acquire::Ready) => true,
+                    Ok(upload::Acquire::Wait(submission)) => {
+                        let start = Instant::now();
+                        let waited = self.wait(&submission, "direct upload");
+                        stats.phases.wait_seconds += start.elapsed().as_secs_f64();
+                        waited.is_ok() && direct.check_mapped().is_ok()
+                    }
+                    Err(_) => false,
+                };
+                if ready && let Some((ptr, byte_cap)) = direct.active_instances_raw() {
+                    let inst_size = std::mem::size_of::<instance::Instance>();
+                    let inst_align = std::mem::align_of::<instance::Instance>();
+                    let cap = usize::try_from(byte_cap).unwrap_or(0) / inst_size;
+                    if cap >= pending[0].direct_instance_hint
+                        && (ptr.as_ptr() as usize).is_multiple_of(inst_align)
+                    {
+                        // SAFETY: `direct_uploads` slot is acquired and GPU-idle,
+                        // `ptr` is aligned to `Instance`, covers `cap` slots, and
+                        // is detached before `direct_uploads.submitted()`.
+                        unsafe {
+                            pending[0]
+                                .frame
+                                .instances
+                                .attach_direct(ptr.cast::<instance::Instance>(), cap);
+                        }
                     }
                 }
+                self.direct_uploads = Some(direct);
             }
-            self.direct_uploads = Some(direct);
         }
         let mut results = std::mem::take(&mut self.results_scratch);
         results.clear();
@@ -6524,7 +6589,7 @@ impl GpuRenderer {
                 break;
             }
             if let Some(surf) = self.surfaces.get(&id) {
-                inst_base += u32::try_from(surf.frame.instances.len()).unwrap_or(u32::MAX);
+                inst_base += u32::try_from(surf.frame.instance_len()).unwrap_or(u32::MAX);
                 stop_base += u32::try_from(surf.frame.stops.len()).unwrap_or(u32::MAX);
                 globals_base += u32::try_from(surf.frame.passes.len())
                     .unwrap_or(u32::MAX)
@@ -6536,7 +6601,7 @@ impl GpuRenderer {
         result = result.and_then(|()| self.upload_frame(dirty, stats));
         for sf in dirty {
             if let Some(surf) = self.surfaces.get_mut(&sf.id) {
-                let len = surf.frame.instances.len();
+                let len = surf.frame.instance_len();
                 surf.uploaded_instances = u32::try_from(len).unwrap_or(u32::MAX);
                 let has_hoist = surf
                     .frame
@@ -6556,8 +6621,32 @@ impl GpuRenderer {
                     || self.config.damage_diag.is_some()
                     || surf.direct_read_cooldown > 0;
                 surf.direct_instance_hint = if read_back { 0 } else { len };
+                let compact_eligible = self.instances.is_storage()
+                    && !surf.promotes
+                    && surf.format != wgpu::TextureFormat::Rgba32Float
+                    && surf.frame.passes.len() == 1
+                    && surf.frame.shadows.is_empty()
+                    && surf.frame.filters.is_empty()
+                    && surf.frame.reduces.is_empty()
+                    && surf.frame.mips.is_empty()
+                    && surf.frame.external.is_empty()
+                    && surf.composed.is_empty()
+                    && surf.realized.is_empty()
+                    && surf.composition.epochs().next().is_none()
+                    && surf.frame.passes[0].target == lower::Target::Part(0)
+                    && surf.frame.passes[0].clear.is_some()
+                    && surf.frame.passes[0].space == cherenkov::BlendSpace::Linear
+                    && (surf.frame.passes[0].vertex_flags & lower::PASS_NON_COMPACT_GLYPH) == 0
+                    && !coverage_order(&surf.frame.passes[0])
+                    && surf.frame.passes[0].capture.is_none()
+                    && surf.frame.passes[0].backdrop_copy.is_none()
+                    && resolve::of(&surf.frame.passes[0]).is_none()
+                    && len > 0
+                    && !read_back;
+                surf.compact_glyph_hint = if compact_eligible { len } else { 0 };
                 if result.is_err() {
                     surf.frame.instances.detach_direct();
+                    surf.frame.compact_glyphs.detach();
                 }
             }
         }
@@ -6591,6 +6680,7 @@ impl GpuRenderer {
                 {
                     if let Some(surf) = self.surfaces.get_mut(&sf.id) {
                         surf.frame.instances.detach_direct();
+                        surf.frame.compact_glyphs.detach();
                     }
                     self.frame_pass_count = count;
                     self.pass_meta.truncate(meta);
@@ -9705,8 +9795,45 @@ impl GpuRenderer {
             writes.clear();
             writes
         } else {
-            self.atlas
-                .upload_committed_deferred(&self.device, &self.queue, writes)
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            {
+                let can_inline = pending.len() == 1
+                    && !pending[0].promotes
+                    && pending[0].format != wgpu::TextureFormat::Rgba32Float
+                    && pending[0].frame.passes.len() == 1
+                    && pending[0].frame.shadows.is_empty()
+                    && pending[0].frame.filters.is_empty()
+                    && pending[0].frame.reduces.is_empty()
+                    && pending[0].frame.mips.is_empty()
+                    && pending[0].frame.external.is_empty();
+                let used_inst_bytes = if pending.len() == 1 {
+                    let f = &pending[0].frame;
+                    if f.compact_glyphs.is_active() {
+                        f.compact_glyphs.len() as u64
+                            * std::mem::size_of::<instance::CompactGlyph>() as u64
+                    } else {
+                        f.instances.len() as u64 * std::mem::size_of::<instance::Instance>() as u64
+                    }
+                } else {
+                    0
+                };
+                if can_inline && let Some(direct) = self.direct_uploads.as_mut() {
+                    self.atlas.upload_committed_with_tail(
+                        &self.device,
+                        &self.queue,
+                        writes,
+                        Some((direct, used_inst_bytes)),
+                    )
+                } else {
+                    self.atlas
+                        .upload_committed_deferred(&self.device, &self.queue, writes)
+                }
+            }
+            #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+            {
+                self.atlas
+                    .upload_committed_deferred(&self.device, &self.queue, writes)
+            }
         };
     }
 
@@ -9771,6 +9898,9 @@ impl GpuRenderer {
         reason = "atlas UVs are nonnegative integer texel origins stored as f32 — exact both directions"
     )]
     fn remap_surface(relocation: &glyph::Relocation, surf: &mut SurfaceState, lowered: &Lowered) {
+        if surf.frame.compact_glyphs.is_active() {
+            surf.frame.materialize_compact_glyphs();
+        }
         for content in surf.layers.values_mut() {
             if content.is_streaming() {
                 continue;
@@ -9902,12 +10032,27 @@ impl GpuRenderer {
             if lowered.has_volatile_glyphs || lowered.realize.iter().any(|r| r.picture.is_some()) {
                 let cell_pending = lowered.cell_patches.iter().map(|&(inst, ..)| inst as usize);
                 let mut hint = None;
-                for inst in Self::placed(surf.frame.instances.iter(), cell_pending) {
-                    if matches!(inst.meta[0], instance::KIND_GLYPH | instance::KIND_REGION)
-                        && let Some(slot) =
-                            self.atlas.shelf_at_hint(inst.uv[0], inst.uv[1], &mut hint)
+                if surf.frame.compact_glyphs.is_active() {
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "atlas coordinates are <= 16384 and fit f32 exactly"
+                    )]
+                    for g in Self::placed(surf.frame.compact_glyphs.as_slice().iter(), cell_pending)
                     {
-                        touches.push(slot);
+                        let x = (g.atlas_xy & 0xffff) as f32;
+                        let y = (g.atlas_xy >> 16) as f32;
+                        if let Some(slot) = self.atlas.shelf_at_hint(x, y, &mut hint) {
+                            touches.push(slot);
+                        }
+                    }
+                } else {
+                    for inst in Self::placed(surf.frame.instances.iter(), cell_pending) {
+                        if matches!(inst.meta[0], instance::KIND_GLYPH | instance::KIND_REGION)
+                            && let Some(slot) =
+                                self.atlas.shelf_at_hint(inst.uv[0], inst.uv[1], &mut hint)
+                        {
+                            touches.push(slot);
+                        }
                     }
                 }
             }
@@ -10146,15 +10291,29 @@ impl GpuRenderer {
                 }
             }
         }
-        for (inst, p, c) in lowered.cell_patches.drain(..) {
-            let [x, y] = cell_origin(p, c);
-            surf.frame.instances[inst as usize].uv[..2].copy_from_slice(&[x, y]);
+        if surf.frame.compact_glyphs.is_active() {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "atlas texel origins are nonnegative integers within u16"
+            )]
+            for (inst, p, c) in lowered.cell_patches.drain(..) {
+                let [x, y] = cell_origin(p, c);
+                surf.frame
+                    .compact_glyphs
+                    .patch_xy(inst as usize, x as u16, y as u16);
+            }
+        } else {
+            for (inst, p, c) in lowered.cell_patches.drain(..) {
+                let [x, y] = cell_origin(p, c);
+                surf.frame.instances.patch_uv_xy(inst as usize, x, y);
+            }
         }
         for (inst, p) in lowered.mask_patches.drain(..) {
             let PendingOrigin::Mask(origin) = &origins[p as usize] else {
                 unreachable!("mask patch must reference mask raster");
             };
-            surf.frame.instances[inst as usize].uv[2..].copy_from_slice(origin);
+            surf.frame.instances.patch_uv_zw(inst as usize, *origin);
         }
         self.pending_origins = origins;
         Ok(())
@@ -10855,34 +11014,36 @@ impl GpuRenderer {
             }
         }
         // Regions dropped between frames drop their textures too.
-        let needed: FxHashMap<u64, u32> = surf
-            .frame
-            .passes
-            .iter()
-            .filter_map(|p| p.capture.map(|c| (c.group, c.region + 1)))
-            .fold(FxHashMap::default(), |mut m, (g, n)| {
-                m.entry(g).and_modify(|e| *e = (*e).max(n)).or_insert(n);
-                m
-            });
-        for (gid, n) in needed {
-            if let Some(state) = surf.backdrop_groups.get_mut(&gid)
-                && state.captures.len() > n as usize
-            {
-                state.truncate(n as usize);
-                surf.bind_gen += 1;
-                let before = surf.binds1.len();
-                surf.binds1.retain(
-                    |key, _| !matches!(key.0, Some(Source::Backdrop { group, .. }) if group == gid),
-                );
-                let dropped = before - surf.binds1.len();
-                if dropped > 0 {
-                    diag::bind_groups_dropped(&self.device, dropped as u64, "capture trim");
+        if !surf.backdrop_groups.is_empty() {
+            let needed: FxHashMap<u64, u32> = surf
+                .frame
+                .passes
+                .iter()
+                .filter_map(|p| p.capture.map(|c| (c.group, c.region + 1)))
+                .fold(FxHashMap::default(), |mut m, (g, n)| {
+                    m.entry(g).and_modify(|e| *e = (*e).max(n)).or_insert(n);
+                    m
+                });
+            for (gid, n) in needed {
+                if let Some(state) = surf.backdrop_groups.get_mut(&gid)
+                    && state.captures.len() > n as usize
+                {
+                    state.truncate(n as usize);
+                    surf.bind_gen += 1;
+                    let before = surf.binds1.len();
+                    surf.binds1.retain(
+                        |key, _| !matches!(key.0, Some(Source::Backdrop { group, .. }) if group == gid),
+                    );
+                    let dropped = before - surf.binds1.len();
+                    if dropped > 0 {
+                        diag::bind_groups_dropped(&self.device, dropped as u64, "capture trim");
+                    }
+                    surf.binds1_stamp = (
+                        surf.bind_gen,
+                        self.images_gen,
+                        self.atlas.mask_texture_generation(),
+                    );
                 }
-                surf.binds1_stamp = (
-                    surf.bind_gen,
-                    self.images_gen,
-                    self.atlas.mask_texture_generation(),
-                );
             }
         }
         // Backdrop textures for blend composites, sized like the scratch
@@ -10953,6 +11114,34 @@ impl GpuRenderer {
                 |key| key.1 == Some(slot),
             );
         }
+        // Safety net: ensure compact-glyph mode only survives for a single
+        // unpromoted full-clear linear solid-glyph pass at offset 0.
+        if surf.frame.compact_glyphs.is_active()
+            && (stop_base != 0
+                || inst_base != 0
+                || surf.promotes
+                || surf.format == wgpu::TextureFormat::Rgba32Float
+                || surf.frame.passes.len() != 1
+                || !surf.frame.filters.is_empty()
+                || !surf.frame.shadows.is_empty()
+                || !surf.frame.reduces.is_empty()
+                || !surf.frame.mips.is_empty()
+                || !surf.frame.external.is_empty()
+                || !surf.composed.is_empty()
+                || !surf.realized.is_empty()
+                || surf.composition.epochs().next().is_some()
+                || surf.frame.passes[0].target != lower::Target::Part(0)
+                || surf.frame.passes[0].clear.is_none()
+                || surf.frame.passes[0].space != cherenkov::BlendSpace::Linear
+                || (surf.frame.passes[0].vertex_flags & lower::PASS_NON_COMPACT_GLYPH) != 0
+                || coverage_order(&surf.frame.passes[0])
+                || surf.frame.passes[0].capture.is_some()
+                || surf.frame.passes[0].backdrop_copy.is_some()
+                || resolve::of(&surf.frame.passes[0]).is_some()
+                || self.gpu_cov.has_draws())
+        {
+            surf.frame.materialize_compact_glyphs();
+        }
         // Gradient, clip, grad-param, and union instances index stops
         // absolutely; shift every live stop index by this surface's stop base.
         if stop_base != 0 {
@@ -10976,23 +11165,25 @@ impl GpuRenderer {
                 }
             }
         }
-        let mut gpu_draws = std::mem::take(&mut self.gpu_draw_ranges);
-        gpu_draws.clear();
-        gpu_draws.extend(
-            surf.frame
-                .passes
-                .iter()
-                .flat_map(|pass| &pass.ranges)
-                .filter_map(|range| range.gpu.map(|index| (index, range.instances.start))),
-        );
-        for &(index, anchor_index) in &gpu_draws {
-            self.gpu_cov.write_draw(
-                index,
-                inst_base + anchor_index,
-                &mut surf.frame.instances[anchor_index as usize],
+        if self.gpu_cov.has_draws() {
+            let mut gpu_draws = std::mem::take(&mut self.gpu_draw_ranges);
+            gpu_draws.clear();
+            gpu_draws.extend(
+                surf.frame
+                    .passes
+                    .iter()
+                    .flat_map(|pass| &pass.ranges)
+                    .filter_map(|range| range.gpu.map(|index| (index, range.instances.start))),
             );
+            for &(index, anchor_index) in &gpu_draws {
+                self.gpu_cov.write_draw(
+                    index,
+                    inst_base + anchor_index,
+                    &mut surf.frame.instances[anchor_index as usize],
+                );
+            }
+            self.gpu_draw_ranges = gpu_draws;
         }
-        self.gpu_draw_ranges = gpu_draws;
         surf.inst_base = inst_base;
         surf.globals_base = globals_base;
         // Appended `KIND_POLYGON` slots store the painter index locally;
@@ -11021,6 +11212,7 @@ impl GpuRenderer {
                 );
                 self.bound_atlas = atlas.generation();
                 self.bound_arena_gen = self.gpu_cov.arena_generation();
+                self.glyph_fast_bind0 = None;
                 self.invalidate_painter_replays();
             }
         }
@@ -11045,6 +11237,7 @@ impl GpuRenderer {
                 atlas,
             );
             self.bound_atlas = atlas.generation();
+            self.glyph_fast_bind0 = None;
             self.invalidate_painter_replays();
             self.bound_instance_size = self.instances.size();
             self.bound_stop_size = self.stops.size();
@@ -11080,6 +11273,7 @@ impl GpuRenderer {
             );
             self.bound_atlas = atlas.generation();
             self.bound_arena_gen = self.gpu_cov.arena_generation();
+            self.glyph_fast_bind0 = None;
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(direct) = &mut self.direct_uploads {
                 direct.invalidate_active_bind0();
@@ -11136,13 +11330,17 @@ impl GpuRenderer {
     /// The frame's upload layout: total capacities needed for each table plus
     /// the staging-buffer copies for storage-backed tables and globals.
     fn upload_layout(&self, dirty: &[&SurfaceFrame<'_>]) -> ((u64, u64), u64, Vec<upload::Copy>) {
-        let (mut instances, mut stops, mut passes) = (0u64, 0u64, 0u64);
+        let (mut instance_bytes, mut stops, mut passes) = (0u64, 0u64, 0u64);
         for surf in dirty.iter().filter_map(|sf| self.surfaces.get(&sf.id)) {
-            instances += surf.frame.instances.len() as u64;
+            instance_bytes += if surf.frame.compact_glyphs.is_active() {
+                surf.frame.compact_glyphs.len() as u64
+                    * std::mem::size_of::<instance::CompactGlyph>() as u64
+            } else {
+                surf.frame.instances.len() as u64 * std::mem::size_of::<instance::Instance>() as u64
+            };
             stops += surf.frame.stops.len() as u64;
             passes += surf.frame.passes.len() as u64 + u64::from(surf.frame.reduce_slots());
         }
-        let instance_bytes = instances * std::mem::size_of::<instance::Instance>() as u64;
         let stop_bytes = stops * std::mem::size_of::<instance::Stop>() as u64;
         let global_bytes = passes * 256;
         let sizes = [
@@ -11304,18 +11502,26 @@ impl GpuRenderer {
     /// Uploads frame tables straight into the active UMA mapped primary-buffer
     /// ring slot, avoiding staging copies and transfer barriers.
     #[cfg(not(target_arch = "wasm32"))]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single direct-upload slot write covering compact-glyph and full instance layouts"
+    )]
     fn upload_frame_direct(
         &mut self,
         dirty: &[&SurfaceFrame<'_>],
         stats: &mut FrameStats,
     ) -> Result<(), RenderError> {
-        let (mut instances, mut stops, mut passes) = (0u64, 0u64, 0u64);
+        let (mut instance_bytes, mut stops, mut passes) = (0u64, 0u64, 0u64);
         for surf in dirty.iter().filter_map(|sf| self.surfaces.get(&sf.id)) {
-            instances += surf.frame.instances.len() as u64;
+            instance_bytes += if surf.frame.compact_glyphs.is_active() {
+                surf.frame.compact_glyphs.len() as u64
+                    * std::mem::size_of::<instance::CompactGlyph>() as u64
+            } else {
+                surf.frame.instances.len() as u64 * std::mem::size_of::<instance::Instance>() as u64
+            };
             stops += surf.frame.stops.len() as u64;
             passes += surf.frame.passes.len() as u64 + u64::from(surf.frame.reduce_slots());
         }
-        let instance_bytes = instances * std::mem::size_of::<instance::Instance>() as u64;
         let stop_bytes = stops * std::mem::size_of::<instance::Stop>() as u64;
         let global_bytes = passes * 256;
         if instance_bytes == 0 && stop_bytes == 0 && global_bytes == 0 {
@@ -11357,7 +11563,12 @@ impl GpuRenderer {
         }
         let instances_prewritten = dirty.len() == 1
             && surfaces.get(&dirty[0].id).is_some_and(|surf| {
-                surf.frame.instances.is_direct()
+                let direct_ok = if surf.frame.compact_glyphs.is_active() {
+                    surf.frame.compact_glyphs.is_direct()
+                } else {
+                    surf.frame.instances.is_direct()
+                };
+                direct_ok
                     && surf.inst_base == 0
                     && surf
                         .frame
@@ -11444,6 +11655,7 @@ impl GpuRenderer {
         self.stops = FrameTable::Storage(stop_buf);
         self.globals = glob_buf;
         self.bind0 = bind0;
+        self.glyph_fast_bind0 = None;
         self.direct_uploads = Some(direct);
         self.direct_bindings_synced = true;
     }
@@ -11593,6 +11805,7 @@ impl GpuRenderer {
             self.bound_stop_size = self.stops.size();
             self.bound_globals_size = self.globals.size();
             self.bound_arena_gen = self.gpu_cov.arena_generation();
+            self.glyph_fast_bind0 = None;
             self.invalidate_painter_replays();
         }
         // The GPU coverage route (issues #2543, #3081): validate the
@@ -11652,6 +11865,8 @@ impl GpuRenderer {
         if let Some(atlas_upload) = self.atlas.take_pending_upload() {
             buffers.push(atlas_upload);
         }
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        let inline_atlas_copies = self.atlas.take_inline_copies();
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -11835,6 +12050,16 @@ impl GpuRenderer {
         #[cfg(unix)]
         if allow_fast
             && surf.fast_pass == FastPassState::Ready
+            && {
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                {
+                    self.atlas.is_texture_initialized()
+                }
+                #[cfg(target_vendor = "apple")]
+                {
+                    true
+                }
+            }
             && buffers.is_empty()
             && upload_buffer.is_none()
             && !upload_inline
@@ -11907,6 +12132,7 @@ impl GpuRenderer {
                     let instance_count = end.saturating_sub(first);
                     let globals_offset = surf.globals_base * 256;
                     let format_i = format_slot(surf.format);
+                    let compact = surf.frame.compact_glyphs.is_active();
                     #[cfg(target_vendor = "apple")]
                     let fast_res = if let Some(fast) = &mut self.metal_fast
                         && let Some((glob, inst, stops)) = self
@@ -11914,26 +12140,45 @@ impl GpuRenderer {
                             .as_ref()
                             .and_then(upload::DirectUploads::active_raw_mtl)
                     {
-                        fast.encode(
-                            &mut encoder,
-                            id,
-                            &surf.target,
-                            surf.format,
-                            format_i,
-                            pass.clear,
-                            glob,
-                            globals_offset as usize,
-                            inst,
-                            stops,
-                            self.atlas.texture(),
-                            self.atlas.generation(),
-                            analytic,
-                            rect_only,
-                            vertex_count as usize,
-                            first_instance as usize,
-                            instance_count as usize,
-                            self.timestamps,
-                        )
+                        if compact {
+                            fast.encode_glyph_fast(
+                                &mut encoder,
+                                id,
+                                &surf.target,
+                                surf.format,
+                                format_i,
+                                pass.clear,
+                                glob,
+                                globals_offset as usize,
+                                inst,
+                                self.atlas.texture(),
+                                self.atlas.generation(),
+                                first_instance as usize,
+                                instance_count as usize,
+                                self.timestamps,
+                            )
+                        } else {
+                            fast.encode(
+                                &mut encoder,
+                                id,
+                                &surf.target,
+                                surf.format,
+                                format_i,
+                                pass.clear,
+                                glob,
+                                globals_offset as usize,
+                                inst,
+                                stops,
+                                self.atlas.texture(),
+                                self.atlas.generation(),
+                                analytic,
+                                rect_only,
+                                vertex_count as usize,
+                                first_instance as usize,
+                                instance_count as usize,
+                                self.timestamps,
+                            )
+                        }
                     } else {
                         FastEncode::Skipped
                     };
@@ -11943,35 +12188,62 @@ impl GpuRenderer {
                             .direct_uploads
                             .as_ref()
                             .and_then(upload::DirectUploads::active_raw_vk)
-                        && let Some(arena) =
-                            self.gpu_cov.arena().or(self.arena_placeholder.as_ref())
                     {
-                        fast.encode(
-                            &mut encoder,
-                            id,
-                            &surf.view,
-                            surf.size.0,
-                            surf.size.1,
-                            surf.format,
-                            format_i,
-                            pass.clear,
-                            glob,
-                            globals_offset,
-                            inst,
-                            stops,
-                            arena,
-                            &self.image_decode,
-                            self.atlas.view(),
-                            &self.dummy_view,
-                            self.atlas.generation(),
-                            self.gpu_cov.arena_generation(),
-                            analytic,
-                            rect_only,
-                            vertex_count,
-                            first_instance,
-                            instance_count,
-                            self.timestamps,
-                        )
+                        if compact {
+                            fast.encode_glyph_fast(
+                                &mut encoder,
+                                id,
+                                &surf.view,
+                                surf.size.0,
+                                surf.size.1,
+                                surf.format,
+                                format_i,
+                                pass.clear,
+                                glob,
+                                globals_offset,
+                                inst,
+                                self.atlas.texture(),
+                                self.atlas.view(),
+                                self.atlas.generation(),
+                                &inline_atlas_copies,
+                                first_instance,
+                                instance_count,
+                                self.timestamps,
+                            )
+                        } else if let Some(arena) =
+                            self.gpu_cov.arena().or(self.arena_placeholder.as_ref())
+                        {
+                            fast.encode(
+                                &mut encoder,
+                                id,
+                                &surf.view,
+                                surf.size.0,
+                                surf.size.1,
+                                surf.format,
+                                format_i,
+                                pass.clear,
+                                glob,
+                                globals_offset,
+                                inst,
+                                stops,
+                                arena,
+                                &self.image_decode,
+                                self.atlas.texture(),
+                                self.atlas.view(),
+                                &self.dummy_view,
+                                self.atlas.generation(),
+                                self.gpu_cov.arena_generation(),
+                                &inline_atlas_copies,
+                                analytic,
+                                rect_only,
+                                vertex_count,
+                                first_instance,
+                                instance_count,
+                                self.timestamps,
+                            )
+                        } else {
+                            FastEncode::Skipped
+                        }
                     } else {
                         FastEncode::Skipped
                     };
@@ -12000,6 +12272,212 @@ impl GpuRenderer {
         #[cfg(not(target_arch = "wasm32"))]
         if !fast_encoded && !self.direct_bindings_synced {
             self.sync_direct_bindings();
+        }
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        if !fast_encoded && !inline_atlas_copies.is_empty() {
+            let src_buf = self.instances.storage_buffer();
+            let atlas_tex = self.atlas.texture();
+            for c in &inline_atlas_copies {
+                encoder.copy_buffer_to_texture(
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: src_buf,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: c.buffer_offset,
+                            bytes_per_row: Some(c.bytes_per_row),
+                            rows_per_image: Some(c.h),
+                        },
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: atlas_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: c.x,
+                            y: c.y,
+                            z: 0,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: c.w,
+                        height: c.h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
+        if !fast_encoded && self.surfaces[&id].frame.compact_glyphs.is_active() {
+            let layout0 = self.glyph_fast_layout0.get_or_insert_with(|| {
+                self.device
+                    .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                        label: Some("glyph fast data"),
+                        entries: &layout_entries(bindings::GLYPH_FAST_GROUP0),
+                    })
+            });
+            let pipe_layout = self.glyph_fast_pipeline_layout.get_or_insert_with(|| {
+                self.device
+                    .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("glyph fast"),
+                        bind_group_layouts: &[Some(layout0)],
+                        immediate_size: 0,
+                    })
+            });
+            let format_i = format_slot(surface_format);
+            if self.glyph_fast_pipelines[format_i].is_none() {
+                let program = self.shader_delivery.glyph_fast_program(&self.device);
+                let component = wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                    operation: wgpu::BlendOperation::Add,
+                };
+                self.glyph_fast_pipelines[format_i] = Some(self.device.create_render_pipeline(
+                    &wgpu::RenderPipelineDescriptor {
+                        label: Some("glyph fast"),
+                        layout: Some(pipe_layout),
+                        vertex: wgpu::VertexState {
+                            module: &program.vertex,
+                            entry_point: Some(program.vertex_entry),
+                            compilation_options: wgpu::PipelineCompilationOptions::default(),
+                            buffers: &[],
+                        },
+                        fragment: Some(wgpu::FragmentState {
+                            module: &program.fragment,
+                            entry_point: Some(program.fragment_entry),
+                            compilation_options: wgpu::PipelineCompilationOptions::default(),
+                            targets: &[Some(wgpu::ColorTargetState {
+                                format: surface_format,
+                                blend: Some(wgpu::BlendState {
+                                    color: component,
+                                    alpha: component,
+                                }),
+                                write_mask: wgpu::ColorWrites::ALL,
+                            })],
+                        }),
+                        primitive: wgpu::PrimitiveState {
+                            topology: wgpu::PrimitiveTopology::TriangleStrip,
+                            ..Default::default()
+                        },
+                        depth_stencil: None,
+                        multisample: wgpu::MultisampleState::default(),
+                        multiview_mask: None,
+                        cache: self.pipeline_cache.handle.as_ref(),
+                    },
+                ));
+            }
+            if self.glyph_fast_bind0.is_none() {
+                self.glyph_fast_bind0 =
+                    Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("glyph fast bind0"),
+                        layout: layout0,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &self.globals,
+                                    offset: 0,
+                                    size: std::num::NonZeroU64::new(32),
+                                }),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: self.instances.binding_resource(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(self.atlas.view()),
+                            },
+                        ],
+                    }));
+            }
+            let surf = self.surfaces.get_mut(&id).expect("surface checked above");
+            if surf.draw_demand.pass(0).is_empty() {
+                stats.passes_culled += 1;
+            } else {
+                let pass = &surf.frame.passes[0];
+                let pass_index = self.frame_pass_count;
+                self.frame_pass_count += 1;
+                let begin_index = pass_index * 2;
+                let end_index = begin_index + 1;
+                if self.timestamps {
+                    self.pass_meta.push(PassMeta {
+                        name: std::borrow::Cow::Borrowed("surface"),
+                        width: pass.region[2],
+                        height: pass.region[3],
+                        format: format_name(surface_format),
+                    });
+                }
+                if self.pass_start_on_encoder
+                    && let Some(query_set) = &self.query_set
+                {
+                    encoder.write_timestamp(query_set, begin_index);
+                }
+                let timestamp_writes =
+                    self.query_set
+                        .as_ref()
+                        .map(|query_set| wgpu::RenderPassTimestampWrites {
+                            query_set,
+                            beginning_of_pass_write_index: (!self.pass_start_on_encoder)
+                                .then_some(begin_index),
+                            end_of_pass_write_index: Some(end_index),
+                        });
+                let load = match pass.clear {
+                    Some([red, green, blue, alpha]) => wgpu::LoadOp::Clear(wgpu::Color {
+                        r: f64::from(red),
+                        g: f64::from(green),
+                        b: f64::from(blue),
+                        a: f64::from(alpha),
+                    }),
+                    None => wgpu::LoadOp::Load,
+                };
+                let scissors = repaint::Scissors::new(surf.draw_demand.raster_pass(0), pass.region);
+                let raster_draws = scissors.draw_count();
+                let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("glyph fast pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &surf.view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                let offset = surf.globals_base * 256;
+                render_pass.set_pipeline(
+                    self.glyph_fast_pipelines[format_i]
+                        .as_ref()
+                        .expect("glyph fast pipeline ready"),
+                );
+                render_pass.set_bind_group(
+                    0,
+                    self.glyph_fast_bind0
+                        .as_ref()
+                        .expect("glyph fast bind0 ready"),
+                    &[offset],
+                );
+                let mut ri = 0;
+                while ri < pass.ranges.len() {
+                    let start = pass.ranges[ri].instances.start;
+                    let mut end = pass.ranges[ri].instances.end;
+                    while ri + 1 < pass.ranges.len() && pass.ranges[ri + 1].instances.start == end {
+                        ri += 1;
+                        end = pass.ranges[ri].instances.end;
+                    }
+                    if end > start {
+                        scissors.draw(&mut render_pass, |raster| {
+                            raster.draw(0..4, (inst_base + start)..(inst_base + end));
+                        });
+                        stats.draws += raster_draws;
+                    }
+                    ri += 1;
+                }
+                stats.passes += 1;
+            }
+            i = surf.frame.passes.len();
         }
         // The hal adapter handle is bound before `surf` borrows the
         // renderer: the native pass maps target formats through it inside
@@ -13811,6 +14289,9 @@ impl GpuRenderer {
             i += 1;
         }
         if !fast_encoded {
+            if stats.passes > 0 {
+                self.atlas.mark_texture_initialized();
+            }
             surf.fast_pass = if surf.frame.passes.len() == 1
                 && surf.frame.passes[0].target == Target::Part(0)
                 && !surf.draw_demand.pass(0).is_empty()
@@ -13992,6 +14473,9 @@ impl GpuRenderer {
             surf.direct_read_cooldown = 16;
         }
         surf.frame.instances.detach_direct();
+        surf.frame.compact_glyphs.detach();
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        self.atlas.return_inline_copies(inline_atlas_copies);
         let submission = {
             #[cfg(all(unix, not(target_vendor = "apple")))]
             let _submit = self.submit_lock.lock().expect("submit guard");

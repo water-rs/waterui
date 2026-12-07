@@ -702,3 +702,88 @@ use cherenkov::Instant;
     Ok(())
 }
 }
+
+split_test! {
+/// Multi-frame solid outline glyph rendering via the compact glyph fast path
+/// produces bit-identical output to the full instance path, and per-glyph
+/// transforms fall back cleanly to the retained instance path.
+fn compact_glyph_fast_path_matches_instance_rendering() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(engine) = wait!(engine()) else {
+        return Ok(());
+    };
+    let bytes = std::fs::read(OUTLINE_PATH)?;
+    let font = engine.font(FontSource::bytes(bytes.clone()))?;
+    let glyphs: Vec<Glyph> = "Hello, World! 0123456789"
+        .chars()
+        .enumerate()
+        .map(|(i, ch)| Glyph {
+            id: glyph_id(&bytes, ch),
+            x: f32::from(u16::try_from(i).expect("short string")).mul_add(14.5, 12.0),
+            y: 44.0,
+            transform: None,
+        })
+        .collect();
+    let run = GlyphRun {
+        font: font.id(),
+        size: 24.0,
+        coords: Vec::new().into(),
+        glyphs: glyphs.into(),
+        style: GlyphStyle::Fill,
+    };
+    let color = WorkingColor::new([0.15, 0.45, 0.85, 0.9]);
+    let surface = wait!(engine.surface(
+        Offscreen::new((400, 96), OffscreenFormat::LinearF16),
+        || {},
+    ))?;
+    surface.clear_color(WorkingColor::BLACK);
+
+    // Frame 1: `compact_glyph_hint` starts false, so rendering uses full `Instance`.
+    surface.update(|tx| {
+        tx[surface.root()].content(surface.record(|c| c.glyphs(run.clone(), color)));
+    });
+    wait!(engine.render(FrameTime::now()))?;
+    let frame1 = wait!(surface.readback())?.pixels;
+    assert!(frame1.iter().any(|p| p[3] > 0.0 && p[2] > 0.1));
+
+    // Frame 2: shift glyphs so the frame redraws under `CompactGlyph` + `glyph_fast`.
+    let mut shifted = run.clone();
+    for g in std::sync::Arc::make_mut(&mut shifted.glyphs) {
+        g.x += 8.0;
+    }
+    surface.update(|tx| {
+        tx[surface.root()].content(surface.record(|c| c.glyphs(shifted, color)));
+    });
+    wait!(engine.render(FrameTime::now()))?;
+
+    // Frame 3: return to the exact frame-1 glyphs under `CompactGlyph` + `glyph_fast`.
+    surface.update(|tx| {
+        tx[surface.root()].content(surface.record(|c| c.glyphs(run.clone(), color)));
+    });
+    wait!(engine.render(FrameTime::now()))?;
+    let frame3 = wait!(surface.readback())?.pixels;
+    assert_eq!(bitmap_pixel_bits(&frame3), bitmap_pixel_bits(&frame1));
+
+    // Frame 4: introduce a per-glyph transform on a streaming surface to verify
+    // on-the-fly fallback to the retained instance path matches a fresh surface.
+    let mut rotated = run;
+    std::sync::Arc::make_mut(&mut rotated.glyphs)[3].transform = Some(Affine::rotate(0.35));
+    surface.update(|tx| {
+        tx[surface.root()].content(surface.record(|c| c.glyphs(rotated.clone(), color)));
+    });
+    wait!(engine.render(FrameTime::now()))?;
+    let frame4 = wait!(surface.readback())?.pixels;
+
+    let reference = wait!(engine.surface(
+        Offscreen::new((400, 96), OffscreenFormat::LinearF16),
+        || {},
+    ))?;
+    reference.clear_color(WorkingColor::BLACK);
+    reference.update(|tx| {
+        tx[reference.root()].content(reference.record(|c| c.glyphs(rotated, color)));
+    });
+    wait!(engine.render(FrameTime::now()))?;
+    let ref_pixels = wait!(reference.readback())?.pixels;
+    assert_eq!(bitmap_pixel_bits(&frame4), bitmap_pixel_bits(&ref_pixels));
+    Ok(())
+}
+}

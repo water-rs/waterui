@@ -434,3 +434,20 @@ fn precomputed_command_bounds_match_instance_bounds_across_merge_join() {
         "new bounds of moved command damaged"
     );
 }
+
+#[test]
+fn compact_glyph_signature_matches_instance_signature() {
+    let bounds = [12.5, 34.25, 28.5, 58.25];
+    let color = [0.2, 0.4, 0.6, 0.9];
+    let entry_x = 123_u16;
+    let entry_y = 456_u16;
+    let mut inst = Instance::new(KIND_GLYPH);
+    inst.bounds = bounds;
+    inst.color = color;
+    inst.uv = [f32::from(entry_x), f32::from(entry_y), 0.0, 0.0];
+    inst.meta = [KIND_GLYPH, PAINT_SOLID, 0, 0];
+    assert_eq!(
+        compact_glyph_signature(bounds, color, entry_x, entry_y),
+        instance_signature(&inst, &[])
+    );
+}

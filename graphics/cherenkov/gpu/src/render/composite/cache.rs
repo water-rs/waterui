@@ -2,7 +2,7 @@
 
 use super::plan::{Combine, ExecutionPlan, Formats, Limits, Ordering, ReadKind};
 use crate::render::composition::Materialization;
-use crate::render::lower::{Frame, ImageSource, Pass, PipelineKind, Source, Target};
+use crate::render::lower::{DrawRange, Frame, ImageSource, Pass, PipelineKind, Source, Target};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Draw {
@@ -11,6 +11,26 @@ struct Draw {
     combine: Combine,
     opaque: bool,
     count: usize,
+}
+
+const fn draw_opaque(range: &DrawRange) -> bool {
+    !matches!(
+        range.pipeline,
+        PipelineKind::SrcOver | PipelineKind::Replace
+    ) || matches!(
+        range.image,
+        Some(ImageSource::Content(_) | ImageSource::Shader(_))
+    )
+}
+
+fn draw_entry(frame: &Frame, range: &DrawRange) -> Draw {
+    Draw {
+        source: range.source,
+        read: super::plan::read_kind(frame, range),
+        combine: super::plan::combine(frame, range),
+        opaque: draw_opaque(range),
+        count: range.instances.len(),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,6 +84,78 @@ impl Cache {
     /// `limits` is what the backend's tile executor can hold, or why it
     /// has none: `Ok` builds the native partition, `Err` the portable
     /// dependency graph attributed to that reason (#2558).
+    fn update_single_pass(
+        &mut self,
+        plan: &mut ExecutionPlan,
+        frame: &Frame,
+        pass: &Pass,
+        formats: Formats,
+        limits: Result<Limits, Materialization>,
+    ) -> bool {
+        let shape = PassShape {
+            target: Target::Part(0),
+            capture: None,
+            flags: u8::from(pass.clear.is_some()),
+            ranges: pass.ranges.len(),
+        };
+        let place = placement(pass, super::plan::requires_extended_range(frame, 0), None);
+        if self.settings == Some((formats, limits))
+            && self.passes.as_slice() == [shape]
+            && self.placements.as_slice() == [place]
+            && self.samples.is_empty()
+            && self.footprints.is_empty()
+            && plan.epochs().next().is_none()
+            && plan.scratch.is_empty()
+        {
+            return false;
+        }
+        let draws_match = self.settings == Some((formats, limits))
+            && self.passes.as_slice() == [shape]
+            && self.draws.len() == pass.ranges.len()
+            && self.draws.iter().zip(&pass.ranges).all(|(d, range)| {
+                d.source.is_none()
+                    && d.count == range.instances.len()
+                    && d.opaque == draw_opaque(range)
+            });
+        let changed = !draws_match;
+        if changed {
+            self.passes.clear();
+            self.passes.push(shape);
+            self.draws.clear();
+            self.draws
+                .extend(pass.ranges.iter().map(|range| draw_entry(frame, range)));
+            self.settings = Some((formats, limits));
+            *plan = ExecutionPlan::build(frame, formats, limits);
+        }
+        self.placements.clear();
+        self.placements.push(place);
+        self.samples.clear();
+        self.footprints.clear();
+        if !changed {
+            plan.update_placement(frame, formats, limits);
+        }
+        changed
+    }
+
+    fn trivial_single_pass(frame: &Frame) -> Option<&Pass> {
+        if frame.passes.len() == 1
+            && frame.filters.is_empty()
+            && frame.shadows.is_empty()
+            && frame.reduces.is_empty()
+            && frame.mips.is_empty()
+            && let [pass] = frame.passes.as_slice()
+            && pass.target == Target::Part(0)
+            && pass.capture.is_none()
+            && pass.backdrop_copy.is_none()
+            && pass.ranges.iter().all(|range| range.source.is_none())
+            && !super::plan::dense_coverage_pass(pass)
+        {
+            Some(pass)
+        } else {
+            None
+        }
+    }
+
     pub fn update(
         &mut self,
         plan: &mut ExecutionPlan,
@@ -71,6 +163,14 @@ impl Cache {
         formats: Formats,
         limits: Result<Limits, Materialization>,
     ) -> bool {
+        // Fast path for a single surface pass with no scratch, capture,
+        // backdrop, filter, shadow, reduce, mip, or inter-pass source: its
+        // execution plan is trivially empty and needs no per-instance scans
+        // (including under `Ordering::LocalReadByRegion`, where compact-glyph
+        // frames keep `frame.instances` empty).
+        if let Some(pass) = Self::trivial_single_pass(frame) {
+            return self.update_single_pass(plan, frame, pass, formats, limits);
+        }
         let pass_shapes = || {
             frame
                 .passes
@@ -91,19 +191,7 @@ impl Cache {
                 .passes
                 .iter()
                 .flat_map(|pass| pass.ranges.iter())
-                .map(|range| Draw {
-                    source: range.source,
-                    read: super::plan::read_kind(frame, range),
-                    combine: super::plan::combine(frame, range),
-                    opaque: !matches!(
-                        range.pipeline,
-                        PipelineKind::SrcOver | PipelineKind::Replace
-                    ) || matches!(
-                        range.image,
-                        Some(ImageSource::Content(_) | ImageSource::Shader(_))
-                    ),
-                    count: range.instances.len(),
-                })
+                .map(|range| draw_entry(frame, range))
         };
         let changed = self.settings != Some((formats, limits))
             || !self.passes.iter().copied().eq(pass_shapes())

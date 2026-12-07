@@ -86,6 +86,111 @@ impl Raster {
         });
     }
 
+    /// Like [`Self::draw_lines`], for outlines whose shifted vertices are
+    /// guaranteed strictly inside `[0.0, w - 1.0] × [0.0, h - 1.0]` (such as
+    /// glyph cells padded by a 1-pixel apron on every side). Skips per-deposit
+    /// grid bounds checks and uses a division-free single-row fast path.
+    pub fn draw_lines_bounded(&mut self, segments: &[(f32, f32, f32, f32)], offset: (f32, f32)) {
+        if self.w < 2 || self.h < 2 {
+            self.draw_lines(segments, offset);
+            return;
+        }
+        walk_rows(BoundedLines {
+            raster: self,
+            segments,
+            offset,
+        });
+    }
+
+    #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::suboptimal_flops,
+        clippy::manual_midpoint,
+        reason = "inlined into `walk_rows`' instantiation for `E`; bounded glyph raster hot loop"
+    )]
+    fn accumulate_bounded<E: EdgeX>(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {
+        let dy_raw = y1 - y0;
+        if dy_raw.abs() <= f32::EPSILON {
+            return;
+        }
+        let stride = self.w + 1;
+        debug_assert!(
+            x0 >= 0.0
+                && x1 >= 0.0
+                && y0 >= 0.0
+                && y1 >= 0.0
+                && x0 <= (self.w - 1) as f32 + 0.5
+                && x1 <= (self.w - 1) as f32 + 0.5
+                && y0 <= (self.h - 1) as f32 + 0.5
+                && y1 <= (self.h - 1) as f32 + 0.5,
+            "bounded segment out of padded raster bounds"
+        );
+        let (dir, x0, y0, x1, y1) = if dy_raw > 0.0 {
+            (1.0_f32, x0, y0, x1, y1)
+        } else {
+            (-1.0_f32, x1, y1, x0, y0)
+        };
+        let y_start = y0 as usize;
+        let y_next_f = (y_start + 1) as f32;
+        let a_ptr = self.a.as_mut_ptr();
+        if y1 <= y_next_f {
+            // Single-row fast path: zero division, zero `EdgeX` setup, zero loop.
+            let row = y_start * stride;
+            let (xa, xb) = if x0 < x1 { (x0, x1) } else { (x1, x0) };
+            let xa_i = xa as usize;
+            let xa_floor = xa_i as f32;
+            if xb <= (xa_i + 1) as f32 {
+                let xmf = 0.5 * (xa + xb) - xa_floor;
+                let cell = row + xa_i;
+                let d_xmf = dy_raw * xmf;
+                // SAFETY: `y_start < self.h` and `xa_i + 1 < stride = self.w + 1`.
+                unsafe {
+                    *a_ptr.add(cell) += dy_raw - d_xmf;
+                    *a_ptr.add(cell + 1) += d_xmf;
+                }
+                return;
+            }
+            // SAFETY: `y_start < self.h` and `xb_i < stride`.
+            unsafe {
+                deposit_row_bounded(row, dy_raw, xa, xb, a_ptr);
+            }
+            return;
+        }
+        let line = E::new((x1 - x0) / (y1 - y0), x0);
+        let mut x = x0;
+        let y_end = self.h.min(y1.ceil() as usize);
+        for y in y_start..y_end {
+            let row = y * stride;
+            let bottom = ((y + 1) as f32).min(y1);
+            let dy = bottom - (y as f32).max(y0);
+            let xnext = line.at(bottom - y0);
+            let (xa, xb) = if x < xnext { (x, xnext) } else { (xnext, x) };
+            let xa_i = xa as usize;
+            let xa_floor = xa_i as f32;
+            let d = dy * dir;
+            if xb <= (xa_i + 1) as f32 {
+                let xmf = 0.5 * (xa + xb) - xa_floor;
+                let cell = row + xa_i;
+                let d_xmf = d * xmf;
+                // SAFETY: `y < self.h` and `xa_i + 1 < stride`.
+                unsafe {
+                    *a_ptr.add(cell) += d - d_xmf;
+                    *a_ptr.add(cell + 1) += d_xmf;
+                }
+            } else {
+                // SAFETY: `y < self.h` and `xb_i < stride`.
+                unsafe {
+                    deposit_row_bounded(row, d, xa, xb, a_ptr);
+                }
+            }
+            x = xnext;
+        }
+    }
+
     /// [`Self::draw_line`] with row boundaries evaluated by `E`.
     #[inline(always)]
     #[expect(
@@ -154,17 +259,70 @@ impl Raster {
     /// Prefix-sums the accumulation grid directly into R8 coverage texels
     /// under `FillRule::NonZero`, without an intermediate `Vec<f32>`.
     pub fn coverage_texels(&self) -> Vec<u8> {
-        let mut out = vec![0u8; self.w * self.h];
+        let len = self.w * self.h;
+        let mut out: Vec<u8> = Vec::with_capacity(len);
+        let spare = out.spare_capacity_mut();
         let stride = self.w + 1;
-        for (dst_row, src_row) in out
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::{
+                vabsq_f32, vcombine_u16, vcvtq_u32_f32, vdup_n_u16, vdupq_n_f32, vget_lane_u32,
+                vld1q_f32, vminq_f32, vmulq_f32, vqmovn_u16, vqmovn_u32, vreinterpret_u32_u8,
+                vrndaq_f32,
+            };
+            // SAFETY: NEON is always available on `aarch64`, and chunk sizes
+            // guarantee 4-lane reads/writes stay within `src_row` and `dst_row`.
+            unsafe {
+                let one = vdupq_n_f32(1.0);
+                let scale = vdupq_n_f32(255.0);
+                let zero_u16 = vdup_n_u16(0);
+                for (dst_row, src_row) in spare
+                    .chunks_exact_mut(self.w)
+                    .zip(self.a.chunks_exact(stride))
+                {
+                    let mut acc = 0.0_f32;
+                    let mut x = 0_usize;
+                    let n4 = self.w & !3;
+                    let src_ptr = src_row.as_ptr();
+                    let dst_ptr = dst_row.as_mut_ptr().cast::<u8>();
+                    while x < n4 {
+                        let a0 = acc + *src_ptr.add(x);
+                        let a1 = a0 + *src_ptr.add(x + 1);
+                        let a2 = a1 + *src_ptr.add(x + 2);
+                        let a3 = a2 + *src_ptr.add(x + 3);
+                        acc = a3;
+                        let vals = [a0, a1, a2, a3];
+                        let v =
+                            vmulq_f32(vminq_f32(vabsq_f32(vld1q_f32(vals.as_ptr())), one), scale);
+                        let u32x4 = vcvtq_u32_f32(vrndaq_f32(v));
+                        let u16x4 = vqmovn_u32(u32x4);
+                        let u8x8 = vqmovn_u16(vcombine_u16(u16x4, zero_u16));
+                        let packed = vget_lane_u32::<0>(vreinterpret_u32_u8(u8x8)).to_ne_bytes();
+                        std::ptr::copy_nonoverlapping(packed.as_ptr(), dst_ptr.add(x), 4);
+                        x += 4;
+                    }
+                    while x < self.w {
+                        acc += *src_ptr.add(x);
+                        *dst_ptr.add(x) = texel(acc.abs().min(1.0));
+                        x += 1;
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        for (dst_row, src_row) in spare
             .chunks_exact_mut(self.w)
             .zip(self.a.chunks_exact(stride))
         {
             let mut acc = 0.0f32;
             for (dst, &delta) in dst_row.iter_mut().zip(&src_row[..self.w]) {
                 acc += delta;
-                *dst = texel(acc.abs().min(1.0));
+                dst.write(texel(acc.abs().min(1.0)));
             }
+        }
+        // SAFETY: every element in `spare[..len]` was initialized row by row above.
+        unsafe {
+            out.set_len(len);
         }
         out
     }
@@ -207,6 +365,70 @@ impl RowWalk for Lines<'_> {
             self.raster
                 .accumulate::<E>(x0 + dx, y0 + dy, x1 + dx, y1 + dy);
         }
+    }
+}
+
+/// One [`Raster::draw_lines_bounded`] batch, run by [`walk_rows`].
+struct BoundedLines<'a> {
+    raster: &'a mut Raster,
+    segments: &'a [(f32, f32, f32, f32)],
+    offset: (f32, f32),
+}
+
+impl RowWalk for BoundedLines<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    #[expect(clippy::inline_always, reason = "see `RowWalk::walk`")]
+    fn walk<E: EdgeX>(self) {
+        let (dx, dy) = self.offset;
+        for &(x0, y0, x1, y1) in self.segments {
+            self.raster
+                .accumulate_bounded::<E>(x0 + dx, y0 + dy, x1 + dx, y1 + dy);
+        }
+    }
+}
+
+/// Multi-column bounded deposit for `xa < xb` with `0 <= xa < xb <= w - 0.5`.
+///
+/// SAFETY: `row + xb.ceil() as usize` must lie strictly within the backing
+/// accumulation buffer pointed to by `a_ptr`.
+#[expect(
+    clippy::similar_names,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::suboptimal_flops,
+    reason = "bounded counterpart of `deposit_row` with identical scanline area math"
+)]
+#[inline]
+unsafe fn deposit_row_bounded(row: usize, d: f32, xa: f32, xb: f32, a_ptr: *mut f32) {
+    let xa_i = xa as usize;
+    let xa_floor = xa_i as f32;
+    let xb_ceil = xb.ceil();
+    let xb_i = xb_ceil as usize;
+    let s = (xb - xa).recip();
+    let xa_f = xa - xa_floor;
+    let a0 = 0.5 * s * (1.0 - xa_f) * (1.0 - xa_f);
+    let xb_f = xb - xb_ceil + 1.0;
+    let am = 0.5 * s * xb_f * xb_f;
+    let cell = row + xa_i;
+    // SAFETY: caller guarantees `row + xb_i` is within the allocation.
+    unsafe {
+        *a_ptr.add(cell) += d * a0;
+        if xb_i == xa_i + 2 {
+            *a_ptr.add(cell + 1) += d * (1.0 - a0 - am);
+        } else {
+            let a1 = s * (1.5 - xa_f);
+            *a_ptr.add(cell + 1) += d * (a1 - a0);
+            let ds = d * s;
+            for xi in (xa_i + 2)..(xb_i - 1) {
+                *a_ptr.add(row + xi) += ds;
+            }
+            let a2 = a1 + (xb_i - xa_i - 3) as f32 * s;
+            *a_ptr.add(row + xb_i - 1) += d * (1.0 - a2 - am);
+        }
+        *a_ptr.add(row + xb_i) += d * am;
     }
 }
 
@@ -1237,5 +1459,30 @@ mod tests {
             "heap {heap} vs dense band {} ",
             w * STRIP_H * size_of::<f32>()
         );
+    }
+
+    #[test]
+    fn draw_lines_bounded_matches_draw_lines() {
+        let segments = [
+            (2.25_f32, 1.3, 18.75, 1.8),
+            (18.75, 1.8, 21.4, 9.6),
+            (21.4, 9.6, 15.1, 17.2),
+            (15.1, 17.2, 4.9, 17.9),
+            (4.9, 17.9, 1.5, 8.2),
+            (1.5, 8.2, 2.25, 1.3),
+            // Inner counter-clockwise hole with single-row and multi-column segments.
+            (6.1, 5.2, 6.4, 12.7),
+            (6.4, 12.7, 13.8, 12.4),
+            (13.8, 12.4, 14.2, 5.6),
+            (14.2, 5.6, 6.1, 5.2),
+        ];
+        for (ox, oy) in [(0.0_f32, 0.0_f32), (0.25, 0.5), (0.75, 0.25)] {
+            let mut slow = Raster::new(25, 21);
+            let mut fast = Raster::new(25, 21);
+            slow.draw_lines(&segments, (ox, oy));
+            fast.draw_lines_bounded(&segments, (ox, oy));
+            let expected: Vec<u8> = slow.coverage().into_iter().map(texel).collect();
+            assert_eq!(fast.coverage_texels(), expected);
+        }
     }
 }

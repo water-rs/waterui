@@ -684,8 +684,10 @@ impl DirectSlot {
             device,
             label,
             size,
-            wgpu::BufferUsages::STORAGE,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::MAP_WRITE,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::MAP_WRITE,
             mapped_at_creation,
             true,
         )
@@ -884,6 +886,40 @@ impl DirectUploads {
             return None;
         }
         slot.instances.raw_ptr_and_size()
+    }
+
+    /// Reserves an aligned staging region in the active persistent slot's
+    /// `instances` buffer tail (`>= used_bytes`, 256-byte aligned) when it
+    /// fits without growing, enabling zero-allocation inline atlas copies.
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    pub fn try_stage_tail(
+        &mut self,
+        used_bytes: u64,
+        needed_bytes: u64,
+    ) -> Option<(u64, &mut [u8])> {
+        let slot = &mut self.slots[self.current];
+        if slot.pending_map != 0 || slot.written_mask != 0 || !slot.instances.is_persistent() {
+            return None;
+        }
+        let offset = used_bytes.next_multiple_of(256);
+        let end = offset.checked_add(needed_bytes)?;
+        if end > slot.instances.size() {
+            return None;
+        }
+        let (ptr, _) = slot.instances.raw_ptr_and_size()?;
+        let off = usize::try_from(offset).ok()?;
+        let len = usize::try_from(needed_bytes).ok()?;
+        // SAFETY: `offset + needed_bytes <= slot.instances.size()`, slot is
+        // GPU-idle, and `&mut self` grants exclusive CPU write access.
+        let slice = unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr().add(off), len) };
+        Some((offset, slice))
+    }
+
+    /// Flushes `0..bytes` of the active persistent `instances` buffer (no-op
+    /// on coherent memory).
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    pub fn flush_active_instances(&self, bytes: u64) {
+        self.slots[self.current].instances.flush(bytes);
     }
 
     pub fn globals_scratch(&mut self) -> &mut Vec<u8> {

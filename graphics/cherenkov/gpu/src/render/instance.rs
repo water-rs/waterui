@@ -401,6 +401,20 @@ pub const fn read_grad_stop(stops: &[Stop], idx: u32) -> ([f32; 4], [f32; 4]) {
     (s.color, [s.offset, s.pad[0], s.pad[1], s.pad[2]])
 }
 
+/// Compact 32-byte solid non-bilinear glyph quad mirroring `glyph_fast.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable, PartialEq)]
+pub struct CompactGlyph {
+    /// Device-space top-left origin `(x0, y0)`.
+    pub pos: [f32; 2],
+    /// Packed atlas texel origin: `x | (y << 16)`.
+    pub atlas_xy: u32,
+    /// Packed atlas cell extent: `w | (h << 16)`.
+    pub atlas_wh: u32,
+    /// Premultiplied colour in the pass's target space (multiplied by opacity).
+    pub color: [f32; 4],
+}
+
 /// One gradient stop, mirroring the WGSL `Stop`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable, PartialEq)]
@@ -448,6 +462,7 @@ mod tests {
     #[test]
     fn layouts_match_the_shader() {
         assert_eq!(size_of::<Instance>(), 176);
+        assert_eq!(size_of::<CompactGlyph>(), 32);
         assert_eq!(size_of::<Shape>(), 32);
         assert_eq!(size_of::<Stop>(), 32);
         assert_eq!(size_of::<Globals>(), 32);
