@@ -21,10 +21,11 @@ fn rows_bands((y0, y1): (usize, usize), bands: usize) -> Range<usize> {
 const BAND_DIRECT_F16: u8 = 1 << 0;
 const BAND_GLYPH_ONLY: u8 = 1 << 1;
 const BAND_HAS_LONG_POLY: u8 = 1 << 2;
-/// Upper 5 bits of `band_flags[b]` hold saturating glyph-run work units (`0..=31`)
+const BAND_HAS_OCCLUDER: u8 = 1 << 3;
+/// Upper 4 bits of `band_flags[b]` hold saturating glyph-run work units (`0..=15`)
 /// without adding per-band storage to `FrameIndex`.
-const BAND_GLYPH_SHIFT: u8 = 3;
-const BAND_GLYPH_MAX: u8 = 31;
+const BAND_GLYPH_SHIFT: u8 = 4;
+const BAND_GLYPH_MAX: u8 = 15;
 const BAND_FLAG_MASK: u8 = (1 << BAND_GLYPH_SHIFT) - 1;
 
 /// True iff `color` is finite and comfortably within `f16` normal range with
@@ -97,7 +98,7 @@ impl FrameIndex {
                     cx0.min(u16::MAX as usize) as u16,
                     cx1.min(u16::MAX as usize) as u16,
                 );
-                let (direct_f16, solid_glyph, long_poly, glyph_work) = match item {
+                let (direct_f16, solid_glyph, long_poly, has_occluder, glyph_work) = match item {
                     Item::Glyph {
                         paint: crate::render::paint::PaintData::Solid(c),
                         clip,
@@ -107,7 +108,7 @@ impl FrameIndex {
                         None | Some(crate::render::lower::ClipMask::Rect(_))
                     ) && f16_safe_color(*c) =>
                     {
-                        (true, true, false, 0u8)
+                        (true, true, false, false, 0u8)
                     }
                     Item::GlyphRun {
                         glyphs,
@@ -121,7 +122,7 @@ impl FrameIndex {
                     {
                         // A single `GlyphRun` consolidates an entire shaped line or
                         // paragraph; account for its per-band glyph density in the
-                        // upper 5 bits of `band_flags` so glyph-heavy frames still
+                        // upper 4 bits of `band_flags` so glyph-heavy frames still
                         // fan out across workers.
                         let span_bands = range.len().max(1);
                         let gw = glyphs
@@ -129,7 +130,7 @@ impl FrameIndex {
                             .div_ceil(span_bands)
                             .min(usize::from(BAND_GLYPH_MAX))
                             as u8;
-                        (true, true, false, gw)
+                        (true, true, false, false, gw)
                     }
                     Item::Rect {
                         paint: crate::render::paint::PaintData::Solid(c),
@@ -140,7 +141,12 @@ impl FrameIndex {
                         None | Some(crate::render::lower::ClipMask::Rect(_))
                     ) && f16_safe_color(*c) =>
                     {
-                        (true, false, false, 0u8)
+                        #[expect(
+                            clippy::float_cmp,
+                            reason = "exact 1.0 identifies opaque fills for band occlusion"
+                        )]
+                        let wide_opaque = c[3] == 1.0 && cx1.saturating_sub(cx0) * 4 >= w;
+                        (true, false, false, wide_opaque, 0u8)
                     }
                     Item::Draw {
                         edges,
@@ -153,10 +159,22 @@ impl FrameIndex {
                     ) && f16_safe_color(*c)
                         && edges.vertical_capacity(false) <= 256 =>
                     {
-                        (true, false, false, 0u8)
+                        (true, false, false, false, 0u8)
+                    }
+                    Item::RoundedRect { color, clip, .. }
+                        if matches!(
+                            clip.as_deref(),
+                            None | Some(crate::render::lower::ClipMask::Rect(_))
+                        ) && f16_safe_color(*color) =>
+                    {
+                        #[expect(
+                            clippy::float_cmp,
+                            reason = "exact 1.0 identifies opaque rounded cards for band occlusion"
+                        )]
+                        let opaque = color[3] == 1.0;
+                        (true, false, false, opaque, 0u8)
                     }
                     Item::Ellipse { color, clip, .. }
-                    | Item::RoundedRect { color, clip, .. }
                     | Item::Capsule { color, clip, .. }
                     | Item::ConvexPoly { color, clip, .. }
                     | Item::Polyline { color, clip, .. }
@@ -166,7 +184,7 @@ impl FrameIndex {
                             None | Some(crate::render::lower::ClipMask::Rect(_))
                         ) && f16_safe_color(*color) =>
                     {
-                        (true, false, false, 0u8)
+                        (true, false, false, false, 0u8)
                     }
                     Item::LongPolyline { color, clip, .. }
                         if matches!(
@@ -174,13 +192,14 @@ impl FrameIndex {
                             None | Some(crate::render::lower::ClipMask::Rect(_))
                         ) && f16_safe_color(*color) =>
                     {
-                        (true, false, true, 0u8)
+                        (true, false, true, false, 0u8)
                     }
-                    _ => (false, false, false, 0u8),
+                    _ => (false, false, false, false, 0u8),
                 };
                 let clear_mask = (u8::from(!direct_f16) * BAND_DIRECT_F16)
                     | (u8::from(!solid_glyph) * BAND_GLYPH_ONLY);
-                let set_mask = u8::from(long_poly) * BAND_HAS_LONG_POLY;
+                let set_mask = (u8::from(long_poly) * BAND_HAS_LONG_POLY)
+                    | (u8::from(has_occluder) * BAND_HAS_OCCLUDER);
                 for b in range {
                     self.counts[b] += 1;
                     let cur = self.band_flags[b];
@@ -295,6 +314,12 @@ impl FrameIndex {
         (self.band_flags[b] & (BAND_DIRECT_F16 | BAND_GLYPH_ONLY))
             == (BAND_DIRECT_F16 | BAND_GLYPH_ONLY)
             && self.item_off[b] < self.item_off[b + 1]
+    }
+
+    /// True iff band `b` contains an opaque solid rounded card or wide solid rect
+    /// worth checking for clear-skipping, shadow occlusion, and `GlyphLut` fast paths.
+    pub fn band_has_occluder(&self, b: usize) -> bool {
+        (self.band_flags[b] & BAND_HAS_OCCLUDER) != 0
     }
 
     /// The original item indices to run for band `b`: every structural

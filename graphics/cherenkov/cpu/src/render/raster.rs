@@ -4719,17 +4719,12 @@ fn try_shade_disjoint_glyphs_f16(
     clear_rows: u16,
     scratch: &mut Scratch,
 ) -> bool {
-    let mut run_ids = [0usize; 32];
-    let mut run_boxes = [crate::render::lower::DrawBox {
-        x0: 0,
-        y0: 0,
-        x1: 0,
-        y1: 0,
-    }; 32];
+    let mut run_ids_buf = [std::mem::MaybeUninit::<usize>::uninit(); 32];
+    let mut run_boxes_buf = [std::mem::MaybeUninit::<crate::render::lower::DrawBox>::uninit(); 32];
     let mut count = 0usize;
     let mut all_separated = true;
     for idx in indices {
-        if count == run_ids.len() {
+        if count == run_ids_buf.len() {
             return false;
         }
         let Item::GlyphRun {
@@ -4745,7 +4740,16 @@ fn try_shade_disjoint_glyphs_f16(
             return false;
         }
         if all_separated {
-            for prev in &run_boxes[..count] {
+            // SAFETY: `run_boxes_buf[..count]` was initialized in earlier iterations.
+            let prev_boxes = unsafe {
+                std::slice::from_raw_parts(
+                    run_boxes_buf
+                        .as_ptr()
+                        .cast::<crate::render::lower::DrawBox>(),
+                    count,
+                )
+            };
+            for prev in prev_boxes {
                 let separated = bbox.x1 <= prev.x0
                     || prev.x1 <= bbox.x0
                     || bbox.y1 <= prev.y0
@@ -4756,10 +4760,13 @@ fn try_shade_disjoint_glyphs_f16(
                 }
             }
         }
-        run_ids[count] = idx;
-        run_boxes[count] = *bbox;
+        run_ids_buf[count].write(idx);
+        run_boxes_buf[count].write(*bbox);
         count += 1;
     }
+    // SAFETY: `run_ids_buf[..count]` was initialized in the loop above.
+    let run_ids =
+        unsafe { std::slice::from_raw_parts(run_ids_buf.as_ptr().cast::<usize>(), count) };
     let bh = out_slice.len() / w;
     // On non-Apple aarch64 where the full f16 framebuffer exceeds L2/L3 cache,
     // compose same-colour opaque glyph runs (including overlapping runs) in a
@@ -5387,41 +5394,52 @@ fn shade_direct_f16(
     empty_f16: [half::f16; 4],
     clear_x: (usize, usize),
     clear_rows: u16,
+    has_occluder: bool,
     scratch: &mut Scratch,
 ) {
+    type BandOcc = (usize, usize, usize, usize, usize, [f32; 4]);
     let bh = out_slice.len() / w;
-    // Track opaque solid Rect/RoundedRect fills in this band so we can:
+    // Track opaque solid Rect/RoundedRect fills in this band only when the band
+    // index flagged a rounded card or wide opaque rect, so we can:
     // (1) skip clearing pixels covered by an opaque fill (per-row or full-band),
     // (2) skip shadow blending on pixels overwritten by a later opaque card,
     // (3) shade non-overlapping glyph runs over a clean opaque card via `GlyphLut`.
-    let mut occs = [(0usize, 0usize, 0usize, 0usize, 0usize, [0.0_f32; 4]); 4];
+    let mut occs_buf = [std::mem::MaybeUninit::<BandOcc>::uninit(); 4];
     let mut n_occs = 0usize;
     let mut best_clear_occ: Option<(usize, usize, usize, usize)> = None;
     let mut best_clear_area = 0usize;
     let mut has_shadow_or_glyph = false;
-    let mut band_item_ids = [0usize; 32];
+    let mut band_item_ids_buf = [std::mem::MaybeUninit::<usize>::uninit(); 32];
     let mut n_band_items = 0usize;
-    for (pos, idx) in indices.clone().enumerate() {
-        if n_band_items < band_item_ids.len() {
-            band_item_ids[n_band_items] = idx;
-            n_band_items += 1;
-        }
-        let item = &items[idx];
-        if matches!(item, Item::Shadow { .. } | Item::GlyphRun { .. }) {
-            has_shadow_or_glyph = true;
-        }
-        if let Some((oy0, oy1, ox0, ox1, bg_color)) = opaque_inner_rect(item, w, y0, bh) {
-            let area = (oy1 - oy0) * (ox1 - ox0);
-            if area > best_clear_area {
-                best_clear_area = area;
-                best_clear_occ = Some((oy0, oy1, ox0, ox1));
+    if has_occluder {
+        for (pos, idx) in indices.clone().enumerate() {
+            if n_band_items < band_item_ids_buf.len() {
+                band_item_ids_buf[n_band_items].write(idx);
+                n_band_items += 1;
             }
-            if n_occs < occs.len() {
-                occs[n_occs] = (pos, oy0, oy1, ox0, ox1, bg_color);
-                n_occs += 1;
+            let item = &items[idx];
+            if matches!(item, Item::Shadow { .. } | Item::GlyphRun { .. }) {
+                has_shadow_or_glyph = true;
+            }
+            if let Some((oy0, oy1, ox0, ox1, bg_color)) = opaque_inner_rect(item, w, y0, bh) {
+                let area = (oy1 - oy0) * (ox1 - ox0);
+                if area > best_clear_area {
+                    best_clear_area = area;
+                    best_clear_occ = Some((oy0, oy1, ox0, ox1));
+                }
+                if n_occs < occs_buf.len() {
+                    occs_buf[n_occs].write((pos, oy0, oy1, ox0, ox1, bg_color));
+                    n_occs += 1;
+                }
             }
         }
     }
+    // SAFETY: `occs_buf[..n_occs]` and `band_item_ids_buf[..n_band_items]` were initialized above.
+    let occs = unsafe { std::slice::from_raw_parts(occs_buf.as_ptr().cast::<BandOcc>(), n_occs) };
+    // SAFETY: `band_item_ids_buf[..n_band_items]` was initialized above.
+    let band_item_ids = unsafe {
+        std::slice::from_raw_parts(band_item_ids_buf.as_ptr().cast::<usize>(), n_band_items)
+    };
     // Only split per-row band clears around an opaque occluder when it saves
     // at least 25% of the band; narrow bars (e.g. chart columns) are faster to
     // clear with a single contiguous band fill.
@@ -6034,6 +6052,7 @@ pub fn render_bands_f16(
                             empty_f16,
                             (cl0, cl1),
                             cl_rows,
+                            index.band_has_occluder(b),
                             scratch,
                         );
                     }
