@@ -681,9 +681,97 @@ pub async fn package_hydrolysis(
             &runtime_dir.join("share"),
         )
         .await?;
+        #[cfg(unix)]
+        if let Some(package) =
+            package_linux(project, built, &options, &runtime_dir, binary_name.as_str()).await?
+        {
+            return Ok(Artifact::new(project.bundle_identifier(), package));
+        }
     }
 
     Ok(Artifact::new(project.bundle_identifier(), packaged_binary))
+}
+
+/// Stages each declared service's executable beside the app in
+/// `runtime_dir` and, for a deb or rpm format, writes the package into the
+/// dist directory. `None` for the directory format.
+#[cfg(unix)]
+async fn package_linux(
+    project: &Project,
+    built: &BuiltTarget,
+    options: &PackageOptions,
+    runtime_dir: &Path,
+    binary: &str,
+) -> eyre::Result<Option<std::path::PathBuf>> {
+    use crate::platforming::linux_package::{
+        LinuxPackage, LinuxPackageFormat, collect_entries, package_version,
+    };
+    let backend_path = project.backend_path::<HydrolysisBackend>();
+    let cargo_toml = backend_path.join("Cargo.toml");
+    let features: Vec<String> = built.features.clone();
+    let services = assets::scan_services(project, &cargo_toml, &features).await?;
+    let bundle_id = project.bundle_identifier().to_string();
+    let bundle_id = bundle_id.as_str();
+    let mut units = Vec::new();
+    for service in services.iter() {
+        let (_, service_built) = built
+            .services
+            .iter()
+            .find(|(name, _)| name == service.name())
+            .ok_or_else(|| {
+                eyre::eyre!(
+                    "the `{}` service was declared but not built",
+                    service.name()
+                )
+            })?;
+        let executable = assets::services::service_binary_name(binary, service.name());
+        crate::platforming::packaging::stage_binary_as(
+            &service_built.artifact,
+            runtime_dir,
+            &executable,
+        )
+        .await?;
+        units.push((
+            assets::services::systemd_unit_name(bundle_id, service),
+            assets::services::systemd_unit(service, &format!("/opt/{bundle_id}/{executable}"))?,
+        ));
+    }
+    let format = options.linux_format();
+    if format == LinuxPackageFormat::Dir {
+        return Ok(None);
+    }
+    let metadata = project.distribution_metadata().await?;
+    let required = |field: Option<String>, key: &str| {
+        field.ok_or_else(|| {
+            eyre::eyre!("a Linux package carries the app crate's `[package] {key}`, which its Cargo.toml does not set")
+        })
+    };
+    let package = LinuxPackage {
+        name: bundle_id.to_owned(),
+        version: package_version(&project.crate_version().await?),
+        // Hydrolysis builds Linux for the host triple only.
+        architecture: Triple::host().architecture,
+        maintainer: required(metadata.authors.first().cloned(), "authors")?,
+        license: required(metadata.license, "license")?,
+        summary: required(metadata.description, "description")?,
+        units: units.iter().map(|(unit, _)| unit.clone()).collect(),
+        entries: Vec::new(),
+    };
+    let runtime_dir = runtime_dir.to_path_buf();
+    let dist = runtime_dir
+        .parent()
+        .ok_or_else(|| eyre::eyre!("the staged app directory has no parent"))?
+        .to_path_buf();
+    let binary = binary.to_owned();
+    let bundle_id = bundle_id.to_owned();
+    smol::unblock(move || {
+        let package = LinuxPackage {
+            entries: collect_entries(&runtime_dir, &bundle_id, &binary, units)?,
+            ..package
+        };
+        package.write(format, &dist).map(Some)
+    })
+    .await
 }
 
 /// The inputs `package_hydrolysis_macos` assembles the `.app` from.

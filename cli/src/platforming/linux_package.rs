@@ -111,10 +111,10 @@ pub fn collect_entries(
     let mut entries = Vec::new();
     for (path, relative) in files {
         let relative = relative.to_string_lossy().into_owned();
-        let dest = match relative.strip_prefix("share/") {
-            Some(shared) => format!("/usr/share/{shared}"),
-            None => format!("{app_root}/{relative}"),
-        };
+        let dest = relative.strip_prefix("share/").map_or_else(
+            || format!("{app_root}/{relative}"),
+            |shared| format!("/usr/share/{shared}"),
+        );
         let metadata = std::fs::symlink_metadata(&path)?;
         entries.push(if metadata.file_type().is_symlink() {
             Entry::Symlink {
