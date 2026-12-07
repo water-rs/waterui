@@ -195,6 +195,46 @@ pub fn provider_info_plist_keys(
     keys
 }
 
+#[derive(askama::Template)]
+#[template(
+    path = "src/templates/apple_network_extension/AppExtensionEntry.m.tpl",
+    escape = "none"
+)]
+struct AppExtensionEntry<'a> {
+    class: &'a str,
+    register: &'a str,
+}
+
+#[derive(askama::Template)]
+#[template(
+    path = "src/templates/apple_network_extension/SystemExtensionMain.m.tpl",
+    escape = "none"
+)]
+struct SystemExtensionMain<'a> {
+    class: &'a str,
+    register: &'a str,
+}
+
+/// The Objective-C entry of a provider shipped as `bundle`.
+///
+/// For an app extension, whose executable enters at `NSExtensionMain`, it is
+/// a constructor registering the class; for a system extension, a `main`
+/// that registers it and starts system extension mode.
+///
+/// # Errors
+///
+/// Returns an error when the template does not render.
+pub fn render_entry(bundle: ProviderBundle, provider: &DeclaredProvider) -> eyre::Result<String> {
+    use askama::Template as _;
+    let class = provider.class.as_str();
+    let register = provider.register.as_str();
+    match bundle {
+        ProviderBundle::AppExtension => AppExtensionEntry { class, register }.render(),
+        ProviderBundle::SystemExtension => SystemExtensionMain { class, register }.render(),
+    }
+    .wrap_err("rendering the packet tunnel provider entry")
+}
+
 /// Everything [`assemble_packet_tunnel`] needs from the app being packaged.
 #[cfg(target_os = "macos")]
 #[derive(Debug)]
@@ -236,27 +276,7 @@ pub async fn assemble_packet_tunnel(
     bundle: ProviderBundle,
     app_group: &str,
 ) -> eyre::Result<std::path::PathBuf> {
-    use askama::Template as _;
     use smol::fs;
-
-    #[derive(askama::Template)]
-    #[template(
-        path = "src/templates/apple_network_extension/AppExtensionEntry.m.tpl",
-        escape = "none"
-    )]
-    struct AppExtensionEntry<'a> {
-        class: &'a str,
-        register: &'a str,
-    }
-    #[derive(askama::Template)]
-    #[template(
-        path = "src/templates/apple_network_extension/SystemExtensionMain.m.tpl",
-        escape = "none"
-    )]
-    struct SystemExtensionMain<'a> {
-        class: &'a str,
-        register: &'a str,
-    }
 
     let sdk_name = app
         .platform
@@ -268,19 +288,7 @@ pub async fn assemble_packet_tunnel(
         .join("PacketTunnelProvider");
     fs::create_dir_all(&staging).await?;
     let entry_source = staging.join("Entry.m");
-    let entry = match bundle {
-        ProviderBundle::AppExtension => AppExtensionEntry {
-            class: &provider.class,
-            register: &provider.register,
-        }
-        .render(),
-        ProviderBundle::SystemExtension => SystemExtensionMain {
-            class: &provider.class,
-            register: &provider.register,
-        }
-        .render(),
-    }
-    .wrap_err("rendering the packet tunnel provider entry")?;
+    let entry = render_entry(bundle, provider)?;
     crate::templates::write_file_if_changed(&entry_source, entry.as_bytes()).await?;
 
     let provider_id = provider_bundle_id(app.bundle_id.as_str());
