@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 
 use cherenkov::GlyphRun;
 use cherenkov::kurbo::{Affine, PathEl, Point, Vec2};
-use rustc_hash::{FxHashMap, FxHasher};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHasher};
 use skrifa::MetadataProvider;
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::raw::TableProvider;
@@ -76,11 +76,140 @@ impl GlyphMaskRef {
     }
 }
 
-/// The glyph mask cache: keyed masks plus byte accounting against the
-/// CPU budget.
+/// Per-run strike identity shared by all glyphs in a [`GlyphRun`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StrikeKey {
+    font: u64,
+    size_bits: u32,
+    matrix: [u32; 4],
+    coords_hash: u64,
+}
+
+/// Slots per immutable glyph-mask slab (`2048` holds typical multi-script
+/// glyph caches in one slab without reallocations on incremental misses).
+const SLAB_SHIFT: u32 = 11;
+const SLAB_LEN: usize = 1 << SLAB_SHIFT;
+const SLAB_MASK: usize = SLAB_LEN - 1;
+const MAX_STRIKE_ID: u32 = (1 << 28) - 1;
+
+type GlyphSlab = Arc<[OnceLock<Arc<GlyphMask>>]>;
+
+#[derive(Debug)]
+enum GlyphMaskTable {
+    /// Common case: all cached slots fit in the first 2048-entry slab.
+    Single(GlyphSlab),
+    /// Multi-slab table for large caches (> 2048 cached glyph/subpixel masks).
+    Multi(Box<[GlyphSlab]>),
+}
+
+/// Shared mask table across cached glyph strikes (8-byte thin `Arc` handle).
+/// Backed by immutable slabs populated via `OnceLock`, so incremental glyph
+/// cache inserts never clone an active run's mask table.
+#[derive(Clone, Debug)]
+pub struct StrikeMasks(Arc<GlyphMaskTable>);
+
+impl StrikeMasks {
+    fn single(slab: GlyphSlab) -> Self {
+        Self(Arc::new(GlyphMaskTable::Single(slab)))
+    }
+
+    fn multi(slabs: &[GlyphSlab]) -> Self {
+        Self(Arc::new(GlyphMaskTable::Multi(slabs.into())))
+    }
+
+    /// Returns the resolved glyph mask stored at `slot`.
+    #[inline]
+    pub fn get(&self, slot: u32) -> &Arc<GlyphMask> {
+        let idx = slot as usize;
+        match self.0.as_ref() {
+            GlyphMaskTable::Single(slab) => slab[idx]
+                .get()
+                .expect("placed glyph slot was populated before rendering"),
+            GlyphMaskTable::Multi(slabs) => slabs[idx >> SLAB_SHIFT][idx & SLAB_MASK]
+                .get()
+                .expect("placed glyph slot was populated before rendering"),
+        }
+    }
+}
+
+/// Compact inline mask metrics stored beside a cache slot so glyph-run
+/// lowering computes tight bounding boxes without chasing `Arc<GlyphMask>`.
+/// `w == u16::MAX` marks a rare oversized glyph whose metrics live in the slab.
+#[derive(Clone, Copy, Debug)]
+struct CachedGlyphMeta {
+    slot: u32,
+    left: i16,
+    top: i16,
+    w: u16,
+    h: u16,
+}
+
+impl CachedGlyphMeta {
+    #[inline]
+    fn from_mask(slot: u32, mask: &GlyphMask) -> Self {
+        if let (Ok(left), Ok(top), Ok(w), Ok(h)) = (
+            i16::try_from(mask.left),
+            i16::try_from(mask.top),
+            u16::try_from(mask.w),
+            u16::try_from(mask.h),
+        ) && w != u16::MAX
+        {
+            Self {
+                slot,
+                left,
+                top,
+                w,
+                h,
+            }
+        } else {
+            Self {
+                slot,
+                left: 0,
+                top: 0,
+                w: u16::MAX,
+                h: 0,
+            }
+        }
+    }
+}
+
+/// Packs `(strike_id, glyph_id, subpixel_idx)` into one `u64` lookup key
+/// (28-bit `strike_id`, 32-bit `glyph_id`, 4-bit `subpixel_idx`).
+#[inline]
+const fn cache_entry_key(strike_id: u32, glyph: u32, sub_idx: u8) -> u64 {
+    ((strike_id as u64) << 36) | ((glyph as u64) << 4) | ((sub_idx & 15) as u64)
+}
+
+/// Decodes a quantized subpixel pair bit pattern into its 4-bit index (`0..16`).
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "quantized subpixel fractions are 0.0, 0.25, 0.5, or 0.75"
+)]
+fn subpixel_bits_to_idx(subpixel_bits: u64) -> u8 {
+    let fx = f32::from_bits(subpixel_bits as u32);
+    let fy = f32::from_bits((subpixel_bits >> 32) as u32);
+    let sx = ((fx * 4.0) as u8) & 3;
+    let sy = ((fy * 4.0) as u8) & 3;
+    sx | (sy << 2)
+}
+
+fn new_glyph_slab() -> GlyphSlab {
+    (0..SLAB_LEN).map(|_| OnceLock::new()).collect()
+}
+
+/// The glyph mask cache: maps each per-run [`StrikeKey`] to a dense `strike_id`
+/// and stores all glyph metadata in one flat `u64`-keyed table backed by
+/// immutable `OnceLock` mask slabs, plus byte accounting against the CPU budget.
 #[derive(Default)]
 pub struct GlyphCache {
-    map: FxHashMap<GlyphKey, Arc<GlyphMask>>,
+    strikes: FxHashMap<StrikeKey, u32>,
+    index: FxHashMap<u64, CachedGlyphMeta>,
+    slabs: Vec<GlyphSlab>,
+    masks: Option<StrikeMasks>,
+    len: u32,
+    next_strike: u32,
     bytes: u64,
     budget: u64,
 }
@@ -89,15 +218,75 @@ impl GlyphCache {
     /// An empty cache bounded by `budget` bytes.
     pub fn new(budget: u64) -> Self {
         Self {
-            map: FxHashMap::default(),
+            strikes: FxHashMap::with_capacity_and_hasher(64, FxBuildHasher),
+            index: FxHashMap::default(),
+            slabs: Vec::new(),
+            masks: None,
+            len: 0,
+            next_strike: 0,
             bytes: 0,
             budget,
         }
     }
 
+    #[inline]
+    fn mask_at(&self, slot: u32) -> &Arc<GlyphMask> {
+        let idx = slot as usize;
+        self.slabs[idx >> SLAB_SHIFT][idx & SLAB_MASK]
+            .get()
+            .expect("cached glyph slot was populated on insert")
+    }
+
     /// A cached mask, if present.
     pub fn get(&self, key: &GlyphKey) -> Option<Arc<GlyphMask>> {
-        self.map.get(key).cloned()
+        let &strike_id = self.strikes.get(&key.strike())?;
+        let &meta = self.index.get(&cache_entry_key(
+            strike_id,
+            key.glyph,
+            subpixel_bits_to_idx(key.subpixel),
+        ))?;
+        Some(Arc::clone(self.mask_at(meta.slot)))
+    }
+
+    /// Returns the dense per-run `strike_id`, if any glyph of this strike is cached.
+    #[inline]
+    pub fn strike_id(&self, key: &GlyphKey) -> Option<u32> {
+        self.strikes.get(&key.strike()).copied()
+    }
+
+    /// Looks up `(strike_id, glyph_id, subpixel_idx)` returning `(slot, left, top, w, h)`
+    /// without dereferencing `Arc<GlyphMask>` on the common path.
+    #[inline]
+    pub fn get_meta(
+        &self,
+        strike_id: u32,
+        glyph: u32,
+        sub_idx: u8,
+    ) -> Option<(u32, i32, i32, u32, u32)> {
+        let &meta = self
+            .index
+            .get(&cache_entry_key(strike_id, glyph, sub_idx))?;
+        if meta.w == u16::MAX {
+            let mask = self.mask_at(meta.slot);
+            Some((meta.slot, mask.left, mask.top, mask.w, mask.h))
+        } else {
+            Some((
+                meta.slot,
+                i32::from(meta.left),
+                i32::from(meta.top),
+                u32::from(meta.w),
+                u32::from(meta.h),
+            ))
+        }
+    }
+
+    /// Clones the shared mask table reference for an [`Item::GlyphRun`].
+    #[inline]
+    pub fn masks(&self) -> StrikeMasks {
+        self.masks
+            .as_ref()
+            .expect("ready glyphs exist only after cache population")
+            .clone()
     }
 
     /// Current cached bytes.
@@ -116,7 +305,12 @@ impl GlyphCache {
     /// Drops every cached mask (`Trim(Critical)` or an over-budget
     /// batch insert, like the GPU atlas's flush-everything policy).
     pub fn clear(&mut self) {
-        self.map.clear();
+        self.strikes.clear();
+        self.index.clear();
+        self.slabs.clear();
+        self.masks = None;
+        self.len = 0;
+        self.next_strike = 0;
         self.bytes = 0;
     }
 
@@ -125,18 +319,45 @@ impl GlyphCache {
     /// evicted first.
     pub fn insert_batch(&mut self, masks: Vec<(GlyphKey, Arc<GlyphMask>)>) {
         for (key, mask) in masks {
-            if self.map.contains_key(&key) {
+            let strike_key = key.strike();
+            let sub_idx = subpixel_bits_to_idx(key.subpixel);
+            if let Some(&strike_id) = self.strikes.get(&strike_key)
+                && self
+                    .index
+                    .contains_key(&cache_entry_key(strike_id, key.glyph, sub_idx))
+            {
                 continue;
             }
             let bytes = u64::from(mask.w) * u64::from(mask.h);
             if bytes > self.budget {
                 continue;
             }
-            if bytes > self.budget.saturating_sub(self.bytes) {
+            if bytes > self.budget.saturating_sub(self.bytes) || self.next_strike >= MAX_STRIKE_ID {
                 self.clear();
             }
             self.bytes += bytes;
-            self.map.insert(key, mask);
+            let strike_id = *self.strikes.entry(strike_key).or_insert_with(|| {
+                let id = self.next_strike;
+                self.next_strike += 1;
+                id
+            });
+            let slot = self.len;
+            let idx = slot as usize;
+            let slab_idx = idx >> SLAB_SHIFT;
+            if slab_idx >= self.slabs.len() {
+                let slab = new_glyph_slab();
+                self.slabs.push(Arc::clone(&slab));
+                self.masks = Some(if self.slabs.len() == 1 {
+                    StrikeMasks::single(slab)
+                } else {
+                    StrikeMasks::multi(&self.slabs)
+                });
+            }
+            let meta = CachedGlyphMeta::from_mask(slot, &mask);
+            let _ = self.slabs[slab_idx][idx & SLAB_MASK].set(mask);
+            self.index
+                .insert(cache_entry_key(strike_id, key.glyph, sub_idx), meta);
+            self.len = slot + 1;
         }
     }
 }
@@ -290,25 +511,29 @@ pub fn ink_bounds(
     Ok(device.map(|device| transform.inverse().transform_rect_bbox(device)))
 }
 
-/// Quantizes a device-space glyph origin `(x, y)` onto the 1/4-pixel subpixel
-/// grid, matching industry subpixel glyph strike granularity (≤ 1/8 px shift).
-/// Returns `((ix, iy), (fx, fy))` with integer `(ix, iy)` and
-/// `fx, fy ∈ {0.0, 0.25, 0.5, 0.75}`.
+/// Quantizes one device-space coordinate onto the 1/4-pixel subpixel grid,
+/// returning `(integer_coord, quarter_index_0_to_3, quarter_f32)`.
 #[inline]
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "quantized subpixel fractions are exact quarter-pixel values in [0, 0.75]"
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "quantized subpixel fractions are exact quarter-pixel values in [0, 0.75] and bounded coordinates fit i64"
 )]
-pub fn quantize_position(x: f64, y: f64) -> ((f64, f64), (f32, f32)) {
+pub fn quantize_axis_idx(v: f64) -> (f64, u8, f32) {
     const BINS: f64 = 4.0;
     const INV_BINS: f64 = 0.25;
-    let qx = x.mul_add(BINS, 0.5).floor();
-    let qy = y.mul_add(BINS, 0.5).floor();
-    let ix = (qx * INV_BINS).floor();
-    let iy = (qy * INV_BINS).floor();
-    let fx = (ix.mul_add(-BINS, qx) * INV_BINS) as f32;
-    let fy = (iy.mul_add(-BINS, qy) * INV_BINS) as f32;
-    ((ix, iy), (fx, fy))
+    const SUB: [f32; 4] = [0.0, 0.25, 0.5, 0.75];
+    let q = v.mul_add(BINS, 0.5).floor();
+    if q.abs() < 1e14 {
+        let qi = q as i64;
+        let idx = (qi & 3) as u8;
+        return ((qi >> 2) as f64, idx, SUB[usize::from(idx)]);
+    }
+    let i = (q * INV_BINS).floor();
+    let f = (i.mul_add(-BINS, q) * INV_BINS) as f32;
+    let idx = ((f * 4.0) as u8) & 3;
+    (i, idx, f)
 }
 
 /// Canonicalizes a glyph run's `(size, transform)` into a cache key's
@@ -346,11 +571,28 @@ pub fn canonical_glyph_scale(size: f32, transform: Affine) -> (u32, [u32; 4], Op
 }
 
 impl GlyphKey {
+    /// Extracts the per-run strike portion of this key.
+    #[inline]
+    pub const fn strike(&self) -> StrikeKey {
+        StrikeKey {
+            font: self.font,
+            size_bits: self.size_bits,
+            matrix: self.matrix,
+            coords_hash: self.coords_hash,
+        }
+    }
+
+    /// Packs a quantized subpixel pair into the `u64` lookup key representation.
+    #[inline]
+    pub const fn pack_subpixel(subpixel: (f32, f32)) -> u64 {
+        (subpixel.0.to_bits() as u64) | ((subpixel.1.to_bits() as u64) << 32)
+    }
+
     /// Change just the glyph and quantized subpixel position; run identity stays exact.
     #[inline]
     pub const fn at(mut self, glyph: u32, subpixel: (f32, f32)) -> Self {
         self.glyph = glyph;
-        self.subpixel = (subpixel.0.to_bits() as u64) | ((subpixel.1.to_bits() as u64) << 32);
+        self.subpixel = Self::pack_subpixel(subpixel);
         self
     }
 }
