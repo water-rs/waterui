@@ -27,7 +27,6 @@ pub mod embedded;
 use crate::{
     android::KotlinToolchain,
     android::{
-        manifest_permissions,
         output_metadata::{OutputKind, packaged_artifact},
         platform::{
             ANDROID_MAX_PAGE_SIZE_LINK_ARG, AndroidAbi, AndroidBuildContext, AndroidPlatform,
@@ -675,7 +674,6 @@ async fn android_template_context(
             )
             .await?,
         )
-        .with_android_permissions(manifest_permissions(project.manifest()))
         .with_network(project.manifest().network().clone()))
 }
 
@@ -2007,8 +2005,10 @@ mod tests {
 
             let manifest = files["app/src/main/AndroidManifest.xml"].as_str();
             assert!(
-                manifest.contains("android:name=\"android.permission.INTERNET\""),
-                "manifest permissions carry the manifest's enabled set: {manifest}"
+                manifest.contains(
+                    "    <!-- begin waterui android manifest permissions -->\n    <!-- end waterui android manifest permissions -->\n    <application"
+                ),
+                "the scaffold leaves the permissions block empty for the stage to fill before <application>: {manifest}"
             );
             assert!(
                 manifest.contains("android:name=\".MainActivity\""),

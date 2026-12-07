@@ -1,10 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-
-{% for permission in ctx.android_permissions %}
-    <uses-permission android:name="{{ permission }}" />
-{% endfor %}
-
+    <!-- begin waterui android manifest permissions -->
+    <!-- end waterui android manifest permissions -->
     <application
         android:allowBackup="true"
         android:enableOnBackInvokedCallback="true"

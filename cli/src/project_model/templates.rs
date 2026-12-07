@@ -20,7 +20,7 @@ use crate::project_model::facts::{Fact, Facts, Scope};
 use include_dir::{Dir, include_dir};
 use smol::fs;
 
-use crate::project_types::{AndroidPermissionName, BundleIdentifier, CrateName, RustIdent};
+use crate::project_types::{BundleIdentifier, CrateName, RustIdent};
 
 /// Normalize a path to use forward slashes for config files (Cargo.toml, package manifests, etc.)
 /// This is necessary because Windows uses backslashes but these config files expect forward slashes.
@@ -643,9 +643,6 @@ pub struct TemplateContext {
     pub backend_project_path: Option<PathBuf>,
     /// Absolute path to the user project root when scaffolding generated backend projects.
     pub project_root_path: Option<PathBuf>,
-    /// Fully qualified Android permissions the manifest declares, rendered
-    /// into `<uses-permission android:name>` as is.
-    pub android_permissions: Vec<AndroidPermissionName>,
     /// iOS permissions to include in Info.plist (e.g., "microphone", "camera")
     pub ios_permissions: Vec<IosPermissionTemplateEntry>,
     /// Whether to build as an accessory (headless) app on macOS.
@@ -761,7 +758,6 @@ impl TemplateContext {
             ios: IosAnswers::default(),
             backend_project_path: None,
             project_root_path: None,
-            android_permissions: Vec::new(),
             ios_permissions: Vec::new(),
             accessory: false,
             project_packages: None,
@@ -808,7 +804,6 @@ impl TemplateContext {
             ios: IosAnswers::default(),
             backend_project_path: None,
             project_root_path: None,
-            android_permissions: Vec::new(),
             ios_permissions: Vec::new(),
             accessory: manifest.package().accessory(),
             project_packages: None,
@@ -871,7 +866,6 @@ impl TemplateContext {
             ios: IosAnswers::default(),
             backend_project_path: None,
             project_root_path,
-            android_permissions: Vec::new(),
             ios_permissions: Vec::new(),
             accessory,
             project_packages: None,
@@ -1024,13 +1018,6 @@ impl TemplateContext {
     #[must_use]
     pub const fn android_signing(&self) -> Option<&AndroidSigningTemplateEntry> {
         self.android_signing.as_ref()
-    }
-
-    /// Set Android permissions for template rendering.
-    #[must_use]
-    pub fn with_android_permissions(mut self, permissions: Vec<AndroidPermissionName>) -> Self {
-        self.android_permissions = permissions;
-        self
     }
 
     /// Set transport-security / cleartext HTTP settings for template rendering.
@@ -1737,7 +1724,6 @@ define_scaffold_templates! {
     HydrolysisAndroidPreviewBuildGradleTemplate => (HydrolysisAndroidPreview, "src/templates/hydrolysis_android_preview/app/build.gradle.kts.tpl"),
     HydrolysisAndroidEmbeddedSettingsTemplate => (HydrolysisAndroidEmbedded, "src/templates/hydrolysis_android_embedded/settings.gradle.kts.tpl"),
     HydrolysisAndroidEmbeddedModuleTemplate => (HydrolysisAndroidEmbedded, "src/templates/hydrolysis_android_embedded/waterui/build.gradle.kts.tpl"),
-    HydrolysisAndroidEmbeddedManifestTemplate => (HydrolysisAndroidEmbedded, "src/templates/hydrolysis_android_embedded/waterui/src/main/AndroidManifest.xml.tpl"),
     HydrolysisAndroidEmbeddedWaterUiTemplate => (HydrolysisAndroidEmbedded, "src/templates/hydrolysis_android_embedded/waterui/src/main/java/WaterUi.kt.tpl"),
     RootWebLibTemplate => (Root, "src/templates/web_lib.rs.tpl"),
     HydrolysisLibTemplate => (Hydrolysis, "src/templates/hydrolysis/src/lib.rs.tpl"),
@@ -1810,7 +1796,6 @@ mod tests {
             ios: super::IosAnswers::default(),
             backend_project_path,
             project_root_path,
-            android_permissions: Vec::new(),
             ios_permissions: Vec::new(),
             accessory: false,
             project_packages: Some(BTreeSet::from(["waterui_test".to_string()])),
