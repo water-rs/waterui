@@ -1024,6 +1024,7 @@ pub async fn package_apple(
             app_library: None,
             library_rlibs: Vec::new(),
             cef_helper: None,
+            services: Vec::new(),
         };
         let libraries = RustDynamicLibraries::resolve(&bin_built, &triple, project).await?;
         libraries.stage(layout.frameworks_dir()).await?;

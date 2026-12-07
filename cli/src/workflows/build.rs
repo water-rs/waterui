@@ -192,6 +192,10 @@ pub struct BuiltTarget {
     /// helper's `artifact` path, so packaging never reconstructs it from
     /// this target's artifact directory.
     pub cef_helper: Option<Box<Self>>,
+    /// The `[[bin]]` of each service the dependency graph declares, by
+    /// service name — built only by a hydrolysis build for a platform that
+    /// packages services.
+    pub services: Vec<(String, Self)>,
 }
 
 impl BuiltTarget {
@@ -318,6 +322,17 @@ pub enum ArtifactLockScope {
     /// a `water run` holding it across packaging and launch would block a
     /// `water build` of another same-named binary until the run exits.
     UntilMarked,
+}
+
+impl ArtifactLockScope {
+    /// The lock a [`BuiltTarget`] keeps once its marked link exists: the
+    /// build's lock while the uplift is launched, nothing otherwise.
+    fn retain<L>(self, lock: Option<L>) -> Option<L> {
+        match self {
+            Self::UntilLaunch => lock,
+            Self::UntilMarked => None,
+        }
+    }
 }
 
 /// Selects how Rust dependencies are linked into a native application.
@@ -2142,13 +2157,7 @@ Automatic meson installation failed: {install_err}\n\n{}",
         // holds through packaging and launch block every other project's
         // same-named build; the lock file is per-name in the shared
         // profile directory.
-        let artifact_lock = match self.artifact_lock_scope {
-            ArtifactLockScope::UntilLaunch => artifact_lock,
-            ArtifactLockScope::UntilMarked => {
-                drop(artifact_lock);
-                None
-            }
-        };
+        let artifact_lock = self.artifact_lock_scope.retain(artifact_lock);
 
         let shared_runtime = reported_shared_runtime(&reported)?;
         let library_rlibs = target_rlib_artifacts(&reported, &self.path, cargo_target)?;
@@ -2170,6 +2179,7 @@ Automatic meson installation failed: {install_err}\n\n{}",
             app_library,
             library_rlibs,
             cef_helper: None,
+            services: Vec::new(),
         })
     }
 
@@ -4075,6 +4085,7 @@ mod tests {
             app_library: None,
             library_rlibs: Vec::new(),
             cef_helper: None,
+            services: Vec::new(),
         }
         .shared_runtime()
         .expect_err("missing runtime should fail");
