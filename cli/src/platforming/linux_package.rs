@@ -14,18 +14,7 @@ use askama::Template as _;
 use eyre::{Context as _, bail};
 use target_lexicon::Architecture;
 
-/// The package format `water package --platform linux` writes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum LinuxPackageFormat {
-    /// The staged app directory, unpackaged.
-    #[default]
-    Dir,
-    /// A Debian package.
-    Deb,
-    /// An RPM package.
-    Rpm,
-}
+pub use crate::platform::LinuxPackageFormat;
 
 /// One path the package installs.
 #[derive(Debug, Clone, PartialEq, Eq)]
