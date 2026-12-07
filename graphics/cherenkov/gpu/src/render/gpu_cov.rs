@@ -1193,6 +1193,7 @@ impl GpuCoverage {
     /// whether or not any draw misses. A frame without GPU
     /// draws records no encoder work to carry the copies, so its
     /// compaction waits for the next frame that has some.
+    #[inline]
     pub fn settle(&mut self, draws_coverage: bool) {
         self.evict_undrawn();
         if draws_coverage && u64::from(self.arena.tail) > 2 * self.live_words {

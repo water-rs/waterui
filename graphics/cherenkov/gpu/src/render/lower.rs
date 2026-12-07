@@ -296,34 +296,71 @@ pub struct Resolve {
 /// UMA GPU upload slot (`DirectUploads`) on single-surface frames, eliminating
 /// the per-frame `Vec<Instance>` -> GPU buffer copy. Falls back seamlessly to
 /// an owned `Vec<Instance>` whenever unattached or when capacity is exceeded.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct InstanceBuf {
+    /// Active writable buffer pointer: points to `vec`'s allocation when
+    /// `!direct`, or to the attached UMA GPU upload slot when `direct`.
+    ptr: std::ptr::NonNull<Instance>,
+    len: usize,
+    /// Effective fast-path capacity: equals `real_cap` normally, or `0` while
+    /// `capture_first` is armed so the first `push` traps into `push_slow`.
+    cap: usize,
+    real_cap: usize,
     vec: Vec<Instance>,
-    direct_ptr: Option<std::ptr::NonNull<Instance>>,
-    direct_cap: usize,
-    direct_len: usize,
+    direct: bool,
     direct_read: std::cell::Cell<bool>,
     capture_first: bool,
     captured_first: Option<Instance>,
 }
 
-// SAFETY: `direct_ptr` points to an exclusively acquired, GPU-idle persistent
-// UMA slot for the duration of a single-surface frame lowering and is detached
-// before submission.
+// SAFETY: `ptr` points either to `vec`'s owned allocation or to an exclusively
+// acquired, GPU-idle persistent UMA slot for the duration of a single-surface
+// frame lowering and is detached before submission.
 unsafe impl Send for InstanceBuf {}
 
-impl InstanceBuf {
+impl Default for InstanceBuf {
     #[inline]
-    pub fn with_capacity(capacity: usize) -> Self {
+    fn default() -> Self {
         Self {
-            vec: Vec::with_capacity(capacity),
-            direct_ptr: None,
-            direct_cap: 0,
-            direct_len: 0,
+            ptr: std::ptr::NonNull::dangling(),
+            len: 0,
+            cap: 0,
+            real_cap: 0,
+            vec: Vec::new(),
+            direct: false,
             direct_read: std::cell::Cell::new(false),
             capture_first: false,
             captured_first: None,
         }
+    }
+}
+
+impl InstanceBuf {
+    #[inline]
+    pub fn with_capacity(capacity: usize) -> Self {
+        let mut vec = Vec::with_capacity(capacity);
+        let real_cap = vec.capacity();
+        // SAFETY: `Vec::as_mut_ptr` is always non-null and properly aligned.
+        let ptr = unsafe { std::ptr::NonNull::new_unchecked(vec.as_mut_ptr()) };
+        Self {
+            ptr,
+            len: 0,
+            cap: real_cap,
+            real_cap,
+            vec,
+            direct: false,
+            direct_read: std::cell::Cell::new(false),
+            capture_first: false,
+            captured_first: None,
+        }
+    }
+
+    #[inline]
+    const fn sync_vec_ptr(&mut self) {
+        // SAFETY: `Vec::as_mut_ptr` is always non-null and properly aligned.
+        self.ptr = unsafe { std::ptr::NonNull::new_unchecked(self.vec.as_mut_ptr()) };
+        self.real_cap = self.vec.capacity();
+        self.cap = if self.capture_first { 0 } else { self.real_cap };
     }
 
     /// Attaches a persistently mapped GPU instance buffer for zero-copy
@@ -334,21 +371,27 @@ impl InstanceBuf {
     /// exclusively writable for `cap` [`Instance`] slots until
     /// [`Self::detach_direct`] is called.
     pub unsafe fn attach_direct(&mut self, ptr: std::ptr::NonNull<Instance>, cap: usize) {
-        self.direct_ptr = Some(ptr);
-        self.direct_cap = cap;
-        self.direct_len = 0;
+        if !self.direct {
+            self.vec.clear();
+        }
+        self.ptr = ptr;
+        self.len = 0;
+        self.cap = cap;
+        self.real_cap = cap;
+        self.direct = true;
         self.direct_read.set(false);
         self.capture_first = false;
         self.captured_first = None;
     }
 
     /// Detaches any active direct GPU slot pointer.
-    pub const fn detach_direct(&mut self) {
-        self.direct_ptr = None;
-        self.direct_cap = 0;
-        self.direct_len = 0;
+    pub fn detach_direct(&mut self) {
+        self.direct = false;
+        self.len = 0;
         self.capture_first = false;
         self.captured_first = None;
+        self.vec.clear();
+        self.sync_vec_ptr();
     }
 
     /// Arms capture of the next command's first emitted [`Instance`] when
@@ -356,9 +399,10 @@ impl InstanceBuf {
     /// back from write-combined storage.
     #[inline]
     pub const fn arm_command_first(&mut self) {
-        if self.direct_ptr.is_some() {
+        if self.direct {
             self.capture_first = true;
             self.captured_first = None;
+            self.cap = 0;
         }
     }
 
@@ -368,13 +412,14 @@ impl InstanceBuf {
         self.capture_first
     }
 
-    /// Records the first emitted [`Instance`] from a direct `spare_capacity_mut`
-    /// batch write if capture is armed.
+    /// Records the first emitted [`Instance`] from a direct batch write if
+    /// capture is armed.
     #[inline]
     pub const fn record_first_if_armed(&mut self, value: &Instance) {
         if self.capture_first {
             self.captured_first = Some(*value);
             self.capture_first = false;
+            self.cap = self.real_cap;
         }
     }
 
@@ -382,8 +427,9 @@ impl InstanceBuf {
     /// (only populated when writing directly into a GPU slot).
     #[inline]
     pub const fn take_captured_first(&mut self) -> Option<&Instance> {
-        if self.direct_ptr.is_some() {
+        if self.direct {
             self.capture_first = false;
+            self.cap = self.real_cap;
             self.captured_first.as_ref()
         } else {
             None
@@ -394,7 +440,7 @@ impl InstanceBuf {
     /// upload slot (no overflow materialization occurred).
     #[inline]
     pub const fn is_direct(&self) -> bool {
-        self.direct_ptr.is_some()
+        self.direct
     }
 
     /// Whether any code read back from the attached direct GPU buffer during
@@ -406,16 +452,12 @@ impl InstanceBuf {
 
     #[inline]
     pub const fn len(&self) -> usize {
-        if self.direct_ptr.is_some() {
-            self.direct_len
-        } else {
-            self.vec.len()
-        }
+        self.len
     }
 
     #[inline]
     pub const fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.len == 0
     }
 
     #[inline]
@@ -427,106 +469,132 @@ impl InstanceBuf {
     /// for this frame's emission.
     #[inline]
     pub fn clear(&mut self) {
-        if self.direct_ptr.is_some() {
-            self.direct_len = 0;
-            self.direct_read.set(false);
-        } else {
-            self.vec.clear();
-        }
+        self.len = 0;
+        self.direct_read.set(false);
     }
 
     #[inline]
-    pub fn truncate(&mut self, len: usize) {
-        if self.direct_ptr.is_some() {
-            self.direct_len = self.direct_len.min(len);
-        } else {
-            self.vec.truncate(len);
+    pub const fn truncate(&mut self, len: usize) {
+        if len < self.len {
+            self.len = len;
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn materialize(&mut self, extra_cap: usize) {
-        let Some(ptr) = self.direct_ptr.take() else {
-            return;
-        };
-        let len = self.direct_len;
-        self.direct_cap = 0;
-        self.direct_len = 0;
-        self.vec.clear();
-        self.vec.reserve(len + extra_cap);
-        if len > 0 {
-            // SAFETY: `direct_ptr[..len]` was initialized before materializing.
-            let slice = unsafe { std::slice::from_raw_parts(ptr.as_ptr(), len) };
-            self.vec.extend_from_slice(slice);
+    fn grow(&mut self, additional: usize) {
+        const {
+            assert!(!std::mem::needs_drop::<Instance>());
         }
+        if self.direct {
+            let len = self.len;
+            self.vec.clear();
+            self.vec.reserve(len.saturating_add(additional));
+            if len > 0 {
+                // SAFETY: `ptr[..len]` was initialized before materializing.
+                let slice = unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), len) };
+                self.vec.extend_from_slice(slice);
+            }
+            self.direct = false;
+        } else {
+            // SAFETY: `ptr[..len]` is `self.vec`'s own buffer and initialized.
+            unsafe {
+                self.vec.set_len(self.len);
+            }
+            self.vec.reserve(additional);
+        }
+        self.sync_vec_ptr();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_slow(&mut self, value: Instance) {
+        if self.capture_first {
+            self.captured_first = Some(value);
+            self.capture_first = false;
+            self.cap = self.real_cap;
+            if self.len < self.cap {
+                // SAFETY: `len < cap <= real_cap`.
+                unsafe {
+                    self.ptr.as_ptr().add(self.len).write(value);
+                }
+                self.len += 1;
+                return;
+            }
+        }
+        self.grow(1);
+        // SAFETY: `grow(1)` ensured `len < real_cap`.
+        unsafe {
+            self.ptr.as_ptr().add(self.len).write(value);
+        }
+        self.len += 1;
     }
 
     #[inline]
     pub fn reserve(&mut self, additional: usize) {
-        if self.direct_ptr.is_some() {
-            if self.direct_len.saturating_add(additional) > self.direct_cap {
-                self.materialize(additional);
-            }
-        } else {
-            self.vec.reserve(additional);
+        if self.real_cap - self.len < additional {
+            self.grow(additional);
         }
     }
 
     #[inline]
     pub fn push(&mut self, value: Instance) {
-        if let Some(ptr) = self.direct_ptr {
-            if self.capture_first {
-                self.captured_first = Some(value);
-                self.capture_first = false;
+        if self.len < self.cap {
+            // SAFETY: `len < cap <= real_cap` within the active buffer.
+            unsafe {
+                self.ptr.as_ptr().add(self.len).write(value);
             }
-            if self.direct_len < self.direct_cap {
-                // SAFETY: `direct_len < direct_cap` within the attached slice.
-                unsafe {
-                    ptr.as_ptr().add(self.direct_len).write(value);
-                }
-                self.direct_len += 1;
-                return;
-            }
-            self.materialize(1);
+            self.len += 1;
+            return;
         }
-        self.vec.push(value);
+        self.push_slow(value);
     }
 
     #[inline]
-    pub fn spare_capacity_mut(&mut self) -> &mut [std::mem::MaybeUninit<Instance>] {
-        if let Some(ptr) = self.direct_ptr {
-            let rem = self.direct_cap - self.direct_len;
-            // SAFETY: `direct_ptr[direct_len..direct_cap]` is writable uninit space.
+    pub fn push_ref(&mut self, value: &Instance) {
+        if self.len < self.cap {
+            // SAFETY: `len < cap <= real_cap` within the active buffer.
             unsafe {
-                std::slice::from_raw_parts_mut(
-                    ptr.as_ptr()
-                        .add(self.direct_len)
-                        .cast::<std::mem::MaybeUninit<Instance>>(),
-                    rem,
-                )
+                std::ptr::copy_nonoverlapping(value, self.ptr.as_ptr().add(self.len), 1);
             }
-        } else {
-            self.vec.spare_capacity_mut()
+            self.len += 1;
+            return;
+        }
+        self.push_slow(*value);
+    }
+
+    /// Raw pointer to the first uninitialized spare slot at `self.len()`.
+    #[inline]
+    pub const fn spare_ptr(&mut self) -> *mut Instance {
+        // SAFETY: `len <= real_cap` so `ptr.add(len)` is within or one past the allocation.
+        unsafe { self.ptr.as_ptr().add(self.len) }
+    }
+
+    #[inline]
+    pub const fn spare_capacity_mut(&mut self) -> &mut [std::mem::MaybeUninit<Instance>] {
+        let rem = self.real_cap - self.len;
+        // SAFETY: `ptr[len..real_cap]` is writable uninit space.
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                self.ptr
+                    .as_ptr()
+                    .add(self.len)
+                    .cast::<std::mem::MaybeUninit<Instance>>(),
+                rem,
+            )
         }
     }
 
-    /// Sets the logical length after writing into [`Self::spare_capacity_mut`].
+    /// Sets the logical length after writing into [`Self::spare_capacity_mut`]
+    /// or [`Self::spare_ptr`].
     ///
     /// # Safety
     /// Same safety contract as [`Vec::set_len`]: `new_len` must not exceed the
     /// active buffer capacity and elements `..new_len` must be initialized.
     #[inline]
-    pub unsafe fn set_len(&mut self, new_len: usize) {
-        if self.direct_ptr.is_some() {
-            debug_assert!(new_len <= self.direct_cap);
-            self.direct_len = new_len;
-        } else {
-            // SAFETY: caller upholds `Vec::set_len` invariants.
-            unsafe {
-                self.vec.set_len(new_len);
-            }
-        }
+    pub const unsafe fn set_len(&mut self, new_len: usize) {
+        debug_assert!(new_len <= self.real_cap);
+        self.len = new_len;
     }
 
     #[inline]
@@ -541,58 +609,58 @@ impl InstanceBuf {
 
     #[inline]
     pub fn extend_from_slice(&mut self, other: &[Instance]) {
-        if self.direct_ptr.is_some() {
-            if self.capture_first
-                && let Some(&first) = other.first()
-            {
-                self.captured_first = Some(first);
-                self.capture_first = false;
-            }
-            self.reserve(other.len());
-            if let Some(ptr) = self.direct_ptr {
-                // SAFETY: `reserve` guaranteed `direct_len + other.len() <= direct_cap`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        other.as_ptr(),
-                        ptr.as_ptr().add(self.direct_len),
-                        other.len(),
-                    );
-                }
-                self.direct_len += other.len();
-                return;
-            }
+        if self.capture_first
+            && let Some(&first) = other.first()
+        {
+            self.captured_first = Some(first);
+            self.capture_first = false;
+            self.cap = self.real_cap;
         }
-        self.vec.extend_from_slice(other);
+        self.reserve(other.len());
+        // SAFETY: `reserve` guaranteed `len + other.len() <= real_cap`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                other.as_ptr(),
+                self.ptr.as_ptr().add(self.len),
+                other.len(),
+            );
+        }
+        self.len += other.len();
     }
 
     #[inline]
     pub fn resize(&mut self, new_len: usize, value: Instance) {
-        if self.direct_ptr.is_none() {
-            self.vec.resize(new_len, value);
+        if new_len <= self.len {
+            self.len = new_len;
             return;
         }
-        let len = self.direct_len;
-        if new_len <= len {
-            self.direct_len = new_len;
-            return;
+        let add = new_len - self.len;
+        if self.capture_first {
+            self.captured_first = Some(value);
+            self.capture_first = false;
+            self.cap = self.real_cap;
         }
-        let add = new_len - len;
         self.reserve(add);
-        if let Some(ptr) = self.direct_ptr {
-            for i in 0..add {
-                // SAFETY: `reserve` guaranteed `direct_len + add <= direct_cap`.
-                unsafe {
-                    ptr.as_ptr().add(self.direct_len + i).write(value);
-                }
+        for i in 0..add {
+            // SAFETY: `reserve` guaranteed `len + add <= real_cap`.
+            unsafe {
+                self.ptr.as_ptr().add(self.len + i).write(value);
             }
-            self.direct_len = new_len;
-        } else {
-            self.vec.resize(new_len, value);
         }
+        self.len = new_len;
     }
 
     pub fn shrink_to_fit(&mut self) {
-        self.vec.shrink_to_fit();
+        if self.direct {
+            self.vec.shrink_to_fit();
+        } else {
+            // SAFETY: `ptr[..len]` is `self.vec`'s own buffer and initialized.
+            unsafe {
+                self.vec.set_len(self.len);
+            }
+            self.vec.shrink_to_fit();
+            self.sync_vec_ptr();
+        }
     }
 }
 
@@ -601,30 +669,23 @@ impl std::ops::Deref for InstanceBuf {
 
     #[inline]
     fn deref(&self) -> &[Instance] {
-        if let Some(ptr) = self.direct_ptr {
-            if self.direct_len > 0 {
-                self.direct_read.set(true);
-            }
-            // SAFETY: `direct_ptr[..direct_len]` was initialized.
-            unsafe { std::slice::from_raw_parts(ptr.as_ptr(), self.direct_len) }
-        } else {
-            &self.vec
+        if self.direct && self.len > 0 {
+            self.direct_read.set(true);
         }
+        // SAFETY: `ptr` is non-null, properly aligned, and initialized for `..len`.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 }
 
 impl std::ops::DerefMut for InstanceBuf {
     #[inline]
     fn deref_mut(&mut self) -> &mut [Instance] {
-        if let Some(ptr) = self.direct_ptr {
-            if self.direct_len > 0 {
-                self.direct_read.set(true);
-            }
-            // SAFETY: `direct_ptr[..direct_len]` was initialized and is exclusively borrowed.
-            unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), self.direct_len) }
-        } else {
-            &mut self.vec
+        if self.direct && self.len > 0 {
+            self.direct_read.set(true);
         }
+        // SAFETY: `ptr` is non-null, properly aligned, initialized for `..len`,
+        // and exclusively borrowed.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
 }
 
@@ -650,12 +711,18 @@ impl<'a> IntoIterator for &'a mut InstanceBuf {
 
 impl From<Vec<Instance>> for InstanceBuf {
     #[inline]
-    fn from(vec: Vec<Instance>) -> Self {
+    fn from(mut vec: Vec<Instance>) -> Self {
+        let len = vec.len();
+        let real_cap = vec.capacity();
+        // SAFETY: `Vec::as_mut_ptr` is always non-null and properly aligned.
+        let ptr = unsafe { std::ptr::NonNull::new_unchecked(vec.as_mut_ptr()) };
         Self {
+            ptr,
+            len,
+            cap: real_cap,
+            real_cap,
             vec,
-            direct_ptr: None,
-            direct_cap: 0,
-            direct_len: 0,
+            direct: false,
             direct_read: std::cell::Cell::new(false),
             capture_first: false,
             captured_first: None,
@@ -4538,9 +4605,14 @@ impl<'a> Lowering<'a> {
                 }
             } else if kind == KIND_FILL {
                 if (open.vertex_flags & PASS_GENERAL_SHAPE) == 0
-                    && (inst.shape.radii != [0.0; 4]
-                        || inst.affine[1] != 0.0
-                        || inst.affine[2] != 0.0)
+                    && ((inst.shape.radii[0].to_bits()
+                        | inst.shape.radii[1].to_bits()
+                        | inst.shape.radii[2].to_bits()
+                        | inst.shape.radii[3].to_bits()
+                        | inst.affine[1].to_bits()
+                        | inst.affine[2].to_bits())
+                        & 0x7fff_ffff)
+                        != 0
                 {
                     open.vertex_flags |= PASS_GENERAL_SHAPE;
                 }
@@ -4580,7 +4652,14 @@ impl<'a> Lowering<'a> {
                 }
             } else if kind == KIND_FILL
                 && (open.vertex_flags & PASS_GENERAL_SHAPE) == 0
-                && (inst.shape.radii != [0.0; 4] || inst.affine[1] != 0.0 || inst.affine[2] != 0.0)
+                && ((inst.shape.radii[0].to_bits()
+                    | inst.shape.radii[1].to_bits()
+                    | inst.shape.radii[2].to_bits()
+                    | inst.shape.radii[3].to_bits()
+                    | inst.affine[1].to_bits()
+                    | inst.affine[2].to_bits())
+                    & 0x7fff_ffff)
+                    != 0
             {
                 open.vertex_flags |= PASS_GENERAL_SHAPE;
             }
@@ -4599,7 +4678,7 @@ impl<'a> Lowering<'a> {
                 }
             }
         }
-        self.frame.instances.push(*inst);
+        self.frame.instances.push_ref(inst);
         if let Some(pending) = self.mask_pending {
             self.mask_patches
                 .push((instance_index(self.frame.instances.len() - 1), pending));
@@ -7264,6 +7343,14 @@ impl<'a> Lowering<'a> {
     /// call so streaming never allocates a separate batch per glyph run.
     #[cold]
     #[inline(never)]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::suboptimal_flops,
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss,
+        reason = "match glyph_run_inner axis-aligned quantization without libm fma and use L1 strike lookup before HashMap"
+    )]
     fn prepare_stream_glyphs_from(
         &mut self,
         tail: &[cherenkov::Command],
@@ -7271,6 +7358,7 @@ impl<'a> Lowering<'a> {
         transform_stack: &[Affine],
         glyphs: &GlyphContext<'_>,
     ) -> Result<(), RenderError> {
+        const FRAC_BINS: [f32; 4] = [0.0, 0.25, 0.5, 0.75];
         let mut outline_index: FxHashMap<glyph::GlyphOutlineKey, usize> = FxHashMap::default();
         let mut outlines: Vec<glyph::GlyphOutlineJob<'_>> = Vec::new();
         let mut seen_cells: rustc_hash::FxHashSet<glyph::GlyphKey> =
@@ -7303,24 +7391,74 @@ impl<'a> Lowering<'a> {
                             GlyphVisibility::OriginBounds(bounds) => Some(bounds),
                         };
                     let base_key = glyph_key(run, 0, (0.0, 0.0), cur_transform);
+                    let strike = glyphs.atlas.strike(&base_key);
                     let bilinear = use_bilinear_glyph(run.size, cur_transform);
+                    let [sx, ky, kx, sy, tx, ty] = cur_transform.as_coeffs();
+                    let axis_aligned = ky == 0.0 && kx == 0.0;
+                    let sx4 = sx * 4.0;
+                    let tx4 = tx * 4.0 + 0.5;
+                    let sy4 = sy * 4.0;
+                    let ty4 = ty * 4.0 + 0.5;
+                    let mut last_gy = f32::NAN;
+                    let mut cached_int_y = 0.0_f64;
+                    let mut cached_fy_bin = 0_u8;
                     let slice = if idx == 0 {
                         &run.glyphs[start_glyph..]
                     } else {
                         &run.glyphs[..]
                     };
                     for g in slice {
-                        let o = cur_transform * Point::new(f64::from(g.x), f64::from(g.y));
-                        let ((ix, iy), subpixel) = if bilinear {
+                        let ((ix, iy), subpixel, bin) = if axis_aligned && !bilinear {
+                            let qx = (sx4 * f64::from(g.x) + tx4).floor();
+                            let (ix, fx_bin) = if qx.abs() < 4.5e15 {
+                                let qxi = qx as i64;
+                                ((qxi >> 2) as f64, (qxi & 3) as u8)
+                            } else {
+                                let ix = (qx * 0.25).floor();
+                                (ix, ((qx - ix * 4.0) as i64 & 3) as u8)
+                            };
+                            if g.y.to_bits() != last_gy.to_bits() {
+                                let qy = (sy4 * f64::from(g.y) + ty4).floor();
+                                if qy.abs() < 4.5e15 {
+                                    let qyi = qy as i64;
+                                    cached_int_y = (qyi >> 2) as f64;
+                                    cached_fy_bin = (qyi & 3) as u8;
+                                } else {
+                                    cached_int_y = (qy * 0.25).floor();
+                                    cached_fy_bin = ((qy - cached_int_y * 4.0) as i64 & 3) as u8;
+                                }
+                                last_gy = g.y;
+                            }
+                            let bin = (fx_bin << 2) | cached_fy_bin;
                             (
-                                (split_bilinear_origin(o.x).0, split_bilinear_origin(o.y).0),
-                                (0.0, 0.0),
+                                (ix, cached_int_y),
+                                (
+                                    FRAC_BINS[usize::from(fx_bin)],
+                                    FRAC_BINS[usize::from(cached_fy_bin)],
+                                ),
+                                bin,
                             )
                         } else {
-                            glyph::quantize_position(o.x, o.y)
+                            let o = cur_transform * Point::new(f64::from(g.x), f64::from(g.y));
+                            if bilinear {
+                                (
+                                    (split_bilinear_origin(o.x).0, split_bilinear_origin(o.y).0),
+                                    (0.0, 0.0),
+                                    0,
+                                )
+                            } else {
+                                let (int_pos, sub) = glyph::quantize_position(o.x, o.y);
+                                let bin = (((sub.0 * 4.0) as u8) << 2) | ((sub.1 * 4.0) as u8);
+                                (int_pos, sub, bin)
+                            }
                         };
                         if let Some([min_x, max_x, min_y, max_y]) = origin_cull
                             && (ix < min_x || ix > max_x || iy < min_y || iy > max_y)
+                        {
+                            continue;
+                        }
+                        if let Some(s) = strike
+                            && s.get(g.id, bin).is_some()
                         {
                             continue;
                         }
@@ -9999,9 +10137,12 @@ impl<'a> Lowering<'a> {
         work_inst.meta[1] = PAINT_SOLID;
         let first_inst = self.frame.instances.len();
         let hw = stroke.width * 0.5;
-        let det = st.coeffs[0].mul_add(st.coeffs[3], -(st.coeffs[1] * st.coeffs[2]));
+        #[expect(
+            clippy::suboptimal_flops,
+            reason = "avoid libm fma call on baseline x86-64 in streaming polyline fast path"
+        )]
         let can_cache = elements.len() >= STREAM_POLYLINE_CACHE_MIN_ELEMENTS
-            && det > 0.0
+            && (st.coeffs[0] * st.coeffs[3] - st.coeffs[1] * st.coeffs[2]) > 0.0
             && (0.01..=100.0).contains(&scale)
             && hw.is_finite()
             && hw > 0.0
@@ -10012,8 +10153,8 @@ impl<'a> Lowering<'a> {
             && stroke.miter_limit.is_finite()
             && stroke.miter_limit >= 0.0
             && !matches!(elements.last(), Some(PathEl::ClosePath));
-        let bounds = if can_cache {
-            if let Some(b) = emit_cached_stream_polyline(
+        let cached = if can_cache {
+            emit_cached_stream_polyline(
                 elements,
                 stroke,
                 st.coeffs,
@@ -10023,21 +10164,11 @@ impl<'a> Lowering<'a> {
                 &work_inst,
                 &mut self.frame.instances,
                 cache,
-            ) {
-                Some(b)
-            } else {
-                emit_streaming_opaque_polyline_into(
-                    elements,
-                    stroke,
-                    st.coeffs,
-                    st.axis_aligned,
-                    scale,
-                    visible_rect,
-                    &work_inst,
-                    &mut self.frame.instances,
-                )
-            }
+            )
         } else {
+            None
+        };
+        let Some(bounds) = cached.or_else(|| {
             emit_streaming_opaque_polyline_into(
                 elements,
                 stroke,
@@ -10048,8 +10179,7 @@ impl<'a> Lowering<'a> {
                 &work_inst,
                 &mut self.frame.instances,
             )
-        };
-        let Some(bounds) = bounds else {
+        }) else {
             return false;
         };
         if self.frame.instances.len() > first_inst {
@@ -12571,20 +12701,58 @@ impl Lowering<'_> {
     /// Conservative surface-viewport visibility classification for a default-
     /// variation glyph run using the font's `head` bounding box.
     #[inline]
+    #[expect(
+        clippy::suboptimal_flops,
+        reason = "avoid libm fma on baseline x86-64 in per-run glyph visibility fast path"
+    )]
     fn glyph_run_visibility(
         font: &FontData,
         run: &GlyphRun,
         transform: Affine,
         visible: Option<Rect>,
     ) -> GlyphVisibility {
-        // 2.5 px margin covers subpixel quantization rounding (<= 0.5 px),
-        // integer snapping (<= 1.0 px), and the 1 px atlas apron.
-        const PAD: f64 = 2.5;
         let Some(visible) = visible else {
             return GlyphVisibility::AllVisible;
         };
-        if run.glyphs.is_empty()
-            || !run.coords.iter().all(|c| *c == 0)
+        if run.glyphs.is_empty() {
+            return GlyphVisibility::AllVisible;
+        }
+        let [sx, ky, kx, sy, tx, ty] = transform.as_coeffs();
+        if ky == 0.0 && kx == 0.0 {
+            let first = run.glyphs[0];
+            let fx = sx * f64::from(first.x) + tx;
+            let fy = sy * f64::from(first.y) + ty;
+            if fx >= visible.x0 && fx <= visible.x1 && fy >= visible.y0 && fy <= visible.y1 {
+                if run.glyphs.len() < 32 {
+                    return GlyphVisibility::AllVisible;
+                }
+                let last = run.glyphs[run.glyphs.len() - 1];
+                let lx = sx * f64::from(last.x) + tx;
+                let ly = sy * f64::from(last.y) + ty;
+                if lx >= visible.x0 && lx <= visible.x1 && ly >= visible.y0 && ly <= visible.y1 {
+                    return GlyphVisibility::AllVisible;
+                }
+            }
+        }
+        Self::glyph_run_visibility_slow(font, run, transform, visible)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::suboptimal_flops,
+        reason = "avoid libm fma on baseline x86-64 when transforming axis-aligned glyph run bounds"
+    )]
+    fn glyph_run_visibility_slow(
+        font: &FontData,
+        run: &GlyphRun,
+        transform: Affine,
+        visible: Rect,
+    ) -> GlyphVisibility {
+        // 2.5 px margin covers subpixel quantization rounding (<= 0.5 px),
+        // integer snapping (<= 1.0 px), and the 1 px atlas apron.
+        const PAD: f64 = 2.5;
+        if !run.coords.iter().all(|c| *c == 0)
             || font.units_per_em == 0
             || !run.size.is_finite()
             || run.size <= 0.0
@@ -12607,41 +12775,27 @@ impl Lowering<'_> {
         }
         let scale = f64::from(run.size) / f64::from(font.units_per_em);
         let (bx0, bx1, by0, by1) = (fb.x0 * scale, fb.x1 * scale, -fb.y1 * scale, -fb.y0 * scale);
-        let glyph_dev = |gx: f32, gy: f32| {
-            Self::device_bbox_fast(
-                transform,
+        let [sx, ky, kx, sy, tx, ty] = transform.as_coeffs();
+        let axis_aligned = ky == 0.0 && kx == 0.0;
+        let rect_dev = |local: Rect| {
+            if axis_aligned {
+                let x0 = sx * local.x0 + tx;
+                let x1 = sx * local.x1 + tx;
+                let y0 = sy * local.y0 + ty;
+                let y1 = sy * local.y1 + ty;
                 Rect::new(
-                    f64::from(gx) + bx0,
-                    f64::from(gy) + by0,
-                    f64::from(gx) + bx1,
-                    f64::from(gy) + by1,
-                ),
-            )
-            .inflate(PAD, PAD)
+                    x0.min(x1) - PAD,
+                    y0.min(y1) - PAD,
+                    x0.max(x1) + PAD,
+                    y0.max(y1) + PAD,
+                )
+            } else {
+                Self::device_bbox_fast(transform, local).inflate(PAD, PAD)
+            }
         };
         let rect_inside = |r: Rect| {
             r.x0 >= visible.x0 && r.y0 >= visible.y0 && r.x1 <= visible.x1 && r.y1 <= visible.y1
         };
-        // Short runs whose first glyph already intersects the viewport, or
-        // moderate runs whose endpoints both lie inside the viewport, skip the
-        // extra O(N) bounds scan; GPU clipping handles any glyph crossing the edge.
-        if run.glyphs.len() < 32 {
-            if !glyph_dev(first.x, first.y)
-                .intersect(visible)
-                .is_zero_area()
-            {
-                return GlyphVisibility::AllVisible;
-            }
-        } else if run.glyphs.len() <= 256 {
-            let last = run.glyphs[run.glyphs.len() - 1];
-            if last.x.is_finite()
-                && last.y.is_finite()
-                && rect_inside(glyph_dev(first.x, first.y))
-                && rect_inside(glyph_dev(last.x, last.y))
-            {
-                return GlyphVisibility::AllVisible;
-            }
-        }
         let (mut ox0, mut oy0, mut ox1, mut oy1) = (first.x, first.y, first.x, first.y);
         for g in &run.glyphs[1..] {
             ox0 = ox0.min(g.x);
@@ -12658,15 +12812,14 @@ impl Lowering<'_> {
             f64::from(ox1) + bx1,
             f64::from(oy1) + by1,
         );
-        let dev = Self::device_bbox_fast(transform, local).inflate(PAD, PAD);
+        let dev = rect_dev(local);
         if dev.intersect(visible).is_zero_area() {
             return GlyphVisibility::Culled;
         }
         if rect_inside(dev) {
             return GlyphVisibility::AllVisible;
         }
-        let [sx, ky, kx, sy, _, _] = transform.as_coeffs();
-        if ky == 0.0 && kx == 0.0 {
+        if axis_aligned {
             let (dx0, dx1) = ((sx * bx0).min(sx * bx1), (sx * bx0).max(sx * bx1));
             let (dy0, dy1) = ((sy * by0).min(sy * by1), (sy * by0).max(sy * by1));
             GlyphVisibility::OriginBounds([
@@ -12678,6 +12831,24 @@ impl Lowering<'_> {
         } else {
             GlyphVisibility::AllVisible
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn strike_atlas_fallback(
+        atlas: &glyph::Atlas,
+        base_key: &glyph::GlyphKey,
+        glyph_id: u32,
+        bin: u8,
+    ) -> Option<glyph::Entry> {
+        const FRAC_BINS: [f32; 4] = [0.0, 0.25, 0.5, 0.75];
+        atlas.get(&base_key.at(
+            glyph_id,
+            (
+                FRAC_BINS[usize::from(bin >> 2)],
+                FRAC_BINS[usize::from(bin & 3)],
+            ),
+        ))
     }
 
     #[expect(
@@ -12773,9 +12944,9 @@ impl Lowering<'_> {
             inst.meta[1] = PAINT_SOLID;
             inst.meta[2] = u32::try_from(self.frame.stops.len()).expect("stop count fits u32");
             let want_first = self.frame.instances.is_capturing_first();
-            let spare = &mut self.frame.instances.spare_capacity_mut()[..run.glyphs.len()];
+            let dst_ptr = self.frame.instances.spare_ptr();
             let mut out_n = 0_usize;
-            let mut first_written: Option<Instance> = None;
+            let mut first_written = std::mem::MaybeUninit::<Instance>::uninit();
             if bilinear {
                 let mut cached_dev_y = 0.0_f64;
                 for (idx, glyph) in run.glyphs.iter().enumerate() {
@@ -12794,10 +12965,9 @@ impl Lowering<'_> {
                         continue;
                     }
                     let (ix, fx) = split_bilinear_origin(ox);
-                    let Some(entry) = strike
-                        .get(glyph.id, 0)
-                        .or_else(|| glyphs.atlas.get(&base_key.at(glyph.id, (0.0, 0.0))))
-                    else {
+                    let Some(entry) = strike.get(glyph.id, 0).or_else(|| {
+                        Self::strike_atlas_fallback(glyphs.atlas, &base_key, glyph.id, 0)
+                    }) else {
                         start_idx = idx;
                         break;
                     };
@@ -12818,14 +12988,19 @@ impl Lowering<'_> {
                     inst.uv[0] = f32::from(entry.x);
                     inst.uv[1] = f32::from(entry.y);
                     if want_first && out_n == 0 {
-                        first_written = Some(inst);
+                        first_written.write(inst);
                     }
-                    spare[out_n].write(inst);
+                    // SAFETY: `reserve(run.glyphs.len())` guaranteed `out_n < spare capacity`.
+                    unsafe {
+                        dst_ptr.add(out_n).write(inst);
+                    }
                     out_n += 1;
                 }
             } else {
                 inst.shape.half = [0.0, 0.0];
+                #[cfg(target_arch = "aarch64")]
                 let mut cached_iy_i64 = 0_i64;
+                #[cfg(target_arch = "aarch64")]
                 let mut cached_iy_fast = false;
                 let mut cached_qy_raw = 0.0_f64;
                 if let Some([cx0, cx1, cy0, cy1]) = origin_cull.map(|[cx0, cx1, cy0, cy1]| {
@@ -12875,14 +13050,11 @@ impl Lowering<'_> {
                             )]
                             if qy.abs() < 4.5e15 {
                                 let qyi = qy as i64;
-                                cached_iy_i64 = qyi >> 2;
-                                cached_int_y = cached_iy_i64 as f64;
+                                cached_int_y = (qyi >> 2) as f64;
                                 cached_fy_bin = (qyi & 3) as u8;
-                                cached_iy_fast = true;
                             } else {
                                 cached_int_y = (qy * 0.25).floor();
                                 cached_fy_bin = ((qy - cached_int_y * 4.0) as i64 & 3) as u8;
-                                cached_iy_fast = false;
                             }
                             last_gy = glyph.y;
                         }
@@ -12901,57 +13073,26 @@ impl Lowering<'_> {
                             clippy::cast_sign_loss,
                             reason = "pixel glyph coordinates fit i64/f64 exact integer range and (& 3) is 0..=3"
                         )]
-                        let (entry, x0, y0) = if qx.abs() < 4.5e15 && cached_iy_fast {
+                        let (ix, fx_bin) = if qx.abs() < 4.5e15 {
                             let qxi = qx as i64;
-                            let fx_bin = (qxi & 3) as u8;
-                            let bin = (fx_bin << 2) | cached_fy_bin;
-                            let Some(entry) = strike.get(glyph.id, bin).or_else(|| {
-                                glyphs.atlas.get(&base_key.at(
-                                    glyph.id,
-                                    (
-                                        FRAC_BINS[usize::from(fx_bin)],
-                                        FRAC_BINS[usize::from(cached_fy_bin)],
-                                    ),
-                                ))
-                            }) else {
-                                start_idx = idx;
-                                break;
-                            };
-                            start_idx = idx + 1;
-                            if entry.w == 0 || entry.h == 0 {
-                                continue;
-                            }
-                            (
-                                entry,
-                                ((qxi >> 2) + i64::from(entry.left)) as f32,
-                                (cached_iy_i64 + i64::from(entry.top)) as f32,
-                            )
+                            ((qxi >> 2) as f64, (qxi & 3) as u8)
                         } else {
                             let ix = (qx * 0.25).floor();
-                            let fx_bin = ((qx - ix * 4.0) as i64 & 3) as u8;
-                            let bin = (fx_bin << 2) | cached_fy_bin;
-                            let Some(entry) = strike.get(glyph.id, bin).or_else(|| {
-                                glyphs.atlas.get(&base_key.at(
-                                    glyph.id,
-                                    (
-                                        FRAC_BINS[usize::from(fx_bin)],
-                                        FRAC_BINS[usize::from(cached_fy_bin)],
-                                    ),
-                                ))
-                            }) else {
-                                start_idx = idx;
-                                break;
-                            };
-                            start_idx = idx + 1;
-                            if entry.w == 0 || entry.h == 0 {
-                                continue;
-                            }
-                            (
-                                entry,
-                                f32_f64(ix + f64::from(entry.left)),
-                                f32_f64(cached_int_y + f64::from(entry.top)),
-                            )
+                            (ix, ((qx - ix * 4.0) as i64 & 3) as u8)
                         };
+                        let bin = (fx_bin << 2) | cached_fy_bin;
+                        let Some(entry) = strike.get(glyph.id, bin).or_else(|| {
+                            Self::strike_atlas_fallback(glyphs.atlas, &base_key, glyph.id, bin)
+                        }) else {
+                            start_idx = idx;
+                            break;
+                        };
+                        start_idx = idx + 1;
+                        if entry.w == 0 || entry.h == 0 {
+                            continue;
+                        }
+                        let x0 = f32_f64(ix + f64::from(entry.left));
+                        let y0 = f32_f64(cached_int_y + f64::from(entry.top));
                         let x1 = x0 + f32::from(entry.w);
                         let y1 = y0 + f32::from(entry.h);
                         min_x = min_x.min(x0);
@@ -12964,13 +13105,13 @@ impl Lowering<'_> {
                             inst.bounds = b;
                             inst.uv[0] = uv_xy[0];
                             inst.uv[1] = uv_xy[1];
-                            first_written = Some(inst);
+                            first_written.write(inst);
                         }
                         #[cfg(target_arch = "aarch64")]
-                        // SAFETY: `out_n < spare.len()` and `Instance` layout is 11 × 16 bytes.
+                        // SAFETY: `out_n < run.glyphs.len() <= spare capacity` and `Instance` layout is 11 × 16 bytes.
                         unsafe {
                             use std::arch::aarch64::{vld1q_f32, vst1q_f32};
-                            let dst = spare.as_mut_ptr().add(out_n).cast::<f32>();
+                            let dst = dst_ptr.add(out_n).cast::<f32>();
                             vst1q_f32(dst, v_zero);
                             vst1q_f32(dst.add(4), v_zero);
                             vst1q_f32(dst.add(8), vld1q_f32(b.as_ptr()));
@@ -12988,7 +13129,10 @@ impl Lowering<'_> {
                             inst.bounds = b;
                             inst.uv[0] = uv_xy[0];
                             inst.uv[1] = uv_xy[1];
-                            spare[out_n].write(inst);
+                            // SAFETY: `reserve(run.glyphs.len())` guaranteed `out_n < spare capacity`.
+                            unsafe {
+                                dst_ptr.add(out_n).write(inst);
+                            }
                         }
                         out_n += 1;
                     }
@@ -13076,22 +13220,20 @@ impl Lowering<'_> {
                                     #[expect(clippy::cast_sign_loss, reason = "(& 3) is 0..=3")]
                                     let bin1 = (((ix_q1 & 3) as u8) << 2) | cached_fy_bin;
                                     let e0 = strike.get(g0.id, bin0).or_else(|| {
-                                        glyphs.atlas.get(&base_key.at(
+                                        Self::strike_atlas_fallback(
+                                            glyphs.atlas,
+                                            &base_key,
                                             g0.id,
-                                            (
-                                                FRAC_BINS[usize::from(bin0 >> 2)],
-                                                FRAC_BINS[usize::from(cached_fy_bin)],
-                                            ),
-                                        ))
+                                            bin0,
+                                        )
                                     });
                                     let e1 = strike.get(g1.id, bin1).or_else(|| {
-                                        glyphs.atlas.get(&base_key.at(
+                                        Self::strike_atlas_fallback(
+                                            glyphs.atlas,
+                                            &base_key,
                                             g1.id,
-                                            (
-                                                FRAC_BINS[usize::from(bin1 >> 2)],
-                                                FRAC_BINS[usize::from(cached_fy_bin)],
-                                            ),
-                                        ))
+                                            bin1,
+                                        )
                                     });
                                     let (Some(e0), Some(e1)) = (e0, e1) else {
                                         break;
@@ -13114,9 +13256,9 @@ impl Lowering<'_> {
                                             inst.bounds = b;
                                             inst.uv[0] = uv_xy[0];
                                             inst.uv[1] = uv_xy[1];
-                                            first_written = Some(inst);
+                                            first_written.write(inst);
                                         }
-                                        let dst = spare.as_mut_ptr().add(out_n).cast::<f32>();
+                                        let dst = dst_ptr.add(out_n).cast::<f32>();
                                         vst1q_f32(dst, v_zero);
                                         vst1q_f32(dst.add(4), v_zero);
                                         vst1q_f32(dst.add(8), vb);
@@ -13148,9 +13290,9 @@ impl Lowering<'_> {
                                             inst.bounds = b;
                                             inst.uv[0] = uv_xy[0];
                                             inst.uv[1] = uv_xy[1];
-                                            first_written = Some(inst);
+                                            first_written.write(inst);
                                         }
-                                        let dst = spare.as_mut_ptr().add(out_n).cast::<f32>();
+                                        let dst = dst_ptr.add(out_n).cast::<f32>();
                                         vst1q_f32(dst, v_zero);
                                         vst1q_f32(dst.add(4), v_zero);
                                         vst1q_f32(dst.add(8), vb);
@@ -13188,14 +13330,11 @@ impl Lowering<'_> {
                             )]
                             if qy.abs() < 4.5e15 {
                                 let qyi = qy as i64;
-                                cached_iy_i64 = qyi >> 2;
-                                cached_int_y = cached_iy_i64 as f64;
+                                cached_int_y = (qyi >> 2) as f64;
                                 cached_fy_bin = (qyi & 3) as u8;
-                                cached_iy_fast = true;
                             } else {
                                 cached_int_y = (qy * 0.25).floor();
                                 cached_fy_bin = ((qy - cached_int_y * 4.0) as i64 & 3) as u8;
-                                cached_iy_fast = false;
                             }
                             last_gy = glyph.y;
                         }
@@ -13205,57 +13344,26 @@ impl Lowering<'_> {
                             clippy::cast_sign_loss,
                             reason = "pixel glyph coordinates fit i64/f64 exact integer range and (& 3) is 0..=3"
                         )]
-                        let (entry, x0, y0) = if qx.abs() < 4.5e15 && cached_iy_fast {
+                        let (ix, fx_bin) = if qx.abs() < 4.5e15 {
                             let qxi = qx as i64;
-                            let fx_bin = (qxi & 3) as u8;
-                            let bin = (fx_bin << 2) | cached_fy_bin;
-                            let Some(entry) = strike.get(glyph.id, bin).or_else(|| {
-                                glyphs.atlas.get(&base_key.at(
-                                    glyph.id,
-                                    (
-                                        FRAC_BINS[usize::from(fx_bin)],
-                                        FRAC_BINS[usize::from(cached_fy_bin)],
-                                    ),
-                                ))
-                            }) else {
-                                start_idx = idx;
-                                break;
-                            };
-                            start_idx = idx + 1;
-                            if entry.w == 0 || entry.h == 0 {
-                                continue;
-                            }
-                            (
-                                entry,
-                                ((qxi >> 2) + i64::from(entry.left)) as f32,
-                                (cached_iy_i64 + i64::from(entry.top)) as f32,
-                            )
+                            ((qxi >> 2) as f64, (qxi & 3) as u8)
                         } else {
                             let ix = (qx * 0.25).floor();
-                            let fx_bin = ((qx - ix * 4.0) as i64 & 3) as u8;
-                            let bin = (fx_bin << 2) | cached_fy_bin;
-                            let Some(entry) = strike.get(glyph.id, bin).or_else(|| {
-                                glyphs.atlas.get(&base_key.at(
-                                    glyph.id,
-                                    (
-                                        FRAC_BINS[usize::from(fx_bin)],
-                                        FRAC_BINS[usize::from(cached_fy_bin)],
-                                    ),
-                                ))
-                            }) else {
-                                start_idx = idx;
-                                break;
-                            };
-                            start_idx = idx + 1;
-                            if entry.w == 0 || entry.h == 0 {
-                                continue;
-                            }
-                            (
-                                entry,
-                                f32_f64(ix + f64::from(entry.left)),
-                                f32_f64(cached_int_y + f64::from(entry.top)),
-                            )
+                            (ix, ((qx - ix * 4.0) as i64 & 3) as u8)
                         };
+                        let bin = (fx_bin << 2) | cached_fy_bin;
+                        let Some(entry) = strike.get(glyph.id, bin).or_else(|| {
+                            Self::strike_atlas_fallback(glyphs.atlas, &base_key, glyph.id, bin)
+                        }) else {
+                            start_idx = idx;
+                            break;
+                        };
+                        start_idx = idx + 1;
+                        if entry.w == 0 || entry.h == 0 {
+                            continue;
+                        }
+                        let x0 = f32_f64(ix + f64::from(entry.left));
+                        let y0 = f32_f64(cached_int_y + f64::from(entry.top));
                         let x1 = x0 + f32::from(entry.w);
                         let y1 = y0 + f32::from(entry.h);
                         min_x = min_x.min(x0);
@@ -13266,19 +13374,24 @@ impl Lowering<'_> {
                         inst.uv[0] = f32::from(entry.x);
                         inst.uv[1] = f32::from(entry.y);
                         if want_first && out_n == 0 {
-                            first_written = Some(inst);
+                            first_written.write(inst);
                         }
-                        spare[out_n].write(inst);
+                        // SAFETY: `reserve(run.glyphs.len())` guaranteed `out_n < spare capacity`.
+                        unsafe {
+                            dst_ptr.add(out_n).write(inst);
+                        }
                         out_n += 1;
                     }
                 }
             }
             if out_n > 0 {
-                // SAFETY: `spare[..out_n]` was initialized in-bounds after `reserve(run.glyphs.len())`.
+                // SAFETY: `dst_ptr[..out_n]` was initialized in-bounds after `reserve(run.glyphs.len())`.
                 unsafe {
                     self.frame.instances.set_len(first + out_n);
                 }
-                if want_first && let Some(ref first_inst) = first_written {
+                if want_first {
+                    // SAFETY: `out_n > 0` and `want_first` initialized `first_written` at `out_n == 0`.
+                    let first_inst = unsafe { first_written.assume_init_ref() };
                     self.frame.instances.record_first_if_armed(first_inst);
                 }
                 self.set_variant(&inst);
@@ -14491,7 +14604,7 @@ fn emit_stream_join32(
                 work_inst.uv[0] = 4.0;
                 work_inst.uv[1] = 18.0;
             }
-            instances.push(*work_inst);
+            instances.push_ref(work_inst);
         }
         StreamJoin32::Bisect {
             left_turn,
@@ -14592,7 +14705,7 @@ fn emit_stream_join32(
                 ];
                 work_inst.uv[0] = 5.0;
                 work_inst.uv[1] = 34.0;
-                instances.push(*work_inst);
+                instances.push_ref(work_inst);
                 work_inst.inner = st.base_inner;
             } else {
                 let inv = hw32 / (1.0 + cos_a);
@@ -14630,7 +14743,7 @@ fn emit_stream_join32(
                 ];
                 work_inst.uv[0] = 4.0;
                 work_inst.uv[1] = 18.0;
-                instances.push(*work_inst);
+                instances.push_ref(work_inst);
             }
         }
         StreamJoin32::Collinear | StreamJoin32::FusedMiter { .. } => {}
@@ -14848,10 +14961,10 @@ fn emit_stream_general_seg32(
                     0.0,
                 ],
             };
-            instances.push(*work_inst);
+            instances.push_ref(work_inst);
             work_inst.inner = st.base_inner;
         } else {
-            instances.push(*work_inst);
+            instances.push_ref(work_inst);
         }
         return (fuse_start, fuse_end);
     }
@@ -14913,7 +15026,7 @@ fn emit_stream_one_seg32(
             work_inst.uv[0] = 4.0;
             work_inst.uv[1] = 532.0;
             pack_quad32(work_inst, [v0, v1, v2, v3]);
-            instances.push(*work_inst);
+            instances.push_ref(work_inst);
         }
         return (false, false);
     }
@@ -14953,9 +15066,10 @@ fn emit_stream_round_cap32(
     ];
     work_inst.uv[0] = 1.0;
     work_inst.uv[1] = 0.0;
-    instances.push(*work_inst);
+    instances.push_ref(work_inst);
 }
 
+#[inline]
 #[expect(
     clippy::too_many_lines,
     clippy::too_many_arguments,
