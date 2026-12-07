@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 
 use cherenkov::GlyphRun;
 use cherenkov::kurbo::{Affine, PathEl, Point, Vec2};
-use rustc_hash::{FxHashMap, FxHasher};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHasher};
 use skrifa::MetadataProvider;
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::raw::TableProvider;
@@ -85,12 +85,56 @@ pub struct StrikeKey {
     coords_hash: u64,
 }
 
-/// Shared mask table for a single font/size/matrix/variation strike.
-pub type StrikeMasks = Arc<Vec<Arc<GlyphMask>>>;
+/// Slots per immutable glyph-mask slab (`2048` holds typical multi-script
+/// glyph caches in one slab without reallocations on incremental misses).
+const SLAB_SHIFT: u32 = 11;
+const SLAB_LEN: usize = 1 << SLAB_SHIFT;
+const SLAB_MASK: usize = SLAB_LEN - 1;
+const MAX_STRIKE_ID: u32 = (1 << 28) - 1;
 
-/// Compact inline mask metrics stored beside a strike slot so glyph-run
+type GlyphSlab = Arc<[OnceLock<Arc<GlyphMask>>]>;
+
+#[derive(Debug)]
+enum GlyphMaskTable {
+    /// Common case: all cached slots fit in the first 2048-entry slab.
+    Single(GlyphSlab),
+    /// Multi-slab table for large caches (> 2048 cached glyph/subpixel masks).
+    Multi(Box<[GlyphSlab]>),
+}
+
+/// Shared mask table across cached glyph strikes (8-byte thin `Arc` handle).
+/// Backed by immutable slabs populated via `OnceLock`, so incremental glyph
+/// cache inserts never clone an active run's mask table.
+#[derive(Clone, Debug)]
+pub struct StrikeMasks(Arc<GlyphMaskTable>);
+
+impl StrikeMasks {
+    fn single(slab: GlyphSlab) -> Self {
+        Self(Arc::new(GlyphMaskTable::Single(slab)))
+    }
+
+    fn multi(slabs: &[GlyphSlab]) -> Self {
+        Self(Arc::new(GlyphMaskTable::Multi(slabs.into())))
+    }
+
+    /// Returns the resolved glyph mask stored at `slot`.
+    #[inline]
+    pub fn get(&self, slot: u32) -> &Arc<GlyphMask> {
+        let idx = slot as usize;
+        match self.0.as_ref() {
+            GlyphMaskTable::Single(slab) => slab[idx]
+                .get()
+                .expect("placed glyph slot was populated before rendering"),
+            GlyphMaskTable::Multi(slabs) => slabs[idx >> SLAB_SHIFT][idx & SLAB_MASK]
+                .get()
+                .expect("placed glyph slot was populated before rendering"),
+        }
+    }
+}
+
+/// Compact inline mask metrics stored beside a cache slot so glyph-run
 /// lowering computes tight bounding boxes without chasing `Arc<GlyphMask>`.
-/// `w == u16::MAX` marks a rare oversized glyph whose metrics live in `masks[slot]`.
+/// `w == u16::MAX` marks a rare oversized glyph whose metrics live in the slab.
 #[derive(Clone, Copy, Debug)]
 struct CachedGlyphMeta {
     slot: u32,
@@ -129,10 +173,11 @@ impl CachedGlyphMeta {
     }
 }
 
-/// Packs `(glyph_id, subpixel_idx)` (`subpixel_idx` in `0..16`) into a single `u64` hash key.
+/// Packs `(strike_id, glyph_id, subpixel_idx)` into one `u64` lookup key
+/// (28-bit `strike_id`, 32-bit `glyph_id`, 4-bit `subpixel_idx`).
 #[inline]
-const fn strike_sub_key(glyph: u32, sub_idx: u8) -> u64 {
-    ((glyph as u64) << 4) | ((sub_idx & 15) as u64)
+const fn cache_entry_key(strike_id: u32, glyph: u32, sub_idx: u8) -> u64 {
+    ((strike_id as u64) << 36) | ((glyph as u64) << 4) | ((sub_idx & 15) as u64)
 }
 
 /// Decodes a quantized subpixel pair bit pattern into its 4-bit index (`0..16`).
@@ -150,22 +195,79 @@ fn subpixel_bits_to_idx(subpixel_bits: u64) -> u8 {
     sx | (sy << 2)
 }
 
-/// One strike's cached glyph masks, indexed by dense `u32` slot so `PlacedGlyph`
-/// stays a 16-byte `Copy` value and each `Item::GlyphRun` holds one shared `Arc`.
-#[derive(Default)]
-pub struct StrikeEntry {
-    index: FxHashMap<u64, CachedGlyphMeta>,
-    masks: StrikeMasks,
+fn new_glyph_slab() -> GlyphSlab {
+    (0..SLAB_LEN).map(|_| OnceLock::new()).collect()
 }
 
-impl StrikeEntry {
-    /// Looks up `(glyph_id, subpixel_idx)` returning `(slot, left, top, w, h)`
+/// The glyph mask cache: maps each per-run [`StrikeKey`] to a dense `strike_id`
+/// and stores all glyph metadata in one flat `u64`-keyed table backed by
+/// immutable `OnceLock` mask slabs, plus byte accounting against the CPU budget.
+#[derive(Default)]
+pub struct GlyphCache {
+    strikes: FxHashMap<StrikeKey, u32>,
+    index: FxHashMap<u64, CachedGlyphMeta>,
+    slabs: Vec<GlyphSlab>,
+    masks: Option<StrikeMasks>,
+    len: u32,
+    next_strike: u32,
+    bytes: u64,
+    budget: u64,
+}
+
+impl GlyphCache {
+    /// An empty cache bounded by `budget` bytes.
+    pub fn new(budget: u64) -> Self {
+        Self {
+            strikes: FxHashMap::with_capacity_and_hasher(64, FxBuildHasher),
+            index: FxHashMap::default(),
+            slabs: Vec::new(),
+            masks: None,
+            len: 0,
+            next_strike: 0,
+            bytes: 0,
+            budget,
+        }
+    }
+
+    #[inline]
+    fn mask_at(&self, slot: u32) -> &Arc<GlyphMask> {
+        let idx = slot as usize;
+        self.slabs[idx >> SLAB_SHIFT][idx & SLAB_MASK]
+            .get()
+            .expect("cached glyph slot was populated on insert")
+    }
+
+    /// A cached mask, if present.
+    pub fn get(&self, key: &GlyphKey) -> Option<Arc<GlyphMask>> {
+        let &strike_id = self.strikes.get(&key.strike())?;
+        let &meta = self.index.get(&cache_entry_key(
+            strike_id,
+            key.glyph,
+            subpixel_bits_to_idx(key.subpixel),
+        ))?;
+        Some(Arc::clone(self.mask_at(meta.slot)))
+    }
+
+    /// Returns the dense per-run `strike_id`, if any glyph of this strike is cached.
+    #[inline]
+    pub fn strike_id(&self, key: &GlyphKey) -> Option<u32> {
+        self.strikes.get(&key.strike()).copied()
+    }
+
+    /// Looks up `(strike_id, glyph_id, subpixel_idx)` returning `(slot, left, top, w, h)`
     /// without dereferencing `Arc<GlyphMask>` on the common path.
     #[inline]
-    pub fn get_meta(&self, glyph: u32, sub_idx: u8) -> Option<(u32, i32, i32, u32, u32)> {
-        let &meta = self.index.get(&strike_sub_key(glyph, sub_idx))?;
+    pub fn get_meta(
+        &self,
+        strike_id: u32,
+        glyph: u32,
+        sub_idx: u8,
+    ) -> Option<(u32, i32, i32, u32, u32)> {
+        let &meta = self
+            .index
+            .get(&cache_entry_key(strike_id, glyph, sub_idx))?;
         if meta.w == u16::MAX {
-            let mask = &self.masks[meta.slot as usize];
+            let mask = self.mask_at(meta.slot);
             Some((meta.slot, mask.left, mask.top, mask.w, mask.h))
         } else {
             Some((
@@ -178,53 +280,13 @@ impl StrikeEntry {
         }
     }
 
-    /// Looks up `(glyph_id, subpixel_bits)`, returning `(slot, &GlyphMask)`.
-    #[inline]
-    pub fn get(&self, glyph: u32, subpixel_bits: u64) -> Option<(u32, &Arc<GlyphMask>)> {
-        let &meta = self
-            .index
-            .get(&strike_sub_key(glyph, subpixel_bits_to_idx(subpixel_bits)))?;
-        Some((meta.slot, &self.masks[meta.slot as usize]))
-    }
-
     /// Clones the shared mask table reference for an [`Item::GlyphRun`].
     #[inline]
     pub fn masks(&self) -> StrikeMasks {
-        Arc::clone(&self.masks)
-    }
-}
-
-/// The glyph mask cache: two-level keyed masks (`StrikeKey` -> `(glyph, subpixel)`)
-/// plus byte accounting against the CPU budget.
-#[derive(Default)]
-pub struct GlyphCache {
-    strikes: FxHashMap<StrikeKey, StrikeEntry>,
-    bytes: u64,
-    budget: u64,
-}
-
-impl GlyphCache {
-    /// An empty cache bounded by `budget` bytes.
-    pub fn new(budget: u64) -> Self {
-        Self {
-            strikes: FxHashMap::default(),
-            bytes: 0,
-            budget,
-        }
-    }
-
-    /// A cached mask, if present.
-    pub fn get(&self, key: &GlyphKey) -> Option<Arc<GlyphMask>> {
-        self.strikes
-            .get(&key.strike())
-            .and_then(|s| s.get(key.glyph, key.subpixel))
-            .map(|(_, m)| Arc::clone(m))
-    }
-
-    /// Returns the per-strike entry shared by all glyphs in a run.
-    #[inline]
-    pub fn strike(&self, key: &GlyphKey) -> Option<&StrikeEntry> {
-        self.strikes.get(&key.strike())
+        self.masks
+            .as_ref()
+            .expect("ready glyphs exist only after cache population")
+            .clone()
     }
 
     /// Current cached bytes.
@@ -244,6 +306,11 @@ impl GlyphCache {
     /// batch insert, like the GPU atlas's flush-everything policy).
     pub fn clear(&mut self) {
         self.strikes.clear();
+        self.index.clear();
+        self.slabs.clear();
+        self.masks = None;
+        self.len = 0;
+        self.next_strike = 0;
         self.bytes = 0;
     }
 
@@ -253,11 +320,11 @@ impl GlyphCache {
     pub fn insert_batch(&mut self, masks: Vec<(GlyphKey, Arc<GlyphMask>)>) {
         for (key, mask) in masks {
             let strike_key = key.strike();
-            let sub_key = strike_sub_key(key.glyph, subpixel_bits_to_idx(key.subpixel));
-            if self
-                .strikes
-                .get(&strike_key)
-                .is_some_and(|s| s.index.contains_key(&sub_key))
+            let sub_idx = subpixel_bits_to_idx(key.subpixel);
+            if let Some(&strike_id) = self.strikes.get(&strike_key)
+                && self
+                    .index
+                    .contains_key(&cache_entry_key(strike_id, key.glyph, sub_idx))
             {
                 continue;
             }
@@ -265,16 +332,32 @@ impl GlyphCache {
             if bytes > self.budget {
                 continue;
             }
-            if bytes > self.budget.saturating_sub(self.bytes) {
+            if bytes > self.budget.saturating_sub(self.bytes) || self.next_strike >= MAX_STRIKE_ID {
                 self.clear();
             }
             self.bytes += bytes;
-            let entry = self.strikes.entry(strike_key).or_default();
-            let table = Arc::make_mut(&mut entry.masks);
-            let slot = u32::try_from(table.len()).expect("strike mask count fits u32");
+            let strike_id = *self.strikes.entry(strike_key).or_insert_with(|| {
+                let id = self.next_strike;
+                self.next_strike += 1;
+                id
+            });
+            let slot = self.len;
+            let idx = slot as usize;
+            let slab_idx = idx >> SLAB_SHIFT;
+            if slab_idx >= self.slabs.len() {
+                let slab = new_glyph_slab();
+                self.slabs.push(Arc::clone(&slab));
+                self.masks = Some(if self.slabs.len() == 1 {
+                    StrikeMasks::single(slab)
+                } else {
+                    StrikeMasks::multi(&self.slabs)
+                });
+            }
             let meta = CachedGlyphMeta::from_mask(slot, &mask);
-            table.push(mask);
-            entry.index.insert(sub_key, meta);
+            let _ = self.slabs[slab_idx][idx & SLAB_MASK].set(mask);
+            self.index
+                .insert(cache_entry_key(strike_id, key.glyph, sub_idx), meta);
+            self.len = slot + 1;
         }
     }
 }

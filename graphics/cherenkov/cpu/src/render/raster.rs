@@ -4825,7 +4825,7 @@ fn try_shade_disjoint_glyphs_f16(
                         if gy1 <= y_start || gy0 >= y_end {
                             continue;
                         }
-                        let mask = &masks[g.slot as usize];
+                        let mask = masks.get(g.slot);
                         let mx0 = g.x + mask.left;
                         let mx1_i = i64::from(mx0) + i64::from(mask.w);
                         let x_lo = usize::try_from(mx0.max(0)).unwrap_or(0).max(cx0);
@@ -4965,7 +4965,7 @@ fn try_shade_disjoint_glyphs_f16(
                     if gy1 <= y_start || gy0 >= y_end {
                         continue;
                     }
-                    let mask = &masks[g.slot as usize];
+                    let mask = masks.get(g.slot);
                     let my0 = g.y + mask.top;
                     let mx0 = g.x + mask.left;
                     let mx0_i = i64::from(mx0);
@@ -5184,7 +5184,7 @@ fn try_shade_disjoint_glyphs_f16(
                 if usize::from(g.y1) <= y_start || usize::from(g.y0) >= y_end {
                     continue;
                 }
-                let mask = &masks[g.slot as usize];
+                let mask = masks.get(g.slot);
                 let mx0 = i64::from(g.x) + i64::from(mask.left);
                 let mx1 = mx0 + i64::from(mask.w);
                 if mx0 >= max_x1 || mx1 <= min_x0 {
@@ -5236,7 +5236,7 @@ fn try_shade_disjoint_glyphs_f16(
 }
 
 /// Guaranteed 100%-opaque band-local inner rectangle `(oy0, oy1, ox0, ox1)` and
-/// packed linear `f16` colour written by `item`, when `item` is an opaque
+/// linear `f32` colour written by `item`, when `item` is an opaque
 /// (`alpha == 1.0`) solid `Rect` or `RoundedRect` with at most a rect clip.
 #[expect(
     clippy::cast_possible_truncation,
@@ -5250,7 +5250,7 @@ fn opaque_inner_rect(
     w: usize,
     y0: usize,
     bh: usize,
-) -> Option<(usize, usize, usize, usize, [half::f16; 4])> {
+) -> Option<(usize, usize, usize, usize, [f32; 4])> {
     let clamp_clip = |clip: Option<&ClipMask>,
                       oy0: &mut usize,
                       oy1: &mut usize,
@@ -5282,15 +5282,7 @@ fn opaque_inner_rect(
             if !clamp_clip(clip.as_deref(), &mut oy0, &mut oy1, &mut ox0, &mut ox1) {
                 return None;
             }
-            (oy0 < oy1 && ox0 < ox1).then(|| {
-                (
-                    oy0,
-                    oy1,
-                    ox0,
-                    ox1,
-                    <[half::f16; 4] as PixelTarget>::pack_stored(*color),
-                )
-            })
+            (oy0 < oy1 && ox0 < ox1).then_some((oy0, oy1, ox0, ox1, *color))
         }
         Item::RoundedRect {
             rect,
@@ -5320,15 +5312,7 @@ fn opaque_inner_rect(
             if !clamp_clip(clip.as_deref(), &mut oy0, &mut oy1, &mut ox0, &mut ox1) {
                 return None;
             }
-            (oy0 < oy1 && ox0 < ox1).then(|| {
-                (
-                    oy0,
-                    oy1,
-                    ox0,
-                    ox1,
-                    <[half::f16; 4] as PixelTarget>::pack_stored(*color),
-                )
-            })
+            (oy0 < oy1 && ox0 < ox1).then_some((oy0, oy1, ox0, ox1, *color))
         }
         _ => None,
     }
@@ -5410,7 +5394,7 @@ fn shade_direct_f16(
     // (1) skip clearing pixels covered by an opaque fill (per-row or full-band),
     // (2) skip shadow blending on pixels overwritten by a later opaque card,
     // (3) shade non-overlapping glyph runs over a clean opaque card via `GlyphLut`.
-    let mut occs = [(0usize, 0usize, 0usize, 0usize, 0usize, [half::f16::ZERO; 4]); 4];
+    let mut occs = [(0usize, 0usize, 0usize, 0usize, 0usize, [0.0_f32; 4]); 4];
     let mut n_occs = 0usize;
     let mut best_clear_occ: Option<(usize, usize, usize, usize)> = None;
     let mut best_clear_area = 0usize;
@@ -5426,19 +5410,24 @@ fn shade_direct_f16(
         if matches!(item, Item::Shadow { .. } | Item::GlyphRun { .. }) {
             has_shadow_or_glyph = true;
         }
-        if let Some((oy0, oy1, ox0, ox1, bg_f16)) = opaque_inner_rect(item, w, y0, bh) {
+        if let Some((oy0, oy1, ox0, ox1, bg_color)) = opaque_inner_rect(item, w, y0, bh) {
             let area = (oy1 - oy0) * (ox1 - ox0);
             if area > best_clear_area {
                 best_clear_area = area;
                 best_clear_occ = Some((oy0, oy1, ox0, ox1));
             }
             if n_occs < occs.len() {
-                occs[n_occs] = (pos, oy0, oy1, ox0, ox1, bg_f16);
+                occs[n_occs] = (pos, oy0, oy1, ox0, ox1, bg_color);
                 n_occs += 1;
             }
         }
     }
-    if let Some((oy0, oy1, ox0, ox1)) = best_clear_occ {
+    // Only split per-row band clears around an opaque occluder when it saves
+    // at least 25% of the band; narrow bars (e.g. chart columns) are faster to
+    // clear with a single contiguous band fill.
+    if let Some((oy0, oy1, ox0, ox1)) = best_clear_occ
+        && best_clear_area * 4 >= bh * w
+    {
         let (cl0, cl1) = clear_x;
         if cl0 < cl1 && clear_rows != 0 {
             let a0 = (cl0 & !7).min(w);
@@ -5567,7 +5556,8 @@ fn shade_direct_f16(
                     };
                     let y_start = y0 + cy0;
                     let y_end = y0 + cy1;
-                    if let Some(bg_f16) = clean_bg {
+                    if let Some(bg_color) = clean_bg {
+                        let bg_f16 = <[half::f16; 4] as PixelTarget>::pack_stored(bg_color);
                         let lut = GlyphLut::get_or_build(&mut buffers.glyph_lut, *color, bg_f16);
                         let mut min_x0 = i64::MAX;
                         let mut max_x1 = i64::MIN;
@@ -5576,7 +5566,7 @@ fn shade_direct_f16(
                             if usize::from(g.y1) <= y_start || usize::from(g.y0) >= y_end {
                                 continue;
                             }
-                            let mask = &masks[g.slot as usize];
+                            let mask = masks.get(g.slot);
                             let mx0 = i64::from(g.x) + i64::from(mask.left);
                             let mx1 = mx0 + i64::from(mask.w);
                             if mx0 >= max_x1 || mx1 <= min_x0 {
@@ -5640,7 +5630,7 @@ fn shade_direct_f16(
                             if usize::from(g.y1) <= y_start || usize::from(g.y0) >= y_end {
                                 continue;
                             }
-                            let mask = &masks[g.slot as usize];
+                            let mask = masks.get(g.slot);
                             blend_glyph_mask_f16(
                                 simd,
                                 mask,
@@ -7084,7 +7074,7 @@ fn run<S: Simd>(
                     band.glyph_mask(
                         simd,
                         stack,
-                        &masks[g.slot as usize],
+                        masks.get(g.slot),
                         g.x,
                         g.y,
                         paint,

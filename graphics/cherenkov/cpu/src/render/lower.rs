@@ -6637,7 +6637,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
         let (_, _, effective_size) =
             crate::render::glyph::canonical_glyph_scale(run.size, self.transform);
         let base_key = crate::render::glyph::glyph_key(run, 0, (0.0, 0.0), self.transform);
-        let strike = self.glyph_cache.strike(&base_key);
+        let strike_id = self.glyph_cache.strike_id(&base_key);
         let coords = run.coords.clone();
         let (surf_w, surf_h) = (self.width as i64, self.height as i64);
         let mut ready = std::mem::take(&mut self.anchor_scratch.ready_glyphs);
@@ -6649,17 +6649,16 @@ impl<'a, 'b> Lowering<'a, 'b> {
              bounds: &mut (i64, i64, i64, i64),
              paint: &PaintData,
              clip: &Option<ClipRef>,
-             strike: Option<&crate::render::glyph::StrikeEntry>| {
+             glyph_cache: &crate::render::glyph::GlyphCache| {
                 if ready.is_empty() {
                     return;
                 }
-                let strike = strike.expect("ready glyphs come from a cached strike");
                 if ready.len() == 1 {
                     let g = ready.pop().expect("non-empty ready list");
-                    let masks = strike.masks();
+                    let masks = glyph_cache.masks();
                     items.push(Item::Glyph {
                         mask: crate::render::glyph::GlyphMaskRef::Ready(Arc::clone(
-                            &masks[g.slot as usize],
+                            masks.get(g.slot),
                         )),
                         x: g.x,
                         y: g.y,
@@ -6678,7 +6677,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
                         ready.clear();
                         items.push(Item::GlyphRun {
                             glyphs,
-                            masks: strike.masks(),
+                            masks: glyph_cache.masks(),
                             bbox,
                             paint: paint.clone(),
                             clip: clip.clone(),
@@ -6719,7 +6718,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
                 (ix as i32, iy as i32, (fx, fy), qx | (qy << 2))
             };
             if let Some((slot, left, top, mw, mh)) =
-                strike.and_then(|s| s.get_meta(glyph.id, sub_idx))
+                strike_id.and_then(|sid| self.glyph_cache.get_meta(sid, glyph.id, sub_idx))
             {
                 if mw == 0 || mh == 0 {
                     continue;
@@ -6753,7 +6752,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
                 &mut bounds,
                 &paint,
                 &self.clip,
-                strike,
+                self.glyph_cache,
             );
             let key = base_key.at(glyph.id, subpixel);
             let slot: crate::render::glyph::GlyphSlot =
@@ -6783,7 +6782,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
             &mut bounds,
             &paint,
             &self.clip,
-            strike,
+            self.glyph_cache,
         );
         self.anchor_scratch.ready_glyphs = ready;
         Ok(())
