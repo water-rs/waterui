@@ -11776,7 +11776,10 @@ impl GpuRenderer {
             }
             None => false,
         };
+        #[cfg(unix)]
         let mut fast_encoded = false;
+        #[cfg(not(unix))]
+        let fast_encoded = false;
         #[cfg(unix)]
         if allow_fast
             && surf.fast_pass == FastPassState::Ready

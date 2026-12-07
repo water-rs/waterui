@@ -143,6 +143,7 @@ impl Complexity {
         matches!(self.elements, Some((elements, 0)) if elements >= 2 && elements <= max_elements)
     }
 
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     pub const fn weight(self) -> usize {
         match self.elements {
             Some((elements, curves)) => elements.saturating_add(curves.saturating_mul(15)),

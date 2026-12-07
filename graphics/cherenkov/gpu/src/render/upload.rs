@@ -302,6 +302,10 @@ impl PersistentBuffer {
     /// active, falling back to `fallback_usage` with `mapped_at_creation`.
     /// `write_combined` selects write-combined / device-local CPU-to-GPU
     /// memory for upload buffers and CPU-cached memory for GPU-to-CPU readback.
+    #[cfg_attr(
+        not(unix),
+        expect(unused_variables, reason = "HAL persistent mapping is Unix-only")
+    )]
     pub fn new(
         device: &wgpu::Device,
         label: &'static str,
@@ -547,6 +551,10 @@ impl PersistentBuffer {
     /// contiguous `Instance` sequentially, matching write-combining burst stores
     /// while avoiding both `vkFlushMappedMemoryRanges` and a duplicate `memcpy`.
     #[inline]
+    #[cfg_attr(
+        not(unix),
+        expect(clippy::unused_self, reason = "Unix inspects self.ptr")
+    )]
     pub const fn supports_direct_emit(&self) -> bool {
         #[cfg(unix)]
         {
@@ -1211,6 +1219,10 @@ impl TimestampBuffer {
         Self { inner }
     }
 
+    #[cfg_attr(
+        target_arch = "wasm32",
+        expect(clippy::unused_self, reason = "native inspects self.inner")
+    )]
     pub const fn is_persistent(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1237,6 +1249,14 @@ impl TimestampBuffer {
         self.buffer().size()
     }
 
+    #[cfg_attr(
+        target_arch = "wasm32",
+        expect(
+            clippy::unused_self,
+            clippy::missing_const_for_fn,
+            reason = "native constructs a slice from self.inner"
+        )
+    )]
     pub fn as_slice(&self, len: usize) -> Option<&[u8]> {
         #[cfg(not(target_arch = "wasm32"))]
         {
