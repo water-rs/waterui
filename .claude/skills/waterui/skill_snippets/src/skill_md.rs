@@ -182,6 +182,9 @@ pub fn skill_block_06() {
 // ---------------------------------------------------------------------------
 pub mod skill_block_07 {
     use waterui::app::{App, Windows};
+    use waterui::navigation::{
+        NavigationToolbar, NavigationToolbarItem, NavigationToolbarPlacement,
+    };
     use waterui::prelude::*;
 
     fn counter() -> impl View {
@@ -190,11 +193,22 @@ pub mod skill_block_07 {
         vstack((
             text!("Count: {count}").headline(),
             button("+1")
+                .bordered_prominent()
                 .action(|State(count): State<Binding<i32>>| *count.get_mut() += 1)
                 .state(&count),
         ))
         .spacing(8.0)
         .padding()
+        .navigation_title("Counter")
+        .navigation_toolbar(
+            NavigationToolbar::default().item(NavigationToolbarItem::new(
+                NavigationToolbarPlacement::PrimaryAction,
+                button("Reset")
+                    .borderless()
+                    .action(|State(count): State<Binding<i32>>| count.set(0))
+                    .state(&count),
+            )),
+        )
     }
 
     pub fn app(env: Environment) -> App<impl Windows> {

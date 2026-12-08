@@ -125,7 +125,7 @@ Use `app.pump_for(duration)`.
 | `use of undeclared crate 'tracing'` | logging goes through the re-export | `use waterui::log::debug;` then `debug!(..)` — no extra dependency |
 | clippy `future_not_send` on an async helper | UI futures legitimately hold non-`Send` state | item-level `#[expect(clippy::future_not_send, reason = "…")]` |
 | `could not find 'webview' / 'chart' / 'barcode' / 'particle' / 'canvas' in 'waterui'` | each is behind a cargo feature of the same name | enable it (`features = ["chart"]`) |
-| `could not find 'map' in 'waterui'` | `map` is not a facade module or feature | add `waterui-map` to `Cargo.toml` and import `waterui_map::…` |
+| `could not find 'map' in 'waterui'` | `map` is an opt-in facade feature (off by default) | enable `features = ["map"]` on `waterui` (plus `map-gpu` for Hydrolysis), or depend on `waterui-map` directly |
 | `the trait bound 'Url: From<Str>' is not satisfied` | `Url` converts from `&'static str` only | `Url::parse(s)` (returns `Option`) — or `Url::parse_user_input(s)` for human-typed addresses |
 | `Computed<Option<View>>` rejected where a view is expected | a *signal* of `Option<View>` is not a view | `when(..)`, or keep the view and use `.visible(signal)` |
 | `text!` rejects an expression in a placeholder | placeholders are i18n slot keys | alias it: `text!("{slot}", slot = expr)` |
@@ -146,10 +146,6 @@ handler such as a menu-bar command.
 thread-local executor — before it mounted the app's view, while `main` or a
 `Store::new` was still running. Move the call into `.task(..)`, `.on_appear`, or
 a handler body.
-
-**A panic under `LabelDisplayMode::IconOnly`.** Some label in that subtree has no
-`.icon(..)` (a `Window` toolbar installs `IconOnly` over its whole subtree). Scope the
-install more narrowly or give every label an icon.
 
 **`Image::new` panics at construction.** The pixel buffer length must be exactly
 `width * height * 4` (RGBA8) and the image must have an area. This is fast-fail working as
@@ -215,9 +211,11 @@ the release installer, names the owning package manager's command for a Homebrew
 install, and refuses when it cannot tell how the binary was installed;
 `water update --check` reports the newest release without installing.
 
-**Scrolling or interaction is janky in a dev build only.** Check that the build has a
-release-ish profile; a full stack compiled at `-O0` with debug info is slow in a way that
-looks like a rendering bug.
+**Scrolling or interaction is janky in a dev build only.** Add
+`[profile.dev.package."*"] opt-level = 2` (with `debug = false`) to the workspace
+`Cargo.toml` so wgpu and text shaping do not run at `-O0`, and test real-time feel under
+`water run --release`. If jank persists in release, inspect frame timings and rebuild counts
+with `water inspector` and `water bench --max-rebuild-ratio 0.2`.
 
 **A manifest with `default-features = false` compiles in the workspace but not standalone.**
 Sibling crates' feature unification was filling the gap. List every needed feature
