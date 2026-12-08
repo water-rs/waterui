@@ -375,6 +375,16 @@ security)
             ;;
     esac
     ;;
+system_profiler)
+    case "$*" in
+        SPHardwareDataType)
+            respond SYSTEM_PROFILER_HARDWARE
+            ;;
+        *)
+            exit 2
+            ;;
+    esac
+    ;;
 xcrun)
     case "$*" in
         *--show-sdk-path)

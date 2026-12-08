@@ -161,7 +161,9 @@
 				SDKROOT = {{ sdkroot }};
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_VERSION = 5.0;
-				TARGETED_DEVICE_FAMILY = "{{ device_family }}";
+{%- if let Some(family) = device_family %}
+				TARGETED_DEVICE_FAMILY = "{{ family }}";
+{%- endif %}
 			};
 			name = Debug;
 		};
@@ -181,7 +183,9 @@
 				SDKROOT = {{ sdkroot }};
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_VERSION = 5.0;
-				TARGETED_DEVICE_FAMILY = "{{ device_family }}";
+{%- if let Some(family) = device_family %}
+				TARGETED_DEVICE_FAMILY = "{{ family }}";
+{%- endif %}
 			};
 			name = Release;
 		};

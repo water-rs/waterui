@@ -36,6 +36,112 @@ fn profile_directories(home: &Path) -> Vec<PathBuf> {
     ]
 }
 
+/// The provisioning profile file extension for `platform`:
+/// `.provisionprofile` on macOS and `.mobileprovision` on mobile Apple
+/// platforms.
+const fn profile_extension(platform: TargetPlatform) -> &'static str {
+    if matches!(platform, TargetPlatform::MacOS) {
+        "provisionprofile"
+    } else {
+        "mobileprovision"
+    }
+}
+
+/// The entitlement key naming the App ID in a profile and signature for
+/// `platform`: macOS uses `com.apple.application-identifier`, mobile platforms
+/// use `application-identifier`.
+const fn application_identifier_key(platform: TargetPlatform) -> &'static str {
+    if matches!(platform, TargetPlatform::MacOS) {
+        "com.apple.application-identifier"
+    } else {
+        "application-identifier"
+    }
+}
+
+/// The entitlement key marking a development profile for `platform`: macOS
+/// uses `com.apple.security.get-task-allow`, mobile platforms use
+/// `get-task-allow`.
+const fn get_task_allow_key(platform: TargetPlatform) -> &'static str {
+    if matches!(platform, TargetPlatform::MacOS) {
+        "com.apple.security.get-task-allow"
+    } else {
+        "get-task-allow"
+    }
+}
+
+/// Whether a macOS entitlement key is restricted — rejected by AMFI unless
+/// authorized by an embedded `.provisionprofile`.
+///
+/// Local sandbox, hardened-runtime (`com.apple.security.cs.*`), file-access,
+/// device, personal-information and `com.apple.security.get-task-allow`
+/// entitlements are unrestricted and do not require provisioning.
+#[must_use]
+pub fn is_macos_restricted_entitlement(key: &str) -> bool {
+    key.starts_with("com.apple.developer.")
+        || key.starts_with("com.apple.private.")
+        || matches!(
+            key,
+            "com.apple.application-identifier"
+                | "application-identifier"
+                | "com.apple.security.application-groups"
+                | "keychain-access-groups"
+                | "aps-environment"
+                | "com.apple.security.system-extension.install"
+                | "com.apple.security.smartcard"
+        )
+}
+
+/// Whether `entitlements` declares any restricted macOS entitlement that
+/// requires an embedded `.provisionprofile`.
+#[must_use]
+pub fn requires_macos_provisioning_profile(entitlements: &plist::Dictionary) -> bool {
+    entitlements
+        .keys()
+        .any(|key| is_macos_restricted_entitlement(key))
+}
+
+/// Parse the host Mac's Provisioning UDID from `system_profiler SPHardwareDataType`.
+///
+/// Apple Silicon Macs report a dedicated `Provisioning UDID` matching what
+/// Xcode and the Apple Developer Portal record in macOS `.provisionprofile`
+/// `ProvisionedDevices`; falls back to `Hardware UUID` when `Provisioning UDID`
+/// is absent.
+fn parse_macos_provisioning_udid(output: &str) -> Option<String> {
+    let mut hardware_uuid = None;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(value) = trimmed.strip_prefix("Provisioning UDID:") {
+            let udid = value.trim();
+            if !udid.is_empty() {
+                return Some(udid.to_owned());
+            }
+        } else if let Some(value) = trimmed.strip_prefix("Hardware UUID:") {
+            let uuid = value.trim();
+            if !uuid.is_empty() {
+                hardware_uuid = Some(uuid.to_owned());
+            }
+        }
+    }
+    hardware_uuid
+}
+
+/// Resolve the local Mac's Provisioning UDID via `system_profiler SPHardwareDataType`.
+///
+/// # Errors
+/// Returns an error when `system_profiler` fails or reports neither
+/// `Provisioning UDID` nor `Hardware UUID`.
+pub async fn macos_provisioning_udid(host: &Host) -> eyre::Result<String> {
+    let output = host
+        .run("system_profiler", ["SPHardwareDataType"])
+        .await
+        .wrap_err("failed to run `system_profiler SPHardwareDataType`")?;
+    parse_macos_provisioning_udid(&output).ok_or_else(|| {
+        eyre::eyre!(
+            "`system_profiler SPHardwareDataType` reported neither `Provisioning UDID` nor `Hardware UUID`"
+        )
+    })
+}
+
 /// What the app being signed requires from a development provisioning
 /// profile.
 #[derive(Debug)]
@@ -413,11 +519,15 @@ fn profile_team_ids(data: &plist::Dictionary) -> Vec<String> {
         .collect()
 }
 
-/// The profile's `Entitlements.application-identifier`.
-fn profile_application_identifier(data: &plist::Dictionary) -> Option<&str> {
+/// The profile's App ID entitlement (`com.apple.application-identifier` on
+/// macOS, `application-identifier` on mobile Apple platforms).
+fn profile_application_identifier(
+    data: &plist::Dictionary,
+    platform: TargetPlatform,
+) -> Option<&str> {
     data.get("Entitlements")
         .and_then(plist::Value::as_dictionary)
-        .and_then(|entitlements| entitlements.get("application-identifier"))
+        .and_then(|entitlements| entitlements.get(application_identifier_key(platform)))
         .and_then(plist::Value::as_string)
 }
 
@@ -528,7 +638,7 @@ fn evaluate_candidate(
         .get("Entitlements")
         .and_then(plist::Value::as_dictionary);
     if entitlements
-        .and_then(|dict| dict.get("get-task-allow"))
+        .and_then(|dict| dict.get(get_task_allow_key(request.platform)))
         .and_then(plist::Value::as_boolean)
         != Some(true)
     {
@@ -537,14 +647,15 @@ fn evaluate_candidate(
 
     // TeamIdentifier is not always the App ID prefix (TN2415): the team
     // check above reads `TeamIdentifier`, while `application-identifier`
-    // and the keychain grants are matched against `ApplicationIdentifierPrefix`.
+    // (`com.apple.application-identifier` on macOS) and the keychain grants
+    // are matched against `ApplicationIdentifierPrefix`.
     let prefixes = profile_app_id_prefixes(data);
     if prefixes.is_empty() {
         return Err(ProfileRejection::InvalidMetadata {
             key: "ApplicationIdentifierPrefix",
         });
     }
-    let application_identifier = profile_application_identifier(data);
+    let application_identifier = profile_application_identifier(data, request.platform);
     let Some((kind, app_id_prefix)) = application_identifier.and_then(|id| {
         prefixes.iter().find_map(|prefix| {
             app_id_match(id, prefix, request.bundle_id).map(|kind| (kind, prefix.clone()))
@@ -590,9 +701,15 @@ fn evaluate_candidate(
         }
     }
 
+    // On macOS, unrestricted local entitlements (sandbox, hardened runtime,
+    // file/device permissions) are never listed in a `.provisionprofile`; only
+    // restricted entitlements must be granted by the profile.
     let missing: Vec<String> = request
         .entitlements
         .iter()
+        .filter(|(key, _)| {
+            request.platform != TargetPlatform::MacOS || is_macos_restricted_entitlement(key)
+        })
         .filter(|(key, value)| {
             entitlements
                 .and_then(|dict| dict.get(key))
@@ -665,6 +782,7 @@ pub async fn select_development_profile(
         ))
     })?;
 
+    let expected_extension = profile_extension(request.platform);
     let mut candidates = Vec::new();
     for directory in profile_directories(home) {
         // A profile directory that does not exist is legitimate absence;
@@ -694,7 +812,7 @@ pub async fn select_development_profile(
                 )))
             })?;
             let path = entry.path();
-            if path.extension().and_then(std::ffi::OsStr::to_str) == Some("mobileprovision") {
+            if path.extension().and_then(std::ffi::OsStr::to_str) == Some(expected_extension) {
                 candidates.push(path);
             }
         }
@@ -874,9 +992,10 @@ pub fn signing_entitlements(
     else {
         bail!("the provisioning profile carries no Entitlements dictionary");
     };
+    let app_id_key = application_identifier_key(request.platform);
     let mut signed = plist::Dictionary::new();
     for (key, grant) in grants {
-        let value = if key == "application-identifier" {
+        let value = if key == app_id_key {
             plist::Value::String(format!("{app_id_prefix}.{}", request.bundle_id))
         } else {
             concretize_entitlement(
@@ -885,6 +1004,15 @@ pub fn signing_entitlements(
             )
         };
         signed.insert(key.clone(), value);
+    }
+    // Preserve unrestricted local macOS entitlements (such as sandbox and
+    // hardened-runtime settings) that do not appear in a `.provisionprofile`.
+    if request.platform == TargetPlatform::MacOS {
+        for (key, value) in request.entitlements {
+            if !is_macos_restricted_entitlement(key) && !signed.contains_key(key) {
+                signed.insert(key.clone(), value.clone());
+            }
+        }
     }
     Ok(signed)
 }
@@ -973,27 +1101,33 @@ struct ProvisioningProjectTemplate<'a> {
     /// `IPHONEOS_DEPLOYMENT_TARGET`.
     deployment_setting: &'a str,
     deployment_target: &'a str,
-    /// `SDKROOT`, e.g. `iphoneos`.
+    /// `SDKROOT`, e.g. `iphoneos` or `macosx`.
     sdkroot: &'a str,
-    /// `TARGETED_DEVICE_FAMILY`, e.g. `1,2`.
-    device_family: &'a str,
+    /// `TARGETED_DEVICE_FAMILY`, e.g. `Some("1,2")` on iOS or `None` on macOS.
+    device_family: Option<&'a str>,
 }
 
 /// The platform-specific build settings the generated project needs — the
-/// SDK, deployment-target setting name and targeted device family of the
-/// request's `TargetPlatform`.
+/// SDK, deployment-target setting name and optional targeted device family of
+/// the request's `TargetPlatform`.
 fn xcode_project_settings(
     platform: TargetPlatform,
-) -> eyre::Result<(&'static str, &'static str, &'static str)> {
+) -> eyre::Result<(&'static str, &'static str, Option<&'static str>)> {
     let deployment_setting = platform
         .deployment_target_setting()
         .ok_or_else(|| eyre::eyre!("{platform:?} has no Apple deployment-target build setting"))?;
     let sdkroot = platform
         .sdk_name()
         .ok_or_else(|| eyre::eyre!("{platform:?} has no Apple SDK"))?;
-    let device_family = platform
-        .targeted_device_family()
-        .ok_or_else(|| eyre::eyre!("{platform:?} has no targeted device family"))?;
+    let device_family = if platform == TargetPlatform::MacOS {
+        None
+    } else {
+        Some(
+            platform
+                .targeted_device_family()
+                .ok_or_else(|| eyre::eyre!("{platform:?} has no targeted device family"))?,
+        )
+    };
     Ok((deployment_setting, sdkroot, device_family))
 }
 
@@ -1131,10 +1265,15 @@ fn map_provisioning_failure(
     }
 }
 
-/// The `-destination` specifier the provisioning build targets: the request
-/// platform's device family, bound to the device's UDID when the run is
+/// The `-destination` specifier the provisioning build targets:
+/// `platform=macOS,arch=arm64` for local macOS provisioning (targeting "My Mac"
+/// so Xcode registers this Mac's Provisioning UDID; `generic/platform=macOS`
+/// does not), or the platform's device family bound to the device's UDID when
 /// device-bound and `generic` otherwise.
 fn provisioning_destination(request: &SigningRequest<'_>) -> Result<String, ProvisionError> {
+    if request.platform == TargetPlatform::MacOS {
+        return Ok("platform=macOS,arch=arm64".to_owned());
+    }
     let destination_name =
         request
             .platform
@@ -2140,7 +2279,7 @@ mod tests {
             deployment_setting: "IPHONEOS_DEPLOYMENT_TARGET",
             deployment_target: "17.0",
             sdkroot: "iphoneos",
-            device_family: "1,2",
+            device_family: Some("1,2"),
         }
         .render()
         .expect("template renders");
@@ -2153,25 +2292,46 @@ mod tests {
         assert!(rendered.contains("IPHONEOS_DEPLOYMENT_TARGET = 17.0;"));
         assert!(rendered.contains("SDKROOT = iphoneos;"));
         assert!(rendered.contains("TARGETED_DEVICE_FAMILY = \"1,2\";"));
+
+        let macos_rendered = ProvisioningProjectTemplate {
+            team: TEAM,
+            bundle_id: BUNDLE,
+            deployment_setting: "MACOSX_DEPLOYMENT_TARGET",
+            deployment_target: "15.0",
+            sdkroot: "macosx",
+            device_family: None,
+        }
+        .render()
+        .expect("macOS template renders");
+        assert!(macos_rendered.contains("MACOSX_DEPLOYMENT_TARGET = 15.0;"));
+        assert!(macos_rendered.contains("SDKROOT = macosx;"));
+        assert!(
+            !macos_rendered.contains("TARGETED_DEVICE_FAMILY"),
+            "macOS project must omit TARGETED_DEVICE_FAMILY"
+        );
     }
 
     #[test]
     fn project_settings_follow_the_target_platform() {
         assert_eq!(
+            xcode_project_settings(TargetPlatform::MacOS).expect("macOS settings"),
+            ("MACOSX_DEPLOYMENT_TARGET", "macosx", None)
+        );
+        assert_eq!(
             xcode_project_settings(TargetPlatform::IOS).expect("iOS settings"),
-            ("IPHONEOS_DEPLOYMENT_TARGET", "iphoneos", "1,2")
+            ("IPHONEOS_DEPLOYMENT_TARGET", "iphoneos", Some("1,2"))
         );
         assert_eq!(
             xcode_project_settings(TargetPlatform::TvOS).expect("tvOS settings"),
-            ("TVOS_DEPLOYMENT_TARGET", "appletvos", "3")
+            ("TVOS_DEPLOYMENT_TARGET", "appletvos", Some("3"))
         );
         assert_eq!(
             xcode_project_settings(TargetPlatform::WatchOS).expect("watchOS settings"),
-            ("WATCHOS_DEPLOYMENT_TARGET", "watchos", "4")
+            ("WATCHOS_DEPLOYMENT_TARGET", "watchos", Some("4"))
         );
         assert_eq!(
             xcode_project_settings(TargetPlatform::VisionOS).expect("visionOS settings"),
-            ("XROS_DEPLOYMENT_TARGET", "xros", "7")
+            ("XROS_DEPLOYMENT_TARGET", "xros", Some("7"))
         );
         assert!(xcode_project_settings(TargetPlatform::Linux).is_err());
     }
@@ -2189,6 +2349,16 @@ mod tests {
         assert_eq!(
             provisioning_destination(&request).expect("generic tvOS destination"),
             "generic/platform=tvOS"
+        );
+        request.platform = TargetPlatform::MacOS;
+        assert_eq!(
+            provisioning_destination(&request).expect("macOS destination"),
+            "platform=macOS,arch=arm64"
+        );
+        request.device_udid = Some(UDID);
+        assert_eq!(
+            provisioning_destination(&request).expect("macOS destination with udid"),
+            "platform=macOS,arch=arm64"
         );
     }
 
@@ -2272,5 +2442,240 @@ mod tests {
                 "{TEAM}.{BUNDLE}"
             ))]))
         );
+    }
+
+    const MAC_UDID: &str = "00006021-000A315E2EEBC01E";
+
+    fn macos_profile_fixture(
+        team: &str,
+        app_id: &str,
+        devices: Option<Vec<&str>>,
+        expired: bool,
+    ) -> plist::Dictionary {
+        let mut entitlements = plist::Dictionary::new();
+        entitlements.insert(
+            "com.apple.application-identifier".to_string(),
+            plist::Value::String(app_id.to_string()),
+        );
+        entitlements.insert(
+            "com.apple.developer.team-identifier".to_string(),
+            plist::Value::String(team.to_string()),
+        );
+        entitlements.insert(
+            "com.apple.security.get-task-allow".to_string(),
+            plist::Value::Boolean(true),
+        );
+        entitlements.insert(
+            "keychain-access-groups".to_string(),
+            plist::Value::Array(vec![plist::Value::String(format!("{team}.*"))]),
+        );
+
+        let mut dict = profile_fixture(team, app_id, devices, expired);
+        dict.insert(
+            "Entitlements".to_string(),
+            plist::Value::Dictionary(entitlements),
+        );
+        dict
+    }
+
+    fn macos_request(entitlements: &plist::Dictionary) -> SigningRequest<'_> {
+        SigningRequest {
+            team: TEAM,
+            bundle_id: BUNDLE,
+            device_udid: Some(MAC_UDID),
+            entitlements,
+            platform: TargetPlatform::MacOS,
+        }
+    }
+
+    #[test]
+    fn macos_selection_scans_provisionprofile_and_validates_macos_keys() {
+        let machine = machine_with_usable_identity();
+        let host = machine.host(Vec::<(String, String)>::new());
+        let dir = machine
+            .home()
+            .join("Library/Developer/Xcode/UserData/Provisioning Profiles");
+
+        // An iOS `.mobileprovision` in the same directory must be ignored for macOS.
+        let ios_profile = profile_fixture(
+            TEAM,
+            &format!("{TEAM}.{BUNDLE}"),
+            Some(vec![MAC_UDID]),
+            false,
+        );
+        write_profile(&dir, "ios.mobileprovision", &ios_profile);
+
+        // A valid macOS `.provisionprofile` with `com.apple.application-identifier`
+        // and `com.apple.security.get-task-allow`.
+        let mut mac_profile =
+            macos_profile_fixture(TEAM, &format!("{TEAM}.*"), Some(vec![MAC_UDID]), false);
+        mac_profile
+            .get_mut("Entitlements")
+            .and_then(plist::Value::as_dictionary_mut)
+            .expect("entitlements")
+            .insert(
+                "com.apple.developer.aps-environment".to_string(),
+                plist::Value::String("development".to_string()),
+            );
+        let mac_path = write_profile(&dir, "mac.provisionprofile", &mac_profile);
+
+        let mut requested = plist::Dictionary::new();
+        requested.insert(
+            "com.apple.developer.aps-environment".to_string(),
+            plist::Value::String("development".to_string()),
+        );
+        // Local non-restricted macOS entitlement must not cause profile rejection.
+        requested.insert(
+            "com.apple.security.app-sandbox".to_string(),
+            plist::Value::Boolean(true),
+        );
+
+        let selection = smol::block_on(select_development_profile(
+            &host,
+            &macos_request(&requested),
+        ))
+        .expect("macOS .provisionprofile must be selected");
+        assert_eq!(selection.path, mac_path);
+        assert_eq!(selection.app_id_prefix, TEAM);
+
+        // Concretized macOS signing entitlements rewrite `com.apple.application-identifier`
+        // and preserve unrestricted local entitlements.
+        let signed = signing_entitlements(
+            selection.data(),
+            &macos_request(&requested),
+            selection.app_id_prefix(),
+        )
+        .expect("macOS entitlements concretize");
+        assert_eq!(
+            signed.get("com.apple.application-identifier"),
+            Some(&plist::Value::String(format!("{TEAM}.{BUNDLE}")))
+        );
+        assert_eq!(
+            signed.get("com.apple.security.get-task-allow"),
+            Some(&plist::Value::Boolean(true))
+        );
+        assert_eq!(
+            signed.get("com.apple.developer.aps-environment"),
+            Some(&plist::Value::String("development".to_string()))
+        );
+        assert_eq!(
+            signed.get("com.apple.security.app-sandbox"),
+            Some(&plist::Value::Boolean(true))
+        );
+        assert_eq!(
+            signed.get("keychain-access-groups"),
+            Some(&plist::Value::Array(vec![plist::Value::String(format!(
+                "{TEAM}.{BUNDLE}"
+            ))]))
+        );
+    }
+
+    #[test]
+    fn macos_rejects_profile_without_macos_get_task_allow() {
+        let mut profile = macos_profile_fixture(
+            TEAM,
+            &format!("{TEAM}.{BUNDLE}"),
+            Some(vec![MAC_UDID]),
+            false,
+        );
+        profile
+            .get_mut("Entitlements")
+            .and_then(plist::Value::as_dictionary_mut)
+            .expect("entitlements")
+            .remove("com.apple.security.get-task-allow");
+        assert_eq!(
+            evaluate(&profile, &macos_request(&plist::Dictionary::new())),
+            Err(ProfileRejection::NotDevelopment)
+        );
+    }
+
+    #[test]
+    fn macos_provisioning_udid_prefers_provisioning_udid_over_hardware_uuid() {
+        let apple_silicon_output = "\
+Hardware:
+
+    Hardware Overview:
+
+      Model Name: MacBook Pro
+      Chip: Apple M2 Max
+      Hardware UUID: C1846536-5BD4-5B7A-966C-B6A2B87316E8
+      Provisioning UDID: 00006021-000A315E2EEBC01E
+      Activation Lock Status: Enabled
+";
+        let machine = selection_machine();
+        machine.install("system_profiler");
+        machine.respond("SYSTEM_PROFILER_HARDWARE", apple_silicon_output);
+        let host = machine.host(Vec::<(String, String)>::new());
+        assert_eq!(
+            smol::block_on(macos_provisioning_udid(&host)).expect("parses Provisioning UDID"),
+            "00006021-000A315E2EEBC01E"
+        );
+
+        let fallback_output = "\
+Hardware:
+
+    Hardware Overview:
+
+      Model Name: Mac
+      Hardware UUID: C1846536-5BD4-5B7A-966C-B6A2B87316E8
+";
+        machine.respond("SYSTEM_PROFILER_HARDWARE", fallback_output);
+        assert_eq!(
+            smol::block_on(macos_provisioning_udid(&host)).expect("falls back to Hardware UUID"),
+            "C1846536-5BD4-5B7A-966C-B6A2B87316E8"
+        );
+
+        machine.respond("SYSTEM_PROFILER_HARDWARE", "Hardware:\n");
+        assert!(smol::block_on(macos_provisioning_udid(&host)).is_err());
+    }
+
+    #[test]
+    fn classifies_macos_restricted_vs_local_entitlements() {
+        for restricted in [
+            "com.apple.developer.aps-environment",
+            "com.apple.developer.associated-domains",
+            "com.apple.developer.applesignin",
+            "com.apple.developer.icloud-container-identifiers",
+            "com.apple.developer.networking.networkextension",
+            "com.apple.developer.in-app-payments",
+            "com.apple.developer.devicecheck.appattest-environment",
+            "com.apple.developer.team-identifier",
+            "com.apple.developer.system-extension.install",
+            "com.apple.security.application-groups",
+            "keychain-access-groups",
+            "com.apple.application-identifier",
+            "com.apple.security.system-extension.install",
+            "com.apple.security.smartcard",
+        ] {
+            assert!(
+                is_macos_restricted_entitlement(restricted),
+                "`{restricted}` must be classified as restricted on macOS"
+            );
+        }
+
+        let mut local_only = plist::Dictionary::new();
+        for local in [
+            "com.apple.security.app-sandbox",
+            "com.apple.security.network.client",
+            "com.apple.security.network.server",
+            "com.apple.security.files.user-selected.read-only",
+            "com.apple.security.cs.allow-jit",
+            "com.apple.security.device.camera",
+            "com.apple.security.personal-information.location",
+            "com.apple.security.get-task-allow",
+        ] {
+            assert!(
+                !is_macos_restricted_entitlement(local),
+                "`{local}` must NOT require a macOS provisioning profile"
+            );
+            local_only.insert(local.to_string(), plist::Value::Boolean(true));
+        }
+        assert!(!requires_macos_provisioning_profile(&local_only));
+
+        local_only.insert(
+            "com.apple.security.application-groups".to_string(),
+            plist::Value::Array(vec![plist::Value::String("group.dev.waterui.app".into())]),
+        );
+        assert!(requires_macos_provisioning_profile(&local_only));
     }
 }
