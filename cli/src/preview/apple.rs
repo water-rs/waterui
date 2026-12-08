@@ -73,11 +73,12 @@ pub struct ApplePreviewRequest<'a> {
     pub progress: Option<BuildProgress>,
 }
 
-/// Generate `preview_target.rs`, the module wiring the preview binary to
-/// the requested target.
+/// Generate `payload/src/preview_target.rs`, the module wiring the preview
+/// payload `cdylib` to the requested target.
 ///
 /// Written through `write_file_if_changed`: a run that repeats a target
-/// leaves the binary's own unit alone in the shared target directory.
+/// leaves the payload unit alone in the shared target directory, and the
+/// `runner` binary never depends on it at all.
 async fn write_apple_preview_target(project: &Project, source: &PreviewSource<'_>) -> Result<()> {
     let crate_name_ident = project.crate_name().rust_ident();
     let rendered = PreviewTargetTemplate::apple(*source, crate_name_ident.as_str())
@@ -86,7 +87,7 @@ async fn write_apple_preview_target(project: &Project, source: &PreviewSource<'_
     crate::project_model::templates::write_file_if_changed(
         &project
             .apple_preview_crate_path()
-            .join("src/preview_target.rs"),
+            .join("payload/src/preview_target.rs"),
         rendered.as_bytes(),
     )
     .await
@@ -118,13 +119,14 @@ async fn stage_apple_preview_resources(
     assets::copy_fonts(&resolved_fonts, &resources_dir.join("fonts")).await
 }
 
-/// The Apple preview binary [`build_preview_with_apple`] built, with its
-/// shared runtime and resources staged beside it — ready to exec.
+/// The Apple preview runner and payload [`build_preview_with_apple`] built,
+/// with their shared runtime and resources staged beside them — ready to exec.
 #[derive(Debug)]
 pub struct ApplePreviewBinary {
     project: Project,
     platform: TargetPlatform,
     executable: PathBuf,
+    payload: PathBuf,
     effective_frame: (f32, f32),
 }
 
@@ -150,10 +152,16 @@ pub struct ApplePreviewRenderOptions<'a> {
 }
 
 impl ApplePreviewBinary {
-    /// The built executable.
+    /// The built runner executable.
     #[must_use]
     pub fn executable(&self) -> &Path {
         &self.executable
+    }
+
+    /// The staged payload `cdylib` loaded by [`Self::executable`].
+    #[must_use]
+    pub fn payload(&self) -> &Path {
+        &self.payload
     }
 
     /// Execute the binary in the preview package's directory with the run
@@ -281,6 +289,7 @@ impl ApplePreviewBinary {
                     IosSimPreviewLaunch {
                         working_dir: crate_dir,
                         binary_path: &self.executable,
+                        payload_path: &self.payload,
                         run_config_path,
                         width,
                         height,
@@ -291,11 +300,12 @@ impl ApplePreviewBinary {
                 .await
             }
             _ => {
-                run::run_preview_binary(
+                run::run_preview_binary_with_env(
                     host,
                     crate_dir,
                     &self.executable,
                     run_config_path,
+                    &[(run::PREVIEW_PAYLOAD_LIB_ENV, self.payload.as_path())],
                     "Apple preview",
                 )
                 .await
@@ -322,14 +332,14 @@ pub async fn build_preview_with_apple(
     // directory. The two generated crates live in disjoint directories and
     // share the project's `Facts` cache, so scaffolding them concurrently
     // avoids serializing their manifest and patch resolution.
-    futures_util::try_join!(
+    let ((), has_apple_runtime) = futures_util::try_join!(
         Box::pin(project.scaffold_apple_companion()),
         Box::pin(project.scaffold_apple_preview_companion()),
     )?;
     write_apple_preview_target(&project, &request.source).await?;
 
     let triple = request.platform.triple();
-    // The preview binary compiles under the configuration `water run`
+    // The preview workspace compiles under the configuration `water run`
     // builds the companion with — the default development options for the
     // Apple backend, through the one function both builds derive their cargo
     // invocation from — so the shared runtime it links is the unit `water
@@ -341,6 +351,7 @@ pub async fn build_preview_with_apple(
     if let Some(progress) = request.progress {
         options = options.with_progress(progress);
     }
+    let runtime_package = has_apple_runtime.then(|| project.apple_preview_runtime_crate_name());
     let build_started = Instant::now();
     let built = apple_rust_build(
         &project,
@@ -350,15 +361,18 @@ pub async fn build_preview_with_apple(
         &options,
     )
     .await?
-    // Preview stages the shared runtime and its dependencies beside the executable.
-    .with_final_rustc_arg("-Clink-arg=-Wl,-rpath,@loader_path")
-    .build_binary(project.apple_preview_crate_name().as_str(), false)
+    .build_apple_preview_workspace(
+        project.apple_preview_crate_name().as_str(),
+        project.apple_preview_payload_crate_name().as_str(),
+        runtime_package.as_deref(),
+        false,
+    )
     .await;
     let built = match built {
         Ok(built) => built,
         Err(error) => {
             crate::toolchain_checks::check_apple_preview(request.host, request.platform).await?;
-            return Err(error).wrap_err("Failed to build the Apple preview binary");
+            return Err(error).wrap_err("Failed to build the Apple preview workspace");
         }
     };
 
@@ -369,9 +383,9 @@ pub async fn build_preview_with_apple(
     );
     let staging_started = Instant::now();
 
-    let (executable, effective_frame) =
+    let (staged, effective_frame) =
         futures_util::try_join!(staging::prepare_runtime(&project, &built, &triple), async {
-            let symbols = built.app_symbols().await?;
+            let symbols = built.runner.app_symbols().await?;
             let frame = effective_preview_frame(
                 &symbols,
                 request.source,
@@ -390,7 +404,8 @@ pub async fn build_preview_with_apple(
     Ok(ApplePreviewBinary {
         project,
         platform: request.platform,
-        executable,
+        executable: staged.executable,
+        payload: staged.payload,
         effective_frame,
     })
 }

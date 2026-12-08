@@ -22,7 +22,7 @@ impl RustBuild {
         let output = self
             .cargo_build_output(
                 release,
-                CargoTarget::Lib,
+                super::CargoInvocation::Target(CargoTarget::Lib),
                 &self
                     .user_rustflags(&self.project_cargo_config_files()?)
                     .await?,

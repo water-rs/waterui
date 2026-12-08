@@ -643,10 +643,24 @@ impl Project {
             .unwrap_or_else(|| generated_crate_name(&self.crate_name, "apple", &self.root))
     }
 
-    /// Get the generated Apple in-process preview binary's crate name.
+    /// Get the generated Apple in-process preview runner binary's crate name.
     #[must_use]
     pub fn apple_preview_crate_name(&self) -> CrateName {
         generated_crate_name(&self.crate_name, "apple-preview", &self.root)
+    }
+
+    /// Get the generated Apple in-process preview payload `cdylib` crate name.
+    #[must_use]
+    pub fn apple_preview_payload_crate_name(&self) -> CrateName {
+        generated_crate_name(&self.crate_name, "apple-preview-payload", &self.root)
+    }
+
+    /// Get the generated Apple preview shared `waterui-apple` runtime `dylib`
+    /// crate name (emitted when the application crate depends directly on
+    /// `waterui-apple`).
+    #[must_use]
+    pub fn apple_preview_runtime_crate_name(&self) -> CrateName {
+        generated_crate_name(&self.crate_name, "apple-preview-runtime", &self.root)
     }
 
     /// Get configured or default GTK backend crate name.
@@ -1564,6 +1578,8 @@ impl Project {
         let mut names: Vec<String> = [
             self.apple_crate_name(),
             self.apple_preview_crate_name(),
+            self.apple_preview_payload_crate_name(),
+            self.apple_preview_runtime_crate_name(),
             self.gtk_backend_crate_name(),
             self.hydrolysis_backend_crate_name(),
             self.winui_backend_crate_name(),
@@ -2257,32 +2273,35 @@ impl Project {
         Ok(())
     }
 
-    /// Scaffold the managed Apple in-process preview package `water preview
-    /// --platform macos` and `--platform ios` build and exec.
+    /// Scaffold the managed Apple in-process preview workspace `water preview
+    /// --platform macos` and `--platform ios` build and exec, returning whether
+    /// the workspace includes the shared `apple-runtime` dynamic library (used
+    /// when the application crate depends directly on `waterui-apple`).
     ///
-    /// The package sits next to the Apple companion in the managed build
-    /// cache and shares its dependency tables through
-    /// `templates::apple_preview`, so its binary resolves the same
-    /// `waterui` and `libwaterui_dylib` `water run` produces. One manifest
-    /// serves both preview targets, so its `[profile]` overrides answer for
-    /// both and switching platforms rewrites nothing. Its lock is seeded
-    /// like the other managed crates.
+    /// The workspace sits next to the Apple companion in the managed build
+    /// cache and splits into `runner` (`[[bin]]`) and `payload` (`cdylib`)
+    /// built in one Cargo invocation so user edits keep `runner` fresh and
+    /// preserve its validated Mach-O executable inode. Its lock is seeded like
+    /// the other managed crates.
     ///
     /// # Errors
     ///
-    /// Returns an error when the generated crate cannot be written.
+    /// Returns an error when the generated workspace cannot be written.
     pub(crate) async fn scaffold_apple_preview_companion(
         &self,
-    ) -> Result<(), crate::backend::FailToInitBackend> {
-        let (ctx, framework) = self
-            .apple_managed_crate_context(
-                self.apple_preview_crate_path(),
-                &[
-                    TargetPlatform::MacOS.triple(),
-                    TargetPlatform::IOSSimulator.triple(),
-                ],
-            )
-            .await?;
+    ) -> Result<bool, crate::backend::FailToInitBackend> {
+        let targets = [
+            TargetPlatform::MacOS.triple(),
+            TargetPlatform::IOSSimulator.triple(),
+        ];
+        let ((ctx, framework), macos_uses_apple, ios_uses_apple) = futures_util::try_join!(
+            self.apple_managed_crate_context(self.apple_preview_crate_path(), &targets),
+            self.links_runtime_package(&targets[0], "waterui-apple")
+                .map_err(crate::backend::FailToInitBackend::Config),
+            self.links_runtime_package(&targets[1], "waterui-apple")
+                .map_err(crate::backend::FailToInitBackend::Config),
+        )?;
+        let use_apple_runtime = macos_uses_apple || ios_uses_apple;
 
         let crate_path = self.apple_preview_crate_path();
         smol::fs::create_dir_all(&crate_path)
@@ -2290,16 +2309,19 @@ impl Project {
             .map_err(crate::backend::FailToInitBackend::Io)?;
         self.seed_managed_crate_lock(&crate_path, framework).await?;
 
+        let runtime_name = use_apple_runtime.then(|| self.apple_preview_runtime_crate_name());
         templates::apple_preview::scaffold(
             self.facts(),
             &crate_path,
             &ctx,
             &self.apple_preview_crate_name(),
+            &self.apple_preview_payload_crate_name(),
+            runtime_name.as_deref(),
         )
         .await
         .map_err(crate::backend::FailToInitBackend::Io)?;
 
-        Ok(())
+        Ok(use_apple_runtime)
     }
 
     /// Create a new `WaterUI` project at the specified path.
@@ -3655,14 +3677,19 @@ fn resolved_manifest_features(
         .resolve
         .as_ref()
         .ok_or_else(|| eyre::eyre!("cargo metadata returned no resolve graph"))?;
-    let root = metadata
+    let roots: Vec<_> = metadata
         .root_package()
-        .ok_or_else(|| eyre::eyre!("the generated build manifest has no root package"))?;
-    let packages: BTreeMap<_, _> = normal_dependency_packages(metadata, root.id.repr.as_str())?
-        .into_iter()
-        .chain(std::iter::once(root))
-        .map(|package| (&package.id, package.name.as_str()))
-        .collect();
+        .map_or_else(|| metadata.workspace_packages(), |root| vec![root]);
+    if roots.is_empty() {
+        eyre::bail!("the generated build manifest has no packages");
+    }
+    let mut packages: BTreeMap<_, _> = BTreeMap::new();
+    for root in roots {
+        packages.insert(&root.id, root.name.as_str());
+        for package in normal_dependency_packages(metadata, root.id.repr.as_str())? {
+            packages.insert(&package.id, package.name.as_str());
+        }
+    }
     let mut features: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for node in &resolve.nodes {
         if let Some(name) = packages.get(&node.id) {
