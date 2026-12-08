@@ -8209,12 +8209,11 @@ hydrolysis-m3 = { git = "https://github.com/water-rs/hydrolysis-m3", rev = "d887
     }
 
     #[test]
-    fn channel_git_facts_deepens_before_rejecting_ancestry() {
+    fn channel_git_facts_fetches_treeless_commit_graph_for_historical_shallow_rev() {
         for status in ["0", "1", "128"] {
             let machine = crate::toolchain::testing::TestMachine::new();
-            let host = git_fact_host(&machine)
-                .with_env("WATERUI_FAKE_GIT_ANCESTOR", "1")
-                .with_env("WATERUI_FAKE_GIT_ANCESTOR_COMPLETE", status);
+            let host =
+                git_fact_host(&machine).with_env("WATERUI_FAKE_GIT_ANCESTOR_COMPLETE", status);
             let tree = smol::block_on(FrameworkTree::fetch(
                 &host,
                 framework_repository(),
@@ -8238,9 +8237,29 @@ hydrolysis-m3 = { git = "https://github.com/water-rs/hydrolysis-m3", rev = "d887
                 ),
             }
             let log = std::fs::read_to_string(machine.root().join("git.log")).unwrap();
-            assert!(log.contains("--unshallow"), "{log}");
-            assert_eq!(log.matches("merge-base --is-ancestor").count(), 2, "{log}");
+            assert!(log.contains("ls-remote origin refs/heads/main"), "{log}");
+            assert!(log.contains("--filter=tree:0"), "{log}");
+            assert!(!log.contains("--unshallow"), "{log}");
+            assert_eq!(log.matches("merge-base --is-ancestor").count(), 1, "{log}");
         }
+    }
+
+    #[test]
+    fn channel_git_facts_skips_graph_fetch_when_shallow_rev_matches_main_tip() {
+        let machine = crate::toolchain::testing::TestMachine::new();
+        let host = git_fact_host(&machine);
+        machine.respond("GIT_HEAD", &"a".repeat(40));
+        let tree = smol::block_on(FrameworkTree::fetch(
+            &host,
+            framework_repository(),
+            &"a".repeat(40),
+        ))
+        .unwrap();
+        smol::block_on(tree.ensure_dev_ancestor(&host)).unwrap();
+        let log = std::fs::read_to_string(machine.root().join("git.log")).unwrap();
+        assert!(log.contains("ls-remote origin refs/heads/main"), "{log}");
+        assert!(!log.contains("--filter=tree:0"), "{log}");
+        assert!(!log.contains("--unshallow"), "{log}");
     }
 
     #[test]
