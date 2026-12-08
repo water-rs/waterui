@@ -34,6 +34,15 @@ pub(super) struct Buffer {
     completion: Retained<ProtocolObject<dyn MTLSharedEvent>>,
 }
 
+#[expect(
+    clippy::non_send_fields_in_send_ty,
+    reason = "IOSurfaceRef and MTLSharedEvent are thread-safe Apple objects conservatively marked !Send by objc2"
+)]
+// SAFETY: `IOSurfaceRef` and `MTLSharedEvent` are thread-safe kernel/Metal
+// objects; `Buffer` uniquely owns its texture, headroom readback and event
+// handle, and moves only when its owning `GpuCore` transfers at teardown.
+unsafe impl Send for Buffer {}
+
 fn surface(size: (u32, u32), hdr: bool) -> Result<CFRetained<IOSurfaceRef>, RenderError> {
     let empty = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
     // SAFETY: immutable framework keys and the CFBoolean singleton.

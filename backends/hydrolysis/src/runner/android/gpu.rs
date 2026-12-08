@@ -7,10 +7,7 @@
 //! remain owned by the host.
 
 use std::fmt;
-use std::future::Future;
-use std::pin::Pin;
 use std::rc::Rc;
-use std::task::{Context, Poll};
 
 use ndk::native_window::NativeWindow;
 
@@ -225,7 +222,7 @@ impl AndroidGpuContext {
         shared: cherenkov_gpu::interop::SharedDevice,
     ) -> Result<GpuGeneration, GpuError> {
         let context_id = crate::platform::next_gpu_context_id();
-        GpuGeneration::open_async(
+        let generation = GpuGeneration::open_async(
             crate::platform::DeviceLoss::observe(shared, context_id),
             cherenkov_gpu::GpuConfig::default(),
         )
@@ -235,7 +232,12 @@ impl AndroidGpuContext {
                 "hydrolysis android: {:#}",
                 waterui_core::Error::from(error)
             ))
-        })
+        })?;
+        generation
+            .engine()
+            .engine
+            .attach_local_executor(executor_core::DefaultExecutor);
+        Ok(generation)
     }
 
     pub(crate) async fn request_async() -> Result<Self, GpuError> {
@@ -282,9 +284,6 @@ pub struct AndroidSurface {
         std::sync::mpsc::Sender<cherenkov_gpu::interop::android::BandCommit>,
         std::sync::mpsc::Receiver<cherenkov_gpu::interop::android::BandCommit>,
     ),
-    pending: Option<cherenkov::PendingFrame<cherenkov_gpu::Gpu>>,
-    pending_window: Option<crate::platform::PendingAndroidWindow>,
-    executor: crate::runner::host_executor::AndroidExecutor,
     native_window: Option<WindowLease>,
     /// The Kotlin `SurfaceHolder`'s reported geometry, independent of the
     /// engine surface — valid while between surface generations too.
@@ -298,10 +297,7 @@ pub struct AndroidSurface {
 }
 
 impl AndroidSurface {
-    pub fn new(
-        gpu: AndroidGpuContext,
-        executor: crate::runner::host_executor::AndroidExecutor,
-    ) -> Self {
+    pub fn new(gpu: AndroidGpuContext) -> Self {
         let handles = gpu.inner.gpu.generation();
         Self {
             gpu,
@@ -310,9 +306,6 @@ impl AndroidSurface {
             engine_window: None,
             bands_delivered: std::collections::BTreeMap::new(),
             band_commits: std::sync::mpsc::channel(),
-            pending: None,
-            pending_window: None,
-            executor,
             native_window: None,
             width: 0,
             height: 0,
@@ -361,67 +354,8 @@ impl AndroidSurface {
     /// Drops the engine surface before releasing its native parent window.
     /// Refresh demand survives attachment replacement.
     pub(crate) fn detach(&mut self) {
-        self.cancel_frame();
         self.engine_window = None;
         self.native_window = None;
-    }
-
-    pub(crate) fn cancel_frame(&mut self) {
-        self.pending_window = None;
-        self.pending = None;
-    }
-
-    pub(crate) const fn frame_pending(&self) -> bool {
-        self.pending.is_some() || self.pending_window.is_some()
-    }
-
-    pub(crate) const fn window_pending(&self) -> bool {
-        self.pending_window.is_some()
-    }
-
-    /// Poll the unique submitted frame on the UI thread; its commit applies here.
-    pub(crate) fn poll_frame(
-        &mut self,
-        renderer: &mut crate::renderer::HydrolysisRenderer<crate::text::ParleyEngine>,
-        cx: &mut Context<'_>,
-    ) -> Result<bool, FrameFailure> {
-        if self.handles.loss().is_lost() {
-            self.cancel_frame();
-            return Err(SurfaceError::Lost.into());
-        }
-        if let Some(pending) = &mut self.pending_window {
-            let Poll::Ready(result) = Pin::new(&mut pending.task).poll(cx) else {
-                return Ok(false);
-            };
-            let pending = self
-                .pending_window
-                .take()
-                .expect("window preparation was just polled");
-            let target = crate::renderer::FrameRenderTarget::new(
-                &self.handles,
-                pending.display_scale,
-                (self.width, self.height),
-                pending.base_color,
-            );
-            self.engine_window = Some(renderer.install_android_surface(result?, &target));
-            return Ok(false);
-        }
-        let Some(frame) = &mut self.pending else {
-            return Ok(false);
-        };
-        let Poll::Ready(result) = Pin::new(frame).poll(cx) else {
-            return Ok(false);
-        };
-        self.pending = None;
-        renderer.complete_android_frame(
-            self.handles.gpu_context(),
-            self.engine_window
-                .as_mut()
-                .expect("an in-flight frame owns its window"),
-            result,
-        )?;
-        self.handles.loss().note_frame_presented();
-        Ok(true)
     }
 
     /// The band's geometry changed; the next engine frame applies the size.
@@ -434,7 +368,6 @@ impl AndroidSurface {
         {
             return false;
         }
-        self.cancel_frame();
         self.width = width;
         self.height = height;
         if width == 0 || height == 0 {
@@ -477,8 +410,6 @@ impl AndroidSurface {
                 base_color,
             ),
             crate::platform::EngineAndroidTarget {
-                pending: &mut self.pending_window,
-                executor: &self.executor,
                 window: &lease.window,
                 window_slot: &mut self.engine_window,
                 transparent: self.transparent,
@@ -496,9 +427,6 @@ impl AndroidSurface {
         let Some(window) = self.engine_window.as_ref() else {
             return;
         };
-        // A gone render thread is not recoverable here: the band stays
-        // undelivered, and the next frame's render reports the same loss
-        // through its own terminal outcome.
         if let Err(error) = window
             .surface
             .set_band(view, band.map(BandAttachment::target))
@@ -507,7 +435,7 @@ impl AndroidSurface {
                 target: "waterui::hydrolysis::android",
                 view,
                 %error,
-                "the engine render thread is gone; the band is not delivered"
+                "the engine is gone; the band is not delivered"
             );
             return;
         }
@@ -567,7 +495,6 @@ impl AndroidSurface {
             return;
         }
         self.transparent = transparent;
-        self.cancel_frame();
         self.engine_window = None;
     }
 
@@ -617,9 +544,6 @@ impl PresentationSurface for AndroidSurface {
     }
 
     fn resize(&mut self, width: u32, height: u32) {
-        if (self.width, self.height) != (width, height) {
-            self.cancel_frame();
-        }
         self.width = width;
         self.height = height;
         if width == 0 || height == 0 {
@@ -649,7 +573,14 @@ impl crate::runner::window::PaintedFrame for AndroidSurface {
         else {
             return Err(SurfaceError::Lost.into());
         };
-        self.pending = renderer.render_android_frame(&target, engine_target)?;
-        Ok(crate::runner::window::SurfaceRenderResult::engine_submitted(started.elapsed()))
+        renderer.render_android_frame(&target, engine_target)?;
+        self.handles.loss().note_frame_presented();
+        Ok(
+            crate::runner::window::SurfaceRenderResult::window_presented(
+                std::time::Duration::ZERO,
+                started.elapsed(),
+                std::time::Duration::ZERO,
+            ),
+        )
     }
 }

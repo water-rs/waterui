@@ -175,7 +175,7 @@ does the same for a `canvas::Drawing` on either the GPU or CPU (`OffscreenRender
 - `GpuView::new(content)` - Create a view from a `GpuContent`
 - `ExternalFrameView::new(source)` - Create a view from an `ExternalFrameSource`
 - `FrameOutput` - Where a source publishes frames: `device()`, `queue()`, `present(frame)`
-- `GpuContentRenderer` / `ExternalFrameRenderer` - Host-side renderers presenting either view into a native texture: `submit` hands a frame to the render thread and returns a `HostedFrame` future, and `composite` draws the resolved frame into the host's texture
+- `GpuContentRenderer` / `ExternalFrameRenderer` - Host-side renderers presenting either view into a native texture: `render_frame` renders inline on the owning UI/main thread returning a `RenderedFrame`, and `composite` draws it into the host's texture
 - `Context` - GPU resources during setup (adapter, device, queue, format, redraw)
 - `Frame` - Frame data during render (device, queue, texture, view, dimensions, timings)
 - `GpuRuntime` - Shared wgpu runtime for offscreen and host-driven rendering

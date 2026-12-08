@@ -1983,13 +1983,19 @@ impl HeadlessRuntime {
                 let mut accumulated_work = result.profile.counters().frame_work();
                 let deadline = Instant::now() + Duration::from_secs(30);
                 while inner.runtime.renderer.pending_filter_count() > 0 {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    assert!(
-                        !remaining.is_zero(),
-                        "headless snapshot timed out waiting for {} pending filter(s)",
-                        inner.runtime.renderer.pending_filter_count(),
-                    );
-                    let _ = inner.runtime.platform.wait_for_redraw(remaining);
+                    #[cfg(hydrolysis_gpu_painter)]
+                    let waited_shaders = inner.runtime.renderer.wait_pending_shaders();
+                    #[cfg(not(hydrolysis_gpu_painter))]
+                    let waited_shaders = false;
+                    if !waited_shaders {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        assert!(
+                            !remaining.is_zero(),
+                            "headless snapshot timed out waiting for {} pending filter(s)",
+                            inner.runtime.renderer.pending_filter_count(),
+                        );
+                        let _ = inner.runtime.platform.wait_for_redraw(remaining);
+                    }
                     result = render_window_with_capture(
                         &mut inner.runtime,
                         &inner.env,
@@ -2051,13 +2057,19 @@ impl HeadlessRuntime {
                 let mut any_rebuilt = popup_result.rebuilt;
                 let deadline = Instant::now() + Duration::from_secs(30);
                 while popup.renderer.pending_filter_count() > 0 {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    assert!(
-                        !remaining.is_zero(),
-                        "headless popup snapshot timed out waiting for {} pending filter(s)",
-                        popup.renderer.pending_filter_count(),
-                    );
-                    let _ = popup.platform.wait_for_redraw(remaining);
+                    #[cfg(hydrolysis_gpu_painter)]
+                    let waited_shaders = popup.renderer.wait_pending_shaders();
+                    #[cfg(not(hydrolysis_gpu_painter))]
+                    let waited_shaders = false;
+                    if !waited_shaders {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        assert!(
+                            !remaining.is_zero(),
+                            "headless popup snapshot timed out waiting for {} pending filter(s)",
+                            popup.renderer.pending_filter_count(),
+                        );
+                        let _ = popup.platform.wait_for_redraw(remaining);
+                    }
                     popup_result = render_window_with_capture(
                         popup,
                         &inner.env,

@@ -368,6 +368,7 @@ impl Backend for Null {
     type Config = NullConfig;
     type Info = NullInfo;
     type Target = NullTarget;
+    type Prepared = NullRenderer;
     type Renderer = NullRenderer;
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -385,12 +386,22 @@ impl Backend for Null {
     ) -> impl core::future::Future<Output = Result<(NullRenderer, NullInfo), EngineError>> {
         core::future::ready(Ok((NullRenderer::new(config), ())))
     }
+
+    fn adopt(prepared: NullRenderer) -> NullRenderer {
+        prepared
+    }
 }
 
 impl Renderer for NullRenderer {
     type Target = NullTarget;
     type Font = FontData;
-    type FrameCommit = ();
+    type Teardown = Self;
+    #[cfg(not(target_arch = "wasm32"))]
+    type PendingReadback = Readback;
+
+    fn into_teardown(self) -> Self {
+        self
+    }
 
     fn create_surface(
         &mut self,
@@ -576,7 +587,7 @@ impl Renderer for NullRenderer {
         &mut self,
         frame: &Frame<'_>,
         _stats: &mut crate::FrameStats,
-    ) -> Result<(FrameRedraw, Self::FrameCommit), RenderError> {
+    ) -> Result<FrameRedraw, RenderError> {
         self.assert_frame_contract(frame);
         self.last_render = Some(crate::Instant::now());
         for surface in frame.surfaces {
@@ -605,7 +616,7 @@ impl Renderer for NullRenderer {
                 layers,
             }));
         }
-        Ok((self.frame_redraw(), ()))
+        Ok(self.frame_redraw())
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -613,8 +624,7 @@ impl Renderer for NullRenderer {
         &mut self,
         frame: &Frame<'_>,
         _stats: &mut crate::FrameStats,
-    ) -> impl core::future::Future<Output = Result<(FrameRedraw, Self::FrameCommit), RenderError>>
-    {
+    ) -> impl core::future::Future<Output = Result<FrameRedraw, RenderError>> {
         self.assert_frame_contract(frame);
         self.last_render = Some(crate::Instant::now());
         for surface in frame.surfaces {
@@ -643,17 +653,22 @@ impl Renderer for NullRenderer {
                 layers,
             }));
         }
-        ready(Ok((self.frame_redraw(), ())))
+        ready(Ok(self.frame_redraw()))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn readback(&mut self, surface: SurfaceId) -> Result<Readback, RenderError> {
+    fn start_readback(&mut self, surface: SurfaceId) -> Result<Readback, RenderError> {
         let _ = surface;
         Ok(Readback {
             width: 0,
             height: 0,
             pixels: Vec::new(),
         })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_readback(pending: Readback) -> Result<Readback, RenderError> {
+        Ok(pending)
     }
 
     #[cfg(target_arch = "wasm32")]

@@ -1224,6 +1224,8 @@ fn idle_retirement_submits_native_release() {
         ..GpuConfig::default()
     })
     .expect("engine");
+    let local = executor_core::async_task::LocalExecutor::new();
+    engine.attach_local_executor(&local);
     let (target, _) = TextureTarget::new((16, 16));
     let surface = engine.surface(target, || {}).expect("surface");
     let layer = surface.layer();
@@ -1248,28 +1250,33 @@ fn idle_retirement_submits_native_release() {
     }
     // Retiring the producer while the engine is idle posts its
     // retirement on the retirement queue — no render follows, so the
-    // retirement alone must carry the release to submission.
+    // attached local executor's maintenance task must drain the retirement
+    // and submit the release.
     drop(surface);
     drop(video);
-    // SAFETY: `semaphore` is live; the call only waits on it with a
-    // timeout. The wait is a liveness check: a fixed loop submits the
-    // release within a frame time, the old loop never submits it.
-    let released = unsafe {
-        dev.wait_semaphores(
-            &vk::SemaphoreWaitInfo::default()
-                .semaphores(&[semaphore])
-                .values(&[2]),
-            5_000_000_000,
-        )
-    };
+    let wait_dev = dev.clone();
+    let wait_sem = semaphore;
+    let released = futures_lite::future::block_on(local.run(blocking::unblock(move || {
+        // SAFETY: `wait_sem` is live; the call only waits on it with a
+        // timeout. The wait is a liveness check: the attached local executor
+        // drains the idle retirement and submits the release immediately.
+        unsafe {
+            wait_dev.wait_semaphores(
+                &vk::SemaphoreWaitInfo::default()
+                    .semaphores(&[wait_sem])
+                    .values(&[2]),
+                5_000_000_000,
+            )
+        }
+    })));
     assert!(
         released.is_ok(),
         "idle retirement never submitted the release: {released:?}"
     );
     // The wait above proves the release submission — the last queue
-    // reference — completed, and `drop(engine)` joins the teardown
-    // queue regardless.
-    drop(engine);
+    // reference — completed, and `shutdown_and_join` synchronously tears down
+    // the engine before destroying the semaphore.
+    engine.shutdown_and_join();
     // SAFETY: the wait above proved the release submission — the last
     // queue reference — completed, so VUID-vkDestroySemaphore-semaphore-
     // 01149 is met; `semaphore` is destroyed exactly once.

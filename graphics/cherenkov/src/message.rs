@@ -1,63 +1,59 @@
-//! Messages the UI thread sends to the render thread. Everything crossing
-//! the channel is owned and `Send`; there are no locks anywhere in the
-//! engine. The change sets they carry — the layer ops a [`SurfaceTree`]
-//! applies — live in `cherenkov-record`.
+//! Operations and event payloads for the engine: layer install closures,
+//! off-thread external frame events, and (on wasm32) serial local-executor
+//! messages. The change sets — the layer ops a [`SurfaceTree`] applies —
+//! live in `cherenkov-record`.
 //!
 //! [`SurfaceTree`]: cherenkov_record::SurfaceTree
 
 #[cfg(target_arch = "wasm32")]
 use crate::local::ReplySender as Sender;
 use std::sync::Arc;
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::mpsc::Sender;
 
+use cherenkov_record::RunningTracks;
 #[cfg(target_arch = "wasm32")]
-pub type FrameReplySender<T> = Sender<T>;
+use cherenkov_record::{ChangeSet, ResourceId};
+use cherenkov_record::{LayerId, SurfaceId};
 
-/// A `Render`/`Memory` reply hold — the wasm loop's existing sender.
+use crate::backend::Backend;
 #[cfg(target_arch = "wasm32")]
-pub type RequestGuard<T> = Sender<T>;
-/// The persistent one-reply sender a request carries; the reply itself
-/// never holds it — a buffered reply retaining its channel's sender keeps
-/// the channel open past the render thread's exit.
-#[cfg(not(target_arch = "wasm32"))]
-pub type FrameReplySender<T> = crate::transport::Reply<T>;
-
-/// A `Render`/`Memory` reply hold: the worker's `FrameRequest` guard —
-/// a successful send disarms it for the channel's next request, a dropped
-/// or unwinding request closes the channel and wakes the frontend.
-#[cfg(not(target_arch = "wasm32"))]
-pub type RequestGuard<T> = crate::transport::FrameRequest<T>;
-
-use cherenkov_record::{ChangeSet, LayerId, ResourceId, RunningTracks, SurfaceId};
-
-use crate::backend::{Backend, Display, Renderer, SurfaceInfo};
+use crate::backend::{Display, SurfaceInfo};
+#[cfg(target_arch = "wasm32")]
 use crate::config::{MemoryUsage, Pressure};
-use crate::error::{RenderError, ResourceError, SurfaceError, SurfaceRejection};
-use crate::frame::{FrameStats, FrameTime, FrameTiming, Next, Readback};
+use crate::error::{RenderError, SurfaceRejection};
+#[cfg(target_arch = "wasm32")]
+use crate::error::{ResourceError, SurfaceError};
+use crate::frame::{FrameStats, Next};
+#[cfg(target_arch = "wasm32")]
+use crate::frame::{FrameTime, FrameTiming, Readback};
+#[cfg(target_arch = "wasm32")]
 use crate::image::ImageUpload;
+#[cfg(target_arch = "wasm32")]
 use crate::paint::ImageId;
 
-/// A render-thread operation a capability method or a resource drop queues.
+/// A renderer operation queued by a resource drop, off-thread producer
+/// retirement, or capability hook.
 #[cfg(not(target_arch = "wasm32"))]
 pub type ResOp<B> = Box<dyn FnOnce(&mut <B as Backend>::Renderer) + Send>;
 /// A resource operation that stays on the creating JS thread.
 #[cfg(target_arch = "wasm32")]
 pub type ResOp<B> = Box<dyn FnOnce(&mut <B as Backend>::Renderer)>;
-/// A render-side install: a closure run on the render thread.
-///
-/// It installs on the render side, learns the surface and layer it is
-/// installed on, and reports the installed content's declared alpha —
-/// `Some(opaque)` from the producer's current frame, `None` before one
-/// has landed — which the [`Op::Install`](cherenkov_record::ops::Op::Install)
-/// arm notes on the layer.
+
+/// Result of installing layer content on the renderer:
+/// - `.0`: the content's declared alpha (`Some(opaque)` when known, `None` before first frame).
+/// - `.1`: the [`ProducerId`] if this install bound a GPU producer, so the engine tracks
+///   which surfaces draw that producer for immediate `FrameSink` wakeups.
+pub type InstallOutcome = (Option<bool>, Option<ProducerId>);
+
+/// A render-side install: a closure run when a layer's installed content is
+/// applied.
 #[cfg(not(target_arch = "wasm32"))]
 pub type InstallOp<B> =
-    Box<dyn FnOnce(&mut <B as Backend>::Renderer, SurfaceId, LayerId) -> Option<bool> + Send>;
+    Box<dyn FnOnce(&mut <B as Backend>::Renderer, SurfaceId, LayerId) -> InstallOutcome + Send>;
 /// The owning JS thread's [`InstallOp`].
 #[cfg(target_arch = "wasm32")]
 pub type InstallOp<B> =
-    Box<dyn FnOnce(&mut <B as Backend>::Renderer, SurfaceId, LayerId) -> Option<bool>>;
+    Box<dyn FnOnce(&mut <B as Backend>::Renderer, SurfaceId, LayerId) -> InstallOutcome>;
+
 /// A submitted frame's application: installs the frame on the render side
 /// and returns the `(surface, layer)` pairs the producer is bound on, so
 /// the frame's declared alpha contract is noted on each of them.
@@ -68,11 +64,25 @@ pub type ProducerApply<B> =
 #[cfg(target_arch = "wasm32")]
 pub type ProducerApply<B> =
     Box<dyn FnOnce(&mut <B as Backend>::Renderer) -> Vec<(SurfaceId, LayerId)>>;
-/// A registration the backend may reject: the render loop records the
-/// rejection against the resource.
+
+/// An off-thread event posted to the engine's lock-free intake queue on native
+/// targets (`FrameSink::submit` and `FrameSink::set_source_rate` from video /
+/// camera decode threads).
 #[cfg(not(target_arch = "wasm32"))]
-pub type RegisterOp<B> =
-    Box<dyn FnOnce(&mut <B as Backend>::Renderer) -> Result<(), ResourceError> + Send>;
+pub enum ExternalEvent<B: Backend> {
+    /// A submitted frame for a frame producer.
+    ProducerFrame {
+        /// Whether the frame's declared alpha contract is fully opaque.
+        opaque: bool,
+        /// Installs the frame and returns the `(surface, layer)` pairs the
+        /// producer is bound on.
+        apply: ProducerApply<B>,
+    },
+    /// A fire-and-forget renderer op ordered with submitted frames (e.g.
+    /// `FrameSink::set_source_rate`).
+    Resource(ResOp<B>),
+}
+
 /// A registration the backend may reject, awaiting browser work on the
 /// owning JS thread: the render loop records the rejection against the
 /// resource.
@@ -104,7 +114,7 @@ impl ProducerId {
     }
 }
 
-/// A font crossing to the render thread.
+/// A font handed to [`Renderer::prepare_font`](crate::Renderer::prepare_font).
 #[derive(Clone)]
 pub struct FontData {
     /// The raw font data.
@@ -135,23 +145,20 @@ pub struct SurfaceNext {
 }
 
 /// What one rendered frame produces.
-pub struct RenderedFrame<B: Backend> {
+pub struct RenderedFrame {
     /// The aggregate [`Next`].
     pub next: Next,
     /// Each rendered surface's own deadline and running tracks.
     pub surface_next: rustc_hash::FxHashMap<SurfaceId, SurfaceNext>,
     /// The frame's stats.
     pub stats: FrameStats,
-    /// The work the awaiting caller applies on its own thread before
-    /// `render` returns (a window surface's main-thread present).
-    pub commit: <<B as Backend>::Renderer as Renderer>::FrameCommit,
     /// The surfaces left out of the frame because their content draws a
     /// rejected resource; `render` reports them as
     /// [`RenderError::Rejected`] once the frame is applied.
     pub rejected: Vec<SurfaceRejection>,
 }
 
-impl<B: Backend> std::fmt::Debug for RenderedFrame<B> {
+impl std::fmt::Debug for RenderedFrame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RenderedFrame")
             .field("next", &self.next)
@@ -161,17 +168,18 @@ impl<B: Backend> std::fmt::Debug for RenderedFrame<B> {
 }
 
 /// The rendered frame, or the error that failed the whole frame.
-pub type RenderOutcome<B> = Result<RenderedFrame<B>, RenderError>;
+pub type RenderOutcome = Result<RenderedFrame, RenderError>;
 
-/// The render result and drained buffers returned to the UI thread.
+/// The render result and drained buffers returned on wasm32.
+#[cfg(target_arch = "wasm32")]
 pub struct RenderReply<B: Backend> {
-    /// The result of rendering the frame — the deadlines the engine
-    /// publishes through [`Surface::next_frame`](crate::Surface::next_frame).
-    pub result: RenderOutcome<B>,
+    /// The result of rendering the frame.
+    pub result: RenderOutcome,
     /// The drained commits, including their reusable empty op vectors.
     pub commits: Vec<(SurfaceId, ChangeSet<B>)>,
 }
 
+#[cfg(target_arch = "wasm32")]
 impl<B: Backend> std::fmt::Debug for RenderReply<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RenderReply")
@@ -181,14 +189,16 @@ impl<B: Backend> std::fmt::Debug for RenderReply<B> {
     }
 }
 
-/// Memory usage read back from the renderer.
+/// Memory usage read back from the renderer on wasm32.
+#[cfg(target_arch = "wasm32")]
 #[derive(Debug)]
 pub struct MemoryReply {
     /// The engine's current usage.
     pub usage: MemoryUsage,
 }
 
-/// A message to the render thread.
+/// A message to the serial browser executor on wasm32.
+#[cfg(target_arch = "wasm32")]
 pub enum Message<B: Backend> {
     /// Create a surface.
     CreateSurface {
@@ -199,7 +209,7 @@ pub enum Message<B: Backend> {
         /// The surface's host wake-up, shared with its UI-thread handle.
         waker: Arc<crate::engine::SurfaceWaker>,
         /// Result of the creation.
-        reply: FrameReplySender<Result<SurfaceInfo, SurfaceError>>,
+        reply: Sender<Result<SurfaceInfo, SurfaceError>>,
     },
     /// Resize a surface.
     ResizeSurface {
@@ -220,23 +230,19 @@ pub enum Message<B: Backend> {
         /// The new display properties.
         display: Display,
     },
-    /// Announce whether the user can see the surface. A hidden surface is
-    /// left out of every frame; becoming visible marks it for presentation.
+    /// Announce whether the user can see the surface.
     Visibility {
         /// The surface id.
         id: SurfaceId,
         /// The new visibility; always differs from the previous one.
         visibility: crate::backend::Visibility,
     },
-    /// Announce the surface moved to another display: the next frame
-    /// carries `display_moved` and re-runs output negotiation (#98).
+    /// Announce the surface moved to another display.
     DisplayMoved {
         /// The surface id.
         id: SurfaceId,
     },
-    /// Set or clear the band presenting one region of the surface: the
-    /// content above an external host window's mark
-    /// (water-rs/waterui#2225). `None` leaves the region unshown.
+    /// Set or clear the band presenting one region of the surface.
     SetBand {
         /// The surface id.
         id: SurfaceId,
@@ -245,70 +251,51 @@ pub enum Message<B: Backend> {
         /// The band's presentation target, or `None` to clear.
         target: Option<B::Target>,
     },
-    /// An opaque render-thread operation that cannot fail: font, filter
-    /// and effect registration and removal, capability hooks.
+    /// An opaque renderer operation that cannot fail.
     Resource(ResOp<B>),
-    /// A submitted frame for a frame producer
-    /// ([`FrameSink::submit`](crate::FrameSink::submit)). Applied in order;
-    /// the layers the producer is bound on get the frame's declared alpha
-    /// contract noted and count as a frame swap on their surface — a
-    /// planes-capable backend presents those alone when they are the
-    /// surface's only change (#90).
+    /// A submitted frame for a frame producer.
     ProducerFrame {
-        /// The producer the frame belongs to.
-        producer: ProducerId,
         /// Whether the frame's declared alpha contract is fully opaque.
         opaque: bool,
-        /// Installs the frame and returns the layers the producer is
-        /// bound on.
+        /// Installs the frame and returns the layers the producer is bound on.
         apply: ProducerApply<B>,
     },
-    /// Register a resource the backend may reject. A rejection is recorded
-    /// against `resource`, and every surface whose content draws it is
-    /// left out of the frame, reported as [`RenderError::Rejected`].
+    /// Register a resource the backend may reject.
     Register {
         /// The resource being registered.
         resource: ResourceId,
         /// The backend's registration.
         op: RegisterOp<B>,
     },
-    /// Release a resource registered with [`Message::Register`]. `op`, the
-    /// backend's removal, runs only when the backend holds the resource: a
-    /// rejected registration committed nothing.
+    /// Release a resource registered with [`Message::Register`].
     Release {
         /// The resource being released.
         resource: ResourceId,
         /// The backend's removal.
         op: ResOp<B>,
     },
-    /// Replace a registered image's pixels behind the same id, then mark
-    /// changed every surface whose content samples the image. A rejection
-    /// is recorded against the image, as for [`Message::Register`]; the
-    /// next successful replacement clears it.
+    /// Replace a registered image's pixels behind the same id.
     ReplaceImage {
         /// The image.
         id: ImageId,
         /// The new pixels.
         image: ImageUpload,
     },
-    /// Apply a hidden surface's changes, sent as they are made: no frame is
-    /// rendered and nothing is sampled, and the releases waiting on the
-    /// surface's installed content are settled.
+    /// Apply a hidden surface's changes.
     Apply {
         /// The hidden surface.
         id: SurfaceId,
         /// Its changes since the last ones it sent.
         changes: ChangeSet<B>,
     },
-    /// Render every dirty surface for the frame at `time`, applying every
-    /// surface's queued change set first.
+    /// Render every dirty surface for the frame at `time`.
     Render {
         /// The frame time.
         time: FrameTime,
         /// The surfaces' queued change sets, one entry per dirty surface.
         commits: Vec<(SurfaceId, ChangeSet<B>)>,
         /// The render result and the buffers returned to the UI thread.
-        reply: RequestGuard<RenderReply<B>>,
+        reply: Sender<RenderReply<B>>,
     },
     /// Wait for every outstanding frame timing and return it.
     FinishTimings {
@@ -325,17 +312,17 @@ pub enum Message<B: Backend> {
     /// Report memory usage.
     Memory {
         /// The usage.
-        reply: RequestGuard<MemoryReply>,
+        reply: Sender<MemoryReply>,
     },
     /// System memory pressure.
     Trim(Pressure),
-    /// Stop the render thread.
+    /// Stop the executor.
     Shutdown,
 }
 
+#[cfg(target_arch = "wasm32")]
 impl<B: Backend> std::fmt::Debug for Message<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Variants carry backend targets and opaque render-side closures.
         f.write_str("Message(..)")
     }
 }
