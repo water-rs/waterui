@@ -2492,7 +2492,9 @@ fn install_input(
     input.set_text_input_client(Rc::new(cocoa_ui::text_input::StreamTextInputClient::new(
         deliver, caret, &input,
     )));
-    // The responder fills the surface and sits on top of it.
+    // The responder fills the surface's content rect and sits on top of it.
+    cocoa_ui::view::set_frame(input.as_ref(), view.content_rect());
+    cocoa_ui::view::set_autoresizing_flexible_size(input.as_ref());
     cocoa_ui::view::add_subview(view.as_platform_view(), input.as_ref());
     Some(input)
 }
@@ -3075,8 +3077,8 @@ fn build_surface_parts<V: HostedView + 'static>(
         let registered: Rc<dyn cocoa_ui::capture::CapturableSurface> = capturable.clone();
         platform_view.capturable_slot().install(&registered);
 
-        wire_view_handlers(&platform_view, &state);
         let input_view = install_input(&platform_view, &state, mtm);
+        wire_view_handlers(&platform_view, &state, input_view.as_ref());
 
         let mount_guard = MountGuard {
             view: platform_view.clone(),
@@ -3101,11 +3103,19 @@ fn build_surface_parts<V: HostedView + 'static>(
 
 /// `build_surface`'s platform-view handlers — layout, window moves, backing
 /// changes and occlusion all route into the shared state.
-fn wire_view_handlers(platform_view: &Retained<SurfaceView>, state: &Rc<SurfaceState>) {
+fn wire_view_handlers(
+    platform_view: &Retained<SurfaceView>,
+    state: &Rc<SurfaceState>,
+    input_view: Option<&Retained<PlatformInputView>>,
+) {
     platform_view.set_layout_handler({
         let state = state.clone();
         let view = platform_view.clone();
+        let input_view = input_view.cloned();
         move || {
+            if let Some(input) = &input_view {
+                cocoa_ui::view::set_frame(input.as_ref(), view.content_rect());
+            }
             initialize_gpu(&state, &view);
             update_presentation_demand(&state, &view);
         }
