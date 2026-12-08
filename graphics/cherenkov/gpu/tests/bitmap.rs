@@ -705,8 +705,9 @@ use cherenkov::Instant;
 
 split_test! {
 /// Multi-frame solid outline glyph rendering via the compact glyph fast path
-/// produces bit-identical output to the full instance path, and per-glyph
-/// transforms fall back cleanly to the retained instance path.
+/// matches the full instance path within 1 `f16` ULP (and bit-identically on
+/// `LinearF32`), and per-glyph transforms fall back cleanly to the retained
+/// instance path.
 fn compact_glyph_fast_path_matches_instance_rendering() -> Result<(), Box<dyn std::error::Error>> {
     let Some(engine) = wait!(engine()) else {
         return Ok(());
@@ -781,8 +782,12 @@ fn compact_glyph_fast_path_matches_instance_rendering() -> Result<(), Box<dyn st
     });
     wait!(engine.render(FrameTime::now()))?;
     let frame5 = wait!(surface.readback())?.pixels;
-    // `glyph_fast` shades in `f32` while `shader.wgsl` uses `f16` `ColorScalar`
-    // on `SHADER_F16` adapters, so channels agree within 1 `f16` ULP (`<= 5e-4`).
+    // Both `glyph_fast.wgsl` and `shader.wgsl` premultiply into `Color` (`vec4<f16>`
+    // on `SHADER_F16` targets) in the vertex stage and multiply by `ColorScalar(cov)`
+    // in the fragment stage; Metal's fast-math backend may widen `fs_simple`'s
+    // multiply across the `PAINT_TARGET_PREMULTIPLIED` branch, keeping all channels
+    // bit-identical on strict `f16` targets and within 1 `f16` ULP (`2^-11 = 4.88e-4`)
+    // on Metal.
     for (idx, (a, b)) in frame5.iter().zip(&frame1).enumerate() {
         for c in 0..4 {
             assert!(
@@ -796,7 +801,7 @@ fn compact_glyph_fast_path_matches_instance_rendering() -> Result<(), Box<dyn st
 
     // Frame 6: introduce a per-glyph transform on a compact-streaming surface to
     // verify on-the-fly fallback to the retained instance path matches a fresh surface.
-    let mut rotated = run1;
+    let mut rotated = run1.clone();
     std::sync::Arc::make_mut(&mut rotated.glyphs)[3].transform = Some(Affine::rotate(0.35));
     surface.update(|tx| {
         tx[surface.root()].content(surface.record(|c| {
@@ -815,12 +820,56 @@ fn compact_glyph_fast_path_matches_instance_rendering() -> Result<(), Box<dyn st
     reference.update(|tx| {
         tx[reference.root()].content(reference.record(|c| {
             c.glyphs(rotated, color);
-            c.glyphs(run2, color);
+            c.glyphs(run2.clone(), color);
         }));
     });
     wait!(engine.render(FrameTime::now()))?;
     let ref_pixels = wait!(reference.readback())?.pixels;
     assert_eq!(bitmap_pixel_bits(&frame6), bitmap_pixel_bits(&ref_pixels));
+
+    // Also exercise the `glyph_fast_f32` variant on `LinearF32` where supported:
+    // both `glyph_fast_f32` and `engine0_f32` compute entirely in `f32`, so
+    // pixels match bit-identically.
+    if let Ok(f32_surface) = wait!(engine.surface(
+        Offscreen::new((400, 96), OffscreenFormat::LinearF32),
+        || {},
+    )) {
+        f32_surface.clear_color(WorkingColor::BLACK);
+        f32_surface.update(|tx| {
+            tx[f32_surface.root()].content(f32_surface.record(|c| {
+                c.glyphs(run1.clone(), color);
+                c.glyphs(run2.clone(), color);
+            }));
+        });
+        wait!(engine.render(FrameTime::now()))?;
+        let f32_frame1 = wait!(f32_surface.readback())?.pixels;
+        for dx in [4.0_f32, 8.0, 12.0] {
+            let mut s1 = run1.clone();
+            let mut s2 = run2.clone();
+            for g in std::sync::Arc::make_mut(&mut s1.glyphs) {
+                g.x += dx;
+            }
+            for g in std::sync::Arc::make_mut(&mut s2.glyphs) {
+                g.x += dx;
+            }
+            f32_surface.update(|tx| {
+                tx[f32_surface.root()].content(f32_surface.record(|c| {
+                    c.glyphs(s1, color);
+                    c.glyphs(s2, color);
+                }));
+            });
+            wait!(engine.render(FrameTime::now()))?;
+        }
+        f32_surface.update(|tx| {
+            tx[f32_surface.root()].content(f32_surface.record(|c| {
+                c.glyphs(run1, color);
+                c.glyphs(run2, color);
+            }));
+        });
+        wait!(engine.render(FrameTime::now()))?;
+        let f32_frame5 = wait!(f32_surface.readback())?.pixels;
+        assert_eq!(bitmap_pixel_bits(&f32_frame5), bitmap_pixel_bits(&f32_frame1));
+    }
     Ok(())
 }
 }
@@ -886,13 +935,10 @@ fn compact_glyph_retained_transform_and_partial_damage_match_instance()
     });
     wait!(engine.render(FrameTime::now()))?;
     let frame3 = wait!(surface.readback())?.pixels;
-    // `glyph_fast` computes `a = color.a * cov; color.rgb * a` in `f32` while
-    // `shader.wgsl` computes both multiplies in `f16` on `SHADER_F16` adapters,
-    // so channels in `[0.5, 1.0)` agree within 2 `f16` ULPs (`2^-10 = 9.77e-4`).
     for (idx, (a, b)) in frame3.iter().zip(&frame1).enumerate() {
         for c in 0..4 {
             assert!(
-                (a[c] - b[c]).abs() <= 1e-3,
+                (a[c] - b[c]).abs() <= 5e-4,
                 "retained compact pixel ({}, {}) ch {c} differed ({a:?} vs {b:?})",
                 idx % 400,
                 idx / 400,
@@ -929,7 +975,7 @@ fn compact_glyph_retained_transform_and_partial_damage_match_instance()
     for (idx, (a, b)) in frame4.iter().zip(&ref_pixels).enumerate() {
         for c in 0..4 {
             assert!(
-                (a[c] - b[c]).abs() <= 1e-3,
+                (a[c] - b[c]).abs() <= 5e-4,
                 "partial-damage compact pixel ({}, {}) ch {c} differed ({a:?} vs {b:?})",
                 idx % 400,
                 idx / 400,

@@ -411,7 +411,7 @@ pub struct CompactGlyph {
     pub atlas_xy: u32,
     /// Packed atlas cell extent: `w | (h << 16)`.
     pub atlas_wh: u32,
-    /// Premultiplied colour in the pass's target space (multiplied by opacity).
+    /// Straight working-space colour.
     pub color: [f32; 4],
 }
 

@@ -12769,7 +12769,9 @@ impl GpuCore {
             });
             let format_i = format_slot(surface_format);
             if self.glyph_fast_pipelines[format_i].is_none() {
-                let program = self.shader_delivery.glyph_fast_program(&self.device);
+                let program = self
+                    .shader_delivery
+                    .glyph_fast_program(&self.device, surface_format);
                 let component = wgpu::BlendComponent {
                     src_factor: wgpu::BlendFactor::One,
                     dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
