@@ -386,6 +386,15 @@ fn launch_assets_from(project: &Project, manifest: &BundleManifest) -> eyre::Res
 
 /// Loads the project's `Icon.*` asset, or the bundled `WaterUI` logo when the
 /// project does not provide one.
+///
+/// # Errors
+/// Fails when the assets cannot be planned or the icon cannot be decoded.
+pub fn project_icon(project: &Project) -> eyre::Result<IconSource> {
+    load_project_icon(&build_main_manifest(project)?)
+}
+
+/// Loads the project's `Icon.*` asset, or the bundled `WaterUI` logo when the
+/// project does not provide one.
 fn load_project_icon(manifest: &BundleManifest) -> eyre::Result<IconSource> {
     manifest.root_artwork(AssetRole::AppIcon).map_or_else(
         || Ok(IconSource::default_logo()),

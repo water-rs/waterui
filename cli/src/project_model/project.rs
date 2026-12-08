@@ -127,7 +127,7 @@ struct CargoLayout {
     root_package_distribution: DistributionMetadata,
 }
 
-/// The `[package]` fields a distribution package (deb, rpm) carries.
+/// The `[package]` fields a distribution package (deb, rpm, MSIX) carries.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DistributionMetadata {
     /// `[package] authors`.
@@ -557,7 +557,6 @@ impl Project {
     /// # Errors
     ///
     /// Returns an error when Cargo metadata cannot resolve the package.
-    #[cfg(unix)]
     pub(crate) async fn distribution_metadata(&self) -> eyre::Result<DistributionMetadata> {
         Ok(self.cargo_layout().await?.root_package_distribution)
     }

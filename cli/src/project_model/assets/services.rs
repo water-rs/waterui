@@ -2,7 +2,7 @@
 //! `[[package.metadata.waterui.service]]`.
 //!
 //! A service is a separate executable the package installs and the system
-//! keeps running: a systemd unit on Linux. The generated backend crate
+//! keeps running: a systemd unit on Linux, a packaged service on Windows. The generated backend crate
 //! declares one `[[bin]]` per service, which links the project crate and
 //! exits with the status the declared `entry` symbol returns. The
 //! declarations are therefore read from the app's dependency graph before
@@ -42,6 +42,75 @@ pub struct ServiceDeclaration {
     /// What the service needs on Linux.
     #[serde(default)]
     linux: LinuxService,
+    /// What the service needs on Windows.
+    #[serde(default)]
+    windows: WindowsService,
+}
+
+/// The Windows part of a service declaration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct WindowsService {
+    /// The service name Windows registers; `<bundle id>.<service>` when unset.
+    name: Option<String>,
+    /// Whether the service starts with the system, on demand, or never.
+    #[serde(default)]
+    startup_type: WindowsStartupType,
+    /// The service account Windows runs it under.
+    #[serde(default)]
+    start_account: WindowsServiceAccount,
+    /// Additional arguments Windows passes to the service executable.
+    arguments: Option<String>,
+}
+
+/// The startup type of a Windows service.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WindowsStartupType {
+    /// Start when the system starts.
+    Auto,
+    /// Start on demand.
+    #[default]
+    Manual,
+    /// Never start.
+    Disabled,
+}
+
+impl WindowsStartupType {
+    /// The `desktop6:Service/@StartupType` value.
+    #[must_use]
+    pub const fn msix_value(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Manual => "manual",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
+/// The account a Windows service runs under.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WindowsServiceAccount {
+    /// The `LocalSystem` account, with administrator rights on the machine.
+    LocalSystem,
+    /// The least-privileged `LocalService` account.
+    #[default]
+    LocalService,
+    /// The `NetworkService` account.
+    NetworkService,
+}
+
+impl WindowsServiceAccount {
+    /// The `desktop6:Service/@StartAccount` value.
+    #[must_use]
+    pub const fn msix_value(self) -> &'static str {
+        match self {
+            Self::LocalSystem => "localSystem",
+            Self::LocalService => "localService",
+            Self::NetworkService => "networkService",
+        }
+    }
 }
 
 /// The Linux part of a service declaration.
@@ -143,6 +212,31 @@ impl ServiceDeclaration {
         self.linux.polkit_message.as_deref()
     }
 
+    /// The service name Windows registers, when the declaration overrides
+    /// `<bundle id>.<service>`.
+    #[must_use]
+    pub fn windows_name(&self) -> Option<&str> {
+        self.windows.name.as_deref()
+    }
+
+    /// The service's Windows startup type.
+    #[must_use]
+    pub const fn windows_startup_type(&self) -> WindowsStartupType {
+        self.windows.startup_type
+    }
+
+    /// The account Windows runs the service under.
+    #[must_use]
+    pub const fn windows_start_account(&self) -> WindowsServiceAccount {
+        self.windows.start_account
+    }
+
+    /// Additional arguments Windows passes to the service executable.
+    #[must_use]
+    pub fn windows_arguments(&self) -> Option<&str> {
+        self.windows.arguments.as_deref()
+    }
+
     fn check(&self, crate_name: &str) -> eyre::Result<()> {
         let mut name = self.name.chars();
         eyre::ensure!(
@@ -184,6 +278,26 @@ impl ServiceDeclaration {
             eyre::ensure!(
                 !message.is_empty() && !message.contains('\n'),
                 "{crate_name} declares service `{}`: the polkit message is one non-empty line",
+                self.name
+            );
+        }
+        if let Some(name) = &self.windows.name {
+            eyre::ensure!(
+                !name.is_empty()
+                    && name.chars().count() <= 256
+                    && !name
+                        .chars()
+                        .any(|c| c.is_control() || c == '/' || c == '\\'),
+                "{crate_name} declares service `{}` with Windows service name `{name}`, which is not a service name",
+                self.name
+            );
+        }
+        if let Some(arguments) = &self.windows.arguments {
+            eyre::ensure!(
+                !arguments.is_empty()
+                    && arguments.chars().count() <= 32_767
+                    && arguments.trim() == arguments,
+                "{crate_name} declares service `{}` with Windows arguments that are empty or padded with whitespace",
                 self.name
             );
         }
@@ -346,6 +460,17 @@ pub fn systemd_unit_name(bundle_id: &str, service: &ServiceDeclaration) -> Strin
     format!("{bundle_id}.{}.service", service.name())
 }
 
+/// The service name Windows registers for `service`: its declared override,
+/// or `<bundle id>.<service>` so two apps' same-named services do not collide
+/// in the machine-wide service namespace.
+#[must_use]
+pub fn windows_service_name(bundle_id: &str, service: &ServiceDeclaration) -> String {
+    service.windows_name().map_or_else(
+        || format!("{bundle_id}.{}", service.name()),
+        ToOwned::to_owned,
+    )
+}
+
 #[cfg(unix)]
 #[derive(askama::Template)]
 #[template(path = "linux/polkit.policy.tpl", escape = "html")]
@@ -437,6 +562,101 @@ description = "VPN tunnel"
 linux.capabilities = ["CAP_NET_ADMIN"]
 linux.polkit-message = "Authentication is required to control the VPN"
 "#;
+
+    const WINDOWS_TUNNEL: &str = r#"
+[[service]]
+name = "tunnel"
+entry = "waterkit_vpn_service_main"
+description = "VPN tunnel"
+windows.name = "AcmeVpnTunnel"
+windows.startup-type = "auto"
+windows.start-account = "local-system"
+windows.arguments = "--config tunnel"
+"#;
+
+    #[test]
+    fn windows_options_default_to_on_demand_least_privilege() {
+        let service = &declared(TUNNEL)[0];
+        assert_eq!(service.windows_name(), None);
+        assert_eq!(service.windows_startup_type(), WindowsStartupType::Manual);
+        assert_eq!(
+            service.windows_start_account(),
+            WindowsServiceAccount::LocalService
+        );
+        assert_eq!(service.windows_arguments(), None);
+        assert_eq!(
+            windows_service_name("dev.acme.app", service),
+            "dev.acme.app.tunnel"
+        );
+    }
+
+    #[test]
+    fn windows_options_parse_and_override_the_service_name() {
+        let service = &declared(WINDOWS_TUNNEL)[0];
+        assert_eq!(service.windows_name(), Some("AcmeVpnTunnel"));
+        assert_eq!(service.windows_startup_type(), WindowsStartupType::Auto);
+        assert_eq!(
+            service.windows_start_account(),
+            WindowsServiceAccount::LocalSystem
+        );
+        assert_eq!(service.windows_arguments(), Some("--config tunnel"));
+        assert_eq!(
+            windows_service_name("dev.acme.app", service),
+            "AcmeVpnTunnel"
+        );
+    }
+
+    #[test]
+    fn malformed_windows_options_name_their_crate() {
+        for (from, to) in [
+            ("windows.name = \"AcmeVpnTunnel\"", "windows.name = \"\""),
+            (
+                "windows.name = \"AcmeVpnTunnel\"",
+                "windows.name = \"Acme/Vpn\"",
+            ),
+            (
+                "windows.arguments = \"--config tunnel\"",
+                "windows.arguments = \"\"",
+            ),
+            (
+                "windows.arguments = \"--config tunnel\"",
+                "windows.arguments = \" --config tunnel\"",
+            ),
+            (
+                "windows.arguments = \"--config tunnel\"",
+                "windows.arguments = \"--config tunnel \"",
+            ),
+        ] {
+            let error = Services::default()
+                .merge("waterkit-vpn", declared(&WINDOWS_TUNNEL.replace(from, to)))
+                .expect_err(to);
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("waterkit-vpn declares service"),
+                "{error}"
+            );
+        }
+        let long_name = WINDOWS_TUNNEL.replace("AcmeVpnTunnel", &"a".repeat(257));
+        assert!(
+            Services::default()
+                .merge("waterkit-vpn", declared(&long_name))
+                .is_err()
+        );
+        assert!(
+            toml::from_str::<Tables>(&WINDOWS_TUNNEL.replace(
+                "windows.startup-type = \"auto\"",
+                "windows.startup-type = \"fast\""
+            ))
+            .is_err()
+        );
+        assert!(
+            toml::from_str::<Tables>(
+                &WINDOWS_TUNNEL.replace("windows.", "windows.unknown = 1\nwindows.")
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn identical_declarations_merge_and_different_ones_conflict() {
