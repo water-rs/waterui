@@ -2147,3 +2147,65 @@ fn canvas_every_sleeps_until_deadline_then_wakes_and_steps() {
     );
     assert!(!runtime.mode.is_pending());
 }
+
+#[test]
+fn web_wake_plan_arms_timeout_for_idle_text_caret_blink_and_rearms_after_tick() {
+    use super::web_deadline::{WebWakePlan, plan_web_wake};
+
+    let env = test_environment();
+    let mut runtime = test_runtime_window(&env);
+    let t0 = Instant::now();
+    let blink_interval = Duration::from_millis(530);
+    let motion = TextCaretMotion::new(blink_interval * 2, blink_interval, 0.2);
+    runtime.renderer.set_frame_instant(t0);
+    runtime.renderer.set_text_caret_motion(motion);
+
+    let focused_field = Rc::new(());
+    let key = InteractionKey::for_rc(&focused_field, 0);
+    runtime.renderer.bind_root_owned_key(&key);
+    assert!(runtime.renderer.set_focused_text_input_key(Some(key)));
+    assert!(runtime.renderer.take_patch_request());
+    runtime.clear_frame_mode();
+    let _ = runtime.platform.take_redraw_request();
+
+    // The focus frame has settled and no continuous rAF work remains, so the
+    // web runner must arm a timeout for the next caret blink instead of idling.
+    let expected_first = t0 + blink_interval;
+    let first_deadline = runtime.renderer.next_wake_deadline();
+    assert_eq!(first_deadline, Some(expected_first));
+    assert!(!runtime.mode.is_pending());
+    assert_eq!(
+        plan_web_wake(runtime.is_hidden(), false, first_deadline, t0),
+        WebWakePlan::TimeoutMs(530)
+    );
+
+    // An early wake before the blink deadline leaves the same deadline armed
+    // and schedules only the remaining delay.
+    let early = t0 + Duration::from_millis(200);
+    let remaining_deadline = advance_runtime(&mut runtime, &env, early);
+    assert_eq!(remaining_deadline, Some(expected_first));
+    assert!(!runtime.renderer.take_redraw_request());
+    assert!(!runtime.platform.take_redraw_request());
+    assert_eq!(
+        plan_web_wake(runtime.is_hidden(), false, remaining_deadline, early),
+        WebWakePlan::TimeoutMs(330)
+    );
+
+    // Once the timeout fires at `expected_first`, `advance_runtime` requests a
+    // redraw and advances the caret deadline by one blink interval.
+    let next_deadline = advance_runtime(&mut runtime, &env, expected_first);
+    assert!(runtime.renderer.take_redraw_request());
+    assert!(runtime.platform.take_redraw_request());
+    assert_eq!(next_deadline, Some(expected_first + blink_interval));
+    assert_eq!(
+        plan_web_wake(runtime.is_hidden(), false, next_deadline, expected_first),
+        WebWakePlan::TimeoutMs(530)
+    );
+
+    // Hiding the page suppresses the timeout even while a caret deadline exists.
+    runtime.set_hidden(true);
+    assert_eq!(
+        plan_web_wake(runtime.is_hidden(), false, next_deadline, expected_first),
+        WebWakePlan::Idle
+    );
+}
