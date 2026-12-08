@@ -4495,8 +4495,8 @@ impl Manifest {
 
 /// Signing configuration (`[signing]`).
 ///
-/// Shared Apple team selection lives under `[signing.apple]`; platform
-/// distribution packaging reads `[signing.macos]` and `[signing.android]`.
+/// Shared Apple team selection lives under `[signing.apple]`; platform signing
+/// reads `[signing.macos]` and `[signing.android]` (`debug` / `release`).
 /// A project that relies on host defaults leaves the table out; entries carry
 /// no secrets — passwords and credentials live in the keychain or environment.
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
@@ -4508,10 +4508,20 @@ pub struct SigningConfig {
     /// macOS Developer ID distribution signing (`[signing.macos]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     macos: Option<MacosSigningConfig>,
-    /// Android release signing (`[signing.android]`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Android signing (`[signing.android.debug]` and `[signing.android.release]`).
+    #[serde(default, skip_serializing_if = "option_android_signing_is_empty")]
     android: Option<AndroidSigningConfig>,
 }
+
+// `serde(skip_serializing_if = ...)` passes `&Option<T>` directly.
+#[allow(clippy::ref_option)]
+const fn option_android_signing_is_empty(android: &Option<AndroidSigningConfig>) -> bool {
+    match android {
+        Some(config) => config.is_empty(),
+        None => true,
+    }
+}
+
 impl SigningConfig {
     /// A `SigningConfig` carrying each of its fields.
     #[must_use]
@@ -4539,7 +4549,7 @@ impl SigningConfig {
         self.macos.as_ref()
     }
 
-    /// Android release signing (`[signing.android]`).
+    /// Android signing (`[signing.android.debug]` and `[signing.android.release]`).
     #[must_use]
     pub const fn android(&self) -> Option<&AndroidSigningConfig> {
         self.android.as_ref()
@@ -4550,7 +4560,9 @@ impl SigningConfig {
     /// Whether no platform carries signing configuration.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.apple.is_none() && self.macos.is_none() && self.android.is_none()
+        self.apple.is_none()
+            && self.macos.is_none()
+            && option_android_signing_is_empty(&self.android)
     }
 
     /// The Apple Developer team configured under `[signing.apple]`, when set.
