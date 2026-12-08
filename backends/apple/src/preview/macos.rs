@@ -19,6 +19,7 @@ use cocoa_ui::{ColorScheme, MainThreadMarker};
 use waterui_backend_core::Environment;
 #[cfg(feature = "inspector")]
 use waterui_backend_core::inspector::{InspectorRuntime, install as install_inspector};
+use waterui_backend_core::offscreen::OffscreenMount as _;
 use waterui_core::layout::Size;
 use waterui_preview_protocol::run::{PreviewColorScheme, PreviewRunConfig, PreviewRunMode};
 use waterui_resources::ResourceContext;

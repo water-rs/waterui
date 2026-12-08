@@ -2181,7 +2181,7 @@ mod suite {
             AppleOffscreenRenderer, GpuRuntime,
         };
         use waterui_apple::native_test_support::{block_on_main, install_gpu, window_environment};
-        use waterui_backend_core::offscreen::OffscreenSession;
+        use waterui_backend_core::offscreen::{OffscreenMount, OffscreenSession};
         use waterui_preview_protocol::run::{Alpha, write_png};
 
         let mtm = mtm();
@@ -2260,7 +2260,7 @@ mod suite {
             AppleOffscreenRenderer, GpuRuntime,
         };
         use waterui_apple::native_test_support::{block_on_main, install_gpu, window_environment};
-        use waterui_backend_core::offscreen::OffscreenSession;
+        use waterui_backend_core::offscreen::{OffscreenMount, OffscreenSession};
         use waterui_preview_protocol::run::{Alpha, write_png};
 
         let mtm = mtm();
@@ -2329,7 +2329,7 @@ mod suite {
             AppleOffscreenRenderer, GpuRuntime,
         };
         use waterui_apple::native_test_support::{block_on_main, install_gpu, window_environment};
-        use waterui_backend_core::offscreen::OffscreenSession;
+        use waterui_backend_core::offscreen::{OffscreenMount, OffscreenSession};
         use waterui_preview_protocol::run::{Alpha, write_png};
 
         /// The toggle labelled `Wi-Fi` in `update` (a checkbox under `AppKit`'s

@@ -36,7 +36,7 @@ use cocoa_ui::objc2_ui_kit::UIWindow as Window;
 use objc2_quartz_core::CALayer;
 use objc2_quartz_core::CAMediaTiming as _;
 use waterui_backend_core::input::InputEvent;
-use waterui_backend_core::offscreen::{OffscreenSession, PumpOutcome};
+use waterui_backend_core::offscreen::{OffscreenMount, OffscreenSession, PumpOutcome};
 use waterui_backend_core::{Environment, View};
 use waterui_capture::ContentLedger;
 use waterui_capture::view_renderer::RenderError;
@@ -137,7 +137,9 @@ impl<H: SessionHost> AppleOffscreenSession<H> {
     }
 }
 
-impl AppleOffscreenRenderer {
+impl OffscreenMount for AppleOffscreenRenderer {
+    type Session = AppleOffscreenSession;
+
     /// Mounts `view` under `env` in an offscreen window `size` points large
     /// and returns the session driving it. `hdr` makes captures high dynamic
     /// range.
@@ -148,7 +150,7 @@ impl AppleOffscreenRenderer {
     /// # Panics
     /// If the capture host attaches the leaf without a window, which the host
     /// never does.
-    pub fn mount<V: View>(
+    fn mount<V: View>(
         &self,
         view: V,
         env: &Environment,

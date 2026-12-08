@@ -13,9 +13,33 @@ use std::time::{Duration, Instant};
 
 use accesskit::{ActionRequest, NodeId, TreeUpdate};
 use waterui_capture::RenderResult;
+use waterui_capture::view_renderer::RenderError;
+use waterui_core::layout::Size;
+use waterui_core::{Environment, View};
 use waterui_controls::input::ContentType;
 
 use crate::input::InputEvent;
+
+/// An offscreen renderer that mounts a live view tree as an
+/// [`OffscreenSession`] — what a preview host or test drives beyond one
+/// still frame.
+pub trait OffscreenMount {
+    /// The session a mount returns.
+    type Session: OffscreenSession;
+
+    /// Mounts `view` under `env` in an offscreen surface `size` points
+    /// large; `hdr` makes the session's captures high dynamic range.
+    ///
+    /// # Errors
+    /// [`RenderError`] when the surface cannot be created.
+    fn mount<V: View>(
+        &self,
+        view: V,
+        env: &Environment,
+        size: Size,
+        hdr: bool,
+    ) -> Result<Self::Session, RenderError>;
+}
 
 /// A mounted offscreen view tree driven one frame at a time.
 pub trait OffscreenSession {
