@@ -519,24 +519,35 @@ async fn sign(
         .join("DerivedData/Signing")
         .join(format!("{name}.entitlements"));
     if app.platform == TargetPlatform::MacOS {
-        write_entitlements(&entitlements_path, entitlements).await?;
-        let signing = match app.options.audience() {
-            PackageAudience::Development => MacOsSigning::Development {
-                requires_stable_identity: true,
-                entitlements: Some(entitlements_path),
-            },
+        match app.options.audience() {
+            PackageAudience::Development => {
+                if app.options.device_signing() == DeviceSigning::Unsigned {
+                    return Ok(());
+                }
+                return crate::apple::app_bundle::sign_macos_development_bundle(
+                    app.project,
+                    app.options,
+                    layout,
+                    provider_id,
+                    &entitlements,
+                    &app.backend_root.join("DerivedData/Provisioning"),
+                    app.deployment_target,
+                )
+                .await;
+            }
             PackageAudience::Distribution => {
-                MacOsSigning::Distribution(DistributionSigning::from_manifest(
+                write_entitlements(&entitlements_path, entitlements).await?;
+                let signing = MacOsSigning::Distribution(DistributionSigning::from_manifest(
                     app.project.manifest().signing().macos(),
                     Some(entitlements_path),
-                )?)
+                )?);
+                let id = crate::project_model::project_types::AppleBundleIdentifier::try_from(
+                    provider_id.to_owned(),
+                )
+                .map_err(eyre::Report::msg)?;
+                return sign_macos_app(host, layout.app_path(), &id, &signing).await;
             }
-        };
-        let id = crate::project_model::project_types::AppleBundleIdentifier::try_from(
-            provider_id.to_owned(),
-        )
-        .map_err(eyre::Report::msg)?;
-        return sign_macos_app(host, layout.app_path(), &id, &signing).await;
+        }
     }
     if app.platform.is_simulator() {
         write_entitlements(&entitlements_path, entitlements).await?;

@@ -220,12 +220,15 @@ pub async fn package_binary_as_app(
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum MacOsSigning {
-    /// A development signature: ad hoc, or the first installed development
-    /// identity when the app needs a stable one.
+    /// A development signature: ad hoc, or a development identity (matching
+    /// `team_id` when configured) when the app needs a stable one.
     Development {
         /// Whether the app declares protected resources and therefore needs a
         /// stable identity so macOS can persist privacy grants across rebuilds.
         requires_stable_identity: bool,
+        /// The Apple Developer team to match a development identity against,
+        /// when configured in `Water.toml`.
+        team_id: Option<String>,
         /// The entitlements applied to the outermost bundle, when the project
         /// or its widget extensions declare any.
         entitlements: Option<PathBuf>,
@@ -355,35 +358,47 @@ pub async fn sign_macos_app(
     match signing {
         MacOsSigning::Development {
             requires_stable_identity,
+            team_id,
             entitlements,
         } => {
-            let identities = host
-                .run("security", ["find-identity", "-v", "-p", "codesigning"])
-                .await?;
             let identity = if *requires_stable_identity {
-                first_codesigning_identity(&identities).map_or_else(
-                    || {
-                        tracing::warn!(
-                            "no code-signing identity installed; signing ad hoc — \
-                             privacy grants will be requested again after every rebuild"
-                        );
-                        "-"
-                    },
-                    |identity| identity,
-                )
+                if let Some(team_id) = team_id.as_deref() {
+                    crate::apple::toolchain::development_identity_for_team(host, team_id)
+                        .await?
+                        .ok_or_else(|| {
+                            eyre::eyre!(
+                                "no usable Apple Development signing identity for team `{team_id}` \
+                                 is installed in the keychain"
+                            )
+                        })?
+                } else {
+                    let identities = host
+                        .run("security", ["find-identity", "-v", "-p", "codesigning"])
+                        .await?;
+                    crate::apple::toolchain::development_identities(&identities)
+                        .into_iter()
+                        .map(|(hash, _)| hash)
+                        .next()
+                        .or_else(|| first_codesigning_identity(&identities).map(str::to_owned))
+                        .unwrap_or_else(|| {
+                            tracing::warn!(
+                                "no code-signing identity installed; signing ad hoc — \
+                                 privacy grants will be requested again after every rebuild"
+                            );
+                            "-".to_owned()
+                        })
+                }
             } else {
-                "-"
+                "-".to_owned()
             };
-            let plan = codesign_plan(
+            sign_macos_bundle_with_identity(
                 host,
                 app_path,
-                identity,
+                &identity,
                 bundle_id.as_str(),
-                Seal::Development,
                 entitlements.as_deref(),
             )
-            .await?;
-            run_sign_plan(host, plan).await
+            .await
         }
         MacOsSigning::Distribution(distribution) => {
             let identity = developer_id_identity(host, &distribution.team_id).await?;
@@ -906,6 +921,28 @@ fn is_mach_o(path: &Path) -> eyre::Result<bool> {
             | [0xca, 0xfe, 0xba, 0xbe | 0xbf]
             | [0xbe | 0xbf, 0xba, 0xfe, 0xca]
     ))
+}
+
+/// Signs a macOS bundle inside out with an already-resolved development
+/// identity and optional outer entitlements plist.
+#[cfg(target_os = "macos")]
+pub(crate) async fn sign_macos_bundle_with_identity(
+    host: &Host,
+    app_path: &Path,
+    identity: &str,
+    bundle_id: &str,
+    entitlements: Option<&Path>,
+) -> eyre::Result<()> {
+    let plan = codesign_plan(
+        host,
+        app_path,
+        identity,
+        bundle_id,
+        Seal::Development,
+        entitlements,
+    )
+    .await?;
+    run_sign_plan(host, plan).await
 }
 
 #[cfg(target_os = "macos")]
