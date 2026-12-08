@@ -314,7 +314,8 @@ impl AppleDeclarations {
 
     /// Adds the host app's entitlements for a packet tunnel provider:
     /// `entitlements` from `network_extension::host_entitlements`, merged
-    /// with what the graph and the project already declare.
+    /// with what the graph and the project already declare, and names the
+    /// shared `app_group` in the app's `Info.plist`.
     ///
     /// # Errors
     ///
@@ -323,7 +324,15 @@ impl AppleDeclarations {
     pub fn add_packet_tunnel_provider(
         &mut self,
         entitlements: plist::Dictionary,
+        app_group: &str,
     ) -> eyre::Result<()> {
+        merge_declared(
+            &mut self.info_plist,
+            "Info.plist key",
+            "waterkit-vpn",
+            crate::apple::network_extension::APP_GROUP_INFO_PLIST_KEY.to_owned(),
+            plist::Value::String(app_group.to_owned()),
+        )?;
         for (key, value) in entitlements {
             merge_declared(
                 &mut self.entitlements,
@@ -810,6 +819,29 @@ mod tests {
         assert_eq!(
             info_plist.get("WaterUIWidgetAppGroup"),
             Some(&plist::Value::String("group.dev.waterui.steps".to_owned()))
+        );
+    }
+
+    #[test]
+    fn add_packet_tunnel_provider_names_the_app_group_in_info_plist() {
+        let mut declarations = AppleDeclarations::default();
+        declarations
+            .add_packet_tunnel_provider(
+                crate::apple::network_extension::host_entitlements(
+                    crate::apple::network_extension::ProviderBundle::AppExtension,
+                    "group.dev.waterui.tunnel",
+                ),
+                "group.dev.waterui.tunnel",
+            )
+            .expect("packet tunnel provider adds cleanly");
+
+        let mut info_plist = plist::Dictionary::new();
+        declarations
+            .merge_into_info_plist(&mut info_plist)
+            .expect("info plist merges");
+        assert_eq!(
+            info_plist.get(crate::apple::network_extension::APP_GROUP_INFO_PLIST_KEY),
+            Some(&plist::Value::String("group.dev.waterui.tunnel".to_owned()))
         );
     }
 }
