@@ -31,6 +31,8 @@ static mach_port_t gSimnsCtl;
 static pid_t gSimnsPid;
 static pid_t gMtlCompilerPid;
 static pid_t gAppPid;
+static dispatch_source_t gHelloSource;
+static dispatch_source_t gSimnsExitSource;
 static dispatch_source_t gMtlCheckinSource;
 static dispatch_source_t gAppExitSource;
 static dispatch_source_t gParentExitSource;
@@ -334,91 +336,8 @@ int main(int argc, char **argv) {
             return 1;
         }
 
-        union {
-            waterui_simns_port_msg_t m;
-            char buf[512];
-        } hello = {0};
-        kern_return_t kr = mach_msg(
-            &hello.m.h,
-            MACH_RCV_MSG | MACH_RCV_TIMEOUT,
-            0,
-            sizeof(hello),
-            hello_port,
-            10000,
-            0
-        );
-        mach_port_deallocate(me, hello_port);
-        mach_port_mod_refs(me, hello_port, MACH_PORT_RIGHT_RECEIVE, -1);
-        if (kr != KERN_SUCCESS || hello.m.h.msgh_id != WATERUI_SIMNS_MSG_HELLO) {
-            fprintf(stderr, "waterui-simhost: simns handshake failed (kr=%#x)\n", kr);
-            cleanup_children();
-            return 1;
-        }
-        gSimnsCtl = hello.m.port.name;
-
-        if (register_service(gSimnsCtl, "com.apple.IOSurface.Remote", ios_port, WATERUI_SIMNS_F_HOST_SIDE) != 0 ||
-            register_service(gSimnsCtl, "com.apple.metal.simulator", mtl_port, WATERUI_SIMNS_F_HOST_SIDE) != 0) {
-            cleanup_children();
-            return 1;
-        }
-
-        mach_msg_header_t ready = {
-            .msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0),
-            .msgh_size = sizeof(ready),
-            .msgh_remote_port = gSimnsCtl,
-            .msgh_id = WATERUI_SIMNS_MSG_READY,
-        };
-        mach_msg(&ready, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof(ready), 0, 0, 5000, 0);
-
-        // Transfer app_bootstrap's receive right to simns immediately so both the
-        // preview binary and MTLCompilerService can complete bootstrap lookups.
-        if (adopt_ns(gSimnsCtl, app_bootstrap) != 0) {
-            cleanup_children();
-            return 1;
-        }
-        mach_port_deallocate(me, app_bootstrap);
-
-        // Register the pre-spawned MTLCompilerService listener as soon as it checks in.
-        if (mtl_checkin_port) {
-            mach_port_t watched_port = mtl_checkin_port;
-            gMtlCheckinSource = dispatch_source_create(
-                DISPATCH_SOURCE_TYPE_MACH_RECV,
-                watched_port,
-                0,
-                dispatch_get_main_queue()
-            );
-            dispatch_source_set_event_handler(gMtlCheckinSource, ^{
-                union {
-                    waterui_simns_port_msg_t m;
-                    char buf[512];
-                } mtl_rep = {0};
-                kern_return_t mkr = mach_msg(
-                    &mtl_rep.m.h,
-                    MACH_RCV_MSG | MACH_RCV_TIMEOUT,
-                    0,
-                    sizeof(mtl_rep),
-                    watched_port,
-                    0,
-                    0
-                );
-                if (mkr == KERN_SUCCESS &&
-                    mtl_rep.m.h.msgh_id == WATERUI_XPC_CHECKIN_MSG_ID &&
-                    mtl_rep.m.port.name) {
-                    register_service(
-                        gSimnsCtl,
-                        "com.apple.MTLCompilerService",
-                        mtl_rep.m.port.name,
-                        0
-                    );
-                }
-                dispatch_source_cancel(gMtlCheckinSource);
-                mach_port_deallocate(me, watched_port);
-                mach_port_mod_refs(me, watched_port, MACH_PORT_RIGHT_RECEIVE, -1);
-            });
-            dispatch_resume(gMtlCheckinSource);
-        }
-
-        // Ignore SIGTERM/SIGINT synchronously and handle via GCD so children are reaped cleanly.
+        // Ignore SIGTERM/SIGINT synchronously and handle via GCD so children are
+        // reaped cleanly even while waiting for a cold simns startup.
         signal(SIGTERM, SIG_IGN);
         signal(SIGINT, SIG_IGN);
 
@@ -472,6 +391,149 @@ int main(int argc, char **argv) {
             _exit(1);
         });
         dispatch_resume(gAppExitSource);
+
+        // Bound the simns handshake by the child's own liveness rather than a
+        // fixed timeout: a cold dyld_sim boot can exceed 10 seconds, while a
+        // crashed simns child must fail immediately.
+        pid_t watched_simns = gSimnsPid;
+        gSimnsExitSource = dispatch_source_create(
+            DISPATCH_SOURCE_TYPE_PROC,
+            (uintptr_t)watched_simns,
+            DISPATCH_PROC_EXIT,
+            dispatch_get_main_queue()
+        );
+        dispatch_source_set_event_handler(gSimnsExitSource, ^{
+            int status = 0;
+            waitpid(watched_simns, &status, 0);
+            gSimnsPid = 0;
+            const char *phase = (gSimnsCtl == MACH_PORT_NULL) ? "before handshake" : "unexpectedly";
+            if (WIFEXITED(status)) {
+                fprintf(
+                    stderr,
+                    "waterui-simhost: simns exited %s (status=%d)\n",
+                    phase,
+                    WEXITSTATUS(status)
+                );
+            } else if (WIFSIGNALED(status)) {
+                fprintf(
+                    stderr,
+                    "waterui-simhost: simns terminated %s (signal=%d)\n",
+                    phase,
+                    WTERMSIG(status)
+                );
+            } else {
+                fprintf(stderr, "waterui-simhost: simns exited %s\n", phase);
+            }
+            cleanup_children();
+            _exit(1);
+        });
+        dispatch_resume(gSimnsExitSource);
+
+        mach_port_t watched_hello = hello_port;
+        gHelloSource = dispatch_source_create(
+            DISPATCH_SOURCE_TYPE_MACH_RECV,
+            watched_hello,
+            0,
+            dispatch_get_main_queue()
+        );
+        dispatch_source_set_cancel_handler(gHelloSource, ^{
+            mach_port_deallocate(me, watched_hello);
+            mach_port_mod_refs(me, watched_hello, MACH_PORT_RIGHT_RECEIVE, -1);
+        });
+        dispatch_source_set_event_handler(gHelloSource, ^{
+            union {
+                waterui_simns_port_msg_t m;
+                char buf[512];
+            } hello = {0};
+            kern_return_t kr = mach_msg(
+                &hello.m.h,
+                MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+                0,
+                sizeof(hello),
+                watched_hello,
+                0,
+                0
+            );
+            dispatch_source_cancel(gHelloSource);
+            if (kr != KERN_SUCCESS ||
+                hello.m.h.msgh_id != WATERUI_SIMNS_MSG_HELLO ||
+                hello.m.port.name == MACH_PORT_NULL) {
+                fprintf(stderr, "waterui-simhost: simns handshake failed (kr=%#x)\n", kr);
+                cleanup_children();
+                _exit(1);
+            }
+            gSimnsCtl = hello.m.port.name;
+
+            if (register_service(gSimnsCtl, "com.apple.IOSurface.Remote", ios_port, WATERUI_SIMNS_F_HOST_SIDE) != 0 ||
+                register_service(gSimnsCtl, "com.apple.metal.simulator", mtl_port, WATERUI_SIMNS_F_HOST_SIDE) != 0) {
+                cleanup_children();
+                _exit(1);
+            }
+
+            mach_msg_header_t ready = {
+                .msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0),
+                .msgh_size = sizeof(ready),
+                .msgh_remote_port = gSimnsCtl,
+                .msgh_id = WATERUI_SIMNS_MSG_READY,
+            };
+            kern_return_t rkr = mach_msg(&ready, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof(ready), 0, 0, 5000, 0);
+            if (rkr != KERN_SUCCESS) {
+                fprintf(stderr, "waterui-simhost: simns ready signal failed (kr=%#x)\n", rkr);
+                cleanup_children();
+                _exit(1);
+            }
+
+            // Transfer app_bootstrap's receive right to simns immediately so both the
+            // preview binary and MTLCompilerService can complete bootstrap lookups.
+            if (adopt_ns(gSimnsCtl, app_bootstrap) != 0) {
+                cleanup_children();
+                _exit(1);
+            }
+            mach_port_deallocate(me, app_bootstrap);
+
+            // Register the pre-spawned MTLCompilerService listener as soon as it checks in.
+            if (mtl_checkin_port) {
+                mach_port_t watched_port = mtl_checkin_port;
+                gMtlCheckinSource = dispatch_source_create(
+                    DISPATCH_SOURCE_TYPE_MACH_RECV,
+                    watched_port,
+                    0,
+                    dispatch_get_main_queue()
+                );
+                dispatch_source_set_cancel_handler(gMtlCheckinSource, ^{
+                    mach_port_deallocate(me, watched_port);
+                    mach_port_mod_refs(me, watched_port, MACH_PORT_RIGHT_RECEIVE, -1);
+                });
+                dispatch_source_set_event_handler(gMtlCheckinSource, ^{
+                    union {
+                        waterui_simns_port_msg_t m;
+                        char buf[512];
+                    } mtl_rep = {0};
+                    kern_return_t mkr = mach_msg(
+                        &mtl_rep.m.h,
+                        MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+                        0,
+                        sizeof(mtl_rep),
+                        watched_port,
+                        0,
+                        0
+                    );
+                    if (mkr == KERN_SUCCESS &&
+                        mtl_rep.m.h.msgh_id == WATERUI_XPC_CHECKIN_MSG_ID &&
+                        mtl_rep.m.port.name) {
+                        register_service(
+                            gSimnsCtl,
+                            "com.apple.MTLCompilerService",
+                            mtl_rep.m.port.name,
+                            0
+                        );
+                    }
+                    dispatch_source_cancel(gMtlCheckinSource);
+                });
+                dispatch_resume(gMtlCheckinSource);
+            }
+        });
+        dispatch_resume(gHelloSource);
 
         dispatch_main();
     }
