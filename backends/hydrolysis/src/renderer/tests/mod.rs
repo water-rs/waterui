@@ -5456,3 +5456,58 @@ fn snackbar_position_anchors_bottom_and_top_in_viewport() {
         "TopCenter snackbar must anchor near the top of the 600px viewport, got {top:?}"
     );
 }
+
+#[test]
+#[cfg(hydrolysis_recorded_leaf)]
+fn scene_frames_deadline_feeds_next_wake_deadline_and_marks_owner_when_due() {
+    use waterui_graphics::backend::NextFrame;
+
+    let mut renderer = test_renderer();
+    let t0 = Instant::now();
+    let deadline = t0 + Duration::from_millis(500);
+    let later_deadline = t0 + Duration::from_millis(650);
+    let owner = Rc::clone(renderer.root_cell());
+
+    // Clear initial root marks so we can observe the deadline marking PAINT.
+    owner.clear_marks();
+    renderer.set_frame_instant(t0);
+    renderer
+        .core
+        .scene_frames
+        .file(&owner, NextFrame::At(deadline));
+
+    assert_eq!(renderer.next_wake_deadline(), Some(deadline));
+    assert!(
+        !renderer.scene_frames_requested(crate::animation::PerpetualAnimation::Counts),
+        "a future scene deadline must not request continuous frames"
+    );
+    assert!(
+        !renderer.has_finite_semantic_work(),
+        "a scheduled scene deadline must not block settle"
+    );
+
+    // Before the deadline: no animation tick, owner stays clean, deadline stays armed.
+    renderer.set_frame_instant(t0 + Duration::from_millis(200));
+    assert!(!renderer.advance_animations());
+    assert!(!owner.own().contains(Dirty::PAINT));
+    assert_eq!(renderer.next_wake_deadline(), Some(deadline));
+
+    // Re-filing for the same owner replaces the previous deadline; Idle clears it.
+    renderer
+        .core
+        .scene_frames
+        .file(&owner, NextFrame::At(later_deadline));
+    assert_eq!(renderer.next_wake_deadline(), Some(later_deadline));
+    renderer.core.scene_frames.file(&owner, NextFrame::Idle);
+    assert_eq!(renderer.next_wake_deadline(), None);
+
+    // Re-arming and advancing to the deadline marks the owner PAINT and drains it.
+    renderer
+        .core
+        .scene_frames
+        .file(&owner, NextFrame::At(deadline));
+    renderer.set_frame_instant(deadline);
+    assert!(renderer.advance_animations());
+    assert!(owner.own().contains(Dirty::PAINT));
+    assert_eq!(renderer.next_wake_deadline(), None);
+}

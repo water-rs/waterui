@@ -2075,3 +2075,75 @@ fn app_phase_updates_environment_signal_and_runs_background_hook_in_headless_run
     assert_eq!(phase_signal.snapshot(), AppPhase::Background);
     assert_eq!(saves.get(), 1);
 }
+
+#[test]
+#[cfg(hydrolysis_canvas)]
+fn canvas_every_sleeps_until_deadline_then_wakes_and_steps() {
+    use std::cell::Cell;
+
+    use nami::SignalExt as _;
+    use waterui_core::layout::{Rect as LayoutRect, Size as LayoutSize};
+    use waterui_graphics::canvas::Canvas;
+    use waterui_graphics::color::WorkingColor;
+    use waterui_layout::Affine2;
+
+    let env = test_environment();
+    let interval = Duration::from_millis(500);
+    let observed_step = Rc::new(Cell::new(Duration::ZERO));
+    let step_capture = Rc::clone(&observed_step);
+    let window = Window::new("canvas-every", move || {
+        let step_capture = Rc::clone(&step_capture);
+        Canvas::new(move |cx| {
+            let tick = cx.every(interval);
+            let step_watch = Rc::clone(&step_capture);
+            cx.keep(tick.watch(move |change| step_watch.set(*change.value())));
+            cx.transform(
+                tick.map(|t| Affine2::translate(t.as_secs_f32() * 100.0, 0.0)),
+                |cx| {
+                    cx.fill(
+                        LayoutRect::from_size(LayoutSize::new(10.0, 10.0)),
+                        WorkingColor::WHITE,
+                    );
+                },
+            );
+        })
+    });
+    let mut runtime = runtime_window_with_platform(
+        window,
+        HeadlessPlatformWindow::on_painter(&OffscreenPainter::for_tests(), 64, 64),
+        &env,
+    );
+    let t0 = Instant::now();
+    runtime.renderer.set_frame_instant(t0);
+    assert!(render_window(&mut runtime, &env, &mut || false).presented());
+
+    let expected_first = t0 + interval;
+    assert_eq!(runtime.renderer.next_wake_deadline(), Some(expected_first));
+    assert!(
+        !runtime.mode.is_pending(),
+        "a canvas waiting on NextFrame::At must go idle between steps"
+    );
+    let _ = runtime.platform.take_redraw_request();
+
+    // Before the deadline: no redraw requested, same deadline stays armed.
+    let early = t0 + Duration::from_millis(200);
+    assert_eq!(
+        advance_runtime(&mut runtime, &env, early),
+        Some(expected_first)
+    );
+    assert!(!runtime.mode.is_pending());
+    assert!(!runtime.platform.take_redraw_request());
+    assert_eq!(observed_step.get(), Duration::ZERO);
+
+    // At the deadline: advance_runtime wakes the window and marks the canvas dirty.
+    assert_eq!(advance_runtime(&mut runtime, &env, expected_first), None);
+    assert!(runtime.mode.is_pending());
+    assert!(runtime.platform.take_redraw_request());
+    assert!(render_window(&mut runtime, &env, &mut || false).presented());
+    assert_eq!(observed_step.get(), interval);
+    assert_eq!(
+        runtime.renderer.next_wake_deadline(),
+        Some(t0 + interval * 2)
+    );
+    assert!(!runtime.mode.is_pending());
+}

@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use cocoa_ui::core_animation::without_animation;
 use cocoa_ui::display_link::FrameClock;
-use cocoa_ui::main_queue::{enqueue, enqueue_local};
+use cocoa_ui::main_queue::{enqueue, enqueue_after_local, enqueue_local};
 use cocoa_ui::mesh::MeshPass;
 use cocoa_ui::objc2::rc::Retained;
 use cocoa_ui::{MainThreadMarker, PlatformView};
@@ -94,6 +94,13 @@ pub struct Host {
     /// Shows finished mesh paints, from the GPU's completion thread.
     wake: Wake,
     clock: FrameClock,
+    /// Generation counter for the one pending deadline wake, incremented to
+    /// cancel earlier timers whenever a deadline changes, a continuous frame
+    /// takes over, or the host unmounts.
+    deadline_generation: Cell<u64>,
+    /// The deadline currently armed on the main queue, if any, so unrelated
+    /// repaints do not enqueue redundant timers for the same instant.
+    scheduled_deadline: Cell<Option<Instant>>,
     /// One `(CACurrentMediaTime, Instant)` correspondence, sampled back to
     /// back when the host was built: the axis a virtual timeline's media
     /// time maps onto.
@@ -291,7 +298,25 @@ impl Host {
             }
             animating
         };
-        self.drive(next.wants_frame() || animating || self.sample.get());
+        let continuous = next.wants_frame() || animating || self.sample.get();
+        if continuous {
+            self.cancel_deadline();
+            self.drive(true);
+        } else if let Some(deadline) = next.deadline() {
+            if cocoa_ui::display_link::timeline_media_time(&self.view).is_some() {
+                // Under a `VirtualTimeline`, frames advance only when the
+                // timeline ticks; keep the clock subscribed without arming a
+                // wall-clock timer that would drift from virtual time.
+                self.cancel_deadline();
+                self.drive(true);
+            } else {
+                self.drive(false);
+                self.schedule_deadline(deadline, now);
+            }
+        } else {
+            self.cancel_deadline();
+            self.drive(false);
+        }
     }
 
     /// The instant this frame represents: the virtual timeline's current
@@ -378,6 +403,35 @@ impl Host {
         } else if self.clock.is_running() {
             self.clock.stop();
         }
+    }
+
+    /// Invalidates any pending one-shot deadline wake on the main queue.
+    fn cancel_deadline(&self) {
+        if self.scheduled_deadline.replace(None).is_some() {
+            self.deadline_generation
+                .set(self.deadline_generation.get().wrapping_add(1));
+        }
+    }
+
+    /// Arms a single generation-checked wake on the main queue at `deadline`,
+    /// replacing any earlier armed deadline.
+    fn schedule_deadline(&self, deadline: Instant, now: Instant) {
+        if self.scheduled_deadline.get() == Some(deadline) {
+            return;
+        }
+        let generation = self.deadline_generation.get().wrapping_add(1);
+        self.deadline_generation.set(generation);
+        self.scheduled_deadline.set(Some(deadline));
+        let delay = deadline.saturating_duration_since(now);
+        let weak = self.me.clone();
+        enqueue_after_local(self.mtm, delay, move |_| {
+            if let Some(host) = weak.upgrade()
+                && host.deadline_generation.get() == generation
+            {
+                host.scheduled_deadline.set(None);
+                host.request();
+            }
+        });
     }
 }
 
@@ -479,6 +533,8 @@ pub fn mount(view: CanvasView, ctx: &crate::contract::RenderContext<'_>) -> Nati
                     host.frame();
                 }
             }),
+            deadline_generation: Cell::new(0),
+            scheduled_deadline: Cell::new(None),
         }
     });
     scene
@@ -680,6 +736,7 @@ struct Unmount {
 
 impl Drop for Unmount {
     fn drop(&mut self) {
+        self.host.cancel_deadline();
         self.host.clock.stop();
         self.host.scene.borrow().set_invalidator(None);
         if let Some(input) = &self.input {

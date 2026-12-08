@@ -33,8 +33,49 @@ use crate::canvas::resource::{GlyphRun, ImageSource};
 #[cfg(feature = "text")]
 use crate::canvas::text::TextPlacement;
 use crate::color::{Color, WorkingColor};
-use crate::draw::{Recorder, Region, ShapeData, kurbo};
+use crate::draw::{Instant, Recorder, Region, ShapeData, kurbo};
 use crate::host::{NextFrame, RedrawHandle};
+
+/// A discrete periodic clock created by [`Cx::every`].
+struct PeriodicClock {
+    interval: Duration,
+    /// First frame instant presented after the clock was created.
+    anchor: Option<Instant>,
+    cell: SignalCell<Duration>,
+}
+
+/// A one-shot delay clock created by [`Cx::after`].
+struct OneshotClock {
+    delay: Duration,
+    /// First frame instant presented after the clock was created.
+    anchor: Option<Instant>,
+    cell: SignalCell<bool>,
+}
+
+fn duration_from_nanos_u128(nanos: u128) -> Duration {
+    const NANOS_PER_SEC: u128 = 1_000_000_000;
+    let secs = u64::try_from(nanos / NANOS_PER_SEC).unwrap_or(u64::MAX);
+    let subsec_nanos =
+        u32::try_from(nanos % NANOS_PER_SEC).expect("subsecond nanoseconds fit in u32");
+    Duration::new(secs, subsec_nanos)
+}
+
+/// The stepped elapsed value (`steps * interval`) of a periodic clock at `now`.
+fn periodic_step(anchor: Instant, now: Instant, interval: Duration) -> Duration {
+    let interval_nanos = interval.as_nanos();
+    let elapsed_nanos = now.saturating_duration_since(anchor).as_nanos();
+    let steps = elapsed_nanos / interval_nanos;
+    duration_from_nanos_u128(steps.saturating_mul(interval_nanos))
+}
+
+/// The next instant after `now` at which a periodic clock advances.
+fn next_periodic_due(anchor: Instant, now: Instant, interval: Duration) -> Option<Instant> {
+    let interval_nanos = interval.as_nanos();
+    let elapsed_nanos = now.saturating_duration_since(anchor).as_nanos();
+    let next_steps = (elapsed_nanos / interval_nanos).saturating_add(1);
+    let next_offset = duration_from_nanos_u128(next_steps.saturating_mul(interval_nanos));
+    anchor.checked_add(next_offset)
+}
 
 /// What every context of one mounted canvas shares.
 pub struct Shared {
@@ -46,6 +87,10 @@ pub struct Shared {
     /// The clocks [`Cx::time_until`] handed out, each with the time it holds
     /// at.
     bounded_clocks: RefCell<Vec<(Duration, SignalCell<Duration>)>>,
+    /// The discrete-cadence clocks [`Cx::every`] handed out.
+    periodic_clocks: RefCell<Vec<PeriodicClock>>,
+    /// The pending one-shot timers [`Cx::after`] handed out.
+    oneshot_clocks: RefCell<Vec<OneshotClock>>,
     /// The installed regions whose structure changed, to record again at
     /// the host's next update, in the order they changed.
     stale: RefCell<Vec<Stale>>,
@@ -75,6 +120,8 @@ impl Shared {
             scale_factor: SignalCell::new(1.0),
             clock: SignalCell::new(Duration::ZERO),
             bounded_clocks: RefCell::new(Vec::new()),
+            periodic_clocks: RefCell::new(Vec::new()),
+            oneshot_clocks: RefCell::new(Vec::new()),
             stale: RefCell::new(Vec::new()),
             accessibility_count: Cell::new(0),
             accessibility_revision: SignalCell::new(0),
@@ -127,29 +174,103 @@ impl Shared {
         clock
     }
 
-    /// Advances every observed clock to `elapsed` since the canvas mounted,
-    /// a bounded one no further than its end. A bounded clock no recording
-    /// holds any more is forgotten.
-    pub(crate) fn advance_clocks(&self, elapsed: Duration) {
+    /// A new discrete periodic clock stepping by `interval`.
+    fn periodic_clock(&self, interval: Duration) -> SignalCell<Duration> {
+        let cell = SignalCell::new(Duration::ZERO);
+        self.periodic_clocks.borrow_mut().push(PeriodicClock {
+            interval,
+            anchor: None,
+            cell: cell.clone(),
+        });
+        cell
+    }
+
+    /// A new one-shot clock flipping to `true` after `delay`.
+    fn oneshot_clock(&self, delay: Duration) -> SignalCell<bool> {
+        let cell = SignalCell::new(false);
+        self.oneshot_clocks.borrow_mut().push(OneshotClock {
+            delay,
+            anchor: None,
+            cell: cell.clone(),
+        });
+        cell
+    }
+
+    /// Advances every observed clock to `now` (with `mounted` as the canvas's
+    /// mount instant): the unbounded clock and bounded clocks to `now - mounted`,
+    /// periodic clocks to the latest completed step since their anchor, and
+    /// one-shot clocks whose delay has elapsed to `true`. Clocks no recording
+    /// holds any more (and fired one-shots) are forgotten.
+    pub(crate) fn advance_clocks(&self, now: Instant, mounted: Instant) {
+        let elapsed = now.saturating_duration_since(mounted);
         if self.clock.observed() && self.clock.snapshot() != elapsed {
             self.clock.set(&Context::from(elapsed));
         }
-        self.bounded_clocks
-            .borrow_mut()
-            .retain(|(_, clock)| clock.shared());
-        for (end, clock) in &*self.bounded_clocks.borrow() {
-            let now = elapsed.min(*end);
-            if clock.observed() && clock.snapshot() != now {
-                clock.set(&Context::from(now));
+
+        // Collect updates before releasing each borrow so watchers that
+        // re-record a scope and register new clocks never trip a `RefCell`
+        // borrow conflict.
+        let bounded_updates: Vec<(SignalCell<Duration>, Duration)> = {
+            let mut bounded = self.bounded_clocks.borrow_mut();
+            bounded.retain(|(_, clock)| clock.is_alive());
+            bounded
+                .iter()
+                .filter_map(|(end, clock)| {
+                    let clamped = elapsed.min(*end);
+                    (clock.observed() && clock.snapshot() != clamped)
+                        .then(|| (clock.clone(), clamped))
+                })
+                .collect()
+        };
+        for (clock, value) in bounded_updates {
+            clock.set(&Context::from(value));
+        }
+
+        let periodic_updates: Vec<(SignalCell<Duration>, Duration)> = {
+            let mut periodic = self.periodic_clocks.borrow_mut();
+            periodic.retain(|clock| clock.cell.is_alive());
+            periodic
+                .iter_mut()
+                .filter_map(|clock| {
+                    let anchor = *clock.anchor.get_or_insert(now);
+                    let stepped = periodic_step(anchor, now, clock.interval);
+                    (clock.cell.observed() && clock.cell.snapshot() != stepped)
+                        .then(|| (clock.cell.clone(), stepped))
+                })
+                .collect()
+        };
+        for (clock, value) in periodic_updates {
+            clock.set(&Context::from(value));
+        }
+
+        let oneshot_updates: Vec<SignalCell<bool>> = {
+            let mut oneshot = self.oneshot_clocks.borrow_mut();
+            let mut fired = Vec::new();
+            oneshot.retain_mut(|clock| {
+                if !clock.cell.is_alive() {
+                    return false;
+                }
+                let anchor = *clock.anchor.get_or_insert(now);
+                if now.saturating_duration_since(anchor) >= clock.delay {
+                    fired.push(clock.cell.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            fired
+        };
+        for clock in oneshot_updates {
+            if !clock.snapshot() {
+                clock.set(&Context::from(true));
             }
         }
     }
 
-    /// The frames the observed clocks still advance on: perpetual while
-    /// something observes the unbounded clock, finite while only bounded
-    /// ones short of their end are observed, idle otherwise.
-    pub(crate) fn frame_request(&self) -> NextFrame {
-        if self.clock.observed() {
+    /// The frames the observed clocks still advance on, merged across
+    /// unbounded, bounded, periodic, and one-shot clocks.
+    pub(crate) fn frame_request(&self, now: Instant) -> NextFrame {
+        let mut next = if self.clock.observed() {
             NextFrame::Perpetual
         } else if self
             .bounded_clocks
@@ -160,7 +281,35 @@ impl Shared {
             NextFrame::Finite
         } else {
             NextFrame::Idle
+        };
+
+        {
+            let mut periodic = self.periodic_clocks.borrow_mut();
+            periodic.retain(|clock| clock.cell.is_alive());
+            for clock in periodic.iter_mut() {
+                if clock.cell.observed() {
+                    let anchor = *clock.anchor.get_or_insert(now);
+                    if let Some(due) = next_periodic_due(anchor, now, clock.interval) {
+                        next = next.merge(NextFrame::At(due));
+                    }
+                }
+            }
         }
+
+        {
+            let mut oneshot = self.oneshot_clocks.borrow_mut();
+            oneshot.retain(|clock| clock.cell.is_alive());
+            for clock in oneshot.iter_mut() {
+                if clock.cell.observed() && !clock.cell.snapshot() {
+                    let anchor = *clock.anchor.get_or_insert(now);
+                    if let Some(due) = anchor.checked_add(clock.delay) {
+                        next = next.merge(NextFrame::At(due));
+                    }
+                }
+            }
+        }
+
+        next
     }
 
     /// Queues `stale` to record again in place at the host's next update.
@@ -456,6 +605,41 @@ impl Cx {
     #[must_use]
     pub fn time_until(&self, end: Duration) -> Computed<Duration> {
         Computed::new(self.shared.bounded_clock(end))
+    }
+
+    /// A discrete clock that steps on multiples of `interval` (`0`, `interval`,
+    /// `2 * interval`, …), anchored to the first frame presented after this
+    /// clock is created.
+    ///
+    /// Between steps the canvas asks the host for a single wake at the next
+    /// step instant ([`NextFrame::At`]) rather than presenting continuous
+    /// display-link frames. Creating one inside a [`scope`](Self::scope) starts
+    /// cleanly at `0` whenever that scope re-records, and dropping it when the
+    /// scope leaves stops all wakes.
+    ///
+    /// A zero `interval` is a contract violation; in release builds it falls
+    /// back to [`Self::time`].
+    #[must_use]
+    pub fn every(&self, interval: Duration) -> Computed<Duration> {
+        if interval.is_zero() {
+            contract_violation!(
+                "Cx::every: interval must be non-zero; falling back to the per-frame clock"
+            );
+            return self.time();
+        }
+        Computed::new(self.shared.periodic_clock(interval))
+    }
+
+    /// A one-shot signal that starts `false` and flips permanently to `true`
+    /// once `delay` has elapsed from the first frame presented after this
+    /// signal is created.
+    ///
+    /// While observed and still `false`, the canvas asks the host for a single
+    /// wake at the due instant ([`NextFrame::At`]); once `true` or unobserved,
+    /// it asks for no frames.
+    #[must_use]
+    pub fn after(&self, delay: Duration) -> Computed<bool> {
+        Computed::new(self.shared.oneshot_clock(delay))
     }
 
     /// A thread-safe handle that asks the host for another frame from any thread.

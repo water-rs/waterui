@@ -591,8 +591,7 @@ impl CanvasScene {
     fn follow(&mut self, frame: SceneFrame) {
         let time = frame.time();
         let mounted = *self.mounted.get_or_insert(time);
-        self.shared
-            .advance_clocks(time.saturating_duration_since(mounted));
+        self.shared.advance_clocks(time, mounted);
         let size = frame.size();
         if self.shared.size.snapshot() != size {
             self.shared.size.set(&Context::from(size));
@@ -670,7 +669,7 @@ impl CanvasScene {
         }
         session.publish_statuses();
         SceneUpdate::Retained {
-            next: self.shared.frame_request(),
+            next: self.shared.frame_request(frame.time()),
         }
     }
 
@@ -689,7 +688,7 @@ impl CanvasScene {
             session.record(part, recorder);
         });
         session.publish_statuses();
-        self.shared.frame_request()
+        self.shared.frame_request(frame.time())
     }
 
     pub(crate) fn set_invalidator(&self, invalidator: Option<RedrawHandle>) {

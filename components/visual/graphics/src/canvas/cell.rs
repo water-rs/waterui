@@ -44,6 +44,11 @@ impl<T: Clone + 'static> SignalCell<T> {
     pub(crate) fn shared(&self) -> bool {
         Rc::strong_count(&self.0) > 1
     }
+
+    /// Whether anything still holds a handle to or observes this cell.
+    pub(crate) fn is_alive(&self) -> bool {
+        self.shared() || self.observed()
+    }
 }
 
 impl<T: Clone + 'static> Signal for SignalCell<T> {

@@ -1303,3 +1303,384 @@ fn canvas_accessibility_interpolated_text_strips_bidi_isolates() {
     assert_eq!(children[0].value().map(Str::as_str), Some("$120"));
     assert_eq!(children[1].label().map(Str::as_str), Some("Feb"));
 }
+
+#[test]
+fn every_requests_next_deadline_steps_at_boundaries_and_catches_up() {
+    use core::time::Duration;
+
+    let interval = Duration::from_millis(500);
+    let mut scene = mount(Canvas::new(move |cx| {
+        let tick = cx.every(interval);
+        cx.transform(
+            tick.map(|t| Affine2::translate(t.as_secs_f32() * 1000.0, 0.0)),
+            |cx| cx.fill(Rect::from_size(Size::new(1.0, 1.0)), red()),
+        );
+    }));
+    let start = crate::draw::Instant::now();
+    let mut first_next = NextFrame::Idle;
+    let mut content = Content::record(&LayoutSize::new(), |recorder| {
+        first_next = scene.view.record(
+            &mut scene.session,
+            recorder,
+            &scene.resources,
+            SceneFrame::new(100.0, 50.0, 1.0, start),
+        );
+    });
+    assert_eq!(first_next, NextFrame::At(start + interval));
+    assert!(!first_next.wants_frame());
+    let _ = content.take_change();
+
+    // Before the deadline: no operand update, same deadline stays armed.
+    assert_eq!(
+        update_at(&mut scene, start + Duration::from_millis(200)),
+        SceneUpdate::Retained {
+            next: NextFrame::At(start + interval),
+        }
+    );
+    assert_eq!(
+        content.take_change(),
+        None,
+        "a frame before the periodic deadline must not advance the signal"
+    );
+
+    // At the deadline: steps to 500 ms and schedules start + 1000 ms.
+    assert_eq!(
+        update_at(&mut scene, start + interval),
+        SceneUpdate::Retained {
+            next: NextFrame::At(start + interval * 2),
+        }
+    );
+    let Some(ContentChange::Update(updates)) = content.take_change() else {
+        panic!("reaching the deadline updates the bound operand in place");
+    };
+    let Operand::Transform(moved) = updates[0].value else {
+        panic!("expected transform operand update");
+    };
+    assert!(
+        (moved.translation().x - 500.0).abs() < 1e-3,
+        "step 1 must read 500 ms, got {}",
+        moved.translation().x
+    );
+
+    // Late frame (skipping 1000 ms and 1500 ms): catches up to 1500 ms and
+    // schedules 2000 ms without looping or drifting.
+    assert_eq!(
+        update_at(&mut scene, start + Duration::from_millis(1750)),
+        SceneUpdate::Retained {
+            next: NextFrame::At(start + interval * 4),
+        }
+    );
+    let Some(ContentChange::Update(updates)) = content.take_change() else {
+        panic!("a late frame advances to the latest completed step");
+    };
+    let Operand::Transform(moved) = updates[0].value else {
+        panic!("expected transform operand update");
+    };
+    assert!(
+        (moved.translation().x - 1500.0).abs() < 1e-3,
+        "late frame at 1750 ms must catch up to 1500 ms, got {}",
+        moved.translation().x
+    );
+}
+
+#[test]
+fn every_inside_scope_anchors_to_first_frame_and_idles_when_removed() {
+    use core::time::Duration;
+
+    let focused = binding(false);
+    let seen = Rc::new(Cell::new(Duration::ZERO));
+    let mut scene = mount(Canvas::new({
+        let focused = focused.clone();
+        let seen = Rc::clone(&seen);
+        move |cx| {
+            let seen = Rc::clone(&seen);
+            cx.scope(focused, move |cx, active: &bool| {
+                if *active {
+                    let blink = cx.every(Duration::from_millis(500));
+                    let seen = Rc::clone(&seen);
+                    cx.keep(blink.watch(move |change| seen.set(*change.value())));
+                    cx.transform(
+                        blink.map(|t| Affine2::translate(t.as_secs_f32() * 1000.0, 0.0)),
+                        |cx| cx.fill(Rect::from_size(Size::new(2.0, 16.0)), red()),
+                    );
+                }
+            });
+        }
+    }));
+
+    let t0 = crate::draw::Instant::now();
+    let mut first_next = NextFrame::Perpetual;
+    let _content = Content::record(&LayoutSize::new(), |recorder| {
+        first_next = scene.view.record(
+            &mut scene.session,
+            recorder,
+            &scene.resources,
+            SceneFrame::new(100.0, 50.0, 1.0, t0),
+        );
+    });
+    assert_eq!(first_next, NextFrame::Idle);
+
+    // Focusing later creates the clock inside the scope; its first presented
+    // frame at t1 anchors it cleanly at 0 ms, scheduling t1 + 500 ms.
+    focused.set(true);
+    let t1 = t0 + Duration::from_millis(1234);
+    assert_eq!(
+        update_at(&mut scene, t1),
+        SceneUpdate::Retained {
+            next: NextFrame::At(t1 + Duration::from_millis(500)),
+        }
+    );
+    assert_eq!(seen.get(), Duration::ZERO);
+
+    assert_eq!(
+        update_at(&mut scene, t1 + Duration::from_millis(500)),
+        SceneUpdate::Retained {
+            next: NextFrame::At(t1 + Duration::from_millis(1000)),
+        }
+    );
+    assert_eq!(seen.get(), Duration::from_millis(500));
+
+    // Unfocusing drops the scope's recording and its periodic clock: back to Idle.
+    focused.set(false);
+    assert_eq!(
+        update_at(&mut scene, t1 + Duration::from_millis(600)),
+        SceneUpdate::Retained {
+            next: NextFrame::Idle,
+        }
+    );
+}
+
+#[test]
+#[cfg_attr(debug_assertions, should_panic(expected = "interval must be non-zero"))]
+fn every_zero_interval_reports_contract_violation() {
+    let mut scene = mount(Canvas::new(|cx| {
+        let tick = cx.every(core::time::Duration::ZERO);
+        cx.transform(
+            tick.map(|t| Affine2::translate(t.as_secs_f32(), 0.0)),
+            |cx| cx.fill(Rect::from_size(Size::new(1.0, 1.0)), red()),
+        );
+    }));
+    let start = crate::draw::Instant::now();
+    let mut next = NextFrame::Idle;
+    let _content = Content::record(&LayoutSize::new(), |recorder| {
+        next = scene.view.record(
+            &mut scene.session,
+            recorder,
+            &scene.resources,
+            SceneFrame::new(100.0, 50.0, 1.0, start),
+        );
+    });
+    assert_eq!(next, NextFrame::Perpetual);
+}
+
+#[test]
+fn after_requests_deadline_once_then_idles() {
+    use core::time::Duration;
+
+    let delay = Duration::from_millis(300);
+    let mut scene = mount(Canvas::new(move |cx| {
+        let ready = cx.after(delay);
+        cx.transform(
+            ready.map(|done| Affine2::translate(if done { 10.0 } else { 0.0 }, 0.0)),
+            |cx| cx.fill(Rect::from_size(Size::new(1.0, 1.0)), red()),
+        );
+    }));
+    let start = crate::draw::Instant::now();
+    let mut first_next = NextFrame::Idle;
+    let mut content = Content::record(&LayoutSize::new(), |recorder| {
+        first_next = scene.view.record(
+            &mut scene.session,
+            recorder,
+            &scene.resources,
+            SceneFrame::new(100.0, 50.0, 1.0, start),
+        );
+    });
+    assert_eq!(first_next, NextFrame::At(start + delay));
+    let _ = content.take_change();
+
+    assert_eq!(
+        update_at(&mut scene, start + Duration::from_millis(150)),
+        SceneUpdate::Retained {
+            next: NextFrame::At(start + delay),
+        }
+    );
+    assert_eq!(content.take_change(), None);
+
+    assert_eq!(
+        update_at(&mut scene, start + delay),
+        SceneUpdate::Retained {
+            next: NextFrame::Idle,
+        }
+    );
+    let Some(ContentChange::Update(updates)) = content.take_change() else {
+        panic!("firing `after` updates its bound operand");
+    };
+    let Operand::Transform(moved) = updates[0].value else {
+        panic!("expected transform operand update");
+    };
+    assert!((moved.translation().x - 10.0).abs() < 1e-3);
+
+    // Once fired, it stays true and keeps returning Idle.
+    assert_eq!(
+        update_at(&mut scene, start + Duration::from_secs(1)),
+        SceneUpdate::Retained {
+            next: NextFrame::Idle,
+        }
+    );
+    assert_eq!(content.take_change(), None);
+}
+
+#[test]
+fn after_zero_delay_flips_immediately_and_idles() {
+    let seen = Rc::new(Cell::new(false));
+    let mut scene = mount(Canvas::new({
+        let seen = Rc::clone(&seen);
+        move |cx| {
+            let ready = cx.after(core::time::Duration::ZERO);
+            let seen_watch = Rc::clone(&seen);
+            cx.keep(ready.watch(move |change| seen_watch.set(*change.value())));
+            cx.transform(
+                ready.map(|done| Affine2::translate(if done { 1.0 } else { 0.0 }, 0.0)),
+                |cx| cx.fill(Rect::from_size(Size::new(1.0, 1.0)), red()),
+            );
+        }
+    }));
+    let start = crate::draw::Instant::now();
+    let mut next = NextFrame::Perpetual;
+    let _content = Content::record(&LayoutSize::new(), |recorder| {
+        next = scene.view.record(
+            &mut scene.session,
+            recorder,
+            &scene.resources,
+            SceneFrame::new(100.0, 50.0, 1.0, start),
+        );
+    });
+    assert!(seen.get());
+    assert_eq!(next, NextFrame::Idle);
+}
+
+#[test]
+fn clocks_merge_earliest_deadline_and_respect_continuous_precedence() {
+    use core::time::Duration;
+
+    // Two periodic clocks (200 ms, 500 ms) + one-shot (350 ms) + bounded (100 ms).
+    let mut scene = mount(Canvas::new(|cx| {
+        let fast = cx.every(Duration::from_millis(200));
+        let slow = cx.every(Duration::from_millis(500));
+        let once = cx.after(Duration::from_millis(350));
+        let intro = cx.time_until(Duration::from_millis(100));
+        cx.transform(
+            fast.map(|t| Affine2::translate(t.as_secs_f32(), 0.0)),
+            |cx| cx.fill(Rect::from_size(Size::new(1.0, 1.0)), red()),
+        );
+        cx.transform(
+            slow.map(|t| Affine2::translate(t.as_secs_f32(), 0.0)),
+            |cx| cx.fill(Rect::from_size(Size::new(1.0, 1.0)), red()),
+        );
+        cx.transform(
+            once.map(|done| Affine2::translate(if done { 1.0 } else { 0.0 }, 0.0)),
+            |cx| cx.fill(Rect::from_size(Size::new(1.0, 1.0)), red()),
+        );
+        cx.transform(
+            intro.map(|t| Affine2::translate(t.as_secs_f32(), 0.0)),
+            |cx| cx.fill(Rect::from_size(Size::new(1.0, 1.0)), red()),
+        );
+    }));
+    let t0 = crate::draw::Instant::now();
+    let mut first_next = NextFrame::Idle;
+    let _content = Content::record(&LayoutSize::new(), |recorder| {
+        first_next = scene.view.record(
+            &mut scene.session,
+            recorder,
+            &scene.resources,
+            SceneFrame::new(100.0, 50.0, 1.0, t0),
+        );
+    });
+    assert_eq!(
+        first_next,
+        NextFrame::Finite,
+        "Finite time_until must beat At deadlines while running"
+    );
+
+    // Once `time_until(100 ms)` finishes, the earliest `At` (200 ms) takes over.
+    assert_eq!(
+        update_at(&mut scene, t0 + Duration::from_millis(100)),
+        SceneUpdate::Retained {
+            next: NextFrame::At(t0 + Duration::from_millis(200)),
+        }
+    );
+    // At 200 ms, fast advances to next=400 ms, so once(350 ms) is now earliest.
+    assert_eq!(
+        update_at(&mut scene, t0 + Duration::from_millis(200)),
+        SceneUpdate::Retained {
+            next: NextFrame::At(t0 + Duration::from_millis(350)),
+        }
+    );
+    // At 350 ms, once fires and retires, so fast(400 ms) beats slow(500 ms).
+    assert_eq!(
+        update_at(&mut scene, t0 + Duration::from_millis(350)),
+        SceneUpdate::Retained {
+            next: NextFrame::At(t0 + Duration::from_millis(400)),
+        }
+    );
+    // At 400 ms, fast moves to 600 ms, so slow(500 ms) is now earliest.
+    assert_eq!(
+        update_at(&mut scene, t0 + Duration::from_millis(400)),
+        SceneUpdate::Retained {
+            next: NextFrame::At(t0 + Duration::from_millis(500)),
+        }
+    );
+
+    // Perpetual beats everything.
+    let mut perpetual_scene = mount(Canvas::new(|cx| {
+        let t = cx.time();
+        let tick = cx.every(Duration::from_millis(500));
+        cx.transform(t.map(|d| Affine2::translate(d.as_secs_f32(), 0.0)), |cx| {
+            cx.fill(Rect::from_size(Size::new(1.0, 1.0)), red())
+        });
+        cx.transform(
+            tick.map(|d| Affine2::translate(d.as_secs_f32(), 0.0)),
+            |cx| cx.fill(Rect::from_size(Size::new(1.0, 1.0)), red()),
+        );
+    }));
+    let mut perp_next = NextFrame::Idle;
+    let _content = Content::record(&LayoutSize::new(), |recorder| {
+        perp_next = perpetual_scene.view.record(
+            &mut perpetual_scene.session,
+            recorder,
+            &perpetual_scene.resources,
+            SceneFrame::new(100.0, 50.0, 1.0, t0),
+        );
+    });
+    assert_eq!(perp_next, NextFrame::Perpetual);
+}
+
+#[test]
+fn after_firing_scope_that_creates_every_clock_arms_deadline_without_borrow_conflict() {
+    use core::time::Duration;
+
+    let mut scene = mount(Canvas::new(|cx| {
+        let ready = cx.after(Duration::from_millis(100));
+        cx.scope(ready, |cx, done: &bool| {
+            if *done {
+                let blink = cx.every(Duration::from_millis(500));
+                cx.transform(
+                    blink.map(|t| Affine2::translate(t.as_secs_f32(), 0.0)),
+                    |cx| cx.fill(Rect::from_size(Size::new(1.0, 1.0)), red()),
+                );
+            }
+        });
+    }));
+    let t0 = crate::draw::Instant::now();
+    let _content = record_sized(&mut scene, 100.0, 50.0, t0);
+
+    // At t0 + 100 ms, `after` fires synchronously inside `advance_clocks`,
+    // re-recording the scope and registering `cx.every(500 ms)` anchored at t1.
+    let t1 = t0 + Duration::from_millis(100);
+    assert_eq!(
+        update_at(&mut scene, t1),
+        SceneUpdate::Retained {
+            next: NextFrame::At(t1 + Duration::from_millis(500)),
+        }
+    );
+}

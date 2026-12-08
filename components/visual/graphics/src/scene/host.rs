@@ -112,9 +112,14 @@ impl SceneFrame {
 /// Which frames a mounted scene leaf needs after the one it was just presented in.
 ///
 /// Work that ends on its own is finite; work that repeats until it is replaced
-/// is perpetual. A host presents the next frame for either; a host that asks
-/// whether its scene has come to rest waits for finite work and not for
-/// perpetual work, which would otherwise never let it rest.
+/// is perpetual. A host presents the next frame continuously for either; a host
+/// that asks whether its scene has come to rest waits for finite work and not
+/// for perpetual work, which would otherwise never let it rest.
+///
+/// Work that steps only at discrete instants (for example, [`Cx::every`](crate::canvas::Cx::every)
+/// or [`Cx::after`](crate::canvas::Cx::after)) answers [`Self::At`]: the host
+/// stays idle with no display-link frames until that instant arrives, then
+/// presents one frame at or after it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[expect(
     clippy::exhaustive_enums,
@@ -123,6 +128,9 @@ impl SceneFrame {
 pub enum NextFrame {
     /// No frame: the leaf draws the same until a bound signal invalidates it.
     Idle,
+    /// One frame at or after the given instant, with no frames presented before
+    /// it: a periodic or one-shot canvas clock waiting for its next step.
+    At(Instant),
     /// Another frame, for work that reaches its end: a canvas clock from
     /// `time_until` short of its end, a transition with a known duration.
     Finite,
@@ -132,10 +140,40 @@ pub enum NextFrame {
 }
 
 impl NextFrame {
-    /// Whether the leaf asks for another frame at all.
+    /// Whether the leaf asks for the immediate next display frame (continuous
+    /// animation).
+    ///
+    /// Returns `true` only for [`Self::Finite`] and [`Self::Perpetual`], not
+    /// for [`Self::At`] or [`Self::Idle`]. Callers that sleep between discrete
+    /// updates inspect [`Self::deadline`] (or match on the enum) to schedule a
+    /// wake for [`Self::At`].
     #[must_use]
     pub const fn wants_frame(self) -> bool {
-        !matches!(self, Self::Idle)
+        matches!(self, Self::Finite | Self::Perpetual)
+    }
+
+    /// The wake deadline when this request is [`Self::At`], or `None` for
+    /// [`Self::Idle`], [`Self::Finite`], and [`Self::Perpetual`].
+    #[must_use]
+    pub const fn deadline(self) -> Option<Instant> {
+        match self {
+            Self::At(at) => Some(at),
+            Self::Idle | Self::Finite | Self::Perpetual => None,
+        }
+    }
+
+    /// Combines two frame requests, keeping the more urgent one.
+    ///
+    /// Precedence: `Perpetual > Finite > At(earlier) > Idle`.
+    #[must_use]
+    pub fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Perpetual, _) | (_, Self::Perpetual) => Self::Perpetual,
+            (Self::Finite, _) | (_, Self::Finite) => Self::Finite,
+            (Self::At(a), Self::At(b)) => Self::At(a.min(b)),
+            (Self::At(at), Self::Idle) | (Self::Idle, Self::At(at)) => Self::At(at),
+            (Self::Idle, Self::Idle) => Self::Idle,
+        }
     }
 }
 
@@ -216,9 +254,79 @@ pub const fn canvas_stretch_axis(intrinsic: Option<Size>) -> StretchAxis {
 
 #[cfg(test)]
 mod tests {
-    use super::{ProposalSize, Size, StretchAxis, canvas_stretch_axis, resolve_canvas_proposal};
+    use core::time::Duration;
+
+    use super::{
+        Instant, NextFrame, ProposalSize, Size, StretchAxis, canvas_stretch_axis,
+        resolve_canvas_proposal,
+    };
 
     const TALL: Option<Size> = Some(Size::new(100.0, 200.0));
+
+    #[test]
+    fn next_frame_wants_frame_and_deadline_classify_variants() {
+        let at = Instant::now() + Duration::from_millis(250);
+        assert!(!NextFrame::Idle.wants_frame());
+        assert_eq!(NextFrame::Idle.deadline(), None);
+
+        assert!(!NextFrame::At(at).wants_frame());
+        assert_eq!(NextFrame::At(at).deadline(), Some(at));
+
+        assert!(NextFrame::Finite.wants_frame());
+        assert_eq!(NextFrame::Finite.deadline(), None);
+
+        assert!(NextFrame::Perpetual.wants_frame());
+        assert_eq!(NextFrame::Perpetual.deadline(), None);
+    }
+
+    #[test]
+    fn next_frame_merge_orders_perpetual_finite_earliest_at_idle() {
+        let base = Instant::now();
+        let earlier = base + Duration::from_millis(100);
+        let later = base + Duration::from_millis(500);
+
+        assert_eq!(NextFrame::Idle.merge(NextFrame::Idle), NextFrame::Idle);
+        assert_eq!(
+            NextFrame::Idle.merge(NextFrame::At(later)),
+            NextFrame::At(later)
+        );
+        assert_eq!(
+            NextFrame::At(later).merge(NextFrame::Idle),
+            NextFrame::At(later)
+        );
+        assert_eq!(
+            NextFrame::At(later).merge(NextFrame::At(earlier)),
+            NextFrame::At(earlier)
+        );
+        assert_eq!(
+            NextFrame::At(earlier).merge(NextFrame::At(later)),
+            NextFrame::At(earlier)
+        );
+        assert_eq!(
+            NextFrame::At(earlier).merge(NextFrame::Finite),
+            NextFrame::Finite
+        );
+        assert_eq!(
+            NextFrame::Finite.merge(NextFrame::At(earlier)),
+            NextFrame::Finite
+        );
+        assert_eq!(
+            NextFrame::Finite.merge(NextFrame::Perpetual),
+            NextFrame::Perpetual
+        );
+        assert_eq!(
+            NextFrame::Perpetual.merge(NextFrame::Finite),
+            NextFrame::Perpetual
+        );
+        assert_eq!(
+            NextFrame::At(earlier).merge(NextFrame::Perpetual),
+            NextFrame::Perpetual
+        );
+        assert_eq!(
+            NextFrame::Perpetual.merge(NextFrame::At(earlier)),
+            NextFrame::Perpetual
+        );
+    }
 
     #[test]
     fn sizeless_canvas_is_proposed_unchanged() {
