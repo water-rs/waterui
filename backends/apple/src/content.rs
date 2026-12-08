@@ -19,6 +19,7 @@ use waterui_capture::content_ledger::ContentError;
 ///
 /// [`ContentError::Pending`] naming the views still owing content when the
 /// deadline passes, and [`ContentError::Failed`] when a load fails.
+#[cfg(feature = "native-test")]
 #[expect(
     clippy::future_not_send,
     reason = "the capture runs on the main thread with the views it waits for"
@@ -28,6 +29,26 @@ pub async fn await_content(
     root: &PlatformView,
     deadline: core::time::Duration,
 ) -> Result<(), ContentError> {
+    await_content_with(ledger, root, deadline, || {}).await
+}
+
+/// Awaits `ledger` for the subtree rooted at `root`, bounded by `deadline`,
+/// invoking `on_drain` after each layout/display commit pass.
+///
+/// # Errors
+///
+/// [`ContentError::Pending`] naming the views still owing content when the
+/// deadline passes, and [`ContentError::Failed`] when a load fails.
+#[expect(
+    clippy::future_not_send,
+    reason = "the capture runs on the main thread with the views it waits for"
+)]
+pub async fn await_content_with(
+    ledger: &ContentLedger,
+    root: &PlatformView,
+    deadline: core::time::Duration,
+    mut on_drain: impl FnMut(),
+) -> Result<(), ContentError> {
     let root = cocoa_ui::view::retain_base(root);
     ledger
         .wait(
@@ -35,6 +56,7 @@ pub async fn await_content(
             waterui_backend_core::task::sleep(deadline),
             || {
                 drain(&root);
+                on_drain();
                 // The main executor's next turn runs after the work the drain
                 // queued — a load an `Appear` hook spawned.
                 waterui_backend_core::task::yield_now()
