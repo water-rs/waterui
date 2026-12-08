@@ -1734,7 +1734,6 @@ dependencies = [
  "filtrate",
  "filtrate-core",
  "futures-channel",
- "futures-lite",
  "futures-util",
  "gloo-timers",
  "half",
