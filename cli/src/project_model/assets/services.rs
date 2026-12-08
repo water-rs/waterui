@@ -60,6 +60,10 @@ pub struct LinuxService {
     /// when unset. Users with an active local session are allowed, others
     /// authenticate as an administrator.
     polkit_message: Option<String>,
+    /// Whether systemd delegates the service's cgroup to it (`Delegate=yes`),
+    /// so it can create and manage cgroups below its own.
+    #[serde(default)]
+    delegate_cgroup: bool,
 }
 
 /// Linux capability names, from `capabilities(7)` (`linux/capability.h`,
@@ -131,6 +135,12 @@ impl ServiceDeclaration {
     #[must_use]
     pub fn linux_user(&self) -> Option<&str> {
         self.linux.user.as_deref()
+    }
+
+    /// Whether the service manages cgroups below its own.
+    #[must_use]
+    pub const fn linux_delegate_cgroup(&self) -> bool {
+        self.linux.delegate_cgroup
     }
 
     /// The polkit action's prompt, when the service declares one.
@@ -324,6 +334,7 @@ struct SystemdUnitTemplate<'a> {
     user: Option<&'a str>,
     capabilities: String,
     runtime_directory: String,
+    delegate: bool,
 }
 
 /// The systemd unit name of `service` in the app `bundle_id`:
@@ -393,6 +404,7 @@ pub fn systemd_unit(
         user: service.linux_user(),
         capabilities: service.linux_capabilities().join(" "),
         runtime_directory: format!("{bundle_id}.{}", service.name()),
+        delegate: service.linux_delegate_cgroup(),
     }
     .render()
     .wrap_err_with(|| format!("rendering the `{}` systemd unit", service.name()))
@@ -420,6 +432,7 @@ entry = "waterkit_vpn_service_main"
 description = "VPN tunnel"
 linux.capabilities = ["CAP_NET_ADMIN"]
 linux.polkit-message = "Authentication is required to control the VPN"
+linux.delegate-cgroup = true
 "#;
 
     #[test]

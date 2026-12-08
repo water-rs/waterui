@@ -474,6 +474,7 @@ description = "Acme VPN tunnel"
 linux.capabilities = ["CAP_NET_ADMIN"]
 # linux.user = "acme"                 # default: a transient DynamicUser
 # linux.polkit-message = "Authentication is required to control Acme VPN"
+# linux.delegate-cgroup = true        # Delegate=yes: manage cgroups below its own
 ```
 
 The service runs as its own executable, `<binary>-<name>`, whose exit status is

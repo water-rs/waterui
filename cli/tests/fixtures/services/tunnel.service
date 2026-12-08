@@ -7,6 +7,7 @@ DynamicUser=yes
 CapabilityBoundingSet=CAP_NET_ADMIN
 AmbientCapabilities=CAP_NET_ADMIN
 RuntimeDirectory=dev.acme.app.tunnel
+Delegate=yes
 Restart=on-failure
 
 [Install]
