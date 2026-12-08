@@ -116,24 +116,28 @@ impl ServiceDeclaration {
     }
 
     /// The service's description.
+    #[cfg(unix)]
     #[must_use]
     pub fn description(&self) -> &str {
         &self.description
     }
 
     /// The Linux capabilities the service holds.
+    #[cfg(unix)]
     #[must_use]
     pub fn linux_capabilities(&self) -> &[String] {
         &self.linux.capabilities
     }
 
     /// The Linux account the service runs as, when not a dynamic one.
+    #[cfg(unix)]
     #[must_use]
     pub fn linux_user(&self) -> Option<&str> {
         self.linux.user.as_deref()
     }
 
     /// The polkit action's prompt, when the service declares one.
+    #[cfg(unix)]
     #[must_use]
     pub fn linux_polkit_message(&self) -> Option<&str> {
         self.linux.polkit_message.as_deref()
@@ -173,6 +177,13 @@ impl ServiceDeclaration {
             eyre::ensure!(
                 !user.is_empty() && !user.chars().any(char::is_whitespace),
                 "{crate_name} declares service `{}` with Linux user `{user}`, which is not an account name",
+                self.name
+            );
+        }
+        if let Some(message) = &self.linux.polkit_message {
+            eyre::ensure!(
+                !message.is_empty() && !message.contains('\n'),
+                "{crate_name} declares service `{}`: the polkit message is one non-empty line",
                 self.name
             );
         }
@@ -316,6 +327,7 @@ pub async fn stage_services(
         .map_err(Into::into)
 }
 
+#[cfg(unix)]
 #[derive(askama::Template)]
 #[template(path = "linux/service.service.tpl", escape = "none")]
 struct SystemdUnitTemplate<'a> {
@@ -328,11 +340,13 @@ struct SystemdUnitTemplate<'a> {
 
 /// The systemd unit name of `service` in the app `bundle_id`:
 /// `<bundle id>.<service>.service`, unique per app.
+#[cfg(unix)]
 #[must_use]
 pub fn systemd_unit_name(bundle_id: &str, service: &ServiceDeclaration) -> String {
     format!("{bundle_id}.{}.service", service.name())
 }
 
+#[cfg(unix)]
 #[derive(askama::Template)]
 #[template(path = "linux/polkit.policy.tpl", escape = "html")]
 struct PolkitPolicyTemplate<'a> {
@@ -349,6 +363,7 @@ struct PolkitPolicyTemplate<'a> {
 /// Returns an error when the bundle identifier is not a polkit action
 /// identifier (lowercase ASCII letters, digits, `.` and `-`), or the
 /// template does not render.
+#[cfg(unix)]
 pub fn polkit_policy(
     bundle_id: &str,
     service: &ServiceDeclaration,
@@ -382,6 +397,7 @@ pub fn polkit_policy(
 /// # Errors
 ///
 /// Returns an error when the template does not render.
+#[cfg(unix)]
 pub fn systemd_unit(
     bundle_id: &str,
     service: &ServiceDeclaration,
@@ -466,6 +482,7 @@ linux.polkit-message = "Authentication is required to control the VPN"
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_unit_holds_only_the_declared_capabilities() {
         let mut services = Services::default();
@@ -485,6 +502,7 @@ linux.polkit-message = "Authentication is required to control the VPN"
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_polkit_action_is_named_after_the_app_and_service() {
         let mut services = Services::default();
