@@ -1493,13 +1493,13 @@ impl waterui_structural_transition::Transition for CaptureOnlyTransition {
 /// violation when its overlay initializes.
 #[test]
 #[cfg_attr(
-    all(debug_assertions, waterui_feature = "effects", hydrolysis_gpu_painter),
+    all(debug_assertions, waterui_feature = "effects", hydrolysis_cherenkov),
     should_panic(expected = "`FilteredView` chain over the empty content")
 )]
 #[cfg_attr(
     all(
         debug_assertions,
-        not(all(waterui_feature = "effects", hydrolysis_gpu_painter))
+        not(all(waterui_feature = "effects", hydrolysis_cherenkov))
     ),
     should_panic(expected = "pixel-capture transitions")
 )]
@@ -1599,11 +1599,11 @@ fn reduced_pixel_transition_runs_as_opacity() {
     );
 }
 
-#[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+#[cfg(all(waterui_feature = "effects", hydrolysis_cherenkov))]
 #[derive(Clone, Copy)]
 struct InvertPixelTransition;
 
-#[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+#[cfg(all(waterui_feature = "effects", hydrolysis_cherenkov))]
 impl waterui_structural_transition::Transition for InvertPixelTransition {
     fn captures_content(&self, _phase: waterui_structural_transition::TransitionPhase) -> bool {
         true
@@ -1619,11 +1619,11 @@ impl waterui_structural_transition::Transition for InvertPixelTransition {
     }
 }
 
-/// A pixel-capture removal transition captures the outgoing subtree once on
-/// the GPU, renders through `FilteredView` in the window-level overlay while
-/// holding its slot, and ignores subsequent reactive mutations to the removed
-/// subtree until the transition completes.
-#[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+/// A pixel-capture removal transition captures the outgoing subtree once,
+/// renders through `FilteredView` in the window-level overlay while holding its
+/// slot, and ignores subsequent reactive mutations to the removed subtree until
+/// the transition completes.
+#[cfg(all(waterui_feature = "effects", hydrolysis_cherenkov))]
 #[test]
 fn pixel_transition_removal_freezes_capture_and_renders_in_overlay() {
     let row0_color = Binding::container(Color::srgb(240, 20, 20));

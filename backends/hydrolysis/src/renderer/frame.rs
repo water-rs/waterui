@@ -437,7 +437,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
     /// Display scale factor (physical pixels per logical point) of the active window transform.
     #[cfg(any(
         all(target_vendor = "apple", hydrolysis_cherenkov),
-        all(waterui_feature = "effects", hydrolysis_gpu_painter),
+        all(waterui_feature = "effects", hydrolysis_cherenkov),
     ))]
     pub(crate) fn display_scale(&self) -> f64 {
         let [a, b, c, d, ..] = self.window_display_transform.as_coeffs();

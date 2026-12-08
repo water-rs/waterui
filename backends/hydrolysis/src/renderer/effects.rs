@@ -15,10 +15,12 @@
 //! reactive parameter subscriptions alive exactly as long as the filter can
 //! write them.
 
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_cherenkov)]
 use std::sync::Arc;
+#[cfg(hydrolysis_cherenkov)]
+use std::sync::atomic::AtomicBool;
 #[cfg(hydrolysis_gpu_painter)]
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 #[cfg(hydrolysis_gpu_painter)]
 use std::time::Duration;
 
@@ -100,7 +102,7 @@ pub struct FilteredRuntime {
         )
     )]
     filter: Option<FilterHandle>,
-    #[cfg(hydrolysis_gpu_painter)]
+    #[cfg(hydrolysis_cherenkov)]
     frozen_captured: Option<Arc<AtomicBool>>,
     _guards: ParamGuards,
 }
@@ -117,16 +119,16 @@ impl FilteredRuntime {
         Self {
             source: Some(effect),
             filter: None,
-            #[cfg(hydrolysis_gpu_painter)]
+            #[cfg(hydrolysis_cherenkov)]
             frozen_captured: None,
             _guards: guards,
         }
     }
 
-    /// A runtime whose GPU effect captures its first rendered input texture
+    /// A runtime whose Cherenkov effect captures its first rendered input
     /// once and keeps that frozen snapshot for its entire lifetime (used by
     /// removal pixel transitions).
-    #[cfg(hydrolysis_gpu_painter)]
+    #[cfg(hydrolysis_cherenkov)]
     pub(crate) fn new_frozen(effect: AnyEffect, guards: ParamGuards) -> (Self, Arc<AtomicBool>) {
         let captured = Arc::new(AtomicBool::new(false));
         (
@@ -141,8 +143,8 @@ impl FilteredRuntime {
     }
 
     /// Returns the frozen-capture readiness flag when this runtime freezes its
-    /// first GPU input frame.
-    #[cfg(hydrolysis_gpu_painter)]
+    /// first rendered input frame.
+    #[cfg(hydrolysis_cherenkov)]
     pub(crate) const fn take_frozen_captured(&mut self) -> Option<Arc<AtomicBool>> {
         self.frozen_captured.take()
     }
