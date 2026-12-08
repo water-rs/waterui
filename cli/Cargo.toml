@@ -173,10 +173,6 @@ axoupdater = "0.10.2"
 # current-thread runtime. `net`/`time` are what reqwest needs the reactor to
 # actually drive.
 tokio = { version = "1.54", default-features = false, features = ["rt", "net", "time"] }
-ar = { version = "0.9.0", default-features = false }
-rpm = { version = "0.30.2", default-features = false, features = ["gzip-compression", "payload"] }
-tar = { version = "0.4.46", default-features = false }
-flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
 
 [features]
 default = ["svg-icons"]
@@ -197,6 +193,11 @@ libc = "0.2"
 # Process-group signalling for the `water run` web dev server (SIGTERM/SIGKILL
 # to the bundler tree the package manager re-execs).
 nix = { version = "0.31", features = ["fs", "process", "signal"] }
+# Linux deb and rpm packaging (`platforming::linux_package` is `#[cfg(unix)]`).
+ar = { version = "0.9.0", default-features = false }
+rpm = { version = "0.30.2", default-features = false, features = ["gzip-compression", "payload"] }
+tar = { version = "0.4.46", default-features = false }
+flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # `.icns` encoding for hand-assembled app bundles. Only the macOS packaging path

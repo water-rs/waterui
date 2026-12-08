@@ -557,6 +557,7 @@ impl Project {
     /// # Errors
     ///
     /// Returns an error when Cargo metadata cannot resolve the package.
+    #[cfg(unix)]
     pub(crate) async fn distribution_metadata(&self) -> eyre::Result<DistributionMetadata> {
         Ok(self.cargo_layout().await?.root_package_distribution)
     }
